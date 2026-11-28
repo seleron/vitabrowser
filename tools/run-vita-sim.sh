@@ -356,6 +356,8 @@ JS-attr-scan file:///app0:/testpages/JS-attr-scan.html
 CSS-attr-scan-ref file:///app0:/testpages/CSS-attr-scan-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
+JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
+CSS-regex-prefilter-ref file:///app0:/testpages/CSS-regex-prefilter-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -1938,6 +1940,14 @@ sip=$(printf '%s\n' "$siseg" | grep -c "LIFE rebuild local: style attribute chan
 sid=$(printf '%s\n' "$siseg" | grep -c "LIFE rebuild local: style in place: declined (an inherited property changes)\|LIFE rebuild local: style in place: declined (its custom properties change)\|LIFE rebuild local: style in place: declined (a child's style changes)" || true)
 echo "  JS-style-inplace: rows differing from the parse-time build $sir (0); restyled in place ${sip} (2 or more); inherited / custom property / child declines ${sid} (3 or more)"
 [ "$sir" = 0 ] && [ "${sip:-0}" -ge 2 ] && [ "${sid:-0}" -ge 3 ] || fail "style attribute changes restyled in place"
+# Unit 512 (QuickJS patch 11): an unanchored regexp search tries the
+# pattern only where the code unit can begin a match. Every global match
+# of 22 patterns over 14 strings agrees with a sticky-flag emulation (no
+# prefilter): the page writes the count and the verdict, the reference
+# has them written in.
+rpr=$(fl_rows JS-regex-prefilter CSS-regex-prefilter-ref)
+echo "  JS-regex-prefilter: rows differing from the written-in verdict $rpr (0)"
+[ "$rpr" = 0 ] || fail "regexp first-unit prefilter"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render

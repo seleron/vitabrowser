@@ -20363,3 +20363,95 @@ d7ab64efd52096d618ea31386cc6de09a104f8138b6de0e71db86cf1f16cf3d9  nsvita.elf
 
 **Device run unchanged:** autotest self-checks plus the short manual list
 from the run-45 entry.
+
+## ASan + census for 508-511 (2026-11-28)
+
+**ASan** (`asan511b`: `--libs --net`, from the 511 tree after the
+re-pointing fix), `asan-autotest.sh main`:
+- rc 0, interaction 57/57, 474 page dumps;
+- **ASan clean**;
+- the new paths ran under ASan: 511's in-place restyle 20x, 509's
+  kept-table normalise 1x, 510's inert attribute 4x.
+
+**Census, 507 vs 511** (21 sites, 3 loads each). BATCHCAUSE total 13.7 ->
+14.0, within noise.
+- **wikipedia: 507 asserted on 3 of 3 loads (506's
+  `layout_minmax_table`), 511 on 0 of 3**: 509's fix, on the real site.
+- New local-path declines are 511's:
+  - "style in place: a sheet selects on [style] other than in a
+    selector's subject", 19.0 a load. This is WordPress core's
+    `html :where([style^=border-color], ...)`: the `[style]` is inside
+    `:where()` in the subject compound, read as "not the subject".
+    A follow-up candidate.
+  - "a child's style changes" 2.0;
+  - "its background image changes" 1.0.
+- "restyled flex or grid box holds controls or frames" 2.0 -> 0.0.
+
+## Unit 512 / QuickJS patch 11 (2026-11-28): a first-code-unit prefilter for unanchored regexp searches
+
+**Found by profiling wpblog (make.wordpress.org/core) at 511.**
+- Main thread 5.8 s. 85% of JS bytecode is in `wp-emoji-release.min.js`,
+  81% in one function.
+- **2.0 s is in `lre_exec` (`lre_exec_backtrack` 1.1 s self).**
+- The function is twemoji's `parse`. Over the text of every text node it
+  is handed it runs `while (o = g.exec(t))`, where `g` is a global
+  alternation of every emoji sequence.
+- An unanchored search runs the pattern at every position (the split /
+  any / goto prefix `lre_compile` emits). With no emoji in the text, each
+  position tries every alternative.
+
+**Fix.**
+- **At compile time** (`lre_compute_prefilter`), the set of code units a
+  match can begin with is read off the bytecode after the search prefix:
+  through groups, alternatives and simple quantifiers (`x+`, `x?`,
+  `x{n,m}`), to the first character or class on every path.
+  - The walk is iterative with a visited set: an alternation of thousands
+    is that many nested splits, and the Vita's stack is small.
+  - Stored after the group names: a 256-bit map plus a "unit >= 256"
+    byte, flag `LRE_FLAG_PREFILTER`.
+- **`lre_exec`** tries the pattern, from after its search prefix, only at
+  positions whose unit is in the set, in order. The first that matches is
+  the one the prefix loop finds.
+- **None** (the old path) for sticky, unicode, unicode-sets and
+  ignore-case regexps, and for any pattern where a path meets an empty
+  match, an anchor, a lookaround, a back reference, a dot or a counted
+  loop before a character.
+
+**Checked.**
+- **A differential fuzz** in a host harness linking the patched
+  `libregexp.c`: 20,000 random patterns (10,738 got a prefilter), 6
+  strings each, 8- and 16-bit, every start index. Result and every
+  capture compared with the same bytecode with the flag cleared (the old
+  path): **0 mismatches; clean under ASan + UBSan, no leaks.**
+- A harness listing confirmed which patterns get one: `\d+`, `a|b|c`,
+  `(ab|cd)(e)`, named groups, `[^a-z ]`, twemoji-like alternations do;
+  `.b`, `^ab`, `\bcat`, `(?=ab)a`, `a*`, `/AB/i`, `/\u{1F600}/u`, `/ab/y`
+  do not.
+- `fetch-quickjs.sh` re-applying the patch stack reproduces the tested
+  `libregexp.c` / `.h` byte for byte.
+- The gated sim binary shows wpblog's regexp time at 176 ms.
+
+**Measured** (sim, regexp time / main thread):
+
+| site | 511 | 512 |
+|---|---|---|
+| wpblog | 2.04 s / 5.95 s | **0.22 s / 3.94 s** |
+| guardian | 120 ms / 3.55 s | 36 ms / 3.12 s |
+| github | 8 ms | 0 |
+| youtube | 36 ms | 28 ms |
+| claude | 204 ms | 168 ms |
+| rte | 60 ms | 56 ms |
+
+No site slower.
+
+**Gate pages.** New `JS-regex-prefilter` / `CSS-regex-prefilter-ref`:
+every global match of 22 patterns over 14 strings, compared with a
+sticky-flag emulation of the unanchored search (sticky regexps get no
+prefilter). The page writes "753 compared, all agree"; the reference has
+that written in.
+
+**Gate.**
+- **gate512 exit 0**: JS-regex-prefilter 0 rows; interaction 57/57 (both
+  paces); no network page dropped.
+
+No sudo.

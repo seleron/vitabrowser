@@ -1,0 +1,255 @@
+# quickjs: a first-code-unit prefilter for unanchored regexp searches
+#
+# VitaBrowser unit 512. An unanchored search runs the pattern at every
+# position of the input (the split / any / goto prefix lre_compile emits).
+# For a pattern of many alternatives that costs a walk over every
+# alternative at every position: twemoji's emoji regexp, which WordPress's
+# wp-emoji runs (`while (o = g.exec(t))`) over the text of every text node
+# it is handed, was 2.0 s of make.wordpress.org/core's 5.8 s main-thread
+# time in the simulator.
+#
+# At compile time the set of code units a match can begin with is read off
+# the bytecode after the search prefix (lre_compute_prefilter: an iterative
+# walk with a visited set -- an alternation of thousands is that many
+# nested splits), through groups, alternatives and simple quantifiers, to
+# the first character or class on every path: a 256-bit map plus one flag
+# for any unit >= 256 (LRE_PREFILTER_LEN bytes after the group names, flag
+# LRE_FLAG_PREFILTER). lre_exec then tries the pattern, from after its
+# search prefix, only at positions whose unit is in the set, in order --
+# the first that matches is the one the prefix loop finds. None when it is
+# not exact and simple: sticky, unicode, unicode-sets or ignore-case
+# regexps (code points, case folding), and patterns where a path meets an
+# empty match, an anchor, a lookaround, a back reference first, a dot, or
+# a counted loop before a character.
+#
+# Checked: a differential fuzz (20,000 random patterns, 10,738 with a
+# prefilter, 6 strings each, 8- and 16-bit, every start index; results and
+# every capture against the same bytecode with the flag cleared): 0
+# mismatches, clean under ASan + UBSan. Gate: JS-regex-prefilter (every
+# global match of 22 patterns over 14 strings against a sticky-flag
+# emulation). wpblog: regexp time 2.0 s -> 0.2 s, main thread 5.7 -> 3.9 s.
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -1792,6 +1792,154 @@
+    Return NULL if error and allocate an error message in *perror_msg,
+    otherwise the compiled bytecode and its length in plen.
+ */
++/* VitaBrowser quickjs patch 11: the first-unit prefilter.
++ *
++ * An unanchored search tries the whole pattern at every position of the
++ * input (the split / any / goto prefix lre_compile emits). For a pattern
++ * of many alternatives -- twemoji's emoji regexp, run by WordPress's
++ * wp-emoji over the text of every text node it is handed -- each failed
++ * position costs a walk over every alternative: 2 s of wpblog's 5.8 s
++ * main-thread time in the simulator.
++ *
++ * At compile time, the set of code units a match can begin with is read
++ * off the bytecode after the search prefix: a 256-bit map for units below
++ * 256 and one flag for any unit above. lre_exec then tries the pattern
++ * only at positions whose unit is in the set, in order, so the first
++ * position that matches is the one the prefix loop finds. Computed only
++ * when it is exact and simple: not sticky, unicode or ignore-case (code
++ * points and case folding are not single units), and every path from the
++ * start meets a character or a class before anything else (through
++ * groups, alternatives and simple quantifiers: x+, x?, x{n,m}) -- an
++ * empty match, an anchor, a lookaround, a back reference or a counted
++ * loop first leaves the pattern without one. */
++#define LRE_PREFILTER_LEN 33	/* 32-byte map + 1 byte "a unit >= 256" */
++
++static void lre_pf_add(uint8_t *pf, uint32_t lo, uint32_t hi)
++{
++    uint32_t c;
++    if (hi >= 256)
++        pf[32] = 1;
++    if (lo > 255)
++        return;
++    if (hi > 255)
++        hi = 255;
++    for (c = lo; c <= hi; c++)
++        pf[c >> 3] |= (uint8_t)(1 << (c & 7));
++}
++
++/* bc: the bytecode after the header; start: the first opcode after the
++ * search prefix and save_start. 1 and pf filled, or 0: no prefilter. */
++static int lre_compute_prefilter(void *opaque, const uint8_t *bc,
++                                 int bc_len, int start, uint8_t *pf)
++{
++    int *todo, ntodo = 0, ok = 1, pc;
++    uint8_t *seen;
++
++    memset(pf, 0, LRE_PREFILTER_LEN);
++    todo = lre_realloc(opaque, NULL, sizeof(int) * (size_t)(bc_len + 1));
++    seen = lre_realloc(opaque, NULL, (size_t)bc_len / 8 + 1);
++    if (!todo || !seen) {
++        lre_realloc(opaque, todo, 0);
++        lre_realloc(opaque, seen, 0);
++        return 0;
++    }
++    memset(seen, 0, (size_t)bc_len / 8 + 1);
++    todo[ntodo++] = start;
++    while (ok && ntodo > 0) {
++        int op, n, i;
++        pc = todo[--ntodo];
++        for (;;) {
++            if (pc < 0 || pc >= bc_len) {
++                ok = 0;
++                break;
++            }
++            if (seen[pc >> 3] & (1 << (pc & 7)))
++                break;
++            seen[pc >> 3] |= (uint8_t)(1 << (pc & 7));
++            op = bc[pc];
++            if (op == REOP_char8) {
++                lre_pf_add(pf, bc[pc + 1], bc[pc + 1]);
++                break;
++            } else if (op == REOP_char16) {
++                uint32_t c = get_u16(bc + pc + 1);
++                lre_pf_add(pf, c, c);
++                break;
++            } else if (op == REOP_char32) {
++                uint32_t c = get_u32(bc + pc + 1);
++                lre_pf_add(pf, c, c);
++                break;
++            } else if (op == REOP_range) {
++                n = get_u16(bc + pc + 1);
++                for (i = 0; i < n; i++) {
++                    uint32_t lo = get_u16(bc + pc + 3 + i * 4);
++                    uint32_t hi = get_u16(bc + pc + 3 + i * 4 + 2);
++                    if (hi == 0xffff)	/* +infinity */
++                        pf[32] = 1;
++                    lre_pf_add(pf, lo, hi);
++                }
++                break;
++            } else if (op == REOP_range32) {
++                n = get_u16(bc + pc + 1);
++                for (i = 0; i < n; i++)
++                    lre_pf_add(pf, get_u32(bc + pc + 3 + i * 8),
++                               get_u32(bc + pc + 3 + i * 8 + 4));
++                break;
++            } else if (op == REOP_save_start || op == REOP_save_end) {
++                pc += 2;
++            } else if (op == REOP_save_reset) {
++                pc += 3;
++            } else if (op == REOP_push_char_pos || op == REOP_check_advance) {
++                pc += 1;	/* consume nothing */
++            } else if (op == REOP_simple_greedy_quant) {
++                /* x{min,max} of a simple x (its body, then `match`):
++                   the body begins the match; with min 0, so may what
++                   follows it */
++                if (get_u32(bc + pc + 5) == 0) {
++                    if (ntodo >= bc_len) {
++                        ok = 0;
++                        break;
++                    }
++                    todo[ntodo++] = pc + 17 + (int32_t)get_u32(bc + pc + 1);
++                }
++                pc += 17;
++            } else if (op == REOP_goto) {
++                pc = pc + 5 + (int32_t)get_u32(bc + pc + 1);
++            } else if (op == REOP_split_goto_first ||
++                       op == REOP_split_next_first) {
++                if (ntodo >= bc_len) {
++                    ok = 0;
++                    break;
++                }
++                todo[ntodo++] = pc + 5 + (int32_t)get_u32(bc + pc + 1);
++                pc += 5;
++            } else {
++                ok = 0;	/* match (empty), dot, any, anchors, ... */
++                break;
++            }
++        }
++    }
++    lre_realloc(opaque, todo, 0);
++    lre_realloc(opaque, seen, 0);
++    return ok;
++}
++
++/* the prefilter, at the end of the compiled regexp (after any group
++ * names), or NULL */
++static const uint8_t *lre_get_prefilter(const uint8_t *bc_buf)
++{
++    const uint8_t *p;
++    int i, n;
++    if (!(lre_get_flags(bc_buf) & LRE_FLAG_PREFILTER))
++        return NULL;
++    p = bc_buf + RE_HEADER_LEN + get_u32(bc_buf + RE_HEADER_BYTECODE_LEN);
++    if (lre_get_flags(bc_buf) & LRE_FLAG_NAMED_GROUPS) {
++        n = bc_buf[RE_HEADER_CAPTURE_COUNT] - 1;
++        for (i = 0; i < n; i++)
++            p += strlen((const char *)p) + 1;
++    }
++    return p;
++}
++
+ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
+                      const char *buf, size_t buf_len, int re_flags,
+                      void *opaque)
+@@ -1876,6 +2024,22 @@
+     }
+     dbuf_free(&s->group_names);
+ 
++    /* VitaBrowser patch 11: the first-unit prefilter, after the names */
++    if (!is_sticky && !s->ignore_case && !s->is_unicode &&
++        !s->unicode_sets) {
++        const uint8_t *bc = s->byte_code.buf + RE_HEADER_LEN;
++        int bc_len = get_u32(s->byte_code.buf + RE_HEADER_BYTECODE_LEN);
++        uint8_t pf[LRE_PREFILTER_LEN];
++        if (bc_len > 13 && bc[0] == REOP_split_goto_first &&
++            bc[5] == REOP_any && bc[6] == REOP_goto &&
++            bc[11] == REOP_save_start &&
++            lre_compute_prefilter(s->opaque, bc, bc_len, 13, pf)) {
++            dbuf_put(&s->byte_code, pf, LRE_PREFILTER_LEN);
++            put_u16(s->byte_code.buf + RE_HEADER_FLAGS,
++                    LRE_FLAG_PREFILTER | lre_get_flags(s->byte_code.buf));
++        }
++    }
++
+ #ifdef DUMP_REOP
+     lre_dump_bytecode(s->byte_code.buf, s->byte_code.size);
+ #endif
+@@ -2522,6 +2686,34 @@
+         capture[i] = NULL;
+     alloca_size = s->stack_size_max * sizeof(stack_buf[0]);
+     stack_buf = alloca(alloca_size);
++    /* VitaBrowser patch 11: with a prefilter, the positions are tried
++       here, in order, and only where the unit can begin a match; the
++       pattern runs from after its search prefix (11 bytes) */
++    if ((re_flags & LRE_FLAG_PREFILTER) && !(re_flags & LRE_FLAG_STICKY) &&
++        s->cbuf_type < 2) {
++        const uint8_t *pf = lre_get_prefilter(bc_buf);
++        int pos;
++        ret = 0;
++        for (pos = cindex; pos < clen; pos++) {
++            uint32_t u = s->cbuf_type ? ((const uint16_t *)cbuf)[pos] :
++                cbuf[pos];
++            if (u < 256 ? !(pf[u >> 3] & (1 << (u & 7))) : !pf[32])
++                continue;
++            for(i = 0; i < s->capture_count * 2; i++)
++                capture[i] = NULL;
++            ret = lre_exec_backtrack(s, capture, stack_buf, 0,
++                                     bc_buf + RE_HEADER_LEN + 11,
++                                     cbuf + (pos << cbuf_type), false);
++            if (ret != 0)
++                break;
++            if (lre_poll_timeout(s)) {
++                ret = LRE_RET_TIMEOUT;
++                break;
++            }
++        }
++        lre_realloc(s->opaque, s->state_stack, 0);
++        return ret;
++    }
+     ret = lre_exec_backtrack(s, capture, stack_buf, 0, bc_buf + RE_HEADER_LEN,
+                              cbuf + (cindex << cbuf_type), false);
+     lre_realloc(s->opaque, s->state_stack, 0);
+--- a/libregexp.h
++++ b/libregexp.h
+@@ -42,6 +42,7 @@
+ #define LRE_FLAG_INDICES    (1 << 6) /* Unused by libregexp, just recorded. */
+ #define LRE_FLAG_NAMED_GROUPS (1 << 7) /* named groups are present in the regexp */
+ #define LRE_FLAG_UNICODE_SETS (1 << 8)
++#define LRE_FLAG_PREFILTER (1 << 9) /* VitaBrowser patch 11: a first-unit prefilter follows the regexp */
+ 
+ #define LRE_RET_MEMORY_ERROR   (-1)
+ #define LRE_RET_TIMEOUT        (-2)
