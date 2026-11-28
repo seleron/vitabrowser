@@ -20577,3 +20577,40 @@ a compound involves only an element of its tag (`table`).
   dropped.
 
 No sudo.
+
+## Run 45 re-staged at 513 (2026-11-28)
+
+Run 45 is re-staged from **ed1faa2 (patch 513)**. It replaces the 512
+set, which carries 511's `:is([style], ...)` soundness bug. The 512 set
+is parked as `hwtest-2026-11-28-run45-superseded-512` (its sums still
+verify).
+
+**Build.**
+- `build-patched.sh`: 596 applied, only the known collisions failed.
+- `build-vita.sh` exit 0.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 509, 511 and 513 are in.
+- The Vita QuickJS `lre_exec` is 504 bytes (the 512 prefilter).
+- The sim-only hook is absent.
+- No debug code.
+
+**Checksums:**
+
+```
+f3d396e1bafa8fba15d73a993e3148e80e6fc3fd0b4c446b6e2310ec14458af0  VitaBrowser.vpk
+560be9659f3f50bedd7f89a4a839f2f6fd95eb0d990fbd73bbe49e08fb53f278  VitaBrowser-ext.vpk
+397b7351202dd32c9fac98ac6bf54238b3ff8a36c31dec7aaddadd7324960953  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate513b's 493 dumps.
+- `pages` = 537 git-tracked test pages, with the is-depth and
+  where-subject pairs new.
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**Device run unchanged:** autotest self-checks plus the short manual list
+from the run-45 entry.
