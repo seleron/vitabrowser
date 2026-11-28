@@ -1,0 +1,220 @@
+# netsurf: [style] subject read through parentheses; inline-block and box-less style changes (patch 513)
+# Generated 2026-11-28
+# Base: seleron/vitabrowser (patch stack through 512)
+#
+# Patch 511 restyles a style attribute change in place when no used sheet
+# selects on [style] but in a selector's subject compound. Its subject test
+# stopped at the first comma or ')': inside :is( / :where( a comma
+# separates arguments, so ":is([style], .x) .c" counted as a subject
+# [style] -- a grandchild the rule styles kept its old style after the
+# in-place restyle (JS-is-depth: 14 rows on 512). And every [style] inside
+# a function counted as not the subject: WordPress core's
+# "html :where([style^=border-color], ...)" kept 511 off every WordPress
+# page.
+#
+# html_rl_attr_compound_subject now finds the function an occurrence sits
+# in (html_rl_attr_enclosing_paren: back over balanced brackets and
+# parentheses and quoted strings; an escape or a comment end on the way:
+# unsure, counted). At the top level the compound must end the selector
+# (a comma or the rule's brace); inside :is() / :where() / :not() /
+# :matches() / -webkit-any() / -moz-any() the compound holding the
+# function must, in turn; inside :has() it reaches nothing (libcss never
+# matches :has, patch 416); inside any other function it counts.
+#
+# Also: an inline-block box is restyled in place as a block is (its
+# contents are its children); a style change on an element with no box
+# whose new style is display: none is nothing to rebuild
+# (html_rl_style_boxless).
+#
+# Checked: a host harness over the extracted scan (23 selectors, every
+# occurrence, quotes and comments included; ASan + UBSan). Gate: JS-is-depth
+# / CSS-is-depth-ref (the 511 bug: rows 0, nothing in place) and
+# JS-where-subject / CSS-where-subject-ref (the WordPress rule in place, an
+# inline-block, box-less both ways). The 13 gate pages that set .style
+# give the same log-reason counts on 512 and 513.
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -8479,12 +8479,12 @@
+ 	return 0;
+ }
+ 
+-/* Patch 511: is the compound holding st[at] (an attribute selector's '[')
+- * the selector's subject -- nothing after it but white space and then a
+- * comma or the rule's brace? (Inside a function, ')' follows: not the
+- * subject, counted.) Brackets and parentheses inside it are skipped as
+- * html_rl_attr_compound_dynamic skips them. */
+-static int html_rl_attr_compound_subject(const uint8_t *st, size_t len,
++/* Patch 511: does the compound holding st[at] end its selector --
++ * nothing after it but white space and then a comma or the rule's brace?
++ * Brackets and parentheses inside it are skipped as
++ * html_rl_attr_compound_dynamic skips them. Read at the selector's top
++ * level only (patch 513: inside a function a comma separates arguments). */
++static int html_rl_attr_compound_ends_selector(const uint8_t *st, size_t len,
+ 		size_t at)
+ {
+ 	size_t b = at;
+@@ -8531,6 +8531,93 @@
+ 	return b < len && (st[b] == ',' || st[b] == '{');
+ }
+ 
++/* Patch 513: the '(' of the function st[at] sits in: its offset, or
++ * HTML_RL_TOP at the selector's top level (back to a brace, a semicolon or
++ * the start), or HTML_RL_UNSURE when the way back holds an escape or a
++ * comment end -- text that could hide a parenthesis. A quoted string
++ * (an attribute value) is passed back to its opening quote. */
++#define HTML_RL_TOP ((size_t) -1)
++#define HTML_RL_UNSURE ((size_t) -2)
++static size_t html_rl_attr_enclosing_paren(const uint8_t *st, size_t at)
++{
++	size_t k = at;
++	int depth = 0;
++
++	while (k > 0) {
++		uint8_t ch = st[--k];
++		if (ch == '\\' || (ch == '/' && k > 0 && st[k - 1] == '*'))
++			return HTML_RL_UNSURE;
++		if (ch == '"' || ch == '\'') {
++			/* a string, back to its opening quote (an escape in
++			 * it, or no opening quote: unsure) */
++			uint8_t qc = ch;
++			for (;;) {
++				if (k == 0)
++					return HTML_RL_UNSURE;
++				ch = st[--k];
++				if (ch == '\\')
++					return HTML_RL_UNSURE;
++				if (ch == qc)
++					break;
++			}
++			continue;
++		}
++		if (ch == ')' || ch == ']') {
++			depth++;
++		} else if (ch == '(' || ch == '[') {
++			if (depth == 0) {
++				if (ch == '[')
++					return HTML_RL_UNSURE;
++				return k;
++			}
++			depth--;
++		} else if (depth == 0 && (ch == '{' || ch == '}' || ch == ';')) {
++			return HTML_RL_TOP;
++		}
++	}
++	return HTML_RL_TOP;
++}
++
++/* Patch 511 / 513: does an attribute selector at st[at] reach only the
++ * element its selector's subject is -- the element whose attribute
++ * changed, whose new selection sees it? At the top level: its compound
++ * ends the selector. Inside :is() / :where() / :not() / :matches() /
++ * -webkit-any() / -moz-any(): the compound holding the function does, in
++ * turn (WordPress core: html :where([style^=border-color], ...)). Inside
++ * :has(): it reaches nothing -- libcss never matches :has() (patch 416).
++ * Inside any other function, or where the way back is unsure: no.
++ * (511 read a comma inside :is( as the selector's end: ":is([style], .x)
++ * .c" counted as a subject [style] -- a grandchild it styles kept its old
++ * style after an in-place restyle.) */
++static int html_rl_attr_compound_subject(const uint8_t *st, size_t len,
++		size_t at)
++{
++	int hops;
++
++	for (hops = 0; hops < 16; hops++) {
++		size_t p = html_rl_attr_enclosing_paren(st, at), n;
++		if (p == HTML_RL_UNSURE)
++			return 0;
++		if (p == HTML_RL_TOP)
++			return html_rl_attr_compound_ends_selector(st, len, at);
++		n = p;
++		while (n > 0 && (html_rl310_is_namech(st[n - 1])))
++			n--;
++		if (n == 0 || st[n - 1] != ':' || (n > 1 && st[n - 2] == ':'))
++			return 0;
++#define HTML_RL_FN(f) (p - n == sizeof(f) - 1 && html_rl310_cieq(st + n, f, sizeof(f) - 1))
++		if (HTML_RL_FN("has"))
++			return 1;	/* never matched: reaches nothing */
++		if (!HTML_RL_FN("is") && !HTML_RL_FN("where") &&
++		    !HTML_RL_FN("not") && !HTML_RL_FN("matches") &&
++		    !HTML_RL_FN("-webkit-any") && !HTML_RL_FN("-moz-any"))
++			return 0;
++#undef HTML_RL_FN
++		at = n - 1;	/* the ':' of the function: its compound */
++	}
++	return 0;
++}
++
+ /* Patch 511: html_rl_sheet_scan_attr's occurrences in a subject compound
+  * are left out while this is set (html_rl_sheet_refs_attr_others) */
+ static bool html_rl_attr_subject_ok;
+@@ -16033,7 +16120,8 @@
+  * that shares the old one and is not another element's (text, inline
+  * ends, ::before / ::after contents) -- and the page is laid out. Otherwise the 370 path, as
+  * before. Not the root (419 / 459), nor a replaced, object or control
+- * box, nor any box but a block, flex or grid one. */
++ * box, nor any box but a block, flex, grid or (patch 513) inline-block
++ * one -- an inline box's contents are its siblings in the line. */
+ /* Only boxes that hold no styles of their own: text, anonymous boxes,
+  * inline ends, generated content. A box that owns its styles is another
+  * element's and is left with its subtree -- libcss shares one computed
+@@ -16082,6 +16170,46 @@
+ 	return same;
+ }
+ 
++/* Patch 513: a style attribute change on an element with no box. It
++ * stays without one when its new style is display: none (its subtree has
++ * none either, and it generates no ::before / ::after): nothing renders
++ * differently. Called after 511's sheet check (no other element's match
++ * changes). wordpress.org: 4 such changes a load. */
++static int html_rl_style_boxless(html_content *c, dom_node *el)
++{
++	dom_node *pn = NULL;
++	struct box *pb;
++	css_select_results *ns;
++	css_custom_env *env = NULL;
++	bool none;
++
++	if (dom_node_get_parent_node(el, &pn) != DOM_NO_ERR || pn == NULL)
++		return -1;
++	pb = box_for_node(pn);
++	dom_node_unref(pn);
++	if (pb == NULL || pb->style == NULL)
++		return -1;	/* its parent is box-less too: not read here */
++	ns = box_get_style_with_select_ctx(c, c->select_ctx, pb->style,
++			c->layout->style, el, pb->custom_env, &env);
++	none = ns != NULL && ns->styles[CSS_PSEUDO_ELEMENT_NONE] != NULL &&
++		(css_computed_display(ns->styles[CSS_PSEUDO_ELEMENT_NONE],
++			false) == CSS_DISPLAY_NONE ||
++		 html_rl_noop_never_boxed(el));
++	if (ns != NULL)
++		css_select_results_destroy(ns);
++	if (env != NULL)
++		css_custom_env_unref(env);
++	if (!none) {
++		macsurf_debug_log_writef("LIFE rebuild local: style in place: "
++			"declined (an element without a box would get one)");
++		return -1;
++	}
++	macsurf_debug_log_writef("LIFE rebuild local: style attribute change "
++		"on an element without a box that stays without one, nothing "
++		"to rebuild");
++	return 0;
++}
++
+ static int html_rl_style_in_place(html_content *c, dom_node *el)
+ {
+ 	struct box *b = box_for_node(el), *pb;
+@@ -16096,10 +16224,12 @@
+ 	double t0 = macos9_micros();
+ 	int k, nch = 0;
+ 
++	if (b == NULL && c->select_ctx != NULL && c->layout != NULL)
++		return html_rl_style_boxless(c, el);	/* patch 513 */
+ 	if (b == NULL || b == c->layout || b->styles == NULL ||
+ 	    b->style == NULL || c->select_ctx == NULL || c->layout == NULL ||
+ 	    (b->type != BOX_BLOCK && b->type != BOX_FLEX &&
+-	     b->type != BOX_GRID) ||
++	     b->type != BOX_GRID && b->type != BOX_INLINE_BLOCK) ||
+ 	    (b->flags & IS_REPLACED) || b->object != NULL ||
+ 	    b->gadget != NULL)
+ 		return -1;

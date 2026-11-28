@@ -358,6 +358,10 @@ JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
 CSS-regex-prefilter-ref file:///app0:/testpages/CSS-regex-prefilter-ref.html
+JS-is-depth file:///app0:/testpages/JS-is-depth.html
+CSS-is-depth-ref file:///app0:/testpages/CSS-is-depth-ref.html
+JS-where-subject file:///app0:/testpages/JS-where-subject.html
+CSS-where-subject-ref file:///app0:/testpages/CSS-where-subject-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -1948,6 +1952,23 @@ echo "  JS-style-inplace: rows differing from the parse-time build $sir (0); res
 rpr=$(fl_rows JS-regex-prefilter CSS-regex-prefilter-ref)
 echo "  JS-regex-prefilter: rows differing from the written-in verdict $rpr (0)"
 [ "$rpr" = 0 ] || fail "regexp first-unit prefilter"
+# Patch 513: 511's "[style] only in a selector's subject" reads
+# parenthesis depth. ":is([style], .x) .c" is no subject [style] (511 read
+# the comma as the selector's end: the grandchild kept its old style), so
+# that page's style changes keep the rebuild; WordPress core's
+# "html :where([style^=border-color], ...)" is the subject's (in place).
+# Also an inline-block restyled in place, a box-less element that stays
+# box-less (nothing), one that gets a box (rebuilt).
+idr=$(fl_rows JS-is-depth CSS-is-depth-ref)
+idseg=$(awk '/ page [0-9]+\/[0-9]+ JS-is-depth: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+idp=$(printf '%s\n' "$idseg" | grep -c "LIFE rebuild local: style attribute change, the box restyled in place" || true)
+wsr=$(fl_rows JS-where-subject CSS-where-subject-ref)
+wsseg=$(awk '/ page [0-9]+\/[0-9]+ JS-where-subject: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+wsp=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style attribute change, the box restyled in place" || true)
+wsn=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style attribute change on an element without a box that stays without one" || true)
+wsd=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style in place: declined (an element without a box would get one)" || true)
+echo "  JS-is-depth: rows $idr (0); restyled in place $idp (0). JS-where-subject: rows $wsr (0); in place ${wsp} (3 or more); box-less stays box-less ${wsn} (1 or more); box-less gets a box ${wsd} (1 or more)"
+[ "$idr" = 0 ] && [ "${idp:-1}" -eq 0 ] && [ "$wsr" = 0 ] && [ "${wsp:-0}" -ge 3 ] && [ "${wsn:-0}" -ge 1 ] && [ "${wsd:-0}" -ge 1 ] || fail "[style] subject read through parentheses"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render
@@ -2354,7 +2375,10 @@ echo "  JS-reflect-proto: ${k426s:-no summary}; endless microtask stopped ${k426
 # style as it is need no rebuild (3); the color change still takes one.
 k427r=$(fl_rows JS-style-noop CSS-style-noop-ref)
 k427seg=$(awk '/ page [0-9]+\/[0-9]+ JS-style-noop: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
-k427n=$(printf '%s\n' "$k427seg" | grep -c "style attribute change leaves the style as it is" || true)
+# (Patch 513: an inline-block now reaches 511's in-place path first, which
+# answers the same changes "restyles nothing (the element's style is the
+# same)" -- no rebuild either way.)
+k427n=$(printf '%s\n' "$k427seg" | grep -c "style attribute change leaves the style as it is\|style attribute change restyles nothing (the element's style is the same)" || true)
 k427f=$(printf '%s\n' "$k427seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 # patch 448: the colour change on the inline-block goes up to its line
 # (was: "non-inline, non-block box" and the full rebuild)

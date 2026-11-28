@@ -20492,3 +20492,88 @@ a2d1409070eeff2d2edd6b71c0c7d54c07933e6a60343ea0856e64cfa9f568bb  nsvita.elf
 
 **Device run unchanged:** autotest self-checks plus the short manual list
 from the run-45 entry.
+
+## ASan + census for 512 (2026-11-28)
+
+**ASan** (`--libs --net --js`: QuickJS and wasm3 instrumented too, from
+the 512 tree), `asan-autotest.sh main`:
+- rc 0, interaction 57/57, 476 page dumps;
+- **ASan clean**.
+
+**Census, 511 vs 512:** BATCHCAUSE total 13.0 -> 13.0. No load crashed,
+asserted or failed to load.
+
+## Patch 513 (2026-11-28): [style] subject read through parentheses; inline-block and box-less style changes
+
+**A soundness bug in 511, found while starting this unit.**
+- 511 restyles a style attribute change in place when no used sheet
+  selects on `[style]` but in a selector's subject compound.
+- Its subject test stopped at the first comma or `)`. Inside `:is(` /
+  `:where(` a comma separates arguments, so `:is([style], .x) .c` counted
+  as a subject `[style]`.
+- A grandchild that rule styles kept its old style after an in-place
+  restyle. New `JS-is-depth` / `CSS-is-depth-ref`: **14 rows wrong on
+  512**, 0 on 513.
+- (Direct children were safe: 511 selects them again.)
+- Run 45 at 512 carries this; it needs a sheet with a `[style]` argument
+  in a non-subject `:is()` / `:where()`.
+
+**And the unit itself.** Every `[style]` inside a function counted as not
+the subject, so WordPress core's
+`html :where([style^=border-color], ...)` kept 511 off every WordPress
+page.
+
+**Fix.**
+- `html_rl_attr_enclosing_paren` finds the function an occurrence sits in,
+  going back over balanced brackets, parentheses and quoted strings.
+  - An escape or a comment end on the way back: unsure, so it counts.
+- **Top level:** the compound must end the selector (a comma or the rule's
+  brace).
+- **Inside `:is()` / `:where()` / `:not()` / `:matches()` /
+  `-webkit-any()` / `-moz-any()`:** the compound holding the function
+  must, in turn.
+- **Inside `:has()`:** reaches nothing (libcss never matches `:has`, patch
+  416).
+- **Inside any other function** (`:nth-child(... of S)`): it counts.
+
+**Also.**
+- An inline-block box is restyled in place as a block is (its contents
+  are its children).
+- A style change on an element with no box whose new style is
+  `display: none` is nothing to rebuild (`html_rl_style_boxless`). An
+  element that would get a box declines as before.
+
+**Checked.**
+- A host harness over the extracted scan: 23 selectors, every occurrence,
+  with quotes, a `)` in a comment, a `(` / `)` in quoted attribute values,
+  and `@media` blocks. All right; clean under ASan + UBSan.
+- **ASan** (netsurf instrumented): clean on JS-where-subject, JS-is-depth,
+  JS-style-inplace and wpblog.
+
+**wpblog:** still mostly declined, correctly. It also has
+`.wp-block-table table[style*=border-top-color] tr:first-child`, which
+styles other elements through `[style]`. A further exact refinement: such
+a compound involves only an element of its tag (`table`).
+
+**Gate history.**
+- **gate513 failed** on `JS-style-noop`'s count: 0 of 3. Inline-blocks
+  now reach 511's path first, which answers the same three no-op changes
+  "restyles nothing (the element's style is the same)" instead of 427's
+  "leaves the style as it is". Rows 0, no rebuild either way.
+- The pre-gate count diff had been run before the inline-block extension
+  was added. Rerun on the gated binary, it found only that and the two
+  new pages. The 427 check counts both messages now.
+
+**Gate pages.**
+- `JS-is-depth` / `CSS-is-depth-ref`: the 511 bug; rows 0, nothing in
+  place.
+- `JS-where-subject` / `CSS-where-subject-ref`: the WordPress rule (in
+  place), an inline-block (in place), a box-less element both ways.
+
+**Gate.**
+- `restage-full.sh`: **596 applied plus the 2 known collisions**.
+- **gate513b exit 0**: JS-is-depth, JS-where-subject, JS-style-noop,
+  JS-style-inplace; interaction 57/57 (both paces); no network page
+  dropped.
+
+No sudo.
