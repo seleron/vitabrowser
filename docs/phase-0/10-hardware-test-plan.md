@@ -20455,3 +20455,40 @@ that written in.
   paces); no network page dropped.
 
 No sudo.
+
+## Run 45 re-staged at 512 (2026-11-28)
+
+Run 45 is re-staged from **9e69402 (unit 512, QuickJS patch 11)**. It
+replaces the 511 set, which is parked as
+`hwtest-2026-11-28-run45-superseded-511` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 595 applied, only the known collisions failed.
+- `build-vita.sh` exit 0.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- **The Vita libquickjs has the prefilter:** its `lre_exec` is 504 bytes,
+  as the 512 `libregexp.c` compiles with the vitaSDK compiler. The
+  pre-512 base compiles to 198.
+- 509 and 511 are in.
+- The sim-only hook is absent.
+- No debug or check code.
+
+**Checksums:**
+
+```
+117bebc4055f68f749b958ed8f184a113dc6152ad5aeba556697daec0c68b87c  VitaBrowser.vpk
+7bd91c672602488d3ea97ae7bb63d7ee6fdae7c0d6333bfe0008e3829d75f4b5  VitaBrowser-ext.vpk
+a2d1409070eeff2d2edd6b71c0c7d54c07933e6a60343ea0856e64cfa9f568bb  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate512's 489 dumps.
+- `pages` = 533 git-tracked test pages, with the regex-prefilter pair new.
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**Device run unchanged:** autotest self-checks plus the short manual list
+from the run-45 entry.
