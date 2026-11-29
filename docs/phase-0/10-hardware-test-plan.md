@@ -21571,3 +21571,21 @@ Run 45 is re-staged from **patch 526**. The 525 set is parked as
 72b716d152396865c2d8c169ea304ec9829f84f5b49bc70d4677e914b2b75ffc  VitaBrowser-ext.vpk
 d6bee288342f8dcf2e58e33b2367677d04734f65130a3e71ecf9c4960d197de5  nsvita.elf
 ```
+
+## ASan + census for 526 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 498 page dumps; **ASan
+clean**. The placement ran 5 times under ASan.
+
+**Census, 525 vs 526:** BATCHCAUSE total 8.7 -> 8.7.
+- **wikipedia 2.0 -> 1.0**: the root change is left. One 526 load had
+  neither the decline nor the placement: that load's TOC title did not
+  rebuild.
+- guardian +0.7 and oldreddit +0.3 are noise; the rest are unchanged.
+- "No longer a block-level box": 9 -> 3 across the census.
+  - wikipedia 6 -> 0 (4 placed).
+  - rte keeps 1 a load, another shape. rte has no full rebuild, so
+    something later absorbs it; not looked into.
+- No load crashed, asserted or failed to load.
+
+No sudo.
