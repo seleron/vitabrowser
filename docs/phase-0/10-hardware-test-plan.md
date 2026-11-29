@@ -21160,3 +21160,16 @@ Run 45 is re-staged from **patch 521**. The 520 set is parked as
 54213c9c5a2fe4890e163cf3c04e5ec97f58f51cf94f6eaf5a4a6458a6397299  VitaBrowser-ext.vpk
 17ddeebe1bffc1af471020c48bb8190408f4819519544ce06a01c8244bbee241  nsvita.elf
 ```
+
+## ASan + census for 521 (2026-11-29)
+
+**ASan** (`--libs --net`; the ASan build's libdom carries 521): rc 0,
+interaction 57/57, 490 page dumps; **ASan clean**.
+
+**Census, 520 vs 521:** BATCHCAUSE total 11.3 -> 12.0 (noise).
+- claude +1.0, within its usual 3.7-5.0 spread; guardian -0.3; the rest
+  are unchanged.
+- **React hydration errors** (#418 / #423 / #425) across the 21 sites:
+  - 520: **84 on bbc** (3 loads); none on any other site;
+  - 521: **0**.
+- No load crashed, asserted or failed to load.
