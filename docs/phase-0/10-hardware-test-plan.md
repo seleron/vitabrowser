@@ -21589,3 +21589,75 @@ clean**. The placement ran 5 times under ASan.
 - No load crashed, asserted or failed to load.
 
 No sudo.
+
+## Patch 527 (2026-11-29): fragment links are not visited; marks before the first build dropped
+
+**wikipedia's last full rebuild a load** (after 526) was a "root change"
+walk that declined (more than 8 elements' styles change). A
+`>8`-elements limit test (HITS_MAX 512 / 4096) and probes found two causes.
+
+**1. `:visited` on fragment links.**
+- The walk's changed elements were `#cite_ref-...` links, colour `#3366cc`
+  -> `#6a60b0` (the visited colour). Generations: the boxes held select
+  context 1, the walk context 2.
+- urldb keeps URLs without their fragment. Once the page itself entered
+  the history (in `browser_window_content_ready`, after the first box
+  build), every link into it by fragment matched `:visited`.
+- **Chromium keys visited links by the whole URL.** Checked through
+  Playwright, by sampling screenshot pixels: `#cite_note-1` on a freshly
+  loaded wikipedia page draws `#3366cc`, unvisited. It is the same colour
+  as an unvisited `/wiki/` link.
+- Fix: `node_is_visited`: **a URL with a fragment is not visited.** This
+  is also a visible fix: in-page links went purple after a re-cascade.
+
+**2. The mark itself was stale.**
+- It was `<html>`'s class (kind 9), set by the head script while the page
+  parses (status 0, no box tree yet).
+- The first build reads the DOM as it is then. The mark waited for the
+  first batch after it and walked the whole document.
+- Fix: `macos9_js_mark_dom_dirty_node3` drops a node mark made while the
+  content is loading with no box tree and no build in progress
+  (`html_rl_before_first_build`).
+  - Kept: a change during the sliced first build (437), and sheet marks
+    (no node).
+- **13 JS gate pages** make such marks while parsing (`JS-cdp` 63,
+  `JS-detach-convert` 55, `JS-mutobs-match` 52...). They are no longer
+  rebuilt for after the build.
+
+**Sim, 2 loads per arm** (an occasional ~2.2 s load shows on every arm and
+is left out):
+
+| | 526 | stale marks only | 527 |
+|---|---|---|---|
+| wikipedia main | 1.43 s | 1.40 s | 1.45-1.46 s |
+| wikipedia full rebuilds | 1-2 | 1-2 | **0** |
+| guardian main | 3.01-3.03 s | 2.96-3.02 s | 2.92-3.01 s |
+| github main | 1.52-1.55 s | same | same |
+
+**Time is about even on wikipedia.** Its re-cascade walks now run to their
+end instead of declining early into a full rebuild:
+- an id change on a box-less element: 5150 elements, 167 ms;
+- two sheet changes: ~75 ms each.
+
+**Next lever:** the whole-document walk, ~15 us an element with no style
+sharing.
+
+**Gate.**
+- New `JS-visited-frag` / `CSS-visited-frag-ref`: a head script's class on
+  `<html>`, then a class that re-cascades fragment links. Rows 0, the
+  mark dropped.
+  - Unvisited fragment links show only on http pages: `file:` pages
+    never enter the history.
+- **gate527 failed**: `js-attr-local-batchcause`. The network page
+  NET-js-attr-local writes ten `<div>`s by innerHTML while it parses. Its
+  "block of blocks built again whole" (440) is now the mark dropped before
+  the first build; the check counts either answer.
+  - The pre-gate count diff runs only the `file:` JS pages, so it missed
+    this network page.
+- `restage-full.sh`: **606 applied plus the 2 known collisions**.
+- **gate527b exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Not yet run on 527:** ASan, census.
+
+No sudo.

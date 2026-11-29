@@ -1,0 +1,101 @@
+# netsurf: fragment links are not visited; marks before the first build dropped (patch 527)
+# Generated 2026-11-29
+# Base: seleron/vitabrowser (patch stack through 526)
+#
+# wikipedia's last full rebuild a load: a "root change" walk declined
+# (more than 8 elements' styles change). Two causes:
+#
+# 1. node_is_visited: urldb keeps URLs without their fragment, so once the
+#    page itself was added to the history (when it finished loading) every
+#    link into it by fragment matched :visited -- wikipedia's ~200 citation
+#    links changed colour (#3366cc -> #6a60b0) on the next re-cascade.
+#    Chromium keys visited links by the whole URL: a fragment nobody
+#    navigated to is unvisited there (checked in Chromium: #cite_note-1 on
+#    a freshly loaded wikipedia page draws #3366cc). A URL with a fragment
+#    is not visited now.
+# 2. The mark that walked: the head script sets <html>'s class while the
+#    page parses -- before the first box build, which reads it as it is.
+#    macos9_js_mark_dom_dirty_node3 drops a node mark made while the
+#    content is loading with no box tree and no build in progress
+#    (html_rl_before_first_build); a change during the sliced first build
+#    (437) is kept, sheet marks (no node) too.
+#
+# wikipedia (sim, 2 loads each, outlier loads near 2.2 s left out on every
+# arm): full rebuilds 1-2 -> 0 a load; main thread ~1.43 -> ~1.45 s (the
+# re-cascade walks now run to their end instead of declining into a full
+# rebuild). guardian 3.01-3.03 -> 2.92-3.01 s; github unchanged.
+#
+# Gate: JS-visited-frag / CSS-visited-frag-ref (a head script's class on
+# <html>, then a class re-cascading the page's fragment links): rows 0, the
+# head script's mark dropped. (Fragment links unvisited show only on http
+# pages: file: pages never enter the history.) 13 JS gate pages drop marks
+# made while parsing (no rebuild for them after the build); no check counts
+# those reasons.
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -1553,6 +1553,20 @@
+ 		return CSS_NOMEM;
+ 	}
+ 
++	/* VitaBrowser patch 527: a URL with a fragment is not visited. The
++	 * history (urldb) keeps URLs without their fragment, so once a page
++	 * was added -- itself, when it finished loading -- every link into
++	 * it by fragment matched :visited: wikipedia's ~200 in-page citation
++	 * links turned visited after the first box build and the whole
++	 * document re-cascaded to a full rebuild every load. Chromium keys
++	 * visited links by the whole URL, fragment included: a fragment
++	 * nobody navigated to is unvisited there (checked: #cite_note-1 on a
++	 * freshly loaded wikipedia page draws the unvisited colour). */
++	if (nsurl_has_component(url, NSURL_FRAGMENT)) {
++		nsurl_unref(url);
++		return CSS_OK;
++	}
++
+ 	data = urldb_get_url_data(url);
+ 
+ 	/* Visited if in the db and has
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -15707,6 +15707,19 @@
+ /* Patch 378: a child-list change (appendChild, insertBefore,
+  * removeChild) on vnode -- the same local answer, told that vnode is the
+  * parent whose children changed (html_rl_block_change's no-op) */
++/* Patch 527: the first box build has not begun -- the document is still
++ * loading, has no box tree and none is being built (patch 437 slices the
++ * first build: a change during it is kept). */
++int html_rl_before_first_build(struct content *base_c);
++int html_rl_before_first_build(struct content *base_c)
++{
++	html_content *c = (html_content *) base_c;	/* DOM marks: HTML only */
++	if (base_c == NULL)
++		return 0;
++	return base_c->status == CONTENT_STATUS_LOADING &&
++		c->layout == NULL && c->box_conversion_context == NULL;
++}
++
+ int html_reconvert_local_childlist(struct content *base_c, void *vnode,
+ 		int removal, int rm_known, void *rm_next, int append);
+ int html_reconvert_local_childlist(struct content *base_c, void *vnode,
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -2471,6 +2471,20 @@
+ 	if (g_first_mark_tick == 0)
+ 		g_first_mark_tick = (unsigned long) TickCount();
+ 
++	/* VitaBrowser patch 527: a node changed before the first box build
++	 * has begun is read by that build as it is now -- nothing to
++	 * rebuild. wikipedia's head script sets <html>'s class (client-js
++	 * ...) while the page parses; the mark waited for the first batch
++	 * after the build and re-cascaded the whole document (a full rebuild
++	 * a load). Sheet marks (no node) are kept. */
++	if (node != NULL) {
++		extern int html_rl_before_first_build(struct content *c);
++		if (html_rl_before_first_build(c)) {
++			macsurf_debug_log_writef("LIFE rebuild local: a change "
++				"before the first box build, nothing to rebuild");
++			return;
++		}
++	}
+ 	macos9_reconvert_pending_add3(c, node, kind, old_class, attr_name);
+ 	if (macsurf_js_page_execution_active())
+ 		macsurf_js_note_dom_mutation();

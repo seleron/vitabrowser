@@ -378,6 +378,8 @@ JS-doc-tree file:///app0:/testpages/JS-doc-tree.html
 CSS-doc-tree-ref file:///app0:/testpages/CSS-doc-tree-ref.html
 JS-flex-in-table file:///app0:/testpages/JS-flex-in-table.html
 CSS-flex-in-table-ref file:///app0:/testpages/CSS-flex-in-table-ref.html
+JS-visited-frag file:///app0:/testpages/JS-visited-frag.html
+CSS-visited-frag-ref file:///app0:/testpages/CSS-visited-frag-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -2053,6 +2055,14 @@ fitp=$(printf '%s\n' "$fitseg" | grep -c "placed in its old anonymous cell" || t
 fitf=$(printf '%s\n' "$fitseg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 echo "  JS-flex-in-table: rows differing from the parse-time build $fitr (0); placed in the old cell ${fitp} (2 or more); full reconverts ${fitf} (0)"
 [ "$fitr" = 0 ] && [ "${fitp:-0}" -ge 2 ] && [ "${fitf:-1}" -eq 0 ] || fail "a flex box rebuilt in a table placed in its old cell"
+# Patch 527: a mark made before the first box build is dropped (the head
+# script's class on <html>); rows 0. (Fragment links unvisited: file: pages
+# never enter the history, so only http pages show it -- wikipedia.)
+vfr=$(fl_rows JS-visited-frag CSS-visited-frag-ref)
+vfseg=$(awk '/ page [0-9]+\/[0-9]+ JS-visited-frag: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+vfb=$(printf '%s\n' "$vfseg" | grep -c "a change before the first box build, nothing to rebuild" || true)
+echo "  JS-visited-frag: rows differing from the parse-time build $vfr (0); marks before the first build dropped ${vfb} (1 or more)"
+[ "$vfr" = 0 ] && [ "${vfb:-0}" -ge 1 ] || fail "a mark before the first box build is dropped"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render
@@ -3196,8 +3206,15 @@ acl_flag=$(awk '/page [0-9]*\/[0-9]* NET-js-attr-local: navigate/ {on=1; next}
 acl_whole=$(awk '/page [0-9]*\/[0-9]* NET-js-attr-local: navigate/ {on=1; next}
 	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
 	on' "$R/netsurf.log" 2>/dev/null | grep -a -c 'a block of blocks with no block in or out, built again whole' || true)
-echo "  JS-attr-local batch causes: kind=${acl_kind} (0) local=${acl_local} (0); block of blocks built again whole ${acl_whole} (1 or more); data-flag re-selected ${acl_flag} (1)"
-[ "$acl_kind" -eq 0 ] && [ "$acl_local" -eq 0 ] && [ "${acl_whole:-0}" -ge 1 ] && [ "${acl_flag:-0}" -ge 1 ] || o2_bad="$o2_bad js-attr-local-batchcause"
+# Patch 527: that innerHTML is written while the page parses, before the
+# first box build begins -- the build reads it, its mark is dropped ("a
+# change before the first box build"): nothing to build again. Either
+# answer counts.
+acl_pre=$(awk '/page [0-9]*\/[0-9]* NET-js-attr-local: navigate/ {on=1; next}
+	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
+	on' "$R/netsurf.log" 2>/dev/null | grep -a -c 'a change before the first box build, nothing to rebuild' || true)
+echo "  JS-attr-local batch causes: kind=${acl_kind} (0) local=${acl_local} (0); block of blocks built again whole ${acl_whole} or its mark dropped before the first build ${acl_pre} (1 or more); data-flag re-selected ${acl_flag} (1)"
+[ "$acl_kind" -eq 0 ] && [ "$acl_local" -eq 0 ] && { [ "${acl_whole:-0}" -ge 1 ] || [ "${acl_pre:-0}" -ge 1 ]; } && [ "${acl_flag:-0}" -ge 1 ] || o2_bad="$o2_bad js-attr-local-batchcause"
 # Patch 316 (doc 23 stage 1): the sheet census. Each committed full
 # reconvert of a nodeless batch logs which stylesheet entries marked it
 # ("LIFE SHEETCAUSE sheets=N", synchronous, inside the page's window).
