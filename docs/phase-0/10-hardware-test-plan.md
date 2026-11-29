@@ -21326,3 +21326,70 @@ QuickJS copy is re-imported without it, and the sim is rebuilt at 522.
 The Vita QuickJS was not rebuilt, so run 45 (522) is unchanged.
 
 No sudo.
+
+## claude.ai's main thread profiled at 522; patch 524 (2026-11-29): MutationObserver records matched in one walk per record
+
+**claude.ai at 522** (sim, 3 loads; 8.4 s main thread each):
+- **71% runs inside `JS_ExecutePendingJob`** (promise jobs / async
+  modules: the app). Under it: interpreter 29%, `find_own_property` 12%,
+  libc 11%, `js_dup` 6%. As on bbc, no single hot spot.
+- Our own DOM leaf work is ~8%.
+- **18% (~1.5 s a load) is MutationObserver delivery** (`qjs_mo_drain` ->
+  the polyfill's `__msDeliverMutations`).
+  - A wrapper timing the page's own observer callbacks showed 64
+    observers, 8.8k callback calls and 33k records, for **65 ms of page
+    callbacks**.
+  - So ~2.3 s of a longer load's 2.38 s drain was our matcher.
+  - One observer watches the document (subtree, all attributes,
+    attributeOldValue); ~60 watch buttons and links with subtree.
+- The old matcher tried every record against every observer's every
+  target, `root.contains()` each time.
+
+**Patch 524.**
+- A map of the observed nodes is built once a delivery.
+- `__msMutHits` (native, new) walks each record's target up the DOM's
+  parent pointers once and returns the observed nodes on its chain. The
+  realm's document object stands for the DOM document.
+- The polyfill then applies each hit's options. A JS `parentNode` walk
+  stays as the fallback.
+  - JS walk alone: drain 2376 -> 1444 ms;
+  - native walk: **-> 848 ms** (same long load).
+
+**Spec behaviour, made to match Chromium where it differed** (checked in
+Chromium through Playwright):
+- observers are notified in **creation order** (it was first-observe
+  order); the list is a snapshot, so a callback's `disconnect()` no longer
+  skips the next observer;
+- an observer whose several registrations match **keeps the old value if
+  any asks for it** (it was the first registration's choice);
+- **records queued before `observe()` are not that registration's**:
+  queue numbers `__msSeq` / `__msMutClock`. Before, the document observer
+  got 40 earlier appends;
+- a record whose target is the document gets the document object (it was
+  dropped).
+
+**claude.ai** (3 loads per arm):
+
+| | 522 | 524 |
+|---|---|---|
+| MO delivery | 1548 / 1500 / 1568 ms | **628 / 684 / 560 ms** |
+| main thread | 8.39 / 8.38 / 8.38 s | **7.94 / 7.97 / 7.86 s** |
+
+No callback throws; full rebuilds unchanged (2).
+
+**Gate.**
+- New `JS-mutobs-match` / `CSS-mutobs-match-ref`, with **Chromium's
+  answers** written in: **522 differs in 151 rows; 524 in 0**.
+- The JS gate pages give the same log counts (and MUTOBS / console.error
+  lines) on 522 and 524.
+- `restage-full.sh`: **603 applied plus the 2 known collisions**.
+- **gate524 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Open (found here):** `document.appendChild()` / `removeChild()` of a
+comment queues no record. The bridge's document-level path has no parent
+node (`DOMQJS append ... parent=(nil)`). Left out of the test.
+
+**Not yet run on 524:** ASan, census.
+
+No sudo.

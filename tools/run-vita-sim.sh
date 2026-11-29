@@ -372,6 +372,8 @@ JS-text-join file:///app0:/testpages/JS-text-join.html
 CSS-text-join-ref file:///app0:/testpages/CSS-text-join-ref.html
 JS-timer-burst file:///app0:/testpages/JS-timer-burst.html
 CSS-timer-burst-ref file:///app0:/testpages/CSS-timer-burst-ref.html
+JS-mutobs-match file:///app0:/testpages/JS-mutobs-match.html
+CSS-mutobs-match-ref file:///app0:/testpages/CSS-mutobs-match-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -2021,6 +2023,14 @@ tbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-timer-burst: navigate/ {on=1; next} on && 
 tbe=$(printf '%s\n' "$tbseg" | grep -c "arena FULL" || true)
 echo "  JS-timer-burst: rows differing from the answers written in $tbr (0); timers evicted ${tbe} (0)"
 [ "$tbr" = 0 ] && [ "${tbe:-1}" -eq 0 ] || fail "a burst of timers past 256 all run"
+# Patch 524: MutationObserver records matched by one walk per record (native)
+# -- what each observer receives, row for row against Chromium's answers
+# (subtree or not, attributeFilter, two registrations' old value, the
+# document, characterData, creation order, a disconnect from an earlier
+# callback, records from before observe(), 40 targets).
+mor=$(fl_rows JS-mutobs-match CSS-mutobs-match-ref)
+echo "  JS-mutobs-match: rows differing from Chromium's answers $mor (0)"
+[ "$mor" = 0 ] || fail "MutationObserver records matched as Chromium"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render

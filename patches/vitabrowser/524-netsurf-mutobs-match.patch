@@ -1,0 +1,503 @@
+# netsurf: MutationObserver records matched in one walk per record (patch 524)
+# Generated 2026-11-29
+# Base: seleron/vitabrowser (patch stack through 522; 523 parked)
+#
+# The polyfill's __msDeliverMutations tried every pending record against
+# every observer's every target (root.contains each time). claude.ai has 64
+# observers (one on the document: subtree, all attributes, old values) and
+# ~33k records a load: delivery was ~1.5 s of an 8.4 s main thread (2.4 s
+# in a longer load) for 65 ms of page callbacks.
+#
+# - A map of the observed nodes is built once a delivery; __msMutHits
+#   (native, new) walks each record's target up the DOM's parent pointers
+#   once and returns the observed nodes on the chain, as index * 2 + (is
+#   the target). The realm's document object stands for the DOM document.
+#   The polyfill applies each hit's options. (A parentNode walk in JS
+#   stays as the fallback.)
+# - As the DOM standard, where it differed:
+#   * observers are notified in creation order (_seq), not first-observe
+#     order; the list is a snapshot (a callback's disconnect() skipped the
+#     next observer); one disconnected meanwhile gets nothing;
+#   * an observer whose several registrations match keeps the old value if
+#     any asks for it (was: the first registration's choice);
+#   * records queued before an observe() are not that registration's: each
+#     record carries its queue number (__msSeq, g_qjs_mo_seq), each
+#     registration the number at observe() (__msMutClock); the document
+#     observer got the 40 earlier appends, the 40-target observer 40
+#     earlier id changes;
+#   * a record whose target is the document gets the document object (it
+#     was dropped: not an element wrapper).
+#
+# claude.ai (sim, 3 loads per arm): delivery 1.50-1.57 -> 0.56-0.68 s; main
+# thread 8.38 -> 7.86-7.97 s; no callback throws.
+#
+# Gate: JS-mutobs-match / CSS-mutobs-match-ref, Chromium's answers written
+# in: 522 differs in 151 rows, 524 in 0. The JS gate pages give the same
+# log counts on 522 and 524. Not covered: document.appendChild/removeChild
+# of a comment queues no record (the bridge's document-level path has no
+# parent node), left open.
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7520,9 +7520,16 @@
+ 	unsigned int nremoved;
+ 	char *attr;
+ 	char *old;		/* NULL: oldValue null */
++	unsigned long seq;	/* patch 524: queue order (g_qjs_mo_seq) */
+ 	struct qjs_mo_rec *next;
+ };
+ 
++/* patch 524: every record queued takes the next number; observe() keeps
++ * the number current when it registered (__msMutClock) and matches only
++ * later records -- the DOM queues a record for the observers registered
++ * when the mutation happens, not those registered by delivery */
++static unsigned long g_qjs_mo_seq = 0;
++
+ static struct qjs_mo_rec *g_qjs_mo_head = NULL;
+ /* the detached list a drain is delivering (a callback can free a
+  * realm mid-drain: its purge scrubs this list too) */
+@@ -7647,6 +7654,7 @@
+ 	r->nremoved = nremoved;
+ 	r->attr = attr != NULL ? strdup(attr) : NULL;
+ 	r->old = old != NULL ? strdup(old) : NULL;
++	r->seq = ++g_qjs_mo_seq;	/* patch 524 */
+ 	*g_qjs_mo_tail = r;
+ 	g_qjs_mo_tail = &r->next;
+ 	g_qjs_mo_count++;
+@@ -7721,8 +7729,14 @@
+ 	for (r = list; r != NULL; r = r->next) {
+ 		JSValue o, t;
+ 		if (r->ctx != ctx) continue;
+-		macsurf_dom_node_ref(r->target);	/* adopted by the wrap */
+-		t = qjs_wrap_any_node(ctx, r->target);
++		if (r->target == (dom_node *) qjs_document_for_ctx(ctx)) {
++			/* patch 524: the document itself (childList on it) is the
++			 * realm's document object, not an element wrapper */
++			t = JS_GetPropertyStr(ctx, global, "document");
++		} else {
++			macsurf_dom_node_ref(r->target);	/* adopted by the wrap */
++			t = qjs_wrap_any_node(ctx, r->target);
++		}
+ 		if (JS_IsException(t)) {
+ 			JS_FreeValue(ctx, JS_GetException(ctx));
+ 			continue;
+@@ -7752,6 +7766,8 @@
+ 		JS_SetPropertyStr(ctx, o, "oldValue",
+ 				r->old != NULL ? JS_NewString(ctx, r->old) :
+ 				JS_NULL);
++		JS_SetPropertyStr(ctx, o, "__msSeq",	/* patch 524 */
++				JS_NewFloat64(ctx, (double) r->seq));
+ 		JS_SetPropertyUint32(ctx, pend, at++, o);
+ 		any = 1;
+ 	}
+@@ -7805,6 +7821,126 @@
+ 	}
+ }
+ 
++/* VitaBrowser patch 524: __msMutHits(records, nodes) -- for each pending
++ * mutation record, which of `nodes` (the observed nodes of a delivery) are
++ * its target or the target's ancestors: undefined for none, else an array
++ * of codes index * 2 + (1 if it is the target itself). The walk follows
++ * the DOM's parent pointers here, so the polyfill's matcher makes one call
++ * a delivery instead of a parentNode read per ancestor per record (on
++ * claude.ai ~34k records a load). The nodes are looked up by address in a
++ * sorted table. */
++struct qjs_mut_hit_ent { dom_node *n; int idx; };
++
++static int qjs_mut_hit_cmp(const void *a, const void *b)
++{
++	const struct qjs_mut_hit_ent *x = a, *y = b;
++	return x->n < y->n ? -1 : x->n > y->n ? 1 : 0;
++}
++
++static JSValue qjs_ms_mut_hits(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct qjs_mut_hit_ent *tab = NULL;
++	int64_t nrec = 0, nnode = 0, i, m = 0;
++	JSValue out, docv = JS_UNDEFINED;
++	(void)this_val;
++
++	if (argc < 2 || !JS_IsArray(argv[0]) || !JS_IsArray(argv[1]))
++		return JS_UNDEFINED;
++	if (JS_GetLength(ctx, argv[0], &nrec) < 0 ||
++	    JS_GetLength(ctx, argv[1], &nnode) < 0) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return JS_UNDEFINED;
++	}
++	if (nnode <= 0 || nnode > 65536 || nrec < 0)
++		return JS_UNDEFINED;
++	tab = malloc(sizeof(*tab) * (size_t) nnode);
++	if (tab == NULL)
++		return JS_UNDEFINED;
++	{	/* the realm's document object is not an element wrapper: it
++		 * stands for the DOM document, where every walk up ends */
++		JSValue gl = JS_GetGlobalObject(ctx);
++		docv = JS_GetPropertyStr(ctx, gl, "document");
++		JS_FreeValue(ctx, gl);
++	}
++	for (i = 0; i < nnode; i++) {
++		JSValue v = JS_GetPropertyInt64(ctx, argv[1], i);
++		dom_node *n = qjs_get_node(v);
++		if (n == NULL && JS_IsObject(v) && JS_IsObject(docv) &&
++		    JS_VALUE_GET_PTR(v) == JS_VALUE_GET_PTR(docv))
++			n = (dom_node *) qjs_document_for_ctx(ctx);
++		JS_FreeValue(ctx, v);
++		if (n == NULL)
++			continue;
++		tab[m].n = n;
++		tab[m].idx = (int) i;
++		m++;
++	}
++	qsort(tab, (size_t) m, sizeof(*tab), qjs_mut_hit_cmp);
++	out = JS_NewArray(ctx);
++	if (JS_IsException(out)) {
++		JS_FreeValue(ctx, docv);
++		free(tab);
++		return out;
++	}
++	for (i = 0; i < nrec && m > 0; i++) {
++		JSValue rec = JS_GetPropertyInt64(ctx, argv[0], i);
++		JSValue tv = JS_IsObject(rec) ?
++				JS_GetPropertyStr(ctx, rec, "target") : JS_UNDEFINED;
++		dom_node *n = qjs_get_node(tv), *cur;
++		JSValue hits = JS_UNDEFINED;
++		uint32_t nh = 0;
++		bool self = true;
++
++		if (n == NULL && JS_IsObject(tv) && JS_IsObject(docv) &&
++		    JS_VALUE_GET_PTR(tv) == JS_VALUE_GET_PTR(docv))
++			n = (dom_node *) qjs_document_for_ctx(ctx);
++		JS_FreeValue(ctx, tv);
++		JS_FreeValue(ctx, rec);
++		if (n == NULL)
++			continue;
++		cur = n;
++		dom_node_ref(cur);
++		while (cur != NULL) {
++			struct qjs_mut_hit_ent key, *lo;
++			dom_node *up = NULL;
++			size_t a = 0, b = (size_t) m;
++			key.n = cur;
++			/* first entry with this address (a node observed once
++			 * appears once: the polyfill passes distinct nodes) */
++			while (a < b) {
++				size_t mid = (a + b) / 2;
++				if (tab[mid].n < cur) a = mid + 1; else b = mid;
++			}
++			lo = a < (size_t) m && tab[a].n == key.n ? &tab[a] : NULL;
++			if (lo != NULL) {
++				if (JS_IsUndefined(hits))
++					hits = JS_NewArray(ctx);
++				JS_SetPropertyUint32(ctx, hits, nh++,
++					JS_NewInt32(ctx, lo->idx * 2 + (self ? 1 : 0)));
++			}
++			if (dom_node_get_parent_node(cur, &up) != DOM_NO_ERR)
++				up = NULL;
++			dom_node_unref(cur);
++			cur = up;
++			self = false;
++		}
++		if (!JS_IsUndefined(hits))
++			JS_SetPropertyInt64(ctx, out, i, hits);
++	}
++	JS_FreeValue(ctx, docv);
++	free(tab);
++	return out;
++}
++
++/* patch 524: __msMutClock() -- the number of the last record queued */
++static JSValue qjs_ms_mut_clock(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	(void)this_val; (void)argc; (void)argv;
++	return JS_NewFloat64(ctx, (double) g_qjs_mo_seq);
++}
++
+ /* __msMutWatch(): MutationObserver.observe() was called in this realm. */
+ static JSValue qjs_ms_mut_watch(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv)
+@@ -16249,6 +16385,8 @@
+ 	/* patch 317 (doc 21): the C MutationObserver record queue */
+ 	qjs_set_func(ctx, global, "__msQueueMutation", qjs_ms_queue_mutation, 6);
+ 	qjs_set_func(ctx, global, "__msMutWatch", qjs_ms_mut_watch, 0);
++	qjs_set_func(ctx, global, "__msMutHits", qjs_ms_mut_hits, 2); /* patch 524 */
++	qjs_set_func(ctx, global, "__msMutClock", qjs_ms_mut_clock, 0);
+ 	qjs_set_func(ctx, global, "__msScript",  qjs_ms_current_script, 0); /* fixes1312 */
+ 	qjs_set_func(ctx, global, "__msRafFired", qjs_raf_fired, 0); /* fixes1236 */
+ 	/* localStorage persistence backend, consumed by the _Storage shim
+@@ -16984,7 +17122,10 @@
+ 	 * children), rather than inventing an empty record only after reconvert.
+ 	 * The old reconvert hook remains a harmless flush edge for any queued work. */
+ 	macsurf_qjs__safe_eval(ctx,
+-		"function MutationObserver(cb){this._cb=cb;this._targets=[];}"
++		/* patch 524: _seq, the creation order -- the order observers
++		 * are notified in (DOM: the agent's mutation observers list) */
++		"var __msMutSeq=0;"
++		"function MutationObserver(cb){this._cb=cb;this._targets=[];this._seq=++__msMutSeq;}"
+ 		"MutationObserver.prototype.observe=function(t,opts){"
+ 			"if(!t)return;"
+ 			/* A parser-timing fallback is not a real DOM root. Facebook's
+@@ -16996,7 +17137,10 @@
+ 			"}"
+ 			"try{__msLife('WANT MutationObserver.observe '"
+ 			"+((t.id||t.tagName)||'?')+' (real)');}catch(_){}"
+-			"this._targets.push({node:t,opts:opts||{}});"
++			/* patch 524: since -- records queued before this call
++			 * are not this registration's */
++			"this._targets.push({node:t,opts:opts||{},"
++			"since:(typeof __msMutClock==='function'?__msMutClock():0)});"
+ 			/* patch 317: the realm is now queued for (C side) */
+ 			"try{__msMutWatch();}catch(_){}"
+ 			"if(!globalThis.__msMutObservers)globalThis.__msMutObservers=[];"
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5654,33 +5654,102 @@
+ 	});
+ 	/* delivery that honours characterData (and the *OldValue options) */
+ 	if (typeof g.__msDeliverMutations === 'function' && !PV(g.__msDeliverMutations).__vbCD) {
++		/* VitaBrowser patch 524: records matched by walking each record's
++		 * target up to the root once, against a map of the observed nodes
++		 * built once per delivery, not by trying every record against
++		 * every observer's every target (root.contains each time). On
++		 * claude.ai: 64 observers, ~33k records a load -- the old match
++		 * was ~2 s of the main thread, the page's callbacks 65 ms. An
++		 * observer whose several registrations match gets one record, with
++		 * the old value if any of them asks for it (the DOM standard; it
++		 * was the first registration's choice); observers are delivered in
++		 * creation order, records in queue order. The
++		 * observer list is a snapshot (a callback's disconnect() no longer
++		 * skips the next observer), notified in creation order (DOM; it
++		 * was first-observe order); one disconnected meanwhile gets
++		 * nothing. */
+ 		var deliver = function () {
+-			var list = g.__msMutObservers, pending = g.__msMutPending.splice(0), i, j, k;
++			var live = g.__msMutObservers, pending = g.__msMutPending.splice(0);
++			var list, reg, recs, bestK, bestOp, touched, i, j, k, n, e, a, ob;
+ 			g.__msMutScheduled = false;
+-			if (!list || !list.length || !pending.length) return;
++			if (!live || !live.length || !pending.length) return;
++			list = live.slice(0);
++			/* notified in creation order (DOM), not first-observe order;
++			 * a stable sort -- observers without _seq keep their place */
++			if (list.length > 1) {
++				for (i = 0; i < list.length; i++) list[i] = { o: list[i], n: i };
++				list.sort(function (x, y) {
++					var a1 = x.o._seq, b1 = y.o._seq;
++					if (a1 !== undefined && b1 !== undefined && a1 !== b1) return a1 - b1;
++					return x.n - y.n;
++				});
++				for (i = 0; i < list.length; i++) list[i] = list[i].o;
++			}
++			reg = new Map();
+ 			for (i = 0; i < list.length; i++) {
+-				var ob = list[i];
+-				if (!ob._targets || !ob._targets.length) continue;
+-				var recs = [];
+-				for (j = 0; j < pending.length; j++) {
+-					var rec = pending[j], hit = null;
+-					for (k = 0; k < ob._targets.length; k++) {
+-						var w = ob._targets[k], root = w.node, op = w.opts || {};
+-						if (rec.type === 'childList' && !op.childList) continue;
+-						if (rec.type === 'attributes' && !op.attributes && !op.attributeFilter && !op.attributeOldValue) continue;
+-						if (rec.type === 'attributes' && op.attributeFilter && op.attributeFilter.indexOf(rec.attributeName) < 0) continue;
+-						if (rec.type === 'characterData' && !op.characterData && !op.characterDataOldValue) continue;
+-						if (root === rec.target || (op.subtree && root && root.contains && root.contains(rec.target))) { hit = op; break; }
++				ob = list[i];
++				if (!ob._targets) continue;
++				for (k = 0; k < ob._targets.length; k++) {
++					var w = ob._targets[k];
++					if (!w || !w.node) continue;
++					a = reg.get(w.node);
++					if (!a) { a = []; reg.set(w.node, a); }
++					a.push({ i: i, k: k, op: w.opts || {}, since: w.since || 0 });
++				}
++			}
++			if (!reg.size) return;
++			/* the walk up, done natively: hitsAll[j] lists the observed
++			 * nodes on record j's chain, as index * 2 + (is the target) */
++			var nodes = [], regs = [], hitsAll = null;
++			reg.forEach(function (v, key) { nodes.push(key); regs.push(v); });
++			if (typeof g.__msMutHits === 'function') {
++				try { hitsAll = g.__msMutHits(pending, nodes); } catch (x) { hitsAll = null; }
++			}
++			recs = new Array(list.length);
++			bestK = new Array(list.length);
++			bestOp = new Array(list.length);
++			touched = [];
++			for (j = 0; j < pending.length; j++) {
++				var rec = pending[j], type = rec.type, self = true, hl = null, hi = 0;
++				if (hitsAll) { hl = hitsAll[j]; if (!hl) continue; }
++				for (n = rec.target; hl ? hi < hl.length : n; hl ? hi++ : (n = n.parentNode, self = false)) {
++					if (hl) { a = regs[hl[hi] >> 1]; self = (hl[hi] & 1) === 1; }
++					else a = reg.get(n);
++					if (!a) continue;
++					for (e = 0; e < a.length; e++) {
++						var r0 = a[e], op = r0.op;
++						if (!self && !op.subtree) continue;
++						if (rec.__msSeq !== undefined && rec.__msSeq <= r0.since) continue;
++						if (type === 'childList') { if (!op.childList) continue; }
++						else if (type === 'attributes') {
++							if (!op.attributes && !op.attributeFilter && !op.attributeOldValue) continue;
++							if (op.attributeFilter && op.attributeFilter.indexOf(rec.attributeName) < 0) continue;
++						} else if (type === 'characterData') {
++							if (!op.characterData && !op.characterDataOldValue) continue;
++						}
++						/* bestOp: whether any matching registration of this
++						 * observer asks for the old value (DOM "queue a
++						 * mutation record": interestedObservers) */
++						var wants = (type === 'characterData' && !!op.characterDataOldValue) ||
++							(type === 'attributes' && !!op.attributeOldValue);
++						if (bestK[r0.i] === undefined) { touched.push(r0.i); bestK[r0.i] = r0.k; bestOp[r0.i] = wants; }
++						else if (wants) bestOp[r0.i] = true;
+ 					}
+-					if (!hit) continue;
+-					var keepOld = (rec.type === 'characterData' && hit.characterDataOldValue) ||
+-						(rec.type === 'attributes' && hit.attributeOldValue);
+-					var r = {}; for (var key in rec) r[key] = rec[key];
++				}
++				for (e = 0; e < touched.length; e++) {
++					var oi = touched[e], keepOld = bestOp[oi];
++					var r = {}; for (var key in rec) if (key !== '__msSeq') r[key] = rec[key];
+ 					if (!keepOld) r.oldValue = null;
+-					recs.push(r);
++					(recs[oi] || (recs[oi] = [])).push(r);
++					bestK[oi] = undefined; bestOp[oi] = undefined;
+ 				}
+-				if (recs.length) try { ob._cb(recs, ob); } catch (e) {
+-					try { g.__msLife('MUTOBS callback THREW ' + ((e && e.message) || e)); } catch (x) { /* */ }
++				touched.length = 0;
++			}
++			for (i = 0; i < list.length; i++) {
++				ob = list[i];
++				if (!recs[i] || !recs[i].length || !ob._targets || !ob._targets.length) continue;
++				try { ob._cb(recs[i], ob); } catch (x) {
++					try { g.__msLife('MUTOBS callback THREW ' + ((x && x.message) || x)); } catch (y) { /* */ }
+ 				}
+ 			}
+ 		};
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5655,33 +5655,102 @@
+ "\t});\n"
+ "\t/* delivery that honours characterData (and the *OldValue options) */\n"
+ "\tif (typeof g.__msDeliverMutations === 'function' && !PV(g.__msDeliverMutations).__vbCD) {\n"
++"\t\t/* VitaBrowser patch 524: records matched by walking each record's\n"
++"\t\t * target up to the root once, against a map of the observed nodes\n"
++"\t\t * built once per delivery, not by trying every record against\n"
++"\t\t * every observer's every target (root.contains each time). On\n"
++"\t\t * claude.ai: 64 observers, ~33k records a load -- the old match\n"
++"\t\t * was ~2 s of the main thread, the page's callbacks 65 ms. An\n"
++"\t\t * observer whose several registrations match gets one record, with\n"
++"\t\t * the old value if any of them asks for it (the DOM standard; it\n"
++"\t\t * was the first registration's choice); observers are delivered in\n"
++"\t\t * creation order, records in queue order. The\n"
++"\t\t * observer list is a snapshot (a callback's disconnect() no longer\n"
++"\t\t * skips the next observer), notified in creation order (DOM; it\n"
++"\t\t * was first-observe order); one disconnected meanwhile gets\n"
++"\t\t * nothing. */\n"
+ "\t\tvar deliver = function () {\n"
+-"\t\t\tvar list = g.__msMutObservers, pending = g.__msMutPending.splice(0), i, j, k;\n"
++"\t\t\tvar live = g.__msMutObservers, pending = g.__msMutPending.splice(0);\n"
++"\t\t\tvar list, reg, recs, bestK, bestOp, touched, i, j, k, n, e, a, ob;\n"
+ "\t\t\tg.__msMutScheduled = false;\n"
+-"\t\t\tif (!list || !list.length || !pending.length) return;\n"
++"\t\t\tif (!live || !live.length || !pending.length) return;\n"
++"\t\t\tlist = live.slice(0);\n"
++"\t\t\t/* notified in creation order (DOM), not first-observe order;\n"
++"\t\t\t * a stable sort -- observers without _seq keep their place */\n"
++"\t\t\tif (list.length > 1) {\n"
++"\t\t\t\tfor (i = 0; i < list.length; i++) list[i] = { o: list[i], n: i };\n"
++"\t\t\t\tlist.sort(function (x, y) {\n"
++"\t\t\t\t\tvar a1 = x.o._seq, b1 = y.o._seq;\n"
++"\t\t\t\t\tif (a1 !== undefined && b1 !== undefined && a1 !== b1) return a1 - b1;\n"
++"\t\t\t\t\treturn x.n - y.n;\n"
++"\t\t\t\t});\n"
++"\t\t\t\tfor (i = 0; i < list.length; i++) list[i] = list[i].o;\n"
++"\t\t\t}\n"
++"\t\t\treg = new Map();\n"
+ "\t\t\tfor (i = 0; i < list.length; i++) {\n"
+-"\t\t\t\tvar ob = list[i];\n"
+-"\t\t\t\tif (!ob._targets || !ob._targets.length) continue;\n"
+-"\t\t\t\tvar recs = [];\n"
+-"\t\t\t\tfor (j = 0; j < pending.length; j++) {\n"
+-"\t\t\t\t\tvar rec = pending[j], hit = null;\n"
+-"\t\t\t\t\tfor (k = 0; k < ob._targets.length; k++) {\n"
+-"\t\t\t\t\t\tvar w = ob._targets[k], root = w.node, op = w.opts || {};\n"
+-"\t\t\t\t\t\tif (rec.type === 'childList' && !op.childList) continue;\n"
+-"\t\t\t\t\t\tif (rec.type === 'attributes' && !op.attributes && !op.attributeFilter && !op.attributeOldValue) continue;\n"
+-"\t\t\t\t\t\tif (rec.type === 'attributes' && op.attributeFilter && op.attributeFilter.indexOf(rec.attributeName) < 0) continue;\n"
+-"\t\t\t\t\t\tif (rec.type === 'characterData' && !op.characterData && !op.characterDataOldValue) continue;\n"
+-"\t\t\t\t\t\tif (root === rec.target || (op.subtree && root && root.contains && root.contains(rec.target))) { hit = op; break; }\n"
++"\t\t\t\tob = list[i];\n"
++"\t\t\t\tif (!ob._targets) continue;\n"
++"\t\t\t\tfor (k = 0; k < ob._targets.length; k++) {\n"
++"\t\t\t\t\tvar w = ob._targets[k];\n"
++"\t\t\t\t\tif (!w || !w.node) continue;\n"
++"\t\t\t\t\ta = reg.get(w.node);\n"
++"\t\t\t\t\tif (!a) { a = []; reg.set(w.node, a); }\n"
++"\t\t\t\t\ta.push({ i: i, k: k, op: w.opts || {}, since: w.since || 0 });\n"
++"\t\t\t\t}\n"
++"\t\t\t}\n"
++"\t\t\tif (!reg.size) return;\n"
++"\t\t\t/* the walk up, done natively: hitsAll[j] lists the observed\n"
++"\t\t\t * nodes on record j's chain, as index * 2 + (is the target) */\n"
++"\t\t\tvar nodes = [], regs = [], hitsAll = null;\n"
++"\t\t\treg.forEach(function (v, key) { nodes.push(key); regs.push(v); });\n"
++"\t\t\tif (typeof g.__msMutHits === 'function') {\n"
++"\t\t\t\ttry { hitsAll = g.__msMutHits(pending, nodes); } catch (x) { hitsAll = null; }\n"
++"\t\t\t}\n"
++"\t\t\trecs = new Array(list.length);\n"
++"\t\t\tbestK = new Array(list.length);\n"
++"\t\t\tbestOp = new Array(list.length);\n"
++"\t\t\ttouched = [];\n"
++"\t\t\tfor (j = 0; j < pending.length; j++) {\n"
++"\t\t\t\tvar rec = pending[j], type = rec.type, self = true, hl = null, hi = 0;\n"
++"\t\t\t\tif (hitsAll) { hl = hitsAll[j]; if (!hl) continue; }\n"
++"\t\t\t\tfor (n = rec.target; hl ? hi < hl.length : n; hl ? hi++ : (n = n.parentNode, self = false)) {\n"
++"\t\t\t\t\tif (hl) { a = regs[hl[hi] >> 1]; self = (hl[hi] & 1) === 1; }\n"
++"\t\t\t\t\telse a = reg.get(n);\n"
++"\t\t\t\t\tif (!a) continue;\n"
++"\t\t\t\t\tfor (e = 0; e < a.length; e++) {\n"
++"\t\t\t\t\t\tvar r0 = a[e], op = r0.op;\n"
++"\t\t\t\t\t\tif (!self && !op.subtree) continue;\n"
++"\t\t\t\t\t\tif (rec.__msSeq !== undefined && rec.__msSeq <= r0.since) continue;\n"
++"\t\t\t\t\t\tif (type === 'childList') { if (!op.childList) continue; }\n"
++"\t\t\t\t\t\telse if (type === 'attributes') {\n"
++"\t\t\t\t\t\t\tif (!op.attributes && !op.attributeFilter && !op.attributeOldValue) continue;\n"
++"\t\t\t\t\t\t\tif (op.attributeFilter && op.attributeFilter.indexOf(rec.attributeName) < 0) continue;\n"
++"\t\t\t\t\t\t} else if (type === 'characterData') {\n"
++"\t\t\t\t\t\t\tif (!op.characterData && !op.characterDataOldValue) continue;\n"
++"\t\t\t\t\t\t}\n"
++"\t\t\t\t\t\t/* bestOp: whether any matching registration of this\n"
++"\t\t\t\t\t\t * observer asks for the old value (DOM \"queue a\n"
++"\t\t\t\t\t\t * mutation record\": interestedObservers) */\n"
++"\t\t\t\t\t\tvar wants = (type === 'characterData' && !!op.characterDataOldValue) ||\n"
++"\t\t\t\t\t\t\t(type === 'attributes' && !!op.attributeOldValue);\n"
++"\t\t\t\t\t\tif (bestK[r0.i] === undefined) { touched.push(r0.i); bestK[r0.i] = r0.k; bestOp[r0.i] = wants; }\n"
++"\t\t\t\t\t\telse if (wants) bestOp[r0.i] = true;\n"
+ "\t\t\t\t\t}\n"
+-"\t\t\t\t\tif (!hit) continue;\n"
+-"\t\t\t\t\tvar keepOld = (rec.type === 'characterData' && hit.characterDataOldValue) ||\n"
+-"\t\t\t\t\t\t(rec.type === 'attributes' && hit.attributeOldValue);\n"
+-"\t\t\t\t\tvar r = {}; for (var key in rec) r[key] = rec[key];\n"
++"\t\t\t\t}\n"
++"\t\t\t\tfor (e = 0; e < touched.length; e++) {\n"
++"\t\t\t\t\tvar oi = touched[e], keepOld = bestOp[oi];\n"
++"\t\t\t\t\tvar r = {}; for (var key in rec) if (key !== '__msSeq') r[key] = rec[key];\n"
+ "\t\t\t\t\tif (!keepOld) r.oldValue = null;\n"
+-"\t\t\t\t\trecs.push(r);\n"
++"\t\t\t\t\t(recs[oi] || (recs[oi] = [])).push(r);\n"
++"\t\t\t\t\tbestK[oi] = undefined; bestOp[oi] = undefined;\n"
+ "\t\t\t\t}\n"
+-"\t\t\t\tif (recs.length) try { ob._cb(recs, ob); } catch (e) {\n"
+-"\t\t\t\t\ttry { g.__msLife('MUTOBS callback THREW ' + ((e && e.message) || e)); } catch (x) { /* */ }\n"
++"\t\t\t\ttouched.length = 0;\n"
++"\t\t\t}\n"
++"\t\t\tfor (i = 0; i < list.length; i++) {\n"
++"\t\t\t\tob = list[i];\n"
++"\t\t\t\tif (!recs[i] || !recs[i].length || !ob._targets || !ob._targets.length) continue;\n"
++"\t\t\t\ttry { ob._cb(recs[i], ob); } catch (x) {\n"
++"\t\t\t\t\ttry { g.__msLife('MUTOBS callback THREW ' + ((x && x.message) || x)); } catch (y) { /* */ }\n"
+ "\t\t\t\t}\n"
+ "\t\t\t}\n"
+ "\t\t};\n"
