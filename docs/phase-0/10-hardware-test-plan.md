@@ -20859,3 +20859,24 @@ mutations (negative controls) show both code paths are exercised.
 
 **No measurable page-level gain: parked** in `~/vitabrowser-work/parked-517/`
 (diff, gate page, README).
+
+## Patch 518 parked (2026-11-29): attribute changes restyled in place
+
+**What it does.** 511's in-place restyle (`html_rl_style_in_place`) takes
+any attribute the sheets read only in the changed element's own compound.
+- Excluded: `id`, `class`, `style`, `title`, `href`, `target`, `dir`, the
+  presentational hints, and the attributes pseudo-classes read.
+- Gate pair `JS-attr-inplace` / `CSS-attr-inplace-ref`: rows 0.
+- The 101 JS gate pages give the same counts, except JS-attr-scan's
+  `data-live` (now in place).
+
+**No measurable gain.**
+- claude.ai, the target, takes it nowhere. `hydrated` is read by a
+  non-subject rule; the other attributes sit on custom, inline or control
+  boxes.
+- rte: subtree restyles 125 -> 70-80 a load, but local-rebuild time
+  456-468 -> 464-488 ms and main thread flat. The rebuilds avoided are
+  small.
+
+**Parked** in `~/vitabrowser-work/parked-518/`. Its gate was stopped
+unfinished.
