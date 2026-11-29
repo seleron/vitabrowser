@@ -20831,3 +20831,31 @@ clean**.
 **Census, 515 vs 516:** BATCHCAUSE total 11.7 -> 11.3.
 - **No load crashed, asserted or failed to load.** wikipedia was 0 of 3
   crashes both ways this run; 515's census crashed 1 of 3.
+
+## Unit 517 parked (2026-11-29): QuickJS RegExp.prototype.flags fast path
+
+**What it does** (sub-agent A, finished here). `RegExp.prototype.flags`
+without eight getter calls: a built-in flag getter on a RegExp's prototype
+chain is answered from the regexp's own flags. Anything else takes the
+generic Get, in the same order: a data property, a user getter, an exotic
+object, a non-RegExp receiver.
+
+**Microbench** (host builds, 3 runs):
+- `re.flags` 310 -> 110 ns;
+- `replace` / `match` / `replaceAll` with a regexp: -200..250 ns a call
+  (15-35%);
+- `split`: ~-5%.
+
+**Correctness.** Behaviour matrix identical to base, also under ASan. Two
+mutations (negative controls) show both code paths are exercised.
+
+**bbc.com** (3 loads per arm):
+
+| | base | 517 |
+|---|---|---|
+| flags getter | 4-20 ms | 0-12 ms |
+| regexp `replace` | 24-56 ms | 20-36 ms |
+| main thread | 2.45-2.58 s | 2.45-2.58 s |
+
+**No measurable page-level gain: parked** in `~/vitabrowser-work/parked-517/`
+(diff, gate page, README).
