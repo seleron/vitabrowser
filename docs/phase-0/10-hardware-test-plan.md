@@ -21661,3 +21661,23 @@ sharing.
 **Not yet run on 527:** ASan, census.
 
 No sudo.
+
+## Run 45 re-staged at 527 (2026-11-29)
+
+Run 45 is re-staged from **patch 527**. The 526 set is parked as
+`hwtest-2026-11-28-run45-superseded-526`.
+
+- `build-patched.sh`: 606 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate527b; both hand-off folders verified.
+
+**On device:** in-page links (wikipedia citations, tables of contents)
+should stay the unvisited colour after a page loads.
+
+**Checksums:**
+
+```
+79dbbfd8131e833e8743b0acb814a7405344df3ec973547934bf7083afda0e0f  VitaBrowser.vpk
+83747aa5509e3b8252f29f10e6d741e97bf3a3e258115a04895af59ecb75cec9  VitaBrowser-ext.vpk
+851c90bc76d352dc65eb7e1e14e4cd0d9f5024d5a6b289e93ecb0d07596f4ea6  nsvita.elf
+```
