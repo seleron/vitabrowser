@@ -20978,3 +20978,12 @@ Run 45 is re-staged from **patch 519**. The 516 set is parked as
 22d894fd004e98f70df68b0f2d4f85b112d846786c7ff09878ddf306ac65130f  VitaBrowser-ext.vpk
 90001ce49034383f939d417841a07d0dc893cc1ed62cb40ab46787bd4091db29  nsvita.elf
 ```
+
+## ASan + census for 519 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 484 page dumps; **ASan
+clean**. 433 structural context skips ran under ASan.
+
+**Census, 516 vs 519:** BATCHCAUSE total 10.3 -> 11.3, within noise.
+- wikipedia +0.7 and claude +0.7, each within its earlier spread.
+- **No load crashed, asserted or failed to load.**
