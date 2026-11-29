@@ -20709,3 +20709,36 @@ folded.
   guard=1; interaction 57/57 (both paces); no network page dropped.
 
 No sudo.
+
+## Run 45 re-staged at 515 (2026-11-29)
+
+Run 45 is re-staged from **e5e1631 (patch 515)**. The 513 set is parked as
+`hwtest-2026-11-28-run45-superseded-513` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 597 applied, only the known collisions failed.
+- `build-vita.sh` exit 0.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 513 and 515 are in.
+- Vita QuickJS `lre_exec` is 504 bytes (the 512 prefilter).
+- No sim hook or debug code.
+
+**Checksums:**
+
+```
+21d5d776d5aa487aab47aebe31cddc5659a1e0c66b754241a6edfdd5d6612f02  VitaBrowser.vpk
+4e2ef55aa76ece77876973f3f3706424dbd3c34b045c9872c01eebf04fef6782  VitaBrowser-ext.vpk
+72aec53439ac535591b1b8481c983a379667f9fb99ce64a8f6272430cb176d00  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate515b's 495 dumps.
+- `pages` = 539 git-tracked test pages.
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**Device run unchanged:** autotest self-checks plus the short manual list
+from the run-45 entry.
