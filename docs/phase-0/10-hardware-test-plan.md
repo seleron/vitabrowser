@@ -21469,3 +21469,20 @@ it and did nothing. Probed in the sim, against Chromium:
 **Not yet run on 525:** ASan, census.
 
 No sudo.
+
+## Run 45 re-staged at 525 (2026-11-29)
+
+Run 45 is re-staged from **patch 525**. The 524 set is parked as
+`hwtest-2026-11-28-run45-superseded-524`.
+
+- `build-patched.sh`: 604 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate525; both hand-off folders verified.
+
+**Checksums:**
+
+```
+7309ef4974a51866d8c68f47e622f1e801e420b6baa0bfb4f388b6d49c9cc089  VitaBrowser.vpk
+6a02c7fccd07ca73b6f5ae60f3429c68ecb4be59f5df6eab5d0d4a50e3987e6e  VitaBrowser-ext.vpk
+c7dd3079a4ecf67917bbd29a18e2c32e0b7ebe8bc4d62bb04f14d92f693426ff  nsvita.elf
+```
