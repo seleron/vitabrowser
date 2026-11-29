@@ -21393,3 +21393,20 @@ node (`DOMQJS append ... parent=(nil)`). Left out of the test.
 **Not yet run on 524:** ASan, census.
 
 No sudo.
+
+## Run 45 re-staged at 524 (2026-11-29)
+
+Run 45 is re-staged from **patch 524** (523 parked, not in it). The 522 set
+is parked as `hwtest-2026-11-28-run45-superseded-522`.
+
+- `build-patched.sh`: 603 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate524; both hand-off folders verified.
+
+**Checksums:**
+
+```
+d2ed667ec9d315cd4865c7d538a147f506dbef5c3cca3074fa162cda047e4488  VitaBrowser.vpk
+1f5352d5d9f36ed16969745491845dbbc7bc1805a7411ccb78e5ecd416bc610c  VitaBrowser-ext.vpk
+5dbca40bf1755cbe44e15c4e80e767e4376e736f099a0d6950b065f2431651bc  nsvita.elf
+```
