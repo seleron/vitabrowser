@@ -368,6 +368,8 @@ JS-struct-outer file:///app0:/testpages/JS-struct-outer.html
 CSS-struct-outer-ref file:///app0:/testpages/CSS-struct-outer-ref.html
 JS-gains-box file:///app0:/testpages/JS-gains-box.html
 CSS-gains-box-ref file:///app0:/testpages/CSS-gains-box-ref.html
+JS-text-join file:///app0:/testpages/JS-text-join.html
+CSS-text-join-ref file:///app0:/testpages/CSS-text-join-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -2002,6 +2004,13 @@ gbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-gains-box: navigate/ {on=1; next} on && / 
 gbp=$(printf '%s\n' "$gbseg" | grep -c "an element gets a box, placed in its parent" || true)
 echo "  JS-gains-box: rows differing from the parse-time build $gbr (0); new boxes placed in their parents ${gbp} (2 or more)"
 [ "$gbr" = 0 ] && [ "${gbp:-0}" -ge 2 ] || fail "an element that gains a box placed in its parent"
+# Patch 521: parsed text joins the Text node before it (character
+# references, CR/LF, comments, innerHTML, title, textarea, a script between,
+# 5000 references in a run); the answers read from the DOM, row for row
+# against the answers written in.
+tjr=$(fl_rows JS-text-join CSS-text-join-ref)
+echo "  JS-text-join: rows differing from the answers written in $tjr (0)"
+[ "$tjr" = 0 ] || fail "parsed text joins the Text node before it"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render

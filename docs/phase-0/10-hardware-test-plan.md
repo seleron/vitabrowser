@@ -21056,3 +21056,89 @@ noise.
   "gets a box" line). claude's earlier censuses spread 3.7-5.0. Read as
   page variance.
 - No load crashed, asserted or failed to load.
+
+## stackoverflow with 520 measured; the offsetParent lever parked (2026-11-29)
+
+**stackoverflow at 520** (sim, Cloudflare let one load through every few
+minutes; 3 loads per arm, spaced 4 min):
+
+| | 519 | 520 |
+|---|---|---|
+| `<body>` restyled whole (OneTrust's div gains a box) | 1 a load, 82-84 ms | **0** ("placed in its parent") |
+| local rebuild time | 390-393 ms | **307-316 ms** |
+
+**offsetParent flush reads (claude.ai): parked, not a lever.**
+- At 520, `offsetParent` reads spend ~5% of claude.ai's main thread in the
+  geometry flush (`qjs_geometry_flush` -> pending local/full rebuilds).
+- A scratch build without the flush cut rebuild time 864-1016 -> 224-356
+  ms. But that came from wrong answers: claude.ai's script took a cheaper
+  path on `null`.
+- A probe of the reads that found marks pending (4 a load):
+  - one ran before the load finished (declined, cheap);
+  - one met a coarse nodeless sheet mark: a full rebuild whenever it runs;
+  - two met coalesced/structural batches including marks on the element's
+    own ancestors, and one element was freshly inserted with no box.
+- The flush moves work earlier; it does not add it. No safe narrower
+  answer.
+
+## Patch 521 (2026-11-29): parsed text joins the Text node before it (bbc's React hydration)
+
+**Found from bbc.com's JS time.**
+- At 520 a bbc load spent ~1 s of main thread (~1/3) in timer callbacks.
+  Almost all of it was one callback, from our `<init>` scheduling
+  wrappers (`setImmediate`, `requestAnimationFrame`). Its source showed as
+  `[native code]` because the wrapper's was.
+- Inside it, React logged **error #418 46 times**: "hydration failed: the
+  initial UI does not match". React then rendered the page again on the
+  client, replacing the server DOM.
+- A snapshot of the DOM when the first 418 was created showed the cause:
+  - **192 places** where adjacent Text nodes stood for one;
+  - `Tom &amp; Jerry` was three nodes; `<title>` held three.
+- **Cause.** hubbub hands text over in pieces at every character
+  reference, CR/LF and input chunk. libdom's binding made each piece a
+  node. HTML's "insert a character" appends to the last child when that is
+  a Text node, and Chromium (scripts off) has one node.
+- React's hydrator walks text nodes one for one, so each `&#x27;` in a
+  headline failed a boundary.
+
+**Fix** (`521-libdom-parser-text-join.patch`, libdom
+`bindings/hubbub/parser.c`).
+- A Text node appended to the same parent, right after the Text node the
+  parser appended last, joins it. The earlier node must still be the
+  parent's last child, still holding what the parser left in it: a script
+  that changed either ends the join.
+- The joined text gathers in a growing buffer. It is written to the node
+  once, before every other tree callback, after each chunk, on pause,
+  insert and completion. The node's own DOM events fire then.
+- O(length) for any number of pieces: the gate page's 5000-reference run
+  is 1 node.
+
+**bbc** (sim, 2 loads per arm; bbc's timer count swings 550-1385 between
+loads):
+
+| | 520 | 521 |
+|---|---|---|
+| React #418 | 46 / 46 | **0 / 0** |
+| main thread | 4.56 / 3.06 s | **3.77 / 2.65 s** |
+| local rebuild time | 152 / 137 ms | **21 / 42 ms** |
+
+Any server-rendered React page with an entity or CRLF in its text was
+hydrating this way.
+
+**Gate.**
+- New `JS-text-join` / `CSS-text-join-ref`: the parsed DOM's answers,
+  row for row against the answers written in. They cover references, CRLF,
+  a comment between, innerHTML, title, textarea, a script between, 5000
+  references in a run, and text across an inline element.
+  - **520 differs in 211 rows; 521 in 0.**
+- The JS gate pages give the same log counts on 520 and 521.
+- `restage-full.sh`: **601 applied plus the 2 known collisions**.
+- **gate521 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Not yet run on 521:** ASan, census.
+
+**Next lever** (found here): bbc fills the 256-slot timer arena (peak above
+256 live timers); **46 timers a load are evicted and never run**.
+
+No sudo.

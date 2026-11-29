@@ -1,0 +1,373 @@
+# libdom: parsed text joins the Text node before it (patch 521)
+# Generated 2026-11-29
+# Base: seleron/vitabrowser (patch stack through 520)
+#
+# The hubbub binding made a Text node of every piece of text hubbub handed
+# it: hubbub emits text in pieces at each character reference (&amp;
+# &#x27;), CR/LF and input chunk, so "Tom &amp; Jerry" parsed as three
+# nodes. HTML's "insert a character" appends to the last child when that is
+# a Text node; Chromium has one node.
+#
+# React hydration walks the DOM's text nodes one for one against its own:
+# bbc.com threw React error #418 46 times a load and rendered its page
+# again on the client (sim: main thread 3.06 -> 2.65 s and 4.56 -> 3.77 s,
+# local rebuilds ~140 -> ~30 ms a load).
+#
+# append_child: a Text node appended to the same parent right after the
+# Text node this parser appended last (still the last child, still holding
+# what the parser left in it -- a script that changed either ends the join)
+# is joined to it. The joined text is gathered in a growing buffer and
+# written to the node once (dom_characterdata_set_data, its DOM events
+# then) before every other tree callback, after each chunk, on pause,
+# insert and completion -- O(length) for a run of any number of pieces.
+#
+# Gate: JS-text-join / CSS-text-join-ref (references, CRLF, a comment
+# between, innerHTML, title, textarea, a script between, 5000 references
+# in one run, text across an inline element): 520 differs in 211 rows,
+# 521 in 0. The JS gate pages give the same log counts on 520 and 521.
+--- a/bindings/hubbub/parser.c
++++ b/bindings/hubbub/parser.c
+@@ -60,8 +60,133 @@
+ 	dom_script script;      /**< Script callback function */
+ 
+ 	void *mctx;		/**< Pointer to client data */
++
++	/* VitaBrowser patch 521: the Text node this parser appended last,
++	 * that the next parsed text appended to the same parent joins
++	 * (HTML "insert a character": the last child, if a Text node, takes
++	 * it). hubbub hands over text in pieces -- at every character
++	 * reference, CR/LF and input chunk -- and each piece became a node
++	 * of its own. The joined text is gathered in pt_buf and written to
++	 * the node once, before any other tree callback and at the end of
++	 * each chunk (pt_flush), so the whole run costs O(length). */
++	struct dom_node *pt_node;	/**< the Text node (ref) */
++	struct dom_node *pt_parent;	/**< its parent (ref) */
++	dom_string *pt_val;		/**< the value it holds (ref): a
++					 * script that changed it ends the
++					 * join */
++	char *pt_buf;			/**< its text with what joined it,
++					 * NULL until something joins */
++	size_t pt_len, pt_cap;
++	bool pt_dirty;			/**< pt_buf not yet in the node */
+ };
+ 
++static void pt_clear(struct dom_hubbub_parser *p)
++{
++	if (p->pt_node != NULL)
++		dom_node_unref(p->pt_node);
++	if (p->pt_parent != NULL)
++		dom_node_unref(p->pt_parent);
++	if (p->pt_val != NULL)
++		dom_string_unref(p->pt_val);
++	free(p->pt_buf);
++	p->pt_node = NULL;
++	p->pt_parent = NULL;
++	p->pt_val = NULL;
++	p->pt_buf = NULL;
++	p->pt_len = p->pt_cap = 0;
++	p->pt_dirty = false;
++}
++
++/* Patch 521: the joined text into the node (its own DOM events fire then,
++ * as for any text change) */
++static void pt_flush(struct dom_hubbub_parser *p)
++{
++	dom_string *str = NULL, *now = NULL;
++
++	if (!p->pt_dirty || p->pt_node == NULL)
++		return;
++	p->pt_dirty = false;
++	if (dom_string_create((const uint8_t *) p->pt_buf, p->pt_len,
++			&str) != DOM_NO_ERR) {
++		pt_clear(p);
++		return;
++	}
++	if (dom_characterdata_set_data((struct dom_characterdata *)
++			p->pt_node, str) != DOM_NO_ERR ||
++	    dom_characterdata_get_data((struct dom_characterdata *)
++			p->pt_node, &now) != DOM_NO_ERR) {
++		dom_string_unref(str);
++		pt_clear(p);
++		return;
++	}
++	dom_string_unref(str);
++	if (p->pt_val != NULL)
++		dom_string_unref(p->pt_val);
++	p->pt_val = now;
++}
++
++/* Patch 521: `child` (a new Text node) joins the pending one under
++ * `parent`, if that is still parent's last child holding what this parser
++ * left in it. true: joined (*result = the pending node, ref'd). */
++static bool pt_join(struct dom_hubbub_parser *p, struct dom_node *parent,
++		struct dom_node *child, void **result)
++{
++	struct dom_node *last = NULL;
++	dom_string *cur = NULL, *add = NULL;
++	bool ok = false;
++	size_t alen, need;
++
++	if (p->pt_node == NULL || parent != p->pt_parent)
++		return false;
++	if (dom_node_get_last_child(parent, &last) != DOM_NO_ERR)
++		return false;
++	if (last != NULL)
++		dom_node_unref(last);
++	if (last != p->pt_node)
++		return false;
++	if (dom_characterdata_get_data((struct dom_characterdata *)
++			p->pt_node, &cur) != DOM_NO_ERR)
++		return false;
++	if (cur != NULL)
++		dom_string_unref(cur);
++	if (cur != p->pt_val)
++		return false;
++	if (dom_characterdata_get_data((struct dom_characterdata *) child,
++			&add) != DOM_NO_ERR)
++		return false;
++	alen = add != NULL ? dom_string_byte_length(add) : 0;
++	if (p->pt_buf == NULL) {
++		size_t vlen = p->pt_val != NULL ?
++				dom_string_byte_length(p->pt_val) : 0;
++		p->pt_cap = vlen + alen + 64;
++		p->pt_buf = malloc(p->pt_cap);
++		if (p->pt_buf == NULL)
++			goto out;
++		if (vlen > 0)
++			memcpy(p->pt_buf, dom_string_data(p->pt_val), vlen);
++		p->pt_len = vlen;
++	}
++	need = p->pt_len + alen;
++	if (need > p->pt_cap) {
++		size_t cap = p->pt_cap * 2 > need ? p->pt_cap * 2 : need;
++		char *nb = realloc(p->pt_buf, cap);
++		if (nb == NULL)
++			goto out;
++		p->pt_buf = nb;
++		p->pt_cap = cap;
++	}
++	if (alen > 0)
++		memcpy(p->pt_buf + p->pt_len, dom_string_data(add), alen);
++	p->pt_len = need;
++	p->pt_dirty = true;
++	*result = dom_node_ref(p->pt_node);
++	ok = true;
++out:
++	if (add != NULL)
++		dom_string_unref(add);
++	return ok;
++}
++
+ /* Forward declaration to break reference loop */
+ static hubbub_error add_attributes(void *parser, void *node,
+ 		const hubbub_attribute *attributes, uint32_t n_attributes);
+@@ -74,6 +199,7 @@
+ static hubbub_error create_comment(void *parser, const hubbub_string *data,
+ 		void **result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 	dom_string *str;
+@@ -124,6 +250,7 @@
+ static hubbub_error create_doctype(void *parser, const hubbub_doctype *doctype,
+ 		void **result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 	char *qname, *public_id = NULL, *system_id = NULL;
+@@ -194,6 +321,7 @@
+ static hubbub_error create_element(void *parser, const hubbub_tag *tag,
+ 		void **result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 	dom_string *name;
+@@ -350,6 +478,16 @@
+ {
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
++	dom_node_type type = DOM_ELEMENT_NODE;
++
++	/* patch 521: text joins the Text node before it */
++	(void) dom_node_get_node_type((struct dom_node *) child, &type);
++	if (type == DOM_TEXT_NODE && pt_join(dom_parser,
++			(struct dom_node *) parent, (struct dom_node *) child,
++			result))
++		return HUBBUB_OK;
++	pt_flush(dom_parser);
++	pt_clear(dom_parser);
+ 
+ 	err = dom_node_append_child((struct dom_node *) parent,
+ 				    (struct dom_node *) child,
+@@ -360,6 +498,12 @@
+ 				child, parent);
+ 		return HUBBUB_UNKNOWN;
+ 	}
++	if (type == DOM_TEXT_NODE && *result == child &&
++	    dom_characterdata_get_data((struct dom_characterdata *) child,
++			&dom_parser->pt_val) == DOM_NO_ERR) {
++		dom_parser->pt_node = dom_node_ref((struct dom_node *) child);
++		dom_parser->pt_parent = dom_node_ref((struct dom_node *) parent);
++	}
+ 
+ 	return HUBBUB_OK;
+ }
+@@ -367,6 +511,7 @@
+ static hubbub_error insert_before(void *parser, void *parent, void *child,
+ 		void *ref_child, void **result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 
+@@ -387,6 +532,7 @@
+ static hubbub_error remove_child(void *parser, void *parent, void *child,
+ 		void **result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 
+@@ -405,6 +551,7 @@
+ static hubbub_error clone_node(void *parser, void *node, bool deep,
+ 		void **result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 
+@@ -422,6 +569,7 @@
+ static hubbub_error reparent_children(void *parser, void *node,
+ 		void *new_parent)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 	struct dom_node *child, *result;
+@@ -466,6 +614,7 @@
+ static hubbub_error get_parent(void *parser, void *node, bool element_only,
+ 		void **result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 	struct dom_node *parent;
+@@ -506,6 +655,7 @@
+ 
+ static hubbub_error has_children(void *parser, void *node, bool *result)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 
+@@ -520,6 +670,7 @@
+ 
+ static hubbub_error form_associate(void *parser, void *form, void *node)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_html_form_element *form_ele = form;
+ 	dom_node_internal *ele = node;
+@@ -571,6 +722,7 @@
+ static hubbub_error add_attributes(void *parser, void *node,
+ 		const hubbub_attribute *attributes, uint32_t n_attributes)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 	uint32_t i;
+@@ -629,6 +781,7 @@
+ 
+ static hubbub_error set_quirks_mode(void *parser, hubbub_quirks_mode mode)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 
+ 	/* A fragment parse (innerHTML) starts in the "initial" insertion
+@@ -661,6 +814,7 @@
+ 
+ static hubbub_error change_encoding(void *parser, const char *charset)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	hubbub_charset_source source;
+ 	const char *name;
+@@ -698,6 +852,7 @@
+ 
+ static hubbub_error complete_script(void *parser, void *script)
+ {
++	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_hubbub_error err;
+ 
+@@ -804,6 +959,11 @@
+ 
+ 	binding->complete = false;
+ 	binding->fragment = false;
++	binding->pt_node = binding->pt_parent = NULL;	/* patch 521 */
++	binding->pt_val = NULL;
++	binding->pt_buf = NULL;
++	binding->pt_len = binding->pt_cap = 0;
++	binding->pt_dirty = false;
+ 
+ 	if (params->msg == NULL) {
+ 		binding->msg = dom_hubbub_parser_default_msg;
+@@ -936,6 +1096,11 @@
+ 
+ 	binding->complete = false;
+ 	binding->fragment = true;
++	binding->pt_node = binding->pt_parent = NULL;	/* patch 521 */
++	binding->pt_val = NULL;
++	binding->pt_buf = NULL;
++	binding->pt_len = binding->pt_cap = 0;
++	binding->pt_dirty = false;
+ 
+ 	if (params->msg == NULL) {
+ 		binding->msg = dom_hubbub_parser_default_msg;
+@@ -1006,6 +1171,7 @@
+ 			       size_t length)
+ {
+ 	hubbub_parser_insert_chunk(parser->parser, data, length);
++	pt_flush(parser);	/* patch 521 */
+ 
+ 	return DOM_HUBBUB_OK;
+ }
+@@ -1018,6 +1184,8 @@
+  */
+ void dom_hubbub_parser_destroy(dom_hubbub_parser *parser)
+ {
++	pt_flush(parser);	/* patch 521 */
++	pt_clear(parser);
+ 	hubbub_parser_destroy(parser->parser);
+ 	parser->parser = NULL;
+ 
+@@ -1044,6 +1212,7 @@
+ 	hubbub_error err;
+ 
+ 	err = hubbub_parser_parse_chunk(parser->parser, data, len);
++	pt_flush(parser);	/* patch 521: the DOM whole between chunks */
+ 	if (err != HUBBUB_OK)
+ 		return DOM_HUBBUB_HUBBUB_ERR | err;
+ 
+@@ -1063,6 +1232,8 @@
+ 	hubbub_error err;
+ 
+ 	err = hubbub_parser_completed(parser->parser);
++	pt_flush(parser);	/* patch 521 */
++	pt_clear(parser);
+ 	if (err != HUBBUB_OK) {
+ 		parser->msg(DOM_MSG_ERROR, parser->mctx,
+ 				"hubbub_parser_completed failed: %d", err);
+@@ -1104,7 +1275,9 @@
+ 	hubbub_parser_optparams params;
+ 
+ 	params.pause_parse = pause;
++	pt_flush(parser);	/* patch 521 */
+ 	err = hubbub_parser_setopt(parser->parser, HUBBUB_PARSER_PAUSE, &params);
++	pt_flush(parser);
+ 	if (err != HUBBUB_OK)
+ 		return DOM_HUBBUB_HUBBUB_ERR | err;
+ 
