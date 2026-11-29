@@ -21700,3 +21700,61 @@ was all 0 on both arms. Re-run with the network back (0 fetch errors):
 - No load crashed, asserted or failed to load.
 
 No sudo.
+
+## Unit 528 parked (2026-11-29): instanceof without the Symbol.hasInstance lookup -- microbench gain, no page gain
+
+From 494's "Next levers" list.
+
+**How it works today.** `a instanceof F` (`JS_IsInstanceOf`) does
+`JS_GetProperty(F, @@hasInstance)` along F's chain every time. For an
+ordinary function that finds the realm's Function.prototype
+[Symbol.hasInstance] (non-writable, non-configurable) and calls it as a
+native function (`js_call_c_function` -> `js_function_hasInstance`), which
+answers OrdinaryHasInstance.
+
+**Experiment** (`patches/quickjs/12-quickjs-instanceof-fast-path`, parked):
+1. **The flag, as 494's `isConcatSpreadable`.** The runtime counts every
+   [Symbol.hasInstance] added to a shape (`add_shape_property`,
+   `JS_NewObjectFrom`) and every realm's built-in. Equal counts and F a
+   function with no proxy on its chain: OrdinaryHasInstance directly. It
+   walks the chain rather than fixing it, so class hierarchies take it
+   too.
+2. Otherwise, a found built-in is answered without the native call.
+
+**Correctness.** A page of 14 cases, with Chromium's answers: functions,
+classes, bound functions, a proxy function and its get trap, a function
+under a proxy, non-callables, a null-prototype function, an arrow, and a
+[Symbol.hasInstance] defined later (class static, defineProperty,
+Object.prototype). **527 and 528 both 0 rows.**
+
+**But (1) never runs in the browser.** Our own polyfill defines
+[Symbol.hasInstance] on Image and on the element interface constructors
+(`vita_polyfill.js` lines ~2840, 7223-7251), so the flag is dirty in every
+realm. Only (2) is active.
+
+**Measured** (sim):
+
+| | 527 | 528 |
+|---|---|---|
+| 900k plain instanceof | 60-62 ms | **46-47 ms (-23%)** |
+| 200k DOM instanceof (HTMLElement, Node) | 14 ms | 11-12 ms |
+
+`JS_IsInstanceOf` on real pages:
+- bbc: 13 ms of a 3.72 s load (0.35%), of which the native call that (2)
+  removes is ~6 ms;
+- claude.ai: 6.7 ms of 7.92 s (0.08%).
+
+The page gain is a few ms at best, below load-to-load noise. **Parked** as
+517 was: not gated or committed. The patch and its test pair are in
+`~/vitabrowser-work/parked-528`. QuickJS is re-imported without it and the
+sim is rebuilt at 527; the Vita QuickJS was not rebuilt, so run 45 (527) is
+unchanged.
+
+If it is taken up again, (1) needs the polyfill's [Symbol.hasInstance]
+constructors left out of the count, for example a per-shape flag in place
+of the runtime count.
+
+`tools/regen-patches.py` does not exist; patches are cut by hand as
+before.
+
+No sudo.
