@@ -21424,3 +21424,48 @@ MutationObserver page.
 - No load crashed, asserted or failed to load.
 
 No sudo.
+
+## Patch 525 (2026-11-29): the document's own child list
+
+**Problem** (the open item from 524, wider than a missing record). The
+document object is not an element wrapper. Its Node members were
+element-native methods lifted onto `Node.prototype`, which find no node for
+it and did nothing. Probed in the sim, against Chromium:
+
+| | 524 | Chromium |
+|---|---|---|
+| `document.childNodes.length` | 0 | 2 |
+| `firstChild` / `lastChild` | null / null | doctype / HTML |
+| `doctype` | null | html |
+| `hasChildNodes()` | false | true |
+| `appendChild(comment)` | no-op, returns something else, no record | inserted, returned, record |
+
+**Fix.**
+- **`__msDocTree`** (native, new):
+  - lists the document's children; the doctype, which has no wrapper,
+    comes as a marker;
+  - inserts, removes or replaces a comment through libdom, queueing the
+    childList record on the document (one record for a replace, as
+    Chromium).
+- **The polyfill** defines `childNodes`, `firstChild`, `lastChild`,
+  `doctype`, `hasChildNodes`, `appendChild`, `insertBefore`, `removeChild`
+  and `replaceChild` on the document, on that helper.
+  - The doctype is one cached DocumentType-shaped object (name, ids,
+    parent, siblings). `qjs_wrap_any_node` returns it for the document's
+    doctype node, so sibling walks reach it.
+- **Refusals throw as in Chromium**: text, a second element or a second
+  doctype give HierarchyRequestError; a non-child gives NotFoundError.
+  Elements at the document level still go the old way (rare).
+
+**Gate.**
+- New `JS-doc-tree` / `CSS-doc-tree-ref`, with **Chromium's answers**
+  written in: **524 differs in 175 rows; 525 in 0**.
+- The JS gate pages give the same log counts and console errors on 524
+  and 525.
+- `restage-full.sh`: **604 applied plus the 2 known collisions**.
+- **gate525 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Not yet run on 525:** ASan, census.
+
+No sudo.

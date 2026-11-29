@@ -1,0 +1,474 @@
+# netsurf: the document's own child list (patch 525)
+# Generated 2026-11-29
+# Base: seleron/vitabrowser (patch stack through 524)
+#
+# The document object is not an element wrapper, and its Node members were
+# element-native methods lifted onto Node.prototype: they find no node for
+# it (qjs_get_node) and did nothing. document.childNodes was empty,
+# firstChild / lastChild / doctype null, hasChildNodes() false;
+# appendChild / insertBefore / removeChild / replaceChild of a comment were
+# no-ops that queued no MutationObserver record (found under patch 524).
+#
+# - __msDocTree (native, new): the document's children (the doctype as a
+#   marker -- it has no wrapper); insert / remove / replace a comment
+#   through libdom, queueing the childList record on the document (one
+#   record for a replace, as Chromium).
+# - The polyfill defines childNodes, firstChild, lastChild, doctype,
+#   hasChildNodes and the four methods on the document on it. The doctype
+#   is one cached DocumentType-shaped object (name, publicId, systemId,
+#   parentNode, siblings); qjs_wrap_any_node returns it for the document's
+#   doctype node, so a comment's nextSibling reaches it.
+# - What the DOM refuses at the document throws as in Chromium: text, a
+#   second element, a second doctype (HierarchyRequestError); removing or
+#   replacing a non-child (NotFoundError). Elements still go the old way.
+#
+# Gate: JS-doc-tree / CSS-doc-tree-ref, Chromium's answers written in:
+# 524 differs in 175 rows, 525 in 0. The JS gate pages give the same log
+# counts (and console errors) on 524 and 525.
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7933,6 +7933,207 @@
+ 	return out;
+ }
+ 
++/* VitaBrowser patch 525: __msDocTree(op, child, ref) -- the document's own
++ * child list. The document object is not an element wrapper, so the
++ * Node methods lifted onto it found no node (qjs_get_node) and did
++ * nothing: document.childNodes was empty, firstChild / lastChild null,
++ * appendChild / insertBefore / removeChild of a comment no-ops (and queued
++ * no MutationObserver record). The polyfill builds those members on this:
++ *   op 0: the children, as wrappers; the doctype (which has no wrapper) as
++ *         { __msDoctype: 1, name, publicId, systemId };
++ *   op 1: insert comment `child` before `ref` (a child; null: append;
++ *         the string 'doctype': the doctype node), a childList record;
++ *   op 2: remove comment `child` (a child of the document), a record;
++ *   op 3: replace comment `ref` (a child) by comment `child`, one record.
++ * Only comments move here; the polyfill throws for what the DOM refuses. */
++static dom_node *qjs_doc_doctype(dom_node *doc)
++{
++	dom_node *c = NULL, *next;
++	if (dom_node_get_first_child(doc, &c) != DOM_NO_ERR)
++		return NULL;
++	while (c != NULL) {
++		dom_node_type t = 0;
++		if (dom_node_get_node_type(c, &t) == DOM_NO_ERR &&
++		    t == DOM_DOCUMENT_TYPE_NODE)
++			return c;	/* ref'd */
++		next = NULL;
++		dom_node_get_next_sibling(c, &next);
++		dom_node_unref(c);
++		c = next;
++	}
++	return NULL;
++}
++
++static JSValue qjs_doc_str(JSContext *ctx, dom_string *s)
++{
++	JSValue v = s != NULL ? JS_NewStringLen(ctx, dom_string_data(s),
++			dom_string_byte_length(s)) : JS_NewString(ctx, "");
++	if (s != NULL)
++		dom_string_unref(s);
++	return v;
++}
++
++static void qjs_doc_record(JSContext *ctx, dom_node *doc, dom_node *added,
++		dom_node *removed)
++{
++	dom_node **a = NULL, **r = NULL;
++	if (!qjs_mo_watching(ctx))
++		return;
++	if (added != NULL && (a = malloc(sizeof(*a))) != NULL) {
++		macsurf_dom_node_ref(added);
++		a[0] = added;
++	}
++	if (removed != NULL && (r = malloc(sizeof(*r))) != NULL) {
++		macsurf_dom_node_ref(removed);
++		r[0] = removed;
++	}
++	qjs_mo_push(ctx, QJS_MO_CHILD, doc, a, a != NULL ? 1 : 0,
++			r, r != NULL ? 1 : 0, NULL, NULL);
++}
++
++static JSValue qjs_ms_doc_tree(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	dom_node *doc = (dom_node *) qjs_document_for_ctx(ctx);
++	int32_t op = 0;
++	(void)this_val;
++
++	if (doc == NULL || argc < 1 || JS_ToInt32(ctx, &op, argv[0]) != 0)
++		return JS_UNDEFINED;
++	if (op == 0) {
++		JSValue arr = JS_NewArray(ctx);
++		dom_node *c = NULL, *next;
++		uint32_t n = 0;
++		if (JS_IsException(arr))
++			return arr;
++		if (dom_node_get_first_child(doc, &c) != DOM_NO_ERR)
++			return arr;
++		while (c != NULL) {
++			dom_node_type t = 0;
++			JSValue v = JS_UNDEFINED;
++			dom_node_get_node_type(c, &t);
++			if (t == DOM_DOCUMENT_TYPE_NODE) {
++				dom_string *nm = NULL, *pu = NULL, *sy = NULL;
++				dom_document_type_get_name((dom_document_type *) c, &nm);
++				dom_document_type_get_public_id((dom_document_type *) c, &pu);
++				dom_document_type_get_system_id((dom_document_type *) c, &sy);
++				v = JS_NewObject(ctx);
++				JS_SetPropertyStr(ctx, v, "__msDoctype", JS_NewInt32(ctx, 1));
++				JS_SetPropertyStr(ctx, v, "name", qjs_doc_str(ctx, nm));
++				JS_SetPropertyStr(ctx, v, "publicId", qjs_doc_str(ctx, pu));
++				JS_SetPropertyStr(ctx, v, "systemId", qjs_doc_str(ctx, sy));
++			} else if (t == DOM_ELEMENT_NODE || t == DOM_COMMENT_NODE) {
++				macsurf_dom_node_ref(c);	/* adopted by the wrap */
++				v = qjs_wrap_any_node(ctx, c);
++			}
++			if (!JS_IsUndefined(v) && !JS_IsNull(v) && !JS_IsException(v))
++				JS_SetPropertyUint32(ctx, arr, n++, v);
++			else if (JS_IsException(v))
++				JS_FreeValue(ctx, JS_GetException(ctx));
++			next = NULL;
++			dom_node_get_next_sibling(c, &next);
++			dom_node_unref(c);
++			c = next;
++		}
++		return arr;
++	}
++	if (argc < 2)
++		return JS_UNDEFINED;
++	{
++		dom_node *child = qjs_get_node(argv[1]), *parent = NULL, *res = NULL;
++		dom_node_type t = 0;
++		if (child == NULL ||
++		    dom_node_get_node_type(child, &t) != DOM_NO_ERR ||
++		    t != DOM_COMMENT_NODE)
++			return JS_UNDEFINED;
++		if (op == 1) {
++			dom_node *ref = NULL;
++			bool own_ref = false;
++			if (argc > 2 && JS_IsString(argv[2])) {
++				ref = qjs_doc_doctype(doc);
++				own_ref = ref != NULL;
++			} else if (argc > 2 && !JS_IsNull(argv[2]) &&
++				   !JS_IsUndefined(argv[2])) {
++				ref = qjs_get_node(argv[2]);
++				if (ref == NULL)
++					return JS_UNDEFINED;
++			}
++			/* a node elsewhere leaves its parent first (its own
++			 * record, as the DOM's "remove" step) */
++			if (dom_node_get_parent_node(child, &parent) == DOM_NO_ERR &&
++			    parent != NULL) {
++				dom_node *gone = NULL;
++				if (dom_node_remove_child(parent, child, &gone) ==
++						DOM_NO_ERR && gone != NULL) {
++					if (parent == doc)
++						qjs_doc_record(ctx, doc, NULL, child);
++					dom_node_unref(gone);
++				}
++				dom_node_unref(parent);
++			}
++			if (dom_node_insert_before(doc, child, ref, &res) !=
++					DOM_NO_ERR || res == NULL) {
++				if (own_ref) dom_node_unref(ref);
++				return JS_UNDEFINED;
++			}
++			dom_node_unref(res);
++			if (own_ref) dom_node_unref(ref);
++			qjs_doc_record(ctx, doc, child, NULL);
++			return JS_DupValue(ctx, argv[1]);
++		}
++		if (op == 3) {	/* replace comment argv[2] by `child`: one record */
++			dom_node *oldc = argc > 2 ? qjs_get_node(argv[2]) : NULL, *op_ = NULL;
++			dom_node_type ot = 0;
++			if (oldc == NULL || dom_node_get_node_type(oldc, &ot) != DOM_NO_ERR ||
++			    ot != DOM_COMMENT_NODE ||
++			    dom_node_get_parent_node(oldc, &op_) != DOM_NO_ERR ||
++			    op_ == NULL)
++				return JS_UNDEFINED;
++			dom_node_unref(op_);
++			if (op_ != doc)
++				return JS_UNDEFINED;
++			if (oldc == child)
++				return JS_DupValue(ctx, argv[2]);
++			if (dom_node_get_parent_node(child, &parent) == DOM_NO_ERR &&
++			    parent != NULL) {
++				dom_node *gone = NULL;
++				if (dom_node_remove_child(parent, child, &gone) ==
++						DOM_NO_ERR && gone != NULL) {
++					if (parent == doc)
++						qjs_doc_record(ctx, doc, NULL, child);
++					dom_node_unref(gone);
++				}
++				dom_node_unref(parent);
++			}
++			if (dom_node_insert_before(doc, child, oldc, &res) !=
++					DOM_NO_ERR || res == NULL)
++				return JS_UNDEFINED;
++			dom_node_unref(res);
++			res = NULL;
++			if (dom_node_remove_child(doc, oldc, &res) == DOM_NO_ERR &&
++			    res != NULL)
++				dom_node_unref(res);
++			qjs_doc_record(ctx, doc, child, oldc);
++			return JS_DupValue(ctx, argv[2]);
++		}
++		if (op == 2) {
++			if (dom_node_get_parent_node(child, &parent) != DOM_NO_ERR ||
++			    parent == NULL)
++				return JS_UNDEFINED;
++			dom_node_unref(parent);
++			if (parent != doc)
++				return JS_UNDEFINED;
++			if (dom_node_remove_child(doc, child, &res) != DOM_NO_ERR ||
++			    res == NULL)
++				return JS_UNDEFINED;
++			dom_node_unref(res);
++			qjs_doc_record(ctx, doc, NULL, child);
++			return JS_DupValue(ctx, argv[1]);
++		}
++	}
++	return JS_UNDEFINED;
++}
++
+ /* patch 524: __msMutClock() -- the number of the last record queued */
+ static JSValue qjs_ms_mut_clock(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv)
+@@ -13048,6 +13249,30 @@
+ 		macsurf_dom_node_unref(node);
+ 		return result;
+ 	}
++	case 10: {	/* patch 525: the document's doctype -- the polyfill's
++			 * one DocumentType object (document.doctype) */
++		dom_node *parent = NULL;
++		JSValue global, docobj, result = JS_NULL;
++		dom_document *document = qjs_document_for_ctx(ctx);
++		if (document != NULL &&
++		    dom_node_get_parent_node(node, &parent) == DOM_NO_ERR &&
++		    parent != NULL) {
++			if (parent == (dom_node *) document) {
++				global = JS_GetGlobalObject(ctx);
++				docobj = JS_GetPropertyStr(ctx, global, "document");
++				result = JS_GetPropertyStr(ctx, docobj, "doctype");
++				JS_FreeValue(ctx, docobj);
++				JS_FreeValue(ctx, global);
++				if (JS_IsException(result)) {
++					JS_FreeValue(ctx, JS_GetException(ctx));
++					result = JS_NULL;
++				}
++			}
++			dom_node_unref(parent);
++		}
++		macsurf_dom_node_unref(node);
++		return result;
++	}
+ 	case 1:		/* element */
+ 		return qjs_wrap_element_full(ctx, (dom_element *) node);
+ 	case 3:		/* text */
+@@ -16387,6 +16612,7 @@
+ 	qjs_set_func(ctx, global, "__msMutWatch", qjs_ms_mut_watch, 0);
+ 	qjs_set_func(ctx, global, "__msMutHits", qjs_ms_mut_hits, 2); /* patch 524 */
+ 	qjs_set_func(ctx, global, "__msMutClock", qjs_ms_mut_clock, 0);
++	qjs_set_func(ctx, global, "__msDocTree", qjs_ms_doc_tree, 3); /* patch 525 */
+ 	qjs_set_func(ctx, global, "__msScript",  qjs_ms_current_script, 0); /* fixes1312 */
+ 	qjs_set_func(ctx, global, "__msRafFired", qjs_raf_fired, 0); /* fixes1236 */
+ 	/* localStorage persistence backend, consumed by the _Storage shim
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6500,6 +6500,96 @@
+ 		dacc('lastElementChild', function () { var k = dkids(); return k.length ? k[k.length - 1] : null; });
+ 		dacc('childElementCount', function () { return dkids().length; });
+ 	})();
++	/* VitaBrowser patch 525: the document's own child list. Its Node
++	 * methods were element-native ones that find no node for the
++	 * document object: childNodes was empty, firstChild / lastChild null,
++	 * doctype null, and appendChild / insertBefore / removeChild of a
++	 * comment did nothing (no MutationObserver record either). They run on
++	 * __msDocTree now; the doctype, which has no wrapper, is one cached
++	 * DocumentType-shaped object. What the DOM refuses at the document
++	 * (text, a second element or doctype) throws HierarchyRequestError, as
++	 * in Chromium. */
++	(function () {
++		var T = globalThis.__msDocTree, dt = null;
++		if (typeof T !== 'function') return;
++		function err(name, msg) {
++			try { return new globalThis.DOMException(msg, name); } catch (e) { var x = new Error(msg); x.name = name; return x; }
++		}
++		function doctypeOf(o) {
++			if (!dt) {
++				var proto = globalThis.DocumentType && globalThis.DocumentType.prototype;
++				dt = proto ? Object.create(proto) : {};
++				Object.defineProperty(dt, 'nodeType', { value: 10, configurable: true });
++				Object.defineProperty(dt, 'ownerDocument', { value: d, configurable: true });
++				Object.defineProperty(dt, 'parentNode', { get: function () { return kids().indexOf(dt) >= 0 ? d : null; }, configurable: true });
++				Object.defineProperty(dt, 'textContent', { value: null, configurable: true });
++				Object.defineProperty(dt, 'nextSibling', { get: function () { var a = kids(), i = a.indexOf(dt); return i >= 0 && i + 1 < a.length ? a[i + 1] : null; }, configurable: true });
++				Object.defineProperty(dt, 'previousSibling', { get: function () { var a = kids(), i = a.indexOf(dt); return i > 0 ? a[i - 1] : null; }, configurable: true });
++			}
++			Object.defineProperty(dt, 'name', { value: o.name, configurable: true });
++			Object.defineProperty(dt, 'nodeName', { value: o.name, configurable: true });
++			Object.defineProperty(dt, 'publicId', { value: o.publicId, configurable: true });
++			Object.defineProperty(dt, 'systemId', { value: o.systemId, configurable: true });
++			return dt;
++		}
++		function kids() {
++			var a = T(0) || [], i;
++			for (i = 0; i < a.length; i++) if (a[i] && a[i].__msDoctype) a[i] = doctypeOf(a[i]);
++			return a;
++		}
++		function list() {
++			var a = kids();
++			a.item = function (i) { return this[i] || null; };
++			return a;
++		}
++		function def(n, desc) {
++			desc.configurable = true;
++			try { Object.defineProperty(d, n, desc); } catch (e) { /* */ }
++		}
++		var orig = {};
++		['appendChild', 'insertBefore', 'removeChild', 'replaceChild'].forEach(function (n) { orig[n] = d[n]; });
++		function refuse(c) {
++			var t = c && c.nodeType;
++			if (t === 3) throw err('HierarchyRequestError', "Failed to execute on 'Document': Nodes of type '#text' may not be inserted inside nodes of type '#document'.");
++			if (t === 1 && d.documentElement) throw err('HierarchyRequestError', "Failed to execute on 'Document': Only one element on document allowed.");
++			if (t === 10) throw err('HierarchyRequestError', "Failed to execute on 'Document': Only one doctype on document allowed.");
++		}
++		def('childNodes', { get: list });
++		def('firstChild', { get: function () { var a = kids(); return a.length ? a[0] : null; } });
++		def('lastChild', { get: function () { var a = kids(); return a.length ? a[a.length - 1] : null; } });
++		def('doctype', { get: function () { var a = kids(), i; for (i = 0; i < a.length; i++) if (a[i] === dt && dt) return dt; return null; } });
++		def('hasChildNodes', { value: function () { return kids().length > 0; }, writable: true });
++		def('appendChild', { writable: true, value: function (c) {
++			if (c && c.nodeType === 8) { var r = T(1, c, null); if (r !== undefined) return r; }
++			refuse(c);
++			return orig.appendChild ? orig.appendChild.apply(this, arguments) : c;
++		} });
++		def('insertBefore', { writable: true, value: function (c, ref) {
++			if (c && c.nodeType === 8) {
++				var r = T(1, c, ref === undefined ? null : ref === dt && dt ? 'doctype' : ref);
++				if (r !== undefined) return r;
++				if (ref && kids().indexOf(ref) < 0) throw err('NotFoundError', "Failed to execute 'insertBefore' on 'Node': The node before which the new node is to be inserted is not a child of this node.");
++			}
++			refuse(c);
++			return orig.insertBefore ? orig.insertBefore.apply(this, arguments) : c;
++		} });
++		def('removeChild', { writable: true, value: function (c) {
++			if (c && c.nodeType === 8) {
++				var r = T(2, c);
++				if (r !== undefined) return r;
++				throw err('NotFoundError', "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.");
++			}
++			return orig.removeChild ? orig.removeChild.apply(this, arguments) : c;
++		} });
++		def('replaceChild', { writable: true, value: function (n, o) {
++			if (n && n.nodeType === 8 && o && o.nodeType === 8) {
++				var r = T(3, n, o);
++				if (r !== undefined) return r;
++				throw err('NotFoundError', "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.");
++			}
++			return orig.replaceChild ? orig.replaceChild.apply(this, arguments) : o;
++		} });
++	})();
+ })();
+ 
+ /* ---- addEventListener: listener objects, once, signal ------------------
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6501,6 +6501,96 @@
+ "\t\tdacc('lastElementChild', function () { var k = dkids(); return k.length ? k[k.length - 1] : null; });\n"
+ "\t\tdacc('childElementCount', function () { return dkids().length; });\n"
+ "\t})();\n"
++"\t/* VitaBrowser patch 525: the document's own child list. Its Node\n"
++"\t * methods were element-native ones that find no node for the\n"
++"\t * document object: childNodes was empty, firstChild / lastChild null,\n"
++"\t * doctype null, and appendChild / insertBefore / removeChild of a\n"
++"\t * comment did nothing (no MutationObserver record either). They run on\n"
++"\t * __msDocTree now; the doctype, which has no wrapper, is one cached\n"
++"\t * DocumentType-shaped object. What the DOM refuses at the document\n"
++"\t * (text, a second element or doctype) throws HierarchyRequestError, as\n"
++"\t * in Chromium. */\n"
++"\t(function () {\n"
++"\t\tvar T = globalThis.__msDocTree, dt = null;\n"
++"\t\tif (typeof T !== 'function') return;\n"
++"\t\tfunction err(name, msg) {\n"
++"\t\t\ttry { return new globalThis.DOMException(msg, name); } catch (e) { var x = new Error(msg); x.name = name; return x; }\n"
++"\t\t}\n"
++"\t\tfunction doctypeOf(o) {\n"
++"\t\t\tif (!dt) {\n"
++"\t\t\t\tvar proto = globalThis.DocumentType && globalThis.DocumentType.prototype;\n"
++"\t\t\t\tdt = proto ? Object.create(proto) : {};\n"
++"\t\t\t\tObject.defineProperty(dt, 'nodeType', { value: 10, configurable: true });\n"
++"\t\t\t\tObject.defineProperty(dt, 'ownerDocument', { value: d, configurable: true });\n"
++"\t\t\t\tObject.defineProperty(dt, 'parentNode', { get: function () { return kids().indexOf(dt) >= 0 ? d : null; }, configurable: true });\n"
++"\t\t\t\tObject.defineProperty(dt, 'textContent', { value: null, configurable: true });\n"
++"\t\t\t\tObject.defineProperty(dt, 'nextSibling', { get: function () { var a = kids(), i = a.indexOf(dt); return i >= 0 && i + 1 < a.length ? a[i + 1] : null; }, configurable: true });\n"
++"\t\t\t\tObject.defineProperty(dt, 'previousSibling', { get: function () { var a = kids(), i = a.indexOf(dt); return i > 0 ? a[i - 1] : null; }, configurable: true });\n"
++"\t\t\t}\n"
++"\t\t\tObject.defineProperty(dt, 'name', { value: o.name, configurable: true });\n"
++"\t\t\tObject.defineProperty(dt, 'nodeName', { value: o.name, configurable: true });\n"
++"\t\t\tObject.defineProperty(dt, 'publicId', { value: o.publicId, configurable: true });\n"
++"\t\t\tObject.defineProperty(dt, 'systemId', { value: o.systemId, configurable: true });\n"
++"\t\t\treturn dt;\n"
++"\t\t}\n"
++"\t\tfunction kids() {\n"
++"\t\t\tvar a = T(0) || [], i;\n"
++"\t\t\tfor (i = 0; i < a.length; i++) if (a[i] && a[i].__msDoctype) a[i] = doctypeOf(a[i]);\n"
++"\t\t\treturn a;\n"
++"\t\t}\n"
++"\t\tfunction list() {\n"
++"\t\t\tvar a = kids();\n"
++"\t\t\ta.item = function (i) { return this[i] || null; };\n"
++"\t\t\treturn a;\n"
++"\t\t}\n"
++"\t\tfunction def(n, desc) {\n"
++"\t\t\tdesc.configurable = true;\n"
++"\t\t\ttry { Object.defineProperty(d, n, desc); } catch (e) { /* */ }\n"
++"\t\t}\n"
++"\t\tvar orig = {};\n"
++"\t\t['appendChild', 'insertBefore', 'removeChild', 'replaceChild'].forEach(function (n) { orig[n] = d[n]; });\n"
++"\t\tfunction refuse(c) {\n"
++"\t\t\tvar t = c && c.nodeType;\n"
++"\t\t\tif (t === 3) throw err('HierarchyRequestError', \"Failed to execute on 'Document': Nodes of type '#text' may not be inserted inside nodes of type '#document'.\");\n"
++"\t\t\tif (t === 1 && d.documentElement) throw err('HierarchyRequestError', \"Failed to execute on 'Document': Only one element on document allowed.\");\n"
++"\t\t\tif (t === 10) throw err('HierarchyRequestError', \"Failed to execute on 'Document': Only one doctype on document allowed.\");\n"
++"\t\t}\n"
++"\t\tdef('childNodes', { get: list });\n"
++"\t\tdef('firstChild', { get: function () { var a = kids(); return a.length ? a[0] : null; } });\n"
++"\t\tdef('lastChild', { get: function () { var a = kids(); return a.length ? a[a.length - 1] : null; } });\n"
++"\t\tdef('doctype', { get: function () { var a = kids(), i; for (i = 0; i < a.length; i++) if (a[i] === dt && dt) return dt; return null; } });\n"
++"\t\tdef('hasChildNodes', { value: function () { return kids().length > 0; }, writable: true });\n"
++"\t\tdef('appendChild', { writable: true, value: function (c) {\n"
++"\t\t\tif (c && c.nodeType === 8) { var r = T(1, c, null); if (r !== undefined) return r; }\n"
++"\t\t\trefuse(c);\n"
++"\t\t\treturn orig.appendChild ? orig.appendChild.apply(this, arguments) : c;\n"
++"\t\t} });\n"
++"\t\tdef('insertBefore', { writable: true, value: function (c, ref) {\n"
++"\t\t\tif (c && c.nodeType === 8) {\n"
++"\t\t\t\tvar r = T(1, c, ref === undefined ? null : ref === dt && dt ? 'doctype' : ref);\n"
++"\t\t\t\tif (r !== undefined) return r;\n"
++"\t\t\t\tif (ref && kids().indexOf(ref) < 0) throw err('NotFoundError', \"Failed to execute 'insertBefore' on 'Node': The node before which the new node is to be inserted is not a child of this node.\");\n"
++"\t\t\t}\n"
++"\t\t\trefuse(c);\n"
++"\t\t\treturn orig.insertBefore ? orig.insertBefore.apply(this, arguments) : c;\n"
++"\t\t} });\n"
++"\t\tdef('removeChild', { writable: true, value: function (c) {\n"
++"\t\t\tif (c && c.nodeType === 8) {\n"
++"\t\t\t\tvar r = T(2, c);\n"
++"\t\t\t\tif (r !== undefined) return r;\n"
++"\t\t\t\tthrow err('NotFoundError', \"Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.\");\n"
++"\t\t\t}\n"
++"\t\t\treturn orig.removeChild ? orig.removeChild.apply(this, arguments) : c;\n"
++"\t\t} });\n"
++"\t\tdef('replaceChild', { writable: true, value: function (n, o) {\n"
++"\t\t\tif (n && n.nodeType === 8 && o && o.nodeType === 8) {\n"
++"\t\t\t\tvar r = T(3, n, o);\n"
++"\t\t\t\tif (r !== undefined) return r;\n"
++"\t\t\t\tthrow err('NotFoundError', \"Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.\");\n"
++"\t\t\t}\n"
++"\t\t\treturn orig.replaceChild ? orig.replaceChild.apply(this, arguments) : o;\n"
++"\t\t} });\n"
++"\t})();\n"
+ "})();\n"
+ "\n"
+ "/* ---- addEventListener: listener objects, once, signal ------------------\n"

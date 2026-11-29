@@ -374,6 +374,8 @@ JS-timer-burst file:///app0:/testpages/JS-timer-burst.html
 CSS-timer-burst-ref file:///app0:/testpages/CSS-timer-burst-ref.html
 JS-mutobs-match file:///app0:/testpages/JS-mutobs-match.html
 CSS-mutobs-match-ref file:///app0:/testpages/CSS-mutobs-match-ref.html
+JS-doc-tree file:///app0:/testpages/JS-doc-tree.html
+CSS-doc-tree-ref file:///app0:/testpages/CSS-doc-tree-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -2031,6 +2033,12 @@ echo "  JS-timer-burst: rows differing from the answers written in $tbr (0); tim
 mor=$(fl_rows JS-mutobs-match CSS-mutobs-match-ref)
 echo "  JS-mutobs-match: rows differing from Chromium's answers $mor (0)"
 [ "$mor" = 0 ] || fail "MutationObserver records matched as Chromium"
+# Patch 525: the document's own child list (childNodes, first/lastChild,
+# doctype, comment append / insert / remove / replace, the errors, the
+# MutationObserver records), row for row against Chromium's answers.
+dtr=$(fl_rows JS-doc-tree CSS-doc-tree-ref)
+echo "  JS-doc-tree: rows differing from Chromium's answers $dtr (0)"
+[ "$dtr" = 0 ] || fail "the document's child list as Chromium"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render
