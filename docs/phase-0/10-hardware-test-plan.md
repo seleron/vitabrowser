@@ -21486,3 +21486,17 @@ Run 45 is re-staged from **patch 525**. The 524 set is parked as
 6a02c7fccd07ca73b6f5ae60f3429c68ecb4be59f5df6eab5d0d4a50e3987e6e  VitaBrowser-ext.vpk
 c7dd3079a4ecf67917bbd29a18e2c32e0b7ebe8bc4d62bb04f14d92f693426ff  nsvita.elf
 ```
+
+## ASan + census for 525 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 496 page dumps; **ASan
+clean**. `__msDocTree` runs on `JS-doc-tree` (list, insert, replace,
+remove).
+
+**Census, 524 vs 525:** BATCHCAUSE total **10.0 -> 9.0** (noise).
+- oldreddit -0.7 and guardian -0.3; the rest are unchanged.
+- No census load threw the new `HierarchyRequestError` or `NotFoundError`
+  (0 / 0 on both arms).
+- No load crashed, asserted or failed to load.
+
+No sudo.
