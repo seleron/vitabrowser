@@ -20614,3 +20614,98 @@ f3d396e1bafa8fba15d73a993e3148e80e6fc3fd0b4c446b6e2310ec14458af0  VitaBrowser.vp
 
 **Device run unchanged:** autotest self-checks plus the short manual list
 from the run-45 entry.
+
+## ASan + census for 513 (2026-11-29)
+
+**ASan** (netsurf instrumented), `asan-autotest.sh main`:
+- rc 0, interaction 57/57, 480 page dumps;
+- **ASan clean**;
+- 513's paths ran: in place 23x, box-less 3x.
+
+**Census, 512 vs 513:** BATCHCAUSE total 9.3 -> 11.7.
+- The rise is claude +2.0 and guardian +1.0, both within their earlier
+  censuses' spread (claude 3.7-5.0, guardian 2.7-3.0).
+- "style in place: a sheet selects on [style] other than in a subject":
+  18.7 -> 5.0 a load.
+- No crashes.
+
+## Patch 514 parked (2026-11-29)
+
+**What it does.** `[style]` rules whose compound's tag, id or classes the
+changed element lacks no longer block 511's in-place restyle.
+- Gate pair `JS-style-tag` / `CSS-style-tag-ref`: rows 0. The 15 style
+  pages give the same counts as 513.
+
+**Why parked.** On wpblog 4 of 5 style changes became no-ops, yet
+local-rebuild time rose ~750 -> ~920 ms (2 loads each): later batches did
+more separate rebuilds and layouts.
+- Parked in `~/vitabrowser-work/parked-514/` (`html.c`, diff, pages,
+  README).
+- To be re-measured on top of 515.
+
+## Patch 515 (2026-11-29): one layout per batch of marks
+
+**The problem.** A batch (one pending slot: a mark and its extra marks,
+answered by `macos9_reconvert_try_local`) laid the page out once per
+answered mark. On wordpress.org/core a scratch build bracketing each
+batch found 10 batches (up to 74 marks) running 112 full layouts, 293 ms
+in the sim.
+
+**Fix.**
+- `html_rl_batch_begin` / `html_rl_batch_end` wrap
+  `macos9_reconvert_try_local`, on every exit.
+- Inside a batch, the local answers' full layouts go through
+  `html_rl_reformat`, which only marks one pending (9 call sites).
+- Once one is pending, later partial relayouts (`layout_relayout_block` at
+  4 sites, `layout_relayout_line`) take it instead of reading geometry
+  that is about to be replaced.
+- The batch's end lays the page out once, "one layout for the batch (N
+  more folded into it)". That includes a batch that declined, whose full
+  reconvert may only be queued.
+- The geometry flush runs through the same path, so a script's read after
+  its changes sees them laid out.
+
+**Measured** (sim, 513 -> 515):
+
+| site | full layouts a load | layout time | main thread |
+|---|---|---|---|
+| wordpress.org/core (2 loads) | 123-138 -> 24-25 | 364-372 -> 96-124 ms | 4.3 -> 3.35-3.7 s |
+| rte (1 load) | 149 -> 22 | 248 -> 28 ms | 3.55 -> 3.17 s |
+| guardian (1 load) | 32 -> 18 | 120 -> 100 ms | 3.92 -> 3.56 s |
+| youtube (1 load) | 158 -> 23 | -- | flat |
+| bbc (1 load) | 36 -> 13 | -- | flat |
+| claude (1 load) | 21 -> 7 | -- | flat |
+
+github is unchanged.
+
+**Checked.**
+- All 100 JS gate pages, count diff 513 vs 515: the only changes are
+  partial relayouts that became the folded layout. No check counts them.
+- ASan (netsurf instrumented): clean on JS-batch-layout, wpblog, rte and
+  guardian (21 folded batches).
+
+**Gate history.**
+- **gate515 failed** on `js-batch-burst-census`: JS-dom-stall's batches
+  are now cheap, and the cost guard had nothing to trip on.
+- `JS-dom-stall` now runs, after its results, one costly batch that
+  renders nothing new: a class on `#big` re-selects its 5,000 paragraphs,
+  then 20 paragraph classes, under rules restating the margin they have.
+  The guard trips (203 ms spent, 12 ms budget, 1 answered, 20 left) and
+  the page still passes 8/8.
+
+**Found, not changed.** The geometry flush settles once per JS execution
+(by design, a budget trade-off). A second read in the same task, after
+more changes, sees the layout of the first read. The gate page reads once
+per task.
+
+**Gate pages.** New `JS-batch-layout` / `CSS-batch-layout-ref`: three
+steps of several changes each, one reading `offsetHeight` after its
+changes (the reference has the heights written in). Rows 0; 3 batches
+folded.
+
+**Gate.**
+- `restage-full.sh`: **597 applied plus the 2 known collisions**.
+- **gate515b exit 0**: JS-batch-layout; JS-batch-burst census back at
+  guard=1; interaction 57/57 (both paces); no network page dropped.
+
+No sudo.

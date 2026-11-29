@@ -1,0 +1,261 @@
+# netsurf: one layout per batch of marks (patch 515)
+# Generated 2026-11-28
+# Base: seleron/vitabrowser (patch stack through 513)
+#
+# A batch -- one pending slot: a mark and its extra marks, answered by
+# macos9_reconvert_try_local -- laid the page out once per answered mark:
+# every local answer ended in content__reformat (a full layout) or a
+# partial relayout. make.wordpress.org/core: 10 batches of up to 74 marks
+# ran 112 full layouts (293 ms in the simulator) where 10 would do.
+#
+# html_rl_batch_begin / html_rl_batch_end now wrap
+# macos9_reconvert_try_local (every exit: answered, declined, guard,
+# sheet wait). Inside a batch the local answers' full layouts go through
+# html_rl_reformat, which only marks one pending; once one is pending the
+# later answers' partial relayouts (layout_relayout_block at four sites,
+# layout_relayout_line) are not tried -- they read the geometry the
+# pending layout replaces -- and take the pending full layout instead.
+# The batch's end lays the page out once ("one layout for the batch (N
+# more folded into it)"), also when a mark declined (the full reconvert it
+# takes may only be queued; the tree must not stay unlaid meanwhile).
+# Nothing reads geometry inside a batch: scripts do not run there, and
+# the geometry flush (qjs_geometry_flush -> macos9_reconvert_flush_now)
+# runs batches through the same begin / end, so a read after a script's
+# changes sees them laid out.
+#
+# wordpress.org/core (sim, 2 loads each): full layouts 123-138 -> 24-25 a
+# load, layout_document 364-372 -> 96-124 ms, main thread 4.3 -> 3.35-3.7 s.
+# Gate: JS-batch-layout / CSS-batch-layout-ref (three steps of several
+# changes, one reading offsetHeight; rows 0, layouts folded). All 100 JS
+# gate pages: the only log changes are partial relayouts that became the
+# folded full layout; no check counts them.
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -9699,6 +9699,65 @@
+ 	return v;
+ }
+ 
++/* Patch 515: one layout per batch. A batch (one pending slot: a mark and
++ * its extra marks, macos9_reconvert_try_local) used to lay the page out
++ * once per answered mark -- wordpress.org: 10 batches of up to 74 marks
++ * ran 112 full layouts (293 ms in the simulator) where 10 would do. While
++ * a batch is open (html_rl_batch_begin / _end, macos9_reconvert.c) a full
++ * layout a local answer asks for is only marked; once one is pending, the
++ * later answers' partial relayouts (layout_relayout_block / _line) are not
++ * tried either -- they read the geometry the pending layout replaces --
++ * and mark it too. The batch's end lays the page out once, whether every
++ * mark was answered or one declined (the full reconvert it then takes may
++ * be queued, and the tree must not stay unlaid meanwhile). Nothing reads
++ * geometry inside a batch: JS does not run there, and the geometry flush
++ * (qjs_geometry_flush) runs the batch through the same begin / end. */
++static int html_rl_batch_open;
++static bool html_rl_layout_pending;
++static unsigned int html_rl_layouts_folded;
++
++static void html_rl_reformat(html_content *c)
++{
++	if (html_rl_batch_open > 0) {
++		if (html_rl_layout_pending)
++			html_rl_layouts_folded++;
++		html_rl_layout_pending = true;
++		return;
++	}
++	content__reformat(&c->base, false, c->base.available_width,
++			c->base.available_height);
++}
++
++void html_rl_batch_begin(void);
++void html_rl_batch_begin(void)
++{
++	if (html_rl_batch_open++ == 0) {
++		html_rl_layout_pending = false;
++		html_rl_layouts_folded = 0;
++	}
++}
++
++void html_rl_batch_end(struct content *base_c);
++void html_rl_batch_end(struct content *base_c)
++{
++	if (html_rl_batch_open <= 0 || --html_rl_batch_open > 0)
++		return;
++	if (!html_rl_layout_pending)
++		return;
++	html_rl_layout_pending = false;
++	if (base_c != NULL && base_c->handler != NULL &&
++	    (base_c->status == CONTENT_STATUS_READY ||
++	     base_c->status == CONTENT_STATUS_DONE) && !base_c->locked &&
++	    ((html_content *) base_c)->layout != NULL) {
++		if (html_rl_layouts_folded > 0)
++			macsurf_debug_log_writef("LIFE rebuild local: one layout "
++				"for the batch (%u more folded into it)",
++				html_rl_layouts_folded);
++		content__reformat(base_c, false, base_c->available_width,
++				base_c->available_height);
++	}
++}
++
+ /* Patch 459: the root restyled in place -- the page laid out whole once
+  * the walk's answer is done */
+ static bool html_rl_root_relayout;
+@@ -9708,8 +9767,7 @@
+ 		return;
+ 	html_rl_root_relayout = false;
+ 	html_rl_invalidate(c->layout);
+-	content__reformat(&c->base, false, c->base.available_width,
+-			c->base.available_height);
++	html_rl_reformat(c);	/* patch 515 */
+ 	html__redraw_a_box(c, c->layout);
+ }
+ 
+@@ -10279,8 +10337,7 @@
+ 	hits_n++;
+ 	if (leaves > 0) {	/* patch 406: the leaves' new styles, laid out */
+ 		html_rl_invalidate(pbox);
+-		content__reformat(&c->base, false, c->base.available_width,
+-				c->base.available_height);
++		html_rl_reformat(c);	/* patch 515 */
+ 	}
+ 	macsurf_debug_log_writef("LIFE rebuild local: structural change: %u "
+ 		"matching sibling%s restyled alone in %ld us (%lu so far)%s%s",
+@@ -11062,7 +11119,8 @@
+ 			}
+ 		}
+ 		html_rl_invalidate(pbox);
+-		if (!full && layout_relayout_block(c, pbox, prev, NULL, nx,
++		if (!full && !html_rl_layout_pending &&	/* 515 */
++		    layout_relayout_block(c, pbox, prev, NULL, nx,
+ 				&rb, &delta)) {
+ 			total += delta;
+ 			local_n++;
+@@ -11295,7 +11353,8 @@
+ 			why = why != NULL ? why : "new block fetches objects";
+ 		}
+ 		html_rl_invalidate(nb);
+-		if (!full && layout_relayout_block(c, pbox, nb->prev, nb,
++		if (!full && !html_rl_layout_pending &&	/* 515 */
++		    layout_relayout_block(c, pbox, nb->prev, nb,
+ 				nb->next, NULL, &delta)) {
+ 			total += delta;
+ 			local_n++;
+@@ -11310,8 +11369,7 @@
+ 		macsurf_debug_log_writef("LIFE rebuild local: blocks rebuilt "
+ 			"(%u added, %u removed), full layout (%s)", nadd, nrem,
+ 			why != NULL ? why : "?");
+-		content__reformat(base_c, false, base_c->available_width,
+-				base_c->available_height);
++		html_rl_reformat(c);	/* patch 515 */
+ 		return html_rl_struct_hits_finish(c, pbox, shits, &nshits, t0);
+ 	}
+ 	layout = c->layout;
+@@ -14872,8 +14930,7 @@
+ 	macsurf_debug_log_writef("LIFE rebuild local: table restyled, full "
+ 		"layout (a cell's own class) in %ld us (%lu so far)",
+ 		(long)(macos9_micros() - t0), table_n);
+-	content__reformat(base_c, false, base_c->available_width,
+-			base_c->available_height);
++	html_rl_reformat(c);	/* patch 515 */
+ 	return 0;
+ #undef RL_TNO
+ }
+@@ -15136,8 +15193,7 @@
+ 			"box restyled, full layout (its own class or style) in "
+ 			"%ld us (%lu so far)", (long)(macos9_micros() - t0),
+ 			flex_n);
+-	content__reformat(base_c, false, base_c->available_width,
+-			base_c->available_height);
++	html_rl_reformat(c);	/* patch 515 */
+ 	return 0;
+ #undef RL_FNO
+ }
+@@ -15302,7 +15358,8 @@
+ 	 * moved to the new box; given up, left for the full reconvert */
+ 	html_rl_clear_backlinks(ob);
+ 	html_rl_invalidate(pbox);
+-	if (!full && layout_relayout_block(c, pbox, prev, NULL, nx, &rb,
++	if (!full && !html_rl_layout_pending &&	/* 515 */
++		    layout_relayout_block(c, pbox, prev, NULL, nx, &rb,
+ 			&delta)) {
+ 		total += delta;
+ 	} else if (!full) {
+@@ -15346,7 +15403,8 @@
+ 			why = why != NULL ? why : "restyled block fetches objects";
+ 		}
+ 		html_rl_invalidate(nb);
+-		if (!full && layout_relayout_block(c, pbox, nb->prev, nb,
++		if (!full && !html_rl_layout_pending &&	/* 515 */
++		    layout_relayout_block(c, pbox, nb->prev, nb,
+ 				nb->next, NULL, &delta)) {
+ 			total += delta;
+ 		} else if (!full) {
+@@ -15363,8 +15421,7 @@
+ 	if (full) {
+ 		macsurf_debug_log_writef("LIFE rebuild local: block restyled, "
+ 			"full layout (%s)", why != NULL ? why : "?");
+-		content__reformat(base_c, false, base_c->available_width,
+-				base_c->available_height);
++		html_rl_reformat(c);	/* patch 515 */
+ 		return 0;
+ 	}
+ 	layout = c->layout;
+@@ -16365,8 +16422,7 @@
+ 	macsurf_debug_log_writef("LIFE rebuild local: style attribute change, "
+ 		"the box restyled in place (%d children unchanged) in %ld us",
+ 		nch, (long)(macos9_micros() - t0));
+-	content__reformat(&c->base, false, c->base.available_width,
+-			c->base.available_height);
++	html_rl_reformat(c);	/* patch 515 */
+ 	return 0;
+ done_same:
+ 	css_select_results_destroy(ns);
+@@ -17485,13 +17541,13 @@
+ 		macsurf_debug_log_writef("LIFE rebuild local: rebuilt, full "
+ 			"layout (a table cell%s)",
+ 			cell_floats ? " with floats" : "");
+-		content__reformat(base_c, false, base_c->available_width,
+-				base_c->available_height);
++		html_rl_reformat(c);	/* patch 515 */
+ 		done_n++;
+ 		return 0;
+ 	}
+ 	if (new_ic != NULL && new_ic->next == NULL &&
+-	    new_ic->type == BOX_INLINE_CONTAINER) {
++	    new_ic->type == BOX_INLINE_CONTAINER &&
++	    !html_rl_layout_pending) {	/* patch 515 */
+ 		new_ic->x = old_x;
+ 		new_ic->y = old_y;
+ 		local = layout_relayout_line(c, new_ic, old_h, old_flags,
+@@ -17501,8 +17557,7 @@
+ 		macsurf_debug_log_writef("LIFE rebuild local: rebuilt, full "
+ 			"layout (%s)", new_ic == NULL ? "empty now" :
+ 			layout_relayout_why);
+-		content__reformat(base_c, false, base_c->available_width,
+-				base_c->available_height);
++		html_rl_reformat(c);	/* patch 515 */
+ 		done_n++;
+ 		return 0;
+ 	}
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1629,8 +1629,22 @@
+ 	return 0;
+ }
+ 
++/* Patch 515: the batch, laid out once at its end (html.c) */
++static int macos9_reconvert_try_local_batch(int i, struct content *c);
+ static int macos9_reconvert_try_local(int i, struct content *c)
+ {
++	extern void html_rl_batch_begin(void);
++	extern void html_rl_batch_end(struct content *base_c);
++	int r;
++
++	html_rl_batch_begin();
++	r = macos9_reconvert_try_local_batch(i, c);
++	html_rl_batch_end(c);
++	return r;
++}
++
++static int macos9_reconvert_try_local_batch(int i, struct content *c)
++{
+ 	int j;
+ 	int deferred = -1;
+ 	/* Patch 309 - cost guard (doc 20 stage 1): the budget is this

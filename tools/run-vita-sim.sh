@@ -362,6 +362,8 @@ JS-is-depth file:///app0:/testpages/JS-is-depth.html
 CSS-is-depth-ref file:///app0:/testpages/CSS-is-depth-ref.html
 JS-where-subject file:///app0:/testpages/JS-where-subject.html
 CSS-where-subject-ref file:///app0:/testpages/CSS-where-subject-ref.html
+JS-batch-layout file:///app0:/testpages/JS-batch-layout.html
+CSS-batch-layout-ref file:///app0:/testpages/CSS-batch-layout-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -1969,6 +1971,16 @@ wsn=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style attribute chan
 wsd=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style in place: declined (an element without a box would get one)" || true)
 echo "  JS-is-depth: rows $idr (0); restyled in place $idp (0). JS-where-subject: rows $wsr (0); in place ${wsp} (3 or more); box-less stays box-less ${wsn} (1 or more); box-less gets a box ${wsd} (1 or more)"
 [ "$idr" = 0 ] && [ "${idp:-1}" -eq 0 ] && [ "$wsr" = 0 ] && [ "${wsp:-0}" -ge 3 ] && [ "${wsn:-0}" -ge 1 ] && [ "${wsd:-0}" -ge 1 ] || fail "[style] subject read through parentheses"
+# Patch 515: a batch of marks is laid out once, at its end (was: once per
+# answered mark). Three steps of several changes each, one reading
+# offsetHeight after its changes (the flush answers the batch, laid out
+# once): rows 0 against the same steps at parse time, the heights read
+# written in; at least two batches fold layouts.
+blr=$(fl_rows JS-batch-layout CSS-batch-layout-ref)
+blseg=$(awk '/ page [0-9]+\/[0-9]+ JS-batch-layout: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+blf=$(printf '%s\n' "$blseg" | grep -c "LIFE rebuild local: one layout for the batch" || true)
+echo "  JS-batch-layout: rows differing from the parse-time build $blr (0); batches laid out once with layouts folded ${blf} (2 or more)"
+[ "$blr" = 0 ] && [ "${blf:-0}" -ge 2 ] || fail "one layout per batch"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render
