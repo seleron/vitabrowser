@@ -21173,3 +21173,56 @@ interaction 57/57, 490 page dumps; **ASan clean**.
   - 520: **84 on bbc** (3 loads); none on any other site;
   - 521: **0**.
 - No load crashed, asserted or failed to load.
+
+## Patch 522 (2026-11-29): the timer arena grows instead of evicting
+
+**Problem** (found under 521).
+- The QuickJS timer arena was a static array of 256 slots. The 257th live
+  timer evicted the furthest-out one, and its callback never ran ("arena
+  FULL ... its callback will never run").
+- A scratch census of the arena at bbc's first eviction:
+  - all 256 timers were due within 1 s;
+  - **~200 were our `setImmediate` shim** (each a 0 ms `setTimeout`),
+    called from one bbc chunk in one task;
+  - ~42 were rAF; the rest single timers.
+- So this was a real burst, not a leak. 46-140 callbacks a load were lost.
+
+**Fix.** The arena grows a chunk of 256 slots at a time, up to 16 chunks
+(4096), before anything is evicted.
+- Chunks are calloc'd once and never moved, so a slot's address stays valid
+  across callbacks, as in the static array.
+- Every walk reads `s_timer_cap`. The `run_timers` due snapshot is static,
+  sized for the cap (run_timers is not recursive).
+- bbc grows the arena once, to 512.
+
+**bbc loads were bimodal; now they are not** (sim, 3 loads per arm):
+
+| | timers fired | evicted | main thread |
+|---|---|---|---|
+| 521 | 495 / 1215 / 495 | 48 / 140 / 48 | 2.35 / 3.74 / 2.28 s |
+| 522 | 1390 / 1533 / 1335 | **0 / 0 / 0** | 3.75 / 3.75 / 3.78 s |
+
+The ~590-timer loads were the ones where lost callbacks cut a chain of the
+page's work short. 522 runs bbc's full work every load, as Chromium would.
+That is slower than those short loads: **a correctness fix with a time
+cost on bbc**.
+
+**Gate.**
+- New `JS-timer-burst` / `CSS-timer-burst-ref`, run in one task:
+  - 700 timeouts, every 7th cleared;
+  - 300 `setImmediate`;
+  - 50 rAF;
+  - checks of order, of the cleared ones, and of a timer set from a late
+    slot's callback.
+  - **521 differs in 32 rows** (217 of 600 timeouts ran, 36 of 300, 0 of
+    50); **522 in 0**, nothing evicted.
+- **gate522 failed** on that page: it wrote its answers 1.5 s after load,
+  after the gate's snapshot. It now writes them 300 ms after the burst.
+- The JS gate pages give the same log counts on 521 and 522.
+- `restage-full.sh`: **602 applied plus the 2 known collisions**.
+- **gate522b exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Not yet run on 522:** ASan, census.
+
+No sudo.

@@ -1,0 +1,287 @@
+# netsurf: the timer arena grows instead of evicting (patch 522)
+# Generated 2026-11-29
+# Base: seleron/vitabrowser (patch stack through 521)
+#
+# The QuickJS timer arena was a static array of 256 slots; the 257th live
+# timer evicted the furthest-out one, its callback never to run
+# ("arena FULL ... its callback will never run"). bbc.com queues ~200
+# setImmediate callbacks (the shim makes each a 0 ms timer) and ~40 rAFs in
+# one task: 46-140 callbacks a load were lost, and a load sometimes ran
+# only part of the page's work (590 timers, not ~1500).
+#
+# The arena now grows a chunk of 256 slots at a time (calloc'd once, never
+# moved: slot addresses stay valid across callbacks), up to 16 chunks
+# (4096), before anything is evicted. Every walk reads s_timer_cap; the
+# run_timers due snapshot is static, sized for the cap.
+#
+# Gate: JS-timer-burst / CSS-timer-burst-ref (700 timeouts with every 7th
+# cleared, 300 setImmediate, 50 rAF in one task; order, cleared ones, a
+# timer set from a late slot's callback): 521 differs in 32 rows (217 of
+# 600 timeouts ran, 36 of 300, 0 of 50); 522 in 0, no eviction. The JS
+# gate pages give the same log counts on 521 and 522.
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -1957,6 +1957,16 @@
+  * recursive, so this is a one-off 2 KB, not a per-depth cost. */
+ #define QJS_MAX_TIMERS 256
+ 
++/* VitaBrowser patch 522: the arena GROWS, a chunk of QJS_MAX_TIMERS slots
++ * at a time, up to QJS_TIMER_CHUNKS chunks, before anything is evicted.
++ * bbc.com queues ~200 setImmediate callbacks (each a 0 ms timer, the shim)
++ * and ~40 rAFs in one task: 256 slots overflowed and 46 callbacks a load
++ * were evicted, never to run. Chunks never move (calloc'd once, kept for
++ * the process), so a slot's address stays valid across callbacks as it
++ * did in the static array; s_timer_cap is the slots in use. */
++#define QJS_TIMER_CHUNKS 16
++#define QJS_TIMER_CAP_MAX (QJS_MAX_TIMERS * QJS_TIMER_CHUNKS)
++
+ /* fixes876 - how many trailing setTimeout(fn, delay, ...) arguments a slot can
+  * carry.  4 covers every real use (rAF's timestamp needs 1); anything beyond is
+  * logged and dropped rather than silently truncated. */
+@@ -2016,7 +2026,10 @@
+ 	JSRuntime *rt;
+ };
+ 
+-static struct qjs_timer s_timer_arena[QJS_MAX_TIMERS];
++static struct qjs_timer s_timer_arena0[QJS_MAX_TIMERS];
++static struct qjs_timer *s_timer_chunk[QJS_TIMER_CHUNKS] = { s_timer_arena0 };
++static int s_timer_cap = QJS_MAX_TIMERS;	/* patch 522 */
++#define TIMER_AT(i) (&s_timer_chunk[(i) / QJS_MAX_TIMERS][(i) % QJS_MAX_TIMERS])
+ static int s_timer_next_id = 1;
+ 
+ /* fixes608 - the timer subsystem is a fixed index-addressed arena with NO
+@@ -2148,8 +2161,20 @@
+ 	int i;
+ 	struct qjs_timer *victim;
+ 	double victim_expiry;
+-	for (i = 0; i < QJS_MAX_TIMERS; i++) {
+-		if (!s_timer_arena[i].live) return &s_timer_arena[i];
++	for (i = 0; i < s_timer_cap; i++) {
++		if (!(*TIMER_AT(i)).live) return TIMER_AT(i);
++	}
++	/* patch 522: full -- another chunk before evicting anything */
++	if (s_timer_cap < QJS_TIMER_CAP_MAX) {
++		int c = s_timer_cap / QJS_MAX_TIMERS;
++		struct qjs_timer *chunk = calloc(QJS_MAX_TIMERS, sizeof(*chunk));
++		if (chunk != NULL) {
++			s_timer_chunk[c] = chunk;
++			s_timer_cap += QJS_MAX_TIMERS;
++			macsurf_debug_log_writef("LIFE timer: arena grown to %d "
++				"slots", s_timer_cap);
++			return &chunk[0];
++		}
+ 	}
+ 	/* All full: evict the FURTHEST-OUT slot.
+ 	 *
+@@ -2169,12 +2194,12 @@
+ 	 * the struct qjs_timer note).  A live slot always has a live ctx:
+ 	 * qjs_flush_timers() clears this ctx's slots on navigation and
+ 	 * js_destroyheap() clears them on teardown, both BEFORE JS_FreeContext. */
+-	victim = &s_timer_arena[0];
++	victim = TIMER_AT(0);
+ 	victim_expiry = victim->expiry_ms;
+-	for (i = 1; i < QJS_MAX_TIMERS; i++) {
+-		if (s_timer_arena[i].expiry_ms > victim_expiry) {
+-			victim = &s_timer_arena[i];
+-			victim_expiry = s_timer_arena[i].expiry_ms;
++	for (i = 1; i < s_timer_cap; i++) {
++		if ((*TIMER_AT(i)).expiry_ms > victim_expiry) {
++			victim = TIMER_AT(i);
++			victim_expiry = (*TIMER_AT(i)).expiry_ms;
+ 		}
+ 	}
+ 	/* Evicting a timer is a real, page-visible loss (a callback that will now
+@@ -2184,7 +2209,7 @@
+ 	macsurf_debug_log_writef(
+ 		"WORK timer: arena FULL (%d) -- evicting furthest-out id=%d "
+ 		"(expiry %ld ms out); its callback will never run",
+-		QJS_MAX_TIMERS, victim->id,
++		s_timer_cap, victim->id,
+ 		(long)(victim_expiry - macsurf_qjs_get_now()));
+ 	/* fixes875 (#304) - free ONLY if the slot's realm is still the live one at
+ 	 * that address.  A stale slot from a dead realm whose ctx address has been
+@@ -2301,8 +2326,8 @@
+ 	JS_ToInt32(ctx, &target_id, argv[0]);
+ 	{
+ 		int i;
+-		for (i = 0; i < QJS_MAX_TIMERS; i++) {
+-			t = &s_timer_arena[i];
++		for (i = 0; i < s_timer_cap; i++) {
++			t = TIMER_AT(i);
+ 			/* fixes854 (#283) - `t->ctx == ctx` is a correctness gate, not
+ 			 * an optimisation: ids come from one global counter shared by
+ 			 * every heap, so without it a page could clearTimeout an
+@@ -2346,7 +2371,7 @@
+ 		(void *) old_ctx, (void *) qjs_ctx_live_rt(old_ctx),
+ 		(long) qjs_ctx_gen(old_ctx));
+ 
+-	for (i = 0; i < QJS_MAX_TIMERS; i++) {
++	for (i = 0; i < s_timer_cap; i++) {
+ 		/* fixes854 (#283) - THE hackaday.com crash.  This used to free every
+ 		 * live slot against old_ctx.  The arena is global but heaps are
+ 		 * per-window/per-iframe and each has its own JSRuntime, so on any
+@@ -2357,7 +2382,7 @@
+ 		 * rt_iframe's table -> runs off the chain -> unmapped memory
+ 		 * exception at js_shape_hash_unlink+0004C.  Only ever touch slots
+ 		 * this context owns; the other heap flushes its own. */
+-		if (!s_timer_arena[i].live || s_timer_arena[i].ctx != old_ctx)
++		if (!(*TIMER_AT(i)).live || (*TIMER_AT(i)).ctx != old_ctx)
+ 			continue;
+ 
+ 		/* fixes875 (#304) - THE CRASH SITE (unmapped memory exception at
+@@ -2381,16 +2406,16 @@
+ 		 * allocated it is gone, and there is nothing left that can legally free
+ 		 * it. That leaks the JSValue -- into a runtime that no longer exists,
+ 		 * i.e. it costs nothing real -- which is the only safe move. */
+-		if (s_timer_arena[i].ctx_gen == 0 ||
+-		    s_timer_arena[i].ctx_gen != qjs_ctx_gen(old_ctx)) {
++		if ((*TIMER_AT(i)).ctx_gen == 0 ||
++		    (*TIMER_AT(i)).ctx_gen != qjs_ctx_gen(old_ctx)) {
+ 			macsurf_debug_log_writef(
+ 				"WORK timer: ABANDON stale slot %d gen=%ld live_gen=%ld "
+ 				"ctx=%p (dead realm at a recycled address)",
+-				i, (long) s_timer_arena[i].ctx_gen,
++				i, (long) (*TIMER_AT(i)).ctx_gen,
+ 				(long) qjs_ctx_gen(old_ctx),
+ 				(void *) old_ctx);
+ 			/* free_vals=0: ABANDON - see the note above. */
+-			timer_slot_clear(&s_timer_arena[i], 0);
++			timer_slot_clear(TIMER_AT(i), 0);
+ 			continue;
+ 		}
+ 
+@@ -2403,15 +2428,15 @@
+ 		macsurf_debug_log_writef(
+ 			"WORK timer: FREE-ALLOWED slot=%d id=%d ctx=%p slot_rt=%p "
+ 			"live_rt=%p gen=%ld live_gen=%ld",
+-			i, s_timer_arena[i].id, (void *) s_timer_arena[i].ctx,
+-			(void *) s_timer_arena[i].rt,
+-			(void *) qjs_ctx_live_rt(s_timer_arena[i].ctx),
+-			(long) s_timer_arena[i].ctx_gen, (long) qjs_ctx_gen(old_ctx));
+-		macsurf_reconv_pos_set("timer-free", (long) s_timer_arena[i].id,
++			i, (*TIMER_AT(i)).id, (void *) (*TIMER_AT(i)).ctx,
++			(void *) (*TIMER_AT(i)).rt,
++			(void *) qjs_ctx_live_rt((*TIMER_AT(i)).ctx),
++			(long) (*TIMER_AT(i)).ctx_gen, (long) qjs_ctx_gen(old_ctx));
++		macsurf_reconv_pos_set("timer-free", (long) (*TIMER_AT(i)).id,
+ 				(long) i, "");
+ 		macsurf_reconv_pos_flush();
+ 
+-		timer_slot_clear(&s_timer_arena[i], 1);
++		timer_slot_clear(TIMER_AT(i), 1);
+ 	}
+ 
+ 	/* fixes895 - flush done without a bomb; disarm the eager flush. */
+@@ -2439,8 +2464,8 @@
+ 	if (pending != NULL) {
+ 		int i;
+ 		long n = 0;
+-		for (i = 0; i < QJS_MAX_TIMERS; i++)
+-			if (s_timer_arena[i].live) n++;
++		for (i = 0; i < s_timer_cap; i++)
++			if ((*TIMER_AT(i)).live) n++;
+ 		*pending = n;
+ 	}
+ }
+@@ -2454,9 +2479,9 @@
+ static int qjs_timers_due(JSContext *qctx, double now)
+ {
+ 	int i;
+-	for (i = 0; i < QJS_MAX_TIMERS; i++) {
+-		if (qjs_timer_owned_by(&s_timer_arena[i], qctx) &&
+-		    s_timer_arena[i].expiry_ms <= now + QJS_TIMER_SLACK_MS)
++	for (i = 0; i < s_timer_cap; i++) {
++		if (qjs_timer_owned_by(TIMER_AT(i), qctx) &&
++		    (*TIMER_AT(i)).expiry_ms <= now + QJS_TIMER_SLACK_MS)
+ 			return 1;
+ 	}
+ 	return 0;
+@@ -2468,8 +2493,8 @@
+ 	double now = macsurf_qjs_get_now();
+ 	int i;
+ 
+-	for (i = 0; i < QJS_MAX_TIMERS; i++) {
+-		const struct qjs_timer *t = &s_timer_arena[i];
++	for (i = 0; i < s_timer_cap; i++) {
++		const struct qjs_timer *t = TIMER_AT(i);
+ 		if (t->live && t->interval_ms <= 4.0 &&
+ 		    t->expiry_ms - now <= 4.5)
+ 			return 1;
+@@ -2483,10 +2508,10 @@
+ 	double now = macsurf_qjs_get_now(), best = -1.0;
+ 	int i;
+ 
+-	for (i = 0; i < QJS_MAX_TIMERS; i++) {
++	for (i = 0; i < s_timer_cap; i++) {
+ 		double d;
+-		if (!s_timer_arena[i].live) continue;
+-		d = s_timer_arena[i].expiry_ms - now;
++		if (!(*TIMER_AT(i)).live) continue;
++		d = (*TIMER_AT(i)).expiry_ms - now;
+ 		if (d < 0.0) d = 0.0;
+ 		if (best < 0.0 || d < best) best = d;
+ 	}
+@@ -2497,8 +2522,10 @@
+ {
+ 	double now;
+ 	JSContext *qctx;
+-	int due_idx[QJS_MAX_TIMERS];
+-	int due_id[QJS_MAX_TIMERS];
++	/* patch 522: static, sized for the grown arena (run_timers is not
++	 * recursive -- see the QJS_MAX_TIMERS note) */
++	static int due_idx[QJS_TIMER_CAP_MAX];
++	static int due_id[QJS_TIMER_CAP_MAX];
+ 	int ndue;
+ 	int run_level = 0, prev_level = 0;	/* patch 281 */
+ 	int k;
+@@ -2517,7 +2544,7 @@
+ 	 * -> the tinkerdifferent hard-freeze). */
+ 	ndue = 0;
+ 	g_timer_pumps++;   /* fixes1273 */
+-	for (i = 0; i < QJS_MAX_TIMERS; i++) {
++	for (i = 0; i < s_timer_cap; i++) {
+ 		/* fixes854 (#283) - only fire timers belonging to THIS context.  The
+ 		 * arena is shared by every heap (one per window/iframe, each with its
+ 		 * own JSRuntime), so without this gate the main page's poll would
+@@ -2527,14 +2554,14 @@
+ 		/* fixes875 (#304) - generation too: a stale slot at a recycled ctx
+ 		 * address would otherwise be JS_DupValue'd + JS_Call'd against the
+ 		 * WRONG runtime. */
+-		if (qjs_timer_owned_by(&s_timer_arena[i], qctx)) {
+-			if (s_timer_arena[i].expiry_ms <= now + QJS_TIMER_SLACK_MS) {
++		if (qjs_timer_owned_by(TIMER_AT(i), qctx)) {
++			if ((*TIMER_AT(i)).expiry_ms <= now + QJS_TIMER_SLACK_MS) {
+ 				due_idx[ndue] = i;
+-				due_id[ndue] = s_timer_arena[i].id;
++				due_id[ndue] = (*TIMER_AT(i)).id;
+ 				ndue++;
+ 				g_timer_due++;   /* fixes1273 */
+ 			}
+-		} else if (s_timer_arena[i].live) {
++		} else if ((*TIMER_AT(i)).live) {
+ 			/* fixes1273 - live, but belongs to another context.
+ 			 * Its own heap's pass fires it; counted so "registered
+ 			 * into a realm nobody pumps" is visible, not assumed
+@@ -2544,7 +2571,7 @@
+ 	}
+ 
+ 	for (k = 0; k < ndue; k++) {
+-		struct qjs_timer *t = &s_timer_arena[due_idx[k]];
++		struct qjs_timer *t = TIMER_AT(due_idx[k]);
+ 		JSValue fn;
+ 		double prevdl;
+ 		double mydl;
+@@ -24548,10 +24575,10 @@
+ 	double now = macsurf_qjs_get_now(), best = -1.0;
+ 	int i;
+ 
+-	for (i = 0; i < QJS_MAX_TIMERS; i++) {
++	for (i = 0; i < s_timer_cap; i++) {
+ 		double d;
+-		if (!qjs_timer_owned_by(&s_timer_arena[i], qctx)) continue;
+-		d = s_timer_arena[i].expiry_ms - now;
++		if (!qjs_timer_owned_by(TIMER_AT(i), qctx)) continue;
++		d = (*TIMER_AT(i)).expiry_ms - now;
+ 		if (d < 0.0) d = 0.0;
+ 		if (best < 0.0 || d < best) best = d;
+ 	}

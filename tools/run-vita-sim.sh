@@ -370,6 +370,8 @@ JS-gains-box file:///app0:/testpages/JS-gains-box.html
 CSS-gains-box-ref file:///app0:/testpages/CSS-gains-box-ref.html
 JS-text-join file:///app0:/testpages/JS-text-join.html
 CSS-text-join-ref file:///app0:/testpages/CSS-text-join-ref.html
+JS-timer-burst file:///app0:/testpages/JS-timer-burst.html
+CSS-timer-burst-ref file:///app0:/testpages/CSS-timer-burst-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -2011,6 +2013,14 @@ echo "  JS-gains-box: rows differing from the parse-time build $gbr (0); new box
 tjr=$(fl_rows JS-text-join CSS-text-join-ref)
 echo "  JS-text-join: rows differing from the answers written in $tjr (0)"
 [ "$tjr" = 0 ] || fail "parsed text joins the Text node before it"
+# Patch 522: 1050 callbacks queued in one task (700 timeouts, every 7th
+# cleared; 300 setImmediate; 50 rAF) all run, in order, none cleared; the
+# arena grows instead of evicting (no "arena FULL" in the page's segment).
+tbr=$(fl_rows JS-timer-burst CSS-timer-burst-ref)
+tbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-timer-burst: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+tbe=$(printf '%s\n' "$tbseg" | grep -c "arena FULL" || true)
+echo "  JS-timer-burst: rows differing from the answers written in $tbr (0); timers evicted ${tbe} (0)"
+[ "$tbr" = 0 ] && [ "${tbe:-1}" -eq 0 ] || fail "a burst of timers past 256 all run"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render
