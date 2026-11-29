@@ -20961,3 +20961,20 @@ the same log counts on 516 and 519.
   dropped.
 
 No sudo.
+
+## Run 45 re-staged at 519 (2026-11-29)
+
+Run 45 is re-staged from **patch 519**. The 516 set is parked as
+`hwtest-2026-11-28-run45-superseded-516`.
+
+- `build-patched.sh`: 599 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate519; both hand-off folders verified.
+
+**Checksums:**
+
+```
+9e2b9d72e1c1508d187c87501ef85c5b6745a449a628216ace5a11e3c0934b22  VitaBrowser.vpk
+22d894fd004e98f70df68b0f2d4f85b112d846786c7ff09878ddf306ac65130f  VitaBrowser-ext.vpk
+90001ce49034383f939d417841a07d0dc893cc1ed62cb40ab46787bd4091db29  nsvita.elf
+```
