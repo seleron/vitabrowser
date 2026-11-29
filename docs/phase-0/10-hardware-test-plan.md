@@ -20800,3 +20800,21 @@ carries the wikipedia use-after-free 516 fixes. The 515 set is parked as
 0c751378fdde72c05b35fb8ad3efefba898957fc3096ac4daae114ea71777c5d  VitaBrowser-ext.vpk
 c51ed7e16d7a871f2422187ffd96378fa4a84ea620a73db421544d3c1c32d4e3  nsvita.elf
 ```
+
+## 514 re-measured on 516 (2026-11-29): stays parked
+
+The parked 514 diff (`~/vitabrowser-work/parked-514/`) applied cleanly on
+516. wpblog, 3 loads each:
+
+| | 516 | 514 on 516 |
+|---|---|---|
+| main thread | 3.75-3.82 s | 3.82-3.97 s |
+| local-rebuild | 612-652 ms | 652-660 ms |
+| style no-ops | 1 | 5 |
+| class-path rebuilds | 13 | 9 |
+| block subtree restyles | ~135 | ~135 |
+
+- 515's single layout per batch removed what the earlier rise came from.
+- But the four avoided rebuilds are small, and the per-change sheet check
+  costs about as much.
+- No measurable gain: 514 stays parked.
