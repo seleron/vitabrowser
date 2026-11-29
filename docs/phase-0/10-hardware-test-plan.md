@@ -21304,3 +21304,25 @@ or our `<init>` shim plus its page caller) and its time per fire.
 - **Our bindings are not the bottleneck on bbc any more.**
 
 No sudo.
+
+## Unit 523 parked (2026-11-29): js_dup always inlined -- no gain
+
+**Idea.** `js_dup` was 7.4% of the self time under bbc's timer callbacks
+in the sim profile (QuickJS `-O2`, a plain `static`, out of line at many of
+its ~400 sites). The experiment, `patches/quickjs/12-quickjs-js-dup-inline`,
+marks it `static inline __attribute__((always_inline))`; the symbol leaves
+the library.
+
+**bbc** (sim, 4 interleaved loads per arm):
+
+| | main thread | timer callbacks |
+|---|---|---|
+| 522 | 3.53 / 3.80 / 3.85 / 3.70 s | 2.05 / 2.21 / 2.24 / 2.14 s |
+| 523 | 3.78 / 3.83 / 3.77 / 4.13 s | 2.20 / 2.22 / 2.19 / 1.97 s |
+
+**No gain.** The cost was the refcount access, not the call. Not gated or
+committed. The patch is parked in `~/vitabrowser-work/parked-523`; the
+QuickJS copy is re-imported without it, and the sim is rebuilt at 522.
+The Vita QuickJS was not rebuilt, so run 45 (522) is unchanged.
+
+No sudo.
