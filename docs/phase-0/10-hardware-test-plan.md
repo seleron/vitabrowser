@@ -21142,3 +21142,21 @@ hydrating this way.
 256 live timers); **46 timers a load are evicted and never run**.
 
 No sudo.
+
+## Run 45 re-staged at 521 (2026-11-29)
+
+Run 45 is re-staged from **patch 521**. The 520 set is parked as
+`hwtest-2026-11-28-run45-superseded-520`.
+
+- `build-patched.sh`: 601 applied plus the 2 known collisions.
+- The Vita libdom carries 521.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate521; both hand-off folders verified.
+
+**Checksums:**
+
+```
+15212462669e8a09ab7d7112f84eda054aac2a73688ce5b77c9f3fd6a1a21b25  VitaBrowser.vpk
+54213c9c5a2fe4890e163cf3c04e5ec97f58f51cf94f6eaf5a4a6458a6397299  VitaBrowser-ext.vpk
+17ddeebe1bffc1af471020c48bb8190408f4819519544ce06a01c8244bbee241  nsvita.elf
+```
