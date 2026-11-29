@@ -21244,3 +21244,18 @@ bca392f84afe9199ce8c5f86167ce6cceb938cc067c783ee932bbf578452992f  VitaBrowser.vp
 95c14a1132e919290c46e065929c5b9a4edfe3fdfc698c730282c24dc1701d85  VitaBrowser-ext.vpk
 7dd07d3c9aceff7f298c654c1709de96d4b37930fddabd4dec5ddff87ae62ae6  nsvita.elf
 ```
+
+## ASan + census for 522 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 492 page dumps; **ASan
+clean**. The arena grew 3 times under ASan (gate pages, `JS-timer-burst`
+among them).
+
+**Census, 521 vs 522:** BATCHCAUSE total 8.7 -> 9.3 (noise).
+- oldreddit +0.7 (0.3 -> 1.0); guardian +0.3; claude -0.3; the rest are
+  unchanged.
+- **The census does not reach bbc's timer burst.** Its bbc loads create
+  ~560 timers and stop before the arena fills: no eviction at 521, no
+  growth at 522. The burst shows only in the longer profiled loads (doc 10,
+  patch 522).
+- No load crashed, asserted or failed to load.
