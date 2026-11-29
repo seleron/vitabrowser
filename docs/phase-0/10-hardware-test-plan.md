@@ -21554,3 +21554,20 @@ more than 8 elements: a full rebuild a load).
 **Not yet run on 526:** ASan, census.
 
 No sudo.
+
+## Run 45 re-staged at 526 (2026-11-29)
+
+Run 45 is re-staged from **patch 526**. The 525 set is parked as
+`hwtest-2026-11-28-run45-superseded-525`.
+
+- `build-patched.sh`: 605 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate526; both hand-off folders verified.
+
+**Checksums:**
+
+```
+39342ae82f6622b15471559fd917077fcab0f7e7db437c825611715f0573c2f5  VitaBrowser.vpk
+72b716d152396865c2d8c169ea304ec9829f84f5b49bc70d4677e914b2b75ffc  VitaBrowser-ext.vpk
+d6bee288342f8dcf2e58e33b2367677d04734f65130a3e71ecf9c4960d197de5  nsvita.elf
+```
