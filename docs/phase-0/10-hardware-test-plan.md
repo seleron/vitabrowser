@@ -20742,3 +20742,43 @@ Run 45 is re-staged from **e5e1631 (patch 515)**. The 513 set is parked as
 
 **Device run unchanged:** autotest self-checks plus the short manual list
 from the run-45 entry.
+
+## ASan + census for 515 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 482 page dumps; **ASan
+clean**; 319 batches laid out once under ASan.
+
+**Census, 513 vs 515:** BATCHCAUSE total 13.0 -> 11.3.
+- wpblog 3.0 -> 1.0.
+- Guard trips 5.0 -> 2.3 a load: batches are cheaper.
+- **wikipedia L2 crashed** (no assertion): patch 516.
+
+## Patch 516 (2026-11-29): a give-up build's new boxes that adopted an object entry are kept
+
+**The crash.** ASan (515, wikipedia, 2 of 3 loads): heap-use-after-free in
+`html_fetch_object` (object.c:1334).
+- The use is in the synchronous full reconvert of a geometry read.
+- The box had been freed by `html_rl_drop_new` from
+  `html_rl_flex_restyle`.
+
+**The cause (patch 374's, older than 515).**
+- `html_rl_drop_new` frees a give-up build's new boxes unless the build
+  fetched an object, i.e. `num_objects` changed.
+- But `html_fetch_object` can **adopt** an existing entry for a new box
+  while it builds (fixes977), which does not change `num_objects`.
+- So the entry kept pointing at the freed box.
+- 515 only made these wikipedia batches reach that path (no layout
+  between marks).
+
+**Fix.** An object entry pointing into the new boxes (an inline element's:
+its run up to its inline end) keeps them, as a fetch does, and patch 509
+normalises them.
+
+**Checked.**
+- ASan (netsurf instrumented): wikipedia 4 of 4 loads clean, the new path
+  ("adopted an object entry, kept") taken on 2 of them.
+- **gate516 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+- `restage-full.sh`: 598 applied plus the 2 known collisions.
+
+No sudo.
