@@ -21410,3 +21410,17 @@ d2ed667ec9d315cd4865c7d538a147f506dbef5c3cca3074fa162cda047e4488  VitaBrowser.vp
 1f5352d5d9f36ed16969745491845dbbc7bc1805a7411ccb78e5ecd416bc610c  VitaBrowser-ext.vpk
 5dbca40bf1755cbe44e15c4e80e767e4376e736f099a0d6950b065f2431651bc  nsvita.elf
 ```
+
+## ASan + census for 524 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 494 page dumps; **ASan
+clean**. `__msMutHits` and the record numbering run on every
+MutationObserver page.
+
+**Census, 522 vs 524:** BATCHCAUSE total **9.0 -> 9.0**.
+- guardian +1.0 and wikipedia -0.7, within their usual spread; the rest
+  are unchanged.
+- MutationObserver callbacks that threw: 0 / 0. Queue overflows: 0 / 0.
+- No load crashed, asserted or failed to load.
+
+No sudo.
