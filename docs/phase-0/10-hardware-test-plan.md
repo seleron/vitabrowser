@@ -21024,3 +21024,20 @@ flex.
   dropped.
 
 No sudo.
+
+## Run 45 re-staged at 520 (2026-11-29)
+
+Run 45 is re-staged from **patch 520**. The 519 set is parked as
+`hwtest-2026-11-28-run45-superseded-519`.
+
+- `build-patched.sh`: 600 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate520; both hand-off folders verified.
+
+**Checksums:**
+
+```
+3b74eb74b52e55f91f41b60bf9f1fcee8eeac0440a81fe008e013cfa6a744a6f  VitaBrowser.vpk
+2dc4b6bd2fa76c540f96c76e25245ed63393c381fadfe6137d5fb6320f07df83  VitaBrowser-ext.vpk
+cc81a9655f51baa2f1489582b751d3cfe246605647872af0705129f57773bb1c  nsvita.elf
+```
