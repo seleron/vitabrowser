@@ -21259,3 +21259,48 @@ among them).
   growth at 522. The burst shows only in the longer profiled loads (doc 10,
   patch 522).
 - No load crashed, asserted or failed to load.
+
+## bbc's remaining timer callbacks profiled at 522 (2026-11-29)
+
+Sim, 3 loads with a scratch probe: each timer's creation site (page script,
+or our `<init>` shim plus its page caller) and its time per fire.
+
+**Totals.** Timer callbacks take ~2.26 s a load, half of bbc's main thread
+(1492 of 2904 sprof samples):
+
+| source | fires (3 loads) | time (3 loads) | per load |
+|---|---|---|---|
+| React's scheduler, through our `setImmediate` shim (react-dom chunk `0y-nyl-getpga.js:1:2659`) | 22 | 3810 ms | ~1.27 s |
+| react-loadable `()=>{this._update({pastDelay:!0})}`, 200 ms | 12 | 2835 ms | ~0.95 s |
+| all the rest (1818 small `setImmediate`, a 250 ms poller x1458, echo analytics, players poll...) | ~4700 | ~145 ms | ~50 ms |
+
+**The two big ones are React render work, not DOM work.**
+- One `pastDelay` fire is ~950 ms with 87 DOM mutations. The others are
+  under 1 ms.
+- The big scheduler fires are ~420 ms, with 0-21 mutations.
+- A synchronous setState on a root still hydrating makes React finish the
+  hydration at once, so the 950 ms fire is most likely the hydration itself.
+
+**Where the CPU goes under the timer callbacks:**
+
+| | share |
+|---|---|
+| interpreter loop (`JS_CallInternal`) | 35.8% |
+| other QuickJS builtins, `js_dup` 7.4% self among them | 28.4% |
+| property / shape / atom (`find_own_property` 8.7%) | 21.3% |
+| libc (malloc / free / memcpy; glibc in the sim, so the Vita differs) | 9.6% |
+| GC / free | 3.3% |
+| our bindings, DOM, layout | **1.6%** |
+
+**Levers, none cheap or certain:**
+- **QuickJS inlining.** QuickJS is built `-O2`; `js_dup` is a plain
+  `static` (not `inline`) and shows as its own symbol at 7.4% self.
+  Forcing it inline saves the call, not the refcount access: an experiment
+  to measure on both the sim and ARM.
+- **Shape/property lookup** (~21%): a per-site inline cache would be a
+  QuickJS-engine project.
+- **react-loadable's `pastDelay`** fires because a dynamic chunk takes over
+  200 ms here. Its cost is React's, not ours.
+- **Our bindings are not the bottleneck on bbc any more.**
+
+No sudo.
