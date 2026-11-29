@@ -20818,3 +20818,16 @@ The parked 514 diff (`~/vitabrowser-work/parked-514/`) applied cleanly on
 - But the four avoided rebuilds are small, and the per-change sheet check
   costs about as much.
 - No measurable gain: 514 stays parked.
+
+## ASan + census for 516 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 482 page dumps; **ASan
+clean**.
+- The new keep path was not taken in the autotest, whose pages do not
+  reach it.
+- It was taken on 2 of the 4 targeted wikipedia ASan loads (patch 516
+  entry).
+
+**Census, 515 vs 516:** BATCHCAUSE total 11.7 -> 11.3.
+- **No load crashed, asserted or failed to load.** wikipedia was 0 of 3
+  crashes both ways this run; 515's census crashed 1 of 3.
