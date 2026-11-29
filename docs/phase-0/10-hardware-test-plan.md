@@ -21041,3 +21041,18 @@ Run 45 is re-staged from **patch 520**. The 519 set is parked as
 2dc4b6bd2fa76c540f96c76e25245ed63393c381fadfe6137d5fb6320f07df83  VitaBrowser-ext.vpk
 cc81a9655f51baa2f1489582b751d3cfe246605647872af0705129f57773bb1c  nsvita.elf
 ```
+
+## ASan + census for 520 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 488 page dumps; **ASan
+clean**. 520's placement ran 4 times under ASan.
+
+**Census, 519 vs 520:** BATCHCAUSE total 9.3 -> 11.3, at the edge of the
+noise.
+- claude +1.3: "over" 3 -> 5 and local +2 ("structural change at the root:
+  a child with a box changed").
+- guardian +0.7: nonode / local +1 each.
+- **Neither site's loads ran 520's path** (no "placed in its parent" or
+  "gets a box" line). claude's earlier censuses spread 3.7-5.0. Read as
+  page variance.
+- No load crashed, asserted or failed to load.
