@@ -364,6 +364,8 @@ JS-where-subject file:///app0:/testpages/JS-where-subject.html
 CSS-where-subject-ref file:///app0:/testpages/CSS-where-subject-ref.html
 JS-batch-layout file:///app0:/testpages/JS-batch-layout.html
 CSS-batch-layout-ref file:///app0:/testpages/CSS-batch-layout-ref.html
+JS-struct-outer file:///app0:/testpages/JS-struct-outer.html
+CSS-struct-outer-ref file:///app0:/testpages/CSS-struct-outer-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -1981,6 +1983,16 @@ blseg=$(awk '/ page [0-9]+\/[0-9]+ JS-batch-layout: navigate/ {on=1; next} on &&
 blf=$(printf '%s\n' "$blseg" | grep -c "LIFE rebuild local: one layout for the batch" || true)
 echo "  JS-batch-layout: rows differing from the parse-time build $blr (0); batches laid out once with layouts folded ${blf} (2 or more)"
 [ "$blr" = 0 ] && [ "${blf:-0}" -ge 2 ] || fail "one layout per batch"
+# Patch 519: a structural pseudo-class inside :not() / :is() keeps its
+# outer compound's parent / ancestor context (506 kept it for plain
+# compounds): appends and inserts outside the context have no hits, the
+# real flips are still restyled; rows 0 against parse time.
+sor=$(fl_rows JS-struct-outer CSS-struct-outer-ref)
+soseg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-outer: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sox=$(printf '%s\n' "$soseg" | grep -c "LIFE rebuild local: a structural rule's context is not this parent" || true)
+soh=$(printf '%s\n' "$soseg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
+echo "  JS-struct-outer: rows differing from the parse-time build $sor (0); contexts ruled out ${sox} (2 or more); real flips found ${soh} (3 or more)"
+[ "$sor" = 0 ] && [ "${sox:-0}" -ge 2 ] && [ "${soh:-0}" -ge 3 ] || fail "structural rules inside :not() keep their context"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render

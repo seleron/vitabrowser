@@ -20918,3 +20918,46 @@ each).
 
 **Conclusion:** for batches this large the full rebuild is the cheapest
 answer. No unit; the scratch arms stay out of the tree.
+
+## Patch 519 (2026-11-29): a structural pseudo-class inside :not() / :is() keeps its context
+
+**Where stackoverflow's `<body>` rebuilds came from** (516, scratch build
+`hit516` logging every structural hit).
+- 4 `<body>` rebuilds a load, ~440 ms in the sim, all from one compound:
+  no tag, class or context, depending on being the last child.
+- Each hit came when `<html>`'s child list changed: `<body>`, the last
+  child of `<html>`, was restyled whole.
+- The rule, found in the Stacks sheet (fetched directly; cross-origin
+  sheets are not readable through the page's CSSOM):
+  `.s-table.s-table__bx tr>*:not(:last-child)`. Also
+  `.users-grid .-user .-details>*:not(:last-child)` and
+  `.snippet-code .snippet-ctas>*:not(:last-child)`.
+
+**The gap.**
+- Patch 380 bounds a pseudo-class inside `:not()` by the outer compound,
+  here `*`.
+- Patch 506 kept a compound's context only on the plain-compound path.
+- So the compound matched every last child.
+
+**Fix.** `html_rl_struct_outer_cp` calls `html_rl_struct_ctx` for the
+outer compound too: "its parent must be a `<tr>`".
+
+**stackoverflow** (2 loads each, 516 -> 519):
+
+| | 516 | 519 |
+|---|---|---|
+| `<body>` rebuilds a load | 4 (~440 ms) | 1 (~80 ms) |
+| structural hits | 10-14 | 0-1 |
+| local-rebuild time | ~860 ms | ~590 ms |
+| main thread | 4.2 s | 3.2-3.9 s |
+
+**Gate pages.** New `JS-struct-outer` / `CSS-struct-outer-ref`: rows 0; 7
+contexts ruled out; the 3 real flips restyled. All 102 JS gate pages give
+the same log counts on 516 and 519.
+
+**Gate.**
+- `restage-full.sh`: **599 applied plus the 2 known collisions**.
+- **gate519 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+No sudo.
