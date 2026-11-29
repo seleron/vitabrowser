@@ -20880,3 +20880,41 @@ any attribute the sheets read only in the changed element's own compound.
 
 **Parked** in `~/vitabrowser-work/parked-518/`. Its gate was stopped
 unfinished.
+
+## Scoping: oversized-batch ("over") full rebuilds (2026-11-29): no unit
+
+**How a batch goes "over".** A slot holds 128 extra marks. Past that,
+patch 464 coalesces the marks under their lowest common ancestor when it
+is below `<body>`. Otherwise the batch is "too wide to coalesce" and takes
+the full reconvert.
+
+**Census 516:** "over" about 1 a load on guardian, wpblog and claude.
+
+**What the batches look like** (scratch build `overscope`, 130 marks
+each):
+
+| site | `<body>` children reached | grandchildren | marks on `<body>` itself |
+|---|---|---|---|
+| wpblog | 4 | 4 | 3: append, remove and one more |
+| guardian | 14 | 41 | 1 append (plus text marks) |
+| claude | 2 | -- | -- |
+
+On claude a second batch did coalesce, under `<main>`.
+
+**Full reconvert cost:** wpblog ~200 ms a load (its only full); claude and
+guardian 264-324 ms (all causes).
+
+**(A) A larger cap (1024, scratch `cap1024`): worse everywhere** (2 loads
+each).
+- wpblog main 2.99-3.05 -> 3.16-3.22 s: the batch is answered locally
+  until the cost guard trips into the same full rebuild.
+- guardian 2.12-3.08 -> 3.44-4.42 s: local rebuild time up to 1.3 s.
+- claude 8.66-8.75 -> 8.86-8.99 s.
+
+**(B) Several subtrees instead of one ancestor:** little to gain.
+- The marks reach 4 (wpblog), 14 (guardian) and 2 (claude, essentially
+  the whole app) of `<body>`'s children.
+- Rebuilding those costs about what the full reconvert does.
+
+**Conclusion:** for batches this large the full rebuild is the cheapest
+answer. No unit; the scratch arms stay out of the tree.
