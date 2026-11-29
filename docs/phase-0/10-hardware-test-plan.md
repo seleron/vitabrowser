@@ -21226,3 +21226,21 @@ cost on bbc**.
 **Not yet run on 522:** ASan, census.
 
 No sudo.
+
+## Run 45 re-staged at 522 (2026-11-29)
+
+Run 45 is re-staged from **patch 522**. The 521 set is parked as
+`hwtest-2026-11-28-run45-superseded-521`.
+
+- `build-patched.sh`: 602 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate522b; both hand-off folders verified.
+- The arena chunks are about 22 KiB each on the Vita (32-bit), on demand.
+
+**Checksums:**
+
+```
+bca392f84afe9199ce8c5f86167ce6cceb938cc067c783ee932bbf578452992f  VitaBrowser.vpk
+95c14a1132e919290c46e065929c5b9a4edfe3fdfc698c730282c24dc1701d85  VitaBrowser-ext.vpk
+7dd07d3c9aceff7f298c654c1709de96d4b37930fddabd4dec5ddff87ae62ae6  nsvita.elf
+```
