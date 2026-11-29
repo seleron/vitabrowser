@@ -1,0 +1,178 @@
+# netsurf: an element that gains a box is placed in its parent (patch 520)
+# Generated 2026-11-29
+# Base: seleron/vitabrowser (patch stack through 519)
+#
+# The whole-document re-cascade (html_rl_doc_noop: an id change on an
+# element with no box, a sheet change) meets an element without a box
+# that would now get one; patch 462 made its parent a hit -- restyled
+# whole, its subtree built again. stackoverflow: OneTrust appends its
+# <div> hidden, then sets id="onetrust-consent-sdk", which a rule shows:
+# <body> (flex) restyled whole, ~85 ms in the sim, the last of its body
+# rebuilds after patch 519.
+#
+# Such a parent (a block, flex or grid box) is now kept apart and, after
+# the walk, its child list answered as an insertion
+# (html_rl_gained_place -> html_reconvert_local_childlist, with the mark
+# state saved and cleared as 451 does for hits): the new block built alone
+# and placed among the parent's children. When that declines, the parent
+# is a hit as before.
+#
+# Gate: JS-gains-box / CSS-gains-box-ref (a hidden div appended to a flex
+# box and to a block, then shown by its id: rows 0, both placed).
+# JS-unhide-removal's two un-hidden elements are placed now: its 462
+# check counts either answer. The other JS gate pages give the same log
+# counts on 519 and 520. stackoverflow not measured: Cloudflare blocked
+# the loads.
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -9846,6 +9846,51 @@
+ 	return a == b || (!ap && !bp);
+ }
+ 
++/* Patch 520: an element of `parent`'s that had no box gains one (an id or
++ * class a script set, matched now): answered as its insertion -- the
++ * child-list path builds the new block alone and places it among the
++ * parent's children -- with the local-change mark state of the change
++ * being answered saved and cleared, as 451 does for its hits. 0: placed. */
++int html_reconvert_local_childlist(struct content *base_c, void *vnode,
++		int removal, int rm_known, void *rm_next, int append);
++static int html_rl_gained_place(html_content *c, dom_node *parent)
++{
++	dom_node *s_parent = html_rl_childlist_parent;
++	dom_node *s_attr = html_rl_attr_mark_node;
++	dom_node *s_rm_next = html_rl_childlist_rm_next;
++	bool s_removal = html_rl_childlist_removal;
++	bool s_rm_known = html_rl_childlist_rm_known;
++	bool s_append = html_rl_childlist_append;
++	bool s_noop_only = html_rl_noop_only;
++	bool s_as_class = html_rl_style_as_class;
++	bool s_style = html_rl_style_change;
++	bool s_oc = html_rl_tags_oc;
++	int r;
++
++	html_rl_childlist_parent = NULL;
++	html_rl_attr_mark_node = NULL;
++	html_rl_childlist_rm_next = NULL;
++	html_rl_childlist_removal = false;
++	html_rl_childlist_rm_known = false;
++	html_rl_childlist_append = false;
++	html_rl_noop_only = false;
++	html_rl_style_as_class = false;
++	html_rl_style_change = false;
++	html_rl_tags_oc = false;
++	r = html_reconvert_local_childlist(&c->base, parent, 0, 0, NULL, 0);
++	html_rl_childlist_parent = s_parent;
++	html_rl_attr_mark_node = s_attr;
++	html_rl_childlist_rm_next = s_rm_next;
++	html_rl_childlist_removal = s_removal;
++	html_rl_childlist_rm_known = s_rm_known;
++	html_rl_childlist_append = s_append;
++	html_rl_noop_only = s_noop_only;
++	html_rl_style_as_class = s_as_class;
++	html_rl_style_change = s_style;
++	html_rl_tags_oc = s_oc;
++	return r;
++}
++
+ static int html_rl_doc_noop(html_content *c, const char *what)
+ {
+ 	extern double macos9_micros(void);
+@@ -9862,6 +9907,11 @@
+ 	dom_node *hits[HTML_RL_SHEET_HITS_MAX];
+ 	int nhits = 0;
+ 	bool can_hit = true;
++	/* Patch 520: parents of elements that gain a box, placed through the
++	 * child-list path after the walk (462 made each a hit: its parent
++	 * restyled whole) */
++	dom_node *gained[HTML_RL_SHEET_HITS_MAX];
++	int ngained = 0;
+ 	bool use_live = false;		/* patch 453 */
+ 	/* Patch 459: the root's own new style, taken in place (owned here
+ 	 * once taken out of keep[]) */
+@@ -10059,13 +10109,31 @@
+ 						DOM_NO_ERR && pn != NULL &&
+ 				    pn != root && box_for_node(pn) != NULL) {
+ 					int h;
++					struct box *pbx = box_for_node(pn);
+ 					for (h = 0; h < nhits; h++)
+ 						if (hits[h] == pn)
+ 							break;
+ 					if (h < nhits) {
+ 						why = NULL;	/* already */
+-					} else if (nhits <
+-						   HTML_RL_SHEET_HITS_MAX) {
++					} else if (pbx->type == BOX_BLOCK ||
++						   pbx->type == BOX_FLEX ||
++						   pbx->type == BOX_GRID) {
++						/* patch 520: placed after the
++						 * walk, as an insertion */
++						for (h = 0; h < ngained; h++)
++							if (gained[h] == pn)
++								break;
++						if (h < ngained) {
++							why = NULL;
++						} else if (ngained <
++							   HTML_RL_SHEET_HITS_MAX) {
++							dom_node_ref(pn);
++							gained[ngained++] = pn;
++							why = NULL;
++						}
++					}
++					if (why != NULL && h >= nhits &&
++					    nhits < HTML_RL_SHEET_HITS_MAX) {
+ 						dom_node_ref(pn);
+ 						hits[nhits++] = pn;
+ 						why = NULL;
+@@ -10195,6 +10263,8 @@
+ 			css_select_ctx_destroy(ctx);
+ 		for (k = 0; k < nhits; k++)
+ 			dom_node_unref(hits[k]);
++		for (k = 0; k < ngained; k++)	/* patch 520 */
++			dom_node_unref(gained[k]);
+ 		macsurf_debug_log_writef("LIFE rebuild local: %s: "
+ 			"declined (%s%s%s) after %d elements in %ld us", what,
+ 			why, tag[0] ? ", " : "", tag, nel,
+@@ -10235,6 +10305,43 @@
+ 	 * restyle that declines leaves the batch to the full rebuild (the
+ 	 * context installed is the one it would refresh to: the sheets have
+ 	 * settled), and the tree does not hold this generation. */
++	/* Patch 520: each parent of an element that gains a box, its child
++	 * list answered as an insertion (the new block built alone and placed,
++	 * html_reconvert_local_childlist); declined: a hit, as 462 made it */
++	if (ngained > 0) {
++		int g;
++		for (g = 0; g < ngained; g++) {
++			int h;
++			if (html_rl_gained_place(c, gained[g]) == 0) {
++				macsurf_debug_log_writef("LIFE rebuild local: %s: "
++					"an element gets a box, placed in its "
++					"parent", what);
++				dom_node_unref(gained[g]);
++				continue;
++			}
++			for (h = 0; h < nhits && hits[h] != gained[g]; h++)
++				;
++			if (h < nhits || nhits >= HTML_RL_SHEET_HITS_MAX) {
++				dom_node_unref(gained[g]);
++				if (h >= nhits)
++					why = "more than 8 elements' styles change";
++				continue;
++			}
++			hits[nhits++] = gained[g];	/* the reference moves */
++			macsurf_debug_log_writef("LIFE rebuild local: %s: an "
++				"element gets a box, its parent restyled", what);
++		}
++		ngained = 0;
++	}
++	for (; ngained > 0; ngained--)
++		dom_node_unref(gained[ngained - 1]);
++	if (why != NULL) {	/* patch 520: no room for its hit */
++		for (k = 0; k < nhits; k++)
++			dom_node_unref(hits[k]);
++		macsurf_debug_log_writef("LIFE rebuild local: %s: declined "
++			"(%s)", what, why);
++		return -1;
++	}
+ 	if (nhits > 0) {
+ 		int r = html_rl_hits_restyle(c, hits, nhits);	/* patch 451 */
+ 		for (k = 0; k < nhits; k++)

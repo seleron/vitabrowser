@@ -366,6 +366,8 @@ JS-batch-layout file:///app0:/testpages/JS-batch-layout.html
 CSS-batch-layout-ref file:///app0:/testpages/CSS-batch-layout-ref.html
 JS-struct-outer file:///app0:/testpages/JS-struct-outer.html
 CSS-struct-outer-ref file:///app0:/testpages/CSS-struct-outer-ref.html
+JS-gains-box file:///app0:/testpages/JS-gains-box.html
+CSS-gains-box-ref file:///app0:/testpages/CSS-gains-box-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -1993,6 +1995,13 @@ sox=$(printf '%s\n' "$soseg" | grep -c "LIFE rebuild local: a structural rule's 
 soh=$(printf '%s\n' "$soseg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
 echo "  JS-struct-outer: rows differing from the parse-time build $sor (0); contexts ruled out ${sox} (2 or more); real flips found ${soh} (3 or more)"
 [ "$sor" = 0 ] && [ "${sox:-0}" -ge 2 ] && [ "${soh:-0}" -ge 3 ] || fail "structural rules inside :not() keep their context"
+# Patch 520: an element an id change gives a box is placed in its parent
+# (flex and block) as an insertion, not its parent restyled whole; rows 0.
+gbr=$(fl_rows JS-gains-box CSS-gains-box-ref)
+gbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-gains-box: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gbp=$(printf '%s\n' "$gbseg" | grep -c "an element gets a box, placed in its parent" || true)
+echo "  JS-gains-box: rows differing from the parse-time build $gbr (0); new boxes placed in their parents ${gbp} (2 or more)"
+[ "$gbr" = 0 ] && [ "${gbp:-0}" -ge 2 ] || fail "an element that gains a box placed in its parent"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render
@@ -2699,7 +2708,9 @@ echo "  JS-detached-attr: rows $k461r (0), changes outside the document answered
 # their parents in place (2), no "would get one" decline, no full rebuild.
 k462r=$(fl_rows JS-unhide-removal CSS-unhide-removal-ref)
 k462seg=$(awk '/ page [0-9]+\/[0-9]+ JS-unhide-removal: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
-k462p=$(printf '%s\n' "$k462seg" | grep -c "an element gets a box, its parent restyled" || true)
+# (Patch 520: the new box placed in its parent, as an insertion, is the
+# same answer, made smaller.)
+k462p=$(printf '%s\n' "$k462seg" | grep -c "an element gets a box, its parent restyled\|an element gets a box, placed in its parent" || true)
 k462d=$(printf '%s\n' "$k462seg" | grep -c "declined (an element without a box would get one" || true)
 k462f=$(printf '%s\n' "$k462seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 echo "  JS-unhide-removal: rows $k462r (0), parents restyled for a new box ${k462p} (2), would-get-one declines ${k462d} (0), full rebuilds ${k462f} (0)"

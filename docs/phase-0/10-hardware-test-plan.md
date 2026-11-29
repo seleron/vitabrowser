@@ -20987,3 +20987,40 @@ clean**. 433 structural context skips ran under ASan.
 **Census, 516 vs 519:** BATCHCAUSE total 10.3 -> 11.3, within noise.
 - wikipedia +0.7 and claude +0.7, each within its earlier spread.
 - **No load crashed, asserted or failed to load.**
+
+## Patch 520 (2026-11-29): an element that gains a box is placed in its parent
+
+**stackoverflow's last `<body>` rebuild** (519; scratch build `getsbox`).
+- OneTrust appends `<div>` to `<body>` hidden: "child list changed only
+  in elements with no box".
+- It then sets `id="onetrust-consent-sdk"`, which a rule shows
+  (`display: block`).
+- The whole-document re-cascade for the id change (466) met "an element
+  without a box would get one".
+- Patch 462 then restyled its parent, `<body>` (flex), whole: ~85 ms a
+  load.
+
+**Fix.** Such a parent (block, flex or grid) is kept apart from the hits.
+After the walk its child list is answered as an insertion
+(`html_rl_gained_place` -> `html_reconvert_local_childlist`, with the mark
+state saved and cleared as 451 does): the new block is built alone and
+placed. If that declines, the parent is a hit as before.
+
+The first version took only block parents; stackoverflow's `<body>` is
+flex.
+
+**Gate pages.**
+- New `JS-gains-box` / `CSS-gains-box-ref`: a hidden `<div>` appended to a
+  flex box and to a block, then shown by its id. Rows 0, both placed.
+- `JS-unhide-removal`'s two un-hidden elements are placed now; its 462
+  check counts either answer.
+- The other JS gate pages give the same log counts on 519 and 520.
+
+**stackoverflow:** not measured. Cloudflare blocked the loads.
+
+**Gate.**
+- `restage-full.sh`: **600 applied plus the 2 known collisions**.
+- **gate520 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+No sudo.
