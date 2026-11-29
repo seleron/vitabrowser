@@ -21681,3 +21681,22 @@ should stay the unvisited colour after a page loads.
 83747aa5509e3b8252f29f10e6d741e97bf3a3e258115a04895af59ecb75cec9  VitaBrowser-ext.vpk
 851c90bc76d352dc65eb7e1e14e4cd0d9f5024d5a6b289e93ecb0d07596f4ea6  nsvita.elf
 ```
+
+## ASan + census for 527 (2026-11-29)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 500 page dumps; **ASan
+clean**. 2649 marks were dropped before the first build under ASan.
+
+**Census, 526 vs 527.** The first census run had DNS failing: every load
+was "Error occurred fetching page", including example.com, and the table
+was all 0 on both arms. Re-run with the network back (0 fetch errors):
+- BATCHCAUSE total **8.3 -> 8.0**.
+- **wikipedia 1.3 -> 0.0**.
+- guardian +1.0 is within its spread (1.7-3.0 in recent censuses); the
+  rest are unchanged.
+- **Marks dropped before the first build: 0 -> 6432** across the 21 sites
+  x 3 loads.
+- Root-change walks: 42 -> 20.
+- No load crashed, asserted or failed to load.
+
+No sudo.
