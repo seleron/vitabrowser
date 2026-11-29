@@ -21500,3 +21500,57 @@ remove).
 - No load crashed, asserted or failed to load.
 
 No sudo.
+
+## wikipedia's main thread profiled at 525; patch 526 (2026-11-29): a flex box rebuilt in a table goes back in its old cell
+
+**wikipedia at 525** (sim, en.m PlayStation_Vita, 3 loads, 1.44 s a load):
+
+| | inclusive |
+|---|---|
+| CSS selection | 27% |
+| full rebuilds | 23% |
+| local rebuilds | 22% |
+| box convert | 15% |
+| JS timers (mostly the rebuilds they trigger) | 41% |
+
+There were **2 full rebuilds a load**:
+- **`local`**: a root change restyling more than 8 elements; the restyled
+  `<html>` box's parent is not a block.
+- **`two`**: "restyled flex or grid box is no longer a block-level box
+  here". That is `div.toctitle` (flex) in `#toc` (display: table): its
+  child list changed, the local path built it again whole, and
+  `box_build_element` added the new box to the table box itself, at its
+  end. The old box had sat in an anonymous cell, normalisation's.
+
+**Patch 526.** `html_rl_fresh_anon_wrap` handles that exact shape: the old
+parent is an anonymous table cell under the same table through anonymous
+rows / row groups only, and the new box is the table's last child. The new
+box is unlinked from the table, and the path links it where the old box
+was, in its old cell. Any other shape declines as before.
+
+**wikipedia** (2 loads per arm):
+
+| | 525 | 526 |
+|---|---|---|
+| full rebuilds a load | 2 | **1** (the root change) |
+| main thread | 1.44 / 1.46 s | **1.34 / 1.31 s** |
+
+**Gate.**
+- New `JS-flex-in-table` / `CSS-flex-in-table-ref`: a flex box first in a
+  display: table, and one between its blocks; a child each, then a class.
+  **Rows 0, 3 placed, no full reconvert** (525: 2 full reconverts).
+- **`JS-kept-table` (509)** reached its kept-box path through this decline.
+  Now it is placed in its old cell (rows 0), and its check counts either
+  answer. That page no longer covers 509's kept-box normalise; 509's code
+  is unchanged.
+- The other JS gate pages give the same log counts.
+- `restage-full.sh`: **605 applied plus the 2 known collisions**.
+- **gate526 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Next on wikipedia:** the root change (`<html>` class changes restyling
+more than 8 elements: a full rebuild a load).
+
+**Not yet run on 526:** ASan, census.
+
+No sudo.

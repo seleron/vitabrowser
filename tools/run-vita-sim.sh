@@ -376,6 +376,8 @@ JS-mutobs-match file:///app0:/testpages/JS-mutobs-match.html
 CSS-mutobs-match-ref file:///app0:/testpages/CSS-mutobs-match-ref.html
 JS-doc-tree file:///app0:/testpages/JS-doc-tree.html
 CSS-doc-tree-ref file:///app0:/testpages/CSS-doc-tree-ref.html
+JS-flex-in-table file:///app0:/testpages/JS-flex-in-table.html
+CSS-flex-in-table-ref file:///app0:/testpages/CSS-flex-in-table-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -1931,8 +1933,12 @@ ktr=$(fl_rows JS-kept-table CSS-kept-table-ref)
 ktseg=$(awk '/ page [0-9]+\/[0-9]+ JS-kept-table: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
 ktn=$(printf '%s\n' "$ktseg" | grep -c "LIFE rebuild local: kept box in a table, the table normalised again$" || true)
 kth=$(printf '%s\n' "$ktseg" | grep -c "LIFE test hook: a reformat before the full reconvert" || true)
-echo "  JS-kept-table: rows differing from the parse-time build $ktr (0); kept box's table normalised ${ktn} (1 or more); reformat before the full reconvert ${kth} (1 or more)"
-[ "$ktr" = 0 ] && [ "${ktn:-0}" -ge 1 ] && [ "${kth:-0}" -ge 1 ] || fail "a kept box is normalised before the full reconvert"
+# (Patch 526: the flex box in the table is placed in its old anonymous
+# cell now -- no decline, so no kept box and no full reconvert on this
+# page; that answer counts too. 509's path keeps its code, not this page.)
+ktp=$(printf '%s\n' "$ktseg" | grep -c "placed in its old anonymous cell" || true)
+echo "  JS-kept-table: rows differing from the parse-time build $ktr (0); kept box's table normalised ${ktn}, reformat before the full reconvert ${kth} (1 or more each), or placed in its old cell ${ktp} (1 or more)"
+[ "$ktr" = 0 ] && { { [ "${ktn:-0}" -ge 1 ] && [ "${kth:-0}" -ge 1 ]; } || [ "${ktp:-0}" -ge 1 ]; } || fail "a kept box is normalised before the full reconvert"
 # Patch 510: the scan for "can a sheet select on this attribute" reads
 # escapes as CSS does (utility-class sheets), skips empty sheets, and finds
 # an attribute beside :hover / :active / :focus inert. data-quiet is inert,
@@ -2039,6 +2045,14 @@ echo "  JS-mutobs-match: rows differing from Chromium's answers $mor (0)"
 dtr=$(fl_rows JS-doc-tree CSS-doc-tree-ref)
 echo "  JS-doc-tree: rows differing from Chromium's answers $dtr (0)"
 [ "$dtr" = 0 ] || fail "the document's child list as Chromium"
+# Patch 526: a flex box rebuilt whole in a display: table element is placed
+# in its old anonymous cell (3), no full reconvert; rows 0.
+fitr=$(fl_rows JS-flex-in-table CSS-flex-in-table-ref)
+fitseg=$(awk '/ page [0-9]+\/[0-9]+ JS-flex-in-table: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fitp=$(printf '%s\n' "$fitseg" | grep -c "placed in its old anonymous cell" || true)
+fitf=$(printf '%s\n' "$fitseg" | grep -c "LIFE BATCHCAUSE cause=" || true)
+echo "  JS-flex-in-table: rows differing from the parse-time build $fitr (0); placed in the old cell ${fitp} (2 or more); full reconverts ${fitf} (0)"
+[ "$fitr" = 0 ] && [ "${fitp:-0}" -ge 2 ] && [ "${fitf:-1}" -eq 0 ] || fail "a flex box rebuilt in a table placed in its old cell"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render
