@@ -20782,3 +20782,21 @@ normalises them.
 - `restage-full.sh`: 598 applied plus the 2 known collisions.
 
 No sudo.
+
+## Run 45 re-staged at 516 (2026-11-29)
+
+Run 45 is re-staged from **patch 516**. It replaces the 515 set, which
+carries the wikipedia use-after-free 516 fixes. The 515 set is parked as
+`hwtest-2026-11-28-run45-superseded-515`.
+
+- `build-patched.sh`: 598 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate516; both hand-off folders verified.
+
+**Checksums:**
+
+```
+55307358b3e6d230d1a62a3d6e6f86953f2e6c161d574c8450cf8724c354dcf0  VitaBrowser.vpk
+0c751378fdde72c05b35fb8ad3efefba898957fc3096ac4daae114ea71777c5d  VitaBrowser-ext.vpk
+c51ed7e16d7a871f2422187ffd96378fa4a84ea620a73db421544d3c1c32d4e3  nsvita.elf
+```
