@@ -21957,3 +21957,43 @@ noise.
   teardown, so they are not summed across a load's teardowns.
 
 No sudo.
+
+## Unit 531 parked (2026-11-30): the "sheet change restyles nothing" walk -- no cheap scope
+
+**What is left on wikipedia** (sim at 530): one "sheet change restyles
+nothing (5199 elements re-cascaded, ~70 ms)" walk a load. A scratch probe
+(marks and the patch 321 reach census, per changed sheet) found its sheets
+are three **inline `<style>`s inserted late by ResourceLoader** (indices
+23-25: 3.9 / 2.4 / 7.8 KB). An earlier sheet-change walk that does
+restyle 2 elements (sheets 19-22) is real work.
+
+**Could the walk be skipped or scoped?** Patch 321's census, run for each
+changed sheet at the walk:
+
+| sheet | census | roots |
+|---|---|---|
+| 25 | bounded | 0 |
+| 24 | bounded | 1 |
+| 23 | **unbounded: admission** | 1 |
+
+- B.1's anchor is the rightmost compound with a plain #id / .class: the
+  subject, or the ancestor when the subject has none. So `.client-js a`
+  anchors on `<html>`.
+- Sheet 23's root fails B.5's admission (`<html>` / `<body>` / list /
+  box-less). Re-cascading only its subtree is the whole document again.
+- Restricting the walk to elements that carry the rules' **subject**
+  tokens fails the same way: class-less subjects under an `<html>` class
+  reach every element.
+
+**Ceiling:** one ~70 ms walk a load on one site. It needs doc 23 piece C
+(roots' subtrees) plus subject-token scoping and a fallback for class-less
+subjects: a design, not a unit. **Parked, no code.** The probes were in the
+scratch tree only (`ns509`).
+
+If taken up: start from `html_css_sheet_reach_census` (`css.c`). It
+already diffs per-sheet records and walks the DOM for anchors in ~10k
+nodes, well under a selection pass. Add per-rule subject tokens next to
+B.1's anchor, and scope the walk to the elements carrying them plus their
+subtrees. Decline on any class-less subject.
+
+No sudo.
