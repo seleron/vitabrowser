@@ -23009,3 +23009,27 @@ fdcda3c830eb6e1cf5013e8fe060ed954ddec64389ac28b267e883728ec58f53  VitaBrowser.vp
 **On device**, in addition to the 540 list: JS-sheet-scope2 must match
 its ref (`.added-x` red and bold, light blue page background); watch
 old.reddit.com loads for the open crash.
+
+## ASan + census for 541 (2026-11-30)
+
+**ASan: clean.**
+- `asan541-summary.txt` (21:46Z): build rc 0, asan run rc 0, main rc 0,
+  interaction 57/57, 520 page dumps (gate 520).
+
+**Census 540-vs-541: BLOCKED by system resources.**
+- Attempt 1 (21:55Z): `CENSUS EXIT 1` — fork `BlockingIOError` (EAGAIN) at
+  ~70 lines; partial log kept at `score/c21-541-failed-eagain.log`.
+- Attempt 2 (22:04Z): numpy import failed ("you should not try to import
+  numpy from its source directory") then segfault (core dumped),
+  `CENSUS EXIT 139`; log at `score/c21-541.log`.
+- Root cause: the machine is at fork exhaustion — ~17.8k zombie camoufox
+  children parented to the `npm start` of docker container
+  `adverts-backend` (Up 5 days, healthy). That camoufox relaunches in a
+  crash loop inside the container (segfaults on CPU 10, the known-bad MCE
+  core; `wsl-capture-crash pipe failed`), and the parent never reaps.
+  `pids.current` ~19k and growing. A container restart (user action —
+  blocked in the cron context) should clear the zombies; re-run the census
+  on a healthy system before 541's scorecard numbers are quoted.
+- No retry loop (loop contract).
+
+No sudo.
