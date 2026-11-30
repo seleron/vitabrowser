@@ -22973,3 +22973,39 @@ walk (universal or root-matching subjects).
 Not yet ASan-checked or censused.
 
 No sudo.
+
+## Run 45 re-staged at 541 (2026-11-30)
+
+Run 45 is re-staged from **f136d78 (patch 541)**. The 540 set is parked as
+`hwtest-2026-11-28-run45-superseded-540` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 616 applied, only the known collisions failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 541 is in (its "of the added sheet(s)" string in the ELF), with
+  535-540.
+- No sim hook or debug code (no probe strings).
+- The gate's sim binary is kept as `arms/541`.
+
+**Checksums:**
+
+```
+fdcda3c830eb6e1cf5013e8fe060ed954ddec64389ac28b267e883728ec58f53  VitaBrowser.vpk
+4590e04b7fda83feaf4a19421768685348acf86c90dc027870be1e417c3074a7  VitaBrowser-ext.vpk
+7a71432e80fa626bdf59f2fd31405b795c71e36fef58c6ea634a791758238909  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate541's 533 dumps.
+- `pages` = 572 git-tracked test pages (JS-sheet-scope2, its ref and
+  CSS-sheet-scope2-add.css included).
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**On device**, in addition to the 540 list: JS-sheet-scope2 must match
+its ref (`.added-x` red and bold, light blue page background); watch
+old.reddit.com loads for the open crash.
