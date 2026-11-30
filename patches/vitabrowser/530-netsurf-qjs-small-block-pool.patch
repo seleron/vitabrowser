@@ -1,0 +1,178 @@
+# netsurf: a small-block pool under QuickJS's allocator (patch 530)
+# Generated 2026-11-30
+# Base: seleron/vitabrowser (patch stack through 529)
+#
+# 494's "malloc ~20% of bbc CPU". Sim profile at 529 (3 loads): libc self
+# time 15% of bbc's main thread (563 ms a load), 81% of it under QuickJS's
+# allocator wrappers (qjs_safe_realloc 29%, qjs_safe_malloc 20%, frees).
+# The requesters are spread over ordinary engine work: property lists
+# (add_shape_property, add_property, resize_properties ~15%), fast arrays
+# (expand_fast_array, JS_NewArray ~14%), dbuf ~4%, strings, objects,
+# closures.
+#
+# qjs_safe_malloc / free / realloc: blocks of up to 256 bytes (header
+# included) come from four size classes (32/64/128/256), each a free list
+# of up to 1024 blocks (at most ~480 KiB kept); a realloc that still fits
+# its block keeps it; larger blocks go to libc as before. A block's class
+# is read from its size, which a shrink can only lower, so a block sits
+# only in a list no larger than itself. All QuickJS runtimes are on the
+# main thread. Off under AddressSanitizer (reuse would hide a use after
+# free). Each heap's teardown logs "LIFE qjs pool: N blocks reused, M new".
+#
+# Sim, 3 loads per arm: bbc main 3.96 / 3.97 / 3.97 -> 3.63 / 3.28 /
+# 3.32 s (libc 620-664 -> 296-332 ms); claude.ai 7.87 / 7.86 / 7.79 ->
+# 7.62 / 7.65 / 7.73 s (libc 924-988 -> 484-644 ms); wikipedia within its
+# noise (its libc time is mostly outside QuickJS). The Vita's allocator is
+# newlib's, not glibc's: the device gain is not measured here.
+#
+# Gate: JS-alloc-pool / CSS-alloc-pool-ref (allocation-heavy JS hashed,
+# Chromium's answers written in): rows 0 on 529 and 530; 610849 blocks
+# reused on that page. The JS gate pages (file: and NET-) give the same
+# log counts on 529 and 530 (NET-html-embed-placeholders varies run to run
+# on both, as seen under 529).
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -21052,12 +21052,68 @@
+  * fragmented allocation.  A size header also makes malloc_usable_size real;
+  * the old always-zero callback meant JS_SetMemoryLimit counted no payload and
+  * the nominal 128 MB limit was ineffective. */
++/* VitaBrowser patch 530: a small-block pool in front of the allocator.
++ * QuickJS allocates and grows objects, shapes, arrays and buffers in small
++ * blocks all the time (bbc: property lists, fast arrays, JS_NewArray,
++ * dbuf); libc's malloc / realloc / free under these wrappers was ~16% of
++ * bbc's main thread and ~12% of claude.ai's in the sim. Blocks of up to
++ * 256 bytes (header included) come from four size classes, each a free
++ * list of up to QJS_POOL_CAP blocks (at most ~480 KiB kept); a realloc
++ * that still fits its block keeps it. A block sits only in a list no
++ * larger than itself (its class is read from its size, which a shrink can
++ * only lower). Every QuickJS runtime lives on the main thread. Under
++ * AddressSanitizer the pool is off: reuse would hide a use after free. */
++#if defined(__SANITIZE_ADDRESS__)
++#define QJS_POOL_ON 0
++#elif defined(__has_feature)
++#if __has_feature(address_sanitizer)
++#define QJS_POOL_ON 0
++#endif
++#endif
++#ifndef QJS_POOL_ON
++#define QJS_POOL_ON 1
++#endif
++#define QJS_POOL_N 4
++#define QJS_POOL_CAP 1024
++static const size_t qjs_pool_sz[QJS_POOL_N] = { 32, 64, 128, 256 };
++static void *qjs_pool_head[QJS_POOL_N];
++static int qjs_pool_cnt[QJS_POOL_N];
++static unsigned long qjs_pool_hit, qjs_pool_miss;
++
++static int qjs_pool_class(size_t total)
++{
++	int i;
++	if (!QJS_POOL_ON)
++		return -1;
++	for (i = 0; i < QJS_POOL_N; i++)
++		if (total <= qjs_pool_sz[i])
++			return i;
++	return -1;
++}
++
+ static void *qjs_safe_malloc(void *opaque, size_t size)
+ {
+ 	qjs_alloc_header *base;
++	size_t total;
++	int c;
+ 	(void)opaque;
+ 	if (size > (size_t)-1 - sizeof(*base)) return NULL;
+-	base = (qjs_alloc_header *)macsurf_try_alloc(sizeof(*base) + size);
++	total = sizeof(*base) + size;
++	c = qjs_pool_class(total);
++	if (c >= 0) {
++		if (qjs_pool_head[c] != NULL) {
++			base = (qjs_alloc_header *)qjs_pool_head[c];
++			qjs_pool_head[c] = *(void **)base;
++			qjs_pool_cnt[c]--;
++			qjs_pool_hit++;
++		} else {
++			base = (qjs_alloc_header *)macsurf_try_alloc(
++					qjs_pool_sz[c]);
++			qjs_pool_miss++;
++		}
++	} else {
++		base = (qjs_alloc_header *)macsurf_try_alloc(total);
++	}
+ 	if (base == NULL) return NULL;
+ 	base->size = size;
+ 	return (void *)(base + 1);
+@@ -21065,13 +21121,26 @@
+ 
+ static void qjs_safe_free(void *opaque, void *ptr)
+ {
++	qjs_alloc_header *base;
++	int c;
+ 	(void)opaque;
+-	if (ptr != NULL) free(((qjs_alloc_header *)ptr) - 1);
++	if (ptr == NULL) return;
++	base = ((qjs_alloc_header *)ptr) - 1;
++	c = qjs_pool_class(sizeof(*base) + base->size);
++	if (c >= 0 && qjs_pool_cnt[c] < QJS_POOL_CAP) {
++		*(void **)base = qjs_pool_head[c];
++		qjs_pool_head[c] = base;
++		qjs_pool_cnt[c]++;
++		return;
++	}
++	free(base);
+ }
+ 
+ static void *qjs_safe_realloc(void *opaque, void *ptr, size_t size)
+ {
+-	qjs_alloc_header *base;
++	qjs_alloc_header *base, *nb;
++	size_t total;
++	int oc, nc;
+ 	(void)opaque;
+ 	if (ptr == NULL) return qjs_safe_malloc(opaque, size);
+ 	if (size == 0) {
+@@ -21079,12 +21148,27 @@
+ 		return NULL;
+ 	}
+ 	if (size > (size_t)-1 - sizeof(*base)) return NULL;
+-	base = (qjs_alloc_header *)macsurf_try_realloc(
+-			((qjs_alloc_header *)ptr) - 1,
+-			sizeof(*base) + size);
+-	if (base == NULL) return NULL;
+-	base->size = size;
+-	return (void *)(base + 1);
++	base = ((qjs_alloc_header *)ptr) - 1;
++	total = sizeof(*base) + size;
++	oc = qjs_pool_class(sizeof(*base) + base->size);
++	nc = qjs_pool_class(total);
++	if (oc >= 0 && total <= qjs_pool_sz[oc]) {	/* still fits */
++		base->size = size;
++		return ptr;
++	}
++	if (oc < 0 && nc < 0) {		/* large to large: libc's realloc */
++		nb = (qjs_alloc_header *)macsurf_try_realloc(base, total);
++		if (nb == NULL) return NULL;
++		nb->size = size;
++		return (void *)(nb + 1);
++	}
++	{				/* across the pool's edge, or up a class */
++		void *np = qjs_safe_malloc(opaque, size);
++		if (np == NULL) return NULL;
++		memcpy(np, ptr, base->size < size ? base->size : size);
++		qjs_safe_free(opaque, ptr);
++		return np;
++	}
+ }
+ 
+ static void *qjs_safe_calloc(void *opaque, size_t count, size_t size)
+@@ -23024,6 +23108,10 @@
+ void js_destroyheap(struct jsheap *heap)
+ {
+ 	if (heap == NULL) return;
++	macsurf_debug_log_writef("LIFE qjs pool: %lu blocks reused, %lu "
++		"new, kept %d/%d/%d/%d", qjs_pool_hit, qjs_pool_miss,
++		qjs_pool_cnt[0], qjs_pool_cnt[1], qjs_pool_cnt[2],
++		qjs_pool_cnt[3]);	/* patch 530 */
+ 	/* fixes854 (#283) - drop this heap's timer + XHR slots BEFORE the context
+ 	 * dies.  Both arenas are global while heaps are per-window/per-iframe, so
+ 	 * a closed iframe used to leave `live` slots behind holding JSValues into

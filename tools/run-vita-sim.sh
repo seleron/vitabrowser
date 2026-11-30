@@ -382,6 +382,8 @@ JS-visited-frag file:///app0:/testpages/JS-visited-frag.html
 CSS-visited-frag-ref file:///app0:/testpages/CSS-visited-frag-ref.html
 JS-id-detached file:///app0:/testpages/JS-id-detached.html
 CSS-id-detached-ref file:///app0:/testpages/CSS-id-detached-ref.html
+JS-alloc-pool file:///app0:/testpages/JS-alloc-pool.html
+CSS-alloc-pool-ref file:///app0:/testpages/CSS-alloc-pool-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -2074,6 +2076,13 @@ ido=$(printf '%s\n' "$idseg" | grep -c "id change on an element outside the docu
 idw=$(printf '%s\n' "$idseg" | grep -c "id change on an element with no box, the document re-cascaded" || true)
 echo "  JS-id-detached: rows differing from the parse-time build $idr (0); outside the document ${ido} (1 or more); whole-document walks ${idw} (0)"
 [ "$idr" = 0 ] && [ "${ido:-0}" -ge 1 ] && [ "${idw:-1}" -eq 0 ] || fail "an id change outside the document rebuilds nothing"
+# Patch 530: QuickJS's small blocks from the pool -- allocation-heavy JS
+# answers as Chromium does (rows 0), and the pool was used (blocks reused,
+# logged at each heap's teardown).
+apr=$(fl_rows JS-alloc-pool CSS-alloc-pool-ref)
+apu=$(grep -c "LIFE qjs pool: [1-9][0-9]* blocks reused" "$R/netsurf.log" || true)
+echo "  JS-alloc-pool: rows differing from Chromium's answers $apr (0); heaps that reused pool blocks ${apu} (1 or more)"
+[ "$apr" = 0 ] && [ "${apu:-0}" -ge 1 ] || fail "QuickJS's small-block pool"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render

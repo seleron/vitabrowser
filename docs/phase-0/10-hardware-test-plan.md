@@ -21845,3 +21845,77 @@ clean**. The new path ran once under ASan (`JS-id-detached`).
 - No load crashed, asserted or failed to load.
 
 No sudo.
+
+## Patch 530 (2026-11-30): a small-block pool under QuickJS's allocator
+
+From 494's "malloc ~20% of bbc CPU" (sim `--sprof`, 489-491; that is
+glibc on the host, while the Vita has newlib's allocator).
+
+**Where it goes** (sim, bbc at 529, 3 loads: 3.76 s main a load).
+- libc self time is **15.0% (563 ms a load)**.
+- **81% of it under QuickJS's allocator wrappers**: `qjs_safe_realloc`
+  29%, `qjs_safe_malloc` 20%, frees. The rest:
+
+| subsystem | share of libc time |
+|---|---|
+| QuickJS / JS bridge | 81% |
+| box / layout / rebuild | 5% |
+| network / TLS | 4% |
+| DOM / HTML parse | 4% |
+| CSS | 2% |
+
+- What asks for the memory is spread over ordinary engine work:
+
+| requester | share of libc time |
+|---|---|
+| property lists (`add_shape_property` 8.3%, `add_property`, `resize_properties`) | ~15% |
+| fast arrays (`expand_fast_array` 9.5%, `JS_NewArray` 4.7%) | ~14% |
+| `dbuf_claim` | 4.3% |
+| strings, objects, closures, calls | small each |
+
+No one call site misbehaves, so the lever is the allocator itself.
+
+**Fix** (`qjs_safe_malloc` / `free` / `realloc`, `macsurf_qjs.c`).
+- Blocks of up to 256 bytes (header included) come from four size
+  classes (32/64/128/256), each a free list of up to 1024 blocks: **at
+  most ~480 KiB kept**.
+- A realloc that still fits its block keeps it.
+- Larger blocks go to libc as before.
+- A block's class is read from its recorded size, which a shrink can
+  only lower, so a block is only ever in a list no larger than itself.
+- All QuickJS runtimes run on the main thread.
+- **Off under AddressSanitizer:** reuse would hide a use after free.
+- Each heap's teardown logs `LIFE qjs pool: N blocks reused, M new,
+  kept ...`.
+- Tried in a scratch arm first (`pool530`), with the same numbers.
+
+**Sim, 3 loads per arm:**
+
+| | 529 | 530 |
+|---|---|---|
+| bbc main thread | 3.96 / 3.97 / 3.97 s | **3.63 / 3.28 / 3.32 s** |
+| bbc libc | 664 / 648 / 620 ms | **308 / 296 / 332 ms** |
+| claude.ai main thread | 7.87 / 7.86 / 7.79 s | **7.62 / 7.65 / 7.73 s** |
+| claude.ai libc | 952 / 988 / 924 ms | 484 / 644 / 580 ms |
+| wikipedia | within its noise | within its noise (its libc time is mostly not QuickJS) |
+
+**The device gain is not measured.** It is newlib's allocator there, not
+glibc's; run 45 at 530 will show it.
+
+**Gate.**
+- New `JS-alloc-pool` / `CSS-alloc-pool-ref`: objects gaining and losing
+  properties, arrays grown / truncated / spliced, strings built and
+  split, JSON round trips, Map / Set churn, typed arrays and closures,
+  hashed, with **Chromium's answers** written in.
+  - **Rows 0 on 529 and 530**; 610849 blocks reused on that page alone.
+- The JS gate pages, file: and NET-, give the same log counts on 529 and
+  530. `NET-html-embed-placeholders` varies run to run on both, as seen
+  under 529.
+- `restage-full.sh`: **608 applied plus the 2 known collisions**.
+- **gate530 exit 0**: 68 heaps reused pool blocks; interaction 57/57
+  (both paces); no network page dropped.
+
+**Not yet run on 530:** ASan (the pool is compiled out there: ASan checks
+the rest), census.
+
+No sudo.
