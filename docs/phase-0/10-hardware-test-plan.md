@@ -22101,3 +22101,57 @@ noise.
 - No load crashed, asserted or failed to load.
 
 No sudo.
+
+## Unit 533 parked (2026-11-30): bbc's JS execution -- no single interpreter lever
+
+**Where it stands** (530): JS is ~80% of bbc's 3.49 s main thread (doc 10,
+bbc profile at 530). Self time: `JS_CallInternal` 27%, `find_own_property`
+5.5%, `js_dup` 4.7%, `JS_FreeValueRT` 3.5%.
+
+**Opcode mix.** A scratch counting build of the sim's QuickJS (a counter
+in the `SWITCH` dispatch macro, dumped at exit; reverted, the host
+library rebuilt clean): **~240 million bytecode ops a bbc load**, none
+above 10%:
+
+| ops | share |
+|---|---|
+| `get_arg0` | 9.3% |
+| `if_false8` | 8.1% |
+| `get_loc0` | 4.7% |
+| `dup` | 4.4% |
+| `get_field` / `get_field2` | 3.2% / 3.0% |
+| `drop` | 3.2% |
+| `get_arg1` | 3.0% |
+| `call_method` / `return` / `call1` | 2.7% / 2.7% / 1.9% |
+| `strict_eq` | 2.4% |
+| ... a long tail of 1-2% ops (`mul` / `xor` / `dec`: the djb2 hash of 492) | |
+
+Property reads are ~6% of ops, so an inline cache (shape + slot per
+`get_field` site; `OP_get_field` already has an inlined own-shape /
+prototype walk) is bounded by `find_own_property`'s 5.5%.
+
+**JS_CallInternal's own time by source line** (sim sprof PCs ->
+`addr2line`, 723 samples):
+- function entry is ~12-15%: `argc < b->arg_count` check, the frame
+  `alloca`, `class_array[...].call` (quickjs.c 17721-17831);
+- then argument / local / closure-variable loads, each a `js_dup` of a
+  refcounted value (`get_arg0`, `get_var_ref0/1`, `get_loc`; 18663-18695);
+- the `get_field` fast path's `js_dup` (19271), 5%;
+- the rest is a long tail of handlers at 1-2% each.
+
+It is the generic cost of a refcounting switch interpreter, not one hot
+spot. **Parked, no code.**
+
+**What is left for JS speed:**
+1. **Device build flags**, not measurable in the sim. QuickJS is
+   `-O2 -mthumb -mtune=cortex-a9` on the Vita (GCC 15.2);
+   `DIRECT_DISPATCH` is already on. `-marm` and/or `-O3` for `quickjs.c`
+   alone is an A/B for a device run, not a sim unit.
+2. **Engine projects**: an inline cache, fewer refcount touches on
+   argument loads, a cheaper call frame. Each is a large QuickJS change
+   bounded at a few % by the numbers above.
+3. **Doing less JS**: React's hydration re-render (521 fixed the
+   mismatch) and react-loadable's `pastDelay` re-render are the page's
+   own work.
+
+No sudo.
