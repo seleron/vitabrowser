@@ -21919,3 +21919,24 @@ glibc's; run 45 at 530 will show it.
 the rest), census.
 
 No sudo.
+
+## Run 45 re-staged at 530 (2026-11-30)
+
+Run 45 is re-staged from **patch 530**. The 529 set is parked as
+`hwtest-2026-11-28-run45-superseded-529`.
+
+- `build-patched.sh`: 608 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate530; both hand-off folders verified.
+
+**On device:** this is the first run with the QuickJS small-block pool
+(530). Compare JS-heavy page times (bbc, claude.ai) with run 45 at 529,
+and watch peak heap; the pool keeps at most ~480 KiB.
+
+**Checksums:**
+
+```
+e5522017aa7999c6b9bef2bbe069918318cd3b8ce5b1124643bf87f4abf8c252  VitaBrowser.vpk
+3d2406c48aef8919f8d6985b8ee11c955d0a788a131cdb1fd2bcd48488382637  VitaBrowser-ext.vpk
+fb0910292669c1fe8170fc136acc475b3424ec34ee8878cad9357e2aefe4152d  nsvita.elf
+```
