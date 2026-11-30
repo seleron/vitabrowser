@@ -22087,3 +22087,17 @@ f4f8308f2aad3b95ae111e2d597444800e3f17a8ce605e56faa06e960363f4cf  VitaBrowser.vp
 12ea50143faec402de6cc84c93d886dd573fbe0bb1ae61ce39a8f4f925fcdad0  VitaBrowser-ext.vpk
 bb4c709c70fa877082a83557324c00eee674b2f0def9eac20dc525404e49b22e  nsvita.elf
 ```
+
+## ASan + census for 532 (2026-11-30)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 504 page dumps; **ASan
+clean**.
+
+**Census, 530 vs 532** (0 fetch errors): BATCHCAUSE total 8.3 -> 7.7,
+noise.
+- wikipedia -0.7, oldreddit -0.3, guardian +0.3; the rest are unchanged.
+- **SHEETREACH lines across the 21 sites: 10 -> 0.** No real site asks
+  for the census.
+- No load crashed, asserted or failed to load.
+
+No sudo.
