@@ -22730,3 +22730,39 @@ new values (logged "N boxes took a new custom property environment").
 Not yet ASan-checked or censused.
 
 No sudo.
+
+## Run 45 re-staged at 539 (2026-11-30)
+
+Run 45 is re-staged from **a39f080 (patch 539)**. The 538 set is parked as
+`hwtest-2026-11-28-run45-superseded-538` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 614 applied, only the known collisions failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 539 is in (its "took a new custom property environment" string in the
+  ELF), with 535-538.
+- No sim hook or debug code (no probe strings).
+- The gate's sim binary is kept as `arms/539`.
+
+**Checksums:**
+
+```
+26435ea1476e14bc8baaaa76c80afe84663da7c7e16b09fc791230830027152a  VitaBrowser.vpk
+67de513ba6ebe04da3e0c366c585bdbfaab7fe7ef0117fa266f0d170d28ce41b  VitaBrowser-ext.vpk
+dd42da82d4e327d8a90ce7d60ac7b0b76eb780b3a36d79c69f01e784a9c573eb  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate539's 529 dumps.
+- `pages` = 569 git-tracked test pages (JS-root-var and its ref
+  included).
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**On device**, in addition to the 538 list: JS-root-var must match its
+ref (blue var() users, a 4px rule, green under #late, red under the
+inline --v).
