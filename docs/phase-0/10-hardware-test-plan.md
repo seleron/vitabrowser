@@ -21940,3 +21940,20 @@ e5522017aa7999c6b9bef2bbe069918318cd3b8ce5b1124643bf87f4abf8c252  VitaBrowser.vp
 3d2406c48aef8919f8d6985b8ee11c955d0a788a131cdb1fd2bcd48488382637  VitaBrowser-ext.vpk
 fb0910292669c1fe8170fc136acc475b3424ec34ee8878cad9357e2aefe4152d  nsvita.elf
 ```
+
+## ASan + census for 530 (2026-11-30)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 504 page dumps; **ASan
+clean**. **The pool is off under ASan, as intended:** every teardown logs
+`qjs pool: 0 blocks reused, 0 new`, so ASan saw every allocation reach
+libc.
+
+**Census, 529 vs 530** (0 fetch errors): BATCHCAUSE total 6.7 -> 7.3,
+noise.
+- wikipedia +0.3, oldreddit +0.3, claude +0.3, guardian -0.3; the rest
+  are unchanged.
+- No load crashed, asserted or failed to load.
+- The pool's counters are process-wide totals, logged at each heap
+  teardown, so they are not summed across a load's teardowns.
+
+No sudo.
