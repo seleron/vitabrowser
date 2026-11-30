@@ -462,6 +462,8 @@ JS-detach-root file:///app0:/testpages/JS-detach-root.html
 CSS-detach-root-ref file:///app0:/testpages/CSS-detach-root-ref.html
 JS-where-scope file:///app0:/testpages/JS-where-scope.html
 CSS-where-scope-ref file:///app0:/testpages/CSS-where-scope-ref.html
+JS-struct-case file:///app0:/testpages/JS-struct-case.html
+CSS-struct-case-ref file:///app0:/testpages/CSS-struct-case-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
 CSS-flex-own-ref file:///app0:/testpages/CSS-flex-own-ref.html
 JS-media-new file:///app0:/testpages/JS-media-new.html
@@ -2634,8 +2636,9 @@ k437s=$(printf '%s\n' "$k437seg" | grep -c "LIFE box: conversion walk left the d
 echo "  JS-detach-convert: rows $k437r (0), walks stopped outside the document ${k437s} (1 or more)"
 [ "$k437r" = 0 ] && [ "${k437s:-0}" -ge 1 ] || fail "a conversion walk whose subtree a script removed"
 # Patch 535: the script removes the very node the first build walks to
-# next (4000 leaf blocks removed from the end, 100 a timer tick; the walk
-# meets the removal front). A node with no parent was taken for the root
+# next (4000 leaf blocks, all removed in the 45th timer tick, mid-build;
+# patch 537 -- 535's removal from the end, 100 a tick, missed the walk
+# once in a full autotest). A node with no parent was taken for the root
 # element and built as a second root box -- the one that became the
 # layout -- leaving the real tree detached (bbc: freed later under the
 # object walks, a segfault 1 load in 6). The walk now stops where it left
@@ -2662,6 +2665,16 @@ k536w=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: a sibling rule m
 k536f=$(printf '%s\n' "$k536seg" | grep -c "LIFE BATCHCAUSE" || true)
 echo "  JS-where-scope: rows $k536r (0), contexts not the parent ${k536c} (1 or more), plain insert placed alone ${k536p} (1 or more), parents built whole for a sibling rule ${k536w} (3), full rebuilds ${k536f} (0)"
 [ "$k536r" = 0 ] && [ "${k536c:-0}" -ge 1 ] && [ "${k536p:-0}" -ge 1 ] && [ "${k536w:-0}" -eq 3 ] && [ "${k536f:-1}" -eq 0 ] || fail ":is() / :where() arguments in the local path's scope"
+# Patch 537: the structural sheet scan tests its tokens only at ':' and
+# 'c' / 'C' (stackoverflow's 830 KB sheet: 32 -> 2.7 ms a scan). The
+# tokens are still found in any case: ".l > DIV:LAST-CHILD" moves its red
+# to the appended <div> (the old last child restyled alone), and the page
+# renders row for row as its static ref.
+k537r=$(fl_rows JS-struct-case CSS-struct-case-ref)
+k537seg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-case: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k537h=$(printf '%s\n' "$k537seg" | grep -c "LIFE rebuild local: structural change: 1 matching sibling restyled alone" || true)
+echo "  JS-struct-case: rows $k537r (0), uppercase :LAST-CHILD sibling restyled alone ${k537h} (1 or more)"
+[ "$k537r" = 0 ] && [ "${k537h:-0}" -ge 1 ] || fail "structural tokens found in any case"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:

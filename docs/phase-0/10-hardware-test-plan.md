@@ -22440,3 +22440,61 @@ noise.
 re-staged tree.)
 
 No sudo.
+
+## Patch 537 (2026-11-30): the structural sheet scan tests its tokens only at ':' and 'c'
+
+**Why this unit.** No "Next levers" list is open. Picked by profile:
+stackoverflow's local path at 536 was 232 ms of a 3.82 s main thread,
+96 ms of it in `html_rl_struct_scan` (mostly libc).
+
+**What it was.**
+- 379's per-sheet scan (structural pseudo-classes and counters, cached
+  per sheet handle) compared all 13 tokens, a `strlen()` each, at every
+  byte of a sheet: **32 ms for stackoverflow's 830 KB sheet**.
+- Its second HTML content scans the same sheets again under new handles:
+  830 KB and 383 KB, twice each.
+- Reusing a scan across handles by source pointer was tried and dropped:
+  the cache's validity check samples only four 64-byte spans, and a freed
+  buffer reused at the same address for another `<style>` of the same
+  length is realistic. Cheap scans make the second one not matter.
+
+**Fix** (`537-netsurf-struct-scan-prefilter.patch`). Every token starts
+with `:` or `c` and is matched case-folded, so any other byte fails every
+token at its first character; it is skipped before the token loop. The
+same compounds and counters flag (92 and 90 compounds on the two big
+sheets, as before).
+
+**Measured** (sim, 3 loads per arm):
+
+| | 536 | 537 |
+|---|---|---|
+| `html_rl_struct_scan`, stackoverflow | 96 ms | **12 ms** |
+| `html_rl_struct_scan`, youtube | 112 ms | **12 ms** |
+| the 830 KB sheet, one scan | 32 ms | **2.7 ms** |
+| main thread, stackoverflow | 3.81 / 3.85 s | 3.70 / 3.46 s |
+| main thread, youtube | 2.10-2.15 s | 2.05-2.17 s |
+
+The scan cost is gone on every load; main-thread totals are noisy at this
+size (stackoverflow's third load in each arm got a different page,
+1.7 s, and is left out).
+
+**Gate.**
+- New pair `JS-struct-case` / `CSS-struct-case-ref`: `.l > DIV:LAST-CHILD`
+  and `COUNTER-RESET` / `Counter-Increment` in upper or mixed case, plus
+  tokens in a comment and a string. Rows 0 on 536 and 537; the old last
+  `<div>` is restyled alone on both (the uppercase token found). It
+  guards the prefilter; both arms answer the same.
+- **535's JS-detach-root made deterministic.** The count diff caught it
+  missing its race once in an autotest run (the removal front, 100 a tick
+  from the end, can pass the walk between two slices). It now removes
+  every block in the 45th timer tick, mid-build (about 23 ticks pass
+  between the parse and the build, which spans about 80 slices).
+  - 5 of 5 direct loads and 8 of 8 in autotests stop the walk; 532 0 of
+    5. Waiting for `readyState` does not work: it flips after the build.
+- Pre-gate count diff, 536 vs 537 (249 file pages + 168 NET pages): only
+  that JS-detach-root miss.
+- **gate537 exit 0.**
+
+Not yet ASan-checked or censused.
+
+No sudo.
