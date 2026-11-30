@@ -22766,3 +22766,36 @@ dd42da82d4e327d8a90ce7d60ac7b0b76eb780b3a36d79c69f01e784a9c573eb  nsvita.elf
 **On device**, in addition to the 538 list: JS-root-var must match its
 ref (blue var() users, a 4px rule, green under #late, red under the
 inline --v).
+
+## ASan + census for 539 (2026-11-30)
+
+Run one after the other this time (538's first ASan run shared the
+machine with the census and failed network-side interaction checks).
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 516 page dumps;
+**ASan clean**. JS-root-var covered (both environment hand-downs).
+
+**Census, 538 vs 539** (0 fetch errors): BATCHCAUSE total noise
+(wikipedia +0.3, guardian +0.3, wpblog -0.7). No load crashed, asserted
+or failed to load.
+
+**539's path on the 21 sites** (boxes handed a new environment, 3 loads):
+archwiki 12, cnnlite 3, google 16, mdn 4, oldreddit 32, rte 9,
+stackoverflow 7, wikipedia 5, wpblog 2, youtube 9 -- 0 on 538.
+
+**Found: 539 makes 511's in-place restyle decline more often.**
+- "style in place: declined (its custom properties change)" 0.0 -> 2.0 a
+  load (oldreddit and stackoverflow, once a load each, after a walk). It
+  falls back to the class-change path: correct, more work.
+- Cause: `css_custom_env_equal` (libcss patch 511) compares the
+  `inherited` parent **pointer**, not its content. After 539's swap a
+  box's environment inherits from the walk's copy of its parent; a box
+  the walk did not swap (equal content) keeps its old object. The
+  in-place restyle builds an environment inheriting from the parent
+  box's object: same content, different pointer, "not equal". 539's
+  hand-down counts above are inflated the same way (JS-root-var's sheet
+  change: 12 boxes for one changed `--v`).
+- **Next unit (540):** compare `inherited` by content when the pointers
+  differ (a libcss patch beside 511's).
+
+No sudo.
