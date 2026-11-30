@@ -21997,3 +21997,37 @@ B.1's anchor, and scope the walk to the elements carrying them plus their
 subtrees. Decline on any class-less subject.
 
 No sudo.
+
+## bbc's main thread profiled at 530 (2026-11-30)
+
+Sim, 3 loads: main thread 3.66 / 3.58 / 3.22 s (**3.49 s a load**, from
+~3.75-3.97 s at 522-529); full rebuilds 1-2 a load.
+
+| bucket | inclusive |
+|---|---|
+| JS timer callbacks (React's scheduler, react-loadable) | 49.6% |
+| JS promise jobs | 8.0% |
+| JS compile (no bytecode cache on a first load) | 6.1% |
+| JS script top-level run | 4.6% |
+| libc self (allocator; ~15% before 530's pool) | 9.6% |
+| network: curl / TLS | 3.0% / 2.3% |
+| rebuilds (local / full), layout, CSS select / parse, HTML parse, box convert, redraw | each 0.6-2.0% |
+
+**The quarter in no bucket:**
+- ~15%: QuickJS frames whose root was cut by the sampler's stack depth.
+  **JS is ~80% of bbc's main thread in all.**
+- 3.4%: `JS_FreeRuntime` at the run's quit (teardown, not load).
+- 1.1%: cross-realm postMessage drains.
+- 0.5% (~17 ms a load): patch 321's reach-table capture
+  (`html_css_reach_capture`). It feeds a census that only logs; a small,
+  free lever if the census is no longer wanted.
+
+**Self time:** `JS_CallInternal` 27.3%, libc 9.6%, `find_own_property`
+5.5%, `js_dup` 4.7%, `JS_FreeValueRT` 3.5%: the interpreter, as at 522.
+
+**Reading.** On bbc the browser side (style, layout, rebuilds, parsing)
+is now a few % in all. What is left is QuickJS executing React: the
+interpreter loop, property lookup, refcounting. A ~6% compile share is
+bigger only on a first visit.
+
+No sudo.
