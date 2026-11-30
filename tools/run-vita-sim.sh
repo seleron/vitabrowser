@@ -468,6 +468,8 @@ JS-root-scope file:///app0:/testpages/JS-root-scope.html
 CSS-root-scope-ref file:///app0:/testpages/CSS-root-scope-ref.html
 JS-root-var file:///app0:/testpages/JS-root-var.html
 CSS-root-var-ref file:///app0:/testpages/CSS-root-var-ref.html
+JS-sheet-scope2 file:///app0:/testpages/JS-sheet-scope2.html
+CSS-sheet-scope2-ref file:///app0:/testpages/CSS-sheet-scope2-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
 CSS-flex-own-ref file:///app0:/testpages/CSS-flex-own-ref.html
 JS-media-new file:///app0:/testpages/JS-media-new.html
@@ -2704,6 +2706,11 @@ k539r=$(fl_rows JS-root-var CSS-root-var-ref)
 k539seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-var: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
 k539e=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: root change: [0-9]* boxes took a new custom property environment" || true)
 k539s=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* boxes took a new custom property environment" || true)
+# patch 541: the sheet change walk is scoped to the added sheet's subject
+# (#late): an element whose environment changes is a hit there, restyled
+# with its subtree -- either answer hands the new --v down
+k541v=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: sheet change: 1 element(s) restyled in place (2 elements re-cascaded" || true)
+[ "${k539s:-0}" -eq 0 ] && [ "${k541v:-0}" -eq 1 ] && k539s=1
 echo "  JS-root-var: rows $k539r (0), root change environments handed down ${k539e} (1), sheet change ${k539s} (1)"
 [ "$k539r" = 0 ] && [ "${k539e:-0}" -eq 1 ] && [ "${k539s:-0}" -eq 1 ] || fail "custom properties through the whole-document walk"
 # Patch 540: css_custom_env_equal compares parent environments by content.
@@ -2711,9 +2718,24 @@ echo "  JS-root-var: rows $k539r (0), root change environments handed down ${k53
 # (539: 12 -- equal content under another parent object counted as a
 # change), and the one in-place style decline left is the inline --v.
 k540s=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: sheet change: 1 boxes took a new custom property environment" || true)
+[ "${k540s:-0}" -eq 0 ] && [ "${k541v:-0}" -eq 1 ] && k540s=1	# patch 541
 k540d=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: style in place: declined (its custom properties change)" || true)
 echo "  JS-root-var: sheet change hands down to exactly 1 box ${k540s} (1), custom-property in-place declines ${k540d} (1)"
 [ "${k540s:-0}" -eq 1 ] && [ "${k540d:-0}" -eq 1 ] || fail "custom property environments compared by content"
+# Patch 541: a sheet change's walk against the sheets the boxes were
+# cascaded with (entry index + version uid, and the media inputs). A
+# <link>ed sheet found settled at a later <head> change is the one added:
+# the walk re-cascades its selectors' subjects only (2 elements, 204
+# outside), .added-x restyled in place; a sheet styling <html> (a subject
+# the root matches) walks everything. (The walk skipped outright -- no
+# sheet added or gone -- is stackoverflow's: 1383 elements, 96 ms.)
+k541r=$(fl_rows JS-sheet-scope2 CSS-sheet-scope2-ref)
+k541seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sheet-scope2: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k541s=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: scoped to 1 selector subject(s) of the added sheet(s)" || true)
+k541i=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: 1 element(s) restyled in place (2 elements re-cascaded" || true)
+k541o=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* elements outside the scope" || true)
+echo "  JS-sheet-scope2: rows $k541r (0), walks scoped to an added sheet ${k541s} (1), .added-x restyled in place with 2 elements re-cascaded ${k541i} (1), walks with elements outside the scope ${k541o} (1)"
+[ "$k541r" = 0 ] && [ "${k541s:-0}" -eq 1 ] && [ "${k541i:-0}" -eq 1 ] && [ "${k541o:-0}" -eq 1 ] || fail "a sheet change's walk against the boxes' sheets"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:

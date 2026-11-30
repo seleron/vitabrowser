@@ -1,0 +1,626 @@
+# netsurf: a sheet change's walk against the sheets the boxes were cascaded with (patch 541)
+# Generated 2026-11-30
+# Base: seleron/vitabrowser (patch stack through 540)
+#
+# Patch 415's sheet-change walk (html_rl_doc_noop "sheet change")
+# re-cascades the whole document. stackoverflow runs two a load, each
+# after a script adds an element to <head> with a sheet mark pending:
+# 1383 elements in 96 ms and 1411 in 111 ms, restyling nothing. Unit 531
+# parked this walk as "no cheap scope".
+#
+# Each stylesheet entry now carries a version uid (html.h), new at each
+# entry and each (re)process, so (index, uid) names exactly the sheet a
+# selection context held. html_css_ctx_changed records which entries
+# each of the last 4 context generations held (private.h, css.c), and the
+# media inputs the cascade read are recorded with rl_boxes_gen. The walk
+# compares the context it re-cascades with against the boxes' generation:
+# - no sheet added or gone, the same media inputs: the cascade inputs are
+#   the boxes' (the DOM is not a sheet batch's change) -- the walk is
+#   skipped ("the same sheets and viewport as the boxes' cascade");
+# - sheets only added: only their selectors' subject compounds can match
+#   differently (the old sheets' matches stand) -- 538's scope, built from
+#   every selector in the added sheets' sources (@keyframes steps and
+#   declarations skipped), without 538's libcss data reset (the DOM did
+#   not change);
+# - anything else -- a sheet gone or a new version, the media changed, no
+#   record for the boxes' generation, an @import, an escape, an
+#   unreadable, universal or root-matching subject, too many -- the whole
+#   walk, as before. A CSSOM edit is written back as <style> text, a new
+#   version; a media="print" sheet never enters the context.
+# - in a scoped walk, an element whose custom property environment
+#   changes (its style the same) is a hit: the var() users below it are
+#   outside the scope, and its restyle builds them against the new
+#   values (JS-root-var's #late, found by the pre-gate count diff; the
+#   539 / 540 checks there accept this answer for the sheet step).
+#
+# Sim: stackoverflow's two walks 96 ms + 111 ms -> 0.06 ms (skipped) +
+# 1.8 ms (9 subjects, 1 element re-cascaded); screenshots row for row as
+# 540's on a second load (two 540 loads differ by 27 rows: live content).
+# wikipedia's added sheets keep the whole walk. Gate pair
+# JS-sheet-scope2 / CSS-sheet-scope2-ref (+ CSS-sheet-scope2-add.css).
+#
+# Cut by hand (tools/regen-patches.py does not exist).
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -73,6 +73,11 @@
+ 	 * entry for patch 266's deferred refresh mark. */
+ 	unsigned int mod_count;
+ 	bool mark_pending;
++	/* VitaBrowser patch 541: this version's identity, unique in the
++	 * process (0: a base entry, which never changes) -- new at each
++	 * entry and each (re)process; with the index it names exactly the
++	 * sheet a selection context held */
++	unsigned int uid;
+ 	/* VitaBrowser patch 321 (doc 23 B1): the reach record tables the
+ 	 * census (css.c) keeps per entry -- reach_prev the version the boxes
+ 	 * were last built from, reach_cur the live version, captured at each
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -202,6 +202,21 @@
+ 	unsigned int rl_ctx_gen;
+ 	unsigned int rl_build_gen;
+ 	unsigned int rl_boxes_gen;
++	/* VitaBrowser patch 541: which stylesheet entries (index, uid) each
++	 * of the last selection context generations held, taken at
++	 * html_css_ctx_changed -- what a later sheet change added or took
++	 * away since the generation the boxes hold */
++	struct html_css_gen_snap {
++		unsigned int gen;	/* 0: empty slot */
++		int n;			/* -1: too many entries, unknown */
++		unsigned int idx[64];
++		unsigned int uid[64];
++	} rl_snaps[4];
++	unsigned int rl_snap_next;
++	/* patch 541: what media queries and viewport units read when the
++	 * boxes' generation was recorded (rl_boxes_gen) */
++	css_fixed rl_bm_mw, rl_bm_mh, rl_bm_vw, rl_bm_vh;
++	lwc_string *rl_bm_scheme;	/* compared, never dereferenced */
+ 	/**< Style selection media specification */
+ 	css_media media;
+ 	/** CSS length conversion context for document. */
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -190,4 +190,8 @@
+ /* VitaBrowser patch 443: c->select_ctx changed (css.c) */
+ void html_css_ctx_changed(struct html_content *c);
+ 
++/* VitaBrowser patch 541: does ctx hold stylesheet entry i's sheet? */
++bool html_css_entry_in_ctx(struct html_content *c, unsigned int i,
++		css_select_ctx *ctx);
++
+ #endif
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -70,10 +70,59 @@
+ /* VitaBrowser patch 443: c->select_ctx changed -- a new generation. The
+  * box tree's recorded generation (rl_boxes_gen) no longer matches until a
+  * whole-tree cascade with this context records it. 0 is never used. */
++/* VitaBrowser patch 541: a process-wide counter for entry versions */
++static unsigned int html_css_uid_last;
++static unsigned int html_css_new_uid(void)
++{
++	if (++html_css_uid_last == 0)
++		html_css_uid_last = 1;
++	return html_css_uid_last;
++}
++
++/* Patch 541: does ctx hold this entry's sheet? (the content must be
++ * done: nscss_get_stylesheet asserts it has one) */
++bool html_css_entry_in_ctx(html_content *c, unsigned int i,
++		css_select_ctx *ctx)
++{
++	struct html_stylesheet *s = &c->stylesheets[i];
++	const css_stylesheet *cs, *x;
++	uint32_t n = 0, k;
++
++	if (ctx == NULL || s->sheet == NULL || s->unused ||
++	    content_get_status(s->sheet) != CONTENT_STATUS_DONE)
++		return false;
++	cs = nscss_get_stylesheet(s->sheet);
++	if (cs == NULL || css_select_ctx_count_sheets(ctx, &n) != CSS_OK)
++		return false;
++	for (k = 0; k < n; k++)
++		if (css_select_ctx_get_sheet(ctx, k, &x) == CSS_OK && x == cs)
++			return true;
++	return false;
++}
++
+ void html_css_ctx_changed(html_content *c)
+ {
++	struct html_css_gen_snap *sn;
++	unsigned int i;
++
+ 	if (++c->rl_ctx_gen == 0)
+ 		c->rl_ctx_gen = 1;
++	/* patch 541: the entries this generation's context holds */
++	sn = &c->rl_snaps[c->rl_snap_next];
++	c->rl_snap_next = (c->rl_snap_next + 1) % 4;
++	sn->gen = c->rl_ctx_gen;
++	sn->n = 0;
++	for (i = 0; i < c->stylesheet_count && sn->n >= 0; i++) {
++		if (!html_css_entry_in_ctx(c, i, c->select_ctx))
++			continue;
++		if (sn->n >= 64) {
++			sn->n = -1;
++			break;
++		}
++		sn->idx[sn->n] = i;
++		sn->uid[sn->n] = c->stylesheets[i].uid;
++		sn->n++;
++	}
+ }
+ 
+ static void html_css_census_note(html_content *c, unsigned int i)
+@@ -490,6 +539,7 @@
+ 	c->stylesheets[c->stylesheet_count].census_marks = 0;	/* patch 316 */
+ 	c->stylesheets[c->stylesheet_count].census_closed = 0;
+ 	c->stylesheets[c->stylesheet_count].mod_count = 0;	/* patch 318 */
++	c->stylesheets[c->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	c->stylesheets[c->stylesheet_count].mark_pending = false;
+ 	c->stylesheets[c->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	c->stylesheets[c->stylesheet_count].reach_cur = NULL;
+@@ -513,6 +563,7 @@
+ 	/* patch 318 (doc 23 piece A): every (re)process moves the entry's
+ 	 * counter, before the new sheet can finish and mark */
+ 	s->mod_count++;
++	s->uid = html_css_new_uid();	/* patch 541: a new version */
+ 
+ 	/* patch 321 (doc 23 B1, B.3): capture both versions' record
+ 	 * tables now -- the old sheet's source dies at the release below,
+@@ -749,6 +800,7 @@
+ 	htmlc->stylesheets[htmlc->stylesheet_count].census_marks = 0;	/* patch 316 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].census_closed = 0;
+ 	htmlc->stylesheets[htmlc->stylesheet_count].mod_count = 0;	/* patch 318 */
++	htmlc->stylesheets[htmlc->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].mark_pending = false;
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_cur = NULL;
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -400,6 +400,16 @@
+  * \param c        HTML content to complete conversion of
+  * \param success  Whether box tree construction was successful
+  */
++/* Patch 541: the media inputs the cascade that recorded rl_boxes_gen read */
++static void html_rl_boxes_media_note(html_content *c)
++{
++	c->rl_bm_mw = c->media.width;
++	c->rl_bm_mh = c->media.height;
++	c->rl_bm_vw = c->unit_len_ctx.viewport_width;
++	c->rl_bm_vh = c->unit_len_ctx.viewport_height;
++	c->rl_bm_scheme = c->media.prefers_color_scheme;
++}
++
+ static void html_box_convert_done(html_content *c, bool success)
+ {
+ 	nserror err;
+@@ -413,6 +423,7 @@
+ 	c->rl_boxes_gen = (success && c->rl_build_gen != 0 &&
+ 			   c->rl_build_gen == c->rl_ctx_gen) ?
+ 			c->rl_ctx_gen : 0;
++	html_rl_boxes_media_note(c);	/* patch 541 */
+ 	/* fixes848 (#167 perf investigation) - WORK-prefixed pipeline
+ 	 * checkpoint. A hardware log against a heavy Facebook page showed
+ 	 * NAV: content_ready fire and then nothing at all until the app
+@@ -4536,6 +4547,7 @@
+ 	c->rl_boxes_gen = (success && c->rl_build_gen != 0 &&
+ 			   c->rl_build_gen == c->rl_ctx_gen) ?
+ 			c->rl_ctx_gen : 0;
++	html_rl_boxes_media_note(c);	/* patch 541 */
+ 	/* fixes895 - the box build finished (or failed); this brackets the dark
+ 	 * async span. A crash BEFORE this line was in dom_to_box; a crash AFTER it
+ 	 * is in free_old / imagemap / reformat / first-paint. */
+@@ -9824,9 +9836,13 @@
+  * `what` names the change in the log. */
+ static int html_rl_doc_noop(html_content *c, const char *what);
+ int html_rl_sheet_batch_noop(struct content *base_c);
++static void html_rl_rootscope_clear(void);	/* patch 538 */
+ int html_rl_sheet_batch_noop(struct content *base_c)
+ {
+-	return html_rl_doc_noop((html_content *)base_c, "sheet change");
++	/* patch 541: the walk may scope itself to added sheets' subjects */
++	int r = html_rl_doc_noop((html_content *)base_c, "sheet change");
++	html_rl_rootscope_clear();
++	return r;
+ }
+ 
+ /* Patch 442 - set when html_rl_doc_noop declined because a sheet is still
+@@ -10060,6 +10076,10 @@
+ #define HTML_RL_ROOTSCOPE_MAX 256
+ static struct html_rl_struct_cp html_rl_rootscope_cps[HTML_RL_ROOTSCOPE_MAX];
+ static int html_rl_rootscope_n = -1;	/* -1: no scope, walk all */
++/* patch 541: 1 root class change (538: skipped elements' libcss data
++ * reset, the boxes must hold this context's generation), 2 sheets added
++ * (the DOM is unchanged: no reset; the baseline is 541's diff) */
++static int html_rl_scope_kind;
+ 
+ static void html_rl_rootscope_clear(void)
+ {
+@@ -10067,6 +10087,190 @@
+ 	for (k = 0; k < html_rl_rootscope_n; k++)
+ 		html_rl_struct_cp_free(&html_rl_rootscope_cps[k]);
+ 	html_rl_rootscope_n = -1;
++	html_rl_scope_kind = 0;
++}
++
++static bool html_rl_rs_ieq(const uint8_t *a, const char *b, size_t n);
++
++/* Patch 541: every selector's subject compound in an added sheet's
++ * source, into the scope. false: give up (walk all) -- an @import, an
++ * escape, an unreadable or universal subject, too many. Blocks: an
++ * at-rule holding rules (@media, @supports, ...) is read inside;
++ * @keyframes' steps are no selectors; declarations are skipped. */
++static bool html_rl_ss_sheet(const uint8_t *s, size_t len)
++{
++	/* per open block: 0 declarations, 1 rules, 2 keyframe steps */
++	int kind[64];
++	int depth = 0, paren = 0;
++	size_t i, sel = 0;
++	uint8_t q = 0;
++
++	for (i = 0; i < len; i++) {
++		uint8_t ch = s[i];
++		if (q != 0) {
++			if (ch == '\\') {
++				i++;
++				continue;
++			}
++			if (ch == q)
++				q = 0;
++			continue;
++		}
++		if (ch == '/' && i + 1 < len && s[i + 1] == '*') {
++			for (i += 2; i + 1 < len && !(s[i] == '*' &&
++					s[i + 1] == '/'); i++)
++				;
++			i++;
++			continue;
++		}
++		if (ch == '"' || ch == '\'') {
++			q = ch;
++			continue;
++		}
++		if (depth > 0 && kind[depth - 1] != 1) {
++			/* declarations, or keyframe steps: blocks only */
++			if (ch == '{') {
++				if (depth >= 64)
++					return false;
++				kind[depth++] = 0;
++			} else if (ch == '}') {
++				depth--;
++				sel = i + 1;
++			}
++			continue;
++		}
++		if (ch == '@' && i + 7 <= len &&
++		    html_rl_rs_ieq(s + i, "@import", 7))
++			return false;
++		if (ch == '(')
++			paren++;
++		else if (ch == ')' && paren > 0)
++			paren--;
++		if (paren > 0)
++			continue;
++		if (ch == ';' || ch == '}') {
++			if (ch == '}' && depth > 0)
++				depth--;
++			sel = i + 1;
++			continue;
++		}
++		if (ch != '{')
++			continue;
++		{
++			size_t a = sel, e, st;
++			int k2 = 0;
++			while (a < i && (s[a] == ' ' || s[a] == '\t' ||
++					 s[a] == '\n' || s[a] == '\r' ||
++					 s[a] == '\f'))
++				a++;
++			if (depth >= 64)
++				return false;
++			if (a < i && s[a] == '@') {
++				static const char *const rb[] = {
++					"@media", "@supports", "@layer",
++					"@container", "@document",
++					"@-moz-document", "@scope",
++					"@starting-style", NULL
++				};
++				int r;
++				k2 = 0;
++				for (r = 0; rb[r] != NULL; r++)
++					if (i - a >= strlen(rb[r]) &&
++					    html_rl_rs_ieq(s + a, rb[r],
++						    strlen(rb[r])))
++						k2 = 1;
++				if ((i - a >= 10 && html_rl_rs_ieq(s + a,
++						"@keyframes", 10)) ||
++				    (i - a >= 18 && html_rl_rs_ieq(s + a,
++						"@-webkit-keyframes", 18)))
++					k2 = 2;
++				kind[depth++] = k2;
++				sel = i + 1;
++				continue;
++			}
++			/* a style rule: each selector of [a, i) */
++			kind[depth++] = 0;
++			for (st = a; st < i; st = e + 1) {
++				int pd = 0;
++				size_t b, x;
++				for (e = st; e < i; e++) {
++					if (s[e] == '(' || s[e] == '[')
++						pd++;
++					else if ((s[e] == ')' || s[e] == ']') &&
++						 pd > 0)
++						pd--;
++					else if (pd == 0 && s[e] == ',')
++						break;
++				}
++				b = e;
++				while (b > st && (s[b - 1] == ' ' ||
++						  s[b - 1] == '\t' ||
++						  s[b - 1] == '\n' ||
++						  s[b - 1] == '\r' ||
++						  s[b - 1] == '\f'))
++					b--;
++				if (b <= st)
++					continue;
++				x = html_rl_struct_back(s, b);
++				if (x < st)
++					x = st;
++				if (x >= b || html_rl_rootscope_n >=
++						HTML_RL_ROOTSCOPE_MAX)
++					return false;
++				{
++					struct html_rl_struct_cp *cp =
++						&html_rl_rootscope_cps[
++							html_rl_rootscope_n];
++					memset(cp, 0, sizeof(*cp));
++					html_rl_struct_parse_cp(s, x, b, cp);
++					html_rl_rootscope_n++;
++					if (cp->unbounded || (cp->tag == NULL &&
++					    cp->id == NULL && cp->ncl == 0))
++						return false;
++				}
++			}
++			sel = i + 1;
++		}
++	}
++	return true;
++}
++
++/* Patch 541: the scope for sheets added since the boxes' cascade: the
++ * subjects of every selector in them. false: none (walk all). */
++static bool html_rl_sheetscope_build(html_content *c, dom_node *root,
++		const unsigned int *added, int nadd)
++{
++	struct html_rl_struct_el rel;
++	bool ok = true;
++	int k;
++
++	html_rl_rootscope_clear();
++	html_rl_rootscope_n = 0;
++	html_rl_scope_kind = 2;
++	for (k = 0; ok && k < nadd; k++) {
++		const uint8_t *data;
++		size_t size = 0;
++		data = content_get_source_data(c->stylesheets[added[k]].sheet,
++				&size);
++		ok = data != NULL && html_rl_ss_sheet(data, size);
++	}
++	/* a subject the root matches: its style reaches every element */
++	memset(&rel, 0, sizeof(rel));
++	rel.tag = html_rl_struct_tag(root);
++	rel.id = html_rl_struct_attr(root, corestring_dom_id);
++	rel.cls = html_rl_struct_attr(root, corestring_dom_class);
++	rel.node = root;
++	for (k = 0; ok && k < html_rl_rootscope_n; k++)
++		if (html_rl_struct_cp_matches(&html_rl_rootscope_cps[k], &rel))
++			ok = false;
++	free(rel.tag);
++	free(rel.id);
++	free(rel.cls);
++	if (!ok)
++		html_rl_rootscope_clear();
++	else
++		html_rl_scope_kind = 2;
++	return ok;
+ }
+ 
+ static bool html_rl_rs_ieq(const uint8_t *a, const char *b, size_t n)
+@@ -10526,6 +10730,8 @@
+ 	free(now);
+ 	if (!ok)
+ 		html_rl_rootscope_clear();
++	else
++		html_rl_scope_kind = 1;
+ 	return ok;
+ }
+ 
+@@ -10551,6 +10757,54 @@
+ 	return !hit;
+ }
+ 
++/* ---- Patch 541: what a sheet change added since the boxes' cascade ----
++ *
++ * The entries (index, uid) the context of the generation the boxes hold
++ * held (html_css_ctx_changed's snapshot), against those ctx holds now.
++ * true: known -- *nrem the entries gone (or changed: a new version is a
++ * new uid), added[0..*nadd) the entries new. false: no snapshot for that
++ * generation, or too many entries. */
++#define HTML_RL_SHEETS_ADDED_MAX 16
++static bool html_rl_sheet_diff(html_content *c, css_select_ctx *ctx,
++		unsigned int *added, int *nadd, int *nrem, bool *media_same)
++{
++	const struct html_css_gen_snap *sn = NULL;
++	unsigned int i;
++	int k, m, seen = 0;
++
++	*nadd = 0;
++	*nrem = 0;
++	if (c->rl_boxes_gen == 0)
++		return false;
++	for (k = 0; k < 4; k++)
++		if (c->rl_snaps[k].gen == c->rl_boxes_gen)
++			sn = &c->rl_snaps[k];
++	if (sn == NULL || sn->n < 0)
++		return false;
++	*media_same = c->rl_bm_mw == c->media.width &&
++		c->rl_bm_mh == c->media.height &&
++		c->rl_bm_vw == c->unit_len_ctx.viewport_width &&
++		c->rl_bm_vh == c->unit_len_ctx.viewport_height &&
++		c->rl_bm_scheme == c->media.prefers_color_scheme;
++	for (i = 0; i < c->stylesheet_count; i++) {
++		bool was = false;
++		if (!html_css_entry_in_ctx(c, i, ctx))
++			continue;
++		for (m = 0; m < sn->n && !was; m++)
++			was = sn->idx[m] == i &&
++				sn->uid[m] == c->stylesheets[i].uid;
++		if (was) {
++			seen++;
++		} else if (*nadd < HTML_RL_SHEETS_ADDED_MAX) {
++			added[(*nadd)++] = i;
++		} else {
++			return false;
++		}
++	}
++	*nrem = sn->n - seen;
++	return true;
++}
++
+ static int html_rl_doc_noop(html_content *c, const char *what)
+ {
+ 	extern double macos9_micros(void);
+@@ -10562,6 +10816,7 @@
+ 	int nst = 0, cst = 0, nkeep = 0, ckeep = 0, nel = 0, k;
+ 	int nskip = 0;		/* patch 538 */
+ 	int env_swaps = 0;	/* patch 539 */
++	bool skip_walk = false;	/* patch 541 */
+ 	/* Patch 447: the elements whose style the sheet change changes.
+ 	 * Patch 451: for a sheet removal and a root change too -- they run
+ 	 * inside a local change whose mark state is saved and cleared around
+@@ -10676,8 +10931,9 @@
+ 	/* Patch 538: a scope takes styles as the boxes hold them -- only
+ 	 * when they hold this context's cascade (no sheet in flight, the
+ 	 * tree built with this generation) */
+-	if (html_rl_rootscope_n >= 0 && (use_live || c->rl_boxes_gen == 0 ||
+-	    c->rl_boxes_gen != c->rl_ctx_gen)) {
++	if (html_rl_rootscope_n >= 0 && html_rl_scope_kind == 1 &&
++	    (use_live || c->rl_boxes_gen == 0 ||
++	     c->rl_boxes_gen != c->rl_ctx_gen)) {
+ 		html_rl_rootscope_clear();
+ 		macsurf_debug_log_writef("LIFE rebuild local: %s: the boxes do "
+ 			"not hold this cascade, every element walked", what);
+@@ -10692,6 +10948,36 @@
+ 		why = "no selection context";
+ 		goto out;
+ 	}
++	/* Patch 541: what the change is, against the boxes' cascade. The
++	 * same sheets (each version: index and uid) and the same media
++	 * inputs as the context the boxes were cascaded with -- the DOM is
++	 * not this batch's change -- re-cascade to the styles the boxes
++	 * hold: the walk is skipped (stackoverflow: a sheet mark whose
++	 * sheets all stood as they were, 1383 elements in 96 ms) */
++	if (strcmp(what, "sheet change") == 0 && !use_live) {
++		unsigned int sadd[HTML_RL_SHEETS_ADDED_MAX];
++		int na = 0, nr = 0;
++		bool msame = false;
++		if (!html_rl_sheet_diff(c, ctx, sadd, &na, &nr, &msame))
++			macsurf_debug_log_writef("LIFE rebuild local: %s: the "
++				"boxes' cascade is not known", what);
++		else if (na == 0 && nr == 0 && msame)
++			skip_walk = true;
++		else {
++			macsurf_debug_log_writef("LIFE rebuild local: %s: %d "
++				"sheet(s) added, %d gone since the boxes' "
++				"cascade%s", what, na, nr,
++				msame ? "" : ", the viewport changed");
++			/* only added: what they can reach, their selectors'
++			 * subjects (the old sheets' matches stand) */
++			if (na > 0 && nr == 0 && msame &&
++			    html_rl_sheetscope_build(c, root, sadd, na))
++				macsurf_debug_log_writef("LIFE rebuild local: "
++					"%s: scoped to %d selector subject(s) "
++					"of the added sheet(s)", what,
++					html_rl_rootscope_n);
++		}
++	}
+ 	cst = 64;
+ 	ckeep = 256;
+ 	st = malloc(sizeof(*st) * cst);
+@@ -10702,10 +10988,17 @@
+ 		why = "no memory";
+ 		goto out;
+ 	}
+-	st[nst].n = root;	/* the reference moves into the stack */
+-	st[nst].ps = NULL;
+-	st[nst].pe = NULL;
+-	nst++;
++	if (skip_walk) {	/* patch 541 */
++		dom_node_unref(root);
++		macsurf_debug_log_writef("LIFE rebuild local: %s: the same "
++			"sheets and viewport as the boxes' cascade, nothing to "
++			"re-cascade", what);
++	} else {
++		st[nst].n = root;	/* the reference moves into the stack */
++		st[nst].ps = NULL;
++		st[nst].pe = NULL;
++		nst++;
++	}
+ 	while (nst > 0 && why == NULL) {
+ 		struct html_rl_noop_frame f = st[--nst];
+ 		css_select_results *ns;
+@@ -10735,7 +11028,8 @@
+ 			 * selection). Dropped, libcss uses a saturated bloom
+ 			 * -- never a rejection -- until it is selected again
+ 			 * (fixes899's reset, the full reconvert's) */
+-			(void) nscss_reset_node_data(f.n);
++			if (html_rl_scope_kind == 1)
++				(void) nscss_reset_node_data(f.n);
+ 			if (sb != NULL && sb->styles != NULL &&
+ 			    !(sb->flags & IS_REPLACED) && sb->object == NULL &&
+ 			    dom_node_get_first_child(f.n, &ch) == DOM_NO_ERR) {
+@@ -10874,11 +11168,22 @@
+ 			 * one, and var(--v) read the old value) */
+ 			if (why == NULL &&
+ 			    !css_custom_env_equal(box->custom_env, env)) {
+-				if (box->custom_env != NULL)
+-					css_custom_env_unref(box->custom_env);
+-				box->custom_env = env != NULL ?
+-					css_custom_env_ref(env) : NULL;
+-				env_swaps++;
++				if (html_rl_rootscope_n >= 0 &&
++				    f.n != root) {
++					/* Patch 541: a scoped walk skips
++					 * the elements below -- the var()
++					 * users this environment reaches:
++					 * a hit, its restyle builds its
++					 * subtree against the new one */
++					why = "its custom properties change";
++				} else {
++					if (box->custom_env != NULL)
++						css_custom_env_unref(
++							box->custom_env);
++					box->custom_env = env != NULL ?
++						css_custom_env_ref(env) : NULL;
++					env_swaps++;
++				}
+ 			}
+ 			if (box->flags & IS_REPLACED || box->object != NULL ||
+ 			    (box->gadget != NULL &&
+@@ -11092,6 +11397,7 @@
+ 			return -1;
+ 		}
+ 		c->rl_boxes_gen = c->rl_ctx_gen;
++		html_rl_boxes_media_note(c);	/* patch 541 */
+ 		html_rl_root_relayout_now(c);	/* patch 459 */
+ 		if (strcmp(what, "sheet change") == 0)	/* the batch's census */
+ 			html_rl_inplace_last = nhits;
+@@ -11110,6 +11416,7 @@
+ 		return 0;
+ 	}
+ 	c->rl_boxes_gen = c->rl_ctx_gen;
++	html_rl_boxes_media_note(c);	/* patch 541 */
+ 	html_rl_root_relayout_now(c);	/* patch 459 */
+ 	html__redraw_a_box(c, c->layout);
+ 	noop_n++;

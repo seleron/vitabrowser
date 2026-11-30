@@ -22905,3 +22905,71 @@ No load crashed, asserted or failed to load.
 backtrace; still open.
 
 No sudo.
+
+## Patch 541 (2026-11-30): a sheet change's walk against the sheets the boxes were cascaded with
+
+**Why this unit.** Picked by profile. stackoverflow runs patch 415's
+sheet-change walk twice a load, each after a script adds an element to
+`<head>` with a sheet mark pending: **1383 elements in 96 ms and 1411 in
+111 ms, restyling nothing**. Unit 531 parked this walk as "no cheap scope";
+538's subject-compound scope plus a record of the boxes' sheets gives one.
+
+**Fix** (`541-netsurf-sheet-walk-against-boxes-sheets.patch`).
+- Each stylesheet entry carries a version `uid` (new at each entry and
+  each (re)process), so (index, uid) names exactly the sheet a selection
+  context held. `html_css_ctx_changed` records which entries each of the
+  last 4 context generations held; the media inputs the cascade read
+  (media width / height, viewport, colour scheme) are recorded with
+  `rl_boxes_gen`.
+- The walk compares the context it re-cascades with against the boxes'
+  generation:
+  - **no sheet added or gone, the same media inputs**: the cascade inputs
+    are the boxes' (the DOM is not a sheet batch's change) -- **the walk is
+    skipped**;
+  - **sheets only added**: only their selectors' subjects can match
+    differently (the old sheets' matches stand) -- 538's scope, built from
+    every selector in the added sheets' sources (`@keyframes` steps and
+    declarations skipped), without 538's libcss data reset (the DOM did
+    not change);
+  - anything else -- a sheet gone or a new version, the media changed, no
+    record, an `@import`, an escape, an unreadable, universal or
+    root-matching subject, too many -- the whole walk, as before.
+- In a scoped walk an element whose custom property environment changes
+  (its style the same) is a hit: the `var()` users below it are outside
+  the scope, and its restyle builds them against the new values. **Found
+  by the pre-gate count diff** (JS-root-var's `#late`, `p.v` kept black in
+  the first build of 541); the 539 / 540 checks there now accept this
+  answer for the sheet step.
+- A CSSOM edit is written back as `<style>` text (a new version); a
+  `media="print"` sheet never enters the context.
+
+**Measured** (sim, stackoverflow):
+
+| sheet-change walk | 540 | 541 |
+|---|---|---|
+| first (no sheet changed) | 1384 elements, 93-96 ms | **skipped, 0.06 ms** |
+| second (1 sheet added) | 1411 elements, 109-111 ms | **1 element, 1.8 ms** (9 subjects) |
+
+Screenshots: 540 and 541 second loads match row for row (two 540 loads
+differ by 27 rows: live content). wikipedia's added sheets keep the whole
+walk (universal or root-matching subjects).
+
+**Gate.**
+- New pair `JS-sheet-scope2` / `CSS-sheet-scope2-ref` (+
+  `CSS-sheet-scope2-add.css`): a `<link>`ed sheet found settled at a later
+  `<head>` change is scoped to its one subject (2 elements re-cascaded, 204
+  outside, `.added-x` restyled in place); a `<style>` styling `<html>`
+  walks everything. Rows 0 on 540 and 541.
+- **The skip itself has no gate page**: it comes from a pending sheet mark
+  stackoverflow produces that a test page did not reproduce (a `<meta>`
+  added to `<head>` runs no walk on its own).
+- Pre-gate count diff, 540 vs 541 (255 file pages + 168 NET pages): the
+  scope / skip lines on the sheet gate pages (14 scoped, 1 skipped in the
+  file run; 4 and 1 in the NET run) with the same outcomes, and the
+  JS-root-var miss above (fixed; the fix was gated, the count diff not
+  rerun).
+- **gate541 exit 0.**
+
+Not yet ASan-checked or censused.
+
+No sudo.
