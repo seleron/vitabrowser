@@ -464,6 +464,8 @@ JS-where-scope file:///app0:/testpages/JS-where-scope.html
 CSS-where-scope-ref file:///app0:/testpages/CSS-where-scope-ref.html
 JS-struct-case file:///app0:/testpages/JS-struct-case.html
 CSS-struct-case-ref file:///app0:/testpages/CSS-struct-case-ref.html
+JS-root-scope file:///app0:/testpages/JS-root-scope.html
+CSS-root-scope-ref file:///app0:/testpages/CSS-root-scope-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
 CSS-flex-own-ref file:///app0:/testpages/CSS-flex-own-ref.html
 JS-media-new file:///app0:/testpages/JS-media-new.html
@@ -2675,6 +2677,21 @@ k537seg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-case: navigate/ {on=1; next} on &
 k537h=$(printf '%s\n' "$k537seg" | grep -c "LIFE rebuild local: structural change: 1 matching sibling restyled alone" || true)
 echo "  JS-struct-case: rows $k537r (0), uppercase :LAST-CHILD sibling restyled alone ${k537h} (1 or more)"
 [ "$k537r" = 0 ] && [ "${k537h:-0}" -ge 1 ] || fail "structural tokens found in any case"
+# Patch 538: a class change on <html> re-cascades only the root and the
+# elements a selector naming the changed class could reach (subject
+# compounds): "rs-on" scoped to 3 subjects, 3 elements re-cascaded, 604
+# outside the scope, #c1 restyled in place. "rs-two" (a subject the root
+# matches) walks every element. A skipped element's libcss data is reset:
+# a filler given class "later" afterwards still matches
+# "html.rs-on .later" (without the reset: 20 rows wrong). stackoverflow's
+# root class change: 1411 elements, 88 ms -> 2 elements.
+k538r=$(fl_rows JS-root-scope CSS-root-scope-ref)
+k538seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-scope: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k538s=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: scoped to" || true)
+k538o=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: [0-9]* elements outside the scope" || true)
+k538i=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: 1 element(s) restyled in place (3 elements re-cascaded" || true)
+echo "  JS-root-scope: rows $k538r (0), scoped root changes ${k538s} (1), walks with elements outside the scope ${k538o} (1), #c1 restyled in place by the scoped walk ${k538i} (1)"
+[ "$k538r" = 0 ] && [ "${k538s:-0}" -eq 1 ] && [ "${k538o:-0}" -eq 1 ] && [ "${k538i:-0}" -eq 1 ] || fail "a root class change's walk scoped"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:

@@ -1,0 +1,700 @@
+# netsurf: a root class change's walk scoped to the subjects of the selectors naming it (patch 538)
+# Generated 2026-11-30
+# Base: seleron/vitabrowser (patch stack through 537)
+#
+# Patch 419 answers a class change on <html> by re-cascading the whole
+# document (html_rl_doc_noop) against the styles the boxes hold.
+# stackoverflow adds "has-content-focus-handler" to <html>, named by one
+# rule ("html.has-content-focus-handler #content:focus:not(...)"): 1411
+# elements re-cascaded in 88 ms a load, restyling nothing.
+#
+# A class token on the root reaches another element only through a
+# selector naming it, and then only an element matching that selector's
+# subject compound. html_rl_rootscope_build reads every used sheet's
+# source for selectors naming a changed token (.token at an identifier
+# boundary, in a selector -- not in declarations) and keeps their subject
+# compounds (tag, id, classes); the walk re-cascades the root and the
+# elements matching one of them, and takes every other element's style as
+# its box holds it, its children cascaded against that. A changed
+# candidate is a hit as before: its restyle re-selects its subtree.
+#
+# A skipped element's libcss node data is reset (nscss_reset_node_data,
+# fixes899's): its bloom of ancestor classes predates the change, and
+# would reject a selector naming an added token below it -- in this walk
+# and in any later selection. libcss then uses a saturated bloom until it
+# is selected again.
+#
+# The whole walk stays on any doubt: an @import; a [class...] test whose
+# compound could match the root and whose answer for the root's class
+# flips (evaluated: = ~= |= ^= $= *=, presence, the i flag); an escape,
+# an unreadable or universal subject; a subject the root matches (before
+# or after: its own style, custom properties, reach every element); more
+# than 256 subjects; the root's own style changing in the walk; a sheet
+# still loading, or a tree not built with this context's generation.
+#
+# Sim: stackoverflow's own sheets (stacks.css, primary.css, channels.css)
+# served locally with its root class change: 407 elements re-cascaded in
+# 22 ms -> 2 in 0.6 ms (the live page: 1411 elements, 88 ms; it was
+# behind Cloudflare's challenge for the after-measurement). archwiki
+# keeps the whole walk (MediaWiki styles <html> on its feature classes).
+# Gate pair JS-root-scope / CSS-root-scope-ref.
+#
+# Cut by hand (tools/regen-patches.py does not exist).
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10038,6 +10038,519 @@
+ 	return r;
+ }
+ 
++/* ---- Patch 538: a root class change's walk, scoped ----
++ *
++ * 419 answers a class change on the root (<html>) by re-cascading the
++ * whole document against the styles its boxes hold. A class token on the
++ * root can reach another element only through a selector naming it, and
++ * then only an element matching that selector's subject compound: the
++ * walk re-cascades the root and those elements, and takes every other
++ * element's style as its box holds it (its parent's style is unchanged,
++ * so is its own). A changed candidate is a hit, as before: its restyle
++ * re-selects its subtree, so what inherits from it is re-cascaded too.
++ * stackoverflow adds "has-content-focus-handler" to <html>, named once
++ * ("html.has-content-focus-handler #content:focus:not(...)"): 1411
++ * elements re-cascaded in 88 ms, for nothing.
++ *
++ * The whole walk stays (-1 from the scope) on any doubt: an @import (its
++ * rules are not in the source), a [class...] selector, a sheet with no
++ * source, an escape or an unreadable or universal subject, a subject the
++ * root itself could match (its custom properties reach every element),
++ * too many subjects, or the root's own style changing in the walk. */
++#define HTML_RL_ROOTSCOPE_MAX 256
++static struct html_rl_struct_cp html_rl_rootscope_cps[HTML_RL_ROOTSCOPE_MAX];
++static int html_rl_rootscope_n = -1;	/* -1: no scope, walk all */
++
++static void html_rl_rootscope_clear(void)
++{
++	int k;
++	for (k = 0; k < html_rl_rootscope_n; k++)
++		html_rl_struct_cp_free(&html_rl_rootscope_cps[k]);
++	html_rl_rootscope_n = -1;
++}
++
++static bool html_rl_rs_ieq(const uint8_t *a, const char *b, size_t n)
++{
++	size_t i;
++	for (i = 0; i < n; i++) {
++		uint8_t x = a[i], y = (uint8_t)b[i];
++		if (x >= 'A' && x <= 'Z')
++			x += 'a' - 'A';
++		if (y >= 'A' && y <= 'Z')
++			y += 'a' - 'A';
++		if (x != y)
++			return false;
++	}
++	return true;
++}
++
++/* the tokens in a but not in b (space separated, lowercased) */
++static int html_rl_rs_tokens(const char *a, const char *b, char **out,
++		int max, int n)
++{
++	const char *p = a;
++	while (p != NULL && *p != 0 && n >= 0) {
++		const char *q;
++		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
++		       *p == '\f')
++			p++;
++		q = p;
++		while (*q != 0 && *q != ' ' && *q != '\t' && *q != '\n' &&
++		       *q != '\r' && *q != '\f')
++			q++;
++		if (q > p) {
++			char *t = html_rl_struct_dup_lower((const uint8_t *)p,
++					(size_t)(q - p));
++			if (t == NULL)
++				return -1;
++			if (b != NULL && html_rl_struct_has_class(b, t)) {
++				free(t);
++			} else if (n >= max) {
++				free(t);
++				return -1;
++			} else {
++				out[n++] = t;
++			}
++		}
++		p = q;
++	}
++	return n;
++}
++
++/* one sheet's source: add the subject compound of every selector naming
++ * one of toks as a class. false: give up (walk all). */
++/* the root's class attribute before and after the change, as written */
++static const char *html_rl_rs_old_raw, *html_rl_rs_new_raw;
++
++/* does the [class...] test at s[i] ('[') give v the same answer as w?
++ * false when unsure */
++static bool html_rl_rs_attr_eval(const uint8_t *s, size_t len, size_t i,
++		const char *v, bool *res)
++{
++	size_t j = i + 6, vs, ve;	/* past "[class" */
++	uint8_t op = 0, q = 0;
++	bool icase = false;
++	char *val;
++	size_t vl, n;
++
++	while (j < len && (s[j] == ' ' || s[j] == '\t'))
++		j++;
++	if (j < len && s[j] == ']') {		/* presence */
++		*res = v != NULL;
++		return true;
++	}
++	if (j < len && s[j] == '=') {
++		op = '=';
++		j++;
++	} else if (j + 1 < len && s[j + 1] == '=' &&
++		   (s[j] == '~' || s[j] == '|' || s[j] == '^' ||
++		    s[j] == '$' || s[j] == '*')) {
++		op = s[j];
++		j += 2;
++	} else {
++		return false;
++	}
++	while (j < len && (s[j] == ' ' || s[j] == '\t'))
++		j++;
++	if (j < len && (s[j] == '"' || s[j] == '\'')) {
++		q = s[j++];
++		vs = j;
++		while (j < len && s[j] != q) {
++			if (s[j] == '\\')
++				return false;
++			j++;
++		}
++		if (j >= len)
++			return false;
++		ve = j++;
++	} else {
++		vs = j;
++		while (j < len && html_rl_struct_ident_ch(s[j]))
++			j++;
++		ve = j;
++	}
++	while (j < len && (s[j] == ' ' || s[j] == '\t'))
++		j++;
++	if (j < len && (s[j] == 'i' || s[j] == 'I')) {
++		icase = true;
++		j++;
++		while (j < len && (s[j] == ' ' || s[j] == '\t'))
++			j++;
++	} else if (j < len && (s[j] == 's' || s[j] == 'S')) {
++		j++;
++		while (j < len && (s[j] == ' ' || s[j] == '\t'))
++			j++;
++	}
++	if (j >= len || s[j] != ']')
++		return false;
++	if (v == NULL) {
++		*res = false;
++		return true;
++	}
++	vl = ve - vs;
++	n = strlen(v);
++	val = malloc(vl + 1);
++	if (val == NULL)
++		return false;
++	memcpy(val, s + vs, vl);
++	val[vl] = 0;
++#define RS_EQ(a, b, l) (icase ? strncasecmp((a), (b), (l)) == 0 : \
++		strncmp((a), (b), (l)) == 0)
++	switch (op) {
++	case '=':
++		*res = n == vl && RS_EQ(v, val, vl);
++		break;
++	case '^':
++		*res = vl > 0 && n >= vl && RS_EQ(v, val, vl);
++		break;
++	case '$':
++		*res = vl > 0 && n >= vl && RS_EQ(v + n - vl, val, vl);
++		break;
++	case '|':
++		*res = (n == vl && RS_EQ(v, val, vl)) ||
++			(n > vl && RS_EQ(v, val, vl) && v[vl] == '-');
++		break;
++	case '*': {
++		size_t k;
++		*res = false;
++		for (k = 0; vl > 0 && k + vl <= n && !*res; k++)
++			*res = RS_EQ(v + k, val, vl);
++		break;
++	}
++	case '~': {
++		const char *p = v;
++		*res = false;
++		while (vl > 0 && *p != 0 && !*res) {
++			const char *e;
++			while (*p == ' ' || *p == '\t' || *p == '\n' ||
++			       *p == '\r' || *p == '\f')
++				p++;
++			e = p;
++			while (*e != 0 && *e != ' ' && *e != '\t' &&
++			       *e != '\n' && *e != '\r' && *e != '\f')
++				e++;
++			*res = (size_t)(e - p) == vl && RS_EQ(p, val, vl);
++			p = e;
++		}
++		break;
++	}
++	default:
++		free(val);
++		return false;
++	}
++#undef RS_EQ
++	free(val);
++	return true;
++}
++
++/* a [class...] test where i is: harmless when its compound cannot match
++ * the root, before the change or after (rootel: its tag and id, and the
++ * union of its old and new classes) -- the root's class is what changed */
++static bool html_rl_rs_class_attr_ok(const uint8_t *s, size_t len, size_t i,
++		const struct html_rl_struct_el *rootel)
++{
++	struct html_rl_struct_cp cp;
++	size_t a = html_rl_struct_back(s, i), b = i;
++	int d = 0, out = 0;
++	bool ok;
++
++	/* inside a functional pseudo-class (:not([class*=x])): the compound
++	 * it belongs to, out to the outermost -- :not / :is / :where test
++	 * the same element; others (:has) are broader, so the outer compound
++	 * is the one the root must fail */
++	while (a > 0 && s[a - 1] == '(' && out++ < 8) {
++		size_t open = a - 1, e;
++		int pd = 0;
++		for (e = open; e < len; e++) {
++			if (s[e] == '(')
++				pd++;
++			else if (s[e] == ')' && --pd == 0)
++				break;
++		}
++		if (e >= len)
++			return false;
++		a = html_rl_struct_back(s, open);
++		b = e + 1;
++	}
++	for (; b < len; b++) {
++		if (s[b] == '[' || s[b] == '(')
++			d++;
++		else if ((s[b] == ']' || s[b] == ')') && d > 0)
++			d--;
++		else if (d == 0 && html_rl_struct_boundary(s[b]))
++			break;
++	}
++	if (b >= len || a >= b)
++		return false;
++	memset(&cp, 0, sizeof(cp));
++	html_rl_struct_parse_cp(s, a, b, &cp);
++	ok = !cp.unbounded && (cp.tag != NULL || cp.id != NULL ||
++			cp.ncl > 0) && !html_rl_struct_cp_matches(&cp, rootel);
++	html_rl_struct_cp_free(&cp);
++	/* else: the test itself gives the root the same answer before and
++	 * after ("[class*=btn-]" on stackoverflow's <html>) */
++	if (!ok) {
++		bool r1, r2;
++		ok = html_rl_rs_attr_eval(s, len, i, html_rl_rs_old_raw, &r1) &&
++		     html_rl_rs_attr_eval(s, len, i, html_rl_rs_new_raw, &r2) &&
++		     r1 == r2;
++	}
++	return ok;
++}
++
++static bool html_rl_rs_sheet(const uint8_t *s, size_t len, char **toks,
++		int ntok, const struct html_rl_struct_el *rootel)
++{
++	/* per open block: does it hold declarations? */
++	bool decl[64];
++	int depth = 0, paren = 0, k;
++	size_t i, sel = 0;
++	uint8_t q = 0;
++
++	for (i = 0; i < len; i++) {
++		uint8_t ch = s[i];
++		if (q != 0) {
++			if (ch == '\\') {
++				i++;
++				continue;
++			}
++			if (ch == q)
++				q = 0;
++			continue;
++		}
++		if (ch == '/' && i + 1 < len && s[i + 1] == '*') {
++			for (i += 2; i + 1 < len && !(s[i] == '*' &&
++					s[i + 1] == '/'); i++)
++				;
++			i++;
++			continue;
++		}
++		if (ch == '"' || ch == '\'') {
++			q = ch;
++			continue;
++		}
++		if (ch == '@' && i + 7 <= len &&
++		    html_rl_rs_ieq(s + i, "@import", 7))
++			return false;
++		if (ch == '[' && i + 6 <= len &&
++		    html_rl_rs_ieq(s + i + 1, "class", 5) &&
++		    !html_rl_rs_class_attr_ok(s, len, i, rootel))
++			return false;
++		if (depth > 0 && decl[depth - 1]) {
++			/* in declarations: only the block's end matters */
++			if (ch == '{') {
++				if (depth >= 64)
++					return false;
++				decl[depth++] = true;
++			} else if (ch == '}') {
++				depth--;
++				sel = i + 1;
++			}
++			continue;
++		}
++		if (ch == '(')
++			paren++;
++		else if (ch == ')' && paren > 0)
++			paren--;
++		if (paren == 0 && (ch == ';' || ch == '}')) {
++			if (ch == '}' && depth > 0)
++				depth--;
++			sel = i + 1;
++			continue;
++		}
++		if (paren == 0 && ch == '{') {
++			size_t a = sel;
++			bool rules = false;
++			while (a < i && (s[a] == ' ' || s[a] == '\t' ||
++					 s[a] == '\n' || s[a] == '\r' ||
++					 s[a] == '\f'))
++				a++;
++			if (a < i && s[a] == '@') {
++				static const char *const rb[] = {
++					"@media", "@supports", "@layer",
++					"@container", "@document",
++					"@-moz-document", "@scope",
++					"@starting-style", "@keyframes",
++					"@-webkit-keyframes", NULL
++				};
++				int r;
++				for (r = 0; rb[r] != NULL; r++)
++					if (i - a >= strlen(rb[r]) &&
++					    html_rl_rs_ieq(s + a, rb[r],
++						    strlen(rb[r])))
++						rules = true;
++			}
++			if (depth >= 64)
++				return false;
++			decl[depth++] = !rules;
++			sel = i + 1;
++			continue;
++		}
++		if (ch != '.')
++			continue;
++		for (k = 0; k < ntok; k++) {
++			size_t tl = strlen(toks[k]), e, b;
++			int pd = 0;
++			uint8_t q2 = 0;
++			if (i + 1 + tl > len ||
++			    !html_rl_rs_ieq(s + i + 1, toks[k], tl))
++				continue;
++			if (i + 1 + tl < len &&
++			    (html_rl_struct_ident_ch(s[i + 1 + tl]) ||
++			     s[i + 1 + tl] == '\\'))
++				continue;
++			/* the selector's end: a ',' or '{' outside (...) */
++			for (e = i; e < len; e++) {
++				uint8_t c2 = s[e];
++				if (q2 != 0) {
++					if (c2 == q2)
++						q2 = 0;
++					continue;
++				}
++				if (c2 == '"' || c2 == '\'')
++					q2 = c2;
++				else if (c2 == '(' || c2 == '[')
++					pd++;
++				else if ((c2 == ')' || c2 == ']') && pd > 0)
++					pd--;
++				else if (pd == 0 && (c2 == ',' || c2 == '{'))
++					break;
++				else if (c2 == '}' || c2 == ';')
++					return false;
++			}
++			if (e >= len)
++				return false;
++			while (e > i && (s[e - 1] == ' ' || s[e - 1] == '\t' ||
++					 s[e - 1] == '\n' || s[e - 1] == '\r' ||
++					 s[e - 1] == '\f'))
++				e--;
++			b = html_rl_struct_back(s, e);
++			if (b >= e || html_rl_rootscope_n >=
++					HTML_RL_ROOTSCOPE_MAX)
++				return false;
++			{
++				struct html_rl_struct_cp *cp =
++					&html_rl_rootscope_cps[
++						html_rl_rootscope_n];
++				memset(cp, 0, sizeof(*cp));
++				html_rl_struct_parse_cp(s, b, e, cp);
++				html_rl_rootscope_n++;
++				if (cp->unbounded || (cp->tag == NULL &&
++				    cp->id == NULL && cp->ncl == 0))
++					return false;
++			}
++			break;
++		}
++	}
++	return true;
++}
++
++/* Build the scope for a class change on the root, old_class -> its class
++ * now. false: none (walk all). */
++static bool html_rl_rootscope_build(html_content *c, dom_node *root,
++		const char *old_class)
++{
++	char *now = html_rl_struct_attr(root, corestring_dom_class);
++	char *was = html_rl_struct_dup_lower((const uint8_t *)old_class,
++			strlen(old_class));
++	char *toks[16];
++	int ntok = 0, k;
++	unsigned int si;
++	bool ok = was != NULL;
++	struct html_rl_struct_el rel;
++
++	dom_string *nraw = NULL;
++	char *nowraw = NULL;
++
++	html_rl_rootscope_clear();
++	html_rl_rootscope_n = 0;
++	if (dom_element_get_attribute((dom_element *)root,
++			corestring_dom_class, &nraw) == DOM_NO_ERR &&
++	    nraw != NULL) {
++		nowraw = strndup(dom_string_data(nraw),
++				dom_string_byte_length(nraw));
++		dom_string_unref(nraw);
++		if (nowraw == NULL)
++			ok = false;
++	}
++	html_rl_rs_old_raw = old_class;
++	html_rl_rs_new_raw = nowraw;
++	if (ok)
++		ntok = html_rl_rs_tokens(was, now, toks, 16, 0);
++	if (ok && ntok >= 0 && now != NULL)
++		ntok = html_rl_rs_tokens(now, was, toks, 16, ntok);
++	if (ntok <= 0)
++		ok = false;
++	/* the root as a [class...] test could see it: its old and new
++	 * classes together */
++	memset(&rel, 0, sizeof(rel));
++	rel.tag = html_rl_struct_tag(root);
++	rel.id = html_rl_struct_attr(root, corestring_dom_id);
++	if (was != NULL) {
++		size_t l1 = strlen(was), l2 = now != NULL ? strlen(now) : 0;
++		rel.cls = malloc(l1 + l2 + 2);
++		if (rel.cls != NULL)
++			snprintf(rel.cls, l1 + l2 + 2, "%s %s", was,
++				now != NULL ? now : "");
++		else
++			ok = false;
++	}
++	for (si = STYLESHEET_START; ok && si < c->stylesheet_count; si++) {
++		const uint8_t *data;
++		size_t size = 0;
++		if (c->stylesheets[si].sheet == NULL ||
++		    c->stylesheets[si].unused)
++			continue;
++		data = content_get_source_data(c->stylesheets[si].sheet,
++				&size);
++		if (data == NULL)
++			ok = false;
++		else
++			ok = html_rl_rs_sheet(data, size, toks, ntok, &rel);
++	}
++	/* a subject the root itself could match, before or after: walk
++	 * all */
++	rel.node = root;
++	for (k = 0; ok && k < html_rl_rootscope_n; k++)
++		if (html_rl_struct_cp_matches(&html_rl_rootscope_cps[k], &rel))
++			ok = false;
++	free(rel.tag);
++	free(rel.id);
++	free(rel.cls);
++	html_rl_rs_old_raw = NULL;
++	html_rl_rs_new_raw = NULL;
++	free(nowraw);
++	for (k = 0; k < ntok; k++)
++		free(toks[k]);
++	free(was);
++	free(now);
++	if (!ok)
++		html_rl_rootscope_clear();
++	return ok;
++}
++
++/* may the walk take el's style as its box holds it? */
++static bool html_rl_rootscope_skips(dom_node *el)
++{
++	struct html_rl_struct_el e;
++	bool hit = false;
++	int k;
++
++	if (html_rl_rootscope_n < 0)
++		return false;
++	memset(&e, 0, sizeof(e));
++	e.tag = html_rl_struct_tag(el);
++	e.id = html_rl_struct_attr(el, corestring_dom_id);
++	e.cls = html_rl_struct_attr(el, corestring_dom_class);
++	e.node = el;
++	for (k = 0; k < html_rl_rootscope_n && !hit; k++)
++		hit = html_rl_struct_cp_matches(&html_rl_rootscope_cps[k], &e);
++	free(e.tag);
++	free(e.id);
++	free(e.cls);
++	return !hit;
++}
++
+ static int html_rl_doc_noop(html_content *c, const char *what)
+ {
+ 	extern double macos9_micros(void);
+@@ -10047,6 +10560,7 @@
+ 	css_select_results **keep = NULL;
+ 	css_custom_env **envs = NULL;
+ 	int nst = 0, cst = 0, nkeep = 0, ckeep = 0, nel = 0, k;
++	int nskip = 0;		/* patch 538 */
+ 	/* Patch 447: the elements whose style the sheet change changes.
+ 	 * Patch 451: for a sheet removal and a root change too -- they run
+ 	 * inside a local change whose mark state is saved and cleared around
+@@ -10158,6 +10672,15 @@
+ 		return -1;
+ 	}
+ 	t0 = macos9_micros();
++	/* Patch 538: a scope takes styles as the boxes hold them -- only
++	 * when they hold this context's cascade (no sheet in flight, the
++	 * tree built with this generation) */
++	if (html_rl_rootscope_n >= 0 && (use_live || c->rl_boxes_gen == 0 ||
++	    c->rl_boxes_gen != c->rl_ctx_gen)) {
++		html_rl_rootscope_clear();
++		macsurf_debug_log_writef("LIFE rebuild local: %s: the boxes do "
++			"not hold this cascade, every element walked", what);
++	}
+ 	if (use_live)		/* patch 453: the live context, kept */
+ 		ctx = c->select_ctx;
+ 	else if (html_css_new_selection_context(c, &ctx) != NSERROR_OK)
+@@ -10196,6 +10719,51 @@
+ 			dom_node_unref(f.n);
+ 			continue;
+ 		}
++		/* Patch 538: outside a root class change's scope, the style
++		 * the box holds (its children cascaded against it); no box:
++		 * nothing under it is rendered or changes */
++		if (f.n != root && html_rl_rootscope_n >= 0 &&
++		    html_rl_rootscope_skips(f.n)) {
++			extern int nscss_reset_node_data(dom_node *node);
++			struct box *sb = box_for_node(f.n);
++			nskip++;
++			/* Its libcss node data holds a bloom of its ancestors'
++			 * classes from before the root's change: a selector
++			 * naming an added token would be rejected below it
++			 * (the candidates in this walk, and any later
++			 * selection). Dropped, libcss uses a saturated bloom
++			 * -- never a rejection -- until it is selected again
++			 * (fixes899's reset, the full reconvert's) */
++			(void) nscss_reset_node_data(f.n);
++			if (sb != NULL && sb->styles != NULL &&
++			    !(sb->flags & IS_REPLACED) && sb->object == NULL &&
++			    dom_node_get_first_child(f.n, &ch) == DOM_NO_ERR) {
++				while (ch != NULL && why == NULL) {
++					dom_node *nx = NULL;
++					if (nst == cst) {
++						struct html_rl_noop_frame *a;
++						cst *= 2;
++						a = realloc(st, sizeof(*st) * cst);
++						if (a == NULL) {
++							cst /= 2;
++							dom_node_unref(ch);
++							why = "no memory";
++							break;
++						}
++						st = a;
++					}
++					st[nst].n = ch;
++					st[nst].ps = sb->styles->styles[
++						CSS_PSEUDO_ELEMENT_NONE];
++					st[nst].pe = sb->custom_env;
++					nst++;
++					dom_node_get_next_sibling(ch, &nx);
++					ch = nx;
++				}
++			}
++			dom_node_unref(f.n);
++			continue;
++		}
+ 		nel++;
+ 		ns = box_get_style_with_select_ctx(c, ctx, f.ps,
+ 				f.n == root ? NULL : root_new, f.n, f.pe, &env);
+@@ -10331,6 +10899,14 @@
+ 				envs[nkeep - 1] = NULL;
+ 				root_box = box;
+ 				why = NULL;
++				/* patch 538: everything inherits from it */
++				if (html_rl_rootscope_n >= 0) {
++					html_rl_rootscope_clear();
++					macsurf_debug_log_writef("LIFE rebuild "
++						"local: %s: the root's style "
++						"changes, every element walked",
++						what);
++				}
+ 			}
+ 			/* Patch 447: not the root (everything inherits from
+ 			 * it); its subtree is re-selected by the restyle, so
+@@ -10509,6 +11085,9 @@
+ 			"element(s) restyled in place (%d elements "
+ 			"re-cascaded, %ld us in all, %lu so far)", what, nhits,
+ 			nel, (long)(macos9_micros() - t0), inplace_n);
++		if (nskip > 0)	/* patch 538 */
++			macsurf_debug_log_writef("LIFE rebuild local: %s: %d "
++				"elements outside the scope", what, nskip);
+ 		return 0;
+ 	}
+ 	c->rl_boxes_gen = c->rl_ctx_gen;
+@@ -10518,6 +11097,9 @@
+ 	macsurf_debug_log_writef("LIFE rebuild local: %s restyles "
+ 		"nothing (%d elements re-cascaded in %ld us, %lu so far)", what,
+ 		nel, (long)(macos9_micros() - t0), noop_n);
++	if (nskip > 0)	/* patch 538 */
++		macsurf_debug_log_writef("LIFE rebuild local: %s: %d elements "
++			"outside the scope", what, nskip);
+ 	return 0;
+ }
+ 
+@@ -15594,9 +16176,21 @@
+ 	 * when the whole document re-cascades to the styles its boxes hold
+ 	 * (415's walk), nothing changes -- jquery's and wpnews's root class
+ 	 * tokens, named by some sheet but matching nothing new */
+-	if (pbox == NULL && ob == c->layout &&
+-	    html_rl_doc_noop(c, "root change") == 0)
+-		return 0;
++	if (pbox == NULL && ob == c->layout) {
++		int r;
++		/* patch 538: a class change, scoped to the subjects of the
++		 * selectors naming its tokens */
++		if (old_class != html_rl_class_same && old_class != NULL &&
++		    !html_rl_style_as_class &&
++		    html_rl_rootscope_build(c, el, old_class))
++			macsurf_debug_log_writef("LIFE rebuild local: root "
++				"change: scoped to %d selector subject(s)",
++				html_rl_rootscope_n);
++		r = html_rl_doc_noop(c, "root change");
++		html_rl_rootscope_clear();
++		if (r == 0)
++			return 0;
++	}
+ 	if (pbox == NULL || (pbox->type != BOX_BLOCK &&
+ 			     pbox->type != BOX_FLEX && pbox->type != BOX_GRID)) {
+ 		/* patch 470: name the parent */

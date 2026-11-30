@@ -22549,3 +22549,82 @@ unchanged. 537 finds the same compounds, so no decision moves.
 No load crashed, asserted or failed to load.
 
 No sudo.
+
+## Patch 538 (2026-11-30): a root class change's walk scoped to the subjects of the selectors naming it
+
+**Why this unit.** Picked by profile (no "Next levers" list is open).
+stackoverflow's whole-document walks at 536: 264 ms a load. One of them
+is 419's answer to a class change on `<html>`: stackoverflow adds
+`has-content-focus-handler`, and **1411 elements are re-cascaded in
+88 ms** to restyle nothing. One rule names the class:
+`html.has-content-focus-handler #content:focus:not(.has-navigation-focus)`.
+
+**Fix** (`538-netsurf-root-class-walk-scoped.patch`).
+- A class token on the root reaches another element only through a
+  selector naming it, and then only an element matching that selector's
+  subject compound. `html_rl_rootscope_build` reads every used sheet's
+  source for selectors naming a changed token (in selectors, not in
+  declarations) and keeps their subject compounds.
+- The walk re-cascades the root and the elements matching one of them.
+  Every other element's style is taken as its box holds it, and its
+  children are cascaded against that. A changed candidate is a hit, as
+  before: its restyle re-selects its subtree.
+- **A skipped element's libcss node data is reset**
+  (`nscss_reset_node_data`, fixes899's). Its bloom of ancestor classes
+  predates the change, and would reject a selector naming an added token
+  below it, in this walk and in any later selection. Found by the gate
+  page: without the reset the scoped walk missed `#c1` ("restyles
+  nothing"), and a later restyle under a skipped element missed
+  `html.rs-on .later` -- **20 rows wrong**.
+- The whole walk stays on any doubt:
+  - an `@import`;
+  - a `[class...]` test whose compound could match the root and whose
+    answer for the root's old and new class differs (evaluated: `=`, `~=`,
+    `|=`, `^=`, `$=`, `*=`, presence, the `i` flag; stackoverflow has 73
+    such tests, e.g. `[class*="btn-"]`, none flipping);
+  - an escape, an unreadable or universal subject;
+  - a subject the root itself matches, before or after (its own style and
+    custom properties reach every element);
+  - more than 256 subjects;
+  - the root's own style changing in the walk;
+  - a sheet still loading, or a tree not built with this context's
+    generation.
+
+**Measured** (sim).
+- stackoverflow's own sheets (`stacks.css`, `primary.css`,
+  `channels.css`) served locally with its root class change: **407
+  elements re-cascaded in 22 ms -> 2 in 0.6 ms**. The live page walks
+  1411 elements in 88 ms at 537; the after-measurement on the live page
+  was blocked by Cloudflare's challenge ("Just a moment...") on most
+  loads this afternoon.
+- archwiki keeps the whole walk (15 ms): MediaWiki styles `<html>` itself
+  on its `vector-feature-*` classes, a subject the root matches.
+- guardian's root change is unaffected: its root's own style changes.
+
+**Gate.**
+- New pair `JS-root-scope` / `CSS-root-scope-ref`, three steps then
+  nothing that walks the whole document again:
+  1. `rs-two`: a subject the root matches (its background), the whole
+     walk;
+  2. `rs-on`: scoped to 3 subjects, 3 elements re-cascaded (604 outside),
+     `#c1` restyled in place;
+  3. a skipped filler given class `later`: still matches
+     `html.rs-on .later`.
+  - `[class*="zz-"]` and `div:not([class^="btn"]) .nothing` do not stop
+    the scope.
+  - Rows 0 on 537 and 538; 20 on 538 without the reset.
+- Pre-gate count diff, 537 vs 538 (251 file pages + 168 NET pages): only
+  the scope lines on JS-class-churn, JS-class-unnamed, JS-root-noop and
+  JS-root-scope (same outcomes); NET-js-module-async,
+  NET-html-embed-placeholders and NET-js-fetch-stream moved by load
+  timing (no root change on them).
+- **gate538 exit 0.**
+
+**Found, not fixed (pre-existing, 537 too):** a custom property set by a
+class change on the root (`html.x { --v: blue }`, used as
+`color: var(--v)` below) does not reach the elements using it; the walk
+reports the root restyled in place and `.v` keeps its old colour.
+
+Not yet ASan-checked or censused.
+
+No sudo.
