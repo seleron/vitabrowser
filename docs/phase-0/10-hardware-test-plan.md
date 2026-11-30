@@ -22068,3 +22068,22 @@ No sudo.
 **Not yet run on 532:** ASan, census.
 
 No sudo.
+
+## Run 45 re-staged at 532 (2026-11-30)
+
+Run 45 is re-staged from **patch 532** (531 parked, no code). The 530 set
+is parked as `hwtest-2026-11-28-run45-superseded-530`.
+
+- `build-patched.sh`: 609 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate532; both hand-off folders verified.
+- What to look at on device is unchanged from 530: JS-heavy page times
+  and peak heap.
+
+**Checksums:**
+
+```
+f4f8308f2aad3b95ae111e2d597444800e3f17a8ce605e56faa06e960363f4cf  VitaBrowser.vpk
+12ea50143faec402de6cc84c93d886dd573fbe0bb1ae61ce39a8f4f925fcdad0  VitaBrowser-ext.vpk
+bb4c709c70fa877082a83557324c00eee674b2f0def9eac20dc525404e49b22e  nsvita.elf
+```
