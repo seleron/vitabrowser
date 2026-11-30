@@ -22847,3 +22847,37 @@ no-ops).
 Not yet ASan-checked or censused.
 
 No sudo.
+
+## Run 45 re-staged at 540 (2026-11-30)
+
+Run 45 is re-staged from **12adaab (patch 540)**. The 539 set is parked as
+`hwtest-2026-11-28-run45-superseded-539` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 615 applied, only the known collisions failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 540 is in (the staged libcss source the ELF was built from), with
+  535-539.
+- No sim hook or debug code (no probe strings).
+- The gate's sim binary is kept as `arms/540`.
+
+**Checksums:**
+
+```
+debd09ec87b10ef9ad59d54ebda2e224b48a44a307ebd63eac739d9b1fc90913  VitaBrowser.vpk
+12cce65f0e7d74751c307daf284856cbc61a76770413eff5c1103d98a7763a62  VitaBrowser-ext.vpk
+cd9222f0b87b150cae150dffdcc38ea22ae4aa7ef5ea50658278737da11e07e5  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate540's 529 dumps.
+- `pages` = 569 git-tracked test pages (unchanged from 539).
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**On device**, as for 539, plus: watch old.reddit.com loads for a crash
+(the open sim segfault on 539, 2 in 32 loads; see the 540 entry).
