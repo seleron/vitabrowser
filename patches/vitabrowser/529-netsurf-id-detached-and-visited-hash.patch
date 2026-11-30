@@ -1,0 +1,78 @@
+# netsurf: an id change outside the document rebuilds nothing; '#' hrefs not joined (patch 529)
+# Generated 2026-11-30
+# Base: seleron/vitabrowser (patch stack through 527)
+#
+# The whole-document walk (html_rl_doc_noop) costs ~15 us an element in
+# the sim, 96% of it CSS selection; wikipedia ran 3-4 a load at 527
+# (~150-230 ms).
+#
+# 1. The biggest: an id change on an element with no box (466: the whole
+#    document re-cascaded) -- jQuery's selector support test, which
+#    appends a <fieldset> to <html>, sets its id and removes it in one task
+#    on every page that loads jQuery. By the batch the element is out of
+#    the document: its id reaches nothing rendered, the child-list marks
+#    answer the append and removal. Now: "id change on an element outside
+#    the document, nothing to rebuild" (html_rl_in_document, 461's).
+# 2. node_is_visited: an href with a '#' resolves to a URL with a
+#    fragment, which is not visited (527) -- answered from the attribute,
+#    without nsurl_join (most of the callback, 12% of the walk).
+#
+# wikipedia (sim, 3 loads per arm): walk time 156-232 -> 132-152 ms a
+# load; main thread 1.68 / 1.70 / 2.27 -> 1.36 / 1.42 / 1.56 s.
+#
+# Gate: JS-id-detached / CSS-id-detached-ref (jQuery's test, with a
+# sibling rule naming an id on the page, then a class): rows 0, the id
+# change outside the document, no walk (527: 1). The JS gate pages -- the
+# file: ones and the NET- ones, served as the gate serves them -- give the
+# same log counts on 527 and 529 (one NET page's count varied, run to
+# run, on both).
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -1540,6 +1540,16 @@
+ 		return CSS_OK;
+ 	}
+ 
++	/* VitaBrowser patch 529: an href with a '#' resolves to a URL with a
++	 * fragment, which is not visited (patch 527) -- answered from the
++	 * attribute, without making the URL absolute. nsurl_join was most of
++	 * this callback: 12% of the whole-document re-cascade on wikipedia,
++	 * whose links are mostly in-page citations. */
++	if (memchr(dom_string_data(s), '#', dom_string_byte_length(s)) != NULL) {
++		dom_string_unref(s);
++		return CSS_OK;
++	}
++
+ 	/* Make href absolute */
+ 	/* TODO: this duplicates what we do for box->href
+ 	 *       should we put the absolute URL on the dom node? */
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -16692,6 +16692,7 @@
+  * ng-app-id on a <style>... An element box construction never gives a box
+  * (a <style>, <meta>, <link> ...) renders nothing. Not id: #id selectors
+  * are not found by the attribute scans. */
++static bool html_rl_in_document(dom_node *node);	/* patch 461 */
+ int html_reconvert_local_attr_restyle(struct content *base_c, void *vnode,
+ 		const char *attr_name);
+ int html_reconvert_local_attr_restyle(struct content *base_c, void *vnode,
+@@ -16718,6 +16719,20 @@
+ 		 * full rebuild (its box's style is the walk's to change, but
+ 		 * a +/~ #id rule could restyle up to every sibling). */
+ 		if (box_for_node((dom_node *)vnode) == NULL) {
++			/* Patch 529: an element no longer in the document by
++			 * the time the batch runs -- jQuery's selector support
++			 * test appends a <fieldset> to <html>, gives it an id
++			 * and removes it in one task, every page that loads
++			 * jQuery. Its id reaches nothing rendered; the child
++			 * list marks answer the append and the removal. Was:
++			 * the whole-document walk (wikipedia: 5150 elements,
++			 * ~170 ms in the sim, every load). */
++			if (!html_rl_in_document((dom_node *)vnode)) {
++				macsurf_debug_log_writef("LIFE rebuild local: id "
++					"change on an element outside the document, "
++					"nothing to rebuild");
++				return 0;
++			}
+ 			macsurf_debug_log_writef("LIFE rebuild local: id "
+ 				"change on an element with no box, the document "
+ 				"re-cascaded");

@@ -380,6 +380,8 @@ JS-flex-in-table file:///app0:/testpages/JS-flex-in-table.html
 CSS-flex-in-table-ref file:///app0:/testpages/CSS-flex-in-table-ref.html
 JS-visited-frag file:///app0:/testpages/JS-visited-frag.html
 CSS-visited-frag-ref file:///app0:/testpages/CSS-visited-frag-ref.html
+JS-id-detached file:///app0:/testpages/JS-id-detached.html
+CSS-id-detached-ref file:///app0:/testpages/CSS-id-detached-ref.html
 JS-gen-empty file:///app0:/testpages/JS-gen-empty.html
 CSS-gen-empty-ref file:///app0:/testpages/CSS-gen-empty-ref.html
 JS-gen-empty-sib file:///app0:/testpages/JS-gen-empty-sib.html
@@ -2063,6 +2065,15 @@ vfseg=$(awk '/ page [0-9]+\/[0-9]+ JS-visited-frag: navigate/ {on=1; next} on &&
 vfb=$(printf '%s\n' "$vfseg" | grep -c "a change before the first box build, nothing to rebuild" || true)
 echo "  JS-visited-frag: rows differing from the parse-time build $vfr (0); marks before the first build dropped ${vfb} (1 or more)"
 [ "$vfr" = 0 ] && [ "${vfb:-0}" -ge 1 ] || fail "a mark before the first box build is dropped"
+# Patch 529: an id change on an element out of the document by the batch
+# (jQuery's selector support test) is nothing to rebuild -- no
+# whole-document walk; rows 0.
+idr=$(fl_rows JS-id-detached CSS-id-detached-ref)
+idseg=$(awk '/ page [0-9]+\/[0-9]+ JS-id-detached: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ido=$(printf '%s\n' "$idseg" | grep -c "id change on an element outside the document, nothing to rebuild" || true)
+idw=$(printf '%s\n' "$idseg" | grep -c "id change on an element with no box, the document re-cascaded" || true)
+echo "  JS-id-detached: rows differing from the parse-time build $idr (0); outside the document ${ido} (1 or more); whole-document walks ${idw} (0)"
+[ "$idr" = 0 ] && [ "${ido:-0}" -ge 1 ] && [ "${idw:-1}" -eq 0 ] || fail "an id change outside the document rebuilds nothing"
 # Patch 373: a change in a block with ::before/::after, or content
 # arriving in an empty block, builds the block again on its own (before:
 # a full rebuild, "block is not one line container"). Both pages render

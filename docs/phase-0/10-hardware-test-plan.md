@@ -21758,3 +21758,58 @@ of the runtime count.
 before.
 
 No sudo.
+
+## Patch 529 (2026-11-30): an id change outside the document rebuilds nothing; '#' hrefs are not joined
+
+**The whole-document walk's cost** (`html_rl_doc_noop`, 527 wikipedia
+profile):
+- ~15 us an element; **96% CSS selection** (`box_get_style_with_select_ctx`
+  -> `css_select_style`).
+- `node_is_visited` was 13% of it, nearly all `nsurl_join` (every `<a>`'s
+  href made absolute per selection).
+- wikipedia ran 3-4 walks a load at 527 (~150-230 ms). The biggest was
+  "id change on an element with no box, the document re-cascaded": 5150
+  elements, ~170 ms.
+
+**What that id change was** (probe): `FIELDSET#jQuery37109682330720220973`.
+jQuery's selector support test appends a `<fieldset>` to `<html>`, sets its
+id, runs `querySelectorAll` and removes it, all in one task, on every page
+that loads jQuery. By the batch the element is out of the document.
+
+**Fix.**
+1. The id branch of `html_reconvert_local_attr_restyle`: an element not in
+   the document (461's `html_rl_in_document`) is "id change on an element
+   outside the document, nothing to rebuild". The `<html>` child-list marks
+   answer the append and the removal.
+2. `node_is_visited`: an href containing '#' resolves to a URL with a
+   fragment, which is not visited (527). It is answered from the
+   attribute, without `nsurl_join`. A small gain: wikipedia's links are
+   mostly `/wiki/`.
+- Tried and dropped: a "stays without a box, no sibling rule names an id"
+  shortcut for connected box-less elements. It is correct, but nothing in
+  the census or gate exercised it.
+
+**wikipedia** (sim, 3 loads per arm):
+
+| | 527 | 529 |
+|---|---|---|
+| walk time | 232 / 156 / 220 ms | **152 / 132 / 144 ms** |
+| main thread | 1.70 / 1.68 / 2.27 s | **1.56 / 1.36 / 1.42 s** |
+
+Left: 2 "sheet change restyles nothing" walks a load, ~75 ms each.
+
+**Gate.**
+- New `JS-id-detached` / `CSS-id-detached-ref`: jQuery's test, with a
+  sibling rule naming an id on the page, then a class. **Rows 0, the id
+  change outside the document, no walk** (527: 1).
+- The count diff ran the 168 NET- pages too, served by the gate's httpd,
+  besides the file: JS pages. Only `NET-html-embed-placeholders` differed,
+  and re-runs gave 5 / 5 on both arms (timing); its check reads its
+  summary line, not counts.
+- `restage-full.sh`: **607 applied plus the 2 known collisions**.
+- **gate529 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Not yet run on 529:** ASan, census.
+
+No sudo.
