@@ -21830,3 +21830,18 @@ is parked as `hwtest-2026-11-28-run45-superseded-527`.
 f9e305a700a13c437bdedc0953da414fd349235191398d61df3a2462905299b2  VitaBrowser-ext.vpk
 34346057c77c2338c7b101ca0ad88366f4e87fdb0fdc20b1a24754fb991d44c8  nsvita.elf
 ```
+
+## ASan + census for 529 (2026-11-30)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 502 page dumps; **ASan
+clean**. The new path ran once under ASan (`JS-id-detached`).
+
+**Census, 527 vs 529** (0 fetch errors): BATCHCAUSE total 7.0 -> 7.7, noise.
+- guardian +0.3, oldreddit +0.3; the rest are unchanged.
+- **id change on an element outside the document: 0 -> 4**, across 21
+  sites x 3 loads.
+- The id-change whole-document walks they replace: **7 -> 3**.
+- All whole-document walks: 120 -> 116.
+- No load crashed, asserted or failed to load.
+
+No sudo.
