@@ -22155,3 +22155,69 @@ spot. **Parked, no code.**
    own work.
 
 No sudo.
+
+## Unit 534 parked (2026-11-30): fused local / argument loads + property read -- microbench gain, no page gain; a pre-existing crash found
+
+**Lever** (from 533). Opcode bigrams on bbc (a scratch counting build,
+reverted): a local or argument load followed by a property read is **6.1%
+of the ~240M ops a load** (`get_arg1 get_field2` 1.27%, `get_arg0
+get_field` 0.72%, `get_arg1 get_field` 0.44%, ...). Each pair is two
+dispatches, and for `get_field` a `js_dup` of the object the read frees
+again.
+
+The call frame setup itself (argc check, `alloca`, var init loops) is
+already minimal: no lever there.
+
+**Experiment** (`patches/quickjs/12-quickjs-load-field-fusion`, parked).
+- Three opcodes appended after the last one: `get_loc_field`,
+  `get_arg_field`, `get_arg_field2` (atom_u8). Resolve_labels' final
+  peephole emits them, keeping the `get_field`'s line / column.
+- The fast path reads the slot without a reference. The slow path holds
+  one across `JS_GetPropertyInternal`, because a getter can reassign the
+  slot through a closure or `arguments`.
+- **BC_VERSION must stay 26.** A first version bumped it. QuickJS's own
+  builtins are embedded bytecode stamped 26 (`builtin-array-fromasync.h`,
+  `builtin-iterator-zip*.h`), refused at startup and leaked:
+  `JS_FreeRuntime: Assertion list_empty(&rt->gc_obj_list)` at every quit.
+  Card-cached bytecode is stamped with the build date and time
+  (`qjs_jscache_stamp`), so no bump is needed for downgrades.
+
+**Correctness.** `JS-load-field` / `CSS-load-field-ref`, 12 cases with
+Chromium's answers: getters that reassign the very local / argument read,
+arguments aliasing, primitive / null / proxy receivers, the 5th+ argument,
+method calls, prototype chains. Rows 0 on 532 and 534.
+
+**Measured** (sim):
+
+| | 532 | 534 |
+|---|---|---|
+| call / property micro-benchmark | 127-136 ms | **117-119 ms (-7-8%)** |
+| bbc main thread | 3.44 / 3.57 / 3.46 s | 3.54 / 3.44 s |
+| bbc `JS_CallInternal` self | 952-980 ms | 976-992 ms |
+
+**No page gain: parked**, the 528 standard. Not gated or committed. The
+patch and its test pair are in `~/vitabrowser-work/parked-534`; QuickJS is
+re-imported without it and the sim is rebuilt at 532.
+
+### Found while measuring: an intermittent bbc segfault, pre-existing
+
+- Plain bbc loads crash about 1 in 6 (rc 139):
+  - 532: 1 of 6;
+  - 530: 1 of 6;
+  - 534: 2 of 11;
+  - 529: 0 of 6 in this run, likely luck.
+- **ASan (`--libs --net --js`) did not reproduce it** in 4 loads.
+- **gdb backtrace** (532):
+  - `html_rl_box_under (top=..., b=0x51)` <- `html_rl_objects_relinkable`
+    <- `html_rl_flex_restyle` <- `html_rl_block_restyle` <-
+    `html_reconvert_local_change` <- `html_rl_sheet_hit_restyle` <-
+    `html_rl_hits_restyle` <- `html_rl_doc_noop("sheet change")` <-
+    `macos9_reconvert_flush_now` <- `qjs_geometry_flush` <-
+    `qjs_el_get_rect`, from a timer.
+  - An object entry's box pointer is garbage (`0x51`): a stale box left in
+    `c->object_list` (the 374 / 375 / 516 area). It is reached when a
+    sheet change's hit restyles a flex box inside a layout read.
+- It is not 530's pool or 534: boxes are not QuickJS allocations.
+- **It is in the run 45 set staged at 532. Next unit: this crash.**
+
+No sudo.
