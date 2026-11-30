@@ -1,0 +1,269 @@
+# netsurf: :is() / :where() arguments read where the local path scopes a change (patch 536)
+# Generated 2026-11-30
+# Base: seleron/vitabrowser (patch stack through 535)
+#
+# wpblog (make.wordpress.org/core) built its whole <body> (93 children)
+# again for each of 5 <div>s a script inserts: 68 + 4 x 21 ms a load. Two
+# checks could not see through :is() / :where(), whose arguments the
+# local path's selector readers skipped:
+#
+# 1. A structural rule's context (patch 506): WordPress core's
+#    ":where(.wp-site-blocks) > :last-child" kept no context, so it
+#    reached every child of every parent. html_rl_struct_ctx now adds a
+#    context compound's :is() / :where() / :matches() / :-webkit-any() /
+#    :-moz-any() argument when it is one plain compound (no comma, no
+#    combinator): an element matching ":where(.x)" has the class.
+#
+# 2. Sibling rules (patches 198, 427): ":where(.wp-block-wporg-local-
+#    navigation-bar) + :where(.wp-block-group.is-position-sticky)" matched
+#    every element on both sides, so each insert in <body> was a sibling
+#    risk and the parent was built again whole. 427 already reads such an
+#    argument list into the compound's subs (as extra left compounds); a
+#    positive list's subs are now kept as a group (at most 4 a compound),
+#    and html_rl_sib_compound_matches requires one of each group's
+#    compounds to match as well.
+#
+# Both stay broader than the real selector (a necessary condition only):
+# :not() adds nothing, a comma list in a context adds nothing, a group not
+# kept is ignored, and each sub is itself matched broadly.
+#
+# wpblog (sim, 3 loads per arm): main thread 2.55-2.68 -> 2.43-2.46 s;
+# html_reconvert_local_change 332-352 -> 228-232 ms; parents built again
+# whole for a sibling rule 5 -> 0. Gate pair JS-where-scope /
+# CSS-where-scope-ref: rows 0 on both arms; a plain <div> inserted among
+# plain ones is placed alone (535: its parent built again whole); the
+# inserts a sibling rule can see still rebuild their parent (3).
+#
+# Cut by hand (tools/regen-patches.py does not exist).
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -7778,6 +7778,146 @@
+  * of every parent -- stackoverflow's <body> among them. A start, a comma,
+  * a brace, a + or a ~ before it, or a context that does not parse to a
+  * tag, id or class, leaves none. */
++/* Patch 536: a context compound's :is() / :where() / :matches() /
++ * :-webkit-any() / :-moz-any() whose argument is one plain compound (no
++ * comma, no combinator) adds that compound's tag, id and classes: an
++ * element matching ":where(.wp-site-blocks)" has the class. The parser
++ * skips every parenthesised part, so WordPress core's
++ * ":where(.wp-site-blocks) > :last-child" kept no context and reached
++ * every child of <body> -- wpblog's <body> built again whole for each of
++ * its 5 inserted <div>s, 150 ms a load. A comma list or a combinator in
++ * the argument adds nothing (as before); :not() never does. The context
++ * stays a broader match than the rule's, which is all 506 needs. */
++static void html_rl_struct_ctx_fn(const uint8_t *s, size_t a, size_t b,
++		struct html_rl_struct_cp *c, int depth)
++{
++	static const char *const keep[] = {
++		"is", "where", "matches", "-webkit-any", "-moz-any", NULL
++	};
++	size_t i = a;
++
++	if (depth > 4)
++		return;
++	while (i < b) {
++		size_t n0, n1, open, close, j;
++		int d = 0, k;
++		bool one = true;
++
++		if (s[i] == '[') {		/* over an attribute selector */
++			uint8_t q = 0;
++			for (; i < b; i++) {
++				if (q != 0) {
++					if (s[i] == q)
++						q = 0;
++				} else if (s[i] == '"' || s[i] == '\'') {
++					q = s[i];
++				} else if (s[i] == ']') {
++					break;
++				}
++			}
++			i++;
++			continue;
++		}
++		if (s[i] != ':') {
++			i++;
++			continue;
++		}
++		while (i < b && s[i] == ':')
++			i++;
++		n0 = i;
++		while (i < b && html_rl_struct_ident_ch(s[i]))
++			i++;
++		n1 = i;
++		if (i >= b || s[i] != '(')
++			continue;
++		open = i;
++		for (close = open; close < b; close++) {
++			if (s[close] == '(')
++				d++;
++			else if (s[close] == ')' && --d == 0)
++				break;
++		}
++		if (close >= b)
++			return;
++		i = close + 1;
++		for (k = 0; keep[k] != NULL; k++)
++			if (strlen(keep[k]) == n1 - n0 &&
++			    strncasecmp((const char *)s + n0, keep[k],
++					n1 - n0) == 0)
++				break;
++		if (keep[k] == NULL)
++			continue;	/* :not() and the rest: nothing */
++		/* the argument, trimmed: one compound, nothing at depth 0
++		 * that separates or combines */
++		a = open + 1;
++		j = close;
++		while (a < j && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' ||
++				 s[a] == '\r' || s[a] == '\f'))
++			a++;
++		while (j > a && (s[j - 1] == ' ' || s[j - 1] == '\t' ||
++				 s[j - 1] == '\n' || s[j - 1] == '\r' ||
++				 s[j - 1] == '\f'))
++			j--;
++		if (a >= j)
++			continue;
++		d = 0;
++		{
++			uint8_t q = 0;
++			size_t t;
++			for (t = a; t < j && one; t++) {
++				uint8_t ch = s[t];
++				if (q != 0) {
++					if (ch == q)
++						q = 0;
++					continue;
++				}
++				if (ch == '"' || ch == '\'')
++					q = ch;
++				else if (ch == '(' || ch == '[')
++					d++;
++				else if (ch == ')' || ch == ']')
++					d--;
++				else if (d == 0 && (ch == ',' || ch == ' ' ||
++					 ch == '\t' || ch == '\n' ||
++					 ch == '\r' || ch == '\f' ||
++					 ch == '>' || ch == '+' || ch == '~'))
++					one = false;
++			}
++		}
++		if (!one)
++			continue;
++		{
++			struct html_rl_struct_cp arg;
++			int m;
++			memset(&arg, 0, sizeof(arg));
++			html_rl_struct_parse_cp(s, a, j, &arg);
++			if (!arg.unbounded)
++				html_rl_struct_ctx_fn(s, a, j, &arg,
++						depth + 1);
++			if (!arg.unbounded) {
++				if (c->tag == NULL && arg.tag != NULL) {
++					c->tag = arg.tag;
++					arg.tag = NULL;
++				}
++				if (c->id == NULL && arg.id != NULL) {
++					c->id = arg.id;
++					arg.id = NULL;
++				}
++				for (m = 0; m < arg.ncl; m++) {
++					char **nc = realloc(c->classes,
++						(c->ncl + 1) * sizeof(char *));
++					if (nc == NULL)
++						break;
++					c->classes = nc;
++					c->classes[c->ncl++] = arg.classes[m];
++					arg.classes[m] = NULL;
++				}
++			}
++			html_rl_struct_cp_free(&arg);
++		}
++	}
++}
++
+ static void html_rl_struct_ctx(const uint8_t *s, size_t a,
+ 		struct html_rl_struct_cp *cp)
+ {
+@@ -7812,6 +7952,8 @@
+ 	if (c == NULL)
+ 		return;
+ 	html_rl_struct_parse_cp(s, x, e, c);
++	if (!c->unbounded)
++		html_rl_struct_ctx_fn(s, x, e, c, 0);	/* patch 536 */
+ 	if (c->unbounded || (c->tag == NULL && c->id == NULL && c->ncl == 0)) {
+ 		html_rl_struct_cp_free(c);
+ 		free(c);
+@@ -11702,6 +11844,17 @@
+ 	 * is ignored like a plain one, so the sheet stays precise. */
+ 	struct html_rl_sib_compound *subs;
+ 	int nsubs;
++	/* Patch 536: the subs of an :is() / :where() / :matches() /
++	 * :-webkit-any() / :-moz-any() (never :not()) -- one group each, at
++	 * most 4 kept: the element must match one of a group's compounds as
++	 * well (a broad match; a group not kept is ignored, broader still).
++	 * WordPress's ":where(.wp-block-wporg-local-navigation-bar) +
++	 * :where(.wp-block-group.is-position-sticky)" matched every element
++	 * on both sides: each <div> inserted in wpblog's <body> a sibling
++	 * risk, its 93 children built again whole. */
++	int nanyg;
++	int anyg_start[4];
++	int anyg_n[4];
+ };
+ /* Patch 198: a sibling-combinator rule: kind is '+' or '~', l is the left
+  * compound, r is the right compound. */
+@@ -11743,6 +11896,9 @@
+ 	dst->has_pseudo = src->has_pseudo;
+ 	dst->has_empty = src->has_empty;
+ 	dst->has_has = src->has_has;
++	dst->nanyg = src->nanyg;	/* patch 536 */
++	memcpy(dst->anyg_start, src->anyg_start, sizeof(dst->anyg_start));
++	memcpy(dst->anyg_n, src->anyg_n, sizeof(dst->anyg_n));
+ 	if (src->nsubs > 0) {	/* patch 427 */
+ 		dst->subs = calloc((size_t)src->nsubs, sizeof(*dst->subs));
+ 		if (dst->subs == NULL)
+@@ -12453,6 +12609,13 @@
+ 				bool inner_ok = false;	/* patch 505 */
+ 				if (html_rl_is_sel_pseudo(name)) {
+ 					bool is_has = strcmp(name, "has") == 0;
++					/* patch 536: a positive list */
++					bool any = strcmp(name, "is") == 0 ||
++						strcmp(name, "where") == 0 ||
++						strcmp(name, "matches") == 0 ||
++						strcmp(name, "-webkit-any") == 0 ||
++						strcmp(name, "-moz-any") == 0;
++					int sub0 = cp->nsubs;
+ 					int r = html_rl_scan_pseudo_content(p,
+ 							is_has);
+ 					free(name);
+@@ -12473,6 +12636,13 @@
+ 					if (!is_has && !inner_ok)
+ 						listed = html_rl_sel_args_read(p,
+ 								cp);
++					if (listed && any && cp->nanyg < 4 &&
++					    cp->nsubs > sub0) {
++						cp->anyg_start[cp->nanyg] = sub0;
++						cp->anyg_n[cp->nanyg] =
++							cp->nsubs - sub0;
++						cp->nanyg++;
++					}
+ 					/* patch 413: "has" is a selector pseudo,
+ 					 * so the branch below never recorded it:
+ 					 * a parsed :has() compound was missing
+@@ -13588,6 +13758,17 @@
+ 		if (!ok)
+ 			return false;
+ 	}
++	/* patch 536: each positive group, one of its compounds */
++	for (i = 0; i < cp->nanyg; i++) {
++		int g, any = 0;
++		for (g = cp->anyg_start[i];
++		     g < cp->anyg_start[i] + cp->anyg_n[i] && g < cp->nsubs &&
++		     !any; g++)
++			any = html_rl_sib_compound_matches(el, &cp->subs[g],
++					class_override);
++		if (!any)
++			return false;
++	}
+ 	return true;
+ }
+ 

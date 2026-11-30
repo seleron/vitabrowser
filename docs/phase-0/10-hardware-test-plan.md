@@ -22326,3 +22326,62 @@ f1a1a8857a44497a468cec783eefb13aec28ad397d0bab536bb9e9464a6d8e93  nsvita.elf
 **On device**, in addition to the 532 list: bbc loads should no longer
 crash (the sim went from 1 in 6 to 0 in 18); JS-detach-root must match
 its ref.
+
+## Patch 536 (2026-11-30): :is() / :where() arguments read where the local path scopes a change
+
+**Why this unit.** 494's "Next levers" are spent (528, 530, 533, 534).
+Profiling the sites that still take full or wide rebuilds at 535
+(guardian, stackoverflow, oldreddit, wpblog, claude) found one browser-side
+cost above noise: **wpblog's local rebuilds, 344 ms of a 2.57 s main
+thread**. Its full rebuild (188 ms, the body-wide "over" batch) is the
+owner's decision and was left alone.
+
+**What it was.** 150 ms of that was `<body>` (93 children) built again
+whole, once for each of 5 `<div>`s a script inserts (68 + 4 x 21 ms).
+Two checks could not see through `:is()` / `:where()`, whose arguments
+the local path's selector readers skipped:
+1. **A structural rule's context** (506): WordPress core's
+   `:where(.wp-site-blocks) > :last-child` kept no context, so it reached
+   every child of every parent.
+2. **Sibling rules** (198 / 427):
+   `:where(.wp-block-wporg-local-navigation-bar) + :where(.wp-block-group.is-position-sticky)`
+   (s9.css) matched every element on both sides. Each insert in `<body>`
+   was a sibling risk, and the parent was built again whole.
+
+**Fix** (`536-netsurf-is-where-arguments-scoped.patch`).
+- `html_rl_struct_ctx` adds a context compound's `:is()` / `:where()` /
+  `:matches()` / `:-webkit-any()` / `:-moz-any()` argument when it is one
+  plain compound (no comma, no combinator).
+- 427 already reads such an argument list into the compound's `subs`. A
+  positive list's subs are now kept as a group (at most 4 a compound), and
+  `html_rl_sib_compound_matches` requires one of each group's compounds to
+  match as well.
+- Both stay broader than the real selector, a necessary condition only:
+  `:not()` adds nothing, a comma list in a context adds nothing, a group
+  not kept is ignored, and each sub is itself matched broadly.
+
+**Measured** (sim, wpblog, 3 loads per arm):
+
+| | 535 | 536 |
+|---|---|---|
+| main thread | 2.55-2.68 s | **2.43-2.46 s** |
+| `html_reconvert_local_change` | 332-352 ms | **228-232 ms** |
+| parents built whole for a sibling rule | 5 | **0** |
+| full rebuilds | 1 | 1 |
+
+**Gate.**
+- New pair `JS-where-scope` / `CSS-where-scope-ref`: six inserts, each
+  flushed alone. Rows 0 on 535 and 536.
+  - The plain `<div>` inserted among plain ones is placed alone on 536
+    (535: its parent built again whole).
+  - The inserts a sibling rule can see (`.a` before `.b`, the comma list
+    `:is(.x, .y) + p`, `:not(.z) + .q`) still rebuild their parent: 3.
+  - Check: rows 0, contexts skipped 1 or more, the plain insert placed
+    alone, exactly 3 parent rebuilds, no full rebuild.
+- Pre-gate count diff, 535 vs 536 (247 file pages + 168 NET pages): only
+  JS-where-scope moved, as above.
+- **gate536 exit 0.**
+
+Not yet ASan-checked or censused.
+
+No sudo.

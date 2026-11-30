@@ -460,6 +460,8 @@ JS-detach-convert file:///app0:/testpages/JS-detach-convert.html
 CSS-detach-convert-ref file:///app0:/testpages/CSS-detach-convert-ref.html
 JS-detach-root file:///app0:/testpages/JS-detach-root.html
 CSS-detach-root-ref file:///app0:/testpages/CSS-detach-root-ref.html
+JS-where-scope file:///app0:/testpages/JS-where-scope.html
+CSS-where-scope-ref file:///app0:/testpages/CSS-where-scope-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
 CSS-flex-own-ref file:///app0:/testpages/CSS-flex-own-ref.html
 JS-media-new file:///app0:/testpages/JS-media-new.html
@@ -2644,6 +2646,22 @@ k535seg=$(awk '/ page [0-9]+\/[0-9]+ JS-detach-root: navigate/ {on=1; next} on &
 k535s=$(printf '%s\n' "$k535seg" | grep -c "LIFE box: conversion walk left the document" || true)
 echo "  JS-detach-root: rows $k535r (0), walks stopped outside the document ${k535s} (1 or more)"
 [ "$k535r" = 0 ] && [ "${k535s:-0}" -ge 1 ] || fail "a removed node taken for the root by the first build"
+# Patch 536: :is() / :where() arguments read where the local path scopes
+# a change. A structural rule's context ":where(.wrap) > :last-child"
+# skips parents that are no .wrap; ":where(.a) + :where(.b)" needs an .a
+# before a .b, so a plain <div> inserted among plain ones is placed alone
+# (535: its parent built again whole). The .a inserted before a .b, the
+# comma list ":is(.x, .y) + p" and ":not(.z) + .q" still rebuild their
+# parent (3). WordPress's sheets: wpblog's <body> was built again whole
+# for each of 5 inserted <div>s.
+k536r=$(fl_rows JS-where-scope CSS-where-scope-ref)
+k536seg=$(awk '/ page [0-9]+\/[0-9]+ JS-where-scope: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k536c=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: a structural rule's context is not this parent" || true)
+k536p=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: blocks placed (1 added, 0 removed)" || true)
+k536w=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: a sibling rule may see the child-list change: the parent, built again whole" || true)
+k536f=$(printf '%s\n' "$k536seg" | grep -c "LIFE BATCHCAUSE" || true)
+echo "  JS-where-scope: rows $k536r (0), contexts not the parent ${k536c} (1 or more), plain insert placed alone ${k536p} (1 or more), parents built whole for a sibling rule ${k536w} (3), full rebuilds ${k536f} (0)"
+[ "$k536r" = 0 ] && [ "${k536c:-0}" -ge 1 ] && [ "${k536p:-0}" -ge 1 ] && [ "${k536w:-0}" -eq 3 ] && [ "${k536f:-1}" -eq 0 ] || fail ":is() / :where() arguments in the local path's scope"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:
