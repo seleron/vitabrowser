@@ -22881,3 +22881,27 @@ cd9222f0b87b150cae150dffdcc38ea22ae4aa7ef5ea50658278737da11e07e5  nsvita.elf
 
 **On device**, as for 539, plus: watch old.reddit.com loads for a crash
 (the open sim segfault on 539, 2 in 32 loads; see the 540 entry).
+
+## ASan + census for 540 (2026-11-30)
+
+Run one after the other (ASan, then the census, then oldreddit loads).
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 516 page dumps;
+**ASan clean**.
+
+**Census, 539 vs 540** (0 fetch errors): BATCHCAUSE total 7.0 -> 8.0, noise.
+No load crashed, asserted or failed to load.
+- guardian +0.7 / oldreddit +0.3. Guardian's "block is not one line
+  container of plain content" (0.7 -> 2.0) swings in every census (0.0 ->
+  0.7 at 536/537 and 537/538, 1.3 at 538/539 -- pairs with no decision
+  change); 540 only changes how custom property environments compare.
+- **540's path:** "style in place: its custom properties change" 2.0 ->
+  **0.0** a load; boxes handed a new environment across the 21 sites x 3
+  loads **50691 -> 491**.
+
+**The open oldreddit segfault, on 540:** 0 crashes in 12 plain loads
+(with the SIGSEGV backtrace handler preloaded). With 539's 2 in 32 that is
+2 in 44 loads of a 539-or-later binary, 0 in 10 on 538 -- still no
+backtrace; still open.
+
+No sudo.
