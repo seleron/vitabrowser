@@ -22662,3 +22662,32 @@ f57d15e18e15c9a7263fe3019955e2777c6d78130579689df0140bde04acbaaa  VitaBrowser-ex
 
 **On device**, in addition to the 537 list: JS-root-scope must match its
 ref (#c1 red, filler 5 red and bold, light blue page background).
+
+## ASan + census for 538 (2026-11-30)
+
+**ASan** (`--libs --net`): **clean** on the second run -- rc 0, interaction
+57/57, 514 page dumps; JS-root-scope covered (8 scoped root changes
+across the run).
+- The first run (kept as `asan538-run-1`) shared the machine with the
+  census and the run 45 device build: interaction 50/57, no ASan report.
+  The 7 failures were all network-side -- a URL pushed to the LAN
+  listener and the settings page both landed on `about:query/fetcherror`,
+  and the settings / cookies / downloads checks after them failed. The
+  same binary alone: 57/57. Read as interference between concurrent sim
+  runs, not 538; run the ASan autotest alone if it repeats.
+
+**Census, 537 vs 538** (0 fetch errors): BATCHCAUSE total 6.7 -> 6.3,
+noise. No load crashed, asserted or failed to load.
+
+**stackoverflow live, the unit's path** (the census got through
+Cloudflare):
+
+| root class change walk | load 1 | load 2 | load 3 |
+|---|---|---|---|
+| 537 | 1402 elements, 96 ms | 1404, 84 ms | 1404, 85 ms |
+| 538 | **2 elements, 1.8 ms** | **2, 1.7 ms** | whole walk, 86 ms |
+
+Load 3 kept the whole walk as designed: a sheet had not settled ("the
+boxes do not hold this cascade").
+
+No sudo.
