@@ -22535,3 +22535,17 @@ Run 45 is re-staged from **2b6b029 (patch 537)**. The 536 set is parked as
 **On device**, in addition to the 536 list: JS-struct-case must match its
 ref; stackoverflow and youtube spend ~85-100 ms less in the structural
 sheet scan (sim).
+
+## ASan + census for 537 (2026-11-30)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 510 page dumps;
+**ASan clean**. The run covers JS-struct-case and the reworked
+JS-detach-root (the walk stopped outside the document 2 times in the run:
+JS-detach-convert and JS-detach-root).
+
+**Census, 536 vs 537** (0 fetch errors): BATCHCAUSE total 6.3 -> 6.7,
+noise. wikipedia -0.3, guardian +0.3, oldreddit +0.3; the rest are
+unchanged. 537 finds the same compounds, so no decision moves.
+No load crashed, asserted or failed to load.
+
+No sudo.
