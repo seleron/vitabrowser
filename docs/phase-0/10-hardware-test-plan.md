@@ -22498,3 +22498,40 @@ size (stackoverflow's third load in each arm got a different page,
 Not yet ASan-checked or censused.
 
 No sudo.
+
+## Run 45 re-staged at 537 (2026-11-30)
+
+Run 45 is re-staged from **2b6b029 (patch 537)**. The 536 set is parked as
+`hwtest-2026-11-28-run45-superseded-536` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 612 applied, only the known collisions failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 537 is in (in the staged source the ELF was built from), with 535 and
+  536.
+- No sim hook or debug code (no probe strings).
+- The gate's sim binary is kept as `arms/537` (re-staging leaves none in
+  applytest).
+
+**Checksums:**
+
+```
+435cfcad886dd125d4febe1794a947830b5b306fd4b892646baf11c4b28982d7  VitaBrowser.vpk
+4df1a9c2a7e58d80d1de4ea11f19e2da5c543f8f2d0ea96bfc1adbda7e9500dd  VitaBrowser-ext.vpk
+4d6422b8ca89d83c109a42a7b5743aa9b46a0e17ea8db6990354da39f240479f  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate537's 523 dumps.
+- `pages` = 565 git-tracked test pages (JS-struct-case and its ref, and
+  the deterministic JS-detach-root, included).
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**On device**, in addition to the 536 list: JS-struct-case must match its
+ref; stackoverflow and youtube spend ~85-100 ms less in the structural
+sheet scan (sim).
