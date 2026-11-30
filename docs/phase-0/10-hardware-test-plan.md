@@ -22628,3 +22628,37 @@ reports the root restyled in place and `.v` keeps its old colour.
 Not yet ASan-checked or censused.
 
 No sudo.
+
+## Run 45 re-staged at 538 (2026-11-30)
+
+Run 45 is re-staged from **477b792 (patch 538)**. The 537 set is parked as
+`hwtest-2026-11-28-run45-superseded-537` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 613 applied, only the known collisions failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 538 is in (its "elements outside the scope" string in the ELF), with
+  535-537.
+- No sim hook or debug code (no probe strings).
+
+**Checksums:**
+
+```
+9969661eabdee0cb1b84924e063b211e8ab77ed41510b703508eaff8cb481f36  VitaBrowser.vpk
+f57d15e18e15c9a7263fe3019955e2777c6d78130579689df0140bde04acbaaa  VitaBrowser-ext.vpk
+7661a4ca3b660d9fbbc17564cfbf3ed8a7398dc3cc721f54713dfef1a2c8a7ec  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate538's 527 dumps.
+- `pages` = 567 git-tracked test pages (JS-root-scope and its ref
+  included).
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**On device**, in addition to the 537 list: JS-root-scope must match its
+ref (#c1 red, filler 5 red and bold, light blue page background).
