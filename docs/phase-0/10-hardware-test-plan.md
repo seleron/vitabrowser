@@ -22385,3 +22385,37 @@ the local path's selector readers skipped:
 Not yet ASan-checked or censused.
 
 No sudo.
+
+## Run 45 re-staged at 536 (2026-11-30)
+
+Run 45 is re-staged from **5899053 (patch 536)**. The 535 set is parked as
+`hwtest-2026-11-28-run45-superseded-535` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 611 applied, only the known collisions failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 535 and 536 are in (536 in the staged source the ELF was built from).
+- No sim hook or debug code (no probe strings).
+
+**Checksums:**
+
+```
+1571c520c126a78e5359c818f34e9fd5751509d555ccd8ef32d1e8e06f987bd0  VitaBrowser.vpk
+43b6ee22f19dfd1aa9a1a9c17685b566c5b73192f0c99eadcb8ec53e203fc371  VitaBrowser-ext.vpk
+671bc08e890a56feff5f5b699e6c03ac0eeaa6c4d5ed23ca1bccb69d6e55af31  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate536's 521 dumps.
+- `pages` = 563 git-tracked test pages (JS-where-scope and its ref
+  included).
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**On device**, in addition to the 535 list: JS-where-scope must match its
+ref; make.wordpress.org/core should load a little faster (sim: about
+-150 ms of main thread).
