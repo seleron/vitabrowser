@@ -22799,3 +22799,51 @@ stackoverflow 7, wikipedia 5, wpblog 2, youtube 9 -- 0 on 538.
   differ (a libcss patch beside 511's).
 
 No sudo.
+
+## Patch 540 (2026-11-30): css_custom_env_equal compares parent environments by content
+
+**Why this unit.** The 539 finding: `css_custom_env_equal` (libcss 511)
+required both environments to inherit from the same parent **object**.
+Since 539 a box can hold an environment built on the walk's copy of its
+parent (equal content, another object), so 511's in-place restyle read
+"its custom properties change" for unchanged properties, and 539's
+hand-down counted boxes that differed only in that pointer.
+
+**Fix** (`540-libcss-custom-env-equal-deep.patch`). Parents that are not
+one object are compared the same way, by content (own bindings in order,
+recursively up the chain), up to 64 levels; deeper reads "not equal", as
+before.
+
+**Measured** (sim, 2 loads per arm):
+
+| | 539 | 540 |
+|---|---|---|
+| oldreddit: in-place declines on custom properties | 1 / 1 | **0 / 0** |
+| oldreddit: boxes handed a new environment | 1604 / 1204 | **75 / 75** |
+| stackoverflow: in-place declines on custom properties | 1 / 1 | **0 / 0** |
+| stackoverflow: boxes handed a new environment | 2526 / 2526 | **0 / 0** |
+| JS-root-var's sheet change: boxes handed down | 12 | **1** (`#late`) |
+
+**Gate.**
+- JS-root-var gains a 540 check: the sheet change hands down to exactly 1
+  box, and the one custom-property in-place decline left is the inline
+  `--v` (a real change).
+- Pre-gate count diff, 539 vs 540 (253 file pages + 168 NET pages): only
+  NET-html-embed-placeholders moved, by load timing (as at 537 / 538).
+- **gate540 exit 0.**
+
+**Open: an intermittent oldreddit segfault on 539** (rc 139 during the
+final settle, after a run of "tabindex attribute on an object's box"
+no-ops).
+- 539: 2 crashes in 32 plain loads. 538: 0 in 10.
+- No backtrace: 8 loads under gdb, 20 loads with a SIGSEGV backtrace
+  handler (`LD_PRELOAD`), 13 under the 539 ASan build -- all clean.
+- Not 539's environment swap through `inherited`: libcss holds a counted
+  reference on the parent environment (`custom_properties.c:570`).
+- One of the two crashed loads (and one clean one) logged "InternalError:
+  out of memory in regexp execution" from a page timer just before.
+- Too rare to bisect by repetition; it ships in run 45 (539 / 540).
+
+Not yet ASan-checked or censused.
+
+No sudo.

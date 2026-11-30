@@ -2706,6 +2706,14 @@ k539e=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: root change: [0-
 k539s=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* boxes took a new custom property environment" || true)
 echo "  JS-root-var: rows $k539r (0), root change environments handed down ${k539e} (1), sheet change ${k539s} (1)"
 [ "$k539r" = 0 ] && [ "${k539e:-0}" -eq 1 ] && [ "${k539s:-0}" -eq 1 ] || fail "custom properties through the whole-document walk"
+# Patch 540: css_custom_env_equal compares parent environments by content.
+# The sheet change sets --v on #late only: 1 box takes a new environment
+# (539: 12 -- equal content under another parent object counted as a
+# change), and the one in-place style decline left is the inline --v.
+k540s=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: sheet change: 1 boxes took a new custom property environment" || true)
+k540d=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: style in place: declined (its custom properties change)" || true)
+echo "  JS-root-var: sheet change hands down to exactly 1 box ${k540s} (1), custom-property in-place declines ${k540d} (1)"
+[ "${k540s:-0}" -eq 1 ] && [ "${k540d:-0}" -eq 1 ] || fail "custom property environments compared by content"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:
