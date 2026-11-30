@@ -21813,3 +21813,20 @@ Left: 2 "sheet change restyles nothing" walks a load, ~75 ms each.
 **Not yet run on 529:** ASan, census.
 
 No sudo.
+
+## Run 45 re-staged at 529 (2026-11-30)
+
+Run 45 is re-staged from **patch 529** (528 parked, not in it). The 527 set
+is parked as `hwtest-2026-11-28-run45-superseded-527`.
+
+- `build-patched.sh`: 607 applied plus the 2 known collisions.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB.
+- `reference-dumps` = gate529; both hand-off folders verified.
+
+**Checksums:**
+
+```
+4e0d97ca906b9e5293e39fc7e46de6df52bd33e7e9cbbd8bbeee90dc57192135  VitaBrowser.vpk
+f9e305a700a13c437bdedc0953da414fd349235191398d61df3a2462905299b2  VitaBrowser-ext.vpk
+34346057c77c2338c7b101ca0ad88366f4e87fdb0fdc20b1a24754fb991d44c8  nsvita.elf
+```
