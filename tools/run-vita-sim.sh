@@ -3339,6 +3339,12 @@ sr_check NET-js-sheet-scope-unb "SHEETSCOPE-UNB: 5/5 passed" \
 sr_check NET-js-sheet-scope-quirks "SHEETSCOPE-Q: 3/3 passed" \
 	"bounded changed=1 anchors=1 roots=1;unbounded reason=admission;unbounded reason=admission" \
 	"bounded=1 unbounded=2 at-rule=0 counter=0 nesting=0 escape=0 unanchored=0 too-many=0 admission=2 no-source=0"
+# Patch 532: the census runs only where the document asks
+# (data-vb-sheet-census on <html>, as the three pages above do): a <style>
+# edited on a page that does not ask is not scanned -- no SHEETREACH line.
+sr_off=$(sr_lines NET-css-style-edit)
+echo "  css-style-edit (no data-vb-sheet-census): reach lines '${sr_off}' (none)"
+[ -z "$sr_off" ] || o2_bad="$o2_bad sheet-census-off"
 # Patch 322: a DOM walk past a <form> no longer runs the named-control
 # search per member read (patch 305 wraps Node / Element members for
 # forms; theguardian.com spent ~130 s of CPU in one timer). The page times

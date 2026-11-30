@@ -22031,3 +22031,40 @@ interpreter loop, property lookup, refcounting. A ~6% compile share is
 bigger only on a first visit.
 
 No sudo.
+
+## Patch 532 (2026-11-30): the sheet-reach census only where a document asks
+
+**Problem** (bbc profile at 530).
+- Patch 321's reach census (doc 23 B1) only reports, but every processed
+  `<style>` edit scanned the old and the new text into record tables
+  (`html_css_reach_capture`), on every page.
+- styled-components rewrites its `<style>` again and again: **12-16 ms of
+  bbc's load** in the sim.
+- It could not simply go: three gate pages assert its output, and doc 23
+  piece C (531's notes) would build on it.
+
+**Fix.**
+- The capture, the census call in the reconvert path and its `LIFE
+  SHEETREACH` lines run only where the document has
+  **`data-vb-sheet-census` on `<html>`**.
+- The census gate pages `JS-sheet-scope{,-unb,-quirks}.html` carry it.
+
+**Measured** (sim):
+- bbc reach capture **16 / 12 / 12 -> 0 ms** a load. That is ~0.4% of
+  the main thread, under its load-to-load noise; it is pure overhead
+  removed, not a new path (unlike 528).
+- The three census pages give **the same reach lines on 530 and 532**.
+- On every other gate page (file: and NET-) only the SHEETREACH lines go;
+  no rebuild count changes.
+
+**Gate.**
+- The sheet-scope checks, with unchanged expectations.
+- New **"sheet-census-off"**: `NET-css-style-edit` edits a `<style>` on a
+  page that does not ask and logs no reach line.
+- `restage-full.sh`: **609 applied plus the 2 known collisions**.
+- **gate532 exit 0**: interaction 57/57 (both paces); no network page
+  dropped.
+
+**Not yet run on 532:** ASan, census.
+
+No sudo.
