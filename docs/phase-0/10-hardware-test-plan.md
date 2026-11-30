@@ -22265,3 +22265,30 @@ bbc still crashed 2 in 12. Dropped; not in the patch.
 Not yet ASan-checked or censused; run 45 is still staged at 532.
 
 No sudo.
+
+## ASan + census for 535 (2026-11-30)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 506 page dumps;
+**ASan clean**. The run covers the new path: JS-detach-convert and
+JS-detach-root both stopped where the walk left the document (2 in the
+log).
+
+**bbc under the ASan build**, 6 loads: rc 0 on all 6, no ASan report;
+load 6 took the patched path (the walk left the document once).
+
+**Census, 532 vs 535** (0 fetch errors): BATCHCAUSE total 8.0 -> 8.7,
+noise.
+- wikipedia -0.3, guardian +1.0 (2 / 1 / 3 -> 3 / 3 / 3); the rest are
+  unchanged.
+- **The patched path ran on no census load, in either arm** (0 "walk left
+  the document" lines across the 21 sites x 3 loads; bbc included -- the
+  race is rare). Guardian's extra cause is its usual local / nonode
+  spread on code 535 does not reach; it went 2 / 1 / 3 -> 3 / 3 / 3 the
+  same way in the 526 vs 527 census.
+- No load crashed, asserted or failed to load.
+
+gate535b (the same code as gate535, before this doc commit): exit 0.
+
+Run 45 is still staged at 532 (not re-staged; no VPK built).
+
+No sudo.
