@@ -458,6 +458,8 @@ JS-block-whole file:///app0:/testpages/JS-block-whole.html
 CSS-block-whole-ref file:///app0:/testpages/CSS-block-whole-ref.html
 JS-detach-convert file:///app0:/testpages/JS-detach-convert.html
 CSS-detach-convert-ref file:///app0:/testpages/CSS-detach-convert-ref.html
+JS-detach-root file:///app0:/testpages/JS-detach-root.html
+CSS-detach-root-ref file:///app0:/testpages/CSS-detach-root-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
 CSS-flex-own-ref file:///app0:/testpages/CSS-flex-own-ref.html
 JS-media-new file:///app0:/testpages/JS-media-new.html
@@ -2629,6 +2631,19 @@ k437seg=$(awk '/ page [0-9]+\/[0-9]+ JS-detach-convert: navigate/ {on=1; next} o
 k437s=$(printf '%s\n' "$k437seg" | grep -c "LIFE box: conversion walk left the document" || true)
 echo "  JS-detach-convert: rows $k437r (0), walks stopped outside the document ${k437s} (1 or more)"
 [ "$k437r" = 0 ] && [ "${k437s:-0}" -ge 1 ] || fail "a conversion walk whose subtree a script removed"
+# Patch 535: the script removes the very node the first build walks to
+# next (4000 leaf blocks removed from the end, 100 a timer tick; the walk
+# meets the removal front). A node with no parent was taken for the root
+# element and built as a second root box -- the one that became the
+# layout -- leaving the real tree detached (bbc: freed later under the
+# object walks, a segfault 1 load in 6). The walk now stops where it left
+# the document. The 532 binary stopped there 0 times in 4 loads; 535, 4
+# of 4.
+k535r=$(fl_rows JS-detach-root CSS-detach-root-ref)
+k535seg=$(awk '/ page [0-9]+\/[0-9]+ JS-detach-root: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k535s=$(printf '%s\n' "$k535seg" | grep -c "LIFE box: conversion walk left the document" || true)
+echo "  JS-detach-root: rows $k535r (0), walks stopped outside the document ${k535s} (1 or more)"
+[ "$k535r" = 0 ] && [ "${k535s:-0}" -ge 1 ] || fail "a removed node taken for the root by the first build"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:

@@ -22221,3 +22221,47 @@ re-imported without it and the sim is rebuilt at 532.
 - **It is in the run 45 set staged at 532. Next unit: this crash.**
 
 No sudo.
+
+## Patch 535 (2026-11-30): a node with no parent is not the root element -- the bbc segfault
+
+**Cause.** The object entries already pointed outside `c->layout` when
+the first build finished: the tree held two `<html>` root boxes. A probe
+(root-box construction backtrace + a live-tree check of `c->object_list`)
+showed both built by the *first* build's own walk, not by a reconvert:
+
+- The first build walks 100 nodes a slice (patch 437); the page's timers
+  run between slices.
+- A script removed the very node the walk goes on to next (`ctx->n`),
+  leaving it parentless.
+- `box_is_root()` answered **true for a node with no parent**: it was
+  built as a second root box. `html_box_convert_done` made that one
+  `c->layout`; the real `<html>` tree, with every node's box and object
+  entry in it, was left detached. Later rebuilds freed it under the
+  object walks (`html_rl_box_under(b=0x51)`).
+
+**Fix.** The root is only the element whose parent is the document; a
+parentless node is patch 437's case: no containing block, the walk left
+the document, it stops there and a full rebuild follows.
+
+A first try guarded the synchronous reconvert during the first build
+(a `first_build_running` flag): it fired 0 times in 18 bbc loads and
+bbc still crashed 2 in 12. Dropped; not in the patch.
+
+**Measured** (sim):
+
+- bbc: **0 crashes in 18 loads** (532: 1 in 6); the walk stopped outside
+  the document on 3 of the 18.
+- Gate page `JS-detach-root` / `CSS-detach-root-ref`: 4000 leaf blocks
+  removed from the end, 100 a timer tick, so the walk meets the removal
+  front. The walk stopped there on 532 0 of 4 loads, on 535 4 of 4; both
+  render row for row as the ref. Check: rows 0 and 1 or more walks
+  stopped outside the document.
+- Pre-gate count diff (245 file pages + 168 NET pages, 532 vs 535): only
+  pointer-valued lines, one end-of-run reconvert on the last page
+  (JS-scriptload) and one fewer in-place restyle on NET-js-lazyimg --
+  timing, no path the patch touches.
+- gate535: exit 0.
+
+Not yet ASan-checked or censused; run 45 is still staged at 532.
+
+No sudo.
