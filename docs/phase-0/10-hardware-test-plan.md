@@ -22419,3 +22419,24 @@ Run 45 is re-staged from **5899053 (patch 536)**. The 535 set is parked as
 **On device**, in addition to the 535 list: JS-where-scope must match its
 ref; make.wordpress.org/core should load a little faster (sim: about
 -150 ms of main thread).
+
+## ASan + census for 536 (2026-11-30)
+
+**ASan** (`--libs --net`): rc 0, interaction 57/57, 508 page dumps;
+**ASan clean**. The run covers JS-where-scope (286 contexts skipped across
+the run).
+
+**Census, 535 vs 536** (0 fetch errors): BATCHCAUSE total 6.7 -> 7.3,
+noise.
+- wikipedia, guardian, oldreddit +0.3 each; wpblog -0.3; the rest are
+  unchanged. The rises are "sheet change: more than 8 elements' styles
+  change" (nonode 0.7 -> 1.3), a re-cascade count 536 does not touch.
+- **wpblog: parents built whole for a sibling rule 5 / 5 / 5 -> 0 / 0 / 0**
+  (the unit's path, on every load).
+- No load crashed, asserted or failed to load.
+
+(The first census attempt failed before loading anything: re-staging run
+45 leaves no sim binary in applytest. The 536 arm was rebuilt from the
+re-staged tree.)
+
+No sudo.
