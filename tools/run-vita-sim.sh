@@ -466,6 +466,8 @@ JS-struct-case file:///app0:/testpages/JS-struct-case.html
 CSS-struct-case-ref file:///app0:/testpages/CSS-struct-case-ref.html
 JS-root-scope file:///app0:/testpages/JS-root-scope.html
 CSS-root-scope-ref file:///app0:/testpages/CSS-root-scope-ref.html
+JS-root-var file:///app0:/testpages/JS-root-var.html
+CSS-root-var-ref file:///app0:/testpages/CSS-root-var-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
 CSS-flex-own-ref file:///app0:/testpages/CSS-flex-own-ref.html
 JS-media-new file:///app0:/testpages/JS-media-new.html
@@ -2692,6 +2694,18 @@ k538o=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: [0-
 k538i=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: 1 element(s) restyled in place (3 elements re-cascaded" || true)
 echo "  JS-root-scope: rows $k538r (0), scoped root changes ${k538s} (1), walks with elements outside the scope ${k538o} (1), #c1 restyled in place by the scoped walk ${k538i} (1)"
 [ "$k538r" = 0 ] && [ "${k538s:-0}" -eq 1 ] && [ "${k538o:-0}" -eq 1 ] && [ "${k538i:-0}" -eq 1 ] || fail "a root class change's walk scoped"
+# Patch 539: custom properties through the whole-document walk. A class
+# on <html> sets --v / --w (the root's computed style unchanged), and a
+# <style> added later sets --v on #late: the boxes whose style stays take
+# the new custom property environment, so the var() users restyled below
+# them read the new values (538: 50 rows wrong). An inline --v set by
+# script on a <div> was already right (511's decline).
+k539r=$(fl_rows JS-root-var CSS-root-var-ref)
+k539seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-var: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k539e=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: root change: [0-9]* boxes took a new custom property environment" || true)
+k539s=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* boxes took a new custom property environment" || true)
+echo "  JS-root-var: rows $k539r (0), root change environments handed down ${k539e} (1), sheet change ${k539s} (1)"
+[ "$k539r" = 0 ] && [ "${k539e:-0}" -eq 1 ] && [ "${k539s:-0}" -eq 1 ] || fail "custom properties through the whole-document walk"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:

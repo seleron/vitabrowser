@@ -22691,3 +22691,42 @@ Load 3 kept the whole walk as designed: a sheet had not settled ("the
 boxes do not hold this cascade").
 
 No sudo.
+
+## Patch 539 (2026-11-30): the whole-document walk hands a changed custom property environment down
+
+**Why this unit.** The bug found under 538 ("found, not fixed"): a
+correctness bug ahead of more speed work.
+
+**The bug.** A class on `<html>` that sets custom properties
+(`html.vx { --v: #00c }`), or a `<style>` added later that sets one on an
+ancestor, did not reach the elements using it through `var()`.
+- The walk (`html_rl_doc_noop`: 419's root change, 415's sheet change)
+  compares each element's new computed style with its box's. A custom
+  property is no computed style, so the root -- and every element
+  between it and a user of `--v` -- showed no change and kept its box's
+  old environment.
+- The walk did find the user changed (cascaded against the new
+  environment) and made it a hit. But a hit's restyle cascades it from
+  its parent's box, whose environment was the old one: `var(--v)` read
+  the old value.
+
+**Fix** (`539-netsurf-walk-hands-down-custom-env.patch`). A box whose
+style stays takes the walk's environment when it is not
+`css_custom_env_equal` to the one it holds, so the hits below inherit the
+new values (logged "N boxes took a new custom property environment").
+
+**Gate.**
+- New pair `JS-root-var` / `CSS-root-var-ref`: the root class (`--v` on
+  three users at different depths, `--w` as a border width), a `<style>`
+  added later setting `--v` on `#late`, and an inline `--v` set by script
+  on a `<div>` (already right before: 511 declines on "its custom
+  properties change" and takes the class-change path).
+  - **538: 50 rows wrong; 539: 0.** Check: rows 0, one root-change and
+    one sheet-change environment hand-down.
+- Pre-gate count diff, 538 vs 539 (253 file pages + 168 NET pages): only
+  JS-root-var moved (fewer restyles, the two hand-down lines).
+- **gate539 exit 0.**
+
+Not yet ASan-checked or censused.
+
+No sudo.
