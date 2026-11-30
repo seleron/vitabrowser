@@ -22292,3 +22292,37 @@ gate535b (the same code as gate535, before this doc commit): exit 0.
 Run 45 is still staged at 532 (not re-staged; no VPK built).
 
 No sudo.
+
+## Run 45 re-staged at 535 (2026-11-30)
+
+Run 45 is re-staged from **ebd3386 (patch 535)**. The 532 set is parked as
+`hwtest-2026-11-28-run45-superseded-532` (its sums still verify).
+
+**Build.**
+- `build-patched.sh`: 610 applied, only the known collisions failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`.
+- Heaps: `VitaBrowser.vpk` 192 MiB, `VitaBrowser-ext.vpk` 256 MiB (the
+  primary).
+
+**Checked in the device build.**
+- 535 is in (the "walk left the document" path; 532's census opt-in too).
+- No sim hook or debug code (no probe strings).
+
+**Checksums:**
+
+```
+d7ffc4b40be3d1b167f1e097c4779d89b8742ca94f6fefd67c7e104cc652950f  VitaBrowser.vpk
+927290107431219b586134ac85205ebe56b41afaf6ce4c48a662b94d4fa34771  VitaBrowser-ext.vpk
+f1a1a8857a44497a468cec783eefb13aec28ad397d0bab536bb9e9464a6d8e93  nsvita.elf
+```
+
+**Hand-off.**
+- `reference-dumps` = gate535b's 519 dumps.
+- `pages` = 561 git-tracked test pages (JS-detach-root and its ref
+  included).
+- Both hand-off folders are updated, verified with `sha256sum -c` and
+  `diff -r`.
+
+**On device**, in addition to the 532 list: bbc loads should no longer
+crash (the sim went from 1 in 6 to 0 in 18); JS-detach-root must match
+its ref.
