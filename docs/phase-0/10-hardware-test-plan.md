@@ -23169,3 +23169,85 @@ moved by +24.
 **On device:** JS-textdecode must read 13/13 and match its ref;
 stackoverflow load time is the A/B to watch (the old loop's 135 ms in
 the sim is a multiple of that on the Vita's Cortex-A9; not measured).
+
+## ASan for 542 (2026-12-05)
+
+**Clean.** `build-asan-sim.sh --libs --net` (`asan542`), `asan-autotest.sh
+main` (`asan542-summary.txt`): asan run rc 0, interaction 57/57, 522 page
+dumps (gate 522); JS-textdecode 13/13 under ASan. (A first chained run
+pointed the autotest at `asan542/nsvita-sim`; the binary is
+`<dest>/netsurf/nsvita-sim`.)
+
+## Unit 543 (2026-12-05): QuickJS Map / Set keys hashed into every bucket (+ Set methods' key leak)
+
+**Why this unit.** Track C's spec (`~/vitabrowser-work/unit-specs-20261205/543-quickjs-map-hash-mix.md`):
+on stackoverflow the hash-chain compare `js_same_value_zero` was 5.8-7.0%
+of each load window (sprof, `split.py`: samples before the post-settle
+idle gap). `map_hash_key` hashed a number as its double's two words XORed
+times 3163 -- for an integer below 2^20 the low word is 0 and so are the
+high word's low bits, and an odd multiplier keeps them -- and a pointer
+keeps its alignment zeros the same way; the bucket is the hash's low bits.
+Every small integer key fell in one bucket; object keys in 1/8 (Vita) to
+1/16 (host) of them.
+
+**Fix** (`patches/quickjs/13-quickjs-map-hash-mix.patch`): murmur3's
+32-bit finaliser over every non-string key's hash (numbers through the
+one float64 path as before, so 1 and 1.0 hash alike; objects, symbols,
+booleans, BigInts). Strings keep their hash. Iteration order, thresholds
+and weak-ref unlinking untouched.
+
+**Found by the gate: a Set-methods leak** (`patches/quickjs/14-quickjs-set-methods-key-refs.patch`).
+The first gate543 (`gate543-setleak-abort.log`) aborted at the autotest's
+quit: `JS_FreeRuntime: Assertion list_empty(&rt->gc_obj_list)`. The new
+page ran `Set.prototype.union` / `intersection` over object keys; a host
+runner with `JS_FreeRuntime` showed the **base engine** aborting the same
+way (543's hash ruled out). `map_add_record` takes its own reference to a
+key; six call sites in union / intersection (2) / difference /
+symmetricDifference (2) handed it one of their own as well and never
+released it -- every object, string, BigInt or symbol those methods put in
+a result leaked for the session. Each site now passes the key it borrows,
+or frees its own after the add.
+
+**Checked.**
+- Host differential fuzz (200,000 random Map / Set ops over ints, floats,
+  -0 / NaN / edges, flat and joined strings, objects, symbols, booleans,
+  BigInts, + WeakMap / WeakSet) against a SameValueZero model: 0
+  mismatches, the same iteration-order trace as the base engine; clean
+  under ASan + UBSan.
+- Set methods over mixed keys, 200 rounds, element-by-element results:
+  base aborts at `JS_FreeRuntime`, 13+14 frees cleanly, same results.
+- `tools/build-quickjs.sh host` re-imports `quickjs.c` byte for byte equal
+  to the tested file.
+
+**Measured.**
+
+| host, set + has, best of 5 | base | 543 |
+|---|---|---|
+| 4000 int keys | 17-19 ms | 0.7 ms |
+| 16000 int keys | 43 ms | 3 ms |
+| 16000 float keys | 14 ms | 3 ms |
+| 16000 object keys | 6 ms | 3 ms |
+| 16000 string keys | 3 ms | 3 ms |
+
+| sim, stackoverflow, load window (3 loads) | 542 | 543 |
+|---|---|---|
+| `js_same_value_zero` samples | 49 / 54 / 56 | **0 / 0 / 0** |
+| load-window samples | 968 / 854 / 847 | 872 / 795 / 831 |
+
+The load-window drop (~57 samples a load, ~4 ms each) matches the
+removed chain walks; JS bytecode op counts are unchanged (a C change).
+
+**Gate.**
+- New pair `JS-map-hash` / `CSS-map-hash-ref`: 10 cases (number keys incl.
+  -0 / NaN / 2^31 / 2^53 edges and 5000 ints + 5000 halves, BigInt apart
+  from numbers, flat and joined strings, 5000 objects / functions / arrays
+  + 200 elements, symbols / booleans / null / undefined, delete while
+  iterating + re-insert + clear, order after 20000 inserts / 7000 deletes,
+  WeakMap / WeakSet, Set methods, 20000 random ops), each against a model
+  keyed without hashing; a log line gives 4000 int keys' time over 4000
+  string keys'. Gate-first on the 542 arm: 10/10, **ratio 35.6** (the
+  check needs < 4).
+- `gate543.log`: **exit 0**, `JS-map-hash: rows 0 (0); int-key /
+  string-key time 0.90 (under 4)`.
+
+**On device:** JS-map-hash 10/10 and its ref; stackoverflow load A/B.

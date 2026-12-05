@@ -1,0 +1,71 @@
+# quickjs: Map / Set / WeakMap key hashes mixed into every bucket
+#
+# VitaBrowser unit 543. A Map's bucket is map_hash_key's low bits
+# (& (hash_size - 1)), and those were constant for numbers and objects:
+# a number hashes its double's two words XORed, times 3163 -- for an
+# integer below 2^20 the low word is 0 and the high word's low bits are
+# 0, and an odd multiplier keeps them 0; a pointer keeps its alignment
+# zeros the same way. Every small integer key fell in one bucket (a Map
+# of integers was a list: lookups quadratic), object keys in 1/8 (Vita)
+# to 1/16 (host) of the buckets. stackoverflow's sim profile: the chain
+# walk's compare (js_same_value_zero) 5.8-7.0% of each load.
+#
+# map_hash_mix (murmur3's 32-bit finaliser) now runs over every
+# non-string key's hash: numbers (int, float64, short BigInt -- one path
+# as before, so 1 and 1.0 hash alike), objects, symbols, booleans, long
+# BigInts. Strings keep their hash (hash_string is spread already; mixing
+# it again cost string keys 10-25% at 16000). A pure function of the old
+# hash, so equal keys stay equal; the record lists (iteration order),
+# thresholds and weak-ref unlinking are untouched.
+#
+# Host, set + has of N keys, best of 5: 16000 integers 43 -> 3 ms, floats
+# 14 -> 3, objects 6 -> 3, strings 3 -> 3; 4000 integers 17-19 -> 0.7 ms.
+# Checked: a differential fuzz (200,000 random Map / Set operations over
+# numbers, -0 / NaN / edges, strings flat and joined, objects, symbols,
+# booleans, BigInts, plus WeakMap / WeakSet) against a SameValueZero
+# model: 0 mismatches and the same iteration-order trace as the base
+# engine; clean under ASan + UBSan. Gate: JS-map-hash.
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -52667,6 +52667,23 @@
+     return safe_const(map_normalize_key(ctx, unsafe_unconst(key)));
+ }
+ 
++/* VitaBrowser unit 543: the bucket is the hash's low bits (& (hash_size
++   - 1)), and the old hashes left those constant for numbers and objects:
++   a small integer's double has zeros in its low word and in the high
++   word's low bits, and an odd multiplier keeps a pointer's alignment
++   zeros -- every small integer key fell in one bucket, object keys in
++   1/8 to 1/16 of them. murmur3's finaliser spreads every bit of h into
++   the low ones. A pure function of the old hash: equal keys stay equal. */
++static inline uint32_t map_hash_mix(uint32_t h)
++{
++    h ^= h >> 16;
++    h *= 0x85ebca6b;
++    h ^= h >> 13;
++    h *= 0xc2b2ae35;
++    h ^= h >> 16;
++    return h;
++}
++
+ /* XXX: better hash ? */
+ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+ {
+@@ -52708,12 +52725,16 @@
+     hash_float64:
+         u.d = d;
+         h = (u.u32[0] ^ u.u32[1]) * 3163;
+-        return h ^= JS_TAG_FLOAT64;
++        return map_hash_mix(h ^ JS_TAG_FLOAT64); /* unit 543 */
+     default:
+         h = 0;
+         break;
+     }
+     h ^= tag;
++    /* unit 543: objects, symbols, booleans, BigInts; a string's hash is
++       spread already (mixing it again cost strings 10-25% at 16000 keys) */
++    if (tag != JS_TAG_STRING && tag != JS_TAG_STRING_ROPE)
++        h = map_hash_mix(h);
+     return h;
+ }
+ 

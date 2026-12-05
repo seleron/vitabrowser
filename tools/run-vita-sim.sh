@@ -358,6 +358,8 @@ JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
 CSS-regex-prefilter-ref file:///app0:/testpages/CSS-regex-prefilter-ref.html
+JS-map-hash file:///app0:/testpages/JS-map-hash.html
+CSS-map-hash-ref file:///app0:/testpages/CSS-map-hash-ref.html
 JS-is-depth file:///app0:/testpages/JS-is-depth.html
 CSS-is-depth-ref file:///app0:/testpages/CSS-is-depth-ref.html
 JS-where-subject file:///app0:/testpages/JS-where-subject.html
@@ -1992,6 +1994,17 @@ echo "  JS-style-inplace: rows differing from the parse-time build $sir (0); res
 rpr=$(fl_rows JS-regex-prefilter CSS-regex-prefilter-ref)
 echo "  JS-regex-prefilter: rows differing from the written-in verdict $rpr (0)"
 [ "$rpr" = 0 ] || fail "regexp first-unit prefilter"
+# Unit 543 (QuickJS patch 13): Map / Set / WeakMap key hashes mixed, so
+# number and object keys spread over the buckets (every small integer
+# key fell in one). Every case agrees with a SameValueZero model (page
+# rows written in by the reference); the page logs 4000 integer keys'
+# time over 4000 string keys' -- one chain before (~26 on the host),
+# ~1 mixed. The ratio must be under 4.
+mhr=$(fl_rows JS-map-hash CSS-map-hash-ref)
+mhseg=$(awk '/ page [0-9]+\/[0-9]+ JS-map-hash: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mhq=$(printf '%s\n' "$mhseg" | sed -n 's/.*MAPHASH ratio \([0-9.]*\).*/\1/p' | head -1)
+echo "  JS-map-hash: rows differing from the written-in verdict $mhr (0); int-key / string-key time ${mhq:-none} (under 4)"
+[ "$mhr" = 0 ] && [ -n "$mhq" ] && awk -v q="$mhq" 'BEGIN { exit !(q < 4) }' || fail "Map / Set key hashing"
 # Patch 513: 511's "[style] only in a selector's subject" reads
 # parenthesis depth. ":is([style], .x) .c" is no subject [style] (511 read
 # the comma as the selector's end: the grandchild kept its old style), so
