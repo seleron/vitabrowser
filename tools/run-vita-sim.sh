@@ -144,6 +144,14 @@ rm -rf "$T"; mkdir -p "$T"
 cat "$WORK/certs/ca-bundle.pem" "$T/ca.pem" > "$A/res/ca-bundle.pem"
 mkdir -p "$A/res/fonts"
 cp "$WORK"/fonts/*.ttf "$WORK"/fonts/LICENSE-*.txt "$A/res/fonts/"
+# Unit 548: the fallback faces' coverage table in the frontend must be the
+# shipped fonts' own charmaps -- regenerate it from them and compare.
+gcc -O2 -o "$OUT/gen-font-coverage" "$ROOT/tools/gen-font-coverage.c" \
+	$(PKG_CONFIG_PATH="$WORK/host-freetype/lib/pkgconfig" pkg-config --cflags --libs --static freetype2) \
+	&& "$OUT/gen-font-coverage" "$WORK/fonts" "$OUT/font_coverage.h" \
+		DroidSansFallbackFull.ttf NanumGothic-Regular.ttf 2>/dev/null \
+	&& cmp -s "$OUT/font_coverage.h" "$NS/frontends/vita/font_coverage.h" \
+	|| { echo "  frontends/vita/font_coverage.h is not the shipped fonts' coverage (tools/gen-font-coverage.c)"; exit 1; }
 
 echo "== run: $PAGES pages =="
 # Started on the first test page (the Vita starts on its home page), so
@@ -360,6 +368,7 @@ JS-attr-seed file:///app0:/testpages/JS-attr-seed.html
 CSS-attr-seed-ref file:///app0:/testpages/CSS-attr-seed-ref.html
 JS-cpenv-drop file:///app0:/testpages/JS-cpenv-drop.html
 CSS-cpenv-drop-ref file:///app0:/testpages/CSS-cpenv-drop-ref.html
+JS-font-fallback file:///app0:/testpages/JS-font-fallback.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2041,6 +2050,15 @@ cpseg=$(awk '/ page [0-9]+\/[0-9]+ JS-cpenv-drop: navigate/ {on=1; next} on && /
 cpd=$(printf '%s\n' "$cpseg" | grep -c "LIFE custom properties: [0-9]* of [0-9]* own bindings dropped" || true)
 echo "  JS-cpenv-drop: rows $cpr (0); environments that dropped inherited copies ${cpd} (6 or more)"
 [ "$cpr" = 0 ] && [ "${cpd:-0}" -ge 6 ] || fail "custom property copies of the inherited values dropped"
+# Unit 548: a fallback face is opened only for a code point in its own
+# charmap (DroidSansFallbackFull 4.0 MB, NanumGothic 2.1 MB read whole
+# when opened). JS-font-fallback draws Hanzi / kana / Hangul (the faces
+# still answer) and two code points in neither, which the log names
+# (547 arm: no such line).
+ffd=$(grep -c "font: U+1F9A4 is in no fallback face's coverage, none opened" "$R/log.txt" || true)
+ffp=$(grep -c "font: U+E0FF is in no fallback face's coverage, none opened" "$R/log.txt" || true)
+echo "  JS-font-fallback: U+1F9A4 / U+E0FF skipped without opening a fallback face ${ffd} / ${ffp} (1 / 1)"
+[ "${ffd:-0}" -ge 1 ] && [ "${ffp:-0}" -ge 1 ] || fail "fallback faces opened only for code points they map"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

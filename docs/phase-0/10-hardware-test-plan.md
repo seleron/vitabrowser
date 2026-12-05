@@ -23641,3 +23641,36 @@ page's Done), mean of 3 loads, MiB:
   multi-realm ones) -- the second run's garbage.
 - From here a census runs **three arms** (541 baseline, the previous
   unit, the new one): every arm cost ~3 hours at 7 arms.
+
+## Unit 548 (2026-12-05): RAM -- a fallback font face is opened only for a code point it maps
+
+**Why.** The allocation-site census (mprof) put **9.2 MB of font faces** in
+wpblog's heap: the Vita frontend reads a face's whole file into memory on
+first use (`text.c` `face_get`; per-face file handles ran out on hardware
+run 15), and `resolve()` tried every fallback face for a code point the
+DejaVu faces lack -- opening DroidSansFallbackFull (4.0 MB) and NanumGothic
+(2.1 MB) even when neither has it (wpblog: U+1F3F3, U+1FAC8, private-use
+U+F475 / U+F321, Devanagari U+0939).
+
+**Fix** (`548-netsurf-fallback-face-coverage.patch`): a generated table of
+each fallback face's code points (`frontends/vita/font_coverage.h`, by the
+new `tools/gen-font-coverage.c` -- FreeType's own `FT_Get_First_Char` /
+`FT_Get_Next_Char` over the shipped files, which `fetch-fonts.sh` pins by
+commit and sha256; Droid 28,601 code points in 94 runs, Nanum 11,827 in
+122, 4 KB). `resolve()` skips a fallback whose table lacks the code point.
+**Exhaustive check:** the table vs `FT_Get_Char_Index` on faces opened as
+`text.c` opens them (`FT_New_Memory_Face`), U+0000..U+10FFFF: **0
+mismatches** for both. The gate regenerates the table from the fonts and
+compares (a changed font fails the gate, not the page). A code point in no
+fallback's table logs `font: U+XXXX is in no fallback face's coverage,
+none opened` (diag, first 256).
+
+**Measured** (mprof, wpblog): faces **9.2 -> 7.1 MB** (Nanum no longer
+opened; Droid still is, for a code point it maps). A page whose only
+missing code points are emoji / icons saves both: 6.1 MB.
+
+**Gate.** New page `JS-font-fallback` (Hanzi / kana / Hangul -- still
+drawn by the fallback faces -- plus U+1F9A4 and U+E0FF, in neither): 547
+and 548 render it identically (0 rows differ); the log names both skipped
+code points on 548, neither on 547. Gated together with 549 (`gate549.log`,
+exit 0, after a rerun -- see 549): `JS-font-fallback: ... 1 / 1 (1 / 1)`.
