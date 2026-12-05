@@ -682,6 +682,7 @@ NET-js-image-load http://127.0.0.1:$HP/JS-image-load.html
 NET-js-canvas-2d http://127.0.0.1:$HP/JS-canvas-2d.html
 NET-js-wasm http://127.0.0.1:$HP/JS-wasm.html
 NET-js-frame-realm http://127.0.0.1:$HP/JS-frame-realm.html
+NET-js-polyfill-once http://127.0.0.1:$HP/JS-polyfill-once.html
 NET-js-form-submit http://127.0.0.1:$HP/JS-form-submit.html
 NET-css-important-operands http://127.0.0.1:$HP/CSS-important-operands.html
 NET-css-style-edit http://127.0.0.1:$HP/CSS-style-edit.html
@@ -1696,7 +1697,8 @@ for g in "js-innerhtml-raw IHRAW 6" "js-offsetparent OFFPARENT 8" \
 	 "js-timer-nesting TIMERNEST 4" "js-resource-timing RESTIMING 9" \
 	 "js-form-values FORMVAL 8" "js-form-named FORMNAMED 7" \
 	 "js-form-target FORMTARGET 5" "js-charref CHARREF 6" \
-	 "js-link-click LINKCLICK 5" "js-block-oc-insert OCINS 7"; do
+	 "js-link-click LINKCLICK 5" "js-block-oc-insert OCINS 7" \
+	 "js-polyfill-once POLYONCE 7"; do
 	set -- $g
 	gp=$(ls "$R"/*NET-$1.plot 2>/dev/null | head -1)
 	gr=$(sed -n "s/.*STR \($2: [0-9]*\/[0-9]* passed\).*/\1/p" "$gp" 2>/dev/null | head -1)
@@ -1713,6 +1715,17 @@ fsp=$(ls "$R"/*NET-js-form-submit.plot 2>/dev/null | head -1)
 fsr=$(grep -a -o 'res=passed3of3&ev=fired&k=v+1' "$fsp" 2>/dev/null | head -1)
 echo "  js-form-submit: ${fsr:-no echoed body (the form was not submitted)}"
 [ "$fsr" = "res=passed3of3&ev=fired&k=v+1" ] || o2_bad="$o2_bad js-form-submit"
+# Unit 544: a navigation's realm runs vita_polyfill once (it ran in the
+# reset build and again when js_newthread wired the document). The page
+# and its frame check the polyfill's surfaces (POLYONCE above); the engine
+# log shows one run per document realm plus the frame's document-less
+# heap: 2 document realms -> 3 runs (old: 2 a document realm + 1 = 5).
+poseg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-polyfill-once: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+pon=$(printf '%s\n' "$poseg" | grep -c "LIFE vita_polyfill: [0-9]* us" || true)
+pod=$(printf '%s\n' "$poseg" | grep -c "qjs: thread document wired" || true)
+pof=$(printf '%s\n' "$poseg" | grep -c "LIFE vita_polyfill: deferred to the thread's document wiring" || true)
+echo "  js-polyfill-once: polyfill runs ${pon} for ${pod} document realm(s) (2; runs = realms + 1), ${pof} deferred from the build (2)"
+[ "${pod:-0}" -eq 2 ] && [ "${pon:-0}" -eq 3 ] && [ "${pof:-0}" -eq 2 ] || o2_bad="$o2_bad js-polyfill-once-count"
 # Patch 251: the page's own canvas reaches the screen -- its bitmap is
 # plotted at the canvas's size, and the autotest's snapshot shows the
 # drawing there (the disc's blue at its centre, the yellow ground near a

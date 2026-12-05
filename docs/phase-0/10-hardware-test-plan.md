@@ -23251,3 +23251,71 @@ removed chain walks; JS bytecode op counts are unchanged (a C change).
   string-key time 0.90 (under 4)`.
 
 **On device:** JS-map-hash 10/10 and its ref; stackoverflow load A/B.
+
+## Unit 544 (2026-12-05): a navigation's realm runs vita_polyfill once
+
+**Why this unit.** Track C's spec (`unit-specs-20261205/544-...`): every
+navigation and every iframe builds a fresh realm with its document
+(`js_newthread` -> `qjs_build_context`), which ran the DOM install and
+the whole polyfill; `js_newthread` then ran both again on the same
+context. On light pages the polyfill is most of all JS.
+
+**Fix** (`544-netsurf-polyfill-once-per-realm.patch`).
+- `qjs_build_context` with a document skips the polyfill and the sim's
+  inject (`LIFE vita_polyfill: deferred to the thread's document wiring`);
+  `js_newthread`'s run -- after the link, under the new `ctx_gen` -- is the
+  realm's only one, and the inject follows it (fixes doc 10's inject
+  pitfall: the second run overwrote an inject's wrappers). The
+  document-less `js_newheap` realm and `js_thread_rebind_document` are
+  unchanged.
+- **Found by the gate page:** the first build of 544 failed POLYONCE row 3
+  in both realms (`gate544-fwd-shape.log`):
+  `Node.prototype.parentElement`'s getter was named `get` and carried a
+  prototype. Patch 426's forwarders are the polyfill's last section,
+  after the shape (269) and descriptor (280) passes; the second run's
+  passes had shaped the first run's forwarders. They are now made in
+  their final shape (object-literal accessors: `get <n>` / `set <n>`, no
+  prototype, enumerable).
+- **Checked by a full shape dump** (`~/vitabrowser-work/shape-dump.html`,
+  sim-only: every own property of window, each interface object and
+  prototype, and sample nodes' chains -- descriptor flags, function name /
+  length / prototype; 3,930 entries). 543 vs 544 differ only where the
+  double run had doubled things: the link URL accessors (`hash`, `host`,
+  ...) a second time on `HTMLElement.prototype` (the second run found
+  `href` there; they stay on `Element.prototype`, same code), and patch
+  305's form named-access wrapper wrapped over its own first copy (now
+  wrapped once; FORMNAMED 7/7).
+
+**Pre-gate count diff** (`countdiff544.txt`, the 543 gate's reference log
+vs 544's, LIFE lines per page with numbers folded): the movement is the
+second run's footprint and nothing else --
+- `LIFE vita_polyfill` runs 1258 -> 668 (595 `deferred` lines);
+- `js document.body fell back to mkfb` 1210 -> 621 (the build-time run
+  read `document.body` before any body existed);
+- `rebuild local: a change before the first box build` 2741 -> 2475, every
+  page down (the polyfill's own DOM touches, once);
+- `WANT` / `WANTLOW` audit lines one fewer a page;
+- one cost-guard trip on NET-js-cssom (0 -> 1, timing; the known swing);
+- profiler tables (JSFUNC / JSSAMP: fewer ops).
+
+**Measured** (the whole gate, sim): polyfill **1258 runs / 21.6 s -> 668
+runs / 12.8 s**, i.e. **-14.8 ms a document realm** (spec: 15-18).
+
+**Gate.**
+- New NET page `JS-polyfill-once` (+ `js-polyfill-once-child.html`,
+  `js-polyfill-once-checks.js`), in the page realm and its frame: the
+  selector engine's wrappers under a page's own wrapper, one
+  MutationObserver record per characterData write, the shape pass's
+  names on `matches` / `parentElement`, one navigation-timing entry with
+  DCL marks (its listeners were registered by the first run, before the
+  link), the polyfill's load-listener timer (`loadEnd`), TextDecoder /
+  URL / structuredClone. 543 arm: 7/7; first 544 build: 5/7.
+- The engine-log check: 3 polyfill runs for 2 document realms, 2
+  deferred (543: 5).
+- `gate544.log`: **exit 0**, `POLYONCE: 7/7 passed`, `polyfill runs 3
+  for 2 document realm(s) ..., 2 deferred from the build (2)`; REALM,
+  XFRAME, XEARLY, BSHAPE, APIPROTO, WINORDER, DOCSHAPE, NODESHAPE,
+  DESCRIPTORS, MODELIV, PERFTIME, TIMERNEST, BUILTIN all unchanged.
+
+**On device:** NET JS-polyfill-once 7/7; any page's first paint a little
+sooner (one fewer polyfill run per page and per frame).

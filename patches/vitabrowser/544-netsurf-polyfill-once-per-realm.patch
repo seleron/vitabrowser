@@ -1,0 +1,218 @@
+# netsurf: a navigation's realm runs vita_polyfill once (patch 544)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 542)
+#
+# Every navigation (and every iframe) builds a fresh realm with its
+# document (js_newthread -> qjs_build_context), which ran the bridge's DOM
+# install and the whole polyfill; js_newthread then ran the DOM install
+# and the polyfill again on the same context. 15-18 ms a document realm
+# for a second pass that rebuilt what the first had (doc 10, unit 544;
+# Track C's spec unit-specs-20261205/544).
+#
+# - qjs_build_context with a document skips the polyfill (and the sim's
+#   inject) and logs "LIFE vita_polyfill: deferred to the thread's
+#   document wiring"; js_newthread's run is the realm's only one -- after
+#   the link, in the realm every later lookup answers for (its ctx_gen).
+#   The inject follows that run. A document-less realm (js_newheap) keeps
+#   its run in the build; js_thread_rebind_document is unchanged.
+# - The polyfill: patch 426's forwarders (Node.prototype.parentElement /
+#   textContent, ...), the file's last section, are made in their final
+#   shape -- "get <n>" / "set <n>", no prototype, enumerable. The second
+#   run's shape and descriptor passes (269 / 280) used to give them that;
+#   found by the new gate page (row 3), confirmed by a dump of every own
+#   property of window, the interface objects and prototypes and sample
+#   nodes' chains (3,930 entries): 543 vs this patch differ only where the
+#   second run had doubled things -- the URL accessors a second time on
+#   HTMLElement.prototype (they stay on Element.prototype), and the form
+#   named-access wrapper wrapped once instead of over its own first copy.
+#
+# Gate: NET JS-polyfill-once (+ js-polyfill-once-child.html,
+# js-polyfill-once-checks.js), POLYONCE 7/7 in the page and its frame;
+# the engine log: 3 polyfill runs for 2 document realms (543: 5). Over the
+# whole gate: 1258 -> 668 runs, 21.6 -> 12.8 s.
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -20928,8 +20928,22 @@
+ 	MS_LOG("qjs: browser_globals"); register_browser_globals(ctx);
+ 	MS_LOG("qjs: xrealm_register"); macsurf_qjs_xrealm_register(ctx);
+ 	MS_LOG("qjs: dom_install");     qjs_dom_install(ctx);
+-	MS_LOG("qjs: vita_polyfill");   qjs_vita_polyfill(ctx);
+-	qjs_sim_inject(ctx);
++	/* VitaBrowser unit 544: a realm built with its document (js_newthread's
++	 * reset) runs the polyfill once, when the thread wires the document --
++	 * after the link, in the realm every later lookup answers for (its
++	 * ctx_gen). It ran here too and then again there, 15-18 ms a document
++	 * realm for nothing: the second run rebuilt what the first had (and
++	 * what the first alone set up -- navigation timing's listeners, behind
++	 * PRIV.nav -- was set up while heap->ctx still named the old realm).
++	 * The polyfill is one IIFE (no global declarations), so the flag around
++	 * this block does not matter to it. A document-less realm
++	 * (js_newheap) keeps its run here. */
++	if (document == NULL) {
++		MS_LOG("qjs: vita_polyfill");   qjs_vita_polyfill(ctx);
++		qjs_sim_inject(ctx);
++	} else {
++		macsurf_debug_log_writef("LIFE vita_polyfill: deferred to the thread's document wiring");
++	}
+ 	JS_SetGlobalDeclsConfigurable(ctx, false);
+ 	macsurf_debug_log_writef("LIFE realm built: %ld us",
+ 			(long)(macos9_micros() - t_build));
+@@ -23259,6 +23273,7 @@
+ {
+ 	struct jsthread *thread;
+ 	html_content *htmlc = NULL;
++	int fresh_built = 0;	/* unit 544 */
+ 	if (out_thread == NULL) return NSERROR_BAD_PARAMETER;
+ 	*out_thread = NULL;
+ 	if (heap == NULL || heap->ctx == NULL) return NSERROR_BAD_PARAMETER;
+@@ -23305,6 +23320,7 @@
+ 		}
+ 		fresh = qjs_build_context(heap, htmlc->document,
+ 				(struct content *)htmlc);
++		fresh_built = fresh != NULL;	/* unit 544: no polyfill run yet */
+ 		g_qjs_nav_elapsed_ms = 0.0;
+ 		if (fresh != NULL) {
+ 			int dropped;
+@@ -23399,8 +23415,13 @@
+ 		/* Re-wire getElementById/querySelectorAll with real document now */
+ 		qjs_dom_install(heap->ctx);
+ 		/* VitaBrowser: which re-installed the bridge's DOM properties
+-		 * over the polyfill's (anchor href, ...): apply it again. */
++		 * over the polyfill's (anchor href, ...): apply it again. Unit
++		 * 544: for a realm reset above, this is its only run (the build
++		 * deferred it), and the sim's inject follows it as it follows the
++		 * build's run elsewhere (it was overwritten by this run before). */
+ 		qjs_vita_polyfill(heap->ctx);
++		if (fresh_built)
++			qjs_sim_inject(heap->ctx);
+ 		MS_LOG("qjs: thread document wired");
+ 	}
+ 	MS_LOG("qjs: thread created");
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -11687,31 +11687,39 @@
+ 	 * Node.prototype, and two forwarders calling each other ran
+ 	 * out of stack (CUSTOMEL) */
+ 	function fwd(dd) { return dd.get && PV(dd.get).__vbFwd; }
++	/* unit 544: made in their final shape -- accessors named "get <n>" /
++	 * "set <n>" with no prototype, enumerable, as WebIDL attributes are.
++	 * The shape pass and the descriptors pass (269 / 280, above) gave
++	 * them that while the polyfill ran twice a realm (the second run
++	 * shaped the first run's forwarders); it runs once now, before this
++	 * section. */
+ 	function forward(P, n) {
+-		var get = function () {
+-			var o = this, k, dd;
+-			for (k = 0; o !== null && o !== undefined && k < 64; k++) {
+-				dd = Object.getOwnPropertyDescriptor(o, n);
+-				if (dd && !fwd(dd)) return dd.get ? dd.get.call(this) : dd.value;
+-				o = Object.getPrototypeOf(o);
+-			}
+-			return undefined;
+-		};
+-		var set = function (v) {
+-			var o = this, k, dd;
+-			for (k = 0; o !== null && o !== undefined && k < 64; k++) {
+-				dd = Object.getOwnPropertyDescriptor(o, n);
+-				if (dd && !fwd(dd)) {
+-					if (dd.set) { dd.set.call(this, v); return; }
+-					break;
++		var acc = Object.getOwnPropertyDescriptor({
++			get [n]() {
++				var o = this, k, dd;
++				for (k = 0; o !== null && o !== undefined && k < 64; k++) {
++					dd = Object.getOwnPropertyDescriptor(o, n);
++					if (dd && !fwd(dd)) return dd.get ? dd.get.call(this) : dd.value;
++					o = Object.getPrototypeOf(o);
++				}
++				return undefined;
++			},
++			set [n](v) {
++				var o = this, k, dd;
++				for (k = 0; o !== null && o !== undefined && k < 64; k++) {
++					dd = Object.getOwnPropertyDescriptor(o, n);
++					if (dd && !fwd(dd)) {
++						if (dd.set) { dd.set.call(this, v); return; }
++						break;
++					}
++					o = Object.getPrototypeOf(o);
+ 				}
+-				o = Object.getPrototypeOf(o);
++				Object.defineProperty(this, n, { value: v, writable: true,
++					configurable: true, enumerable: true });
+ 			}
+-			Object.defineProperty(this, n, { value: v, writable: true,
+-				configurable: true, enumerable: true });
+-		};
+-		PV(get).__vbFwd = true;
+-		try { Object.defineProperty(P, n, { get: get, set: set, configurable: true }); } catch (e) { /* */ }
++		}, n);
++		PV(acc.get).__vbFwd = true;
++		try { Object.defineProperty(P, n, { get: acc.get, set: acc.set, configurable: true, enumerable: true }); } catch (e) { /* */ }
+ 	}
+ 	protoProps.forEach(function (pp) {
+ 		var C = g[pp[0]], P = C && C.prototype;
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -11688,31 +11688,39 @@
+ "\t * Node.prototype, and two forwarders calling each other ran\n"
+ "\t * out of stack (CUSTOMEL) */\n"
+ "\tfunction fwd(dd) { return dd.get && PV(dd.get).__vbFwd; }\n"
++"\t/* unit 544: made in their final shape -- accessors named \"get <n>\" /\n"
++"\t * \"set <n>\" with no prototype, enumerable, as WebIDL attributes are.\n"
++"\t * The shape pass and the descriptors pass (269 / 280, above) gave\n"
++"\t * them that while the polyfill ran twice a realm (the second run\n"
++"\t * shaped the first run's forwarders); it runs once now, before this\n"
++"\t * section. */\n"
+ "\tfunction forward(P, n) {\n"
+-"\t\tvar get = function () {\n"
+-"\t\t\tvar o = this, k, dd;\n"
+-"\t\t\tfor (k = 0; o !== null && o !== undefined && k < 64; k++) {\n"
+-"\t\t\t\tdd = Object.getOwnPropertyDescriptor(o, n);\n"
+-"\t\t\t\tif (dd && !fwd(dd)) return dd.get ? dd.get.call(this) : dd.value;\n"
+-"\t\t\t\to = Object.getPrototypeOf(o);\n"
+-"\t\t\t}\n"
+-"\t\t\treturn undefined;\n"
+-"\t\t};\n"
+-"\t\tvar set = function (v) {\n"
+-"\t\t\tvar o = this, k, dd;\n"
+-"\t\t\tfor (k = 0; o !== null && o !== undefined && k < 64; k++) {\n"
+-"\t\t\t\tdd = Object.getOwnPropertyDescriptor(o, n);\n"
+-"\t\t\t\tif (dd && !fwd(dd)) {\n"
+-"\t\t\t\t\tif (dd.set) { dd.set.call(this, v); return; }\n"
+-"\t\t\t\t\tbreak;\n"
++"\t\tvar acc = Object.getOwnPropertyDescriptor({\n"
++"\t\t\tget [n]() {\n"
++"\t\t\t\tvar o = this, k, dd;\n"
++"\t\t\t\tfor (k = 0; o !== null && o !== undefined && k < 64; k++) {\n"
++"\t\t\t\t\tdd = Object.getOwnPropertyDescriptor(o, n);\n"
++"\t\t\t\t\tif (dd && !fwd(dd)) return dd.get ? dd.get.call(this) : dd.value;\n"
++"\t\t\t\t\to = Object.getPrototypeOf(o);\n"
++"\t\t\t\t}\n"
++"\t\t\t\treturn undefined;\n"
++"\t\t\t},\n"
++"\t\t\tset [n](v) {\n"
++"\t\t\t\tvar o = this, k, dd;\n"
++"\t\t\t\tfor (k = 0; o !== null && o !== undefined && k < 64; k++) {\n"
++"\t\t\t\t\tdd = Object.getOwnPropertyDescriptor(o, n);\n"
++"\t\t\t\t\tif (dd && !fwd(dd)) {\n"
++"\t\t\t\t\t\tif (dd.set) { dd.set.call(this, v); return; }\n"
++"\t\t\t\t\t\tbreak;\n"
++"\t\t\t\t\t}\n"
++"\t\t\t\t\to = Object.getPrototypeOf(o);\n"
+ "\t\t\t\t}\n"
+-"\t\t\t\to = Object.getPrototypeOf(o);\n"
++"\t\t\t\tObject.defineProperty(this, n, { value: v, writable: true,\n"
++"\t\t\t\t\tconfigurable: true, enumerable: true });\n"
+ "\t\t\t}\n"
+-"\t\t\tObject.defineProperty(this, n, { value: v, writable: true,\n"
+-"\t\t\t\tconfigurable: true, enumerable: true });\n"
+-"\t\t};\n"
+-"\t\tPV(get).__vbFwd = true;\n"
+-"\t\ttry { Object.defineProperty(P, n, { get: get, set: set, configurable: true }); } catch (e) { /* */ }\n"
++"\t\t}, n);\n"
++"\t\tPV(acc.get).__vbFwd = true;\n"
++"\t\ttry { Object.defineProperty(P, n, { get: acc.get, set: acc.set, configurable: true, enumerable: true }); } catch (e) { /* */ }\n"
+ "\t}\n"
+ "\tprotoProps.forEach(function (pp) {\n"
+ "\t\tvar C = g[pp[0]], P = C && C.prototype;\n"
