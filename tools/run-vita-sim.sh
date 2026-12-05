@@ -470,6 +470,8 @@ JS-root-var file:///app0:/testpages/JS-root-var.html
 CSS-root-var-ref file:///app0:/testpages/CSS-root-var-ref.html
 JS-sheet-scope2 file:///app0:/testpages/JS-sheet-scope2.html
 CSS-sheet-scope2-ref file:///app0:/testpages/CSS-sheet-scope2-ref.html
+JS-textdecode file:///app0:/testpages/JS-textdecode.html
+CSS-textdecode-ref file:///app0:/testpages/CSS-textdecode-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
 CSS-flex-own-ref file:///app0:/testpages/CSS-flex-own-ref.html
 JS-media-new file:///app0:/testpages/JS-media-new.html
@@ -3924,6 +3926,17 @@ xp=$(ls "$R"/*-JS-xrealm.plot 2>/dev/null | head -1)
 xs=$(sed -n 's/.*STR \(XREALM: [0-9]*\/[0-9]* passed\).*/\1/p' "$xp" 2>/dev/null | tail -1)
 echo "  JS-xrealm: ${xs:-no summary (script did not run?)}"
 [ "$xs" = "XREALM: 4/4 passed" ] || fail "cross-realm postMessage"
+# Patch 542: TextDecoder.decode hands valid UTF-8 to the engine
+# (__msUtf8Decode); invalid bytes still go through the polyfill's loop.
+# Known answers for ASCII, multi-byte / emoji (also against the loop's),
+# invalid bytes fatal and not, encoded surrogates / overlongs / above
+# U+10FFFF (never taken as valid), BOM, characters split across stream
+# chunks, utf-16le bytes below 0x80 and windows-1252.
+tdp=$(ls "$R"/*-JS-textdecode.plot 2>/dev/null | head -1)
+tds=$(sed -n 's/.*STR \(TEXTDECODE: [0-9]*\/[0-9]* passed\).*/\1/p' "$tdp" 2>/dev/null | tail -1)
+tdr=$(fl_rows JS-textdecode CSS-textdecode-ref)
+echo "  JS-textdecode: ${tds:-no summary (script did not run?)}, rows $tdr (0)"
+[ "$tds" = "TEXTDECODE: 13/13 passed" ] && [ "$tdr" = 0 ] || fail "TextDecoder engine UTF-8 decode"
 # window.open popups (patch 127) and script load events (patch 128).
 for m in POPUP:JS-popup SCRIPTLOAD:JS-scriptload; do
 	k=${m%%:*}; pg=${m#*:}

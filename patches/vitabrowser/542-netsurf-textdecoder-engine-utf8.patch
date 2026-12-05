@@ -1,0 +1,215 @@
+# netsurf: TextDecoder hands valid UTF-8 to the engine (patch 542)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 541)
+#
+# The polyfill's TextDecoder.decode turns UTF-8 into a string byte by
+# byte in JS (a push per byte into an out array, then fromCharCode).
+# stackoverflow decodes 1.1 MB a load -- three Cloudflare challenge
+# payloads, 310 / 80 / 727 KB, each with a high byte within its first
+# 0.4-8 KB -- and decode was the load's biggest JS function: 583 of 3770
+# samples (x10000 bytecode ops), 135-140 ms of sim time (the 727 KB one
+# alone 87-90 ms). A pure-ASCII pre-scan (the first cut of this unit) took
+# 583 -> 576-578: the payloads are not ASCII.
+#
+# - __msUtf8Decode(u8, start, end) (native, new): bytes [start, end) of a
+#   Uint8Array as a string when they are strictly valid UTF-8 as the
+#   Encoding standard reads it (shortest form, no surrogate code points,
+#   nothing above U+10FFFF, no sequence cut at the end), else undefined.
+#   JS_NewStringLen makes the same UTF-16 the loop builds (above U+FFFF a
+#   surrogate pair; pure ASCII a memcpy into an 8-bit string).
+# - decode (UTF-8 only) calls it first, after the BOM (skipped as the loop
+#   skips it) and before a stream chunk's cut character: a lead byte in
+#   the last 3 whose sequence needs more bytes than are left, by the
+#   loop's own rule for need -- those bytes pend, exactly where the loop
+#   would have stopped. Anything else (an invalid byte anywhere, a
+#   complete tail) goes to the loop unchanged: U+FFFD, fatal's TypeError
+#   and pending bytes come out as before, call by call.
+#
+# Checked: a differential harness (host libquickjs + this C, the old and
+# new polyfill decoders side by side): 1.2 million random byte strings
+# over every lead / continuation / surrogate / overlong / out-of-range
+# form, split into up to 5 stream chunks, utf-8 x {fatal, ignoreBOM},
+# utf-16le, windows-1252 -- each call's output identical; a validator that
+# lets surrogates or overlongs through shows ~26k mismatches. Host: the
+# 727 KB payload 85.8 -> 1.4 ms. Sim, stackoverflow: decode 135-140 ->
+# 2.1-2.5 ms a load (performance.now() around each call); the polyfill's
+# share of JS ops 1545-1665 -> 1083-1091. Gate: JS-textdecode /
+# CSS-textdecode-ref (13 cases; the engine's answers also against the
+# loop's).
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -16014,6 +16014,84 @@
+  * ==================================================================== */
+ extern void OSTLS_RandomBytes(void *out, unsigned long len);
+ 
++/* VitaBrowser patch 542: __msUtf8Decode(u8, start, end) -- bytes
++ * [start, end) of a Uint8Array as a string when they are strictly valid
++ * UTF-8 as the Encoding standard reads it (shortest form, no surrogate
++ * code points, nothing above U+10FFFF, no sequence cut at the end), else
++ * undefined. JS_NewStringLen turns valid UTF-8 into the same UTF-16 the
++ * polyfill's byte loop builds (above U+FFFF a surrogate pair); the
++ * TextDecoder keeps that loop for everything else, so replacement
++ * characters, fatal's TypeError and a stream's pending bytes come out as
++ * before. stackoverflow decodes 1.1 MB a load (three Cloudflare
++ * payloads, a high byte within their first 8 KB): 5.8 million bytecode
++ * ops in the loop, 15% of the load's JS. */
++static int qjs_utf8_strict(const uint8_t *p, size_t n)
++{
++	size_t i = 0;
++	uint8_t c, lo, hi;
++
++	while (i < n) {
++		c = p[i];
++		if (c < 0x80) {
++			i++;
++			continue;
++		}
++		if (c >= 0xc2 && c <= 0xdf) {
++			if (n - i < 2 || (p[i + 1] & 0xc0) != 0x80)
++				return 0;
++			i += 2;
++		} else if (c >= 0xe0 && c <= 0xef) {
++			lo = c == 0xe0 ? 0xa0 : 0x80;
++			hi = c == 0xed ? 0x9f : 0xbf;
++			if (n - i < 3 || p[i + 1] < lo || p[i + 1] > hi ||
++					(p[i + 2] & 0xc0) != 0x80)
++				return 0;
++			i += 3;
++		} else if (c >= 0xf0 && c <= 0xf4) {
++			lo = c == 0xf0 ? 0x90 : 0x80;
++			hi = c == 0xf4 ? 0x8f : 0xbf;
++			if (n - i < 4 || p[i + 1] < lo || p[i + 1] > hi ||
++					(p[i + 2] & 0xc0) != 0x80 ||
++					(p[i + 3] & 0xc0) != 0x80)
++				return 0;
++			i += 4;
++		} else {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static JSValue qjs_ms_utf8_decode(JSContext *ctx,
++	JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	size_t byte_off = 0, byte_len = 0, bpe = 0, ab_size = 0;
++	int64_t s = 0, e = 0;
++	JSValue ab, r = JS_UNDEFINED;
++	uint8_t *ptr;
++
++	(void)this_val;
++	if (argc < 3)
++		return JS_UNDEFINED;
++	ab = JS_GetTypedArrayBuffer(ctx, argv[0], &byte_off, &byte_len, &bpe);
++	if (JS_IsException(ab)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return JS_UNDEFINED;
++	}
++	ptr = JS_GetArrayBuffer(ctx, &ab_size, ab);
++	if (ptr != NULL && bpe == 1 && byte_off + byte_len <= ab_size &&
++			JS_ToInt64(ctx, &s, argv[1]) == 0 &&
++			JS_ToInt64(ctx, &e, argv[2]) == 0 &&
++			s >= 0 && e >= s && (uint64_t)e <= byte_len &&
++			qjs_utf8_strict(ptr + byte_off + s, (size_t)(e - s)))
++		r = JS_NewStringLen(ctx, (const char *)(ptr + byte_off + s),
++				(size_t)(e - s));
++	JS_FreeValue(ctx, ab);
++	if (JS_HasException(ctx) && !JS_IsException(r))
++		JS_FreeValue(ctx, JS_GetException(ctx));
++	return r;
++}
++
+ static JSValue qjs_crypto_get_random_values(JSContext *ctx,
+ 	JSValueConst this_val, int argc, JSValueConst *argv)
+ {
+@@ -16613,6 +16691,7 @@
+ 	qjs_set_func(ctx, global, "__msMutHits", qjs_ms_mut_hits, 2); /* patch 524 */
+ 	qjs_set_func(ctx, global, "__msMutClock", qjs_ms_mut_clock, 0);
+ 	qjs_set_func(ctx, global, "__msDocTree", qjs_ms_doc_tree, 3); /* patch 525 */
++	qjs_set_func(ctx, global, "__msUtf8Decode", qjs_ms_utf8_decode, 3); /* patch 542 */
+ 	qjs_set_func(ctx, global, "__msScript",  qjs_ms_current_script, 0); /* fixes1312 */
+ 	qjs_set_func(ctx, global, "__msRafFired", qjs_raf_fired, 0); /* fixes1236 */
+ 	/* localStorage persistence backend, consumed by the _Storage shim
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -575,6 +575,8 @@
+ 	if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+ 	throw new TypeError('The provided value is not of type (ArrayBuffer or ArrayBufferView)');
+ }
++/* patch 542: the engine's strict UTF-8 decode (absent in a bare engine) */
++var utf8Native = typeof g.__msUtf8Decode === 'function' ? g.__msUtf8Decode : null;
+ TextDecoder.prototype.decode = function (input, opts) {
+ 	var b = bytesOf(input), stream = !!(opts && opts.stream), i, s = '', c, need, cp, n;
+ 	if (this._pending.length) {
+@@ -582,6 +584,29 @@
+ 		m.set(this._pending); m.set(b, this._pending.length);
+ 		b = m; this._pending = [];
+ 	}
++	/* 542: a UTF-8 buffer that is valid, but for a character cut at
++	 * the end of a stream chunk, is made a string by the engine
++	 * (__msUtf8Decode, JS_NewStringLen), not byte by byte below. The cut
++	 * is where the loop below would stop: a lead byte in the last 3
++	 * whose sequence needs more bytes than are left (its rule for need);
++	 * those pend, as there. Anything else -- an invalid byte anywhere -- goes
++	 * through the loop, which writes U+FFFD or throws (fatal) as before. */
++	if (this._enc === 'utf-8' && utf8Native) {
++		var st = !this._ignoreBOM && !this._bomSeen && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
++		var e = b.length, j;
++		if (stream)
++			for (j = e - 1; j >= st && j >= e - 3 && b[j] >= 0x80; j--)
++				if (b[j] >= 0xc0) { e = j; break; }
++		c = b[e];
++		need = e === b.length ? 0 : c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 ? 2 : c >= 0xc2 ? 1 : -1;
++		if (need >= 0 && need < b.length - e) { e = b.length; need = 0; }	/* complete */
++		if (need >= 0 && (s = utf8Native(b, st, e)) !== undefined) {
++			if (e < b.length) this._pending = Array.prototype.slice.call(b, e);
++			this._bomSeen = stream;
++			return s;
++		}
++		s = '';
++	}
+ 	i = 0;
+ 	if (this._enc === 'utf-16le' || this._enc === 'utf-16be') {
+ 		var le = this._enc === 'utf-16le', parts = [];
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -576,6 +576,8 @@
+ "\tif (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);\n"
+ "\tthrow new TypeError('The provided value is not of type (ArrayBuffer or ArrayBufferView)');\n"
+ "}\n"
++"/* patch 542: the engine's strict UTF-8 decode (absent in a bare engine) */\n"
++"var utf8Native = typeof g.__msUtf8Decode === 'function' ? g.__msUtf8Decode : null;\n"
+ "TextDecoder.prototype.decode = function (input, opts) {\n"
+ "\tvar b = bytesOf(input), stream = !!(opts && opts.stream), i, s = '', c, need, cp, n;\n"
+ "\tif (this._pending.length) {\n"
+@@ -583,6 +585,29 @@
+ "\t\tm.set(this._pending); m.set(b, this._pending.length);\n"
+ "\t\tb = m; this._pending = [];\n"
+ "\t}\n"
++"\t/* 542: a UTF-8 buffer that is valid, but for a character cut at\n"
++"\t * the end of a stream chunk, is made a string by the engine\n"
++"\t * (__msUtf8Decode, JS_NewStringLen), not byte by byte below. The cut\n"
++"\t * is where the loop below would stop: a lead byte in the last 3\n"
++"\t * whose sequence needs more bytes than are left (its rule for need);\n"
++"\t * those pend, as there. Anything else -- an invalid byte anywhere -- goes\n"
++"\t * through the loop, which writes U+FFFD or throws (fatal) as before. */\n"
++"\tif (this._enc === 'utf-8' && utf8Native) {\n"
++"\t\tvar st = !this._ignoreBOM && !this._bomSeen && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;\n"
++"\t\tvar e = b.length, j;\n"
++"\t\tif (stream)\n"
++"\t\t\tfor (j = e - 1; j >= st && j >= e - 3 && b[j] >= 0x80; j--)\n"
++"\t\t\t\tif (b[j] >= 0xc0) { e = j; break; }\n"
++"\t\tc = b[e];\n"
++"\t\tneed = e === b.length ? 0 : c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 ? 2 : c >= 0xc2 ? 1 : -1;\n"
++"\t\tif (need >= 0 && need < b.length - e) { e = b.length; need = 0; }\t/* complete */\n"
++"\t\tif (need >= 0 && (s = utf8Native(b, st, e)) !== undefined) {\n"
++"\t\t\tif (e < b.length) this._pending = Array.prototype.slice.call(b, e);\n"
++"\t\t\tthis._bomSeen = stream;\n"
++"\t\t\treturn s;\n"
++"\t\t}\n"
++"\t\ts = '';\n"
++"\t}\n"
+ "\ti = 0;\n"
+ "\tif (this._enc === 'utf-16le' || this._enc === 'utf-16be') {\n"
+ "\t\tvar le = this._enc === 'utf-16le', parts = [];\n"

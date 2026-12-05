@@ -23084,3 +23084,88 @@ The 2026-11-30 attempts' logs are kept: `score/c21-541-failed-eagain.log`
 at ~970 pids / 12 zombies.
 
 No sudo.
+
+## Patch 542 (2026-12-05): TextDecoder hands valid UTF-8 to the engine
+
+**Why this unit.** Picked by profile (`prof542-so`, 541 arm, `--sprof`):
+on stackoverflow the polyfill was 40% of the load's JS (1545 of 3770
+samples x10000 bytecode ops), and its biggest function was
+`TextDecoder.prototype.decode` (`<vita_polyfill> <null>@578:32 n=583`,
+15% of all JS).
+
+**The first cut measured null.** A pure-ASCII pre-scan (an ASCII prefix
+through `fromCharCode`, gated 01:25Z, `gate542-asciionly.log`,
+`arms/542a`) took decode 583 -> 576-578. A `VITA_SIM_INJECT` probe
+wrapping decode (the polyfill runs twice per realm, so the probe wraps
+`Object.defineProperty` and re-wraps each TextDecoder defined) showed
+why: the load decodes **1.1 MB in three Cloudflare challenge payloads**
+(`questions?__cf_chl_f_tk=...`), **310 / 80 / 727 KB, each with a high
+byte within its first 0.4-8 KB**; only the six small calls (~40 KB) are
+ASCII. At ~5 bytecode ops a byte, no JS loop wins much. The first cut
+also had a bug: the pre-scan ran before the encoding check, so a
+utf-16le buffer of bytes below 0x80 (`41 00 42 00` = "AB") came back as
+4 one-byte characters (caught by review; the gate page now checks it).
+
+**Fix** (`542-netsurf-textdecoder-engine-utf8.patch`).
+- `__msUtf8Decode(u8, start, end)` (native, new): the bytes as a string
+  when they are **strictly valid UTF-8** (shortest form, no surrogate
+  code points, nothing above U+10FFFF, no sequence cut at the end), else
+  `undefined`. `JS_NewStringLen` builds the same UTF-16 as the loop.
+- decode (UTF-8 only) calls it first: after a BOM the loop would skip,
+  and before a stream chunk's cut character (a lead byte in the last 3
+  whose sequence needs more bytes than are left, by the loop's own rule
+  for `need`) -- those bytes pend where the loop would have stopped.
+  Anything else goes through the loop unchanged, so U+FFFD, fatal's
+  TypeError and pending bytes are the same **call by call**.
+
+**Checked.**
+- Differential harness (host `libquickjs.a` + the patch's C, old and new
+  decoders side by side): 1.2 million random byte strings (every lead,
+  continuation, surrogate, overlong and out-of-range form, cut into up
+  to 5 stream chunks) x utf-8 {plain, fatal, ignoreBOM, both}, utf-16le,
+  windows-1252: **0 mismatches**, each call's output compared. Controls:
+  a validator letting surrogates or overlongs through gives ~26k
+  mismatches; a `need` rule off by one in the cut gives 9.8k. (The first
+  harness run's LCG lost its low bits in double multiplication and never
+  drew some byte forms -- `Math.imul` now; worth knowing for any JS fuzz.)
+
+**Measured** (sim, stackoverflow, `performance.now()` around each decode
+call by inject, 2 loads each):
+
+| | 541 | 542 |
+|---|---|---|
+| decode, whole load | 135.1 / 140.3 ms | **2.1 / 2.5 ms** |
+| the 727 KB payload | 86.8 / 89.7 ms | **1.4 / 1.5 ms** |
+| polyfill JS ops (sprof, 3 loads, x10000) | 1545 / 1665 / 1651 | **1091 / 1083 / 1084** |
+| all JS ops (x10000) | 3770 / 3948 / 3988 | 3556 / 3347 / 3167 |
+
+decode no longer appears among the top JSFUNC entries (now `v1`'s
+`<null>@2:66528` 306, `compoundOk` 304, `jsQuery` 279: the selector
+engine is the polyfill's next cost). profile.py's "JS run (ms)" row does
+not show it (212 / 196 / 233 -> 241 / 194 / 199: that row's spread is
+larger than the 135 ms); the sprof whole-load sample count 1063 -> 1004
+a load (mean) agrees in direction. Host: the 727 KB payload 85.8 -> 1.4
+ms. Note for later profiles: lines after `decode` in vita_polyfill.js
+moved by +24.
+
+**Gate.**
+- New pair `JS-textdecode` / `CSS-textdecode-ref`, 13 cases: pure ASCII,
+  ASCII across 8192-byte chunks, ASCII + CJK + emoji pair, invalid bytes
+  fatal and not, encoded surrogates / overlongs / above U+10FFFF (no lone
+  surrogate in the answer, fatal throws, the valid edges decoded), BOM
+  skip + ignoreBOM, BOM after an ASCII stream chunk, a 3-byte character
+  split across calls, stream chunk tails (4-byte split over 3 calls, a
+  complete tail, a C0 tail, a cut tail flushed), utf-16le bytes below
+  0x80, windows-1252, an offset view / empty input. The valid cases also
+  compare the engine's answer with the loop's (the same bytes + 0xff,
+  which sends the buffer through the loop; its U+FFFD cut off). The page
+  passes 13/13 on the old decoder too, and fails row 12 with either
+  broken validator (host dry run).
+- `gate542.log`: **exit 0**, `JS-textdecode: TEXTDECODE: 13/13 passed,
+  rows 0 (0)`.
+- Restage with 542 in the stack: `applied: 617 failed: 2`, no source
+  difference from applytest.
+
+**On device:** JS-textdecode must read 13/13 and match its ref;
+stackoverflow load time is the A/B to watch (the old loop's 135 ms in
+the sim is a multiple of that on the Vita's Cortex-A9; not measured).
