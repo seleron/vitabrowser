@@ -371,6 +371,8 @@ CSS-cpenv-drop-ref file:///app0:/testpages/CSS-cpenv-drop-ref.html
 JS-font-fallback file:///app0:/testpages/JS-font-fallback.html
 JS-style-shared file:///app0:/testpages/JS-style-shared.html
 CSS-style-shared-ref file:///app0:/testpages/CSS-style-shared-ref.html
+JS-gcs-retain file:///app0:/testpages/JS-gcs-retain.html
+CSS-gcs-retain-ref file:///app0:/testpages/CSS-gcs-retain-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2070,6 +2072,17 @@ sss=$(sed -n 's/.*STR \(STYLESHARE: [0-9]*\/[0-9]* passed\).*/\1/p' "$ssp" 2>/de
 ssr=$(fl_rows JS-style-shared CSS-style-shared-ref)
 echo "  JS-style-shared: ${sss:-no summary (script did not run?)}, rows $ssr (0)"
 [ "$sss" = "STYLESHARE: 8/8 passed" ] && [ "$ssr" = 0 ] || fail "element.style accessors shared"
+# Unit 550 (RAM): getComputedStyle's result no longer holds a method
+# closed over itself (a cycle, freed only at a navigation boundary).
+# Rows 1-4 the old answers; row 5: 3000 dropped results grow the script
+# heap by under 1 MB (performance.memory; 549 arm 9.9 MB, 550 0).
+grp=$(ls "$R"/*-JS-gcs-retain.plot 2>/dev/null | head -1)
+grs=$(sed -n 's/.*STR \(GCSRETAIN: [0-9]*\/[0-9]* passed\).*/\1/p' "$grp" 2>/dev/null | tail -1)
+grr=$(fl_rows JS-gcs-retain CSS-gcs-retain-ref)
+grseg=$(awk '/ page [0-9]+\/[0-9]+ JS-gcs-retain: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+grg=$(printf '%s\n' "$grseg" | sed -n 's/.*GCSRETAIN heap grew \([0-9-]*\) bytes.*/\1/p' | tail -1)
+echo "  JS-gcs-retain: ${grs:-no summary (script did not run?)}, rows $grr (0); heap growth over 3000 dropped results ${grg:-none} bytes (under 1048576)"
+[ "$grs" = "GCSRETAIN: 5/5 passed" ] && [ "$grr" = 0 ] || fail "getComputedStyle results freed when dropped"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

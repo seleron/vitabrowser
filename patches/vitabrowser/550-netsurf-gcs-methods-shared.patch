@@ -1,0 +1,146 @@
+# netsurf: getComputedStyle's methods made once, no cycle (patch 550)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 549)
+#
+# RAM. Every getComputedStyle call built a fresh getPropertyValue
+# closure over its result object o -- and o holds the closure: a
+# reference cycle, and this runtime's collector runs only at a
+# navigation boundary (fixes593), so every call's whole computed
+# style stayed live until the page was left. The closure also
+# captured inl, the element's live style object (patch 549's 85
+# shared accessors, ~170 functions), for every element the page
+# only asked the computed style of. Oldreddit's census: 7.4 MB of
+# that in the JS heap (VB_JSMEM).
+#
+# - The two methods (getPropertyValue / setProperty) are made once in
+#   the bridge's factory IIFE and read the element from o (__gcsEl,
+#   set per call; o -> el is one-way, no cycle). No per-call closure
+#   exists any more, so nothing holds o past the last external
+#   reference.
+# - el.style is read only when an answer needs it, here and in the
+#   polyfill's vgcs; the old call made a style object for every
+#   queried element, wanted or not.
+# - cssText is the style attribute (getAttribute('style')), which is
+#   what the style object's cssText reads anyway -- one fewer touch
+#   of the object.
+#
+# Measured on the new gate page (JS-gcs-retain, row 5: 3000 dropped
+# results, performance.memory resampled 1 s apart): 549 arm grew
+# 9.9 MB, 550 0 bytes.
+#
+# Gate: JS-gcs-retain rows 1-4 the old answers (computed values,
+# inline fallback, setProperty, cssText), row 5 the heap growth under
+# 1 MB. The page blinks a 1 px dot 0/1 px wide while the two samples
+# run -- the sim settles on 1 s of frame silence and the samples are
+# 1 s apart -- resting at 1 px, as in the ref.
+
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -17701,28 +17701,42 @@
+ 		 * getPropertyValue with dash-to-camel mapping and falls back to the
+ 		 * inline style for anything the native side does not cover, which is
+ 		 * exactly what this function used to do for EVERYTHING. */
+-		"this.getComputedStyle=function(el){"
++		/* VitaBrowser unit 550 (RAM): o.getPropertyValue was a closure over o
++		 * -- a reference cycle, and this runtime's collector runs only at a
++		 * navigation boundary (fixes593), so every call's whole computed
++		 * style (all of __gcsNative's properties) stayed live until the page
++		 * was left: 7.4 MB of oldreddit's JS heap (VB_JSMEM). The two
++		 * methods are made once and read the element from o (o -> el, no
++		 * cycle); el.style is read only when one of them needs it (the call
++		 * made every element's style object, wanted or not), and cssText is
++		 * the style attribute, which is what that object's cssText reads. */
++		"this.getComputedStyle=(function(){"
++		"var GP=function(p){var o=this,el=o.__gcsEl,inl;"
++			"var k=String(p).replace(/-([a-z])/g,function(m,x){"
++				"return x.toUpperCase();});"
++			/* VitaBrowser patch 360: OWN properties only. o
++			 * inherits CSSStyleDeclaration.prototype (patch 280),
++			 * whose patch-351 accessors call
++			 * this.getPropertyValue -- this function -- so any
++			 * property __gcsNative did not answer (flexGrow...)
++			 * recursed until the stack overflowed. */
++			"if(Object.prototype.hasOwnProperty.call(o,k)&&"
++				"o[k]!==undefined&&typeof o[k]!=='function')"
++				"return ''+o[k];"
++			"inl=el?el.style:null;"
++			"if(inl&&inl.getPropertyValue)return inl.getPropertyValue(p);"
++			"return '';};"
++		"var SP=function(p,v){var el=this.__gcsEl,inl=el?el.style:null;"
++			"if(inl&&inl.setProperty)inl.setProperty(p,v);};"
++		"return function(el){"
+ 			"var c=(typeof __gcsNative==='function')?__gcsNative(el):null;"
+-			"var inl=(el&&el.style)?el.style:null;"
+ 			"var o=c||{};"
+-			"o.getPropertyValue=function(p){"
+-				"var k=String(p).replace(/-([a-z])/g,function(m,x){"
+-					"return x.toUpperCase();});"
+-				/* VitaBrowser patch 360: OWN properties only. o
+-				 * inherits CSSStyleDeclaration.prototype (patch 280),
+-				 * whose patch-351 accessors call
+-				 * this.getPropertyValue -- this function -- so any
+-				 * property __gcsNative did not answer (flexGrow...)
+-				 * recursed until the stack overflowed. */
+-				"if(Object.prototype.hasOwnProperty.call(o,k)&&"
+-					"o[k]!==undefined&&typeof o[k]!=='function')"
+-					"return ''+o[k];"
+-				"if(inl&&inl.getPropertyValue)return inl.getPropertyValue(p);"
+-				"return '';};"
+-			"o.setProperty=function(p,v){if(inl&&inl.setProperty)"
+-				"inl.setProperty(p,v);};"
+-			"o.cssText=(inl&&inl.cssText)||'';"
++			"try{Object.defineProperty(o,'__gcsEl',{value:el||null,configurable:true});}catch(e){}"
++			"o.getPropertyValue=GP;"
++			"o.setProperty=SP;"
++			"o.cssText=(el&&typeof el.getAttribute==='function'&&el.getAttribute('style'))||'';"
+ 			"return o;};"
++		"})();"
+ 		/* fixes1015 - ours answers matches:false unconditionally, so any
+ 		 * rendering that branches on a media query silently takes the
+ 		 * false path. Log which queries the page actually asked. */
+
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -7546,7 +7546,10 @@
+ "\tvar vgcs = function (el, pseudo) {\n"
+ "\t\tif (!el || typeof el !== 'object')\n"
+ "\t\t\tthrow new TypeError(\"Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.\");\n"
+-"\t\tvar base = gcs.call(g, el, pseudo) || {}, inl = el.style || null;\n"
++"\t\t/* unit 550: el.style is read when an answer needs it -- reading it\n"
++"\t\t * made the element's style object (85 accessors) for every element\n"
++"\t\t * a page only asked the computed style of */\n"
++"\t\tvar base = gcs.call(g, el, pseudo) || {}, inl;\n"
+ "\t\t/* patch 280: a CSSStyleDeclaration, as in browsers */\n"
+ "\t\tif (g.CSSStyleDeclaration && Object.getPrototypeOf(base) === Object.prototype)\n"
+ "\t\t\ttry { Object.setPrototypeOf(base, g.CSSStyleDeclaration.prototype); } catch (e) { /* */ }\n"
+@@ -7557,6 +7560,7 @@
+ "\t\t\t * side did not answer recursed to a stack overflow */\n"
+ "\t\t\tvar v = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;\n"
+ "\t\t\tif (v !== undefined && v !== null && typeof v !== 'function') return String(v);\n"
++"\t\t\tif (inl === undefined) inl = el.style || null;\n"
+ "\t\t\tif (inl && typeof inl[k] === 'string' && inl[k] !== '') return inl[k];\n"
+ "\t\t\treturn INITIAL[k] !== undefined ? INITIAL[k] : '';\n"
+ "\t\t}\n"
+
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -7545,7 +7545,10 @@
+ 	var vgcs = function (el, pseudo) {
+ 		if (!el || typeof el !== 'object')
+ 			throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+-		var base = gcs.call(g, el, pseudo) || {}, inl = el.style || null;
++		/* unit 550: el.style is read when an answer needs it -- reading it
++		 * made the element's style object (85 accessors) for every element
++		 * a page only asked the computed style of */
++		var base = gcs.call(g, el, pseudo) || {}, inl;
+ 		/* patch 280: a CSSStyleDeclaration, as in browsers */
+ 		if (g.CSSStyleDeclaration && Object.getPrototypeOf(base) === Object.prototype)
+ 			try { Object.setPrototypeOf(base, g.CSSStyleDeclaration.prototype); } catch (e) { /* */ }
+@@ -7556,6 +7559,7 @@
+ 			 * side did not answer recursed to a stack overflow */
+ 			var v = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;
+ 			if (v !== undefined && v !== null && typeof v !== 'function') return String(v);
++			if (inl === undefined) inl = el.style || null;
+ 			if (inl && typeof inl[k] === 'string' && inl[k] !== '') return inl[k];
+ 			return INITIAL[k] !== undefined ? INITIAL[k] : '';
+ 		}
