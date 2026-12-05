@@ -23834,3 +23834,23 @@ session drives and Hermes should only feed / nudge.
 (computed values after load, the inline style for what the engine does
 not answer, `setProperty`, `cssText`) and 3000 dropped results growing the
 script heap by under 1 MB (549: 9.9 MB).
+
+## Census 541 / 549 / 550 with heap (2026-12-05)
+
+`score/c21-550` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE **9.0 / 9.0 / 9.7 -- flat**.
+
+| heap peak, MiB (mean of 3) | 541 | 549 | 550 |
+|---|---|---|---|
+| guardian | 164.0 | 146.7 | **136.9** |
+| rte | 109.3 | 98.3 | **88.7** |
+| oldreddit | 112.9 | 95.9 | **87.1** |
+| stackoverflow | 150.6 | 120.2 | 119.3 |
+| **all 21 sites, peak** | 1377 | 1243 | **1218** |
+| **all 21 sites, at Done** | 1162 | 1078 | 1063 |
+
+- **550: -25 MiB** over the 21 sites' peaks -- guardian -9.8, rte -9.6,
+  oldreddit -8.8 (pages that call getComputedStyle a lot).
+- **Since 541: -159 MiB (-11.5%)** in this run (c21-549: -177 / -13%;
+  the runs differ by live content -- oldreddit's 549 arm read 73.3 there
+  and 95.9 here, so read its rows as spread, not effect).
