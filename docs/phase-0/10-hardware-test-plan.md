@@ -23388,3 +23388,47 @@ JS-style-inplace one paint-classifier pass fewer at the page's start
 
 **On device:** JS-attr-index matches its ref; stackoverflow load A/B (a
 byte loop over ~1.2 MB of sheets per new attribute name, gone).
+
+## Census 541-545 (2026-12-05)
+
+`score/c21-545` (`census.py`, 21 sites, 3 loads per arm, the gate-built
+binaries `arms/541` ... `arms/545`; `WORK` set; ~500 zombies on the box,
+no fork errors). **No load crashed, asserted or failed to load.**
+
+**Full rebuilds (BATCHCAUSE) per load: 9.0 / 9.0 / 9.7 / 9.0 / 9.7 --
+flat** (noise ±2). The movers are guardian's usual 2-3 swing and one
+`nonode` "sheet change: more than 8 elements' styles change" (0.3 -> 1.0,
+timing); no decline reason moved more than 0.7. None of the four units
+changes a rebuild decision, as designed.
+
+**Each unit's path, per load (sum over the 21 sites, from the census
+logs):**
+
+| | 541 | 542 | 543 | 544 | 545 |
+|---|---|---|---|---|---|
+| polyfill runs | 90 | 90 | 90 | **60** | 60 |
+| polyfill time (ms) | 1811 | 1854 | 1830 | **1366** | 1349 |
+| JS bytecode ops (x10000, JSSAMP total) | 13713 | **12389** | 12109 | **11237** | 11336 |
+| attribute index builds (ms) | -- | -- | -- | -- | 38.7 |
+
+- **542**: JS ops -1324 a load over the sites -- stackoverflow 3900 ->
+  3365 (the Cloudflare payloads), rte 2145 -> 1467 and guardian 1834 ->
+  1197 by 545 (TextDecoder-heavy there too).
+- **543**: no LIFE line (a QuickJS hash); measured in the stackoverflow
+  profile (unit 543 entry).
+- **544**: one polyfill run fewer per document realm on every site: 3 ->
+  2 on single-document pages (example, wikipedia, github ... ~68 -> 53
+  ms), 9 -> 6 on rte / youtube (~150 -> 104 ms), bbc / guardian /
+  oldreddit / wpblog 6 -> 4; -464 ms a load over the 21 sites.
+- **545**: index builds on 13 sites, 38.7 ms in all. **wpblog builds 445
+  indexes a load** (13.3 ms, ~30 us each): more live sheet versions than
+  the 64-slot ring, so indexes are evicted and rebuilt. Its attribute
+  path is flat in the profile (`prof545-wp-544` / `-545`, load window: 3
+  / 3 -> 3 / 4 samples), so no regression; a bigger ring or a key shared
+  by identical sheet texts (537's caution about cross-handle reuse
+  applies) is a possible follow-up.
+
+The census does not time loads; the time effects are the per-unit
+profile numbers in the unit entries (542: decode 135 -> 2 ms on
+stackoverflow; 543: the chain compare 49-56 -> 0 samples; 544: -14.8 ms a
+document realm; 545: the attribute path 11-12 -> 1-2 samples).
