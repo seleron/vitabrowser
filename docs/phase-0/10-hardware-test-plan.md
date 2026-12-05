@@ -23499,3 +23499,26 @@ a load (the rest is the engine's own walk); selector time 572 -> 336 ms.
 **Next in this engine** (from the probe): `closest` with a plain tag
 (claude, 2783 calls), `:scope` (wikipedia's single 20-34 ms calls), and
 `[form]`'s remaining whole-document engine walk (0.3 ms a call).
+
+## Census 541-546 (2026-12-05)
+
+`score/c21-546` (21 sites, 3 loads per arm, `arms/541` ... `arms/546`).
+**No load crashed, asserted or failed to load.** BATCHCAUSE per load
+**9.3 / 10.0 / 10.3 / 10.0 / 9.3 / 10.0 -- flat** (guardian's 2-3 and
+oldreddit's 0-2 swings; causes within ±0.6). This run's absolute level is
+~0.5 above c21-545's on the same binaries: day-to-day drift, which is why
+every census reruns every arm.
+
+| sum over 21 sites, per load | 541 | 542 | 543 | 544 | 545 | 546 |
+|---|---|---|---|---|---|---|
+| polyfill runs | 90 | 90 | 90 | 61 | 60 | 60 |
+| polyfill time (ms) | 1815 | 1823 | 1828 | 1334 | 1323 | 1345 |
+| JS ops (x10000) | 13619 | 12421 | 12004 | 11531 | 12036 | **11062** |
+| stackoverflow JS ops | 3934 | 3314 | 3310 | 3363 | 3383 | **2618** |
+| claude JS ops | 170 | 143 | 143 | 124 | 124 | **91** |
+
+- **546**: -974 JS ops a load over the sites (stackoverflow -765, claude
+  -33, wikipedia -27): the attribute-subject queries no longer test every
+  element in JS. Total since 541: **-19%** of JS bytecode ops.
+- 545's +505 against 544 here (c21-545: +99) is oldreddit / live-content
+  spread (oldreddit 933 -> 984 -> 1082 across 544-546; 1050 at 541).
