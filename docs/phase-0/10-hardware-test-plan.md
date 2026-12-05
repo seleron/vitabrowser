@@ -23674,3 +23674,67 @@ drawn by the fallback faces -- plus U+1F9A4 and U+E0FF, in neither): 547
 and 548 render it identically (0 rows differ); the log names both skipped
 code points on 548, neither on 547. Gated together with 549 (`gate549.log`,
 exit 0, after a rerun -- see 549): `JS-font-fallback: ... 1 / 1 (1 / 1)`.
+
+## Unit 549 (2026-12-05): RAM -- element.style's property accessors made once
+
+**New tool: a JS heap census** (`VB_JSMEM`, simulator only, compiled out
+on the Vita). mprof's C stacks end in `JS_CallInternal` for the QuickJS
+heap (60-74% of a heavy page's peak), so: heap sampling in the bridge's
+QuickJS allocator -- every 64 KiB allocated, the block in hand is a
+sample keyed by the running function (`JS_GetFrameFunctionInfo`, patch
+492's JSFUNC source) of the allocating runtime (each heap's allocator
+opaque names it, sim only); frees and moves carry the weight; `JSMEM`
+lines with the JS profile give live MB per function (512 keys; the first
+run's 128 filled and pushed 13-29 MB into "(other)"). wpblog's first
+answer: **7.1 MB live in `<el-helpers>@1:7978`** -- the bridge's own
+per-element `style` factory.
+
+**Cause.** The factory built, for each element whose `.style` is touched,
+a style object with an own getter and setter closure for each of 85 CSS
+property names (~170 functions) plus five name helpers. Patch 350 had
+already moved 18 names to shared accessors (36 more closures ran
+guardian's heap out); the 85 stayed.
+
+**Fix** (`549-netsurf-style-accessors-shared.patch`): the helpers move out
+of the factory (they need no element); the 85 accessors are made once,
+through `this.getPropertyValue` / `this.setProperty`, and still defined
+on each style object -- own, enumerable, same order, shadowing
+`CSSStyleDeclaration.prototype`. (Not moved onto that prototype:
+`getComputedStyle`'s results and CSSOM rule styles share it -- patch
+360's recursion guard.) A 28-point behaviour fingerprint (style-probe:
+reads, writes, garbage writes, setProperty / priority / removeProperty,
+cssText, identity, prototype, own keys and order, for-in, descriptor
+shape) is **identical** on 548 and 549.
+
+**Measured** (wpblog; same JS work 684 / 682 ops, identical screenshot):
+
+| | 548 | 549 |
+|---|---|---|
+| the load's last `mem[page done]` | 134.1 MiB | **120.8 MiB** |
+| mprof peak (incl. the profiler's whole-document innerText walk, which reads every element's style) | 231.4 MB | **122.5 MB** |
+| QuickJS heap at that peak | 179.4 MB | **70.4 MB** |
+
+The second row is the profiler's text probe, not the load -- but any page
+script that reads every element's style (visibility checks, jQuery
+`.css()` sweeps) pays the same.
+
+**Gate.**
+- New pair `JS-style-shared` / `CSS-style-shared-ref`: rows 1-7 the
+  per-element version's answers, row 8 the change (two elements' style
+  objects share one `display` getter and one `width` setter). 548 arm:
+  7/8 (row 8 fails); 549: 8/8.
+- The first gate549 (`gate549-ref-c-visible.log`) failed on rows 8 with
+  STYLESHARE 8/8: the page's third test element (`#c`, added for row 8)
+  was not in its `display: none` rule, so its text rendered where the ref
+  has none. Fixed in the page; rerun **exit 0**: `JS-style-shared:
+  STYLESHARE: 8/8 passed, rows 0 (0)`, with 548's `JS-font-fallback` and
+  547's `JS-cpenv-drop` in the same run.
+- Pre-gate count diff (`countdiff549.txt`, 547's reference vs the failed
+  run's -- its autotest covered every page): 31 pages, all timing (25 on
+  image-load lines; NET-js-fetch-stream one streamed chunk laid out
+  locally instead of in full).
+
+**Next RAM levers** (JSMEM with 512 keys, next run): rank the remaining
+QuickJS heap by function across stackoverflow / guardian / wpblog;
+"(no JS frame)" (8-12 MB: compile-time bytecode, atoms, bridge wrappers)
+is its own question.

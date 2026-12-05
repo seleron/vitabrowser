@@ -369,6 +369,8 @@ CSS-attr-seed-ref file:///app0:/testpages/CSS-attr-seed-ref.html
 JS-cpenv-drop file:///app0:/testpages/JS-cpenv-drop.html
 CSS-cpenv-drop-ref file:///app0:/testpages/CSS-cpenv-drop-ref.html
 JS-font-fallback file:///app0:/testpages/JS-font-fallback.html
+JS-style-shared file:///app0:/testpages/JS-style-shared.html
+CSS-style-shared-ref file:///app0:/testpages/CSS-style-shared-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2059,6 +2061,15 @@ ffd=$(grep -c "font: U+1F9A4 is in no fallback face's coverage, none opened" "$R
 ffp=$(grep -c "font: U+E0FF is in no fallback face's coverage, none opened" "$R/log.txt" || true)
 echo "  JS-font-fallback: U+1F9A4 / U+E0FF skipped without opening a fallback face ${ffd} / ${ffp} (1 / 1)"
 [ "${ffd:-0}" -ge 1 ] && [ "${ffp:-0}" -ge 1 ] || fail "fallback faces opened only for code points they map"
+# Unit 549 (RAM): element.style's 85 property accessors made once and
+# shared (still own, enumerable accessors on each style object). Rows 1-7
+# are the per-element version's answers (548 arm 7/8); row 8 -- two style
+# objects share one getter -- is the change.
+ssp=$(ls "$R"/*-JS-style-shared.plot 2>/dev/null | head -1)
+sss=$(sed -n 's/.*STR \(STYLESHARE: [0-9]*\/[0-9]* passed\).*/\1/p' "$ssp" 2>/dev/null | tail -1)
+ssr=$(fl_rows JS-style-shared CSS-style-shared-ref)
+echo "  JS-style-shared: ${sss:-no summary (script did not run?)}, rows $ssr (0)"
+[ "$sss" = "STYLESHARE: 8/8 passed" ] && [ "$ssr" = 0 ] || fail "element.style accessors shared"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
