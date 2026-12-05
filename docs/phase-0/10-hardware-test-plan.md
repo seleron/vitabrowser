@@ -23440,3 +23440,62 @@ libraries, curl / mbedTLS and QuickJS + wasm3 instrumented -- covers 543's
 quickjs/13 + 14, 544 and 545), `asan-autotest.sh main`
 (`asan545-summary.txt`): asan run rc 0, interaction 57/57, 527 page dumps
 (gate 527).
+
+## Unit 546 (2026-12-05): jsQuery's native candidates carry the subject's attributes
+
+**Why this unit.** Track C's README: the polyfill's JS selector engine is
+the largest JS cost after TextDecoder (39% of wikipedia's JS ops, 20-24%
+of stackoverflow's / claude's). A probe first: `tools/vita-sim/sel-probe.js`
+(`VITA_SIM_INJECT`; wraps querySelector(All) / matches / closest where
+they are own properties along real nodes' chains; per (method, selector)
+calls, total / longest ms, results; `SELPROBE` lines at load + 1 s / + 5 s
+and every 2000 calls; since 544 an inject's wrappers stick). 545 arm, one
+load each:
+
+| site | selector calls, ms | top |
+|---|---|---|
+| stackoverflow | 1099, 572 | `querySelector [form]` 164 calls **236.5 ms**, 0 results; onetrust lists 52; `:target` 44 |
+| wikipedia | 1385, 211 | `:scope ...` single calls 34 / 20 / 13 ms; `form,img,...` 24; `base[href]` 64 calls 18 |
+| claude | 6000+, 198 | `closest cds-field` 2048 calls 74; `closest cds-button-group` 735 calls 55; `:scope > [data-cds-...]` 2042 calls 55 |
+
+**Cause.** `plain()` sends tags / #ids / .classes / combinators to the
+engine whole ("no ':', no [attr]"); anything else goes to `jsQuery`,
+which seeds candidates by the subject compound's tag / #id / .class
+(`seedOf`). A subject of attribute tests alone seeded `*`: every element,
+tested in JS, every call.
+
+**Fix** (`546-netsurf-attribute-presence-seed.patch`): `seedOf` appends
+`[name]` for up to 3 of the subject's attribute tests with a plain
+lowercase name. Sound because `attrOk` needs `getAttribute(name) !==
+null` for every operator, and the engine's `[name]` (fixes1090c's
+`qjs_attr_str`) is the same `macsurf_dom_element_get_attribute` call the
+native `getAttribute` makes, with the same (lowercased) name -- the seed
+stays a superset and the JS matcher still decides. Verified before
+building: `parseAttr` lowercases; the polyfill does not override element
+`getAttribute`; the engine's attribute parser copies a simple name
+verbatim; fdoc handles (cross-frame documents) are never jsQuery roots.
+
+**Measured** (sim, stackoverflow, probe): `[form]` **236.5 -> 49.3 ms**
+a load (the rest is the engine's own walk); selector time 572 -> 336 ms.
+
+**Gate.**
+- New pair `JS-attr-seed` / `CSS-attr-seed-ref`: 8 rows, ~70 selectors
+  (presence and every operator, name / value case and the `i` / `s`
+  flags, escapes, `*|` / `|` prefixes, `:not` / `:is` / `:where`, with
+  tags / ids / classes / combinators, 4-5 attribute tests, SVG
+  `viewBox` / `cx` and names set with uppercase by script, element and
+  fragment roots, querySelector's first, answers after changes), each
+  against the polyfill's own matcher over every element (no seed) in
+  order; a log line gives 50 absent-attribute queries over 50
+  absent-class ones. Gate-first on the 545 arm: 8/8, **ratio 4.24**
+  (needs < 2); 546: 0.87.
+- `gate546.log`: **exit 0**, `ATTRSEED: 8/8 passed, rows 0 (0); absent
+  attribute / absent class time 0.88 (under 2)`.
+- Pre-gate count diff (`countdiff546.txt`, 545's reference vs 546's): 13
+  pages, no decision change -- cache / layout-probe / audit lines, one
+  cost-guard trip on JS-flex-restyle (0 -> 1, timing) and one streaming
+  batch fewer on NET-js-streaming-https (network timing).
+
+**Next in this engine** (from the probe): `closest` with a plain tag
+(claude, 2783 calls), `:scope` (wikipedia's single 20-34 ms calls), and
+`[form]`'s remaining whole-document engine walk (0.3 ms a call).

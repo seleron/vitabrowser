@@ -356,6 +356,8 @@ JS-attr-scan file:///app0:/testpages/JS-attr-scan.html
 CSS-attr-scan-ref file:///app0:/testpages/CSS-attr-scan-ref.html
 JS-attr-index file:///app0:/testpages/JS-attr-index.html
 CSS-attr-index-ref file:///app0:/testpages/CSS-attr-index-ref.html
+JS-attr-seed file:///app0:/testpages/JS-attr-seed.html
+CSS-attr-seed-ref file:///app0:/testpages/CSS-attr-seed-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2011,6 +2013,19 @@ aiq=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-c\|data-s\|da
 aii=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \[\(data-quiet\|style\)\] in a sheet only beside :hover" || true)
 echo "  JS-attr-index: rows $air (0); indexes built ${aix} (5), full ${aif} (0); restyled ${air2} (6); unreferenced restyled ${aiq} (0); inert ${aii} (2)"
 [ "$air" = 0 ] && [ "${aix:-0}" -eq 5 ] && [ "${aif:-1}" -eq 0 ] && [ "${air2:-0}" -eq 6 ] && [ "${aiq:-1}" -eq 0 ] && [ "${aii:-0}" -eq 2 ] || fail "attribute index: one scan per sheet version, same answers"
+# Unit 546: jsQuery's native candidates carry the subject's plain attribute
+# names as presence tests ([name]): a subject of attribute tests alone
+# seeded "*", every element tested in JS each call. Every answer agrees
+# with the polyfill's matcher over every element (no seed); the page logs
+# 50 calls of an absent attribute over 50 of an absent class -- 545 arm
+# 4.24, 546 0.87. Under 2.
+asp=$(ls "$R"/*-JS-attr-seed.plot 2>/dev/null | head -1)
+ass=$(sed -n 's/.*STR \(ATTRSEED: [0-9]*\/[0-9]* passed\).*/\1/p' "$asp" 2>/dev/null | tail -1)
+asr2=$(fl_rows JS-attr-seed CSS-attr-seed-ref)
+asseg2=$(awk '/ page [0-9]+\/[0-9]+ JS-attr-seed: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+asq2=$(printf '%s\n' "$asseg2" | sed -n 's/.*ATTRSEED ratio \([0-9.]*\).*/\1/p' | head -1)
+echo "  JS-attr-seed: ${ass:-no summary (script did not run?)}, rows $asr2 (0); absent attribute / absent class time ${asq2:-none} (under 2)"
+[ "$ass" = "ATTRSEED: 8/8 passed" ] && [ "$asr2" = 0 ] && [ -n "$asq2" ] && awk -v q="$asq2" 'BEGIN { exit !(q < 2) }' || fail "attribute presence in jsQuery's seed"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
