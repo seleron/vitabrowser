@@ -1,0 +1,148 @@
+# libcss: a finalised environment drops its copies of inherited values (patch 547)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 546)
+#
+# RAM. A live-heap-by-call-site census of the simulator
+# (tools/vita-sim/mprof.c) put custom-property environments second only to
+# the QuickJS heap on stackoverflow: css__cp_env_finalise 26.0 MB +
+# css__cp_env_add 19.4 MB of a 220 MB peak. A counting build said why:
+# 3520 environments held 256,558 own bindings (up to 318 each), and
+# 151,287 of them -- 59% -- were byte-for-byte the value the parent chain
+# already gives (design-system sheets redeclare their variables on every
+# component); guardian 88% of 218,499, claude.ai 35% of 157,875. Each
+# finalised binding owns a substituted token run, and the binding arrays
+# grew by doubling.
+#
+# css__cp_env_finalise, once every own binding is substituted: a valid
+# own binding whose tokens (types and interned strings) equal the entry
+# css__cp_env_find gives from the parent chain is dropped -- a lookup
+# then answers those same tokens from the parent. An invalid own binding
+# stays (it shadows: "invalid at computed-value time"). The binding array
+# is trimmed to what is left and patch 497's index rebuilt over the new
+# positions. Nothing adds to an environment after finalisation (the
+# pending var() pass only looks up); environments are always rebuilt by
+# a cascade against the parent's current one, never re-pointed, so a
+# dropped copy cannot outlive the parent it matched. css_custom_env_equal
+# (a structural compare) still says equal only when two environments
+# answer alike.
+#
+# With VB_CPENV_LOG set (the simulator gate's run; the Vita has no
+# environment) each environment that dropped bindings logs "LIFE custom
+# properties: N of M own bindings dropped (inherited copies)".
+#
+# Sim, stackoverflow (mprof, requested bytes): custom-property
+# environments 45.5 -> 6.8 MB; the process peak 220.4 -> 182.8 MB,
+# settled 186.2 -> 149.6 MB. Gate: JS-cpenv-drop / CSS-cpenv-drop-ref.
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -1458,6 +1458,102 @@
+  * declaration order inside a rule, which Chrome likewise confirms
+  * (".q { --b: var(--a); --a: green }" resolves to green).
+  */
++/* VitaBrowser patch 547: once an environment is finalised its own
++ * bindings are computed values, and a binding whose tokens equal what the
++ * parent chain already gives for its name adds nothing -- css__cp_env_find
++ * would answer the same tokens from the parent. Design-system sheets
++ * redeclare their variables on every component: stackoverflow's 3520
++ * environments held 256,558 own bindings, 151,287 of them copies of the
++ * inherited value (25 MB of substituted token runs; guardian 88% of
++ * 218,499). Drop those (a valid own binding, a valid inherited one, the
++ * same token types and interned strings), then trim the binding array to
++ * what is left (it grew by doubling: 18 MB on stackoverflow) and rebuild
++ * the index (patch 497) over the new positions. An invalid own binding
++ * stays: it shadows the parent's ("invalid at computed-value time").
++ * Lookups, css_custom_env_equal (a structural compare: two environments
++ * still compare equal only when they answer alike) and unref are
++ * unchanged. Nothing adds to an environment after finalisation. */
++static bool cp_tokens_same(const css_cp_token *a, uint32_t na,
++		const css_cp_token *b, uint32_t nb)
++{
++	uint32_t k;
++
++	if (na != nb)
++		return false;
++	for (k = 0; k < na; k++)
++		if (a[k].type != b[k].type || a[k].idata != b[k].idata)
++			return false;
++	return true;
++}
++
++/* the engine's log (macsurf_debug_log_writef, as FBVAR below uses it) */
++extern void macsurf_debug_log_writef(const char *fmt, ...);
++
++/* The gate's evidence that the drop ran: one LIFE line per environment
++ * that dropped a binding, only with VB_CPENV_LOG set (the simulator's
++ * gate run; the Vita has no environment, so its log never carries it). */
++static int cp_env_log_on(void)
++{
++	static int on = -1;
++	if (on < 0)
++		on = getenv("VB_CPENV_LOG") != NULL;
++	return on;
++}
++
++static void cp_env_drop_inherited_copies(css_cp_env *env)
++{
++	uint32_t i, w = 0, before = env->used;
++
++	if (env->inherited != NULL) {
++		for (i = 0; i < env->used; i++) {
++			css_cp_binding *b = &env->items[i];
++			const css_cp_entry *pe;
++
++			if (!b->invalid &&
++			    (pe = css__cp_env_find(env->inherited,
++					b->entry.name)) != NULL &&
++			    cp_tokens_same(pe->tokens, pe->n_tokens,
++					b->entry.tokens, b->entry.n_tokens)) {
++				if (b->owns_tokens)
++					css__cp_tokens_destroy(b->entry.tokens,
++							b->entry.n_tokens);
++				continue;
++			}
++			if (w != i)
++				env->items[w] = *b;
++			w++;
++		}
++	} else {
++		w = env->used;
++	}
++
++	if (w < before && cp_env_log_on()) {
++		macsurf_debug_log_writef("LIFE custom properties: %u of %u "
++				"own bindings dropped (inherited copies)",
++				(unsigned)(before - w), (unsigned)before);
++	}
++	if (w == env->used && w == env->allocated)
++		return;
++	env->used = w;
++	if (w == 0) {
++		free(env->items);
++		env->items = NULL;
++		env->allocated = 0;
++	} else if (w < env->allocated) {
++		css_cp_binding *ni = (css_cp_binding *)realloc(env->items,
++				w * sizeof(css_cp_binding));
++		if (ni != NULL) {
++			env->items = ni;
++			env->allocated = w;
++		}
++	}
++	free(env->hidx);
++	env->hidx = NULL;
++	env->hcap = 0;
++	if (env->used >= CP_ENV_INDEX_MIN)
++		cp_env_index_build(env);
++}
++
+ css_error css__cp_env_finalise(css_cp_env *env,
+ 		const css_stylesheet *origin_sheet,
+ 		const css_select_ctx *ctx,
+@@ -1521,6 +1617,7 @@
+ 		env->items[i].owns_tokens = 1;
+ 	}
+ 
++	cp_env_drop_inherited_copies(env);
+ 	env->finalised = 1;
+ 
+ 	return CSS_OK;

@@ -358,6 +358,8 @@ JS-attr-index file:///app0:/testpages/JS-attr-index.html
 CSS-attr-index-ref file:///app0:/testpages/CSS-attr-index-ref.html
 JS-attr-seed file:///app0:/testpages/JS-attr-seed.html
 CSS-attr-seed-ref file:///app0:/testpages/CSS-attr-seed-ref.html
+JS-cpenv-drop file:///app0:/testpages/JS-cpenv-drop.html
+CSS-cpenv-drop-ref file:///app0:/testpages/CSS-cpenv-drop-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -789,7 +791,7 @@ else
 	# 277 pages)
 	( cd "$OUT/run" && VITA_SIM_AUTOTEST=1 VITA_SIM_SNAP="$OUT/snaps" \
 		VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
-		VITA_SIM_ENGINE_LOG_CAP=256 \
+		VITA_SIM_ENGINE_LOG_CAP=256 VB_CPENV_LOG=1 \
 		timeout 1600 "$NS/nsvita-sim" )
 	wait $RX || true
 	kill $HTTPD 2>/dev/null || true
@@ -2026,6 +2028,19 @@ asseg2=$(awk '/ page [0-9]+\/[0-9]+ JS-attr-seed: navigate/ {on=1; next} on && /
 asq2=$(printf '%s\n' "$asseg2" | sed -n 's/.*ATTRSEED ratio \([0-9.]*\).*/\1/p' | head -1)
 echo "  JS-attr-seed: ${ass:-no summary (script did not run?)}, rows $asr2 (0); absent attribute / absent class time ${asq2:-none} (under 2)"
 [ "$ass" = "ATTRSEED: 8/8 passed" ] && [ "$asr2" = 0 ] && [ -n "$asq2" ] && awk -v q="$asq2" 'BEGIN { exit !(q < 2) }' || fail "attribute presence in jsQuery's seed"
+# Unit 547 (libcss): a finalised custom-property environment drops its own
+# bindings that equal what the parent chain gives, and trims its arrays
+# (stackoverflow 45 -> 7 MB). Rows: copies of the root's values, the same
+# under an override, var() chains per level, an invalid binding shadowing,
+# 20 variables, and a root change after load that a component's dropped
+# copy must survive. The engine logs each environment that dropped
+# bindings when VB_CPENV_LOG is set (the main autotest run above): 546
+# arm 0 lines, 547 12.
+cpr=$(fl_rows JS-cpenv-drop CSS-cpenv-drop-ref)
+cpseg=$(awk '/ page [0-9]+\/[0-9]+ JS-cpenv-drop: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cpd=$(printf '%s\n' "$cpseg" | grep -c "LIFE custom properties: [0-9]* of [0-9]* own bindings dropped" || true)
+echo "  JS-cpenv-drop: rows $cpr (0); environments that dropped inherited copies ${cpd} (6 or more)"
+[ "$cpr" = 0 ] && [ "${cpd:-0}" -ge 6 ] || fail "custom property copies of the inherited values dropped"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
