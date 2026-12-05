@@ -23955,3 +23955,48 @@ timing only.
 
 **Expected effect:** guardian -206 ms of rewriting a load in the sim (two
 of three 103 ms rewrites); several times that on the Vita.
+
+## Census 541 / 551 / 552 (2026-12-05)
+
+`score/c21-552` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 9.7 / 10.0 / 9.3 -- flat. Heap
+peaks over the 21 sites 1397 / 1216 / 1216 MiB (552 is a time unit).
+
+**CSS rewrite time per load** (the `css rewrite: ... in N ms` lines; a
+cache hit costs 0-1 ms):
+
+| site | 551 | 552 | 552 cache hits / load |
+|---|---|---|---|
+| guardian | 323 | **225** | 26 |
+| youtube | 226 | **170** | 5 |
+| github | 218 | 232 | 0 |
+| rte | 117 | 115 | 8 |
+| **all 21 sites** | 1253 | **1105** | |
+
+- **552: -148 ms of rewriting a load** over the 21 sites (guardian -98:
+  less than the -206 estimated -- one of its re-processings still misses;
+  youtube -56).
+- **github rewrites ~225 ms a load with no hit** -- distinct sheets, not
+  re-processing: the rewrite's own speed is the lever there (next).
+
+## Unit 553 -- null result, not landed (2026-12-05)
+
+**Idea.** wikipedia's two sheet-change walks re-cascade the whole document
+(5152 + 5199 elements, ~221 ms a load; 18.5% of its load window). 541's
+scope for added sheets declined. A sim-only debug build (not committed)
+named why: subjects with no tag / id / class --
+`.cdx-message__content>*` and `.mw-collapsible [hidden='until-found']`.
+
+**Built and measured** (applytest only, reverted): an added sheet's scope
+gained two kinds of member -- an element having an attribute the subject
+tests, and an element whose parent (">") or ancestor (" ") matches the
+compound before a universal subject (memoised per walk). The next debug
+build then declined on the 256-subject cap; with it raised (4096, debug):
+the first walk **scoped to 724 subjects + 8 parent bounds, and 4184 of
+5152 elements were still in scope -- 179 ms, no better than unscoped**
+(146-175 ms); the second batch still declined on another rule.
+
+**Verdict.** wikipedia's added skin sheets reach most of the page: no
+scope makes that walk cheaper; the cost is the per-element re-cascade
+itself. Nothing committed; `html.c` restored byte for byte to the
+restaged source.
