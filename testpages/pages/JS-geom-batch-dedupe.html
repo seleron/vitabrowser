@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JS geometry batch dedupe (script not run)</title>
+<!-- Unit 556 (gate-first). A geometry read forces the pending
+     batch (qjs_geometry_flush). wikipedia's Cite labels make a batch of
+     129+ marks, coalesced under one element and built again whole (464);
+     a class change in the same task on that element (or an ancestor) then
+     builds it whole a second time. Each step below is one timer task:
+     135 Cite-style inserts (a fragment holding a span, inserted at the
+     front of each back-link), a class change, then a timed layout read.
+     Every container has a twin given the same steps with no read in the
+     task, read after the scheduler's own batch: the two routes must give
+     the same numbers for every element. A log line (not drawn) gives each
+     read's cost over the inserts-only read: "GEOMDUP ratio" (two whole
+     rebuilds ~2, one ~1). The rows run over ~6 s of timer steps; the gate reads the result
+     from the log ("GEOMDUP: 5/5 passed", logged with the ratio). -->
+<style>
+body { margin: 0; padding-top: 8px; font-family: sans-serif; font-size: 12px; background: #fff; }
+p.row { margin: 2px 10px; padding: 2px 6px; }
+.wait { background: #fcc; }
+.pass { background: #cfc; }
+#sum { font-size: 16px; font-weight: bold; }
+.wrap { position: relative; margin: 6px 10px; border: 2px solid #888; }
+.mid { padding-left: 0; }
+.mid.wideB { padding-left: 5px; }
+ol { margin: 0; padding-left: 30px; }
+ol.wideA { padding-left: 37px; }
+p.after, p.after2 { margin: 2px 0; }
+ol.sib + p.after { margin-top: 13px; }
+.mid.wideB + p.after2 { margin-top: 9px; }
+li { line-height: 14px; }
+.lbl { font-size: 9px; color: #555; }
+img { width: 8px; height: 8px; }
+</style>
+</head>
+<body>
+<p id="sum" class="row wait">GEOMDUP: script did not run</p>
+<p id="r1" class="row wait">1 forced read == scheduler's batch (A, A2, B): waiting</p>
+<p id="r2" class="row wait">2 no drift on a later read: waiting</p>
+<p id="r3" class="row wait">3 offsetTop/Left == rect, blocks: waiting</p>
+<p id="r4" class="row wait">4 the changes landed: waiting</p>
+<p id="r5" class="row wait">5 images survived: waiting</p>
+<div id="host"></div>
+<script>
+(function () {
+	var NLI = 135, ids = ['A', 'RA', 'A2', 'RA2', 'B', 'RB', 'C'];
+	var IMG = 'opimg-20.png';
+	function mk(id) {
+		var h = '<div class="wrap" id="' + id + '"><div class="mid"><ol>', k;
+		for (k = 0; k < NLI; k++)
+			h += '<li><a class="bl" href="#' + id + k + '">^</a> Ref ' + k +
+				' <b>source</b>' + (k % 45 === 0 ? ' <img src="' + IMG + '" alt="">' : '') + '</li>';
+		return h + '</ol><p class="after">after</p></div><p class="after2">after2</p></div>';
+	}
+	var html = '', i;
+	for (i = 0; i < ids.length; i++) html += mk(ids[i]);
+	document.getElementById('host').innerHTML = html;	/* before the first build */
+
+	var N = 5, ok = 0, t = {}, snaps = {}, fails = [];
+	function $(id) { return document.getElementById(id); }
+	function now() { return performance.now(); }
+	function row(n, label, r) {
+		var p = $('r' + n);
+		if (r === true) { p.textContent = n + ' ' + label + ': pass'; p.className = 'row pass'; ok++; }
+		else { p.textContent = n + ' ' + label + ': FAIL ' + r; fails.push(n + ' ' + r); }
+	}
+	function run(n, label, f) { var r; try { r = f(); } catch (e) { r = 'threw ' + e; } row(n, label, r); }
+	function inserts(id) {	/* Cite's shape: fragment, then insertBefore */
+		var as = $(id).getElementsByTagName('a'), k;
+		for (k = 0; k < as.length; k++) {
+			var f = document.createDocumentFragment(), s = document.createElement('span');
+			s.className = 'lbl';
+			s.textContent = '[back] ';
+			f.appendChild(s);
+			as[k].insertBefore(f, as[k].firstChild);
+		}
+	}
+	function step(id) {
+		var w = $(id), ol = w.getElementsByTagName('ol')[0];
+		inserts(id);
+		if (id === 'A' || id === 'RA') ol.className = 'wideA';
+		else if (id === 'A2' || id === 'RA2') ol.className = 'wideA sib';
+		else if (id === 'B' || id === 'RB') w.firstChild.className = 'mid wideB';
+	}
+	function snap(id) {
+		var all = $(id).getElementsByTagName('*'), out = [], k, e;
+		for (k = 0; k < all.length; k++) {
+			e = all[k];
+			out.push(e.tagName + ':' + e.offsetTop + ',' + e.offsetLeft + ',' + e.offsetWidth + ',' + e.offsetHeight);
+		}
+		return out;
+	}
+	function same(a, b) {
+		if (a.length !== b.length) return 'length ' + a.length + ' vs ' + b.length;
+		for (var k = 0; k < a.length; k++) if (a[k] !== b[k]) return 'at ' + k + ': ' + a[k] + ' vs ' + b[k];
+		return true;
+	}
+	function forced(id) {	/* the step, then a timed read in the same task */
+		step(id);
+		var t0 = now();
+		void $(id).offsetHeight;
+		t[id] = now() - t0;
+		snaps[id] = snap(id);
+	}
+	function below(el, above) { return el.offsetTop - (above.offsetTop + above.offsetHeight); }
+	function check() {
+		run(1, 'forced read == scheduler\'s batch (A, A2, B)', function () {
+			var pairs = [['A', 'RA'], ['A2', 'RA2'], ['B', 'RB']], k, r;
+			for (k = 0; k < pairs.length; k++) {
+				r = same(snaps[pairs[k][0]], snap(pairs[k][1]));
+				if (r !== true) return pairs[k][0] + ' ' + r;
+			}
+			return true;
+		});
+		run(2, 'no drift on a later read', function () {
+			var k, r, l = ['A', 'A2', 'B'];
+			for (k = 0; k < l.length; k++) {
+				r = same(snaps[l[k]], snap(l[k]));
+				if (r !== true) return l[k] + ' ' + r;
+			}
+			return true;
+		});
+		run(3, 'offsetTop/Left == rect, blocks', function () {
+			var l = ['A', 'A2', 'B'], k, j, w, wr, els, e, r;
+			for (k = 0; k < l.length; k++) {
+				w = $(l[k]); wr = w.getBoundingClientRect();
+				els = Array.prototype.slice.call(w.getElementsByTagName('li'))
+					.concat(Array.prototype.slice.call(w.getElementsByTagName('p')));
+				for (j = 0; j < els.length; j++) {
+					e = els[j]; r = e.getBoundingClientRect();
+					if (e.offsetParent !== w) return l[k] + ' ' + e.tagName + ' offsetParent';
+					if (e.offsetTop !== r.top - wr.top - w.clientTop ||
+					    e.offsetLeft !== r.left - wr.left - w.clientLeft)
+						return l[k] + ' ' + e.tagName + ' ' + j + ': ' + e.offsetTop + '/' + e.offsetLeft +
+							' vs ' + (r.top - wr.top - w.clientTop) + '/' + (r.left - wr.left - w.clientLeft);
+				}
+			}
+			return true;
+		});
+		run(4, 'the changes landed', function () {
+			var k, l = ['A', 'A2', 'B', 'C'], s, li = {}, ol = {}, mid = {}, pa = {}, pa2 = {};
+			for (k = 0; k < l.length; k++) {
+				s = $(l[k]).getElementsByTagName('span');
+				if (s.length !== NLI) return l[k] + ' labels ' + s.length;
+				for (var j = 0; j < s.length; j++) if (!(s[j].offsetWidth > 0)) return l[k] + ' label ' + j + ' has no box';
+				li[l[k]] = $(l[k]).getElementsByTagName('li')[0];
+				ol[l[k]] = $(l[k]).getElementsByTagName('ol')[0];
+				mid[l[k]] = $(l[k]).firstChild;
+				pa[l[k]] = $(l[k]).getElementsByTagName('p')[0];
+				pa2[l[k]] = $(l[k]).getElementsByTagName('p')[1];
+			}
+			if (li.A.offsetLeft - li.C.offsetLeft !== 7) return 'A li ' + (li.A.offsetLeft - li.C.offsetLeft);
+			if (li.A2.offsetLeft - li.C.offsetLeft !== 7) return 'A2 li ' + (li.A2.offsetLeft - li.C.offsetLeft);
+			if (li.B.offsetLeft - li.C.offsetLeft !== 5) return 'B li ' + (li.B.offsetLeft - li.C.offsetLeft);
+			if (below(pa.A, ol.A) !== 2 || below(pa.C, ol.C) !== 2) return 'after A/C ' + below(pa.A, ol.A) + '/' + below(pa.C, ol.C);
+			if (below(pa.A2, ol.A2) !== 13) return 'after A2 ' + below(pa.A2, ol.A2);
+			if (below(pa2.B, mid.B) !== 9 || below(pa2.C, mid.C) !== 2) return 'after2 B/C ' + below(pa2.B, mid.B) + '/' + below(pa2.C, mid.C);
+			return true;
+		});
+		run(5, 'images survived', function () {
+			var l = ['A', 'A2', 'B'], k, im, j;
+			for (k = 0; k < l.length; k++) {
+				im = $(l[k]).getElementsByTagName('img');
+				if (im.length !== 3) return l[k] + ' imgs ' + im.length;
+				/* every image keeps its box (CSS 8 x 8); offscreen ones
+				 * may not be fetched yet (lazy images, patch 162), so only
+				 * the first, on screen, must be complete */
+				for (j = 0; j < im.length; j++)
+					if (im[j].offsetWidth !== 8 || im[j].offsetHeight !== 8) return l[k] + ' img ' + j + ' w=' + im[j].offsetWidth;
+			}
+			im = $('A').getElementsByTagName('img')[0];
+			if (!im.complete || im.naturalWidth !== 20) return 'A img 0 not loaded (' + im.naturalWidth + ')';
+			return true;
+		});
+		$('sum').textContent = 'GEOMDUP: ' + ok + '/' + N + ' passed';
+		$('sum').className = ok === N ? 'row pass' : 'row wait';
+		/* the same, logged: the gate reads it from the log (the steps
+		 * outlast the first settle, whose frame shows them waiting) */
+		console.log('GEOMDUP: ' + ok + '/' + N + ' passed' + (fails.length ? ' FAIL ' + fails.join('; ') : ''));
+		document.title = 'JS geometry batch dedupe (' + ok + '/' + N + ')';
+		console.log('GEOMDUP ratio A ' + (t.A / Math.max(t.C, 0.05)).toFixed(2) +
+			' A2 ' + (t.A2 / Math.max(t.C, 0.05)).toFixed(2) +
+			' B ' + (t.B / Math.max(t.C, 0.05)).toFixed(2) +
+			' (A ' + t.A.toFixed(1) + ' ms, A2 ' + t.A2.toFixed(1) + ' ms, B ' + t.B.toFixed(1) +
+			' ms, C ' + t.C.toFixed(1) + ' ms)');
+	}
+	/* one task per step, spaced past the reconvert floor (600 ms) so each
+	 * batch is its own; the twins' batches run by the scheduler */
+	var plan = [
+		function () { forced('C'); },
+		function () { forced('A'); },
+		function () { forced('A2'); },
+		function () { forced('B'); },
+		function () { step('RA'); },
+		function () { step('RA2'); },
+		function () { step('RB'); },
+		function () {},			/* the scheduler's batch for RB */
+		check
+	];
+	function next(k) {
+		if (k >= plan.length) return;
+		setTimeout(function () { plan[k](); next(k + 1); }, 700);
+	}
+	window.addEventListener('load', function () { next(0); });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,198 @@
+# netsurf: a coalesced batch is not built again inside a whole rebuild (patch 556)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 554)
+#
+# Load time (wikipedia). A geometry read forces the pending batch
+# (qjs_geometry_flush). wikipedia's Cite labels make 129 marks, coalesced
+# (patch 464) under #mw-mf-page-center and built again whole there (86 ms);
+# <body>'s class change in the same batch then rebuilt <body> whole (83
+# ms) -- the first rebuild thrown away. A probe build (not landed) showed
+# that order in both loads.
+#
+# macos9_reconvert.c: a coalesced primary with a class or style mark on
+# itself or an ancestor among the batch's extra marks is answered after
+# them (before the deferred retry, so a deferred mark still meets its
+# rebuilt boxes, as before). html.c: the open batch keeps the elements a
+# whole rebuild (html_rl_flex_restyle) built; html_rl_subtree_rebuild
+# answers a coalesced root inside one with "nothing to rebuild" (after the
+# pruned-sheet walk it owes either way).
+#
+# Exact: JS does not run inside a batch, so every answer sees the same DOM
+# and sheets, and a whole rebuild builds the same boxes from them whenever
+# it runs (patch 464's absorb argument). When the ancestor's answer is not
+# a whole rebuild, the coalesced root is built as before, only later in
+# the batch; a decline falls back as before.
+#
+# wikipedia: the geometry flush 346 -> 282 ms a load (JSGEOM gateus), both
+# loads. Gate page JS-geom-batch-dedupe (timed steps; it logs its result,
+# "GEOMDUP: 5/5 passed"): every container's forced read equals its twin's
+# scheduler batch, on 554 and 556 alike; skips 554 0, 556 6.
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10335,6 +10335,42 @@
+ static bool html_rl_layout_pending;
+ static unsigned int html_rl_layouts_folded;
+ 
++/* Unit 556: the elements a whole rebuild (html_rl_flex_restyle) built
++ * again in the open batch. JS does not run inside a batch, so such a
++ * subtree's boxes already stand for the DOM as the batch ends: a coalesced
++ * root inside one has nothing left to build (html_rl_subtree_rebuild). */
++#define HTML_RL_WHOLE_MAX 16
++static dom_node *html_rl_whole_root[HTML_RL_WHOLE_MAX];
++static unsigned int html_rl_whole_n;
++
++static void html_rl_whole_note(dom_node *el)
++{
++	if (html_rl_batch_open <= 0 || html_rl_whole_n >= HTML_RL_WHOLE_MAX)
++		return;
++	dom_node_ref(el);
++	html_rl_whole_root[html_rl_whole_n++] = el;
++}
++
++static void html_rl_whole_release(void)
++{
++	unsigned int k;
++	for (k = 0; k < html_rl_whole_n; k++)
++		dom_node_unref(html_rl_whole_root[k]);
++	html_rl_whole_n = 0;
++}
++
++int html_rl_is_within(void *anc, void *node);
++
++/* the open batch's whole rebuild that holds node (or node itself), if any */
++static dom_node *html_rl_whole_covers(dom_node *node)
++{
++	unsigned int k;
++	for (k = 0; k < html_rl_whole_n; k++)
++		if (html_rl_is_within(html_rl_whole_root[k], node))
++			return html_rl_whole_root[k];
++	return NULL;
++}
++
+ static void html_rl_reformat(html_content *c)
+ {
+ 	if (html_rl_batch_open > 0) {
+@@ -10353,6 +10389,7 @@
+ 	if (html_rl_batch_open++ == 0) {
+ 		html_rl_layout_pending = false;
+ 		html_rl_layouts_folded = 0;
++		html_rl_whole_release();	/* unit 556 */
+ 	}
+ }
+ 
+@@ -10361,6 +10398,7 @@
+ {
+ 	if (html_rl_batch_open <= 0 || --html_rl_batch_open > 0)
+ 		return;
++	html_rl_whole_release();	/* unit 556 */
+ 	if (!html_rl_layout_pending)
+ 		return;
+ 	html_rl_layout_pending = false;
+@@ -16926,6 +16964,7 @@
+ 			"box restyled, full layout (its own class or style) in "
+ 			"%ld us (%lu so far)", (long)(macos9_micros() - t0),
+ 			flex_n);
++	html_rl_whole_note(el);	/* unit 556 */
+ 	html_rl_reformat(c);	/* patch 515 */
+ 	return 0;
+ #undef RL_FNO
+@@ -18616,6 +18655,22 @@
+ 			"outside the document, nothing to rebuild");
+ 		return 0;
+ 	}
++	/* Unit 556: a whole rebuild earlier in this batch (an ancestor's
++	 * class or style change, answered first -- macos9_reconvert) built
++	 * this subtree from the DOM as it now is: nothing left to build */
++	{
++		dom_node *w = html_rl_whole_covers((dom_node *)vnode);
++		if (w != NULL) {
++			char d[96];
++			html_rl_node_describe(w, d, sizeof d);
++			if (pruned > 0 && html_rl_doc_noop(c, "sheet removal") != 0)
++				RL_SNO("detached stylesheet pruned");
++			macsurf_debug_log_writef("LIFE rebuild local: coalesced "
++				"marks inside %s, built whole earlier in the "
++				"batch: nothing to rebuild", d);
++			return 0;
++		}
++	}
+ 	t0 = macos9_micros();
+ 	n = vnode;
+ 	dom_node_ref(n);
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1648,6 +1648,7 @@
+ {
+ 	int j;
+ 	int deferred = -1;
++	int late = 0;		/* unit 556 */
+ 	/* Patch 309 - cost guard (doc 20 stage 1): the budget is this
+ 	 * content's initial conversion cost in microseconds. Marks are
+ 	 * answered in recorded order while the cumulative local cost
+@@ -1694,7 +1695,33 @@
+ 				    * 5000-paragraph full reconvert. */
+ 	t0 = macos9_micros();
+ 	html_rl_fill_us = 0.0;	/* patch 463: cache fills are not this batch's cost */
+-	if (g_pending[i].coalesced) {	/* patch 464 */
++	/* Unit 556: a coalesced root under an element whose own class or
++	 * style also changed in this batch is answered after the other marks.
++	 * That change rebuilds its subtree whole, root included (wikipedia:
++	 * 129 citation labels coalesced under #mw-mf-page-center, 86 ms, then
++	 * <body>'s class change rebuilt <body> whole, 83 ms -- the first
++	 * rebuild thrown away). JS does not run inside a batch: every answer
++	 * sees the same DOM, and a whole rebuild builds the same boxes from it
++	 * whenever it runs, so the root's rebuild is skipped once a whole
++	 * rebuild holds it (html_rl_subtree_rebuild) and done as before
++	 * otherwise -- after the other marks, before the deferred retry */
++	if (g_pending[i].coalesced) {
++		extern int html_rl_is_within(void *anc, void *node);
++		for (j = 0; j < g_pending[i].extra_n && !late; j++)
++			if ((g_pending[i].extra[j].kind ==
++					MACOS9_DOMMUT_SETATTR_CLASS ||
++			     g_pending[i].extra[j].kind ==
++					MACOS9_DOMMUT_SETATTR_STYLE) &&
++			    g_pending[i].extra[j].node != NULL &&
++			    html_rl_is_within(g_pending[i].extra[j].node,
++					g_pending[i].node))
++				late = 1;
++		if (late)
++			macsurf_debug_log_writef("LIFE rebuild local: coalesced "
++				"marks answered after their ancestor's class or "
++				"style change");
++	}
++	if (g_pending[i].coalesced && !late) {	/* patch 464 */
+ 		extern int html_rl_subtree_rebuild(struct content *, void *);
+ 		g_one_fail_kind = 0;
+ 		if (html_rl_subtree_rebuild(c, g_pending[i].node) != 0) {
+@@ -1703,7 +1730,8 @@
+ 			return 0;
+ 		}
+ 	} else
+-	if (!macos9_reconvert_try_local_one(c, g_pending[i].node,
++	if (!late &&
++	    !macos9_reconvert_try_local_one(c, g_pending[i].node,
+ 			g_pending[i].kind, g_pending[i].old_class,
+ 			g_pending[i].attr_name, g_pending[i].rm_state,
+ 			g_pending[i].rm_next)) {
+@@ -1756,6 +1784,21 @@
+ 		}
+ 		deferred = j;
+ 	}
++	if (late) {	/* unit 556: the coalesced root, after the others */
++		extern int html_rl_subtree_rebuild(struct content *, void *);
++		if (macos9_reconvert_guard_trips(macos9_micros() - t0 -
++				html_rl_fill_us, budget,
++				1 + g_pending[i].extra_n, 1 +
++				(deferred >= 0 ? 1 : 0))) {
++			g_fc_reason = 4;
++			return 0;
++		}
++		g_one_fail_kind = 0;
++		if (html_rl_subtree_rebuild(c, g_pending[i].node) != 0) {
++			g_fc_reason = 2;
++			return 0;
++		}
++	}
+ 	if (deferred >= 0) {
+ 		/* Patch 309 - the retry is one more local answer; it counts
+ 		 * against the same budget (452: as one mark left). */

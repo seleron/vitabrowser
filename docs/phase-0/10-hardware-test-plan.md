@@ -24079,3 +24079,41 @@ read 1216 in the previous census -- the peak sum moves ~2% run to run).
   rewrite lines are the measurement. On the Vita the saving scales with
   its slower CPU.
 - ASan for 551-554: running (`asan554-run.log`).
+
+## Unit 556 (2026-12-05): load time -- a coalesced batch is not built again inside a whole rebuild
+
+**Why.** wikipedia's geometry reads (`qjs_el_metric`, 28% of its load
+window): all their time is the forced flush of the pending batch, not
+the read. A read-only sub-agent spec (`~/vitabrowser-work/unit556-spec/
+SPEC.md`) and a log-only probe build (`556-probe.diff`, not landed) named
+the waste: batch 2 coalesces 129 Cite labels (464) under
+`#mw-mf-page-center` and builds it whole (86 ms), then `<body>`'s class
+change in the same batch builds `<body>` whole (83 ms) -- both loads.
+
+**Change** (`556-netsurf-coalesced-root-after-ancestor.patch`):
+`macos9_reconvert.c` answers a coalesced primary after the batch's other
+marks when one of them is a class or style change on it or an ancestor
+(before the deferred retry); `html.c` keeps the open batch's whole-rebuild
+roots and `html_rl_subtree_rebuild` answers a coalesced root inside one
+with "nothing to rebuild". Exact by 464's argument (no JS inside a batch:
+the same DOM for every answer).
+
+**Measured.** wikipedia (2 loads): geometry flush 346 -> 282 ms a load
+(JSGEOM gateus), the page-center rebuild skipped in both loads.
+
+**Gate-first page** `JS-geom-batch-dedupe` (the spec's draft, two fixes:
+its data: SVG image never loaded in the sim -- see unit 557 -- and it
+required `complete` on offscreen images, which load lazily here). Its
+steps outlast the first settle's frame, so it logs `GEOMDUP: 5/5 passed`
+and the gate reads the log (gate556 / 556b read frames: red, debugged).
+554 and 556 both 5/5 (forced read == the scheduler's batch for every
+container); skips 554 0, 556 6. `gate556c.log`: **exit 0**. Count diff vs
+554's reference: rebuild lines move only on the two streaming pages
+(timing; no 556 line there).
+
+**Found on the way -- unit 557 candidate:** `<img src="data:...">` under
+256 bytes never loads (MacSurf fixes168b treats it as a lazy-load spacer
+and drops the src when no data-src follows); spec in
+`~/vitabrowser-work/unit557-spec/`.
+
+ASan 551-554 (`asan554-summary.txt`): clean, 57/57, 542 page dumps.

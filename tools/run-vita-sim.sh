@@ -389,6 +389,7 @@ CSS-big-inline file:///app0:/testpages/CSS-big-inline.html
 CSS-big-inline-ref file:///app0:/testpages/CSS-big-inline-ref.html
 CSS-light-dark-one file:///app0:/testpages/CSS-light-dark-one.html
 CSS-light-dark-one-ref file:///app0:/testpages/CSS-light-dark-one-ref.html
+JS-geom-batch-dedupe file:///app0:/testpages/JS-geom-batch-dedupe.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2130,6 +2131,18 @@ echo "  CSS-big-inline: rows $bir (0); the 570 KB sheet from the cache ${bih} (1
 ldr=$(fl_rows CSS-light-dark-one CSS-light-dark-one-ref)
 echo "  CSS-light-dark-one: rows $ldr (0) -- the page loads (552: a crash)"
 [ "$ldr" = 0 ] || fail "the sheet rewrite stops on a one-argument light-dark()"
+# Unit 556: a coalesced batch (464) under an element whose class or style
+# also changed in the batch is answered after that change; its whole
+# rebuild holds the coalesced root, which is then not built again
+# (wikipedia: <body>'s class change after 129 Cite labels, -86 ms a load).
+# The page's rows prove the forced read equals the scheduler's batch;
+# they run over ~6 s of timer steps (past the first settle's frame), so
+# the page logs its result and the gate reads it from the log.
+gdseg=$(awk '/ page [0-9]+\/[0-9]+ JS-geom-batch-dedupe: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gdr=$(printf '%s\n' "$gdseg" | sed -n 's/.*\[js\] \(GEOMDUP: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+gds=$(printf '%s\n' "$gdseg" | grep -c "built whole earlier in the batch: nothing to rebuild" || true)
+echo "  JS-geom-batch-dedupe: ${gdr:-no result} (GEOMDUP: 5/5 passed); coalesced rebuilds skipped ${gds} (3 or more; 554: 0)"
+[ "$gdr" = "GEOMDUP: 5/5 passed" ] && [ "${gds:-0}" -ge 3 ] || fail "a coalesced root inside a whole rebuild is not built again"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
