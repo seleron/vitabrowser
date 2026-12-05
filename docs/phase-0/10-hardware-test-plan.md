@@ -23319,3 +23319,72 @@ runs / 12.8 s**, i.e. **-14.8 ms a document realm** (spec: 15-18).
 
 **On device:** NET JS-polyfill-once 7/7; any page's first paint a little
 sooner (one fewer polyfill run per page and per frame).
+
+## Unit 545 (2026-12-05): one scan per sheet version answers every attribute name
+
+**Why this unit.** Track C's spec (`unit-specs-20261205/545-...`): patch
+310's attribute scan (`html_rl_sheet_scan_attr`) read a sheet's whole text
+again for every attribute name not in 463's (handle, data, size, name)
+cache -- every new name, and every new handle of the same sheet.
+stackoverflow: 11-12 load-window samples a load; stacks.css 1.26 ms and
+primary.css 0.62 ms per unreferenced name (host).
+
+**Fix** (`545-netsurf-sheet-attribute-index.patch`, `html.c`): the scan's
+own state machine runs once per sheet version into an index (names
+escape-decoded and lowercased, wildcards where the scan says "might", per
+name the plain / others-mode / inert-count facts, the pseudo-class
+tokens); 463's cache miss and `html_rl_attr_sibling_risk` answer from it.
+64 indexes, round robin, keyed as 463's cache; one over 2048 names / 64 KB
+keeps the scan. Built on the first miss (a sheet version asked about one
+early-referenced name now pays ~1.2 scans once, not ~0.01 ms -- accepted;
+the common case is many names). The build time goes into
+`html_rl_fill_us` (outside the cost guard), as 463's scans did.
+
+**Built by a sub-agent in scratch** (`~/vitabrowser-work/unit545-harness`,
+not in the repo, as 512's harness): the old scan copied verbatim vs the
+index, both modes, refs and the inert count -- 536 testpage sheets, 14 real
+sheets, 10,000 random CSS-ish strings, 1,778 names: **0 mismatches over
+2.4 million queries**; end to end through `html_rl_sheet_refs_attr` /
+`_others` 0 answer and 0 log-line mismatches; 21 of 21 mutation controls
+caught; ASan + UBSan clean. Spec corrections it found: `p:lang(fr)` does
+not reference `lang` (310's `:lang(` token needs a non-name character
+next; `node_is_lang` is a stub, so 0 is what selection does too); the
+name cap is 2048 in practice.
+
+**Pre-gate count diff** (`countdiff545.txt`, 544's reference vs 545's): 18
+pages moved, **no decision line** ("as a class change", "inert",
+"attribute change") on any page; the movers are image-load timing,
+`WANT` audit budgets, the slider probe, one cost-guard trip on
+NET-js-cssom (1 -> 0; it went 0 -> 1 at 544: the known swing), and on
+JS-style-inplace one paint-classifier pass fewer at the page's start
+(identical restyle decisions).
+
+**Measured** (sim, stackoverflow, load window, 3 loads):
+
+| | 543 arm | 545 |
+|---|---|---|
+| `html_rl_sheet_refs_attr_key` (inclusive) | 11 / 12 / 12 | **1 / 2 / 2** |
+| `html_rl_sheet_scan_attr` | 11 / 12 / 12 | 0 / 0 / 0 |
+| index builds a load | -- | 18, 4.9-5.0 ms in all |
+
+**Gate.**
+- New pair `JS-attr-index` / `CSS-attr-index-ref` (+ the generated
+  307 KB `CSS-attr-index-big.css`, no attribute selector): 13 steps over
+  a 300 KB `<link>`, a cases sheet (referenced, inert beside `:hover`,
+  escaped `[data-\65 sc]`, comment / string only, inside an attribute
+  value, `:checked`, `:lang(fr)`, `[*|data-ns]`, subject-only `[style]`),
+  an empty `<style>`, and a late sheet with an escape beyond ASCII (a
+  wildcard). Gate-first on the 544 arm: the same 6 restyles and 2 inert
+  lines, **0 indexes** (the check needs 5).
+- 5 indexes, not the 3 the draft predicted: the UA default sheet, and the
+  `<link>` under both of its handles (the parse lists it twice, slots 4
+  and 6 -- 537's "same sheets under new handles"; the index is per
+  handle).
+- `gate545.log`: **exit 0**, `JS-attr-index: rows 0 (0); indexes built 5
+  (5), full 0 (0); restyled 6 (6); unreferenced restyled 0 (0); inert 2
+  (2)`; JS-attr-scan and JS-style-inplace unchanged.
+- Restage with 542 + 544 + 545: `applied: 619 failed: 2`, no source
+  difference from applytest.
+
+**On device:** JS-attr-index matches its ref; stackoverflow load A/B (a
+byte loop over ~1.2 MB of sheets per new attribute name, gone).

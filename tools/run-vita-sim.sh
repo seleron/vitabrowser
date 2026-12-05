@@ -354,6 +354,8 @@ JS-kept-table file:///app0:/testpages/JS-kept-table.html
 CSS-kept-table-ref file:///app0:/testpages/CSS-kept-table-ref.html
 JS-attr-scan file:///app0:/testpages/JS-attr-scan.html
 CSS-attr-scan-ref file:///app0:/testpages/CSS-attr-scan-ref.html
+JS-attr-index file:///app0:/testpages/JS-attr-index.html
+CSS-attr-index-ref file:///app0:/testpages/CSS-attr-index-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -1988,6 +1990,27 @@ ase=$(printf '%s\n' "$asseg" | grep -c "LIFE rebuild local: data-esc attribute c
 asq=$(printf '%s\n' "$asseg" | grep -c "LIFE rebuild local: data-quiet attribute change\|LIFE rebuild local: data-other attribute change" || true)
 echo "  JS-attr-scan: rows differing from the parse-time build $asr (0); inert beside a dynamic pseudo-class ${asi} (1 or more); live / escaped restyled ${asl} / ${ase} (1 / 1 or more); quiet ones restyled ${asq} (0)"
 [ "$asr" = 0 ] && [ "${asi:-0}" -ge 1 ] && [ "${asl:-0}" -ge 1 ] && [ "${ase:-0}" -ge 1 ] && [ "${asq:-1}" -eq 0 ] || fail "attribute scan: escapes, empty sheets, dynamic pseudo-classes"
+# Unit 545: patch 310's attribute scan reads each sheet version once into
+# an index of the attribute names its selectors use; every name is then
+# answered from it (was: the whole text again for each new name). The
+# decisions are 510's / 511's, unchanged (544 arm: the same 6 restyles, 2
+# inert lines, nothing for the unreferenced names). Indexes: one per sheet
+# version with text -- the UA default sheet, the 300 KB <link> under both
+# of its handles (the parse lists it twice: slots 4 and 6, as 537 saw on
+# stackoverflow; the index is keyed per handle), the cases' <style>, and
+# the late wildcard sheet D (an escape beyond ASCII); the empty <style> is
+# skipped. lang is not restyled: 310's ':lang(' token needs a non-name
+# character after the '(' and p:lang(fr) has 'f' (node_is_lang is a stub,
+# so 0 is what selection does too).
+air=$(fl_rows JS-attr-index CSS-attr-index-ref)
+aiseg=$(awk '/ page [0-9]+\/[0-9]+ JS-attr-index: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+aix=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: attribute index of sheet " || true)
+aif=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: attribute index of sheet [0-9]*: full" || true)
+air2=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-live\|data-esc\|title\|checked\|data-ns\|data-late\) attribute change, as a class change" || true)
+aiq=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-c\|data-s\|data-v\|lang\|data-other[1-6]\) attribute change" || true)
+aii=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \[\(data-quiet\|style\)\] in a sheet only beside :hover" || true)
+echo "  JS-attr-index: rows $air (0); indexes built ${aix} (5), full ${aif} (0); restyled ${air2} (6); unreferenced restyled ${aiq} (0); inert ${aii} (2)"
+[ "$air" = 0 ] && [ "${aix:-0}" -eq 5 ] && [ "${aif:-1}" -eq 0 ] && [ "${air2:-0}" -eq 6 ] && [ "${aiq:-1}" -eq 0 ] && [ "${aii:-0}" -eq 2 ] || fail "attribute index: one scan per sheet version, same answers"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
