@@ -23612,3 +23612,32 @@ it is declared once at file scope now (which also ends that warning).
 **Next RAM levers** (mprof): the QuickJS heap (60-74%; needs a JS-level
 attribution -- which scripts' objects), the texture pool's 8.4 MB arena on
 every page, and wpblog's 9.2 MB of font faces.
+
+## Census 541-547 with heap (2026-12-05)
+
+`score/c21-547` (21 sites, 3 loads per arm, `arms/541` ... `arms/547`).
+**No load crashed, asserted or failed to load.** BATCHCAUSE per load
+9.3 / 9.0 / 10.3 / 10.3 / 9.7 / 9.7 / 10.3 -- **flat** (causes within
+±0.6). Some unit 548 / 549 single-page test runs shared the box for part
+of this census (timing noise only; counts above unchanged in kind).
+
+**New: heap per site** -- `profile.read_logs` over the census's own logs
+(the `mem[...]` samples: the largest during the load, and the one at the
+page's Done), mean of 3 loads, MiB:
+
+| site | 541 | 544 | 546 | 547 |
+|---|---|---|---|---|
+| stackoverflow | 159.9 | 159.0 | 151.1 | **122.5** |
+| guardian | 174.5 | 172.4 | 168.0 | **147.7** |
+| claude | 48.7 | 47.4 | 47.9 | **45.3** |
+| example (one document) | 20.1 | **19.0** | 19.0 | 19.0 |
+| youtube (9 realms) | 139.1 | **136.6** | 136.4 | 136.6 |
+| **all 21 sites, peak** | 1405 | 1376 | 1366 | **1310** |
+| **all 21 sites, at Done** | 1175 | 1153 | 1149 | **1126** |
+
+- **547** (custom-property copies dropped): stackoverflow -28.6 MiB,
+  guardian -20.3, claude -2.6; -56 MiB over the 21 sites' peaks.
+- **544** (one polyfill run a realm): ~-1 MiB on every page (-2.5 on the
+  multi-realm ones) -- the second run's garbage.
+- From here a census runs **three arms** (541 baseline, the previous
+  unit, the new one): every arm cost ~3 hours at 7 arms.
