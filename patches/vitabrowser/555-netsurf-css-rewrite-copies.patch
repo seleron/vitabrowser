@@ -1,0 +1,1570 @@
+# netsurf: the sheet rewrite chain copies less, same output (patch 555)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 556; applies after 554)
+#
+# Load time and RAM. After 554 the rewrite's own scanning is ~3x faster;
+# a sub-agent re-profiled it in a host harness
+# (~/vitabrowser-work/unit555-harness, REPORT.md): per pass over 124 real
+# sheets (9.2 MB) it allocated 287 MB and memcpy'd 176 MB (19x the
+# input), every pass's buffer alive to the chain's end; the re-entrant
+# census levels cost ~3.5%.
+#
+# - the census / light-dark() / @media calc() re-entry is a loop (same
+#   calls, same texts, same 16-level cap) and the chain runs once after;
+# - the chain owns its working text and frees each replaced buffer at
+#   once; the result is the owned buffer (realloc'd for the NUL);
+# - copy-on-write for seven same-size passes (logical properties, calc
+#   aspect, repeating gradients, modern compat, background layers, stacked
+#   gradients, grid-template-rows): each reads its input until the first
+#   write, and edits in place when the chain already owns the text;
+# - the hstripe / dotgrid passes make their buffer at the first insert;
+# - modern compat's declaration drop starts from the colons; logical
+#   properties checks only the aliases with the matching first letter
+#   (table order kept).
+# Output byte-identical to 554 on 124 real sheets, 568 test-page / special
+# / crash inputs and 50,000 synthetic (+3000 re-run here, seed 5); ten
+# mutants caught; ASan + UBSan clean. Host: 230 -> 171 ms over the corpus
+# (x1.34); youtube's 3.2 MB sheet peaks at 22 MB of heap in the rewrite
+# (was 102). Out of memory only: a failed final realloc returns NULL
+# ("unchanged"), as 554's failed final malloc did.
+# Integration: the two pass wrappers the chain no longer calls were
+# removed (-Werror unused-function; the harness build does not use it).
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -200,6 +200,44 @@
+ 	}
+ }
+ 
++/* VitaBrowser unit 555: copy on write for the same-size passes. Such a
++ * pass used to copy the whole text first and then edit its copy, reading
++ * the copy as it went; most of them change nothing on most sheets, and
++ * the copy was thrown away. Now it reads the text it is given (rd) until
++ * its first write, and only then makes its copy (*w) -- from the same
++ * bytes, since nothing was written before -- and reads that from then on.
++ * Handed a text the sheet chain owns (*w already the text), it edits it
++ * in place with no copy at all. The copy has room for a NUL after the
++ * text. False only when the copy cannot be made, before any write: the
++ * caller then gives up as if nothing changed (as a failed up-front copy
++ * did). */
++static bool macsurf__rw_cow(char **w, const char **rd, size_t n)
++{
++	char *p;
++
++	if (*w != NULL)
++		return true;
++	p = (char *)malloc(n + 1);
++	if (p == NULL)
++		return false;
++	memcpy(p, *rd, n);
++	p[n] = '\0';
++	*w = p;
++	*rd = p;
++	return true;
++}
++
++/* the old copying interface over a copy-on-write run: a new buffer, or
++ * NULL when the pass changed nothing */
++static char *macsurf__rw_cow_result(bool changed, char *w)
++{
++	if (!changed) {
++		free(w);
++		return NULL;
++	}
++	return w;
++}
++
+ /* Does key occur in d[0, n), folding ASCII case only -- the same fold the
+  * passes' own name compares use, whatever the C library's locale -- for
+  * the tighter "can this pass change anything" tests below. */
+@@ -1777,19 +1815,18 @@
+  *
+  * fixes1161c: non-static, same reasoning as
+  * macsurf__rewrite_grid_template_columns above. */
+-char *
+-macsurf__rewrite_grid_template_rows_impl(const char *data, size_t size)
++/* unit 555: copy on write (macsurf__rw_cow): the text, rewritten, is
++ * in *w afterwards (handed a writable *w, in place) */
++static bool
++macsurf__rewrite_grid_template_rows_run(const char *data, char **w,
++		size_t size)
+ {
+ 	static const char NEEDLE[] = "grid-template-rows";
+ 	static const size_t NEEDLE_LEN = 18;
+ 	unsigned char gtab[256];	/* unit 554 */
+-	char *out;
++	const char *out = data;	/* unit 555: read here */
+ 	size_t i;
+ 
+-	out = (char *)malloc(size);
+-	if (out == NULL) return NULL;
+-	memcpy(out, data, size);
+-
+ 	macsurf__cand_init_w(gtab, "", "g");
+ 	i = 0;
+ 	while (i + NEEDLE_LEN < size) {
+@@ -1866,13 +1903,31 @@
+ 
+ 		{
+ 			size_t total = prefix_len + tracks_written;
+-			memcpy(out + i, buf, total);
+-			memset(out + i + total, ' ', total_replace - total);
++			if (!macsurf__rw_cow(w, &out, size))
++				return false;
++			memcpy(*w + i, buf, total);
++			memset(*w + i + total, ' ', total_replace - total);
+ 		}
+ 		i = val_end;
+ 	}
+ 
+-	return out;
++	return true;
++}
++
++char *
++macsurf__rewrite_grid_template_rows_impl(const char *data, size_t size)
++{
++	char *w = NULL;
++
++	if (!macsurf__rewrite_grid_template_rows_run(data, &w, size))
++		return NULL;
++	/* the old pass returned its copy, changed or not */
++	if (w == NULL) {
++		const char *rd = data;
++		if (!macsurf__rw_cow(&w, &rd, size))
++			return NULL;
++	}
++	return w;
+ }
+ 
+ char *
+@@ -1884,6 +1939,17 @@
+ 	return macsurf__rewrite_grid_template_rows_impl(data, size);
+ }
+ 
++/* unit 555: the rows pass on a text the sheet chain owns (*w == data),
++ * in place */
++static void
++macsurf__rewrite_grid_template_rows_w(const char *data, size_t size,
++		char **w)
++{
++	static const char *const keys[] = { "grid-template-rows", NULL };
++	if (macsurf__has_any_ci(data, size, keys))
++		(void)macsurf__rewrite_grid_template_rows_run(data, w, size);
++}
++
+ 
+ /* fixes158 - grid placement rewriter.
+  *
+@@ -3677,20 +3743,18 @@
+  * survives intact.
+  *
+  * In-place same-size rewrite (only spaces are introduced). */
+-static char *
+-macsurf__strip_stacked_gradients_impl(const char *data, size_t in_size)
++/* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
++static bool
++macsurf__strip_stacked_gradients_run(const char *data, char **wp,
++		size_t in_size)
+ {
+ 	static const char NEEDLE[] = "-macsurf-gradient";
+ 	static const size_t NEEDLE_LEN = 17;
+ 	unsigned char cand[256];	/* unit 554 */
+-	char *out;
++	const char *out = data;	/* unit 555: read here */
+ 	size_t i;
+ 	int changed = 0;
+ 
+-	out = (char *)malloc(in_size);
+-	if (out == NULL) return NULL;
+-	memcpy(out, data, in_size);
+-
+ 	macsurf__cand_init_w(cand, "", "-");
+ 	i = 0;
+ 	while (i + NEEDLE_LEN < in_size) {
+@@ -3738,6 +3802,8 @@
+ 			/* Wipe from the comma to the value terminator. */
+ 			size_t w = comma_pos;
+ 			int p2 = 0;
++			if (!macsurf__rw_cow(wp, &out, in_size))
++				return false;
+ 			while (w < in_size) {
+ 				char c = out[w];
+ 				if (c == '(') p2++;
+@@ -3747,7 +3813,7 @@
+ 						c == '}' || c == '!')) {
+ 					break;
+ 				}
+-				out[w] = ' ';
++				(*wp)[w] = ' ';
+ 				w++;
+ 			}
+ 			changed = 1;
+@@ -3755,11 +3821,7 @@
+ 		i = k;
+ 	}
+ 
+-	if (!changed) {
+-		free(out);
+-		return NULL;
+-	}
+-	return out;
++	return changed != 0;
+ }
+ 
+ /* VitaBrowser patch 352: multiple backgrounds degrade to the TOP layer.
+@@ -3797,8 +3859,15 @@
+ /* patch 500: every name below starts with "b", so a byte that is not
+  * b / B starts none of them; their lengths are fixed. Otherwise the
+  * pre-500 loop, unchanged. */
+-static char *
+-macsurf__strip_background_layers_fast(const char *data, size_t in_size)
++/* unit 555: copy on write (macsurf__rw_cow); true when it changed *w.
++ * It reads data even after its first write (as it always did), so in
++ * place (*w == data) it reads what it wrote -- never, in fact: a blanked
++ * value lies wholly before the next position it looks at (i = k), and
++ * the byte at k, a ';', '}' or '!', is no candidate, so the word-start
++ * test never looks back at the blanked byte before it. */
++static bool
++macsurf__strip_background_layers_run(const char *data, char **w,
++		size_t in_size)
+ {
+ 	static const char *const names[] = {
+ 		"background", "background-image", "background-repeat",
+@@ -3807,18 +3876,13 @@
+ 		"background-clip", NULL };
+ 	static const size_t lens[] = { 10, 16, 17, 19, 15, 21, 17, 15, 0 };
+ 	unsigned char cand[256];	/* unit 554 */
+-	char *out;
++	const char *rd = data;	/* (the copy, unused: reads stay on data) */
+ 	size_t i = 0;
+ 	int changed = 0;
+ 
+ 	if (!macsurf__has_ci(data, in_size, "background") ||
+ 			memchr(data, ',', in_size) == NULL)
+-		return NULL;
+-	out = (char *)malloc(in_size + 1);
+-	if (out == NULL)
+-		return NULL;
+-	memcpy(out, data, in_size);
+-	out[in_size] = '\0';
++		return false;
+ 	macsurf__cand_init_w(cand, "", "b");
+ 	while (i < in_size) {
+ 		size_t j = 0, k, comma = 0;
+@@ -3864,18 +3928,25 @@
+ 				comma = k;
+ 		}
+ 		if (comma != 0) {
+-			memset(out + comma, ' ', k - comma);
++			if (!macsurf__rw_cow(w, &rd, in_size))
++				return false;
++			memset(*w + comma, ' ', k - comma);
+ 			changed++;
+ 		}
+ 		i = k;
+ 	}
+-	if (!changed) {
+-		free(out);
+-		return NULL;
+-	}
+-	return out;
++	return changed != 0;
++}
++
++static char *
++macsurf__strip_background_layers_fast(const char *data, size_t in_size)
++{
++	char *w = NULL;
++	bool ch = macsurf__strip_background_layers_run(data, &w, in_size);
++	return macsurf__rw_cow_result(ch, w);
+ }
+ 
++
+ #ifdef VITA_REWRITE_CHECK
+ /* the pre-500 pass, for the check build */
+ static char *
+@@ -3951,13 +4022,14 @@
+ 
+ #endif
+ 
+-static char *
+-macsurf__strip_stacked_gradients(const char *data, size_t in_size)
++static bool
++macsurf__strip_stacked_gradients_w(const char *data, size_t in_size,
++		char **w)
+ {
+ 	static const char *const keys[] = { "-macsurf-gradient", NULL };
+ 	if (!macsurf__has_any_ci(data, in_size, keys))
+-		return NULL;
+-	return macsurf__strip_stacked_gradients_impl(data, in_size);
++		return false;
++	return macsurf__strip_stacked_gradients_run(data, w, in_size);
+ }
+ 
+ 
+@@ -4028,19 +4100,17 @@
+ 	return true;
+ }
+ 
+-static char *
+-macsurf__rewrite_calc_aspect_impl(const char *data, size_t in_size)
++/* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
++static bool
++macsurf__rewrite_calc_aspect_run(const char *data, char **w,
++		size_t in_size)
+ {
+ 	static const char NEEDLE[] = "calc(";
+ 	static const size_t NEEDLE_LEN = 5;
+-	char *out;
++	const char *out = data;	/* unit 555: read here */
+ 	size_t i;
+ 	int changed = 0;
+ 
+-	out = (char *)malloc(in_size);
+-	if (out == NULL) return NULL;
+-	memcpy(out, data, in_size);
+-
+ 	i = 0;
+ 	while (i + NEEDLE_LEN < in_size) {
+ 		int p, q;
+@@ -4168,24 +4238,34 @@
+ 				i = close_pos + 1;
+ 				continue;
+ 			}
+-			memcpy(out + i, rep, rlen);
+-			memset(out + i + rlen, ' ', span - rlen);
++			if (!macsurf__rw_cow(w, &out, in_size))
++				return false;
++			memcpy(*w + i, rep, rlen);
++			memset(*w + i + rlen, ' ', span - rlen);
+ 		}
+ 		i = close_pos + 1;
+ 		changed = 1;
+ 	}
+ 
+-	if (!changed) { free(out); return NULL; }
+-	return out;
++	return changed != 0;
+ }
+ 
+-static char *
+-macsurf__rewrite_calc_aspect(const char *data, size_t in_size)
++static bool
++macsurf__rewrite_calc_aspect_w(const char *data, size_t in_size,
++		char **w)
+ {
+ 	static const char *const keys[] = { "calc(", NULL };
+ 	if (!macsurf__has_any_ci(data, in_size, keys))
+-		return NULL;
+-	return macsurf__rewrite_calc_aspect_impl(data, in_size);
++		return false;
++	return macsurf__rewrite_calc_aspect_run(data, w, in_size);
++}
++
++static char *
++macsurf__rewrite_calc_aspect(const char *data, size_t in_size)
++{
++	char *w = NULL;
++	bool ch = macsurf__rewrite_calc_aspect_w(data, in_size, &w);
++	return macsurf__rw_cow_result(ch, w);
+ }
+ 
+ 
+@@ -4215,15 +4295,19 @@
+ 	static const char NEEDLE[] = "repeating-linear-gradient(";
+ 	static const size_t NEEDLE_LEN = 26;
+ 	unsigned char cand[256];	/* unit 554 */
+-	char *out;
++	char *out = NULL;
+ 	size_t cap;
+ 	size_t pos = 0;
+ 	size_t i = 0;
+ 	int changed = 0;
+ 
+ 	cap = in_size + (in_size / NEEDLE_LEN + 1) * 64 + 256;
+-	out = (char *)malloc(cap);
+-	if (out == NULL) return NULL;
++	/* unit 555: no buffer until the first insert. Up to there every
++	 * byte is copied as it is (pos == i), so the buffer is made there,
++	 * with the same room, and the text so far copied in at once; a sheet
++	 * with nothing to insert (the usual case) copies nothing. The room
++	 * tests below cannot fail before the first insert (pos <= in_size <
++	 * cap), so they see the same pos and cap as before. */
+ 	macsurf__cand_init(cand, "r");
+ 
+ 	while (i < in_size) {
+@@ -4243,7 +4327,8 @@
+ 			 * copied whole (unchecked, as byte by byte) */
+ 			size_t r = macsurf__cand_next(cand, data, i + 1,
+ 					in_size);
+-			memcpy(out + pos, data + i, r - i);
++			if (out != NULL)
++				memcpy(out + pos, data + i, r - i);
+ 			pos += r - i;
+ 			i = r;
+ 			continue;
+@@ -4262,7 +4347,10 @@
+ 			}
+ 		}
+ 		if (!match) {
+-			out[pos++] = data[i++];
++			if (out != NULL)
++				out[pos] = data[i];
++			pos++;
++			i++;
+ 			continue;
+ 		}
+ 
+@@ -4278,7 +4366,10 @@
+ 			j++;
+ 		}
+ 		if (j >= in_size) {
+-			out[pos++] = data[i++];
++			if (out != NULL)
++				out[pos] = data[i];
++			pos++;
++			i++;
+ 			continue;
+ 		}
+ 
+@@ -4353,7 +4444,8 @@
+ 			free(out);
+ 			return NULL;
+ 		}
+-		memcpy(out + pos, data + i, j - i + 1);
++		if (out != NULL)
++			memcpy(out + pos, data + i, j - i + 1);
+ 		pos += j - i + 1;
+ 		i = j + 1;
+ 
+@@ -4370,7 +4462,9 @@
+ 				free(out);
+ 				return NULL;
+ 			}
+-			memcpy(out + pos, data + i, decl_end - i + 1);
++			if (out != NULL)
++				memcpy(out + pos, data + i,
++						decl_end - i + 1);
+ 			pos += decl_end - i + 1;
+ 			i = decl_end + 1;
+ 		}
+@@ -4384,6 +4478,11 @@
+ 				free(out);
+ 				return NULL;
+ 			}
++			if (out == NULL) {
++				out = (char *)malloc(cap);
++				if (out == NULL) return NULL;
++				memcpy(out, data, pos);	/* pos == i */
++			}
+ 			memcpy(out + pos, PFX, PFX_LEN);
+ 			pos += PFX_LEN;
+ 			memcpy(out + pos, c1, 7);
+@@ -4448,15 +4547,19 @@
+ macsurf__rewrite_dotgrid_pattern_impl(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+ {
+-	char *out;
++	char *out = NULL;
+ 	size_t cap;
+ 	size_t pos = 0;
+ 	size_t i = 0;
+ 	int changed = 0;
+ 
+ 	cap = in_size + (in_size / 256 + 1) * 96 + 256;
+-	out = (char *)malloc(cap);
+-	if (out == NULL) return NULL;
++	/* unit 555: no buffer until the first insert. Up to there every
++	 * byte is copied as it is (pos == i), so the buffer is made there,
++	 * with the same room, and the text so far copied in at once; a sheet
++	 * with nothing to insert (the usual case) copies nothing. The room
++	 * tests below cannot fail before the first insert (pos <= in_size <
++	 * cap), so they see the same pos and cap as before. */
+ 
+ 	while (i < in_size) {
+ 		size_t brace_open;
+@@ -4493,7 +4596,8 @@
+ 				free(out);
+ 				return NULL;
+ 			}
+-			memcpy(out + pos, data + i, in_size - i);
++			if (out != NULL)
++				memcpy(out + pos, data + i, in_size - i);
+ 			pos += in_size - i;
+ 			i = in_size;
+ 			break;
+@@ -4515,7 +4619,8 @@
+ 				free(out);
+ 				return NULL;
+ 			}
+-			memcpy(out + pos, data + i, in_size - i);
++			if (out != NULL)
++				memcpy(out + pos, data + i, in_size - i);
+ 			pos += in_size - i;
+ 			i = in_size;
+ 			break;
+@@ -4820,6 +4925,11 @@
+ 				free(out);
+ 				return NULL;
+ 			}
++			if (out == NULL) {
++				out = (char *)malloc(cap);
++				if (out == NULL) return NULL;
++				memcpy(out, data, pos);	/* pos == i */
++			}
+ 			/* Copy from i .. insert_at. */
+ 			memcpy(out + pos, data + i, insert_at - i);
+ 			pos += insert_at - i;
+@@ -4852,7 +4962,8 @@
+ 				free(out);
+ 				return NULL;
+ 			}
+-			memcpy(out + pos, data + i, insert_len);
++			if (out != NULL)
++				memcpy(out + pos, data + i, insert_len);
+ 			pos += insert_len;
+ 			i = brace_close + 1;
+ 		}
+@@ -4910,18 +5021,16 @@
+  * (QuickDraw pattern fill) is a separate round.
+  *
+  * In-place same-size rewrite (pads with trailing spaces). */
+-static char *
+-macsurf__rewrite_repeating_gradient_solid_impl(const char *data, size_t in_size)
++/* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
++static bool
++macsurf__rewrite_repeating_gradient_solid_run(const char *data,
++		char **w, size_t in_size)
+ {
+ 	unsigned char cand[256];	/* unit 554 */
+-	char *out;
++	const char *out = data;	/* unit 555: read here */
+ 	size_t i;
+ 	int changed = 0;
+ 
+-	out = (char *)malloc(in_size);
+-	if (out == NULL) return NULL;
+-	memcpy(out, data, in_size);
+-
+ 	macsurf__cand_init(cand, "r");
+ 	i = 0;
+ 	while (i + 26 < in_size) {
+@@ -4989,23 +5098,25 @@
+ 		if (span < REPL_LEN) { i = j + 1; continue; }
+ 
+ 		/* Replace with #cccccc + spaces. (fixes363) */
+-		memcpy(out + i, "#cccccc", REPL_LEN);
+-		memset(out + i + REPL_LEN, ' ', span - REPL_LEN);
++		if (!macsurf__rw_cow(w, &out, in_size))
++			return false;
++		memcpy(*w + i, "#cccccc", REPL_LEN);
++		memset(*w + i + REPL_LEN, ' ', span - REPL_LEN);
+ 		i = j + 1;
+ 		changed = 1;
+ 	}
+ 
+-	if (!changed) { free(out); return NULL; }
+-	return out;
++	return changed != 0;
+ }
+ 
+-static char *
+-macsurf__rewrite_repeating_gradient_solid(const char *data, size_t in_size)
++static bool
++macsurf__rewrite_repeating_gradient_solid_w(const char *data,
++		size_t in_size, char **w)
+ {
+ 	static const char *const keys[] = { "repeating-", NULL };
+ 	if (!macsurf__has_any_ci(data, in_size, keys))
+-		return NULL;
+-	return macsurf__rewrite_repeating_gradient_solid_impl(data, in_size);
++		return false;
++	return macsurf__rewrite_repeating_gradient_solid_run(data, w, in_size);
+ }
+ 
+ 
+@@ -5160,9 +5271,10 @@
+ 	return out;
+ }
+ 
+-static char *
+-macsurf__rewrite_modern_compat(const char *data, size_t in_size,
+-		size_t *out_size_p)
++/* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
++static bool
++macsurf__rewrite_modern_compat_run(const char *data, char **w,
++		size_t in_size)
+ {
+ 	static const char *const DROP_PROPS[] = {
+ 		"-webkit-line-clamp",
+@@ -5235,15 +5347,10 @@
+ 	static const char FW[] = ":focus-within";
+ 	static const char FW_REP[] = ":focus       ";
+ 	static const size_t FW_LEN = 13;
+-	char *out;
++	const char *out = data;	/* unit 555: read here */
+ 	size_t i, k;
+ 	int changed = 0;
+ 
+-	out = (char *)malloc(in_size + 1);
+-	if (out == NULL) return NULL;
+-	memcpy(out, data, in_size);
+-	out[in_size] = '\0';
+-
+ 	/* Pass A - :focus-visible -> :focus + spaces */
+ 	/* unit 554: a pass whose whole text (ASCII case folded, as its
+ 	 * compare does) is absent finds nothing: skipped */
+@@ -5276,7 +5383,9 @@
+ 			i++;
+ 			continue;
+ 		}
+-		memcpy(out + i, FV_REP, FV_LEN);
++		if (!macsurf__rw_cow(w, &out, in_size))
++			return false;
++		memcpy(*w + i, FV_REP, FV_LEN);
+ 		changed = 1;
+ 		i += FV_LEN;
+ 	}
+@@ -5311,7 +5420,9 @@
+ 			i++;
+ 			continue;
+ 		}
+-		memcpy(out + i, FW_REP, FW_LEN);
++		if (!macsurf__rw_cow(w, &out, in_size))
++			return false;
++		memcpy(*w + i, FW_REP, FW_LEN);
+ 		changed = 1;
+ 		i += FW_LEN;
+ 	}
+@@ -5323,81 +5434,78 @@
+ 	 * one full scan per name, 43 of them (6 s of the Vita's 12.6 s on
+ 	 * claude.ai's sheet). A blanked declaration holds no name, so the
+ 	 * result is the same. */
++	/* unit 555: from the colons. A name matches at a word start s only
++	 * when the identifier run there is the name exactly (a longer run
++	 * puts an identifier byte where the white space or ':' must be) and
++	 * white space then ':' follow it: so every hit is the run before
++	 * some ':', and only those runs are tried, in the same order as the
++	 * word-start scan met them (hits are taken left to right, and the
++	 * scan goes on after the blanked declaration, as before). The runs
++	 * are short; the word starts were most of the sheet. */
+ 	{
+-		unsigned char first[256];
+ 		size_t nlens[sizeof(DROP_PROPS) / sizeof(DROP_PROPS[0])];
+ 		/* unit 554: the names by first letter, each list in table
+ 		 * order (slot + 1; 0 ends a list) */
+ 		unsigned char head[256];
+ 		unsigned char nexts[sizeof(DROP_PROPS) / sizeof(DROP_PROPS[0])];
+-		memset(first, 0, sizeof(first));
++		size_t scan = 0;
+ 		memset(head, 0, sizeof(head));
+ 		for (k = N_DROP_PROPS; k-- > 0; ) {
+ 			unsigned char c = (unsigned char)DROP_PROPS[k][0];
+-			first[c] = 1;
+-			first[(unsigned char)toupper(c)] = 1;
+ 			nlens[k] = strlen(DROP_PROPS[k]);
+ 			nexts[k] = head[c];
+ 			head[c] = (unsigned char)(k + 1);
+ 		}
+-		/* unit 554: tried only at a word start (the test below) */
+-		for (k = 0; k < 256; k++)
+-			if (first[k])
+-				first[k] = 2;
+-		i = 0;
+-		while (i < in_size) {
+-			char prev, c0;
++		i = 0;	/* where the word-start scan stands */
++		while (scan < in_size) {
++			const char *cp = (const char *)memchr(out + scan, ':',
++					in_size - scan);
++			size_t colon, e, st;
++			char c0;
+ 			bool hit = false;
+-			if (!macsurf__cand_at(first, out, i)) {
+-				/* unit 554: on to the next word-start byte a
+-				 * name can start with */
+-				i = macsurf__cand_next_w(first, out, i + 1,
+-						in_size);
++
++			if (cp == NULL)
++				break;
++			colon = (size_t)(cp - out);
++			scan = colon + 1;
++			e = colon;
++			while (e > i && (out[e - 1] == ' ' || out[e - 1] == '\t' ||
++					out[e - 1] == '\n' || out[e - 1] == '\r'))
++				e--;
++			st = e;
++			while (st > i && macsurf__ident_byte(out[st - 1]))
++				st--;
++			if (st == e || (st > 0 && macsurf__ident_byte(out[st - 1])))
+ 				continue;
+-			}
+-			if (i > 0) {
+-				prev = out[i - 1];
+-				if ((prev >= 'a' && prev <= 'z') ||
+-						(prev >= 'A' && prev <= 'Z') ||
+-						(prev >= '0' && prev <= '9') ||
+-						prev == '-' || prev == '_') {
+-					i++;
+-					continue;
+-				}
+-			}
+-			/* unit 554: the names are lower case, so one whose
+-			 * first letter is not this byte's cannot match */
+-			c0 = out[i];
++			/* the names are lower case, so one whose first letter
++			 * is not this byte's cannot match */
++			c0 = out[st];
+ 			if (c0 >= 'A' && c0 <= 'Z')
+ 				c0 = (char)(c0 - 'A' + 'a');
+ 			for (k = head[(unsigned char)c0]; k != 0 && !hit;
+ 					k = nexts[k - 1]) {
+ 				const char *name = DROP_PROPS[k - 1];
+ 				size_t nlen = nlens[k - 1];
+-				size_t j, end, p;
+-				if (!macsurf__match_prop_name(out, in_size, i,
+-						name, nlen))
+-					continue;
+-				j = i + nlen;
+-				while (j < in_size && (out[j] == ' ' ||
+-						out[j] == '\t' ||
+-						out[j] == '\n' ||
+-						out[j] == '\r')) j++;
+-				if (j >= in_size || out[j] != ':')
++				size_t end, p;
++				if (nlen != e - st ||
++						!macsurf__match_prop_name(out,
++							in_size, st, name, nlen))
+ 					continue;
+-				end = j + 1;
++				end = colon + 1;
+ 				while (end < in_size && out[end] != ';' &&
+ 						out[end] != '}') end++;
+-				for (p = i; p < end; p++) {
++				if (!macsurf__rw_cow(w, &out, in_size))
++					return false;
++				for (p = st; p < end; p++) {
+ 					if (out[p] != '\n' && out[p] != '\r') {
+-						out[p] = ' ';
++						(*w)[p] = ' ';
+ 					}
+ 				}
+ 				changed = 1;
+ 				i = end;
++				scan = end;
+ 				hit = true;
+ 			}
+-			if (!hit) i++;
+ 		}
+ 	}
+ 
+@@ -5441,22 +5549,33 @@
+ 				continue;
+ 			}
+ 		}
++		if (!macsurf__rw_cow(w, &out, in_size))
++			return false;
+ 		if (hit_lin) {
+-			memcpy(out + i, REPEAT_LIN_TO, REPEAT_LEN);
++			memcpy(*w + i, REPEAT_LIN_TO, REPEAT_LEN);
+ 		} else {
+-			memcpy(out + i, REPEAT_RAD_TO, REPEAT_LEN);
++			memcpy(*w + i, REPEAT_RAD_TO, REPEAT_LEN);
+ 		}
+ 		changed = 1;
+ 		i += REPEAT_LEN;
+ 	}
+ 	}
+ 
+-	if (!changed) {
+-		free(out);
++	return changed != 0;
++}
++
++static char *
++macsurf__rewrite_modern_compat(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	char *w = NULL;
++
++	if (!macsurf__rewrite_modern_compat_run(data, &w, in_size)) {
++		free(w);
+ 		return NULL;
+ 	}
+ 	*out_size_p = in_size;
+-	return out;
++	return w;
+ }
+ 
+ 
+@@ -7396,17 +7515,32 @@
+ 	{ NULL, 0, NULL, 0 }
+ };
+ 
+-static char *
+-macsurf__rewrite_logical_properties_impl(const char *data, size_t size)
++/* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
++static bool
++macsurf__rewrite_logical_properties_run(const char *data, char **w,
++		size_t size)
+ {
+ 	unsigned char cand[256];	/* unit 554 */
+-	char *out;
++	const char *out = data;	/* unit 555: read here */
+ 	size_t i;
+ 	int changed = 0;
++	/* unit 555: the aliases by first letter, each list in table order
++	 * (slot + 1; 0 ends a list): one whose first letter is not this
++	 * byte's cannot match, and the first match in table order wins as
++	 * before */
++	unsigned char head[256], nexts[sizeof(macsurf__logical_aliases) /
++			sizeof(macsurf__logical_aliases[0])];
++	size_t na;
+ 
+-	out = (char *)malloc(size);
+-	if (out == NULL) return NULL;
+-	memcpy(out, data, size);
++	memset(head, 0, sizeof(head));
++	for (na = 0; macsurf__logical_aliases[na].logical != NULL; na++)
++		;
++	while (na-- > 0) {
++		unsigned char f = (unsigned char)
++				macsurf__logical_aliases[na].logical[0];
++		nexts[na] = head[f];
++		head[f] = (unsigned char)(na + 1);
++	}
+ 
+ 	macsurf__cand_init_w(cand, "", "bimp");
+ 	i = 0;
+@@ -7434,7 +7568,9 @@
+ 			continue;
+ 		}
+ 
+-		for (a = 0; macsurf__logical_aliases[a].logical != NULL; a++) {
++		for (a = head[(unsigned char)(c >= 'A' && c <= 'Z' ?
++					c - 'A' + 'a' : c)]; a-- != 0;
++				a = nexts[a]) {
+ 			const char *lname =
+ 				macsurf__logical_aliases[a].logical;
+ 			size_t llen = macsurf__logical_aliases[a].llen;
+@@ -7447,8 +7583,10 @@
+ 				continue;
+ 			}
+ 			/* Replace name in place, pad with spaces. */
+-			memcpy(out + i, pname, plen);
+-			memset(out + i + plen, ' ', llen - plen);
++			if (!macsurf__rw_cow(w, &out, size))
++				return false;
++			memcpy(*w + i, pname, plen);
++			memset(*w + i + plen, ' ', llen - plen);
+ 			i += llen;
+ 			matched = true;
+ 			changed = 1;
+@@ -7457,19 +7595,16 @@
+ 		if (!matched) i++;
+ 	}
+ 
+-	if (!changed) {
+-		free(out);
+-		return NULL;
+-	}
+-	return out;
++	return changed != 0;
+ }
+ 
+-static char *
+-macsurf__rewrite_logical_properties(const char *data, size_t size)
++static bool
++macsurf__rewrite_logical_properties_w(const char *data, size_t size,
++		char **w)
+ {
+ 	static const char *const keys[] = { "inline", "block", NULL };
+ 	if (!macsurf__has_any_ci(data, size, keys))
+-		return NULL;
++		return false;
+ 	/* unit 554: every name in the table holds one of these (display:
+ 	 * inline-block passes the test above); without them the pass
+ 	 * changes nothing (NULL) */
+@@ -7477,8 +7612,16 @@
+ 			!macsurf__has_ascii_ci(data, size, "-block-") &&
+ 			!macsurf__has_ascii_ci(data, size, "inline-size") &&
+ 			!macsurf__has_ascii_ci(data, size, "block-size"))
+-		return NULL;
+-	return macsurf__rewrite_logical_properties_impl(data, size);
++		return false;
++	return macsurf__rewrite_logical_properties_run(data, w, size);
++}
++
++static char *
++macsurf__rewrite_logical_properties(const char *data, size_t size)
++{
++	char *w = NULL;
++	bool ch = macsurf__rewrite_logical_properties_w(data, size, &w);
++	return macsurf__rw_cow_result(ch, w);
+ }
+ 
+ 
+@@ -8858,102 +9001,114 @@
+  * Past MACSURF_RW_DEPTH_MAX nested runs those three passes are skipped
+  * and the rest of the chain runs on the text as it is. Real sheets stop
+  * by the third level. */
++/* unit 555: the nested runs are a loop now. Each run tried the census,
++ * then light-dark(), then @media calc() on its text and handed the first
++ * one that changed it to a new run; only the last run went on to the
++ * chain below. The loop tries the three in the same order on the same
++ * text, at most MACSURF_RW_DEPTH_MAX times, and the chain runs on what
++ * is left: the same calls on the same texts, without a stack of runs
++ * each holding its text to the end. */
+ #define MACSURF_RW_DEPTH_MAX 16
+-static int macsurf__rw_depth;
+ 
+-static char *macsurf__rw_reenter(const char *data, size_t size,
+-		size_t *out_size)
++/* unit 555: the text the chain is working on. A pass that produces a new
++ * text replaces it, and the one it replaces is freed there and then (554
++ * kept every pass's buffer to the end: some 20 copies of a sheet alive at
++ * once). own is the text when the chain allocated it, NULL while it is
++ * still the caller's: the same-size passes edit an owned text in place,
++ * and copy the caller's on their first write (macsurf__rw_cow). */
++struct macsurf__rw_text {
++	const char *d;
++	size_t n;
++	char *own;
++};
++
++/* a pass's result, as each step of the 554 chain took it: NULL is no
++ * change, and a result too large for the chain's sizes is ignored */
++static void macsurf__rw_take(struct macsurf__rw_text *t, char *p, size_t n)
++{
++	if (p == NULL)
++		return;
++	if (n > (size_t)0x7fffffff) {
++		free(p);
++		return;
++	}
++	free(t->own);
++	t->own = p;
++	t->d = p;
++	t->n = n;
++}
++
++/* a same-size pass (copy on write): in place on an owned text, else a
++ * copy only when it changes something */
++static void macsurf__rw_same(struct macsurf__rw_text *t,
++		bool (*pass)(const char *, size_t, char **))
+ {
+-	char *r;
+-	macsurf__rw_depth++;
+-	r = macsurf_css_rewrite(data, size, out_size);
+-	macsurf__rw_depth--;
+-	return r;
++	char *w = t->own;
++	bool changed = pass(t->d, t->n, &w);
++
++	if (w == t->own)
++		return;
++	if (changed)
++		macsurf__rw_take(t, w, t->n);
++	else
++		free(w);
+ }
+ 
+-char *macsurf_css_rewrite(const char *data, size_t in_size, size_t *out_size)
++static bool
++macsurf__rewrite_modern_compat_w(const char *data, size_t n, char **w)
++{
++	return macsurf__rewrite_modern_compat_run(data, w, n);
++}
++
++#ifndef VITA_REWRITE_CHECK
++static bool
++macsurf__strip_background_layers_w(const char *data, size_t n, char **w)
+ {
+-	char *result = NULL;
+-	unsigned int size = (unsigned int)in_size;
+-	char *rewritten;
+-	char *rewritten_rows;
+-	char *rewritten_col_span = NULL;
+-	char *rewritten_text_shadow = NULL;
+-	char *rewritten_transform = NULL;
+-	char *rewritten_object_position = NULL;
+-	char *rewritten_modern_compat = NULL;
+-	char *rewritten_line_clamp = NULL;	/* patch 208 */
+-	size_t line_clamp_size = 0;
+-	char *rewritten_inset = NULL;
+-	char *rewritten_lshort = NULL;   /* #247 phase 2 */
+-	char *rewritten_at_rules = NULL;   /* fixes273 - @supports/@layer */
+-	char *rewritten_nesting = NULL;    /* patch 211 */
+-	char *rewritten_grid_align = NULL; /* fixes274 grid alignment */
+-	char *rewritten_word_break = NULL; /* fixes1055 (#274) */
+-	char *rewritten_grid_flow = NULL;  /* fixes275 grid-auto-flow */
+-	char *rewritten_logical = NULL;    /* fixes277 logical properties */
+-	char *rewritten_calc = NULL;       /* fixes280 calc() arithmetic */
+-	char *rewritten_rep_grad = NULL;   /* fixes281 repeating-gradient -> solid */
+-	char *rewritten_hstripe = NULL;    /* fixes364 -macsurf-hstripe-bg emission */
+-	char *rewritten_dotgrid = NULL;    /* fixes365c -macsurf-dotgrid emission */
+-	char *rewritten_bg_short = NULL;   /* fixes318 background: shorthand gradient */
+-	char *rewritten_bg_layers = NULL;  /* patch 352 top background layer */
+-	size_t col_span_size = 0;
+-	size_t text_shadow_size = 0;
+-	size_t transform_size = 0;
+-	size_t object_position_size = 0;
+-	size_t modern_compat_size = 0;
+-	size_t inset_size = 0;
+-	size_t lshort_size = 0;   /* #247 phase 2 */
+-	const char *final_data;
+-	unsigned int final_size;
++	return macsurf__strip_background_layers_run(data, w, n);
++}
++#endif
+ 
++char *macsurf_css_rewrite(const char *data, size_t in_size, size_t *out_size)
++{
++	struct macsurf__rw_text t;
++	char *result;
++	int depth;
+ 
+ 	if (in_size > (size_t)0x7fffffff)
+ 		return NULL;
+-
+-	/* VitaBrowser: the census rewrites (vita_rewrite_census) */
+-	{
+-		size_t cs_len = 0;
+-		char *cs = (macsurf__rw_depth < MACSURF_RW_DEPTH_MAX ? vita_rewrite_census(data, in_size, &cs_len) : NULL);
+-		if (cs != NULL) {
+-			char *r = macsurf__rw_reenter(cs, cs_len, out_size);
+-			if (r == NULL) {
+-				*out_size = cs_len;
+-				return cs;
+-			}
+-			free(cs);
+-			return r;
+-		}
+-	}
+-
+-	/* VitaBrowser: light-dark() resolves to its light colour */
+-	{
+-		size_t ld_len = 0;
+-		char *ld = (macsurf__rw_depth < MACSURF_RW_DEPTH_MAX ? vita_rewrite_light_dark(data, in_size, &ld_len) : NULL);
+-		if (ld != NULL) {
+-			char *r = macsurf__rw_reenter(ld, ld_len, out_size);
+-			if (r == NULL) {
+-				*out_size = ld_len;
+-				return ld;
+-			}
+-			free(ld);
+-			return r;
++	t.d = data;
++	t.n = in_size;
++	t.own = NULL;
++
++	for (depth = 0; depth < MACSURF_RW_DEPTH_MAX; depth++) {
++		size_t cs_len = 0, ld_len = 0, mq_len = 0, len;
++		char *p;
++
++		/* VitaBrowser: the census rewrites (vita_rewrite_census) */
++		p = vita_rewrite_census(t.d, t.n, &cs_len);
++		len = cs_len;
++		/* VitaBrowser: light-dark() resolves to its light colour */
++		if (p == NULL) {
++			p = vita_rewrite_light_dark(t.d, t.n, &ld_len);
++			len = ld_len;
++		}
++		/* VitaBrowser: calc() in @media preludes, before anything
++		 * else. */
++		if (p == NULL) {
++			p = vita_rewrite_media_calc(t.d, t.n, &mq_len);
++			len = mq_len;
+ 		}
+-	}
+-
+-	/* VitaBrowser: calc() in @media preludes, before anything else. */
+-	{
+-		size_t mq_len = 0;
+-		char *mq = (macsurf__rw_depth < MACSURF_RW_DEPTH_MAX ? vita_rewrite_media_calc(data, in_size, &mq_len) : NULL);
+-		if (mq != NULL) {
+-			char *r = macsurf__rw_reenter(mq, mq_len, out_size);
+-			if (r == NULL) {
+-				*out_size = mq_len;
+-				return mq;
+-			}
+-			free(mq);
+-			return r;
++		if (p == NULL)
++			break;
++		free(t.own);
++		t.own = p;
++		t.d = p;
++		t.n = len;
++		/* (a nested run returned NULL at once for this size, and its
++		 * caller returned the text as it was) */
++		if (len > (size_t)0x7fffffff) {
++			*out_size = len;
++			return p;
+ 		}
+ 	}
+ 
+@@ -8962,13 +9117,8 @@
+ 	 * them. */
+ 	{
+ 		size_t nest_size = 0;
+-		rewritten_nesting = macsurf__rewrite_nesting(data,
+-				(size_t)size, &nest_size);
+-		if (rewritten_nesting != NULL &&
+-				nest_size <= (size_t)0x7fffffff) {
+-			data = (const char *)rewritten_nesting;
+-			size = (unsigned int)nest_size;
+-		}
++		char *p = macsurf__rewrite_nesting(t.d, t.n, &nest_size);
++		macsurf__rw_take(&t, p, nest_size);
+ 	}
+ 
+ 	/* fixes273 (Bundle I) - earliest pass: unwrap / drop @supports
+@@ -8977,13 +9127,8 @@
+ 	 * preprocessing chain normally. */
+ 	{
+ 		size_t at_size = 0;
+-		rewritten_at_rules = macsurf__rewrite_at_rules(data,
+-				(size_t)size, &at_size);
+-		if (rewritten_at_rules != NULL &&
+-				at_size <= (size_t)0x7fffffff) {
+-			data = (const char *)rewritten_at_rules;
+-			size = (unsigned int)at_size;
+-		}
++		char *p = macsurf__rewrite_at_rules(t.d, t.n, &at_size);
++		macsurf__rw_take(&t, p, at_size);
+ 	}
+ 
+ 	/* fixes274 (Bundle C) - grid alignment shorthand expansion +
+@@ -8999,53 +9144,31 @@
+ 	 * attributes. Runs first so later passes see the expanded pair. */
+ 	{
+ 		size_t wb_size = 0;
+-		rewritten_word_break = macsurf__rewrite_word_break_alias(data,
+-				(size_t)size, &wb_size);
+-		if (rewritten_word_break != NULL &&
+-				wb_size <= (size_t)0x7fffffff) {
+-			data = (const char *)rewritten_word_break;
+-			size = (unsigned int)wb_size;
+-		}
++		char *p = macsurf__rewrite_word_break_alias(t.d, t.n, &wb_size);
++		macsurf__rw_take(&t, p, wb_size);
+ 	}
+ 
+ 	{
+ 		size_t ga_size = 0;
+-		rewritten_grid_align = macsurf__rewrite_grid_alignment(data,
+-				(size_t)size, &ga_size);
+-		if (rewritten_grid_align != NULL &&
+-				ga_size <= (size_t)0x7fffffff) {
+-			data = (const char *)rewritten_grid_align;
+-			size = (unsigned int)ga_size;
+-		}
++		char *p = macsurf__rewrite_grid_alignment(t.d, t.n, &ga_size);
++		macsurf__rw_take(&t, p, ga_size);
+ 	}
+ 
+ 	/* fixes275 (#65) - grid-auto-flow → -macsurf-grid-flow rewrite. */
+ 	{
+ 		size_t gf_size = 0;
+-		rewritten_grid_flow = macsurf__rewrite_grid_auto_flow(data,
+-				(size_t)size, &gf_size);
+-		if (rewritten_grid_flow != NULL &&
+-				gf_size <= (size_t)0x7fffffff) {
+-			data = (const char *)rewritten_grid_flow;
+-			size = (unsigned int)gf_size;
+-		}
++		char *p = macsurf__rewrite_grid_auto_flow(t.d, t.n, &gf_size);
++		macsurf__rw_take(&t, p, gf_size);
+ 	}
+ 
+-	/* fixes277 (#61) - logical → physical property aliases (LTR). */
+-	rewritten_logical = macsurf__rewrite_logical_properties(data,
+-			(size_t)size);
+-	if (rewritten_logical != NULL) {
+-		data = (const char *)rewritten_logical;
+-		/* In-place rewrite: size unchanged. */
+-	}
++	/* fixes277 (#61) - logical → physical property aliases (LTR).
++	 * In-place rewrite: size unchanged. */
++	macsurf__rw_same(&t, macsurf__rewrite_logical_properties_w);
+ 
+ 	/* fixes280 - fold calc() arithmetic for simple aspect-ratio
+-	 * padding-hack patterns: calc(N / M * 100%) -> N*100/M %. */
+-	rewritten_calc = macsurf__rewrite_calc_aspect(data, (size_t)size);
+-	if (rewritten_calc != NULL) {
+-		data = (const char *)rewritten_calc;
+-		/* In-place same-size rewrite. */
+-	}
++	 * padding-hack patterns: calc(N / M * 100%) -> N*100/M %.
++	 * In-place same-size rewrite. */
++	macsurf__rw_same(&t, macsurf__rewrite_calc_aspect_w);
+ 
+ 	/* fixes364 - emit `-macsurf-hstripe-bg: c1 c2;` for each
+ 	 * `repeating-linear-gradient(to bottom, ...)` so the plotter can
+@@ -9054,13 +9177,9 @@
+ 	 * original gradient text. Output is a new buffer (may grow). */
+ 	{
+ 		size_t hstripe_size = 0;
+-		rewritten_hstripe = macsurf__rewrite_repeating_gradient_hstripe(
+-				data, (size_t)size, &hstripe_size);
+-		if (rewritten_hstripe != NULL &&
+-				hstripe_size <= (size_t)0x7fffffff) {
+-			data = (const char *)rewritten_hstripe;
+-			size = (unsigned int)hstripe_size;
+-		}
++		char *p = macsurf__rewrite_repeating_gradient_hstripe(t.d, t.n,
++				&hstripe_size);
++		macsurf__rw_take(&t, p, hstripe_size);
+ 	}
+ 
+ 	/* fixes365c - emit `-macsurf-dotgrid: c1 c2;` for mactrove's
+@@ -9070,35 +9189,16 @@
+ 	 * `linear-gradient` calls). Output is a new buffer (may grow). */
+ 	{
+ 		size_t dotgrid_size = 0;
+-		rewritten_dotgrid = macsurf__rewrite_dotgrid_pattern(
+-				data, (size_t)size, &dotgrid_size);
+-		if (rewritten_dotgrid != NULL &&
+-				dotgrid_size <= (size_t)0x7fffffff) {
+-			/* fixes365 review fix - release the upstream hstripe
+-			 * buffer as soon as dotgrid succeeds, matching the
+-			 * free-as-you-go pattern used by the grid rewrites
+-			 * below. Both buffers were already freed at function
+-			 * end, so this is defensive housekeeping rather than
+-			 * a hard leak. */
+-			if (rewritten_hstripe != NULL) {
+-				free(rewritten_hstripe);
+-				rewritten_hstripe = NULL;
+-			}
+-			data = (const char *)rewritten_dotgrid;
+-			size = (unsigned int)dotgrid_size;
+-		}
++		char *p = macsurf__rewrite_dotgrid_pattern(t.d, t.n,
++				&dotgrid_size);
++		macsurf__rw_take(&t, p, dotgrid_size);
+ 	}
+ 
+ 	/* fixes281+363 - collapse repeating-{linear,radial}-gradient(...) to
+ 	 * the platinum chrome #cccccc (was #dddddd; that matched the page bg
+ 	 * and the title bars disappeared). Visible fallback for striped
+-	 * title-bar backgrounds. */
+-	rewritten_rep_grad = macsurf__rewrite_repeating_gradient_solid(
+-			data, (size_t)size);
+-	if (rewritten_rep_grad != NULL) {
+-		data = (const char *)rewritten_rep_grad;
+-		/* In-place same-size rewrite. */
+-	}
++	 * title-bar backgrounds. In-place same-size rewrite. */
++	macsurf__rw_same(&t, macsurf__rewrite_repeating_gradient_solid_w);
+ 
+ 	/* fixes115 - pre-process the CSS bytes to convert
+ 	 * `grid-template-columns: ...` declarations to `-macsurf-grid: N`
+@@ -9112,23 +9212,19 @@
+ 	 * sees it avoids touching libcss internals entirely. */
+ 	/* patch 340: remember this sheet's custom properties for var()
+ 	 * in later sheets' grid track lists */
+-	macsurf__gtc_register(data, (size_t)size);
+-	rewritten = macsurf__rewrite_grid_template_columns(data, (size_t)size);
+-	rewritten_rows = NULL;
+-	if (rewritten != NULL) {
+-		/* fixes150 - second pass for grid-template-rows. Same
+-		 * in-place rewrite scheme; runs against the columns-rewritten
+-		 * buffer so both passes see the same source layout. */
+-		rewritten_rows = macsurf__rewrite_grid_template_rows(
+-				rewritten, (size_t)size);
+-	}
+-
+-	/* Pick the buffer for the final pass: rows-rewritten if available,
+-	 * else columns-rewritten, else original. All previous passes are
+-	 * in-place rewrites of the same size, so size stays the same here. */
+-	final_data = rewritten_rows ? (const char *)rewritten_rows :
+-			rewritten ? (const char *)rewritten : data;
+-	final_size = size;
++	macsurf__gtc_register(t.d, t.n);
++	{
++		char *p = macsurf__rewrite_grid_template_columns(t.d, t.n);
++		if (p != NULL) {
++			macsurf__rw_take(&t, p, t.n);
++			/* fixes150 - second pass for grid-template-rows.
++			 * Same in-place rewrite scheme; runs against the
++			 * columns-rewritten buffer (only when the columns
++			 * pass ran) so both passes see the same source
++			 * layout. unit 555: in that buffer, in place. */
++			macsurf__rewrite_grid_template_rows_w(t.d, t.n, &t.own);
++		}
++	}
+ 
+ 	/* fixes178b - between rows and placement: resolve
+ 	 * grid-template-areas + named grid-area shorthand into the
+@@ -9137,23 +9233,9 @@
+ 	 * declarations in the input). */
+ 	{
+ 		size_t gta_size = 0;
+-		char *rewritten_gta = macsurf__rewrite_grid_template_areas(
+-				final_data, (size_t)final_size, &gta_size);
+-		if (rewritten_gta != NULL && gta_size <= (size_t)0x7fffffff) {
+-			if (rewritten_rows != NULL) {
+-				free(rewritten_rows);
+-				rewritten_rows = NULL;
+-			}
+-			if (rewritten != NULL) {
+-				free(rewritten);
+-				rewritten = NULL;
+-			}
+-			rewritten_rows = rewritten_gta;
+-			final_data = (const char *)rewritten_gta;
+-			final_size = (unsigned int)gta_size;
+-		} else if (rewritten_gta != NULL) {
+-			free(rewritten_gta);
+-		}
++		char *p = macsurf__rewrite_grid_template_areas(t.d, t.n,
++				&gta_size);
++		macsurf__rw_take(&t, p, gta_size);
+ 	}
+ 
+ 	/* fixes151 - third pass for `grid-column: VALUE`. This pass needs
+@@ -9161,46 +9243,41 @@
+ 	 * source), so it allocates fresh and returns the new size. */
+ 	/* unit 554: every name the pass matches starts with "grid-";
+ 	 * without one it returns a byte-for-byte copy, so skip it */
+-	if (macsurf__has_ascii_ci(final_data, (size_t)final_size, "grid-"))
+-		rewritten_col_span = macsurf__rewrite_grid_column(final_data,
+-				(size_t)final_size, &col_span_size);
+-	if (rewritten_col_span != NULL && col_span_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_col_span;
+-		final_size = (unsigned int)col_span_size;
++	if (macsurf__has_ascii_ci(t.d, t.n, "grid-")) {
++		size_t col_span_size = 0;
++		char *p = macsurf__rewrite_grid_column(t.d, t.n,
++				&col_span_size);
++		macsurf__rw_take(&t, p, col_span_size);
+ 	}
+ 
+ 	/* fixes175 - fourth pass: rewrite standard `text-shadow:` to the
+ 	 * vendor `-macsurf-text-shadow:` so author CSS uses the bound
+ 	 * paint path. Allocates a new growable buffer. */
+-	rewritten_text_shadow = macsurf__rewrite_text_shadow(final_data,
+-			(size_t)final_size, &text_shadow_size);
+-	if (rewritten_text_shadow != NULL &&
+-			text_shadow_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_text_shadow;
+-		final_size = (unsigned int)text_shadow_size;
++	{
++		size_t text_shadow_size = 0;
++		char *p = macsurf__rewrite_text_shadow(t.d, t.n,
++				&text_shadow_size);
++		macsurf__rw_take(&t, p, text_shadow_size);
+ 	}
+ 
+ 	/* fixes183 - fifth pass: rewrite standard `transform:` to the
+ 	 * vendor `-macsurf-transform:` so author CSS reaches the existing
+ 	 * paint path. */
+-	rewritten_transform = macsurf__rewrite_transform(final_data,
+-			(size_t)final_size, &transform_size);
+-	if (rewritten_transform != NULL &&
+-			transform_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_transform;
+-		final_size = (unsigned int)transform_size;
++	{
++		size_t transform_size = 0;
++		char *p = macsurf__rewrite_transform(t.d, t.n, &transform_size);
++		macsurf__rw_take(&t, p, transform_size);
+ 	}
+ 
+ 	/* fixes191g - sixth pass: rewrite standard `object-position:` to
+ 	 * `-macsurf-object-position:` so the keyword-only V1 parser can
+ 	 * steer replaced-element alignment without touching libcss struct
+ 	 * layout. */
+-	rewritten_object_position = macsurf__rewrite_object_position(final_data,
+-			(size_t)final_size, &object_position_size);
+-	if (rewritten_object_position != NULL &&
+-			object_position_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_object_position;
+-		final_size = (unsigned int)object_position_size;
++	{
++		size_t object_position_size = 0;
++		char *p = macsurf__rewrite_object_position(t.d, t.n,
++				&object_position_size);
++		macsurf__rw_take(&t, p, object_position_size);
+ 	}
+ 
+ 	/* fixes185 - seventh pass: modern-CSS compatibility. Rewrites
+@@ -9212,50 +9289,41 @@
+ 	 * length-preserving; returns NULL when no rewrites apply. */
+ 	/* patch 208: line-clamp -> max-height: Nlh, before modern_compat
+ 	 * drops what is left of it */
+-	rewritten_line_clamp = macsurf__rewrite_line_clamp(final_data,
+-			(size_t)final_size, &line_clamp_size);
+-	if (rewritten_line_clamp != NULL &&
+-			line_clamp_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_line_clamp;
+-		final_size = (unsigned int)line_clamp_size;
++	{
++		size_t line_clamp_size = 0;
++		char *p = macsurf__rewrite_line_clamp(t.d, t.n,
++				&line_clamp_size);
++		macsurf__rw_take(&t, p, line_clamp_size);
+ 	}
+ 
+-	rewritten_modern_compat = macsurf__rewrite_modern_compat(final_data,
+-			(size_t)final_size, &modern_compat_size);
+-	if (rewritten_modern_compat != NULL &&
+-			modern_compat_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_modern_compat;
+-		final_size = (unsigned int)modern_compat_size;
+-	}
++	macsurf__rw_same(&t, macsurf__rewrite_modern_compat_w);
+ 
+ 	/* fixes191a - inset shorthand expansion to top/right/bottom/left.
+ 	 * Allocates a growable buffer (output is up to ~5x input for the
+ 	 * matched declarations). Pass-through on no-op. */
+-	rewritten_inset = macsurf__rewrite_inset(final_data,
+-			(size_t)final_size, &inset_size);
+-	if (rewritten_inset != NULL &&
+-			inset_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_inset;
+-		final_size = (unsigned int)inset_size;
++	{
++		size_t inset_size = 0;
++		char *p = macsurf__rewrite_inset(t.d, t.n, &inset_size);
++		macsurf__rw_take(&t, p, inset_size);
+ 	}
+ 
+ 	/* #247 phase 2 - 2-value logical shorthands (margin-inline: A B, etc.)
+ 	 * to physical longhand pairs. Runs after the inset expander; requires
+ 	 * ':' after the name so it never touches the -start/-end longhands. */
+-	rewritten_lshort = macsurf__rewrite_logical_shorthands(final_data,
+-			(size_t)final_size, &lshort_size);
+-	if (rewritten_lshort != NULL &&
+-			lshort_size <= (size_t)0x7fffffff) {
+-		final_data = (const char *)rewritten_lshort;
+-		final_size = (unsigned int)lshort_size;
++	{
++		size_t lshort_size = 0;
++		char *p = macsurf__rewrite_logical_shorthands(t.d, t.n,
++				&lshort_size);
++		macsurf__rw_take(&t, p, lshort_size);
+ 	}
+ 
+ 	/* patch 352: multiple backgrounds -> the top layer, before the
+-	 * gradient passes pick a layer of their own. */
+-	rewritten_bg_layers = macsurf__strip_background_layers(final_data,
+-			(size_t)final_size);
+-	if (rewritten_bg_layers != NULL)
+-		final_data = (const char *)rewritten_bg_layers;	/* same size */
++	 * gradient passes pick a layer of their own. Same size. */
++#ifdef VITA_REWRITE_CHECK
++	macsurf__rw_take(&t, macsurf__strip_background_layers(t.d, t.n), t.n);
++#else
++	macsurf__rw_same(&t, macsurf__strip_background_layers_w);
++#endif
+ 
+ 	/* fixes318 (#145) - background: shorthand → -macsurf-gradient:.
+ 	 * Runs BEFORE fixes266 so by the time fixes266's matcher inspects
+@@ -9263,14 +9331,9 @@
+ 	 * into a longhand `-macsurf-gradient:` declaration. */
+ 	{
+ 		size_t bg_short_size = 0;
+-		rewritten_bg_short =
+-			macsurf__rewrite_background_shorthand_gradient(
+-				final_data, (size_t)final_size, &bg_short_size);
+-		if (rewritten_bg_short != NULL &&
+-				bg_short_size <= (size_t)0x7fffffff) {
+-			final_data = (const char *)rewritten_bg_short;
+-			final_size = (unsigned int)bg_short_size;
+-		}
++		char *p = macsurf__rewrite_background_shorthand_gradient(t.d,
++				t.n, &bg_short_size);
++		macsurf__rw_take(&t, p, bg_short_size);
+ 	}
+ 
+ 	/* fixes266 - background-image: linear-gradient(...) → -macsurf-gradient:
+@@ -9278,60 +9341,32 @@
+ 	 * paint path. Net +1 byte per match. */
+ 	{
+ 		size_t bg_grad_size = 0;
+-		char *rewritten_bg_grad = macsurf__rewrite_background_image_gradient(
+-				final_data, (size_t)final_size, &bg_grad_size);
+-		char *rewritten_strip = NULL;
+-		if (rewritten_bg_grad != NULL &&
+-				bg_grad_size <= (size_t)0x7fffffff) {
+-			final_data = (const char *)rewritten_bg_grad;
+-			final_size = (unsigned int)bg_grad_size;
+-		}
+-
+-		/* fixes279 (#27) - strip stacked gradients (everything past
+-		 * the first depth-0 comma in any -macsurf-gradient value).
+-		 * Same-size in-place rewrite; only spaces introduced. */
+-		rewritten_strip = macsurf__strip_stacked_gradients(
+-				final_data, (size_t)final_size);
+-		if (rewritten_strip != NULL) {
+-			final_data = (const char *)rewritten_strip;
+-			/* size unchanged */
++		char *p = macsurf__rewrite_background_image_gradient(t.d, t.n,
++				&bg_grad_size);
++		macsurf__rw_take(&t, p, bg_grad_size);
++	}
++
++	/* fixes279 (#27) - strip stacked gradients (everything past
++	 * the first depth-0 comma in any -macsurf-gradient value).
++	 * Same-size in-place rewrite; only spaces introduced. */
++	macsurf__rw_same(&t, macsurf__strip_stacked_gradients_w);
++
++	/* The rewritten text, in a buffer of its own: unit 555: the chain's
++	 * own buffer when it has one (with room made for the NUL), else a
++	 * copy of the caller's text, as before. */
++	if (t.own != NULL) {
++		result = (char *)realloc(t.own, t.n + 1);
++		if (result == NULL) {
++			free(t.own);
++			return NULL;
+ 		}
+-
+-
+-		/* The rewritten text, in a buffer of its own. */
+-		result = malloc((size_t)final_size + 1);
+-		if (result != NULL) {
+-			memcpy(result, final_data, final_size);
+-			result[final_size] = '\0';
+-			*out_size = final_size;
+-		}
+-
+-		if (rewritten_strip != NULL) free(rewritten_strip);
+-		if (rewritten_bg_grad != NULL) free(rewritten_bg_grad);
+-	}
+-
+-	if (rewritten_inset != NULL) free(rewritten_inset);
+-	if (rewritten_lshort != NULL) free(rewritten_lshort); /* #247 phase 2 */
+-	if (rewritten_modern_compat != NULL) free(rewritten_modern_compat);
+-	if (rewritten_line_clamp != NULL) free(rewritten_line_clamp);
+-	if (rewritten_object_position != NULL) free(rewritten_object_position);
+-	if (rewritten_transform != NULL) free(rewritten_transform);
+-	if (rewritten_text_shadow != NULL) free(rewritten_text_shadow);
+-	if (rewritten_col_span != NULL) free(rewritten_col_span);
+-	if (rewritten_rows != NULL) free(rewritten_rows);
+-	if (rewritten != NULL) free(rewritten);
+-	if (rewritten_at_rules != NULL) free(rewritten_at_rules);   /* fixes273 */
+-	if (rewritten_nesting != NULL) free(rewritten_nesting);     /* patch 211 */
+-	if (rewritten_word_break != NULL) free(rewritten_word_break); /* fixes1055 */
+-	if (rewritten_grid_align != NULL) free(rewritten_grid_align); /* fixes274 */
+-	if (rewritten_grid_flow != NULL) free(rewritten_grid_flow); /* fixes275 */
+-	if (rewritten_logical != NULL) free(rewritten_logical); /* fixes277 */
+-	if (rewritten_calc != NULL) free(rewritten_calc); /* fixes280 */
+-	if (rewritten_rep_grad != NULL) free(rewritten_rep_grad); /* fixes281 */
+-	if (rewritten_hstripe != NULL) free(rewritten_hstripe); /* fixes364 */
+-	if (rewritten_dotgrid != NULL) free(rewritten_dotgrid); /* fixes365c */
+-	if (rewritten_bg_short != NULL) free(rewritten_bg_short); /* fixes318 */
+-	if (rewritten_bg_layers != NULL) free(rewritten_bg_layers); /* 352 */
+-
++	} else {
++		result = (char *)malloc(t.n + 1);
++		if (result == NULL)
++			return NULL;
++		memcpy(result, t.d, t.n);
++	}
++	result[t.n] = '\0';
++	*out_size = t.n;
+ 	return result;
+ }

@@ -24117,3 +24117,30 @@ and drops the src when no data-src follows); spec in
 `~/vitabrowser-work/unit557-spec/`.
 
 ASan 551-554 (`asan554-summary.txt`): clean, 57/57, 542 page dumps.
+
+## Unit 555 (2026-12-05): load time + RAM -- the sheet rewrite chain copies less, same output
+
+**Why.** Hermes's profile (HANDOFF-554) named the census re-entrancy and
+one full-sheet copy per firing pass. A sub-agent re-profiled the 554 code
+first (`~/vitabrowser-work/unit555-harness/REPORT.md`): the re-entrant
+levels are ~3.5% (the chain itself runs once); the copies are the cost --
+287 MB allocated and 176 MB copied per pass over the 9.2 MB corpus, every
+buffer alive to the end.
+
+**Change** (`555-netsurf-css-rewrite-copies.patch`): the re-entry as a
+loop (same calls and cap), an owned working buffer freed as it is
+replaced, copy-on-write for seven same-size passes, lazy buffers for
+hstripe / dotgrid, colon-anchored declaration drop in modern compat,
+first-letter alias filter in logical properties.
+
+**Verified.** Byte-identical to 554: 124 real sheets, 568 test-page /
+special / crash inputs, 50,000 synthetic (sub-agent), re-run here with
+seeds 77 and 5 (0 mismatches); mutants n3 / n6 / n9 / n10 re-checked here
+(caught). Host x1.34 (230 -> 171 ms); youtube's 3.2 MB sheet peaks at 22
+MB in the rewrite (102 before).
+
+**Gate.** gate555 **red at build**: two pass wrappers the chain no longer
+calls were unused functions under the gate's `-Werror` (the harness build
+does not use it) -- removed, harness re-run (0 mismatches),
+`gate555b.log` **exit 0**. Count diff vs 556's reference: 10 pages, image
+timing lines only.
