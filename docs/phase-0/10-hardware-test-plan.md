@@ -23893,3 +23893,29 @@ one image load fewer -- cache timing; NET-js-streaming-https batches).
 `form_gadget_update_value` stores a value as `control->value`, a new DOM
 string to `set_value` and, through `form_gadget_sync_with_dom`, attribute
 nodes: 3.0 + 2.3 MB live. To be sized before a unit.
+
+## Census 541 / 550 / 551 with heap (2026-12-05)
+
+`score/c21-551` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.7 / 9.3 / 10.0 -- flat (noise
+±2; "local" 1.3 -> 2.3 is the known swing).
+
+| heap peak, MiB (mean of 3) | 541 | 550 | 551 |
+|---|---|---|---|
+| guardian | 193.7 | 136.3 | 134.6 |
+| stackoverflow | 159.3 | 120.6 | 118.7 |
+| oldreddit | 122.9 | 84.9 | 94.5 |
+| github | 48.7 | 46.7 | 52.2 |
+| **all 21 sites, peak** | 1427 | **1215** | 1228 |
+
+- **551 does not show at load scale** (+13 MiB summed, inside the live
+  content spread -- oldreddit +9.6, github +5.5; guardian -1.7,
+  stackoverflow -1.9): it pays per image box *rebuilt*, a few times in a
+  load and without limit on a long-lived page (JS-img-scratch: 18 KiB a
+  rebuild of a 20 KB srcset).
+- **Since 541: -199 MiB (-14%)** of summed peaks in this run.
+
+**Textarea lead dropped.** mprof's 5.3 MB under `form_gadget_update_value`
+on guardian did not reproduce: a debug build (not committed) logged 15
+value updates on the next guardian load, all of 0 bytes, and no textarea
+in its documents at load + 2 s -- that run's live content, not a lever.
