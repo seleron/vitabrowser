@@ -1,0 +1,114 @@
+# netsurf: the sheet rewrite cache takes big sheets, within a budget (patch 552)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 551)
+#
+# Load time. Every stylesheet is rewritten (css_rewrite.c) before libcss
+# reads it, and a page's <style> sheets are made again whenever its sheets
+# change; nscss_rewrite_cached caches rewrites by content (FNV-1a + length,
+# 16 slots) but passed anything over 512 KB straight through.
+# theguardian.com's 920 KB inline sheet was therefore rewritten in full
+# three times a load -- 103 ms each in the simulator, 309 of its 316 ms of
+# rewriting (load-window profile: nscss_rewrite_cached 12% of the load).
+#
+# - Sheets up to 2 MB are cached; the cached rewrites together stay under
+#   3 MB -- the least recently used are dropped to make room, and a rewrite
+#   bigger than the budget is not kept.
+# - The lookup looks at every slot (a dropped entry leaves a hole; it used
+#   to stop at the first free slot) and the victim is a free slot, else the
+#   least recently used.
+# - A hit logs "css rewrite: N bytes from the cache".
+#
+# Gate: CSS-big-inline / CSS-big-inline-ref -- a ~570 KB inline sheet the
+# rewrite changes (an @layer block), the page's sheets changed twice: 551
+# rewrote it twice (18 + 19 ms), 552 once and the second from the cache.
+--- a/content/handlers/css/css.c
++++ b/content/handlers/css/css.c
+@@ -254,7 +254,13 @@
+  * the same 42 KB of claude.ai's inline CSS rewritten again and again, 362
+  * ms each time on the Vita); the same text gets the same rewrite. */
+ #define REWRITE_CACHE_SLOTS 16
+-#define REWRITE_CACHE_MAX (512 * 1024)
++/* VitaBrowser unit 552: a sheet up to 2 MB is cached (was 512 KB:
++ * theguardian.com's 920 KB inline <style> was rewritten in full three
++ * times a load, 103 ms each in the simulator -- 98% of its rewrite time),
++ * and the cached rewrites together stay under REWRITE_CACHE_BUDGET: the
++ * least recently used go first to make room. */
++#define REWRITE_CACHE_MAX (2 * 1024 * 1024)
++#define REWRITE_CACHE_BUDGET (3 * 1024 * 1024)
+ static struct {
+ 	uint64_t hash;
+ 	size_t in_len, out_len;
+@@ -263,6 +269,7 @@
+ 	unsigned int age;
+ } rewrite_cache[REWRITE_CACHE_SLOTS];
+ static unsigned int rewrite_clock;
++static size_t rewrite_cache_bytes;	/* unit 552: out_len of the cached */
+ 
+ static uint64_t rewrite_hash(const char *d, size_t n)
+ {
+@@ -294,6 +301,8 @@
+ 		if (rewrite_cache[i].used && rewrite_cache[i].hash == h &&
+ 		    rewrite_cache[i].in_len == n) {
+ 			rewrite_cache[i].age = ++rewrite_clock;
++			NSLOG(netsurf, INFO, "css rewrite: %lu bytes from the cache",
++			      (unsigned long)n);
+ 			if (rewrite_cache[i].out == NULL)
+ 				return NULL;
+ 			rw = malloc(rewrite_cache[i].out_len + 1);
+@@ -304,15 +313,44 @@
+ 			*out_len = rewrite_cache[i].out_len;
+ 			return rw;
+ 		}
+-		if (!rewrite_cache[i].used ||
+-		    rewrite_cache[i].age < rewrite_cache[victim].age)
++		/* unit 552: the budget can free a slot anywhere, so every
++		 * slot is looked at; a free one is the victim, else the least
++		 * recently used */
++		if (!rewrite_cache[i].used) {
++			if (rewrite_cache[victim].used)
++				victim = i;
++		} else if (rewrite_cache[victim].used &&
++			   rewrite_cache[i].age < rewrite_cache[victim].age) {
+ 			victim = i;
+-		if (!rewrite_cache[i].used)
+-			break;
++		}
+ 	}
+ 	rw = macsurf_css_rewrite(d, n, out_len);
++	if (rewrite_cache[victim].used && rewrite_cache[victim].out != NULL)
++		rewrite_cache_bytes -= rewrite_cache[victim].out_len;
+ 	free(rewrite_cache[victim].out);
+ 	rewrite_cache[victim].out = NULL;
++	rewrite_cache[victim].used = false;
++	if (rw != NULL) {
++		/* unit 552: make room under the budget, least recently used
++		 * first (a rewrite bigger than the budget is not kept) */
++		while (rewrite_cache_bytes + *out_len > REWRITE_CACHE_BUDGET) {
++			unsigned int j, old = REWRITE_CACHE_SLOTS;
++			for (j = 0; j < REWRITE_CACHE_SLOTS; j++)
++				if (rewrite_cache[j].used &&
++				    rewrite_cache[j].out != NULL &&
++				    (old == REWRITE_CACHE_SLOTS ||
++				     rewrite_cache[j].age < rewrite_cache[old].age))
++					old = j;
++			if (old == REWRITE_CACHE_SLOTS)
++				break;
++			rewrite_cache_bytes -= rewrite_cache[old].out_len;
++			free(rewrite_cache[old].out);
++			rewrite_cache[old].out = NULL;
++			rewrite_cache[old].used = false;
++		}
++		if (rewrite_cache_bytes + *out_len > REWRITE_CACHE_BUDGET)
++			return rw;	/* too big to keep */
++	}
+ 	rewrite_cache[victim].used = true;
+ 	rewrite_cache[victim].hash = h;
+ 	rewrite_cache[victim].in_len = n;
+@@ -322,6 +360,7 @@
+ 		if (rewrite_cache[victim].out != NULL) {
+ 			memcpy(rewrite_cache[victim].out, rw, *out_len + 1);
+ 			rewrite_cache[victim].out_len = *out_len;
++			rewrite_cache_bytes += *out_len;
+ 		} else {
+ 			rewrite_cache[victim].used = false;
+ 		}

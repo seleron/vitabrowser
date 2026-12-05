@@ -385,6 +385,8 @@ JS-gcs-retain file:///app0:/testpages/JS-gcs-retain.html
 CSS-gcs-retain-ref file:///app0:/testpages/CSS-gcs-retain-ref.html
 JS-img-scratch file:///app0:/testpages/JS-img-scratch.html
 CSS-img-scratch-ref file:///app0:/testpages/CSS-img-scratch-ref.html
+CSS-big-inline file:///app0:/testpages/CSS-big-inline.html
+CSS-big-inline-ref file:///app0:/testpages/CSS-big-inline-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2107,6 +2109,17 @@ is1=$(printf '%s\n' "$isseg" | sed -n 's/.*LIFE image url: box context \([0-9]*\
 is2=$(printf '%s\n' "$isseg" | sed -n 's/.*LIFE image url: box context \([0-9]*\) KiB.*/\1/p' | tail -1)
 echo "  JS-img-scratch: rows $isr (0); image URLs resolved ${isn} (20 or more); box context ${is1:-?} -> ${is2:-?} KiB (growth under 64)"
 [ "$isr" = 0 ] && [ "${isn:-0}" -ge 20 ] && [ -n "$is1" ] && [ $(( ${is2:-0} - ${is1:-0} )) -lt 64 ] || fail "image URL scratch freed, not kept on the box context"
+# Unit 552: the sheet rewrite cache takes sheets up to 2 MB (was 512 KB),
+# within a 3 MB budget. CSS-big-inline's ~570 KB inline sheet (changed by
+# the rewrite: an @layer block) is processed twice; the second must come
+# from the cache (551: rewritten both times, 18 + 19 ms).
+bir=$(fl_rows CSS-big-inline CSS-big-inline-ref)
+biseg=$(awk '/ page [0-9]+\/[0-9]+ CSS-big-inline: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+bih=$(printf '%s\n' "$biseg" | grep -c "css rewrite: 574332 bytes from the cache" || true)
+bia=$(printf '%s\n' "$biseg" | grep -c "css rewrite: 574332 -> " || true)
+bif=$(( ${bia:-0} - ${bih:-0} ))	# each hit also logs its (cheap) "N -> M" line
+echo "  CSS-big-inline: rows $bir (0); the 570 KB sheet from the cache ${bih} (1 or more), rewritten ${bif} time(s) (1)"
+[ "$bir" = 0 ] && [ "${bih:-0}" -ge 1 ] || fail "big sheets' rewrites cached"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

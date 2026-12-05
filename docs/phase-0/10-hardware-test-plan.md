@@ -23919,3 +23919,39 @@ asserted or failed to load.** BATCHCAUSE 8.7 / 9.3 / 10.0 -- flat (noise
 on guardian did not reproduce: a debug build (not committed) logged 15
 value updates on the next guardian load, all of 0 bytes, and no textarea
 in its documents at load + 2 s -- that run's live content, not a lever.
+
+## Unit 552 (2026-12-05): load time -- the sheet rewrite cache takes big sheets, within a budget
+
+**Picking the lever.** Load-window profiles (profile.py `--sprof`, 551
+arm, 2 loads each) of wikipedia / guardian / youtube / bbc. youtube and
+bbc are the pages' own JS (parse + run, QuickJS core). guardian:
+`nscss_rewrite_cached` / `macsurf_css_rewrite` **12% of the load window**
+-- and its log: 71 rewrites, 316 ms, of which **one 920 KB inline sheet
+rewritten three times, 103 ms each**. wikipedia: the sheet-change whole
+walk 18.5% (next unit).
+
+**Cause.** `nscss_rewrite_cached` caches rewrites by content (FNV-1a +
+length, 16 slots) -- a page's `<style>` sheets are made again whenever its
+sheets change -- but passed anything over 512 KB straight through.
+
+**Fix** (`552-netsurf-rewrite-cache-big-sheets.patch`, `css.c`): entries
+up to 2 MB, all cached rewrites together under 3 MB (least recently used
+dropped to make room; one bigger than the budget is not kept); the lookup
+scans every slot (a dropped entry leaves a hole -- the loop used to stop
+at the first free slot) and the victim is a free slot, else the least
+recently used; a hit logs `css rewrite: N bytes from the cache`. RAM:
+guardian keeps one ~0.9 MB rewrite; the budget bounds the worst case.
+
+**Gate-first, measured.** `CSS-big-inline` / `CSS-big-inline-ref`: a ~570
+KB inline sheet the rewrite changes (an `@layer` block; a first version
+without one was cached as "no change" and did not exercise the stored
+copy), the page's sheets changed twice by script. 551: rewritten twice
+(18 + 19 ms); 552: once, then from the cache. `gate552.log`: **exit 0**,
+`CSS-big-inline: rows 0 (0); the 570 KB sheet from the cache 1 (1 or
+more)`. (The check's informational "rewritten N time(s)" also counted the
+hit's own "N -> M" line -- it subtracts the hits now; the pass condition
+was unaffected.) Count diff (`countdiff552.txt`): image / layout / network
+timing only.
+
+**Expected effect:** guardian -206 ms of rewriting a load in the sim (two
+of three 103 ms rewrites); several times that on the Vita.
