@@ -23432,3 +23432,11 @@ The census does not time loads; the time effects are the per-unit
 profile numbers in the unit entries (542: decode 135 -> 2 ms on
 stackoverflow; 543: the chain compare 49-56 -> 0 samples; 544: -14.8 ms a
 document realm; 545: the attribute path 11-12 -> 1-2 samples).
+
+## ASan for 543-545 (2026-12-05)
+
+**Clean.** `build-asan-sim.sh --libs --net --js` (`asan545`: engine
+libraries, curl / mbedTLS and QuickJS + wasm3 instrumented -- covers 543's
+quickjs/13 + 14, 544 and 545), `asan-autotest.sh main`
+(`asan545-summary.txt`): asan run rc 0, interaction 57/57, 527 page dumps
+(gate 527).
