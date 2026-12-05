@@ -23738,3 +23738,34 @@ script that reads every element's style (visibility checks, jQuery
 QuickJS heap by function across stackoverflow / guardian / wpblog;
 "(no JS frame)" (8-12 MB: compile-time bytecode, atoms, bridge wrappers)
 is its own question.
+
+## Census 541 / 547 / 549 with heap (2026-12-05)
+
+`score/c21-549` (three arms -- the baseline, the previous census's last,
+the new one; 21 sites, 3 loads). **No load crashed, asserted or failed to
+load.** BATCHCAUSE per load **9.7 / 9.7 / 8.7 -- flat** (nonode 0.7 ->
+0.0, guard 2.0 -> 1.7: timing).
+
+Heap peak per site, mean of 3 loads, MiB (549 includes 548):
+
+| site | 541 | 547 | 549 |
+|---|---|---|---|
+| oldreddit | 112.8 | 103.4 | **73.3** |
+| wpblog | 111.4 | 111.3 | **96.3** |
+| rte | 109.5 | 106.6 | **97.9** |
+| wpnews | 43.7 | 42.8 | **36.1** |
+| claude | 48.6 | 45.2 | **39.8** |
+| google | 58.7 | 58.1 | **55.0** |
+| guardian | 168.1 | 139.3 | 136.4 |
+| stackoverflow | 159.9 | 122.5 | 120.4 |
+| youtube | 138.8 | 137.0 | 132.7 |
+| **all 21 sites, peak** | **1391** | 1293 | **1214** |
+| **all 21 sites, at Done** | 1169 | 1089 | 1063 |
+
+- **548 + 549: -79 MiB** over the 21 sites' peaks; the style factory was
+  the bigger part -- oldreddit -30, wpblog -15, rte -9, wpnews -7, claude
+  -5 (pages that touch many elements' `.style`).
+- **Since 541: -177 MiB (-13%)** of summed peaks; stackoverflow -39.5
+  (-25%), guardian -31.7 (-19%), oldreddit -39.5 (-35%).
+- youtube's "at Done" reads differently per arm (136.7 / 108.5 / 132.7):
+  its Done lands at different points of a long load; the peaks agree.
