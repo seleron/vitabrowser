@@ -23010,26 +23010,77 @@ fdcda3c830eb6e1cf5013e8fe060ed954ddec64389ac28b267e883728ec58f53  VitaBrowser.vp
 its ref (`.added-x` red and bold, light blue page background); watch
 old.reddit.com loads for the open crash.
 
-## ASan + census for 541 (2026-11-30)
+## ASan + census for 541 (2026-11-30; census re-run 2026-12-05)
 
 **ASan: clean.**
 - `asan541-summary.txt` (21:46Z): build rc 0, asan run rc 0, main rc 0,
   interaction 57/57, 520 page dumps (gate 520).
 
-**Census 540-vs-541: BLOCKED by system resources.**
-- Attempt 1 (21:55Z): `CENSUS EXIT 1` — fork `BlockingIOError` (EAGAIN) at
-  ~70 lines; partial log kept at `score/c21-541-failed-eagain.log`.
-- Attempt 2 (22:04Z): numpy import failed ("you should not try to import
-  numpy from its source directory") then segfault (core dumped),
-  `CENSUS EXIT 139`; log at `score/c21-541.log`.
-- Root cause: the machine is at fork exhaustion — ~17.8k zombie camoufox
-  children parented to the `npm start` of docker container
-  `adverts-backend` (Up 5 days, healthy). That camoufox relaunches in a
-  crash loop inside the container (segfaults on CPU 10, the known-bad MCE
-  core; `wsl-capture-crash pipe failed`), and the parent never reaps.
-  `pids.current` ~19k and growing. A container restart (user action —
-  blocked in the cron context) should clear the zombies; re-run the census
-  on a healthy system before 541's scorecard numbers are quoted.
-- No retry loop (loop contract).
+**Census 540-vs-541** -- blocked on 2026-11-30 by fork exhaustion, **re-run
+2026-12-05** on a healthy system (`score/c21-541`, `score/c21-541.log`,
+3 loads per arm, the gate's sim binaries `arms/540` and `arms/541`,
+0 fetch errors). No load crashed, asserted or failed to load.
+
+| site | 540 | 541 | Δ mean |
+|---|---|---|---|
+| guardian | 3 / 3 / 3 (3.0) | 3 / 2 / 3 (2.7) | -0.3 |
+| stackoverflow | 1 / 1 / 1 (1.0) | 1 / 1 / 1 (1.0) | +0.0 |
+| oldreddit | 0 / 1 / 1 (0.7) | 2 / 1 / 1 (1.3) | +0.7 |
+| wpblog | 2 / 2 / 2 (2.0) | 2 / 2 / 2 (2.0) | +0.0 |
+| claude | 2 / 2 / 2 (2.0) | 2 / 2 / 2 (2.0) | +0.0 |
+| the other 16 sites | 0 | 0 | +0.0 |
+| **total** | 8 / 9 / 9 (**8.7**) | 10 / 8 / 9 (**9.0**) | +0.3 |
+
+BATCHCAUSE total **8.7 -> 9.0, flat** (noise is ~±2 a load).
+- oldreddit +0.7 is `cause=guard` (541 L1 two guard trips, 540 L1 none):
+  the cost guard on marks, not the sheet walk; guard 1.7 -> 2.3 a load
+  over all sites, the known ~1-a-load swing.
+- 541 changes no decline reason outside ±0.3 ("sheet change: more than 8
+  elements' styles change" 1.0 -> 0.7).
+
+**541's path, per site** (`LIFE rebuild local: sheet change` lines; walk
+cost = elements re-cascaded and µs as logged by the sheet-change walk,
+mean per load; skip / scoped / diff / unknown are counts over the 3 541
+loads: "the same sheets and viewport ... nothing to re-cascade" / "scoped
+to N selector subject(s)" / "N sheet(s) added, M gone" / "the boxes'
+cascade is not known"):
+
+| site | 540 walk: elements, ms | 541 walk: elements, ms | 541 skip / scoped / diff / unknown |
+|---|---|---|---|
+| stackoverflow | 2872, 207.2 | **1, 1.5** | 3 / 3 / 3 / 0 |
+| oldreddit | 2019, 36.5 | **73, 2.5** | 15 / 4 / 4 / 0 |
+| archwiki | 1085, 16.9 | **0, 0.0** | 3 / 0 / 0 / 0 |
+| bbc | 2231, 26.0 | **1148, 16.3** | 0 / 3 / 6 / 0 |
+| google | 951, 11.6 | **580, 7.7** | 2 / 3 / 7 / 0 |
+| wikipedia | 10351, 233.6 | 10351, 237.7 | 0 / 0 / 6 / 0 (added sheets: universal / root subjects, whole walk) |
+| rte | 1495, 42.7 | 1498, 44.1 | 0 / 0 / 6 / 0 (whole walk) |
+| youtube | 324, 5.3 | 325, 6.1 | 0 / 0 / 9 / 0 (whole walk) |
+| cnnlite | 231, 4.3 | 231, 4.1 | 0 / 0 / 3 / 0 (whole walk) |
+| guardian | 1684, 38.4 | 1683, 38.3 | 0 / 0 / 1 / 2 (one 5050-element walk in 1 of 3 loads on both arms: 1 added + 1 gone) |
+| mdn | 378, 8.9 | 378, 9.5 | 0 / 0 / 0 / 3 (no record: whole walk) |
+| the other 10 sites | no sheet-change walk | no sheet-change walk | 0 |
+| **all 21 sites** | **23621, 631.5** | **16269, 368.0** | |
+
+- **541's path ran on 11 of 21 sites and paid on 5**: stackoverflow
+  (207 -> 1.5 ms a load, the profiled case), oldreddit (36.5 -> 2.5 ms,
+  15 skips), archwiki (all skipped), bbc (scoped to 4 subjects, 1116
+  elements outside the scope) and google (skips + scopes). wikipedia, rte,
+  youtube, cnnlite, guardian and mdn keep the whole walk (sheets added
+  with unscopeable subjects, a sheet gone, or no record), at 540's cost.
+- Sheet-change walk time over the 21 sites **631.5 -> 368.0 ms a load
+  (-42%)**, with no BATCHCAUSE change: 541 is a time-only unit, as
+  designed.
+
+**Recipe note:** `tools/scorecard/scorecard.py` defaults `WORK` to a
+placeholder path -- run the census with `WORK=$HOME/vitabrowser-work`
+set, or every load fails at the `app0:` copy (first 2026-12-05 attempt,
+`CENSUS EXIT 1` before any load ran).
+
+The 2026-11-30 attempts' logs are kept: `score/c21-541-failed-eagain.log`
+(fork `BlockingIOError` at ~70 lines) and `score/c21-541-failed-segv.log`
+(numpy import failure + segfault, `CENSUS EXIT 139`; was
+`score/c21-541.log`). Cause then: ~17.8k zombie camoufox children of the
+`adverts-backend` container's `npm start`; on 2026-12-05 the system was
+at ~970 pids / 12 zombies.
 
 No sudo.
