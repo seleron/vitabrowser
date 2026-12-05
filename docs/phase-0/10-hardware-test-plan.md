@@ -24051,3 +24051,31 @@ Hermes's gate554 reference -- 552 + its byte-identical nesting pre-gate):
 (x3 full chains and copies per sheet; its rewrites are not idempotent on
 their own output), the grid-alignment trigger ("justify" is in every
 modern sheet), one full-sheet copy per firing pass (~21 x per sheet).
+
+## Census 541 / 552 / 554 (2026-12-05)
+
+`score/c21-554` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 9.7 / 10.3 / 9.7 -- flat. Heap
+peaks over the 21 sites 1407 / 1243 / 1243 MiB (554 is a time unit; 552
+read 1216 in the previous census -- the peak sum moves ~2% run to run).
+
+**CSS rewrite time per load** (the `css rewrite: ... in N ms` lines):
+
+| site | 541 | 552 | 554 |
+|---|---|---|---|
+| guardian | 310 | 212 | **76** |
+| youtube | 234 | 174 | **63** |
+| github | 227 | 227 | **75** |
+| rte | 116 | 118 | **41** |
+| stackoverflow | 97 | 107 | **33** |
+| wpblog | 63 | 63 | **26** |
+| oldreddit | 37 | 37 | **16** |
+| **all 21 sites** | 1244 | 1099 | **393** |
+
+- **554: -706 ms of rewriting a load** over the 21 sites (x2.8; the host
+  harness measured x3.06), on top of 552's -145. Since 541: 1244 -> 393 ms.
+- Sum of "done" times 32.0 / 34.1 / 32.5 s -- the simulator's load
+  clock is too noisy (WSL) to show a 0.7 s saving across 21 sites; the
+  rewrite lines are the measurement. On the Vita the saving scales with
+  its slower CPU.
+- ASan for 551-554: running (`asan554-run.log`).
