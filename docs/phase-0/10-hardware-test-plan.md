@@ -24000,3 +24000,54 @@ the first walk **scoped to 724 subjects + 8 parent bounds, and 4184 of
 scope makes that walk cheaper; the cost is the per-element re-cascade
 itself. Nothing committed; `html.c` restored byte for byte to the
 restaged source.
+
+## Unit 554 (2026-12-05): load time -- the sheet rewrite ~3x faster, same output; a crash bounded
+
+**Why.** The census after 552: CSS rewriting is ~1.1 s a load over the 21
+sites (github ~225 ms with no cache hits -- distinct sheets).
+
+**How it was built.** A sub-agent pre-built it in a host harness
+(`~/vitabrowser-work/unit554-harness`: `src/css_rewrite_old.c` = the
+current source, `src/css_rewrite.c` = the new one, real corpus of 124
+sheets from 9 sites, 550 test-page sheets, a synthetic generator, six
+mutants, gcov) and was stopped by the usage limit before its report; the
+Hermes watchdog's agent profiled the passes independently
+(`~/vitabrowser-work/rwprofile/HANDOFF-554.md`) and wrote an alternative
+nesting pre-gate (`rwprofile/554-netsurf-css-nesting-gate.patch`) -- **not
+landed** (one nesting approach: the sub-agent's dry-run detector). This
+session re-ran the harness and verified it before integrating.
+
+**Changes** (`554-netsurf-css-rewrite-speed.patch`, `css_rewrite.c`):
+rare-byte `has_any_ci` (memchr for each keyword's rarest byte), a
+candidate-byte skip engine (`macsurf__cand_init` / `_next`), the nesting
+pass dry-running its detector before building a copy (`nest_rules_dry`),
+census passes skipping property families a sheet does not use.
+
+**Verified** (this session): old vs new -- 124 real sheets 0 mismatches,
+550 test-page sheets 0, 5000 + 2000 (ASan) synthetic -- every mismatch
+"crash old=1 new=0" (below); mutants m1-m6 each caught (m1 12 real-sheet
+mismatches, m2 126 synthetic, m3 hang, m4 6, m5 464, m6 3); ASan +
+UBSan: every stack frame in the reports is the OLD build's.
+
+**A pre-existing crash, bounded.** The synthetic run's "crash both builds
+alike" inputs were a stack overflow: the census / light-dark() / @media
+calc() passes re-run the whole rewrite until it stops changing, and a
+one-argument `light-dark()` (`a{color:light-dark(red)}`) never stops. The
+552 simulator crashes on such a page (`state: crash`). Past 16 nested runs
+those three passes are skipped (real sheets stop by the third level --
+output unchanged). Gate-first page `CSS-light-dark-one`: 552 crash, 554
+renders as its ref.
+
+**Measured** (host, best of 5, real corpus): github 287 -> 84 ms, youtube
+281 -> 102, rte 106 -> 34, make.wordpress.org 38 -> 12, wikipedia 17 -> 7,
+bbc 13 -> 5; **all 738 -> 241 ms (x3.06)**.
+
+**Gate.** `gate554b.log`: **exit 0**, `CSS-light-dark-one: rows 0 (0)`;
+every CSS check unchanged. Count diff (`countdiff554.txt`, against
+Hermes's gate554 reference -- 552 + its byte-identical nesting pre-gate):
+15 pages, image / timing lines only.
+
+**Next rewrite levers** (Hermes's profile): the census re-entrancy itself
+(x3 full chains and copies per sheet; its rewrites are not idempotent on
+their own output), the grid-alignment trigger ("justify" is in every
+modern sheet), one full-sheet copy per firing pass (~21 x per sheet).

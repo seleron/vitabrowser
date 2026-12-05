@@ -387,6 +387,8 @@ JS-img-scratch file:///app0:/testpages/JS-img-scratch.html
 CSS-img-scratch-ref file:///app0:/testpages/CSS-img-scratch-ref.html
 CSS-big-inline file:///app0:/testpages/CSS-big-inline.html
 CSS-big-inline-ref file:///app0:/testpages/CSS-big-inline-ref.html
+CSS-light-dark-one file:///app0:/testpages/CSS-light-dark-one.html
+CSS-light-dark-one-ref file:///app0:/testpages/CSS-light-dark-one-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2120,6 +2122,14 @@ bia=$(printf '%s\n' "$biseg" | grep -c "css rewrite: 574332 -> " || true)
 bif=$(( ${bia:-0} - ${bih:-0} ))	# each hit also logs its (cheap) "N -> M" line
 echo "  CSS-big-inline: rows $bir (0); the 570 KB sheet from the cache ${bih} (1 or more), rewritten ${bif} time(s) (1)"
 [ "$bir" = 0 ] && [ "${bih:-0}" -ge 1 ] || fail "big sheets' rewrites cached"
+# Unit 554: the sheet rewrite, ~3x faster with byte-identical output, and
+# bounded: its census / light-dark() / @media calc() passes re-run the
+# chain until nothing changes, and a one-argument light-dark() never
+# stopped -- the stack overflowed (552 arm: this page crashes the
+# browser). Past 16 nested runs those passes are skipped.
+ldr=$(fl_rows CSS-light-dark-one CSS-light-dark-one-ref)
+echo "  CSS-light-dark-one: rows $ldr (0) -- the page loads (552: a crash)"
+[ "$ldr" = 0 ] || fail "the sheet rewrite stops on a one-argument light-dark()"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
