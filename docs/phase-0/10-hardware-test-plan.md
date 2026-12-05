@@ -23854,3 +23854,42 @@ asserted or failed to load.** BATCHCAUSE **9.0 / 9.0 / 9.7 -- flat**.
 - **Since 541: -159 MiB (-11.5%)** in this run (c21-549: -177 / -13%;
   the runs differ by live content -- oldreddit's 549 arm read 73.3 there
   and 95.9 here, so read its rows as spread, not effect).
+
+## Unit 551 (2026-12-05): RAM -- an image URL's attribute copies freed after use
+
+**Picking the lever.** QuickJS's own accounting (new `JSMEMRT` lines with
+the JS heap census) put a page's main realm at 22-39 MB at Done, mostly
+objects (5-10 MB) and their property tables (4-11 MB) -- page state,
+bytecode only 1.3-2.2 MB: the "(no JS frame)" share has no narrow owner of
+ours. With 549 / 550 in, the allocation-site census (mprof, 550 arm) has
+the C side at 46-53 MB of the peak; its top site of ours on guardian:
+**`__talloc < box_image_pick_srcset < box_image`, 5.9 MB live**.
+
+**Cause.** `box_image_resolve_url` and the `<picture>` resolver copied the
+attributes they read -- srcset, data-srcset, src, data-src,
+data-original, data-lazy-src, a source's type -- and the picked URL onto
+`content->bctx`, the box tree's talloc context, which lives as long as
+the page. Every image box built left a whole srcset behind, and the local
+rebuilds build image boxes again and again.
+
+**Fix** (`551-netsurf-image-url-scratch.patch`): both resolvers take a
+scratch context that `box_image_resolve_url` creates and frees around
+each call (`content->bctx` only if that allocation fails). Nothing kept
+them: `box_extract_link` and `dom_string_create_interned` copy what they
+keep. With `VB_BCTX_LOG` (the gate's main run) each image URL logs the
+box context's size. The patch also carries the census's `JSMEMRT` lines
+(sim only, `VB_JSMEM`).
+
+**Gate-first, measured.** `JS-img-scratch` (an image with a ~20 KB srcset
+rebuilt 40 times by toggling its container's display): a build with the
+old code and the same log -- box context **21 -> 751 KiB** (a srcset per
+rebuild); 551 -- **3 -> 4 KiB**. `gate551.log`: **exit 0**,
+`JS-img-scratch: rows 0 (0); image URLs resolved 41 (20 or more); box
+context 3 -> 4 KiB (growth under 64)`; JS-lazyimg 4/4. Count diff
+(`countdiff551.txt`): image-load / network timing only (JS-block-subtree
+one image load fewer -- cache timing; NET-js-streaming-https batches).
+
+**Next candidate** (mprof, guardian): textarea value updates --
+`form_gadget_update_value` stores a value as `control->value`, a new DOM
+string to `set_value` and, through `form_gadget_sync_with_dom`, attribute
+nodes: 3.0 + 2.3 MB live. To be sized before a unit.

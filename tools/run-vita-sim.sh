@@ -383,6 +383,8 @@ JS-style-shared file:///app0:/testpages/JS-style-shared.html
 CSS-style-shared-ref file:///app0:/testpages/CSS-style-shared-ref.html
 JS-gcs-retain file:///app0:/testpages/JS-gcs-retain.html
 CSS-gcs-retain-ref file:///app0:/testpages/CSS-gcs-retain-ref.html
+JS-img-scratch file:///app0:/testpages/JS-img-scratch.html
+CSS-img-scratch-ref file:///app0:/testpages/CSS-img-scratch-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -814,7 +816,7 @@ else
 	# 277 pages)
 	( cd "$OUT/run" && VITA_SIM_AUTOTEST=1 VITA_SIM_SNAP="$OUT/snaps" \
 		VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
-		VITA_SIM_ENGINE_LOG_CAP=256 VB_CPENV_LOG=1 \
+		VITA_SIM_ENGINE_LOG_CAP=256 VB_CPENV_LOG=1 VB_BCTX_LOG=1 \
 		timeout 1600 "$NS/nsvita-sim" )
 	wait $RX || true
 	kill $HTTPD 2>/dev/null || true
@@ -2093,6 +2095,18 @@ grseg=$(awk '/ page [0-9]+\/[0-9]+ JS-gcs-retain: navigate/ {on=1; next} on && /
 grg=$(printf '%s\n' "$grseg" | sed -n 's/.*GCSRETAIN heap grew \([0-9-]*\) bytes.*/\1/p' | tail -1)
 echo "  JS-gcs-retain: ${grs:-no summary (script did not run?)}, rows $grr (0); heap growth over 3000 dropped results ${grg:-none} bytes (under 1048576)"
 [ "$grs" = "GCSRETAIN: 5/5 passed" ] && [ "$grr" = 0 ] || fail "getComputedStyle results freed when dropped"
+# Unit 551 (RAM): an image URL's attribute copies (a whole srcset) go in a
+# context freed after the URL is made, not on the page's box context.
+# JS-img-scratch rebuilds an image with a ~20 KB srcset 40 times; with
+# VB_BCTX_LOG (the main run above) the engine logs the box context after
+# each image URL. Old code: 21 -> 751 KiB; 551: 3 -> 4 KiB. Growth under 64.
+isr=$(fl_rows JS-img-scratch CSS-img-scratch-ref)
+isseg=$(awk '/ page [0-9]+\/[0-9]+ JS-img-scratch: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+isn=$(printf '%s\n' "$isseg" | grep -c "LIFE image url: box context [0-9]* KiB" || true)
+is1=$(printf '%s\n' "$isseg" | sed -n 's/.*LIFE image url: box context \([0-9]*\) KiB.*/\1/p' | head -1)
+is2=$(printf '%s\n' "$isseg" | sed -n 's/.*LIFE image url: box context \([0-9]*\) KiB.*/\1/p' | tail -1)
+echo "  JS-img-scratch: rows $isr (0); image URLs resolved ${isn} (20 or more); box context ${is1:-?} -> ${is2:-?} KiB (growth under 64)"
+[ "$isr" = 0 ] && [ "${isn:-0}" -ge 20 ] && [ -n "$is1" ] && [ $(( ${is2:-0} - ${is1:-0} )) -lt 64 ] || fail "image URL scratch freed, not kept on the box context"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

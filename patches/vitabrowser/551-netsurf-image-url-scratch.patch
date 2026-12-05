@@ -1,0 +1,249 @@
+# netsurf: an image URL's attribute copies freed after use (patch 551)
+# Generated 2026-12-05
+# Base: seleron/vitabrowser (patch stack through 550)
+#
+# RAM -- a leak on long-lived pages. box_image_resolve_url and the
+# <picture> resolver copied the attributes they read -- srcset,
+# data-srcset, src, data-src, data-original, data-lazy-src, a source's
+# type -- and the picked srcset URL onto content->bctx, the box tree's
+# talloc context, which lives as long as the page. Every image box built
+# left a whole srcset behind, and the local rebuilds (patches 4xx-5xx)
+# build image boxes again and again: guardian held 5.9 MB of them
+# (mprof, the allocation-site census). They are only read to make the
+# nsurl (box_extract_link and dom_string_create_interned copy what they
+# keep), so both resolvers now take a scratch context that
+# box_image_resolve_url creates and frees around each call (content->bctx
+# only if that allocation fails).
+#
+# With VB_BCTX_LOG set (the simulator gate's run; the Vita has no
+# environment) each image URL logs the page's box context size.
+# JS-img-scratch rebuilds an image with a ~20 KB srcset 40 times: the old
+# code's box context grew 21 -> 751 KiB (a srcset per rebuild), this one
+# 3 -> 4 KiB.
+#
+# Also (simulator only, VB_JSMEM): JSMEMRT lines next to the JS heap
+# census's JSMEM lines -- QuickJS's own accounting (JS_ComputeMemoryUsage:
+# atoms, strings, objects, properties, shapes, functions and bytecode,
+# arrays, binary objects) for each live runtime.
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -1501,7 +1501,7 @@
+  * genuinely cannot decode (e.g. image/avif) is skipped, same as before. */
+ static bool
+ box_image_resolve_picture_url(dom_node *img, html_content *content,
+-		nsurl **out_url)
++		void *scratch, nsurl **out_url)
+ {
+ 	dom_node *parent = NULL;
+ 	dom_node *child = NULL;
+@@ -1529,28 +1529,28 @@
+ 			break;
+ 		if (box_image_node_is(child, "source")) {
+ 			type = NULL;
+-			if (!box_get_attribute(child, "type", content->bctx,
++			if (!box_get_attribute(child, "type", scratch,
+ 					&type)) {
+ 				ok = false;
+ 				goto done;
+ 			}
+ 			if (box_image_type_supported(type)) {
+ 				raw = NULL;
+-				if (!box_get_attribute(child, "srcset", content->bctx,
++				if (!box_get_attribute(child, "srcset", scratch,
+ 						&raw)) {
+ 					ok = false;
+ 					goto done;
+ 				}
+ 				if (raw == NULL || raw[0] == '\0') {
+ 					raw = NULL;
+-					if (!box_get_attribute(child, "src", content->bctx,
++					if (!box_get_attribute(child, "src", scratch,
+ 							&raw)) {
+ 						ok = false;
+ 						goto done;
+ 					}
+ 				}
+ 				if (raw != NULL && raw[0] != '\0') {
+-					if (!box_image_pick_srcset(raw, content->bctx,
++					if (!box_image_pick_srcset(raw, scratch,
+ 							&candidate)) {
+ 						ok = false;
+ 						goto done;
+@@ -1615,7 +1615,8 @@
+  * load placeholder promotion, fixes168b) and keep their own precedence:
+  * only consulted when src itself is missing/empty/a placeholder. */
+ static bool
+-box_image_resolve_url(dom_node *n, html_content *content, nsurl **out_url)
++box_image_resolve_url_in(dom_node *n, html_content *content,
++		void *scratch, nsurl **out_url)
+ {
+ 	dom_string *s = NULL;
+ 	dom_exception err;
+@@ -1625,7 +1626,7 @@
+ 	bool ok;
+ 
+ 	*out_url = NULL;
+-	if (!box_image_resolve_picture_url(n, content, out_url))
++	if (!box_image_resolve_picture_url(n, content, scratch, out_url))
+ 		return false;
+ 	if (*out_url != NULL)
+ 		return true;
+@@ -1637,21 +1638,21 @@
+ 			char *srcset_raw = NULL;
+ 
+ 			if (!box_get_attribute(n, "data-srcset",
+-					content->bctx, &srcset_raw)) {
++					scratch, &srcset_raw)) {
+ 				dom_string_unref(s);
+ 				return false;
+ 			}
+ 			if (srcset_raw == NULL || srcset_raw[0] == '\0') {
+ 				srcset_raw = NULL;
+ 				if (!box_get_attribute(n, "srcset",
+-						content->bctx, &srcset_raw)) {
++						scratch, &srcset_raw)) {
+ 					dom_string_unref(s);
+ 					return false;
+ 				}
+ 			}
+ 			if (srcset_raw != NULL && srcset_raw[0] != '\0') {
+ 				if (!box_image_pick_srcset(srcset_raw,
+-						content->bctx, &srcset_url)) {
++						scratch, &srcset_url)) {
+ 					dom_string_unref(s);
+ 					return false;
+ 				}
+@@ -1680,20 +1681,20 @@
+ 	}
+ 
+ 	/* src missing / empty / placeholder - try data-* attributes. */
+-	if (!box_get_attribute(n, "data-src", content->bctx, &fallback))
++	if (!box_get_attribute(n, "data-src", scratch, &fallback))
+ 		return false;
+ 	if (fallback == NULL || fallback[0] == '\0' ||
+ 	    box_image_src_looks_placeholder(fallback)) {
+ 		fallback = NULL;
+ 		if (!box_get_attribute(n, "data-original",
+-				content->bctx, &fallback))
++				scratch, &fallback))
+ 			return false;
+ 	}
+ 	if (fallback == NULL || fallback[0] == '\0' ||
+ 	    box_image_src_looks_placeholder(fallback)) {
+ 		fallback = NULL;
+ 		if (!box_get_attribute(n, "data-lazy-src",
+-				content->bctx, &fallback))
++				scratch, &fallback))
+ 			return false;
+ 	}
+ 
+@@ -1701,17 +1702,17 @@
+ 		/* Try data-srcset, then srcset. */
+ 		char *srcset_raw = NULL;
+ 		if (!box_get_attribute(n, "data-srcset",
+-				content->bctx, &srcset_raw))
++				scratch, &srcset_raw))
+ 			return false;
+ 		if (srcset_raw == NULL || srcset_raw[0] == '\0') {
+ 			srcset_raw = NULL;
+ 			if (!box_get_attribute(n, "srcset",
+-					content->bctx, &srcset_raw))
++					scratch, &srcset_raw))
+ 				return false;
+ 		}
+ 		if (srcset_raw != NULL && srcset_raw[0] != '\0') {
+ 			if (!box_image_pick_srcset(srcset_raw,
+-					content->bctx, &srcset_url))
++					scratch, &srcset_url))
+ 				return false;
+ 			fallback = srcset_url;
+ 		}
+@@ -1737,6 +1738,40 @@
+ }
+ 
+ 
++/* VitaBrowser unit 551 (RAM): the attribute copies these two read (srcset,
++ * data-srcset, src, data-src, data-original, data-lazy-src, a source's
++ * type) and the picked srcset URL were talloc'd on content->bctx, which
++ * lives as long as the page: every image box built -- and the local
++ * rebuilds build them again and again -- left a whole srcset attribute
++ * behind (guardian: 5.9 MB, mprof). They are only read to make the
++ * nsurl (box_extract_link copies what it needs), so they go in a context
++ * of their own, freed here. */
++static bool
++box_image_resolve_url(dom_node *n, html_content *content, nsurl **out_url)
++{
++	void *scratch = talloc_new(NULL);
++	bool ok;
++
++	ok = box_image_resolve_url_in(n, content,
++			scratch != NULL ? scratch : content->bctx, out_url);
++	if (scratch != NULL)
++		talloc_free(scratch);
++	{
++		/* the gate's evidence: the page's box context after each
++		 * image URL, with VB_BCTX_LOG set (the simulator gate's run;
++		 * the Vita has no environment) */
++		static int on = -1;
++		extern void macsurf_debug_log_writef(const char *fmt, ...);
++		if (on < 0)
++			on = getenv("VB_BCTX_LOG") != NULL;
++		if (on)
++			macsurf_debug_log_writef("LIFE image url: box context %lu KiB",
++				(unsigned long)(talloc_total_size(content->bctx) / 1024));
++	}
++	return ok;
++}
++
++
+ /* fixes738 (perf): viewport-gated deferred image loading - re-adds & EXTENDS the
+  * reverted fixes673-674c. Originally only loading="lazy" images were deferred;
+  * now ALL <img> objects are queued at box-construct time and fetched only once
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -21374,6 +21374,34 @@
+ 		if (st->rt == rt)
+ 			st->rt = NULL;
+ }
++/* RAM census: QuickJS's own accounting for each live runtime, so the
++ * live bytes no JS frame allocated (bytecode, atoms, shapes...) have
++ * owners. JSMEMRT lines, with the JSMEM ones. */
++void qjs_jsmem_dump_usage(void);
++void qjs_jsmem_dump_usage(void)
++{
++	struct qjs_jsmem_rt *st;
++	int n = 0;
++	for (st = g_jsmem_rts; st != NULL; st = st->next) {
++		JSMemoryUsage u;
++		if (st->rt == NULL)
++			continue;
++		JS_ComputeMemoryUsage(st->rt, &u);
++		macsurf_debug_log_writef("LIFE JSMEMRT%d used %.1f MB in %lld blocks; atoms %lld %.1f MB; strings %lld %.1f MB; "
++			"objects %lld %.1f MB; properties %lld %.1f MB; shapes %lld %.1f MB; functions %lld %.1f MB (bytecode %.1f MB, "
++			"pc2line %.1f MB); arrays %lld fast %lld (%lld elements); binary %lld %.1f MB",
++			n++, (double)u.memory_used_size / 1048576.0, (long long)u.memory_used_count,
++			(long long)u.atom_count, (double)u.atom_size / 1048576.0,
++			(long long)u.str_count, (double)u.str_size / 1048576.0,
++			(long long)u.obj_count, (double)u.obj_size / 1048576.0,
++			(long long)u.prop_count, (double)u.prop_size / 1048576.0,
++			(long long)u.shape_count, (double)u.shape_size / 1048576.0,
++			(long long)u.js_func_count, (double)u.js_func_size / 1048576.0,
++			(double)u.js_func_code_size / 1048576.0, (double)u.js_func_pc2line_size / 1048576.0,
++			(long long)u.array_count, (long long)u.fast_array_count, (long long)u.fast_array_elements,
++			(long long)u.binary_object_count, (double)u.binary_object_size / 1048576.0);
++	}
++}
+ #else
+ #define qjs_jsmem_alloc(o, p, s) ((void)0)
+ #define qjs_jsmem_free(p) ((void)0)
+--- a/content/handlers/javascript/quickjs/macsurf_qjs_audit.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs_audit.c
+@@ -934,6 +934,8 @@
+ 
+ 		if (g_jsmem_on > 0) {
+ 			memset(done, 0, sizeof(done));
++			extern void qjs_jsmem_dump_usage(void);
++			qjs_jsmem_dump_usage();
+ 			macsurf_debug_log_writef("LIFE JSMEM total %.1f MB sampled live (64 KiB a sample)",
+ 					(double)g_jsmem_live_total / 1048576.0);
+ 			for (r = 0; r < 20; r++) {
