@@ -23769,3 +23769,68 @@ Heap peak per site, mean of 3 loads, MiB (549 includes 548):
   (-25%), guardian -31.7 (-19%), oldreddit -39.5 (-35%).
 - youtube's "at Done" reads differently per arm (136.7 / 108.5 / 132.7):
   its Done lands at different points of a long load; the peaks agree.
+
+## ASan for 546-549 (2026-12-05)
+
+**Clean.** `build-asan-sim.sh --libs --net --js` (`asan549`: libcss with
+547, QuickJS, the bridge with 548 / 549 and the JS heap census tool),
+`asan-autotest.sh main`: asan run rc 0, interaction 57/57, 534 page dumps
+(gate 534). (A chained wait for the build used `pgrep -f
+build-asan-sim.sh`, which matched its own command line -- the known
+pitfall -- and never started the autotest; run by hand after.)
+
+## Unit 550 (2026-12-05): RAM -- getComputedStyle's result no longer keeps itself alive
+
+**Why.** The JS heap census (549's `VB_JSMEM`) put **7.4 MB of
+oldreddit's live heap** in `<init>@1:2195`. `<init>` names every snippet
+`macsurf_qjs__safe_eval` runs; a temporary sim-only dump (not committed)
+named the source -- column 2195 is the bridge's `getComputedStyle`. It
+returned `__gcsNative`'s object (every computed property of the element)
+with a `getPropertyValue` closure capturing that object: **a reference
+cycle**. QuickJS frees by refcount at once but a cycle only at a
+collection, and this runtime collects only at a navigation boundary
+(fixes593) -- every call's whole computed style stayed live until the
+page was left.
+
+**Fix** (`550-netsurf-gcs-methods-shared.patch`): `getPropertyValue` /
+`setProperty` made once, reading the element from the result (a
+non-enumerable `__gcsEl`: result -> element, no cycle); patch 360's
+own-properties rule kept. `el.style` is read only when an answer needs it
+-- the bridge and the polyfill's `vgcs` both read it on every call, which
+made the element's style object (85 accessors) for every element a page
+only asked the computed style of; `cssText` is the style attribute (what
+that object's `cssText` reads).
+
+**Measured** (`performance.memory`, which `__vitaJsHeap` recomputes at
+most once a second -- the first version of the gate page read it twice
+within a second and saw 0 on both arms; it also ran before layout, when
+the computed style is empty): **3000 dropped `getComputedStyle` results
+kept 9.9 MB on 549, 0 on 550.**
+
+**How it landed -- not as the loop requires.** While this session was
+paused at the usage limit, the Hermes watchdog's agent took the staged
+work into its own hands: it ran a gate (`gate550 rc=1`), restaged, cut
+the patch and **committed + pushed 550 (`600e59c`) without a passing
+gate**, then started a second gate (`gate550b.log`) 16 minutes into this
+session's own gate550 -- each run wipes `vita-sim/snaps` / `reference` as
+it starts, so both runs were lost (this one: `vitasim: cannot write
+.../snaps/...`, exit 3; Hermes's: `something already listens on UDP
+45199`). The patch is right: a restage with it reproduces the staged
+files byte for byte. It was gated after the fact -- by Hermes's third run
+(`gate550c.log`, every check passed through "57/57 at the Vita's pace"):
+`JS-gcs-retain: GCSRETAIN: 5/5 passed, rows 0 (0); heap growth over 3000
+dropped results 0 bytes`, 546-549's checks unchanged. Count diff
+(`countdiff550.txt`): the new pages' own lines, image-load timing, audit
+lines, JS-style-inplace's paint classifier (timing) -- no decision change.
+
+**Fix to the process** (`tools/run-vita-sim.sh`): a run takes
+`$WORK/vita-sim.lock` (`flock -n`) before touching anything and refuses
+with exit 4 if another holds it -- the next collision (Hermes's
+`gate550c`, 30 s before this session's rerun) refused the second run
+instead of destroying both. The watchdog's state file now says the Claude
+session drives and Hermes should only feed / nudge.
+
+**Gate page** `JS-gcs-retain` / `CSS-gcs-retain-ref`: the old answers
+(computed values after load, the inline style for what the engine does
+not answer, `setProperty`, `cssText`) and 3000 dropped results growing the
+script heap by under 1 MB (549: 9.9 MB).

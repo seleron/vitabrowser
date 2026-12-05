@@ -41,6 +41,16 @@ WORK="${WORK:-$HOME/vitabrowser-work}"
 NS="$WORK/applytest/upstream/netsurf"
 P="$WORK/applytest/prefix"
 OUT="${OUT:-$WORK/vita-sim}"
+# One run at a time: a run wipes $OUT's snaps / reference / run dirs as it
+# starts, and two at once destroy each other (2026-12-05: a second gate
+# started 16 minutes into another wiped its snapshots; the second then
+# failed on the first's netlog port). The lock is held until this shell
+# exits.
+exec 9>"$WORK/vita-sim.lock"
+if ! flock -n 9; then
+	echo "FAILED: another tools/run-vita-sim.sh holds $WORK/vita-sim.lock -- wait for it" >&2
+	exit 4
+fi
 PAGES="${PAGES:-18}"
 
 [ -f "$NS/frontends/vita/main.c" ] || { echo "no $NS/frontends/vita -- run tools/build-patched.sh"; exit 2; }
