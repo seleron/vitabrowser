@@ -218,8 +218,33 @@ def sprof_buckets(d, binary):
     c = collections.Counter(bucket(s[2]) for s in samples)
     leaves = collections.Counter(
         s[2][2] if len(s[2]) > 2 else "?" for s in samples)
-    return {"samples": len(samples), "buckets": dict(c),
-            "top": leaves.most_common(15)}
+    r = {"samples": len(samples), "buckets": dict(c),
+         "top": leaves.most_common(15)}
+    # The load window: the main thread's samples before the settle's idle
+    # gap. A profile waits --settle ms, then evaluates text.js (the page's
+    # innerText) and quits; those samples -- the polyfill's innerText
+    # walk, regexps, getComputedStyle, JS_FreeRuntime -- are the probe and
+    # the teardown, not the load (on wpblog they were all of its "22-29%
+    # regexp"; Track C, 2026-12-05). Split at the largest gap between
+    # consecutive main-thread samples, when it is at least 1 s.
+    if samples:
+        main = collections.Counter(s[1] for s in samples).most_common(1)[0][0]
+        mt = [s for s in samples if s[1] == main]
+        ts = [s[0] for s in mt]
+        gaps = [(b - a, i) for i, (a, b) in enumerate(zip(ts, ts[1:]))]
+        if gaps and max(gaps)[0] >= 1000000:
+            g, i = max(gaps)
+            win = mt[:i + 1]
+            r["window"] = {
+                "samples": len(win), "after": len(mt) - len(win),
+                "until_s": (ts[i] - ts[0]) / 1e6, "gap_s": g / 1e6,
+                "buckets": dict(collections.Counter(bucket(s[2]) for s in win))}
+            inc = collections.Counter()
+            for s in win:
+                for f in set(s[2][2:]):
+                    inc[f] += 1
+            r["window"]["inclusive"] = inc.most_common(25)
+    return r
 
 
 def main():
@@ -318,6 +343,28 @@ def main():
             md.append("| %s | %s |" % (ph, " | ".join(row)))
         md.append("| (samples) | %s |" % " | ".join(
             str(r["cpu"]["samples"]) if r.get("cpu") else "-" for r in loads))
+        if any(r.get("cpu") and r["cpu"].get("window") for r in loads):
+            md += ["", "## Load window: the main thread before the settle's "
+                   "idle gap (the text probe and teardown left out)", "",
+                   "| phase | " + " | ".join("L%d" % (i + 1)
+                                            for i in range(len(loads))) + " |",
+                   "|---|" + "---|" * len(loads)]
+            def win(r):
+                return r.get("cpu") and r["cpu"].get("window")
+            for ph in phases:
+                md.append("| %s | %s |" % (ph, " | ".join(
+                    "%.1f" % (100.0 * win(r)["buckets"].get(ph, 0) /
+                              max(1, win(r)["samples"])) if win(r) else "-"
+                    for r in loads)))
+            md.append("| (samples) | %s |" % " | ".join(
+                "%d (to %.1f s; %d after a %.1f s gap)" % (
+                    win(r)["samples"], win(r)["until_s"], win(r)["after"],
+                    win(r)["gap_s"]) if win(r) else "-" for r in loads))
+            w1 = next(win(r) for r in loads if win(r))
+            md += ["", "Top inclusive functions in the load window (first "
+                   "load with one; samples, percent):", ""]
+            md += ["- %s: %d (%.1f%%)" % (f, n, 100.0 * n / max(1, w1["samples"]))
+                   for f, n in w1["inclusive"]]
         if loads and loads[0].get("cpu"):
             md += ["", "Top leaf functions (L1):", ""]
             md += ["- %s: %d" % (f, c) for f, c in loads[0]["cpu"]["top"]]
