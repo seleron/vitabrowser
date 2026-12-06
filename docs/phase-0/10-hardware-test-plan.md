@@ -24144,3 +24144,30 @@ calls were unused functions under the gate's `-Werror` (the harness build
 does not use it) -- removed, harness re-run (0 mismatches),
 `gate555b.log` **exit 0**. Count diff vs 556's reference: 10 pages, image
 timing lines only.
+
+## Census 541 / 554 / 556 / 555 (2026-12-06)
+
+`score/c21-555` (four arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 9.0 / 9.0 / 8.3 / 9.0 -- flat.
+Heap peaks over the 21 sites 1423 / 1226 / 1229 / 1240 MiB (the sum moves
+~2% run to run; 555's rewrite-time savings are transient heap, not peak).
+
+**CSS rewrite ms a load** and **geometry-flush ms a load** (JSGEOM gateus):
+
+| site | rewrite 541 / 554 / 556 / 555 | geometry 541 / 554 / 556 / 555 |
+|---|---|---|
+| guardian | 309 / 75 / 76 / **63** | 92 / 140 / 93 / 83 |
+| youtube | 231 / 66 / 61 / **50** | 5 / 1 / 1 / 1 |
+| github | 217 / 71 / 72 / **57** | 0 |
+| rte | 113 / 38 / 40 / **32** | 0 |
+| stackoverflow | 101 / 34 / 35 / **26** | 160 / 123 / 121 / 128 |
+| wikipedia | 21 / 8 / 8 / 6 | 330 / 338 / **269** / 254 |
+| **all 21 sites** | 1228 / 386 / 387 / **317** | 838 / 834 / **737** / 678 |
+
+- **555: rewriting -70 ms a load** over the 21 sites (386 -> 317, -18%);
+  since 541 1228 -> 317 (-74%).
+- **556: wikipedia's geometry flush 338 -> 269 ms** (-69, as measured at
+  integration); all sites 834 -> 737. 555's 678 is the 556 code plus less
+  rewriting -- geometry flushes carry the sheet work they force.
+- Arms are cumulative in build order: 554 = 554; 556 = 554 + 556;
+  555 = 554 + 556 + 555.
