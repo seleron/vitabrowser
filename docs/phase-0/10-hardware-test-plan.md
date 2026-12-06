@@ -24767,3 +24767,24 @@ asserted or failed to load.** BATCHCAUSE 9.3 / 7.7 / 6.7.
   RAM unit on them is a candidate.
 - Box + cascade 6986 / 6570 / 6680, JS run 1357 / 1205 / 1296 ms over the
   21 sites (569's increase is the newly loading modules).
+
+## RAM after 569 -- unit 570 null result (cycle GC at a quiescent point) (2026-12-06)
+
+**Where claude's 112 MiB goes** (mprof on the 569 arm, peak by first
+non-allocator frame, 134 MiB recorded): QuickJS 81 MiB (60%) -- arrays
+built through JS_DefinePropertyValue 19, calloc'd engine blocks 8.6,
+strings 8.1, objects 5.2, shapes 3.1, closures 2.8; **wasm3 ~13 MiB**
+(NewCodePage 6.7 + m3_Realloc 6.2 -- the login page's hCaptcha module);
+libcss style arena 8.0; font faces 5.9; llcache sources 5.8; custom-
+property envs 4.5. The growth since 568 is the page's own module code.
+
+**Unit 570 (not landed): cycle collection at a quiescent point.**
+QuickJS's automatic GC has been off since fixes593 (a suspected
+collector double-free; never found), so cyclic garbage lives until
+navigation. A diagnostic build (`arms/diag-gc`, source restored) ran
+JS_RunGC from the timer pump, after timers and microtasks, whenever the
+JS heap had grown 16 MiB: claude 19.2 -> 18.6 MiB of JS heap, github
+41.0 -> 39.4, guardian 54.8 -> 47.2 once and ~0 three times; sim heap
+peaks unchanged (claude 113 / 115, github 106 / 103, guardian 146 / 145).
+Cyclic garbage is not where these pages' RAM is -- **null; the
+collector stays off** (no reason to take the fixes593 risk for ~3-5%).
