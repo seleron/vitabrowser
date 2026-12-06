@@ -1,0 +1,361 @@
+# netsurf: selector answers memoised on libdom's tree generation (patch 568)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 567)
+#
+# Load time. The native selector engine's answer is a pure function of
+# (root, selector, kind, strict flag) and the document tree with its
+# attributes. libdom's tree generation (patch 324) moves on every attach /
+# detach / replace and every attribute set / change / removal
+# (__dom_dispatch_attr_modified_event, unconditional), so while it is
+# equal the answer stands. The unit 567 spec's probe: stackoverflow
+# repeats a selector on an unchanged tree in 40-53% of its calls, rte 26%.
+#
+# document.querySelector / querySelectorAll and the element-rooted
+# variants go through a ring of 8 entries (root and answer held by
+# reference, so neither address can be reused under an entry); stale
+# generations are dropped at each miss; a context's entries are dropped
+# before its JS_FreeContext (js_destroyheap, js_destroycontext). A list
+# answer is stored as a private copy and every hit returns a fresh copy
+# (a caller may edit the array it was handed -- the first build stored
+# the caller's own array and row 8 of the gate page caught it); element
+# wrappers are cached per node, so identity is as before. "LIFE selmemo"
+# counts hits at each context teardown.
+#
+# Gate page JS-selector-engine: 9/9 on 567 and 568; repeat/fresh 0.97-1.00
+# -> 0.00 (rows 6-8: every kind of tree change between calls, two roots
+# interleaved, fresh arrays). rte: 1414 of 3506 selector calls from the
+# memo. ASan: the page, stackoverflow, rte, wikipedia -- clean. Scorecard
+# A/B (568 fresh Chromium reference, 567 against the same): 84.1 -> 84.3,
+# no site lower (guardian 81.5 both).
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -9187,7 +9187,137 @@
+  * Descendant combinators still resolve against the full ancestor chain, above
+  * `el` as well -- container.querySelector('div p') matching a <p> whose <div>
+  * ancestor is outside the container is correct per spec, not a leak. */
+-static JSValue qjs_el_qsa_data(JSContext *ctx,
++/* VitaBrowser unit 568: the native selector engine's answers memoised.
++ * An answer is a pure function of (root, selector, kind, strict flag) and
++ * the document tree with its attributes -- libdom's tree generation
++ * (patch 324) moves on every attach / detach / replace and every
++ * attribute set / change / removal (__dom_dispatch_attr_modified_event,
++ * unconditional), so while it is equal the answer stands. stackoverflow
++ * repeats a selector on an unchanged tree in 40-53% of its calls, rte 26%
++ * (unit 567 spec, sel-probe). A ring of 8: the root and the answer are
++ * held (refs), so neither address can be reused under an entry; stale
++ * generations are dropped at each miss; a context's entries go before its
++ * JS_FreeContext (qjs_selmemo_drop_ctx). A list hit returns a FRESH array
++ * (a caller editing one answer must not reach the next); wrappers are
++ * cached per node (qjs_wrap_lookup), so identity is as before. */
++#define QJS_SELMEMO_N 8
++#define QJS_SELMEMO_MAXLEN 1024
++struct qjs_selmemo {
++	int used;
++	JSContext *ctx;
++	dom_node *root;		/* ref held */
++	int kind;		/* 0 doc qsa, 1 doc qs, 2 el qsa, 3 el qs */
++	int strict;
++	unsigned long gen;
++	char sel[256];
++	JSValue val;		/* ref held */
++};
++static struct qjs_selmemo qjs_selmemo_ring[QJS_SELMEMO_N];
++static unsigned int qjs_selmemo_next;
++static unsigned long qjs_selmemo_hits, qjs_selmemo_calls;
++extern unsigned long dom_tree_generation(void);
++
++static void qjs_selmemo_drop(struct qjs_selmemo *m)
++{
++	if (!m->used)
++		return;
++	JS_FreeValue(m->ctx, m->val);
++	macsurf_dom_node_unref(m->root);
++	m->used = 0;
++}
++
++static void qjs_selmemo_drop_ctx(JSContext *ctx)
++{
++	int i;
++	for (i = 0; i < QJS_SELMEMO_N; i++)
++		if (qjs_selmemo_ring[i].used && qjs_selmemo_ring[i].ctx == ctx)
++			qjs_selmemo_drop(&qjs_selmemo_ring[i]);
++}
++
++static int qjs_selmemo_strict(JSContext *ctx, int argc, JSValueConst *argv)
++{
++	return (argc > 1 && JS_ToBool(ctx, argv[1]) > 0) ? 1 : 0;
++}
++
++/* a new array holding src's elements (a list answer is never shared) */
++static JSValue qjs_selmemo_copy(JSContext *ctx, JSValueConst src)
++{
++	JSValue arr = JS_NewArray(ctx);
++	JSValue lv = JS_GetPropertyStr(ctx, src, "length");
++	uint32_t n = 0, k;
++	JS_ToUint32(ctx, &n, lv);
++	JS_FreeValue(ctx, lv);
++	for (k = 0; k < n; k++)
++		JS_SetPropertyUint32(ctx, arr, k,
++			JS_GetPropertyUint32(ctx, src, k));
++	return arr;
++}
++
++/* 1 and *out on a hit */
++static int qjs_selmemo_get(JSContext *ctx, dom_node *root, int kind,
++		int strict, const char *sel, JSValue *out)
++{
++	unsigned long gen = dom_tree_generation();
++	int i;
++
++	qjs_selmemo_calls++;
++	if (root == NULL || strlen(sel) >= sizeof qjs_selmemo_ring[0].sel)
++		return 0;
++	for (i = 0; i < QJS_SELMEMO_N; i++) {
++		struct qjs_selmemo *m = &qjs_selmemo_ring[i];
++		if (!m->used || m->gen != gen || m->ctx != ctx ||
++		    m->root != root || m->kind != kind ||
++		    m->strict != strict || strcmp(m->sel, sel) != 0)
++			continue;
++		if (kind == 0 || kind == 2) {
++			*out = qjs_selmemo_copy(ctx, m->val);
++		} else {
++			*out = JS_DupValue(ctx, m->val);
++		}
++		qjs_selmemo_hits++;
++		return 1;
++	}
++	return 0;
++}
++
++static void qjs_selmemo_put(JSContext *ctx, dom_node *root, int kind,
++		int strict, const char *sel, JSValueConst val)
++{
++	unsigned long gen = dom_tree_generation();
++	struct qjs_selmemo *m;
++	int i;
++
++	if (root == NULL || strlen(sel) >= sizeof qjs_selmemo_ring[0].sel ||
++	    JS_IsUndefined(val) || JS_IsException(val))
++		return;
++	if (kind == 0 || kind == 2) {
++		JSValue lv = JS_GetPropertyStr(ctx, val, "length");
++		uint32_t n = 0;
++		JS_ToUint32(ctx, &n, lv);
++		JS_FreeValue(ctx, lv);
++		if (n > QJS_SELMEMO_MAXLEN)
++			return;
++	}
++	for (i = 0; i < QJS_SELMEMO_N; i++)	/* stale generations first */
++		if (qjs_selmemo_ring[i].used && qjs_selmemo_ring[i].gen != gen)
++			qjs_selmemo_drop(&qjs_selmemo_ring[i]);
++	m = &qjs_selmemo_ring[qjs_selmemo_next++ % QJS_SELMEMO_N];
++	qjs_selmemo_drop(m);
++	m->ctx = ctx;
++	macsurf_dom_node_ref(root);
++	m->root = root;
++	m->kind = kind;
++	m->strict = strict;
++	m->gen = gen;
++	strcpy(m->sel, sel);
++	/* a list is stored as a private copy: the caller owns the array it
++	 * was handed and may edit it (JS-selector-engine row 8) */
++	m->val = (kind == 0 || kind == 2) ? qjs_selmemo_copy(ctx, val) :
++		JS_DupValue(ctx, val);
++	m->used = 1;
++}
++
++static JSValue qjs_el_qsa_data_compute(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+ {
+@@ -9238,13 +9368,43 @@
+ 	return arr;
+ }
+ 
++/* unit 568: qjs_el_qsa_data through the selector memo */
++static JSValue qjs_el_qsa_data(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv,
++		int magic, JSValueConst *func_data)
++{
++	const char *sel;
++	dom_node *root;
++	int strict;
++	JSValue r;
++
++	if (argc < 1)
++		return qjs_el_qsa_data_compute(ctx, this_val, argc, argv, magic, func_data);
++	root = (dom_node *)qjs_get_node(this_val);
++	sel = JS_ToCString(ctx, argv[0]);
++	if (sel == NULL || root == NULL) {
++		if (sel != NULL)
++			JS_FreeCString(ctx, sel);
++		return qjs_el_qsa_data_compute(ctx, this_val, argc, argv, magic, func_data);
++	}
++	strict = qjs_selmemo_strict(ctx, argc, argv);
++	if (qjs_selmemo_get(ctx, root, 2, strict, sel, &r)) {
++		JS_FreeCString(ctx, sel);
++		return r;
++	}
++	r = qjs_el_qsa_data_compute(ctx, this_val, argc, argv, magic, func_data);
++	qjs_selmemo_put(ctx, root, 2, strict, sel, r);
++	JS_FreeCString(ctx, sel);
++	return r;
++}
++
+ /* ---- element.querySelector (scoped) ---- */
+ /* VitaBrowser patch 567: the first match only. This used to run the whole
+  * querySelectorAll -- every match in the subtree wrapped into an array --
+  * and take [0]. qjs_find_first_by_sel_list walks in the same document
+  * order (pre-order, children in order) and stops at the first match, so
+  * the answer is the old [0]. */
+-static JSValue qjs_el_qs_data(JSContext *ctx,
++static JSValue qjs_el_qs_data_compute(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+ {
+@@ -9291,6 +9451,36 @@
+ 	return result;
+ }
+ 
++/* unit 568: qjs_el_qs_data through the selector memo */
++static JSValue qjs_el_qs_data(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv,
++		int magic, JSValueConst *func_data)
++{
++	const char *sel;
++	dom_node *root;
++	int strict;
++	JSValue r;
++
++	if (argc < 1)
++		return qjs_el_qs_data_compute(ctx, this_val, argc, argv, magic, func_data);
++	root = (dom_node *)qjs_get_node(this_val);
++	sel = JS_ToCString(ctx, argv[0]);
++	if (sel == NULL || root == NULL) {
++		if (sel != NULL)
++			JS_FreeCString(ctx, sel);
++		return qjs_el_qs_data_compute(ctx, this_val, argc, argv, magic, func_data);
++	}
++	strict = qjs_selmemo_strict(ctx, argc, argv);
++	if (qjs_selmemo_get(ctx, root, 3, strict, sel, &r)) {
++		JS_FreeCString(ctx, sel);
++		return r;
++	}
++	r = qjs_el_qs_data_compute(ctx, this_val, argc, argv, magic, func_data);
++	qjs_selmemo_put(ctx, root, 3, strict, sel, r);
++	JS_FreeCString(ctx, sel);
++	return r;
++}
++
+ /* Install JS-side helpers on element object (classList, style proxy, misc) */
+ /* ------------------------------------------------------------------
+  * fixes1071 - COMPILE THE WRAPPER HELPERS ONCE, NOT PER ELEMENT.
+@@ -14298,7 +14488,7 @@
+ 	return NULL;
+ }
+ 
+-static JSValue qjs_querySelectorAll(JSContext *ctx, JSValueConst this_val,
++static JSValue qjs_querySelectorAll_compute(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv)
+ {
+ 	const char *sel;
+@@ -14362,6 +14552,35 @@
+ 	return arr;
+ }
+ 
++/* unit 568: qjs_querySelectorAll through the selector memo */
++static JSValue qjs_querySelectorAll(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	const char *sel;
++	dom_node *root;
++	int strict;
++	JSValue r;
++
++	if (argc < 1)
++		return qjs_querySelectorAll_compute(ctx, this_val, argc, argv);
++	root = (dom_node *)qjs_document_for_ctx(ctx);
++	sel = JS_ToCString(ctx, argv[0]);
++	if (sel == NULL || root == NULL) {
++		if (sel != NULL)
++			JS_FreeCString(ctx, sel);
++		return qjs_querySelectorAll_compute(ctx, this_val, argc, argv);
++	}
++	strict = qjs_selmemo_strict(ctx, argc, argv);
++	if (qjs_selmemo_get(ctx, root, 0, strict, sel, &r)) {
++		JS_FreeCString(ctx, sel);
++		return r;
++	}
++	r = qjs_querySelectorAll_compute(ctx, this_val, argc, argv);
++	qjs_selmemo_put(ctx, root, 0, strict, sel, r);
++	JS_FreeCString(ctx, sel);
++	return r;
++}
++
+ /* fixes691 (#210): first-match-only walker. Pre-order DFS that returns the
+  * FIRST matching element (with one ref held for the caller to hand to
+  * qjs_wrap_element, which takes ownership) instead of collecting+wrapping the
+@@ -14411,7 +14630,7 @@
+ }
+ 
+ /* ---- document.querySelector ---- */
+-static JSValue qjs_querySelector(JSContext *ctx, JSValueConst this_val,
++static JSValue qjs_querySelector_compute(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv)
+ {
+ 	const char *sel;
+@@ -14492,6 +14711,35 @@
+ 	}
+ }
+ 
++/* unit 568: qjs_querySelector through the selector memo */
++static JSValue qjs_querySelector(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	const char *sel;
++	dom_node *root;
++	int strict;
++	JSValue r;
++
++	if (argc < 1)
++		return qjs_querySelector_compute(ctx, this_val, argc, argv);
++	root = (dom_node *)qjs_document_for_ctx(ctx);
++	sel = JS_ToCString(ctx, argv[0]);
++	if (sel == NULL || root == NULL) {
++		if (sel != NULL)
++			JS_FreeCString(ctx, sel);
++		return qjs_querySelector_compute(ctx, this_val, argc, argv);
++	}
++	strict = qjs_selmemo_strict(ctx, argc, argv);
++	if (qjs_selmemo_get(ctx, root, 1, strict, sel, &r)) {
++		JS_FreeCString(ctx, sel);
++		return r;
++	}
++	r = qjs_querySelector_compute(ctx, this_val, argc, argv);
++	qjs_selmemo_put(ctx, root, 1, strict, sel, r);
++	JS_FreeCString(ctx, sel);
++	return r;
++}
++
+ /* ======================================================================
+  * VitaBrowser patch 306 -- item 7, stage 2 (doc 19): queries on the
+  * parsed-frame document handle (the handle itself is patch 304's,
+@@ -23727,6 +23975,7 @@
+ 	}
+ 	if (heap->ctx != NULL) {
+ 		qjs_owner_unregister(heap->ctx);
++		qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
+ 		JS_FreeContext(heap->ctx);
+ 		/* fixes888 (#304) - same rule as js_newthread: a freed context
+ 		 * pointer must never stay visible on g_heap_list. This heap is not
+@@ -23851,6 +24100,10 @@
+ 			if (dropped > 0) {
+ 				macsurf_debug_log_writef("LIFE QJS JOBDROP n=%d", dropped);
+ 			}
++			qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++			macsurf_debug_log_writef("LIFE selmemo: %lu of %lu "
++				"selector calls answered from the memo",
++				qjs_selmemo_hits, qjs_selmemo_calls);
+ 			JS_FreeContext(heap->ctx);
+ 			/* fixes888 (#304) - do NOT leave a freed pointer visible.
+ 			 *

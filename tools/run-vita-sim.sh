@@ -2259,6 +2259,12 @@ seseg=$(awk '/ page [0-9]+\/[0-9]+ JS-selector-engine: navigate/ {on=1; next} on
 ser=$(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] \(SELENG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-selector-engine: ${ser:-no result} (SELENG: 9/9 passed); $(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] SELENG ratio \(.*\)/\1/p' | head -1)"
 [ "$ser" = "SELENG: 9/9 passed" ] || fail "selector engine answers in order, exact"
+# Unit 568: answers memoised on libdom's tree generation (rows 6-8 change
+# the tree between calls and check fresh arrays); a repeated query on an
+# unchanged tree is a memo hit: repeat/fresh under 0.5 (567: 0.97-0.99).
+serr=$(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] SELENG ratio .* repeat\/fresh \([0-9.]*\) .*/\1/p' | head -1)
+echo "  JS-selector-engine (568 memo): repeat/fresh ${serr:-?} (under 0.5)"
+[ -n "$serr" ] && awk -v r="$serr" 'BEGIN { exit !(r < 0.5) }' || fail "repeated selector queries answered from the memo"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

@@ -24656,3 +24656,35 @@ sites: box + cascade 7339 / 6590 / 6463 ms a load (wall span); JS run
   84 is a partial first load (as on 564's run in the 564 census); the
   full loads are flat. wikipedia 73, stackoverflow 116-121, rte 88 --
   flat.
+
+## Unit 568 (2026-12-06): load time -- selector answers memoised on libdom's tree generation
+
+**Why.** The 567 spec's follow-up: the native selector engine's answer is
+a pure function of (root, selector, kind, strict flag) and the tree with
+its attributes, and libdom's tree generation (patch 324) moves on every
+attach / detach / replace and every attribute change; stackoverflow
+repeats a selector on an unchanged tree in 40-53% of its calls, rte 26%.
+
+**Change** (`568-netsurf-selector-memo.patch`, macsurf_qjs.c; written here,
+single agent): document / element querySelector(All) through a ring of 8
+(root and answer referenced; stale generations dropped at each miss; a
+context's entries dropped before JS_FreeContext). Lists are stored as a
+private copy and every hit returns a fresh array. **The first build
+stored the caller's own array** -- a page editing its answer changed the
+next one; JS-selector-engine row 8 caught it before any gate.
+
+**Verified.** JS-selector-engine 9/9 (567 and 568), repeat/fresh 0.97-1.00
+-> 0.00; rte 1414 of 3506 selector calls from the memo. ASan: the page,
+stackoverflow, rte, wikipedia -- clean. **Scorecard A/B** (348 rule;
+568 with a fresh Chromium reference `score/sc568`, 567 against the same
+`score/sc567`): 84.1 -> 84.3, every site loaded both, none lower beyond
+stackoverflow -0.1; guardian 81.5 both; google +2.1, hackernews +0.9.
+
+**Gate.** gate568 **red**: JS-attr-seed's timing check (50 absent-
+attribute over 50 absent-class queries, under 2) read 2.00 -- both paths
+were now memo hits (567: 1.80 / 2.50 ms; 568: 0.20 / 0.10 ms), a ratio of
+two near-zero times. The page now writes an attribute on a spare element
+before each call (each call a real one): 567 0.72, 568 0.73 -- the check
+keeps its meaning (a missing seed reads ~10-40). gate568b **exit 0**;
+count diff: JS-attr-seed's 300 extra "change before the first box build"
+lines (the spare writes), timing pages.
