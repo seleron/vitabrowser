@@ -24640,3 +24640,19 @@ count diff: timing pages only.
 generation (40-53% of stackoverflow's calls repeat a selector on an
 unchanged tree; ~50 ms a load estimated); a refcount-free walk;
 one-pass descendant matching.
+
+## Census 541 / 565 / 567 (2026-12-06)
+
+`score/c21-567` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 9.0 / 8.0 / 6.3. Over the 21
+sites: box + cascade 7339 / 6590 / 6463 ms a load (wall span); JS run
+1363 / 1300 / 1204 ms; heap peak sum 1400 / 1237 / 1250 MiB; "done" sum
+36.0 / 35.3 / 36.6 s (wall clock, WSL-noisy).
+
+- **567:** JS run -96 ms over the 21 sites (stackoverflow 222 -> 216,
+  rte 398 -> 396; the selector engine's share moves the CPU-sample
+  window more than these wall spans).
+- **guardian heap:** 565 135 / 145 / 146, 567 84 / 135 / 136 MiB -- the
+  84 is a partial first load (as on 564's run in the 564 census); the
+  full loads are flat. wikipedia 73, stackoverflow 116-121, rte 88 --
+  flat.
