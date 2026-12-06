@@ -24583,3 +24583,25 @@ first guardian load was partial: box + cascade 1100, heap 84.)
 
 wikipedia layout 65 -> 75 ms (61/67/65 vs 79/79/68): the viewBox-only
 SVG images now sized to their containers are laid out -- expected, small.
+
+## Lever ranking after 565 + unit 566 null result (2026-12-06)
+
+**Where load time goes now** (`profile.py --sprof` on the 565 arm,
+guardian / wikipedia / bbc / rte / stackoverflow / github, 2 loads each,
+load window = main thread before the settle's idle gap): JS 22-78%
+(bbc 77%, stackoverflow 65%, guardian 51-56%, wikipedia 22%), malloc
+10-23% on every site, style selection 2-17% (wikipedia 15-17%, github
+12-13%), DOM up to 18% (wikipedia). Two leads ruled out: wikipedia's
+regex time (`lre_exec`, the largest leaf over the whole run) is AFTER the
+load window (1 of 301 load-window samples); bbc's timer time (511 fires,
+913 ms) is the page's own sliced work, not a polling loop.
+
+**Unit 566 (not landed): a larger QuickJS small-block pool.** Patch 530's
+pool reuses ~90% of blocks but misses 0.4-1.3 M a load with every class
+at its 1024-block cap. A sim build with QJS_POOL_CAP 8192 (`arms/
+566cap8k`, profiled 2 loads each): misses only -12% bbc (821k -> 720k),
+-16% stackoverflow (1.26 M -> 1.06 M); load-window malloc share unchanged
+within noise (bbc 12.8/10.0 -> 11.7/11.2, stackoverflow 11.2/12.9 ->
+10.9/13.0); heap peak +3.6 MiB bbc, +2.7 stackoverflow. The misses are
+the live JS heap growing, not the cap -- **null, nothing committed**
+(applytest back at 1024).
