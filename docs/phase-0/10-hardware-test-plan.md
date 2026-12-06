@@ -24605,3 +24605,38 @@ within noise (bbc 12.8/10.0 -> 11.7/11.2, stackoverflow 11.2/12.9 ->
 10.9/13.0); heap peak +3.6 MiB bbc, +2.7 stackoverflow. The misses are
 the live JS heap growing, not the cap -- **null, nothing committed**
 (applytest back at 1024).
+
+## Unit 567 (2026-12-06): load time + correctness -- the native selector engine
+
+**Why.** The lever ranking after 565: the C selector engine (the
+polyfill's querySelector / querySelectorAll for plain selectors and
+jsQuery's seeds) was 10.4% of wikipedia's load window, 7.4%
+stackoverflow's, 5.9% rte's. Read-only sub-agent spec
+(`~/vitabrowser-work/unit567-spec/SPEC.md`, with a sel-probe census of
+which selectors each site sends): per element, alternative and compound
+it re-read node type and tag, built two dom_strings per id / class /
+attribute read; each call cleared a 56 KB struct.
+
+**Change** (`567-netsurf-native-selector-engine.patch`: macsurf_qjs.c,
+vita_polyfill.js / .inc): attribute names interned once per query and
+values compared in place; per-element facts read once per query and
+shared by all alternatives; compounds cleared as used; element
+querySelector stops at the first match. **Correctness:** the 565 engine
+answered four shapes wrongly -- combinators without spaces (`div>p`:
+every div), 5+ compounds, 5+ classes, long tag / id / class names
+(youtube's 42-character custom tags found nothing); called with a second
+argument true (the polyfill) the natives now return undefined for such
+a selector and jsQuery answers it exactly.
+
+**Gate page** `JS-selector-engine` (nine rows; every answer of the
+public method and the raw native compared in order with the polyfill's
+matcher over every element): 565 8/9, 567 9/9; ratios class/tag 3.32 ->
+1.71, list8/tag 4.79 -> 2.09, desc/tag 3.18 -> 1.57. The `.inc` equals
+gen-vita-polyfill.py's output. ASan: the page, wikipedia, stackoverflow,
+rte -- clean. `gate567.log` **exit 0** (JS-attr-seed 8/8 still);
+count diff: timing pages only.
+
+**Next (spec follow-ups):** a result memo keyed on libdom's tree
+generation (40-53% of stackoverflow's calls repeat a selector on an
+unchanged tree; ~50 ms a load estimated); a refcount-free walk;
+one-pass descendant matching.

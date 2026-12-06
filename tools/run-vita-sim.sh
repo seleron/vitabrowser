@@ -405,6 +405,7 @@ CSS-cpvar-memo-ref file:///app0:/testpages/CSS-cpvar-memo-ref.html
 JS-data-url-mime file:///app0:/testpages/JS-data-url-mime.html
 JS-svg-img file:///app0:/testpages/JS-svg-img.html
 JS-svg-vb file:///app0:/testpages/JS-svg-vb.html
+JS-selector-engine file:///app0:/testpages/JS-selector-engine.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2247,6 +2248,17 @@ vbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-svg-vb: navigate/ {on=1; next} on && / pag
 vbr=$(printf '%s\n' "$vbseg" | sed -n 's/.*\[js\] \(SVGVB: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-svg-vb: ${vbr:-no result} (SVGVB: 11/11 passed)"
 [ "$vbr" = "SVGVB: 11/11 passed" ] || fail "viewBox-only SVG images fill their container"
+# Unit 567: the native selector engine -- interned attribute names,
+# per-element facts read once per query, compounds cleared as used,
+# querySelector stops at the first match; and the shapes it could only
+# approximate (combinators without spaces, 5+ compounds or classes, long
+# names) are left to jsQuery (565: a 37-character custom tag found
+# nothing). Every answer is checked in order against the polyfill's
+# matcher over every element. The page logs its result (565: 8/9).
+seseg=$(awk '/ page [0-9]+\/[0-9]+ JS-selector-engine: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ser=$(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] \(SELENG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-selector-engine: ${ser:-no result} (SELENG: 9/9 passed); $(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] SELENG ratio \(.*\)/\1/p' | head -1)"
+[ "$ser" = "SELENG: 9/9 passed" ] || fail "selector engine answers in order, exact"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
