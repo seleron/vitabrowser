@@ -24834,3 +24834,32 @@ measurable time); heaps guardian 136-145 / 145-153 (its spread), youtube
 133-135 / 133-134, github 105-106 / 106, claude 113 / 113-114.
 (541's heap sum includes a guardian load at 214 MiB -- an outlier of
 that arm.)
+
+## youtube's grey search box -- the real cause: 2-bit fill alpha (2026-12-06)
+
+**Correction to unit 571's entry.** The `ytSearchbox*` elements probed
+there (token `--t7f4f2c6d54836ce0`, transparent) are the **hidden** header
+search box (`.mobile-topbar-header:not([data-mode=searching]) >
+yt-searchbox { display: none }`; every one of them 0 x 0). 571 stands on
+its own (gate page, CSS-spec order); it was not youtube's cause.
+
+**The visible box** is `div.search-bar-entry-point-button` (818 x 40 at
+71,179), and it computes the right background: `rgba(0, 0, 0, 0.05)`
+(Chromium paints #f2f2f2). We paint **#bfbfbf**. A swatch page, black at
+each alpha over white:
+
+| CSS alpha | 0.02 | 0.05 | 0.10 | 0.15 | 0.20 | 0.25 | 0.30 | 0.50 | 0.75 | 1 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| painted | 255 | 191 | 191 | 191 | 191 | 191 | 191 | 127 | 64 | 0 |
+| exact | 250 | 242 | 230 | 217 | 204 | 191 | 178 | 128 | 64 | 0 |
+
+`vita_geom_opacity_bucket` (frontends/vita/plot_geom.c) maps every
+alpha to five buckets -- under 5% skipped, under 35% 25%, under 60% 50%,
+under 85% 75%, else solid -- MacSurf's QuickDraw stipples (fixes49);
+plot.c draws the bucket's alpha "so the Vita render is a function of the
+verified stream" (`RECT ... OPAQUE n`). The GXM blends real alpha. Every
+faint tint on a modern page (5-20% overlays, dividers, hover / chip
+backgrounds) paints as a solid 25% grey: youtube's search box and round
+buttons, likely much more. **Changing it changes the plot-stream
+contract** (the OPAQUE token, replay.c, gate checks reading it) -- an
+owner decision, asked 2026-12-06.
