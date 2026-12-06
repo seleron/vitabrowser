@@ -1,0 +1,138 @@
+# netsurf: :visited answered once per selection; SELSTAT census line (patch 558)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 557); needs
+# 558-libcss-revert-lazy-census.patch (css_select_census).
+#
+# Load time. libcss asks node_is_visited for every element at state
+# setup, again for every ':visited' detail it tests, and hints.c once more
+# for an <a>: each an nsurl_join and a urldb lookup (wikipedia: ~5 a link,
+# 9% of its style selection). The answer for the element being selected
+# is memoised for one css_select_style call (nscss_get_style sets and
+# clears the subject): no script runs, the base URL and history do not
+# change within it. Another node (an ancestor in "a:visited span") is
+# computed as before.
+#
+# html.c: "LIFE SELSTAT calls= shared= redo= ... vmemo=" at each load's
+# box + cascade done (cumulative; read differences).
+#
+# Gate pages: CSS-revert-lazy / -ref (557 and 558 render alike; 558 redo
+# 6), CSS-visited-memo / -ref (vmemo 40). Expected: wikipedia ~19% of its
+# style selection (~65 ms a load in the sim).
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -79,5 +79,7 @@
+ 		const css_qname *qname, void **ancestor);
+ 
+ css_error node_is_visited(void *pw, void *node, bool *match);
++/* patch 558: answers node_is_visited gave from its per-call memo */
++unsigned long nscss_visited_memo_hits(void);
+ 
+ #endif
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -275,6 +275,25 @@
+  * \return Pointer to selection results (containing computed styles),
+  *         or NULL on failure
+  */
++/* VitaBrowser patch 558: node_is_visited's answer for the element being
++ * selected, computed once per css_select_style call. libcss asks it at
++ * selection-state setup for every element, again for every ':visited'
++ * detail it tests on the element, and hints.c asks once more for an <a>:
++ * wikipedia's links paid nsurl_join + a urldb lookup ~5 times each (9% of
++ * its style selection). Within one call nothing that the answer depends
++ * on can change -- the DOM (no script runs), the base URL and the history
++ * (urldb is written from fetch callbacks, never during selection) -- so
++ * the first answer is the answer. Only the subject is memoised; another
++ * node (an ancestor in "a:visited span") is computed as before. */
++static dom_node *visited_memo_subject = NULL;
++static int visited_memo_state = -1;	/* -1 unknown, else 0 / 1 */
++static unsigned long visited_memo_hits = 0;	/* census */
++
++unsigned long nscss_visited_memo_hits(void)
++{
++	return visited_memo_hits;
++}
++
+ css_select_results *nscss_get_style(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media,
+ 		const css_unit_ctx *unit_len_ctx,
+@@ -292,8 +311,12 @@
+ 	 * the element declaring it: every :root theme variable (claude.ai,
+ 	 * YouTube, Wikipedia) resolved to nothing. */
+ 	css_select_ctx_set_parent_custom_env(ctx->ctx, ctx->parent_custom_env);
++	visited_memo_subject = n;	/* patch 558 */
++	visited_memo_state = -1;
+ 	error = css_select_style(ctx->ctx, n, unit_len_ctx, media, inline_style,
+ 			&selection_handler, ctx, &styles);
++	visited_memo_subject = NULL;	/* patch 558 */
++	visited_memo_state = -1;
+ 	if (ctx->produced_custom_env != NULL) {
+ 		css_custom_env_unref(ctx->produced_custom_env);
+ 		ctx->produced_custom_env = NULL;
+@@ -1506,8 +1529,30 @@
+  *
+  * \post \a match will contain true if the node matches and false otherwise.
+  */
++static css_error node_is_visited_compute(void *pw, void *node, bool *match);
++
+ css_error node_is_visited(void *pw, void *node, bool *match)
+ {
++	css_error error;
++
++	/* patch 558: see visited_memo_subject */
++	if (node != NULL && node == (void *) visited_memo_subject) {
++		if (visited_memo_state >= 0) {
++			*match = (visited_memo_state == 1);
++			visited_memo_hits++;
++			return CSS_OK;
++		}
++		error = node_is_visited_compute(pw, node, match);
++		if (error == CSS_OK)
++			visited_memo_state = *match ? 1 : 0;
++		return error;
++	}
++
++	return node_is_visited_compute(pw, node, match);
++}
++
++static css_error node_is_visited_compute(void *pw, void *node, bool *match)
++{
+ 	nscss_select_ctx *ctx = pw;
+ 	nsurl *url;
+ 	nserror error;
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -456,6 +456,33 @@
+ 		html_note_full_us((struct content *) c, elapsed_us);
+ 		s_convert_start_us = 0.0;
+ 	}
++	/* patch 558 - style-selection census (cumulative since process
++	 * start; read the difference between loads). Order: see
++	 * css_select_census in libcss select.h. */
++	{
++		uint32_t sc[19];
++		uint32_t k, have = css_select_census(sc, 19);
++
++		for (k = have; k < 19; k++)
++			sc[k] = 0;
++		macsurf_debug_log_writef("LIFE SELSTAT calls=%lu shared=%lu "
++				"redo=%lu id=%lu inline=%lu nocand=%lu "
++				"nodata=%lu hints=%lu pseudo=%lu env=%lu "
++				"t_attr=%lu t_sib=%lu t_pcls=%lu c_inline=%lu "
++				"c_id=%lu class=%lu c_hints=%lu t_root=%lu "
++				"t_root_attr=%lu vmemo=%lu",
++				(unsigned long) sc[0], (unsigned long) sc[1],
++				(unsigned long) sc[2], (unsigned long) sc[3],
++				(unsigned long) sc[4], (unsigned long) sc[5],
++				(unsigned long) sc[6], (unsigned long) sc[7],
++				(unsigned long) sc[8], (unsigned long) sc[9],
++				(unsigned long) sc[10], (unsigned long) sc[11],
++				(unsigned long) sc[12], (unsigned long) sc[13],
++				(unsigned long) sc[14], (unsigned long) sc[15],
++				(unsigned long) sc[16], (unsigned long) sc[17],
++				(unsigned long) sc[18],
++				nscss_visited_memo_hits());
++	}
+ 	macos9_html_reformat_seq = 0; /* fixes560: fresh reflow-storm count per load */
+ 
+ 	c->box_conversion_context = NULL;

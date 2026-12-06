@@ -391,6 +391,10 @@ CSS-light-dark-one file:///app0:/testpages/CSS-light-dark-one.html
 CSS-light-dark-one-ref file:///app0:/testpages/CSS-light-dark-one-ref.html
 JS-geom-batch-dedupe file:///app0:/testpages/JS-geom-batch-dedupe.html
 JS-data-img file:///app0:/testpages/JS-data-img.html
+CSS-revert-lazy file:///app0:/testpages/CSS-revert-lazy.html
+CSS-revert-lazy-ref file:///app0:/testpages/CSS-revert-lazy-ref.html
+CSS-visited-memo file:///app0:/testpages/CSS-visited-memo.html
+CSS-visited-memo-ref file:///app0:/testpages/CSS-visited-memo-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2151,6 +2155,28 @@ diseg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-img: navigate/ {on=1; next} on && / p
 dir=$(printf '%s\n' "$diseg" | sed -n 's/.*\[js\] \(DATAIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-data-img: ${dir:-no result} (DATAIMG: 10/10 passed)"
 [ "$dir" = "DATAIMG: 10/10 passed" ] || fail "data: URL images in <img>"
+# Unit 558: style selection. 'revert' snapshots are taken only once a
+# pass meets a winning 'revert' (it starts over with them: SELSTAT redo),
+# and node_is_visited's answer for the element being selected is
+# computed once per selection (SELSTAT vmemo). SELSTAT is cumulative and
+# logged at each load's box + cascade done: a page's count is its last
+# line minus the last line before it.
+selstat_delta() {
+	awk -v pg="$1" -v f="$2" '
+	function val(s,   m) { if (match(s, " " f "=[0-9]+")) { m = substr(s, RSTART + length(f) + 2, RLENGTH - length(f) - 2); return m + 0 } return -1 }
+	$0 ~ " page [0-9]+/[0-9]+ " pg ": navigate" { on = 1; next }
+	on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ { on = 0; done = 1 }
+	/LIFE SELSTAT / { v = val($0); if (v < 0) next; if (on) last = v; else if (!done) before = v }
+	END { if (last == "") print "none"; else print last - (before == "" ? 0 : before) }' "$R/netsurf.log"
+}
+rlr=$(fl_rows CSS-revert-lazy CSS-revert-lazy-ref)
+rur=$(selstat_delta CSS-revert-lazy redo)
+vmr=$(fl_rows CSS-visited-memo CSS-visited-memo-ref)
+vmh=$(selstat_delta CSS-visited-memo vmemo)
+echo "  CSS-revert-lazy: rows $rlr (0); revert redos $rur (1 or more; 557: no SELSTAT)"
+echo "  CSS-visited-memo: rows $vmr (0); visited answers from the memo $vmh (1 or more)"
+[ "$rlr" = 0 ] && [ "$rur" != none ] && [ "${rur:-0}" -ge 1 ] || fail "revert snapshots taken only when a revert wins"
+[ "$vmr" = 0 ] && [ "$vmh" != none ] && [ "${vmh:-0}" -ge 1 ] || fail ":visited answered once per selection"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

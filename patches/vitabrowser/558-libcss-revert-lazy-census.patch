@@ -1,0 +1,358 @@
+# libcss: 'revert' snapshots only when a revert wins; selection census (patch 558)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 557)
+#
+# Load time. A sheet with one 'revert' anywhere (ctx->uses_revert) made
+# every element's css_select_style clone its computed style at each
+# origin change and zero 14 KB of snapshot state (wikipedia: one
+# "display:revert !important" -- ~12% of its style selection). The
+# snapshots are read only by css__select_revert_property, in the fixup
+# loops, for a property whose winning declaration is 'revert'. A pass now
+# runs without them; one that meets such a property throws the pass away
+# and selects again with them (the old path exactly). Nothing outside the
+# selection state is written before "complete:"; the PARENT's bloom
+# (node_data->bloom until css__set_node_data) is detached before the
+# state is freed. A revert reached through var() on a sheet with no
+# plain revert used to dereference a NULL snapshot; it now redoes.
+#
+# Census (diagnostic): css_select_census() -- calls, share adoptions,
+# revert redos, and why the nearest share candidate was refused (a
+# ':root'-only taint told apart by a census-only node flag no share check
+# reads). NetSurf logs it as "LIFE SELSTAT" (patch 558, netsurf half).
+# Spec: ~/vitabrowser-work/unit558-spec/SPEC.md (read-only sub-agent).
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -164,6 +164,17 @@
+ 		bool *match);
+ static css_error cascade_style(const css_style *style, css_select_state *state);
+ extern uint32_t css__select_share_adoptions;
++/* patch 558 - style-sharing outcome census (diagnostic). */
++enum {
++	SHARE_WHY_ID, SHARE_WHY_INLINE, SHARE_WHY_NOCAND, SHARE_WHY_NODATA,
++	SHARE_WHY_HINTS, SHARE_WHY_PSEUDO, SHARE_WHY_ENV, SHARE_WHY_T_ATTR,
++	SHARE_WHY_T_SIB, SHARE_WHY_T_PCLS, SHARE_WHY_C_INLINE, SHARE_WHY_C_ID,
++	SHARE_WHY_CLASS, SHARE_WHY_C_HINTS, SHARE_WHY_T_ROOT,
++	SHARE_WHY_T_ROOT_ATTR, SHARE_WHY_COUNT
++};
++extern uint32_t css__select_share_why[SHARE_WHY_COUNT];
++extern uint32_t css__select_calls;
++extern uint32_t css__select_revert_redos;
+ static css_error css_select__resolve_pending_vars(css_select_state *state,
+ 		css_select_ctx *ctx);
+ 
+@@ -897,7 +908,8 @@
+ 		css_select_state *state,
+ 		void *share_candidate_node,
+ 		enum share_candidate_type type,
+-		struct css_node_data **sharable_node_data)
++		struct css_node_data **sharable_node_data,
++		uint32_t *why)
+ {
+ 	css_error error;
+ 	lwc_string *share_candidate_id;
+@@ -915,6 +927,7 @@
+ 	error = state->handler->get_libcss_node_data(state->pw,
+ 			share_candidate_node, (void **) (void *) &node_data);
+ 	if (error != CSS_OK || node_data == NULL) {
++		*why = SHARE_WHY_NODATA;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("      \t%s\tno share: no candidate node data\n",
+ 				lwc_string_data(state->element.name));
+@@ -925,6 +938,7 @@
+ 	/* If one node has hints and other doesn't then can't share */
+ 	if ((node_data->flags & CSS_NODE_FLAGS_HAS_HINTS) !=
+ 			(state->node_data->flags & CSS_NODE_FLAGS_HAS_HINTS)) {
++		*why = SHARE_WHY_HINTS;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("      \t%s\tno share: have hints mismatch\n",
+ 				lwc_string_data(state->element.name));
+@@ -937,6 +951,7 @@
+ 	if ((node_data->flags & CSS_NODE_FLAGS__PSEUDO_CLASSES_MASK) !=
+ 			(state->node_data->flags &
+ 					CSS_NODE_FLAGS__PSEUDO_CLASSES_MASK)) {
++		*why = SHARE_WHY_PSEUDO;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("      \t%s\tno share: different pseudo classes\n",
+ 				lwc_string_data(state->element.name));
+@@ -960,6 +975,7 @@
+ 				state->custom_env->inherited : NULL;
+ 
+ 		if (cand_inherited != our_inherited) {
++			*why = SHARE_WHY_ENV;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 			printf("      \t%s\tno share: different inherited "
+ 					"custom-property environment\n",
+@@ -976,6 +992,21 @@
+ 			CSS_NODE_FLAGS_TAINT_ATTRIBUTE |
+ 			CSS_NODE_FLAGS_TAINT_SIBLING |
+ 			CSS_NODE_FLAGS_HAS_INLINE_STYLE)) {
++		/* patch 558: the census reads "attribute only" apart -- the
++		 * case an attribute-keyed share check (SPEC 3.4) would open. */
++		if (node_data->flags & CSS_NODE_FLAGS_HAS_INLINE_STYLE)
++			*why = SHARE_WHY_C_INLINE;
++		else if (node_data->flags & CSS_NODE_FLAGS_TAINT_SIBLING)
++			*why = SHARE_WHY_T_SIB;
++		else if (node_data->flags & CSS_NODE_FLAGS_CENSUS_PCLS_NOT_ROOT)
++			*why = SHARE_WHY_T_PCLS;
++		else if (node_data->flags & CSS_NODE_FLAGS_TAINT_PSEUDO_CLASS)
++			*why = (node_data->flags &
++					CSS_NODE_FLAGS_TAINT_ATTRIBUTE) ?
++					SHARE_WHY_T_ROOT_ATTR :
++					SHARE_WHY_T_ROOT;
++		else
++			*why = SHARE_WHY_T_ATTR;
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("      \t%s\tno share: candidate flags: %s%s%s%s\n",
+ 				lwc_string_data(state->element.name),
+@@ -1004,6 +1035,7 @@
+ 
+ 	} else if (share_candidate_id != NULL) {
+ 		lwc_string_unref(share_candidate_id);
++		*why = SHARE_WHY_C_ID;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("      \t%s\tno share: candidate id\n",
+ 				lwc_string_data(state->element.name));
+@@ -1021,6 +1053,7 @@
+ 	}
+ 
+ 	if (state->n_classes != share_candidate_n_classes) {
++		*why = SHARE_WHY_CLASS;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("      \t%s\tno share: class count mismatch\n",
+ 				lwc_string_data(state->element.name));
+@@ -1039,6 +1072,7 @@
+ 				share_candidate_classes[i],
+ 				&match) == lwc_error_ok &&
+ 				match == false) {
++			*why = SHARE_WHY_CLASS;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 			printf("      \t%s\tno share: class mismatch\n",
+ 					lwc_string_data(state->element.name));
+@@ -1049,6 +1083,7 @@
+ 
+ 	if (node_data->flags & CSS_NODE_FLAGS_HAS_HINTS) {
+ 		/* TODO: check hints match.  For now, just prevent sharing */
++		*why = SHARE_WHY_C_HINTS;	/* patch 558 */
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("      \t%s\tno share: hints\n",
+ 				lwc_string_data(state->element.name));
+@@ -1113,6 +1148,9 @@
+ {
+ 	css_error error;
+ 	enum share_candidate_type type = CANDIDATE_SIBLING;
++	/* patch 558: the census counts the NEAREST candidate's reason. */
++	uint32_t why = SHARE_WHY_NOCAND;
++	bool first = true;
+ 
+ 	*sharable_node_data = NULL;
+ 
+@@ -1129,12 +1167,14 @@
+ #ifdef DEBUG_STYLE_SHARING
+ printf("      \t%s\tno share: node id (%s)\n", lwc_string_data(state->element.name), lwc_string_data(state->id));
+ #endif
++		css__select_share_why[SHARE_WHY_ID]++;	/* patch 558 */
+ 		return CSS_OK;
+ 	}
+ 	if (state->node_data->flags & CSS_NODE_FLAGS_HAS_INLINE_STYLE) {
+ #ifdef DEBUG_STYLE_SHARING
+ printf("      \t%s\tno share: inline style\n");
+ #endif
++		css__select_share_why[SHARE_WHY_INLINE]++;	/* patch 558 */
+ 		return CSS_OK;
+ 	}
+ 
+@@ -1166,11 +1206,19 @@
+ 		 * style.  We already know the element names match,
+ 		 * check that candidate node's ID and class won't
+ 		 * prevent sharing. */
+-		error = css_select_style__get_sharable_node_data_for_candidate(
+-				state, share_candidate_node,
+-				type, sharable_node_data);
+-		if (error != CSS_OK) {
+-			return error;
++		{
++			uint32_t cand_why = SHARE_WHY_NOCAND;
++
++			error = css_select_style__get_sharable_node_data_for_candidate(
++					state, share_candidate_node,
++					type, sharable_node_data, &cand_why);
++			if (error != CSS_OK) {
++				return error;
++			}
++			if (first) {
++				why = cand_why;
++				first = false;
++			}
+ 		}
+ 
+ 		if (*sharable_node_data != NULL) {
+@@ -1182,6 +1230,10 @@
+ 		node = share_candidate_node;
+ 	}
+ 
++	/* patch 558: adoptions are counted at the adoption site. */
++	if (*sharable_node_data == NULL)
++		css__select_share_why[why]++;
++
+ 	return CSS_OK;
+ }
+ 
+@@ -1456,6 +1508,9 @@
+ 	css_hint *hints = NULL;
+ 	void *parent = NULL;
+ 	struct css_node_data *share;
++	/* patch 558: take the UA / user snapshots that 'revert' needs only
++	 * once a pass has shown this element needs them (see redo_revert). */
++	bool track_revert = false;
+ 
+ 	if (ctx == NULL || node == NULL || result == NULL || handler == NULL ||
+ 	    handler->handler_version != CSS_SELECT_HANDLER_VERSION_1)
+@@ -1465,6 +1520,13 @@
+ 	if (error != CSS_OK)
+ 		return error;
+ 
++	css__select_calls++;	/* patch 558 census */
++
++select_again:
++	origin = CSS_ORIGIN_UA;
++	hints = NULL;
++	nhints = 0;
++
+ 	error = css_select__initialise_selection_state(
+ 			&state, node, parent, media, unit_ctx, handler, pw);
+ 	if (error != CSS_OK)
+@@ -1535,8 +1597,17 @@
+ #endif
+ 
+ 	/* Not sharing; need to select. */
+-	if (ctx->uses_revert ||
+-			(inline_style != NULL && inline_style->uses_revert)) {
++	/* patch 558: was "ctx->uses_revert || inline_style->uses_revert",
++	 * which made EVERY element of a page with one 'revert' anywhere
++	 * (wikipedia: one "display:revert !important") clone its computed
++	 * style at each origin change and zero 14 KB of snapshot state --
++	 * ~12% of wikipedia's style selection. The snapshots are read only
++	 * by css__select_revert_property, in the fixup loops below, and only
++	 * for a property whose winning declaration is 'revert'. A pass
++	 * without them that meets such a property starts over with them
++	 * (redo_revert), so the result is the one the old code computed;
++	 * a pass that meets none never read them. */
++	if (track_revert) {
+ 		/* Need to track UA and USER origin styles for revert. */
+ 		state.revert = calloc(CSS_ORIGIN_AUTHOR, sizeof(*state.revert));
+ 		if (state.revert == NULL) {
+@@ -1667,6 +1738,8 @@
+ 		prop_state *prop = &state.props[i][CSS_PSEUDO_ELEMENT_NONE];
+ 
+ 		if (prop->explicit_default == FLAG_VALUE_REVERT) {
++			if (state.revert == NULL)
++				goto redo_revert;	/* patch 558 */
+ 			error = css__select_revert_property(&state, prop,
+ 					CSS_PSEUDO_ELEMENT_NONE, i);
+ 			if (error != CSS_OK) {
+@@ -1709,6 +1782,8 @@
+ 			prop_state *prop = &state.props[i][j];
+ 
+ 			if (prop->explicit_default == FLAG_VALUE_REVERT) {
++				if (state.revert == NULL)
++					goto redo_revert;	/* patch 558 */
+ 				error = css__select_revert_property(&state,
+ 						prop, j, i);
+ 				if (error != CSS_OK) {
+@@ -1793,6 +1868,20 @@
+ 	css_select__finalise_selection_state(&state);
+ 
+ 	return error;
++
++redo_revert:
++	/* patch 558: a 'revert' won and this pass kept no snapshots. Throw
++	 * the pass away and select again with them. Nothing outside the
++	 * state was touched yet: node data, the produced environment and
++	 * the share counter are written only from "complete:" on. Until
++	 * css__set_node_data, node_data->bloom is the PARENT's bloom
++	 * (css__get_parent_bloom), which finalising would free -- detach it
++	 * first. Reached at most once: the second pass keeps snapshots. */
++	state.node_data->bloom = NULL;
++	css_select__finalise_selection_state(&state);
++	track_revert = true;
++	css__select_revert_redos++;
++	goto select_again;
+ }
+ 
+ /**
+@@ -3054,6 +3143,12 @@
+ 		} else {
+ 			*match = false;
+ 		}
++		/* patch 558 census: tell a ':root' test (identical for a node
++		 * and its siblings) from every other tainting pseudo-class.
++		 * Diagnostic bit; no share check reads it. */
++		if (flags == CSS_NODE_FLAGS_TAINT_PSEUDO_CLASS &&
++				detail->qname.name != ctx->str.root)
++			flags |= CSS_NODE_FLAGS_CENSUS_PCLS_NOT_ROOT;
+ 		add_node_flags(node, state, flags);
+ 		break;
+ 	case CSS_SELECTOR_PSEUDO_ELEMENT:
+@@ -3278,6 +3373,29 @@
+ 	return css__select_share_adoptions;
+ }
+ 
++/* patch 558 - selection census: calls, adoptions, why the nearest share
++ * candidate was refused, and revert redos. Diagnostic only. */
++uint32_t css__select_share_why[SHARE_WHY_COUNT];
++uint32_t css__select_calls = 0;
++uint32_t css__select_revert_redos = 0;
++
++uint32_t css_select_census(uint32_t *out, uint32_t n)
++{
++	uint32_t all[3 + SHARE_WHY_COUNT];	/* 19 */
++	uint32_t i;
++
++	all[0] = css__select_calls;
++	all[1] = css__select_share_adoptions;
++	all[2] = css__select_revert_redos;
++	for (i = 0; i < SHARE_WHY_COUNT; i++)
++		all[3 + i] = css__select_share_why[i];
++
++	for (i = 0; i < n && i < 3 + SHARE_WHY_COUNT; i++)
++		out[i] = all[i];
++
++	return 3 + SHARE_WHY_COUNT;
++}
++
+ /* fixes1268c (#167) - custom-property inheritance handoff. See select.h. */
+ css_error css_select_ctx_set_parent_custom_env(css_select_ctx *ctx,
+ 		css_custom_env *env)
+--- a/src/select/select.h
++++ b/src/select/select.h
+@@ -64,6 +64,9 @@
+ 	CSS_NODE_FLAGS_TAINT_PSEUDO_CLASS   = (1 <<  7),
+ 	CSS_NODE_FLAGS_TAINT_ATTRIBUTE      = (1 <<  8),
+ 	CSS_NODE_FLAGS_TAINT_SIBLING        = (1 <<  9),
++	/* patch 558 - census only (a tainting pseudo-class other than
++	 * :root was tested); no share check reads it. */
++	CSS_NODE_FLAGS_CENSUS_PCLS_NOT_ROOT = (1 << 10),
+ 	CSS_NODE_FLAGS__PSEUDO_CLASSES_MASK =
+ 			(CSS_NODE_FLAGS_PSEUDO_CLASS_ACTIVE |
+ 			 CSS_NODE_FLAGS_PSEUDO_CLASS_FOCUS  |
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -338,4 +338,18 @@
+  */
+ uint32_t css_select_share_adoptions(void);
+ 
++/**
++ * patch 558 - selection census since process start, for a log line:
++ * out[0] css_select_style calls, [1] style-sharing adoptions, [2] revert
++ * redos, [3..] why the nearest share candidate was refused: own id,
++ * own inline style, no same-name previous sibling, candidate without node
++ * data, hints mismatch, pseudo-class state mismatch, inherited custom
++ * environment mismatch, candidate tainted by an attribute test only, by
++ * a sibling test, by a pseudo-class test other than :root, candidate
++ * inline style, candidate id, class mismatch, candidate hints, tainted by
++ * :root only, by :root and attribute tests only. Copies at most \a n
++ * values; returns how many exist.
++ */
++uint32_t css_select_census(uint32_t *out, uint32_t n);
++
+ #endif

@@ -24209,3 +24209,41 @@ streaming pages only.
 holds ~5-6 copies of its size while decoding -- RAM on the Vita); data.c
 reads before its buffer for a MIME type under 7 characters (data.c:204)
 and drops one over ~50 (data.c:89).
+
+## Unit 558 (2026-12-06): load time -- style selection: lazy 'revert' snapshots, :visited once per element
+
+**Why.** Style selection is 28-29% of the load window on wikipedia and
+wpblog (7-10% stackoverflow / guardian). A read-only sub-agent broke it
+down (`~/vitabrowser-work/unit558-spec/SPEC.md`): on wikipedia, 'revert'
+snapshots ~12% (one `display:revert !important` makes every element clone
+its computed style at each origin change and zero 14 KB), node_is_visited
+~9% (nsurl_join + urldb ~5x a link), selector chain walks, attribute
+callbacks. libcss already has the ancestor bloom filter and previous-
+sibling style sharing -- predicted to hit ~0% on real sites (a rule
+testing :root / an attribute on every element taints every candidate);
+558's census line measures it.
+
+**Change.** `558-libcss-revert-lazy-census.patch`: a selection pass runs
+without snapshots; one that meets a winning 'revert' is discarded and
+redone with them (the old path exactly; the parent's bloom detached
+before the state is freed; a revert through var() on a sheet with no
+plain revert -- a NULL dereference before -- now redoes);
+`css_select_census()`. `558-netsurf-visited-memo-selstat.patch`: the
+subject's :visited answer memoised per css_select_style call; `LIFE
+SELSTAT` (calls, shared, redo, refusal reasons, vmemo) at each load's box
++ cascade done (cumulative). libcss is not rebuilt by the gate: rebuilt
+into applytest/prefix by hand before it.
+
+**Gate pages** (written here from the spec's design; the visited page is
+a static pair -- its links are never fetched, so every :visited rule must
+miss): `CSS-revert-lazy` / -ref (display, margin, !important in a table,
+::before, inline style, var(), plain siblings) and `CSS-visited-memo` /
+-ref: rows 0 on 557 and 558; 558 redo 6, vmemo 40. `gate558.log` **exit
+0**; count diff: the new pages and streaming timing only.
+
+**Open (spec, pre-existing, not fixed):** every error path in
+css_select_style frees the parent's ancestor bloom (dangling pointer in
+the parent); a 16-byte bloom leak when the parent has node data but no
+bloom; the share check compares classes case-insensitively. Next (559):
+let ':root'-only and same-attribute-value taints share -- after the
+census measures them.
