@@ -1,0 +1,170 @@
+# netsurf: author sheets cascade in document order (patch 571)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 569)
+#
+# Correctness. The cascade orders style sheets by the position of their
+# <style> / <link> in the document. NetSurf built the selection context
+# from its stylesheet entries in the order they were created: a <style> a
+# script inserts BEFORE an existing <link> (or the head's styles processed
+# again after its links) went last and won over the link's rules.
+#
+# html_css_new_selection_context appends the author entries (index >=
+# STYLESHEET_START) by their node's position in one pre-order walk of the
+# document (stable; entries whose node is not in the document after them,
+# in entry order); base, quirks, adblock and user entries as before. The
+# entries themselves keep their indices (marks, census, generation
+# snapshots and removals refer to them). Where entry order already is
+# document order -- most pages -- the context is the same as before.
+#
+# Found chasing m.youtube.com's search box (its inline <style> sets
+# colour tokens to `initial` before the linked c3_base sheet sets them):
+# youtube's main document now orders correctly, but the box stays
+# transparent -- a second cause, open.
+#
+# Gate page JS-sheet-order / CSS-sheet-order-ref (a script inserts a
+# <style> before the page's <link>; a custom property and a plain colour
+# where the later link must win, and a control style inserted after the
+# link): 569 24 rows differ, 571 0.
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -1116,13 +1116,82 @@
+ }
+ 
+ 
++/* VitaBrowser unit 571: the author sheets in document order.
++ *
++ * The cascade orders sheets by the position of their <style> / <link>
++ * in the document; NetSurf's entries are in the order they were created,
++ * and a sheet created later -- a <style> a script inserts before an
++ * existing <link>, or the head's styles processed again after its links
++ * -- went last. m.youtube.com: an inline <style> sets its colour tokens
++ * to `initial` and the linked c3_base sheet after it sets the real
++ * values; the inline sheet's entry came after the link's, `initial`
++ * won, and the search box lost its background. One pre-order walk
++ * numbers the entries' nodes; entries are appended to the selection
++ * context by that number (entries whose node is not in the document,
++ * after them in entry order). Where the entry order already is the
++ * document order -- most pages -- the context is the same as before. */
++static void html_css_document_order(html_content *c, uint32_t *key)
++{
++	dom_node *n = NULL, *next = NULL;
++	uint32_t i, pos = 0, left = 0;
++
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++) {
++		key[i] = UINT32_MAX;
++		if (c->stylesheets[i].node != NULL)
++			left++;
++	}
++	if (c->document == NULL || left == 0)
++		return;
++	if (dom_node_get_first_child((dom_node *)c->document, &n) !=
++			DOM_NO_ERR)
++		return;
++	while (n != NULL && left > 0) {
++		dom_node_type type;
++		if (dom_node_get_node_type(n, &type) == DOM_NO_ERR &&
++		    type == DOM_ELEMENT_NODE) {
++			pos++;
++			for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
++				if (key[i] == UINT32_MAX &&
++				    c->stylesheets[i].node == n) {
++					key[i] = pos;
++					left--;
++				}
++		}
++		/* pre-order: first child, else next sibling, else up */
++		if (dom_node_get_first_child(n, &next) == DOM_NO_ERR &&
++		    next != NULL) {
++			dom_node_unref(n);
++			n = next;
++			continue;
++		}
++		while (n != NULL) {
++			dom_node *p = NULL;
++			if (dom_node_get_next_sibling(n, &next) == DOM_NO_ERR &&
++			    next != NULL) {
++				dom_node_unref(n);
++				n = next;
++				break;
++			}
++			if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR)
++				p = NULL;
++			dom_node_unref(n);
++			n = (p != NULL && p != (dom_node *)c->document) ? p : NULL;
++			if (p != NULL && n == NULL)
++				dom_node_unref(p);
++		}
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++}
++
+ /* exported function documented in html/css.h */
+ nserror
+ html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
+ {
+-	uint32_t i;
++	uint32_t i, k;
+ 	css_error css_ret;
+ 	css_select_ctx *select_ctx;
++	uint32_t *key = NULL, *seq = NULL;	/* unit 571 */
+ 
+ 	/* check that the base stylesheet loaded; layout fails without it */
+ 	if (c->stylesheets[STYLESHEET_BASE].sheet == NULL) {
+@@ -1135,9 +1204,38 @@
+ 		return css_error_to_nserror(css_ret);
+ 	}
+ 
++	/* unit 571: the order to append in -- base, user and UA entries as
++	 * they are, author entries by document position (stable) */
++	key = malloc(sizeof(*key) * (c->stylesheet_count + 1));
++	seq = malloc(sizeof(*seq) * (c->stylesheet_count + 1));
++	if (key == NULL || seq == NULL) {
++		free(key);
++		free(seq);
++		css_select_ctx_destroy(select_ctx);
++		return NSERROR_NOMEM;
++	}
++	for (i = 0; i < c->stylesheet_count; i++)
++		seq[i] = i;
++	if (c->stylesheet_count > STYLESHEET_START + 1) {
++		html_css_document_order(c, key);
++		/* insertion sort of the author entries by (key, index) */
++		for (i = STYLESHEET_START + 1; i < c->stylesheet_count; i++) {
++			uint32_t v = seq[i];
++			int j = (int)i - 1;
++			while (j >= (int)STYLESHEET_START &&
++			       key[seq[j]] > key[v]) {
++				seq[j + 1] = seq[j];
++				j--;
++			}
++			seq[j + 1] = v;
++		}
++	}
++
+ 	/* Add sheets to it */
+-	for (i = STYLESHEET_BASE; i != c->stylesheet_count; i++) {
+-		const struct html_stylesheet *hsheet = &c->stylesheets[i];
++	for (k = STYLESHEET_BASE; k != c->stylesheet_count; k++) {
++		const struct html_stylesheet *hsheet;
++		i = seq[k];
++		hsheet = &c->stylesheets[i];
+ 		css_stylesheet *sheet = NULL;
+ 		css_origin origin = CSS_ORIGIN_AUTHOR;
+ 
+@@ -1168,11 +1266,15 @@
+ 							      origin,
+ 							      "screen");
+ 			if (css_ret != CSS_OK) {
++				free(key);
++				free(seq);
+ 				css_select_ctx_destroy(select_ctx);
+ 				return css_error_to_nserror(css_ret);
+ 			}
+ 		}
+ 	}
++	free(key);
++	free(seq);
+ 
+ 	/* return new selection context to caller */
+ 	*ret_select_ctx = select_ctx;

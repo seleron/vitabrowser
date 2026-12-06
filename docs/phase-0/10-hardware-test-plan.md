@@ -24788,3 +24788,37 @@ JS heap had grown 16 MiB: claude 19.2 -> 18.6 MiB of JS heap, github
 peaks unchanged (claude 113 / 115, github 106 / 103, guardian 146 / 145).
 Cyclic garbage is not where these pages' RAM is -- **null; the
 collector stays off** (no reason to take the fixes593 risk for ~3-5%).
+
+## Unit 571 (2026-12-06): correctness -- author sheets cascade in document order
+
+**Why.** Chasing m.youtube.com's search box (grey in the sim, Chromium's
+light #f2f2f2 -- the lowest visual score, 0.46): its background is a
+colour token an inline `<style>` sets to `initial` and the linked
+`c3_base` sheet later sets to `rgba(0,0,0,0.05)`. NetSurf built the
+selection context from its stylesheet entries in creation order, so a
+`<style>` created or re-processed after a `<link>` -- or inserted by a
+script before it -- won over it, wherever it sat in the document.
+
+**Change** (`571-netsurf-sheet-document-order.patch`, css.c): author
+entries enter the selection context by their node's position in one
+pre-order walk (stable; detached ones after, in entry order); entry
+indices unchanged. Same context as before where creation order is
+document order.
+
+**Gate page** `JS-sheet-order` / -ref (a script inserts a `<style>`
+before the page's `<link>`: the later link must win for a custom
+property and a plain colour; a control inserted after the link): 569 24
+rows differ, 571 0. `gate571.log` **exit 0**; count diff: new pages,
+streaming timing. **Scorecard A/B** (571 fresh reference, 569 against
+the same): 85.0 -> 85.1; 3 of 19 sites move -- hackernews +0.6,
+guardian equal (80.1; text 0.97 -> 0.99, visual 0.533 -> 0.514),
+youtube equal; distinct JS errors +1 on guardian (2 -> 3) and youtube (1
+-> 2), within their run-to-run spread but watched.
+
+**Open:** youtube's search box is **still transparent** with 571 -- a
+diagnostic log shows its main document's sheets now in document order
+(the inline sheet before both c3_base entries), the token's definitions
+apply in isolation (the whole c3_base sheet served locally gives
+0.05), and the rewrite keeps them; next suspects: a box styled before
+the context changed and never re-cascaded, or the input box's own
+drawing.

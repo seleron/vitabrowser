@@ -407,6 +407,8 @@ JS-data-url-mime file:///app0:/testpages/JS-data-url-mime.html
 JS-svg-img file:///app0:/testpages/JS-svg-img.html
 JS-svg-vb file:///app0:/testpages/JS-svg-vb.html
 JS-selector-engine file:///app0:/testpages/JS-selector-engine.html
+JS-sheet-order file:///app0:/testpages/JS-sheet-order.html
+CSS-sheet-order-ref file:///app0:/testpages/CSS-sheet-order-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2268,6 +2270,12 @@ mtr=$(printf '%s\n' "$mtseg" | sed -n 's/.*\[js\] \(MODTLS: [0-9]*\/[0-9]* passe
 mtc=$(printf '%s\n' "$mtseg" | grep -c "SSL peer certificate or SSH remote key was not OK" || true)
 echo "  NET-js-module-tls: ${mtr:-no result} (MODTLS: 1/1 passed); certificate failures ${mtc} (0)"
 [ "$mtr" = "MODTLS: 1/1 passed" ] && [ "${mtc:-1}" = 0 ] || fail "module scripts on a new TLS connection verify"
+# Unit 571: author sheets enter the selection context in document order
+# (they went in the order their entries were made: a <style> a script
+# inserts before a <link> won over it). 569: 24 rows differ.
+sor=$(fl_rows JS-sheet-order CSS-sheet-order-ref)
+echo "  JS-sheet-order: rows $sor (0)"
+[ "$sor" = 0 ] || fail "sheets cascade in document order"
 # Unit 568: answers memoised on libdom's tree generation (rows 6-8 change
 # the tree between calls and check fresh arrays); a repeated query on an
 # unchanged tree is a memo hit: repeat/fresh under 0.5 (567: 0.97-0.99).
