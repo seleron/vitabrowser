@@ -1,0 +1,159 @@
+# netsurf: data: URLs under 256 bytes in an <img> load (patch 557)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 556)
+#
+# An <img src="data:..."> under 256 bytes never loaded: MacSurf's
+# fixes168b (patches/netsurf/14) takes any short data: src for a lazy-load
+# spacer and drops it, and with no data-src / srcset after it the box got
+# no URL -- no fetch, no replaced box (offsetWidth 0 even with a CSS size,
+# complete false, nothing drawn). Found while writing unit 556's gate page.
+# Root cause and fix by a read-only sub-agent (~/vitabrowser-work/
+# unit557-spec/SPEC.md).
+#
+# - box_special.c: a short data: src is kept and used when no lazy-load
+#   attribute names another image (a real data-src / srcset still wins).
+# - object.c: img_src_join -- an <img>'s src made into a URL the way the
+#   box path makes it (box_extract_link), so complete / naturalWidth agree
+#   with the box's object for a wrapped base64 src too.
+# - fetchers/data.c: a base64 payload under 2 characters is a fetch error
+#   (nsu_base64_decode_alloc read before its buffer on
+#   "data:image/gif;base64,"; reachable from CSS before, from every short
+#   data: <img> now).
+#
+# Gate page JS-data-img (logs "DATAIMG: 10/10 passed"; 555: no result --
+# the loads it waits for never come). Its SVG row is logged, not counted:
+# an SVG in an <img> has no intrinsic size here from a file too (0 x 0) --
+# a separate gap. Chromium: the page's rows agree except the row testing
+# this engine's data-src promotion (by design).
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -1623,6 +1623,7 @@
+ 	char *src_str = NULL;
+ 	char *fallback = NULL;
+ 	char *srcset_url = NULL;
++	char *data_src = NULL;	/* unit 557 */
+ 	bool ok;
+ 
+ 	*out_url = NULL;
+@@ -1676,6 +1677,15 @@
+ 			dom_string_unref(s);
+ 			return ok;
+ 		}
++		/* VitaBrowser unit 557: a short data: src is a placeholder
++		 * only while a lazy-load attribute below names the real
++		 * image. With none it IS the image -- an inline icon, a
++		 * spacer sized by CSS -- and it was dropped: no URL, so no
++		 * fetch and no replaced box (offsetWidth 0, complete false,
++		 * nothing drawn). Kept here, used at the end if nothing
++		 * else is found. */
++		if (strncmp(raw, "data:", 5) == 0)
++			data_src = talloc_strdup(scratch, raw);
+ 		dom_string_unref(s);
+ 		s = NULL;
+ 	}
+@@ -1719,8 +1729,11 @@
+ 	}
+ 
+ 	if (fallback == NULL || fallback[0] == '\0' ||
+-	    box_image_src_looks_placeholder(fallback))
+-		return true; /* no candidate; *out_url stays NULL */
++	    box_image_src_looks_placeholder(fallback)) {
++		if (data_src == NULL)
++			return true; /* no candidate; *out_url stays NULL */
++		fallback = data_src;	/* unit 557: the data: src itself */
++	}
+ 
+ 	src_str = fallback;
+ 	{
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -48,6 +48,7 @@
+ void macsurf_rt_begin(void *parent, void *handle, const char *initiator);
+ #include "html/interaction.h"
+ #include "html/box.h"
++#include "html/box_construct.h"	/* unit 557: box_extract_link */
+ #include "html/box_inspect.h"
+ #include "html/object.h"
+ #include "javascript/js.h"	/* patch 250: js_fire_script_load */
+@@ -1591,6 +1592,31 @@
+ 	return s;
+ }
+ 
++/* VitaBrowser unit 557: an <img>'s src made into a URL the way the box
++ * path makes it (box_extract_link: surrounding white space trimmed,
++ * control characters dropped, spaces escaped). nsurl_join on the raw
++ * attribute escaped a newline inside a wrapped base64 data: URL to %0A
++ * instead, so the URL recorded from the box's object never compared equal
++ * to the one asked about: complete stayed false and naturalWidth 0 for
++ * an image on screen. Every src -> URL here goes through this. */
++static nserror img_src_join(html_content *c, const char *src, nsurl **url)
++{
++	dom_string *ds = NULL;
++	bool ok;
++
++	*url = NULL;
++	if (dom_string_create((const uint8_t *)src, strlen(src), &ds) !=
++	    DOM_NO_ERR || ds == NULL)
++		return NSERROR_NOMEM;
++	ok = box_extract_link(c, ds, c->base_url, url);
++	dom_string_unref(ds);
++	if (!ok || *url == NULL) {
++		*url = NULL;
++		return NSERROR_BAD_URL;
++	}
++	return NSERROR_OK;
++}
++
+ static void img_set_url(struct html_img_state *s, nsurl *url)
+ {
+ 	if (s->url != NULL)
+@@ -1785,7 +1811,7 @@
+ 	if (c == NULL || node == NULL || src == NULL || *src == '\0' ||
+ 	    c->base_url == NULL)
+ 		return false;
+-	if (nsurl_join(c->base_url, src, &url) != NSERROR_OK)
++	if (img_src_join(c, src, &url) != NSERROR_OK)
+ 		return false;
+ 	s = img_find(c, node);
+ 	if (s != NULL && s->url != NULL &&
+@@ -1859,7 +1885,7 @@
+ 	/* once per URL: a box-tree rebuild must not fire its load again */
+ 	s = img_find(c, node);
+ 	if (s != NULL && s->url != NULL && c->base_url != NULL &&
+-	    nsurl_join(c->base_url, dom_string_data(src), &url) == NSERROR_OK) {
++	    img_src_join(c, dom_string_data(src), &url) == NSERROR_OK) {
+ 		same = nsurl_compare(s->url, url, NSURL_COMPLETE);
+ 		nsurl_unref(url);
+ 	}
+@@ -1890,7 +1916,7 @@
+ 	if (src != NULL && *src != '\0' && s->url != NULL &&
+ 	    c->base_url != NULL) {
+ 		nsurl *u = NULL;
+-		if (nsurl_join(c->base_url, src, &u) == NSERROR_OK) {
++		if (img_src_join(c, src, &u) == NSERROR_OK) {
+ 			if (!nsurl_compare(u, s->url, NSURL_COMPLETE)) {
+ 				*state = 0;	/* a newer src is loading */
+ 				*width = *height = 0;
+--- a/content/fetchers/data.c
++++ b/content/fetchers/data.c
+@@ -219,6 +219,20 @@
+ 		return false;
+ 	}
+ 	
++	if (c->base64 && unescaped_len < 2) {
++		/* VitaBrowser unit 557: nsu_base64_decode_alloc reads
++		 * input[len - 1] and input[len - 2] unchecked, so an empty
++		 * or one-character payload ("data:image/gif;base64,", which
++		 * a short data: <img> now fetches) read before the buffer.
++		 * Nothing decodes from it: an error, as a browser's image
++		 * decode of an empty body is. */
++		msg.type = FETCH_ERROR;
++		msg.data.error = "Unable to Base64 decode data: URL";
++		fetch_data_send_callback(&msg, c);
++		free(unescaped);
++		return false;
++	}
++
+ 	if (c->base64) {
+ 		if ((nsu_base64_decode_alloc((uint8_t *)unescaped,
+ 					     unescaped_len,

@@ -24171,3 +24171,41 @@ Heap peaks over the 21 sites 1423 / 1226 / 1229 / 1240 MiB (the sum moves
   rewriting -- geometry flushes carry the sheet work they force.
 - Arms are cumulative in build order: 554 = 554; 556 = 554 + 556;
   555 = 554 + 556 + 555.
+
+## Unit 557 (2026-12-06): data: URLs under 256 bytes in an <img> load
+
+**Why.** Found writing 556's gate page: `<img src="data:image/png;...">`
+never loaded in the sim (complete false, naturalWidth 0, offsetWidth 0
+even with a CSS size, nothing drawn). A read-only sub-agent
+(`~/vitabrowser-work/unit557-spec/SPEC.md`) traced it: MacSurf's fixes168b
+(`patches/netsurf/14`) takes any data: src under 256 bytes for a lazy-load
+spacer, and with no data-src / srcset after it `box_image()` returns with
+no URL -- no fetch, no replaced box. Its comment's reason ("we don't
+decode either way") was MacSurf's, not this engine's.
+
+**Change** (`557-netsurf-data-url-img.patch`): `box_special.c` keeps a
+short data: src and uses it when no lazy-load attribute names another
+image (a real data-src / srcset still wins); `object.c` `img_src_join`
+makes an <img>'s src into a URL the way the box path does
+(`box_extract_link`), so complete / naturalWidth agree with the box for a
+wrapped base64 src; `fetchers/data.c` rejects a base64 payload under 2
+characters (the decoder read before its buffer on
+`data:image/gif;base64,` -- reachable from CSS before, from every short
+data: <img> now).
+
+**Gate page** `JS-data-img` (logs `DATAIMG: 10/10 passed`; 555: no
+result -- the loads it waits for never come). Chromium agrees on every
+row but the one testing this engine's data-src promotion (by design). Its
+SVG row is logged, not counted: **an SVG in an <img> has no intrinsic size
+here from a file too** (0 x 0, load fired) -- a separate gap, open.
+
+**Gate.** `gate557.log` **exit 0**. The pages the spec expected to change
+pass: JS-content-whole rows 0, JS-leaf-insert rows 0 (its inserted
+"images" are real images now: 5 local relayouts on image load, new in the
+count diff), css-inline-block-space 5/5. Other movement: image-timing and
+streaming pages only.
+
+**Open from the spec:** no length cap on data: URLs (a large inline image
+holds ~5-6 copies of its size while decoding -- RAM on the Vita); data.c
+reads before its buffer for a MIME type under 7 characters (data.c:204)
+and drops one over ~50 (data.c:89).

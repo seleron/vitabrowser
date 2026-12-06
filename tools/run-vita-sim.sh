@@ -390,6 +390,7 @@ CSS-big-inline-ref file:///app0:/testpages/CSS-big-inline-ref.html
 CSS-light-dark-one file:///app0:/testpages/CSS-light-dark-one.html
 CSS-light-dark-one-ref file:///app0:/testpages/CSS-light-dark-one-ref.html
 JS-geom-batch-dedupe file:///app0:/testpages/JS-geom-batch-dedupe.html
+JS-data-img file:///app0:/testpages/JS-data-img.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2143,6 +2144,13 @@ gdr=$(printf '%s\n' "$gdseg" | sed -n 's/.*\[js\] \(GEOMDUP: [0-9]*\/[0-9]* pass
 gds=$(printf '%s\n' "$gdseg" | grep -c "built whole earlier in the batch: nothing to rebuild" || true)
 echo "  JS-geom-batch-dedupe: ${gdr:-no result} (GEOMDUP: 5/5 passed); coalesced rebuilds skipped ${gds} (3 or more; 554: 0)"
 [ "$gdr" = "GEOMDUP: 5/5 passed" ] && [ "${gds:-0}" -ge 3 ] || fail "a coalesced root inside a whole rebuild is not built again"
+# Unit 557: a data: URL under 256 bytes in an <img> loads (MacSurf's
+# fixes168b took it for a lazy-load spacer and dropped it when no
+# data-src followed: no fetch, no replaced box). The page logs its result.
+diseg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-img: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+dir=$(printf '%s\n' "$diseg" | sed -n 's/.*\[js\] \(DATAIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-data-img: ${dir:-no result} (DATAIMG: 10/10 passed)"
+[ "$dir" = "DATAIMG: 10/10 passed" ] || fail "data: URL images in <img>"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
