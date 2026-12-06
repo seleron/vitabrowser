@@ -24559,7 +24559,8 @@ its 200px container) and `JS-data-img` row 3 (data: SVG, fixed by 564)
 are counted now: 8/8 and 11/11 (564: 7/8 -- gate-first). The other ten
 SVG gate pages render the same as on 564. `gate565.log` **exit 0**;
 count diff: image-aspect and timing lines only. ASan (the root-tag
-scanner reads raw bytes): running after the gate, results below when in.
+scanner reads raw bytes): JS-svg-vb 11/11, JS-svg-img 8/8, wikipedia,
+youtube, github -- 0 reports.
 
 **Not covered:** an SVG <img> in a float or an inline-block (shrink-to-
 fit; Chromium 0 x 0); while an SVG's object is unlinked during a
