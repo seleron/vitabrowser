@@ -24394,3 +24394,12 @@ Gate page `CSS-select-fail`: hook fired 1, page settled. `gate561.log`
 **Still open from the spec:** the share check compares class names
 case-insensitively (matters only if sharing is ever widened -- 0 shares
 today).
+
+## Census 541 / 560 / 561 (2026-12-06)
+
+`score/c21-561` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.7 / 7.7 / 7.7 -- flat. Heap
+peaks 1420 / 1229 / 1236 MiB. Box + cascade over the 21 sites 7170 /
+6487 / 6478 ms a load -- **561 is flat, as expected** (error paths only;
+per-site moves are within the wall-span noise documented at the 560
+census: guardian 1939 -> 1843, bbc 1043 -> 838, both noise-sized).
