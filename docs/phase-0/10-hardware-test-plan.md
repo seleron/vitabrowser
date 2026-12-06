@@ -24247,3 +24247,35 @@ the parent); a 16-byte bloom leak when the parent has node data but no
 bloom; the share check compares classes case-insensitively. Next (559):
 let ':root'-only and same-attribute-value taints share -- after the
 census measures them.
+
+## Census 541 / 557 / 558 (2026-12-06)
+
+`score/c21-558` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.7 / 8.0 / 9.0 -- flat. Heap
+peaks over the 21 sites 1417 / 1241 / 1229 MiB.
+
+**Box + cascade ms a load** (geometry-flush ms in brackets):
+
+| site | 541 | 557 | 558 |
+|---|---|---|---|
+| guardian | 1779 (51) | 1910 (110) | 1939 (143) -- noise: guardian 1304-2030 across loads; redo 0 there |
+| wikipedia | 1012 (381) | 1003 (300) | **981 (259)** |
+| wpblog | 126 | 126 | **129-130** (all 3 loads) |
+| all 21 sites | 6894 (819) | 6766 (806) | 6756 (756) |
+
+- **558 on wikipedia: -22 ms box + cascade, -41 ms geometry flushes**
+  (~-63 ms a load) -- the spec estimated ~65 ms of style selection.
+- **558 costs wpblog +3 ms a load (+2.5%):** 2375 of its 7581 selections
+  meet a winning 'revert' and are redone. The lazy path is exact either
+  way; an adaptive choice (snapshots up front once a context's redos are
+  frequent) would remove it -- next unit.
+- **SELSTAT (558, per load, 21 sites): 65,658 selections, 0 shared.**
+  Why the nearest candidate was refused: no previous sibling of the same
+  tag 40,165; the element's own id 7,546 (wikipedia: 4,320 of its 4,934);
+  sibling-test taint 6,466 (wpblog 3,857); attribute-test taint 4,583
+  (guardian 2,406); inline style 2,846; other pseudo-class taint 2,489;
+  :root + attribute taint 1,896; ':root' alone 0. So the spec's 559
+  (let ':root'-only / same-attribute-value taints share) reaches at most
+  ~10% of selections, mostly guardian -- parked; sibling-only sharing is
+  the limit, not the taint rules.
+- :visited memo: 72,311 answers a load from the memo (wpblog 43,751).
