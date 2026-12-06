@@ -145,7 +145,7 @@ rm -rf "$T"; mkdir -p "$T"
     -addext "keyUsage=critical,keyCertSign,cRLSign" && \
   openssl req -newkey rsa:2048 -nodes -keyout leaf.key -out leaf.csr \
     -subj "/CN=127.0.0.1" && \
-  printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > leaf.ext && \
+  printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > leaf.ext && \
   openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
     -out leaf.pem -days 30 -extfile leaf.ext && \
   openssl req -x509 -newkey rsa:2048 -nodes -keyout rogue.key -out rogue.pem \
@@ -311,6 +311,7 @@ NET-js-fetch-http http://127.0.0.1:$HP/JS-fetch.html
 NET-js-fetch-https https://127.0.0.1:$((HP + 1))/JS-fetch.html
 NET-dns-name http://localhost:$HP/L1-layout-basics.html
 NET-dns-hang http://dead.sim-hang:$HP/L1-layout-basics.html
+NET-js-module-tls https://127.0.0.1:$((HP + 1))/JS-module-tls.html
 CSS-ovf file:///app0:/testpages/CSS-overflow-viewport.html
 CSS-space file:///app0:/testpages/CSS-inline-space.html
 IMG-svg file:///app0:/testpages/IMG-svg.html
@@ -2259,6 +2260,14 @@ seseg=$(awk '/ page [0-9]+\/[0-9]+ JS-selector-engine: navigate/ {on=1; next} on
 ser=$(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] \(SELENG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-selector-engine: ${ser:-no result} (SELENG: 9/9 passed); $(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] SELENG ratio \(.*\)/\1/p' | head -1)"
 [ "$ser" = "SELENG: 9/9 passed" ] || fail "selector engine answers in order, exact"
+# Unit 569: module scripts fetched on a new TLS connection verify against
+# the real CA store (fetch_get_blocking's handles had no SSL context
+# function: since patch 477 they carried a placeholder CA only).
+mtseg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-module-tls: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mtr=$(printf '%s\n' "$mtseg" | sed -n 's/.*\[js\] \(MODTLS: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+mtc=$(printf '%s\n' "$mtseg" | grep -c "SSL peer certificate or SSH remote key was not OK" || true)
+echo "  NET-js-module-tls: ${mtr:-no result} (MODTLS: 1/1 passed); certificate failures ${mtc} (0)"
+[ "$mtr" = "MODTLS: 1/1 passed" ] && [ "${mtc:-1}" = 0 ] || fail "module scripts on a new TLS connection verify"
 # Unit 568: answers memoised on libdom's tree generation (rows 6-8 change
 # the tree between calls and check fresh arrays); a repeated query on an
 # unchanged tree is a memo hit: repeat/fresh under 0.5 (567: 0.97-0.99).

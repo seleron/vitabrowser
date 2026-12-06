@@ -24714,3 +24714,38 @@ stackoverflow 7.4% -> **2.9%**, rte 5.9% -> **2.3%** of the load window
 are not worth a unit now. Next by share on the 568 arm: style selection
 (wikipedia 16-21%, rte ~10%), DOM and malloc (wikipedia 14-20% each);
 JS stays the largest phase on every site but wikipedia.
+
+## Unit 569 (2026-12-06): compatibility -- JS module fetches verify against the real CA store
+
+**Why.** The 568 scorecard's weakest site: github 65.5 (text recall
+0.61) -- its file list showed no commit messages or dates. Five module
+scripts (core, code-view, repositories, codespaces, code-menu) failed:
+an import "could not load" after "SSL peer certificate or SSH remote key
+was not OK" -- 6-13 such fetches **every github load in every census
+arm back to 541**; claude.ai's asset host 11 a load; guardian / youtube /
+bbc / stackoverflow none.
+
+**Root cause** (found here, single agent; diagnostic builds in separate
+arms, sources restored byte for byte): module scripts and imports are
+fetched by `fetch_get_blocking`, whose curl handles had no SSL context
+function. Since patch 477 the real CA store reaches mbedTLS only through
+that function (curl is given a one-certificate placeholder), so a module
+fetch on a NEW TLS connection had no roots; one that found an idle
+connection opened by a page fetch worked -- hence "intermittent".
+Ruled out on the way: the chain (github's four asset edges serve one
+Sectigo chain whose roots are in the store); TLS resumption (turning it
+off made it worse, 9 -> 22 failures).
+
+**Change** (`569-netsurf-module-fetch-ca.patch`): blocking handles get
+`fetch_curl_mbedtls_blocking_sslctxfun` (the shared CA chain; nothing
+recorded). Verification itself is unchanged -- NET-https-rogue is still
+refused.
+
+**Gate page** `NET-js-module-tls` (gate https; a dynamic import names the
+same server as `localhost` -- added to the test certificate -- so the
+fetch needs a new TLS connection; placed after the number-referenced NET
+pages): 568 0/1, 569 1/1. `gate569.log` **exit 0**. ASan: github,
+claude -- clean, 0 certificate / module failures. **Scorecard A/B**
+(569 fresh Chromium reference, 568 against the same): **84.3 -> 85.2;
+github 65.5 -> 83.4** (text 0.61 -> 1.00, errors 5 -> 0); hackernews
++1.8, google -2.1 (its text-recall wobble, +2.1 the other way at 568).
