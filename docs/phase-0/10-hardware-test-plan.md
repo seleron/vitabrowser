@@ -24688,3 +24688,18 @@ before each call (each call a real one): 567 0.72, 568 0.73 -- the check
 keeps its meaning (a missing seed reads ~10-40). gate568b **exit 0**;
 count diff: JS-attr-seed's 300 extra "change before the first box build"
 lines (the spare writes), timing pages.
+
+## Census 541 / 567 / 568 (2026-12-06)
+
+`score/c21-568` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.0 / 6.7 / 7.0 -- flat. Over
+the 21 sites: box + cascade 7155 / 6771 / 6767 ms, JS run 1333 / 1267 /
+1263 ms a load; heap peak sum 1407 / 1268 / 1258 MiB.
+
+- **568 is flat at census scale** (JS run -4 ms; rte 388 -> 380,
+  stackoverflow 212 -> 216 -- noise); its saving is per repeated query
+  (rte: 40% of selector calls from the memo) and shows in CPU samples,
+  not these wall spans.
+- **The memo holds no measurable RAM:** heap stackoverflow 121 / 121,
+  rte 88 / 88, claude 38 / 37-38, wikipedia 73 / 73; guardian 137-154 /
+  137-146 (its usual load-to-load spread).
