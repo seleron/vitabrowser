@@ -24565,3 +24565,21 @@ youtube, github -- 0 reports.
 **Not covered:** an SVG <img> in a float or an inline-block (shrink-to-
 fit; Chromium 0 x 0); while an SVG's object is unlinked during a
 reconvert, layout uses the remembered fitted size, not the container.
+
+## Census 541 / 564 / 565 (2026-12-06)
+
+`score/c21-565` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.0 / 7.0 / 9.3 (+1.3, spread:
+guardian +1, wikipedia +0.7 -- within the 7.0-10.3 seen across this
+session's censuses). Heap peaks 1402 / 1222 / 1230 MiB; layout 395 / 384
+/ 399 ms; box + cascade 7032 / 6126 / 6699 (wall span, noisy).
+
+**guardian heap +9 MiB (564 135-136 -> 565 145 on its full loads) --
+checked, not 565:** the same page loaded back to back on both arms under
+mprof: live-heap peak 140.87 vs 140.92 MB, settled +0.9 MB; the sim's
+own heap peak 144.5 vs 144.5 MiB; 9 SVG images on both. The census's
+arms load the live site at different times -- content drift. (564's
+first guardian load was partial: box + cascade 1100, heap 84.)
+
+wikipedia layout 65 -> 75 ms (61/67/65 vs 79/79/68): the viewBox-only
+SVG images now sized to their containers are laid out -- expected, small.
