@@ -1,0 +1,646 @@
+# libcss: var() consumer parses memoised on the declaration (patch 562)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 561)
+#
+# Load time. A declaration using var() (padding: var(--x)) was
+# substituted, tokenised into a parserutils vector, looked up among ~250
+# property names and parsed again for every element it matched --
+# stackoverflow's largest custom-property bucket (unit 560 spec). Read-only
+# sub-agent spec: ~/vitabrowser-work/unit562-spec/SPEC.md.
+#
+# The parse reads only the substituted tokens, the declaration's property
+# name and !important flag, and its sheet (a declaration never moves
+# between sheets); no parser reads a token's line or column. So the parse
+# result is memoised on the declaration, keyed by the substituted tokens
+# by value (type + interned string; the memo holds a reference on each
+# string). Specificity, origin, cascade position and the computed style
+# are applied per element after, as before; font-size / em / inherit /
+# currentColor resolve later from specified values. Up to 4 entries a
+# declaration (oldest replaced), 1 MiB over all memos (a store over it is
+# skipped); freed with the declaration. Only a clean parse or a rejected
+# value is remembered, never an out-of-memory failure. The old parse and
+# apply code moved verbatim into cp_parse_run / cp_cascade_walk.
+# Census: css_select_census gains var resolutions, memo hits, memo bytes.
+#
+# Check build (-DVITA_CP562_CHECK: every hit recomputed and compared):
+# 0 mismatches -- stackoverflow 17,936 hits, wpblog 25,783, claude 39,895,
+# github 4,602, wikipedia 25,754, and the 20 var(--) test pages (8 with
+# hits, 117 on JS-cpvar-memo).
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -348,8 +348,10 @@
+  * a sibling test, by a pseudo-class test other than :root, candidate
+  * inline style, candidate id, class mismatch, candidate hints, tainted by
+  * :root only, by :root and attribute tests only; [19] (patch 559)
+- * selections that took the revert snapshots up front. Copies at most \a n
+- * values; returns how many exist.
++ * selections that took the revert snapshots up front; (patch 562) [20]
++ * var() consumer declarations resolved (substituted), [21] of those served
++ * from the consumer memo, [22] the consumer memos' bytes now (a gauge, not
++ * a count). Copies at most \a n values; returns how many exist.
+  */
+ uint32_t css_select_census(uint32_t *out, uint32_t n);
+ 
+--- a/src/parse/custom_properties.h
++++ b/src/parse/custom_properties.h
+@@ -98,6 +98,14 @@
+ 	uint32_t def_hash;       /**< cp_name_hash(property) (CP_DD_DEF) */
+ 	uint8_t def_flags;       /**< CP_DD_* */
+ 	uint8_t pad560[3];
++
++	/* VitaBrowser patch 562: what this var() consumer's substituted
++	 * runs parsed to, keyed by the runs themselves (by value), so an
++	 * element that substitutes the same run as an earlier one cascades
++	 * the earlier bytecode instead of parsing again. Owned by the
++	 * declaration: made on the first store, freed with it. NULL for a
++	 * definition and until a consumer is first resolved. */
++	struct cp562_memo *memo;
+ };
+ 
+ #define CP_DD_ANALYSED  0x01u   /**< def_* filled in at creation */
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -10,7 +10,7 @@
+ 
+ #include <assert.h>
+ #include <ctype.h>
+-#ifdef VITA_CPENV_CHECK
++#if defined(VITA_CPENV_CHECK) || defined(VITA_CP562_CHECK)
+ #include <stdio.h>
+ #endif
+ #include <stdlib.h>
+@@ -1020,6 +1020,88 @@
+ 
+ 
+ /* ------------------------------------------------------------------ */
++/* VitaBrowser patch 562: var() consumer memo                         */
++/* ------------------------------------------------------------------ */
++
++/* A var() consumer ("padding: var(--_bu-p)") used to be substituted AND
++ * re-parsed on every element its rule matched. The parse (replay vector,
++ * property lookup, the property's handler, calc serialisation and the
++ * sheet's linear string-table scan, "!important") is a function of the
++ * substituted run and the declaration's own sheet only -- see SPEC 562
++ * section 2 -- so each declaration keeps, for the last CP562_WAYS distinct
++ * runs it substituted, the bytecode they parsed to (or that the property
++ * rejected them). The key is the run BY VALUE: each token's type and
++ * interned string, the strings ref-owned by the memo, so no pointer into
++ * an environment or another sheet is kept and a string cannot be freed
++ * and re-interned elsewhere under a matching address. Substitution
++ * still runs per element (it is the key); the cascade of the bytecode
++ * still runs per element (it is the element's). */
++#ifndef CP562_WAYS
++#define CP562_WAYS 4
++#endif
++#ifndef CP562_BUDGET
++#define CP562_BUDGET (1024u * 1024u)	/* all memos, bytes (see SPEC 4) */
++#endif
++
++/* Census (select.c, css_select_census): consumer resolutions that
++ * substituted, of those served from a memo, and the memos' bytes now. */
++extern uint32_t css__select_cv_calls;
++extern uint32_t css__select_cv_hits;
++extern uint32_t css__select_cv_bytes;
++
++typedef struct cp562_tok {
++	lwc_string *idata;	/**< ref-owned, or NULL */
++	uint32_t type;		/**< css_token_type */
++} cp562_tok;
++
++typedef struct cp562_entry {
++	uint32_t n_toks;	/**< substituted run length */
++	uint32_t n_code;	/**< bytecode words (0 when dropped) */
++	uint32_t dropped;	/**< the property rejected the run */
++	uint32_t bytes;		/**< size of block, for the budget */
++	cp562_tok *block;	/**< n_toks tokens, then n_code words */
++} cp562_entry;
++
++struct cp562_memo {
++	const css_stylesheet *sheet;	/**< the declaration's sheet */
++	uint32_t used;			/**< entries filled */
++	uint32_t next;			/**< next to replace once full */
++	cp562_entry e[CP562_WAYS];
++};
++
++static css_code_t *cp562_code(const cp562_entry *e)
++{
++	if (e->block == NULL)
++		return NULL;	/* an empty run that parsed to nothing */
++	return (css_code_t *) (void *) (e->block + e->n_toks);
++}
++
++static void cp562_entry_clear(cp562_entry *e)
++{
++	uint32_t k;
++
++	for (k = 0; k < e->n_toks; k++) {
++		if (e->block[k].idata != NULL)
++			lwc_string_unref(e->block[k].idata);
++	}
++	free(e->block);
++	css__select_cv_bytes -= e->bytes;
++	memset(e, 0, sizeof(*e));
++}
++
++static void cp562_memo_destroy(struct cp562_memo *m)
++{
++	uint32_t i;
++
++	if (m == NULL)
++		return;
++	for (i = 0; i < m->used; i++)
++		cp562_entry_clear(&m->e[i]);
++	css__select_cv_bytes -= (uint32_t) sizeof(*m);
++	free(m);
++}
++
++/* ------------------------------------------------------------------ */
+ /* Deferred declaration list (per css_style)                          */
+ /* ------------------------------------------------------------------ */
+ 
+@@ -1083,6 +1165,7 @@
+ 		css__cp_tokens_destroy(cur->tokens, cur->n_tokens);
+ 		if (cur->property != NULL)
+ 			lwc_string_unref(cur->property);
++		cp562_memo_destroy(cur->memo);	/* patch 562 */
+ 		free(cur);
+ 		cur = next;
+ 	}
+@@ -1908,13 +1991,108 @@
+ 	buf[out] = '\0';
+ }
+ 
+-css_error css__deferred_decl_resolve(const css_deferred_decl *dd,
++/* VitaBrowser patch 562: the memo's lookup and store (see the memo types
++ * above). A run matches an entry when it has the same length and, token
++ * for token, the same type and the same interned string -- everything
++ * build_replay_vector hands the handler apart from col / line, which no
++ * property parser reads (SPEC 562 section 2). */
++static const cp562_entry *cp562_find(const struct cp562_memo *m,
++		const css_stylesheet *sheet,
++		const css_cp_token *const *items, uint32_t n)
++{
++	uint32_t i, k;
++
++	if (m == NULL || m->sheet != sheet)
++		return NULL;
++	for (i = 0; i < m->used; i++) {
++		const cp562_entry *e = &m->e[i];
++
++		if (e->n_toks != n)
++			continue;
++		for (k = 0; k < n; k++) {
++			if (e->block[k].idata != items[k]->idata ||
++			    e->block[k].type != (uint32_t) items[k]->type)
++				break;
++		}
++		if (k == n)
++			return e;
++	}
++	return NULL;
++}
++
++/* Remember what a run parsed to: parsed's bytecode, or (parsed NULL) that
++ * the property rejected it. Anything that fails here -- the budget, an
++ * allocation -- only means no memo: the caller has already applied the
++ * declaration. */
++static void cp562_store(css_deferred_decl *dd, const css_stylesheet *sheet,
++		const css_cp_token *const *items, uint32_t n,
++		const css_style *parsed)
++{
++	struct cp562_memo *m = dd->memo;
++	uint32_t n_code = (parsed != NULL) ? parsed->used : 0;
++	size_t bytes = (size_t) n * sizeof(cp562_tok) +
++			(size_t) n_code * sizeof(css_code_t);
++	size_t more = bytes + ((m == NULL) ? sizeof(*m) : 0);
++	cp562_tok *block = NULL;
++	cp562_entry *e;
++	uint32_t k;
++
++	if (m != NULL && m->sheet != sheet)
++		return;	/* a declaration lives in one sheet: never */
++	if (more > CP562_BUDGET ||
++	    (size_t) css__select_cv_bytes > CP562_BUDGET - more)
++		return;
++	if (bytes > 0) {
++		block = (cp562_tok *) malloc(bytes);
++		if (block == NULL)
++			return;
++	}
++	if (m == NULL) {
++		m = (struct cp562_memo *) calloc(1, sizeof(*m));
++		if (m == NULL) {
++			free(block);
++			return;
++		}
++		m->sheet = sheet;
++		dd->memo = m;
++		css__select_cv_bytes += (uint32_t) sizeof(*m);
++	}
++	if (m->used < CP562_WAYS) {
++		e = &m->e[m->used++];
++	} else {
++		e = &m->e[m->next];
++		m->next = (m->next + 1) % CP562_WAYS;
++		cp562_entry_clear(e);
++	}
++	for (k = 0; k < n; k++) {
++		block[k].idata = (items[k]->idata != NULL) ?
++				lwc_string_ref(items[k]->idata) : NULL;
++		block[k].type = (uint32_t) items[k]->type;
++	}
++	e->n_toks = n;
++	e->n_code = n_code;
++	e->dropped = (parsed == NULL) ? 1 : 0;
++	e->bytes = (uint32_t) bytes;
++	e->block = block;
++	if (n_code > 0)
++		memcpy(cp562_code(e), parsed->bytecode,
++				n_code * sizeof(css_code_t));
++	css__select_cv_bytes += (uint32_t) bytes;
++}
++
++/* Parse a substituted run as dd's property -- the body of
++ * css__deferred_decl_resolve between substitution and the cascade, moved
++ * here unchanged so the 562 check build can run it again. On CSS_OK,
++ * *out is the parsed style (the caller destroys it) or NULL when the
++ * declaration is dropped; *memo_ok says whether that answer depends on
++ * the run alone: a parse, or a value the property rejects (CSS_INVALID)
++ * -- not a handler's out-of-memory, which is dropped silently as before
++ * but must not be remembered. Other errors are returned as before. */
++static css_error cp_parse_run(const css_deferred_decl *dd,
+ 		const css_stylesheet *origin_sheet,
+-		css_select_ctx *ctx,
+-		css_select_state *state)
++		const css_cp_token **items, uint32_t n,
++		css_style **out, bool *memo_ok)
+ {
+-	cp_scratch scratch;
+-	bool ok;
+ 	css_error error;
+ 	parserutils_vector *replay;
+ 	int32_t ctx_idx;
+@@ -1924,6 +2102,169 @@
+ 	bool mask_image = false;
+ 	css_prop_handler handler;
+ 	uint8_t important_flag;
++
++	*out = NULL;
++	*memo_ok = false;
++
++	error = build_replay_vector(items, n, &replay);
++	if (error != CSS_OK)
++		return error;
++
++	/* Minimal css_language stub: property handlers only touch sheet
++	 * and strings. Namespaces / context stack are unused during
++	 * property parsing. */
++	memset(&stub_lang, 0, sizeof(stub_lang));
++	/* cast away const: property handlers don't mutate the sheet in
++	 * a way that matters here; css__stylesheet_style_create uses
++	 * sheet->cached_style, which is fine at resolve time. */
++	stub_lang.sheet = (css_stylesheet *)origin_sheet;
++	stub_lang.strings = origin_sheet->propstrings;
++
++	prop_id = css__property_id(&stub_lang, dd->property, &mask_image);
++	if (prop_id < 0) {
++		parserutils_vector_destroy(replay);
++		return CSS_OK;
++	}
++
++	handler = property_handlers[prop_id - FIRST_PROP];
++	if (handler == NULL) {
++		parserutils_vector_destroy(replay);
++		return CSS_OK;
++	}
++
++	error = css__stylesheet_style_create(stub_lang.sheet, &scratch_style);
++	if (error != CSS_OK) {
++		parserutils_vector_destroy(replay);
++		return error;
++	}
++
++	ctx_idx = 0;
++	error = handler(&stub_lang, replay, &ctx_idx, scratch_style);
++	if (error == CSS_OK && mask_image)
++		error = css__mask_image_hides_colour(replay, 0, scratch_style);
++#ifdef MACSURF_DEBUG
++	{
++		extern void macsurf_debug_log_tracef(
++			const char *fmt, ...);
++		macsurf_debug_log_tracef(
++			"fixes347d deferred HANDLER: prop=%s err=%d prop_id=%d",
++			(dd->property != NULL) ?
++				lwc_string_data(dd->property) :
++				"(null)",
++			(int)error, (int)prop_id);
++	}
++#endif
++	if (error != CSS_OK) {
++		css__stylesheet_style_destroy(scratch_style);
++		parserutils_vector_destroy(replay);
++		/* Invalid value post-substitution - drop silently. */
++		*memo_ok = (error == CSS_INVALID);
++		return CSS_OK;
++	}
++
++	important_flag = 0;
++	if (dd->important) {
++		css__make_style_important(scratch_style);
++		important_flag = 1;
++	} else {
++		/* Also honour a trailing !important captured in tokens,
++		 * in case the capture path left it in. */
++		error = css__parse_important(&stub_lang, replay, &ctx_idx,
++				&important_flag);
++		if (error == CSS_OK && important_flag != 0)
++			css__make_style_important(scratch_style);
++	}
++
++	parserutils_vector_destroy(replay);
++	*out = scratch_style;
++	*memo_ok = true;
++	return CSS_OK;
++}
++
++/* Apply parsed bytecode through the normal cascade dispatch (the loop
++ * css__deferred_decl_resolve always ran; see fixes1267 there). */
++static css_error cp_cascade_walk(css_style *cascade_walker,
++		css_select_state *state)
++{
++	while (cascade_walker->used > 0) {
++		opcode_t op;
++		css_code_t opv;
++		css_error error;
++
++		opv = *cascade_walker->bytecode;
++		cascade_walker->used -= 1;
++		cascade_walker->bytecode = cascade_walker->bytecode + 1;
++
++		op = getOpcode(opv);
++
++		error = prop_dispatch[op].cascade(opv, cascade_walker, state);
++		if (error != CSS_OK)
++			return error;
++	}
++	return CSS_OK;
++}
++
++#ifdef VITA_CP562_CHECK
++/* Check build only: parse every memo hit's run again, the old way, and
++ * compare with what the memo served -- both dropped, or the same number
++ * of bytecode words with the same values. */
++static unsigned long cp562_checked, cp562_mismatch;
++static void cp562_report(void)
++{
++	fprintf(stderr, "CP562CHECK consumer hits %lu (mismatches %lu)\n",
++			cp562_checked, cp562_mismatch);
++}
++static void cp562_check_hit(const css_deferred_decl *dd,
++		const css_stylesheet *origin_sheet,
++		const css_cp_token **items, uint32_t n,
++		const cp562_entry *e)
++{
++	css_style *fresh = NULL;
++	bool memo_ok = false;
++	bool same;
++
++	if (cp562_checked++ == 0)
++		atexit(cp562_report);
++	if (cp_parse_run(dd, origin_sheet, items, n, &fresh, &memo_ok) !=
++			CSS_OK)
++		return;	/* out of memory: no verdict */
++	if (fresh == NULL && !memo_ok)
++		return;	/* a handler out of memory: no verdict */
++	if (fresh == NULL)
++		same = (e->dropped != 0) && memo_ok;
++	else
++		same = (e->dropped == 0) && fresh->used == e->n_code &&
++				(e->n_code == 0 ||
++				 memcmp(fresh->bytecode, cp562_code(e),
++					e->n_code * sizeof(css_code_t)) == 0);
++	if (fresh != NULL)
++		css__stylesheet_style_destroy(fresh);
++	if (!same) {
++		cp562_mismatch++;
++		fprintf(stderr, "CP562CHECK consumer mismatch #%lu prop=%s "
++				"run=%lu words=%lu dropped=%lu\n",
++				cp562_mismatch,
++				(dd->property != NULL) ?
++					lwc_string_data(dd->property) : "?",
++				(unsigned long) n,
++				(unsigned long) e->n_code,
++				(unsigned long) e->dropped);
++	}
++}
++#endif
++
++css_error css__deferred_decl_resolve(const css_deferred_decl *dd,
++		const css_stylesheet *origin_sheet,
++		css_select_ctx *ctx,
++		css_select_state *state)
++{
++	cp_scratch scratch;
++	bool ok;
++	css_error error;
++	css_style *parsed;
++	bool memo_ok;
++	bool memo_on;
++	const cp562_entry *hit;
+ 	css_style cascade_walker;
+ 
+ 	if (dd == NULL || origin_sheet == NULL || state == NULL)
+@@ -1985,78 +2326,47 @@
+ 			rawbuf, outbuf);
+ 	}
+ 
+-	error = build_replay_vector(scratch.items, scratch.used, &replay);
+-	if (error != CSS_OK) {
++	/* VitaBrowser patch 562: a run this declaration has substituted
++	 * before (by value) cascades the bytecode it parsed to then -- or is
++	 * dropped again if the property rejected it. Inline style sheets
++	 * belong to one element, so they keep no memo. */
++	css__select_cv_calls++;
++	memo_on = !origin_sheet->inline_style;
++	hit = memo_on ? cp562_find(dd->memo, origin_sheet,
++			scratch.items, scratch.used) : NULL;
++	if (hit != NULL) {
++		css__select_cv_hits++;
++#ifdef VITA_CP562_CHECK
++		cp562_check_hit(dd, origin_sheet, scratch.items, scratch.used,
++				hit);
++#endif
+ 		free(scratch.items);
+-		return error;
+-	}
+-	free(scratch.items);
+-	scratch.items = NULL;
+-
+-	/* Minimal css_language stub: property handlers only touch sheet
+-	 * and strings. Namespaces / context stack are unused during
+-	 * property parsing. */
+-	memset(&stub_lang, 0, sizeof(stub_lang));
+-	/* cast away const: property handlers don't mutate the sheet in
+-	 * a way that matters here; css__stylesheet_style_create uses
+-	 * sheet->cached_style, which is fine at resolve time. */
+-	stub_lang.sheet = (css_stylesheet *)origin_sheet;
+-	stub_lang.strings = origin_sheet->propstrings;
+-
+-	prop_id = css__property_id(&stub_lang, dd->property, &mask_image);
+-	if (prop_id < 0) {
+-		parserutils_vector_destroy(replay);
+-		return CSS_OK;
+-	}
+-
+-	handler = property_handlers[prop_id - FIRST_PROP];
+-	if (handler == NULL) {
+-		parserutils_vector_destroy(replay);
+-		return CSS_OK;
++		g_cp_res_logged = 1;
++		if (hit->dropped)
++			return CSS_OK;
++		memset(&cascade_walker, 0, sizeof(cascade_walker));
++		cascade_walker.bytecode = cp562_code(hit);
++		cascade_walker.used = hit->n_code;
++		cascade_walker.allocated = hit->n_code;
++		cascade_walker.sheet = (css_stylesheet *) origin_sheet;
++		return cp_cascade_walk(&cascade_walker, state);
+ 	}
+ 
+-	error = css__stylesheet_style_create(stub_lang.sheet, &scratch_style);
++	error = cp_parse_run(dd, origin_sheet, scratch.items, scratch.used,
++			&parsed, &memo_ok);
+ 	if (error != CSS_OK) {
+-		parserutils_vector_destroy(replay);
++		free(scratch.items);
+ 		return error;
+ 	}
+-
+-	ctx_idx = 0;
+-	error = handler(&stub_lang, replay, &ctx_idx, scratch_style);
+-	if (error == CSS_OK && mask_image)
+-		error = css__mask_image_hides_colour(replay, 0, scratch_style);
+-#ifdef MACSURF_DEBUG
+-	{
+-		extern void macsurf_debug_log_tracef(
+-			const char *fmt, ...);
+-		macsurf_debug_log_tracef(
+-			"fixes347d deferred HANDLER: prop=%s err=%d prop_id=%d",
+-			(dd->property != NULL) ?
+-				lwc_string_data(dd->property) :
+-				"(null)",
+-			(int)error, (int)prop_id);
+-	}
+-#endif
+-	if (error != CSS_OK) {
+-		css__stylesheet_style_destroy(scratch_style);
+-		parserutils_vector_destroy(replay);
+-		/* Invalid value post-substitution - drop silently. */
++	if (parsed == NULL) {
++		/* Invalid value post-substitution - dropped (cp_parse_run). */
++		if (memo_on && memo_ok)
++			cp562_store((css_deferred_decl *) dd, origin_sheet,
++					scratch.items, scratch.used, NULL);
++		free(scratch.items);
+ 		return CSS_OK;
+ 	}
+ 
+-	important_flag = 0;
+-	if (dd->important) {
+-		css__make_style_important(scratch_style);
+-		important_flag = 1;
+-	} else {
+-		/* Also honour a trailing !important captured in tokens,
+-		 * in case the capture path left it in. */
+-		error = css__parse_important(&stub_lang, replay, &ctx_idx,
+-				&important_flag);
+-		if (error == CSS_OK && important_flag != 0)
+-			css__make_style_important(scratch_style);
+-	}
+-
+ 	/* fixes1267 (#167) - apply the resolved bytecode through the normal
+ 	 * cascade dispatch at the REFERENCING RULE'S OWN SPECIFICITY.
+ 	 *
+@@ -2087,27 +2397,16 @@
+ 	 * substitution is a textual replacement whose result belongs to the
+ 	 * referencing declaration - it inherits that rule's specificity and
+ 	 * nothing more. */
+-	cascade_walker = *scratch_style;
+-	while (cascade_walker.used > 0) {
+-		opcode_t op;
+-		css_code_t opv;
+-
+-		opv = *cascade_walker.bytecode;
+-		cascade_walker.used -= 1;
+-		cascade_walker.bytecode = cascade_walker.bytecode + 1;
+-
+-		op = getOpcode(opv);
+-
+-		error = prop_dispatch[op].cascade(opv, &cascade_walker, state);
+-		if (error != CSS_OK) {
+-			css__stylesheet_style_destroy(scratch_style);
+-			parserutils_vector_destroy(replay);
+-			return error;
+-		}
+-	}
++	cascade_walker = *parsed;
++	error = cp_cascade_walk(&cascade_walker, state);
++	if (error == CSS_OK && memo_on && memo_ok)
++		cp562_store((css_deferred_decl *) dd, origin_sheet,
++				scratch.items, scratch.used, parsed);
+ 
+-	css__stylesheet_style_destroy(scratch_style);
+-	parserutils_vector_destroy(replay);
++	css__stylesheet_style_destroy(parsed);
++	free(scratch.items);
++	if (error != CSS_OK)
++		return error;
+ 
+ 	if (!g_cp_res_logged) {
+ 		g_cp_res_logged = 1;
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -182,6 +182,9 @@
+ extern uint32_t css__select_calls;
+ extern uint32_t css__select_revert_redos;
+ extern uint32_t css__select_revert_eager;	/* patch 559 */
++extern uint32_t css__select_cv_calls;	/* patch 562 */
++extern uint32_t css__select_cv_hits;
++extern uint32_t css__select_cv_bytes;
+ static css_error css_select__resolve_pending_vars(css_select_state *state,
+ 		css_select_ctx *ctx);
+ 
+@@ -3416,10 +3419,15 @@
+ uint32_t css__select_calls = 0;
+ uint32_t css__select_revert_redos = 0;
+ uint32_t css__select_revert_eager = 0;	/* patch 559 */
++/* patch 562 (custom_properties.c): var() consumer resolutions that
++ * substituted, those served from the consumer memo, the memos' bytes */
++uint32_t css__select_cv_calls = 0;
++uint32_t css__select_cv_hits = 0;
++uint32_t css__select_cv_bytes = 0;
+ 
+ uint32_t css_select_census(uint32_t *out, uint32_t n)
+ {
+-	uint32_t all[3 + SHARE_WHY_COUNT + 1];	/* 20: patch 559 eager last */
++	uint32_t all[3 + SHARE_WHY_COUNT + 4];	/* 23: 559 eager, 562 x3 */
+ 	uint32_t i;
+ 
+ 	all[0] = css__select_calls;
+@@ -3429,11 +3437,14 @@
+ 		all[3 + i] = css__select_share_why[i];
+ 
+ 	all[3 + SHARE_WHY_COUNT] = css__select_revert_eager;
++	all[3 + SHARE_WHY_COUNT + 1] = css__select_cv_calls;	/* patch 562 */
++	all[3 + SHARE_WHY_COUNT + 2] = css__select_cv_hits;
++	all[3 + SHARE_WHY_COUNT + 3] = css__select_cv_bytes;
+ 
+-	for (i = 0; i < n && i < 3 + SHARE_WHY_COUNT + 1; i++)
++	for (i = 0; i < n && i < 3 + SHARE_WHY_COUNT + 4; i++)
+ 		out[i] = all[i];
+ 
+-	return 3 + SHARE_WHY_COUNT + 1;
++	return 3 + SHARE_WHY_COUNT + 4;
+ }
+ 
+ /* fixes1268c (#167) - custom-property inheritance handoff. See select.h. */

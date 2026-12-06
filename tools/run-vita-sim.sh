@@ -400,6 +400,8 @@ CSS-revert-many-ref file:///app0:/testpages/CSS-revert-many-ref.html
 JS-cpenv-varfree file:///app0:/testpages/JS-cpenv-varfree.html
 CSS-cpenv-varfree-ref file:///app0:/testpages/CSS-cpenv-varfree-ref.html
 CSS-select-fail file:///app0:/testpages/CSS-select-fail.html
+JS-cpvar-memo file:///app0:/testpages/JS-cpvar-memo.html
+CSS-cpvar-memo-ref file:///app0:/testpages/CSS-cpvar-memo-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2209,6 +2211,14 @@ sfh=$(printf '%s\n' "$sfseg" | grep -c "LIFE selfail: a selection made to fail" 
 sfs=$(printf '%s\n' "$sfseg" | grep -c "settled" || true)
 echo "  CSS-select-fail: selection failed by the hook ${sfh} (1), page settled after it ${sfs} (1 or more)"
 [ "${sfh:-0}" = 1 ] && [ "${sfs:-0}" -ge 1 ] || fail "a failed style selection leaves the parent's bloom alone"
+# Unit 562: a var() consumer's parse is memoised on its declaration, keyed
+# by the substituted tokens' values (type + interned text): a hit reuses
+# the parsed value; the cascade still applies it per element. SELSTAT
+# varhit counts the hits (561: no such field).
+cmr=$(fl_rows JS-cpvar-memo CSS-cpvar-memo-ref)
+cmh=$(selstat_delta JS-cpvar-memo varhit)
+echo "  JS-cpvar-memo: rows $cmr (0); var() consumer parses from the memo $cmh (20 or more)"
+[ "$cmr" = 0 ] && [ "$cmh" != none ] && [ "${cmh:-0}" -ge 20 ] || fail "var() consumer parses memoised"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

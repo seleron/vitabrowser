@@ -24403,3 +24403,38 @@ peaks 1420 / 1229 / 1236 MiB. Box + cascade over the 21 sites 7170 /
 6487 / 6478 ms a load -- **561 is flat, as expected** (error paths only;
 per-site moves are within the wall-span noise documented at the 560
 census: guardian 1939 -> 1843, bbc 1043 -> 838, both noise-sized).
+
+## Unit 562 (2026-12-06): load time -- var() consumer parses memoised on the declaration
+
+**Why.** The 560 spec named var() consumers (`padding: var(--x)`:
+substituted, tokenised, property lookup and parse again for every
+element) stackoverflow's largest custom-property bucket. Read-only
+sub-agent spec: `~/vitabrowser-work/unit562-spec/SPEC.md` -- the parse
+reads only the substituted tokens, the property name, !important and the
+sheet; a static census of stackoverflow's sheets: 92% of its 6,615
+consumer declarations can produce one value per page. Expected ~25 ms a
+load on stackoverflow (~0.7% of its load window), wpblog smaller.
+
+**Change** (`562-libcss-var-consumer-memo.patch`,
+`562-netsurf-selstat-varmemo.patch`): the parse result is memoised on
+the declaration keyed by the substituted tokens by value (type +
+interned string, referenced); up to 4 entries a declaration, 1 MiB in
+all; freed with the declaration; applied per element as before. SELSTAT
+gains `varres= varhit= varmem=`.
+
+**Exactness.** Check build (`-DVITA_CP562_CHECK`, every hit recomputed):
+0 mismatches -- stackoverflow 17,936 hits, wpblog 25,783, claude 39,895,
+github 4,602, wikipedia 25,754; the 20 var(--) test pages (8 with hits).
+Normal build from an empty build dir, verified with `strings`. ASan:
+stackoverflow x2, wpblog, claude, the gate page -- clean.
+
+**Gate page** `JS-cpvar-memo` / -ref (the spec's 13 rows; rows 6 -- "2em"
+under three font sizes -- and 11 -- inline style both ways -- dropped:
+they differed from the ref on 561 already): rows 0 on 561 and 562; 562
+varhit 34. `gate562.log` **exit 0**; count diff: new pages and streaming
+timing only; JS-cpenv-drop / JS-cpenv-varfree unchanged.
+
+**Open:** the 1 MiB memo cap is process-wide -- a long session's cached
+sheets could fill it (varmem shows it); "2em" custom property under
+different font sizes and the inline-style spacing row differ from a
+literal ref (pre-existing, unexamined).
