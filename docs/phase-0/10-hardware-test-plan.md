@@ -24749,3 +24749,21 @@ claude -- clean, 0 certificate / module failures. **Scorecard A/B**
 (569 fresh Chromium reference, 568 against the same): **84.3 -> 85.2;
 github 65.5 -> 83.4** (text 0.61 -> 1.00, errors 5 -> 0); hackernews
 +1.8, google -2.1 (its text-recall wobble, +2.1 the other way at 568).
+
+## Census 541 / 568 / 569 (2026-12-06)
+
+`score/c21-569` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 9.3 / 7.7 / 6.7.
+
+- **569's certificate failures, per load:** claude 11 -> 0, github 9-13
+  -> 0, **mdn 7-9 -> 0** (mdn had the same bug, unnoticed).
+- **RAM -- the cost of working module scripts:** github's heap peak 47-48
+  -> 73-106 MiB, **claude 38 -> 112 MiB**; the 21-site peak sum 1257 ->
+  1393 MiB (+136). claude's JS run 3 -> 58 ms. These pages now run the
+  app code that failed to load before (claude's scorecard did not move:
+  83.1 both -- its login page's visible text is server-rendered). Within
+  the Vita's 288 MiB extended heap, but claude and github are now among
+  the heaviest pages (guardian 136-145): **watch on the device run**; a
+  RAM unit on them is a candidate.
+- Box + cascade 6986 / 6570 / 6680, JS run 1357 / 1205 / 1296 ms over the
+  21 sites (569's increase is the newly loading modules).
