@@ -403,6 +403,7 @@ CSS-select-fail file:///app0:/testpages/CSS-select-fail.html
 JS-cpvar-memo file:///app0:/testpages/JS-cpvar-memo.html
 CSS-cpvar-memo-ref file:///app0:/testpages/CSS-cpvar-memo-ref.html
 JS-data-url-mime file:///app0:/testpages/JS-data-url-mime.html
+JS-svg-img file:///app0:/testpages/JS-svg-img.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2228,6 +2229,15 @@ dmseg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-url-mime: navigate/ {on=1; next} on &
 dmr=$(printf '%s\n' "$dmseg" | sed -n 's/.*\[js\] \(DATAMIME: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-data-url-mime: ${dmr:-no result} (DATAMIME: 6/6 passed)"
 [ "$dmr" = "DATAMIME: 6/6 passed" ] || fail "data: URL types: short ones read in bounds, long ones kept"
+# Unit 564: an SVG <img> got no intrinsic size when box construction took
+# over its early (box-less) fetch: no reformat, 0 x 0, nothing drawn (the
+# first <img> of each SVG URL -- most logos and icons). Reformatted to the
+# box (or the 300 x 150 default) at hand-over; new Image() too. The page
+# logs its result (563: 1/7).
+svseg=$(awk '/ page [0-9]+\/[0-9]+ JS-svg-img: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+svr=$(printf '%s\n' "$svseg" | sed -n 's/.*\[js\] \(SVGIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-svg-img: ${svr:-no result} (SVGIMG: 7/7 passed)"
+[ "$svr" = "SVGIMG: 7/7 passed" ] || fail "SVG images get their intrinsic size"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

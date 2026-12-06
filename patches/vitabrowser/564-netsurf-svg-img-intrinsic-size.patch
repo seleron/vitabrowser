@@ -1,0 +1,142 @@
+# netsurf: SVG <img>s get their intrinsic size (patch 564)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 563)
+#
+# An SVG content has no size until it is reformatted (svg_convert marks
+# it done at 0 x 0; svg_reformat sets width / height). For images that
+# happened only in the box callback's READY branch. The parse-time early
+# fetch of every <img> (no box yet) finished without a reformat, and box
+# construction took that finished fetch over (html_object_done) without
+# one: complete true, naturalWidth 0, a 0 x 0 box, nothing drawn ("LIFE
+# img objdone ZERO-DIM") -- for the FIRST <img> of each SVG URL, i.e.
+# most logos and icons. new Image() likewise (img_detached_cb). Found and
+# specified by a read-only sub-agent (~/vitabrowser-work/unit564-spec).
+#
+# - object.c: html_object_intrinsic_reformat -- an image reformatted to
+#   its laid-out box size, or (before layout) asked its size at the CSS
+#   default 300 x 150; called from the READY branch (as before for
+#   backgrounds / non-images), the take-over path (only while the content
+#   is still 0 x 0) and new Image()'s DONE path.
+# - svg.c: svg_reformat skips the re-parse when asked for the size its
+#   last parse produced; svg_redraw returns early on a 0 x 0 content (it
+#   divided by zero).
+# Nothing is rasterised (libsvgtiny keeps a vector diagram, ~1-20 KB an
+# icon); the cost is one parse per SVG and its paths on each repaint.
+#
+# Gate page JS-svg-img (+ six svg564-*.svg; logs "SVGIMG: N/7 passed"):
+# 563 1/7, 564 7/7. Logged, not counted: a viewBox-only SVG with no CSS
+# size lays out at 300 x 150 (Chromium: its container's width); an SVG
+# drawn onto a canvas (no raster copy).
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -251,6 +251,35 @@
+ 	*specdup = g_obj_adopt_specdup;
+ }
+ 
++/* VitaBrowser unit 564: an image whose size exists only once it has been
++ * reformatted (SVG: libsvgtiny resolves the root's width / height against
++ * the viewport it is given) is asked for it here. The box's size when the
++ * box has been laid out; otherwise, for an <img>, the CSS default object
++ * size, 300 x 150 -- what a width / height the file leaves out resolves to
++ * (a background keeps 0 x 0: its size comes from background-size).
++ * Callers: the box callback's READY arm, a DONE entry adopted by
++ * html_fetch_object, and a detached (new Image()) fetch -- the last two
++ * never had a READY arm, so their SVGs stayed 0 x 0. */
++static void
++html_object_intrinsic_reformat(hlcache_handle *object, struct box *box,
++		bool background)
++{
++	int w = 0, h = 0;
++
++	if (object == NULL || !content_can_reformat(object))
++		return;
++	if (box != NULL && box->max_width != UNKNOWN_MAX_WIDTH) {
++		w = box->width;
++		h = box->height;
++	}
++	if (!background && w <= 0 && h <= 0 &&
++	    content_get_type(object) == CONTENT_IMAGE) {
++		w = 300;
++		h = 150;
++	}
++	content_reformat(object, false, w, h);
++}
++
+ static void
+ html_object_done(struct box *box,
+ 		 hlcache_handle *object,
+@@ -473,11 +502,8 @@
+ 	case CONTENT_MSG_READY:
+ 		if (content_can_reformat(object)) {
+ 			/* TODO: avoid knowledge of box internals here */
+-			content_reformat(object, false,
+-					box->max_width != UNKNOWN_MAX_WIDTH ?
+-							box->width : 0,
+-					box->max_width != UNKNOWN_MAX_WIDTH ?
+-							box->height : 0);
++			html_object_intrinsic_reformat(object, box,
++					o->background);	/* unit 564 */
+ 
+ 			/* Adjust parent content for new object size */
+ 			html_object_done(box, object, o->background);
+@@ -1367,6 +1393,16 @@
+ 				 * base.active must NOT move -- the box
+ 				 * callback's decrement will never run for this
+ 				 * entry. */
++				/* unit 564: nor did its READY reformat run --
++				 * the speculative entry had no box -- so an SVG
++				 * was linked at 0 x 0 (complete, naturalWidth
++				 * 0, nothing drawn). Sized ones are left alone:
++				 * a reconvert rebuild must not re-parse. */
++				if (content_get_width(dup->content) <= 0 ||
++				    content_get_height(dup->content) <= 0)
++					html_object_intrinsic_reformat(
++							dup->content, box,
++							background);
+ 				html_object_done(box, dup->content, background);
+ 				/* patch 250: its load event, which the box-less
+ 				 * (speculative) fetch could not fire */
+@@ -1759,6 +1795,10 @@
+ 	switch (event->type) {
+ 	case CONTENT_MSG_DONE:
+ 		s->state = 1;
++		/* unit 564: an SVG has a size only once reformatted */
++		if (content_get_width(handle) <= 0 ||
++		    content_get_height(handle) <= 0)
++			html_object_intrinsic_reformat(handle, NULL, false);
+ 		s->w = content_get_width(handle);
+ 		s->ht = content_get_height(handle);
+ 		break;
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -133,6 +133,18 @@
+ 
+ 	assert(svg->diagram);
+ 
++	/* VitaBrowser unit 564: an <img> SVG is parsed once for its size
++	 * (300 x 150 viewport, html_object_intrinsic_reformat) and then
++	 * layout reformats it to its box -- which is that size unless CSS
++	 * sizes it. The viewport only resolves the root's width / height,
++	 * so a request for the size the last parse produced gives the same
++	 * diagram: keep it rather than parse the file a second time. */
++	if (svg->current_width != INT_MAX &&
++	    width == svg->diagram->width && height == svg->diagram->height) {
++		svg->current_width = width;
++		svg->current_height = height;
++	}
++
+ 	/* Avoid reformats to same width/height as we already reformatted to */
+ 	if (width != svg->current_width || height != svg->current_height) {
+ 		source_data = content__get_source_data(c, &source_size);
+@@ -335,6 +347,11 @@
+ 		return true;
+ 	}
+ 
++	/* unit 564: never reformatted, or its file failed to parse: the
++	 * transform would divide by a zero size */
++	if (c->width <= 0 || c->height <= 0)
++		return true;
++
+ 	if ((data->repeat_x == false) && (data->repeat_y == false)) {
+ 		/* Simple case: SVG is not tiled */
+ 		return svg_redraw_internal(svg, data->x, data->y,

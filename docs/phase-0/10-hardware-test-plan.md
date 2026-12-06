@@ -24487,3 +24487,31 @@ streaming timing only.
 
 Still open from the 557 spec: no length cap on data: URLs (RAM on the
 Vita).
+
+## Unit 564 (2026-12-06): SVG <img>s get their intrinsic size (they were 0 x 0, not drawn)
+
+**Why.** Found at 557: an SVG in an <img> loaded (complete, load event)
+but was 0 x 0 and never drawn, from a file or a data: URL. A read-only
+sub-agent (`~/vitabrowser-work/unit564-spec/SPEC.md`) traced it: an SVG
+content has no size until reformatted; the parse-time early fetch of
+every <img> finished without a reformat and box construction took that
+fetch over without one (`object.c:1370`) -- the FIRST <img> of each SVG
+URL, i.e. most logos and icons. new Image() likewise.
+
+**Change** (`564-netsurf-svg-img-intrinsic-size.patch`): images are
+reformatted to their box (or the CSS default 300 x 150 before layout) at
+hand-over, in the READY branch as before and for new Image(); svg_reformat
+skips a re-parse at the size it already has; svg_redraw no longer
+divides by zero on a 0 x 0 content. Nothing is rasterised.
+
+**Gate page** `JS-svg-img` (+ six `svg564-*.svg`; logs `SVGIMG: 7/7
+passed`): 563 1/7, 564 7/7, shapes drawn. Logged, not counted: viewBox-
+only without a CSS size lays out at 300 x 150 (Chromium: container
+width); SVG drawn onto a canvas. `gate564.log` **exit 0**; count diff:
+`img objdone ZERO-DIM` gone on CSS-opacity-image, CSS-svg-reltq,
+IMG-svg and JS-data-img (557's SVG row -- fixed by this unit; it can be
+counted now). ASan: github, youtube, guardian, wikipedia (138 SVG
+fetches) -- clean.
+
+**Watch:** previously invisible SVGs now show on real sites -- layouts
+and repaint cost change on SVG-heavy pages (census next).
