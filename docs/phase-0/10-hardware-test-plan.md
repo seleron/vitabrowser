@@ -24822,3 +24822,15 @@ apply in isolation (the whole c3_base sheet served locally gives
 0.05), and the rewrite keeps them; next suspects: a box styled before
 the context changed and never re-cascaded, or the input box's own
 drawing.
+
+## Census 541 / 569 / 571 (2026-12-06)
+
+`score/c21-571` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.3 / 6.3 / 6.7 -- flat. Over
+the 21 sites: box + cascade 6615 / 7523 / 7450 ms, JS run 1307 / 1289 /
+1362, layout 410 / 388 / 400 ms a load; heap peak sum 1482 / 1395 /
+1400 MiB. **571 is flat** (the context build's document walk costs no
+measurable time); heaps guardian 136-145 / 145-153 (its spread), youtube
+133-135 / 133-134, github 105-106 / 106, claude 113 / 113-114.
+(541's heap sum includes a guardian load at 214 MiB -- an outlier of
+that arm.)
