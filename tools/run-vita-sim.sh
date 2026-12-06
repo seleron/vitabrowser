@@ -399,6 +399,7 @@ CSS-revert-many file:///app0:/testpages/CSS-revert-many.html
 CSS-revert-many-ref file:///app0:/testpages/CSS-revert-many-ref.html
 JS-cpenv-varfree file:///app0:/testpages/JS-cpenv-varfree.html
 CSS-cpenv-varfree-ref file:///app0:/testpages/CSS-cpenv-varfree-ref.html
+CSS-select-fail file:///app0:/testpages/CSS-select-fail.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2199,6 +2200,15 @@ cvseg=$(awk '/ page [0-9]+\/[0-9]+ JS-cpenv-varfree: navigate/ {on=1; next} on &
 cvn=$(printf '%s\n' "$cvseg" | grep -c "LIFE custom properties 560: [0-9]* of [0-9]* var-free bindings dropped uncopied" || true)
 echo "  JS-cpenv-varfree: rows $cvr (0); var-free bindings dropped uncopied in ${cvn} environments (6 or more; 559: 0)"
 [ "$cvr" = 0 ] && [ "${cvn:-0}" -ge 6 ] || fail "var-free custom properties not copied before the drop"
+# Unit 561: a failing css_select_style no longer frees the parent's bloom.
+# The sim hook (data-vb-selfail) fails one selection; before 561 the run
+# aborted on heap corruption here (the whole autotest stops). Now: the
+# hook fired and the page settled (NetSurf's BoxConvert error page).
+sfseg=$(awk '/ page [0-9]+\/[0-9]+ CSS-select-fail: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sfh=$(printf '%s\n' "$sfseg" | grep -c "LIFE selfail: a selection made to fail" || true)
+sfs=$(printf '%s\n' "$sfseg" | grep -c "settled" || true)
+echo "  CSS-select-fail: selection failed by the hook ${sfh} (1), page settled after it ${sfs} (1 or more)"
+[ "${sfh:-0}" = 1 ] && [ "${sfs:-0}" -ge 1 ] || fail "a failed style selection leaves the parent's bloom alone"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

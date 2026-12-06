@@ -24365,3 +24365,32 @@ comparable.
 The wall-clock box + cascade span is too coarse for selection-level
 units now; the next ones should be measured with sprof CPU samples in
 the load window (`profile.py --sprof`), as the specs were.
+
+## Unit 561 (2026-12-06): crash -- a failing style selection freed the parent's bloom
+
+**Why.** Found by the 558 spec (read-only sub-agent): until
+`css__set_node_data` gives a node its own ancestor bloom filter,
+`state.node_data->bloom` is the PARENT's (or static storage for the
+root); every error exit of `css_select_style` (out of memory, a client
+callback failing, the inline-style check) freed it with the state. The
+parent kept a dangling bloom, read by later siblings' selections and freed
+again with its node data. On the Vita an allocation failure in style
+selection was a heap-corruption crash, not a failed conversion.
+
+**Change.** `561-libcss-select-error-bloom.patch`: at cleanup a
+node_data still in the state has its bloom detached first (success and
+css__set_node_data's own failure path unchanged). `561-netsurf-selfail-
+hook.patch` (VITA_HOST_SIM only): `data-vb-selfail` makes the first
+selection of that element fail with CSS_NOMEM, once a process.
+
+**Gate-first.** Hook on the root first: no abort, both arms blank -- a
+failed root selection fails the whole conversion, and the static-bloom
+free did not abort; not a test. Hook on a nested `<div>`: the hook-only
+build (old cleanup) aborts, "corrupted size vs. prev_size in fastbins",
+rc 134; the fixed build exits clean (NetSurf's BoxConvert error page).
+Gate page `CSS-select-fail`: hook fired 1, page settled. `gate561.log`
+**exit 0**; count diff: nothing moved but the new page.
+
+**Still open from the spec:** the share check compares class names
+case-insensitively (matters only if sharing is ever widened -- 0 shares
+today).
