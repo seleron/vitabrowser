@@ -24333,3 +24333,35 @@ seen again in 4 normal loads, 1 under gdb, 5 under ASan. Watch the census.
 **Build pitfall hit:** a bare `make clean` in libcss cleans nothing and
 make ignores CFLAGS -- the first "normal" 560 build still held the check
 code (caught by `strings`); rebuilt from an empty build dir.
+
+## Census 541 / 558 / 559 / 560 (2026-12-06)
+
+`score/c21-560` (four arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load** (stackoverflow's single non-zero teardown
+exit on the 560 check build did not recur: 12 more 560 loads here).
+BATCHCAUSE 8.7 / 8.3 / 8.7 / 9.0 -- flat. Heap peaks 1419 / 1263 / 1224 /
+1227 MiB.
+
+**Box + cascade ms a load** (wall clock, JS included -- noisy at the
+~30 ms scale these units move; raw loads in brackets):
+
+| site | 558 | 559 | 560 |
+|---|---|---|---|
+| guardian | 1317* | 1922 [1855-1959] | **1894** [1884-1902] |
+| stackoverflow | 357 | 350 [346-358] | **344** [342-346] |
+| wpblog | 131 | **128** | 127 |
+| claude | 291 | 289 | 284 |
+| bbc | 857 | 902 | 1009 -- re-measured, 3+3 loads per arm: 559 978/976/1072 and 990/992/1005, **560 959/930/903**: noise |
+
+\* one guardian load of the 558 arm read low; the column mean is not
+comparable.
+
+- **559** brings wpblog back (131 -> 128; 557 was 126).
+- **560**: guardian -28 ms, stackoverflow -6, claude -5 (the spec
+  estimated ~40 / ~28 of CPU; the wall span hides part of it).
+- wikipedia's third load in every arm logged a 16 ms box + cascade (a
+  partial load) -- excluded from reading it.
+
+The wall-clock box + cascade span is too coarse for selection-level
+units now; the next ones should be measured with sprof CPU samples in
+the load window (`profile.py --sprof`), as the specs were.
