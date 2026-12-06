@@ -24438,3 +24438,29 @@ timing only; JS-cpenv-drop / JS-cpenv-varfree unchanged.
 sheets could fill it (varmem shows it); "2em" custom property under
 different font sizes and the inline-style spacing row differ from a
 literal ref (pre-existing, unexamined).
+
+## Census 541 / 561 / 562 (2026-12-06)
+
+`score/c21-562` (three arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.0 / 9.0 / 8.7 -- flat. Heap
+peaks 1419 / 1224 / 1224 MiB. Box + cascade over the 21 sites 7074 / 6650
+/ 6541 ms a load (wall span; -109 at 562, within its noise).
+
+**562's memo, measured** (SELSTAT, 562 arm, per load):
+
+| site | var() resolutions | memo hits | hit rate | memo bytes |
+|---|---|---|---|---|
+| wpblog | 25,172 | 24,866 | 99% | 51 KiB |
+| stackoverflow | 7,161 | 6,699 | 94% | 107 KiB |
+| claude | 4,294 | 4,051 | 94% | 102 KiB |
+| wikipedia | 4,577 | 4,458 | 97% | 23 KiB |
+| github | 4,516 | 4,083 | 90% | 74 KiB |
+| guardian | 2,426 | 1,587 | 65% | 25 KiB |
+| **21 sites** | 64,476 | 61,420 | **95%** | max 107 KiB |
+
+- The spec's 85-95% hit-rate inference holds (95% over all sites); the
+  largest memo is 107 KiB a page, far under the 1 MiB cap.
+- Box + cascade moves are within the wall-span noise (stackoverflow 342
+  -> 340, github 332 -> 325, guardian 1882 -> 1855); the spec's ~25 ms on
+  stackoverflow is a CPU-sample figure the wall span cannot resolve --
+  measure with `profile.py --sprof` if it matters.
