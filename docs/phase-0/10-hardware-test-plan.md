@@ -24530,3 +24530,37 @@ wikipedia 1.0 -> 0, python 1.0 -> 0, hackernews 0.7 -> 0 -- every one now
 sized and drawn. No heap change on any of them (the vector diagrams are
 small); layout moves of +-3 ms (youtube 4 -> 7, stackoverflow 23 -> 26)
 are the newly sized images laid out.
+
+## Unit 565 (2026-12-06): a viewBox-only SVG <img> fills its container; natural size fitted to its ratio
+
+**Why.** 564's open stage: an SVG whose root has a viewBox and no
+absolute width / height has a ratio and no natural size; with width:auto
+it should take its containing block's width (CSS 2.1 10.3.2), height
+from the ratio, and report 300 x 150 fitted to the ratio as its natural
+size (Chromium: 300x75 for 4:1). After 564 it laid out at 300 x 150 (or
+at 2:1 of its last reformat size).
+
+**Spec.** The 565 sub-agent was stopped by the owner before writing a
+spec; its partial work was the gate page `JS-svg-vb` (Chromium-checked
+11/11, float / inline-block rows logged with Chromium's 0 x 0) and its
+fixtures. The engine change was written here.
+
+**Change** (`565-netsurf-svg-viewbox-fills-container.patch`): svg.c reads
+the root tag's width / height / viewBox once (`svg_content_ratio_only`);
+layout's intrinsic size for such an SVG is the fitted default;
+`layout_get_object_dimensions` takes the available width -- block-level
+and inline replaced boxes pass it (less their own margins, borders,
+padding), floats / min-max / object blocks pass -1 (unchanged);
+naturalWidth, the URL size memo and the first reformat use the fitted
+default.
+
+**Gate.** `JS-svg-vb`: 564 1/11, 565 11/11. `JS-svg-img` row 2b (fills
+its 200px container) and `JS-data-img` row 3 (data: SVG, fixed by 564)
+are counted now: 8/8 and 11/11 (564: 7/8 -- gate-first). The other ten
+SVG gate pages render the same as on 564. `gate565.log` **exit 0**;
+count diff: image-aspect and timing lines only. ASan (the root-tag
+scanner reads raw bytes): running after the gate, results below when in.
+
+**Not covered:** an SVG <img> in a float or an inline-block (shrink-to-
+fit; Chromium 0 x 0); while an SVG's object is unlinked during a
+reconvert, layout uses the remembered fitted size, not the container.

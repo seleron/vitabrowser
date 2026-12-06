@@ -404,6 +404,7 @@ JS-cpvar-memo file:///app0:/testpages/JS-cpvar-memo.html
 CSS-cpvar-memo-ref file:///app0:/testpages/CSS-cpvar-memo-ref.html
 JS-data-url-mime file:///app0:/testpages/JS-data-url-mime.html
 JS-svg-img file:///app0:/testpages/JS-svg-img.html
+JS-svg-vb file:///app0:/testpages/JS-svg-vb.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2162,8 +2163,8 @@ echo "  JS-geom-batch-dedupe: ${gdr:-no result} (GEOMDUP: 5/5 passed); coalesced
 # data-src followed: no fetch, no replaced box). The page logs its result.
 diseg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-img: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
 dir=$(printf '%s\n' "$diseg" | sed -n 's/.*\[js\] \(DATAIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
-echo "  JS-data-img: ${dir:-no result} (DATAIMG: 10/10 passed)"
-[ "$dir" = "DATAIMG: 10/10 passed" ] || fail "data: URL images in <img>"
+echo "  JS-data-img: ${dir:-no result} (DATAIMG: 11/11 passed)"
+[ "$dir" = "DATAIMG: 11/11 passed" ] || fail "data: URL images in <img>"
 # Unit 558: style selection. 'revert' snapshots are taken only once a
 # pass meets a winning 'revert' (it starts over with them: SELSTAT redo),
 # and node_is_visited's answer for the element being selected is
@@ -2236,8 +2237,16 @@ echo "  JS-data-url-mime: ${dmr:-no result} (DATAMIME: 6/6 passed)"
 # logs its result (563: 1/7).
 svseg=$(awk '/ page [0-9]+\/[0-9]+ JS-svg-img: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
 svr=$(printf '%s\n' "$svseg" | sed -n 's/.*\[js\] \(SVGIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
-echo "  JS-svg-img: ${svr:-no result} (SVGIMG: 7/7 passed)"
-[ "$svr" = "SVGIMG: 7/7 passed" ] || fail "SVG images get their intrinsic size"
+echo "  JS-svg-img: ${svr:-no result} (SVGIMG: 8/8 passed)"
+[ "$svr" = "SVGIMG: 8/8 passed" ] || fail "SVG images get their intrinsic size"
+# Unit 565: an SVG <img> with a viewBox and no absolute width / height has
+# a ratio and no natural size: width:auto takes the containing block's
+# width (block and inline), height from the ratio; naturalWidth is 300 x
+# 150 fitted to the ratio. The page logs its result (564: 1/11).
+vbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-svg-vb: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+vbr=$(printf '%s\n' "$vbseg" | sed -n 's/.*\[js\] \(SVGVB: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-svg-vb: ${vbr:-no result} (SVGVB: 11/11 passed)"
+[ "$vbr" = "SVGVB: 11/11 passed" ] || fail "viewBox-only SVG images fill their container"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

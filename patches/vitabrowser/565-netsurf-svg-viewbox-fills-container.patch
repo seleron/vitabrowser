@@ -1,0 +1,434 @@
+# netsurf: a viewBox-only SVG <img> fills its container; natural size fitted to its ratio (patch 565)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 564)
+#
+# An SVG whose root has a viewBox and no absolute width / height (absent
+# or a percentage) has a ratio and no natural size. With width:auto CSS
+# 2.1 10.3.2 (last case) gives it the containing block's width less its
+# own margins, borders and padding, height from the ratio; its natural
+# size (naturalWidth/Height) is the CSS default object size 300 x 150
+# fitted to the ratio (Chromium: 300x75 for 4:1, 150x150 for 1:1). After
+# 564 such an <img> laid out at 300 x 150 (or at the 2:1 of whatever size
+# it was last reformatted to), and reported that as its natural size.
+#
+# - image/svg.c: svg_content_ratio_only() -- the root <svg>'s width,
+#   height and viewBox read once from the source (a small attribute scan
+#   of the root tag; a width / height that is a number not followed by
+#   '%' is absolute).
+# - layout_internal.h: lh__box_intrinsic_w/h give such an SVG the fitted
+#   default (the ratio, for every existing path: one CSS dimension, min /
+#   max scaling).
+# - layout.c: layout_get_object_dimensions takes the available width; the
+#   block-level and inline replaced paths pass it (less the box's own
+#   margins, borders, padding), floats, shrink-to-fit min/max and object
+#   blocks pass -1 (the natural size, as before).
+# - object.c: html_object_natural_size -- naturalWidth, the URL size
+#   memo and the first reformat use the fitted default.
+#
+# Not covered (logged on the page): an SVG <img> inside a float or an
+# inline-block (shrink-to-fit; Chromium 0 x 0).
+# Gate page JS-svg-vb (from a read-only sub-agent's partial spec,
+# Chromium-checked 11/11): 564 1/11, 565 11/11. JS-svg-img row 2b
+# (viewBox-only fills its 200px container) and JS-data-img row 3 (data:
+# SVG, fixed by 564) are counted now (8/8, 11/11). The other ten SVG gate
+# pages render the same as on 564.
+--- a/content/handlers/image/svg.h
++++ b/content/handlers/image/svg.h
+@@ -25,4 +25,11 @@
+ 
+ nserror svg_init(void);
+ 
++struct hlcache_handle;
++/* VitaBrowser unit 565: does this content's root <svg> have a viewBox
++ * ratio and no absolute width / height (absent or a percentage)? Such an
++ * image has a ratio and no natural size: layout sizes it from its
++ * containing block. rw / rh: the viewBox's width / height. */
++bool svg_content_ratio_only(struct hlcache_handle *h, float *rw, float *rh);
++
+ #endif
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -25,6 +25,7 @@
+ #include <limits.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <stdio.h>	/* unit 565: sscanf */
+ 
+ #include <svgtiny.h>
+ 
+@@ -35,6 +36,7 @@
+ #include "netsurf/content.h"
+ #include "content/content_protected.h"
+ #include "content/content_factory.h"
++#include "content/hlcache.h"	/* unit 565 */
+ 
+ #include "image/svg.h"
+ 
+@@ -45,8 +47,136 @@
+ 
+ 	int current_width;
+ 	int current_height;
++
++	/* unit 565: the root <svg>'s sizing, read once from the source */
++	bool root_scanned;
++	bool ratio_only;
++	float vb_w, vb_h;
+ } svg_content;
+ 
++/* unit 565: an attribute's value inside the root tag [p, end), or NULL */
++static const char *svg_root_attr(const char *p, const char *end,
++		const char *name, size_t *len)
++{
++	size_t n = strlen(name);
++	while (p < end) {
++		const char *q;
++		char quote;
++		/* an attribute name starts after white space */
++		if (!(*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
++			p++;
++			continue;
++		}
++		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' ||
++				*p == '\r'))
++			p++;
++		if ((size_t)(end - p) <= n || strncmp(p, name, n) != 0) {
++			continue;
++		}
++		q = p + n;
++		while (q < end && (*q == ' ' || *q == '\t')) q++;
++		if (q >= end || *q != '=') { p = q; continue; }
++		q++;
++		while (q < end && (*q == ' ' || *q == '\t')) q++;
++		if (q >= end || (*q != '"' && *q != '\'')) { p = q; continue; }
++		quote = *q++;
++		p = q;
++		while (q < end && *q != quote) q++;
++		if (q >= end)
++			return NULL;
++		*len = (size_t)(q - p);
++		return p;
++	}
++	return NULL;
++}
++
++/* unit 565: an absolute length (a number not followed by '%')? */
++static bool svg_len_absolute(const char *v, size_t len)
++{
++	char buf[32];
++	char *e;
++	double d;
++	if (v == NULL || len == 0 || len >= sizeof buf)
++		return false;
++	memcpy(buf, v, len);
++	buf[len] = '\0';
++	d = strtod(buf, &e);
++	if (e == buf || d <= 0)
++		return false;
++	while (*e == ' ') e++;
++	return *e != '%';
++}
++
++static void svg_scan_root(svg_content *svg)
++{
++	const uint8_t *data;
++	size_t size;
++	const char *s, *end, *tag, *te, *v;
++	size_t len;
++
++	svg->root_scanned = true;
++	svg->ratio_only = false;
++	data = content__get_source_data(&svg->base, &size);
++	if (data == NULL || size == 0)
++		return;
++	s = (const char *)data;
++	end = s + size;
++	/* the root element: the first "<svg" followed by white space or '>' */
++	for (tag = s; tag + 4 < end; tag++) {
++		if (tag[0] == '<' && tag[1] == 's' && tag[2] == 'v' &&
++		    tag[3] == 'g' && (tag[4] == ' ' || tag[4] == '>' ||
++		    tag[4] == '\t' || tag[4] == '\n' || tag[4] == '\r'))
++			break;
++	}
++	if (tag + 4 >= end)
++		return;
++	for (te = tag + 4; te < end && *te != '>'; te++)
++		;
++	v = svg_root_attr(tag + 4, te, "width", &len);
++	if (v != NULL && svg_len_absolute(v, len))
++		return;
++	v = svg_root_attr(tag + 4, te, "height", &len);
++	if (v != NULL && svg_len_absolute(v, len))
++		return;
++	v = svg_root_attr(tag + 4, te, "viewBox", &len);
++	if (v != NULL && len < 128) {
++		char buf[128];
++		float x, y, w, h;
++		memcpy(buf, v, len);
++		buf[len] = '\0';
++		for (char *c = buf; *c; c++)
++			if (*c == ',') *c = ' ';
++		if (sscanf(buf, "%f %f %f %f", &x, &y, &w, &h) == 4 &&
++		    w > 0 && h > 0) {
++			svg->vb_w = w;
++			svg->vb_h = h;
++			svg->ratio_only = true;
++		}
++	}
++}
++
++static const content_handler svg_content_handler;
++
++bool svg_content_ratio_only(struct hlcache_handle *h, float *rw, float *rh)
++{
++	struct content *c = (h != NULL) ? hlcache_handle_get_content(h) : NULL;
++	svg_content *svg;
++
++	if (c == NULL || c->handler != &svg_content_handler)
++		return false;
++	if (c->status != CONTENT_STATUS_READY &&
++	    c->status != CONTENT_STATUS_DONE)
++		return false;
++	svg = (svg_content *)c;
++	if (!svg->root_scanned)
++		svg_scan_root(svg);
++	if (!svg->ratio_only)
++		return false;
++	*rw = svg->vb_w;
++	*rh = svg->vb_h;
++	return true;
++}
++
+ 
+ 
+ static nserror svg_create_svg_data(svg_content *c)
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -164,13 +164,44 @@
+  * linked, else from the size remembered for its URL at box-construct time.
+  * These are the ONLY two sources of intrinsic size in the engine.
+  */
++/* VitaBrowser unit 565: an SVG with a viewBox ratio and no absolute
++ * width / height has no natural size of its own; its natural size is the
++ * CSS default object size, 300 x 150, fitted to the ratio (4:1 -> 300 x
++ * 75, 1:1 -> 150 x 150), and layout takes its width from the containing
++ * block where it knows it (layout_get_object_dimensions). */
++struct hlcache_handle;
++bool svg_content_ratio_only(struct hlcache_handle *h, float *rw, float *rh);
++
++static inline void lh__ratio_default(float rw, float rh, int *w, int *h)
++{
++	if (rw * 150.0f >= rh * 300.0f) {
++		*w = 300;
++		*h = (int)(300.0f * rh / rw + 0.5f);
++	} else {
++		*h = 150;
++		*w = (int)(150.0f * rw / rh + 0.5f);
++	}
++}
++
+ static inline int lh__box_intrinsic_w(const struct box *b)
+ {
++	float rw, rh;
++	int w, h;
++	if (b->object != NULL && svg_content_ratio_only(b->object, &rw, &rh)) {
++		lh__ratio_default(rw, rh, &w, &h);
++		return w;
++	}
+ 	return (b->object != NULL) ? content_get_width(b->object) : b->obj_w;
+ }
+ 
+ static inline int lh__box_intrinsic_h(const struct box *b)
+ {
++	float rw, rh;
++	int w, h;
++	if (b->object != NULL && svg_content_ratio_only(b->object, &rw, &rh)) {
++		lh__ratio_default(rw, rh, &w, &h);
++		return h;
++	}
+ 	return (b->object != NULL) ? content_get_height(b->object) : b->obj_h;
+ }
+ 
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -344,7 +344,8 @@
+ layout_get_object_dimensions(struct box *box,
+ 			     int *width, int *height,
+ 			     int min_width, int max_width,
+-			     int min_height, int max_height)
++			     int min_height, int max_height,
++			     int avail)
+ {
+ 	/* fixes929 - box->object may legitimately be NULL now: the intrinsic
+ 	 * size can come from box->obj_w/obj_h (remembered from a previous load
+@@ -358,6 +359,19 @@
+ 		bool scaled = false;
+ 		int intrinsic_width = lh__box_intrinsic_w(box);
+ 		int intrinsic_height = lh__box_intrinsic_h(box);
++		float rw, rh;
++
++		/* VitaBrowser unit 565: a ratio and no natural size (an SVG
++		 * with a viewBox and no absolute width / height): width:auto
++		 * is the containing block's width less the box's own margins,
++		 * borders and padding (CSS 2.1 10.3.2, last case), height
++		 * from the ratio. avail < 0: the caller does not know it
++		 * (shrink-to-fit, floats) -- the natural size, as before. */
++		if (avail >= 0 && box->object != NULL &&
++		    svg_content_ratio_only(box->object, &rw, &rh)) {
++			intrinsic_width = avail;
++			intrinsic_height = (int)((float)avail * rh / rw + 0.5f);
++		}
+ 
+ 		/* use intrinsic dimensions */
+ 		*width = intrinsic_width;
+@@ -1172,7 +1186,7 @@
+ 				layout_get_object_dimensions(b,
+ 						&width, &temp_height,
+ 						INT_MIN, INT_MAX,
+-						INT_MIN, INT_MAX);
++						INT_MIN, INT_MAX, -1);
+ 			} else if ((b->flags & SVG_INLINE) && width == AUTO) {
+ 				/* patch 217: as layout_line will size it */
+ 				int temp_height = height;
+@@ -2513,8 +2527,22 @@
+ 			(box->object == NULL ||
+ 			 content_get_type(box->object) != CONTENT_HTML)) {
+ 		/* block-level replaced element, see 10.3.4 and 10.6.2 */
++		int avail = -1;	/* unit 565 */
++		if (available_width >= 0) {
++			int k;
++			avail = available_width;
++			for (k = LEFT; k == LEFT || k == RIGHT;
++					k = (k == LEFT) ? RIGHT : -1) {
++				if (margin[k] != AUTO)
++					avail -= margin[k];
++				avail -= padding[k] + border[k].width;
++			}
++			if (avail < 0)
++				avail = 0;
++		}
+ 		layout_get_object_dimensions(box, &width, &height,
+-				min_width, max_width, min_height, max_height);
++				min_width, max_width, min_height, max_height,
++				avail);
+ 	}
+ 
+ 	/* fixes152: capture pre-solve width/height state for aspect-ratio
+@@ -4365,7 +4393,7 @@
+ 		/* Floating replaced element, with intrinsic width or height.
+ 		 * See 10.3.6 and 10.6.2 */
+ 		layout_get_object_dimensions(box, &width, &height,
+-				min_width, max_width, min_height, max_height);
++				min_width, max_width, min_height, max_height, -1);
+ 	} else if (box->gadget && (box->gadget->type == GADGET_TEXTBOX ||
+ 			box->gadget->type == GADGET_PASSWORD ||
+ 			box->gadget->type == GADGET_FILE ||
+@@ -4983,9 +5011,24 @@
+ 
+ 		if ((b->object || b->obj_w > 0) &&
+ 		    !(b->flags & REPLACE_DIM)) {
++			/* unit 565: the line's width less the box's own
++			 * margins, borders and padding */
++			int avail = -1;
++			if (*width >= 0) {
++				avail = *width - b->padding[LEFT] -
++					b->padding[RIGHT] -
++					b->border[LEFT].width -
++					b->border[RIGHT].width;
++				if (b->margin[LEFT] != AUTO)
++					avail -= b->margin[LEFT];
++				if (b->margin[RIGHT] != AUTO)
++					avail -= b->margin[RIGHT];
++				if (avail < 0)
++					avail = 0;
++			}
+ 			layout_get_object_dimensions(b, &b->width, &b->height,
+ 					min_width, max_width,
+-					min_height, max_height);
++					min_height, max_height, avail);
+ 		} else if (b->flags & IFRAME) {
+ 			/* TODO: should we look at the content dimensions? */
+ 			if (b->width == AUTO)
+@@ -5945,7 +5988,7 @@
+ 			return false;
+ 		layout_get_object_dimensions(block, &temp_width,
+ 				&block->height, INT_MIN, INT_MAX,
+-				INT_MIN, INT_MAX);
++				INT_MIN, INT_MAX, -1);
+ 		if (restore_width) {
+ 			block->width = temp_width;
+ 		}
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -260,6 +260,28 @@
+  * Callers: the box callback's READY arm, a DONE entry adopted by
+  * html_fetch_object, and a detached (new Image()) fetch -- the last two
+  * never had a READY arm, so their SVGs stayed 0 x 0. */
++/* VitaBrowser unit 565: an image's natural size -- its content's size,
++ * except an SVG with a viewBox ratio and no absolute width / height,
++ * whose content size is whatever its box made it: the CSS default object
++ * size fitted to its ratio (300 x 75 for 4:1, 150 x 150 for 1:1). */
++bool svg_content_ratio_only(struct hlcache_handle *h, float *rw, float *rh);
++static void html_object_natural_size(hlcache_handle *object, int *w, int *h)
++{
++	float rw, rh;
++	if (svg_content_ratio_only(object, &rw, &rh)) {
++		if (rw * 150.0f >= rh * 300.0f) {
++			*w = 300;
++			*h = (int)(300.0f * rh / rw + 0.5f);
++		} else {
++			*h = 150;
++			*w = (int)(150.0f * rw / rh + 0.5f);
++		}
++		return;
++	}
++	*w = content_get_width(object);
++	*h = content_get_height(object);
++}
++
+ static void
+ html_object_intrinsic_reformat(hlcache_handle *object, struct box *box,
+ 		bool background)
+@@ -276,6 +298,11 @@
+ 	    content_get_type(object) == CONTENT_IMAGE) {
+ 		w = 300;
+ 		h = 150;
++		html_object_natural_size(object, &w, &h);	/* unit 565 */
++		if (w <= 0 || h <= 0) {
++			w = 300;
++			h = 150;
++		}
+ 	}
+ 	content_reformat(object, false, w, h);
+ }
+@@ -332,6 +359,8 @@
+ 		int ow = content__get_width(oc);
+ 		int oh = content__get_height(oc);
+ 
++		(void)oc;
++		html_object_natural_size(object, &ow, &oh);	/* unit 565 */
+ 		if (ow > 0 && oh > 0) {
+ 			box->obj_w = ow;
+ 			box->obj_h = oh;
+@@ -1778,10 +1807,8 @@
+ 	img_set_url(s, o->url);
+ 	s->state = st;
+ 	s->w = s->ht = 0;
+-	if (ok && o->content != NULL) {
+-		s->w = content_get_width(o->content);
+-		s->ht = content_get_height(o->content);
+-	}
++	if (ok && o->content != NULL)	/* unit 565: natural size */
++		html_object_natural_size(o->content, &s->w, &s->ht);
+ 	img_queue(s);
+ }
+ 
+@@ -1799,8 +1826,7 @@
+ 		if (content_get_width(handle) <= 0 ||
+ 		    content_get_height(handle) <= 0)
+ 			html_object_intrinsic_reformat(handle, NULL, false);
+-		s->w = content_get_width(handle);
+-		s->ht = content_get_height(handle);
++		html_object_natural_size(handle, &s->w, &s->ht);	/* 565 */
+ 		break;
+ 	case CONTENT_MSG_ERROR:
+ 		s->state = 2;
