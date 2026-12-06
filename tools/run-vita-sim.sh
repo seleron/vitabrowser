@@ -397,6 +397,8 @@ CSS-visited-memo file:///app0:/testpages/CSS-visited-memo.html
 CSS-visited-memo-ref file:///app0:/testpages/CSS-visited-memo-ref.html
 CSS-revert-many file:///app0:/testpages/CSS-revert-many.html
 CSS-revert-many-ref file:///app0:/testpages/CSS-revert-many-ref.html
+JS-cpenv-varfree file:///app0:/testpages/JS-cpenv-varfree.html
+CSS-cpenv-varfree-ref file:///app0:/testpages/CSS-cpenv-varfree-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2187,6 +2189,16 @@ rme=$(selstat_delta CSS-revert-many eager)
 rmd=$(selstat_delta CSS-revert-many redo)
 echo "  CSS-revert-many: rows $rmr (0); eager selections $rme (1 or more), redos $rmd (under 80; 558: 80)"
 [ "$rmr" = 0 ] && [ "$rme" != none ] && [ "${rme:-0}" -ge 1 ] && [ "$rmd" != none ] && [ "${rmd:-80}" -lt 80 ] || fail "revert snapshots up front once redos are frequent"
+# Unit 560: a custom-property binding holding no var() substitutes to
+# itself, so it is not copied before 547's drop; only the bindings that
+# stay get their own copy. The page's after-load root change and ten rows
+# must render as the ref; VB_CPENV_LOG lines "560: ... var-free bindings
+# dropped uncopied" in its segment (559: none).
+cvr=$(fl_rows JS-cpenv-varfree CSS-cpenv-varfree-ref)
+cvseg=$(awk '/ page [0-9]+\/[0-9]+ JS-cpenv-varfree: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cvn=$(printf '%s\n' "$cvseg" | grep -c "LIFE custom properties 560: [0-9]* of [0-9]* var-free bindings dropped uncopied" || true)
+echo "  JS-cpenv-varfree: rows $cvr (0); var-free bindings dropped uncopied in ${cvn} environments (6 or more; 559: 0)"
+[ "$cvr" = 0 ] && [ "${cvn:-0}" -ge 6 ] || fail "var-free custom properties not copied before the drop"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

@@ -24298,3 +24298,38 @@ switches.
 **Gate page** `CSS-revert-many` / -ref (80 reverted list items): rows 0
 on 558 and 559; 558 redo 80, 559 redo 28 + eager 52. `gate559.log`
 **exit 0**; count diff: the new pages and streaming timing only.
+
+## Unit 560 (2026-12-06): load time -- custom properties: var-free bindings not copied before the drop
+
+**Why.** guardian's box + cascade is the largest of the 21 sites (~1.9 s
+a load wall; JS is about half of it). A read-only sub-agent spec
+(`~/vitabrowser-work/unit560-spec/SPEC.md`) put custom-property work at
+about a third of style selection on guardian and half on stackoverflow:
+finalise substituted every own binding, then 547's drop destroyed the
+copies of the inherited value (guardian: 218,489 of 218,499 bindings hold
+no var(), 192,270 are copies); a definition's hash / !important / initial
+facts recomputed on every element. Expected ~40-45 ms a load on guardian,
+~28 on stackoverflow (sim).
+
+**Change** (`560-libcss-cpenv-varfree.patch`): a var-free valid binding
+is not substituted before the drop (it would substitute to itself); only
+survivors are copied; definition facts at declaration creation; the name
+index kept when nothing was dropped.
+
+**Exactness.** Check build (`-DVITA_CP560_CHECK`, every shortcut redone
+the old way): 0 mismatches -- guardian 225k var-free / 226k definitions,
+claude 55k / 428k, stackoverflow 83k / 505k, github, oldreddit, the 18
+`var(--` test pages. 547's per-environment drop lines identical on every
+gate page (count diff vs 559). ASan: stackoverflow x3, guardian x2 clean.
+
+**Gate page** `JS-cpenv-varfree` / -ref (10 rows + an after-load root
+change; written here from the spec, run on 559 first: rows 0): 560 rows
+0, 11 "dropped uncopied" environments (559: 0). `gate560.log` **exit 0**.
+
+**Seen once, not reproduced:** one stackoverflow load on the *check*
+build exited non-zero during teardown (after quit, no message). Not
+seen again in 4 normal loads, 1 under gdb, 5 under ASan. Watch the census.
+
+**Build pitfall hit:** a bare `make clean` in libcss cleans nothing and
+make ignores CFLAGS -- the first "normal" 560 build still held the check
+code (caught by `strings`); rebuilt from an empty build dir.

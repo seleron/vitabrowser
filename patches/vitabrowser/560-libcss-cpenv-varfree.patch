@@ -1,0 +1,378 @@
+# libcss: custom properties -- var-free bindings not copied before the drop; definition facts once (patch 560)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 559)
+#
+# Load time. Custom-property work is about a third of style selection on
+# guardian and half on stackoverflow (read-only sub-agent spec,
+# ~/vitabrowser-work/unit560-spec/SPEC.md). Per element:
+# A. finalise substituted (allocated, referenced) every own binding, then
+#    547's drop destroyed the copies of the inherited value -- guardian:
+#    218,489 of 218,499 bindings hold no var(), 192,270 of them copies. A
+#    binding with no var() substitutes to itself (substitute_tokens tests
+#    each token the same way and copies every other through), so it is no
+#    longer substituted before the drop; only survivors get their own
+#    copy, byte-identical to the old one. Invalid bindings as before.
+# B. a definition's hash, "!important" strip, token count and "initial"
+#    test are worked out when the declaration is created (pure functions
+#    of fields that never change) instead of on every element it matches.
+# C. the name index is kept when the drop removed nothing.
+# Log (VB_CPENV_LOG only): "LIFE custom properties 560: N of M var-free
+# bindings dropped uncopied".
+#
+# Check build (-DVITA_CP560_CHECK, every shortcut recomputed the old way):
+# 0 mismatches -- guardian 225,401 var-free / 225,974 definitions, claude
+# 55,472 / 427,935, stackoverflow 83,175 / 505,232, github, oldreddit and
+# the 18 var(--) test pages. ASan: stackoverflow x3, guardian x2 clean.
+# Gate page JS-cpenv-varfree / CSS-cpenv-varfree-ref: rows 0 on 559 and
+# 560; 560 lines 0 -> 11.
+--- a/src/parse/custom_properties.h
++++ b/src/parse/custom_properties.h
+@@ -87,7 +87,23 @@
+ 	uint16_t pos;            /**< patch 329: bytecode words before it
+ 				  *   in its rule (saturates) */
+ 	struct css_deferred_decl *next;
++
++	/* VitaBrowser patch 560: what css__cp_env_add_style needs from a
++	 * "--name" definition, worked out once by css__deferred_decl_create
++	 * (property and tokens never change afterwards) rather than on
++	 * every element the rule matches. Only that function allocates a
++	 * css_deferred_decl (calloc), so the struct may grow here. */
++	uint32_t def_n;          /**< value tokens, trailing !important
++				  *   stripped (CP_DD_DEF only) */
++	uint32_t def_hash;       /**< cp_name_hash(property) (CP_DD_DEF) */
++	uint8_t def_flags;       /**< CP_DD_* */
++	uint8_t pad560[3];
+ };
++
++#define CP_DD_ANALYSED  0x01u   /**< def_* filled in at creation */
++#define CP_DD_DEF       0x02u   /**< a "--name" definition */
++#define CP_DD_IMPORTANT 0x04u   /**< its run ended in "!important" */
++#define CP_DD_INITIAL   0x08u   /**< its value is "initial" (invalid) */
+ typedef struct css_deferred_decl css_deferred_decl;
+ 
+ 
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -399,14 +399,18 @@
+ }
+ #endif
+ 
+-css_error css__cp_env_add(css_cp_env **env, lwc_string *name,
+-		const css_cp_token *tokens, uint32_t n,
+-		uint32_t specificity, uint8_t origin, uint8_t important)
++/* VitaBrowser patch 560: css__cp_env_add with the name's hash and the
++ * value's "initial" test already worked out (by css__deferred_decl_create
++ * for a rule's definitions; css__cp_env_add below computes them as it
++ * always did). Both are pure functions of the name / tokens. */
++static css_error cp_env_add_hashed(css_cp_env **env, lwc_string *name,
++		uint32_t h, const css_cp_token *tokens, uint32_t n,
++		uint32_t specificity, uint8_t origin, uint8_t important,
++		uint8_t initial)
+ {
+ 	css_cp_env *e;
+ 	uint32_t i;
+ 	int32_t found;
+-	uint32_t h;
+ 
+ 	if (env == NULL || name == NULL)
+ 		return CSS_BADPARM;
+@@ -419,7 +423,6 @@
+ 	}
+ 	e = *env;
+ 
+-	h = cp_name_hash(name);
+ 	found = cp_env_lookup(e, name, h);
+ #ifdef VITA_CPENV_CHECK
+ 	cpenv_count(found == cp_env_lookup_linear(e, name));
+@@ -434,7 +437,7 @@
+ 			e->items[i].specificity = specificity;
+ 			e->items[i].origin = origin;
+ 			e->items[i].important = important;
+-			e->items[i].invalid = cp_tokens_are_initial(tokens, n);
++			e->items[i].invalid = initial;
+ 		}
+ 		return CSS_OK;
+ 	}
+@@ -457,7 +460,7 @@
+ 	e->items[e->used].specificity = specificity;
+ 	e->items[e->used].origin = origin;
+ 	e->items[e->used].important = important;
+-	e->items[e->used].invalid = cp_tokens_are_initial(tokens, n);
++	e->items[e->used].invalid = initial;
+ 	e->used++;
+ 
+ 	/* patch 497: keep the index (built at CP_ENV_INDEX_MIN, regrown at
+@@ -470,6 +473,17 @@
+ 	return CSS_OK;
+ }
+ 
++css_error css__cp_env_add(css_cp_env **env, lwc_string *name,
++		const css_cp_token *tokens, uint32_t n,
++		uint32_t specificity, uint8_t origin, uint8_t important)
++{
++	if (env == NULL || name == NULL)
++		return CSS_BADPARM;
++	return cp_env_add_hashed(env, name, cp_name_hash(name), tokens, n,
++			specificity, origin, important,
++			cp_tokens_are_initial(tokens, n) ? 1 : 0);
++}
++
+ const css_cp_entry *css__cp_env_find(const css_cp_env *env, lwc_string *name)
+ {
+ 	if (name == NULL)
+@@ -588,6 +602,55 @@
+ 	return (d[0] == '-' && d[1] == '-');
+ }
+ 
++/* VitaBrowser patch 560: fill a declaration's def_* fields (see
++ * custom_properties.h). Called once, by css__deferred_decl_create. */
++static void cp_dd_analyse(css_deferred_decl *dd)
++{
++	uint32_t n;
++
++	dd->def_flags = CP_DD_ANALYSED;
++	dd->def_n = 0;
++	dd->def_hash = 0;
++	if (!css__cp_decl_is_definition(dd))
++		return;
++	dd->def_flags |= CP_DD_DEF;
++	if (cp_tokens_trailing_important(dd->tokens, dd->n_tokens, &n))
++		dd->def_flags |= CP_DD_IMPORTANT;
++	dd->def_n = n;
++	if (cp_tokens_are_initial(dd->tokens, n))
++		dd->def_flags |= CP_DD_INITIAL;
++	dd->def_hash = cp_name_hash(dd->property);
++}
++
++#ifdef VITA_CP560_CHECK
++/* Check build only: the creation-time answers against the per-element
++ * computation they replace. */
++static unsigned long cp560_dd_checked, cp560_dd_mismatch;
++static void cp560_report(void)
++{
++	fprintf(stderr, "CP560CHECK definitions %lu (mismatches %lu)\n",
++			cp560_dd_checked, cp560_dd_mismatch);
++}
++static void cp560_check_dd(const css_deferred_decl *dd)
++{
++	uint32_t n;
++	bool imp = cp_tokens_trailing_important(dd->tokens, dd->n_tokens,
++			&n);
++
++	if (cp560_dd_checked++ == 0)
++		atexit(cp560_report);
++	if (!css__cp_decl_is_definition(dd) || n != dd->def_n ||
++	    imp != ((dd->def_flags & CP_DD_IMPORTANT) != 0) ||
++	    cp_tokens_are_initial(dd->tokens, n) !=
++			((dd->def_flags & CP_DD_INITIAL) != 0) ||
++	    cp_name_hash(dd->property) != dd->def_hash) {
++		cp560_dd_mismatch++;
++		fprintf(stderr, "CP560CHECK definition mismatch #%lu\n",
++				cp560_dd_mismatch);
++	}
++}
++#endif
++
+ css_error css__cp_env_add_style(css_cp_env **env, const css_style *style,
+ 		uint32_t specificity, uint8_t origin)
+ {
+@@ -601,6 +664,29 @@
+ 		uint8_t important = 0;
+ 		uint32_t n;
+ 
++		/* VitaBrowser patch 560: the definition test, the
++		 * "!important" strip, the "initial" test and the name's
++		 * hash were worked out when the declaration was created
++		 * (they depend on nothing else). guardian adds ~218k
++		 * definitions a load, stackoverflow ~257k; these were a
++		 * third of css__cp_env_add_style's time there. */
++		if (dd->def_flags & CP_DD_ANALYSED) {
++			if (!(dd->def_flags & CP_DD_DEF))
++				continue;   /* an ordinary var() consumer */
++#ifdef VITA_CP560_CHECK
++			cp560_check_dd(dd);
++#endif
++			important = ((dd->def_flags & CP_DD_IMPORTANT) ||
++					dd->important) ? 1 : 0;
++			error = cp_env_add_hashed(env, dd->property,
++					dd->def_hash, dd->tokens, dd->def_n,
++					specificity, origin, important,
++					(dd->def_flags & CP_DD_INITIAL) ? 1 : 0);
++			if (error != CSS_OK)
++				return error;
++			continue;
++		}
++
+ 		if (!css__cp_decl_is_definition(dd))
+ 			continue;   /* an ordinary var() consumer */
+ 
+@@ -963,6 +1049,7 @@
+ 	dd->n_tokens = n;
+ 	dd->important = important ? 1 : 0;
+ 	dd->next = NULL;
++	cp_dd_analyse(dd);	/* patch 560 */
+ 
+ 	*out = dd;
+ 	return CSS_OK;
+@@ -1547,6 +1634,10 @@
+ 			env->allocated = w;
+ 		}
+ 	}
++	/* VitaBrowser patch 560: nothing dropped, no binding moved -- the
++	 * index holds positions, not addresses, so it still answers. */
++	if (w == before)
++		return;
+ 	free(env->hidx);
+ 	env->hidx = NULL;
+ 	env->hcap = 0;
+@@ -1554,12 +1645,79 @@
+ 		cp_env_index_build(env);
+ }
+ 
++/* VitaBrowser patch 560: does a run hold no var() call? substitute_tokens
++ * tests each token the same way (a FUNCTION token named var, any case) and
++ * copies every other token through unchanged, so substituting such a run
++ * yields the run itself. */
++static bool cp_tokens_var_free(const css_cp_token *arr, uint32_t n)
++{
++	uint32_t i;
++
++	for (i = 0; i < n; i++) {
++		const char *s;
++
++		if (arr[i].type != CSS_TOKEN_FUNCTION ||
++				arr[i].idata == NULL ||
++				lwc_string_length(arr[i].idata) != 3)
++			continue;
++		s = lwc_string_data(arr[i].idata);
++		if ((s[0] == 'v' || s[0] == 'V') &&
++				(s[1] == 'a' || s[1] == 'A') &&
++				(s[2] == 'r' || s[2] == 'R'))
++			return false;
++	}
++	return true;
++}
++
++#ifdef VITA_CP560_CHECK
++/* Check build only: substitute a skipped binding the old way; the run
++ * must be the binding's own tokens, one for one (substitution emits
++ * pointers to its source tokens), so the old flat copy equals the
++ * copy made after the drop. */
++static unsigned long cp560_id_checked, cp560_id_mismatch;
++static void cp560_id_report(void)
++{
++	fprintf(stderr, "CP560CHECK var-free identity %lu (mismatches %lu)\n",
++			cp560_id_checked, cp560_id_mismatch);
++}
++static void cp560_check_identity(const css_cp_binding *b,
++		const css_stylesheet *origin_sheet,
++		const css_select_ctx *ctx,
++		const css_stylesheet *inline_sheet,
++		const css_cp_env *env)
++{
++	cp_scratch sc;
++	bool ok = true;
++	bool same;
++	uint32_t j;
++
++	memset(&sc, 0, sizeof(sc));
++	if (cp560_id_checked++ == 0)
++		atexit(cp560_id_report);
++	if (substitute_tokens(b->entry.tokens, b->entry.n_tokens,
++			origin_sheet, ctx, inline_sheet, env, 0, &sc, &ok) !=
++			CSS_OK) {
++		free(sc.items);
++		return;
++	}
++	same = ok && sc.used == b->entry.n_tokens;
++	for (j = 0; same && j < sc.used; j++)
++		same = (sc.items[j] == &b->entry.tokens[j]);
++	free(sc.items);
++	if (!same) {
++		cp560_id_mismatch++;
++		fprintf(stderr, "CP560CHECK var-free identity mismatch #%lu\n",
++				cp560_id_mismatch);
++	}
++}
++#endif
++
+ css_error css__cp_env_finalise(css_cp_env *env,
+ 		const css_stylesheet *origin_sheet,
+ 		const css_select_ctx *ctx,
+ 		const css_stylesheet *inline_sheet)
+ {
+-	uint32_t i;
++	uint32_t i, skipped = 0, copied = 0;
+ 
+ 	if (env == NULL || env->finalised)
+ 		return CSS_OK;
+@@ -1571,6 +1729,26 @@
+ 		css_cp_token *flat;
+ 		uint32_t j;
+ 
++		/* VitaBrowser patch 560: a valid binding without var() is
++		 * already its computed value. Leave it on the sheet's tokens
++		 * for now: 547's drop below compares the same types and
++		 * strings, and the survivors take their own copy after it --
++		 * so the copies of inherited values (guardian 192,270 of
++		 * 218,499 bindings a load, every one var-free) are no longer
++		 * made only to be destroyed. Another binding's var() that
++		 * names this one reads the same tokens either way. An
++		 * invalid one ("initial") is copied as before. */
++		if (!env->items[i].invalid &&
++				cp_tokens_var_free(env->items[i].entry.tokens,
++					env->items[i].entry.n_tokens)) {
++#ifdef VITA_CP560_CHECK
++			cp560_check_identity(&env->items[i], origin_sheet,
++					ctx, inline_sheet, env);
++#endif
++			skipped++;
++			continue;
++		}
++
+ 		memset(&scratch, 0, sizeof(scratch));
+ 
+ 		error = substitute_tokens(env->items[i].entry.tokens,
+@@ -1618,6 +1796,42 @@
+ 	}
+ 
+ 	cp_env_drop_inherited_copies(env);
++
++	/* VitaBrowser patch 560: the var-free bindings that survived the
++	 * drop take their own copy, exactly what substitution made of them
++	 * before (a struct copy of each token, its string ref'd). Every
++	 * other valid binding already owns its run; an invalid one keeps
++	 * what it had. */
++	for (i = 0; i < env->used; i++) {
++		css_cp_binding *b = &env->items[i];
++		css_cp_token *flat;
++		uint32_t j;
++
++		if (b->owns_tokens || b->invalid)
++			continue;
++		flat = (css_cp_token *)calloc(
++				(b->entry.n_tokens > 0) ? b->entry.n_tokens : 1,
++				sizeof(css_cp_token));
++		if (flat == NULL)
++			return CSS_NOMEM;
++		for (j = 0; j < b->entry.n_tokens; j++) {
++			flat[j] = b->entry.tokens[j];
++			if (flat[j].idata != NULL)
++				(void)lwc_string_ref(flat[j].idata);
++		}
++		b->entry.tokens = flat;
++		b->owns_tokens = 1;
++		copied++;
++	}
++	/* The gate's evidence (VB_CPENV_LOG only, as 547's line): an
++	 * environment where a var-free binding was dropped uncopied. */
++	if (skipped > copied && cp_env_log_on()) {
++		macsurf_debug_log_writef("LIFE custom properties 560: %u of "
++				"%u var-free bindings dropped uncopied",
++				(unsigned) (skipped - copied),
++				(unsigned) skipped);
++	}
++
+ 	env->finalised = 1;
+ 
+ 	return CSS_OK;
