@@ -24464,3 +24464,26 @@ peaks 1419 / 1224 / 1224 MiB. Box + cascade over the 21 sites 7074 / 6650
   -> 340, github 332 -> 325, guardian 1882 -> 1855); the spec's ~25 ms on
   stackoverflow is a CPU-sample figure the wall span cannot resolve --
   measure with `profile.py --sprof` if it matters.
+
+## Unit 563 (2026-12-06): data: fetcher -- heap overread on a short type; long types lost their Content-Type
+
+**Why.** Open from the 557 spec. `fetch_data_process` tested the type
+for a trailing ";base64" at `mimetype + strlen - 7` -- before the
+allocation for a type under 7 characters (`data:a/b,x`), from any page;
+`fetch_data_send_header` built "Content-Type: <type>" in 64 bytes and
+dropped the header for a type over ~50 characters.
+
+**Reproduced on 562:** ASan, heap-buffer-overflow READ at data.c:204
+(the strcmp); the gate page 5/6 (a 60-character type came out null).
+
+**Change** (`563-netsurf-data-url-type.patch`): the length checked
+before the compare; the header buffer 512 bytes (a type over ~500 is
+still dropped).
+
+**Gate page** `JS-data-url-mime` (fetch()es six data: URLs; body and
+type; logs `DATAMIME: 6/6 passed`): 562 5/6, 563 6/6; ASan 563: 0
+reports. `gate563.log` **exit 0**; count diff: the new page and
+streaming timing only.
+
+Still open from the 557 spec: no length cap on data: URLs (RAM on the
+Vita).

@@ -402,6 +402,7 @@ CSS-cpenv-varfree-ref file:///app0:/testpages/CSS-cpenv-varfree-ref.html
 CSS-select-fail file:///app0:/testpages/CSS-select-fail.html
 JS-cpvar-memo file:///app0:/testpages/JS-cpvar-memo.html
 CSS-cpvar-memo-ref file:///app0:/testpages/CSS-cpvar-memo-ref.html
+JS-data-url-mime file:///app0:/testpages/JS-data-url-mime.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2219,6 +2220,14 @@ cmr=$(fl_rows JS-cpvar-memo CSS-cpvar-memo-ref)
 cmh=$(selstat_delta JS-cpvar-memo varhit)
 echo "  JS-cpvar-memo: rows $cmr (0); var() consumer parses from the memo $cmh (20 or more)"
 [ "$cmr" = 0 ] && [ "$cmh" != none ] && [ "${cmh:-0}" -ge 20 ] || fail "var() consumer parses memoised"
+# Unit 563: the data: fetcher -- no overread for a type shorter than
+# ";base64" (ASan evidence: 562 heap-buffer-overflow at data.c:204, 563
+# clean), and Content-Type kept for a long type (562: 5/6, row 5 type
+# null). The page logs its result.
+dmseg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-url-mime: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+dmr=$(printf '%s\n' "$dmseg" | sed -n 's/.*\[js\] \(DATAMIME: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-data-url-mime: ${dmr:-no result} (DATAMIME: 6/6 passed)"
+[ "$dmr" = "DATAMIME: 6/6 passed" ] || fail "data: URL types: short ones read in bounds, long ones kept"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,
