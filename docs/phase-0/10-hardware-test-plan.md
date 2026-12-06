@@ -24515,3 +24515,18 @@ fetches) -- clean.
 
 **Watch:** previously invisible SVGs now show on real sites -- layouts
 and repaint cost change on SVG-heavy pages (census next).
+
+## Census 541 / 562 / 563 / 564 (2026-12-06)
+
+`score/c21-564` (four arms, 21 sites, 3 loads). **No load crashed,
+asserted or failed to load.** BATCHCAUSE 8.0 / 8.7 / 8.3 / 8.0 -- flat.
+Heap peaks 1422 / 1223 / 1223 / 1223 MiB; box + cascade 6967 / 6572 /
+6436 / 6452 ms; layout 385 / 396 / 382 / 389 ms a load -- 563 and 564
+flat.
+
+**564 on real sites** -- zero-size SVG images (`img objdone ZERO-DIM`) a
+load, 563 -> 564: rte 3.0 -> 0, youtube 1.0 -> 0, stackoverflow 1.0 -> 0,
+wikipedia 1.0 -> 0, python 1.0 -> 0, hackernews 0.7 -> 0 -- every one now
+sized and drawn. No heap change on any of them (the vector diagrams are
+small); layout moves of +-3 ms (youtube 4 -> 7, stackoverflow 23 -> 26)
+are the newly sized images laid out.
