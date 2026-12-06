@@ -24703,3 +24703,14 @@ the 21 sites: box + cascade 7155 / 6771 / 6767 ms, JS run 1333 / 1267 /
 - **The memo holds no measurable RAM:** heap stackoverflow 121 / 121,
   rte 88 / 88, claude 38 / 37-38, wikipedia 73 / 73; guardian 137-154 /
   137-146 (its usual load-to-load spread).
+
+## The selector engine after 567 + 568 (2026-12-06)
+
+`profile.py --sprof` on the 568 arm (2 loads; load window): samples with
+a native selector-engine frame -- wikipedia 10.4% -> **3.4%**,
+stackoverflow 7.4% -> **2.9%**, rte 5.9% -> **2.3%** of the load window
+(565 -> 568). The subtree walk left in it is 5-6 samples a site, so the
+567 spec's F7 (refcount-free walk) and F8 (one-pass descendant matching)
+are not worth a unit now. Next by share on the 568 arm: style selection
+(wikipedia 16-21%, rte ~10%), DOM and malloc (wikipedia 14-20% each);
+JS stays the largest phase on every site but wikipedia.
