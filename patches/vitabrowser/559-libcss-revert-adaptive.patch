@@ -1,0 +1,113 @@
+# libcss: adaptive 'revert' snapshots (patch 559)
+# Generated 2026-12-06
+# Base: seleron/vitabrowser (patch stack through 558)
+#
+# 558 selects without the 'revert' snapshots and redoes an element a
+# 'revert' wins on. The census (doc 10, 541/557/558) showed the cost:
+# wpblog redoes 2375 of 7581 selections, +3 ms a load (126 -> 129-130).
+# Each select context now counts its selections that could meet a revert
+# and its redos; once redos are 1 in 8 (after 32 selections) the next
+# selections take the snapshots up front, as before 558. Both paths
+# compute the same style (558); this only picks the cheaper. Halved at
+# 4096 so a context follows its page's recent mix. wikipedia (0 redos)
+# never switches. Census: [19] selections taken eagerly.
+#
+# wpblog (3 loads each): box + cascade 129-131 -> 127-128 ms; redos 2375
+# -> 939, 3396 eager. Gate page CSS-revert-many / -ref (80 reverted list
+# items): 558 redo 80, 559 redo 28 + eager 52; rows 0 on both.
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -84,6 +84,12 @@
+ 
+ 	bool uses_revert;  /**< A sheet used revert property value */
+ 
++	/* patch 559 - adaptive 'revert' snapshots: selections that could
++	 * meet a 'revert' (uses_revert) and how many of them were redone
++	 * (patch 558's lazy pass meeting a winning revert). */
++	uint32_t rv_sel;
++	uint32_t rv_redo;
++
+ 	css_select_strings str;
+ 
+ 	css_calculator *calc; /**< A calculator to hand off to computed styles */
+@@ -175,6 +181,7 @@
+ extern uint32_t css__select_share_why[SHARE_WHY_COUNT];
+ extern uint32_t css__select_calls;
+ extern uint32_t css__select_revert_redos;
++extern uint32_t css__select_revert_eager;	/* patch 559 */
+ static css_error css_select__resolve_pending_vars(css_select_state *state,
+ 		css_select_ctx *ctx);
+ 
+@@ -1607,6 +1614,24 @@
+ 	 * without them that meets such a property starts over with them
+ 	 * (redo_revert), so the result is the one the old code computed;
+ 	 * a pass that meets none never read them. */
++	/* patch 559: 558's lazy pass costs a second selection for each
++	 * element a 'revert' wins on -- wpblog: 2375 of 7581, +3 ms a load.
++	 * Once a context's redos are frequent (1 in 8, after 32 selections
++	 * that could meet one) its selections take the snapshots up front,
++	 * as before 558. Either path computes the same style (558); this
++	 * only picks the cheaper. Halved at 4096 so a context follows its
++	 * page's recent mix. */
++	if (!track_revert && (ctx->uses_revert ||
++			(inline_style != NULL && inline_style->uses_revert))) {
++		if (++ctx->rv_sel >= 4096) {
++			ctx->rv_sel /= 2;
++			ctx->rv_redo /= 2;
++		}
++		if (ctx->rv_sel >= 32 && ctx->rv_redo * 8 >= ctx->rv_sel) {
++			track_revert = true;
++			css__select_revert_eager++;
++		}
++	}
+ 	if (track_revert) {
+ 		/* Need to track UA and USER origin styles for revert. */
+ 		state.revert = calloc(CSS_ORIGIN_AUTHOR, sizeof(*state.revert));
+@@ -1881,6 +1906,7 @@
+ 	css_select__finalise_selection_state(&state);
+ 	track_revert = true;
+ 	css__select_revert_redos++;
++	ctx->rv_redo++;		/* patch 559 */
+ 	goto select_again;
+ }
+ 
+@@ -3378,10 +3404,11 @@
+ uint32_t css__select_share_why[SHARE_WHY_COUNT];
+ uint32_t css__select_calls = 0;
+ uint32_t css__select_revert_redos = 0;
++uint32_t css__select_revert_eager = 0;	/* patch 559 */
+ 
+ uint32_t css_select_census(uint32_t *out, uint32_t n)
+ {
+-	uint32_t all[3 + SHARE_WHY_COUNT];	/* 19 */
++	uint32_t all[3 + SHARE_WHY_COUNT + 1];	/* 20: patch 559 eager last */
+ 	uint32_t i;
+ 
+ 	all[0] = css__select_calls;
+@@ -3390,10 +3417,12 @@
+ 	for (i = 0; i < SHARE_WHY_COUNT; i++)
+ 		all[3 + i] = css__select_share_why[i];
+ 
+-	for (i = 0; i < n && i < 3 + SHARE_WHY_COUNT; i++)
++	all[3 + SHARE_WHY_COUNT] = css__select_revert_eager;
++
++	for (i = 0; i < n && i < 3 + SHARE_WHY_COUNT + 1; i++)
+ 		out[i] = all[i];
+ 
+-	return 3 + SHARE_WHY_COUNT;
++	return 3 + SHARE_WHY_COUNT + 1;
+ }
+ 
+ /* fixes1268c (#167) - custom-property inheritance handoff. See select.h. */
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -347,7 +347,8 @@
+  * environment mismatch, candidate tainted by an attribute test only, by
+  * a sibling test, by a pseudo-class test other than :root, candidate
+  * inline style, candidate id, class mismatch, candidate hints, tainted by
+- * :root only, by :root and attribute tests only. Copies at most \a n
++ * :root only, by :root and attribute tests only; [19] (patch 559)
++ * selections that took the revert snapshots up front. Copies at most \a n
+  * values; returns how many exist.
+  */
+ uint32_t css_select_census(uint32_t *out, uint32_t n);

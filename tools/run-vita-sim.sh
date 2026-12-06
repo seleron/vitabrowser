@@ -395,6 +395,8 @@ CSS-revert-lazy file:///app0:/testpages/CSS-revert-lazy.html
 CSS-revert-lazy-ref file:///app0:/testpages/CSS-revert-lazy-ref.html
 CSS-visited-memo file:///app0:/testpages/CSS-visited-memo.html
 CSS-visited-memo-ref file:///app0:/testpages/CSS-visited-memo-ref.html
+CSS-revert-many file:///app0:/testpages/CSS-revert-many.html
+CSS-revert-many-ref file:///app0:/testpages/CSS-revert-many-ref.html
 JS-style-inplace file:///app0:/testpages/JS-style-inplace.html
 CSS-style-inplace-ref file:///app0:/testpages/CSS-style-inplace-ref.html
 JS-regex-prefilter file:///app0:/testpages/JS-regex-prefilter.html
@@ -2177,6 +2179,14 @@ echo "  CSS-revert-lazy: rows $rlr (0); revert redos $rur (1 or more; 557: no SE
 echo "  CSS-visited-memo: rows $vmr (0); visited answers from the memo $vmh (1 or more)"
 [ "$rlr" = 0 ] && [ "$rur" != none ] && [ "${rur:-0}" -ge 1 ] || fail "revert snapshots taken only when a revert wins"
 [ "$vmr" = 0 ] && [ "$vmh" != none ] && [ "${vmh:-0}" -ge 1 ] || fail ":visited answered once per selection"
+# Unit 559: once a context's revert redos are 1 in 8 (after 32
+# selections) its selections take the snapshots up front. 80 reverted
+# list items: 558 redoes all 80; 559 ~28 redos, the rest eager.
+rmr=$(fl_rows CSS-revert-many CSS-revert-many-ref)
+rme=$(selstat_delta CSS-revert-many eager)
+rmd=$(selstat_delta CSS-revert-many redo)
+echo "  CSS-revert-many: rows $rmr (0); eager selections $rme (1 or more), redos $rmd (under 80; 558: 80)"
+[ "$rmr" = 0 ] && [ "$rme" != none ] && [ "${rme:-0}" -ge 1 ] && [ "$rmd" != none ] && [ "${rmd:-80}" -lt 80 ] || fail "revert snapshots up front once redos are frequent"
 # Patch 511: a style attribute change that can reach nothing below the
 # element is taken by its box in place (a padding; a [style] subject
 # rule); one that changes an inherited property, the custom properties,

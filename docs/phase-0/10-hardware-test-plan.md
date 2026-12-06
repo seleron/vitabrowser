@@ -24279,3 +24279,22 @@ peaks over the 21 sites 1417 / 1241 / 1229 MiB.
   ~10% of selections, mostly guardian -- parked; sibling-only sharing is
   the limit, not the taint rules.
 - :visited memo: 72,311 answers a load from the memo (wpblog 43,751).
+
+## Unit 559 (2026-12-06): load time -- adaptive 'revert' snapshots (558's wpblog cost)
+
+**Why.** The 541/557/558 census: 558's lazy snapshots redo every element
+a 'revert' wins on -- wpblog 2375 of 7581 selections, +3 ms a load.
+
+**Change** (`559-libcss-revert-adaptive.patch`, `559-netsurf-selstat-
+eager.patch`): each select context counts selections that could meet a
+revert and its redos; once redos are 1 in 8 (after 32), selections take
+the snapshots up front (as before 558); halved at 4096. Both paths are
+exact (558) -- this picks the cheaper. SELSTAT gains `eager=`.
+
+**Measured** (wpblog, 3 loads each): box + cascade 129-131 -> 127-128 ms
+(557: 126); redos 2375 -> 939, eager 3396. wikipedia (0 redos) never
+switches.
+
+**Gate page** `CSS-revert-many` / -ref (80 reverted list items): rows 0
+on 558 and 559; 558 redo 80, 559 redo 28 + eager 52. `gate559.log`
+**exit 0**; count diff: the new pages and streaming timing only.
