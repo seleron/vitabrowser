@@ -611,6 +611,7 @@ JS-module-http http://127.0.0.1:$HP/JS-module.html
 JS-xrealm file:///app0:/testpages/JS-xrealm.html
 JS-popup file:///app0:/testpages/JS-popup.html
 JS-scriptload file:///app0:/testpages/JS-scriptload.html
+CSS-fill-alpha file:///app0:/testpages/CSS-fill-alpha.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -1115,9 +1116,9 @@ op_hidden=$(grep -c 'HIDDENSPANMARK\|HIDDENBLOCKMARK' "$op" 2>/dev/null || true)
 op_ldbox=$(awk '/PLOT RECT/ { if ($8 - $4 == 200 && $10 - $6 == 30) n++ } END { print n+0 }' "$op" 2>/dev/null)
 # Patch 311: partial group opacity reaches text runs -- the plotter appends
 # the fixes49 OPAQUE bucket to non-solid TEXT lines (.5 -> 2, .25 -> 1).
-op_half_op2=$(grep -c 'STR HALFMARK OPAQUE 2$' "$op" 2>/dev/null || true)
-op_outer_op3=$(grep -c 'STR OUTERMARK OPAQUE 3$' "$op" 2>/dev/null || true)
-op_nested_op1=$(grep -c 'STR NESTEDMARK OPAQUE 1$' "$op" 2>/dev/null || true)
+op_half_op2=$(grep -c 'STR HALFMARK OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
+op_outer_op3=$(grep -c 'STR OUTERMARK OPAQUE 3\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
+op_nested_op1=$(grep -c 'STR NESTEDMARK OPAQUE 1\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
 op_shown_opaque=$(grep -c 'STR SHOWNMARK.*OPAQUE' "$op" 2>/dev/null || true)
 # Patch 314: partial group opacity reaches borders -- RECT sides of the
 # 120-wide solid border (120x6 top/bottom, 6x32 sides) carry OPAQUE 2
@@ -1131,14 +1132,14 @@ op_bdbl_op2=$(grep -c 'PLOT POLYGON.*OPAQUE 2' "$op" 2>/dev/null || true)
 op_bdbl_all=$(grep -c 'PLOT POLYGON' "$op" 2>/dev/null || true)
 # Patch 325: the dashed border's LINEs are the page's long ones (>= 20 px);
 # the checkboxes' are 13 px or shorter.
-op_bdash_op2=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if ((dx >= 20 || dy >= 20) && /OPAQUE 2$/) n++ } END { print n+0 }' "$op" 2>/dev/null)
+op_bdash_op2=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if ((dx >= 20 || dy >= 20) && /OPAQUE 2( ALPHA [0-9]+)?$/) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_bdash_all=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if (dx >= 20 || dy >= 20) n++ } END { print n+0 }' "$op" 2>/dev/null)
 # Patch 325: the checked checkbox inside .half paints its 13x13 base RECT,
 # four bevel LINEs and two tick LINEs at OPAQUE 2; the control outside
 # paints the same seven ops with no token.
-op_cbrect_op2=$(awk '/PLOT RECT/ { if ($8 - $4 == 13 && $10 - $6 == 13 && /OPAQUE 2$/) n++ } END { print n+0 }' "$op" 2>/dev/null)
+op_cbrect_op2=$(awk '/PLOT RECT/ { if ($8 - $4 == 13 && $10 - $6 == 13 && /OPAQUE 2( ALPHA [0-9]+)?$/) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_cbrect_ctl=$(awk '/PLOT RECT/ { if ($8 - $4 == 13 && $10 - $6 == 13 && !/OPAQUE/) n++ } END { print n+0 }' "$op" 2>/dev/null)
-op_cbline_op2=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if (dx < 20 && dy < 20 && /OPAQUE 2$/) n++ } END { print n+0 }' "$op" 2>/dev/null)
+op_cbline_op2=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if (dx < 20 && dy < 20 && /OPAQUE 2( ALPHA [0-9]+)?$/) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_cbline_all=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if (dx < 20 && dy < 20) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_balpha_op2=$(awk '/PLOT RECT/ { if ($8 - $4 == 100 && $10 - $6 == 6 && /OPAQUE 2/) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_balpha_op1=$(awk '/PLOT RECT/ { if ($8 - $4 == 100 && $10 - $6 == 6 && /OPAQUE 1/) n++ } END { print n+0 }' "$op" 2>/dev/null)
@@ -1150,14 +1151,14 @@ op_balpha_op1=$(awk '/PLOT RECT/ { if ($8 - $4 == 100 && $10 - $6 == 6 && /OPAQU
 # OPAQUE 2, the controls none. Pixels from the autotest snapshot: blue
 # tile 127,127,255; red tiles 255,127,127 (first tile and the last row
 # and column -- every tile faded); red control 255,0,0.
-op_bg1=$(grep -c 'PLOT BITMAP .* WIDTH 20 HEIGHT 20 OPAQUE 2$' "$op" 2>/dev/null || true)
-op_bgrep_op2=$(grep -c 'PLOT BITMAP .* WIDTH 16 HEIGHT 16 OPAQUE 2$' "$op" 2>/dev/null || true)
+op_bg1=$(grep -c 'PLOT BITMAP .* WIDTH 20 HEIGHT 20 OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
+op_bgrep_op2=$(grep -c 'PLOT BITMAP .* WIDTH 16 HEIGHT 16 OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
 op_bgrep_ctl=$(grep -c 'PLOT BITMAP .* WIDTH 16 HEIGHT 16$' "$op" 2>/dev/null || true)
-op_disc_op2=$(grep -c 'PLOT DISC .* OPAQUE 2$' "$op" 2>/dev/null || true)
+op_disc_op2=$(grep -c 'PLOT DISC .* OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
 op_disc_all=$(grep -c 'PLOT DISC' "$op" 2>/dev/null || true)
-op_arc_op2=$(grep -c 'PLOT ARC .* OPAQUE 2$' "$op" 2>/dev/null || true)
+op_arc_op2=$(grep -c 'PLOT ARC .* OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
 op_arc_all=$(grep -c 'PLOT ARC' "$op" 2>/dev/null || true)
-op_path_op2=$(grep -c 'PLOT PATH .* OPAQUE 2$' "$op" 2>/dev/null || true)
+op_path_op2=$(grep -c 'PLOT PATH .* OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
 op_path_all=$(grep -c 'PLOT PATH' "$op" 2>/dev/null || true)
 op_px=
 op_snap=$(ls "$OUT"/snaps/N-*-CSS-opacity.png 2>/dev/null | head -1)
@@ -1201,34 +1202,34 @@ for leg in 20/2/1 22/2/1 26/2/1 28/2/1 30/2/1 40/2/1 44/2/1 52/2/1 56/2/1 60/2/1
 	   36/2/1 24/2/1 20/s/1 40/s/1 30/s/1 34/a/0; do
 	w=${leg%%/*}; k=${leg#*/}; k=${k%/*}; want=${leg##*/}
 	case "$k" in
-		2) got=$(oi_n "PLOT BITMAP .* WIDTH $w HEIGHT $w OPAQUE 2\$") ;;
+		2) got=$(oi_n "PLOT BITMAP .* WIDTH $w HEIGHT $w OPAQUE 2\( ALPHA [0-9]*\)\?\$") ;;
 		s) got=$(oi_n "PLOT BITMAP .* WIDTH $w HEIGHT $w\$") ;;
 		a) got=$(oi_n "PLOT BITMAP .* WIDTH $w HEIGHT $w") ;;
 	esac
 	[ "${got:-x}" = "$want" ] || oi_bad="$oi_bad bitmap$w/$k=${got:-none}"
 done
-oi_path2=$(oi_n 'PLOT PATH .* OPAQUE 2$'); oi_path=$(oi_n 'PLOT PATH')
+oi_path2=$(oi_n 'PLOT PATH .* OPAQUE 2\( ALPHA [0-9]*\)\?$'); oi_path=$(oi_n 'PLOT PATH')
 [ "$oi_path2" = 2 ] && [ "$oi_path" = 3 ] || oi_bad="$oi_bad path=$oi_path2/$oi_path"
-oi_r1=$(awk '/^PLOT RECT/ && $8 - $4 == 30 && $10 - $6 == 10 && / OPAQUE 2$/ { n++ } END { print n+0 }' "$oi" 2>/dev/null || true)
+oi_r1=$(awk '/^PLOT RECT/ && $8 - $4 == 30 && $10 - $6 == 10 && / OPAQUE 2( ALPHA [0-9]+)?$/ { n++ } END { print n+0 }' "$oi" 2>/dev/null || true)
 oi_r1c=$(awk '/^PLOT RECT/ && $8 - $4 == 32 && $10 - $6 == 10 && !/OPAQUE/ { n++ } END { print n+0 }' "$oi" 2>/dev/null || true)
 [ "$oi_r1" = 1 ] && [ "$oi_r1c" = 1 ] || oi_bad="$oi_bad rect1x1=$oi_r1/$oi_r1c"
 # Sample points, in a fixed order: the faded legs, the solid controls,
 # the 1x1 pair, the background tiles, the opacity:0 spot.
 oi_pts=
 oi_c() {	# centre of the first BITMAP of size $1 with suffix $2 (+dx $3)
-	grep -a -m1 -E "^PLOT BITMAP X [0-9]+ Y [0-9]+ WIDTH $1 HEIGHT $1$2\$" "$oi" 2>/dev/null | \
+	grep -a -m1 -E "^PLOT BITMAP X [0-9]+ Y [0-9]+ WIDTH $1 HEIGHT $1$2( ALPHA [0-9]+)?\$" "$oi" 2>/dev/null | \
 		awk -v dx="${3:-0}" '{ printf "%d,%d ", $4 + int($8 / 2) + dx, $6 + int($10 / 2) }'
 }
 oi_svg() {	# centre of the clip box before the Nth PATH with suffix $2
 	awk -v want="$1" -v suf="$2" '/^PLOT CLIP/ { cx = int(($4 + $8) / 2); cy = int(($6 + $10) / 2) }
-		/^PLOT PATH/ { s = ($0 ~ / OPAQUE 2$/) ? "2" : "s"; if (s == suf && ++n == want) { printf "%d,%d ", cx, cy; exit } }' "$oi" 2>/dev/null
+		/^PLOT PATH/ { s = ($0 ~ / OPAQUE 2( ALPHA [0-9]+)?$/) ? "2" : "s"; if (s == suf && ++n == want) { printf "%d,%d ", cx, cy; exit } }' "$oi" 2>/dev/null
 }
 if [ -n "$oi" ] && [ -n "$oi_snap" ]; then
 	for w in 20 22 26 28 30 40 44 52 56 60; do oi_pts="$oi_pts$(oi_c $w ' OPAQUE 2')"; done
 	oi_pts="$oi_pts$(oi_svg 1 2)$(oi_svg 2 2)"
 	for w in 20 40 30; do oi_pts="$oi_pts$(oi_c $w '')"; done
 	oi_pts="$oi_pts$(oi_svg 1 s)"
-	oi_pts="$oi_pts$(awk '/^PLOT RECT/ && $8 - $4 == 30 && $10 - $6 == 10 && / OPAQUE 2$/ { printf "%d,%d %d,%d ", ($4 + $8) / 2, ($6 + $10) / 2, $4 - 23, $6 + 17; exit }' "$oi")"
+	oi_pts="$oi_pts$(awk '/^PLOT RECT/ && $8 - $4 == 30 && $10 - $6 == 10 && / OPAQUE 2( ALPHA [0-9]+)?$/ { printf "%d,%d %d,%d ", ($4 + $8) / 2, ($6 + $10) / 2, $4 - 23, $6 + 17; exit }' "$oi")"
 	oi_pts="$oi_pts$(awk '/^PLOT RECT/ && $8 - $4 == 32 && $10 - $6 == 10 && !/OPAQUE/ { printf "%d,%d ", ($4 + $8) / 2, ($6 + $10) / 2; exit }' "$oi")"
 	oi_pts="$oi_pts$(oi_c 36 ' OPAQUE 2')$(oi_c 24 ' OPAQUE 2')$(oi_c 24 ' OPAQUE 2' 24)"
 	oi_px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$oi_snap" $oi_pts | \
@@ -1535,7 +1536,7 @@ echo "  js-empty-text-nodes: ${e353r:-no summary}"
 # the opaque one no token (5 rects, no tokens, before the patch).
 o335p=$(ls "$R"/*NET-css-outline-alpha.plot 2>/dev/null | head -1)
 o335all=$(awk '/^PLOT RECT/ && $8 - $4 == 204 && $10 - $6 == 24 { n++ } END { print n + 0 }' "$o335p" 2>/dev/null)
-o335op2=$(awk '/^PLOT RECT/ && $8 - $4 == 204 && $10 - $6 == 24 && /OPAQUE 2$/ { n++ } END { print n + 0 }' "$o335p" 2>/dev/null)
+o335op2=$(awk '/^PLOT RECT/ && $8 - $4 == 204 && $10 - $6 == 24 && /OPAQUE 2( ALPHA [0-9]+)?$/ { n++ } END { print n + 0 }' "$o335p" 2>/dev/null)
 echo "  css-outline-alpha: outline rects ${o335all:-?} (3), OPAQUE 2 ${o335op2:-?} (2)"
 # Patch 332: isolation: isolate creates a stacking context. The z-index:-1
 # fill inside the isolated button paints black over its card; the control
@@ -1552,6 +1553,22 @@ if [ -n "$i332s" ] && [ -n "$i332a" ] && [ -n "$i332b" ]; then
 		"$i332a" "$i332b" | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  css-isolation: isolated fill / control ${i332px:-none} (0,0,0 255,255,255)"
+# Unit 572: fills draw their exact alpha -- black at rgba alpha .02 .05 .1
+# .15 .2 .25 .3 .5 .75 1 on white, then opacity groups .1 .2 .3; the red
+# channel of each swatch's centre is 255 * (1 - alpha), within 1. Before
+# 572: 255 for .02, 191 for every one of .05-.3 (fixes49's buckets).
+fa572s=$(ls "$OUT"/snaps/N-*-CSS-fill-alpha.png 2>/dev/null | head -1)
+fa572px=
+fa572bad=
+if [ -n "$fa572s" ]; then
+	fa572px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$fa572s" \
+		40,50 120,50 200,50 280,50 360,50 440,50 520,50 600,50 680,50 760,50 \
+		40,130 120,130 200,130 | awk '{printf "%s ", $2}')
+	fa572bad=$(echo "$fa572px" | awk '{ split("250 242 230 217 204 191 179 128 64 0 230 204 179", w, " ")
+		n = 0; for (i = 1; i <= 13; i++) { d = $i - w[i]; if (d < 0) d = -d; if (d > 1 || $i == "") n++ }
+		print n }')
+fi
+echo "  css-fill-alpha: swatch reds ${fa572px:-none}(250 242 230 217 204 191 179 128 64 0 230 204 179, within 1); off by more ${fa572bad:-?} (0)"
 # Patch 343: inline SVG viewBox applies (scaled, negative min-y, 960-unit
 # Material box). Fixed layout; snapshot pixels.
 v343s=$(ls "$OUT"/snaps/N-*-CSS-svg-viewbox.png 2>/dev/null | head -1)
@@ -3908,6 +3925,7 @@ soft_pass "$dsr" "DOMSTALL: 8/8 passed" "$dsp" 8 && [ "${ds_local:-0}" -ge 3 ] &
 [ "$e353r" = "EMPTYTXT353: 7/7 passed" ] && \
 [ "${o335all:-0}" -eq 3 ] && [ "${o335op2:-0}" -eq 2 ] && \
 [ "$i332px" = "0,0,0 255,255,255 " ] && \
+[ "${fa572bad:-1}" = "0" ] && \
 [ "$v343px" = "255,0,0 238,238,238 255,0,0 255,0,0 238,238,238 " ] && \
 [ "$q344px" = "255,0,0 238,238,238 255,0,0 " ] && \
 [ "$b352px" = "153,153,153 255,255,255 153,153,153 255,255,255 255,255,255 " ] && \
@@ -4166,7 +4184,7 @@ bxs1=$(rects "$bxplot" 222 1); bxs2=$(rects "$bxplot" 239 3); bxs3=$(rects "$bxp
 bxs4=$(rects "$bxplot" 255 1 2); bxs5=$(awk '/^PLOT RECT/ && $8 - $4 == 266 && $10 - $6 <= 2 { n++ } END { print n + 0 }' "$bxplot" 2>/dev/null)
 bxb1=$(rects "$bxplot" 277 1); bxb2=$(rects "$bxplot" 288 1 2)
 # patch 363: b2's rounded border is one ring path at bucket 2, not bands
-bxb2r=$(grep -c '^PLOT PATH VERTICIES [0-9]* WIDTH [0-9.]* OPAQUE 2$' "$bxplot" 2>/dev/null || true)
+bxb2r=$(grep -c '^PLOT PATH VERTICIES [0-9]* WIDTH [0-9.]* OPAQUE 2\( ALPHA [0-9]*\)\?$' "$bxplot" 2>/dev/null || true)
 echo "  CSS-shadow: ring $bxs1, spread $bxs2, list+initial $bxs3, hsl(from) ring $bxs4 (2 each); invalid $bxs5 (0)"
 # (MacSurf's old rounded-box frame was a stroke, and the plot stream records
 # fills only, so its absence is not checkable here. Patch 363: a rounded

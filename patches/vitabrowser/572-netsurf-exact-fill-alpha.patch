@@ -1,0 +1,469 @@
+# netsurf: fills, lines, text and bitmaps draw their exact alpha (unit 572)
+# Generated 2026-12-07
+# Base: seleron/vitabrowser (patch stack through 571)
+#
+# Rendering correctness. The Vita frontend drew every partial opacity at
+# one of MacSurf's five stipple levels (fixes49): under 5% nothing, 5-35%
+# a solid 25% (alpha 64), 35-60% 50%, 60-85% 75%, else opaque. The GXM
+# blends any alpha, so m.youtube.com's search box (rgba(0,0,0,.05) on
+# white, Chromium #f2f2f2) painted #bfbfbf, and every .05-.3 tint on the
+# web looked like a quarter-black slab.
+#
+# The opacity "bucket" the plotter carries (vita_geom_opacity_bucket,
+# vita_font_opacity_bucket, the bitmap tint) is now the exact alpha,
+# 0-255, round(op * 255 / PLOT_STYLE_SCALE); unset (0) is opaque (255 =
+# VITA_BUCKET_SOLID, was 4). The bucket -> alpha table is identity. The
+# plot stream keeps MacSurf's bucket for its readers -- " OPAQUE n" from
+# the alpha by fixes49's thresholds (vita_alpha_bucket) -- and appends
+# the exact alpha: " OPAQUE n ALPHA a". Solid ops still carry no token;
+# 85-99% (bucket 4) now does (OPAQUE 4 ALPHA a). replay.c draws ALPHA
+# when present, else the old bucket alpha (streams recorded before 572),
+# and strips both tokens off TEXT runs. Monkey writes the same tokens
+# (its bucket now computed from the alpha, so the two agree at every
+# threshold). main.c's HUD bars: bucket 3 -> alpha 191, 4 -> 255.
+#
+# Gate page CSS-fill-alpha (rgba alphas .02-1 and opacity groups .1-.3,
+# black on white, snapshot reds): 571 seven swatches off (255 / 191),
+# 572 all within 1 of 255 * (1 - a). Gate checks matching "OPAQUE n$"
+# accept the ALPHA suffix; tools/test_vita_plotter.c expects exact alpha
+# (40% -> 102, 3% -> 7 drawn, was skipped).
+#
+--- a/frontends/monkey/plot.c
++++ b/frontends/monkey/plot.c
+@@ -322,17 +322,34 @@
+ 
+ /* MacSurf plotters.c 1799 (fixes49): map opacity to the stipple bucket.
+  * 0 (unset/calloc'd) -> opaque (fixes223). <5% -> skip (0). */
++/* VitaBrowser unit 572: the exact alpha (0-255) the OPAQUE bucket came
++ * from, appended as " ALPHA a" -- the Vita frontend draws it exactly. */
++static int macmonk_opacity_alpha(const plot_style_t *style)
++{
++	long op = (long)style->opacity, a;
++	if (op == 0 || op >= (long)PLOT_STYLE_SCALE)
++		return 255;
++	if (op < 0)
++		return 0;
++	a = (op * 255 + (long)PLOT_STYLE_SCALE / 2) / (long)PLOT_STYLE_SCALE;
++	return a > 255 ? 255 : (int)a;
++}
++
+ static int macmonk_opacity_bucket(const plot_style_t *style)
+ {
+-	plot_style_fixed op = style->opacity;
+-	if (op == 0) op = (plot_style_fixed)PLOT_STYLE_SCALE;
+-	if (op < (plot_style_fixed)(PLOT_STYLE_SCALE / 20))
++	/* unit 572: from the exact alpha, with fixes49's thresholds in alpha
++	 * units -- the Vita frontend's vita_alpha_bucket, so the two streams
++	 * agree at every boundary */
++	int alpha = macmonk_opacity_alpha(style);
++	if (alpha >= 255)
++		return 4;
++	if (alpha * 20 < 255)
+ 		return 0;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 35) / 100))
++	if (alpha * 100 < 255 * 35)
+ 		return 1;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 60) / 100))
++	if (alpha * 100 < 255 * 60)
+ 		return 2;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 85) / 100))
++	if (alpha * 100 < 255 * 85)
+ 		return 3;
+ 	return 4;
+ }
+@@ -374,12 +391,13 @@
+ 	for (i = 0; i < 4; i++) {
+ 		macmonk_transform_point(&x[i], &y[i], cx, cy, rot_deg, tx, ty);
+ 	}
+-	if (ob == 4) {
++	if (ob == 4 && macmonk_opacity_alpha(style) == 255) {	/* unit 572 */
+ 		moutf(MOUT_PLOT, "POLY X0 %d Y0 %d X1 %d Y1 %d X2 %d Y2 %d X3 %d Y3 %d",
+ 				x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]);
+ 	} else {
+-		moutf(MOUT_PLOT, "POLY X0 %d Y0 %d X1 %d Y1 %d X2 %d Y2 %d X3 %d Y3 %d OPAQUE %d",
+-				x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], ob);
++		moutf(MOUT_PLOT, "POLY X0 %d Y0 %d X1 %d Y1 %d X2 %d Y2 %d X3 %d Y3 %d OPAQUE %d ALPHA %d",
++				x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], ob,
++				macmonk_opacity_alpha(style));
+ 	}
+ }
+ 
+@@ -417,12 +435,15 @@
+ 			style->fill_type != PLOT_OP_TYPE_LINEAR_GRADIENT_H) {
+ 		{
+ 			int ob = macmonk_opacity_bucket(style);
+-			if (ob == 4) {
++			/* unit 572: solid only at alpha 255 (85-99% was
++			 * bucket 4, no token) */
++			if (ob == 4 && macmonk_opacity_alpha(style) == 255) {
+ 				moutf(MOUT_PLOT, "RECT X0 %d Y0 %d X1 %d Y1 %d",
+ 					r.x0, r.y0, r.x1, r.y1);
+ 			} else {
+-				moutf(MOUT_PLOT, "RECT X0 %d Y0 %d X1 %d Y1 %d OPAQUE %d",
+-					r.x0, r.y0, r.x1, r.y1, ob);
++				moutf(MOUT_PLOT, "RECT X0 %d Y0 %d X1 %d Y1 %d OPAQUE %d ALPHA %d",
++					r.x0, r.y0, r.x1, r.y1, ob,
++					macmonk_opacity_alpha(style));
+ 			}
+ 			if (has_shadow && style->box_shadow_inset)
+ 				macmonk_paint_inset(style, r);
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -953,7 +953,7 @@
+ 		snprintf(top, sizeof(top), "%s%s  %s",
+ 			 vita_window_loading(gw) ? "[loading] " : "",
+ 			 vita_window_title(gw), u ? nsurl_access(u) : "");
+-		vita_plot_fill_rect(0, 0, VITA_SCREEN_WIDTH, 20, 0x000000, 3);
++		vita_plot_fill_rect(0, 0, VITA_SCREEN_WIDTH, 20, 0x000000, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 		vita_plot_text(6, 15, top, strlen(top), 0xffffff, 13);
+ 	}
+ 	if (vita_hud) {
+@@ -968,7 +968,7 @@
+ 			 vita_netlog_hud(), remote ? remote : "off");
+ 		vita_plot_fill_rect(0, VITA_SCREEN_HEIGHT - 22,
+ 				    VITA_SCREEN_WIDTH, VITA_SCREEN_HEIGHT,
+-				    0x000000, 3);
++				    0x000000, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 		vita_plot_text(6, VITA_SCREEN_HEIGHT - 6, hud, strlen(hud),
+ 			       0xffffff, 13);
+ 	}
+@@ -978,13 +978,13 @@
+ 		int px, py;
+ 		if (vita_input_pointer(&px, &py)) {
+ 			vita_plot_fill_rect(px - 6, py - 1, px + 7, py + 2,
+-					    0x000000, 3);
++					    0x000000, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 			vita_plot_fill_rect(px - 1, py - 6, px + 2, py + 7,
+-					    0x000000, 3);
++					    0x000000, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 			vita_plot_fill_rect(px - 4, py, px + 5, py + 1,
+-					    0xffffff, 3);
++					    0xffffff, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 			vita_plot_fill_rect(px, py - 4, px + 1, py + 5,
+-					    0xffffff, 3);
++					    0xffffff, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 		}
+ 	}
+ 	{
+@@ -999,12 +999,12 @@
+ 			int y0 = y1 - 26;
+ 			int w = (int)((VITA_SCREEN_WIDTH - 12) * pm / 1000);
+ 			vita_plot_fill_rect(0, y0, VITA_SCREEN_WIDTH, y1,
+-					    0x101830, 3);
++					    0x101830, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 			vita_plot_fill_rect(6, y1 - 6, VITA_SCREEN_WIDTH - 6,
+-					    y1 - 3, 0x404860, 3);
++					    y1 - 3, 0x404860, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 			if (w > 0)
+ 				vita_plot_fill_rect(6, y1 - 6, 6 + w, y1 - 3,
+-						    0x40c0ff, 3);
++						    0x40c0ff, 191);	/* unit 572: alpha (was bucket 3, 75%) */
+ 			if (pm > 0)
+ 				snprintf(line, sizeof(line), "%s  %u%%  %s",
+ 					 name, pm / 10, detail);
+@@ -1021,7 +1021,7 @@
+ 			vita_message[0] = '\0';
+ 			return;
+ 		}
+-		vita_plot_fill_rect(180, 240, 780, 290, 0x202020, 4);
++		vita_plot_fill_rect(180, 240, 780, 290, 0x202020, 255);	/* unit 572: alpha (opaque) */
+ 		vita_plot_text(200, 272, vita_message, strlen(vita_message),
+ 			       0x00ffff, 20);
+ 	}
+--- a/frontends/vita/plot.c
++++ b/frontends/vita/plot.c
+@@ -58,10 +58,17 @@
+ #define M_PI 3.14159265358979323846
+ #endif
+ 
+-/** Alpha for each opacity bucket: skip, 25%, 50%, 75%, opaque. */
+-static const unsigned int vita_bucket_alpha[VITA_BUCKET_SOLID + 1] = {
+-	0, 64, 128, 191, 255
+-};
++/* Unit 572: the "bucket" is the exact alpha (0-255) now -- MacSurf's
++ * five stipple levels (skip, 25, 50, 75, opaque) painted every 5-35%
++ * tint as a solid 25%; the GXM blends any alpha. */
++static unsigned int vita_bucket_alpha_of(int bucket)
++{
++	if (bucket < 0)
++		return 0;
++	if (bucket > 255)
++		return 255;
++	return (unsigned int)bucket;
++}
+ 
+ /** Segments used to approximate a full circle. */
+ #define VITA_CIRCLE_SEGMENTS 32
+@@ -86,7 +93,7 @@
+ 		bucket = VITA_BUCKET_SOLID;
+ 	/* NetSurf's colour and vita2d's RGBA8 share a byte order:
+ 	 * R in the low byte, then G, then B. Only alpha needs adding. */
+-	return (c & 0xffffff) | (vita_bucket_alpha[bucket] << 24);
++	return (c & 0xffffff) | (vita_bucket_alpha_of(bucket) << 24);
+ }
+ 
+ /* ---- clipping --------------------------------------------------------
+@@ -485,8 +492,9 @@
+ 		trace("ARC X %d Y %d RADIUS %d ANGLE1 %d ANGLE2 %d",
+ 		      x, y, radius, angle1, angle2);
+ 	else
+-		trace("ARC X %d Y %d RADIUS %d ANGLE1 %d ANGLE2 %d OPAQUE %d",
+-		      x, y, radius, angle1, angle2, bucket);
++		trace("ARC X %d Y %d RADIUS %d ANGLE1 %d ANGLE2 %d OPAQUE %d ALPHA %d",
++		      x, y, radius, angle1, angle2, vita_alpha_bucket(bucket),
++		      bucket);
+ 	/* Anticlockwise from angle1 to angle2, degrees from horizontal. */
+ 	while (angle2 < angle1)
+ 		angle2 += 360;
+@@ -518,8 +526,8 @@
+ 	if (bucket == VITA_BUCKET_SOLID)
+ 		trace("DISC X %d Y %d RADIUS %d", x, y, radius);
+ 	else
+-		trace("DISC X %d Y %d RADIUS %d OPAQUE %d", x, y, radius,
+-		      bucket);
++		trace("DISC X %d Y %d RADIUS %d OPAQUE %d ALPHA %d", x, y, radius,
++		      vita_alpha_bucket(bucket), bucket);
+ 	if (style->fill_type != PLOT_OP_TYPE_NONE &&
+ 	    clip_prepare(x - radius, y - radius, x + radius + 1,
+ 			 y + radius + 1)) {
+@@ -558,8 +566,9 @@
+ 		trace("LINE X0 %d Y0 %d X1 %d Y1 %d",
+ 		      line->x0, line->y0, line->x1, line->y1);
+ 	else
+-		trace("LINE X0 %d Y0 %d X1 %d Y1 %d OPAQUE %d",
+-		      line->x0, line->y0, line->x1, line->y1, bucket);
++		trace("LINE X0 %d Y0 %d X1 %d Y1 %d OPAQUE %d ALPHA %d",
++		      line->x0, line->y0, line->x1, line->y1,
++		      vita_alpha_bucket(bucket), bucket);
+ 	if (style->stroke_type == PLOT_OP_TYPE_NONE)
+ 		return NSERROR_OK;
+ 	vita_plot_line_bucket(line->x0, line->y0, line->x1, line->y1,
+@@ -615,7 +624,8 @@
+ 	if (bucket == VITA_BUCKET_SOLID)
+ 		trace("POLYGON VERTICIES %u", n);
+ 	else
+-		trace("POLYGON VERTICIES %u OPAQUE %d", n, bucket);
++		trace("POLYGON VERTICIES %u OPAQUE %d ALPHA %d", n,
++		      vita_alpha_bucket(bucket), bucket);
+ 	/* A fan is exact for convex polygons, which is what the core sends
+ 	 * (list bullets, form widgets). Longer ones are truncated. */
+ 	if (n > 64)
+@@ -755,7 +765,7 @@
+ /** Draw the batched edge runs of one path: one triangle list. */
+ static void path_aa_flush(struct path_aa *aa, colour c, int bucket)
+ {
+-	unsigned int amax = vita_bucket_alpha[bucket], i, n = 0;
++	unsigned int amax = vita_bucket_alpha_of(bucket), i, n = 0;
+ 	size_t need = (size_t)aa->nq * 6 * sizeof(vita2d_color_vertex);
+ 	vita2d_color_vertex *v = NULL;
+ 	int bx0 = INT_MAX, by0 = INT_MAX, bx1 = INT_MIN, by1 = INT_MIN;
+@@ -878,9 +888,9 @@
+ 		trace("PATH VERTICIES %u WIDTH %f", n,
+ 		      plot_style_fixed_to_float(pstyle->stroke_width));
+ 	else
+-		trace("PATH VERTICIES %u WIDTH %f OPAQUE %d", n,
++		trace("PATH VERTICIES %u WIDTH %f OPAQUE %d ALPHA %d", n,
+ 		      plot_style_fixed_to_float(pstyle->stroke_width),
+-		      bucket);
++		      vita_alpha_bucket(bucket), bucket);
+ 	memset(&pp, 0, sizeof(pp));
+ 	while (i < n) {
+ 		int cmd = (int)p[i];
+@@ -1040,15 +1050,15 @@
+ 		draw = false;
+ 	if (draw && fade) {
+ 		vita2d_texture *faded = vita_bitmap_faded_texture(bitmap,
+-				vita_bucket_alpha[bucket]);
++				vita_bucket_alpha_of(bucket));
+ 		if (faded != NULL)
+ 			tex = faded;
+ 		else
+ 			fade = false;	/* refused: solid, counted */
+ 	}
+ 	if (tint || fade)
+-		trace("BITMAP X %d Y %d WIDTH %d HEIGHT %d OPAQUE %d",
+-		      x, y, width, height, bucket);
++		trace("BITMAP X %d Y %d WIDTH %d HEIGHT %d OPAQUE %d ALPHA %d",
++		      x, y, width, height, vita_alpha_bucket(bucket), bucket);
+ 	else
+ 		trace("BITMAP X %d Y %d WIDTH %d HEIGHT %d",
+ 		      x, y, width, height);
+@@ -1101,17 +1111,10 @@
+  * a plot_style_t; the font style carries the same fixed-point field). */
+ static int vita_font_opacity_bucket(plot_style_fixed op)
+ {
+-	if (op == 0)
+-		op = (plot_style_fixed)PLOT_STYLE_SCALE;
+-	if (op < (plot_style_fixed)(PLOT_STYLE_SCALE / 20))
+-		return 0;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 35) / 100))
+-		return 1;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 60) / 100))
+-		return 2;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 85) / 100))
+-		return 3;
+-	return VITA_BUCKET_SOLID;
++	/* unit 572: the exact alpha, as vita_geom_opacity_bucket */
++	plot_style_t s;
++	s.opacity = op;
++	return vita_geom_opacity_bucket(&s);
+ }
+ 
+ static nserror
+@@ -1130,8 +1133,8 @@
+ 	if (bucket == VITA_BUCKET_SOLID)
+ 		trace("TEXT X %d Y %d STR %.*s", x, y, (int)length, text);
+ 	else
+-		trace("TEXT X %d Y %d STR %.*s OPAQUE %d",
+-		      x, y, (int)length, text, bucket);
++		trace("TEXT X %d Y %d STR %.*s OPAQUE %d ALPHA %d",
++		      x, y, (int)length, text, vita_alpha_bucket(bucket), bucket);
+ 	vita_text_style_from_plot(fstyle, &style);
+ 	plot_text_styled(&style, x, y, text, length, fstyle->foreground,
+ 			 bucket);
+--- a/frontends/vita/plot_geom.c
++++ b/frontends/vita/plot_geom.c
+@@ -41,8 +41,8 @@
+ 	if (bucket == VITA_BUCKET_SOLID)
+ 		return snprintf(buf, len, "RECT X0 %d Y0 %d X1 %d Y1 %d",
+ 				x0, y0, x1, y1);
+-	return snprintf(buf, len, "RECT X0 %d Y0 %d X1 %d Y1 %d OPAQUE %d",
+-			x0, y0, x1, y1, bucket);
++	return snprintf(buf, len, "RECT X0 %d Y0 %d X1 %d Y1 %d OPAQUE %d ALPHA %d",
++			x0, y0, x1, y1, vita_alpha_bucket(bucket), bucket);
+ }
+ 
+ /* exported interface documented in vita/plot_geom.h */
+@@ -54,8 +54,9 @@
+ 			"POLY X0 %d Y0 %d X1 %d Y1 %d X2 %d Y2 %d X3 %d Y3 %d",
+ 			x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]);
+ 	return snprintf(buf, len,
+-		"POLY X0 %d Y0 %d X1 %d Y1 %d X2 %d Y2 %d X3 %d Y3 %d OPAQUE %d",
+-		x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], bucket);
++		"POLY X0 %d Y0 %d X1 %d Y1 %d X2 %d Y2 %d X3 %d Y3 %d OPAQUE %d ALPHA %d",
++		x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3],
++		vita_alpha_bucket(bucket), bucket);
+ }
+ 
+ /* MacSurf plotters.c 994: Q15 sine table, 0..90 degrees (copied verbatim
+@@ -144,17 +145,32 @@
+ /* exported interface documented in vita/plot_geom.h */
+ int vita_geom_opacity_bucket(const plot_style_t *style)
+ {
+-	plot_style_fixed op = style->opacity;
+-	if (op == 0) op = (plot_style_fixed)PLOT_STYLE_SCALE;
+-	if (op < (plot_style_fixed)(PLOT_STYLE_SCALE / 20))
++	/* unit 572: the exact alpha (an unset, zero, opacity is opaque) */
++	long op = (long)style->opacity;
++	long a;
++	if (op == 0 || op >= (long)PLOT_STYLE_SCALE)
++		return VITA_BUCKET_SOLID;
++	if (op < 0)
+ 		return 0;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 35) / 100))
++	a = (op * 255 + (long)PLOT_STYLE_SCALE / 2) / (long)PLOT_STYLE_SCALE;
++	return a > 255 ? 255 : (int)a;
++}
++
++/* exported interface documented in vita/plot_geom.h */
++int vita_alpha_bucket(int alpha)
++{
++	/* the old thresholds on PLOT_STYLE_SCALE, in alpha units */
++	if (alpha >= 255)
++		return 4;
++	if (alpha * 20 < 255)
++		return 0;
++	if (alpha * 100 < 255 * 35)
+ 		return 1;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 60) / 100))
++	if (alpha * 100 < 255 * 60)
+ 		return 2;
+-	if (op < (plot_style_fixed)((PLOT_STYLE_SCALE * 85) / 100))
++	if (alpha * 100 < 255 * 85)
+ 		return 3;
+-	return VITA_BUCKET_SOLID;
++	return 4;
+ }
+ 
+ static void emit_rect(const struct vita_geom_sink *sink,
+--- a/frontends/vita/plot_geom.h
++++ b/frontends/vita/plot_geom.h
+@@ -44,8 +44,12 @@
+ /** Band count for two-stop linear gradients (monkey MACMONK_GRAD_BANDS). */
+ #define VITA_GRAD_BANDS 32
+ 
+-/** Opacity bucket that means "fully opaque" (no OPAQUE token). */
+-#define VITA_BUCKET_SOLID 4
++/** VitaBrowser unit 572: the "bucket" an opacity travels as is its exact
++ * alpha, 0-255 (it was MacSurf's stipple bucket, 0-4: every alpha from 5%
++ * to 35% painted as a solid 25%); 255 is opaque (no OPAQUE token). The
++ * stream still carries MacSurf's bucket (OPAQUE n) for its readers, and
++ * the exact alpha after it (ALPHA a). */
++#define VITA_BUCKET_SOLID 255
+ 
+ /** MacSurf's default drop-shadow colour: 50% grey (plotters.c 1363). */
+ #define VITA_SHADOW_DEFAULT_COLOUR 0x666666
+@@ -81,6 +85,10 @@
+  */
+ int vita_geom_opacity_bucket(const plot_style_t *style);
+ 
++/** Unit 572: MacSurf's stipple bucket (0-4) for an alpha (0-255) -- the
++ * OPAQUE token's value: under 5% 0, 5-35% 1, 35-60% 2, 60-85% 3, else 4. */
++int vita_alpha_bucket(int alpha);
++
+ /**
+  * Decompose one plot->rectangle call into coloured geometry.
+  *
+--- a/frontends/vita/replay.c
++++ b/frontends/vita/replay.c
+@@ -49,15 +49,22 @@
+ 	return c;
+ }
+ 
+-/** Parse the optional " OPAQUE n" suffix; solid when absent. */
++/** Parse the optional " OPAQUE n" suffix; solid when absent. Unit 572:
++ * the exact " ALPHA a" after it when present (the plotter draws that),
++ * else MacSurf's bucket alpha for n (streams recorded before 572). */
+ static int parse_bucket(const char *line)
+ {
++	static const int bucket_alpha[5] = { 0, 64, 128, 191, 255 };
+ 	const char *op = strstr(line, " OPAQUE ");
+-	int b;
++	const char *al;
++	int b, a;
+ 
+ 	if (op == NULL || sscanf(op, " OPAQUE %d", &b) != 1)
+ 		return VITA_BUCKET_SOLID;
+-	return b;
++	al = strstr(op, " ALPHA ");
++	if (al != NULL && sscanf(al, " ALPHA %d", &a) == 1)
++		return a < 0 ? 0 : (a > 255 ? 255 : a);
++	return (b >= 0 && b <= 4) ? bucket_alpha[b] : VITA_BUCKET_SOLID;
+ }
+ 
+ /* exported interface documented in vita/replay.h */
+@@ -108,6 +115,15 @@
+ 		 * the token. (A run literally ending in " OPAQUE <n>"
+ 		 * loses the suffix in replay only -- diagnostic tool.) */
+ 		len = strcspn(s, "\r\n");
++		/* unit 572: " ALPHA <a>" may follow the bucket; strip it */
++		{
++			size_t k = len;
++			while (k > 0 && s[k - 1] >= '0' && s[k - 1] <= '9')
++				k--;
++			if (k < len && k >= 7 &&
++			    strncmp(s + k - 7, " ALPHA ", 7) == 0)
++				len = k - 7;
++		}
+ 		if (len > 10) {
+ 			const char *tail = s + len - 9;
+ 			if (tail[0] == ' ' && tail[1] == 'O' &&
+@@ -123,7 +139,7 @@
+ 			  &x0, &y0, &x1) == 3) {
+ 		/* Placeholder: the disc's bounding square at 50% coverage. */
+ 		vita_plot_fill_rect(x0 - x1, y0 - x1, x0 + x1, y0 + x1,
+-				    next_fill(), 2);
++				    next_fill(), 128);	/* unit 572: alpha */
+ 		stats->disc++;
+ 	} else if (sscanf(line, "BITMAP X %d Y %d WIDTH %d HEIGHT %d",
+ 			  &x0, &y0, &x1, &y1) == 4) {

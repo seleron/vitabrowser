@@ -490,10 +490,14 @@ static void test_backend(void)
 	/* Colour: NetSurf 0xBBGGRR maps straight onto RGBA8's low bytes. */
 	CHECK(vita_plot_rgba(0x00ff8040, VITA_BUCKET_SOLID) == (unsigned int)RGBA8(0x40, 0x80, 0xff, 255),
 	      "rgba solid: %08x", vita_plot_rgba(0x00ff8040, VITA_BUCKET_SOLID));
-	CHECK(vita_plot_rgba(0x01123456, 2) == (unsigned int)RGBA8(0x56, 0x34, 0x12, 128),
-	      "rgba bucket 2 drops NS_TRANSPARENT and sets alpha 128");
-	CHECK((vita_plot_rgba(0, 1) >> 24) == 64 && (vita_plot_rgba(0, 3) >> 24) == 191,
-	      "bucket alphas 25%%/75%%");
+	/* unit 572: the "bucket" is the exact alpha */
+	CHECK(vita_plot_rgba(0x01123456, 128) == (unsigned int)RGBA8(0x56, 0x34, 0x12, 128),
+	      "rgba alpha 128 drops NS_TRANSPARENT and sets alpha 128");
+	CHECK((vita_plot_rgba(0, 13) >> 24) == 13 && (vita_plot_rgba(0, 191) >> 24) == 191 &&
+	      vita_alpha_bucket(13) == 1 && vita_alpha_bucket(12) == 0 &&
+	      vita_alpha_bucket(128) == 2 && vita_alpha_bucket(191) == 3 &&
+	      vita_alpha_bucket(254) == 4 && vita_alpha_bucket(255) == 4,
+	      "exact alphas pass through; the stream bucket keeps fixes49's thresholds");
 
 	/* Solid rect: one call, exact geometry. */
 	full_clip();
@@ -521,17 +525,18 @@ static void test_backend(void)
 	CHECK(count_lines("rect ") == 32 && has_line("rect 10 10 6 160 #ff0000ff"),
 	      "hgrad strips:\n%.200s", vlog);
 
-	/* Opacity buckets: 40% -> alpha 128; 3% -> nothing drawn. */
+	/* Unit 572: exact alpha -- 40% -> 102 (it was bucket 2, 128); 3% (30 of 1024) -> 7
+	 * (it was bucket 0: nothing drawn). */
 	full_clip();
 	s = style0(); s.fill_colour = 0x00ff00;
 	s.opacity = (PLOT_STYLE_SCALE * 40) / 100;
 	r = (struct rect){ 10, 50, 110, 90 };
 	P->rectangle(&ctx, &s, &r);
-	CHECK(has_line("rect 10 50 100 40 #8000ff00"), "opacity 40%%:\n%s", vlog);
+	CHECK(has_line("rect 10 50 100 40 #6600ff00"), "opacity 40%%:\n%s", vlog);
 	full_clip();
 	s.opacity = (PLOT_STYLE_SCALE * 3) / 100;
 	P->rectangle(&ctx, &s, &r);
-	CHECK(vcalls == 0, "opacity 3%% must not draw:\n%s", vlog);
+	CHECK(has_line("rect 10 50 100 40 #0700ff00"), "opacity 3%% (op 30 of 1024) draws at alpha 7:\n%s", vlog);
 
 	/* rotate(90): one 4-vertex triangle fan with the stream's corners. */
 	full_clip();
@@ -545,11 +550,11 @@ static void test_backend(void)
 	      line_index("clip 0 0 960 544") >= 0 &&
 	      line_index("clip-on") < line_index("fan 4 80,-20 80,80 40,80 40,-20 #ff0000ff"),
 	      "rotate90 fan (crosses the clip: stencil first):\n%s", vlog);
-	/* ...and with 40% opacity the fan carries alpha 128. */
+	/* ...and with 40% opacity the fan carries alpha 102 (unit 572). */
 	full_clip();
 	s.opacity = (PLOT_STYLE_SCALE * 40) / 100;
 	P->rectangle(&ctx, &s, &r);
-	CHECK(has_line("fan 4 80,-20 80,80 40,80 40,-20 #800000ff"), "rotate90+40%%:\n%s", vlog);
+	CHECK(has_line("fan 4 80,-20 80,80 40,80 40,-20 #660000ff"), "rotate90+40%%:\n%s", vlog);
 
 	/* Drop shadow: MacSurf 50%% grey by default, painted BEFORE the fill. */
 	full_clip();
@@ -777,8 +782,9 @@ static void test_backend(void)
 			snprintf(expect + n, sizeof(expect) - n,
 				 "PLOT TEXT X 5 Y 30 STR Hello\n"
 				 /* patch 314: a polygon whose style is at
-				  * 40% opacity traces its bucket (2) */
-				 "PLOT POLYGON VERTICIES 3 OPAQUE 2\n");
+				  * 40% opacity traces its bucket (2); unit 572:
+				  * and its exact alpha (102) */
+				 "PLOT POLYGON VERTICIES 3 OPAQUE 2 ALPHA 102\n");
 		}
 		CHECK(strcmp(dbuf, expect) == 0,
 		      "plot dump format:\n--- got\n%s--- expected\n%s", dbuf, expect);
@@ -829,14 +835,20 @@ static int replay_matches(const char *stream, const char *name)
 	while (*p) {
 		char line[1024];
 		size_t len = strcspn(p, "\n");
-		int a, b, c, d, bucket = 4;
+		int a, b, c, d, bucket = VITA_BUCKET_SOLID;
 		const char *op;
 		memcpy(line, p, len < 1023 ? len : 1023);
 		line[len < 1023 ? len : 1023] = '\0';
 		p += len + (p[len] == '\n');
 		op = strstr(line, " OPAQUE ");
-		if (op)
-			sscanf(op, " OPAQUE %d", &bucket);
+		if (op) {	/* unit 572: ALPHA when present, else the bucket's */
+			static const int ba[5] = { 0, 64, 128, 191, 255 };
+			const char *al = strstr(op, " ALPHA ");
+			int ob = 4;
+			sscanf(op, " OPAQUE %d", &ob);
+			if (al == NULL || sscanf(al, " ALPHA %d", &bucket) != 1)
+				bucket = (ob >= 0 && ob <= 4) ? ba[ob] : VITA_BUCKET_SOLID;
+		}
 		if (sscanf(line, "PLOT CLIP X0 %d Y0 %d X1 %d Y1 %d", &a, &b, &c, &d) == 4) {
 			cx0 = a < 0 ? 0 : a; cy0 = b < 0 ? 0 : b;
 			cx1 = c > 960 ? 960 : c; cy1 = d > 544 ? 544 : d;
