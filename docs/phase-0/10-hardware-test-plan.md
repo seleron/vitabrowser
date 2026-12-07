@@ -24863,3 +24863,40 @@ backgrounds) paints as a solid 25% grey: youtube's search box and round
 buttons, likely much more. **Changing it changes the plot-stream
 contract** (the OPAQUE token, replay.c, gate checks reading it) -- an
 owner decision, asked 2026-12-06.
+
+## Unit 572: exact fill alpha (2026-12-07, 5502679)
+
+Owner decision 2026-12-06: **exact alpha**. The plotter's opacity
+"bucket" is now the alpha itself (0-255; `VITA_BUCKET_SOLID` 4 -> 255),
+for fills, quads, lines, polygons, paths, text and bitmap tints. The
+stream keeps fixes49's bucket for its readers and appends the exact
+alpha: `RECT ... OPAQUE 1 ALPHA 13`. Solid ops still carry no token;
+85-99% (old bucket 4) now carries `OPAQUE 4 ALPHA a`. `replay.c` draws
+ALPHA when present and falls back to the bucket table for older streams.
+Monkey writes the same tokens, computing its bucket from the alpha so
+the two streams agree at every threshold (the renderer contract fuzz
+caught a 350/200000 split at the 35% boundary before that).
+
+| CSS alpha | 0.02 | 0.05 | 0.10 | 0.15 | 0.20 | 0.25 | 0.30 | 0.50 | 0.75 | 1 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 571 | 255 | 191 | 191 | 191 | 191 | 191 | 191 | 127 | 64 | 0 |
+| 572 | 250 | 242 | 229 | 217 | 204 | 191 | 178 | 127 | 64 | 0 |
+
+The gate page is CSS-fill-alpha (the swatches above, plus opacity groups
+at .1/.2/.3 -> 230/204/179). Every gate check that matched `OPAQUE n$`
+now also accepts the ALPHA suffix. gate572 went red on three that the
+first rewrite missed (CSS-opacity-image: a double-quoted `\$`, an
+ERE suffix, and an awk regex given BRE syntax). Replaying all checks
+against that run's output came back clean, and gate572b exited 0.
+`tools/test_vita_plotter.c` now expects exact alpha: 40% -> 102, and 3%
+draws at alpha 7 where it used to be skipped. 106/106.
+
+Scorecard A/B against one fresh Chromium reference, guardian included:
+84.8 -> 84.9. The only site lower is ddglite at -1.3, and that is the
+network: DDG served its bot challenge to the 572 run and results to the
+571 run. youtube +0.2. Its search box now paints #f2f2f2, as in
+Chromium, but the box is a small share of the visual metric.
+
+The device cost is unmeasured. Every partial-alpha op was already a
+blended draw, so 572 adds no draws, but alphas under 5% used to be
+skipped and are now drawn.
