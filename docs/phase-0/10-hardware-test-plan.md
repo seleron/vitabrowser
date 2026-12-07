@@ -24900,3 +24900,35 @@ Chromium, but the box is a small share of the visual metric.
 The device cost is unmeasured. Every partial-alpha op was already a
 blended draw, so 572 adds no draws, but alphas under 5% used to be
 skipped and are now drawn.
+
+## Census 541 / 571 / 572 (2026-12-07, score/c21-572)
+
+No load crashed, asserted or failed to load (21 sites x 3 loads x 3
+arms). BATCHCAUSE totals per load: 541 8.0, 571 7.3, 572 8.7. 572 only
+changes painting, so the +0.7 over 571 is the known ±2 per-load noise.
+It comes from claude (1.0 -> 2.7) and wikipedia (0.3 -> 0.7), both
+"root / sheet change: more than 8 elements" declines that come and go
+between loads. guardian went 2.0 -> 1.3.
+
+Peak heap in MiB, mean of 3 loads:
+
+| site | 541 | 571 | 572 |
+|---|---|---|---|
+| guardian | 168.9 | 146.7 | 142.0 |
+| youtube | 138.1 | 133.3 | 133.9 |
+| claude | 47.6 | 112.2 | 114.3 |
+| github | 47.0 | 105.9 | 105.5 |
+| wikipedia | 55.5 | 72.1 | 71.8 |
+
+572 is flat against 571, as expected for a paint-only change. claude and
+github are still up about 60 MiB on 541, from 569's working module
+fetches; that item stays open.
+
+**Loop closed at the 2026-12-07 09:00 London deadline**, with 572 as
+the last unit. The open items are the same as before: SVG in
+float/inline-block (shrink-to-fit), canvas drawImage of SVG, the data:
+URL length cap, claude/github RAM, the style-sharing case-insensitive
+class compare, and the 1 MiB process-wide cap on the var memo. Device
+cost of exact alpha is unmeasured. One more item: the owner should
+confirm 572's choice (Hermes logged option 2, the session received
+"exact alpha").
