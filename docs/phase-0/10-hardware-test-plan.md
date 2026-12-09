@@ -25775,3 +25775,46 @@ does not show at the peak.)
 | rte | 107.8 | 88.1 | 88.1 |
 
 **Unit 584 done** (bd56c33; gate584 exit 0; A/B and census clean).
+
+## Unit 585 (2026-12-10, f98be61): layout -- an image flex item keeps the width its flex row resolved
+
+**Why.** rte's icons are still oversized after 583 and 584. A repro (an
+80 x 80 image with `max-width:100%; height:auto` in a 24 x 24 flex
+button) measures against Chromium:
+
+| case | Chromium | 584 |
+|---|---|---|
+| flex row | 24 x 24 | 80 x 80 |
+| flex column | 24 x 24 | 80 x 80 |
+| without max-width | 80 x 80 | 80 x 80 |
+| inline / block-level in a 24 px block | 24 x 24 | 24 x 24 (24 x 80 for the SVG) |
+
+A temporary trace in `layout_flex.c` showed the flex algorithm getting
+it right: max_main 24; base, main and target size all 24. Then
+`layout_flex_item` lays the blockified `<img>` out through
+`layout_block_context`, whose object branch, for CSS `width: auto`,
+re-derives the size from the natural size with no min or max. That
+replaces the width the flex algorithm resolved, which already honours
+max-width, min-width and the automatic minimum.
+
+**Change** (`585-netsurf-flex-image-width.patch`). When the parent is a
+flex container and CSS width is auto, a flex width smaller than the
+natural width is kept, and the height follows the aspect ratio. A larger
+one is not kept: a stretched image keeps its natural size, as before.
+
+**Gate page** `CSS-flex-replaced-max` has five rows: a PNG and an SVG in
+a 24 px flex row, the same without `max-width`, and inline and
+display:block controls. Chromium 5/5, 584 3/5, 585 5/5. On rte the menu
+icon is now its 24 px; back to back on 584 and 585 that is the only
+difference.
+
+**Open:**
+
+- **column flex.** The main size (height) comes from the natural height:
+  24 x 80 where Chromium has 24 x 24. Deriving it from the clamped width
+  in the item setup (the fixes123 block) had no effect, so the main size
+  comes from another path; reverted, not landed.
+- rte's search magnifier is still large. It is a different structure,
+  not a direct flex item of a flex box.
+- An SVG `<img>` with `max-width:100%` inline in a block is 24 x 80 (a
+  PNG is 24 x 24): the SVG's height does not follow the clamped width.
