@@ -620,6 +620,7 @@ CSS-svg-smooth-curve file:///app0:/testpages/CSS-svg-smooth-curve.html
 JS-match-media file:///app0:/testpages/JS-match-media.html
 CSS-svg-shrink-fit file:///app0:/testpages/CSS-svg-shrink-fit.html
 CSS-line-start-space file:///app0:/testpages/CSS-line-start-space.html
+CSS-table-height file:///app0:/testpages/CSS-table-height.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2379,6 +2380,16 @@ if [ -n "$(ls580x LSDELTA)" ] && [ -n "$(ls580x LSSITEB)" ] && [ -n "$(ls580x LS
    [ $(( $(ls580x LSSITEA) - $(ls580x LSSITEB) )) -le 2 ] && [ $(( $(ls580x LSSITEB) - $(ls580x LSSITEA) )) -le 2 ] && \
    [ "$(ls580x LSSITEA)" -gt "$(ls580x LSTA)" ]; then ls580ok=yes; fi
 [ "$ls580ok" = yes ] || fail "space at the start of a line in an inline"
+# Unit 581: table heights -- the height attribute (dropped), the quirks
+# percentage height (body = viewport less its margins), height as the
+# border box, spare height distributed to the rows (content centred,
+# rows in proportion; a rowspan table keeps the old way). Chromium 6/6,
+# 580 0/6.
+th581seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-table-height: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+th581r=$(printf '%s\n' "$th581seg" | sed -n 's/.*\[js\] \(TBLH581: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-table-height: ${th581r:-no result} (TBLH581: 6/6 passed)"
+[ -n "$th581seg" ] && printf '%s\n' "$th581seg" | grep -o '\[js\] TBLH581 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$th581r" = "TBLH581: 6/6 passed" ] || fail "table height attribute / quirks percentage / rows"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

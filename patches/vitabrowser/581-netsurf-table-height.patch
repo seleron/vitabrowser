@@ -1,0 +1,166 @@
+# netsurf: table heights -- attribute, quirks percentage, border box, rows (unit 581)
+# Generated 2026-12-09
+# Base: seleron/vitabrowser (patch stack through 580)
+#
+# Layout. textfiles.com (HTML 3.2, quirks mode) frames its middle in
+# <TABLE HEIGHT=80%> with the cell's content centred; ours was its
+# content's height (359 px; Chromium 422) with the content at the top,
+# and everything below it 50 px high. Four gaps:
+#
+#  - hints.c: <table height=...> was dropped (td / tr had the hint).
+#  - The quirks-mode percentage height (HTML quirks 3.5): an auto-height
+#    containing block passes it up to the nearest block with a definite
+#    height, or to the body, which fills the viewport less its margins
+#    (80% of 544 - 16 = 422). Tables only (layout_table_inner).
+#  - A table's height is its border box's (every browser): it was the
+#    content's, so a bordered table came out its borders and padding
+#    taller.
+#  - The spare height goes to the rows, in proportion to their heights
+#    (the last row takes the remainder; cells grow with their row's
+#    bottom padding, as for row height), so vertical-align places cell
+#    content in it -- the old "\todo distribute spare height". A table
+#    with a rowspan keeps the old behaviour.
+#
+# Gate page CSS-table-height (quirks; Chromium 6/6): 580 0/6, 581 6/6.
+#
+--- a/content/handlers/css/hints.c
++++ b/content/handlers/css/hints.c
+@@ -1861,6 +1861,11 @@
+ 		css_hint_float(pw, node);
+ 		css_hint_margin_left_right_align_center(pw, node);
+ 		css_hint_width(pw, node);
++		/* VitaBrowser unit 581: <table height=...> (HTML: maps to
++		 * the height property, like td / tr) -- it was dropped, so
++		 * `<table height=100%>` page frames were their content's
++		 * height */
++		css_hint_height(pw, node);
+ 	} else if (dom_string_caseless_lwc_isequal(tag, corestring_lwc_hr)) {
+ 		css_hint_width(pw, node);
+ 		css_hint_margin_left_right_hr(pw, node);
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -3582,6 +3582,53 @@
+ 				 * height. (CSS 2.1 Section 10.5) */
+ 				min_height = FPCT_OF_INT_TOINT(value,
+ 						containing_block->height);
++			} else if (containing_block &&
++					content->quirks !=
++					DOM_DOCUMENT_QUIRKS_MODE_NONE &&
++					css_computed_position(table->style) !=
++						CSS_POSITION_ABSOLUTE) {
++				/* VitaBrowser unit 581: the percentage height
++				 * quirk (HTML quirks spec 3.5) -- an auto
++				 * height containing block passes the question
++				 * up, to the nearest block with a definite
++				 * height, or to the body, which in quirks mode
++				 * fills the viewport less its own margins.
++				 * `<table height=80%>` on textfiles.com (HTML
++				 * 3.2) was its content's height: 359 px for
++				 * Chromium's 422 (80% of 544 - 16). */
++				struct box *a = containing_block;
++				int ref = -1;
++				while (a != NULL) {
++					css_fixed av = 0;
++					css_unit au = CSS_UNIT_PX;
++					if (a->type == BOX_INLINE_CONTAINER ||
++					    a->style == NULL) {
++						a = a->parent;
++						continue;
++					}
++					if (css_computed_height(a->style, &av,
++							&au) == CSS_HEIGHT_SET &&
++					    au != CSS_UNIT_PCT &&
++					    a->height != AUTO) {
++						ref = a->height;
++						break;
++					}
++					if (a->parent != NULL &&
++					    a->parent->parent == NULL) {
++						/* the body: the viewport,
++						 * less its margins */
++						ref = FIXTOINT(content->
++							unit_len_ctx.
++							viewport_height) -
++							a->margin[TOP] -
++							a->margin[BOTTOM];
++						break;
++					}
++					a = a->parent;
++				}
++				if (ref > 0)
++					min_height = FPCT_OF_INT_TOINT(value,
++							ref);
+ 			}
+ 		} else {
+ 			/* This is the minimum height for the table
+@@ -4018,8 +4065,68 @@
+ 	}
+ 	/* Table height is either the height of the contents, or specified
+ 	 * height if greater */
+-	table_height = max(table_height, min_height);
+-	/** \todo distribute spare height over the row groups / rows / cells */
++	{
++		/* VitaBrowser unit 581: a table's height is its border box's
++		 * (every browser; tables size as box-sizing: border-box) --
++		 * it was the content's, so a bordered table came out its
++		 * borders and padding taller */
++		int content_h = table_height;
++		int mbp = table->padding[TOP] + table->padding[BOTTOM] +
++				table->border[TOP].width +
++				table->border[BOTTOM].width;
++		if (min_height > 0)
++			min_height = (min_height > mbp) ? min_height - mbp : 0;
++		table_height = max(table_height, min_height);
++
++		/* VitaBrowser unit 581: the spare height goes to the rows,
++		 * in proportion to their heights (the last row takes the
++		 * remainder), so the cells grow and vertical-align places
++		 * their content in it (`<table height=80%><td>` centred its
++		 * content in Chromium, sat it at the top here). Tables with
++		 * a rowspan keep the old behaviour: spare height unused. */
++		if (table_height > content_h) {
++			struct box *rg, *r, *cc;
++			bool spans = false;
++			int nrows = 0, total = 0;
++			for (rg = box_table_row_groups(table); rg; rg = rg->next)
++				for (r = rg->children; r; r = r->next) {
++					nrows++;
++					total += r->height;
++					for (cc = r->children; cc; cc = cc->next)
++						if (cc->rows > 1)
++							spans = true;
++				}
++			if (!spans && nrows > 0) {
++				int spare = table_height - content_h;
++				int given = 0, off = 0, k = 0;
++				for (rg = box_table_row_groups(table); rg;
++						rg = rg->next) {
++					int goff = 0;
++					rg->y += off;
++					for (r = rg->children; r; r = r->next) {
++						int d;
++						k++;
++						if (k == nrows)
++							d = spare - given;
++						else if (total > 0)
++							d = (int)((long)spare *
++								r->height / total);
++						else
++							d = spare / nrows;
++						given += d;
++						r->y += goff;
++						r->height += d;
++						for (cc = r->children; cc;
++								cc = cc->next)
++							cc->padding[BOTTOM] += d;
++						goff += d;
++					}
++					rg->height += goff;
++					off += goff;
++				}
++			}
++		}
++	}
+ 
+ 	/* perform vertical alignment */
+ 	for (row_group = box_table_row_groups(table); row_group;
