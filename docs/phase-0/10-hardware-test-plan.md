@@ -25207,3 +25207,27 @@ The path half must match the circle half, and the circles must read
 black inside and white outside, which keeps the check from passing
 vacuously. 576: 9 of 81 points differ; 577: none. No ASan pass: it is a
 one-field store.
+
+## Scorecard A/B 576 / 577 and census 541 / 576 / 577 (2026-12-09)
+
+**Scorecard** (`score/sc577` with a fresh Chromium reference; `sc576b`
+against the same reference): mean 85.0 -> 85.4, but **none of it is
+577**. google +7.1 is all text score (0.841 -> 1.0): the live
+"Trending searches" list drifted between the two runs, and the second
+run happened to match Chromium's capture. google's visual score is
+identical (0.688): the apps icon is 24 px, too small for the metric.
+hackernews +0.6 and guardian -0.2 are drift too. Every other site moved
+by 0.0. 577 is correct on its gate page; the scorecard cannot see it.
+
+**Census** (`score/c21-577`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 9.7 / 7.7 / 8.0 (noise). Peak heap in
+MiB, mean of 3 loads, flat:
+
+| site | 541 | 576 | 577 |
+|---|---|---|---|
+| guardian | 162.3 | 135.8 | 135.2 |
+| stackoverflow | 152.5 | 122.8 | 121.5 |
+| youtube | 139.3 | 133.6 | 133.8 |
+| claude | 47.5 | 113.7 | 113.2 |
+| github | 48.2 | 106.0 | 106.2 |
+| google | 57.8 | 52.9 | 53.0 |
