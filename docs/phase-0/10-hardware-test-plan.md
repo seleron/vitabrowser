@@ -25428,3 +25428,27 @@ gate580b ran clean.
 
 **Open on textfiles:** the vertical offsets (the heading 22 px higher,
 the bottom box 50 px higher) and the link gaps are not this unit.
+
+## Scorecard A/B 579 / 580 and census 541 / 579 / 580 (2026-12-09)
+
+**Scorecard** (`score/sc580` with a fresh Chromium reference; `sc579b`
+against the same reference): mean 84.8 / 84.8. hackernews +0.8 is
+front-page drift, and stackoverflow moved -0.1. **textfiles is the same
+on both arms (83.2, visual 0.579).** The scorecard's visual metric does
+not register a 5 px horizontal shift of a paragraph's first line. 580 is
+right on its gate page, and the scorecard cannot see it, as with 577.
+
+**Census** (`score/c21-580`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 9.3 / 7.7 / 9.0 (noise; 580 touches
+only line layout). Peak heap in MiB, mean of 3 loads, flat:
+
+| site | 541 | 579 | 580 |
+|---|---|---|---|
+| guardian | 162.2 | 135.8 | 135.1 |
+| stackoverflow | 161.6 | 123.3 | 120.1 |
+| youtube | 139.4 | 133.6 | 133.5 |
+| claude | 47.3 | 111.9 | 113.9 |
+| github | 47.7 | 105.7 | 106.1 |
+| textfiles | 17.3 | 16.3 | 16.3 |
+
+**Unit 580 done** (4592b11; gate580b exit 0; A/B and census clean).
