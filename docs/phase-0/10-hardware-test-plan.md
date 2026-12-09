@@ -25818,3 +25818,34 @@ difference.
   not a direct flex item of a flex box.
 - An SVG `<img>` with `max-width:100%` inline in a block is 24 x 80 (a
   PNG is 24 x 24): the SVG's height does not follow the clamped width.
+
+## Scorecard A/B 584 / 585 and census 541 / 584 / 585 (2026-12-10)
+
+**Scorecard** (`score/sc585` with a fresh Chromium reference; `sc584b`
+against the same reference): mean 84.8 -> 85.3, but **none of the moves
+is 585**:
+
+- google +8.6 (visual 0.474 -> 0.689; text the same): Google served the
+  584 load its plain logo, without the doodle that the Chromium
+  reference and the 585 load got. Content drift.
+- hackernews +1.3 is front-page drift.
+- guardian -0.5 (0.545 -> 0.528) is the consent overlay's load timing
+  (checked at c21-581).
+- ddglite -1.3 is DuckDuckGo's bot challenge.
+
+585 fixes rte's menu icon, which is a few pixels to the scorecard.
+
+**Census** (`score/c21-585`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 8.3 / 7.7. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 584 | 585 |
+|---|---|---|---|
+| guardian | 162.7 | 135.6 | 135.7 |
+| stackoverflow | 146.2 | 118.5 | 123.2 |
+| youtube | 138.9 | 133.6 | 135.0 |
+| claude | 47.4 | 113.9 | 112.0 |
+| github | 47.4 | 90.4 | 90.1 |
+| rte | 107.8 | 88.1 | 88.1 |
+
+**Unit 585 done** (f98be61; gate585 exit 0; A/B and census clean).
