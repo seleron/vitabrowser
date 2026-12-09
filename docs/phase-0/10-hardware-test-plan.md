@@ -25385,3 +25385,46 @@ mean of 3 loads, flat:
 **The stackoverflow watch from c21-578 is resolved:** the same 578 arm
 peaks at 120.2 MiB here, so the earlier 124.3 (two loads at 125.6) was
 load-to-load variation, not 578.
+
+## Unit 580 (2026-12-09, 4592b11): rendering -- no space at the start of a line from an inline's start box
+
+**Why.** I picked this from the lowest visual scores in the c21-579 / sc579
+scorecard. ddglite (0.402) and oldreddit are blocked by the sites, and
+youtube (0.466) is fonts plus load-time geometry (578). Among the rest,
+textfiles (0.579) is a plain 1990s page, so its gaps are likely real
+engine bugs. Against Chromium:
+
+- every paragraph's first line starts with a visible space;
+- the big heading and the bottom box sit 22 and 50 px higher;
+- the bottom links have wider gaps.
+
+The leading space is a general bug. The markup is `<td><font>` + newline
++ indent + text. `box_construct_text` gives a text's leading space to the
+box before it, and inside `<font>` that box is the font's start box
+(BOX_INLINE). Since a MacSurf fix that keeps such a space between two
+inline elements (Hacker News "Title(site.com)"), line layout drew it even
+when nothing came before it on the line. A minimal repro: text that
+starts an inline after a newline, after a comment, or in a td gets a
+5-8 px leading space. A text node directly in the block does not.
+Chromium has none (CSS Text 4.1.2).
+
+**Change** (`580-netsurf-line-start-space.patch`): `layout_line` keeps
+one flag per pass, "the line has content" (text with characters, or an
+atomic box). An inline start box's space counts only once it is set,
+and both passes decide alike. Between two inline elements, after
+"Title", it still counts.
+
+**Gate page** `CSS-line-start-space` reads each run's TEXT X from the
+plot. BRAVO (in `<font>` after a newline) and CHARLIE (after a comment)
+must start at DELTA's X (plain text). ECHO (in a td) must start at FOX's.
+As the Hacker News control, SITEA (space inside `<i>`) must start at
+SITEB's X (space between the elements), within 2 px, right of TA. The
+JS Range geometry reports 0 here on both arms, so the check uses the
+plot. **gate580 went red** on that control row: SITEA 50 against SITEB
+51. That is the italic space versus the upright one (the space sits
+inside `<i>` in one and outside it in the other), not a missing space,
+which would put it about 5 px left. The check now allows 2 px, and
+gate580b ran clean.
+
+**Open on textfiles:** the vertical offsets (the heading 22 px higher,
+the bottom box 50 px higher) and the link gaps are not this unit.
