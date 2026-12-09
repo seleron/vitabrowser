@@ -25324,3 +25324,39 @@ at 106. **Watch:** two of stackoverflow's three 578 loads peaked at
 125.6-125.7 MiB, against 120.0-122.8 in every census today. That may be
 real: 578 makes more @media rules apply on sites that use media-query
 lists. +4 MiB on one site; confirm on the next census.
+
+## Unit 579 (2026-12-09, 1fabdec): layout -- a ratio-only SVG adds nothing to shrink-to-fit widths
+
+**Why.** Open item 1 (565's "Not covered"): an SVG `<img>` with a
+viewBox and no width / height, inside a float or an inline-block. 565
+gives such an image its container's width. But in the min / max-content
+pass (`layout_minmax_line`, where the available width is unknown) it
+still contributed its fitted natural 300 x 150. So a float or
+inline-block around it became 300 px wide, and the image 300 px
+(300 x 75 for 4:1). Chromium (the same page under the scorecard's
+settings) makes the container **0 wide and the image 0 x 0**, still
+loaded at natural 300 x 75. With text beside it, Chromium makes the
+inline-block the text's width and the image fills it. We made it text +
+300.
+
+**Change** (`579-netsurf-svg-ratio-shrink-to-fit.patch`): with width and
+height auto, a ratio-only SVG contributes width 0 to the min /
+max-content pass. Line layout then gives it the container's width, as
+before.
+
+**Gate page** `CSS-svg-shrink-fit` has five rows: a float, an
+inline-block, both images loaded at natural 300 x 75, an inline-block
+with text, and a 160px block as control. Chromium 5/5, 578 2/5, 579 5/5.
+JS-svg-vb stays at 11/11.
+
+**Why JS-svg-vb's rows 12/13 still read `complete false`**, which is not
+this unit. That page has 13 images. The bridge fetches only the first 10
+at parse time (`img_spec_budget`); the rest come through the box path,
+which does not hold `window.onload`. So the page's onload check runs
+before i12 and i13 have loaded (log: `window load fired`, then the rows,
+then `IMG loaded ... svg565-k`). Chromium holds `load` for every image
+that is not `loading=lazy`. That is a load-time trade-off by design,
+logged here for the owner and left unchanged.
+
+**Left:** Chromium's float / inline-block keeps one line box of height
+(0 x 19) around the 0 x 0 image; ours is 0 x 0.
