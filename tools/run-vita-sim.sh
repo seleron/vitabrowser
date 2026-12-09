@@ -616,6 +616,7 @@ JS-big-strings file:///app0:/testpages/JS-big-strings.html
 JS-url-fuzz file:///app0:/testpages/JS-url-fuzz.html
 JS-img-empty-src file:///app0:/testpages/JS-img-empty-src.html
 CSS-image-stride file:///app0:/testpages/CSS-image-stride.html
+CSS-svg-smooth-curve file:///app0:/testpages/CSS-svg-smooth-curve.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2314,6 +2315,29 @@ fi
 st576want="255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 "
 echo "  CSS-image-stride: gif / bmp / ico stripes ${st576px:-none}"
 [ "$st576px" = "$st576want" ] || fail "GIF / BMP / ICO rows at the bitmap's stride"
+# Unit 577: an s / S after an s / S reflects the right control point
+# (libsvgtiny stored y2 in cubic_x). Google's 9-dot icon path (left, at
+# 10,30) against nine circles (right, at 300,30), 240 px = 24 units: each
+# dot sampled at its centre, 14 px in on four sides and 24 px out on four
+# diagonals; the halves must match and the circles read black in / white
+# out (81 points each). 576: the path's dots are hooks.
+sc577s=$(ls "$OUT"/snaps/N-*-CSS-svg-smooth-curve.png 2>/dev/null | head -1)
+sc577l=; sc577r=; sc577ok=no
+if [ -n "$sc577s" ]; then
+	sc577pts=
+	for sc577cy in 90 150 210; do for sc577cx in 70 130 190; do
+		for sc577d in 0,0 14,0 -14,0 0,14 0,-14 17,17 -17,17 17,-17 -17,-17; do
+			sc577pts="$sc577pts $((sc577cx + ${sc577d%,*})),$((sc577cy + ${sc577d#*,}))"
+		done
+	done; done
+	sc577l=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sc577s" $sc577pts | awk '{printf "%s ", ($2 < 128) ? "B" : "W"}')
+	sc577rp=$(for sc577p in $sc577pts; do echo "$((${sc577p%,*} + 290)),${sc577p#*,}"; done)
+	sc577r=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sc577s" $sc577rp | awk '{printf "%s ", ($2 < 128) ? "B" : "W"}')
+	sc577want=$(for sc577i in 1 2 3 4 5 6 7 8 9; do printf 'B B B B B W W W W '; done)
+	[ "$sc577l" = "$sc577r" ] && [ "$sc577r" = "$sc577want" ] && sc577ok=yes
+fi
+echo "  CSS-svg-smooth-curve: path dots match the circles ${sc577ok} (yes)"
+[ "$sc577ok" = yes ] || { echo "    path:    $sc577l"; echo "    circles: $sc577r"; fail "SVG smooth curve after a smooth curve"; }
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
