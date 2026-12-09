@@ -25885,3 +25885,32 @@ Chromium 5/5, 585 4/5, 586 5/5. On 585 only the CSS-width row fails
 deterministically: whether the old bug shows in the clamped rows depends
 on the shared SVG content's last reformat width (it reproduced in a
 one-image page). JS-svg-vb stays 11/11, and CSS-flex-replaced-max 5/5.
+
+## Scorecard A/B 585 / 586 and census 541 / 585 / 586 (2026-12-10)
+
+**Scorecard** (`score/sc586` with a fresh Chromium reference; `sc585b`
+against the same reference): mean 85.0 -> 85.4. None of the moves is
+586:
+
+- google +8.1 is text drift (0.822 -> 1.0; visual 0.684 / 0.688).
+- claude -1.2 (visual 0.617 -> 0.587). Back to back on 585 and 586
+  (`cl586/`), the only difference is the frontend's own "WebAssembly took
+  0.5 s" toast, shown when hCaptcha's wasm run falls inside the shot. The
+  page is identical, and 0.587 is claude's usual value.
+- hackernews +1.0 and stackoverflow +0.2 are drift; ddglite -1.3 is
+  DuckDuckGo's bot challenge.
+
+**Census** (`score/c21-586`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 6.7 / 7.7. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 585 | 586 |
+|---|---|---|---|
+| guardian | 165.8 | 135.6 | 135.1 |
+| stackoverflow | 160.6 | 122.0 | 121.1 |
+| youtube | 138.9 | 133.7 | 133.1 |
+| claude | 46.8 | 112.0 | 114.0 |
+| github | 48.7 | 90.2 | 90.0 |
+| rte | 107.9 | 88.1 | 88.1 |
+
+**Unit 586 done** (31d70bc; gate586 exit 0; A/B and census clean).
