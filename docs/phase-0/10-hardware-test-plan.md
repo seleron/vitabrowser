@@ -25618,3 +25618,53 @@ mean of 3 loads, flat:
 | wpblog | 95.7 | 81.3 | 81.3 |
 
 **Unit 582 done** (3b21122; gate582 exit 0; A/B and census clean).
+
+## Unit 583 (2026-12-10, d2295f0): rendering -- a float paints with the hoisted stacking context it is in
+
+**Why.** rte (visual 0.574) drew **no header**: the RTÉ logo and the
+News / Sport / Entertainment ... row were blank white. (Its OneTrust
+consent dialog, which Chromium shows, is absent in the sim because one
+script is blocked; that is not a rendering gap.) How I found the cause:
+
+- The header's boxes are laid out where Chromium has them, and they
+  hit-test. A plot dump (sim script `press SELECT CIRCLE`) shows their
+  text drawn, then a 960 x 40 RECT painted over it.
+- Giving four candidates distinct backgrounds put `.row.nav-header`'s
+  blue on top.
+- Bisecting style by style, only `z-index: auto` on `.masthead` (it is
+  relative with z-index 99994) restored the order.
+- A temporary paint trace of the header boxes showed `.col`, the box
+  holding the content, painted before the masthead, inside a
+  `BOX_FLOAT_LEFT`. Foundation's `.columns` are floats. A float is
+  painted by its float container, which here is far above the masthead.
+  So the body painted the float in its own flow, and the masthead, a
+  hoisted stacking context, painted its own and `.row`'s backgrounds
+  over it later, in phase (g).
+
+CSS 2.1 Appendix E says a float belongs to the stacking context it is
+in.
+
+**Change** (`583-netsurf-float-in-stacking-context.patch`).
+`hrb_float_owner` finds the nearest hoisted box between a float and its
+container (hoisted means positioned with an explicit z-index, or fixed).
+The container skips a float that has one. That box paints it together
+with its own floats, after its in-flow children and before its
+positioned ones, mapping the container's document position
+(`box_coords`) into its paint. Opacity and transform stacking contexts
+are painted in flow and are not changed.
+
+**Gate page** `CSS-float-stacking` has three rows: a float in a z-index
+header, the same with no z-index, and a static control. 582 shows the
+first one covered (blue); 583 matches Chromium (yellow in all three).
+On rte the logo and the nav row now paint.
+
+**Open on rte**, uncovered by this:
+
+- the search magnifier draws far too large;
+- "Login" sits on a grey button;
+- the nav links are underlined in section colours;
+- the lead story's card is dark grey where Chromium's is blue;
+- a tofu box before a link (an icon font).
+
+Also: computed `z-index` reads 1024 x its value in JS (libcss
+fixed-point, unscaled in the bridge).
