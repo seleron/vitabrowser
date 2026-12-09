@@ -25290,3 +25290,37 @@ fine)` are hard-coded true (desktop), while libcss's @media answers
 `hover: none` / `pointer: coarse` (patch 213: touchscreen). JS and CSS
 disagree on these, as before 578. Making them agree would change which
 layout many sites pick.
+
+## Scorecard A/B 577 / 578 and census 541 / 577 / 578 (2026-12-09)
+
+**Scorecard** (`score/sc578` with a fresh Chromium reference; `sc577b`
+against the same reference): mean 85.1 -> 85.0. **No real regression.**
+
+- google -7.5 is all text score (1.0 -> 0.833; visual identical): the
+  same live "Trending searches" drift that went +7.1 the other way in the
+  577 A/B.
+- ddglite -1.3: DuckDuckGo served its bot challenge to the 578 run (158
+  challenge matches in its log against 0 for 577). Network.
+- hackernews +4.1 (text and visual): front-page drift between the two
+  captures. Loaded back to back on 577 and 578, the two shots differ in
+  57 pixels (the "N minutes ago" counters).
+- bbc +0.3, stackoverflow +0.3, guardian +0.1.
+
+**Census** (`score/c21-578`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 9.0 / 8.0. Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 577 | 578 |
+|---|---|---|---|
+| guardian | 161.7 | 134.7 | 135.2 |
+| stackoverflow | 162.3 | 121.4 | 124.3 |
+| youtube | 138.8 | 133.5 | 133.5 |
+| claude | 47.5 | 114.3 | 113.6 |
+| github | 47.3 | 100.3* | 106.4 |
+| google | 56.7 | 52.9 | 52.9 |
+
+\* One 577 github load peaked at 88.7; the other loads of both arms sit
+at 106. **Watch:** two of stackoverflow's three 578 loads peaked at
+125.6-125.7 MiB, against 120.0-122.8 in every census today. That may be
+real: 578 makes more @media rules apply on sites that use media-query
+lists. +4 MiB on one site; confirm on the next census.
