@@ -618,6 +618,7 @@ JS-img-empty-src file:///app0:/testpages/JS-img-empty-src.html
 CSS-image-stride file:///app0:/testpages/CSS-image-stride.html
 CSS-svg-smooth-curve file:///app0:/testpages/CSS-svg-smooth-curve.html
 JS-match-media file:///app0:/testpages/JS-match-media.html
+CSS-svg-shrink-fit file:///app0:/testpages/CSS-svg-shrink-fit.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2349,6 +2350,16 @@ mm578r=$(printf '%s\n' "$mm578seg" | sed -n 's/.*\[js\] \(MQ578: [0-9]*\/[0-9]* 
 echo "  JS-match-media: ${mm578r:-no result} (MQ578: 18/18 passed)"
 [ -n "$mm578seg" ] && printf '%s\n' "$mm578seg" | grep -o '\[js\] MQ578 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$mm578r" = "MQ578: 18/18 passed" ] || fail "matchMedia / @media lists and not"
+# Unit 579: a ratio-only SVG <img> (viewBox, no width / height) adds
+# nothing to a shrink-to-fit container's min / max-content width: a float
+# / inline-block around it is 0 wide and it is 0 x 0 (Chromium); with text
+# the inline-block is the text's width and the image fills it. 578: 2/5
+# (the containers took its natural 300 px).
+sk579seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-shrink-fit: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sk579r=$(printf '%s\n' "$sk579seg" | sed -n 's/.*\[js\] \(SHRINK579: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-svg-shrink-fit: ${sk579r:-no result} (SHRINK579: 5/5 passed)"
+[ -n "$sk579seg" ] && printf '%s\n' "$sk579seg" | grep -o '\[js\] SHRINK579 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$sk579r" = "SHRINK579: 5/5 passed" ] || fail "ratio-only SVG in a shrink-to-fit container"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
