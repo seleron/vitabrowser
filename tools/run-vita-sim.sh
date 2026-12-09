@@ -625,6 +625,7 @@ CSS-list-markers file:///app0:/testpages/CSS-list-markers.html
 CSS-float-stacking file:///app0:/testpages/CSS-float-stacking.html
 CSS-all-shorthand file:///app0:/testpages/CSS-all-shorthand.html
 CSS-flex-replaced-max file:///app0:/testpages/CSS-flex-replaced-max.html
+CSS-svg-img-maxwidth file:///app0:/testpages/CSS-svg-img-maxwidth.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2439,6 +2440,14 @@ fm585r=$(printf '%s\n' "$fm585seg" | sed -n 's/.*\[js\] \(FXMAX585: [0-9]*\/[0-9
 echo "  CSS-flex-replaced-max: ${fm585r:-no result} (FXMAX585: 5/5 passed)"
 [ -n "$fm585seg" ] && printf '%s\n' "$fm585seg" | grep -o '\[js\] FXMAX585 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$fm585r" = "FXMAX585: 5/5 passed" ] || fail "image flex item keeps its flex width"
+# Unit 586: an SVG <img> sized by CSS (max-width, width) keeps its ratio --
+# svg_reformat reports the root's own size, and a height:auto box took it
+# (an 80 x 80 icon at width 40 came out 40 x 80). Chromium 5/5, 585 4/5.
+sm586seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-img-maxwidth: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sm586r=$(printf '%s\n' "$sm586seg" | sed -n 's/.*\[js\] \(SVGMAX586: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-svg-img-maxwidth: ${sm586r:-no result} (SVGMAX586: 5/5 passed)"
+[ -n "$sm586seg" ] && printf '%s\n' "$sm586seg" | grep -o '\[js\] SVGMAX586 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$sm586r" = "SVGMAX586: 5/5 passed" ] || fail "SVG img sized by CSS keeps its ratio"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
