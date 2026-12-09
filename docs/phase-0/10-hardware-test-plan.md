@@ -25553,3 +25553,43 @@ earlier censuses): GitHub served a smaller page this time. On equal
 loads both arms sit at about 90 MiB; one 581 load peaked at 72.7.
 
 **Unit 581 done** (0b3c360; gate581 exit 0; A/B and census clean).
+
+## Unit 582 (2026-12-10, 3b21122): rendering -- list markers as browsers draw them
+
+**Why.** In the sc581 scorecard, wpblog (make.wordpress.org/core, visual
+0.561) is the lowest page that isn't blocked by the site or already
+explained. Against Chromium:
+
+- the logo and code icons are missing, or drawn as tofu boxes (an icon
+  font);
+- the second nav row collapses into one chevron;
+- a red 1 px line runs across the page;
+- **every list bullet is a speck.**
+
+On a plain local list (`li582.html`) in both engines:
+
+- disc draws U+00B7 MIDDLE DOT, about a third of a bullet's size;
+- circle draws U+25CB WHITE CIRCLE, the size of a letter o, where
+  Chromium draws the small U+25E6;
+- the gap to the text is 4 px at every font size.
+
+The middle dot is MacSurf's fixes143a, a workaround for a Mac OS 9
+Helvetica whose glyph at MacRoman 0xA5 looked like a semicolon. On the
+Vita, FreeType draws U+2022 itself. Lists are on every site.
+
+**Change** (`582-netsurf-list-markers.patch`): disc is U+2022 BULLET,
+circle U+25E6 WHITE BULLET, and square stays U+25AA. The gap after the
+marker is a space in the marker's font, as browsers write the marker
+("• ", "1. ").
+
+**Gate page** `CSS-list-markers` reads each marker's run from the plot
+(the TEXT line after its item's text). The check covers the glyph for
+disc at 16 px and 32 px, circle and square, and that the 32 px item's
+gap is wider than the 16 px item's.
+
+**Left:**
+
+- the disc sits about 6 px right of Chromium's (Chromium places it by
+  symbol geometry, not as "• " text);
+- the square draws larger than Chromium's (the font's U+25AA glyph);
+- wpblog's icon font, collapsed nav and red line are still open.
