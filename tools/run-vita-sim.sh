@@ -621,6 +621,7 @@ JS-match-media file:///app0:/testpages/JS-match-media.html
 CSS-svg-shrink-fit file:///app0:/testpages/CSS-svg-shrink-fit.html
 CSS-line-start-space file:///app0:/testpages/CSS-line-start-space.html
 CSS-table-height file:///app0:/testpages/CSS-table-height.html
+CSS-list-markers file:///app0:/testpages/CSS-list-markers.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2390,6 +2391,24 @@ th581r=$(printf '%s\n' "$th581seg" | sed -n 's/.*\[js\] \(TBLH581: [0-9]*\/[0-9]
 echo "  CSS-table-height: ${th581r:-no result} (TBLH581: 6/6 passed)"
 [ -n "$th581seg" ] && printf '%s\n' "$th581seg" | grep -o '\[js\] TBLH581 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$th581r" = "TBLH581: 6/6 passed" ] || fail "table height attribute / quirks percentage / rows"
+# Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
+# U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
+# the 32px item's marker ends further from its text than the 16px one's.
+# Each marker is drawn after its item's text: the next TEXT line.
+lm582p=$(ls "$R"/*-CSS-list-markers.plot 2>/dev/null | head -1)
+lm582m() {	# the marker run of the item whose text starts with $1: "X glyph"
+	awk -v w="$1" '/^PLOT TEXT X/ { if (hit) { print $4, $8; exit } if ($0 ~ ("STR " w)) hit = 1 }' "$lm582p" 2>/dev/null
+}
+lm582tx() { sed -n "s/^PLOT TEXT X \([0-9-]*\) Y [0-9-]* STR $1.*/\1/p" "$lm582p" 2>/dev/null | head -1; }
+lm582d=$(lm582m LMDISC); lm582b=$(lm582m LMBIG); lm582c=$(lm582m LMCIRCLE); lm582s=$(lm582m LMSQUARE)
+echo "  CSS-list-markers: disc [$lm582d] big [$lm582b] circle [$lm582c] square [$lm582s] (glyphs U+2022 U+2022 U+25E6 U+25AA)"
+lm582ok=no
+if [ "${lm582d#* }" = "$(printf '\342\200\242')" ] && [ "${lm582b#* }" = "$(printf '\342\200\242')" ] && \
+   [ "${lm582c#* }" = "$(printf '\342\227\246')" ] && [ "${lm582s#* }" = "$(printf '\342\226\252')" ] && \
+   [ -n "$(lm582tx LMDISC)" ] && [ -n "$(lm582tx LMBIG)" ] && \
+   [ $(( $(lm582tx LMBIG) - ${lm582b%% *} )) -gt $(( $(lm582tx LMDISC) - ${lm582d%% *} )) ]; then lm582ok=yes; fi
+echo "  CSS-list-markers: glyphs and a size-scaled gap ${lm582ok} (yes)"
+[ "$lm582ok" = yes ] || fail "list marker glyphs / gap"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
