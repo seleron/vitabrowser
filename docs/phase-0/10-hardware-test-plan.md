@@ -25593,3 +25593,28 @@ gap is wider than the 16 px item's.
   symbol geometry, not as "• " text);
 - the square draws larger than Chromium's (the font's U+25AA glyph);
 - wpblog's icon font, collapsed nav and red line are still open.
+
+## Scorecard A/B 581 / 582 and census 541 / 581 / 582 (2026-12-10)
+
+**Scorecard** (`score/sc582` with a fresh Chromium reference; `sc581b`
+against the same reference): mean 85.0 -> 85.1. ddglite +1.3 is
+DuckDuckGo's bot challenge, which this time hit the 581 run. rte +0.7 is
+text drift (0.988 -> 1.0), and hackernews +0.2, cnnlite +0.1, guardian
++0.1 and stackoverflow -0.1 are drift too. **wpblog did not move**
+(0.561). Its bullets are small next to the icon-font tofu and the
+collapsed second nav, which dominate its visual score.
+
+**Census** (`score/c21-582`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 6.7 / 7.0. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 581 | 582 |
+|---|---|---|---|
+| guardian | 156.2 | 134.1 | 134.8 |
+| stackoverflow | 152.8 | 120.0 | 121.4 |
+| youtube | 138.6 | 133.5 | 134.0 |
+| claude | 46.3 | 112.6 | 114.3 |
+| github | 47.5 | 90.4 | 90.2 |
+| wpblog | 95.7 | 81.3 | 81.3 |
+
+**Unit 582 done** (3b21122; gate582 exit 0; A/B and census clean).
