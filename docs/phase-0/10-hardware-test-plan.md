@@ -25231,3 +25231,62 @@ MiB, mean of 3 loads, flat:
 | claude | 47.5 | 113.7 | 113.2 |
 | github | 48.2 | 106.0 | 106.2 |
 | google | 57.8 | 52.9 | 53.0 |
+
+## Unit 578 (2026-12-09, 79bdd3c): correctness -- matchMedia through libcss; @media lists and `not`
+
+**Why.** I was chasing m.youtube.com's 16 px vertical offset (visual
+0.466, the lowest score). In Chromium, `div.rich-grid-renderer-contents`
+also carries `rich-grid-top-margin` (margin-top 16px, which collapses up
+to page-container). In the sim the grid renders `rich-grid-single-column`
+instead: the app takes another branch. I compared viewport, DPR and media
+answers in both engines with the scorecard's settings (`chprobe.py`, the
+same probe in Playwright). Everything agreed except
+`matchMedia('(orientation: landscape)')`, which is false in the sim on a
+960 x 544 screen. The bridge's matchMedia is a string matcher: it knows a
+handful of exact forms and answers every other query false. That covers
+orientation, every compound query (`screen and (...)`) and any-pointer.
+It also answered `(min-width:600px) and (max-width:900px)` from its first
+half (a prefix test). Routing it through libcss then exposed two bugs in
+libcss's media queries, which affect **style sheets** as well:
+
+- **A media query list starting with a type never applied.** After a
+  media type, the parser took a `,` for a missing `and`. The query became
+  `not all` and the list stopped at the next query, so `@media screen,
+  print` was `not all`.
+- **`not` negated only the media type** and still required the
+  condition, so `not all and (min-width: 1024px)` (Tailwind's `max-*`
+  variants) never matched. Media Queries 4 says `not` negates the whole
+  query.
+
+**Change** (`578-netsurf-matchmedia-libcss.patch`,
+`578-libcss-media-list-and-not.patch`).
+
+- matchMedia keeps its exact answers: display-mode, prefers-*,
+  hover/pointer, and a lone px width/height (now matched as the whole
+  query, not a prefix).
+- Everything else goes to `__vbMatchMedia`: `css_media_query_create` /
+  `_matches` (the @media parser and matcher) against the document's media
+  and unit context. Before the first layout, when the media width is
+  still 0, the live viewport stands in.
+- The parser ends a query at a comma.
+- The matcher computes `match = type && condition` and negates the whole
+  of it.
+
+**Gate page** `JS-match-media` has 14 matchMedia rows (orientation,
+compound, ranges, `not`, em, print, lists, range syntax) and 4 @media
+rules (`screen, print`; `print, screen`; `not all and (max-width:
+500px)`; `not all and (min-width: 500px)`). Chromium at 960 x 544 scores
+18/18. 577 scores 9/18, 578 18/18. any-pointer is logged, not counted:
+libcss answers for the Vita's touchscreen (coarse), Chromium for a mouse.
+
+**youtube is not fixed by this.** With every media query now answered as
+in Chromium, the grid still renders `rich-grid-single-column`, so its
+choice comes from something else. The likely candidate is element widths
+read during load, which the bridge deliberately refuses (fixes1016). That
+is open and not a contained fix.
+
+**Open, for the owner:** matchMedia's `(hover: hover)` / `(pointer:
+fine)` are hard-coded true (desktop), while libcss's @media answers
+`hover: none` / `pointer: coarse` (patch 213: touchscreen). JS and CSS
+disagree on these, as before 578. Making them agree would change which
+layout many sites pick.
