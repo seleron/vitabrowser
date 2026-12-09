@@ -617,6 +617,7 @@ JS-url-fuzz file:///app0:/testpages/JS-url-fuzz.html
 JS-img-empty-src file:///app0:/testpages/JS-img-empty-src.html
 CSS-image-stride file:///app0:/testpages/CSS-image-stride.html
 CSS-svg-smooth-curve file:///app0:/testpages/CSS-svg-smooth-curve.html
+JS-match-media file:///app0:/testpages/JS-match-media.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2338,6 +2339,16 @@ if [ -n "$sc577s" ]; then
 fi
 echo "  CSS-svg-smooth-curve: path dots match the circles ${sc577ok} (yes)"
 [ "$sc577ok" = yes ] || { echo "    path:    $sc577l"; echo "    circles: $sc577r"; fail "SVG smooth curve after a smooth curve"; }
+# Unit 578: matchMedia answers through libcss's @media matcher, and that
+# matcher reads query lists and `not` right. 14 matchMedia rows (Chromium
+# 14/14 at 960 x 544: orientation, compound, ranges, `not`, em, print,
+# lists) + 4 @media rules (screen, print / print, screen / not all and
+# (max-width / min-width)). 577: 9/18.
+mm578seg=$(awk '/ page [0-9]+\/[0-9]+ JS-match-media: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mm578r=$(printf '%s\n' "$mm578seg" | sed -n 's/.*\[js\] \(MQ578: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-match-media: ${mm578r:-no result} (MQ578: 18/18 passed)"
+[ -n "$mm578seg" ] && printf '%s\n' "$mm578seg" | grep -o '\[js\] MQ578 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$mm578r" = "MQ578: 18/18 passed" ] || fail "matchMedia / @media lists and not"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

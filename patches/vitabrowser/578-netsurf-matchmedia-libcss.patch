@@ -1,0 +1,139 @@
+# netsurf: matchMedia through libcss; @media lists and not (unit 578)
+# Generated 2026-12-09
+# Base: seleron/vitabrowser (patch stack through 577)
+#
+# Correctness, JS and CSS.
+#
+#  - matchMedia (the bridge, macsurf_qjs.c) matched a handful of exact
+#    strings and answered every other query false: (orientation:
+#    landscape) on the 960 x 544 screen -- m.youtube.com took its
+#    single-column layout on it -- any compound query (screen and ...),
+#    any-pointer; and it took `(min-width:600px) and (max-width:900px)`
+#    by its first half (a prefix test). It now keeps its exact answers
+#    (display-mode, prefers-*, hover/pointer, a lone px width/height) and
+#    asks libcss for the rest: __vbMatchMedia (css_media_query_create /
+#    _matches, the @media parser and matcher) against the document's
+#    media (the live viewport before the first layout).
+#  - libcss's media-query parser took a comma after a media type for a
+#    missing `and`: the query became `not all` and the list stopped --
+#    `@media screen, print` (any list starting with a type) never applied.
+#  - libcss's matcher negated only the media type for `not` and still
+#    required the condition: `not all and (min-width: 1024px)` (Tailwind's
+#    max-* variants) never matched. MQ4: `not` negates the whole query.
+#
+# Gate page JS-match-media (14 matchMedia rows, Chromium 14/14 at 960 x
+# 544; 4 @media rules): 577 9/18, 578 18/18.
+#
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -16650,6 +16650,65 @@
+ 	return JS_DupValue(ctx, argv[0]);   /* spec: returns the same array */
+ }
+ 
++/* VitaBrowser unit 578: __vbMatchMedia(query) -- a media query answered by
++ * libcss's @media parser and matcher (css_media_query_create / _matches),
++ * against this document's media: 1 matches, 0 does not, -1 not parsed.
++ * matchMedia's own string tests knew a handful of exact forms and answered
++ * every other query false: (orientation: landscape) on the 960 x 544
++ * screen, any compound query (`screen and (max-width: 600px)`), any-pointer
++ * -- m.youtube.com took its single-column branch on that. Before the
++ * document has been laid out its media width is 0; the live viewport
++ * stands in then. */
++static JSValue qjs_vb_match_media(JSContext *ctx,
++	JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	struct css_media_query *mq = NULL;
++	css_media media;
++	css_unit_ctx unit;
++	const char *q;
++	bool matches = false;
++	int r = -1;
++
++	(void)this_val;
++	if (argc < 1)
++		return JS_NewInt32(ctx, -1);
++	q = JS_ToCString(ctx, argv[0]);
++	if (q == NULL)
++		return JS_NewInt32(ctx, -1);
++	memset(&media, 0, sizeof(media));
++	memset(&unit, 0, sizeof(unit));
++	if (c != NULL && c->handler != NULL &&
++			c->handler->type() == CONTENT_HTML) {
++		struct html_content *h = (struct html_content *) c;
++		media = h->media;
++		memcpy(&unit, &h->unit_len_ctx, sizeof(unit));	/* const members */
++	}
++	media.type = CSS_MEDIA_SCREEN;
++	if (media.width <= 0 || media.height <= 0) {
++		int w = macsurf_qjs_viewport_w(), hh = macsurf_qjs_viewport_h();
++		media.width = INTTOFIX(w);
++		media.height = INTTOFIX(hh);
++		media.orientation = (w > hh) ?
++				CSS_MEDIA_ORIENTATION_LANDSCAPE :
++				CSS_MEDIA_ORIENTATION_PORTRAIT;
++	}
++	if (unit.viewport_width <= 0) {
++		unit.viewport_width = media.width;
++		unit.viewport_height = media.height;
++	}
++	if (unit.font_size_default <= 0)
++		unit.font_size_default = INTTOFIX(16);
++	if (css_media_query_create(q, &mq) == CSS_OK && mq != NULL) {
++		if (css_media_query_matches(mq, &unit, &media, &matches) ==
++				CSS_OK)
++			r = matches ? 1 : 0;
++		css_media_query_destroy(mq);
++	}
++	JS_FreeCString(ctx, q);
++	return JS_NewInt32(ctx, r);
++}
++
+ /* fixes1015 - __msLife: a LIFE-prefixed log line callable from the JS shims.
+  * console.error's WORK routing is compiled out of shipping builds, which is
+  * exactly how earlier shim diagnostics went dark. This one survives the
+@@ -17213,6 +17272,7 @@
+ 	qjs_set_func(ctx, global, "__gcsNative", qjs_get_computed_style, 1);
+ 	qjs_set_func(ctx, global, "__attrNamesNative", qjs_attr_names_native, 1);
+ 	qjs_set_func(ctx, global, "__msLife",    qjs_ms_life, 1); /* fixes1015 */
++	qjs_set_func(ctx, global, "__vbMatchMedia", qjs_vb_match_media, 1); /* unit 578 */
+ 	/* patch 317 (doc 21): the C MutationObserver record queue */
+ 	qjs_set_func(ctx, global, "__msQueueMutation", qjs_ms_queue_mutation, 6);
+ 	qjs_set_func(ctx, global, "__msMutWatch", qjs_ms_mut_watch, 0);
+@@ -18284,16 +18344,12 @@
+ 				/* prefers-color-scheme (Mac OS 9 is always light) */
+ 				"if(s==='(prefers-color-scheme:dark)')return m;"
+ 				"if(s==='(prefers-color-scheme:light)'){m.matches=true;return m;}"
+-				/* max/min width (viewport is 949px) */
+-				"if(s.indexOf('(max-width:')===0){var n=parseInt(s.slice(11));"
+-					"m.matches=(n>0&&this.innerWidth<=n);return m;}"
+-				"if(s.indexOf('(min-width:')===0){var n=parseInt(s.slice(11));"
+-					"m.matches=(n>0&&this.innerWidth>=n);return m;}"
+-				/* max/min height (viewport is 613px) */
+-				"if(s.indexOf('(max-height:')===0){var n=parseInt(s.slice(12));"
+-					"m.matches=(n>0&&this.innerHeight<=n);return m;}"
+-				"if(s.indexOf('(min-height:')===0){var n=parseInt(s.slice(12));"
+-					"m.matches=(n>0&&this.innerHeight>=n);return m;}"
++				/* max/min width / height in px, alone (unit 578: the whole
++				 * query -- a prefix test answered `(min-width:600px) and
++				 * (max-width:900px)` from its first half) */
++				"var wm=/^\\((max|min)-(width|height):(\\d+(\\.\\d+)?)px\\)$/.exec(s);"
++				"if(wm){var n=parseFloat(wm[3]),v=wm[2]==='width'?this.innerWidth:this.innerHeight;"
++					"m.matches=(n>0&&(wm[1]==='max'?v<=n:v>=n));return m;}"
+ 				/* pointer (desktop = fine) */
+ 				"if(s==='(pointer:fine)'){m.matches=true;return m;}"
+ 				/* hover (desktop = hover) */
+@@ -18301,7 +18357,12 @@
+ 				/* prefers-reduced-motion */
+ 				"if(s==='(prefers-reduced-motion:reduce)')return m;"
+ 				"if(s==='(prefers-reduced-motion:no-preference)'){m.matches=true;return m;}"
+-				/* unknown - log so we can add it */
++				/* unit 578: everything else -- orientation, compound
++				 * queries, `not`, any-pointer, em widths -- through
++				 * libcss's @media matcher (__vbMatchMedia) */
++				"if(typeof __vbMatchMedia==='function'){var r=__vbMatchMedia(q);"
++					"if(r>=0){m.matches=(r===1);return m;}}"
++				/* not parsed - log so we can add it */
+ 				"try{__msLife('WANT matchMedia \"'+q+'\" (unknown, answered false)');}catch(e){}"
+ 			"}catch(e){"
+ 				"try{__msLife('WANT matchMedia \"'+q+'\" (parse error)');}catch(e2){}"
