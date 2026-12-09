@@ -623,6 +623,7 @@ CSS-line-start-space file:///app0:/testpages/CSS-line-start-space.html
 CSS-table-height file:///app0:/testpages/CSS-table-height.html
 CSS-list-markers file:///app0:/testpages/CSS-list-markers.html
 CSS-float-stacking file:///app0:/testpages/CSS-float-stacking.html
+CSS-all-shorthand file:///app0:/testpages/CSS-all-shorthand.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2422,6 +2423,13 @@ if [ -n "$fs583s" ]; then
 fi
 echo "  CSS-float-stacking: ${fs583px:-none}(255,255,0 255,255,0 255,255,0)"
 [ "$fs583px" = "255,255,0 255,255,0 255,255,0 " ] || fail "float inside a hoisted stacking context"
+# Unit 584: the `all` shorthand (inherit / initial / unset / revert on every
+# property but direction / unicode-bidi). Chromium 6/6, 583 0/6.
+all584seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-all-shorthand: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+all584r=$(printf '%s\n' "$all584seg" | sed -n 's/.*\[js\] \(ALL584: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-all-shorthand: ${all584r:-no result} (ALL584: 6/6 passed)"
+[ -n "$all584seg" ] && printf '%s\n' "$all584seg" | grep -o '\[js\] ALL584 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$all584r" = "ALL584: 6/6 passed" ] || fail "the all shorthand"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
