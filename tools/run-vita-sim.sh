@@ -612,6 +612,7 @@ JS-xrealm file:///app0:/testpages/JS-xrealm.html
 JS-popup file:///app0:/testpages/JS-popup.html
 JS-scriptload file:///app0:/testpages/JS-scriptload.html
 CSS-fill-alpha file:///app0:/testpages/CSS-fill-alpha.html
+JS-big-strings file:///app0:/testpages/JS-big-strings.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2260,6 +2261,17 @@ svseg=$(awk '/ page [0-9]+\/[0-9]+ JS-svg-img: navigate/ {on=1; next} on && / pa
 svr=$(printf '%s\n' "$svseg" | sed -n 's/.*\[js\] \(SVGIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-svg-img: ${svr:-no result} (SVGIMG: 8/8 passed)"
 [ "$svr" = "SVGIMG: 8/8 passed" ] || fail "SVG images get their intrinsic size"
+# Unit 573: strings over 1 MiB are kept. MacSurf's recycled-struct guards
+# (libdom string.c, libwapcaplet) read every one as "": a 1.1 MB inline
+# script never ran, a 1.2 MB data: <img> had no src (and fetched its own
+# page), a 1.1 MB inline sheet, a 1.5 MB setAttribute, a 1.2 MB text node
+# and a 1.2 MB data: new Image() were all empty. 572: 0/7.
+big573seg=$(awk '/ page [0-9]+\/[0-9]+ JS-big-strings: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+big573r=$(printf '%s\n' "$big573seg" | sed -n 's/.*\[js\] \(BIGSTR: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+big573g=$(printf '%s\n' "$big573seg" | grep -c 'fixes446[fg]\|fixes569 LEN' || true)
+echo "  JS-big-strings: ${big573r:-no result} (BIGSTR: 7/7 passed); length guards hit ${big573g:-?} (0)"
+[ -n "$big573seg" ] && printf '%s\n' "$big573seg" | grep -o '\[js\] BIGSTR [0-9] FAIL.*' | sed 's/^/  /'
+[ "$big573r" = "BIGSTR: 7/7 passed" ] && [ "${big573g:-1}" = 0 ] || fail "strings over 1 MiB"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
