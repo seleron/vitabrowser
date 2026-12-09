@@ -626,6 +626,7 @@ CSS-float-stacking file:///app0:/testpages/CSS-float-stacking.html
 CSS-all-shorthand file:///app0:/testpages/CSS-all-shorthand.html
 CSS-flex-replaced-max file:///app0:/testpages/CSS-flex-replaced-max.html
 CSS-svg-img-maxwidth file:///app0:/testpages/CSS-svg-img-maxwidth.html
+JS-table-api file:///app0:/testpages/JS-table-api.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2448,6 +2449,14 @@ sm586r=$(printf '%s\n' "$sm586seg" | sed -n 's/.*\[js\] \(SVGMAX586: [0-9]*\/[0-
 echo "  CSS-svg-img-maxwidth: ${sm586r:-no result} (SVGMAX586: 5/5 passed)"
 [ -n "$sm586seg" ] && printf '%s\n' "$sm586seg" | grep -o '\[js\] SVGMAX586 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$sm586r" = "SVGMAX586: 5/5 passed" ] || fail "SVG img sized by CSS keeps its ratio"
+# Unit 587: the table DOM (rows, tBodies, tHead, tFoot, caption, cells,
+# rowIndex, sectionRowIndex, cellIndex, insertRow / insertCell / deleteRow
+# / deleteCell / createTHead / createTBody). Chromium 20/20, 586 0/20.
+tb587seg=$(awk '/ page [0-9]+\/[0-9]+ JS-table-api: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+tb587r=$(printf '%s\n' "$tb587seg" | sed -n 's/.*\[js\] \(TABLE587: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-table-api: ${tb587r:-no result} (TABLE587: 20/20 passed)"
+[ -n "$tb587seg" ] && printf '%s\n' "$tb587seg" | grep -o '\[js\] TABLE587 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$tb587r" = "TABLE587: 20/20 passed" ] || fail "the table DOM"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
