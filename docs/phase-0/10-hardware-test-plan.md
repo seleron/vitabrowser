@@ -25749,3 +25749,29 @@ load clean. On rte the buttons are now plain, as in Chromium.
 - rte's search and menu icons are still oversized. The button is now
   24 px, but the SVG `<img>` inside it does not shrink to it (flex
   sizing of a replaced item).
+
+## Scorecard A/B 583 / 584 and census 541 / 583 / 584 (2026-12-10)
+
+**Scorecard** (`score/sc584` with a fresh Chromium reference; `sc583b`
+against the same reference): mean 85.5 -> 85.2, and all of the drop is
+google's text drift. google -7.1 comes from text alone (1.0 -> 0.841,
+the live trending list); its visual score went up (0.683 -> 0.685).
+youtube +0.3 (visual 0.466 -> 0.473) fits m.youtube.com using `all`
+resets. stackoverflow +0.2 and hackernews +0.1 are drift. rte did not
+move: its remaining gaps are the oversized icons, not `all`.
+
+**Census** (`score/c21-584`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 9.0 / 7.3 / 8.3. Peak heap in MiB,
+mean of 3 loads, flat. (`all` adds about 190 ops per declaration, which
+does not show at the peak.)
+
+| site | 541 | 583 | 584 |
+|---|---|---|---|
+| guardian | 156.3 | 134.1 | 134.1 |
+| stackoverflow | 145.9 | 123.7 | 121.2 |
+| youtube | 138.3 | 133.6 | 133.6 |
+| claude | 47.3 | 111.9 | 113.5 |
+| github | 47.2 | 89.9 | 90.0 |
+| rte | 107.8 | 88.1 | 88.1 |
+
+**Unit 584 done** (bd56c33; gate584 exit 0; A/B and census clean).
