@@ -615,6 +615,7 @@ CSS-fill-alpha file:///app0:/testpages/CSS-fill-alpha.html
 JS-big-strings file:///app0:/testpages/JS-big-strings.html
 JS-url-fuzz file:///app0:/testpages/JS-url-fuzz.html
 JS-img-empty-src file:///app0:/testpages/JS-img-empty-src.html
+CSS-image-stride file:///app0:/testpages/CSS-image-stride.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2295,6 +2296,24 @@ ie575f=$(printf '%s\n' "$ie575seg" | grep 'LIFE UNACCEPT' | grep -c 'accepted=8 
 echo "  JS-img-empty-src: ${ie575r:-no result} (IMGEMPTY: 5/5 passed); fetches of the page itself ${ie575f:-?} (0)"
 [ -n "$ie575seg" ] && printf '%s\n' "$ie575seg" | grep -o '\[js\] IMGEMPTY [0-9] FAIL.*' | sed 's/^/  /'
 [ "$ie575r" = "IMGEMPTY: 5/5 passed" ] && [ "${ie575f:-1}" = 0 ] || fail "blank img src fetches nothing"
+# Unit 576: GIF / BMP / ICO of a width that is not a multiple of 8 draw
+# unsheared. Vita bitmaps pad rows to 8 px; libnsgif (no get_rowspan) and
+# libnsbmp wrote packed rows. 101 x 40 stripes, 5 px red / 5 px blue: rows
+# 1, 5, 39 at x = 2 (red) and 7 (blue), GIF / BMP / ICO. 575: every row
+# shifted 3 px per row (row 39 past the decoded data: white).
+st576s=$(ls "$OUT"/snaps/N-*-CSS-image-stride.png 2>/dev/null | head -1)
+st576px=
+if [ -n "$st576s" ]; then
+	st576pts=
+	for st576ox in 10 130 250; do for st576y in 1 5 39; do for st576x in 2 7; do
+		st576pts="$st576pts $((st576ox + st576x)),$((30 + st576y))"
+	done; done; done
+	st576px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$st576s" $st576pts | \
+		awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+st576want="255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 255,0,0 0,0,255 "
+echo "  CSS-image-stride: gif / bmp / ico stripes ${st576px:-none}"
+[ "$st576px" = "$st576want" ] || fail "GIF / BMP / ICO rows at the bitmap's stride"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

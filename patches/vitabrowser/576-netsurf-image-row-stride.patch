@@ -1,0 +1,126 @@
+# netsurf: GIF, BMP and ICO rows at the bitmap's stride (unit 576)
+# Generated 2026-12-09
+# Base: seleron/vitabrowser (patch stack through 575)
+#
+# Rendering. Vita bitmaps pad each row to a multiple of 8 pixels (vita2d's
+# texture stride; frontends/vita/bitmap.c). PNG, JPEG and WebP decode at
+# get_rowstride; libnsgif was given no get_rowspan callback (it then takes
+# the image's width) and libnsbmp has no stride at all -- so every GIF,
+# BMP and ICO whose width is not a multiple of 8 drew sheared, each row
+# shifted by the padding: www.google.com's 500-wide doodle drew as
+# diagonal bands (scorecard: the lowest visual score after youtube).
+#
+# gif.c passes get_rowspan (rowstride / 4; libnsgif composites its
+# sub-rectangle frames at it too). bmp.c and ico.c spread libnsbmp's
+# packed rows out to the stride after bmp_decode
+# (image_bitmap_spread_rows, image.c: last row first, memmove; a no-op
+# when the stride is packed), before the format conversion.
+#
+# Gate page CSS-image-stride (101 x 40 GIF / BMP / ICO, 5 px red / blue
+# stripes; rows 1, 5, 39 at x = 2 and 7 from the snapshot): 575 every row
+# shifted (row 39 white), 576 all 18 right. The doodle animates unsheared.
+#
+--- a/content/handlers/image/bmp.c
++++ b/content/handlers/image/bmp.c
+@@ -38,6 +38,7 @@
+ #include "desktop/bitmap.h"
+ 
+ #include "image/bmp.h"
++#include "image/image.h"	/* unit 576: image_bitmap_spread_rows */
+ 
+ /** bmp context. */
+ typedef struct nsbmp_content {
+@@ -189,6 +190,9 @@
+ 		    (res != BMP_DATA_ERROR)) {
+ 			return false;
+ 		}
++		/* unit 576: libnsbmp writes packed rows */
++		image_bitmap_spread_rows(bmp->bitmap, bmp->bmp->width,
++				bmp->bmp->height);
+ 
+ 		bitmap_format_to_client(bmp->bitmap, &(bitmap_fmt_t) {
+ 			.layout = BITMAP_LAYOUT_R8G8B8A8,
+--- a/content/handlers/image/gif.c
++++ b/content/handlers/image/gif.c
+@@ -108,6 +108,14 @@
+ 	return (nsgif_bitmap_fmt_t)bitmap_fmt.layout;
+ }
+ 
++/* VitaBrowser unit 576: the bitmap's row length in pixels. Without it
++ * libnsgif takes the image's width, and a frontend that pads rows (the
++ * Vita: to 8 pixels) drew every GIF of another width sheared. */
++static uint32_t gif_bitmap_get_rowspan(nsgif_bitmap_t *bitmap)
++{
++	return (uint32_t)(guit->bitmap->get_rowstride(bitmap) / 4);
++}
++
+ static nserror gif_create_gif_data(gif_content *c)
+ {
+ 	nsgif_error gif_res;
+@@ -118,6 +126,7 @@
+ 		.set_opaque = guit->bitmap->set_opaque,
+ 		.test_opaque = bitmap_test_opaque,
+ 		.modified = guit->bitmap->modified,
++		.get_rowspan = gif_bitmap_get_rowspan,
+ 	};
+ 
+ 	gif_res = nsgif_create(&gif_bitmap_callbacks,
+--- a/content/handlers/image/ico.c
++++ b/content/handlers/image/ico.c
+@@ -180,6 +180,8 @@
+ 		if (bmp_decode(ico) != BMP_OK) {
+ 			return false;
+ 		}
++		/* unit 576: libnsbmp writes packed rows */
++		image_bitmap_spread_rows(ico->bitmap, ico->width, ico->height);
+ 
+ 		bitmap_format_to_client(ico->bitmap, &(bitmap_fmt_t) {
+ 			.layout = BITMAP_LAYOUT_R8G8B8A8,
+--- a/content/handlers/image/image.c
++++ b/content/handlers/image/image.c
+@@ -46,6 +46,27 @@
+  *
+  * \return NSERROR_OK on success, appropriate error otherwise.
+  */
++/* exported interface documented in image/image.h */
++void image_bitmap_spread_rows(struct bitmap *bitmap, int width, int height)
++{
++	unsigned char *buf;
++	size_t stride, packed;
++	int y;
++
++	if (bitmap == NULL || width <= 0 || height <= 1)
++		return;
++	stride = guit->bitmap->get_rowstride(bitmap);
++	packed = (size_t)width * 4;
++	if (stride <= packed)
++		return;
++	buf = guit->bitmap->get_buffer(bitmap);
++	if (buf == NULL)
++		return;
++	for (y = height - 1; y > 0; y--)
++		memmove(buf + (size_t)y * stride, buf + (size_t)y * packed,
++				packed);
++}
++
+ nserror image_init(void)
+ {
+ 	nserror error = NSERROR_OK;
+--- a/content/handlers/image/image.h
++++ b/content/handlers/image/image.h
+@@ -31,6 +31,15 @@
+  */
+ nserror image_init(void);
+ 
++/**
++ * VitaBrowser unit 576: spread a bitmap's rows, written packed at \a width
++ * pixels (libnsbmp: rows of exactly width * 4 bytes), out to the bitmap's
++ * rowstride. A frontend may pad rows (the Vita pads to 8 pixels, vita2d's
++ * texture stride); the packed rows then drew sheared. Last row first, so a
++ * row never overwrites one not yet moved. No-op when the stride is packed.
++ */
++void image_bitmap_spread_rows(struct bitmap *bitmap, int width, int height);
++
+ /** Common image content handler bitmap plot call.
+  *
+  * This plots the specified bitmap controlled by the redraw context
