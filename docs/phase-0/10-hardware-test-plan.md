@@ -25075,3 +25075,33 @@ and a newline, `setAttribute("src", "")`, and `new Image()` with " ". The
 gate counts fetches of the page itself in its log segment: 574 5, 575 0.
 complete true / naturalWidth 0 on both (`IMGEMPTY: 5/5 passed`). No ASan
 pass: the C change only adds read-only checks of a NUL-terminated string.
+
+## Census 541 / 574 / 575 (2026-12-09, score/c21-575)
+
+No load crashed, asserted or failed to load (21 sites x 3 loads x 3
+arms). BATCHCAUSE totals per load: 541 8.3, 574 6.0, 575 6.0. 573-575
+don't touch rebuilds, so these move within the usual noise (claude
+2.0 -> 1.0 -> 1.0).
+
+Peak heap in MiB, mean of 3 loads:
+
+| site | 541 | 574 | 575 |
+|---|---|---|---|
+| guardian | 162.8 | 118.9* | 136.7 |
+| stackoverflow | 160.5 | 120.0 | 121.6 |
+| youtube | 138.7 | 133.6 | 134.0 |
+| claude | 47.3 | 111.7 | 111.1 |
+| github | 47.4 | 105.9 | 106.2 |
+| wikipedia | 73.9 | 72.2 | 72.5 |
+
+\* 574's second guardian load was partial (157 llcache objects against
+about 228 on the others, Done 2.2 s, peak 82.9). On full loads 574 and
+575 are the same: 136.9 / 136.8.
+
+- **573-575 do not move the 21 sites.** None of them has a string over
+  1 MiB, a data: URL long enough for 574's buffers to show at the peak,
+  or a blank `<img>` src: neither the 574 nor the 575 arm logs a fetch
+  of its own page. The three units are for the wider web, and each has
+  its own gate page.
+- claude and github are still about 60 MiB above 541 (569's working
+  modules). That item stays open.
