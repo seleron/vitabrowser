@@ -25914,3 +25914,43 @@ mean of 3 loads, flat:
 | rte | 107.9 | 88.1 | 88.1 |
 
 **Unit 586 done** (31d70bc; gate586 exit 0; A/B and census clean).
+
+## Unit 587 (2026-12-10, 8e8c592): JS -- the table DOM: rows, cells, sections, insertRow
+
+**Why.** While building 581's gate page I found `table.rows` undefined.
+A survey (`tbl587.html`, the same probe in Chromium) showed the whole
+table DOM missing. The bridge has the four prototypes
+(HTMLTableElement, HTMLTableSectionElement, HTMLTableRowElement and
+HTMLTableCellElement, with a correct `instanceof`), but nothing on them:
+
+- `rows`, `tBodies`, `tHead`, `tFoot`, `caption`, `cells`, `rowIndex`,
+  `sectionRowIndex` and `cellIndex` were undefined;
+- `insertRow`, `insertCell`, `deleteRow`, `deleteCell`, `createTHead`
+  and `createTBody` threw "not a function".
+
+Table sorters, filters, row builders and spreadsheet-like widgets all
+use these.
+
+**Change** (`587-netsurf-table-dom.patch`). `vita_polyfill.js` defines
+them on the four prototypes as the HTML spec does:
+
+- rows: the thead rows, then the rows of the table and its tbodies, then
+  the tfoot rows, each in tree order;
+- the `create*` and `delete*` methods for caption, thead, tfoot and
+  tbody;
+- `insertRow` and `deleteRow` on tables and sections; `insertRow` on an
+  empty table creates a tbody;
+- `insertCell` and `deleteCell`;
+- out-of-range indexes throw IndexSizeError.
+
+The collections are fresh arrays with `item()` / `namedItem()`, not live
+HTMLCollections. These are prototype members only, with nothing per
+element. `vita_polyfill.inc` is regenerated.
+
+**Gate page** `JS-table-api` has 20 checks against Chromium's values,
+including `insertRow` on an empty table and an out-of-range `deleteRow`.
+Chromium 20/20, 586 0/20, 587 20/20.
+
+**Still open:** the collections are not live, so a reference kept across
+DOM changes goes stale. Setters for tHead / tFoot / caption are not
+implemented.
