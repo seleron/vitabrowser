@@ -25709,3 +25709,43 @@ mean of 3 loads, flat:
 
 **Unit 583 done** (d2295f0; gate583 exit 0; A/B and census clean;
 fixes rte's header and Wikipedia's infobox).
+
+## Unit 584 (2026-12-10, bd56c33): correctness -- the `all` shorthand
+
+**Why.** 583 uncovered rte's header. Its search and login buttons drew
+on a grey button background, with an 80 px search icon where Chromium
+has 24 px. Chromium's CSSOM lists the rule `.search_profile__button {
+all: unset; ... }`, expanded into every property set to `unset`. libcss
+had no `all` property (the `ALL` in its tables is only the media type),
+so the declaration was dropped. `all: unset` is the usual way to strip a
+`<button>` of its UA look, and `all: initial` resets did nothing either.
+
+**Change** (`584-libcss-all-shorthand.patch`). `parseProperty`
+recognises the name before the property lookup, using the "all" string
+already interned. For `inherit | initial | unset | revert` it emits one
+flagged op per property (`css_stylesheet_style_flag_value`), except
+`direction` and `unicode-bidi` (CSS Cascade 4 3.2). `!important` and
+trailing junk are handled as for any declaration.
+
+**Gate page** `CSS-all-shorthand` has six rows, checked against
+Chromium's computed values:
+
+- a button with `all: unset`: background, padding and border gone;
+  display inline; font-size and colour inherited;
+- `all: unset` followed by a 24 x 24 flex size;
+- `all: initial` on an inherited colour and size;
+- `!important` beating an inline background;
+- padding-top and border-style.
+
+Chromium 6/6, 583 0/6, 584 6/6. As a crash check, `inherit`, `revert`
+and `initial !important` on paragraphs, tables, lists and form controls
+load clean. On rte the buttons are now plain, as in Chromium.
+
+**Found on the way, open:**
+
+- `direction` is not inherited (a span in a `direction: rtl` div reads
+  ltr), and `getComputedStyle().direction` reflects only an inline style;
+  the `dir` attribute is not mapped to `direction`.
+- rte's search and menu icons are still oversized. The button is now
+  24 px, but the SVG `<img>` inside it does not shrink to it (flex
+  sizing of a replaced item).
