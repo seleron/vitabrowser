@@ -25360,3 +25360,28 @@ logged here for the owner and left unchanged.
 
 **Left:** Chromium's float / inline-block keeps one line box of height
 (0 x 19) around the 0 x 0 image; ours is 0 x 0.
+
+## Scorecard A/B 578 / 579 and census 541 / 578 / 579 (2026-12-09)
+
+**Scorecard** (`score/sc579` with a fresh Chromium reference; `sc578b`
+against the same reference): mean 85.0 -> 85.1. hackernews +2.0 is
+front-page drift (as in the last two A/Bs); stackoverflow +0.2; every
+other site moved by 0.0. None of the 21 sites puts a ratio-only SVG
+`<img>` in a float or inline-block where it shows.
+
+**Census** (`score/c21-579`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 9.0 / 8.0 / 7.7. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 578 | 579 |
+|---|---|---|---|
+| guardian | 166.6 | 135.8 | 135.1 |
+| stackoverflow | 161.1 | 120.2 | 121.6 |
+| youtube | 139.3 | 133.6 | 134.3 |
+| claude | 47.4 | 113.3 | 111.9 |
+| github | 47.1 | 105.9 | 106.4 |
+| google | 56.9 | 54.0 | 53.9 |
+
+**The stackoverflow watch from c21-578 is resolved:** the same 578 arm
+peaks at 120.2 MiB here, so the earlier 124.3 (two loads at 125.6) was
+load-to-load variation, not 578.
