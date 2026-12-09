@@ -25513,3 +25513,43 @@ were 22 px off).
 - textfiles' "If you enjoy" table is 51 px against Chromium's 34 (a
   `size=+2` FONT followed by `<br>`). That gap is the remaining offset
   further down the page.
+
+## Scorecard A/B 580 / 581 and census 541 / 580 / 581 (2026-12-10)
+
+(The first run died on a full disk: "No space left on device", census
+exit 120. The owner approved deleting the ASan builds asan573/574/576 and
+the census directories c21-572..579, keeping their `.log` files. That
+freed about 27 GB, and both the A/B and the census were rerun.)
+
+**Scorecard** (`score/sc581` with a fresh Chromium reference; `sc580b`
+against the same reference): mean **84.7 -> 85.0**.
+
+- **textfiles +6.1, visual 0.579 -> 0.732.** This is 581's 80% table
+  (with the line-start fix from 580 underneath), the largest single-site
+  move this loop.
+- guardian -0.7 (visual 0.545 -> 0.528) is load timing, not 581. I
+  loaded `/uk` three more times on each arm. 580's second and third
+  loads match all of 581's (the consent dialog's left edge at x 188, the
+  same navy band). Only the scorecard's 580 load had caught the page
+  mid-load (dialog at 180, beside a page scrollbar).
+- hackernews +1.3 and rte +0.8 are text drift; stackoverflow -0.5 (text
+  0.988 -> 0.978) is drift too; google -0.1.
+
+**Census** (`score/c21-581`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.0 / 6.7. Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 580 | 581 |
+|---|---|---|---|
+| guardian | 166.3 | 134.9 | 132.7 |
+| stackoverflow | 155.6 | 123.4 | 125.6 |
+| youtube | 138.9 | 133.5 | 133.6 |
+| claude | 47.5 | 113.8 | 113.2 |
+| github | 48.6 | 90.3 | 84.4 |
+| textfiles | 17.3 | 16.3 | 16.3 |
+
+github is lighter on both arms (61 llcache objects a load, against 84 in
+earlier censuses): GitHub served a smaller page this time. On equal
+loads both arms sit at about 90 MiB; one 581 load peaked at 72.7.
+
+**Unit 581 done** (0b3c360; gate581 exit 0; A/B and census clean).
