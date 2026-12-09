@@ -619,6 +619,7 @@ CSS-image-stride file:///app0:/testpages/CSS-image-stride.html
 CSS-svg-smooth-curve file:///app0:/testpages/CSS-svg-smooth-curve.html
 JS-match-media file:///app0:/testpages/JS-match-media.html
 CSS-svg-shrink-fit file:///app0:/testpages/CSS-svg-shrink-fit.html
+CSS-line-start-space file:///app0:/testpages/CSS-line-start-space.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2360,6 +2361,24 @@ sk579r=$(printf '%s\n' "$sk579seg" | sed -n 's/.*\[js\] \(SHRINK579: [0-9]*\/[0-
 echo "  CSS-svg-shrink-fit: ${sk579r:-no result} (SHRINK579: 5/5 passed)"
 [ -n "$sk579seg" ] && printf '%s\n' "$sk579seg" | grep -o '\[js\] SHRINK579 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$sk579r" = "SHRINK579: 5/5 passed" ] || fail "ratio-only SVG in a shrink-to-fit container"
+# Unit 580: a space at the start of a line is collapsed away when the text
+# sits in an inline (<font>): BRAVO / CHARLIE start where DELTA (plain)
+# does, ECHO (in a td) where FOX does; the space between two inline
+# elements stays: SITEA (space in <i>) where SITEB (space between),
+# within 2 px (the space is italic in one, upright in the other; without
+# it SITEA would be ~5 px left).
+# 579: BRAVO, CHARLIE, ECHO one space right.
+ls580p=$(ls "$R"/*-CSS-line-start-space.plot 2>/dev/null | head -1)
+ls580x() { sed -n "s/^PLOT TEXT X \([0-9-]*\) Y [0-9-]* STR $1.*/\1/p" "$ls580p" 2>/dev/null | head -1; }
+ls580r="BRAVO $(ls580x LSBRAVO) CHARLIE $(ls580x LSCHARLIE) DELTA $(ls580x LSDELTA) ECHO $(ls580x LSECHO) FOX $(ls580x LSFOX) SITEA $(ls580x LSSITEA) SITEB $(ls580x LSSITEB) TA $(ls580x LSTA)"
+echo "  CSS-line-start-space: text X $ls580r (BRAVO = CHARLIE = DELTA, ECHO = FOX, SITEA = SITEB +-2 > TA)"
+ls580ok=no
+if [ -n "$(ls580x LSDELTA)" ] && [ -n "$(ls580x LSSITEB)" ] && [ -n "$(ls580x LSTA)" ] && \
+   [ "$(ls580x LSBRAVO)" = "$(ls580x LSDELTA)" ] && [ "$(ls580x LSCHARLIE)" = "$(ls580x LSDELTA)" ] && \
+   [ "$(ls580x LSECHO)" = "$(ls580x LSFOX)" ] && \
+   [ $(( $(ls580x LSSITEA) - $(ls580x LSSITEB) )) -le 2 ] && [ $(( $(ls580x LSSITEB) - $(ls580x LSSITEA) )) -le 2 ] && \
+   [ "$(ls580x LSSITEA)" -gt "$(ls580x LSTA)" ]; then ls580ok=yes; fi
+[ "$ls580ok" = yes ] || fail "space at the start of a line in an inline"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
