@@ -25452,3 +25452,64 @@ only line layout). Peak heap in MiB, mean of 3 loads, flat:
 | textfiles | 17.3 | 16.3 | 16.3 |
 
 **Unit 580 done** (4592b11; gate580b exit 0; A/B and census clean).
+
+## Unit 581 (2026-12-09, 0b3c360): layout -- table heights: attribute, quirks percentage, border box, rows
+
+**Why.** textfiles is still among the lowest visual scores (0.579). Its
+heading sat 22 px high and its bottom box 50 px high. The page is HTML
+3.2 (quirks mode). Its middle is `<TABLE HEIGHT=80%>`, and in Chromium
+that is 422 px with the cell's content centred. Ours was the content's
+359 px with the content at the top. I measured the tables in both
+engines (`probe581.js`, the same probe in Playwright) and then
+minimised. There are four gaps:
+
+- **`<table height=...>` was dropped.** `hints.c` gave td and tr the
+  height hint, not table. A plain `<table height=50%>` in a 200 px div
+  came out 18 px (Chromium 100).
+- **No quirks percentage height.** In quirks mode an auto-height
+  containing block passes a percentage up to the nearest block with a
+  definite height, or to the body, which fills the viewport less its
+  margins (HTML quirks spec): 80% of (544 - 16) = 422.
+- **Height was the content box.** Every browser sizes a table's
+  `height` as its border box. A bordered `height:100px` table came out
+  110 px.
+- **Spare height was unused** (the old `\todo distribute spare height`).
+  The cells never grew, so `vertical-align: middle` had nothing to
+  centre in.
+
+**Change** (`581-netsurf-table-height.patch`).
+
+- `hints.c` gives tables the height hint.
+- `layout_table_inner`, in quirks mode only, walks the containing
+  blocks for the percentage reference (tables only).
+- The minimum height drops the table's own vertical padding and borders.
+- The spare height goes to the rows in proportion to their heights, the
+  last row taking the remainder. Cells grow through their row's bottom
+  padding, as they already do for row height. A table with a rowspan
+  keeps the old behaviour.
+
+**Gate page** `CSS-table-height` (quirks; rows measured in Chromium) has
+six rows:
+
+- 80% of the body;
+- 50% of a 200 px div;
+- a border-box `height:100px` table;
+- content centred in a 200 px table;
+- rows of 50 and 100 px sharing 300 px in proportion (100 / 200);
+- the rowspan case.
+
+Chromium 6/6, 580 0/6, 581 6/6. On textfiles the 80% table is now
+422 px, its content is centred (the inner table 102 px down; Chromium
+108), and the heading and paragraphs sit within 8 px of Chromium (they
+were 22 px off).
+
+**Found on the way, open:**
+
+- `document.compatMode` is hard-coded "CSS1Compat" in the polyfill; it
+  should say BackCompat on quirks pages.
+- `HTMLTableElement.rows` is undefined.
+- `getComputedStyle(table).height` reports the content height (420)
+  where Chromium reports the border box (422).
+- textfiles' "If you enjoy" table is 51 px against Chromium's 34 (a
+  `size=+2` FONT followed by `<br>`). That gap is the remaining offset
+  further down the page.
