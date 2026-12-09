@@ -25849,3 +25849,39 @@ mean of 3 loads, flat:
 | rte | 107.8 | 88.1 | 88.1 |
 
 **Unit 585 done** (f98be61; gate585 exit 0; A/B and census clean).
+
+## Unit 586 (2026-12-10, 31d70bc): layout -- an SVG `<img>` sized by CSS keeps its ratio
+
+**Why.** This is 585's third open item. An 80 x 80 SVG `<img>` with
+`max-width:100%; height:auto` inline in a 24 px block came out 24 x 80,
+where a PNG gives 24 x 24. In the shot, the drawing is stretched into an
+ellipse. A temporary trace showed `layout_get_object_dimensions` getting
+it right: natural 80 x 80, max-width 24, result 24 x 24.
+
+The 80 comes afterwards. Line layout reformats a reformattable object to
+its box, and with `height: auto` the box then took the content's height.
+`svg_reformat` reports the diagram's own root size (its width / height
+attributes) whatever it was asked for, so the box went back to 80. The
+same happens with a CSS `width: 40px`: 40 x 80.
+
+My first attempt read the SVG's natural size from its root attributes
+for the intrinsic size. It had no effect, since the content already
+reports 80 x 80, so I reverted it.
+
+**Change** (`586-netsurf-svg-img-keeps-ratio.patch`): after that
+reformat, an image content (an SVG; bitmaps do not reformat) keeps the
+height layout gave it. An HTML object's height still comes from its
+content.
+
+**Gate page** `CSS-svg-img-maxwidth` has five rows, checked against
+Chromium:
+
+- an 80 x 80 SVG clamped to 24 px, inline and display:block;
+- unclamped, 80 x 80;
+- CSS `width:40px` gives 40 x 40;
+- an 80 x 40 SVG clamped to 24 gives 24 x 12.
+
+Chromium 5/5, 585 4/5, 586 5/5. On 585 only the CSS-width row fails
+deterministically: whether the old bug shows in the clamped rows depends
+on the shared SVG content's last reformat width (it reproduced in a
+one-image page). JS-svg-vb stays 11/11, and CSS-flex-replaced-max 5/5.
