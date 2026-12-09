@@ -25039,3 +25039,39 @@ segments, data:, up to 3000 characters) go through `new URL()` and
 on 573 too; the RAM effect is measured with mprof, not by the gate.
 ASan (`--libs`) on the fuzz, JS-big-strings and the 1.47 MB image:
 0 reports, same checksum.
+
+## Unit 575 (2026-12-09, f331e40): RAM + correctness -- a blank <img> src fetches nothing
+
+**Why.** Found while tracing 573. An `<img>` whose src is "", "   " or a
+newline was joined to the base, giving **the page's own URL**, and fetched
+as an image. Three paths did it: the parse-time speculative fetch
+(`dom_event.c`), the box path (white space did not count as a
+placeholder), and script (`img_src_join`). The page comes back
+text/html, `hlcache_migrate_ctx` refuses it (`LIFE UNACCEPT accepted=8
+effective=text/html url=<the page>`), and the fetch is aborted. Because
+the page's llcache object is shared, the abort snapshots it
+(`llcache_object_snapshot`): **a copy of the whole page source per such
+<img>**, plus a wasted fetch. Blank srcs are a common lazy-load
+placeholder pattern. Browsers fetch nothing (Blink: the src is empty
+after trimming HTML spaces).
+
+**Change** (`575-netsurf-img-blank-src.patch`).
+`html_img_src_is_blank` (box_construct.c) is true exactly when
+`box_extract_link` would reduce the src to "": white space and control
+characters only.
+
+- The parse-time fetch skips such a src.
+- The box path takes it as a placeholder, so a data-src / srcset wins,
+  as it already did for "".
+- `img_src_join` refuses it.
+- `img.complete` reads true for it. The polyfill's getter only answered
+  true for "", and a whitespace src used to become complete only when the
+  doomed fetch finished. `vita_polyfill.inc` is regenerated from the .js
+  (`tools/gen-vita-polyfill.py`; forgetting that step left the first
+  build at 2/5).
+
+**Gate page** `JS-img-empty-src` has five blank srcs: parsed "", "   "
+and a newline, `setAttribute("src", "")`, and `new Image()` with " ". The
+gate counts fetches of the page itself in its log segment: 574 5, 575 0.
+complete true / naturalWidth 0 on both (`IMGEMPTY: 5/5 passed`). No ASan
+pass: the C change only adds read-only checks of a NUL-terminated string.
