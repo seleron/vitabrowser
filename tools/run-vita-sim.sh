@@ -613,6 +613,7 @@ JS-popup file:///app0:/testpages/JS-popup.html
 JS-scriptload file:///app0:/testpages/JS-scriptload.html
 CSS-fill-alpha file:///app0:/testpages/CSS-fill-alpha.html
 JS-big-strings file:///app0:/testpages/JS-big-strings.html
+JS-url-fuzz file:///app0:/testpages/JS-url-fuzz.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2272,6 +2273,16 @@ big573g=$(printf '%s\n' "$big573seg" | grep -c 'fixes446[fg]\|fixes569 LEN' || t
 echo "  JS-big-strings: ${big573r:-no result} (BIGSTR: 7/7 passed); length guards hit ${big573g:-?} (0)"
 [ -n "$big573seg" ] && printf '%s\n' "$big573seg" | grep -o '\[js\] BIGSTR [0-9] FAIL.*' | sed 's/^/  /'
 [ "$big573r" = "BIGSTR: 7/7 passed" ] && [ "${big573g:-1}" = 0 ] || fail "strings over 1 MiB"
+# Unit 574: nsurl_create / nsurl_join size their buffers by the bytes that
+# can be escaped (were 3x / 4x the longest section) and normalise a dot-free
+# path in place; box_extract_link sizes for its spaces. The URLs must not
+# change: 4000 seeded random relative / absolute URLs (spaces, quotes, <>,
+# non-ASCII, %, dot segments, data:, up to 3000 characters) through
+# new URL() and a.href, checksummed. -984580591 on 573 and 574.
+urlf574seg=$(awk '/ page [0-9]+\/[0-9]+ JS-url-fuzz: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+urlf574r=$(printf '%s\n' "$urlf574seg" | sed -n 's/.*\[js\] URLFUZZ: sum \(-*[0-9]*\).*/\1/p' | head -1)
+echo "  JS-url-fuzz: checksum ${urlf574r:-no result} (-984580591)"
+[ "$urlf574r" = "-984580591" ] || fail "URL normalisation changed (JS-url-fuzz)"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

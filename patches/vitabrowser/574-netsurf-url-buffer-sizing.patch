@@ -1,0 +1,145 @@
+# netsurf: URL buffers sized by what can be escaped (unit 574)
+# Generated 2026-12-09
+# Base: seleron/vitabrowser (patch stack through 573)
+#
+# RAM. Making an nsurl from a long URL took transient buffers sized for
+# the worst case, every byte escaped: nsurl_create 3 x the longest
+# section, nsurl_join 4 x it plus the path (merge + dot removal), and
+# box_extract_link 3 x the attribute (only a space grows, to %20). For
+# a data: <img> of 1.96 MB (a 1.47 MB PNG) that was 9.6 + 5.7 MB live at
+# once at the heap peak (mprof).
+#
+# Normalising a section of length L writes at most L + 2 per byte that
+# nsurl__is_no_escape rejects (unescaping %XX only shrinks; lower-casing
+# keeps the length). nsurl__count_escapable counts them over the whole
+# string (and the base path when merged): nsurl_create allocates L + 2E,
+# nsurl_join 2L + 2E plus the dot-removal space as before. A path of
+# rel's own with no '.' has no dot segments (remove_dot_segments copies
+# it unchanged), so nsurl_join normalises it straight from rel -- no
+# copy, no dot-removal space: L + 2E. box_extract_link allocates
+# len + 2 * spaces + 1.
+#
+# Peak heap, that page (mprof): 573 37.6 MB -> 574 26.1 MB (the same PNG
+# from a file: 16.3). URLs unchanged: gate page JS-url-fuzz (4000 seeded
+# random URLs through new URL() and a.href, checksummed) -984580591 on
+# 573 and 574.
+#
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -3450,7 +3450,15 @@
+ 
+ 	rel = dom_string_data(dsrel);
+ 
+-	s1 = s = malloc(3 * strlen(rel) + 1);
++	/* VitaBrowser unit 574: only a space grows (to "%20"); size for the
++	 * spaces there are, not 3x every byte (6 MB for a 2 MB data: src) */
++	{
++		size_t len = strlen(rel), spaces = 0, k;
++		for (k = 0; k < len; k++)
++			if (rel[k] == ' ')
++				spaces++;
++		s1 = s = malloc(len + 2 * spaces + 1);
++	}
+ 	if (!s)
+ 		return false;
+ 
+--- a/utils/nsurl/parse.c
++++ b/utils/nsurl/parse.c
+@@ -1299,6 +1299,26 @@
+ 	return NSERROR_OK;
+ }
+ 
++/**
++ * VitaBrowser unit 574: count the bytes of \a s that a section normalise
++ * could escape (each grows to "%XX", +2): every byte nsurl__is_no_escape
++ * rejects. Normalising a section of length L writes at most L + 2 * this
++ * count -- unescaping a %XX only shrinks, lower-casing keeps the length.
++ * The buffers below were sized 3x (nsurl_create) and 4x (nsurl_join) the
++ * longest section for the worst case, every byte escaped: 6 and 10 MB
++ * transient for a 2 MB data: URL, whose base64 escapes nothing.
++ */
++static size_t nsurl__count_escapable(const char *s, size_t len)
++{
++	size_t i, n = 0;
++
++	for (i = 0; i < len; i++) {
++		if (nsurl__is_no_escape((unsigned char) s[i]) == false)
++			n++;
++	}
++	return n;
++}
++
+ /******************************************************************************
+  * NetSurf URL Public API                                                     *
+  ******************************************************************************/
+@@ -1321,8 +1341,10 @@
+ 	/* Get the length of the longest section */
+ 	length = nsurl__get_longest_section(&m);
+ 
+-	/* Allocate enough memory to url escape the longest section */
+-	buff = malloc(length * 3 + 1);
++	/* Allocate enough memory to url escape the longest section (unit
++	 * 574: by the escapable bytes it can hold, not 3x its length) */
++	buff = malloc(length +
++		      2 * nsurl__count_escapable(url_s, strlen(url_s)) + 1);
+ 	if (buff == NULL)
+ 		return NSERROR_NOMEM;
+ 
+@@ -1390,6 +1412,7 @@
+ 	char *buff;
+ 	char *buff_pos;
+ 	char *buff_start;
++	bool path_direct;
+ 	nserror error = 0;
+ 	enum {
+ 		NSURL_F_REL		=  0,
+@@ -1456,10 +1479,30 @@
+ 		length += (base->components.path != NULL) ?
+ 				lwc_string_length(base->components.path) : 0;
+ 	}
+-	length *= 4;
++	/* Unit 574: room for the section, escaped, is its length plus 2 per
++	 * escapable byte (was 3 x the length, every byte escaped) -- counted
++	 * over all of rel, and the base path when it is merged in -- plus one
++	 * more length for the merged / dot-removed copy, as before. */
++	/* A path of rel's own with no '.' has no dot segments: remove_dot_
++	 * segments would copy it unchanged, so it is normalised straight from
++	 * rel (path_direct) and needs no copy space at all -- a data: URL's. */
++	path_direct = (joined_parts & (NSURL_F_BASE_PATH |
++				       NSURL_F_MERGED_PATH)) == 0 &&
++			memchr(rel + m.path, '.', m.query - m.path) == NULL;
++	{
++		size_t esc = nsurl__count_escapable(rel, strlen(rel));
++		if ((joined_parts & NSURL_F_MERGED_PATH) &&
++		    base->components.path != NULL)
++			esc += nsurl__count_escapable(
++				lwc_string_data(base->components.path),
++				lwc_string_length(base->components.path));
++		length = (path_direct ? 1 : 2) * length + 2 * esc;
++	}
+ 	/* Plus space for removing dots from path */
+-	length += (m.query - m.path) + ((base->components.path != NULL) ?
+-			lwc_string_length(base->components.path) : 0);
++	if (!path_direct)
++		length += (m.query - m.path) +
++			((base->components.path != NULL) ?
++			 lwc_string_length(base->components.path) : 0);
+ 
+ 	buff = malloc(length + 5);
+ 	if (buff == NULL) {
+@@ -1555,6 +1598,15 @@
+ 		if (error != NSERROR_OK) {
+ 			free(buff);
+ 			return error;
++		}
++
++	} else if (path_direct) {
++		/* unit 574: no dot segments; normalise it where it is */
++		error = nsurl__create_from_section(rel, URL_PATH, &m,
++				buff, &c);
++		if (error != NSERROR_OK) {
++			free(buff);
++			return error;
+ 		}
+ 
+ 	} else {
