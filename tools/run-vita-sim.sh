@@ -614,6 +614,7 @@ JS-scriptload file:///app0:/testpages/JS-scriptload.html
 CSS-fill-alpha file:///app0:/testpages/CSS-fill-alpha.html
 JS-big-strings file:///app0:/testpages/JS-big-strings.html
 JS-url-fuzz file:///app0:/testpages/JS-url-fuzz.html
+JS-img-empty-src file:///app0:/testpages/JS-img-empty-src.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2283,6 +2284,17 @@ urlf574seg=$(awk '/ page [0-9]+\/[0-9]+ JS-url-fuzz: navigate/ {on=1; next} on &
 urlf574r=$(printf '%s\n' "$urlf574seg" | sed -n 's/.*\[js\] URLFUZZ: sum \(-*[0-9]*\).*/\1/p' | head -1)
 echo "  JS-url-fuzz: checksum ${urlf574r:-no result} (-984580591)"
 [ "$urlf574r" = "-984580591" ] || fail "URL normalisation changed (JS-url-fuzz)"
+# Unit 575: an <img> with an empty / white-space src fetches nothing. It
+# joined to this page, which was fetched as an image, refused (text/html)
+# and aborted -- a snapshot of the whole page source each time. Five such
+# images (parsed "", "   ", newline; setAttribute ""; new Image() " "):
+# 574 5 self-fetches, 575 0; complete true / naturalWidth 0 on both.
+ie575seg=$(awk '/ page [0-9]+\/[0-9]+ JS-img-empty-src: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ie575r=$(printf '%s\n' "$ie575seg" | sed -n 's/.*\[js\] \(IMGEMPTY: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+ie575f=$(printf '%s\n' "$ie575seg" | grep 'LIFE UNACCEPT' | grep -c 'accepted=8 .*url=file:///app0:/testpages/JS-img-empty-src.html' || true)
+echo "  JS-img-empty-src: ${ie575r:-no result} (IMGEMPTY: 5/5 passed); fetches of the page itself ${ie575f:-?} (0)"
+[ -n "$ie575seg" ] && printf '%s\n' "$ie575seg" | grep -o '\[js\] IMGEMPTY [0-9] FAIL.*' | sed 's/^/  /'
+[ "$ie575r" = "IMGEMPTY: 5/5 passed" ] && [ "${ie575f:-1}" = 0 ] || fail "blank img src fetches nothing"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
