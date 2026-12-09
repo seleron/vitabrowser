@@ -25668,3 +25668,44 @@ On rte the logo and the nav row now paint.
 
 Also: computed `z-index` reads 1024 x its value in JS (libcss
 fixed-point, unscaled in the bridge).
+
+## Scorecard A/B 582 / 583 and census 541 / 582 / 583 (2026-12-10)
+
+**Scorecard** (`score/sc583` with a fresh Chromium reference; `sc582b`
+against the same reference): mean 85.4 -> 85.2. I checked every
+visual move by loading the site back to back on both arms (`ab583/`):
+
+- **wikipedia +0.9, visual 0.700 -> 0.722: a real fix.** The article's
+  infobox (the floated "PlayStation Vita" box with the PS VITA logo) was
+  invisible on 582 and every arm before it. The text column made room
+  for it, but nothing painted there. 583 paints it, as Chromium does: at
+  the logo the pixel is white on 582 and black on 583, in both
+  banner-free loads. It is another float inside a z-index stacking
+  context. (One 583 load drew Wikipedia's fundraising banner, which is
+  campaign rotation; it did not appear in the other two loads on either
+  arm.)
+- **rte +0.3:** the header now paints. Its uncovered gaps (the search
+  icon size, the Login button, the underlines) keep the gain small.
+- cnnlite -1.4 is drift: back to back, the 582 and 583 shots are
+  identical.
+- stackoverflow -0.6: back to back, 23 scattered rows differ, which is
+  live content.
+- google -5.3 is text drift (trending list; visual 0.685 / 0.682);
+  ddglite -1.3 is DuckDuckGo's bot challenge; hackernews +0.8 is drift.
+
+**Census** (`score/c21-583`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 9.0 / 7.0 / 8.7. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 582 | 583 |
+|---|---|---|---|
+| guardian | 161.5 | 134.3 | 134.7 |
+| stackoverflow | 152.7 | 124.0 | 122.8 |
+| youtube | 138.4 | 134.5 | 134.1 |
+| claude | 47.6 | 111.2 | 113.2 |
+| github | 47.4 | 90.0 | 90.2 |
+| wikipedia | 74.6 | 72.5 | 72.5 |
+| rte | 107.9 | 88.1 | 88.1 |
+
+**Unit 583 done** (d2295f0; gate583 exit 0; A/B and census clean;
+fixes rte's header and Wikipedia's infobox).
