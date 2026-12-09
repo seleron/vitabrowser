@@ -622,6 +622,7 @@ CSS-svg-shrink-fit file:///app0:/testpages/CSS-svg-shrink-fit.html
 CSS-line-start-space file:///app0:/testpages/CSS-line-start-space.html
 CSS-table-height file:///app0:/testpages/CSS-table-height.html
 CSS-list-markers file:///app0:/testpages/CSS-list-markers.html
+CSS-float-stacking file:///app0:/testpages/CSS-float-stacking.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2409,6 +2410,18 @@ if [ "${lm582d#* }" = "$(printf '\342\200\242')" ] && [ "${lm582b#* }" = "$(prin
    [ $(( $(lm582tx LMBIG) - ${lm582b%% *} )) -gt $(( $(lm582tx LMDISC) - ${lm582d%% *} )) ]; then lm582ok=yes; fi
 echo "  CSS-list-markers: glyphs and a size-scaled gap ${lm582ok} (yes)"
 [ "$lm582ok" = yes ] || fail "list marker glyphs / gap"
+# Unit 583: a float inside a hoisted stacking context (relative + z-index)
+# whose float container is outside it paints with that stacking context:
+# its yellow content shows over the row's blue (582: blue). Controls: no
+# z-index, static content. Chromium: yellow, yellow, yellow.
+fs583s=$(ls "$OUT"/snaps/N-*-CSS-float-stacking.png 2>/dev/null | head -1)
+fs583px=
+if [ -n "$fs583s" ]; then
+	fs583px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$fs583s" 200,30 200,80 200,130 | \
+		awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-float-stacking: ${fs583px:-none}(255,255,0 255,255,0 255,255,0)"
+[ "$fs583px" = "255,255,0 255,255,0 255,255,0 " ] || fail "float inside a hoisted stacking context"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
