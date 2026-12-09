@@ -25137,3 +25137,48 @@ every row shifted (3 px a row; row 39 runs past the decoded data and is
 white). 576 gets all 18 pixels right. The real doodle, loaded locally,
 animates unsheared. ASan (`--support`: libnsgif and libnsbmp
 instrumented) on the gate page and the doodle: 0 reports.
+
+## Scorecard A/B 575 / 576 and census 541 / 575 / 576 (2026-12-09)
+
+**Scorecard** (`score/sc576` with a fresh Chromium reference; `sc575b`
+against the same reference): mean **84.9 -> 85.1**. **google +0.8**
+(visual 0.672 -> 0.692): the doodle now draws as in Chromium, rounded
+corners and all, since those are in the GIF itself. hackernews +1.9 is
+its text score (0.92 -> 0.964; visual unchanged), which is live
+front-page drift between the two runs, not 576. stackoverflow +0.2,
+guardian +0.1, no site lower.
+
+**Census** (`score/c21-576`, 21 sites x 3 loads x 3 arms): no load
+crashed, asserted or failed to load. BATCHCAUSE totals per load: 8.7 /
+7.7 / 6.3 (noise; 576 touches only image decoding). Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 575 | 576 |
+|---|---|---|---|
+| guardian | 163.4 | 136.1 | 136.4 |
+| stackoverflow | 160.4 | 120.0 | 120.0 |
+| youtube | 138.7 | 133.4 | 133.7 |
+| claude | 47.2 | 112.5 | 111.9 |
+| github | 47.4 | 105.7 | 106.6 |
+| google | 56.7 | 54.0 | 54.0 |
+
+Flat, as expected.
+
+**Next on google:** the 9-dot apps icon at the top right is still
+garbled. It is not a GIF, so 576 does not cover it.
+
+**claude/github RAM (open item 4), looked at for this loop:** no
+contained lever.
+
+- mprof, claude on 575: 134 MiB at the peak, of which QuickJS is 87.
+  The largest part is `expand_fast_array`, 24.8 MiB of arrays the page
+  grows.
+- The page runs five JS runtimes. Besides the main page, it embeds two
+  hCaptcha widgets with two frames each, and Chromium loads the same four
+  frames. Each runtime holds ~175k array elements (VB_JSMEM). A trivial
+  page's runtime holds 937, so this is page code, not the bridge.
+- wasm3 accounts for 6.7 MiB of code pages, compiled lazily, plus
+  4.9 MiB of linear memory.
+- Host JSValues are 16 bytes; QuickJS on the Vita's 32-bit ARM NaN-boxes
+  them to 8. So the sim overstates the device's JS heap on these
+  array-heavy pages, by up to about 2x on the array share.
