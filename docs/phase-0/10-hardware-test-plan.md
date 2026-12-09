@@ -24932,3 +24932,69 @@ class compare, and the 1 MiB process-wide cap on the var memo. Device
 cost of exact alpha is unmeasured. One more item: the owner should
 confirm 572's choice (Hermes logged option 2, the session received
 "exact alpha").
+
+## Unit 573 (2026-12-09, a456a6b): correctness -- strings over 1 MiB are kept
+
+**Why.** I picked open item 3 (the data: URL length cap) and measured it
+first. A 1.47 MB PNG as a data: `<img>` (1.96 MB of base64) painted
+**nothing**. Bisecting the size: a 1,048,000-byte src loaded, a
+1,049,500-byte one did not, over file: and http: alike. The parser did
+hand the 1.9 MB attribute to the DOM (mprof: `dom_string_create <
+add_attributes`). Reading it back gave an empty string. The cause is
+MacSurf's recycled-struct guards in libdom `string.c` (fixes446f/446g,
+489, 569) and in libwapcaplet's intern (446f). They treat any string over
+1 MiB as a corrupt length; on OS 9 a freed sched_entry's pointer
+(~117 MB) used to read as `cdata.len`. So `dom_string_data` returned "",
+`dom_string_byte_length` 0, and both interns failed. That breaks:
+
+- a data: `<img>` over 1 MiB. With no src, the parse-time fetch joined ""
+  to the base and fetched **the page itself** as an image. That fetch is
+  aborted, and since the page's llcache object is shared, the abort
+  snapshot copies the page's whole source (1.9 MB here);
+- an inline `<script>` over 1 MiB, which **never ran** (no error, just
+  `fixes446g DATA: bad cdata ... len=1100099` in the log);
+- inline sheets, text nodes and script-set attributes over 1 MiB, which
+  were all empty.
+
+**Change** (`573-libdom-string-length-cap.patch`,
+`573-libwapcaplet-intern-length-cap.patch`): the cap is now 64 MiB in all
+four places (`DOM_STRING_SANE_LEN_MAX`). That still rejects a pointer read
+as a length, and no string in the Vita's 288 MiB heap comes near it. The
+heap-pointer half of the guards is unchanged.
+
+**Gate page** `JS-big-strings` (3.4 MB file, mostly padding that git
+compresses away; logs `BIGSTR: n/7 passed`). Its rows:
+
+- through the parser: a 1.1 MB inline script runs; a 1.2 MB data: img
+  decodes (4x3) and its src reads back; a 1.1 MB inline sheet applies;
+- through script: setAttribute of 1.5 MB, a 1.2 MB text node, and
+  `new Image()` with a 1.2 MB data: src.
+
+572 scores 0/7, 573 7/7. The check also requires the guards to log 0
+hits. ASan (`--libs --js`) on the gate page, the 1.47 MB data: image and
+the 1.1 MB script: 0 reports. **gate573 went red** on "event order /
+inline-grid / group opacity", but the bug was in the gate script, not the
+engine. The new check named its result `bsr`, which overwrote BLOCKSIB's
+`bsr` from 400 lines earlier. Replaying that chain leg by leg found it.
+The check's variables are now `big573*`. When you add a check, grep the
+names you pick against the whole script first.
+
+**Reach.** None of the 21 census sites trips the guard (their logs carry
+no `fixes446`/`fixes569 LEN` lines), so the scorecard won't move. The fix
+is for the wider web: inline images, inline app state or bundles over
+1 MiB.
+
+**Cost now visible (next lever, 574).** The 1.47 MB data: image now
+renders, and its peak heap is 37.6 MB against 16.3 MB from a file (mprof,
+`arms/573a`). Most of the +21 MB is transient URL handling of the one src:
+
+| where | at the peak |
+|---|---|
+| `nsurl_join` buffer, box path (4 x the longest section + path) | 9.6 MB |
+| `box_extract_link`'s `3 * strlen + 1` space-escape buffer | 5.7 MB |
+| hubbub attribute buffers (append + grow) | 6.1 MB |
+| the parse-time fetch's nsurl (lwc path + string) | 3.8 MB |
+| the data: fetch's decoded source | 1.4 MB |
+
+Every data: URL between 256 B and 1 MiB already paid this. 573 only
+stops hiding it for the larger ones.
