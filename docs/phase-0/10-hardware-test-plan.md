@@ -24998,3 +24998,44 @@ renders, and its peak heap is 37.6 MB against 16.3 MB from a file (mprof,
 
 Every data: URL between 256 B and 1 MiB already paid this. 573 only
 stops hiding it for the larger ones.
+
+## Unit 574 (2026-12-09, 197bd1e): RAM -- URL buffers sized by what can be escaped
+
+**Why.** This is 573's measured cost. With a 1.47 MB PNG as a data:
+`<img>` (1.96 MB of base64), the heap peaks at 37.6 MB, against 16.3 MB
+for the same PNG from a file. The two largest blocks live at the peak
+were transient URL buffers sized for the worst case, every byte escaped:
+`nsurl_join` at 4 x the longest section plus the path (9.6 MB), and
+`box_extract_link` at 3 x the attribute (5.7 MB), where only a space
+ever grows (to %20).
+
+**Change** (`574-netsurf-url-buffer-sizing.patch`). Normalising a
+section of length L writes at most L + 2 per byte that
+`nsurl__is_no_escape` rejects. Unescaping a %XX only shrinks, and
+lower-casing keeps the length. `nsurl__count_escapable` counts those
+bytes (E) over the whole string, plus the base path when it is merged in.
+
+- `nsurl_create` allocates L + 2E (it was 3L).
+- `nsurl_join` allocates 2L + 2E, plus the dot-removal space as before
+  (it was 4L + that).
+- A path of rel's own with no '.' has no dot segments, and
+  `remove_dot_segments` would copy it unchanged. So `nsurl_join` now
+  normalises it straight from rel, with no copy and no dot-removal space:
+  L + 2E. That covers every data: URL.
+- `box_extract_link` allocates len + 2 x spaces + 1.
+
+**Measured** (mprof, that page). The peak went from 37.6 MB to 29.7 MB
+with the exact escape bound, then to **26.1 MB** with the dot-free path.
+The inline image's cost over the file went from 21.3 MB to 9.8 MB. What
+is left is the parser's attribute buffers (hubbub append plus grow,
+6.1 MB), the DOM attribute, two nsurls (the box's and the parse-time
+fetch's), and the decoded source.
+
+**Gate page** `JS-url-fuzz` checks the URLs don't change: 4000 seeded
+random relative and absolute URLs (spaces, quotes, <>, non-ASCII, %, dot
+segments, data:, up to 3000 characters) go through `new URL()` and
+`a.href`, and the results are checksummed. Both 573 and 574 give
+-984580591, and the gate checks that value. It is a guard, so it passes
+on 573 too; the RAM effect is measured with mprof, not by the gate.
+ASan (`--libs`) on the fuzz, JS-big-strings and the 1.47 MB image:
+0 reports, same checksum.
