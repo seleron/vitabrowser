@@ -25182,3 +25182,28 @@ contained lever.
 - Host JSValues are 16 bytes; QuickJS on the Vita's 32-bit ARM NaN-boxes
   them to 8. So the sim overstates the device's JS heap on these
   array-heavy pages, by up to about 2x on the array share.
+
+## Unit 577 (2026-12-09, 815f45d): rendering -- a smooth SVG curve reflects the right control point
+
+**Why.** This is the other garbled thing on www.google.com after 576:
+the 9-dot apps icon at the top right. It is an inline `<svg viewBox="0
+0 24 24">` with one path. Each dot is drawn as `M6,8c1.1,0 2,-0.9 2,-2s
+-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2z`, a cubic followed by an `s` with
+two coordinate sets, the second an implicit repeat. libsvgtiny's
+`generate_path_scurveto` stored the curve's second control point, the one
+the next smooth curve reflects, as `cubic_x = x2` and then `cubic_x = y2`.
+`cubic_y` was never set. So **every s / S after an s / S** reflected a
+point with the wrong x and a stale y: each dot drew as a hook. This is an
+upstream bug; pristine libsvgtiny 7ede71b has the same line. Material
+icons are built this way.
+
+**Change** (`577-libsvgtiny-smooth-curve-control-y.patch`): y2 is stored
+in `cubic_y`.
+
+**Gate page** `CSS-svg-smooth-curve` puts the icon's path beside the
+same nine dots drawn as circles, at 10 px per unit. Each dot is sampled
+at its centre, 14 px in on four sides and 24 px out on four diagonals.
+The path half must match the circle half, and the circles must read
+black inside and white outside, which keeps the check from passing
+vacuously. 576: 9 of 81 points differ; 577: none. No ASan pass: it is a
+one-field store.
