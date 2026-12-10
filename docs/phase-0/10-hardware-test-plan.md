@@ -26154,3 +26154,30 @@ small file:// page even the UA base sheet has not been delivered at
 that point. Browsers apply `<style>` synchronously and make scripts wait
 for pending sheets. Matching that would change the loading model, which
 is not a contained unit.
+
+## Scorecard A/B 589 / 590 and census 541 / 589 / 590 (2026-12-10)
+
+**Scorecard** (`score/sc590` with a fresh Chromium reference; `sc589b`
+against the same reference): mean 85.3 / 85.3.
+
+- rte, whose scripts now get cascade answers on about 977 calls per
+  load, scores the same on both arms (no visual or text change).
+- hackernews +0.9 is text drift.
+- youtube's error count went 1 -> 2 and bbc's 2 -> 1. This is the same
+  load-timing flicker as 589's youtube error, checked there back to back.
+
+**Census** (`score/c21-590`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 7.7 / 7.3, and rte stays at 0.
+Peak heap in MiB, mean of 3 loads, flat (the per-call contexts are
+freed):
+
+| site | 541 | 589 | 590 |
+|---|---|---|---|
+| guardian | 164.9 | 132.9 | 132.9 |
+| stackoverflow | 160.7 | 121.7 | 123.0 |
+| youtube | 139.9 | 134.8 | 135.4 |
+| claude | 47.7 | 113.2 | 112.2 |
+| github | 53.5 | 90.1 | 90.4 |
+| rte | 107.8 | 88.2 | 88.2 |
+
+**Unit 590 done** (3f3042d; gate590 exit 0; A/B and census clean).
