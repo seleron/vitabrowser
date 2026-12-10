@@ -633,6 +633,7 @@ JS-compat-mode file:///app0:/testpages/JS-compat-mode.html
 CSS-dir-attribute file:///app0:/testpages/CSS-dir-attribute.html
 CSS-attr-case-flag file:///app0:/testpages/CSS-attr-case-flag.html
 CSS-flex-pseudo file:///app0:/testpages/CSS-flex-pseudo.html
+CSS-justify-content-keywords file:///app0:/testpages/CSS-justify-content-keywords.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2509,6 +2510,14 @@ fp594r=$(printf '%s\n' "$fp594seg" | sed -n 's/.*\[js\] \(FLEXPS594: [0-9]*\/[0-
 echo "  CSS-flex-pseudo: ${fp594r:-no result} (FLEXPS594: 8/8 passed)"
 [ -n "$fp594seg" ] && printf '%s\n' "$fp594seg" | grep -o '\[js\] FLEXPS594 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$fp594r" = "FLEXPS594: 8/8 passed" ] || fail "flex and grid containers' pseudo-elements"
+# Unit 595: justify-content start / end / left / right / normal /
+# stretch parse; a grid stretches auto tracks only for normal / stretch.
+# Chromium 11/11, 594 5/11.
+jc595seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-justify-content-keywords: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+jc595r=$(printf '%s\n' "$jc595seg" | sed -n 's/.*\[js\] \(JC595: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-justify-content-keywords: ${jc595r:-no result} (JC595: 11/11 passed)"
+[ -n "$jc595seg" ] && printf '%s\n' "$jc595seg" | grep -o '\[js\] JC595 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$jc595r" = "JC595: 11/11 passed" ] || fail "justify-content keywords"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
