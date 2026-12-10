@@ -630,6 +630,7 @@ JS-table-api file:///app0:/testpages/JS-table-api.html
 JS-zindex-computed file:///app0:/testpages/JS-zindex-computed.html
 JS-computed-style-early file:///app0:/testpages/JS-computed-style-early.html
 JS-compat-mode file:///app0:/testpages/JS-compat-mode.html
+CSS-dir-attribute file:///app0:/testpages/CSS-dir-attribute.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2484,6 +2485,14 @@ cm591r=$(printf '%s\n' "$cm591seg" | sed -n 's/.*\[js\] \(COMPAT591: [0-9]*\/[0-
 echo "  JS-compat-mode: ${cm591r:-no result} (COMPAT591: 4/4 passed)"
 [ -n "$cm591seg" ] && printf '%s\n' "$cm591seg" | grep -o '\[js\] COMPAT591 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$cm591r" = "COMPAT591: 4/4 passed" ] || fail "document.compatMode"
+# Unit 592: the dir attribute sets direction (UA sheet), computed
+# direction answers from the cascade, textAlign's initial is "start".
+# Chromium 10/10, 591 4/10.
+dr592seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-dir-attribute: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+dr592r=$(printf '%s\n' "$dr592seg" | sed -n 's/.*\[js\] \(DIR592: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-dir-attribute: ${dr592r:-no result} (DIR592: 10/10 passed)"
+[ -n "$dr592seg" ] && printf '%s\n' "$dr592seg" | grep -o '\[js\] DIR592 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$dr592r" = "DIR592: 10/10 passed" ] || fail "the dir attribute and computed direction"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
