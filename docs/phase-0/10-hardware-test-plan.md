@@ -26181,3 +26181,37 @@ freed):
 | rte | 107.8 | 88.2 | 88.2 |
 
 **Unit 590 done** (3f3042d; gate590 exit 0; A/B and census clean).
+
+## Unit 591 (2026-12-10, bbf309d): JS -- document.compatMode is the document's mode
+
+**Why.** This was on the open list as "compatMode hard-coded
+CSS1Compat". `vita_polyfill.js` answered `document.compatMode` with the
+constant "CSS1Compat", including on quirks pages (no doctype, or a
+legacy one). Scripts use it to choose between `document.body` and
+`documentElement` for the viewport size and the scroll position:
+jQuery's dimensions code, old analytics and lightbox scripts. On a
+quirks page they took the standards branch.
+
+**Change** (`591-netsurf-compat-mode.patch`):
+
+- macsurf_qjs.c adds `__vitaCompatMode()`. It answers "BackCompat" when
+  libdom's document is in full quirks mode, else "CSS1Compat"; limited
+  quirks is CSS1Compat, as in browsers.
+- libdom knows the mode once the parser has seen the doctype, which is
+  before any script runs, and each realm reads its own document.
+- The polyfill's getter calls the native, keeping the constant as a
+  fallback when it is absent. `vita_polyfill.inc` is regenerated.
+
+Checked against Chromium on four doctypes, and all match:
+
+| doctype | compatMode |
+|---|---|
+| none | BackCompat |
+| `<!doctype html>` | CSS1Compat |
+| HTML 4.01 Transitional, no system identifier | BackCompat |
+| HTML 4.01 Transitional with a system identifier | CSS1Compat |
+
+**Gate page** `JS-compat-mode` has no doctype and contains a
+`<!doctype html>` iframe that reports its own mode by postMessage. It
+makes 4 checks against Chromium's values. Chromium 4/4, 590 3/4, 591
+4/4.
