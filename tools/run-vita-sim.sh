@@ -631,6 +631,7 @@ JS-zindex-computed file:///app0:/testpages/JS-zindex-computed.html
 JS-computed-style-early file:///app0:/testpages/JS-computed-style-early.html
 JS-compat-mode file:///app0:/testpages/JS-compat-mode.html
 CSS-dir-attribute file:///app0:/testpages/CSS-dir-attribute.html
+CSS-attr-case-flag file:///app0:/testpages/CSS-attr-case-flag.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2493,6 +2494,13 @@ dr592r=$(printf '%s\n' "$dr592seg" | sed -n 's/.*\[js\] \(DIR592: [0-9]*\/[0-9]*
 echo "  CSS-dir-attribute: ${dr592r:-no result} (DIR592: 10/10 passed)"
 [ -n "$dr592seg" ] && printf '%s\n' "$dr592seg" | grep -o '\[js\] DIR592 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$dr592r" = "DIR592: 10/10 passed" ] || fail "the dir attribute and computed direction"
+# Unit 593: the attribute selector's `i` flag parses (the rule was
+# dropped); `s` stays invalid, as in Chromium. Chromium 7/7, 592 2/7.
+cf593seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-attr-case-flag: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cf593r=$(printf '%s\n' "$cf593seg" | sed -n 's/.*\[js\] \(FLAG593: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-attr-case-flag: ${cf593r:-no result} (FLAG593: 7/7 passed)"
+[ -n "$cf593seg" ] && printf '%s\n' "$cf593seg" | grep -o '\[js\] FLAG593 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$cf593r" = "FLAG593: 7/7 passed" ] || fail "the attribute selector's i flag"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
