@@ -629,6 +629,7 @@ CSS-svg-img-maxwidth file:///app0:/testpages/CSS-svg-img-maxwidth.html
 JS-table-api file:///app0:/testpages/JS-table-api.html
 JS-zindex-computed file:///app0:/testpages/JS-zindex-computed.html
 JS-computed-style-early file:///app0:/testpages/JS-computed-style-early.html
+JS-compat-mode file:///app0:/testpages/JS-compat-mode.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2475,6 +2476,14 @@ ea590r=$(printf '%s\n' "$ea590seg" | sed -n 's/.*\[js\] \(EARLY590: [0-9]*\/[0-9
 echo "  JS-computed-style-early: ${ea590r:-no result} (EARLY590: 8/8 passed)"
 [ -n "$ea590seg" ] && printf '%s\n' "$ea590seg" | grep -o '\[js\] EARLY590 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ea590r" = "EARLY590: 8/8 passed" ] || fail "computed style before the page's selection context"
+# Unit 591: document.compatMode is the document's mode -- BackCompat on
+# this doctype-less page, CSS1Compat in its <!doctype html> iframe.
+# Chromium 4/4, 590 3/4.
+cm591seg=$(awk '/ page [0-9]+\/[0-9]+ JS-compat-mode: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cm591r=$(printf '%s\n' "$cm591seg" | sed -n 's/.*\[js\] \(COMPAT591: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-compat-mode: ${cm591r:-no result} (COMPAT591: 4/4 passed)"
+[ -n "$cm591seg" ] && printf '%s\n' "$cm591seg" | grep -o '\[js\] COMPAT591 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$cm591r" = "COMPAT591: 4/4 passed" ] || fail "document.compatMode"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
