@@ -26100,3 +26100,57 @@ mean of 3 loads, flat:
 | rte | 107.8 | 88.2 | 88.2 |
 
 **Unit 589 done** (719da58; gate589 exit 0; A/B and census clean).
+
+## Unit 590 (2026-12-10, 3f3042d): JS -- getComputedStyle before the page's selection context exists
+
+**Why.** Found while probing 589: an early getComputedStyle read only
+initial values. NetSurf makes a page's selection context in
+`html_finish_conversion`. For an element without a box, getComputedStyle
+answers from the cascade (patch 235, `qjs_style_unboxed`), but that
+needed `html->select_ctx`. Any script that ran earlier had no cascade at
+all, so every property read its initial value: position "static",
+colour black, and display "" for an element the sheet hides. This hit
+deferred scripts, and parse-time scripts on pages whose sheets had
+already loaded.
+
+How often, measured with a trace arm (getenv-gated, never committed):
+
+| site | getComputedStyle calls before the page context existed |
+|---|---|
+| rte | 978 per load |
+| stackoverflow | 337 |
+| youtube | 17 |
+| claude | 3 |
+| google | 4 |
+
+**Change** (`590-netsurf-computed-style-early.patch`):
+
+- When the page has no selection context yet, `qjs_get_computed_style`
+  makes one for the call and destroys it after the read. It does so only
+  when `html_css_sheets_settled` holds: every sheet is loaded and parsed
+  and none is modified. The fixes1193 race was a context made over a
+  sheet still being parsed.
+- `c->select_ctx` stays NULL, so `finish_conversion` makes the page's
+  context as before (fixes1194). Computed styles do not point into a
+  context.
+- `qjs_style_unboxed` takes the context as a parameter and cascades
+  through `box_get_style_with_select_ctx`, with the same root style as
+  `html_svg_get_style`.
+- `html_css_sheets_settled` in css.c is exported for this.
+
+The trace arm showed rte answered on 977 of its 978 calls. Stackoverflow
+was answered on 12 of 337, because its sheets were still loading for
+the rest.
+
+**Gate page** `JS-computed-style-early`: a deferred script with 8 checks
+against a linked sheet. Chromium 8/8, 589 1/8, 590 8/8.
+
+**Still open.** An inline script that runs before the page's sheets have
+arrived still reads initial values, because no context is made while
+the sheets are unsettled. That includes a page's own `<style>` blocks:
+NetSurf builds those asynchronously through the `x-ns-css:` fetcher, so
+the sheet does not exist yet when a script right after it runs. On a
+small file:// page even the UA base sheet has not been delivered at
+that point. Browsers apply `<style>` synchronously and make scripts wait
+for pending sheets. Matching that would change the loading model, which
+is not a contained unit.
