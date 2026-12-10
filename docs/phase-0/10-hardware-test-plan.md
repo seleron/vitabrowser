@@ -25990,3 +25990,11 @@ front.
 **Gate page.** `CSS-flex-replaced-max` gained two column-flex replaced
 items (24 x 24 `max-width: 100%`; 40 x 40 `width: 50%`); the gate went
 5/5 -> 7/7. Full suite green (gate588 exit 0).
+
+**Patch 588 fix (restage regression).** The hand-written patch 588
+shipped with hunk-1 context indented 3 tabs where the file has 4:
+restage-full caught it (`Hunk #1/#2 FAILED at 1231/1250`,
+`applied: 664 failed: 3`). The body was regenerated from the
+restage-full vs applytest diff of the one changed file; the code is
+byte-identical to the gate588-gated tree, so no re-gate. Restage is
+healthy again: `applied: 665 failed: 2`, artifacts-only diff.
