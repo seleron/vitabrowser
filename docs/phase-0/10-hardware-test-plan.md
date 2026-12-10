@@ -26383,3 +26383,53 @@ mean of 3 loads, flat:
 | rte | 107.9 | 88.5 | 88.2 |
 
 **Unit 593 done** (b7812f4; gate593 exit 0; A/B and census clean).
+
+## Unit 594 (2026-12-10, 478b883): layout -- ::before / ::after of flex and grid containers
+
+**Why.** mdn had the lowest visual score among fully loaded sites
+(0.576). Its breadcrumb read "WebHTML" where Chromium shows
+"Web › HTML". The chevron is `li::after { content: ""; display: block;
+width: 20px; height: 20px; mask-image: url(chevron.svg) }` on a
+`display: flex` `li`. Masks were not the problem: they already draw as
+background images, per docs/phase-0/11. A probe page (`pse594.html`)
+showed that **no `::before` or `::after` of a flex or grid container was
+generated at all**, not even `content: "X"`. `box_construct_generate`
+took block and inline parents only. Every icon, separator or badge
+pseudo in a flex row was missing.
+
+**Change** (`594-netsurf-flex-grid-pseudo.patch`, box_construct.c). A
+container's pseudo-element is one of its items, and an item's display
+is blockified (CSS Flexbox 4, Grid 6.1). So flex, grid, inline-flex and
+inline-grid parents now get a generated box:
+
+- block for an inline, inline-block or block pseudo;
+- flex, grid or table for those displays and their inline forms.
+
+The pseudo's text goes inside that box, never into the container's own
+inline container, where it would merge into the neighbouring text's
+item. `::before` goes first: an inline-flex box's `::before` is
+dispatched again once the box is in its line (fixes140f), after its
+children were built.
+
+A clearfix `::after { content: ""; display: table }` in a flex row is
+now an item and takes a `justify-content` slot, as it does in browsers.
+
+**Gate page** `CSS-flex-pseudo` has 8 checks. Pseudos cannot be
+measured from JS, so each check measures where a pseudo pushes the real
+children:
+
+- flex `::before`, block and inline;
+- inline-flex `::after` width;
+- column flex;
+- the grid's first cell;
+- a `display: none` pseudo adds no item;
+- the clearfix slot;
+- pseudo margins.
+
+Chromium 8/8, 593 2/8, 594 8/8. mdn loaded on 594 shows "Web › HTML"
+with the chevron.
+
+**Found, still open.** Grid `auto` tracks stretch to fill the container
+even with `justify-content: start`. Two `auto` columns of a 944 px grid
+put the second item at 467 px; Chromium puts it at 20 px. This is
+independent of pseudos (`grid594.html`, real elements).
