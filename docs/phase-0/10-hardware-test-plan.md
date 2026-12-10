@@ -26290,3 +26290,38 @@ normalize-style lists and `[href$=".pdf" i]`. It is the candidate for
 **Still open.** `dir=auto` (direction from the first strong character)
 and `unicode-bidi: isolate` are not mapped. Inline content is not
 reordered within an rtl line; NetSurf has no bidi algorithm.
+
+## Scorecard A/B 591 / 592 and census 541 / 591 / 592 (2026-12-10)
+
+592 changes the UA sheet as well as the binary. The 591 scorecard arm
+(`abwork-591`) therefore ran with its own `app0` holding the pre-592
+`default.css`. The census runs every arm from one `WORK`, so all three
+census arms used 592's sheet; that does not matter for a crash and heap
+census.
+
+**Scorecard** (`score/sc592` with a fresh Chromium reference; `sc591b`
+against the same reference): mean 85.2 -> 85.4. None of the 24 sites
+uses `dir="rtl"` on what the shot shows, and every move is drift:
+
+- google +2.9 is text drift (0.833 -> 0.905).
+- ddglite +1.3 is DuckDuckGo's bot challenge.
+- hackernews +0.9 and stackoverflow -0.1 are drift.
+
+**Census** (`score/c21-592`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 6.7 / 6.7. Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 591 | 592 |
+|---|---|---|---|
+| guardian | 173.4 | 152.1 | 151.8 |
+| stackoverflow | 146.8 | 120.3 | 123.2 |
+| youtube | 140.4 | 133.8 | 134.7 |
+| claude | 47.6 | 111.2 | 113.0 |
+| github | 48.4 | 90.3 | 90.2 |
+| rte | 107.7 | 88.1 | 88.1 |
+
+stackoverflow's +2.9 is one load on each side. The per-load peaks are
+121.9 / 121.9 / 117.2 on 591 and 121.8 / 121.9 / 125.8 on 592, so two
+loads are identical on both arms.
+
+**Unit 592 done** (8d6a214; gate592 exit 0; A/B and census clean).
