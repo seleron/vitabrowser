@@ -25998,3 +25998,39 @@ restage-full caught it (`Hunk #1/#2 FAILED at 1231/1250`,
 restage-full vs applytest diff of the one changed file; the code is
 byte-identical to the gate588-gated tree, so no re-gate. Restage is
 healthy again: `applied: 665 failed: 2`, artifacts-only diff.
+
+## Scorecard A/B 587 / 588 and census 541 / 587 / 588 (2026-12-10)
+
+(588 was built and landed by the solo fallback during a Claude usage
+limit. Its A/B chain died partway, and I resumed it with
+`score/chain588b.sh`. That script ran the census without `WORK=` and it
+failed at once (FileNotFoundError on the `<WORK>` placeholder), so I
+reran it with `WORK` set.)
+
+**Scorecard** (`score/sc588` with a fresh Chromium reference; `sc587c`
+against the same reference): mean 84.7 -> 85.0, and none of it is 588:
+
+- cnnlite +2.1 (visual 0.650 -> 0.704): back to back on 587 and 588
+  (`cn588/`), the shots are identical. Drift within cnnlite's usual
+  0.63-0.70 swing.
+- google +4.5 is text drift (0.857 -> 0.952).
+- guardian -0.7 is the consent overlay's load timing.
+- hackernews +0.4 and stackoverflow +0.2 are drift.
+
+None of the 21 sites puts a clamped image in a column flex container.
+
+**Census** (`score/c21-588`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 8.0 / 8.0. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 587 | 588 |
+|---|---|---|---|
+| guardian | 156.3 | 134.0 | 133.7 |
+| stackoverflow | 162.0 | 121.7 | 121.7 |
+| youtube | 139.9 | 135.2 | 135.2 |
+| claude | 47.6 | 113.7 | 113.7 |
+| github | 48.3 | 90.3 | 90.2 |
+| rte | 107.8 | 88.1 | 88.2 |
+
+**Unit 588 done** (b163b19 + patch fix afe1384; gate588 exit 0; A/B and
+census clean).
