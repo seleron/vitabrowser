@@ -2435,12 +2435,13 @@ echo "  CSS-all-shorthand: ${all584r:-no result} (ALL584: 6/6 passed)"
 [ "$all584r" = "ALL584: 6/6 passed" ] || fail "the all shorthand"
 # Unit 585: an image flex item keeps the width its flex row resolved
 # (max-width:100% in a 24px flex button: 24 x 24, was the natural 80 x 80).
-# Chromium 5/5, 584 3/5.
+# Chromium 5/5, 584 3/5. Unit 588 adds the column flex rows (the main
+# size used to be the natural height: 24 x 80): Chromium 7/7, 587 5/7.
 fm585seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-replaced-max: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
 fm585r=$(printf '%s\n' "$fm585seg" | sed -n 's/.*\[js\] \(FXMAX585: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-echo "  CSS-flex-replaced-max: ${fm585r:-no result} (FXMAX585: 5/5 passed)"
+echo "  CSS-flex-replaced-max: ${fm585r:-no result} (FXMAX585: 7/7 passed)"
 [ -n "$fm585seg" ] && printf '%s\n' "$fm585seg" | grep -o '\[js\] FXMAX585 [0-9] FAIL.*' | sed 's/^/  /'
-[ "$fm585r" = "FXMAX585: 5/5 passed" ] || fail "image flex item keeps its flex width"
+[ "$fm585r" = "FXMAX585: 7/7 passed" ] || fail "image flex item keeps its flex width"
 # Unit 586: an SVG <img> sized by CSS (max-width, width) keeps its ratio --
 # svg_reformat reports the root's own size, and a height:auto box took it
 # (an 80 x 80 icon at width 40 came out 40 x 80). Chromium 5/5, 585 4/5.
