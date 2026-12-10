@@ -632,6 +632,7 @@ JS-computed-style-early file:///app0:/testpages/JS-computed-style-early.html
 JS-compat-mode file:///app0:/testpages/JS-compat-mode.html
 CSS-dir-attribute file:///app0:/testpages/CSS-dir-attribute.html
 CSS-attr-case-flag file:///app0:/testpages/CSS-attr-case-flag.html
+CSS-flex-pseudo file:///app0:/testpages/CSS-flex-pseudo.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2501,6 +2502,13 @@ cf593r=$(printf '%s\n' "$cf593seg" | sed -n 's/.*\[js\] \(FLAG593: [0-9]*\/[0-9]
 echo "  CSS-attr-case-flag: ${cf593r:-no result} (FLAG593: 7/7 passed)"
 [ -n "$cf593seg" ] && printf '%s\n' "$cf593seg" | grep -o '\[js\] FLAG593 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$cf593r" = "FLAG593: 7/7 passed" ] || fail "the attribute selector's i flag"
+# Unit 594: ::before / ::after of flex and grid containers are generated
+# (blockified items). Chromium 8/8, 593 2/8.
+fp594seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-pseudo: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fp594r=$(printf '%s\n' "$fp594seg" | sed -n 's/.*\[js\] \(FLEXPS594: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-flex-pseudo: ${fp594r:-no result} (FLEXPS594: 8/8 passed)"
+[ -n "$fp594seg" ] && printf '%s\n' "$fp594seg" | grep -o '\[js\] FLEXPS594 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$fp594r" = "FLEXPS594: 8/8 passed" ] || fail "flex and grid containers' pseudo-elements"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
