@@ -25964,3 +25964,29 @@ changed. **Census** (`score/c21-587`): no load crashed, asserted or
 failed to load. BATCHCAUSE totals per load: 9.0 / 7.7 / 7.7.
 
 **Unit 587 done** (8e8c592; gate587 exit 0; A/B and census clean).
+
+## Unit 588 (2026-12-10): layout -- a column-flex replaced item scales with its clamped width
+
+**Why.** `CSS-flex-replaced-max`'s column-flex image measured 24 x 80 in
+the sim: an 80 x 80 image in a 24 px-wide flex column with
+`max-width: 100%` got its width clamped to 24 but kept its natural
+80 px height. The width clamp never propagated to the height -- the box
+ignored the aspect ratio and painted 8x its intended area.
+
+**Change** (`588-netsurf-flex-column-minmain.patch`). The fixes614
+automatic minimum (CSS Flexbox 4.5) floors the resolved main size at
+`box->min_width` -- the item's min-content measure, which on the ROW
+axis is the main-axis measure. Patch 345's row-only gate had been
+lost: `target < min_width && !(ctx->horizontal && ...)` is true in a
+COLUMN too (the negated sub-clause is false there, leaving
+`target < min_width`), and in a column `box->min_width` is the CROSS
+size -- the 80 px intrinsic width -- flooring the item's HEIGHT at 80
+after the block layout had scaled the clamped 24 px width. The floor
+now fires only when `ctx->horizontal`. Columns keep their content-main
+floor via the `content_main` block (proper main-axis min-content). Row
+behaviour is the same formula with the horizontal test moved to the
+front.
+
+**Gate page.** `CSS-flex-replaced-max` gained two column-flex replaced
+items (24 x 24 `max-width: 100%`; 40 x 40 `width: 50%`); the gate went
+5/5 -> 7/7. Full suite green (gate588 exit 0).
