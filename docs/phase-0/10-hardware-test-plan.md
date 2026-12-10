@@ -26034,3 +26034,41 @@ mean of 3 loads, flat:
 
 **Unit 588 done** (b163b19 + patch fix afe1384; gate588 exit 0; A/B and
 census clean).
+
+## Unit 589 (2026-12-10, 719da58): JS -- getComputedStyle zIndex is the integer, not css_fixed
+
+**Why.** This item was on the open list as "JS z-index reads x1024".
+libcss keeps a computed z-index as `css_fixed` (the integer << 10), and
+`qjs_get_computed_style` handed it to JS raw:
+
+- `z-index: 5` read "5120";
+- `z-index: -3` read "-3072";
+- `z-index: 1000` read "1024000".
+
+Painting only compares these values, so stacking order was already
+right. Scripts are not. A modal or dropdown library that reads an
+element's z-index and goes one above it (`computed + 1`) got 5121, above
+everything else on the page. A comparison against plain integers gets
+the wrong answer.
+
+**Change** (`589-netsurf-computed-zindex.patch`): `FIXTOINT(z)`, one
+line in macsurf_qjs.c.
+
+**Gate page** `JS-zindex-computed` has 8 checks read after load: 5, -3,
+auto, 0, 1000, an inline 12, `getPropertyValue('z-index')` and an
+unpositioned element. Chromium 8/8, 588 3/8, 589 8/8.
+
+**Still open.**
+
+- libcss clamps the fixed-point value at about ±2^21, so
+  `z-index: 2147483647` reads 2097151 (Chromium: 2147483647). Order is
+  unaffected unless two values both exceed the clamp.
+- **getComputedStyle during the parse gets no native answer.** An inline
+  script that runs before its element has a box reads INITIAL values
+  only: position "static", colour black, z-index "auto", even with the
+  page's stylesheet already in `<head>`. The same call from a timer
+  answers correctly. The patch-235 unboxed cascade (`qjs_style_unboxed`)
+  is not reached or returns NULL at that point. `Object.keys` of the
+  result shows none of the native properties. Common on real pages:
+  feature detection and layout scripts in `<body>`. Candidate for the
+  next lever.
