@@ -1,0 +1,158 @@
+# netsurf: getComputedStyle before the page's selection context (unit 590)
+# Generated 2026-12-10
+# Base: seleron/vitabrowser (patch stack through 589)
+#
+# JS compatibility. NetSurf makes a page's selection context when the
+# page finishes converting (html_finish_conversion). getComputedStyle on
+# an element without a box answers from the cascade (patch 235,
+# qjs_style_unboxed), but that needed html->select_ctx, so a script that
+# ran earlier -- a deferred script, or a parse-time script on a page
+# whose sheets had already loaded -- had no cascade at all: every
+# property read its initial value (position "static", colour black,
+# display "" for an element the sheet hides). Measured with a trace arm:
+# rte made 978 such calls per load, stackoverflow 337, youtube 17.
+#
+# qjs_get_computed_style now makes a selection context for the call when
+# the page has none yet, only when html_css_sheets_settled (every sheet
+# loaded and parsed, none modified -- the fixes1193 race is a context
+# made over a sheet still being parsed), and destroys it after the read.
+# c->select_ctx stays NULL, so finish_conversion makes the page's as
+# before (fixes1194); computed styles do not point into a context.
+# qjs_style_unboxed takes the context as a parameter and cascades through
+# box_get_style_with_select_ctx (same root style as html_svg_get_style).
+# css.c's html_css_sheets_settled is exported for this.
+#
+# Not covered: an inline script that runs before the page's sheets have
+# arrived -- including its own <style> blocks, which NetSurf builds
+# asynchronously through the x-ns-css fetcher -- still reads initial
+# values (the sheets are not settled, so no context is made). rte: 977
+# of 978 calls answered; stackoverflow: 12 of 337 (its sheets were still
+# loading).
+#
+# Gate page JS-computed-style-early (a deferred script, 8 checks,
+# Chromium's values): 589 1/8, 590 8/8.
+#
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -217,7 +217,7 @@
+  * loading or parsing (a selection context must not read a sheet whose
+  * selector hash is still being built -- fixes1193).
+  */
+-static bool html_css_sheets_settled(html_content *c)
++bool html_css_sheets_settled(html_content *c)
+ {
+ 	unsigned int i;
+ 
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -53,6 +53,14 @@
+ nserror html_css_new_selection_context(struct html_content *c, css_select_ctx **select_ctx);
+ 
+ /**
++ * Every stylesheet entry is loaded and parsed (content status DONE) and
++ * none is marked modified -- a selection context made now reads no sheet
++ * that is still being built (unit 590: getComputedStyle before the page's
++ * own context exists).
++ */
++bool html_css_sheets_settled(struct html_content *c);
++
++/**
+  * Prune stylesheets whose <style>/<link> element has been removed from
+  * the DOM (unit 387): the list is append-only, so without this a
+  * deleted element's rules keep cascading. Marks the entries unused,
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -51,6 +51,7 @@
+ #include "content/handlers/html/box.h"
+ #include "content/handlers/html/box_inspect.h"
+ #include "content/handlers/html/box_construct.h"
++#include "content/handlers/html/css.h"	/* unit 590: html_css_sheets_settled */
+ /* cross-realm frame bridge (window.parent / iframe.contentWindow /
+  * postMessage): struct browser_window's jsheap/name/parent fields for
+  * resolving an iframe realm's parent and child windows from the box tree.
+@@ -11550,14 +11551,14 @@
+  * properties are not inherited here. Caller destroys the results; NULL
+  * when it cannot be computed. */
+ static css_select_results *qjs_style_unboxed(struct html_content *html,
+-		dom_node *n, int use_boxes, int depth)
++		css_select_ctx *sctx, dom_node *n, int use_boxes, int depth)
+ {
+ 	dom_node *p = NULL;
+ 	dom_node_type t = 0;
+ 	css_select_results *pr = NULL, *r;
+ 	const css_computed_style *ps = NULL;
+ 
+-	if (html == NULL || html->select_ctx == NULL || depth > 64)
++	if (html == NULL || sctx == NULL || depth > 64)
+ 		return NULL;
+ 	macsurf_dom_node_get_parent_node(n, &p);
+ 	if (p != NULL && macsurf_dom_node_get_node_type(p, &t) == DOM_NO_ERR &&
+@@ -11567,14 +11568,17 @@
+ 		    pb->style != NULL) {
+ 			ps = pb->style;
+ 		} else {
+-			pr = qjs_style_unboxed(html, p, use_boxes, depth + 1);
++			pr = qjs_style_unboxed(html, sctx, p, use_boxes,
++					depth + 1);
+ 			if (pr != NULL)
+ 				ps = pr->styles[CSS_PSEUDO_ELEMENT_NONE];
+ 		}
+ 	}
+ 	if (p != NULL)
+ 		macsurf_dom_node_unref(p);
+-	r = html_svg_get_style(html, n, ps, NULL, NULL);
++	r = box_get_style_with_select_ctx(html, sctx, ps,
++			html->layout != NULL ? html->layout->style : ps, n,
++			NULL, NULL);
+ 	if (pr != NULL)
+ 		css_select_results_destroy(pr);
+ 	return r;
+@@ -11586,6 +11590,7 @@
+ 	JSValue out, inline_style;
+ 	struct box *b = NULL;
+ 	css_select_results *unboxed = NULL;	/* patch 235 */
++	css_select_ctx *parse_sctx = NULL;	/* unit 590 */
+ 	css_computed_style *s0 = NULL;
+ 	(void)this_val;
+ 
+@@ -11616,10 +11621,30 @@
+ 		dom_node *n = qjs_get_node(argv[0]);
+ 		dom_node_type nt = 0;
+ 		struct content *c = qjs_get_content_for_ctx(ctx);
++		struct html_content *hc = (struct html_content *)c;
++		css_select_ctx *sctx = hc != NULL ? hc->select_ctx : NULL;
++		/* VitaBrowser unit 590: the page's selection context is made
++		 * when it finishes converting, so a script that ran during the
++		 * parse -- before then -- had no cascade: every property read
++		 * its initial value (position "static", colour black) even
++		 * with the stylesheets in <head> applied. Make one for this
++		 * call from the sheets the page has, only when every one is
++		 * loaded and parsed (html_css_sheets_settled: the fixes1193
++		 * race is a context made over a sheet still being parsed). It
++		 * is this call's own: c->select_ctx stays NULL, so
++		 * finish_conversion makes the page's as it always did
++		 * (fixes1194), and computed styles do not point into it. */
++		if (n != NULL && hc != NULL && sctx == NULL &&
++		    hc->stylesheets != NULL &&
++		    hc->stylesheets[STYLESHEET_BASE].sheet != NULL &&
++		    html_css_sheets_settled(hc) &&
++		    html_css_new_selection_context(hc, &parse_sctx) ==
++				NSERROR_OK)
++			sctx = parse_sctx;
+ 		if (n != NULL && c != NULL &&
+ 		    macsurf_dom_node_get_node_type(n, &nt) == DOM_NO_ERR &&
+ 		    nt == 1)
+-			unboxed = qjs_style_unboxed((struct html_content *)c, n,
++			unboxed = qjs_style_unboxed(hc, sctx, n,
+ 					qjs_geometry_settled(ctx), 0);
+ 		if (unboxed != NULL)
+ 			s0 = unboxed->styles[CSS_PSEUDO_ELEMENT_NONE];
+@@ -11885,6 +11910,8 @@
+ 	}
+ 	if (unboxed != NULL)
+ 		css_select_results_destroy(unboxed);
++	if (parse_sctx != NULL)
++		css_select_ctx_destroy(parse_sctx);
+ 
+ 	/* Inline style wins where the cascade gave us nothing, preserving the
+ 	 * old behaviour for every property not covered above. */

@@ -628,6 +628,7 @@ CSS-flex-replaced-max file:///app0:/testpages/CSS-flex-replaced-max.html
 CSS-svg-img-maxwidth file:///app0:/testpages/CSS-svg-img-maxwidth.html
 JS-table-api file:///app0:/testpages/JS-table-api.html
 JS-zindex-computed file:///app0:/testpages/JS-zindex-computed.html
+JS-computed-style-early file:///app0:/testpages/JS-computed-style-early.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2466,6 +2467,14 @@ zx589r=$(printf '%s\n' "$zx589seg" | sed -n 's/.*\[js\] \(ZIDX589: [0-9]*\/[0-9]
 echo "  JS-zindex-computed: ${zx589r:-no result} (ZIDX589: 8/8 passed)"
 [ -n "$zx589seg" ] && printf '%s\n' "$zx589seg" | grep -o '\[js\] ZIDX589 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$zx589r" = "ZIDX589: 8/8 passed" ] || fail "computed zIndex is an integer"
+# Unit 590: getComputedStyle before the page's selection context exists
+# (a deferred script) answers from the loaded sheets, not initial values.
+# Chromium 8/8, 589 1/8.
+ea590seg=$(awk '/ page [0-9]+\/[0-9]+ JS-computed-style-early: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ea590r=$(printf '%s\n' "$ea590seg" | sed -n 's/.*\[js\] \(EARLY590: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-computed-style-early: ${ea590r:-no result} (EARLY590: 8/8 passed)"
+[ -n "$ea590seg" ] && printf '%s\n' "$ea590seg" | grep -o '\[js\] EARLY590 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$ea590r" = "EARLY590: 8/8 passed" ] || fail "computed style before the page's selection context"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
