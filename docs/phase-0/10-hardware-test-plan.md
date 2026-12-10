@@ -26072,3 +26072,31 @@ unpositioned element. Chromium 8/8, 588 3/8, 589 8/8.
   result shows none of the native properties. Common on real pages:
   feature detection and layout scripts in `<body>`. Candidate for the
   next lever.
+
+## Scorecard A/B 588 / 589 and census 541 / 588 / 589 (2026-12-10)
+
+**Scorecard** (`score/sc589` with a fresh Chromium reference; `sc588b`
+against the same reference): mean 85.6 -> 85.4, and none of it is 589:
+
+- google -4.0 is text drift (1.0 -> 0.909; visual 0.681 / 0.683).
+- hackernews +0.7 and stackoverflow -0.1 are drift.
+- youtube's error count went 1 -> 2: an extra unhandled rejection,
+  `TypeError: cannot read property 'mb' of undefined`. In four loads back
+  to back (`yt589/`, two per arm) it did not recur on either arm, and
+  both arms logged the same 33 error lines on every load. It is load
+  timing.
+
+**Census** (`score/c21-589`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 9.3 / 8.0 / 7.3. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 588 | 589 |
+|---|---|---|---|
+| guardian | 160.7 | 134.0 | 133.1 |
+| stackoverflow | 161.9 | 122.9 | 122.9 |
+| youtube | 139.8 | 135.2 | 135.3 |
+| claude | 47.8 | 113.4 | 112.0 |
+| github | 54.2 | 90.2 | 90.1 |
+| rte | 107.8 | 88.2 | 88.2 |
+
+**Unit 589 done** (719da58; gate589 exit 0; A/B and census clean).
