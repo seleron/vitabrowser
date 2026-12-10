@@ -627,6 +627,7 @@ CSS-all-shorthand file:///app0:/testpages/CSS-all-shorthand.html
 CSS-flex-replaced-max file:///app0:/testpages/CSS-flex-replaced-max.html
 CSS-svg-img-maxwidth file:///app0:/testpages/CSS-svg-img-maxwidth.html
 JS-table-api file:///app0:/testpages/JS-table-api.html
+JS-zindex-computed file:///app0:/testpages/JS-zindex-computed.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2458,6 +2459,13 @@ tb587r=$(printf '%s\n' "$tb587seg" | sed -n 's/.*\[js\] \(TABLE587: [0-9]*\/[0-9
 echo "  JS-table-api: ${tb587r:-no result} (TABLE587: 20/20 passed)"
 [ -n "$tb587seg" ] && printf '%s\n' "$tb587seg" | grep -o '\[js\] TABLE587 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$tb587r" = "TABLE587: 20/20 passed" ] || fail "the table DOM"
+# Unit 589: getComputedStyle(el).zIndex is the integer, not libcss's
+# css_fixed (z-index:5 read 5120). Chromium 8/8, 588 3/8.
+zx589seg=$(awk '/ page [0-9]+\/[0-9]+ JS-zindex-computed: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+zx589r=$(printf '%s\n' "$zx589seg" | sed -n 's/.*\[js\] \(ZIDX589: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-zindex-computed: ${zx589r:-no result} (ZIDX589: 8/8 passed)"
+[ -n "$zx589seg" ] && printf '%s\n' "$zx589seg" | grep -o '\[js\] ZIDX589 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$zx589r" = "ZIDX589: 8/8 passed" ] || fail "computed zIndex is an integer"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
