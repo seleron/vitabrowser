@@ -26356,3 +26356,30 @@ rule.
 Chromium 7/7, 592 2/7, 593 7/7. The first version of the page used a
 link coloured blue for the `$=` check, which passed on 592 because links
 are blue by default; it now uses red.
+
+## Scorecard A/B 592 / 593 and census 541 / 592 / 593 (2026-12-10)
+
+**Scorecard** (`score/sc593` with a fresh Chromium reference; `sc592b`
+against the same reference): mean 85.6 -> 85.4.
+
+- claude, whose 44 `i`-flag rules now apply, scores the same on both
+  arms (82.1, visual 0.587). Those rules style icon-only
+  `cds-button`s, which are not in the sign-in shot.
+- google -4.4 is text drift (1.0 -> 0.9; visual 0.686 / 0.688).
+- guardian +0.6, hackernews -0.4, rte +0.2 and stackoverflow +0.3 are
+  drift.
+
+**Census** (`score/c21-593`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.3 / 5.3 / 6.0. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 592 | 593 |
+|---|---|---|---|
+| guardian | 162.8 | 152.2 | 152.4 |
+| stackoverflow | 162.8 | 122.0 | 120.1 |
+| youtube | 139.8 | 134.8 | 134.7 |
+| claude | 47.6 | 112.2 | 112.2 |
+| github | 47.3 | 90.8 | 90.3 |
+| rte | 107.9 | 88.5 | 88.2 |
+
+**Unit 593 done** (b7812f4; gate593 exit 0; A/B and census clean).
