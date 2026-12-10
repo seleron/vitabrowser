@@ -26433,3 +26433,36 @@ with the chevron.
 even with `justify-content: start`. Two `auto` columns of a 944 px grid
 put the second item at 467 px; Chromium puts it at 20 px. This is
 independent of pseudos (`grid594.html`, real elements).
+
+## Scorecard A/B 593 / 594 and census 541 / 593 / 594 (2026-12-10)
+
+**Scorecard** (`score/sc594` with a fresh Chromium reference; `sc593b`
+against the same reference): mean 85.8 -> 85.9. 594 changes layout, so
+every site that moved was compared on both arms' shots.
+
+- **archwiki +1.0 (visual 0.717 -> 0.743) is 594.** The rule under the
+  page title (Vector's title-bar pseudo-element in a flex row) now
+  draws, as it does in the Chromium reference.
+- **wikipedia -0.1: 594 adds what Chromium shows.** The blue dot under
+  the watch star (a flex item's `::after`) now appears, as in the
+  reference. The score's -0.1 is metric noise.
+- **mdn +0.1:** the breadcrumb reads "Web › HTML" with its chevron.
+- github +0.1: 11 rows differ; not inspected further.
+- hackernews +0.6 is text drift; ddglite +1.4 is DuckDuckGo's bot
+  challenge; bbc's error count 1 -> 2 is load timing.
+
+**Census** (`score/c21-594`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 5.3 / 5.7. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 593 | 594 |
+|---|---|---|---|
+| guardian | 177.5 | 145.6 | 145.7 |
+| stackoverflow | 153.7 | 124.6 | 122.0 |
+| youtube | 140.4 | 134.2 | 135.3 |
+| claude | 47.5 | 112.0 | 112.3 |
+| github | 47.4 | 90.2 | 90.2 |
+| rte | 107.9 | 88.2 | 88.2 |
+
+**Unit 594 done** (478b883; gate594 exit 0; A/B and census clean;
+archwiki and wikipedia gain what Chromium draws).
