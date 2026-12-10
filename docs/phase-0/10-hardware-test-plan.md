@@ -26215,3 +26215,36 @@ Checked against Chromium on four doctypes, and all match:
 `<!doctype html>` iframe that reports its own mode by postMessage. It
 makes 4 checks against Chromium's values. Chromium 4/4, 590 3/4, 591
 4/4.
+
+## Scorecard A/B 590 / 591 and census 541 / 590 / 591 (2026-12-10)
+
+**Scorecard** (`score/sc591` with a fresh Chromium reference; `sc590b`
+against the same reference): mean 85.4 -> 85.7. None of the 24 sites is
+in quirks mode, so `compatMode` answers the same string on both arms.
+
+- google +4.4 is text drift (0.905 -> 1.0).
+- hackernews +1.1, guardian +0.3 and stackoverflow +0.3 are drift;
+  ddglite -1.3 is DuckDuckGo's bot challenge.
+- claude's error count went 3 -> 5 (`generateKey is not supported` and
+  a setTimeout `not a function`). Back to back, twice per arm
+  (`cl591/`), both arms logged the same 5 distinct errors every time;
+  the 590 load had missed two.
+
+**Census** (`score/c21-591`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 7.3 / 7.3. Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 590 | 591 |
+|---|---|---|---|
+| guardian | 179.3 | 138.3 | 144.6 |
+| stackoverflow | 153.3 | 121.9 | 123.1 |
+| youtube | 140.2 | 134.7 | 135.1 |
+| claude | 47.0 | 112.5 | 112.1 |
+| github | 47.6 | 90.3 | 90.3 |
+| rte | 107.9 | 88.2 | 88.2 |
+
+guardian's +6.3 is load spread: its per-load peaks are 151.6 / 131.6 /
+131.7 on 590 and 141.8 / 150.2 / 141.8 on 591, ranges that overlap (the
+consent overlay's timing).
+
+**Unit 591 done** (bbf309d; gate591 exit 0; A/B and census clean).
