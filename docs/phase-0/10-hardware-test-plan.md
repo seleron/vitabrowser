@@ -26325,3 +26325,34 @@ stackoverflow's +2.9 is one load on each side. The per-load peaks are
 loads are identical on both arms.
 
 **Unit 592 done** (8d6a214; gate592 exit 0; A/B and census clean).
+
+## Unit 593 (2026-12-10, b7812f4): CSS -- the attribute selector's `i` flag
+
+**Why.** Found at 592, where the UA sheet's `[dir=rtl i]` rule vanished.
+libcss did not parse Selectors 4's case flag (`[attr=value i]`).
+`parseAttrib` expected `]` right after the value, so the selector was
+invalid and its whole rule was dropped, in author sheets as well as the
+UA sheet. A Chromium census of `document.styleSheets` on 8 scorecard
+sites found the flag on one of them, claude: 44 rules in its design
+system, such as `cds-button[disabledreason][icononly]:not([icononly="false"
+i])`. Until now none of those 44 rules applied.
+
+**Change** (`593-libcss-attribute-case-flag.patch`, one hunk in
+`src/parse/language.c`): an IDENT `i` or `I` before `]` is accepted,
+with or without whitespace around it. NetSurf's attribute-value matching
+(`content/handlers/css/select.c`, all six operators) is already
+case-insensitive, which is what `i` asks for, so matching needs no
+change. That matching is looser than the spec for plain selectors, but
+it is not new. `s` stays invalid, as in Chromium, which drops such a
+rule.
+
+**Gate page** `CSS-attr-case-flag` has 7 checks:
+
+- `=`, `$=`, `^=` and `~=` with `i`;
+- spaces around an upper-case `I`;
+- an `s` rule that stays dropped;
+- a rule after the others still applies.
+
+Chromium 7/7, 592 2/7, 593 7/7. The first version of the page used a
+link coloured blue for the `$=` check, which passed on 592 because links
+are blue by default; it now uses red.
