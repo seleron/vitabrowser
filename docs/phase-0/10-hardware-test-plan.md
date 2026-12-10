@@ -25954,3 +25954,13 @@ Chromium 20/20, 586 0/20, 587 20/20.
 **Still open:** the collections are not live, so a reference kept across
 DOM changes goes stale. Setters for tHead / tFoot / caption are not
 implemented.
+
+## Scorecard A/B 586 / 587 and census 541 / 586 / 587 (2026-12-10)
+
+**Scorecard** (`score/sc587` with a fresh Chromium reference; `sc586b`
+against the same reference): mean 85.6 / 85.6. hackernews -0.3, google
++0.1 and stackoverflow +0.1 are drift, and no site's error count
+changed. **Census** (`score/c21-587`): no load crashed, asserted or
+failed to load. BATCHCAUSE totals per load: 9.0 / 7.7 / 7.7.
+
+**Unit 587 done** (8e8c592; gate587 exit 0; A/B and census clean).
