@@ -26518,3 +26518,35 @@ closed after this unit at the owner's request, so the scorecard A/B
 do if the loop resumes; arms are `~/vitabrowser-work/arms/594` and
 `arms/595`. 595 changes the initial justify-content value that every
 flex and grid container computes, so that A/B is worth running.
+
+## Loop close (2026-12-09 09:39Z -> 2026-12-10, owner request)
+
+Single-agent loop with solo fallback (auto-continuity). **23 units
+landed: 573-595**, every one gated before commit, every one pushed
+(68 commits total). Scorecard A/B climbed **84.9 (572) -> 85.9 (594)**;
+censuses c21-572 through c21-594 all clean (no crashes, no load
+failures). The solo fallback never fired -- Claude ran every unit.
+
+At close:
+
+- HEAD 7c6de31, tree clean, 0 unpushed.
+- Restage baseline: `applied: 673  failed: 2` (the two known warts),
+  "Only in" lines artifacts only.
+- **595 (04ffd30) has no A/B and no census** -- it changes the initial
+  justify-content value every flex and grid container computes, so the
+  594/595 A/B and census c21-595 are the first things to run on resume;
+  arms are `~/vitabrowser-work/arms/594` and `arms/595`.
+
+Open items carried forward (order = resume value):
+
+1. 594/595 scorecard A/B + census c21-595 (do first on resume).
+2. align-content / align-items / align-self keyword gap (`start` and
+   `end` not parsed) + `safe` / `unsafe` for all three (found in 595).
+3. SVG in float/inline-block (shrink-to-fit) -- 579 landed the
+   ratio-only half; the float/inline-block container case is open.
+4. canvas drawImage of SVG.
+5. data: URL length cap.
+6. claude/github RAM +60MiB vs 541 (569 working module fetches).
+7. style-sharing case-insensitive class compare.
+8. 1 MiB process-wide cap on the var memo.
+9. exact-alpha (572) device cost unmeasured.
