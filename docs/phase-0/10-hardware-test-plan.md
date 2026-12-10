@@ -26248,3 +26248,45 @@ guardian's +6.3 is load spread: its per-load peaks are 151.6 / 131.6 /
 consent overlay's timing).
 
 **Unit 591 done** (bbf309d; gate591 exit 0; A/B and census clean).
+
+## Unit 592 (2026-12-10, 8d6a214): CSS + JS -- the dir attribute, computed direction, textAlign
+
+**Why.** This was on the open list as "direction not inherited, dir
+attribute unmapped". The probe page (`dir592.html`, the same page in
+Chromium) narrowed it down:
+
+- **CSS `direction: rtl` already worked**: the text right-aligned and the
+  child inherited it.
+- **The `dir="rtl"` attribute did nothing**, so its text stayed
+  left-aligned. This affects Arabic and Hebrew pages and rtl widgets.
+- **getComputedStyle reported direction wrongly**: it read the inline
+  style only, so it answered "ltr" for every element.
+- **textAlign's initial value read "left"**. Chromium answers "start",
+  and "left" is wrong in an rtl block.
+
+**Change** (`592-netsurf-dir-attribute.patch`):
+
+1. `resources/default.css` gets HTML's UA-sheet mapping of `dir`, as
+   `[dir=rtl] / [dir=RTL] / [dir=Rtl] { direction: rtl }` with ltr
+   likewise. libcss does not parse the attribute selector's `i` flag:
+   `[dir=rtl i]` dropped the whole rule, so the common spellings are
+   listed instead.
+2. `qjs_get_computed_style` answers `direction` from the cascade.
+   textAlign's initial value now reads "start", and the align
+   attribute's values read `-webkit-left` / `-center` / `-right`, as in
+   Chromium.
+
+**Gate page** `CSS-dir-attribute` has 10 checks: the computed direction
+for `dir=rtl`, its child, `dir=RTL`, `dir=ltr` nested in rtl and CSS
+rtl; the default direction; textAlign's initial value; and which side of
+its box each span's text sits on. Chromium 10/10, 591 4/10, 592 10/10.
+
+**Found, and next.** libcss drops any rule that uses an attribute
+selector's case flag (`[attr=value i]` or `[attr=value s]`), for author
+sheets too. Modern CSS uses the flag, for example `[type=a i]` in
+normalize-style lists and `[href$=".pdf" i]`. It is the candidate for
+593.
+
+**Still open.** `dir=auto` (direction from the first strong character)
+and `unicode-bidi: isolate` are not mapped. Inline content is not
+reordered within an rtl line; NetSurf has no bidi algorithm.
