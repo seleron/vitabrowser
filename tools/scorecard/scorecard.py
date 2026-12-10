@@ -214,6 +214,27 @@ def sim_has_ready(sim):
     return _HAS_READY[sim]
 
 
+def retain_latest(out_root, keep=10):
+    """Drop old run dirs in out_root, keeping the last `keep` units.
+
+    Run dirs are named by unit: c21-NNN (census) or NNN (A/B arms).
+    Anything else (arms, bin, ...) is untouched. A no-op while there are
+    at most `keep` units, so a fresh score root loses nothing."""
+    units = {}
+    for entry in os.listdir(out_root):
+        p = os.path.join(out_root, entry)
+        if not os.path.isdir(p):
+            continue
+        m = re.fullmatch(r"(?:c\d+-)?(\d+)", entry)
+        if m:
+            units[entry] = int(m.group(1))
+    if len(units) <= keep:
+        return
+    cutoff = max(units.values()) - (keep - 1)
+    for entry in sorted(e for e, u in units.items() if u < cutoff):
+        shutil.rmtree(os.path.join(out_root, entry), ignore_errors=True)
+
+
 def run_sim(outdir, name, url, slot, settle, timeout, sim=None,
             env_extra=None):
     """Load one site in the simulator (sim: the nsvita-sim binary, default
@@ -303,6 +324,10 @@ def run_sim(outdir, name, url, slot, settle, timeout, sim=None,
     res["error_samples"] = sorted(errs)[:5]
     shot = os.path.join(d, "shots", "first.png")
     res["shot"] = shot if os.path.isfile(shot) else None
+    # app0: is the sim's input payload (res/fonts + testpages, ~19M per
+    # site), not evidence: drop it after the run so a dump carries only
+    # what the run produced (shots, logs, state, data).
+    shutil.rmtree(os.path.join(d, "app0:"), ignore_errors=True)
     return res
 
 
@@ -525,6 +550,8 @@ def main():
     with open(os.path.join(a.out, "scores.json"), "w") as f:
         json.dump(slim, f, indent=1)
     print("\n".join(lines[-(len(tiers) + 3):]))
+    # retention: the score root keeps the last 10 units' run dirs only
+    retain_latest(os.path.dirname(a.out))
 
 
 if __name__ == "__main__":

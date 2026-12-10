@@ -26550,3 +26550,21 @@ Open items carried forward (order = resume value):
 7. style-sharing case-insensitive class compare.
 8. 1 MiB process-wide cap on the var memo.
 9. exact-alpha (572) device cost unmeasured.
+
+**Unit 596 (harness, no sim change): score dumps carry evidence only,
+score root keeps the last 10 units.**
+
+1. `run_sim` (tools/scorecard/scorecard.py) drops the `app0:` payload
+   after each run. It is the sim's input (res/fonts + testpages, ~19M
+   per site), byte-identical across every arm and run (verified by
+   md5), not evidence. A dump level drops from ~430M to ~35M
+   (shots, out.log, state, page data).
+2. `retain_latest(out_root, keep=10)` (scorecard.py): after each
+   scorecard or census run, the score root keeps only the last 10
+   units' run dirs (c21-NNN and NNN namings); everything else
+   (arms, bin, reports) is untouched. Called from both mains. A no-op
+   while there are at most 10 units.
+
+Together: a landed unit's footprint falls from ~6.5G to ~0.3G and the
+score root can no longer grow unbounded (retention runs on every
+scorecard/census, so old dirs are pruned as new ones land).

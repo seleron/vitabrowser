@@ -233,6 +233,8 @@ def main():
             print("L%d %-6s %-14s %-8s batch %d" % (n, arm, name, r["state"],
                                                    c["batch"]), flush=True)
     report(a.out, arms, names, a.loads)
+    # retention: the score root keeps the last 10 units' run dirs only
+    scorecard.retain_latest(os.path.dirname(a.out))
     return 0
 
 
