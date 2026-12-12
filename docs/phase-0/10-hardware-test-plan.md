@@ -26773,3 +26773,48 @@ load crashed, asserted or failed to load. BATCHCAUSE totals per load:
 
 **Unit 599 done** (8496ed6; gate599 exit 0; A/B and census clean).
 **Unit 600 done** (492116e; gate600 exit 0; A/B and census clean).
+
+## Unit 601 (2026-12-12, fcfdb7b): CSS -- grid-template-rows from a sheet without grid-template-columns
+
+**Why.** Found at 600 (`sg600.html`). A grid with a fixed 20 px row in a
+100 px grid and `align-content: end` put an empty item at y 100, 0 px
+tall. Chromium puts it at y 80, 20 px tall. With `align-content: normal`
+the fixed row stretched to 100.
+
+The layout code was right. Narrowing it down (`gv601`, `gw601`, `gx601`,
+`gy601`): the same grid was **correct when its stylesheet also had an
+unused `grid-template-columns` rule**, and correct when every grid
+property was inline. Wrong was the case of rows from a stylesheet with no
+`grid-template-columns` in it.
+
+The cause is `css_rewrite.c`, which converts `grid-template-columns` and
+`grid-template-rows` to the engine's `-macsurf-grid` /
+`-macsurf-grid-rows` forms before libcss parses a sheet. The rows pass
+(fixes150) ran only inside `if (the columns pass changed something)`. In
+a sheet without `grid-template-columns` the rows stayed raw, and with no
+parser for them they were dropped:
+
+- a 20 px row stretched to the grid's height;
+- `align-content: end` put an empty item at the bottom edge, 0 px tall;
+- a `50px 30px` list collapsed to content height.
+
+Inline styles take another path, which is why every earlier grid probe
+(all inline) missed it.
+
+**Change** (`601-netsurf-grid-rows-without-columns.patch`,
+css_rewrite.c). The rows pass now runs on every sheet, after the columns
+pass, as a `macsurf__rw_same` copy-on-write pass. Its run copies the
+sheet only on a write, so a new buffer means something changed.
+`cssh_css.c` has the same guard but is not built, so it is left alone.
+
+**Gate page** `CSS-grid-rows-sheet` has 8 checks. Its `<style>` has no
+`grid-template-columns`; the page comment says so and why. The checks:
+
+- a sheet row with `align-content` end, normal, center and space-between;
+- a two-track list and `repeat(2, 25px)`;
+- an auto-height grid taking its sheet row;
+- an inline control.
+
+Chromium 8/8, 600 1/8, 601 8/8.
+
+**Gate:** gate601 exit 0 (full suite green; GST599 12/12, GRS601 8/8).
