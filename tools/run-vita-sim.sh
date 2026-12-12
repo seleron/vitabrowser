@@ -637,6 +637,7 @@ CSS-justify-content-keywords file:///app0:/testpages/CSS-justify-content-keyword
 CSS-align-keywords file:///app0:/testpages/CSS-align-keywords.html
 CSS-grid-stretch file:///app0:/testpages/CSS-grid-stretch.html
 CSS-align-overflow-position file:///app0:/testpages/CSS-align-overflow-position.html
+CSS-grid-rows-sheet file:///app0:/testpages/CSS-grid-rows-sheet.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2553,6 +2554,14 @@ ov600r=$(printf '%s\n' "$ov600seg" | sed -n 's/.*\[js\] \(OVP600: [0-9]*\/[0-9]*
 echo "  CSS-align-overflow-position: ${ov600r:-no result} (OVP600: 12/12 passed)"
 [ -n "$ov600seg" ] && printf '%s\n' "$ov600seg" | grep -o '\[js\] OVP600 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ov600r" = "OVP600: 12/12 passed" ] || fail "safe / unsafe overflow-position keywords"
+# Unit 601: grid-template-rows from a sheet without grid-template-columns
+# is converted (the rows rewrite ran only after a columns change).
+# Chromium 8/8, 600 1/8.
+rs601seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-rows-sheet: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+rs601r=$(printf '%s\n' "$rs601seg" | sed -n 's/.*\[js\] \(GRS601: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-rows-sheet: ${rs601r:-no result} (GRS601: 8/8 passed)"
+[ -n "$rs601seg" ] && printf '%s\n' "$rs601seg" | grep -o '\[js\] GRS601 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$rs601r" = "GRS601: 8/8 passed" ] || fail "grid-template-rows from a sheet without columns"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
