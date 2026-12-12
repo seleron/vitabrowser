@@ -26567,4 +26567,39 @@ score root keeps the last 10 units.**
 
 Together: a landed unit's footprint falls from ~6.5G to ~0.3G and the
 score root can no longer grow unbounded (retention runs on every
-scorecard/census, so old dirs are pruned as new ones land).
+scorecard/census, so old dirs are pruned as new units land).
+
+## 594/595 same-ref A/B + census c21-595 (loop resume, 2026-12-12)
+
+595 (04ffd30) changed the initial `justify-content` value every flex and
+grid container computes, so it closed with the A/B and census still owed.
+
+**First A/B attempt was invalid (stale reference).** sc595 scored 595
+against the sc594 reference captured Dec 10: all-mean 75.3 vs 85.9. The
+delta was content drift, not a regression: the 9 static sites were
+delta-exact +0.0, and the drops sat entirely in rotating news/forum
+homepages (hackernews -35.5, bbc -32.5, google -27.5, rte -26.4, cnnlite
+-22.8, stackoverflow -21.9, guardian -17.5, wpblog -12.2) -- two days of
+new front pages against a two-day-old screenshot reference.
+
+**Unit 597 (1d5d821, harness):** `scorecard.py --sim` scores any arm's
+binary against the shared reference without swapping the staged build.
+The A/B was re-run the 571 way: one fresh Chrome reference, both arms
+scored against it.
+
+**Result (fresh same-ref A/B, 2026-12-12):** sc595f (595 staged sim,
+fresh ref) vs sc594f (arms/594 binary via `--sim`, `--reuse-ref`
+sc595f/ref). All-mean **84.8 = 84.8**; 18 of 21 sites score-identical,
+guardian +0.2, stackoverflow +0.5, hackernews +1.1 (forum tier 85.8 ->
+86.5); oldreddit and ddglite blocked on both sides, as always. No site
+drops beyond run-to-run noise. **Verdict: 595 is neutral-to-slightly-
+positive; no regression.**
+
+**Census c21-595 (arms 594 vs 595):** no crashes, no asserts, no load
+failures. RAM deltas benign: claude 4.0 -> 2.7 (-1.3), total 9.0 -> 8.0
+MiB mean per load; BATCHCAUSE distribution stable (local 2.7 -> 2.0,
+nonode 2.3 -> 2.0, rest unchanged).
+
+Resume sequence item (1) is done. Next in line: (2) align-content /
+align-items / align-self keyword gap (`start` / `end` not parsed) +
+`safe` / `unsafe` for all three.
