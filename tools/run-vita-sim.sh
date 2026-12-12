@@ -634,6 +634,7 @@ CSS-dir-attribute file:///app0:/testpages/CSS-dir-attribute.html
 CSS-attr-case-flag file:///app0:/testpages/CSS-attr-case-flag.html
 CSS-flex-pseudo file:///app0:/testpages/CSS-flex-pseudo.html
 CSS-justify-content-keywords file:///app0:/testpages/CSS-justify-content-keywords.html
+CSS-align-keywords file:///app0:/testpages/CSS-align-keywords.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2518,6 +2519,22 @@ jc595r=$(printf '%s\n' "$jc595seg" | sed -n 's/.*\[js\] \(JC595: [0-9]*\/[0-9]* 
 echo "  CSS-justify-content-keywords: ${jc595r:-no result} (JC595: 11/11 passed)"
 [ -n "$jc595seg" ] && printf '%s\n' "$jc595seg" | grep -o '\[js\] JC595 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$jc595r" = "JC595: 11/11 passed" ] || fail "justify-content keywords"
+# Unit 598: align-content / align-items / align-self start / end / normal
+# parse. normal maps to the STRETCH computed value (the spec's computed
+# value for these properties in flex and grid). Flex proves the values
+# reach layout (all align-self values consumed); grid align-content end /
+# start discriminates (fixes270). Grid align-items/align-self untestable
+# until the grid track-sizing gap lands (next unit); grid align-content
+# normal/stretch expect 40 (auto tracks stretch, spec-conforming -- same
+# rule as unit 595).
+# Chromium 12/12; 597 with a STALE prefix (598 libcss not compiled in)
+# scored 5/16 on the original 16-check page; v2 with the fresh prefix
+# scored 10/12 (normal/stretch expectations corrected 10 -> 40).
+ak598seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-align-keywords: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ak598r=$(printf '%s\n' "$ak598seg" | sed -n 's/.*\[js\] \(AK598: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-align-keywords: ${ak598r:-no result} (AK598: 12/12 passed)"
+[ -n "$ak598seg" ] && printf '%s\n' "$ak598seg" | grep -o '\[js\] AK598 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$ak598r" = "AK598: 12/12 passed" ] || fail "align-content / align-items / align-self keywords"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
