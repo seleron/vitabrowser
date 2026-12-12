@@ -638,6 +638,7 @@ CSS-align-keywords file:///app0:/testpages/CSS-align-keywords.html
 CSS-grid-stretch file:///app0:/testpages/CSS-grid-stretch.html
 CSS-align-overflow-position file:///app0:/testpages/CSS-align-overflow-position.html
 CSS-grid-rows-sheet file:///app0:/testpages/CSS-grid-rows-sheet.html
+CSS-grid-fr-rows file:///app0:/testpages/CSS-grid-fr-rows.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2562,6 +2563,14 @@ rs601r=$(printf '%s\n' "$rs601seg" | sed -n 's/.*\[js\] \(GRS601: [0-9]*\/[0-9]*
 echo "  CSS-grid-rows-sheet: ${rs601r:-no result} (GRS601: 8/8 passed)"
 [ -n "$rs601seg" ] && printf '%s\n' "$rs601seg" | grep -o '\[js\] GRS601 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$rs601r" = "GRS601: 8/8 passed" ] || fail "grid-template-rows from a sheet without columns"
+# Unit 602: fr row tracks (definite height: share the free height;
+# auto height: largest content per fr), auto row tracks not 1fr.
+# Chromium 8/8, 601 2/8.
+fr602seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-fr-rows: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fr602r=$(printf '%s\n' "$fr602seg" | sed -n 's/.*\[js\] \(FRR602: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-fr-rows: ${fr602r:-no result} (FRR602: 8/8 passed)"
+[ -n "$fr602seg" ] && printf '%s\n' "$fr602seg" | grep -o '\[js\] FRR602 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$fr602r" = "FRR602: 8/8 passed" ] || fail "fr row tracks"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
