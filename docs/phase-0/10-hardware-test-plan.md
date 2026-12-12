@@ -26636,3 +26636,55 @@ unobservable until grid track sizing lands. **Verdict: GATE GREEN,
 12/12, interaction 57/57.** Next: grid row track sizing (unblocks grid
 align-items / align-self), then safe / unsafe for the three align
 properties.
+
+## Unit 599 (2026-12-12, 8496ed6): layout -- grid items stretch to their cell
+
+**Why.** This was open item (1), grid row track sizing, which AK598 left
+open with grid `align-items` / `align-self` "unobservable". A probe
+(`gr599.html`, the same page in Chromium) narrowed it down. Explicit px
+row tracks already worked: track positions matched, and in-cell `end`
+and `center` matched Chromium. What was missing was **stretch**. A grid
+item's `align-self` / the grid's `align-items` stretch, which is the
+default and what `normal` computes to since 598, was treated as start,
+so an auto-height item kept its content height. Cards in a row kept
+different heights, and an empty item in a 60 px row was 0 px tall. AK598
+saw no in-cell free space because every item it measured had a definite
+height or no row to fill.
+
+**Change** (`599-netsurf-grid-item-stretch.patch`, layout_grid.c's
+alignment switch). STRETCH grows an item by its cell's spare height
+(CSS Grid 11.6, Box Alignment 6.1), with these limits:
+
+- only an item whose height is `auto`;
+- not an item with an `auto` vertical margin;
+- not a replaced item: an `<img>`'s `normal` is start in browsers, and
+  libcss cannot tell `normal` from stretch;
+- a px `max-height` caps the stretch, and any other `max-height` leaves
+  the item as it was.
+
+**Gate page** `CSS-grid-stretch` has 12 checks:
+
+- an empty item and a text item stretched to a px row;
+- an auto row taking its tallest item's height;
+- `align-items: normal`;
+- `start` keeps content height;
+- `align-self` end and center;
+- a set height and a `max-height` cap;
+- an image and an auto-margin item are not stretched;
+- `align-items: end`.
+
+Chromium 12/12, 598 7/12, 599 12/12. The page's first draft also checked
+that an `auto` top margin pushes the item down, which Chromium does. The
+grid code has no auto-margin alignment, so that check was out of this
+unit's scope and was cut to "not stretched".
+
+**Still open (grid rows)**, from the same probe:
+
+- `fr` row tracks in a definite-height grid split evenly: `1fr 2fr` in
+  90 px gives 45 / 45 where Chromium gives 30 / 60. `layout_grid.c` maps
+  `fr` rows to content height (fixes150).
+- The `minmax(30px, auto)` row floor is ignored.
+- `grid-auto-rows` is not a libcss property, so it is dropped.
+- Auto margins on grid items do not align them.
+
+**Gate:** gate599 exit 0 (full suite green; AK598 12/12, GST599 12/12).
