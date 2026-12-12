@@ -26688,3 +26688,62 @@ unit's scope and was cut to "not stretched".
 - Auto margins on grid items do not align them.
 
 **Gate:** gate599 exit 0 (full suite green; AK598 12/12, GST599 12/12).
+
+## Unit 600 (2026-12-12, 492116e): CSS -- safe / unsafe before an alignment position
+
+**Why.** Open item (2). CSS Box Alignment 4.4's `<overflow-position>`
+prefix was not parsed: `align-items: safe center` and
+`justify-content: unsafe end`, for example. The generated parsers for
+`align-content`, `align-items`, `align-self` and `justify-content` take a
+single keyword, so the declaration was dropped whole and the earlier
+value stayed. On the probe (`sf600.html`), 599 matched Chromium on 2 of
+9 cases.
+
+**Change** (`600-libcss-align-overflow-position.patch`, language.c).
+`parseProperty` skips a leading `safe` or `unsafe`, in any case, for
+those four properties when a position keyword follows. The position
+keywords are center, start, end, flex-start, flex-end, self-start,
+self-end, left and right. The property's own parser then reads the rest.
+
+Before anything else (`safe stretch`, `safe normal`, `safe
+space-between`, a bare `safe`) the prefix stays in place and the parser
+rejects the declaration, as in Chromium.
+
+The first build changed nothing, because the hook compared against
+`CSS_PROP_*`. The id `parseProperty` passes is `css__property_id`'s
+string id, which is how `property_handlers` is indexed (`ALIGN_CONTENT`
+is `FIRST_PROP`).
+
+The overflow behaviour itself is not modelled: `safe` should fall back to
+start when the item would overflow its container. Both prefixes read as
+the plain position, which is what they mean when nothing overflows.
+
+**Build.** This is a library unit, so `tools/build-patched.sh`
+(SKIP_REGEN=1) rebuilt the prefix from the patch stack before the gate,
+per the 598 pitfall. That also proved the hand-written patch applies to
+a fresh tree.
+
+**Gate page** `CSS-align-overflow-position` has 12 checks, with
+Chromium's values:
+
+- `safe` / `unsafe` with end, center, flex-end and left on flex items
+  and `justify-content`;
+- a grid `align-content: unsafe end`;
+- mixed case;
+- four invalid forms that leave the earlier value in place.
+
+Chromium 12/12, 599 4/12, 600 12/12.
+
+**Found, still open.** Grid `align-content` with a fixed px row is wrong,
+and 598 and 599 behave the same, so it is not new.
+
+- With `grid-template-rows: 20px` in a 100 px grid, `align-content: end`
+  puts an empty auto-height item at y 100 with height 0. Chromium gives
+  y 80 with height 20, the track moved and the item stretched.
+- `align-content: normal` stretches the fixed 20 px row to 100. Only
+  auto tracks should stretch.
+
+The gate's grid check uses an item with an explicit height, where the
+engine is already right (y 80).
+
+**Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 676 failed: 2` (the known warts); gate600 exit 0 (full suite green; GST599 12/12, OVP600 12/12).
