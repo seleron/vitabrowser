@@ -26747,3 +26747,29 @@ The gate's grid check uses an item with an explicit height, where the
 engine is already right (y 80).
 
 **Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 676 failed: 2` (the known warts); gate600 exit 0 (full suite green; GST599 12/12, OVP600 12/12).
+
+## Scorecard A/B 598 / 599 / 600 and census 541 / 598 / 599 / 600 (2026-12-12)
+
+All three arms were scored against one fresh Chromium reference:
+`score/sc600` (600 staged), plus `sc599s` and `sc598s` (arms/599 and
+arms/598 via `scorecard.py --sim`, `--reuse-ref sc600`).
+
+**All-mean:** 598 84.7, 599 84.8, 600 85.2.
+
+- **598 -> 599:** hackernews +1.6 is text drift, and stackoverflow +0.2
+  is drift. bbc's and youtube's error counts 2 -> 1 are load timing.
+  Nothing else moved.
+- **599 -> 600:** google +8.2 is its trending list (text 0.761 -> 1.0).
+  Its visual 0.590 -> 0.525 came from the trending items plus a faint
+  focus rectangle behind the search box, 2 px lower, in the sc600 shot.
+  Back to back, twice per arm (`gg600/`), the search-box rows (y
+  150-225) are identical on all four loads, 599 and 600 alike, so it
+  was load timing. bbc -0.2, hackernews -0.2 and stackoverflow -0.1 are
+  drift.
+
+**Census** (`score/c21-600`, arms 541 / 598 / 599 / 600, 3 loads): no
+load crashed, asserted or failed to load. BATCHCAUSE totals per load:
+7.7 / 7.0 / 7.3 / 7.3.
+
+**Unit 599 done** (8496ed6; gate599 exit 0; A/B and census clean).
+**Unit 600 done** (492116e; gate600 exit 0; A/B and census clean).
