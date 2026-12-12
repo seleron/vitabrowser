@@ -635,6 +635,7 @@ CSS-attr-case-flag file:///app0:/testpages/CSS-attr-case-flag.html
 CSS-flex-pseudo file:///app0:/testpages/CSS-flex-pseudo.html
 CSS-justify-content-keywords file:///app0:/testpages/CSS-justify-content-keywords.html
 CSS-align-keywords file:///app0:/testpages/CSS-align-keywords.html
+CSS-grid-stretch file:///app0:/testpages/CSS-grid-stretch.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2535,6 +2536,14 @@ ak598r=$(printf '%s\n' "$ak598seg" | sed -n 's/.*\[js\] \(AK598: [0-9]*\/[0-9]* 
 echo "  CSS-align-keywords: ${ak598r:-no result} (AK598: 12/12 passed)"
 [ -n "$ak598seg" ] && printf '%s\n' "$ak598seg" | grep -o '\[js\] AK598 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ak598r" = "AK598: 12/12 passed" ] || fail "align-content / align-items / align-self keywords"
+# Unit 599: grid items stretch to their cell (align stretch / normal),
+# and the grid in-cell start / end / center AK598 left out.
+# Chromium 12/12, 598 7/12.
+gs599seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-stretch: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gs599r=$(printf '%s\n' "$gs599seg" | sed -n 's/.*\[js\] \(GST599: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-stretch: ${gs599r:-no result} (GST599: 12/12 passed)"
+[ -n "$gs599seg" ] && printf '%s\n' "$gs599seg" | grep -o '\[js\] GST599 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$gs599r" = "GST599: 12/12 passed" ] || fail "grid items stretch to their cell"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
