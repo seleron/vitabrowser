@@ -26818,3 +26818,26 @@ sheet only on a write, so a new buffer means something changed.
 Chromium 8/8, 600 1/8, 601 8/8.
 
 **Gate:** gate601 exit 0 (full suite green; GST599 12/12, GRS601 8/8).
+
+## Scorecard A/B 600 / 601 (same reference) and census 541 / 600 / 601 (2026-12-12)
+
+**Scorecard:** `score/sc601` (601 staged, fresh Chromium reference) and
+`sc600s` (arms/600 via `--sim`, `--reuse-ref sc601`). All-mean 85.4 /
+85.4. The only move is hackernews +0.6, text drift (0.922 -> 0.934).
+No scorecard site has a rows-only grid stylesheet, so 601 changes
+nothing on them, as expected.
+
+**Census** (`score/c21-601`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.7 / 7.7. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 600 | 601 |
+|---|---|---|---|
+| guardian | 162.7 | 136.3 | 135.7 |
+| stackoverflow | 163.9 | 123.2 | 121.6 |
+| youtube | 139.5 | 135.1 | 134.8 |
+| claude | 47.7 | 113.2 | 113.8 |
+| github | 48.3 | 90.1 | 89.8 |
+| rte | 107.7 | 88.1 | 88.1 |
+
+**Unit 601 done** (fcfdb7b; gate601 exit 0; A/B and census clean).
