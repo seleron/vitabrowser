@@ -443,6 +443,11 @@ def main():
     ap.add_argument("--settle", type=int, default=15000)
     ap.add_argument("--timeout", type=int, default=240)
     ap.add_argument("--baseline", default="")
+    ap.add_argument("--sim", default="",
+                    help="nsvita-sim binary to score (default: the staged "
+                         "applytest build; an arms/NNN binary scores an old "
+                         "unit against the same reference without swapping "
+                         "the staged build)")
     ap.add_argument("--rescore", action="store_true",
                     help="recompute scores of an existing --out run")
     a = ap.parse_args()
@@ -493,7 +498,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
         futs = {} if a.rescore else {
             ex.submit(run_sim, a.out, name, url, i % a.jobs, a.settle,
-                      a.timeout): (tier, name, url)
+                      a.timeout, a.sim or None): (tier, name, url)
             for i, (tier, name, url) in enumerate(sites)}
         for fu in concurrent.futures.as_completed(futs):
             tier, name, url = futs[fu]
