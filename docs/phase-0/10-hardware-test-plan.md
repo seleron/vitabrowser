@@ -26841,3 +26841,59 @@ mean of 3 loads, flat:
 | rte | 107.7 | 88.1 | 88.1 |
 
 **Unit 601 done** (fcfdb7b; gate601 exit 0; A/B and census clean).
+
+## Unit 602 (2026-12-12, c50ae25): layout -- fr row tracks
+
+**Why.** First of the open grid-rows items. `fr` row tracks were
+content-sized: fixes150 kept FR and PERCENT rows as tallest-child
+placeholders. So `1fr 2fr` in a 90 px grid gave 45 / 45 (the auto-row
+share), not 30 / 60.
+
+Tracing `1fr auto` (`fa602.html`) found a second cause. The libcss rows
+parser encoded `auto`, `none`, `min-content` and `max-content` as a
+**1fr placeholder** "so the row count is preserved". That was harmless
+while `fr` rows were content-sized, but it would have made `1fr auto`
+split evenly once they were not.
+
+**Change**, two patches:
+
+1. `602-libcss-grid-rows-auto-track.patch` (p_macsurf_grid_rows.c): those
+   keyword tracks are now `MACSURF_GRID_TRACK_UNIT_AUTO` (4, as the
+   columns parser uses), value 0. They stay content-sized and the row
+   count is kept.
+2. `602-netsurf-grid-fr-rows.patch` (layout_grid.c): each `fr` row's Q8.8
+   factor is kept, and the rows are sized before pass 2 positions them
+   (CSS Grid 12.7.1, "find the size of an fr"):
+   - **Definite grid height:** the free height (the grid's, less the
+     other rows and the gaps) is shared in proportion to the factors. A
+     row whose content is taller than its share keeps its content
+     height and leaves the sharing, which is redone without it.
+   - **Auto height:** the size of 1fr is the largest content / factor
+     (the content itself for a factor below 1), and each row gets its
+     factor times that. `1fr 1fr` rows holding 20 px and 10 px are both
+     20; Chromium agrees, and my first expectation of 30 was wrong.
+
+   The result becomes the row's height, as a px track's, for placement,
+   stretch (599) and `align-content` alike.
+
+**Build.** This is a library unit, so `build-patched.sh` (SKIP_REGEN=1)
+ran before the gate.
+
+**Gate page** `CSS-grid-fr-rows` has 8 checks:
+
+- `1fr 2fr`, three `1fr` rows with a gap, and `50px 1fr`;
+- content taller than its share;
+- an auto-height grid;
+- `1fr auto`;
+- an implicit row after an `fr` track.
+
+Chromium 8/8, 601 2/8, 602 8/8. GST599 and GRS601 still pass.
+
+**Still open (grid rows):**
+
+- the `minmax(30px, auto)` row floor;
+- `grid-auto-rows` (not a libcss property);
+- auto margins on grid items;
+- PERCENT rows are still content-sized.
+
+**Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 679 failed: 2` (the known warts); gate602 exit 0 (full suite green; GST599 12/12, GRS601 8/8, FRR602 8/8).
