@@ -27084,3 +27084,61 @@ mean of 3 loads, flat:
 | rte | 107.7 | 88.1 | 88.1 |
 
 **Unit 604 done** (10dcbc7; gate604 exit 0; A/B and census clean).
+
+## Lever choice after 604: the remaining grid-rows items measured (2026-12-13)
+
+Before building `grid-auto-rows` (a new libcss property, about 20
+references across 14 files), Chromium counted grids and their features
+on 12 scorecard sites: guardian, github, stackoverflow, youtube, bbc,
+wikipedia, rte, mdn, claude, wpblog, wpnews and archwiki.
+
+- **391 grids in all, none with `grid-auto-rows`,** and none with a grid
+  item that has an `auto` vertical margin.
+- Both stay on the open list at low priority. The loop moved on to
+  resume item (3).
+
+## Unit 605 (2026-12-13, 0f1b85d): image -- an SVG image's intrinsic size
+
+**Why.** This was resume item (3), "SVG in float / inline-block
+shrink-to-fit (579 did ratio-only)". On the probe (`sv605.html`, the
+same page in Chromium) the shrink-to-fit itself was fine. The image's
+own size was wrong. An `<img>` SVG's size is the diagram size of a parse
+against a 300 x 150 viewport, and there were two gaps:
+
+1. **A missing width or height came from that viewport.** For a root
+   with only one of them, `width="60" viewBox="0 0 80 40"` was 60 x 150,
+   a tall box in every float, inline-block and table cell holding it.
+   Chromium gives 60 x 30.
+2. **`em` sizes were 0 x 0.** `svgtiny_parse_number` took the `e` of
+   "5em" as an exponent. "m" was then an unknown unit, so the length was
+   0.
+
+The other probe differences are general line-box ones, not SVG ones:
+Chromium's container is 4 px taller around an inline image, and its
+empty float keeps a line height.
+
+**Change** (`605-libsvgtiny-svg-intrinsic-size.patch`):
+
+- **svgtiny.c, `initialise_parse_state`:** when exactly one of the
+  root's width and height attributes is present and the `viewBox` has a
+  positive size, the other side follows the viewBox ratio.
+- **svgtiny_parse.c:** `e` / `E` is an exponent only when a digit
+  (after an optional sign) follows. The em / ex font size is 16, the CSS
+  default browsers use; it was 20, which made `width="5em"` 100 px.
+
+A throwaway `DBG605` arm logged the diagram size per reformat, and that
+found the em cause: libsvgtiny returned 0 x 0 for both em files at the
+300 x 150 parse.
+
+**Gate page** `IMG-svg-intrinsic-size` has 10 checks, with Chromium's
+values:
+
+- a missing height, and a missing width with a comma-separated viewBox;
+- em sizes, and exponents that still parse (`1e2`);
+- both sides given;
+- floats, an inline-block and a table cell around the images;
+- `naturalHeight`.
+
+Chromium 10/10, 604 5/10, 605 10/10.
+
+**Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 684 failed: 2` (the known warts); gate605 exit 0 (full suite green; SVS605 10/10, SHRINK579 5/5, SVGMAX586 5/5).
