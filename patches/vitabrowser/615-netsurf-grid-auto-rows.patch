@@ -1,0 +1,278 @@
+# netsurf: grid-auto-rows -- the rewrite to -macsurf-arows and the implicit rows' sizes (unit 615, with 615-libcss)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 614)
+#
+# Layout. A grid's implicit rows (placed past its template rows) were
+# always content-sized: `grid-auto-rows: 35px` holding empty items gave a
+# 0px grid (Chromium 70), minmax(30px, auto) rows were their items'
+# height, and `20px` + `grid-auto-rows: 40px` gave 20 / 20 (Chromium
+# 20 / 60).
+#
+# css_rewrite.c: the rows pass is now one pass per property --
+# grid-template-rows -> -macsurf-grid-rows, grid-auto-rows ->
+# -macsurf-arows (libcss, 615-libcss) -- both through the same track
+# emitter. The prefixes lost the space after the colon: a minified
+# `grid-template-rows:30px` (23 bytes) had no room for
+# `-macsurf-grid-rows: 30px` (24) and stayed an unknown property, its
+# row dropped.
+#
+# layout_grid.c: the row sizing arrays are per row (MACSURF_GRID_ROWS_MAX)
+# rather than per template track, with the packed-track decode moved to
+# macsurf_grid_row_decode(). Once placement knows the last row used, the
+# implicit rows take the auto-row tracks in turn (CSS Grid 7.6: the list
+# repeats after the last explicit row) and are row tracks from then on:
+# px, minmax(N, auto) floors, fr sharing (auto and definite height) and
+# percentages size them as template rows. Placement (grid-auto-flow:
+# column's wrap) still sees the template count. About 6 KB more stack per
+# grid layout (4 MB main stack).
+#
+# Not here: a grid item that is itself a grid is not re-laid out at the
+# height a stretch gives it, so its auto rows do not grow to fill it
+# (Chromium: two 10px rows stretched into a 50px cell are 25 each).
+#
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -1974,12 +1974,16 @@
+  * macsurf__rewrite_grid_template_columns above. */
+ /* unit 555: copy on write (macsurf__rw_cow): the text, rewritten, is
+  * in *w afterwards (handed a writable *w, in place) */
++/* VitaBrowser unit 615: one pass per property -- grid-template-rows ->
++ * -macsurf-grid-rows, grid-auto-rows -> -macsurf-arows (both pairs the
++ * same length). The prefix has no space after the colon: with one, a
++ * minified `grid-template-rows:30px` (23 bytes) had no room for
++ * `-macsurf-grid-rows: 30px` (24) and was left as an unknown property,
++ * its row dropped. */
+ static bool
+-macsurf__rewrite_grid_template_rows_run(const char *data, char **w,
+-		size_t size)
++macsurf__rewrite_rows_prop_run(const char *data, char **w, size_t size,
++		const char *NEEDLE, size_t NEEDLE_LEN, const char *PREFIX)
+ {
+-	static const char NEEDLE[] = "grid-template-rows";
+-	static const size_t NEEDLE_LEN = 18;
+ 	unsigned char gtab[256];	/* unit 554 */
+ 	const char *out = data;	/* unit 555: read here */
+ 	size_t i;
+@@ -2034,7 +2038,7 @@
+ 		}
+ 
+ 		total_replace = val_end - i;
+-		prefix_len = (size_t)sprintf(buf, "-macsurf-grid-rows: ");
++		prefix_len = (size_t)sprintf(buf, "%s", PREFIX);
+ 		if (prefix_len >= total_replace) {
+ 			i = val_end;
+ 			continue;
+@@ -2071,6 +2075,18 @@
+ 	return true;
+ }
+ 
++static bool
++macsurf__rewrite_grid_template_rows_run(const char *data, char **w,
++		size_t size)
++{
++	if (!macsurf__rewrite_rows_prop_run(data, w, size,
++			"grid-template-rows", 18, "-macsurf-grid-rows:"))
++		return false;
++	/* unit 615: the second pass reads the first's copy, if any */
++	return macsurf__rewrite_rows_prop_run(*w != NULL ? *w : data, w,
++			size, "grid-auto-rows", 14, "-macsurf-arows:");
++}
++
+ char *
+ macsurf__rewrite_grid_template_rows_impl(const char *data, size_t size)
+ {
+@@ -2090,7 +2106,8 @@
+ char *
+ macsurf__rewrite_grid_template_rows(const char *data, size_t size)
+ {
+-	static const char *const keys[] = { "grid-template-rows", NULL };
++	static const char *const keys[] = { "grid-template-rows",
++		"grid-auto-rows", NULL };	/* unit 615 */
+ 	if (!macsurf__has_any_ci(data, size, keys))
+ 		return NULL;
+ 	return macsurf__rewrite_grid_template_rows_impl(data, size);
+@@ -2102,7 +2119,8 @@
+ macsurf__rewrite_grid_template_rows_w(const char *data, size_t size,
+ 		char **w)
+ {
+-	static const char *const keys[] = { "grid-template-rows", NULL };
++	static const char *const keys[] = { "grid-template-rows",
++		"grid-auto-rows", NULL };	/* unit 615 */
+ 	if (macsurf__has_any_ci(data, size, keys))
+ 		(void)macsurf__rewrite_grid_template_rows_run(data, w, size);
+ }
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -464,6 +464,39 @@
+ #define MACSURF_GRID_CHILDREN_MAX 256
+ #define MACSURF_GRID_ROWS_MAX 256
+ 
++/* VitaBrowser unit 615: one packed row track (-macsurf-grid-rows /
++ * -macsurf-arows encoding) into row r's sizing slots; the slots start
++ * zeroed (content-sized). Was inline in the template-rows loop. */
++static void macsurf_grid_row_decode(int32_t pk, int r, int *track_h,
++		int *fr_q88, int *floor_px, bool *fr_floor, int *pct_q88)
++{
++	uint8_t unit = (uint8_t)(((uint32_t)pk >> 28) & 0xF);
++	int32_t value = (int32_t)((uint32_t)pk & 0x0FFFFFFFU);
++
++	if (value & 0x08000000)
++		value |= (int32_t)0xF0000000;
++	if (unit == MACSURF_GRID_TRACK_UNIT_PX) {
++		track_h[r] = value;
++	} else if (unit == MACSURF_GRID_TRACK_UNIT_ROW_AUTO_FLOOR) {
++		/* unit 604: minmax(N, auto) */
++		floor_px[r] = value;
++	} else if (unit == MACSURF_GRID_TRACK_UNIT_ROW_FR_FLOOR &&
++			(value & 0xFFF) > 0) {
++		/* unit 604: minmax(N, Kfr) */
++		fr_q88[r] = value & 0xFFF;
++		floor_px[r] = (value >> 12) & 0x7FFF;
++		fr_floor[r] = true;
++	} else if (unit == MACSURF_GRID_TRACK_UNIT_FR && value > 0) {
++		/* unit 602: sized in pass 2 when the grid's height is
++		 * definite; content height until then */
++		fr_q88[r] = value;
++	} else if (unit == MACSURF_GRID_TRACK_UNIT_PERCENT && value > 0) {
++		/* unit 614: resolved against the grid height in pass 2 */
++		pct_q88[r] = value;
++	}
++	/* anything else (auto, min-/max-content): content-sized */
++}
++
+ struct macsurf_grid_slot {
+ 	int col;
+ 	int row;
+@@ -564,12 +597,16 @@
+ 	/* fixes150 -- row tracks (px-only V1; fr/percent degrade to
+ 	 * tallest-child sizing when no definite container height). */
+ 	const int32_t *raw_row_tracks;
+-	int row_track_h[MACSURF_GRID_TRACK_MAX];
+-	int row_fr_q88[MACSURF_GRID_TRACK_MAX];	/* unit 602 */
+-	int row_floor[MACSURF_GRID_TRACK_MAX];	/* unit 604 */
+-	int row_pct_q88[MACSURF_GRID_TRACK_MAX];	/* unit 614 */
++	/* unit 615: the row arrays are per ROW (MACSURF_GRID_ROWS_MAX),
++	 * not per template track: grid-auto-rows sizes the implicit rows
++	 * too */
++	const int32_t *raw_auto_rows;
++	int row_track_h[MACSURF_GRID_ROWS_MAX];
++	int row_fr_q88[MACSURF_GRID_ROWS_MAX];	/* unit 602 */
++	int row_floor[MACSURF_GRID_ROWS_MAX];	/* unit 604 */
++	int row_pct_q88[MACSURF_GRID_ROWS_MAX];	/* unit 614 */
+ 	int pct_auto_h = 0;	/* unit 614 */
+-	bool row_fr_floor[MACSURF_GRID_TRACK_MAX];	/* unit 604 */
++	bool row_fr_floor[MACSURF_GRID_ROWS_MAX];	/* unit 604 */
+ 	int fr_avail = 0;	/* unit 602 */
+ 	int n_row_tracks = 0;
+ 	bool has_row_tracks = false;
+@@ -601,6 +638,8 @@
+ 		track_base[i] = 0;
+ 		track_x[i] = 0;
+ 		auto_track[i] = 0;
++	}
++	for (i = 0; i < MACSURF_GRID_ROWS_MAX; i++) {	/* unit 615 */
+ 		row_track_h[i] = 0;
+ 		row_fr_q88[i] = 0;	/* unit 602 */
+ 		row_floor[i] = 0;	/* unit 604 */
+@@ -1219,50 +1258,11 @@
+ 	if (raw_row_tracks != NULL && raw_row_tracks[0] != 0) {
+ 		for (i = 0; i < MACSURF_CSS_GRID_TRACK_MAX; i++) {
+ 			int32_t pk = raw_row_tracks[i];
+-			uint8_t unit;
+-			int32_t value;
+ 			if (pk == 0) break;
+-			unit = (uint8_t)(((uint32_t)pk >> 28) & 0xF);
+-			value = (int32_t)((uint32_t)pk & 0x0FFFFFFFU);
+-			if (value & 0x08000000) {
+-				value |= (int32_t)0xF0000000;
+-			}
+ 			n_row_tracks++;
+-			if (unit == MACSURF_GRID_TRACK_UNIT_PX) {
+-				row_track_h[i] = value;
+-			} else if (unit ==
+-					MACSURF_GRID_TRACK_UNIT_ROW_AUTO_FLOOR) {
+-				/* unit 604: minmax(N, auto) */
+-				row_track_h[i] = 0;
+-				row_floor[i] = value;
+-			} else if (unit ==
+-					MACSURF_GRID_TRACK_UNIT_ROW_FR_FLOOR &&
+-					(value & 0xFFF) > 0) {
+-				/* unit 604: minmax(N, Kfr) */
+-				row_track_h[i] = 0;
+-				row_fr_q88[i] = value & 0xFFF;
+-				row_floor[i] = (value >> 12) & 0x7FFF;
+-				row_fr_floor[i] = true;
+-			} else if (unit == MACSURF_GRID_TRACK_UNIT_FR &&
+-					value > 0) {
+-				/* unit 602: sized in pass 2 when the grid's
+-				 * height is definite; content height until
+-				 * then (row_track_h 0) */
+-				row_track_h[i] = 0;
+-				row_fr_q88[i] = value;
+-			} else if (unit == MACSURF_GRID_TRACK_UNIT_PERCENT &&
+-					value > 0) {
+-				/* unit 614: resolved against a definite
+-				 * grid height in pass 2; an auto row (its
+-				 * content) when the height is indefinite */
+-				row_track_h[i] = 0;
+-				row_pct_q88[i] = value;
+-			} else {
+-				/* FR / PERCENT placeholder: 0 means "use
+-				 * tallest-child for this row" in the walker
+-				 * below. */
+-				row_track_h[i] = 0;
+-			}
++			macsurf_grid_row_decode(pk, i, row_track_h,
++					row_fr_q88, row_floor, row_fr_floor,
++					row_pct_q88);
+ 		}
+ 		has_row_tracks = (n_row_tracks > 0);
+ 	}
+@@ -1769,6 +1769,33 @@
+ 			child = child->next;
+ 		}
+ 
++		/* VitaBrowser unit 615: grid-auto-rows. The implicit rows
++		 * -- placed past the template's -- were always content-sized
++		 * (`grid-auto-rows: 35px` holding empty items: 0 tall). They
++		 * take the auto-row tracks in turn (CSS Grid 7.6: the list
++		 * repeats, starting after the last explicit row) and are
++		 * row tracks from here on, sized by every pass below as a
++		 * template row is. */
++		raw_auto_rows = css_computed_macsurf_auto_row_tracks(
++				grid->style);
++		if (raw_auto_rows != NULL && raw_auto_rows[0] != 0 &&
++				max_row_used >= n_row_tracks) {
++			int n_auto = 0, rr, last = max_row_used;
++			while (n_auto < MACSURF_CSS_GRID_TRACK_MAX &&
++					raw_auto_rows[n_auto] != 0)
++				n_auto++;
++			if (last >= MACSURF_GRID_ROWS_MAX)
++				last = MACSURF_GRID_ROWS_MAX - 1;
++			for (rr = n_row_tracks; rr <= last; rr++)
++				macsurf_grid_row_decode(raw_auto_rows[
++						(rr - n_row_tracks) % n_auto],
++						rr, row_track_h, row_fr_q88,
++						row_floor, row_fr_floor,
++						row_pct_q88);
++			n_row_tracks = last + 1;
++			has_row_tracks = true;
++		}
++
+ 		/* --- Pass 2: compute row_y per row. fixes150 row tracks
+ 		 * give explicit px heights when present; otherwise use the
+ 		 * tallest-child height we tracked above. */
+@@ -1872,11 +1899,11 @@
+ 		if (has_row_tracks && fr_avail > 0 && max_row_used >= 0) {
+ 			int n_rows = max_row_used + 1, rr, pass;
+ 			int nfr = 0, other = 0;
+-			bool inflex[MACSURF_GRID_TRACK_MAX];
++			bool inflex[MACSURF_GRID_ROWS_MAX];	/* unit 615 */
+ 
+ 			if (n_rows > MACSURF_GRID_ROWS_MAX)
+ 				n_rows = MACSURF_GRID_ROWS_MAX;
+-			for (rr = 0; rr < MACSURF_GRID_TRACK_MAX; rr++)
++			for (rr = 0; rr < MACSURF_GRID_ROWS_MAX; rr++)
+ 				inflex[rr] = false;
+ 			for (rr = 0; rr < n_rows; rr++) {
+ 				if (rr < n_row_tracks && row_fr_q88[rr] > 0)

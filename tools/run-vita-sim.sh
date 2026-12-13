@@ -647,6 +647,7 @@ CSS-box-shadow-blur file:///app0:/testpages/CSS-box-shadow-blur.html
 CSS-flex-min-height file:///app0:/testpages/CSS-flex-min-height.html
 JS-data-url-cap file:///app0:/testpages/JS-data-url-cap.html
 CSS-grid-row-sizing file:///app0:/testpages/CSS-grid-row-sizing.html
+CSS-grid-auto-rows file:///app0:/testpages/CSS-grid-auto-rows.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2653,6 +2654,14 @@ grz614r=$(printf '%s\n' "$grz614seg" | sed -n 's/.*\[js\] \(GRZ614: [0-9]*\/[0-9
 echo "  CSS-grid-row-sizing: ${grz614r:-no result} (GRZ614: 12/12 passed)"
 [ -n "$grz614seg" ] && printf '%s\n' "$grz614seg" | grep -o '\[js\] GRZ614 FAIL.*' | sed 's/^/  /'
 [ "$grz614r" = "GRZ614: 12/12 passed" ] || fail "grid row track sizing"
+# Unit 615: grid-auto-rows (implicit rows: px, minmax(N, auto), a cycle,
+# fr, %), a nested grid not on its ancestor's rows, and minified
+# grid-template-rows / grid-auto-rows. Chromium's values; 614 passes 2/12.
+gar615seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-auto-rows: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gar615r=$(printf '%s\n' "$gar615seg" | sed -n 's/.*\[js\] \(GAR615: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-auto-rows: ${gar615r:-no result} (GAR615: 12/12 passed)"
+[ -n "$gar615seg" ] && printf '%s\n' "$gar615seg" | grep -o '\[js\] GAR615 FAIL.*' | sed 's/^/  /'
+[ "$gar615r" = "GAR615: 12/12 passed" ] || fail "grid-auto-rows"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
