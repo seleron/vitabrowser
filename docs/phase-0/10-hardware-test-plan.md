@@ -28221,3 +28221,74 @@ at all ten.
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 698, failed
 2); gate619 exit 0 (full suite green; the transform pages and
 CSS-transform-scale-zero pass).
+
+## Scorecard A/B 617 / 618 (same reference) and census 541 / 618 (2026-12-13)
+
+**Scorecard:** `score/sc618` (618 staged, fresh Chromium reference) and
+`sc617s` (arm 617 via `--sim`, `--reuse-ref sc618`). All-mean 85.5 ->
+85.5.
+
+618 reaches every fixed-width row flex item narrower than its content,
+so each site that moved was checked shot against shot:
+
+- **cnnlite -1.5 (visual 0.734 -> 0.698) is live content.** The story
+  order changed between the loads ("Jacky Liang..." first on 617's,
+  eighth on 618's); the layout is identical.
+- **guardian -0.7 (visual 0.542 -> 0.525) is the load, not 618.** The
+  consent dialog sat 8 px further left (x 180 against 188; Chromium 188)
+  in 618's shot, which also had a page scrollbar at x 944-960. A
+  scrollbar narrows the viewport by 16 px, which moves a centred dialog
+  exactly 8 px. Interleaved runs (`gu618-*`, two rounds of 617 then 618,
+  `--only guardian` on the sc618 reference) gave 617 0.525 / 0.525 and
+  618 0.542 / 0.542, the other way round. In the 619 A/B below, 618
+  scored 0.525 and 619 0.542. Which build lands at 188 changes from
+  session to session.
+- hackernews +1.5 and stackoverflow +0.8 are text drift, ddglite -1.3
+  is the bot challenge, and bbc's error count is its usual one.
+
+**Census** (`score/c21-618`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 6.7 / 6.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 618 |
+|---|---|---|
+| guardian | 171.3 | 142.9 |
+| stackoverflow | 160.8 | 121.8 |
+| youtube | 140.3 | 134.7 |
+| claude | 46.8 | 113.2 |
+| github | 48.0 | 90.6 |
+| rte | 108.0 | 88.1 |
+| mdn | 27.6 | 29.0 |
+
+**Unit 618 done** (d24ab31; gate618 exit 0; A/B and census clean).
+
+## Scorecard A/B 618 / 619 (same reference) and census 541 / 619 (2026-12-13)
+
+**Scorecard:** `score/sc619` (arm 619 via `--sim`, fresh Chromium
+reference; the staged tree was already on 620's work) and `sc618s` (arm
+618, `--reuse-ref sc619`). All-mean 85.4 -> 85.3.
+
+- **google -5.1 is text only** (1.0 -> 0.886; visual flat at 0.516),
+  the trending list again.
+- guardian +0.7 is the scrollbar load effect above. hackernews +2.2 and
+  stackoverflow +0.3 are text drift; ddglite +1.3 is the bot challenge.
+
+rte's nav bars are 2 px lines, which the visual metric does not
+register (85.8 on both; see unit 619).
+
+**Census** (`score/c21-619`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 619 |
+|---|---|---|
+| guardian | 182.0 | 148.0 |
+| stackoverflow | 152.8 | 123.0 |
+| youtube | 139.9 | 134.7 |
+| claude | 47.6 | 111.8 |
+| github | 48.0 | 90.5 |
+| rte | 107.7 | 88.0 |
+| mdn | 27.6 | 29.0 |
+
+**Unit 619 done** (98a64e2; build-patched applied 698 failed 2; gate619
+exit 0; A/B and census clean).
