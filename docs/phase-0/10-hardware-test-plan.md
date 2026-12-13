@@ -27680,3 +27680,45 @@ after, all of 63/64/65/66/67/129/130 read `rgb(0, 128, 0)`.
 
 **Unit 613 done** (613-libparserutils-filter-drain-read-codec.patch;
 gate613 exit 0). Census next, then lever 614 per the owner queue.
+
+## Scorecard A/B 612 / 613 (same reference) and census 541 / 613 (2026-12-13)
+
+**Scorecard:** `score/sc613` (613 staged, fresh Chromium reference) and
+`sc612s` (arm 612 via `--sim`, `--reuse-ref sc613`). All-mean 85.4 ->
+85.4.
+
+- **Flat, as expected.** 613's fix only drops the final byte of streams
+  whose length is 1 (mod 64); real sites' streams land at arbitrary
+  lengths, so no site is measurably affected. Every per-site delta is
+  within 1.3 and all on live-drift sites: cnnlite -1.0 (visual 0.684 ->
+  0.650, live news page drifted between the two loads), ddglite -1.3
+  (DuckDuckGo bot challenge, the usual swing), hackernews +0.7 (text
+  0.947 -> 0.960, drift). The other 18 sites are identical to 0.1.
+
+**Census** (`score/c21-613`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load (mean of 3): 8.0 / 7.0, delta -1.0 is
+inside the run-to-run noise (the doc's 2-7 swing); oldreddit -1.3 is a
+blocked-site swing and guardian +0.3 is load-order drift (per-load
+peaks 151.1 / 174.1 / 164.6 on 541 vs 151.5 / 144.8 / 152.8 on 613, the
+same pattern as 611's and 612's censuses). Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 613 |
+|---|---|---|
+| guardian | 163.3 | 149.7 |
+| stackoverflow | 162.9 | 124.6 |
+| youtube | 139.3 | 134.8 |
+| claude | 47.6 | 123.1 |
+| github | 48.1 | 90.6 |
+| rte | 107.7 | 88.1 |
+
+613's arm matches 612's census arm site for site (112.3 / 90.9 / 120.6
+/ 88.1 for claude / github / stackoverflow / rte; youtube 134.2) and the
+541 baseline is unchanged from 611's and 612's censuses (47.6 / 48.0 /
+161.9 / 107.7). claude's 613 load 1 (143.6) is the usual first-load
+outlier of the newer arm; loads 2-3 sit at 112.8-113.0. 613 moves no
+heap.
+
+**Census 613 done** (A/B and census flat -- no 613-specific movement).
+Lever 614 next per the owner queue: pick from the lowest scorecard
+visual scores (grid row track sizing is first in the doc-10 tail order).
