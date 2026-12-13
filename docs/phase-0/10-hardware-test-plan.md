@@ -27429,3 +27429,69 @@ exceed it, the effect is the pre-562 parse cost on that page's remaining
 consumers, not a wrong style.
 
 **Unit 610 done** (doc-only: item (8) measured and closed).
+
+## Unit 611 (2026-12-13, 96abee8): rendering -- a blurred box-shadow: falloff, offset, rounded corners
+
+**Why.** The resume list is done (1-5 fixed, 6-8 measured and closed, 9
+needs hardware), so this lever came from the lowest scorecard visuals.
+youtube is 0.466 with text 1.0. Its "Try searching" card is `radius 12px;
+box-shadow: rgba(0,0,0,.2) 0 4px 16px; overflow: hidden`. Chromium draws
+a soft, rounded, offset shadow; the sim drew a grey square frame.
+
+`html_redraw_box_shadows` (patch 97) drew every blurred shadow as one
+flat ring at alpha x 2 / (2 + blur), with the blur widening it by half.
+That gave no falloff, an offset barely visible, and square corners around
+a rounded box. A probe (`bs611.html`) confirmed that radius alone and a
+hard-edged shadow were fine.
+
+**First attempt, rejected for cost:** the blur as nested rounded rings,
+one path per band. It looked right, but every band is a path the plotter
+splits into many draws. On a stress page of 100 shadowed cards the
+calls a frame went 1,386 -> 13,599 with up to 8 bands and 5,554 with 2,
+and host CPU 4 -> 12-14 ms a frame.
+
+**Change** (`611-netsurf-box-shadow-blur.patch`). The shadow is
+nine-sliced:
+
+- **Which shadows:** an outer blurred shadow on a box whose own opaque
+  background (border-box clip) covers what is painted under it.
+- **The shape:** the shadow rect S (the border box plus the offset,
+  grown by the spread), blurred with sigma = blur / 2.
+- **The slices:** four corner bitmaps of size cs = blur + max(radius,
+  blur), four 1-px edge strips stretched between them, and a solid core
+  rectangle. Each corner pixel is the rounded-rect signed distance
+  through a Gaussian edge, using a logistic approximation of the normal
+  CDF (newlib has no `erfc`).
+- **Caching:** the bitmaps are made once per (radius, blur, colour) in an
+  8-entry cache. Group and element opacity go through `BITMAPF_OPACITY`,
+  whose byte uses 0 for "opaque, no group".
+- **Cost:** 9 plot calls a shadow. The 100-card page goes 1,386 -> 1,786
+  calls a frame (+5 a shadow over the flat ring), and the sim's software
+  scaler doubles host CPU, 4 -> 8 ms.
+- **Unchanged (flat ring):** unequal corner radii, a box too small for
+  its slices, a corner patch over 48 px, a transparent box, and inset
+  shadows.
+
+`redraw_border.c`: `html_redraw_rounded_shape` takes a NULL clip to mean
+"keep the current one".
+
+**Gate:** `CSS-box-shadow-blur`, a snapshot check with grey (R) values.
+
+| | below at +2 px | +8 px | +16 px |
+|---|---|---|---|
+| Chromium | 181 | 221 | 252 |
+| 607 | 241 | 241 | 255 |
+| 611 | 181 | 221 | 250 |
+
+The check also requires a square box's shadow below it, the offset
+(above lighter than below), the rounded corner lighter than a square one
+at the same offset (Chromium 234 vs 223, 611 228 vs 200, 607 241 = 241),
+and nothing under a transparent box.
+
+**Device:** the nine bitmaps are GPU texture quads on the Vita. The
+paint cost of a shadow-heavy page is worth a line in the next hardware
+hand-off, next to item (9).
+
+**Harness:** `611-netsurf-vita-net-pages-768.patch`. The first gate run (gate611) stopped at "network page list longer than VITA_NET_PAGES_MAX": 513 pages against a 512-entry table, stopped as designed. The table goes to 768 (about 228 KiB of static tables), as patches 139 / 187 / 209 / 274 / 410 / 505 did before.
+
+**Gate:** gate611b exit 0 (full suite green; CSS-box-shadow-blur 181 / 221 / 250, rounded 228 vs square 200, transparent 255).
