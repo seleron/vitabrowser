@@ -1,0 +1,149 @@
+# netsurf: an auto-height flex container's min-height in alignment (unit 612)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 611)
+#
+# Rendering. An auto-height flex container was clamped to its min-height
+# only after its lines were laid out and placed:
+#  - a row aligned its items in the content height: align-items center /
+#    flex-end, stretch and align-self left them at the top (google's
+#    trending rows: display: flex; min-height: 52px; align-items:
+#    center);
+#  - a column had no main size from its min-height: flex-grow and
+#    justify-content had no free space (the sticky-footer column --
+#    min-height: 100vh, main { flex: 1 } -- left its footer mid-page).
+#
+# layout_flex.c:
+#  - row, single line: before layout_flex__place_lines, a line shorter
+#    than the min-height takes it as its cross size (CSS Flexbox 9.4
+#    step 8); several lines leave it to align-content (available_cross);
+#  - column: ctx->min_main_limit (as max_main_limit for max-height); a
+#    line whose content is shorter resolves against it (flex_line_data
+#    .min_main), its items take their resolved size, and main-axis
+#    placement (justify-content, auto margins) uses it. Only when the
+#    content is shorter: nothing shrinks.
+#
+# Gate page CSS-flex-min-height (10 checks, Chromium's values): 611 3/10,
+# 612 10/10.
+#
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -203,6 +203,10 @@
+ 	/** The main-axis gaps between this line's items, px: space the
+ 	 * items do not get (VitaBrowser; see layout_flex__resolve_line). */
+ 	int gap_total;
++	/** VitaBrowser unit 612: the main size the line resolved against
++	 * when the container's is auto but its min-height is not (a column
++	 * shorter than its min-height), else 0 */
++	int min_main;
+ 
+ 	int pos;
+ 
+@@ -228,6 +232,9 @@
+ 	 * or -1; main_limited once a line has shrunk to it */
+ 	int max_main_limit;
+ 	bool main_limited;
++	/* VitaBrowser unit 612: an auto-height column's min-height (content
++	 * box), or -1 */
++	int min_main_limit;
+ 
+ 	bool horizontal;
+ 	bool main_reversed;
+@@ -1466,6 +1473,20 @@
+ 			available_main = 0;
+ 		ctx->main_limited = true;
+ 	}
++	/* VitaBrowser unit 612: an auto-height column shorter than its
++	 * min-height has that as its main size (the content size clamped
++	 * by it, CSS Flexbox 9.2 / 9.7): its items grow into it, and
++	 * justify-content shares the rest -- the sticky-footer column
++	 * (min-height: 100vh, main { flex: 1 }) left its footer mid-page.
++	 * Only when the content is shorter, so nothing shrinks. */
++	line->min_main = 0;
++	if (available_main == AUTO && ctx->min_main_limit > 0 &&
++			line->main_size < ctx->min_main_limit) {
++		line->min_main = ctx->min_main_limit;
++		available_main = ctx->min_main_limit - line->gap_total;
++		if (available_main < 0)
++			available_main = 0;
++	}
+ 	if (available_main == AUTO) {
+ 		for (i = line->first; i < item_count; i++) {
+ 			struct flex_item_data *item = &ctx->item.data[i];
+@@ -1593,11 +1614,15 @@
+ 				main_pos;
+ 	}
+ 
+-	if (ctx->available_main != AUTO &&
+-	    ctx->available_main != UNKNOWN_WIDTH &&
+-	    ctx->available_main > line->used_main_size + line->gap_total) {
++	/* unit 612: an auto-height column's min-height main size */
++	int am = (ctx->available_main == AUTO && line->min_main > 0) ?
++			line->min_main : ctx->available_main;
++
++	if (am != AUTO &&
++	    am != UNKNOWN_WIDTH &&
++	    am > line->used_main_size + line->gap_total) {
+ 		if (line->main_auto_margin_count > 0) {
+-			extra = ctx->available_main - line->used_main_size -
++			extra = am - line->used_main_size -
+ 					line->gap_total;
+ 
+ 			extra_remainder = extra % line->main_auto_margin_count;
+@@ -1605,7 +1630,7 @@
+ 		} else {
+ 			/* fixes41 -- no auto-margin consumers, free main
+ 			 * space goes to justify-content. */
+-			jc_free = ctx->available_main - line->used_main_size -
++			jc_free = am - line->used_main_size -
+ 					line->gap_total;
+ 		}
+ 	}
+@@ -1761,7 +1786,8 @@
+ 				item->target_main_size >= 0 &&
+ 				item->target_main_size <= FLEX_SAFE_MAX &&
+ 				(ctx->available_main != AUTO ||
+-				 ctx->main_limited)) {
++				 ctx->main_limited ||
++				 line->min_main > 0)) {	/* unit 612 */
+ 			int h = item->target_main_size -
+ 					lh__delta_outer_main(ctx->flex, b);
+ 			if (h < 0)
+@@ -2611,6 +2637,13 @@
+ 	if (!ctx->horizontal && ctx->available_main == AUTO &&
+ 			max_height >= 0 && max_height <= FLEX_SAFE_MAX)
+ 		ctx->max_main_limit = max_height;
++	/* unit 612 */
++	ctx->min_main_limit = -1;
++	if (!ctx->horizontal && ctx->available_main == AUTO &&
++			min_height > 0 && min_height <= FLEX_SAFE_MAX)
++		ctx->min_main_limit = (ctx->max_main_limit >= 0 &&
++				min_height > ctx->max_main_limit) ?
++				ctx->max_main_limit : min_height;
+ 
+ 	NSLOG(flex, DEEPDEBUG, "box %p: available_main: %i",
+ 			flex, ctx->available_main);
+@@ -2722,6 +2755,24 @@
+ 		}
+ 	}
+ 
++	/* VitaBrowser unit 612: an auto-height row shorter than its
++	 * min-height. The container's height was clamped only after its
++	 * lines were placed, so align-items / align-self / stretch worked
++	 * in the content height: google's trending rows (display: flex;
++	 * min-height: 52px; align-items: center) sat at the top. A single
++	 * line takes the container's min cross size (CSS Flexbox 9.4 step
++	 * 8); several lines leave it to align-content. */
++	if (ctx->horizontal && flex->height == AUTO && min_height > 0 &&
++	    min_height <= FLEX_SAFE_MAX && ctx->cross_size < min_height) {
++		if (ctx->line.count == 1) {
++			ctx->line.data[0].cross_size +=
++					min_height - ctx->cross_size;
++			ctx->cross_size = min_height;
++		} else if (ctx->available_cross == AUTO) {
++			ctx->available_cross = min_height;
++		}
++	}
++
+ 	layout_flex__place_lines(ctx);
+ 
+ 	{

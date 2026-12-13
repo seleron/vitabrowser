@@ -644,6 +644,7 @@ CSS-grid-minmax-rows file:///app0:/testpages/CSS-grid-minmax-rows.html
 IMG-svg-intrinsic-size file:///app0:/testpages/IMG-svg-intrinsic-size.html
 JS-canvas-draw-svg file:///app0:/testpages/JS-canvas-draw-svg.html
 CSS-box-shadow-blur file:///app0:/testpages/CSS-box-shadow-blur.html
+CSS-flex-min-height file:///app0:/testpages/CSS-flex-min-height.html
 JS-data-url-cap file:///app0:/testpages/JS-data-url-cap.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
@@ -2623,6 +2624,14 @@ if [ -n "$bs611s" ]; then
 fi
 echo "  CSS-box-shadow-blur: falloff, offset, rounding ${bs611ok} (yes) [${bs611v}]"
 [ "$bs611ok" = yes ] || fail "blurred box-shadow"
+# Unit 612: an auto-height flex container's min-height in alignment
+# (row: the line's cross size; column: the main size flex-grow and
+# justify-content share). Chromium 10/10, 611 3/10.
+fm612seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-min-height: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fm612r=$(printf '%s\n' "$fm612seg" | sed -n 's/.*\[js\] \(FMH612: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-flex-min-height: ${fm612r:-no result} (FMH612: 10/10 passed)"
+[ -n "$fm612seg" ] && printf '%s\n' "$fm612seg" | grep -o '\[js\] FMH612 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$fm612r" = "FMH612: 10/10 passed" ] || fail "flex min-height in alignment"
 # Unit 607: the payload of a data: URL is capped at 2 MiB (WebKit's
 # kDataURLLimit); over it the fetcher refuses with an error, as a browser
 # refuses a corrupt image. Rows 2, 5 and 7 pass only with the cap (before,
