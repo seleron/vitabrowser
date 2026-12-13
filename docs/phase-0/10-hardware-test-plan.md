@@ -27173,3 +27173,41 @@ github's +5.5 is one short 604 load. The per-load peaks are 90.7 / 90.5
 figure in every census since 599.
 
 **Unit 605 done** (0f1b85d; gate605 exit 0; A/B and census clean).
+
+## Unit 606 (2026-12-13, cb78649): canvas -- drawImage of an SVG <img>
+
+**Why.** Resume item (4), "canvas drawImage of SVG". An `<img>` SVG is
+drawn as vectors and has no decoded bitmap, so `html_image_bitmap`
+returned NULL, `__cv.imgsize` answered null, the polyfill skipped the
+call, and `drawImage` / `createPattern` of an SVG image drew nothing:
+charts, icon sprites and captcha tiles drawn from SVG files were blank.
+
+**Change** (`606-netsurf-canvas-draw-svg.patch`):
+
+- **svg.c:** `svg_content_diagram(h)` -- the parsed libsvgtiny diagram
+  of a ready SVG content, or NULL.
+- **object.c / html.h:** `html_image_svg(c, node, &nw, &nh)` -- the SVG
+  an `<img>` shows (the same content `html_image_bitmap` reads) and its
+  natural size: the one JS reads as `naturalWidth` (img state), else the
+  diagram's.
+- **macsurf_canvas.c / .h, macsurf_qjs.c:** a third canvas op,
+  `img_svg`. When the bitmap path yields nothing, the diagram is
+  rasterised at the natural size with the canvas's own rasteriser
+  (`svg_raster`): paths of move / line / cubic (12 steps) / close
+  scaled to the natural size, fills by the nonzero rule, strokes as
+  `stroke_path` pieces with butt caps and miter joins (SVG's defaults),
+  into an offscreen premultiplied buffer, used and freed like any
+  source. Text shapes are not drawn. `imgsize` answers an SVG `<img>`'s
+  natural size for the `[w, h]` query.
+
+**Gate page** `JS-canvas-draw-svg` has 11 checks, with Chromium's
+values over http: a filled rect, a circle, a gap between shapes, a
+scaled draw, a cropped source rect, a stroked path, a viewBox-scaled
+SVG, `createPattern`, `new Image()`, the `__cv.imgsize` query, and a
+PNG control.
+
+Chromium 11/11, 605 3/11, 606 11/11.
+
+**Gate:** frontend unit (no library rebuild); gate606 exit 0 (full
+suite green; CSVG606 11/11, SVS605 10/10, interaction 57/57 at the
+Vita's pace).
