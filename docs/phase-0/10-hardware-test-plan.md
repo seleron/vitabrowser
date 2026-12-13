@@ -27982,3 +27982,40 @@ Chromium 12/12, 615 4/12, 616 12/12.
 
 **Gate:** gate616 exit 0 (full suite green; GSN616 12/12; grid pages
 599-615, AK598 and the flex pages pass).
+
+## Scorecard A/B 615 / 616 (same reference) and census 541 / 616 (2026-12-13)
+
+**Scorecard:** `score/sc616` (616 staged, fresh Chromium reference) and
+`sc615s` (arm 615 via `--sim`, `--reuse-ref sc616`). All-mean 85.6 ->
+85.6.
+
+- **Flat.** ddglite +1.3 is DuckDuckGo's bot challenge, stackoverflow
+  -0.4 is text drift (0.985 -> 0.975, visual flat), and rte +0.1 is
+  noise. claude's error count (5 -> 3) is its WebAssembly toast.
+
+**Load time, the cost 616 could add.** The summed `gw status: Done` time
+over the 21 sites is 30.1 s on 615 and 22.9 s on 616. All of the
+difference is wpblog (8.2 s vs 0.9 s, one slow fetch on 615's load);
+every other site is within 0.5 s. No scorecard site shows a measurable
+cost from the stretch re-layout.
+
+**Census** (`score/c21-616`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 6.7 / 7.0. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 616 |
+|---|---|---|
+| guardian | 171.3 | 149.9 |
+| stackoverflow | 163.7 | 119.9 |
+| youtube | 139.9 | 134.7 |
+| claude | 47.7 | 113.7 |
+| github | 48.3 | 90.5 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+
+These are in line with 612-615 (guardian within its 133-155 load
+spread).
+
+**Unit 616 done** (08fbf94; gate616 exit 0; A/B and census clean). For
+the hardware hand-off: the stretch re-layout's cost on a grid-heavy page
+on the device (the sim shows none).
