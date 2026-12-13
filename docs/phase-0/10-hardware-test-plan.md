@@ -27495,3 +27495,40 @@ hand-off, next to item (9).
 **Harness:** `611-netsurf-vita-net-pages-768.patch`. The first gate run (gate611) stopped at "network page list longer than VITA_NET_PAGES_MAX": 513 pages against a 512-entry table, stopped as designed. The table goes to 768 (about 228 KiB of static tables), as patches 139 / 187 / 209 / 274 / 410 / 505 did before.
 
 **Gate:** gate611b exit 0 (full suite green; CSS-box-shadow-blur 181 / 221 / 250, rounded 228 vs square 200, transparent 255).
+
+## Scorecard A/B 607 / 611 (same reference) and census 541 / 607 / 611 (2026-12-13)
+
+**Scorecard:** `score/sc611` (611 staged, fresh Chromium reference) and
+`sc607s` (arms/607 via `--sim`, `--reuse-ref sc611`). All-mean 85.6 ->
+85.8.
+
+- **youtube +1.7 is 611** (visual 0.466 -> 0.508, text unchanged). The
+  "Try searching" card now draws with a soft, rounded, offset shadow, as
+  in the Chromium reference, instead of a grey square frame.
+- hackernews +1.0, stackoverflow +0.4 and bbc +0.3 are drift.
+
+**Census** (`score/c21-611`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 8.3 / 7.0. Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 607 | 611 |
+|---|---|---|---|
+| guardian | 167.8 | 135.6 | 147.6 |
+| stackoverflow | 153.8 | 118.3 | 120.5 |
+| youtube | 139.8 | 134.2 | 134.7 |
+| claude | 47.6 | 115.4 | 113.5 |
+| github | 47.7 | 90.9 | 90.4 |
+| rte | 107.7 | 88.1 | 88.1 |
+
+**guardian +12 is load spread, not 611.** In this census the 607 loads
+happened to be 134.7-136.1 and the 611 loads 144.5-152.5, so it was
+checked two ways:
+
+- A trace arm (`DBG611`, never committed) logged the shadow cache:
+  **zero misses on guardian**. The nine-slice path never runs there, so
+  611 allocates nothing on it.
+- Interleaved loads, two per arm (`gh611/`): 607 145.6 / 154.1, 611
+  152.6 / 135.0. The ranges overlap, guardian's usual 132-155 swing.
+
+**Unit 611 done** (96abee8; gate611b exit 0; A/B and census clean;
+youtube +1.7).
