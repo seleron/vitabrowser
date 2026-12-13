@@ -27266,3 +27266,98 @@ hit a stale TLS listener left by the killed 607a (EADDRINUSE, all NET
 pages 'Error occurred fetching page'); 607c was reaped mid-autotest at
 its owner session's teardown (a background gate cannot outlive a 15-min
 tick).
+
+## Scorecard A/B 605 / 606 / 607 (same reference) and census 541 / 605 / 607 (2026-12-13)
+
+606 and 607 landed while this session was off (DNS outage; Hermes
+committed 606 and ran 607), so their A/B was owed. All three arms ran
+against one fresh Chromium reference: `score/sc607` (607 staged), plus
+`sc606s` and `sc605s` (arms/606 and arms/605 via `--sim`, `--reuse-ref
+sc607`). **All-mean: 605 85.5, 606 85.5, 607 85.3.**
+
+- **605 -> 606: claude -1.2** (visual 0.617 -> 0.587). The 606 shot caught
+  the simulator HUD's "WebAssembly took 0.6 s" toast over the "Get the
+  app" card. That is 59 rows (240-537), the same rows as at 586, and the
+  rest of the page is identical. It is not 606.
+  - **Correction to the 586 write-up:** the clean shot is 0.617 and the
+    toast shot is 0.587. The 586 entry had the two the other way round.
+  - Also drift: guardian +0.7, stackoverflow +0.5, hackernews +0.3,
+    google +0.2; the error-count flicker is the usual.
+- **606 -> 607: google -4.6** is its text (1.0 -> 0.882, the trending
+  list), with the visual up 0.542 -> 0.561. hackernews +0.9 and
+  stackoverflow +0.3 are drift.
+
+**Census** (`score/c21-607`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.0 / 7.0 / 7.7. Peak heap in MiB,
+mean of 3 loads, flat apart from guardian's usual load spread:
+
+| site | 541 | 605 | 607 |
+|---|---|---|---|
+| guardian | 171.8 | 148.0 | 142.8 |
+| stackoverflow | 163.8 | 123.2 | 121.9 |
+| youtube | 140.3 | 134.7 | 135.2 |
+| claude | 47.6 | 113.9 | 113.6 |
+| github | 47.4 | 91.2 | 90.9 |
+| rte | 107.7 | 88.0 | 88.0 |
+
+**Unit 606 done** (cb78649; gate606 exit 0; A/B and census clean).
+**Unit 607 done** (6e410ab; gate607d exit 0; A/B and census clean).
+
+## Unit 608 (2026-12-13): RAM -- claude / github "+60 MiB vs 541" measured, device-corrected, closed
+
+**Item (6)** on the resume list: "claude / github RAM +60 MiB vs 541
+(569 working module fetches)". There is no code change. This entry
+measures the current build, corrects the measurement to the device, and
+closes the item.
+
+**What 575 found:** no contained lever. claude runs five JS runtimes
+(the page and two hCaptcha widgets of two frames each, which Chromium
+also loads). Each holds about 175k array elements of page code, and
+wasm3 takes about 11.6 MiB.
+
+**Measured on 607** (`VB_JSMEM`, the QuickJS heap accounting per
+runtime, `mem608/`), host figures in MiB:
+
+| | claude (5 runtimes) | github (1 runtime) |
+|---|---|---|
+| JS heap used | 42.7 | 27.6 |
+| fast-array elements | 13.7 (896,921 x 16 B) | 0.6 (41,835) |
+| objects | 5.8 | 6.6 |
+| property slots | 4.1 | 5.5 |
+| functions (bytecode) | 6.3 (2.1) | 7.3 (2.7) |
+| shapes | 2.3 | 1.0 |
+| atoms + strings | 5.2 | 3.3 |
+| array buffers | 2.9 | 0.5 |
+| other | 2.4 | 2.8 |
+
+**Device correction.** On the host a JSValue is 16 bytes and a pointer
+is 8. QuickJS on the Vita's 32-bit ARM NaN-boxes values to 8 bytes and
+uses 4-byte pointers. Scaling each category by how its structure
+shrinks:
+
+| category | factor |
+|---|---|
+| array elements and property slots (one JSValue each) | x0.5 |
+| objects (pointer-dense headers) | x0.6 |
+| shapes, non-bytecode function records, other | x0.75 |
+| atoms and strings (headers only) | x0.85 |
+| bytecode and binary buffers | x1.0 |
+
+The device JS heap estimate is **claude about 28.5 MiB (-14.2)** and
+**github about 19.3 MiB (-8.3)**. claude's array share alone is 6.9 MiB
+of that.
+
+**Against 541.** The census peaks are claude 47.7 -> about 112 and github
+48 -> about 90 MiB, host, whole process. On the device the JS part of
+that rise is about a third smaller. The rest is these pages' code
+actually running: before 569 their modules never loaded. It is page
+content: five runtimes on claude, React on github, and wasm3, which is
+the same size on the device. Holding it down would mean not running the
+pages.
+
+**Closed:** no contained lever, and the sim figure overstates the
+device's JS heap by about a third on these two pages. A device RAM log
+(`LIFE JSMEMRT` is simulator-only) would confirm the factors; it is
+worth a line in the next hardware hand-off, not a unit.
+
+**Unit 608 done** (doc-only: item (6) measured and closed).
