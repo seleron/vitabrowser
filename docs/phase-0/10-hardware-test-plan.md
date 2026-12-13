@@ -27211,3 +27211,58 @@ Chromium 11/11, 605 3/11, 606 11/11.
 **Gate:** frontend unit (no library rebuild); gate606 exit 0 (full
 suite green; CSVG606 11/11, SVS605 10/10, interaction 57/57 at the
 Vita's pace).
+
+## Unit 607 (2026-12-13, 6e410ab): RAM -- a data: URL's payload is capped at 2 MiB
+
+**Why.** Open since 557 ("no length cap on data: URLs -- a large inline
+image holds ~5-6 copies of its size while decoding -- RAM on the Vita").
+The data: fetcher had no cap at all: a page could inline arbitrarily
+large content, and every byte of it is unescaped, decoded and handed to
+the decoder before anything gets to say no -- a RAM bomb on the Vita.
+573 lifted the 1 MiB string guards to 64 MiB and 574 sized the URL
+buffers to the exact escape bound, which is what makes a large data: URL
+reachable at all; the cap they left open is this unit. Browsers cap it:
+WebKit's `kDataURLLimit` is 2 MiB, and over the cap the fetch fails like
+a corrupt image.
+
+**Change** (`607-netsurf-data-url-length-cap.patch`):
+
+- **fetchers/data.c:** `DATA_URL_MAX_LEN` (2 MiB on the *decoded*
+  payload). Two stages: before the base64 decode allocates, the output
+  bound `(len / 4) * 3` (a plain payload is 1:1) refuses payloads
+  unambiguously over the cap (+3 covers the bound's short side, so a
+  payload exactly at the cap is not refused early); after the decode,
+  the exact decoded length is checked and over-cap is freed. The refusal
+  is a fetch error: an `<img>` fires error with naturalWidth 0, and
+  nothing is allocated for the payload. Exactly 2 MiB is allowed, as in
+  WebKit.
+
+**Gate page** `JS-data-url-cap` has 8 checks. The payloads are built at
+runtime as a valid 4 x 3 PNG with NUL padding after the IEND chunk (PNG
+ignores trailing data) -- the same trick JS-big-strings uses for its
+1.2 MB image -- so the over-cap rows are *valid* images that a no-cap
+engine loads:
+
+- an `<img>` and a `new Image()` at 2 MiB - 4 KiB load (natural 4 x 3);
+- an `<img>` at exactly 2 MiB loads (the cap is inclusive);
+- an `<img>` and a `new Image()` at 2 MiB + 4 KiB fire error;
+- `fetch()` of 2 MiB - 4 KiB of text resolves with the exact length, and
+  of 2 MiB + 4 KiB rejects; a 5 B control resolves.
+
+Before the cap, 573's measured mechanism (its 1.2 MiB padded PNG loads,
+the string guards are 64 MiB, the URL buffers are exact) says the
+over-cap rows load / resolve in full, so 607 scores 5/8 there (rows 3, 5
+and 7); 607 8/8.
+
+**Reach.** None of the 21 census sites carries a data: URL over 2 MiB
+(573's census: none has a string over 1 MiB), so the scorecard does not
+move; the unit is for the wider web -- an inline image, app state or
+bundle a page decides to stuff into one URL.
+
+**Gate:** frontend unit (no library rebuild); gate607d exit 0 (full
+suite green; DCAP607 8/8, DATAMIME 6/6, interaction 57/57 at the
+Vita's pace). 607a/b/c died of infrastructure, not code: 607b's httpd
+hit a stale TLS listener left by the killed 607a (EADDRINUSE, all NET
+pages 'Error occurred fetching page'); 607c was reaped mid-autotest at
+its owner session's teardown (a background gate cannot outlive a 15-min
+tick).
