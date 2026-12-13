@@ -27602,3 +27602,40 @@ web hits it. **It is unit 613.**
 
 **Gate:** gate612 exit 0 (full suite green; FMH612 10/10, FLEXPS594 8/8,
 JC595 11/11).
+
+## Scorecard A/B 611 / 612 (same reference) and census 541 / 611 / 612 (2026-12-13)
+
+**Scorecard:** `score/sc612` (612 staged, fresh Chromium reference) and
+`sc611s` (arms/611 via `--sim`, `--reuse-ref sc612`). All-mean 85.6 ->
+85.7.
+
+- **google, 612's target, reads flat** (visual 0.520 -> 0.517), but its
+  shot shows the trending rows' icon and text now centred in their
+  52 px rows (text at y 353; Chromium 354, 611 341). The metric is too
+  coarse for a 12 px move, and the trending items drifted against the
+  reference.
+- hackernews +1.5 is text drift; ddglite +1.3 is DuckDuckGo's bot
+  challenge. archwiki, google and stackoverflow -0.1 and wikipedia +0.2
+  are noise.
+
+**Census** (`score/c21-612`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.0 / 6.0. Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 611 | 612 |
+|---|---|---|---|
+| guardian | 166.9 | 133.9 | 145.7 |
+| stackoverflow | 161.9 | 123.5 | 120.6 |
+| youtube | 139.9 | 134.9 | 134.2 |
+| claude | 47.6 | 114.1 | 112.3 |
+| github | 48.0 | 90.6 | 90.9 |
+| rte | 107.7 | 88.1 | 88.1 |
+
+**guardian +11.8 is load order, not 612.** The per-load peaks are 133.5
+/ 134.6 / 133.6 on 611 and 151.0 / 134.8 / 151.3 on 612, the same
+pattern as in 611's census, where the newer arm's loads came out high.
+Interleaved loads (`gh611/`): 611 151.5 / 145.2, 612 152.8 / 152.8. The
+older arm reaches the same peak when loaded at the same time. guardian
+swings between about 133 and 155 by load.
+
+**Unit 612 done** (c0de441; gate612 exit 0; A/B and census clean).
