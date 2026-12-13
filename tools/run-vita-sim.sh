@@ -653,6 +653,7 @@ CSS-grid-auto-margins file:///app0:/testpages/CSS-grid-auto-margins.html
 CSS-flex-specified-min file:///app0:/testpages/CSS-flex-specified-min.html
 CSS-transform-scale-zero file:///app0:/testpages/CSS-transform-scale-zero.html
 JS-computed-logical-props file:///app0:/testpages/JS-computed-logical-props.html
+CSS-flex-gap-intrinsic file:///app0:/testpages/CSS-flex-gap-intrinsic.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2713,6 +2714,14 @@ lgp620r=$(printf '%s\n' "$lgp620seg" | sed -n 's/.*\[js\] \(LGP620: [0-9]*\/[0-9
 echo "  JS-computed-logical-props: ${lgp620r:-no result} (LGP620: 12/12 passed)"
 [ -n "$lgp620seg" ] && printf '%s\n' "$lgp620seg" | grep -o '\[js\] LGP620 FAIL.*' | sed 's/^/  /'
 [ "$lgp620r" = "LGP620: 12/12 passed" ] || fail "computed logical properties"
+# Unit 621: a row flex's intrinsic widths include its column gaps, and a
+# block-level abspos child takes no share of justify-content or a gap.
+# Chromium's values; 620 passes 4/12.
+fgi621seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-gap-intrinsic: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fgi621r=$(printf '%s\n' "$fgi621seg" | sed -n 's/.*\[js\] \(FGI621: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-flex-gap-intrinsic: ${fgi621r:-no result} (FGI621: 12/12 passed)"
+[ -n "$fgi621seg" ] && printf '%s\n' "$fgi621seg" | grep -o '\[js\] FGI621 FAIL.*' | sed 's/^/  /'
+[ "$fgi621r" = "FGI621: 12/12 passed" ] || fail "flex gaps in intrinsic width / abspos justify-content"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

@@ -1,0 +1,154 @@
+# netsurf: a row flex's intrinsic widths include its gaps; abspos children take no share of justify-content (unit 621)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 620)
+#
+# Layout. Two flex faults behind make.wordpress.org's local nav bar, shown
+# by unit 620 (its links on two rows, 410 wide where Chromium has 533, the
+# bar's nav 45px short of its right edge):
+#
+# layout.c layout_minmax_block_inner: a row flex's max-content width (and
+# a nowrap one's min-content) summed its in-flow items but not the
+# column gaps between them, so a shrink-to-fit flex -- inline-block,
+# float, abs box, flex item -- came out (n - 1) gaps narrow and a
+# wrapping one wrapped its own row (three 50px items with gap: 20px: 150
+# wide, Chromium 190). The gaps are added, as the grid branch beside it
+# already did; a percentage gap counts 0 there.
+#
+# layout_flex.c: flex_line_data.in_flow counts a line's in-flow items.
+# justify-content's space-between / space-around / space-evenly divided
+# the free space by line->count, which included block-level abspos
+# children (CSS Flexbox 4.1: not flex items), and an in-flow item after a
+# leading abspos one took a gap. Both use in_flow now. (An INLINE abspos
+# child is wrapped in an anonymous static item and still counts; open.)
+#
+# Gate page CSS-flex-gap-intrinsic (12 checks, Chromium's values): 620
+# 4/12, 621 12/12.
+#
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -1461,6 +1461,7 @@
+ {
+ 	struct box *child;
+ 	int min = 0, max = 0;
++	int flex_n = 0;	/* unit 621: in-flow items of a row flex */
+ 	int extra_fixed = 0;
+ 	float extra_frac = 0;
+ 	enum css_width_e wtype = CSS_WIDTH_AUTO;
+@@ -1719,6 +1720,7 @@
+ 
+ 			if (lh__box_is_flex_container(block) &&
+ 			    lh__flex_main_is_horizontal(block)) {
++				flex_n++;	/* unit 621 */
+ 				if (block->style != NULL &&
+ 				    css_computed_flex_wrap(block->style) ==
+ 						CSS_FLEX_WRAP_NOWRAP) {
+@@ -1741,6 +1743,33 @@
+ 		}
+ 	}
+ 
++	/* VitaBrowser unit 621: a row flex's intrinsic widths include the
++	 * column gaps between its items -- its max-content is the items side
++	 * by side with the gaps, and so is a nowrap one's min-content (a
++	 * wrapping one's min is its widest item). They were left out, so a
++	 * shrink-to-fit flex (a float, inline-block, abs box or flex item
++	 * holding it) came out (n - 1) gaps narrow and wrapped its own row:
++	 * wordpress.org's local nav, `gap: 20px` between 7 links, 410 wide
++	 * where Chromium has 533, its links on two rows. A percentage gap
++	 * is 0 here (it resolves against the size being found). */
++	if (flex_n > 1 && block->style != NULL &&
++			lh__box_is_flex_container(block) &&
++			lh__flex_main_is_horizontal(block)) {
++		css_fixed gl = 0;
++		css_unit gu = CSS_UNIT_PX;
++		if (css_computed_column_gap(block->style, &gl, &gu) ==
++				CSS_COLUMN_GAP_SET && gu != CSS_UNIT_PCT) {
++			int gap = FIXTOINT(css_unit_len2device_px(block->style,
++					&content->unit_len_ctx, gl, gu));
++			if (gap > 0) {
++				max += gap * (flex_n - 1);
++				if (css_computed_flex_wrap(block->style) ==
++						CSS_FLEX_WRAP_NOWRAP)
++					min += gap * (flex_n - 1);
++			}
++		}
++	}
++
+ 	/* VitaBrowser: a grid's intrinsic width is a ROW of its items side
+ 	 * by side (plus the column gaps), not its widest item. Block
+ 	 * treatment made a shrink-to-fit grid (inline-grid, a floated grid:
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -212,6 +212,10 @@
+ 
+ 	size_t first;
+ 	size_t count;
++	/** VitaBrowser unit 621: the line's in-flow items -- count less
++	 * its absolutely positioned children, which take no gap and no
++	 * share of justify-content's space */
++	size_t in_flow;
+ 	size_t frozen;
+ };
+ 
+@@ -1047,7 +1051,7 @@
+ 		 * deciding whether it fits. */
+ 		{
+ 			int item_main_with_gap = pos_main;
+-			if (line->count > 0 &&
++			if (line->in_flow > 0 &&	/* unit 621 */
+ 			    lh__box_is_flex_out_of_flow(item->box) == false) {
+ 				item_main_with_gap += ctx->main_gap;
+ 			}
+@@ -1062,11 +1066,14 @@
+ 		}
+ 
+ 		if (lh__box_is_flex_out_of_flow(item->box) == false) {
+-			if (line->count > 0) {
++			/* unit 621: a gap only after an in-flow item (a
++			 * leading abspos child counted as one) */
++			if (line->in_flow > 0) {
+ 				line->main_size += ctx->main_gap;
+ 				line->gap_total += ctx->main_gap;
+ 				used_main += ctx->main_gap;
+ 			}
++			line->in_flow++;
+ 			line->main_size += item->main_size;
+ 			used_main += pos_main;
+ 
+@@ -1640,7 +1647,13 @@
+ 	if (ctx->flex->style != NULL) {
+ 		jc_v = css_computed_justify_content(ctx->flex->style);
+ 	}
+-	if (jc_free > 0 && line->count > 0) {
++	/* VitaBrowser unit 621: justify-content shares the free space
++	 * among the IN-FLOW items. line->count counted the abspos ones
++	 * (CSS Flexbox 4.1: not flex items) -- one after the items under
++	 * space-between, or any under space-around / space-evenly, took a
++	 * share: wordpress.org's local nav bar, whose logo figure is
++	 * absolute, sat 45px short of its right edge. */
++	if (jc_free > 0 && line->in_flow > 0) {
+ 		int pre_gap = 0;
+ 		switch (jc_v) {
+ 		case CSS_JUSTIFY_CONTENT_FLEX_END:
+@@ -1650,18 +1663,18 @@
+ 			pre_gap = jc_free / 2;
+ 			break;
+ 		case CSS_JUSTIFY_CONTENT_SPACE_BETWEEN:
+-			if (line->count > 1) {
++			if (line->in_flow > 1) {
+ 				jc_between = jc_free /
+-					(int)(line->count - 1);
++					(int)(line->in_flow - 1);
+ 			}
+ 			break;
+ 		case CSS_JUSTIFY_CONTENT_SPACE_AROUND:
+-			jc_between = jc_free / (int)line->count;
++			jc_between = jc_free / (int)line->in_flow;
+ 			pre_gap = jc_between / 2;
+ 			break;
+ 		case CSS_JUSTIFY_CONTENT_SPACE_EVENLY:
+ 			jc_between = jc_free /
+-				(int)(line->count + 1);
++				(int)(line->in_flow + 1);
+ 			pre_gap = jc_between;
+ 			break;
+ 		default:
