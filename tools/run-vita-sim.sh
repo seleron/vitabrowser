@@ -642,6 +642,7 @@ CSS-grid-fr-rows file:///app0:/testpages/CSS-grid-fr-rows.html
 CSS-grid-rows-keywords file:///app0:/testpages/CSS-grid-rows-keywords.html
 CSS-grid-minmax-rows file:///app0:/testpages/CSS-grid-minmax-rows.html
 IMG-svg-intrinsic-size file:///app0:/testpages/IMG-svg-intrinsic-size.html
+JS-canvas-draw-svg file:///app0:/testpages/JS-canvas-draw-svg.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2596,6 +2597,13 @@ sv605r=$(printf '%s\n' "$sv605seg" | sed -n 's/.*\[js\] \(SVS605: [0-9]*\/[0-9]*
 echo "  IMG-svg-intrinsic-size: ${sv605r:-no result} (SVS605: 10/10 passed)"
 [ -n "$sv605seg" ] && printf '%s\n' "$sv605seg" | grep -o '\[js\] SVS605 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$sv605r" = "SVS605: 10/10 passed" ] || fail "SVG image intrinsic size"
+# Unit 606: canvas drawImage / createPattern of an SVG <img> draws it
+# (rasterised from its diagram). Chromium 11/11, 605 3/11.
+cs606seg=$(awk '/ page [0-9]+\/[0-9]+ JS-canvas-draw-svg: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cs606r=$(printf '%s\n' "$cs606seg" | sed -n 's/.*\[js\] \(CSVG606: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-canvas-draw-svg: ${cs606r:-no result} (CSVG606: 11/11 passed)"
+[ -n "$cs606seg" ] && printf '%s\n' "$cs606seg" | grep -o '\[js\] CSVG606 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$cs606r" = "CSVG606: 11/11 passed" ] || fail "canvas drawImage of an SVG"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

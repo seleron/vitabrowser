@@ -1,0 +1,429 @@
+# netsurf: canvas drawImage of an SVG <img> (unit 606)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 605)
+#
+# Rendering / JS compatibility (resume item (4), "canvas drawImage of
+# SVG"). The canvas takes an <img>'s decoded bitmap (html_image_bitmap ->
+# content_get_bitmap); an SVG content has none (it draws as vectors), so
+# __cv.imgsize returned null, the polyfill skipped the call, and
+# drawImage / createPattern of an SVG image drew nothing -- charts, icon
+# sprites and captcha tiles drawn from SVG files were blank.
+#
+#  - image/svg.c: svg_content_diagram(h), the parsed libsvgtiny diagram
+#    of a ready SVG content.
+#  - html/object.c + html.h: html_image_svg(c, node, &nw, &nh), the SVG
+#    an <img> shows (the content html_image_bitmap reads) and its natural
+#    size -- the one JS reads as naturalWidth (img state), else the
+#    diagram's.
+#  - quickjs/macsurf_canvas.[ch], macsurf_qjs.c: a third canvas op,
+#    img_svg. imgsize answers an SVG <img>'s natural size; image_source
+#    rasterises its diagram at that size with the canvas's own rasteriser
+#    (svg_raster: paths of move / line / cubic (12 steps) / close scaled
+#    to the natural size; fills by the nonzero rule; strokes as
+#    stroke_path pieces, butt caps and miter joins, SVG's defaults) into
+#    an offscreen premultiplied buffer, used and freed like any source.
+#    Text shapes are not drawn.
+#
+# Gate page JS-canvas-draw-svg (11 checks: fills, a circle, a gap, a
+# scaled draw, a cropped source, a stroke, a viewBox-scaled SVG, a
+# pattern, new Image(), a PNG control; Chromium's values over http):
+# 605 3/11, 606 11/11.
+#
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -179,6 +179,20 @@
+ 
+ 
+ 
++/* VitaBrowser unit 606: the parsed diagram of an SVG content (canvas
++ * drawImage rasterises it), or NULL */
++const struct svgtiny_diagram *svg_content_diagram(struct hlcache_handle *h)
++{
++	struct content *c = (h != NULL) ? hlcache_handle_get_content(h) : NULL;
++
++	if (c == NULL || c->handler != &svg_content_handler)
++		return NULL;
++	if (c->status != CONTENT_STATUS_READY &&
++	    c->status != CONTENT_STATUS_DONE)
++		return NULL;
++	return ((svg_content *)c)->diagram;
++}
++
+ static nserror svg_create_svg_data(svg_content *c)
+ {
+ 	c->diagram = svgtiny_create();
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -173,6 +173,14 @@
+  * object, or the image its detached fetch loaded), or NULL: what a canvas
+  * drawImage() draws. */
+ struct bitmap *html_image_bitmap(struct content *c, struct dom_node *node);
++
++/**
++ * VitaBrowser unit 606: the parsed SVG an <img> shows (it has no bitmap),
++ * and its natural size, or NULL.
++ */
++struct svgtiny_diagram;
++const struct svgtiny_diagram *html_image_svg(struct content *c,
++		struct dom_node *node, int *nw, int *nh);
+ /** Fire the queued image events now (before window load). */
+ void html_image_flush_events(struct html_content *c);
+ /** Free the table (at content destruction). */
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -28,6 +28,7 @@
+ #include <strings.h>
+ #include <stdlib.h>
+ #include <nsutils/time.h>
++#include <svgtiny.h>	/* unit 606: html_image_svg */
+ 
+ #include "utils/corestrings.h"
+ #include "utils/config.h"
+@@ -1996,6 +1997,40 @@
+ 	return true;
+ }
+ 
++/* VitaBrowser unit 606 */
++const struct svgtiny_diagram *svg_content_diagram(struct hlcache_handle *h);
++
++/* exported interface documented in html/html.h */
++const struct svgtiny_diagram *html_image_svg(struct content *cc,
++		dom_node *node, int *nw, int *nh)
++{
++	html_content *c = (html_content *) cc;
++	struct html_img_state *s;
++	struct box *box = NULL;
++	hlcache_handle *h = NULL;
++	const struct svgtiny_diagram *d;
++
++	if (c == NULL || node == NULL)
++		return NULL;
++	/* the content html_image_bitmap reads, an SVG one here */
++	if (dom_node_get_user_data(node, corestring_dom___ns_key_box_node_data,
++			(void **)&box) == DOM_NO_ERR && box != NULL &&
++	    box->object != NULL)
++		h = box->object;
++	s = img_find(c, node);
++	if (h == NULL && s != NULL && s->state == 1)
++		h = s->kept;
++	if (h == NULL || content_get_status(h) != CONTENT_STATUS_DONE)
++		return NULL;
++	d = svg_content_diagram(h);
++	if (d == NULL)
++		return NULL;
++	/* the natural size JS reads (naturalWidth), else the diagram's */
++	*nw = (s != NULL && s->w > 0) ? s->w : d->width;
++	*nh = (s != NULL && s->ht > 0) ? s->ht : d->height;
++	return d;
++}
++
+ /* exported interface documented in html/html.h */
+ struct bitmap *html_image_bitmap(struct content *cc, dom_node *node)
+ {
+--- a/content/handlers/javascript/quickjs/macsurf_canvas.c
++++ b/content/handlers/javascript/quickjs/macsurf_canvas.c
+@@ -45,6 +45,8 @@
+ #include "desktop/gui_table.h"
+ #include "content/handlers/html/private.h"
+ 
++#include <svgtiny.h>	/* unit 606: drawImage of an SVG <img> */
++
+ #include "macos9.h"
+ #include "macsurf_canvas.h"
+ 
+@@ -1156,9 +1158,200 @@
+ 
+ /** Copy a source's pixels (premultiplied) for an image paint: a canvas
+  * handle or an <img> element; the integer rectangle covering sx..sw. */
++/* ---- VitaBrowser unit 606: an SVG <img> as an image source ------------
++ * An SVG content has no bitmap (it is drawn as vectors), so drawImage of
++ * an <img> showing one drew nothing. Its parsed diagram (libsvgtiny:
++ * paths of move / line / cubic / close in diagram pixels, a fill, a
++ * stroke and its width) is rasterised here, at the image's natural size,
++ * with this file's own rasteriser: fills by the nonzero rule, strokes as
++ * stroke_path pieces (butt caps, miter joins -- SVG's defaults). Text
++ * shapes are not drawn. */
++
++struct svgr_path {
++	double *pts;
++	int *counts;
++	uint8_t *closed;
++	int npts, nsub, cap_pts, cap_sub;
++};
++
++static bool svgr_sub(struct svgr_path *sp)
++{
++	if (sp->nsub + 1 > sp->cap_sub) {
++		int c = sp->cap_sub ? sp->cap_sub * 2 : 16;
++		int *nc = realloc(sp->counts, sizeof(int) * c);
++		uint8_t *nl;
++		if (nc == NULL) return false;
++		sp->counts = nc;
++		nl = realloc(sp->closed, (size_t)c);
++		if (nl == NULL) return false;
++		sp->closed = nl;
++		sp->cap_sub = c;
++	}
++	sp->counts[sp->nsub] = 0;
++	sp->closed[sp->nsub] = 0;
++	sp->nsub++;
++	return true;
++}
++
++static bool svgr_pt(struct svgr_path *sp, double x, double y)
++{
++	if (sp->nsub == 0 && !svgr_sub(sp))
++		return false;
++	if (sp->npts + 1 > sp->cap_pts) {
++		int c = sp->cap_pts ? sp->cap_pts * 2 : 64;
++		double *np = realloc(sp->pts, sizeof(double) * 2 * c);
++		if (np == NULL) return false;
++		sp->pts = np;
++		sp->cap_pts = c;
++	}
++	sp->pts[2 * sp->npts] = clampd(x, -CV_FAR, CV_FAR);
++	sp->pts[2 * sp->npts + 1] = clampd(y, -CV_FAR, CV_FAR);
++	sp->npts++;
++	sp->counts[sp->nsub - 1]++;
++	return true;
++}
++
++static void svgr_paint(struct paint *p, svgtiny_colour c)
++{
++	memset(p, 0, sizeof(*p));
++	p->type = 0;
++	p->rgba[0] = (uint8_t)svgtiny_RED(c);
++	p->rgba[1] = (uint8_t)svgtiny_GREEN(c);
++	p->rgba[2] = (uint8_t)svgtiny_BLUE(c);
++	p->rgba[3] = 255;
++}
++
++static bool image_source_buf(JSContext *ctx, JSValueConst src, double sx,
++		double sy, double sw, double sh, struct paint *p,
++		uint8_t **svgbuf);
++
++static uint8_t *svg_raster(const struct svgtiny_diagram *d, int w, int h)
++{
++	struct cv tmp;
++	uint8_t *px;
++	double sx, sy;
++	unsigned int i;
++
++	if (d == NULL || w <= 0 || h <= 0 || w > CV_MAX_DIM ||
++	    h > CV_MAX_DIM || (long)w * h > CV_MAX_AREA ||
++	    d->width <= 0 || d->height <= 0)
++		return NULL;
++	px = calloc((size_t)w * h, 4);
++	if (px == NULL)
++		return NULL;
++	memset(&tmp, 0, sizeof(tmp));
++	tmp.w = w;
++	tmp.h = h;
++	tmp.px = px;
++	sx = (double)w / d->width;
++	sy = (double)h / d->height;
++	for (i = 0; i < d->shape_count; i++) {
++		const struct svgtiny_shape *sh = &d->shape[i];
++		struct svgr_path sp;
++		struct paint pt;
++		struct drawop dop;
++		double cx = 0, cy = 0, mx = 0, my = 0;
++		unsigned int j = 0;
++		bool ok = true;
++
++		if (sh->path == NULL || sh->path_length == 0)
++			continue;
++		if (sh->fill == svgtiny_TRANSPARENT &&
++		    (sh->stroke == svgtiny_TRANSPARENT ||
++		     sh->stroke_width <= 0))
++			continue;
++		memset(&sp, 0, sizeof(sp));
++		while (j < sh->path_length && ok) {
++			int cmd = (int)sh->path[j];
++			if (cmd == svgtiny_PATH_MOVE &&
++			    j + 2 < sh->path_length) {
++				cx = mx = sh->path[j + 1] * sx;
++				cy = my = sh->path[j + 2] * sy;
++				ok = svgr_sub(&sp) && svgr_pt(&sp, cx, cy);
++				j += 3;
++			} else if (cmd == svgtiny_PATH_LINE &&
++				   j + 2 < sh->path_length) {
++				cx = sh->path[j + 1] * sx;
++				cy = sh->path[j + 2] * sy;
++				ok = svgr_pt(&sp, cx, cy);
++				j += 3;
++			} else if (cmd == svgtiny_PATH_BEZIER &&
++				   j + 6 < sh->path_length) {
++				double x1 = sh->path[j + 1] * sx;
++				double y1 = sh->path[j + 2] * sy;
++				double x2 = sh->path[j + 3] * sx;
++				double y2 = sh->path[j + 4] * sy;
++				double x3 = sh->path[j + 5] * sx;
++				double y3 = sh->path[j + 6] * sy;
++				int k;
++				for (k = 1; k <= 12 && ok; k++) {
++					double u = k / 12.0, v = 1 - u;
++					double a = v * v * v, b = 3 * v * v * u;
++					double c = 3 * v * u * u, e = u * u * u;
++					ok = svgr_pt(&sp,
++						a * cx + b * x1 + c * x2 + e * x3,
++						a * cy + b * y1 + c * y2 + e * y3);
++				}
++				cx = x3;
++				cy = y3;
++				j += 7;
++			} else if (cmd == svgtiny_PATH_CLOSE) {
++				if (sp.nsub > 0)
++					sp.closed[sp.nsub - 1] = 1;
++				cx = mx;
++				cy = my;
++				j += 1;
++			} else {
++				break;	/* malformed: draw what we have */
++			}
++		}
++		if (ok && sp.npts > 1) {
++			dop.cv = &tmp;
++			dop.paint = &pt;
++			dop.ga = 255;
++			dop.op = OP_SOURCE_OVER;
++			dop.row = NULL;
++			if (sh->fill != svgtiny_TRANSPARENT) {
++				svgr_paint(&pt, sh->fill);
++				raster(sp.pts, sp.counts, sp.nsub, false, 0, 0,
++				       w, h, false, comp_row, &dop);
++			}
++			if (sh->stroke != svgtiny_TRANSPARENT &&
++			    sh->stroke_width > 0) {
++				struct polys pl;
++				double hw = sh->stroke_width * (sx + sy) / 4;
++				memset(&pl, 0, sizeof(pl));
++				svgr_paint(&pt, sh->stroke);
++				if (stroke_path(&pl, sp.pts, sp.counts,
++						sp.closed, sp.nsub, hw, 0, 0, 4))
++					raster(pl.pts, pl.counts, pl.nsub,
++					       false, 0, 0, w, h, false,
++					       comp_row, &dop);
++				free(pl.pts);
++				free(pl.counts);
++			}
++		}
++		free(sp.pts);
++		free(sp.counts);
++		free(sp.closed);
++	}
++	return px;
++}
++
+ static bool image_source(JSContext *ctx, JSValueConst src, double sx,
+ 		double sy, double sw, double sh, struct paint *p)
+ {
++	uint8_t *svgbuf = NULL;	/* unit 606 */
++	bool r;
++	r = image_source_buf(ctx, src, sx, sy, sw, sh, p, &svgbuf);
++	free(svgbuf);
++	return r;
++}
++
++static bool image_source_buf(JSContext *ctx, JSValueConst src, double sx,
++		double sy, double sw, double sh, struct paint *p,
++		uint8_t **svgbuf)
++{
+ 	struct cv *scv = cv_of(src);
+ 	const uint8_t *buf = NULL;
+ 	size_t stride = 0;
+@@ -1177,13 +1370,29 @@
+ 		   s_ops->img_bitmap != NULL) {
+ 		struct dom_node *n = s_ops->get_node(src);
+ 		struct bitmap *bm = n != NULL ? s_ops->img_bitmap(ctx, n) : NULL;
+-		if (bm == NULL)
++		if (bm == NULL && n != NULL && s_ops->img_svg != NULL) {
++			/* unit 606: an SVG <img> -- rasterised */
++			int nw = 0, nh = 0;
++			const struct svgtiny_diagram *d =
++				s_ops->img_svg(ctx, n, &nw, &nh);
++			if (d != NULL)
++				*svgbuf = svg_raster(d, nw, nh);
++			if (*svgbuf == NULL)
++				return false;
++			buf = *svgbuf;
++			w = nw;
++			h = nh;
++			stride = (size_t)w * 4;
++			premul = true;
++		} else if (bm == NULL) {
+ 			return false;
++		} else {
+ 		buf = guit->bitmap->get_buffer(bm);
+ 		w = guit->bitmap->get_width(bm);
+ 		h = guit->bitmap->get_height(bm);
+ 		stride = guit->bitmap->get_rowstride(bm);
+ 		opaque = guit->bitmap->get_opaque(bm);
++		}
+ 	}
+ 	if (buf == NULL || w <= 0 || h <= 0)
+ 		return false;
+@@ -1916,10 +2125,15 @@
+ 		   s_ops->img_bitmap != NULL) {
+ 		struct dom_node *n = s_ops->get_node(argv[0]);
+ 		struct bitmap *bm = n != NULL ? s_ops->img_bitmap(ctx, n) : NULL;
+-		if (bm == NULL)
+-			return JS_NULL;
+-		w = guit->bitmap->get_width(bm);
+-		h = guit->bitmap->get_height(bm);
++		if (bm == NULL) {
++			/* unit 606: an SVG <img>: its natural size */
++			if (n == NULL || s_ops->img_svg == NULL ||
++			    s_ops->img_svg(ctx, n, &w, &h) == NULL)
++				return JS_NULL;
++		} else {
++			w = guit->bitmap->get_width(bm);
++			h = guit->bitmap->get_height(bm);
++		}
+ 	}
+ 	a = JS_NewArray(ctx);
+ 	JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, w));
+--- a/content/handlers/javascript/quickjs/macsurf_canvas.h
++++ b/content/handlers/javascript/quickjs/macsurf_canvas.h
+@@ -18,6 +18,7 @@
+ 
+ struct dom_node;
+ struct bitmap;
++struct svgtiny_diagram;
+ 
+ /** What the canvas needs from the bridge. */
+ struct macsurf_canvas_ops {
+@@ -25,6 +26,10 @@
+ 	struct dom_node *(*get_node)(JSValueConst val);
+ 	/** The decoded image an <img> element shows, or NULL. */
+ 	struct bitmap *(*img_bitmap)(JSContext *ctx, struct dom_node *node);
++	/** VitaBrowser unit 606: the SVG an <img> shows (no bitmap) and its
++	 * natural size, or NULL. */
++	const struct svgtiny_diagram *(*img_svg)(JSContext *ctx,
++			struct dom_node *node, int *nw, int *nh);
+ };
+ 
+ /** Register the handle class with a runtime (once per runtime). */
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4311,8 +4311,19 @@
+ 	return html_image_bitmap(c, n);
+ }
+ 
++/* VitaBrowser unit 606: the SVG an <img> shows, for drawImage */
++static const struct svgtiny_diagram *qjs_canvas_img_svg(JSContext *ctx,
++		dom_node *n, int *nw, int *nh)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	if (c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML)
++		return NULL;
++	return html_image_svg(c, n, nw, nh);
++}
++
+ static const struct macsurf_canvas_ops qjs_canvas_ops = {
+-	qjs_get_node, qjs_canvas_img_bitmap
++	qjs_get_node, qjs_canvas_img_bitmap, qjs_canvas_img_svg
+ };
+ 
+ /* __vitaPostMessageToIframe(frameLabel, jsonPayload) -- the parent realm
