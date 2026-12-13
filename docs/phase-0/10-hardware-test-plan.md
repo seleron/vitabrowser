@@ -26897,3 +26897,67 @@ Chromium 8/8, 601 2/8, 602 8/8. GST599 and GRS601 still pass.
 - PERCENT rows are still content-sized.
 
 **Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 679 failed: 2` (the known warts); gate602 exit 0 (full suite green; GST599 12/12, GRS601 8/8, FRR602 8/8).
+
+## A/B 601 / 602 found a regression: mdn draws blank (2026-12-13)
+
+The same-ref A/B for 602 (`score/sc602` with a fresh reference, and
+`sc601s` via `--sim`) had all-mean 85.3 -> 85.0. The census
+(`c21-602`) was clean, with no crashes and flat heap. But **mdn went
+83.1 -> 75.0** (visual 0.577 -> 0.374): the 602 shot is blank, with 1
+plotter call against 601's 99. Back to back, twice per arm (`mdn602/`),
+it reproduced on every load, so **602 was not done**.
+
+mdn's page grid is `body.page-layout { grid-template-rows: min-content
+min-content 1fr min-content; min-height: 100svh }`. A trace arm
+(getenv-gated, never committed) found three causes:
+
+1. **The rewriter turned keyword rows into `1fr`.** `css_rewrite.c`'s
+   shared track emitter writes `min-content` and `max-content` as `1fr`,
+   a fallback columns need (patch 340). Before 602 those rows were
+   content-sized anyway. Since 602 the four rows were all `1fr` in an
+   auto-height grid, each as tall as the main content (about 4800 px),
+   so the visible part of the page was empty.
+2. **A leading `auto` swallowed the whole list.** Writing the keywords as
+   `auto` exposed a libcss bug: the rows parser took a leading `none` or
+   `auto` as the entire value and stopped. In `auto 1fr auto` the rest
+   was trailing junk, so the declaration was dropped (no row tracks at
+   all).
+3. **`fr` rows ignored `min-height`.** Chromium also fills the grid's
+   `min-height` with its `fr` row: the main row 454 px in the 544 px
+   reproduction. 601 never did that either.
+
+## Unit 603 (2026-12-13, c81e9d0): fix for 602 -- keyword row tracks, an `auto` row list, fr rows fill min-height
+
+**Change**, two patches:
+
+1. `603-libcss-grid-rows-auto-list.patch` (p_macsurf_grid_rows.c): only
+   `none` takes the whole-value path. `auto`, alone or in a list, goes
+   through the track list, where it is an AUTO track since 602.
+2. `603-netsurf-grid-rows-keywords-min-height.patch`:
+   - **css_rewrite.c**, rows only: `min-content` and `max-content` are
+     written `auto`. A bare `fit-content` keeps the `1fr` fallback,
+     since Chromium drops it as invalid and the first draft of the page
+     confirmed that.
+   - **layout_grid.c:** in an auto-height grid with a `min-height`, when
+     the rows come out shorter than the minimum, the `fr` rows share it
+     as a definite height (CSS Grid 12.7.1).
+
+**Reproduction** (`ml602.html`, the mdn shell): Chromium a=0/40 b=40
+c=70/454 d=524. 602: b=87, every row the main row's height. 603: exactly
+Chromium. Real mdn on 603 draws again: 99 calls, the shot the same as
+601's.
+
+**Gate page** `CSS-grid-rows-keywords` has 8 checks:
+
+- the mdn shell: `min-content` rows, the `fr` row filling the
+  `min-height`, the last row at the bottom, the grid keeping its
+  `min-height`;
+- `max-content 1fr`;
+- `auto 1fr auto`;
+- a `min-height` in vh;
+- no `min-height`.
+
+Chromium 8/8, 602 3/8, 603 8/8. The first draft's `fit-content` check
+and a font-metric check were corrected against Chromium.
+
+**Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 681 failed: 2` (the known warts); gate603 exit 0 (full suite green; GST599 12/12, GRS601 8/8, FRR602 8/8, RKW603 8/8).
