@@ -641,6 +641,7 @@ CSS-grid-rows-sheet file:///app0:/testpages/CSS-grid-rows-sheet.html
 CSS-grid-fr-rows file:///app0:/testpages/CSS-grid-fr-rows.html
 CSS-grid-rows-keywords file:///app0:/testpages/CSS-grid-rows-keywords.html
 CSS-grid-minmax-rows file:///app0:/testpages/CSS-grid-minmax-rows.html
+IMG-svg-intrinsic-size file:///app0:/testpages/IMG-svg-intrinsic-size.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2588,6 +2589,13 @@ mm604r=$(printf '%s\n' "$mm604seg" | sed -n 's/.*\[js\] \(MMR604: [0-9]*\/[0-9]*
 echo "  CSS-grid-minmax-rows: ${mm604r:-no result} (MMR604: 10/10 passed)"
 [ -n "$mm604seg" ] && printf '%s\n' "$mm604seg" | grep -o '\[js\] MMR604 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$mm604r" = "MMR604: 10/10 passed" ] || fail "minmax() row tracks"
+# Unit 605: an SVG image's intrinsic size -- the missing side from the
+# viewBox ratio, em sizes. Chromium 10/10, 604 5/10.
+sv605seg=$(awk '/ page [0-9]+\/[0-9]+ IMG-svg-intrinsic-size: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sv605r=$(printf '%s\n' "$sv605seg" | sed -n 's/.*\[js\] \(SVS605: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  IMG-svg-intrinsic-size: ${sv605r:-no result} (SVS605: 10/10 passed)"
+[ -n "$sv605seg" ] && printf '%s\n' "$sv605seg" | grep -o '\[js\] SVS605 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$sv605r" = "SVS605: 10/10 passed" ] || fail "SVG image intrinsic size"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
