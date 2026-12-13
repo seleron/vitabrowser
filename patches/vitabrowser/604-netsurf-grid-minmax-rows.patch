@@ -1,0 +1,281 @@
+# netsurf: minmax() row tracks (unit 604)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 603)
+#
+# Needs 604-libcss-grid-minmax-rows.patch. Rendering: a minmax() row
+# track lost half of itself. css_rewrite.c wrote any minmax(N, ...) as
+# the columns' "mmN" floor marker, which the rows parser read as a plain
+# auto row, and minmax(0, Kfr) as "1fr":
+#   minmax(30px, auto) 20px      -> the 30px floor lost (row 10px tall);
+#   minmax(40px, 1fr) 1fr in 60px -> 0 / 60, not 40 / 20;
+#   minmax(0, 1fr) x2 in 80px    -> 60 / 20 (content as the minimum),
+#                                   not 40 / 40.
+# repeat() bodies went through the flat pass, which made every function
+# and keyword "1fr" -- repeat(2, min-content) rows were flexible too.
+#
+# css_rewrite.c (rows only): minmax(L, auto | min-content | max-content)
+# -> "raN", minmax(L, Kfr) -> "rfNqK" (L a px / rem / em length or 0);
+# the per-track emitter passes those markers through; a repeat() body is
+# expanded through macsurf__emit_grid_tracks(..., columns=false),
+# trimmed to the tracks left. Columns are unchanged.
+#
+# layout_grid.c: unit 10 rows are content-sized with a floor (it joins
+# row_max_h before sizing); unit 11 rows are fr rows whose minimum in the
+# definite-height sharing is the floor, not their content (ROW_FR_MIN),
+# and at least the floor in an auto-height grid.
+#
+# Gate page CSS-grid-minmax-rows (10 checks, Chromium's values): 603
+# 1/10, 604 10/10.
+#
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -553,6 +553,12 @@
+ 			 tok[1] == 'x' || tok[1] == 'X')) {	/* 337: mx */
+ 		is_minmax_marker = true;
+ 	}
++	/* VitaBrowser unit 604: the row minmax markers ("ra30", "rf40q256")
++	 * pass through for p_macsurf_grid_rows.c */
++	if (tok_len > 2 && tok[0] == 'r' && (tok[1] == 'a' || tok[1] == 'f') &&
++			tok[2] >= '0' && tok[2] <= '9') {
++		is_minmax_marker = true;
++	}
+ 	/* patch 206: the auto-fill / auto-fit markers ("af100", "at100",
+ 	 * "ap150") pass through for p_macsurf_grid.c */
+ 	if (tok_len > 2 && tok[0] == 'a' &&
+@@ -931,6 +937,39 @@
+ 			}
+ 
+ 			for (r = 0; r < mult && room > 0; r++) {
++				/* VitaBrowser unit 604: rows take the inner list
++				 * through this function (row minmax markers,
++				 * min-content -> auto), trimmed to the room
++				 * left; columns keep the flat pass. */
++				if (!columns) {
++					size_t w, k = 0, cut;
++					int cnt = 0;
++					w = macsurf__emit_grid_tracks(inner_start,
++							inner_end, out + pos,
++							cap - pos, false);
++					if (w == 0)
++						break;
++					cut = w;
++					while (k < w) {
++						while (k < w && out[pos + k] == ' ')
++							k++;
++						if (k >= w)
++							break;
++						cnt++;
++						while (k < w && out[pos + k] != ' ')
++							k++;
++						if (cnt == room) {
++							cut = k;
++							break;
++						}
++					}
++					pos += cut;
++					if (pos < cap)
++						out[pos++] = ' ';
++					room -= cnt;
++					emitted += cnt;
++					continue;
++				}
+ 				macsurf__emit_flat_tracks(inner_start,
+ 						inner_end, out, cap, &pos,
+ 						&room, &emitted);
+@@ -980,7 +1019,70 @@
+ 				}
+ 				p++;
+ 			}
+-			if (is_minmax) {
++			n = -1;
++			if (is_minmax && !columns) {
++				/* VitaBrowser unit 604: a row minmax keeps both
++				 * halves. minmax(L, auto | min-content |
++				 * max-content) -> "raN": a content-sized row of
++				 * at least N px; minmax(L, Kfr) -> "rfNqK": a K
++				 * (Q8.8) fr row whose minimum is N, not its
++				 * content -- minmax(0, 1fr) shares the height
++				 * evenly whatever the rows hold. L is a px / rem /
++				 * em length or 0. Anything else falls through to
++				 * the columns' handling below. */
++				const char *q = fn_start + 7, *c2, *v;
++				long fl = 0;
++				int mult = 0;
++				char marker[32];
++				while (q < p && (*q == ' ' || *q == '\t')) q++;
++				v = q;
++				while (q < p && *q >= '0' && *q <= '9') {
++					if (fl < 100000) fl = fl * 10 + (*q - '0');
++					q++;
++				}
++				if (q > v && q + 1 < p && strncasecmp(q, "px", 2) == 0) {
++					mult = 1; q += 2;
++				} else if (q > v && q + 2 < p &&
++						strncasecmp(q, "rem", 3) == 0) {
++					mult = 16; q += 3;
++				} else if (q > v && q + 1 < p &&
++						strncasecmp(q, "em", 2) == 0) {
++					mult = 16; q += 2;
++				} else if (q > v && fl == 0) {
++					mult = 1;
++				}
++				c2 = q;
++				while (c2 < p && (*c2 == ' ' || *c2 == '\t')) c2++;
++				if (mult > 0 && c2 < p && *c2 == ',') {
++					const char *m0 = c2 + 1, *m1;
++					long fp = fl * mult;
++					while (m0 < p && (*m0 == ' ' || *m0 == '\t')) m0++;
++					m1 = p - 1;	/* the closing ')' */
++					while (m1 > m0 && (m1[-1] == ' ' || m1[-1] == '\t')) m1--;
++					if (fp > 65535) fp = 65535;
++					if ((m1 - m0 == 4 && strncasecmp(m0, "auto", 4) == 0) ||
++					    (m1 - m0 == 11 &&
++					     (strncasecmp(m0, "min-content", 11) == 0 ||
++					      strncasecmp(m0, "max-content", 11) == 0))) {
++						n = snprintf(marker, sizeof(marker),
++							"ra%ld", fp);
++					} else if (m1 - m0 > 2 &&
++						   strncasecmp(m1 - 2, "fr", 2) == 0) {
++						double k = strtod(m0, NULL);
++						long kq = (long)(k * 256.0 + 0.5);
++						if (kq > 4095) kq = 4095;
++						if (kq > 0)
++							n = snprintf(marker,
++								sizeof(marker),
++								"rf%ldq%ld", fp, kq);
++					}
++					if (n > 0)
++						n = macsurf__emit_one_track(out + pos,
++							cap - pos, marker, (size_t)n);
++					else n = -1;
++				}
++			}
++			if (n < 0 && is_minmax) {
+ 				const char *q = fn_start + 7;
+ 				int floor_px = 0;
+ 				int unit_mult = 0;
+@@ -1043,7 +1145,7 @@
+ 						else n = -1;
+ 					}
+ 				} else n = -1;
+-			} else n = -1;
++			}
+ 			if (n < 0)
+ 				n = macsurf__emit_one_track(out + pos, cap - pos,
+ 						"1fr", 3);
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -446,6 +446,12 @@
+ #define MACSURF_GRID_TRACK_UNIT_AUTOFILL_PX 8
+ /* patch 337: minmax(0, Npx) (css_rewrite "mxN"): base 0, grows toward N */
+ #define MACSURF_GRID_TRACK_UNIT_MINMAX_ZERO_PX 9
++/* unit 604: row minmax (p_macsurf_grid_rows.c) -- a content-sized row with
++ * a floor; an fr row whose minimum is a floor, not its content */
++#define MACSURF_GRID_TRACK_UNIT_ROW_AUTO_FLOOR 10
++#define MACSURF_GRID_TRACK_UNIT_ROW_FR_FLOOR   11
++/* unit 604: an fr row's minimum when the free height is shared */
++#define ROW_FR_MIN(r) (row_fr_floor[r] ? row_floor[r] : row_max_h[r])
+ 
+ /* fixes158: per-child placement scratch. The two-pass layout assigns
+  * (col, row, col_span, row_span) in pass 1 (placement + child layout
+@@ -560,6 +566,8 @@
+ 	const int32_t *raw_row_tracks;
+ 	int row_track_h[MACSURF_GRID_TRACK_MAX];
+ 	int row_fr_q88[MACSURF_GRID_TRACK_MAX];	/* unit 602 */
++	int row_floor[MACSURF_GRID_TRACK_MAX];	/* unit 604 */
++	bool row_fr_floor[MACSURF_GRID_TRACK_MAX];	/* unit 604 */
+ 	int fr_avail = 0;	/* unit 602 */
+ 	int n_row_tracks = 0;
+ 	bool has_row_tracks = false;
+@@ -593,6 +601,8 @@
+ 		auto_track[i] = 0;
+ 		row_track_h[i] = 0;
+ 		row_fr_q88[i] = 0;	/* unit 602 */
++		row_floor[i] = 0;	/* unit 604 */
++		row_fr_floor[i] = false;
+ 	}
+ 
+ 	if (grid == NULL) return false;
+@@ -1217,6 +1227,19 @@
+ 			n_row_tracks++;
+ 			if (unit == MACSURF_GRID_TRACK_UNIT_PX) {
+ 				row_track_h[i] = value;
++			} else if (unit ==
++					MACSURF_GRID_TRACK_UNIT_ROW_AUTO_FLOOR) {
++				/* unit 604: minmax(N, auto) */
++				row_track_h[i] = 0;
++				row_floor[i] = value;
++			} else if (unit ==
++					MACSURF_GRID_TRACK_UNIT_ROW_FR_FLOOR &&
++					(value & 0xFFF) > 0) {
++				/* unit 604: minmax(N, Kfr) */
++				row_track_h[i] = 0;
++				row_fr_q88[i] = value & 0xFFF;
++				row_floor[i] = (value >> 12) & 0x7FFF;
++				row_fr_floor[i] = true;
+ 			} else if (unit == MACSURF_GRID_TRACK_UNIT_FR &&
+ 					value > 0) {
+ 				/* unit 602: sized in pass 2 when the grid's
+@@ -1739,6 +1762,18 @@
+ 		/* --- Pass 2: compute row_y per row. fixes150 row tracks
+ 		 * give explicit px heights when present; otherwise use the
+ 		 * tallest-child height we tracked above. */
++		/* VitaBrowser unit 604: a minmax(N, auto) row is at least N
++		 * tall -- the floor joins its content height, which is what
++		 * a content-sized row is from here on. */
++		{
++			int rr;
++			for (rr = 0; rr < n_row_tracks &&
++					rr < MACSURF_GRID_ROWS_MAX; rr++)
++				if (row_fr_q88[rr] == 0 && row_floor[rr] > 0 &&
++				    row_max_h[rr] < row_floor[rr])
++					row_max_h[rr] = row_floor[rr];
++		}
++
+ 		/* VitaBrowser unit 602: fr row tracks in a grid of definite
+ 		 * height (CSS Grid 12.7.1, "find the size of an fr"). They
+ 		 * were content-sized: `1fr 2fr` in 90px gave 45 / 45 (the
+@@ -1778,6 +1813,11 @@
+ 						row_track_h[rr] = (int)
+ 							((fr1 * row_fr_q88[rr]) /
+ 							 65536L);
++			/* unit 604: and at least a minmax floor */
++			for (rr = 0; rr < n_rows; rr++)
++				if (row_fr_q88[rr] > 0 &&
++				    row_track_h[rr] < row_floor[rr])
++					row_track_h[rr] = row_floor[rr];
+ 		}
+ 
+ 		/* unit 603: an auto-height grid with a min-height (mdn's page
+@@ -1841,9 +1881,11 @@
+ 						continue;
+ 					share = (int)(((long)free_h *
+ 						row_fr_q88[rr]) / fr_sum);
+-					if (row_max_h[rr] > share) {
++					/* unit 604: a minmax(N, fr) row's
++					 * minimum is N, not its content */
++					if (ROW_FR_MIN(rr) > share) {
+ 						inflex[rr] = true;
+-						other += row_max_h[rr];
++						other += ROW_FR_MIN(rr);
+ 						again = true;
+ 					}
+ 				}
+@@ -1853,7 +1895,7 @@
+ 					if (row_fr_q88[rr] <= 0)
+ 						continue;
+ 					row_track_h[rr] = inflex[rr] ?
+-						row_max_h[rr] :
++						ROW_FR_MIN(rr) :
+ 						(int)(((long)free_h *
+ 						row_fr_q88[rr]) / fr_sum);
+ 				}
+@@ -1863,7 +1905,7 @@
+ 			for (rr = 0; rr < n_rows && rr < n_row_tracks; rr++)
+ 				if (row_fr_q88[rr] > 0 && inflex[rr] &&
+ 				    row_track_h[rr] == 0)
+-					row_track_h[rr] = row_max_h[rr];
++					row_track_h[rr] = ROW_FR_MIN(rr);
+ 		}
+ 		{
+ 			int r;

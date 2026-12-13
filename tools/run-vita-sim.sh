@@ -640,6 +640,7 @@ CSS-align-overflow-position file:///app0:/testpages/CSS-align-overflow-position.
 CSS-grid-rows-sheet file:///app0:/testpages/CSS-grid-rows-sheet.html
 CSS-grid-fr-rows file:///app0:/testpages/CSS-grid-fr-rows.html
 CSS-grid-rows-keywords file:///app0:/testpages/CSS-grid-rows-keywords.html
+CSS-grid-minmax-rows file:///app0:/testpages/CSS-grid-minmax-rows.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2580,6 +2581,13 @@ rk603r=$(printf '%s\n' "$rk603seg" | sed -n 's/.*\[js\] \(RKW603: [0-9]*\/[0-9]*
 echo "  CSS-grid-rows-keywords: ${rk603r:-no result} (RKW603: 8/8 passed)"
 [ -n "$rk603seg" ] && printf '%s\n' "$rk603seg" | grep -o '\[js\] RKW603 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$rk603r" = "RKW603: 8/8 passed" ] || fail "keyword row tracks and the min-height fill"
+# Unit 604: minmax() row tracks keep floor and max (auto or fr), also
+# inside repeat(). Chromium 10/10, 603 1/10.
+mm604seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-minmax-rows: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mm604r=$(printf '%s\n' "$mm604seg" | sed -n 's/.*\[js\] \(MMR604: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-minmax-rows: ${mm604r:-no result} (MMR604: 10/10 passed)"
+[ -n "$mm604seg" ] && printf '%s\n' "$mm604seg" | grep -o '\[js\] MMR604 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$mm604r" = "MMR604: 10/10 passed" ] || fail "minmax() row tracks"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
