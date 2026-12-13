@@ -652,6 +652,7 @@ CSS-grid-stretch-nested file:///app0:/testpages/CSS-grid-stretch-nested.html
 CSS-grid-auto-margins file:///app0:/testpages/CSS-grid-auto-margins.html
 CSS-flex-specified-min file:///app0:/testpages/CSS-flex-specified-min.html
 CSS-transform-scale-zero file:///app0:/testpages/CSS-transform-scale-zero.html
+JS-computed-logical-props file:///app0:/testpages/JS-computed-logical-props.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2703,6 +2704,15 @@ if [ -n "$tsz619s" ]; then
 fi
 echo "  CSS-transform-scale-zero: [${tsz619v}] ([w w w R w R R w R w ])"
 [ "$tsz619v" = "w w w R w R R w R w " ] || fail "zero transform scale"
+# Unit 620: getComputedStyle answers logical properties (padding / margin
+# / inset / border inline & block sides, shorthands, rtl, inline / block
+# sizes) and the offsets, min / max sizes and border widths under them.
+# Chromium's values; 619 passes 0/12.
+lgp620seg=$(awk '/ page [0-9]+\/[0-9]+ JS-computed-logical-props: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+lgp620r=$(printf '%s\n' "$lgp620seg" | sed -n 's/.*\[js\] \(LGP620: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-computed-logical-props: ${lgp620r:-no result} (LGP620: 12/12 passed)"
+[ -n "$lgp620seg" ] && printf '%s\n' "$lgp620seg" | grep -o '\[js\] LGP620 FAIL.*' | sed 's/^/  /'
+[ "$lgp620r" = "LGP620: 12/12 passed" ] || fail "computed logical properties"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

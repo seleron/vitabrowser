@@ -1,0 +1,237 @@
+# netsurf: getComputedStyle answers logical properties, offsets, min / max sizes and border widths (unit 620)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 619)
+#
+# JS compatibility. getComputedStyle(el).paddingInlineStart (and every
+# other logical property) read '', because the bridge answers only
+# physical sides. make.wordpress.org's local nav bar sums the bar's
+# paddingInlineStart / End with parseInt, got NaN, and always switched to
+# its collapsed nav: a chevron where Chromium shows People / Tickets /
+# Components / Handbook / Log in (doc-10 open list: wpblog "collapsed
+# nav", since 582).
+#
+# vita_polyfill.js (getComputedStyle's read): a logical property the
+# native side did not answer is its physical side's value -- margin /
+# padding / inset / border-*-width|style|color, inline (left / right,
+# swapped under direction: rtl) and block (top / bottom); a two-sided
+# shorthand (paddingInline, ...) is one value when both sides agree, two
+# when not; inlineSize / blockSize and their min / max are width /
+# height. Horizontal writing modes only, as the engine.
+# vita_polyfill.inc regenerated (tools/gen-vita-polyfill.py).
+#
+# macsurf_qjs.c (native getComputedStyle): top / right / bottom / left
+# and min / max width / height (keyword, or a px length; other units left
+# to the fallback as before), and the box's used border widths -- they
+# read their initial values, so the logical mapping had nothing to map
+# onto (insetInlineStart 'auto' for left: 7px, borderInlineStartWidth
+# '0px' for a 3px border).
+#
+# read() is split (own / plain / read) and logical() lives outside vgcs
+# and is handed plain: the first build passed read itself, and a function
+# that names itself holds its own closure cell -- a cycle QuickJS frees
+# only at a navigation (gate620: JS-gcs-retain, 3000 dropped results grew
+# the heap 13 MB; now 0).
+#
+# Gate page JS-computed-logical-props (12 checks, Chromium's values): 619
+# 0/12, 620 12/12.
+#
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -11747,6 +11747,41 @@
+ 		if (css_computed_font_size(s, &len, &unit) == CSS_FONT_SIZE_DIMENSION) {
+ 			qjs_cs_px(ctx, out, "fontSize", FIXTOINT(len));
+ 		}
++		/* VitaBrowser unit 620: the offsets and min / max sizes, so
++		 * the logical properties (insetInlineStart, maxBlockSize, ...)
++		 * that the polyfill maps onto them have an answer. Keywords as
++		 * browsers print them; a px length as px; anything else (%, em,
++		 * calc) left to the fallback, as before. */
++		{
++			static const struct {
++				const char *name;
++				uint8_t (*get)(const css_computed_style *,
++						css_fixed *, css_unit *);
++				uint8_t kw;
++				const char *kwname;
++			} lens[] = {
++				{ "top", css_computed_top, CSS_TOP_AUTO, "auto" },
++				{ "right", css_computed_right, CSS_RIGHT_AUTO, "auto" },
++				{ "bottom", css_computed_bottom, CSS_BOTTOM_AUTO, "auto" },
++				{ "left", css_computed_left, CSS_LEFT_AUTO, "auto" },
++				{ "maxWidth", css_computed_max_width, CSS_MAX_WIDTH_NONE, "none" },
++				{ "maxHeight", css_computed_max_height, CSS_MAX_HEIGHT_NONE, "none" },
++				{ "minWidth", css_computed_min_width, CSS_MIN_WIDTH_AUTO, "auto" },
++				{ "minHeight", css_computed_min_height, CSS_MIN_HEIGHT_AUTO, "auto" },
++			};
++			unsigned li;
++			for (li = 0; li < sizeof lens / sizeof lens[0]; li++) {
++				css_fixed lv = 0;
++				css_unit lu = CSS_UNIT_PX;
++				uint8_t lt = lens[li].get(s, &lv, &lu);
++				if (lt == lens[li].kw)
++					JS_SetPropertyStr(ctx, out, lens[li].name,
++						JS_NewString(ctx, lens[li].kwname));
++				else if (lt != 0 && lu == CSS_UNIT_PX)
++					qjs_cs_px(ctx, out, lens[li].name,
++							FIXTOINT(lv));
++			}
++		}
+ 		v = css_computed_font_weight(s);
+ 		JS_SetPropertyStr(ctx, out, "fontWeight",
+ 			JS_NewString(ctx,
+@@ -11956,6 +11991,11 @@
+ 		qjs_cs_px(ctx, out, "paddingRight", b->padding[RIGHT]);
+ 		qjs_cs_px(ctx, out, "paddingBottom", b->padding[BOTTOM]);
+ 		qjs_cs_px(ctx, out, "paddingLeft", b->padding[LEFT]);
++		/* unit 620: and the used border widths */
++		qjs_cs_px(ctx, out, "borderTopWidth", b->border[TOP].width);
++		qjs_cs_px(ctx, out, "borderRightWidth", b->border[RIGHT].width);
++		qjs_cs_px(ctx, out, "borderBottomWidth", b->border[BOTTOM].width);
++		qjs_cs_px(ctx, out, "borderLeftWidth", b->border[LEFT].width);
+ 		}
+ 	}
+ 	if (unboxed != NULL)
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -7558,6 +7558,29 @@
+ 		if (p.slice(0, 2) === '--') return p;
+ 		return p.replace(/^-(webkit|moz|ms)-/, '$1-').replace(/-([a-z])/g, function (m, x) { return x.toUpperCase(); });
+ 	}
++	/* unit 620: a logical property's physical side, read through get
++	 * (getComputedStyle's plain lookup); undefined when k is not one.
++	 * Outside vgcs, so no per-call closure refers back to itself. */
++	function logical(k, read) {
++		var m = /^(margin|padding|inset|border)(Inline|Block)(Start|End)?(Width|Style|Color)?$/.exec(k);
++		if (m) {
++			if (m[1] === 'border' ? !m[4] : m[4]) return undefined;
++			var phys = function (side) {
++				var s = m[2] === 'Block' ? (side === 'Start' ? 'Top' : 'Bottom') :
++					((side === 'Start') === (read('direction') !== 'rtl') ? 'Left' : 'Right');
++				return m[1] === 'inset' ? read(s.toLowerCase()) : read(m[1] + s + (m[4] || ''));
++			};
++			if (m[3]) return phys(m[3]);
++			var a = phys('Start'), b = phys('End');
++			return a === b ? a : a + ' ' + b;
++		}
++		m = /^(min|max)?(Inline|Block)Size$/i.exec(k);
++		if (m && /^(minI|maxI|minB|maxB|inlineS|blockS)/.test(k)) {
++			var dim = m[2].toLowerCase() === 'inline' ? 'Width' : 'Height';
++			return read(m[1] ? m[1] + dim : dim.toLowerCase());
++		}
++		return undefined;
++	}
+ 	var vgcs = function (el, pseudo) {
+ 		if (!el || typeof el !== 'object')
+ 			throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+@@ -7568,17 +7591,38 @@
+ 		/* patch 280: a CSSStyleDeclaration, as in browsers */
+ 		if (g.CSSStyleDeclaration && Object.getPrototypeOf(base) === Object.prototype)
+ 			try { Object.setPrototypeOf(base, g.CSSStyleDeclaration.prototype); } catch (e) { /* */ }
+-		function read(k) {
++		function own(k) {
+ 			/* patch 360: own properties only -- an inherited one is a
+ 			 * patch-351 CSSStyleDeclaration accessor, which calls
+ 			 * getPropertyValue, which reads here: a property the native
+ 			 * side did not answer recursed to a stack overflow */
+ 			var v = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;
+ 			if (v !== undefined && v !== null && typeof v !== 'function') return String(v);
++			return undefined;
++		}
++		function plain(k) {
++			var v = own(k);
++			if (v !== undefined) return v;
+ 			if (inl === undefined) inl = el.style || null;
+ 			if (inl && typeof inl[k] === 'string' && inl[k] !== '') return inl[k];
+ 			return INITIAL[k] !== undefined ? INITIAL[k] : '';
+ 		}
++		function read(k) {
++			var v = own(k);
++			if (v !== undefined) return v;
++			/* unit 620: a logical property is its physical side's value
++			 * (horizontal writing modes: inline = left / right, flipped
++			 * by direction: rtl; block = top / bottom). They read '' --
++			 * wordpress.org's local nav bar sums paddingInlineStart /
++			 * End with parseInt, got NaN and always collapsed its nav.
++			 * logical() is handed plain, not read: a function that
++			 * names itself holds its own closure cell, a cycle freed
++			 * only at a navigation (unit 550's check: 3000 dropped
++			 * results grew the heap 13 MB). */
++			var lv = logical(k, plain);
++			if (lv !== undefined) return lv;
++			return plain(k);
++		}
+ 		return new Proxy(base, {
+ 			get: function (t, k) {
+ 				if (k === 'getPropertyValue') return function (p) { return read(camel(p)); };
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -7559,6 +7559,29 @@
+ "\t\tif (p.slice(0, 2) === '--') return p;\n"
+ "\t\treturn p.replace(/^-(webkit|moz|ms)-/, '$1-').replace(/-([a-z])/g, function (m, x) { return x.toUpperCase(); });\n"
+ "\t}\n"
++"\t/* unit 620: a logical property's physical side, read through get\n"
++"\t * (getComputedStyle's plain lookup); undefined when k is not one.\n"
++"\t * Outside vgcs, so no per-call closure refers back to itself. */\n"
++"\tfunction logical(k, read) {\n"
++"\t\tvar m = /^(margin|padding|inset|border)(Inline|Block)(Start|End)?(Width|Style|Color)?$/.exec(k);\n"
++"\t\tif (m) {\n"
++"\t\t\tif (m[1] === 'border' ? !m[4] : m[4]) return undefined;\n"
++"\t\t\tvar phys = function (side) {\n"
++"\t\t\t\tvar s = m[2] === 'Block' ? (side === 'Start' ? 'Top' : 'Bottom') :\n"
++"\t\t\t\t\t((side === 'Start') === (read('direction') !== 'rtl') ? 'Left' : 'Right');\n"
++"\t\t\t\treturn m[1] === 'inset' ? read(s.toLowerCase()) : read(m[1] + s + (m[4] || ''));\n"
++"\t\t\t};\n"
++"\t\t\tif (m[3]) return phys(m[3]);\n"
++"\t\t\tvar a = phys('Start'), b = phys('End');\n"
++"\t\t\treturn a === b ? a : a + ' ' + b;\n"
++"\t\t}\n"
++"\t\tm = /^(min|max)?(Inline|Block)Size$/i.exec(k);\n"
++"\t\tif (m && /^(minI|maxI|minB|maxB|inlineS|blockS)/.test(k)) {\n"
++"\t\t\tvar dim = m[2].toLowerCase() === 'inline' ? 'Width' : 'Height';\n"
++"\t\t\treturn read(m[1] ? m[1] + dim : dim.toLowerCase());\n"
++"\t\t}\n"
++"\t\treturn undefined;\n"
++"\t}\n"
+ "\tvar vgcs = function (el, pseudo) {\n"
+ "\t\tif (!el || typeof el !== 'object')\n"
+ "\t\t\tthrow new TypeError(\"Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.\");\n"
+@@ -7569,17 +7592,38 @@
+ "\t\t/* patch 280: a CSSStyleDeclaration, as in browsers */\n"
+ "\t\tif (g.CSSStyleDeclaration && Object.getPrototypeOf(base) === Object.prototype)\n"
+ "\t\t\ttry { Object.setPrototypeOf(base, g.CSSStyleDeclaration.prototype); } catch (e) { /* */ }\n"
+-"\t\tfunction read(k) {\n"
++"\t\tfunction own(k) {\n"
+ "\t\t\t/* patch 360: own properties only -- an inherited one is a\n"
+ "\t\t\t * patch-351 CSSStyleDeclaration accessor, which calls\n"
+ "\t\t\t * getPropertyValue, which reads here: a property the native\n"
+ "\t\t\t * side did not answer recursed to a stack overflow */\n"
+ "\t\t\tvar v = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;\n"
+ "\t\t\tif (v !== undefined && v !== null && typeof v !== 'function') return String(v);\n"
++"\t\t\treturn undefined;\n"
++"\t\t}\n"
++"\t\tfunction plain(k) {\n"
++"\t\t\tvar v = own(k);\n"
++"\t\t\tif (v !== undefined) return v;\n"
+ "\t\t\tif (inl === undefined) inl = el.style || null;\n"
+ "\t\t\tif (inl && typeof inl[k] === 'string' && inl[k] !== '') return inl[k];\n"
+ "\t\t\treturn INITIAL[k] !== undefined ? INITIAL[k] : '';\n"
+ "\t\t}\n"
++"\t\tfunction read(k) {\n"
++"\t\t\tvar v = own(k);\n"
++"\t\t\tif (v !== undefined) return v;\n"
++"\t\t\t/* unit 620: a logical property is its physical side's value\n"
++"\t\t\t * (horizontal writing modes: inline = left / right, flipped\n"
++"\t\t\t * by direction: rtl; block = top / bottom). They read '' --\n"
++"\t\t\t * wordpress.org's local nav bar sums paddingInlineStart /\n"
++"\t\t\t * End with parseInt, got NaN and always collapsed its nav.\n"
++"\t\t\t * logical() is handed plain, not read: a function that\n"
++"\t\t\t * names itself holds its own closure cell, a cycle freed\n"
++"\t\t\t * only at a navigation (unit 550's check: 3000 dropped\n"
++"\t\t\t * results grew the heap 13 MB). */\n"
++"\t\t\tvar lv = logical(k, plain);\n"
++"\t\t\tif (lv !== undefined) return lv;\n"
++"\t\t\treturn plain(k);\n"
++"\t\t}\n"
+ "\t\treturn new Proxy(base, {\n"
+ "\t\t\tget: function (t, k) {\n"
+ "\t\t\t\tif (k === 'getPropertyValue') return function (p) { return read(camel(p)); };\n"
