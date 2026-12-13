@@ -28408,3 +28408,69 @@ No heap growth from 620's `getComputedStyle` change (JS-gcs-retain
 gates the per-call cost; wpblog itself is below 541).
 
 **Unit 620 done** (a0da08f; gate620b exit 0; A/B and census clean).
+
+## Unit 621 (2026-12-13, 9c3a40c): layout -- a row flex's gaps in its intrinsic width; abspos children out of justify-content
+
+**Why.** It is from the doc-10 open list: wordpress.org's local nav bar,
+which unit 620 exposed. Chromium lays the bar's links in one row
+(x 347-880, y 101-145). The sim put them 410 wide on two rows, 108 px
+tall, centred up into the main nav (y 69), and the "Log in" link
+wrapped. A probe of the chain from the bar to a link (`wp621.js`, both
+browsers) found two separate flex faults.
+
+**1. Gaps missing from a row flex's intrinsic width.** The links' list
+is a row flex with `gap: 20px`; 410 is the links' widths (415) without
+their six gaps. `layout_minmax_block_inner` sums a row flex's in-flow
+items for its max-content width (and its min-content when `nowrap`),
+but never added the column gaps. The grid branch beside it does. So a
+shrink-to-fit flex came out (n - 1) gaps narrow, and a wrapping one
+wrapped its own row.
+
+`fg621.html`: three 50 px items with `gap: 20px` inside an inline-block,
+a float, a flex item and an abs box. Chromium 190 in all four; 620 150,
+and the wrapping one on two rows.
+
+**2. A block-level abspos child shared in `justify-content`.** With the
+links on one row, the nav ended at x 835, not 880. The bar is
+`justify-content: space-between`, and its logo `figure` is
+`position: absolute`. In `layout_flex__place_line_items_main`,
+space-between / space-around / space-evenly divided the free space by
+`line->count`, which counted abspos children; CSS Flexbox 4.1 says they
+are not flex items. Also, an in-flow item after a leading abspos child
+took a gap.
+
+`ab621.html`, block-level abspos child: Chromium 350 / 350 / 75; 620
+200 / 200 / 50. My first repro used an inline `<b>` as the abspos child.
+A `DBG621` log showed NetSurf wraps an inline child of a flex in an
+anonymous static item, so it counted as in-flow and the fix seemed to do
+nothing. That is a separate quirk, still open.
+
+**Change** (`621-netsurf-flex-gap-intrinsic.patch`):
+
+- **layout.c:** a row flex's intrinsic widths add the column gaps,
+  `gap * (n - 1)`: always for max-content, and for min-content when
+  `nowrap`. A percentage gap counts 0 here.
+- **layout_flex.c:** `flex_line_data.in_flow` counts a line's in-flow
+  items. The gap test and the `justify-content` divisions use it
+  instead of `line->count`.
+
+On live wpblog the bar's nav is one row at x 350-880, with white links
+(Chromium 347-880; its title is 3 px wider).
+
+**Gate page** `CSS-flex-gap-intrinsic` has 12 checks (Chromium's
+values):
+
+- the gap in intrinsic width: inline-block, float, flex item, abs box,
+  a wrapping flex staying one row, and `column-gap` alone;
+- guards: a column flex and a percentage gap;
+- leading and trailing abspos under space-between, and under
+  space-around;
+- a leading abspos child before a gap, which 620 already got right.
+
+Chromium 12/12, 620 4/12, 621 12/12.
+
+**Still open:** an inline abspos child of a flex (wrapped in an anonymous
+static item) still takes a share.
+
+**Gate:** gate621 exit 0 (full suite green; FGI621 12/12; the flex pages
+pass).
