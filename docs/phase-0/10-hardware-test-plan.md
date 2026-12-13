@@ -28019,3 +28019,53 @@ spread).
 **Unit 616 done** (08fbf94; gate616 exit 0; A/B and census clean). For
 the hardware hand-off: the stretch re-layout's cost on a grid-heavy page
 on the device (the sim shows none).
+
+## Unit 617 (2026-12-13, cdeac16): layout -- auto margins on grid items
+
+**Why.** It is from the doc-10 open list. A probe of what the grid
+entries since 594 still listed as open (`op617.html`, 616's arm against
+Chromium) found:
+
+- grid `auto` tracks stretching under `justify-content: start` (594):
+  **already fixed** (20 = Chromium);
+- `align-content: end` with a fixed px row, and the fixed row stretching
+  under `normal` (600): **already fixed** (80 / 20 and 20 = Chromium);
+- **auto margins on grid items** (599): still open.
+
+On that last one, `margin: auto` left a 20 px item at the top left of
+its 100 x 60 cell (Chromium: 40, 20), and `margin-left` / `margin-top:
+auto` did not push it to the end. The 605-era Chromium count found no
+grid item with an auto *vertical* margin on the 12 counted sites;
+`margin: 0 auto` centring in a grid cell is the common use.
+
+**Change** (`617-netsurf-grid-auto-margins.patch`, layout_grid.c; CSS
+Grid 11.2, Box Alignment 6.1):
+
+- **Inline axis, in placement:** auto inline margins take the cell's
+  free width before `justify-self`. Both auto centre the item; a left
+  one alone puts it at the end; a right one alone at the start, even
+  under `justify-items: center`. The cell is the spanned width pass 1b
+  laid the item out at (616's `cell_w`), not the first track's.
+- **Block axis:** auto block margins take the free height before
+  `align-self`, which then leaves the item where it is. 599's stretch
+  already skipped such items.
+- **Width, in `layout_grid_item`:** an auto-width item with an auto
+  inline margin takes its fit-content width through #279's max-content
+  path, instead of stretching to the cell.
+
+**Gate page** `CSS-grid-auto-margins` has 12 checks (Chromium's values):
+
+- `margin: auto`, x and y;
+- left, right, top and bottom alone, with right and bottom beating
+  `justify-items: center` / `align-items: end`;
+- an auto-width text item: fit-content and centred, checked as
+  "narrower than the cell, centred within 1 px", since text widths
+  differ between engines;
+- a two-column span;
+- guards: non-auto margins, an empty auto-height item, a row sized by
+  a sibling, padding and border in the outer width.
+
+Chromium 12/12, 616 1/12, 617 12/12.
+
+**Gate:** gate617 exit 0 (full suite green; GAM617 12/12; grid pages
+599-616 and AK598 pass).
