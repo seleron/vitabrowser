@@ -28069,3 +28069,36 @@ Chromium 12/12, 616 1/12, 617 12/12.
 
 **Gate:** gate617 exit 0 (full suite green; GAM617 12/12; grid pages
 599-616 and AK598 pass).
+
+## Scorecard A/B 616 / 617 (same reference) and census 541 / 617 (2026-12-13)
+
+**Scorecard:** `score/sc617` (617 staged, fresh Chromium reference) and
+`sc616s` (arm 616 via `--sim`, `--reuse-ref sc617`). All-mean 85.6 ->
+85.5.
+
+- **google -3.8 is text only** (0.98 -> 0.915; visual flat at 0.516).
+  It is the trending list again: "child allowance abroad statistics" on
+  616's load against "lee majors died" on 617's.
+- bbc +0.8 and hackernews +0.8 are text drift; claude's and youtube's
+  error counts are their usual toasts.
+
+No scorecard site visibly uses auto margins on a grid item above the
+fold, so a flat A/B is what 617 predicts.
+
+**Census** (`score/c21-617`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 8.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 617 |
+|---|---|---|
+| guardian | 180.9 | 152.4 |
+| stackoverflow | 153.2 | 124.4 |
+| youtube | 140.2 | 134.9 |
+| claude | 47.7 | 114.7 |
+| github | 47.6 | 90.6 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+
+These are in line with 612-616.
+
+**Unit 617 done** (cdeac16; gate617 exit 0; A/B and census clean).
