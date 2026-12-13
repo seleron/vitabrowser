@@ -648,6 +648,7 @@ CSS-flex-min-height file:///app0:/testpages/CSS-flex-min-height.html
 JS-data-url-cap file:///app0:/testpages/JS-data-url-cap.html
 CSS-grid-row-sizing file:///app0:/testpages/CSS-grid-row-sizing.html
 CSS-grid-auto-rows file:///app0:/testpages/CSS-grid-auto-rows.html
+CSS-grid-stretch-nested file:///app0:/testpages/CSS-grid-stretch-nested.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2662,6 +2663,14 @@ gar615r=$(printf '%s\n' "$gar615seg" | sed -n 's/.*\[js\] \(GAR615: [0-9]*\/[0-9
 echo "  CSS-grid-auto-rows: ${gar615r:-no result} (GAR615: 12/12 passed)"
 [ -n "$gar615seg" ] && printf '%s\n' "$gar615seg" | grep -o '\[js\] GAR615 FAIL.*' | sed 's/^/  /'
 [ "$gar615r" = "GAR615: 12/12 passed" ] || fail "grid-auto-rows"
+# Unit 616: a stretched grid item that is a grid is laid out again at its
+# stretched height (auto / fr / % rows, align-content, three levels, in a
+# row flex, set height and % width guards). Chromium's values; 615 4/12.
+gsn616seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-stretch-nested: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gsn616r=$(printf '%s\n' "$gsn616seg" | sed -n 's/.*\[js\] \(GSN616: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-stretch-nested: ${gsn616r:-no result} (GSN616: 12/12 passed)"
+[ -n "$gsn616seg" ] && printf '%s\n' "$gsn616seg" | grep -o '\[js\] GSN616 FAIL.*' | sed 's/^/  /'
+[ "$gsn616r" = "GSN616: 12/12 passed" ] || fail "stretched nested grid"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

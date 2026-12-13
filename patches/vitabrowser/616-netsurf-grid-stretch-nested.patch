@@ -1,0 +1,188 @@
+# netsurf: a stretched grid item that is itself a grid is laid out again at its stretched height (unit 616)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 615)
+#
+# Layout. A grid item stretched to its cell (unit 599) or a grid stretched
+# in a row flex only grew its box: its rows had been sized while its
+# height was auto, so two auto rows in a 50px cell stayed 10px each with
+# the spare height below them (Chromium 25 each), and fr rows,
+# percentage rows and align-content had nothing to share.
+#
+# layout_grid.c: layout_grid_stretch_begin(box, height) /
+# layout_grid_stretch_end() -- the next layout_grid() of that box takes
+# the height as its definite content height when its CSS height is auto
+# (consumed at once, so the grids inside lay out as usual). Pass 3's
+# stretch re-lays a grid item out through layout_grid_item at the cell
+# width pass 1b used (macsurf_grid_slot.cell_w, the parent narrowed as in
+# 1b), then sets the stretched height as before. Each such layout lays
+# the subtree out again, so a chain doubles per level: at most 4 nest
+# (GRID_STRETCH_DEPTH_MAX), deeper ones keep the old behaviour.
+#
+# layout_flex.c: a row flex's stretch relayout of a grid item goes
+# through the same pair.
+#
+# Gate page CSS-grid-stretch-nested (12 checks, Chromium's values): 615
+# 4/12, 616 12/12.
+#
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -502,8 +502,34 @@
+ 	int row;
+ 	int col_span;
+ 	int row_span;
++	int cell_w;	/* unit 616: the width pass 1b laid it out at */
+ };
+ 
++/* VitaBrowser unit 616: the one-shot definite height for a stretched
++ * grid (layout_grid_stretch_begin), and how deep such layouts nest. */
++static struct box *grid_stretch_box = NULL;
++static int grid_stretch_h = 0;
++static int grid_stretch_depth = 0;
++#define GRID_STRETCH_DEPTH_MAX 4
++
++bool layout_grid_stretch_begin(struct box *grid, int height)
++{
++	if (grid == NULL || height <= 0 ||
++			grid_stretch_depth >= GRID_STRETCH_DEPTH_MAX)
++		return false;
++	grid_stretch_box = grid;
++	grid_stretch_h = height;
++	grid_stretch_depth++;
++	return true;
++}
++
++void layout_grid_stretch_end(void)
++{
++	grid_stretch_box = NULL;	/* unused if the layout was skipped */
++	if (grid_stretch_depth > 0)
++		grid_stretch_depth--;
++}
++
+ /* fixes158a: bit-packed per-row occupancy, bit (1 << col) set if that cell
+  * is occupied. Auto-flow skips occupied cells so explicit placements stay
+  * visible.
+@@ -705,6 +731,16 @@
+ 			grid->width = stf;
+ 	}
+ 
++	/* VitaBrowser unit 616: a stretched grid item (grid or flex
++	 * parent) is laid out again at its stretched height, taken here
++	 * as definite. Only an auto CSS height: a set one already is.
++	 * Consumed at once, so the grids inside lay out as usual. */
++	if (grid_stretch_box == grid) {
++		grid_stretch_box = NULL;
++		if (grid->height == AUTO)
++			grid->height = grid_stretch_h;
++	}
++
+ 	container_width = grid->width;
+ 	if (container_width <= 0) {
+ 		container_width = available_width;
+@@ -1537,6 +1573,7 @@
+ 			slots[n_children].row = slot_row;
+ 			slots[n_children].col_span = col_span;
+ 			slots[n_children].row_span = row_span;
++			slots[n_children].cell_w = 0;	/* unit 616 */
+ 
+ 			if (slot_row > max_row_used) {
+ 				max_row_used = slot_row;
+@@ -1709,6 +1746,7 @@
+ 			 * full container. */
+ 			saved_grid_width = grid->width;
+ 			grid->width = this_col_width;
++			slots[slot_index].cell_w = this_col_width;	/* 616 */
+ 
+ 			if (!layout_grid_item(child, this_col_width, content)) {
+ 				/* fixes168b - child layout failed. Don't abort
+@@ -2337,8 +2375,37 @@
+ 								ok = false;
+ 							}
+ 						}
+-						if (ok && grow > 0)
+-							child->height += grow;
++						if (ok && grow > 0) {
++							int target = child->height +
++								grow;
++							/* VitaBrowser unit 616: a
++							 * grid item is laid out
++							 * again at the stretched
++							 * height, so its own rows
++							 * fill it (two auto rows
++							 * in a 50px cell: 25 each,
++							 * not 10 and a gap), as
++							 * pass 1b laid it out. */
++							if ((child->type == BOX_GRID ||
++							     child->type ==
++							     BOX_INLINE_GRID) &&
++							    slots[slot_index].cell_w > 0 &&
++							    layout_grid_stretch_begin(
++							    child, target)) {
++								int sw = grid->width;
++								int cw = slots[slot_index].
++									cell_w;
++								grid->width = cw;
++								if (!layout_grid_item(child,
++										cw, content))
++									macsurf_debug_log_writef(
++									"GRIDSAFE stretch relayout fail box=%p",
++									(void *)child);
++								grid->width = sw;
++								layout_grid_stretch_end();
++							}
++							child->height = target;
++						}
+ 					}
+ 					break;
+ 				case CSS_ALIGN_ITEMS_FLEX_START:
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -2084,13 +2084,28 @@
+ 				 * aspect-preserving size; the FLEX_START
+ 				 * positioning below still places it. */
+ 				int stretched;
++				bool gst;
+ 				*box_size_cross += cross_free_space;
+ 				stretched = *box_size_cross;
+ 
++				/* VitaBrowser unit 616: a grid item of a row
++				 * flex takes the stretched height as definite
++				 * in this relayout, so its rows fill it (it
++				 * was restored to the stretched size below,
++				 * its rows still at their content heights). */
++				gst = ctx->horizontal &&
++					(b->type == BOX_GRID ||
++					 b->type == BOX_INLINE_GRID) &&
++					layout_grid_stretch_begin(b, stretched);
++
+ 				/* Relayout children for stretch. */
+ 				if (!layout_flex_item(ctx, item, b->width)) {
++					if (gst)
++						layout_grid_stretch_end();
+ 					return;
+ 				}
++				if (gst)
++					layout_grid_stretch_end();
+ 				/* VitaBrowser: the stretched size is the item's used
+ 				 * cross size (CSS Flexbox 9.4.11). A nested flex or
+ 				 * grid container's relayout set its auto height back
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -90,6 +90,18 @@
+ 		int available_width,
+ 		html_content *content);
+ 
++/**
++ * VitaBrowser unit 616: lay a stretched grid container out at the height
++ * the stretch gave it. Between begin and end, the next layout_grid() of
++ * `grid` takes `height` (content box) as its height when its CSS height
++ * is auto, so its rows see a definite height: auto rows stretch, fr rows
++ * share it, percentages resolve. begin returns false (and sets nothing)
++ * when four such layouts are already nested -- each one lays the grid's
++ * subtree out again, so a chain of them doubles per level.
++ */
++bool layout_grid_stretch_begin(struct box *grid, int height);
++void layout_grid_stretch_end(void);
++
+ typedef uint8_t (*css_len_func)(
+ 		const css_computed_style *style,
+ 		css_fixed *length, css_unit *unit);
