@@ -646,6 +646,7 @@ JS-canvas-draw-svg file:///app0:/testpages/JS-canvas-draw-svg.html
 CSS-box-shadow-blur file:///app0:/testpages/CSS-box-shadow-blur.html
 CSS-flex-min-height file:///app0:/testpages/CSS-flex-min-height.html
 JS-data-url-cap file:///app0:/testpages/JS-data-url-cap.html
+CSS-grid-row-sizing file:///app0:/testpages/CSS-grid-row-sizing.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2642,6 +2643,16 @@ dc607r=$(printf '%s\n' "$dc607seg" | sed -n 's/.*\[js\] \(DCAP607: [0-9]*\/[0-9]
 echo "  JS-data-url-cap: ${dc607r:-no result} (DCAP607: 8/8 passed)"
 [ -n "$dc607seg" ] && printf '%s\n' "$dc607seg" | grep -o '\[js\] DCAP607 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$dc607r" = "DCAP607: 8/8 passed" ] || fail "data: URL length cap"
+# Unit 614: grid row track sizing -- percentage rows (definite height:
+# that share; auto height: auto, then resolved against it) and minmax()
+# rows with a fixed maximum (max(L, M) px, items do not resize them),
+# plus in-cell align-items / align-self. Expected values are Chromium's;
+# 613 passes 3/12.
+grz614seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-row-sizing: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+grz614r=$(printf '%s\n' "$grz614seg" | sed -n 's/.*\[js\] \(GRZ614: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-row-sizing: ${grz614r:-no result} (GRZ614: 12/12 passed)"
+[ -n "$grz614seg" ] && printf '%s\n' "$grz614seg" | grep -o '\[js\] GRZ614 FAIL.*' | sed 's/^/  /'
+[ "$grz614r" = "GRZ614: 12/12 passed" ] || fail "grid row track sizing"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

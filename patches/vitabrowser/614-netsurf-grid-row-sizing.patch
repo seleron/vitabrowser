@@ -1,0 +1,171 @@
+# netsurf: grid row track sizing -- percentage rows, minmax() rows with a fixed maximum (unit 614)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 613)
+#
+# Layout. Two row track kinds were sized by their content:
+#  - percentage rows: `25% 75%` in an 80px grid gave 40 / 40 (the
+#    auto-row stretch), not 20 / 60;
+#  - minmax(L, M) rows with M a px / rem / em length: css_rewrite.c's
+#    row branch (unit 604) took only an auto / content / fr maximum, so
+#    these fell to the columns' `mmN` marker, an auto row at its items'
+#    height (0 for empty items, 50 for a 50px item, where Chromium
+#    gives 30).
+#
+# css_rewrite.c: minmax(L, M) with a length M -> a `max(L, M)px` row
+# (12.6 "maximize tracks": the base L grows to the growth limit M; the
+# items do not resize a row with fixed halves).
+#
+# layout_grid.c: row_pct_q88 keeps a percentage row's share. With a
+# definite grid height it is that share of the height, a px row before
+# the fr rows share the rest (CSS Grid 7.2.1). With an indefinite height
+# it is auto while the grid's height is found, then resolves against
+# that height, which the grid keeps (pct_auto_h; Chromium: `50% 10px`
+# holding a 15px item is a 25px grid whose row 1 is 12.5).
+#
+# Gate page CSS-grid-row-sizing (12 checks, Chromium's values): 613
+# 3/12, 614 12/12. grid-auto-rows (implicit row sizes) is not here: it
+# needs a libcss property (unit 615).
+#
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -1075,6 +1075,41 @@
+ 							n = snprintf(marker,
+ 								sizeof(marker),
+ 								"rf%ldq%ld", fp, kq);
++					} else {
++						/* VitaBrowser unit 614: minmax(L,
++						 * M) with M a px / rem / em length:
++						 * neither half is content-sized, so
++						 * the row is max(L, M) px -- the
++						 * base L grows to the growth limit
++						 * M (12.6 "maximize tracks"), and
++						 * the row's items do not resize it.
++						 * Was an `mmN` marker: an auto row
++						 * at the items' height. */
++						const char *w = m0;
++						long mv = 0;
++						int mm = 0;
++						while (w < m1 && *w >= '0' && *w <= '9') {
++							if (mv < 100000)
++								mv = mv * 10 + (*w - '0');
++							w++;
++						}
++						if (w > m0 && m1 - w == 2 &&
++						    strncasecmp(w, "px", 2) == 0)
++							mm = 1;
++						else if (w > m0 && m1 - w == 3 &&
++							 strncasecmp(w, "rem", 3) == 0)
++							mm = 16;
++						else if (w > m0 && m1 - w == 2 &&
++							 strncasecmp(w, "em", 2) == 0)
++							mm = 16;
++						if (mm > 0) {
++							long px = mv * mm;
++							if (px > 65535) px = 65535;
++							if (px < fp) px = fp;
++							n = snprintf(marker,
++								sizeof(marker),
++								"%ldpx", px);
++						}
+ 					}
+ 					if (n > 0)
+ 						n = macsurf__emit_one_track(out + pos,
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -567,6 +567,8 @@
+ 	int row_track_h[MACSURF_GRID_TRACK_MAX];
+ 	int row_fr_q88[MACSURF_GRID_TRACK_MAX];	/* unit 602 */
+ 	int row_floor[MACSURF_GRID_TRACK_MAX];	/* unit 604 */
++	int row_pct_q88[MACSURF_GRID_TRACK_MAX];	/* unit 614 */
++	int pct_auto_h = 0;	/* unit 614 */
+ 	bool row_fr_floor[MACSURF_GRID_TRACK_MAX];	/* unit 604 */
+ 	int fr_avail = 0;	/* unit 602 */
+ 	int n_row_tracks = 0;
+@@ -602,6 +604,7 @@
+ 		row_track_h[i] = 0;
+ 		row_fr_q88[i] = 0;	/* unit 602 */
+ 		row_floor[i] = 0;	/* unit 604 */
++		row_pct_q88[i] = 0;	/* unit 614 */
+ 		row_fr_floor[i] = false;
+ 	}
+ 
+@@ -1247,6 +1250,13 @@
+ 				 * then (row_track_h 0) */
+ 				row_track_h[i] = 0;
+ 				row_fr_q88[i] = value;
++			} else if (unit == MACSURF_GRID_TRACK_UNIT_PERCENT &&
++					value > 0) {
++				/* unit 614: resolved against a definite
++				 * grid height in pass 2; an auto row (its
++				 * content) when the height is indefinite */
++				row_track_h[i] = 0;
++				row_pct_q88[i] = value;
+ 			} else {
+ 				/* FR / PERCENT placeholder: 0 means "use
+ 				 * tallest-child for this row" in the walker
+@@ -1790,6 +1800,20 @@
+ 		 * fr row's content divided by its flex factor (by 1 when
+ 		 * the factor is less than 1); each row is its factor times
+ 		 * that. `1fr 1fr` rows holding 20px and 10px are both 20. */
++		/* VitaBrowser unit 614: percentage rows of a grid of
++		 * definite height are that share of it (CSS Grid 7.2.1) --
++		 * px rows from here on, before the fr rows share what is
++		 * left. They were content-sized: `25% 75%` in 80px gave
++		 * 40 / 40 (the auto-row stretch), not 20 / 60. Against an
++		 * indefinite height a percentage row stays auto. */
++		if (has_row_tracks && grid->height > 0) {
++			int rr;
++			for (rr = 0; rr < n_row_tracks; rr++)
++				if (row_pct_q88[rr] > 0)
++					row_track_h[rr] = (int)(((long)
++						row_pct_q88[rr] * grid->height) /
++						25600L);
++		}
+ 		if (has_row_tracks && grid->height <= 0 && max_row_used >= 0) {
+ 			int rr, n_rows = max_row_used + 1;
+ 			long fr1 = 0;	/* px per 1fr, Q8.8 */
+@@ -1907,6 +1931,35 @@
+ 				    row_track_h[rr] == 0)
+ 					row_track_h[rr] = ROW_FR_MIN(rr);
+ 		}
++		/* unit 614: an auto-height grid's percentage rows were
++		 * auto while its height was found; they then resolve
++		 * against that height (7.2.1), which the grid keeps.
++		 * `50% 10px` holding a 15px item: the grid is 25 tall and
++		 * row 1 is 12.5. */
++		pct_auto_h = 0;
++		if (has_row_tracks && grid->height <= 0 && max_row_used >= 0) {
++			int rr, tot = 0, nr = max_row_used + 1;
++			bool anypct = false;
++			if (nr > MACSURF_GRID_ROWS_MAX)
++				nr = MACSURF_GRID_ROWS_MAX;
++			for (rr = 0; rr < nr; rr++) {
++				int hh = row_max_h[rr];
++				if (rr < n_row_tracks && row_track_h[rr] > 0)
++					hh = row_track_h[rr];
++				if (rr < n_row_tracks && row_pct_q88[rr] > 0)
++					anypct = true;
++				tot += hh;
++			}
++			tot += row_gap * (nr - 1);
++			if (anypct && tot > 0) {
++				pct_auto_h = tot;
++				for (rr = 0; rr < n_row_tracks; rr++)
++					if (row_pct_q88[rr] > 0)
++						row_track_h[rr] = (int)(((long)
++							row_pct_q88[rr] * tot +
++							12800L) / 25600L);
++			}
++		}
+ 		{
+ 			int r;
+ 			int y = 0;
+@@ -1928,6 +1981,8 @@
+ 			if (max_row_used >= 0) {
+ 				row_y -= row_gap;
+ 			}
++			if (row_y < pct_auto_h)	/* unit 614 */
++				row_y = pct_auto_h;
+ 			(void)last_h;
+ 
+ 			/* fixes270 (#4) - align-content on the grid container
