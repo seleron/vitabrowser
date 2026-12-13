@@ -27361,3 +27361,39 @@ device's JS heap by about a third on these two pages. A device RAM log
 worth a line in the next hardware hand-off, not a unit.
 
 **Unit 608 done** (doc-only: item (6) measured and closed).
+
+## Unit 609 (2026-12-13): style -- the sharing check's class compare is unreachable; item (7) closed
+
+**Item (7)** on the resume list is "style-sharing case-insensitive class
+compare". 558's spec found that libcss's previous-sibling style-sharing
+check compares class names case-insensitively, which is wrong for
+standards-mode pages, but "matters only if sharing is ever widened -- 0
+shares today". There is no code change. This entry measures whether the
+compare can ever decide anything, and closes the item.
+
+**Probe** (`ss609.html`): siblings `class="a"` / `class="A"`, each with
+its own colour rule, plus three identical `<span class="x">`. The colours
+match Chromium. `LIFE SELSTAT` reports `shared=0` even for the identical
+spans: every candidate is tainted by attribute rules (`t_attr=3`), the
+UA sheet's own `br[clear]`, `input[type]` and `[dir=rtl]` (592).
+
+**Census logs** (`c21-607`, the 607 arm, 21 sites): **0 shares in
+88,925 selections on every site, and `class=0`.** The class compare has
+never decided an outcome. Where sharing is refused on the heaviest
+sites:
+
+| site | calls | no candidate | id | inline | `:root` attribute taint | pseudo-class taint | attribute taint |
+|---|---|---|---|---|---|---|---|
+| rte | 33,532 | 24,502 | 3,409 | 2,842 | 973 | 486 | 2 |
+| guardian | 20,103 | 12,299 | 777 | 2,088 | 1,135 | 1,390 | 2,402 |
+| wikipedia | 4,934 | 382 | 4,320 | 20 | 0 | 187 | 0 |
+
+**Closed:** the compare is unreachable, and changing it can neither help
+nor be observed by a gate page. If sharing is ever widened -- a style
+performance unit, not a contained one -- the class compare must become
+quirks-aware (case-sensitive in standards mode) in the same change. That
+note goes to the open list in place of item (7). The table says where
+such a unit would start: candidates are missing (`nocand`) far more
+often than they are tainted.
+
+**Unit 609 done** (doc-only: item (7) measured and closed).
