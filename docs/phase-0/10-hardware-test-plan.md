@@ -28373,3 +28373,38 @@ against the sc618 reference).
 
 **Gate:** gate620b exit 0 (full suite green; LGP620 12/12; JS-gcs-retain
 5/5 with 0 bytes growth).
+
+## Scorecard A/B 619 / 620 (same reference) and census 541 / 620 (2026-12-13)
+
+**Scorecard:** `score/sc620` (arm 620 via `--sim`, fresh Chromium
+reference) and `sc619s` (arm 619, `--reuse-ref sc620`). All-mean 84.1
+-> 85.4.
+
+- **google +23.6 (619 51.9, text 0.432, visual 0.436) is a server-side
+  difference on 619's load.** Google served the homepage without its
+  trending-searches block, so the footer rose under the search box.
+  620's load had it, as the reference does.
+- wpblog +0.1 (visual 0.561 -> 0.562) is 620's own change: the bar now
+  keeps its links, laid out wrong until unit 621.
+- hackernews +0.7, wpnews +0.3 and stackoverflow -0.2 are drift; the
+  ddglite, oldreddit and youtube error counts are their usual ones.
+
+**Census** (`score/c21-620`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 620 |
+|---|---|---|
+| guardian | 174.5 | 135.5 |
+| stackoverflow | 160.7 | 123.1 |
+| youtube | 139.5 | 135.3 |
+| claude | 47.7 | 113.8 |
+| github | 48.0 | 90.4 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.5 |
+
+No heap growth from 620's `getComputedStyle` change (JS-gcs-retain
+gates the per-call cost; wpblog itself is below 541).
+
+**Unit 620 done** (a0da08f; gate620b exit 0; A/B and census clean).
