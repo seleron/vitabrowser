@@ -27895,3 +27895,45 @@ outer rows.
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 693, failed
 2); gate615 exit 0 (full suite green; GAR615 12/12, GRZ614 12/12, grid
 pages 599-604 and AK598 pass).
+
+## Scorecard A/B 614 / 615 (same reference) and census 541 / 615 (2026-12-13)
+
+**Scorecard:** `score/sc615` (615 staged, fresh Chromium reference) and
+`sc614s` (arm 614 via `--sim`, `--reuse-ref sc615`). All-mean 85.3 ->
+85.7.
+
+- **cnnlite -2.5 (visual 0.732 -> 0.670) is live content.** Both shots
+  have the same layout and the same grey overlay. 615's load no longer
+  had the top story ("Eisenkot expected to meet..."), so every headline
+  sits one line higher than in the reference. cnnlite has no grid.
+- **google +7.5 (text 0.833 -> 1.0)** is the trending-search drift of
+  614's A/B, the other way round.
+- hackernews +1.4 and guardian +0.7 are drift; stackoverflow +0.1 is
+  noise.
+
+No scorecard site visibly depends on `grid-auto-rows` above the fold, so
+a flat A/B is what 615 predicts. The child-only compose is the change
+that could move a real page: any nested grid under a
+`grid-template-rows` grid. None moved.
+
+**Census** (`score/c21-615`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 6.7 / 7.0. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 615 |
+|---|---|---|
+| guardian | 172.5 | 145.3 |
+| stackoverflow | 153.6 | 121.7 |
+| youtube | 139.8 | 134.7 |
+| claude | 47.7 | 112.6 |
+| github | 48.0 | 90.4 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+
+These are in line with 612-614 site for site (guardian within its
+133-155 load spread). The new per-style pointer adds nothing measurable.
+
+**Unit 615 done** (cc592f7; build-patched applied 693 failed 2; gate615
+exit 0; A/B and census clean). It ends the 614 tail chain. Open from it:
+a stretched nested grid is not laid out again at its stretched height
+(Chromium 25, 615 10).
