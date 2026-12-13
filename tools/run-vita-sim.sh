@@ -650,6 +650,7 @@ CSS-grid-row-sizing file:///app0:/testpages/CSS-grid-row-sizing.html
 CSS-grid-auto-rows file:///app0:/testpages/CSS-grid-auto-rows.html
 CSS-grid-stretch-nested file:///app0:/testpages/CSS-grid-stretch-nested.html
 CSS-grid-auto-margins file:///app0:/testpages/CSS-grid-auto-margins.html
+CSS-flex-specified-min file:///app0:/testpages/CSS-flex-specified-min.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2680,6 +2681,15 @@ gam617r=$(printf '%s\n' "$gam617seg" | sed -n 's/.*\[js\] \(GAM617: [0-9]*\/[0-9
 echo "  CSS-grid-auto-margins: ${gam617r:-no result} (GAM617: 12/12 passed)"
 [ -n "$gam617seg" ] && printf '%s\n' "$gam617seg" | grep -o '\[js\] GAM617 FAIL.*' | sed 's/^/  /'
 [ "$gam617r" = "GAM617: 12/12 passed" ] || fail "grid auto margins"
+# Unit 618: a row flex item's automatic minimum is capped by its specified
+# width in main-axis placement (images, a block item, rte's all: unset
+# button, box-sizing, %, a long word; auto width / min-width / wide
+# guards). Chromium's values; 617 passes 3/12.
+fsm618seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-specified-min: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fsm618r=$(printf '%s\n' "$fsm618seg" | sed -n 's/.*\[js\] \(FSM618: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-flex-specified-min: ${fsm618r:-no result} (FSM618: 12/12 passed)"
+[ -n "$fsm618seg" ] && printf '%s\n' "$fsm618seg" | grep -o '\[js\] FSM618 FAIL.*' | sed 's/^/  /'
+[ "$fsm618r" = "FSM618: 12/12 passed" ] || fail "flex specified-size minimum"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
