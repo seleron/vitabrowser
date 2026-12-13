@@ -27142,3 +27142,34 @@ values:
 Chromium 10/10, 604 5/10, 605 10/10.
 
 **Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 684 failed: 2` (the known warts); gate605 exit 0 (full suite green; SVS605 10/10, SHRINK579 5/5, SVGMAX586 5/5).
+
+## Scorecard A/B 604 / 605 (same reference) and census 541 / 604 / 605 (2026-12-13)
+
+**Scorecard:** `score/sc605` (605 staged, fresh Chromium reference) and
+`sc604s` (arms/604 via `--sim`, `--reuse-ref sc605`). All-mean 84.8 ->
+85.4. Every move is text drift with the visual flat:
+
+- google +9.0 (text 0.8 -> 1.0, visual 0.501 / 0.500);
+- hackernews +1.3, stackoverflow +0.8 and rte +0.6.
+
+The bbc and youtube error counts are the usual flicker. No scorecard
+site's visual score moved.
+
+**Census** (`score/c21-605`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 9.7 / 7.0 / 7.3. Peak heap in MiB,
+mean of 3 loads:
+
+| site | 541 | 604 | 605 |
+|---|---|---|---|
+| guardian | 150.2 | 132.8 | 133.2 |
+| stackoverflow | 161.8 | 122.0 | 122.0 |
+| youtube | 139.8 | 134.6 | 134.7 |
+| claude | 47.8 | 112.3 | 112.7 |
+| github | 52.8 | 84.7 | 90.2 |
+| rte | 107.6 | 88.1 | 88.0 |
+
+github's +5.5 is one short 604 load. The per-load peaks are 90.7 / 90.5
+/ 72.9 on 604 and 90.5 / 90.5 / 89.6 on 605, and 90 MiB is github's
+figure in every census since 599.
+
+**Unit 605 done** (0f1b85d; gate605 exit 0; A/B and census clean).
