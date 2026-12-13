@@ -26961,3 +26961,32 @@ Chromium 8/8, 602 3/8, 603 8/8. The first draft's `fit-content` check
 and a font-metric check were corrected against Chromium.
 
 **Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 681 failed: 2` (the known warts); gate603 exit 0 (full suite green; GST599 12/12, GRS601 8/8, FRR602 8/8, RKW603 8/8).
+
+## Scorecard A/B 601 / 602 / 603 (same reference) and census 541 / 601 / 603 (2026-12-13)
+
+**Scorecard:** `score/sc603` (603 staged, fresh Chromium reference),
+plus `sc602s` and `sc601t` (arms/602 and arms/601 via `--sim`,
+`--reuse-ref sc603`). All-mean: 601 85.2, 602 84.8, 603 85.3.
+
+- **mdn:** 601 83.1 (visual 0.577), 602 75.0 (0.374, the blank page),
+  603 83.1 (0.577). **The regression is gone**, and 603 is identical to
+  601 there.
+- **601 -> 603:** only hackernews +1.5 (text drift) and youtube's error
+  count 1 -> 2 (the usual load-timing flicker) moved.
+
+**Census** (`score/c21-603`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.3 / 7.3 / 7.3. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 601 | 603 |
+|---|---|---|---|
+| guardian | 160.3 | 133.0 | 134.2 |
+| stackoverflow | 161.3 | 120.3 | 123.1 |
+| youtube | 139.5 | 134.9 | 134.8 |
+| claude | 47.6 | 113.4 | 111.6 |
+| github | 48.0 | 90.5 | 90.3 |
+| rte | 107.7 | 88.4 | 88.4 |
+
+**Unit 602 done** (c50ae25, with its fix 603).
+**Unit 603 done** (c81e9d0; gate603 exit 0; A/B and census clean, mdn
+restored).
