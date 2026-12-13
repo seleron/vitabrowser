@@ -643,6 +643,7 @@ CSS-grid-rows-keywords file:///app0:/testpages/CSS-grid-rows-keywords.html
 CSS-grid-minmax-rows file:///app0:/testpages/CSS-grid-minmax-rows.html
 IMG-svg-intrinsic-size file:///app0:/testpages/IMG-svg-intrinsic-size.html
 JS-canvas-draw-svg file:///app0:/testpages/JS-canvas-draw-svg.html
+CSS-box-shadow-blur file:///app0:/testpages/CSS-box-shadow-blur.html
 JS-data-url-cap file:///app0:/testpages/JS-data-url-cap.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
@@ -2605,6 +2606,23 @@ cs606r=$(printf '%s\n' "$cs606seg" | sed -n 's/.*\[js\] \(CSVG606: [0-9]*\/[0-9]
 echo "  JS-canvas-draw-svg: ${cs606r:-no result} (CSVG606: 11/11 passed)"
 [ -n "$cs606seg" ] && printf '%s\n' "$cs606seg" | grep -o '\[js\] CSVG606 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$cs606r" = "CSVG606: 11/11 passed" ] || fail "canvas drawImage of an SVG"
+# Unit 611: a blurred box-shadow falls off (Gaussian edge), shows its
+# offset and follows border-radius; a transparent box keeps no shadow
+# under it. Snapshot greys (R) vs Chromium's: below the rounded box at
+# +2 / +8 / +16 px 181 / 221 / 252 (607: 241 / 241 / 255, a flat ring).
+bs611s=$(ls "$OUT"/snaps/N-*-CSS-box-shadow-blur.png 2>/dev/null | head -1)
+bs611ok=no; bs611v=
+if [ -n "$bs611s" ]; then
+	bs611v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$bs611s" 140,162 140,168 140,176 400,162 140,76 60,164 320,164 140,300 | awk '{printf "%s ", $2}')
+	set -- $bs611v
+	if [ $# -eq 8 ] && [ "$1" -le 200 ] && [ "$2" -ge 205 ] && [ "$2" -le 235 ] && \
+	   [ "$3" -ge 245 ] && [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ] && [ "$4" -le 200 ] && \
+	   [ "$5" -gt $(($1 + 30)) ] && [ "$6" -ge $(($7 + 5)) ] && [ "$8" -ge 250 ]; then
+		bs611ok=yes
+	fi
+fi
+echo "  CSS-box-shadow-blur: falloff, offset, rounding ${bs611ok} (yes) [${bs611v}]"
+[ "$bs611ok" = yes ] || fail "blurred box-shadow"
 # Unit 607: the payload of a data: URL is capped at 2 MiB (WebKit's
 # kDataURLLimit); over it the fetcher refuses with an error, as a browser
 # refuses a corrupt image. Rows 2, 5 and 7 pass only with the cap (before,

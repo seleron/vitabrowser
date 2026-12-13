@@ -1,0 +1,364 @@
+# netsurf: a blurred box-shadow -- Gaussian falloff, offset, rounded (unit 611)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 607)
+#
+# Rendering. html_redraw_box_shadows (patch 97) drew a blurred shadow as
+# one flat ring at alpha * 2 / (2 + blur), the blur widening it by half:
+# no falloff, its offset barely visible, square around a rounded box.
+# youtube's "Try searching" card (radius 12, rgba(0,0,0,.2) 0 4px 16px)
+# showed a grey square frame where Chromium shows a soft rounded shadow.
+#
+# For an outer blurred shadow on a box whose own opaque background
+# (border-box clip) covers what is painted under it, the shadow rect S
+# (border box + offset, grown by the spread) blurred with sigma = blur /
+# 2 is nine-sliced: four corner bitmaps (cs = blur + max(radius, blur);
+# per pixel the rounded-rect signed distance through a Gaussian edge, a
+# logistic approximation of the normal CDF -- no erfc in newlib), four
+# 1-px edge strips stretched between them, and a solid core rectangle.
+# The bitmaps are made once per (radius, blur, colour) in an 8-entry
+# cache; group and element opacity go through BITMAPF_OPACITY. Nine plot
+# calls a shadow -- a path per band was tried first and cost ~130 calls a
+# shadow (100 shadowed cards: 1386 -> 13599 calls a frame); nine-sliced,
+# 1386 -> 1786. Unequal corner radii, a box too small for its slices, a
+# corner patch over 48px, a transparent box and inset shadows keep the
+# flat ring.
+#
+# redraw_border.c: html_redraw_rounded_shape takes a NULL clip as "keep
+# the current one".
+#
+# Gate: CSS-box-shadow-blur, a snapshot check (falloff below the box at
+# +2 / +8 / +16 px, a square box, the offset, the rounded corner lighter
+# than a square one, a transparent box with nothing under it). Greys:
+# Chromium 181 / 221 / 252, 607 241 / 241 / 255, 611 181 / 221 / 250.
+#
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -1535,10 +1535,248 @@
+  * it by 2 / (2 + blur); border-radius is ignored. A 1px ring
+  * ("inset 0 0 0 1px c", Tailwind's ring and shadow-field) is exact.
+  */
++/* VitaBrowser unit 611: the share of a blurred shadow's edge covered at
++ * signed distance t outside it -- the complement of a normal CDF with
++ * sigma = blur / 2 (CSS Backgrounds 3, "blur radius"), by its logistic
++ * approximation (no erfc in the device's libm) */
++static float html_shadow_cover(float t, float sigma)
++{
++	if (sigma <= 0.0f)
++		return t < 0.0f ? 1.0f : 0.0f;
++	return 1.0f / (1.0f + expf(1.702f * t / sigma));
++}
++
++/* VitaBrowser unit 611: an outer blurred shadow, nine-sliced. The blur
++ * was one flat ring at a reduced alpha -- no falloff, no offset to see,
++ * square around a rounded box. The shadow rect S (the border box moved
++ * by the offset, grown by the spread) blurred by sigma = blur / 2 is
++ * drawn as: four corner bitmaps (cs x cs: the rounded-rect coverage of
++ * a corner, cs = blur + max(radius, blur)), four 1-px edge strips
++ * stretched between them, and a solid core rectangle. The bitmaps are
++ * made once per (radius, blur, colour) and cached; a shadow is nine
++ * plot calls (a path per band was ~130). Only for a box whose opaque
++ * background covers what the core paints under it, with equal corner
++ * radii; false: not drawn, the caller uses the flat ring. */
++#define SH_CACHE 8
++#define SH_CS_MAX 48
++struct sh_slices {
++	int r, blur, cs;
++	uint32_t argb;
++	struct bitmap *bm[8];	/* TL TR BL BR, T B L R */
++	unsigned int used;
++};
++static struct sh_slices sh_cache[SH_CACHE];
++static unsigned int sh_clock;
++
++static float sh_cover_at(float px, float py, float r, float sigma)
++{
++	/* signed distance outside the rounded corner (S's top-left at 0,0) */
++	float dx = r - px, dy = r - py, d;
++	if (dx > 0.0f && dy > 0.0f)
++		d = sqrtf(dx * dx + dy * dy) - r;
++	else
++		d = (-px > -py) ? -px : -py;
++	return html_shadow_cover(d, sigma);
++}
++
++static struct bitmap *sh_make(int w, int h, const struct sh_slices *s,
++		int corner, int edge)
++{
++	struct bitmap *bm = guit->bitmap->create(w, h, BITMAP_CLEAR);
++	unsigned char *buf;
++	size_t stride;
++	int x, y;
++	float sigma = s->blur / 2.0f;
++	unsigned int A = (s->argb >> 24) & 0xff;
++
++	if (bm == NULL)
++		return NULL;
++	buf = guit->bitmap->get_buffer(bm);
++	stride = guit->bitmap->get_rowstride(bm);
++	if (buf == NULL) {
++		guit->bitmap->destroy(bm);
++		return NULL;
++	}
++	for (y = 0; y < h; y++) {
++		for (x = 0; x < w; x++) {
++			/* position from S's corner / edge, the outer
++			 * blur margin first */
++			float px = (float)x + 0.5f - (float)s->blur;
++			float py = (float)y + 0.5f - (float)s->blur;
++			float c;
++			unsigned char *d = buf + (size_t)y * stride + x * 4;
++			if (corner >= 0) {
++				if (corner == 1 || corner == 3)
++					px = (float)(w - 1 - x) + 0.5f - s->blur;
++				if (corner == 2 || corner == 3)
++					py = (float)(h - 1 - y) + 0.5f - s->blur;
++				c = sh_cover_at(px, py, (float)s->r, sigma);
++			} else if (edge == 0 || edge == 1) {
++				if (edge == 1)
++					py = (float)(h - 1 - y) + 0.5f - s->blur;
++				c = html_shadow_cover(-py, sigma);
++			} else {
++				if (edge == 3)
++					px = (float)(w - 1 - x) + 0.5f - s->blur;
++				c = html_shadow_cover(-px, sigma);
++			}
++			d[0] = (s->argb >> 16) & 0xff;
++			d[1] = (s->argb >> 8) & 0xff;
++			d[2] = s->argb & 0xff;
++			d[3] = (unsigned char)(A * c + 0.5f);
++		}
++	}
++	guit->bitmap->set_opaque(bm, false);
++	guit->bitmap->modified(bm);
++	return bm;
++}
++
++static const struct sh_slices *sh_get(int r, int blur, uint32_t argb)
++{
++	unsigned int i, victim = 0;
++	struct sh_slices *s;
++	int k;
++
++	for (i = 0; i < SH_CACHE; i++) {
++		s = &sh_cache[i];
++		if (s->bm[0] != NULL && s->r == r && s->blur == blur &&
++		    s->argb == argb) {
++			s->used = ++sh_clock;
++			return s;
++		}
++		if (s->bm[0] == NULL ||
++		    s->used < sh_cache[victim].used)
++			victim = i;
++		if (s->bm[0] == NULL)
++			break;
++	}
++	s = &sh_cache[victim];
++	for (k = 0; k < 8; k++) {
++		if (s->bm[k] != NULL)
++			guit->bitmap->destroy(s->bm[k]);
++		s->bm[k] = NULL;
++	}
++	s->r = r;
++	s->blur = blur;
++	s->argb = argb;
++	s->cs = blur + (r > blur ? r : blur);
++	for (k = 0; k < 4; k++)
++		s->bm[k] = sh_make(s->cs, s->cs, s, k, -1);
++	s->bm[4] = sh_make(1, s->cs, s, -1, 0);
++	s->bm[5] = sh_make(1, s->cs, s, -1, 1);
++	s->bm[6] = sh_make(s->cs, 1, s, -1, 2);
++	s->bm[7] = sh_make(s->cs, 1, s, -1, 3);
++	for (k = 0; k < 8; k++) {
++		if (s->bm[k] == NULL) {
++			int j;
++			for (j = 0; j < 8; j++) {
++				if (s->bm[j] != NULL)
++					guit->bitmap->destroy(s->bm[j]);
++				s->bm[j] = NULL;
++			}
++			return NULL;
++		}
++	}
++	s->used = ++sh_clock;
++	return s;
++}
++
++static bool html_redraw_shadow_bands(const struct redraw_context *ctx,
++		const struct box *box, const css_unit_ctx *ulc, float scale,
++		const struct rect *border_box, int hx, int vy, int spread,
++		int blur, const plot_style_t *base, unsigned int alpha,
++		plot_style_fixed element_op)
++{
++	float rx[4] = { 0, 0, 0, 0 }, ry[4] = { 0, 0, 0, 0 };
++	float bw = (float)(border_box->x1 - border_box->x0);
++	float bh = (float)(border_box->y1 - border_box->y0);
++	const struct sh_slices *sl;
++	int r = 0, k, ox0, oy0, ox1, oy1, cs, op;
++	uint32_t argb;
++	struct rect core;
++	plot_style_t ps;
++
++	if (box != NULL && ulc != NULL &&
++	    html_redraw_corner_radii(box, ulc, scale, bw, bh, rx, ry)) {
++		for (k = 1; k < 4; k++)
++			if ((int)rx[k] != (int)rx[0] || (int)ry[k] != (int)ry[0])
++				return false;	/* unequal corners: flat */
++		if ((int)rx[0] != (int)ry[0])
++			return false;
++		r = (int)(rx[0] + 0.5f) + spread;
++		if (r < 0) r = 0;
++	}
++	if (blur + (r > blur ? r : blur) > SH_CS_MAX)
++		return false;
++	/* the outer extent: S grown by the blur */
++	ox0 = border_box->x0 + hx - spread - blur;
++	oy0 = border_box->y0 + vy - spread - blur;
++	ox1 = border_box->x1 + hx + spread + blur;
++	oy1 = border_box->y1 + vy + spread + blur;
++	cs = blur + (r > blur ? r : blur);
++	if (ox1 - ox0 < 2 * cs || oy1 - oy0 < 2 * cs)
++		return false;	/* slices would overlap: flat */
++	argb = ((uint32_t)alpha << 24) |
++		((uint32_t)(base->fill_colour & 0xff) << 16) |
++		((uint32_t)base->fill_colour & 0xff00) |
++		((uint32_t)(base->fill_colour >> 16) & 0xff);
++	sl = sh_get(r, blur, argb);
++	if (sl == NULL)
++		return false;
++	/* the bitmaps' opacity byte: 0 is opaque (no group), else 1..255;
++	 * the group's and the element's, composed */
++	{
++		int g = html_redraw_group_opacity_byte();
++		if (g == 0)
++			g = 255;
++		op = (int)(((int64_t)g * element_op) / PLOT_STYLE_SCALE);
++		if (op <= 0)
++			return true;
++		if (op >= 255)
++			op = 0;
++	}
++	{
++		const int bx[8] = { ox0, ox1 - cs, ox0, ox1 - cs,
++				ox0 + cs, ox0 + cs, ox0, ox1 - cs };
++		const int by[8] = { oy0, oy0, oy1 - cs, oy1 - cs,
++				oy0, oy1 - cs, oy0 + cs, oy0 + cs };
++		const int bwd[8] = { cs, cs, cs, cs, ox1 - ox0 - 2 * cs,
++				ox1 - ox0 - 2 * cs, cs, cs };
++		const int bht[8] = { cs, cs, cs, cs, cs, cs,
++				oy1 - oy0 - 2 * cs, oy1 - oy0 - 2 * cs };
++		for (k = 0; k < 8; k++) {
++			if (bwd[k] <= 0 || bht[k] <= 0)
++				continue;
++			if (ctx->plot->bitmap(ctx, sl->bm[k], bx[k], by[k],
++					bwd[k], bht[k], 0,
++					BITMAPF_OPACITY(op)) != NSERROR_OK)
++				return false;
++		}
++	}
++	/* the core: full coverage cs in from the outer extent */
++	core.x0 = ox0 + cs;
++	core.y0 = oy0 + cs;
++	core.x1 = ox1 - cs;
++	core.y1 = oy1 - cs;
++	if (core.x1 > core.x0 && core.y1 > core.y0) {
++		ps = *base;
++		ps.opacity = (plot_style_fixed)((int64_t)element_op *
++				(unsigned int)(alpha * html_shadow_cover(
++					(float)(blur - cs), blur / 2.0f) + 0.5f)
++				/ 255);
++		if (ctx->plot->rectangle(ctx, &ps, &core) != NSERROR_OK)
++			return false;
++	}
++	return true;
++}
++
+ static bool html_redraw_box_shadows(const struct redraw_context *ctx,
++		const struct box *box, const css_unit_ctx *ulc,
+ 		const css_computed_style *style, float scale, bool inset,
+ 		const struct rect *border_box, const struct rect *padding_box)
+ {
++	bool bands_ok = false;	/* unit 611 */
++	css_color bgc = 0;
+ 	const int32_t *full;
+ 	plot_style_fixed element_op = (plot_style_fixed)PLOT_STYLE_SCALE;
+ 	css_fixed op_fixed = 0;
+@@ -1551,6 +1789,15 @@
+ 		return true;
+ 	if (css_computed_opacity(style, &op_fixed) == CSS_OPACITY_SET)
+ 		element_op = (plot_style_fixed)op_fixed;
++	/* unit 611: banded blur only where the box's own opaque background
++	 * (border-box clip) covers the core painted under it */
++	if (!inset && box != NULL && box->style == style &&
++	    css_computed_background_color(style, &bgc) ==
++			CSS_BACKGROUND_COLOR_COLOR &&
++	    ((bgc >> 24) & 0xff) == 0xff &&
++	    css_computed_background_clip(style) ==
++			CSS_BACKGROUND_CLIP_BORDER_BOX)
++		bands_ok = true;
+ 
+ 	for (i = full[0] - 1; i >= 0; i--) {
+ 		const int32_t *s = full + 1 + CSS_BOX_SHADOW_FIELDS * i;
+@@ -1569,6 +1816,24 @@
+ 			css_computed_color(style, &cc);
+ 			argb = (uint32_t)cc;
+ 		}
++		/* unit 611: a blurred outer shadow as bands, at its full
++		 * alpha (the coverage does the fading) */
++		if (!is_inset && bands_ok && blur > 0 &&
++		    ((argb >> 24) & 0xff) > 0) {
++			plot_style_t bs;
++			memset(&bs, 0, sizeof(bs));
++			bs.fill_type = PLOT_OP_TYPE_SOLID;
++			bs.fill_colour = (colour)(((argb >> 16) & 0xff) |
++					(argb & 0xff00) | ((argb & 0xff) << 16));
++			if (html_redraw_shadow_bands(ctx, box, ulc, scale,
++					border_box,
++					(int)((float)s[0] * scale),
++					(int)((float)s[1] * scale),
++					(int)((float)s[3] * scale),
++					(int)((float)blur * scale), &bs,
++					(argb >> 24) & 0xff, element_op))
++				continue;
++		}
+ 		alpha = ((argb >> 24) & 0xff) * 2 / (2 + (unsigned int)blur);
+ 		if (alpha == 0)
+ 			continue;
+@@ -5565,7 +5830,8 @@
+ 		if (!css_clip_rect &&
+ 				ctx->plot->clip(ctx, clip) != NSERROR_OK)
+ 			return false;
+-		if (!html_redraw_box_shadows(ctx, box->style, scale, false,
++		if (!html_redraw_box_shadows(ctx, box, &html->unit_len_ctx,
++				box->style, scale, false,
+ 				&shadow_border_box, &shadow_padding_box))
+ 			return false;
+ 		if (ctx->plot->clip(ctx, &r) != NSERROR_OK)
+@@ -5654,7 +5920,8 @@
+ 
+ 	/* VitaBrowser (patch 97): inset box-shadows, over the background and
+ 	 * under the borders and content. */
+-	if (shadow_box && !html_redraw_box_shadows(ctx, box->style, scale,
++	if (shadow_box && !html_redraw_box_shadows(ctx, box,
++			&html->unit_len_ctx, box->style, scale,
+ 			true, &shadow_border_box, &shadow_padding_box))
+ 		return false;
+ 
+--- a/content/handlers/html/redraw_border.c
++++ b/content/handlers/html/redraw_border.c
+@@ -1212,9 +1212,13 @@
+ 		n = html_rr_subpath(p, n, inner, irx, iry, true);
+ 	st.stroke_type = PLOT_OP_TYPE_NONE;
+ 	st.fill_type = PLOT_OP_TYPE_SOLID;
+-	res = ctx->plot->clip(ctx, clip);
+-	if (res != NSERROR_OK)
+-		return res;
++	/* VitaBrowser unit 611: a NULL clip keeps the current one (the
++	 * box-shadow bands are drawn inside the caller's clip) */
++	if (clip != NULL) {
++		res = ctx->plot->clip(ctx, clip);
++		if (res != NSERROR_OK)
++			return res;
++	}
+ 	return ctx->plot->path(ctx, &st, p, n, identity);
+ }
+ 
