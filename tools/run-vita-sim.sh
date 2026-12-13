@@ -651,6 +651,7 @@ CSS-grid-auto-rows file:///app0:/testpages/CSS-grid-auto-rows.html
 CSS-grid-stretch-nested file:///app0:/testpages/CSS-grid-stretch-nested.html
 CSS-grid-auto-margins file:///app0:/testpages/CSS-grid-auto-margins.html
 CSS-flex-specified-min file:///app0:/testpages/CSS-flex-specified-min.html
+CSS-transform-scale-zero file:///app0:/testpages/CSS-transform-scale-zero.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2690,6 +2691,18 @@ fsm618r=$(printf '%s\n' "$fsm618seg" | sed -n 's/.*\[js\] \(FSM618: [0-9]*\/[0-9
 echo "  CSS-flex-specified-min: ${fsm618r:-no result} (FSM618: 12/12 passed)"
 [ -n "$fsm618seg" ] && printf '%s\n' "$fsm618seg" | grep -o '\[js\] FSM618 FAIL.*' | sed 's/^/  /'
 [ "$fsm618r" = "FSM618: 12/12 passed" ] || fail "flex specified-size minimum"
+# Unit 619: a zero transform scale paints nothing (scaleX(0), scale(0),
+# scaleY(0), a scaleX(0) ::after underline, a child of a scale(0) box),
+# while scaleX(0.5), scaleX(-1), no transform and a scaleX(1) underline
+# still paint. Blue channel: 0 = the red box painted, 255 = white page.
+# Chromium: w w w R w R R w R w. 618 painted all five blank points.
+tsz619s=$(ls "$OUT"/snaps/N-*-CSS-transform-scale-zero.png 2>/dev/null | head -1)
+tsz619v=
+if [ -n "$tsz619s" ]; then
+	tsz619v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$tsz619s" 60,50 60,80 60,110 60,140 20,140 20,170 20,200 60,242 60,272 60,300 | awk '{printf "%s ", ($4 == 0 ? "R" : ($4 == 255 ? "w" : "?"))}')
+fi
+echo "  CSS-transform-scale-zero: [${tsz619v}] ([w w w R w R R w R w ])"
+[ "$tsz619v" = "w w w R w R R w R w " ] || fail "zero transform scale"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
