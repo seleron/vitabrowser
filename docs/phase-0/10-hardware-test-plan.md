@@ -27052,3 +27052,35 @@ still pass.
   back to `1fr`.
 
 **Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 683 failed: 2` (the known warts); gate604 exit 0 (full suite green; GST599 12/12, GRS601 8/8, FRR602 8/8, RKW603 8/8, MMR604 10/10).
+
+## Scorecard A/B 603 / 604 (same reference) and census 541 / 603 / 604 (2026-12-13)
+
+**Scorecard:** `score/sc604` (604 staged, fresh Chromium reference) and
+`sc603s` (arms/603 via `--sim`, `--reuse-ref sc604`). All-mean 80.7 ->
+84.8. **Two server-side artifacts in the 603 run account for almost all
+of that; neither is 604:**
+
+- **wpnews +59.8:** the sc603s load got a "502 Bad Gateway" page (text
+  0.0). Back to back on 603 and 604 (`ab604/`), both arms render it
+  identically: 49 calls, the same shot.
+- **google +18.1:** text 0.404 -> 0.766, the trending list and a partial
+  load. Back to back, both arms make 342 plotter calls.
+- **mdn is unchanged** at 83.1 / visual 0.577.
+- hackernews +0.6, stackoverflow +0.5 and wpblog +0.3 are drift. The
+  bbc, claude and youtube error counts are the usual load-timing
+  flicker.
+
+**Census** (`score/c21-604`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.0 / 7.7 / 8.0. Peak heap in MiB,
+mean of 3 loads, flat:
+
+| site | 541 | 603 | 604 |
+|---|---|---|---|
+| guardian | 150.6 | 132.8 | 133.4 |
+| stackoverflow | 153.5 | 120.3 | 121.9 |
+| youtube | 139.4 | 134.8 | 135.7 |
+| claude | 47.7 | 112.0 | 114.9 |
+| github | 48.0 | 90.5 | 90.6 |
+| rte | 107.7 | 88.1 | 88.1 |
+
+**Unit 604 done** (10dcbc7; gate604 exit 0; A/B and census clean).
