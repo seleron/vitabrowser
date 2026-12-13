@@ -28292,3 +28292,84 @@ loads:
 
 **Unit 619 done** (98a64e2; build-patched applied 698 failed 2; gate619
 exit 0; A/B and census clean).
+
+## Unit 620 (2026-12-13, a0da08f): JS -- getComputedStyle answers logical properties
+
+**Why.** It is from the doc-10 open list: wpblog's "collapsed nav"
+(582). make.wordpress.org's local nav bar shows People / Tickets /
+Components / Handbook / Log in in Chromium. The sim showed only a
+chevron: the collapsed nav meant for narrow screens.
+
+**Not CSS.** Both navs come from WordPress block markup, and the pair's
+CSS resolved correctly in the sim. Chained `:not()` inside the media
+query matched in every variant (`nt620.html`), and the inline nav's
+container was `display: block`. What decides between the two navs is
+the bar's script, `local-navigation-bar/build/view.js`. On load it
+computes
+
+    innerWidth - parseInt(paddingInlineStart) - parseInt(paddingInlineEnd)
+      - parseInt(gap) - 20
+
+and compares that with the title's width plus the links' width; when the
+links do not fit it adds `wporg-show-collapsed-nav`. In the sim
+`getComputedStyle(bar).paddingInlineStart` and `paddingInlineEnd` were
+`""` (Chromium: "80px"), so the sum was NaN, every comparison failed,
+and the bar always collapsed. The bridge answers physical sides only;
+every logical property read `''`.
+
+**Change** (`620-netsurf-computed-logical-props.patch`):
+
+- **vita_polyfill.js, `getComputedStyle`'s `read`:** a logical property
+  the native side did not answer is its physical side's value. That
+  covers margin, padding, inset and `border-*-width` / `style` /
+  `color`, on the inline axis (left / right, swapped under
+  `direction: rtl`) and the block axis (top / bottom). A two-sided
+  shorthand (`paddingInline`, ...) is one value when both sides agree
+  and two when not, as Chromium prints it. `inlineSize` / `blockSize`
+  and their min / max forms are width / height. Horizontal writing
+  modes only, as in the engine. `vita_polyfill.inc` was regenerated.
+- **macsurf_qjs.c, native `getComputedStyle`:**
+  - `top` / `right` / `bottom` / `left` and min / max width / height:
+    the keyword, or a px length; other units are left to the fallback,
+    as before;
+  - the box's used border widths.
+
+  These all read their initial values, so the mapping had nothing
+  under it: `insetInlineStart` read "auto" for `left: 7px`, and
+  `borderInlineStartWidth` read "0px" for a 3 px border.
+
+**The first gate was red** (gate620, exit 1): `JS-gcs-retain` (unit
+550's RAM check) showed 3000 dropped `getComputedStyle` results growing
+the script heap by 13.2 MB, against a 1 MB limit. A build with only the
+native change grew it by 0, so the polyfill was the cause, though that
+check reads only `.display`, which the mapping never touches. The first
+build passed `read` itself to the mapping. A function that names itself
+holds its own closure cell, and every result's `read` kept itself (and
+the result) alive until a navigation: the cycle class unit 550 removed.
+`read` is now split into `own` / `plain` / `read`, and the mapping is
+handed `plain`, which never refers back. Growth is 0 again, still 12/12.
+
+**Gate page** `JS-computed-logical-props` has 12 checks (Chromium's
+values):
+
+- inline and block start / end, the two-sided and equal shorthands;
+- margins, rtl, inset, the border width, inline / block sizes, and
+  `getPropertyValue` with the dashed name;
+- the bar script's `parseInt` sum.
+
+Chromium 12/12, 619 0/12, 620 12/12.
+
+**On wpblog:** the bar now keeps its inline nav, as in Chromium
+(`paddingInlineStart` "80px", class open). That shows what the collapsed
+nav hid, a new open item:
+
+- **the local nav bar's links are laid out wrong:** they sit at about
+  y 91, over the main nav's lower edge, instead of inside the bar
+  (Chromium: y 106-140); "Log in" wraps to a second row; and the link
+  text is dark, not white.
+
+wpblog's visual score is unchanged (0.561 -> 0.562, `--only wpblog`
+against the sc618 reference).
+
+**Gate:** gate620b exit 0 (full suite green; LGP620 12/12; JS-gcs-retain
+5/5 with 0 bytes growth).
