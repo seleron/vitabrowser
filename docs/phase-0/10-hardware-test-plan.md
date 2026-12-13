@@ -28162,3 +28162,62 @@ icon. The scorecard A/B is the check.
 
 **Gate:** gate618 exit 0 (full suite green; FSM618 12/12; the flex pages
 FXMAX585, FLEXPS594, FMH612, the flex header and the grid pages pass).
+
+## Unit 619 (2026-12-13, 98a64e2): rendering -- a zero transform scale paints nothing
+
+**Why.** It is from the doc-10 open list: rte's "nav links are
+underlined in section colours" (583). In Chromium every primary and topic
+nav link has `text-decoration: none`, plus a 2 px `::after` bar in its
+section colour at `transform: scaleX(0)`. The bar grows to `scaleX(1)`
+on hover or when the link is selected (the active "News" tab). This is
+the common hover-underline pattern. The sim drew every bar at full size.
+
+**Cause.** The probe `sc619.html` (618 against Chromium) showed:
+
+- `scaleX(0.5)` paints at half width, correctly;
+- `scaleX(0)`, `scale(0)` and `scaleY(0)` each painted the whole box.
+
+There were two layers to it:
+
+- **The plotter:** the Vita plotter's `fill_transformed` reads a zero
+  Q8.8 scale as identity. 0 also means "no scale" in every
+  zero-initialised plot style, so that reading cannot change.
+- **The parser:** `p_macsurf_transform.c` clamped each scale factor
+  below 1/1024 up to 1/1024, which the Q8.8 pack rounds to 0. So
+  `scale(0)` and `scaleX(-1)` (a mirrored icon) were both stored as 0.
+  A first build that hid zero-scale boxes therefore hid `scaleX(-1)`
+  too, and the gate's mirror point caught it.
+
+**Change** (`619-libcss-transform-scale-zero.patch`,
+`619-netsurf-transform-scale-zero.patch`):
+
+- **libcss:** a negative factor keeps its magnitude and a zero stays
+  zero (the upper clamp is kept). The pack takes a negative scale's
+  magnitude rather than 0, as a guard. The mirror is still not drawn,
+  as before; the element stays visible.
+- **redraw.c `html_redraw_box`:** a box whose transform is set with a
+  zero x or y scale returns before painting, box and subtree, as
+  Chromium paints nothing. It sits beside the `opacity: 0` early return.
+
+On live rte (`--only rte`, sc618 reference) the bars are gone; the
+selected "News" keeps its blue underline, as in Chromium. The score is
+flat at 85.8: the visual metric does not register 2 px lines.
+
+**Gate** `CSS-transform-scale-zero` has 10 pixel checks: the snapshot's
+blue channel, matching Chromium's screenshot at the same points.
+
+- These stay blank: `scaleX(0)`, `scale(0)`, `scaleY(0)`, a link's
+  `scaleX(0)` `::after`, and a child inside a `scale(0)` box.
+- These paint: `scaleX(0.5)` at its centre (blank at its old edge),
+  `scaleX(-1)`, no transform, and a `scaleX(1)` `::after`.
+
+618 painted all five points that should be blank; 619 matches Chromium
+at all ten.
+
+**Still open:** `transform-origin` is ignored. `scaleX(0.5)` with
+`transform-origin: left` is centred; Chromium anchors it left.
+`getBoundingClientRect` reports untransformed boxes.
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 698, failed
+2); gate619 exit 0 (full suite green; the transform pages and
+CSS-transform-scale-zero pass).
