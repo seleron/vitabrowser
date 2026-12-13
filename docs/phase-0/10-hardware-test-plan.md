@@ -27397,3 +27397,35 @@ such a unit would start: candidates are missing (`nocand`) far more
 often than they are tainted.
 
 **Unit 609 done** (doc-only: item (7) measured and closed).
+
+## Unit 610 (2026-12-13): style -- the var() memo's 1 MiB cap measured over a long session; item (8) closed
+
+**Item (8)** on the resume list is "1 MiB process-wide cap on the var
+memo". 562's var() consumer memo (custom_properties.c, `CP562_BUDGET`)
+has one budget for every memo in the process. 562 noted that a long
+session's cached sheets could fill it, after which new pages would get
+no memo: slower, never wrong. There is no code change. This entry
+measures the risk and closes the item.
+
+**What bounds it.** A memo lives on its declaration and is freed with it
+(`cp562_memo_destroy`, `cp562_entry_clear` take their bytes off
+`css__select_cv_bytes`). So the total is the memos of the sheets still
+alive, not a running sum.
+
+**Measured** (`memo610/`, the 607 sim): one session of guardian, then
+stackoverflow, wikipedia, wpblog, rte, claude, github, bbc, mdn,
+youtube and guardian again. `varmem` (bytes) at each load's SELSTAT:
+
+0 -> 27,232 -> 27,232 -> 139,712 -> 166,516 -> 159,316 -> 159,316 ->
+159,316 -> 121,984 -> 99,820 -> 102,956 -> 132,784 -> 132,444
+
+The peak is **166 KB, 16% of the budget**, and the total falls as earlier
+pages' sheets are released. One heavy page holds about 25-110 KB of
+memos.
+
+**Closed:** the cap is not reached in a heavy session, and the
+measurement shows it is bounded by what is alive. If a page ever did
+exceed it, the effect is the pre-562 parse cost on that page's remaining
+consumers, not a wrong style.
+
+**Unit 610 done** (doc-only: item (8) measured and closed).
