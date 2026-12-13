@@ -27819,3 +27819,79 @@ per grid layout on the stack.
 unit 615, `grid-auto-rows` (a libcss property `-macsurf-arows`, 14
 characters like `grid-auto-rows` for the in-place rewrite;
 `build-patched.sh` before the gate).
+
+## Unit 615 (2026-12-13, cc592f7): layout -- grid-auto-rows; the rows' compose and minified rows
+
+**Why.** 614 left `grid-auto-rows` unimplemented: a grid's implicit
+rows (placed past its `grid-template-rows`) were always content-sized.
+From `gr614.html`:
+
+| case | Chromium | 614 |
+|---|---|---|
+| `grid-auto-rows: 35px`, empty items: row 2 top, grid height | 35, 70 | 0, 0 |
+| `grid-auto-rows: minmax(30px, auto)`, 10 px item | 30 | 10 |
+| `20px` template, then `grid-auto-rows: 40px`: rows 2 / 3 | 20 / 60 | 20 / 20 |
+
+**Two faults in the machinery it copies.** The `-macsurf-grid-rows`
+machinery has two faults of its own; `nr615.html` shows both:
+
+- **A nested grid took its ancestor's rows** (Chromium 25, 614 50). The
+  rows' `compose` copied the parent's tracks whenever the element had
+  none. NULL is the initial value, not INHERIT, and compose runs for
+  every element, so a grid without `grid-template-rows` inside one with
+  them laid its rows on the ancestor's. Patch 341 fixed the same thing
+  for the columns; the rows were never given that fix.
+- **A minified `grid-template-rows:30px` was dropped** (Chromium 30,
+  614 0). The in-place rewrite's prefix `-macsurf-grid-rows: ` with its
+  space is 24 bytes against the declaration's 23, so the declaration was
+  left as an unknown property.
+
+**Change** (two patches, `615-libcss-grid-auto-rows.patch` and
+`615-netsurf-grid-auto-rows.patch`):
+
+- **libcss:** a new property `-macsurf-arows` (`CSS_PROP_MACSURF_AROWS`
+  0x0b2, now `LAST_PROP`). Its parser and select handler are copies of
+  `-macsurf-grid-rows`'s: SET plus 8 tracks in the same encoding, an
+  8-int heap array `macsurf_auto_row_tracks` (NULL is the initial
+  `auto`), freed with the style, compared in arena.c, and read by
+  `css_computed_macsurf_auto_row_tracks()`. It is registered at the 15
+  sites the rows use. It is not inherited and is composed from the child
+  only, and `-macsurf-grid-rows`'s compose is now child-only as well.
+- **css_rewrite.c:** the rows pass is now one pass per property:
+  `grid-template-rows:` becomes `-macsurf-grid-rows:`, and
+  `grid-auto-rows:` becomes `-macsurf-arows:` (both 15 bytes). Both go
+  through 604/614's track emitter. The prefixes have no space after the
+  colon, so minified declarations fit.
+- **layout_grid.c:** the row sizing arrays are per row (256), not per
+  template track (16), and the packed-track decode moved to
+  `macsurf_grid_row_decode()`. Once placement knows the last row used,
+  the implicit rows take the auto-row tracks in turn (CSS Grid 7.6: the
+  list repeats after the last explicit row). From then on they are row
+  tracks, sized like template rows: px, `minmax(N, auto)` floors, fr
+  sharing at auto and definite height, and percentages. Placement
+  (`grid-auto-flow: column`'s wrap) still sees the template count. Stack
+  cost is about 6 KB per grid layout, on a 4 MB main stack.
+
+**Gate page** `CSS-grid-auto-rows` has 12 checks (Chromium's values):
+
+- px auto rows: row top and grid height;
+- `minmax(30px, auto)` with a short and a tall item;
+- a template row followed by auto rows;
+- a `10px 20px` cycle;
+- `1fr` at auto height (rows as tall as the tallest) and in 90 px;
+- `25%` of 80 px;
+- a nested grid (`align-self: start`) not on its ancestor's rows;
+- minified `grid-template-rows:30px` and `grid-auto-rows:25px`.
+
+Chromium 12/12, 614 2/12, 615 12/12. 614's `CSS-grid-row-sizing` and the
+in-cell alignment probe are unchanged (12/12, 8/8).
+
+**Open, not here: a stretched nested grid.** A grid item that is itself
+a grid is not laid out again at the height a stretch gives it, so its
+auto rows do not grow to fill it. Chromium stretches two 10 px rows in a
+50 px cell to 25 each; 615 gives 10, where 614 got 50 only by taking the
+outer rows.
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 693, failed
+2); gate615 exit 0 (full suite green; GAR615 12/12, GRZ614 12/12, grid
+pages 599-604 and AK598 pass).
