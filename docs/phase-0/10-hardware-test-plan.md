@@ -27639,3 +27639,44 @@ older arm reaches the same peak when loaded at the same time. guardian
 swings between about 133 and 155 by load.
 
 **Unit 612 done** (c0de441; gate612 exit 0; A/B and census clean).
+
+## Unit 613 (2026-12-13): parsing -- the last char of any stream whose length is 1 (mod 64) was dropped
+
+**The bug (found in unit 612's investigation):** in the simulator, an
+inline style attribute 65 or 129 bytes long lost its final character
+(`color: rgb(0, 128, 0)` -> `color: rgb(0, 128, 0`), so the last
+declaration silently fell out. Lengths 63/64/66/67/130 were fine. Host
+tests of the whole chain (inputstream, lexer, inline stylesheet) all
+kept the data -- the divergence was a build flag.
+
+**Root cause:** the simulator's libparserutils is built with
+`-DWITHOUT_ICONV_FILTER` (the Vita's, and the sim's). Without iconv,
+`parserutils__filter_process_chunk` decodes raw bytes into a 256-byte
+pivot buffer -- 64 UTF-32 code units, i.e. 64 ASCII characters per
+batch. When the pivot fills, the UTF-8 codec parks the next character in
+its internal `read_buf` and reports NOMEM; the filter's
+`while (*len > 0)` loop then exits as soon as the raw bytes are consumed
+without draining that parked character. Patch 164's
+`parserutils__filter_has_leftover` tracks only the pivot, so the input
+stream saw "no leftover", declared EOF, and the character was dropped.
+It lands exactly at stream lengths 1 (mod 64): 65, 129, 193, 257, ...
+-- one batch over, with the overflow character stranded. Host builds
+use iconv and never hit this path, which is why every host test was
+clean.
+
+**Fix:** `613-libparserutils-filter-drain-read-codec.patch` (filter.c,
+no-iconv branch). After the decode loop, a zero-length decode call
+flushes the codec's `read_buf` into the pivot (its documented flush
+contract) and the pivot is written out; if the output is too small it
+becomes pivot leftover, so 164's machinery carries it to the next call.
+Chains on 164 (base blob aa6d9a0).
+
+**Verified:** t613 inputstream round-trip, compiled from the sources
+with `-DWITHOUT_ICONV_FILTER`, lengths 63..257: 4 failures (65, 129,
+193, 257) before, 12/12 after, `-Wall` clean. Full sim gate (gate613,
+exit 0): every section passed, JS probes 18/18, Vita's-pace 57/57.
+`len612.html` in the sim: before, `65=rgb(0, 0, 0) 129=rgb(0, 0, 0)`;
+after, all of 63/64/65/66/67/129/130 read `rgb(0, 128, 0)`.
+
+**Unit 613 done** (613-libparserutils-filter-drain-read-codec.patch;
+gate613 exit 0). Census next, then lever 614 per the owner queue.

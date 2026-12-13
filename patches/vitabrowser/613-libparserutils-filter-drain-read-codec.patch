@@ -1,0 +1,74 @@
+# libparserutils: drain the read codec's buffer when its input runs out
+#
+# Patch 164 fixed the filter's own pivot "leftover": when the UTF-8 output
+# buffer filled up mid-pivot, the rest of the pivot waited in
+# input->pivot_buf and the input stream was told (has_leftover) to call
+# again. The read side has a twin buffer 164 never saw: the UTF-8 codec
+# parks the one character it cannot fit in the 256-byte pivot (64 code
+# units) in its internal read_buf and reports NOMEM. The filter's
+# while (*len > 0) loop then exits as soon as the raw bytes are consumed,
+# and has_leftover -- pivot only -- is false, so the input stream declares
+# EOF with that character still buffered. It is dropped.
+#
+# It lands exactly when the stream length is 1 (mod 64): 65, 129, 193,
+# 257, ... bytes. Unit 613: inline style attributes of those lengths lost
+# their last byte in the simulator (host builds with iconv are unaffected,
+# which is why the host tests were clean).
+#
+# - filter.c: after the decode loop, a zero-length decode call flushes the
+#   codec's read_buf into the pivot (the documented flush contract), and
+#   the pivot is written out; if the output is too small it becomes
+#   pivot leftover, so the 164 machinery carries it to the next call.
+# Test: t613 inputstream round-trip, -DWITHOUT_ICONV_FILTER, lengths
+# 63..257: 4 failures (65, 129, 193, 257) before, 12/12 after.
+diff --git a/src/input/filter.c b/src/input/filter.c
+index aa6d9a0..258df4e 100644
+--- a/src/input/filter.c
++++ b/src/input/filter.c
+@@ -291,6 +291,46 @@
+ 		return read_error;
+ 	}
+ 
++	/* Input exhausted: drain any character the read codec parked in its
++	 * internal buffer when the pivot filled. Without this, the last char
++	 * of a stream whose length is 1 (mod 64) is silently dropped at EOF --
++	 * has_leftover only tracks the pivot, so the inputstream declares EOF
++	 * while the char is still buffered (VitaBrowser 613: the last char of
++	 * inline style attributes is lost at 65, 129, 193, ... bytes). A zero-
++	 * length decode call flushes the codec's output buffer. */
++	{
++		uint8_t nul = 0;
++		const uint8_t *src = &nul;
++		size_t nul_len = 0;
++		size_t pivot_len = sizeof(input->pivot_buf);
++		uint8_t *pivot = (uint8_t *) input->pivot_buf;
++		parserutils_error read_error, write_error;
++
++		read_error = parserutils_charset_codec_decode(input->read_codec,
++				&src, &nul_len,
++				(uint8_t **) &pivot, &pivot_len);
++
++		pivot = (uint8_t *) input->pivot_buf;
++		pivot_len = sizeof(input->pivot_buf) - pivot_len;
++
++		if (read_error == PARSERUTILS_OK && pivot_len > 0) {
++			write_error = parserutils_charset_codec_encode(
++					input->write_codec,
++					(const uint8_t **) &pivot,
++					&pivot_len,
++					output, outlen);
++
++			if (write_error != PARSERUTILS_OK) {
++				/* Save the decoded data for the next call. */
++				input->leftover = true;
++				input->pivot_left = pivot;
++				input->pivot_len = pivot_len;
++
++				return write_error;
++			}
++		}
++	}
++
+ 	return PARSERUTILS_OK;
+ #endif
+ }
