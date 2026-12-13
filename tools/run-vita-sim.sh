@@ -639,6 +639,7 @@ CSS-grid-stretch file:///app0:/testpages/CSS-grid-stretch.html
 CSS-align-overflow-position file:///app0:/testpages/CSS-align-overflow-position.html
 CSS-grid-rows-sheet file:///app0:/testpages/CSS-grid-rows-sheet.html
 CSS-grid-fr-rows file:///app0:/testpages/CSS-grid-fr-rows.html
+CSS-grid-rows-keywords file:///app0:/testpages/CSS-grid-rows-keywords.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2571,6 +2572,14 @@ fr602r=$(printf '%s\n' "$fr602seg" | sed -n 's/.*\[js\] \(FRR602: [0-9]*\/[0-9]*
 echo "  CSS-grid-fr-rows: ${fr602r:-no result} (FRR602: 8/8 passed)"
 [ -n "$fr602seg" ] && printf '%s\n' "$fr602seg" | grep -o '\[js\] FRR602 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$fr602r" = "FRR602: 8/8 passed" ] || fail "fr row tracks"
+# Unit 603: keyword row tracks stay content-sized after 602 (mdn drew
+# blank), an `auto`-first row list parses, fr rows fill min-height.
+# Chromium 8/8, 602 3/8.
+rk603seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-rows-keywords: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+rk603r=$(printf '%s\n' "$rk603seg" | sed -n 's/.*\[js\] \(RKW603: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-rows-keywords: ${rk603r:-no result} (RKW603: 8/8 passed)"
+[ -n "$rk603seg" ] && printf '%s\n' "$rk603seg" | grep -o '\[js\] RKW603 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$rk603r" = "RKW603: 8/8 passed" ] || fail "keyword row tracks and the min-height fill"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

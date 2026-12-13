@@ -1,0 +1,176 @@
+# netsurf: keyword row tracks stay content-sized; fr rows fill min-height (unit 603)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 602)
+#
+# Needs 603-libcss-grid-rows-auto-list.patch. Fix for the 602
+# regression found by its A/B: mdn (body.page-layout {
+# grid-template-rows: min-content min-content 1fr min-content;
+# min-height: 100svh }) drew blank, 99 plotter calls -> 1, visual
+# 0.577 -> 0.374, on every load.
+#
+# 1. css_rewrite.c (macsurf__emit_grid_tracks, rows only): a
+#    min-content / max-content row track is written `auto`, not the
+#    "1fr" fallback columns need (patch 340). With 602 sizing fr rows,
+#    mdn's four rows were all 1fr in an auto-height grid, each as tall as
+#    the main content (4 x 4800px): the page's visible part was empty.
+#    A bare `fit-content` keeps the fallback (Chromium drops it as
+#    invalid).
+# 2. layout_grid.c: an auto-height grid with a min-height whose rows come
+#    out shorter than it shares the min-height among its fr rows as a
+#    definite height (CSS Grid 12.7.1, "if using this flex fraction would
+#    cause the grid to be smaller than its min-height") -- mdn's main
+#    row fills the viewport and the footer sits at its bottom.
+#
+# Gate page CSS-grid-rows-keywords (8 checks incl. the mdn shell,
+# Chromium's values): 602 3/8, 603 8/8.
+#
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -1069,6 +1069,26 @@
+ 				if (p < end) p++;
+ 				continue;
+ 			}
++			/* VitaBrowser unit 603: a row track keyword --
++			 * min-content, max-content -- is content-sized: emit
++			 * `auto` (an AUTO row track), not the "1fr" fallback
++			 * columns need (patch 340). Rows are flexible-sized
++			 * since 602, so mdn's page grid
++			 * (`min-content min-content 1fr min-content`) made
++			 * every row as tall as its main content and the page
++			 * drew blank. */
++			if (!columns &&
++			    ((tok_len == 11 &&
++			      (strncasecmp(tok_start, "min-content", 11) == 0 ||
++			       strncasecmp(tok_start, "max-content", 11) == 0)))) {
++				n = macsurf__emit_one_track(out + pos,
++						cap - pos, "auto", 4);
++				if (n < 0) break;
++				pos += (size_t)n;
++				room--;
++				emitted++;
++				continue;
++			}
+ 			n = macsurf__emit_one_track(out + pos, cap - pos,
+ 					tok_start, tok_len);
+ 			if (n < 0) break;
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -560,6 +560,7 @@
+ 	const int32_t *raw_row_tracks;
+ 	int row_track_h[MACSURF_GRID_TRACK_MAX];
+ 	int row_fr_q88[MACSURF_GRID_TRACK_MAX];	/* unit 602 */
++	int fr_avail = 0;	/* unit 602 */
+ 	int n_row_tracks = 0;
+ 	bool has_row_tracks = false;
+ 	int grid_has_placement = 0;
+@@ -1749,7 +1750,62 @@
+ 		 * it. The result is the row's height from here on, as a px
+ 		 * track's. An auto-height grid keeps content-sized fr rows
+ 		 * (its free space is not known). */
+-		if (has_row_tracks && grid->height > 0 && max_row_used >= 0) {
++		/* unit 602: an auto-height grid's fr rows (12.7.1, free
++		 * space indefinite): the size of 1fr is the largest of each
++		 * fr row's content divided by its flex factor (by 1 when
++		 * the factor is less than 1); each row is its factor times
++		 * that. `1fr 1fr` rows holding 20px and 10px are both 20. */
++		if (has_row_tracks && grid->height <= 0 && max_row_used >= 0) {
++			int rr, n_rows = max_row_used + 1;
++			long fr1 = 0;	/* px per 1fr, Q8.8 */
++
++			if (n_rows > n_row_tracks)
++				n_rows = n_row_tracks;
++			for (rr = 0; rr < n_rows; rr++) {
++				long c;
++				if (row_fr_q88[rr] <= 0)
++					continue;
++				c = row_fr_q88[rr] > 256 ?
++					((long)row_max_h[rr] * 65536L) /
++						row_fr_q88[rr] :
++					(long)row_max_h[rr] * 256L;
++				if (c > fr1)
++					fr1 = c;
++			}
++			if (fr1 > 0)
++				for (rr = 0; rr < n_rows; rr++)
++					if (row_fr_q88[rr] > 0)
++						row_track_h[rr] = (int)
++							((fr1 * row_fr_q88[rr]) /
++							 65536L);
++		}
++
++		/* unit 603: an auto-height grid with a min-height (mdn's page
++		 * grid: min-height 100svh, `min-content min-content 1fr
++		 * min-content`): when its rows come out shorter than the
++		 * minimum, the fr rows share the minimum as a definite height
++		 * (12.7.1, "if using this flex fraction would cause the grid
++		 * to be smaller than its min-height"). */
++		fr_avail = grid->height > 0 ? grid->height : 0;
++		if (fr_avail == 0 && has_row_tracks && min_height > 0 &&
++				max_row_used >= 0) {
++			int rr, tot = 0, nr = max_row_used + 1;
++			bool anyfr = false;
++			if (nr > MACSURF_GRID_ROWS_MAX)
++				nr = MACSURF_GRID_ROWS_MAX;
++			for (rr = 0; rr < nr; rr++) {
++				int hh = row_max_h[rr];
++				if (rr < n_row_tracks && row_track_h[rr] > 0)
++					hh = row_track_h[rr];
++				if (rr < n_row_tracks && row_fr_q88[rr] > 0)
++					anyfr = true;
++				tot += hh;
++			}
++			tot += row_gap * (nr - 1);
++			if (anyfr && tot < min_height)
++				fr_avail = min_height;
++		}
++		if (has_row_tracks && fr_avail > 0 && max_row_used >= 0) {
+ 			int n_rows = max_row_used + 1, rr, pass;
+ 			int nfr = 0, other = 0;
+ 			bool inflex[MACSURF_GRID_TRACK_MAX];
+@@ -1768,7 +1824,7 @@
+ 			}
+ 			for (pass = 0; nfr > 0 && pass <= n_row_tracks; pass++) {
+ 				long fr_sum = 0;
+-				int free_h = grid->height - other -
++				int free_h = fr_avail - other -
+ 					row_gap * (n_rows - 1);
+ 				bool again = false;
+ 
+@@ -1809,37 +1865,6 @@
+ 				    row_track_h[rr] == 0)
+ 					row_track_h[rr] = row_max_h[rr];
+ 		}
+-		/* unit 602: an auto-height grid's fr rows (12.7.1, free
+-		 * space indefinite): the size of 1fr is the largest of each
+-		 * fr row's content divided by its flex factor (by 1 when
+-		 * the factor is less than 1); each row is its factor times
+-		 * that. `1fr 1fr` rows holding 20px and 10px are both 20. */
+-		else if (has_row_tracks && grid->height <= 0 &&
+-				max_row_used >= 0) {
+-			int rr, n_rows = max_row_used + 1;
+-			long fr1 = 0;	/* px per 1fr, Q8.8 */
+-
+-			if (n_rows > n_row_tracks)
+-				n_rows = n_row_tracks;
+-			for (rr = 0; rr < n_rows; rr++) {
+-				long c;
+-				if (row_fr_q88[rr] <= 0)
+-					continue;
+-				c = row_fr_q88[rr] > 256 ?
+-					((long)row_max_h[rr] * 65536L) /
+-						row_fr_q88[rr] :
+-					(long)row_max_h[rr] * 256L;
+-				if (c > fr1)
+-					fr1 = c;
+-			}
+-			if (fr1 > 0)
+-				for (rr = 0; rr < n_rows; rr++)
+-					if (row_fr_q88[rr] > 0)
+-						row_track_h[rr] = (int)
+-							((fr1 * row_fr_q88[rr]) /
+-							 65536L);
+-		}
+-
+ 		{
+ 			int r;
+ 			int y = 0;
