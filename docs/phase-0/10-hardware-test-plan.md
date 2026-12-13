@@ -27532,3 +27532,73 @@ checked two ways:
 
 **Unit 611 done** (96abee8; gate611b exit 0; A/B and census clean;
 youtube +1.7).
+
+## Unit 612 (2026-12-13, c0de441): layout -- an auto-height flex container's min-height in alignment
+
+**Why.** After 611, google was lowest among the scorecard visuals
+(0.517, text 1.0). Its trending rows centre their icon and text in
+Chromium and sat about 12 px high in the sim. The row is `<a
+class=jh86Nb>` with `display: flex; min-height: 52px; align-items:
+center` and items about 20 px tall.
+
+The probe (`fm612.html`, Chromium's values) showed the cause. An
+auto-height flex container was clamped to its `min-height` only
+**after** its lines were laid out and placed:
+
+- **A row** aligned its items in the content height, so `align-items`
+  center and flex-end, stretch and `align-self` left them at the top.
+  An explicit `height` worked.
+- **A column** had no main size from its `min-height`, so `flex-grow`
+  and `justify-content` had no free space. The sticky-footer column
+  (`min-height: 100vh`, `main { flex: 1 }`) left its footer
+  mid-page.
+
+**Change** (`612-netsurf-flex-min-height.patch`, layout_flex.c):
+
+- **Row, single line:** before `layout_flex__place_lines`, a line
+  shorter than the `min-height` takes it as its cross size (CSS Flexbox
+  9.4 step 8). With several lines the extra goes to `available_cross`
+  for `align-content`.
+- **Column:** a new `ctx->min_main_limit`, which mirrors
+  `max_main_limit` (used for `max-height`). A line whose content is
+  shorter resolves against it (`flex_line_data.min_main`), and its items
+  take their resolved size. That needed the column-item size condition
+  to accept `line->min_main`; the first build grew nothing because of
+  it. Main-axis placement (`justify-content`, auto margins) uses the
+  same size. It applies only when the content is shorter, so nothing
+  shrinks.
+
+**Gate page** `CSS-flex-min-height` has 10 checks:
+
+- row `min-height` with center, flex-end, stretch and `align-self`,
+  plus an explicit-`height` control;
+- column `min-height` with `justify-content`;
+- the sticky footer: `main` grows and the footer reaches the bottom;
+- taller content: nothing shrinks and the column grows.
+
+Chromium 10/10, 611 3/10, 612 10/10. The page keeps its styles in the
+sheet, because of what this unit's probes found next.
+
+**Found: an inline `style` attribute of exactly 65 or 129 bytes loses
+its last declaration.** This is older than 612. One probe page held a
+column whose `justify-content: center` was ignored, and only for some
+spellings of the same declarations. A throwaway libcss build showed
+`parseProperty` returning `CSS_INVALID` for `justify-content`, so the
+computed value fell back to normal (`jc_v=7`).
+
+The failing strings were all 65 bytes long. `len612.html` (`color:`
+last, padded to each length; computed colour read back) confirms it on
+599, 611 and 612 alike:
+
+| style length (bytes) | 63 | 64 | 65 | 66 | 67 | 129 | 130 |
+|---|---|---|---|---|---|---|---|
+| last declaration kept | yes | yes | **no** | yes | yes | **no** | yes |
+
+That points to a 64-character boundary. libparserutils' conversion
+pivot buffer is 64 UCS-4 characters, but a host program reading the
+input stream back gets every character at those lengths, so the loss is
+above it, in the lexer or parser. About one inline style in 64 on the
+web hits it. **It is unit 613.**
+
+**Gate:** gate612 exit 0 (full suite green; FMH612 10/10, FLEXPS594 8/8,
+JC595 11/11).
