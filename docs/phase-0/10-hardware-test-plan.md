@@ -26990,3 +26990,65 @@ mean of 3 loads, flat:
 **Unit 602 done** (c50ae25, with its fix 603).
 **Unit 603 done** (c81e9d0; gate603 exit 0; A/B and census clean, mdn
 restored).
+
+## Unit 604 (2026-12-13, 10dcbc7): layout -- minmax() row tracks
+
+**Why.** Next of the open grid-rows items. A `minmax()` row track lost
+half of itself. `css_rewrite.c` wrote any `minmax(N, ...)` as the
+columns' `mmN` floor marker (the `minmax(N, 1fr)` idiom), and the rows
+parser read that as a plain auto row. `minmax(0, Kfr)` became `1fr`.
+The probe (`mm604.html`) showed 603 matching Chromium on 1 of 8 cases:
+
+- `minmax(30px, auto) 20px`: the 30 px floor was lost;
+- `minmax(40px, 1fr) 1fr` in 60 px gave 0 / 60 where Chromium gives
+  40 / 20;
+- `minmax(0, 1fr) minmax(0, 1fr)` in 80 px gave 60 / 20, with content
+  acting as the minimum, where Chromium gives 40 / 40;
+- `repeat()` bodies went through the flat pass, which writes every
+  function and keyword as `1fr`, so `repeat(2, min-content)` rows were
+  flexible too. 603's `min-content` -> `auto` covered top-level tracks
+  only.
+
+**Change**, two patches:
+
+1. `604-netsurf-grid-minmax-rows.patch`:
+   - **css_rewrite.c**, rows only. `minmax(L, auto | min-content |
+     max-content)` is written `raN`, and `minmax(L, Kfr)` is written
+     `rfNqK`. L is a px, rem or em length, or 0. The per-track emitter
+     passes those markers through. A `repeat()` body is expanded through
+     `macsurf__emit_grid_tracks(..., columns=false)`, trimmed to the
+     tracks left. Columns are unchanged.
+   - **layout_grid.c.** A `raN` row is content-sized with a floor: the
+     floor joins `row_max_h` before sizing. An `rfNqK` row is an `fr`
+     row whose minimum in the definite-height sharing is the floor, not
+     its content (`ROW_FR_MIN`). In an auto-height grid it is at least
+     the floor.
+2. `604-libcss-grid-minmax-rows.patch` (p_macsurf_grid_rows.c) packs the
+   markers as two new track units:
+   - ROW_AUTO_FLOOR (10), value N;
+   - ROW_FR_FLOOR (11), value `N << 12 | K`, with K a Q8.8 flex below
+     16fr. N is clamped to 32767 so bit 27, the layout's sign bit,
+     stays clear.
+
+**Gate page** `CSS-grid-minmax-rows` has 10 checks:
+
+- the floor, and taller content than the floor;
+- floored auto rows beside `fr` rows;
+- `minmax(40px, 1fr)` and `minmax(0, 1fr)`;
+- a rem floor;
+- `repeat(2, minmax(25px, auto))`, the row and the grid height;
+- `repeat(2, min-content) 1fr`;
+- a stylesheet `minmax` row.
+
+Chromium 10/10, 603 1/10, 604 10/10. FRR602, RKW603, GST599 and GRS601
+still pass.
+
+**Still open (grid rows):**
+
+- `grid-auto-rows` (not a libcss property);
+- auto margins on grid items;
+- percent rows;
+- `minmax()` with a px maximum or `fit-content()` rows, which still fall
+  back to `1fr`.
+
+**Gate:** build-patched.sh (SKIP_REGEN=1) `applied: 683 failed: 2` (the known warts); gate604 exit 0 (full suite green; GST599 12/12, GRS601 8/8, FRR602 8/8, RKW603 8/8, MMR604 10/10).
