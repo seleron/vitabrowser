@@ -27937,3 +27937,48 @@ These are in line with 612-614 site for site (guardian within its
 exit 0; A/B and census clean). It ends the 614 tail chain. Open from it:
 a stretched nested grid is not laid out again at its stretched height
 (Chromium 25, 615 10).
+
+## Unit 616 (2026-12-13, 08fbf94): layout -- a stretched nested grid is laid out again at its stretched height
+
+**Why.** 615 left this open: a grid item that is itself a grid, once
+stretched to its cell (unit 599) or stretched in a row flex, only grew
+its box. Its rows had been sized while its height was auto, so two auto
+rows in a 50 px cell stayed 10 px each, with the spare height below them
+(Chromium: 25 each). fr rows, percentage rows and `align-content` had no
+height to share. The flex path laid the grid out again, but at its auto
+height, then put the stretched size back on the box only.
+
+**Change** (`616-netsurf-grid-stretch-nested.patch`):
+
+- **layout_grid.c:** `layout_grid_stretch_begin(box, height)` and
+  `layout_grid_stretch_end()`. In between, the next `layout_grid()` of
+  that box takes the height as its definite content height when its CSS
+  height is auto. The override is consumed at once, so the grids inside
+  lay out as usual.
+- **Pass 3's stretch** now lays a grid item out again through
+  `layout_grid_item`, at the width pass 1b used (`cell_w`, saved per
+  slot, so a `width: 50%` still resolves against the cell, with the
+  parent narrowed as in 1b). Then it sets the stretched height as
+  before.
+- **layout_flex.c:** a row flex's stretch relayout of a grid item goes
+  through the same pair.
+- **Cost:** each such layout lays the item's subtree out again, so a
+  chain of stretched grids doubles per level, the shape of fixes851's
+  flex 3^d blow-up. At most 4 nest (`GRID_STRETCH_DEPTH_MAX`); deeper
+  levels keep 615's behaviour. A stress page (60 three-level
+  grid-in-grid cards and a 7-level chain) loads in the same time on 615
+  and 616 (`Done (0.2s)`).
+
+**Gate page** `CSS-grid-stretch-nested` has 12 checks (Chromium's
+values):
+
+- grid in grid: auto rows, auto-height items filling them,
+  `align-content` end and start, `1fr 2fr`, `25% 75%`;
+- a row stretched by a 60 px sibling, and three levels in an 80 px row;
+- a grid in a 50 px row flex, and the `flex-start` (no stretch) guard;
+- the set-height guard, and a 50% width.
+
+Chromium 12/12, 615 4/12, 616 12/12.
+
+**Gate:** gate616 exit 0 (full suite green; GSN616 12/12; grid pages
+599-615, AK598 and the flex pages pass).
