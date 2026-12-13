@@ -28102,3 +28102,63 @@ loads:
 These are in line with 612-616.
 
 **Unit 617 done** (cdeac16; gate617 exit 0; A/B and census clean).
+
+## Unit 618 (2026-12-13, d24ab31): layout -- a row flex item's automatic minimum is capped by its specified width in placement
+
+**Why.** It is from the doc-10 open list. First I probed what the open
+list still names, on 617's arm against Chromium:
+
+- an SVG `<img>` with `max-width: 100%` inline or block in a 24 px
+  block, and a column flex image (585): **already fixed**, 24 x 24 =
+  Chromium in all six cases (`sv618.html`);
+- youtube's transparent search box (571): **already fixed**; the box is
+  grey in 616's shot, as in the reference;
+- **rte's search magnifier "far too large"** (583, 585): still open.
+
+rte's search button is `<button class="search_profile__button">`. Its
+rules are `all: unset`, then `display: flex; width: 24px; height: 24px`,
+holding an 80 x 80 `MagnifyingGlass.svg` under the site's `img {
+max-width: 100%; height: auto }`. Chromium draws it 24 x 24; the sim
+drew it about 80 across, over "Login".
+
+**`all` was not the cause.** A plain `div` flex item with the same rules
+gave 80 too (`au618c.html`), and so did a block item. The menu button
+beside it rendered right only because, without `all: unset`, it keeps
+the UA button styling. A throwaway `DBG618` build logged the nested flex
+item with base size and target size both 24, but `b->width` already 80
+when `layout_flex_item` ran.
+
+**Cause.** CSS Flexbox 4.5: with a definite specified width, the
+content-based minimum is the smaller of that width and the content size.
+fixes614 caps it that way in the base size and violation steps. Main-axis
+placement then floors `b->width` at `b->min_width` (min-content), capped
+only by `max-width` (patch 331), and that re-widened 24 to 80.
+
+**Change** (`618-netsurf-flex-specified-min.patch`, layout_flex.c): the
+placement floor is also capped by the item's specified width. That width
+is `css_computed_width_px` against the container's main size, made
+content-box by `layout_handle_box_sizing`, and it applies only when the
+container's main size is definite. Auto widths and explicit `min-width`
+values are unchanged.
+
+On live rte (`--only rte`, sc617 reference) the magnifier is now its
+24 px, with "Login" beside it as in Chromium.
+
+**Gate page** `CSS-flex-specified-min` has 12 checks (Chromium's
+values):
+
+- `width: 24px` flex items holding an SVG and a PNG, and the image's own
+  width;
+- a block item, and the `all: unset` button;
+- `border-box` and `content-box` with padding, and `width: 10%`;
+- a 24 px item holding an unbreakable word: 617 laid it out 140 wide;
+- guards: auto width keeps its 80, `min-width: 60px`, and `width: 120px`.
+
+Chromium 12/12, 617 3/12, 618 12/12.
+
+**Scope.** This reaches any row flex item with a set width narrower than
+its min-content (a long word, an image, a nowrap line), not only rte's
+icon. The scorecard A/B is the check.
+
+**Gate:** gate618 exit 0 (full suite green; FSM618 12/12; the flex pages
+FXMAX585, FLEXPS594, FMH612, the flex header and the grid pages pass).
