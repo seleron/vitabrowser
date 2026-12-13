@@ -1,0 +1,95 @@
+# netsurf: data: URL payload length cap (unit 607)
+# Generated 2026-12-13
+# Base: seleron/vitabrowser (patch stack through 606)
+#
+# RAM / robustness (doc-10 tail item (5), open since 557). The data:
+# fetcher had no length cap: a page could inline arbitrarily large
+# content, and every byte of it is unescaped, decoded and handed to the
+# decoder before the image decoder gets to say no -- a RAM bomb on the
+# Vita (573's 1.47 MB test image peaks at 26.1 MB with the decoded
+# source the smallest block; the cost scales with the payload).
+# Browsers cap it: WebKit's kDataURLLimit is 2 MiB, and over the cap the
+# fetch fails like a corrupt image. 573 lifted the 1 MiB string guards
+# to 64 MiB and 574 sized the URL buffers to the exact escape bound;
+# this closes the gap they made visible.
+#
+#  - fetchers/data.c: DATA_URL_MAX_LEN (2 MiB on the decoded payload).
+#    Before the base64 decode allocates, the output bound (len / 4) * 3
+#    (plain: 1:1) rejects payloads unambiguously over the cap (+3 covers
+#    the bound's short side). After the decode, the exact decoded length
+#    is checked, so exactly 2 MiB is allowed, as in WebKit. The refusal
+#    is a fetch error: the <img> fires error, naturalWidth 0, and
+#    nothing is allocated for the payload.
+#
+# Gate page JS-data-url-cap (8 checks; payloads built at parse time in
+# JS as a valid 4 x 3 PNG with NUL padding after the IEND, as
+# JS-big-strings does -- the payloads must NOT be inlined: a 2.8 MB
+# base64 attribute exceeds the parser's attribute bound and truncates
+# the document): 100 KiB loads, exactly 2 MiB loads, 2 MiB+4 KiB is
+# refused (markup img, new Image() and fetch() of the same payload, as
+# image and as text), 100 KiB fetch() text resolves with the exact
+# length, 5 B control. Rows 3, 5 and 7 pass only with the cap (without
+# it the over-cap payload loads: 573 measured its 1.2 MiB valid padded
+# PNG loading with exactly this mechanism).
+#
+--- a/content/fetchers/data.c
++++ b/content/fetchers/data.c
+@@ -40,6 +40,13 @@
+ #include "content/fetchers.h"
+ #include "content/fetchers/data.h"
+ 
++/* VitaBrowser unit 607: browsers cap the payload of a data: URL
++ * (WebKit's kDataURLLimit is 2 MiB). Uncapped, a page could inline
++ * arbitrarily large content and every byte of it is unescaped, decoded
++ * and handed to the decoder -- a RAM bomb on the Vita. Payloads over
++ * the cap are refused like a corrupt image: a fetch error. */
++#define DATA_URL_MAX_LEN (2 * 1024 * 1024)
++
+ struct fetch_data_context {
+ 	struct fetch *parent_fetch;
+ 	nsurl *url;
+@@ -225,6 +232,25 @@
+ 		fetch_data_send_callback(&msg, c);
+ 		return false;
+ 	}
++
++	/* VitaBrowser unit 607: cap the decoded payload. base64 turns at
++	 * most 3 bytes out of every 4 (padding cuts the last group short),
++	 * so (len / 4) * 3 bounds the output and misses it by at most 2; a
++	 * plain payload is 1:1. Reject early when the bound is unambiguously
++	 * over the cap (no decode allocation), then check the exact decoded
++	 * length after the decode (exactly at the cap is allowed, as in
++	 * WebKit). */
++	{
++		size_t max_decoded = c->base64 ?
++			(unescaped_len / 4) * 3 : unescaped_len;
++		if (max_decoded > DATA_URL_MAX_LEN + 3) {
++			msg.type = FETCH_ERROR;
++			msg.data.error = "data: URL payload over 2 MiB";
++			fetch_data_send_callback(&msg, c);
++			free(unescaped);
++			return false;
++		}
++	}
+ 	
+ 	if (c->base64 && unescaped_len < 2) {
+ 		/* VitaBrowser unit 557: nsu_base64_decode_alloc reads
+@@ -257,6 +283,18 @@
+ 		c->datalen = unescaped_len;
+ 		c->data = unescaped;
+ 	}
++
++	/* VitaBrowser unit 607: the exact decoded length (the base64
++	 * bound above may be short by at most 3). */
++	if (c->datalen > DATA_URL_MAX_LEN) {
++		msg.type = FETCH_ERROR;
++		msg.data.error = "data: URL payload over 2 MiB";
++		fetch_data_send_callback(&msg, c);
++		free(c->data);
++		c->data = NULL;
++		c->datalen = 0;
++		return false;
++	}
+ 	
+ 	
+ 	return true;

@@ -643,6 +643,7 @@ CSS-grid-rows-keywords file:///app0:/testpages/CSS-grid-rows-keywords.html
 CSS-grid-minmax-rows file:///app0:/testpages/CSS-grid-minmax-rows.html
 IMG-svg-intrinsic-size file:///app0:/testpages/IMG-svg-intrinsic-size.html
 JS-canvas-draw-svg file:///app0:/testpages/JS-canvas-draw-svg.html
+JS-data-url-cap file:///app0:/testpages/JS-data-url-cap.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2604,6 +2605,16 @@ cs606r=$(printf '%s\n' "$cs606seg" | sed -n 's/.*\[js\] \(CSVG606: [0-9]*\/[0-9]
 echo "  JS-canvas-draw-svg: ${cs606r:-no result} (CSVG606: 11/11 passed)"
 [ -n "$cs606seg" ] && printf '%s\n' "$cs606seg" | grep -o '\[js\] CSVG606 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$cs606r" = "CSVG606: 11/11 passed" ] || fail "canvas drawImage of an SVG"
+# Unit 607: the payload of a data: URL is capped at 2 MiB (WebKit's
+# kDataURLLimit); over it the fetcher refuses with an error, as a browser
+# refuses a corrupt image. Rows 2, 5 and 7 pass only with the cap (before,
+# the oversized payloads loaded / resolved in full); 1, 3, 4, 6 and 8 are
+# guards against an over-eager cap.
+dc607seg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-url-cap: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+dc607r=$(printf '%s\n' "$dc607seg" | sed -n 's/.*\[js\] \(DCAP607: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-data-url-cap: ${dc607r:-no result} (DCAP607: 8/8 passed)"
+[ -n "$dc607seg" ] && printf '%s\n' "$dc607seg" | grep -o '\[js\] DCAP607 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$dc607r" = "DCAP607: 8/8 passed" ] || fail "data: URL length cap"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
