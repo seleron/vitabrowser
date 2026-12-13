@@ -27780,3 +27780,42 @@ library unit with `build-patched.sh` before its gate.
 
 **Gate:** gate614 exit 0 (full suite green; GRZ614 12/12; grid pages
 GST599, GRS601, FRR602, RKW603 and MMR604 and the AK598 page all pass).
+
+## Scorecard A/B 613 / 614 (same reference) and census 541 / 614 (2026-12-13)
+
+**Scorecard:** `score/sc614` (614 staged, fresh Chromium reference) and
+`sc613s` (arm 613 via `--sim`, `--reuse-ref sc614`). All-mean 85.5 ->
+85.3.
+
+- **google -5.5 (text 1.0 -> 0.878) is live content, not 614.** The
+  first shots are pixel-identical. The extracted text differs only in
+  one trending search: 613's load had "dancing with the stars new
+  contestants", 614's had "health minister", and the reference matches
+  the former.
+- hackernews +3.3 (text 0.895 -> 0.951) is front-page drift; guardian
+  -0.7 is noise.
+
+None of the scorecard sites exercises percentage or `minmax(L, px)`
+grid rows visibly above the fold, so a flat A/B is what 614 predicts.
+
+**Census** (`score/c21-614`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.0 / 7.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 614 |
+|---|---|---|
+| guardian | 170.9 | 140.3 |
+| stackoverflow | 163.0 | 123.4 |
+| youtube | 140.3 | 134.7 |
+| claude | 47.7 | 114.6 |
+| github | 48.1 | 90.3 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+
+These match 612's and 613's arms site for site; 614 adds one int array
+per grid layout on the stack.
+
+**Unit 614 done** (d6c5d40; gate614 exit 0; A/B and census clean). Next:
+unit 615, `grid-auto-rows` (a libcss property `-macsurf-arows`, 14
+characters like `grid-auto-rows` for the in-place rewrite;
+`build-patched.sh` before the gate).
