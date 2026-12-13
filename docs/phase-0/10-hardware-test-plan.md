@@ -27722,3 +27722,61 @@ heap.
 **Census 613 done** (A/B and census flat -- no 613-specific movement).
 Lever 614 next per the owner queue: pick from the lowest scorecard
 visual scores (grid row track sizing is first in the doc-10 tail order).
+
+## Unit 614 (2026-12-13, d6c5d40): layout -- grid row track sizing: percentage rows, minmax() rows with a fixed maximum
+
+**Why.** Grid row track sizing was first in the doc-10 tail order. It
+was meant to unblock grid `align-items` / `align-self` (the AK598 page
+header: "the grid engine's row track sizing leaves no cell free space").
+
+**That header was stale.** Since 601-604, explicit rows are sized. The
+`ga614.html` probe (`40px 40px` rows; `align-items` center, end and
+start; `align-self`; `justify-items`) matched Chromium on all 8 checks
+on 613's arm, so in-cell alignment needs no unit. The `gr614.html` probe
+found what is still missing in row sizing:
+
+| case | Chromium | 613 |
+|---|---|---|
+| `25% 75%` rows, grid 80 px tall: row 2 top / height | 20 / 60 | 40 / 40 |
+| `minmax(10px, 30px)`, empty items | 30 | 0 |
+| `minmax(10px, 30px)`, 50 px item | 30 | 50 |
+| `grid-auto-rows: 35px`: row 2 top, grid height | 35, 70 | 0, 0 |
+| `grid-auto-rows: minmax(30px, auto)` | 30 | 10 |
+| `20px` template, then `grid-auto-rows: 40px` | 20 / 60 | 20 / 20 |
+
+`fit-content()` rows already match.
+
+**Change** (`614-netsurf-grid-row-sizing.patch`):
+
+- **`minmax(L, M)` rows, M a px / rem / em length** (css_rewrite.c):
+  unit 604's row branch took only an auto, content or fr maximum, so
+  these fell to the columns' `mmN` marker, an auto row at its items'
+  height. They now become a `max(L, M)px` row: the base L grows to the
+  growth limit M (12.6 "maximize tracks"), and a row whose halves are
+  both fixed is not resized by its items.
+- **Percentage rows** (layout_grid.c, `row_pct_q88`): with a definite
+  grid height, a percentage row is that share of the height and counts
+  as a px row before the fr rows share the rest (CSS Grid 7.2.1). With
+  an indefinite height it is auto while the grid's height is found, then
+  resolves against that height, which the grid keeps (`pct_auto_h`).
+  Chromium does the same: `50% 10px` holding a 15 px item is a 25 px
+  grid whose row 1 is 12.5. My first expected value (15) was wrong;
+  Chromium corrected it.
+
+**Gate page** `CSS-grid-row-sizing` has 12 checks (Chromium's values):
+
+- percentage rows: definite height, mixed with `1fr`, and auto height;
+- `minmax()` with a fixed maximum: empty items, a taller item, L > M,
+  rem, and mixed with `1fr` in a definite height;
+- in-cell `align-items` center and `align-self` start inside
+  `align-items: end`.
+
+Chromium 12/12, 613 3/12, 614 12/12.
+
+**Not here: `grid-auto-rows`.** It is not implemented at all: implicit
+rows are always content-sized. It needs a new libcss property, a copy
+of `-macsurf-grid-rows`'s 37 sites in 16 files, so it is unit 615, a
+library unit with `build-patched.sh` before its gate.
+
+**Gate:** gate614 exit 0 (full suite green; GRZ614 12/12; grid pages
+GST599, GRS601, FRR602, RKW603 and MMR604 and the AK598 page all pass).
