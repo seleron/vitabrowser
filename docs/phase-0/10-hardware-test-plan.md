@@ -30286,3 +30286,62 @@ values):
 Chromium 12/12, 638 2/12, 639 12/12.
 
 **Gate:** gate639 exit 0 (full suite green; GAC639 12/12; the grid pages pass).
+
+## Scorecard A/B 638 / 639 (same reference) and census 541 / 639 (2026-12-14)
+
+**Scorecard:** `score/sc639` (arm 639, fresh Chromium reference) and
+`sc638s` (arm 638, `--reuse-ref sc639`). All-mean 85.4 -> 85.6.
+
+**claude +1.3** (visual 0.598 -> 0.629) is partly 639.
+
+- **The fix.** On claude.ai's login, "Continue with Google" and
+  "Continue with Apple" are 52 px apart in Chromium (y 458 / 510). 638
+  had them about 64 apart; 639 has them 52 apart. The button list has
+  an abspos child in a grid.
+- **The rest is a load effect.** The 638 load also shows the sim's
+  "WebAssembly took 0.5 s" toast over the card. That toast, landing in
+  some loads and not others, is what claude's long-recorded 0.598 /
+  0.623 "run-order" swing actually is (correcting the 624 note).
+
+Other moves are drift: stackoverflow +1.1, hackernews +0.6, google +0.2.
+oldreddit is a bot wall on both.
+
+**Census** (`score/c21-639`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.3 / 9.0, all from claude (3 / 3 / 4
+against 2 / 2 / 2) and guardian (+0.7). One claude load peaked at
+146 MiB (the others 115).
+
+I re-ran claude alone for 4 loads per arm (`c21-639cl`) to check both:
+
+| arm | claude peak heap (MiB) | BATCHCAUSE |
+|---|---|---|
+| 638 | 114.1 / 115.9 / 114.1 / 114.3 | 2.5 |
+| 639 | 114.2 / 112.8 / 114.2 / 114.0 | 2.2 |
+
+So the 146 was a one-off load, and claude's BATCHCAUSE varies between 2
+and 4 on recent arms (c21-637: 4 / 4 / 3). Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 639 |
+|---|---|---|
+| guardian | 162.0 | 143.4 |
+| stackoverflow | 163.6 | 125.2 |
+| youtube | 138.9 | 134.8 |
+| claude | 47.7 | 125.4 (the one-off; 114.0 in the rerun) |
+| github | 47.7 | 91.2 |
+| rte | 107.2 | 87.7 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.7 |
+
+**Unit 639 done** (6356619; gate639 exit 0; A/B: claude's sign-in
+buttons now spaced as in Chromium, no regression; census clean after the
+claude rerun). The grid-abspos item from 638 is closed. Open items
+carried forward:
+
+- STATUS / REFORMAT / GETDIMS inside a walk are still dropped
+  (fixes954);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
