@@ -28789,3 +28789,43 @@ loads:
 | wpblog | 136.0 | 119.6 |
 
 **Unit 624 done** (e63126a; gate624 exit 0; A/B and census clean).
+
+## Unit 625 (2026-12-14, 47ea72f): rendering -- with scripting enabled a noscript element gets no box
+
+**Why.** It is from the doc-10 open list: wpblog's "red line" (582). Every
+make.wordpress.org shot had a red line across the screen near its
+bottom, which Chromium does not draw. A probe of the elements whose
+edges sit at that height in the sim (`wp625b.js`) found one, a
+`<noscript class="js-disabled-notice">`: `position: fixed` at the
+bottom, 960 wide, with a red top border.
+
+**Cause.** With scripting enabled the parser keeps a `<noscript>`'s
+content as raw text, and `box_noscript` skips its children, but it kept
+the element's own box. So its padding, border and background painted,
+and a block one took room. A browser makes no box for it at all (Blink:
+`HTMLNoScriptElement::LayoutObjectIsNeeded`).
+
+**Change** (`625-netsurf-noscript-no-box.patch`, box_special.c): with
+scripting enabled the `<noscript>` box is `BOX_NONE`, as a hidden
+input's is. The element stays in the DOM, with raw-text content and its
+computed display unchanged, as in Chromium.
+
+**Gate page** `HTML-noscript-no-box` has 12 checks (Chromium's values):
+
+- a block noscript takes no room; a fixed one has no box; an inline one
+  adds no gap and no width;
+- DOM: computed display stays `inline`; raw-text content; no child
+  elements; still in the DOM; the inner markup is not parsed.
+
+Chromium 12/12, 624 5/12, 625 12/12.
+
+Two first expectations were adjusted rather than the engine.
+
+- **The inline gap:** adjacent spans differ by our glyph rounding, so
+  the page now compares against a pair of spans with no noscript between
+  them.
+- **`offsetHeight`:** it reads `undefined` for a box-less element until
+  the load is DONE, by design (fixes1014 / 1087: no fabricated 0 for
+  scripts to write back). The check now reads the empty rect instead.
+
+**Gate:** gate625 exit 0 (full suite green; NSB625 12/12).
