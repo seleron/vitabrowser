@@ -28591,3 +28591,80 @@ loads:
 
 **Unit 622 done** (26ce03a; build-patched applied 701 failed 2; gate622
 exit 0; A/B: github and claude up; census clean).
+
+## Unit 623 (2026-12-14, 612fc26): layout -- min-content / max-content grid columns, fr refit with placed items, an inline SVG's min-content
+
+**Why.** After 622, github's repo buttons sat at the right place, but
+each count drew under its label ("Fork" over "53"). In Chromium each
+button's content is a grid, `grid-template-columns: min-content
+minmax(0px, auto) min-content`, placed by `grid-template-areas`. The
+count is inside the label, so a too-narrow label column wraps it.
+`ga623c.html` (equal-width items, 200 px grid) showed the column faults:
+
+| columns | Chromium | 622 |
+|---|---|---|
+| `16px auto 20px` | 16 / 164 / 20 | same |
+| `min-content auto min-content` | 16 / 164 / 20 | spreads into the min-content columns |
+| `min-content minmax(0, auto) min-content` | 16 / 164 / 20 | 66 / 66 / 66 |
+| same, `display: inline-grid` | 16 / 46 / 20 | 16 / 27 / 20 (label wraps) |
+
+**Three faults:**
+
+- **min-content / max-content columns were `1fr`.** `css_rewrite.c`
+  folds every non-`auto` keyword column to `1fr`, so they took equal
+  shares of the space.
+- **Placed `fr` columns overflowed.** With items placed (named areas or
+  line numbers), `layout_grid.c` gave the `fr` columns the whole free
+  width before it sized the content columns, so the grid overflowed by
+  them. Once `min-content` was content-sized, the named-area button ran
+  36 px past its 200 px. `auto` + `1fr` placed already overflowed on
+  622: the fr column was 200 wide in a 200 px grid.
+- **An inline `<svg>` had a min-content width of 0.** With the columns
+  content-sized, github's 16 px octicons drew as slivers. A `DBG623` log
+  showed why: the `<svg>`'s box has no children and no object in the
+  min/max pass, so both widths were 0; patch 334 later lifts only a flex
+  item's max, and the overflow reset (an `<svg>` is `overflow: hidden`)
+  would have zeroed it anyway. A first attempt, giving grid items
+  `NEED_MIN`, changed nothing and was reverted before the patch was cut.
+
+**Change** (`623-libcss-grid-content-columns.patch`,
+`623-netsurf-grid-content-columns.patch`):
+
+- **css_rewrite.c:** column `min-content` / `max-content` pass through
+  verbatim. Rows still map them to `auto` (unit 603).
+- **libcss p_macsurf_grid.c:** the two idents pack new units,
+  `MIN_CONTENT` 12 and `MAX_CONTENT` 13, and may start a track list.
+- **layout_grid.c, the content columns:** `auto_track` is now 1 for
+  `auto`, 2 for min-content and 3 for max-content. All three are sized
+  from content. min-content keeps its items' min-content and max-content
+  their max-content; only `auto` columns take the free space, in both
+  the auto-flow and the placed paths.
+- **layout_grid.c, the placed path:** the `fr` columns share what the
+  other columns leave, in their current proportions.
+- **layout.c:** an `SVG_INLINE` box's min- and max-content are its width
+  (CSS, or from its viewBox), kept through the overflow reset.
+
+On live github the header buttons match Chromium: icons whole, "Fork
+53" and "Star 198" on one line, and the branch and Code buttons with
+their icons and carets.
+
+**Gate page** `CSS-grid-content-tracks` has 12 checks (Chromium's
+values):
+
+- min-content and max-content beside `minmax(0, auto)`, `auto` and
+  `1fr`; min-content wrapping to its widest piece;
+- an inline-grid of content columns;
+- named-area placement inside `:where()`;
+- an inline `<svg>` in a flex span;
+- placed `auto` + `1fr`: no overflow;
+- guards.
+
+Chromium 12/12, 622 4/12, 623 12/12.
+
+**Still open:** `grid-template-areas` with no column list makes no
+columns. `"a b c"` alone puts every item in column 1 (`ga623.html`
+areas3: Chromium 133, 623 0).
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 703, failed
+2); gate623 exit 0 (full suite green; GCT623 12/12; the grid and flex
+pages pass).
