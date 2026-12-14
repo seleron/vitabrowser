@@ -29028,3 +29028,65 @@ loads:
 
 **Unit 627 done** (1b9a54f; build-patched applied 708 failed 2; gate627
 exit 0; A/B and census clean).
+
+## Unit 628 (2026-12-14, 3541186): boxes -- a button's ::before / ::after; an inline-block's text pseudo-element goes inside it
+
+**Why.** Unit 627 made masks draw, but wordpress.org's menu chevrons
+still did not appear. They are the masked `::after` of `<button>`s, and
+`mk627b.html` showed a button with that `::after` 83 wide where Chromium
+is 103. The same pseudo-element on a span drew.
+
+**Two faults:**
+
+- **Buttons got no pseudo-elements.** Box construction skipped them for
+  every `IS_REPLACED` box, and a `<button>` is one (a form gadget),
+  though it renders its contents and browsers generate its `::before` /
+  `::after`. Now a gadget that converts its children (a `<button>`) gets
+  them, at the `::before` dispatch, its inline re-dispatch, and the
+  `::after`. An `<input>` converts none and still gets none, as in
+  browsers.
+- **An inline-block lost its text pseudo-elements.** With buttons
+  allowed, their text pseudo-elements still did not show, and neither
+  did a plain `display: inline-block` span's (`ib628.html`: Chromium
+  22 / 44 / 42, the sim 22 / 22 / 22). For an inline-level parent,
+  generated text is attached flat in the line around the parent. That is
+  right for an inline, but an inline-block is a block container: its
+  text was never drawn, and the parent kept its width. Throwaway
+  `DBG628` logs showed the content walk reaching the attach site. My
+  first fix, attaching into the parent's own inline container, still
+  drew nothing. An inline pseudo-element of an inline-block now gets a
+  box of its own inside the parent, through the branch that
+  already draws inline-block pseudo-elements correctly (GAP-001).
+
+**Change** (`628-netsurf-button-inline-block-pseudo.patch`,
+box_construct.c).
+
+**Gate page** `HTML-button-pseudo` has 12 checks. Widths are compared
+within the engine (a button against an inline-block span with the same
+pseudo-element, or against a control button), so font metrics do not
+matter.
+
+- A plain inline span measures 1 px wider than an inline-block here, so
+  the first draft's button-to-span comparisons were changed to compare
+  against inline-block spans.
+- The checks cover text `::after` and `::before`, the chevron's empty
+  inline-block `::after` (+12 px), `<input>` submit and button (no
+  pseudo-elements), an inline-flex button, a block `::after` (+10 px
+  height), `textContent`, an inline-block span, and a button with an
+  element child.
+
+Chromium 12/12, 627 6/12, 628 12/12.
+
+**On wordpress.org: a visible cost, tracked under the font open item.** The two submenu
+buttons now carry their chevrons (+21 px each, as in Chromium), and the
+main nav no longer fits. Our fallback font sets each item 2-3 px wider
+than Chromium's (Showcase 91 against 89, Resources 115 against 112), so
+the items total about 647 px against a 638 px list (Chromium: 646). The
+row wraps, and the site's overflow script moves About and Merch into a
+"..." menu. Before 628 the missing chevrons hid the font difference. The
+scorecard sees wpblog unchanged (0.561 -> 0.563, `--only`). The owner
+decided to land 628 regardless: the residual is tracked under the
+existing wpblog icon-font / font-metrics open item, not as a 628 defect.
+
+**Gate:** gate628 exit 0 (full suite green; BTP628 12/12; the
+pseudo-element pages pass).
