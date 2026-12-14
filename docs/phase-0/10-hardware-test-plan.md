@@ -28859,3 +28859,58 @@ loads:
 | wpblog | 136.1 | 119.5 |
 
 **Unit 625 done** (47ea72f; gate625 exit 0; A/B and census clean).
+
+## Unit 626 (2026-12-14, 6b65d94): layout -- an inline SVG's width / height attributes are its intrinsic size; a block-level SVG is replaced
+
+**Why.** It is from the doc-10 open list: wpblog's missing "logo" (582).
+Chromium draws the WordPress mark at the left of the header. The sim
+drew nothing there: the logo's `<svg width="28" height="28"
+viewBox="0 0 28 28">`, styled `.global-header__wporg-logo-mark svg {
+height: 100%; width: auto }` inside an `inline-flex` link, had a box
+0 wide and 30 tall (`wp626.js`; Chromium 30 x 30).
+
+**Cause.** `vb_inline_svg_resolve_size` sizes an inline `<svg>` whose CSS
+leaves both dimensions auto from its viewBox at the room it is handed.
+It never consulted the root's `width` / `height` attributes, which are
+its intrinsic size (CSS 2.1 10.3.2). Handed no room (the min/max pass)
+it came out 0 wide, so the flex item, and the logo, vanished; handed
+the line it filled it (`lg626.html`: a 40 x 20 svg drew 960 x 480).
+
+The gate page then showed a second fault: a block-level svg
+(`display: block`) with an auto dimension never reached the resolver.
+`layout_block_find_dimensions` handles replaced elements with objects
+only, so it was left to `layout_solve_width`, filled the line and was 0
+tall (960 x 0; with no attributes, Chromium gives 300 x 150).
+
+**Change** (`626-netsurf-svg-intrinsic-attrs.patch`):
+
+- **vb_inline_svg.c:** `vb_inline_svg_intrinsic()` reads the
+  attributes: px, as a bare number or ending in `px`; one of them and
+  the viewBox ratio give the other. The resolver uses it when CSS leaves
+  both dimensions auto.
+- **layout.c `layout_block_find_dimensions`:** a block-level `<svg>`
+  with an auto dimension is sized as replaced (10.3.4) through the
+  resolver (attributes, else the viewBox at the available width, else
+  300 x 150), with min / max applied.
+
+On live wpblog the logo now shows. Unit 620 / 621 laid out the nav and
+625 removed the red line; what remains on that page is the icon-font
+glyphs and the dropdown chevrons.
+
+**Gate page** `CSS-svg-intrinsic-attrs` has 12 checks (Chromium's
+values):
+
+- the logo pattern;
+- auto / auto from the attributes; a width attribute or a height
+  attribute with the viewBox; `px`-suffixed attributes;
+- guards: viewBox only, no attributes, a CSS px width, a flex row.
+
+Chromium 12/12, 625 3/12, 626 12/12.
+
+**One residual, checked within 2 px:** the logo pattern is 28 x 30 here,
+30 x 30 in Chromium. Chromium transfers the 30 px percentage height
+through the ratio to the width; our flex base is the 28 px intrinsic
+width.
+
+**Gate:** gate626 exit 0 (full suite green; SIA626 12/12; the SVG pages
+pass).
