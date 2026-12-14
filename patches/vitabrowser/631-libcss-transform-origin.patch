@@ -1,0 +1,567 @@
+# libcss: transform-origin as -macsurf-torigin (unit 631, with 631-netsurf)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 630)
+#
+# transform-origin was not implemented: every transform pivoted on the
+# centre of the box, so the common hover underline (`::after` at
+# scaleX(0..1) with transform-origin: left) grew from the middle, and a
+# rotation about a corner turned in place. css_rewrite.c (631-netsurf)
+# renames `transform-origin:` in place to `-macsurf-torigin:` (16 bytes).
+#
+#  - CSS_PROP_MACSURF_TORIGIN (0x0b3, after 615's -macsurf-arows;
+#    LAST_PROP), "-macsurf-torigin": p_macsurf_torigin.c parses one to
+#    three values -- lengths, percentages, left | center | right | top |
+#    bottom, two keywords in either order, a z length checked and
+#    dropped. Keywords become percentages; lengths keep px or em (rem as
+#    em, absolute units to px); other units reject the declaration.
+#    Emitted as SET (0x0080) and one packed word (computed.h: per axis a
+#    kind, enum css_macsurf_torigin_kind_e, and a signed value in
+#    quarters).
+#  - s_macsurf_torigin.c: the word is the computed value
+#    (i.macsurf_torigin, appended to the scalar tail; 0 = the initial
+#    50% 50%), read by css_computed_macsurf_torigin(). Not inherited; an
+#    explicit `inherit` gives the initial value (the word has no status).
+#  - registered in propstrings, the parse and unit-mask tables,
+#    important.c (one word after a SET), dispatch and both Makefiles.
+#
+# `left` / `right` are compared with the strings LEFT / RIGHT: LIBCSS_LEFT
+# / LIBCSS_RIGHT are text-align's `-libcss-left` / `-libcss-right` (the
+# first build used them and every value starting with left / right was
+# rejected; p_macsurf_object_position.c has the same mistake, left open).
+#
+# Gate page tf631 (30 pixel checks, Chromium's extents): 630 4/30,
+# 631 30/30.
+#
+--- a/include/libcss/properties.h
++++ b/include/libcss/properties.h
+@@ -194,9 +194,18 @@
+ 	CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS     = 0x0b0,
+ 	CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS      = 0x0b1,
+ 	CSS_PROP_MACSURF_AROWS                  = 0x0b2, /* VitaBrowser 615 */
++	CSS_PROP_MACSURF_TORIGIN                = 0x0b3, /* VitaBrowser 631 */
+ 	CSS_N_PROPERTIES
+ };
+ 
++/* VitaBrowser unit 631: the unit of each transform-origin axis in the
++ * packed value css_computed_macsurf_torigin() returns (computed.h) */
++enum css_macsurf_torigin_kind_e {
++	CSS_MACSURF_TORIGIN_PCT = 0,
++	CSS_MACSURF_TORIGIN_PX  = 1,
++	CSS_MACSURF_TORIGIN_EM  = 2
++};
++
+ enum css_border_radius_e {
+ 	CSS_BORDER_RADIUS_INHERIT		= 0x0,
+ 	CSS_BORDER_RADIUS_SET			= 0x1
+--- a/include/libcss/computed.h
++++ b/include/libcss/computed.h
+@@ -359,6 +359,17 @@
+ const int32_t *css_computed_macsurf_auto_row_tracks(
+ 		const css_computed_style *style);
+ 
++/* VitaBrowser unit 631: transform-origin (rewritten to -macsurf-torigin
++ * by css_rewrite.c), packed; 0 = the initial `50% 50%`.
++ *   bit  31      set
++ *   bits 30..29  x kind: CSS_MACSURF_TORIGIN_PCT / _PX / _EM
++ *   bits 28..16  x value, signed, in quarters (25% = 100, 10px = 40)
++ *   bits 14..13  y kind
++ *   bits 12..0   y value, signed, in quarters
++ * Kinds: enum css_macsurf_torigin_kind_e (properties.h). A z length is
++ * parsed and dropped (nothing paints in 3D). */
++int32_t css_computed_macsurf_torigin(const css_computed_style *style);
++
+ /* fixes344b: returns a pointer to a 2-element css_color array carrying
+  * full ARGB for the gradient's two stops, or NULL when both stops are
+  * fully opaque (the painter falls back to the existing RGB565+R4G6B4
+--- a/src/parse/propstrings.h
++++ b/src/parse/propstrings.h
+@@ -121,8 +121,9 @@
+ 	BORDER_BOTTOM_RIGHT_RADIUS,
+ 	BORDER_BOTTOM_LEFT_RADIUS,
+ 	MACSURF_AROWS,		/* VitaBrowser 615 */
++	MACSURF_TORIGIN,	/* VitaBrowser 631 */
+ 
+-	LAST_PROP = MACSURF_AROWS,
++	LAST_PROP = MACSURF_TORIGIN,
+ 	/* Other keywords */
+ 	INHERIT, UNSET, IMPORTANT, NONE, BOTH, FIXED, SCROLL, TRANSPARENT,
+ 	NO_REPEAT, REPEAT_X, REPEAT_Y, REPEAT, HIDDEN, DOTTED, DASHED,
+--- a/src/parse/propstrings.c
++++ b/src/parse/propstrings.c
+@@ -289,6 +289,7 @@
+ 	SMAP("border-bottom-right-radius"),
+ 	SMAP("border-bottom-left-radius"),
+ 	SMAP("-macsurf-arows"),	/* VitaBrowser 615 */
++	SMAP("-macsurf-torigin"),	/* VitaBrowser 631 */
+ 	SMAP("inherit"),
+ 	SMAP("unset"),
+ 	SMAP("important"),
+--- a/src/parse/properties/properties.h
++++ b/src/parse/properties/properties.h
+@@ -183,6 +183,9 @@
+ css_error css__parse_macsurf_arows(css_language *c,
+                 const parserutils_vector *vector, int32_t *ctx,
+                 css_style *result);
++css_error css__parse_macsurf_torigin(css_language *c,
++                const parserutils_vector *vector, int32_t *ctx,
++                css_style *result);
+ css_error css__parse_macsurf_grid_col_span(css_language *c,
+                 const parserutils_vector *vector, int32_t *ctx,
+                 css_style *result);
+--- a/src/parse/properties/properties.c
++++ b/src/parse/properties/properties.c
+@@ -219,7 +219,8 @@
+ 	css__parse_border_top_right_radius,
+ 	css__parse_border_bottom_right_radius,
+ 	css__parse_border_bottom_left_radius,
+-	css__parse_macsurf_arows	/* VitaBrowser 615 */
++	css__parse_macsurf_arows,	/* VitaBrowser 615 */
++	css__parse_macsurf_torigin	/* VitaBrowser 631 */
+ };
+ 
+ /** Mapping from property bytecode index to bytecode unit class mask. */
+@@ -399,6 +400,7 @@
+ 	[CSS_PROP_BORDER_BOTTOM_RIGHT_RADIUS] = UNIT_LENGTH | UNIT_PCT,
+ 	[CSS_PROP_BORDER_BOTTOM_LEFT_RADIUS]  = UNIT_LENGTH | UNIT_PCT,
+ 	[CSS_PROP_MACSURF_AROWS]              = 0,
++	[CSS_PROP_MACSURF_TORIGIN]            = 0,
+ };
+ 
+ /*
+--- a/src/parse/properties/Makefile
++++ b/src/parse/properties/Makefile
+@@ -106,6 +106,7 @@
+ p_macsurf_grid_flow.c \
+ p_macsurf_grid_rows.c \
+ p_macsurf_arows.c \
++p_macsurf_torigin.c \
+ p_macsurf_hstripe_bg.c \
+ p_macsurf_object_position.c \
+ p_macsurf_text_shadow.c \
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -512,6 +512,7 @@
+ 			case CSS_PROP_MACSURF_ANIMATION_ROTATE:
+ 			case CSS_PROP_MACSURF_GRID_FLOW:
+ 			case CSS_PROP_MACSURF_OBJECT_POSITION:
++			case CSS_PROP_MACSURF_TORIGIN:	/* VitaBrowser 631 */
+ 				if (value == 0x0080)
+ 					offset++; /* one packed word */
+ 				break;
+--- a/src/select/properties/properties.h
++++ b/src/select/properties/properties.h
+@@ -74,6 +74,7 @@
+ PROPERTY_FUNCS(overflow_wrap);
+ PROPERTY_FUNCS(macsurf_grid_rows);
+ PROPERTY_FUNCS(macsurf_arows);	/* VitaBrowser 615 */
++PROPERTY_FUNCS(macsurf_torigin);	/* VitaBrowser 631 */
+ PROPERTY_FUNCS(macsurf_grid_col_span);
+ PROPERTY_FUNCS(aspect_ratio);
+ PROPERTY_FUNCS(background_size);
+--- a/src/select/properties/Makefile
++++ b/src/select/properties/Makefile
+@@ -165,6 +165,7 @@
+ s_macsurf_grid_flow.c \
+ s_macsurf_grid_rows.c \
+ s_macsurf_arows.c \
++s_macsurf_torigin.c \
+ s_macsurf_hstripe_bg.c \
+ s_macsurf_object_position.c \
+ s_macsurf_text_shadow.c \
+--- a/src/select/dispatch.c
++++ b/src/select/dispatch.c
+@@ -749,5 +749,9 @@
+ 	{
+ 	        PROPERTY_FUNCS(macsurf_arows),	/* VitaBrowser 615 */
+ 	        0,
++	},
++	{
++	        PROPERTY_FUNCS(macsurf_torigin),	/* VitaBrowser 631 */
++	        0,
+ 	}
+ 	};
+--- a/src/select/autogenerated_computed.h
++++ b/src/select/autogenerated_computed.h
+@@ -497,6 +497,10 @@
+ 	int32_t corner_radius_hu[4];
+ 	css_fixed corner_radius_v[4];
+ 	int32_t corner_radius_vu[4];
++	/* VitaBrowser unit 631: transform-origin, packed (computed.h,
++	 * css_computed_macsurf_torigin); 0 = 50% 50%. Appended, self-
++	 * aligning, written whole by every path (arena memcmp). */
++	int32_t macsurf_torigin;
+ };
+ 
+ struct css_computed_style {
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -692,6 +692,12 @@
+ 	return style->macsurf_auto_row_tracks;
+ }
+ 
++/* VitaBrowser unit 631 */
++int32_t css_computed_macsurf_torigin(const css_computed_style *style)
++{
++	return style->i.macsurf_torigin;
++}
++
+ /* fixes344b: accessor for the full-ARGB gradient stops. Returns NULL
+  * when the gradient is unset or both stops are fully opaque; in that
+  * case the painter takes the fast RGB565-only path. When non-NULL,
+--- /dev/null
++++ b/src/parse/properties/p_macsurf_torigin.c
+@@ -0,0 +1,278 @@
++/*
++ * This file is part of LibCSS.
++ * Licensed under the MIT License,
++ *                http://www.opensource.org/licenses/mit-license.php
++ *
++ * VitaBrowser unit 631: parse `-macsurf-torigin`, the name css_rewrite.c
++ * gives the standard `transform-origin` (the same length).
++ *
++ *   [ left | center | right | top | bottom | <length-percentage> ]
++ * | [ left | center | right | <length-percentage> ]
++ *   [ top | center | bottom | <length-percentage> ] <length>?
++ * | [ [ center | left | right ] && [ center | top | bottom ] ] <length>?
++ *
++ * One value: a horizontal keyword or a length sets x (y is centre), a
++ * vertical keyword sets y. Two keywords may come in either order. The z
++ * length is checked and dropped. Keywords become percentages; lengths
++ * keep px or em (rem is taken as em, absolute units become px), and
++ * other units reject the declaration. Emitted as the SET opv (0x0080)
++ * and one packed word, laid out as computed.h documents.
++ *
++ * `left` / `right` are the strings LEFT / RIGHT (the property names):
++ * LIBCSS_LEFT / LIBCSS_RIGHT are text-align's `-libcss-left` /
++ * `-libcss-right`, which no author writes.
++ */
++
++#include <assert.h>
++#include <string.h>
++
++#include "bytecode/bytecode.h"
++#include "bytecode/opcodes.h"
++#include "parse/properties/properties.h"
++#include "parse/properties/utils.h"
++
++enum torigin_axis { TO_NUM, TO_H, TO_V, TO_C };
++
++struct torigin_val {
++	enum torigin_axis axis;
++	int kind;	/* CSS_MACSURF_TORIGIN_* */
++	int32_t q;	/* quarters */
++};
++
++static int32_t torigin_quarters(css_fixed v, int num, int den)
++{
++	int64_t q = ((int64_t)v * 4 * num) / den;
++	/* css_fixed is Q22.10 */
++	q = q >= 0 ? (q + 512) >> 10 : -((-q + 512) >> 10);
++	if (q > 4095) q = 4095;
++	if (q < -4096) q = -4096;
++	return (int32_t)q;
++}
++
++/* One component. CSS_INVALID leaves *ctx where it was. */
++static css_error torigin_component(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		struct torigin_val *out, bool *is_pct)
++{
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	bool match;
++
++	*is_pct = false;
++	if (token == NULL)
++		return CSS_INVALID;
++	if (token->type == CSS_TOKEN_IDENT) {
++		out->kind = CSS_MACSURF_TORIGIN_PCT;
++		if (lwc_string_caseless_isequal(token->idata,
++				c->strings[LEFT], &match) ==
++				lwc_error_ok && match) {
++			out->axis = TO_H; out->q = 0;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[RIGHT], &match) ==
++				lwc_error_ok && match) {
++			out->axis = TO_H; out->q = 400;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[TOP], &match) ==
++				lwc_error_ok && match) {
++			out->axis = TO_V; out->q = 0;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[BOTTOM], &match) ==
++				lwc_error_ok && match) {
++			out->axis = TO_V; out->q = 400;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[CENTER], &match) ==
++				lwc_error_ok && match) {
++			out->axis = TO_C; out->q = 200;
++		} else {
++			return CSS_INVALID;
++		}
++		parserutils_vector_iterate(vector, ctx);
++		return CSS_OK;
++	}
++	if (token->type == CSS_TOKEN_PERCENTAGE ||
++			token->type == CSS_TOKEN_DIMENSION ||
++			token->type == CSS_TOKEN_NUMBER) {
++		int32_t orig = *ctx;
++		css_fixed length = 0;
++		uint32_t unit = 0;
++		css_error error;
++
++		error = css__parse_unit_specifier(c, vector, ctx, UNIT_PX,
++				&length, &unit);
++		if (error != CSS_OK) {
++			*ctx = orig;
++			return CSS_INVALID;
++		}
++		if (token->type == CSS_TOKEN_NUMBER && length != 0) {
++			*ctx = orig;
++			return CSS_INVALID;
++		}
++		out->axis = TO_NUM;
++		switch (unit) {
++		case UNIT_PCT:
++			*is_pct = true;
++			out->kind = CSS_MACSURF_TORIGIN_PCT;
++			out->q = torigin_quarters(length, 1, 1);
++			break;
++		case UNIT_PX:
++			out->kind = CSS_MACSURF_TORIGIN_PX;
++			out->q = torigin_quarters(length, 1, 1);
++			break;
++		case UNIT_EM:
++		case UNIT_REM:
++			out->kind = CSS_MACSURF_TORIGIN_EM;
++			out->q = torigin_quarters(length, 1, 1);
++			break;
++		case UNIT_PT:
++			out->kind = CSS_MACSURF_TORIGIN_PX;
++			out->q = torigin_quarters(length, 4, 3);
++			break;
++		case UNIT_IN:
++			out->kind = CSS_MACSURF_TORIGIN_PX;
++			out->q = torigin_quarters(length, 96, 1);
++			break;
++		case UNIT_CM:
++			out->kind = CSS_MACSURF_TORIGIN_PX;
++			out->q = torigin_quarters(length, 9600, 254);
++			break;
++		case UNIT_MM:
++			out->kind = CSS_MACSURF_TORIGIN_PX;
++			out->q = torigin_quarters(length, 9600, 2540);
++			break;
++		default:
++			*ctx = orig;
++			return CSS_INVALID;
++		}
++		return CSS_OK;
++	}
++	return CSS_INVALID;
++}
++
++static bool torigin_more(const parserutils_vector *vector, int32_t ctx)
++{
++	const css_token *t = parserutils_vector_peek(vector, ctx);
++	return t != NULL && (t->type == CSS_TOKEN_IDENT ||
++			t->type == CSS_TOKEN_PERCENTAGE ||
++			t->type == CSS_TOKEN_DIMENSION ||
++			t->type == CSS_TOKEN_NUMBER);
++}
++
++static uint32_t torigin_axis_bits(const struct torigin_val *v)
++{
++	return ((uint32_t)(v->kind & 0x3) << 13) |
++		((uint32_t)v->q & 0x1fffu);
++}
++
++css_error css__parse_macsurf_torigin(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	int32_t orig_ctx = *ctx;
++	const css_token *token;
++	struct torigin_val v[2], x, y;
++	bool pct;
++	int n = 0;
++	uint32_t packed;
++	css_error error;
++	bool match;
++
++	token = parserutils_vector_peek(vector, *ctx);
++	if (token == NULL)
++		return CSS_INVALID;
++	if (token->type == CSS_TOKEN_IDENT) {
++		if (lwc_string_caseless_isequal(token->idata,
++				c->strings[INHERIT], &match) ==
++				lwc_error_ok && match) {
++			parserutils_vector_iterate(vector, ctx);
++			return css_stylesheet_style_inherit(result,
++					CSS_PROP_MACSURF_TORIGIN);
++		}
++		if (lwc_string_caseless_isequal(token->idata,
++				c->strings[INITIAL], &match) ==
++				lwc_error_ok && match) {
++			parserutils_vector_iterate(vector, ctx);
++			return css_stylesheet_style_initial(result,
++					CSS_PROP_MACSURF_TORIGIN);
++		}
++		if (lwc_string_caseless_isequal(token->idata,
++				c->strings[REVERT], &match) ==
++				lwc_error_ok && match) {
++			parserutils_vector_iterate(vector, ctx);
++			return css_stylesheet_style_revert(result,
++					CSS_PROP_MACSURF_TORIGIN);
++		}
++		if (lwc_string_caseless_isequal(token->idata,
++				c->strings[UNSET], &match) ==
++				lwc_error_ok && match) {
++			parserutils_vector_iterate(vector, ctx);
++			return css_stylesheet_style_unset(result,
++					CSS_PROP_MACSURF_TORIGIN);
++		}
++	}
++
++	while (n < 2 && torigin_more(vector, *ctx)) {
++		if (torigin_component(c, vector, ctx, &v[n], &pct) !=
++				CSS_OK) {
++			*ctx = orig_ctx;
++			return CSS_INVALID;
++		}
++		n++;
++		consumeWhitespace(vector, ctx);
++	}
++	if (n == 0) {
++		*ctx = orig_ctx;
++		return CSS_INVALID;
++	}
++
++	/* centre for whatever is not given */
++	x.axis = y.axis = TO_C;
++	x.kind = y.kind = CSS_MACSURF_TORIGIN_PCT;
++	x.q = y.q = 200;
++
++	if (n == 1) {
++		if (v[0].axis == TO_V)
++			y = v[0];
++		else
++			x = v[0];
++	} else {
++		if (v[0].axis != TO_NUM && v[1].axis != TO_NUM &&
++				(v[0].axis == TO_V || v[1].axis == TO_H)) {
++			/* two keywords, vertical first: `top left` */
++			x = v[1];
++			y = v[0];
++		} else {
++			x = v[0];
++			y = v[1];
++		}
++		if (x.axis == TO_V || y.axis == TO_H) {
++			*ctx = orig_ctx;
++			return CSS_INVALID;
++		}
++
++		/* the z length: checked, then dropped */
++		if (torigin_more(vector, *ctx)) {
++			struct torigin_val z;
++			if (torigin_component(c, vector, ctx, &z, &pct) !=
++					CSS_OK || z.axis != TO_NUM || pct) {
++				*ctx = orig_ctx;
++				return CSS_INVALID;
++			}
++			consumeWhitespace(vector, ctx);
++		}
++	}
++
++	packed = (1u << 31) | (torigin_axis_bits(&x) << 16) |
++			torigin_axis_bits(&y);
++
++	error = css__stylesheet_style_appendOPV(result,
++			CSS_PROP_MACSURF_TORIGIN, 0, 0x0080);
++	if (error != CSS_OK) {
++		*ctx = orig_ctx;
++		return error;
++	}
++	error = css__stylesheet_style_vappend(result, 1, (css_fixed)packed);
++	if (error != CSS_OK) {
++		*ctx = orig_ctx;
++		return error;
++	}
++	return CSS_OK;
++}
+--- /dev/null
++++ b/src/select/properties/s_macsurf_torigin.c
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of LibCSS
++ * Licensed under the MIT License,
++ *                http://www.opensource.org/licenses/mit-license.php
++ *
++ * VitaBrowser unit 631: transform-origin (-macsurf-torigin). One packed
++ * word in the computed style (computed.h); 0 is the initial 50% 50%.
++ * Not inherited. The word has no status of its own, so an explicit
++ * `inherit` gives the initial value (inheriting transform-origin is
++ * vanishingly rare; the property is not inherited by default).
++ */
++
++#include "bytecode/bytecode.h"
++#include "bytecode/opcodes.h"
++#include "select/propset.h"
++#include "select/propget.h"
++#include "utils/utils.h"
++
++#include "select/properties/properties.h"
++#include "select/properties/helpers.h"
++
++css_error css__cascade_macsurf_torigin(uint32_t opv, css_style *style,
++		css_select_state *state)
++{
++	int32_t packed = 0;
++
++	if (hasFlagValue(opv) == false && getValue(opv) == 0x0080) {
++		packed = *((css_fixed *) style->bytecode);
++		advance_bytecode(style, sizeof(css_fixed));
++	}
++
++	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
++			getFlagValue(opv)))
++		state->computed->i.macsurf_torigin = packed;
++
++	return CSS_OK;
++}
++
++css_error css__set_macsurf_torigin_from_hint(const css_hint *hint,
++		css_computed_style *style)
++{
++	(void)hint;
++	style->i.macsurf_torigin = 0;
++	return CSS_OK;
++}
++
++css_error css__initial_macsurf_torigin(css_select_state *state)
++{
++	state->computed->i.macsurf_torigin = 0;
++	return CSS_OK;
++}
++
++css_error css__copy_macsurf_torigin(const css_computed_style *from,
++		css_computed_style *to)
++{
++	if (from != to)
++		to->i.macsurf_torigin = from->i.macsurf_torigin;
++	return CSS_OK;
++}
++
++css_error css__compose_macsurf_torigin(const css_computed_style *parent,
++		const css_computed_style *child,
++		css_computed_style *result)
++{
++	(void)parent;
++	return css__copy_macsurf_torigin(child, result);
++}
++
++uint32_t destroy_macsurf_torigin(void *bytecode)
++{
++	(void)bytecode;
++	return 0;
++}

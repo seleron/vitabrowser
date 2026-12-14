@@ -662,6 +662,7 @@ CSS-svg-intrinsic-attrs file:///app0:/testpages/CSS-svg-intrinsic-attrs.html
 CSS-mask-image-tint file:///app0:/testpages/CSS-mask-image-tint.html
 HTML-button-pseudo file:///app0:/testpages/HTML-button-pseudo.html
 CSS-minmax-height-pct file:///app0:/testpages/CSS-minmax-height-pct.html
+tf631 file:///app0:/testpages/tf631.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2799,6 +2800,19 @@ mmh629r=$(printf '%s\n' "$mmh629seg" | sed -n 's/.*\[js\] \(MMH629: [0-9]*\/[0-9
 echo "  CSS-minmax-height-pct: ${mmh629r:-no result} (MMH629: 17/17 passed)"
 [ -n "$mmh629seg" ] && printf '%s\n' "$mmh629seg" | grep -o '\[js\] MMH629 FAIL.*' | sed 's/^/  /'
 [ "$mmh629r" = "MMH629: 17/17 passed" ] || fail "percentage min / max-height, empty-block min-height"
+# Unit 631: transform-origin. Two points per row of tf631 (R = red paints,
+# w = white): one inside Chromium's transformed extent, one inside the
+# old centre-pivot extent -- default, 0% 0%, 100% 100%, left, right
+# center, top left, bottom right, 20px 0, 2em 0, center, inline style,
+# -webkit-, 3 values, the ::after underline, rotate(90deg) about 0 0.
+# 630 matched 4/30 (the two centre rows).
+tf631s=$(ls "$OUT"/snaps/N-*-tf631.png 2>/dev/null | head -1)
+tf631v=
+if [ -n "$tf631s" ]; then
+	tf631v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$tf631s" 40,50 90,50 30,90 85,90 55,130 110,130 30,170 85,170 55,210 110,210 30,245 85,255 110,335 55,315 35,370 88,370 35,410 88,410 40,450 90,450 555,50 610,50 530,90 585,90 555,130 610,130 530,182 590,182 710,350 770,310 | awk '{printf "%s ", ($4 == 0 ? "R" : ($4 == 255 ? "w" : "?"))}')
+fi
+echo "  tf631: [${tf631v}] ([w R R w w R R w w R R w R w R w R w w R w R R w w R R w R w ])"
+[ "$tf631v" = "w R R w w R R w w R R w R w R w R w w R w R R w w R R w R w " ] || fail "transform-origin"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

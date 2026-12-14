@@ -1,0 +1,724 @@
+# netsurf: transform-origin -- transformed fills pivot on the origin of the border box (unit 631, with 631-libcss)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 630)
+#
+#  - css_rewrite.c: `transform-origin:` -> `-macsurf-torigin:` (the same
+#    length, in place) in both rewrite chains, beside object-position.
+#    -webkit-transform-origin reaches it through the unprefix pass.
+#  - plot_style.h: transform_origin_set / transform_ox / transform_oy, the
+#    pivot of a transformed fill in device px (every positional
+#    plot_style_t initialiser extended: plot_style.c, page-info.c, form.c,
+#    redraw.c, redraw_border.c). frontends/vita/plot_geom.c
+#    fill_transformed scales and rotates about it when set, else about
+#    the centre of the rect, as before.
+#  - box_ink.h: box_transform_origin() resolves the packed origin on a
+#    border box (percentages of it, px and em times the scale).
+#    box_ink_outset() takes a scale and moves the transformed quad by
+#    d - M d (d the origin's offset from the centre, M rotate * scale),
+#    so the ink clip covers a quad that pivots off-centre.
+#  - redraw.c html_redraw_background: a box's own transformed background
+#    pivots on its transform-origin point of the border box -- also when
+#    it is the default centre, since the rect filled may be cut by a
+#    clip or background-clip and its centre is not the box's. A
+#    propagated background (root / body) keeps the old centre.
+#
+# Not covered: transforms of non-replaced inline boxes (Chromium applies
+# none; the inline path is unchanged), text (the Vita plotter draws text
+# untransformed), fixes77's animation invalidate rect (still centred).
+#
+# Gate page tf631 (30 pixel checks, Chromium's extents): 630 4/30,
+# 631 30/30.
+#
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -3422,6 +3422,52 @@
+ }
+ 
+ 
++/* VitaBrowser unit 631: `transform-origin:` -> `-macsurf-torigin:` (the
++ * same length, so in place) for libcss's p_macsurf_torigin.c. Only the
++ * exact property name followed by optional whitespace and `:` matches
++ * (macsurf__match_prop_name), so -webkit-transform-origin is left to the
++ * unprefix pass. NULL when nothing changed. */
++static char *
++macsurf__rewrite_transform_origin(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	static const char *const keys[] = { "transform-origin", NULL };
++	static const char NEEDLE[] = "transform-origin";
++	static const char REPLACE[] = "-macsurf-torigin";
++	const size_t len = sizeof(NEEDLE) - 1;
++	char *out = NULL;
++	size_t i;
++
++	if (!macsurf__has_any_ci(data, in_size, keys))
++		return NULL;
++	for (i = 0; i + len <= in_size; i++) {
++		size_t j;
++		if ((data[i] | 0x20) != 't' ||
++				!macsurf__match_prop_name(data, in_size, i,
++					NEEDLE, len))
++			continue;
++		j = i + len;
++		while (j < in_size && (data[j] == ' ' || data[j] == '\t' ||
++				data[j] == '\n' || data[j] == '\r'))
++			j++;
++		if (j >= in_size || data[j] != ':')
++			continue;
++		if (out == NULL) {
++			out = (char *)malloc(in_size + 1);
++			if (out == NULL)
++				return NULL;
++			memcpy(out, data, in_size);
++			out[in_size] = '\0';
++		}
++		memcpy(out + i, REPLACE, len);
++		i += len - 1;
++	}
++	if (out != NULL && out_size_p != NULL)
++		*out_size_p = in_size;
++	return out;
++}
++
++
+ /* fixes266 - rewrite `background-image: linear-gradient(...)` to
+  * `-macsurf-gradient: linear-gradient(...)` so author CSS that uses the
+  * standard CSS3 syntax reaches the existing -macsurf-gradient paint path
+@@ -7875,6 +7921,16 @@
+ 		src_size = cur_size;
+ 	}
+ 
++	/* unit 631 */
++	next = macsurf__rewrite_transform_origin(src, src_size, &next_size);
++	if (next != NULL) {
++		if (cur != NULL) free(cur);
++		cur = next;
++		cur_size = next_size;
++		src = (const char *)cur;
++		src_size = cur_size;
++	}
++
+ 	/* patch 352: multiple backgrounds -> the top layer (same size) */
+ 	next = macsurf__strip_background_layers(src, src_size);
+ 	if (next != NULL) {
+@@ -9480,6 +9536,14 @@
+ 		macsurf__rw_take(&t, p, object_position_size);
+ 	}
+ 
++	/* unit 631: transform-origin -> -macsurf-torigin */
++	{
++		size_t torigin_size = 0;
++		char *p = macsurf__rewrite_transform_origin(t.d, t.n,
++				&torigin_size);
++		macsurf__rw_take(&t, p, torigin_size);
++	}
++
+ 	/* fixes185 - seventh pass: modern-CSS compatibility. Rewrites
+ 	 * `:focus-visible` / `:focus-within` to `:focus`, drops unsupported
+ 	 * declarations (line-clamp, image-rendering, font-variant-numeric,
+--- a/include/netsurf/plot_style.h
++++ b/include/netsurf/plot_style.h
+@@ -125,6 +125,12 @@
+         int radial_sy;
+         int radial_px;
+         int radial_py;
++        /* VitaBrowser unit 631: transform-origin. When set, a transformed
++         * fill scales and rotates about (transform_ox, transform_oy), in
++         * device px; when not, about the centre of the rect it fills. */
++        bool transform_origin_set;
++        int transform_ox;
++        int transform_oy;
+ } plot_style_t;
+ 
+ /**
+--- a/desktop/plot_style.c
++++ b/desktop/plot_style.c
+@@ -41,7 +41,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_fill_white = &plot_style_fill_white_static;
+ 
+@@ -61,7 +64,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_fill_black = &plot_style_fill_black_static;
+ 
+@@ -81,7 +87,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_fill_red = &plot_style_fill_red_static;
+ 
+@@ -103,7 +112,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t const * const plot_style_content_edge =
+                 &plot_style_content_edge_static;
+@@ -125,7 +137,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t const * const plot_style_padding_edge =
+                 &plot_style_padding_edge_static;
+@@ -147,7 +162,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t const * const plot_style_margin_edge =
+                 &plot_style_margin_edge_static;
+@@ -171,7 +189,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t const * const plot_style_broken_object =
+                 &plot_style_broken_object_static;
+@@ -216,7 +237,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_caret = &plot_style_caret_static;
+ 
+@@ -241,7 +265,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_fill_wbasec = &plot_style_fill_wbasec_static;
+ 
+@@ -262,7 +289,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_fill_darkwbasec = &plot_style_fill_darkwbasec_static;
+ 
+@@ -283,7 +313,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_fill_lightwbasec = &plot_style_fill_lightwbasec_static;
+ 
+@@ -305,7 +338,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_fill_wblobc = &plot_style_fill_wblobc_static;
+ 
+@@ -327,7 +363,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_stroke_wblobc = &plot_style_stroke_wblobc_static;
+ 
+@@ -349,7 +388,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_stroke_darkwbasec = &plot_style_stroke_darkwbasec_static;
+ 
+@@ -371,7 +413,10 @@
+         0,   /* radial_sx */
+         0,   /* radial_sy */
+         0,   /* radial_px */
+-        0   /* radial_py */
++        0,  /* radial_py */
++        0,  /* transform_origin_set (631) */
++        0,  /* transform_ox */
++        0   /* transform_oy */
+ };
+ plot_style_t *plot_style_stroke_lightwbasec = &plot_style_stroke_lightwbasec_static;
+ 
+--- a/desktop/page-info.c
++++ b/desktop/page-info.c
+@@ -115,7 +115,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ 
+ /**
+@@ -134,7 +137,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ 
+ /**
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -94,7 +94,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ 
+ /* plot_font_style_t order: families, family, size, weight, flags,
+--- a/content/handlers/html/redraw_border.c
++++ b/content/handlers/html/redraw_border.c
+@@ -54,7 +54,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ static plot_style_t plot_style_fillbdr = {
+ 	PLOT_OP_TYPE_NONE, 0, 0, PLOT_OP_TYPE_SOLID, 0,
+@@ -71,7 +74,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ static plot_style_t plot_style_fillbdr_dark = {
+ 	PLOT_OP_TYPE_NONE, 0, 0, PLOT_OP_TYPE_SOLID, 0,
+@@ -88,7 +94,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ static plot_style_t plot_style_fillbdr_light = {
+ 	PLOT_OP_TYPE_NONE, 0, 0, PLOT_OP_TYPE_SOLID, 0,
+@@ -105,7 +114,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ static plot_style_t plot_style_fillbdr_ddark = {
+ 	PLOT_OP_TYPE_NONE, 0, 0, PLOT_OP_TYPE_SOLID, 0,
+@@ -122,7 +134,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ static plot_style_t plot_style_fillbdr_dlight = {
+ 	PLOT_OP_TYPE_NONE, 0, 0, PLOT_OP_TYPE_SOLID, 0,
+@@ -139,7 +154,10 @@
+ 	0,   /* radial_sx */
+ 	0,   /* radial_sy */
+ 	0,   /* radial_px */
+-	0   /* radial_py */
++	0,  /* radial_py */
++	0,  /* transform_origin_set (631) */
++	0,  /* transform_ox */
++	0   /* transform_oy */
+ };
+ 
+ 
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -2043,7 +2043,10 @@
+ 	        0,   /* radial_sx */
+ 	        0,   /* radial_sy */
+ 	        0,   /* radial_px */
+-	        0   /* radial_py */
++	        0,  /* radial_py */
++	        0,  /* transform_origin_set (631) */
++	        0,  /* transform_ox */
++	        0   /* transform_oy */
+ 	};
+ 	nserror res;
+ 	css_fixed br_len = 0;
+@@ -2160,6 +2163,36 @@
+ 	                        pstyle_fill_bg.transform_b =
+ 	                                (int)css_computed_macsurf_transform_b(
+ 	                                        background->style);
++	                        /* VitaBrowser unit 631: pivot on the
++	                         * transform-origin point of the border box
++	                         * (default its centre), not on the centre of
++	                         * the rect filled, which a clip or
++	                         * background-clip may have cut. Only for the
++	                         * box's own background: a propagated one
++	                         * (root / body) keeps the old centre. */
++	                        if (background == box) {
++	                                float ox, oy;
++	                                int bl = box->border[LEFT].width;
++	                                int bt = box->border[TOP].width;
++	                                int bw = bl + box->padding[LEFT] +
++	                                        box->width +
++	                                        box->padding[RIGHT] +
++	                                        box->border[RIGHT].width;
++	                                int bh = bt + box->padding[TOP] +
++	                                        box->height +
++	                                        box->padding[BOTTOM] +
++	                                        box->border[BOTTOM].width;
++	                                box_transform_origin(box->style,
++	                                        (int)(bw * scale),
++	                                        (int)(bh * scale), scale,
++	                                        &ox, &oy);
++	                                pstyle_fill_bg.transform_origin_set =
++	                                        true;
++	                                pstyle_fill_bg.transform_ox = (int)
++	                                        ((float)x - bl * scale + ox);
++	                                pstyle_fill_bg.transform_oy = (int)
++	                                        ((float)y - bt * scale + oy);
++	                        }
+ 	                } else {
+ 	                        pstyle_fill_bg.transform = 0;
+ 	                        pstyle_fill_bg.transform_b = (int)0x01000100;
+@@ -2957,7 +2990,10 @@
+ 	        0,   /* radial_sx */
+ 	        0,   /* radial_sy */
+ 	        0,   /* radial_px */
+-	        0   /* radial_py */
++	        0,  /* radial_py */
++	        0,  /* transform_origin_set (631) */
++	        0,  /* transform_ox */
++	        0   /* transform_oy */
+ 	};
+ 	nserror res;
+ 	css_fixed br_len = 0;
+@@ -3645,7 +3681,10 @@
+ 		0,   /* radial_sx */
+ 		0,   /* radial_sy */
+ 		0,   /* radial_px */
+-		0   /* radial_py */
++		0,  /* radial_py */
++		0,  /* transform_origin_set (631) */
++		0,  /* transform_ox */
++		0   /* transform_oy */
+ 	};
+ 	plot_style_box.stroke_colour = colour;
+ 
+@@ -3710,7 +3749,10 @@
+ 		0,   /* radial_sx */
+ 		0,   /* radial_sy */
+ 		0,   /* radial_px */
+-		0   /* radial_py */
++		0,  /* radial_py */
++		0,  /* transform_origin_set (631) */
++		0,  /* transform_ox */
++		0   /* transform_oy */
+ 	};
+ 	plot_style_box.stroke_colour = colour;
+ 
+@@ -3969,7 +4011,10 @@
+ 		0,   /* radial_sx */
+ 		0,   /* radial_sy */
+ 		0,   /* radial_px */
+-		0   /* radial_py */
++		0,  /* radial_py */
++		0,  /* transform_origin_set (631) */
++		0,  /* transform_ox */
++		0   /* transform_oy */
+ 	};
+ 	struct rect fill_rect;
+ 	css_color background_colour = 0;
+@@ -4288,7 +4333,10 @@
+ 				0,   /* radial_sx */
+ 				0,   /* radial_sy */
+ 				0,   /* radial_px */
+-				0   /* radial_py */
++				0,  /* radial_py */
++				0,  /* transform_origin_set (631) */
++				0,  /* transform_ox */
++				0   /* transform_oy */
+ 			}; /* fixes361g - zero-init ALL fields so plotters.c
+ 			    * doesn't read garbage in box_shadow_2_* etc. */
+ 			struct rect r;
+@@ -4510,7 +4558,10 @@
+ 		0,   /* radial_sx */
+ 		0,   /* radial_sy */
+ 		0,   /* radial_px */
+-		0   /* radial_py */
++		0,  /* radial_py */
++		0,  /* transform_origin_set (631) */
++		0,  /* transform_ox */
++		0   /* transform_oy */
+ 	}; /* fixes361g - zero-init all fields to keep box_shadow_2_*
+ 	    * (plot_style.h extension) from leaking stack garbage into
+ 	    * the plotter's second-inset paint path. */
+@@ -5940,7 +5991,7 @@
+ 				int by1 = y + padding_height + border_bottom;
+ 				int ink_l, ink_t, ink_r, ink_b;
+ 				box_ink_outset(bg_box->style, bx1 - bx0,
+-						by1 - by0, &ink_l, &ink_t,
++						by1 - by0, scale, &ink_l, &ink_t,
+ 						&ink_r, &ink_b);
+ 				if (ink_l || ink_t || ink_r || ink_b) {
+ 					struct rect ink;
+@@ -6156,7 +6207,10 @@
+ 				0,   /* radial_sx */
+ 				0,   /* radial_sy */
+ 				0,   /* radial_px */
+-				0   /* radial_py */
++				0,  /* radial_py */
++				0,  /* transform_origin_set (631) */
++				0,  /* transform_ox */
++				0   /* transform_oy */
+ 			};
+ 			struct rect orect;
+ 			uint8_t ocol_status;
+@@ -6734,7 +6788,10 @@
+ 		0,   /* radial_sx */
+ 		0,   /* radial_sy */
+ 		0,   /* radial_px */
+-		0   /* radial_py */
++		0,  /* radial_py */
++		0,  /* transform_origin_set (631) */
++		0,  /* transform_ox */
++		0   /* transform_oy */
+ 	};
+ 	pstyle_fill_bg.fill_colour = data->background_colour;
+ 
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -61,15 +61,69 @@
+ }
+ 
+ /**
++ * VitaBrowser unit 631: a box's transform-origin, from its border box's
++ * top-left, in the units of bw / bh (CSS px times scale).
++ *
++ * \param style  the style (may be NULL: the centre)
++ * \param bw     border-box width, in the units of the result
++ * \param bh     border-box height, in the units of the result
++ * \param scale  device px per CSS px, for px / em origins
++ * \param ox, oy updated to the origin
++ */
++static inline void box_transform_origin(const css_computed_style *style,
++		int bw, int bh, float scale, float *ox, float *oy)
++{
++	uint32_t p = style != NULL ?
++		(uint32_t)css_computed_macsurf_torigin(style) : 0;
++	float em = 16.0f;
++	int axis;
++
++	*ox = (float)bw / 2.0f;
++	*oy = (float)bh / 2.0f;
++	if ((p >> 31) == 0)
++		return;
++	if ((((p >> 29) & 3) == CSS_MACSURF_TORIGIN_EM ||
++			((p >> 13) & 3) == CSS_MACSURF_TORIGIN_EM)) {
++		css_fixed fs = 0;
++		css_unit fu = CSS_UNIT_PX;
++		if (css_computed_font_size(style, &fs, &fu) ==
++				CSS_FONT_SIZE_DIMENSION) {
++			em = FIXTOFLT(fs);
++			if (fu == CSS_UNIT_PT)
++				em = em * 4.0f / 3.0f;
++		}
++	}
++	for (axis = 0; axis < 2; axis++) {
++		uint32_t a = axis == 0 ? (p >> 16) & 0x7fff : p & 0x7fff;
++		int kind = (int)((a >> 13) & 3);
++		int32_t q = (int32_t)(a & 0x1fff);
++		float v, ref = axis == 0 ? (float)bw : (float)bh;
++		if (q & 0x1000)
++			q -= 0x2000;
++		if (kind == CSS_MACSURF_TORIGIN_PX)
++			v = (float)q / 4.0f * scale;
++		else if (kind == CSS_MACSURF_TORIGIN_EM)
++			v = (float)q / 4.0f * em * scale;
++		else
++			v = (float)q / 400.0f * ref;
++		if (axis == 0)
++			*ox = v;
++		else
++			*oy = v;
++	}
++}
++
++/**
+  * Ink outset of a box's background paint beyond its border box.
+  *
+  * \param style  the style the background is painted with (may be NULL)
+  * \param bw     border-box width, in the units of the result
+  * \param bh     border-box height, in the units of the result
++ * \param scale  device px per CSS px (the units of the result)
+  * \param l, t, r, b  updated to the outset past each edge, >= 0
+  */
+ static inline void box_ink_outset(const css_computed_style *style,
+-		int bw, int bh, int *l, int *t, int *r, int *b)
++		int bw, int bh, float scale, int *l, int *t, int *r, int *b)
+ {
+ 	int32_t tfm = 0, tfm_b = 0x01000100, anim_rot = 0, bsh = 0;
+ 	bool animated;
+@@ -120,6 +174,39 @@
+ 			tx = (float)(int8_t)((((uint32_t)tfm) >> 8) & 0xff);
+ 			ty = (float)(int8_t)(((uint32_t)tfm) & 0xff);
+ 		}
++		/* VitaBrowser unit 631: about an origin d from the centre the
++		 * quad's centre moves by d - M d (M = rotate * scale). */
++		{
++			float ox, oy, dx, dy, mdx, mdy;
++			box_transform_origin(style, bw, bh, scale, &ox, &oy);
++			dx = ox - (float)bw / 2.0f;
++			dy = oy - (float)bh / 2.0f;
++			if (dx != 0.0f || dy != 0.0f) {
++				float sdx = dx * (float)sx / 256.0f;
++				float sdy = dy * (float)sy / 256.0f;
++				if (animated) {
++					/* any angle: bound the shift */
++					float m = sqrtf(dx * dx + dy * dy) +
++						sqrtf(sdx * sdx + sdy * sdy);
++					ex += m;
++					ey += m;
++				} else {
++					int32_t q = (int32_t)((((uint32_t)tfm)
++							>> 16) & 0x7fff);
++					float rad, c, s;
++					if (q & 0x4000)
++						q -= 0x8000;
++					rad = (float)(q / 64) * (float)M_PI /
++						180.0f;
++					c = cosf(rad);
++					s = sinf(rad);
++					mdx = sdx * c - sdy * s;
++					mdy = sdx * s + sdy * c;
++					tx += dx - mdx;
++					ty += dy - mdy;
++				}
++			}
++		}
+ 		/* Quad bounds relative to the border box's top-left, less the
+ 		 * box itself; +1 covers the plotter's integer centre and Q15
+ 		 * rounding. */
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -8229,7 +8229,7 @@
+ 			box->type != BOX_BR && box->type != BOX_INLINE_END) {
+ 		int ink_l, ink_t, ink_r, ink_b;
+ 		box_ink_outset(box->style, *desc_x1 - *desc_x0,
+-				*desc_y1 - *desc_y0,
++				*desc_y1 - *desc_y0, 1.0f,
+ 				&ink_l, &ink_t, &ink_r, &ink_b);
+ 		*desc_x0 -= ink_l;
+ 		*desc_y0 -= ink_t;
+--- a/frontends/vita/plot_geom.c
++++ b/frontends/vita/plot_geom.c
+@@ -271,6 +271,12 @@
+ 
+ 	cx = (r.x0 + r.x1) / 2;
+ 	cy = (r.y0 + r.y1) / 2;
++	/* VitaBrowser unit 631: transform-origin -- the pivot redraw.c
++	 * resolved on the border box, not the (possibly clipped) rect */
++	if (style->transform_origin_set) {
++		cx = style->transform_ox;
++		cy = style->transform_oy;
++	}
+ 
+ 	x[0] = r.x0;  y[0] = r.y0;
+ 	x[1] = r.x1;  y[1] = r.y0;
