@@ -28829,3 +28829,33 @@ Two first expectations were adjusted rather than the engine.
   scripts to write back). The check now reads the empty rect instead.
 
 **Gate:** gate625 exit 0 (full suite green; NSB625 12/12).
+
+## Scorecard A/B 624 / 625 (same reference) and census 541 / 625 (2026-12-14)
+
+**Scorecard:** `score/sc625` (arm 625 via `--sim`, fresh Chromium
+reference) and `sc624s` (arm 624, `--reuse-ref sc625`). All-mean 85.6 ->
+85.4.
+
+- **google -6.4 is text only** (1.0 -> 0.864; visual 0.522 -> 0.515):
+  the trending list drifted between the two runs, as in earlier A/Bs.
+- **wpblog +0.1 (visual 0.558 -> 0.560) is 625:** the red noscript line
+  across the bottom of the shot is gone. It is a 4 px line, so the
+  metric barely registers it.
+- bbc +0.6, hackernews +1.3 and stackoverflow +0.6 are drift.
+
+**Census** (`score/c21-625`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.3 / 7.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 625 |
+|---|---|---|
+| guardian | 155.6 | 143.3 |
+| stackoverflow | 160.3 | 120.1 |
+| youtube | 139.6 | 134.8 |
+| claude | 47.6 | 112.0 |
+| github | 48.0 | 90.6 |
+| rte | 107.7 | 88.2 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.5 |
+
+**Unit 625 done** (47ea72f; gate625 exit 0; A/B and census clean).
