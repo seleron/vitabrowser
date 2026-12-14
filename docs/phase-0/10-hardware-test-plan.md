@@ -28998,3 +28998,33 @@ the button is 83 wide where Chromium's is 103.
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 708, failed
 2); gate627 exit 0 (full suite green; the 8 mask points; the SVG pages
 pass).
+
+## Scorecard A/B 626 / 627 (same reference) and census 541 / 627 (2026-12-14)
+
+**Scorecard:** `score/sc627` (arm 627 via `--sim`, fresh Chromium
+reference) and `sc626s` (arm 626, `--reuse-ref sc627`). All-mean 85.2 ->
+85.2.
+
+- **Flat.** rte +0.4 and stackoverflow +0.2 are text drift; hackernews
+  -0.1 is noise; youtube's error count is its usual one.
+- The masked icons 627 recolours are a few pixels each (archwiki, MDN,
+  wpblog, claude), which the visual metric does not resolve. The gate's
+  pixel checks and the `--only` shots in unit 627 are the evidence.
+
+**Census** (`score/c21-627`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.0 / 6.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 627 |
+|---|---|---|
+| guardian | 153.7 | 136.7 |
+| stackoverflow | 152.4 | 118.3 |
+| youtube | 139.3 | 134.8 |
+| claude | 47.6 | 113.8 |
+| github | 48.1 | 90.6 |
+| rte | 107.7 | 88.2 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.0 | 119.5 |
+
+**Unit 627 done** (1b9a54f; build-patched applied 708 failed 2; gate627
+exit 0; A/B and census clean).
