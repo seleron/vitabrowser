@@ -1,0 +1,168 @@
+# netsurf: a CSS mask paints the element's background colour through an SVG mask (unit 627, with 627-libcss)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 626)
+#
+# Rendering. With 627-libcss a masked element keeps its background colour
+# and its mask is a background image whose URL ends `#vb-mask`.
+#
+# redraw.c html_redraw_background: html_redraw_bg_is_mask() reads the
+# mark; a masked box never fills its colour (its colour shows only through
+# the mask), and its image draws with svg_set_tint(true, colour) -- with
+# no colour (transparent), nothing draws.
+#
+# image/svg.c / svg.h: svg_set_tint(); while on, every shape's stroke and
+# fill, and its text, draw in the tint (a monochrome icon mask in the
+# element's colour, as browsers paint it). A bitmap mask still draws in its
+# own colours (as before).
+#
+# Gate page CSS-mask-image-tint: 8 pixel checks = Chromium's (626 drew all
+# five masks black). Open: a <button>'s ::before / ::after are not
+# generated (wordpress.org's chevrons sit on buttons).
+#
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -327,6 +327,17 @@
+  * Redraw a CONTENT_SVG.
+  */
+ 
++/* unit 627 */
++static bool svg_tint_on = false;
++static colour svg_tint_colour = 0;
++
++/* exported interface documented in image/svg.h */
++void svg_set_tint(bool on, unsigned int tint)
++{
++	svg_tint_on = on;
++	svg_tint_colour = (colour)tint;
++}
++
+ static bool
+ svg_redraw_internal(svg_content *svg,
+ 		    int x,
+@@ -377,7 +388,9 @@
+ 				pstyle.stroke_colour = NS_TRANSPARENT;
+ 			} else {
+ 				pstyle.stroke_type = PLOT_OP_TYPE_SOLID;
+-				pstyle.stroke_colour = BGR(diagram->shape[i].stroke);
++				pstyle.stroke_colour = svg_tint_on ?
++					svg_tint_colour :
++					BGR(diagram->shape[i].stroke);
+ 			}
+ 			pstyle.stroke_width = plot_style_int_to_fixed(
+ 					diagram->shape[i].stroke_width);
+@@ -388,7 +401,9 @@
+ 				pstyle.fill_colour = NS_TRANSPARENT;
+ 			} else {
+ 				pstyle.fill_type = PLOT_OP_TYPE_SOLID;
+-				pstyle.fill_colour = BGR(diagram->shape[i].fill);
++				pstyle.fill_colour = svg_tint_on ?
++					svg_tint_colour :
++					BGR(diagram->shape[i].fill);
+ 			}
+ 
+ 			/* draw the path */
+@@ -410,7 +425,8 @@
+ 				transform[5];
+ 
+ 			fstyle.background = 0xffffff;
+-			fstyle.foreground = 0x000000;
++			fstyle.foreground = svg_tint_on ?
++				svg_tint_colour : 0x000000;	/* unit 627 */
+ 			fstyle.size = (8 * PLOT_STYLE_SCALE) * scale;
+ 
+ 			res = ctx->plot->text(ctx,
+--- a/content/handlers/image/svg.h
++++ b/content/handlers/image/svg.h
+@@ -32,4 +32,11 @@
+  * containing block. rw / rh: the viewBox's width / height. */
+ bool svg_content_ratio_only(struct hlcache_handle *h, float *rw, float *rh);
+ 
++/**
++ * VitaBrowser unit 627: while on, every SVG shape and text draws in
++ * `tint` (a CSS mask: the masked element's background colour painted
++ * through the SVG's shapes). Set around one content_redraw.
++ */
++void svg_set_tint(bool on, unsigned int tint);
++
+ #endif
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -82,6 +82,7 @@
+ #include "html/box.h"
+ #include "html/box_inspect.h"
+ #include "html/vb_inline_svg.h"
++#include "image/svg.h"	/* unit 627: svg_set_tint */
+ #include "html/box_manipulate.h"
+ #include "html/font.h"
+ #include "html/form_internal.h"
+@@ -1986,6 +1987,20 @@
+ 	if (*tile_h < 1) *tile_h = 1;
+ }
+ 
++/* VitaBrowser unit 627: is s's background image a CSS mask? libcss marks
++ * mask-image's URL with the fragment `#vb-mask` (css__parse_mask_image). */
++static bool html_redraw_bg_is_mask(const css_computed_style *s)
++{
++	lwc_string *u = NULL;
++	size_t n;
++
++	if (s == NULL || css_computed_background_image(s, &u) !=
++			CSS_BACKGROUND_IMAGE_IMAGE || u == NULL)
++		return false;
++	n = lwc_string_length(u);
++	return n > 8 && memcmp(lwc_string_data(u) + n - 8, "#vb-mask", 8) == 0;
++}
++
+ static bool html_redraw_background(int x, int y, struct box *box, float scale,
+ 		const struct rect *clip, colour *background_colour,
+ 		struct box *background,
+@@ -2008,6 +2023,8 @@
+ 	struct box *parent;
+ 	struct rect r = *clip;
+ 	css_color bgcol;
++	bool bg_mask = false;			/* unit 627 */
++	colour bg_mask_tint = NS_TRANSPARENT;	/* unit 627 */
+ 	/* MacSurf: positional init for CW8 C89.
+ 	 * plot_style_t order: stroke_type, stroke_width, stroke_colour,
+ 	 *                     fill_type, fill_colour. */
+@@ -2598,6 +2615,12 @@
+ 
+ 		/* plot the background colour */
+ 		css_computed_background_color(background->style, &bgcol);
++		/* VitaBrowser unit 627: a masked element's colour shows only
++		 * through its mask (drawn below, tinted), never as a fill */
++		bg_mask = html_redraw_bg_is_mask(background->style);
++		bg_mask_tint = NS_TRANSPARENT;
++		if (bg_mask && nscss_color_is_transparent(bgcol) == false)
++			bg_mask_tint = nscss_color_to_ns(bgcol);
+ 
+ 		/* fixes306 (#41) - background-attachment: fixed for gradients.
+ 		 * Anchor the gradient stops to the viewport (not the box) by
+@@ -2624,7 +2647,7 @@
+ 		}
+ #endif
+ 
+-		if (nscss_color_is_transparent(bgcol) == false) {
++		if (nscss_color_is_transparent(bgcol) == false && !bg_mask) {
+ 			int32_t grad_col_late = 0;
+ 			*background_colour = nscss_color_to_ns(bgcol);
+ 			pstyle_fill_bg.fill_colour = *background_colour;
+@@ -2864,8 +2887,16 @@
+ 
+ 
+ 				/* We just continue if redraw fails */
+-				content_redraw(background->background,
+-						&bg_data, &r, ctx);
++				/* unit 627: a mask paints the element's colour
++				 * through its shapes; with no colour, nothing */
++				if (!bg_mask || bg_mask_tint != NS_TRANSPARENT) {
++					if (bg_mask)
++						svg_set_tint(true, bg_mask_tint);
++					content_redraw(background->background,
++							&bg_data, &r, ctx);
++					if (bg_mask)
++						svg_set_tint(false, 0);
++				}
+ 			}
+ 		}
+ 

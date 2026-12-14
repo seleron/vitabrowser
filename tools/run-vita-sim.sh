@@ -659,6 +659,7 @@ CSS-grid-content-tracks file:///app0:/testpages/CSS-grid-content-tracks.html
 CSS-grid-implicit-columns file:///app0:/testpages/CSS-grid-implicit-columns.html
 HTML-noscript-no-box file:///app0:/testpages/HTML-noscript-no-box.html
 CSS-svg-intrinsic-attrs file:///app0:/testpages/CSS-svg-intrinsic-attrs.html
+CSS-mask-image-tint file:///app0:/testpages/CSS-mask-image-tint.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2766,6 +2767,17 @@ sia626r=$(printf '%s\n' "$sia626seg" | sed -n 's/.*\[js\] \(SIA626: [0-9]*\/[0-9
 echo "  CSS-svg-intrinsic-attrs: ${sia626r:-no result} (SIA626: 12/12 passed)"
 [ -n "$sia626seg" ] && printf '%s\n' "$sia626seg" | grep -o '\[js\] SIA626 FAIL.*' | sed 's/^/  /'
 [ "$sia626r" = "SIA626: 12/12 passed" ] || fail "svg intrinsic size from attributes"
+# Unit 627: a CSS mask paints the element's background colour through an
+# SVG mask (white / blue / no colour / mask-image: none / colour after the
+# mask rule, and the corners outside each). Chromium's RGB at each point;
+# 626 drew every mask black.
+mit627s=$(ls "$OUT"/snaps/N-*-CSS-mask-image-tint.png 2>/dev/null | head -1)
+mit627v=
+if [ -n "$mit627s" ]; then
+	mit627v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$mit627s" 30,60 22,52 70,60 62,52 110,60 150,60 190,60 182,52 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-mask-image-tint: [${mit627v}]"
+[ "$mit627v" = "255,255,255 30,30,30 0,0,255 30,30,30 30,30,30 0,160,0 255,0,0 30,30,30 " ] || fail "mask-image tint"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
