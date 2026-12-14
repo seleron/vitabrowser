@@ -29192,3 +29192,47 @@ this unit and separate from it; the page's block checks hold content.
 
 **Gate:** gate629 exit 0 (full suite green; MMH629 12/12; the flex pages
 pass).
+
+## Scorecard A/B 628 / 629 (same reference) and census 541 / 629 (2026-12-14)
+
+**Scorecard:** `score/sc629` (arm 629 via `--sim`, fresh Chromium
+reference) and `sc628s` (arm 628, `--reuse-ref sc629`). All-mean 85.3 ->
+85.4.
+
+- **guardian +0.6 (visual 0.538 -> 0.553) is 629:** the consent dialog
+  is vertically centred, as in Chromium. The same delta as the `--only`
+  check in unit 629.
+- google +0.4 (visual 0.458 -> 0.468, text 1.0 on both) is the page
+  variant moving between loads; hackernews +0.7, bbc +0.3, stackoverflow
+  +0.2 and rte +0.1 are drift; youtube's error count is its usual one.
+
+**Census** (`score/c21-629`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.0. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 629 |
+|---|---|---|
+| guardian | 175.4 | 150.1 |
+| stackoverflow | 154.1 | 122.7 |
+| youtube | 139.0 | 134.0 |
+| claude | 47.5 | 113.3 |
+| github | 53.4 | 90.4 |
+| rte | 107.6 | 88.0 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.8 |
+
+**Unit 629 done** (43c5e2f; gate629 exit 0; A/B: guardian up; census
+clean). This completes the owner's queue (units 612-629). Open items
+carried forward:
+
+- an empty block ignores min-height (629);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628's chevrons (owner decision: tracked here);
+- an inline abspos child of a flex counts as an item (621);
+- `transform-origin` is ignored (619);
+- an SVG's percentage height is not transferred through its ratio in a
+  flex item (626, 2 px);
+- google's search-box variant.
+
+Hardware hand-off: (9) exact-alpha cost; 611's shadow paint cost; 616's
+stretch re-layout cost.
