@@ -28474,3 +28474,43 @@ static item) still takes a share.
 
 **Gate:** gate621 exit 0 (full suite green; FGI621 12/12; the flex pages
 pass).
+
+## Scorecard A/B 620 / 621 (same reference) and census 541 / 621 (2026-12-14)
+
+**Scorecard:** `score/sc621` (arm 621 via `--sim`, fresh Chromium
+reference) and `sc620s` (arm 620, `--reuse-ref sc621`). All-mean 85.6 ->
+85.8.
+
+- **github +1.1 (visual 0.582 -> 0.609) is 621.** The repo header's
+  Notifications / Fork / Star buttons are a row flex with a gap, inside
+  a shrink-to-fit box. On 620 they wrapped onto two rows (Fork, then
+  Star below it) and pushed the page down. On 621 they are one row, as
+  in Chromium, and everything below rose 36 px; the latest commit
+  message now fits untruncated.
+- **claude +0.4 (visual 0.587 -> 0.598)**: same text, visual up. It is
+  consistent with the gap fix; claude.ai's UI kit uses gapped flex rows
+  widely.
+- **wpblog -0.2 (visual 0.562 -> 0.558)**: the bar's links are now one
+  row inside the bar (the target, nearer Chromium), but the metric reads
+  the rearranged strip as slightly further off. wpblog's icon tofu and
+  missing logo remain.
+- hackernews +1.2 is text drift; stackoverflow +0.3 and bbc +0.1 are
+  noise.
+
+**Census** (`score/c21-621`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 621 |
+|---|---|---|
+| guardian | 165.6 | 145.2 |
+| stackoverflow | 154.2 | 123.1 |
+| youtube | 140.0 | 135.1 |
+| claude | 47.8 | 114.5 |
+| github | 53.5 | 90.5 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.5 |
+
+**Unit 621 done** (9c3a40c; gate621 exit 0; A/B: github up, the rest
+drift; census clean).
