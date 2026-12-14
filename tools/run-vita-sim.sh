@@ -661,6 +661,7 @@ HTML-noscript-no-box file:///app0:/testpages/HTML-noscript-no-box.html
 CSS-svg-intrinsic-attrs file:///app0:/testpages/CSS-svg-intrinsic-attrs.html
 CSS-mask-image-tint file:///app0:/testpages/CSS-mask-image-tint.html
 HTML-button-pseudo file:///app0:/testpages/HTML-button-pseudo.html
+CSS-minmax-height-pct file:///app0:/testpages/CSS-minmax-height-pct.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2787,6 +2788,14 @@ btp628r=$(printf '%s\n' "$btp628seg" | sed -n 's/.*\[js\] \(BTP628: [0-9]*\/[0-9
 echo "  HTML-button-pseudo: ${btp628r:-no result} (BTP628: 12/12 passed)"
 [ -n "$btp628seg" ] && printf '%s\n' "$btp628seg" | grep -o '\[js\] BTP628 FAIL.*' | sed 's/^/  /'
 [ "$btp628r" = "BTP628: 12/12 passed" ] || fail "button / inline-block pseudo-elements"
+# Unit 629: percentage min-height / max-height resolve against the
+# containing block (the consent-overlay pattern centres), and a definite
+# flex height is clamped before alignment. Chromium's values; 628 9/12.
+mmh629seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-minmax-height-pct: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mmh629r=$(printf '%s\n' "$mmh629seg" | sed -n 's/.*\[js\] \(MMH629: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-minmax-height-pct: ${mmh629r:-no result} (MMH629: 12/12 passed)"
+[ -n "$mmh629seg" ] && printf '%s\n' "$mmh629seg" | grep -o '\[js\] MMH629 FAIL.*' | sed 's/^/  /'
+[ "$mmh629r" = "MMH629: 12/12 passed" ] || fail "percentage min / max-height"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
