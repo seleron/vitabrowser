@@ -670,6 +670,7 @@ IMG-gif-loop file:///app0:/testpages/IMG-gif-loop.html
 CSS-object-position-4value file:///app0:/testpages/CSS-object-position-4value.html
 CSS-object-position-overflow file:///app0:/testpages/CSS-object-position-overflow.html
 CSS-flex-abspos-inline file:///app0:/testpages/CSS-flex-abspos-inline.html
+CSS-grid-abspos-child file:///app0:/testpages/CSS-grid-abspos-child.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2891,6 +2892,14 @@ fai638r=$(printf '%s\n' "$fai638seg" | sed -n 's/.*\[js\] \(FAI638: [0-9]*\/[0-9
 echo "  CSS-flex-abspos-inline: ${fai638r:-no result} (FAI638: 12/12 passed)"
 [ -n "$fai638seg" ] && printf '%s\n' "$fai638seg" | grep -o '\[js\] FAI638 FAIL.*' | sed 's/^/  /'
 [ "$fai638r" = "FAI638: 12/12 passed" ] || fail "inline abspos flex child"
+# Unit 639: an abspos child of a grid takes no cell; its static position
+# is the padding edge (grid is the containing block) or the content edge
+# (an ancestor is). Chromium's values; 638 2/12.
+gac639seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-abspos-child: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gac639r=$(printf '%s\n' "$gac639seg" | sed -n 's/.*\[js\] \(GAC639: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-abspos-child: ${gac639r:-no result} (GAC639: 12/12 passed)"
+[ -n "$gac639seg" ] && printf '%s\n' "$gac639seg" | grep -o '\[js\] GAC639 FAIL.*' | sed 's/^/  /'
+[ "$gac639r" = "GAC639: 12/12 passed" ] || fail "grid abspos child"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

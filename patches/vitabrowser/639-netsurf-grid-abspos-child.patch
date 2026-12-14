@@ -1,0 +1,130 @@
+# netsurf: an absolutely positioned child of a grid takes no cell (unit 639)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 638)
+#
+# Found in unit 638. layout_grid_inner's passes (round-1 track sizing,
+# pass 0 / 1 placement, cell layout, positioning) walk grid->children in
+# step with per-child slots, and gave an abspos child the next cell: a
+# leading abspos <div> in a 3-column grid put the two items in columns 2
+# and 3 (Chromium 1 and 2), a trailing one added a row (38 tall, 20),
+# and a middle one sent the last item to the next row. CSS Grid 9: an
+# absolutely positioned child is not a grid item.
+#
+# layout_grid (the watchdog wrapper every caller uses) unlinks abspos and
+# fixed children from the child list for layout_grid_inner and links
+# every child back in its place after it -- one change instead of every
+# pass. The absolute pass then lays them out like any abspos box, from
+# the static position set here: the grid's padding edge when the grid is
+# the containing block (10.1: an auto-placed child's grid area), its
+# content edge when an ancestor is (10.2) -- Chromium 3 / 13 for a grid
+# with a 3px border and 10px padding, positioned / not. The intrinsic
+# width (layout.c) already skipped abspos children.
+#
+# Gate page CSS-grid-abspos-child (12 checks, Chromium's values): 638
+# 2/12, 639 12/12.
+#
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -63,6 +63,7 @@
+  * `-macsurf-grid: 3` to opt into the MacSurf grid layout.
+  */
+ 
++#include <stdlib.h>	/* unit 639: malloc */
+ #include <string.h>
+ 
+ #include <utils/string.h>
+@@ -586,15 +587,94 @@
+ static bool layout_grid_inner(struct box *grid, int available_width,
+ 		html_content *content);
+ 
++/* VitaBrowser unit 639: an absolutely positioned child of a grid is not a
++ * grid item (CSS Grid 9 / 10.2): it takes no cell. The passes below walk
++ * grid->children in step with per-child slots (track sizing, placement,
++ * cell layout, positioning) and gave such a child the next cell, so the
++ * items after it moved on one (a leading abspos <div> in a 3-column grid
++ * put the two items in columns 2 and 3; Chromium 1 and 2). They are
++ * unlinked from the child list for the grid's own layout and linked back
++ * in their places after it; the absolute pass lays them out later, like
++ * any abspos box, from the static position set here. With the grid as
++ * its containing block that is the grid area's start -- for an auto-
++ * placed child the padding edge (10.1); with an ancestor as the
++ * containing block, the content box's start, as if the grid's sole item
++ * (10.2). Chromium: 3 / 13 in a grid with a 3px border and 10px padding,
++ * positioned / not. */
++static bool lg__out_of_flow(const struct box *b)
++{
++	return b->style != NULL &&
++		(css_computed_position(b->style) == CSS_POSITION_ABSOLUTE ||
++		 css_computed_position(b->style) == CSS_POSITION_FIXED);
++}
++
+ bool layout_grid(struct box *grid, int available_width, html_content *content)
+ {
+ 	bool ret;
++	struct box *c, **all = NULL, *prev = NULL;
++	size_t n = 0, i;
++	bool any_abs = false;
++
+ 	if (grid == NULL) return false;
+ 	if (layout_watchdog_enter(grid)) {
+ 		grid->height = 0;
+ 		return true;
+ 	}
++	for (c = grid->children; c != NULL; c = c->next) {
++		n++;
++		if (lg__out_of_flow(c))
++			any_abs = true;
++	}
++	if (any_abs)
++		all = malloc(n * sizeof *all);
++	if (all != NULL) {
++		/* in-flow children only, in order */
++		for (i = 0, c = grid->children; c != NULL; c = c->next)
++			all[i++] = c;
++		grid->children = grid->last = NULL;
++		for (i = 0; i < n; i++) {
++			if (lg__out_of_flow(all[i]))
++				continue;
++			all[i]->prev = prev;
++			all[i]->next = NULL;
++			if (prev != NULL)
++				prev->next = all[i];
++			else
++				grid->children = all[i];
++			prev = all[i];
++		}
++		grid->last = prev;
++	}
+ 	ret = layout_grid_inner(grid, available_width, content);
++	if (all != NULL) {
++		/* every child back, in its place */
++		prev = NULL;
++		for (i = 0; i < n; i++) {
++			all[i]->prev = prev;
++			all[i]->next = NULL;
++			if (prev != NULL)
++				prev->next = all[i];
++			else
++				grid->children = all[i];
++			prev = all[i];
++			if (lg__out_of_flow(all[i])) {
++				struct box *a = all[i];
++				bool cb = grid->style != NULL &&
++					css_computed_position(grid->style) !=
++						CSS_POSITION_STATIC;
++				a->x = (cb ? 0 : grid->padding[LEFT]) +
++					(a->margin[LEFT] != AUTO ?
++					 a->margin[LEFT] : 0) +
++					a->border[LEFT].width;
++				a->y = (cb ? 0 : grid->padding[TOP]) +
++					(a->margin[TOP] != AUTO ?
++					 a->margin[TOP] : 0) +
++					a->border[TOP].width;
++			}
++		}
++		grid->last = prev;
++		free(all);
++	}
+ 	layout_watchdog_exit();
+ 	return ret;
+ }
