@@ -29324,3 +29324,77 @@ carried forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 631 (2026-12-14, 4cfbb76): transform-origin
+
+**Why.** This is the owner's lever 631, open since unit 619:
+`transform-origin` was not implemented. libcss had no such property,
+and the plotter scaled and rotated every transformed fill about the
+centre of the rect it filled. So:
+
+- the common hover underline (an `::after` bar at `scaleX(0..1)` with
+  `transform-origin: left`) grew from the middle;
+- a rotation about a corner turned in place.
+
+**Change** (`631-libcss-transform-origin.patch`,
+`631-netsurf-transform-origin.patch`):
+
+- **css_rewrite.c** renames `transform-origin:` to `-macsurf-torigin:`,
+  the same 16 bytes, in place, in both rewrite chains.
+  `-webkit-transform-origin` reaches it through the unprefix pass.
+- **libcss** gains `CSS_PROP_MACSURF_TORIGIN` (0x0b3).
+  - `p_macsurf_torigin.c` parses one to three values: lengths,
+    percentages, `left | center | right | top | bottom`, two keywords in
+    either order, and a z length that is checked and dropped.
+  - The computed value is one packed word at the end of the scalar tail:
+    per axis, a kind (%, px or em) and a signed value in quarters. 0
+    means the initial `50% 50%`.
+  - The property is not inherited. An explicit `inherit` gives the
+    initial value, because the word has no status bits.
+- **The paint path:**
+  - `plot_style_t` carries the pivot (`transform_origin_set`,
+    `transform_ox`, `transform_oy`). All 33 positional initialisers are
+    extended, since `-W -Werror` rejects missing fields.
+  - The Vita plotter's `fill_transformed` uses the pivot when it is set.
+  - `html_redraw_background` sets it, for a box's own background, to the
+    origin point of the border box. This applies at the default centre
+    too, because the rect filled may be cut by a clip or
+    `background-clip`, and that rect's centre is not the box's.
+  - `box_ink.h` has the shared resolver (`box_transform_origin`).
+    `box_ink_outset` now takes a scale and moves the quad by d − Md, so
+    the ink clip still covers a quad that pivots off-centre.
+
+**A first build matched every numeric case but no keyword starting
+with `left` or `right`.** The parser compared those against
+`LIBCSS_LEFT` / `LIBCSS_RIGHT`, which are text-align's `-libcss-left` /
+`-libcss-right`; plain `left` and `right` are the strings `LEFT` /
+`RIGHT`. I copied that from `p_macsurf_object_position.c`, which has the
+same mistake: its `object-position: left` / `right` never match. That
+is recorded below as open.
+
+**Gate page** `tf631` (named by the owner) has 30 pixel points, two per
+row. One sits inside Chromium's transformed extent
+(`getBoundingClientRect` includes transforms there), the other inside
+the old centre-pivot extent. The rows cover:
+
+- the default and explicit `center` (guards);
+- `0% 0%` and `100% 100%`;
+- `left`, `right center`, `top left` and `bottom right`;
+- `20px 0` and `2em 0` (at 10 px);
+- an inline style, `-webkit-transform-origin`, and the 3-value form;
+- the `::after` underline, and `rotate(90deg)` about `0 0`.
+
+630 matched 4/30 (the two centre rows); 631 matches 30/30.
+
+**Not covered:**
+
+- transforms of non-replaced inline boxes (Chromium applies none; that
+  path is unchanged);
+- text (the Vita plotter draws text untransformed);
+- fixes77's animation invalidate rect, which is still centred.
+
+**Open:** `object-position: left` / `right` (the same `LIBCSS_LEFT`
+mistake, in `p_macsurf_object_position.c`).
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 713, failed 2); gate631 exit
+0 (full suite green; tf631 30/30; the transform pages pass).
