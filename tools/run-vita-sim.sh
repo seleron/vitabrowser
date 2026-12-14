@@ -669,6 +669,7 @@ IMG-gif-animate file:///app0:/testpages/IMG-gif-animate.html
 IMG-gif-loop file:///app0:/testpages/IMG-gif-loop.html
 CSS-object-position-4value file:///app0:/testpages/CSS-object-position-4value.html
 CSS-object-position-overflow file:///app0:/testpages/CSS-object-position-overflow.html
+CSS-flex-abspos-inline file:///app0:/testpages/CSS-flex-abspos-inline.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2882,6 +2883,14 @@ if [ -n "$op637s" ]; then
 fi
 echo "  CSS-object-position-overflow: [${op637v}] ([R w R w R w w w R w B w R w ])"
 [ "$op637v" = "R w R w R w w w R w B w R w " ] || fail "object-position overflow"
+# Unit 638: an inline abspos child of a flex is not a flex item (it was
+# wrapped in an implied item and shared justify-content / gap).
+# Chromium's values; 637 5/12.
+fai638seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-abspos-inline: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fai638r=$(printf '%s\n' "$fai638seg" | sed -n 's/.*\[js\] \(FAI638: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-flex-abspos-inline: ${fai638r:-no result} (FAI638: 12/12 passed)"
+[ -n "$fai638seg" ] && printf '%s\n' "$fai638seg" | grep -o '\[js\] FAI638 FAIL.*' | sed 's/^/  /'
+[ "$fai638r" = "FAI638: 12/12 passed" ] || fail "inline abspos flex child"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
