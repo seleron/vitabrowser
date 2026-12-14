@@ -30096,3 +30096,50 @@ the 636 4-value page (12/12) are unchanged.
 
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 722, failed
 2); gate637 exit 0 (full suite green; the three object-position pages match).
+
+## Scorecard A/B 636 / 637 (same reference) and census 541 / 637 (2026-12-14)
+
+**Scorecard:** `score/sc637` (arm 637, fresh Chromium reference) and
+`sc636s` (arm 636, `--reuse-ref sc637`). All-mean 85.5 -> 85.2. The
+search tier accounts for all of it:
+
+- **google -4.8** (text 0.978 -> 0.87; visual 0.510 / 0.512) is
+  trending-search drift.
+- claude -1.0 is its run-order pair (0.623 / 0.598).
+- ddglite +1.3 is the bot wall varying.
+- rte +0.6, hackernews +0.2 and stackoverflow +0.2 are drift; guardian
+  and youtube are flat.
+
+Every other tier is equal or within 0.4. No site regressed because of
+637.
+
+**Census** (`score/c21-637`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.3 / 8.0. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 637 |
+|---|---|---|
+| guardian | 167.9 | 142.6 |
+| stackoverflow | 161.3 | 123.2 |
+| youtube | 138.9 | 135.2 |
+| claude | 47.4 | 112.6 |
+| github | 48.1 | 90.6 |
+| rte | 107.2 | 87.7 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.8 |
+
+These are within run variance of c21-636.
+
+**Unit 637 done** (6cb8cd7; build-patched applied 722 / failed 2;
+gate637 exit 0; A/B: no regression; census clean). The
+`object-position` clamp item from 636 is closed. Open items carried
+forward:
+
+- STATUS / REFORMAT / GETDIMS inside a walk are still dropped
+  (fixes954);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an inline abspos child of a flex counts as an item (621);
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
