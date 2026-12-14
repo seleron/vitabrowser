@@ -29905,3 +29905,47 @@ frame. Were the page never to settle, the autotest would stall on it,
 which is the regression this page guards.
 
 **Gate:** gate635 exit 0 (full suite green; IMG-gif-loop settled, image shown; IMG-gif-animate B B; IMG-late-redraw R B R R).
+
+## Scorecard A/B 634 / 635 (same reference) and census 541 / 635 (2026-12-14)
+
+**Scorecard:** `score/sc635` (arm 635, fresh Chromium reference) and
+`sc634s` (arm 634, `--reuse-ref sc635`). All-mean 85.4 -> 85.5; every
+tier is within drift and no site timed out. Settling earlier on
+animation-only frames took no screenshot before its content was ready,
+because `ready` still waits for READY / DONE.
+
+Site moves:
+
+- hackernews +1.0 and stackoverflow -0.5 are drift;
+- youtube +0.5 (visual 0.508 -> 0.519) is within its own variance.
+
+**Census** (`score/c21-635`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.3 / 7.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 635 |
+|---|---|---|
+| guardian | 172.3 | 151.7 |
+| stackoverflow | 155.1 | 124.6 |
+| youtube | 139.4 | 134.8 |
+| claude | 47.7 | 114.6 |
+| github | 48.1 | 90.6 |
+| rte | 107.1 | 87.6 |
+| mdn | 27.7 | 29.0 |
+| wpblog | 136.1 | 119.8 |
+
+These are within run variance of c21-634.
+
+**Unit 635 done** (92f2793; gate635 exit 0; A/B flat, no timeouts;
+census clean). The "sim never settles on a looping animation" item from
+634 is closed. Open items carried forward:
+
+- STATUS / REFORMAT / GETDIMS inside a walk are still dropped
+  (fixes954);
+- `object-position` 3- and 4-value forms (632);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an inline abspos child of a flex counts as an item (621);
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
