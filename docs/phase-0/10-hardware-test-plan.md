@@ -29569,3 +29569,56 @@ items carried forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 633 (2026-12-14, 51be2c5): broadcast -- a deferred REDRAW keeps its rect; late images paint
+
+**Why.** This is the owner's lever 633, found during unit 632: an image
+that finishes loading inside another content's broadcast walk never
+painted. On 632's first draft page, op632b landed after twelve op632a
+images and its three boxes stayed white.
+
+**Cause.** The image's own DONE broadcast calls `html_object_callback`,
+which broadcasts `CONTENT_MSG_REDRAW` on the page with the image's box.
+That broadcast is nested, so `content_broadcast`'s reentrancy guard
+(fixes500/515) catches it (`global=1 self=0`). The guard defers only
+messages that can be replayed without data (fixes954: LOADING, READY,
+DONE). It dropped the REDRAW ("msg=9 not replay-safe, dropped"). Once
+the page itself was DONE, nothing else repainted that box: in a still
+screenshot the image is missing, and on a device it appears only at the
+next scroll or full redraw.
+
+fixes954 is right that a REDRAW cannot be replayed with a zeroed union,
+since the handler reads its rect. But the rect is four ints and can
+simply be kept.
+
+**Change** (`633-netsurf-late-image-redraw.patch`):
+
+- **content_protected.h / content.c:** a REDRAW caught by the guard
+  (with its data) is merged into a per-content pending rect
+  (`redraw_pending`, `redraw_x0..y1`) instead of being dropped.
+- **`content_broadcast_flush_redraw()`** broadcasts it with that rect,
+  from two places:
+  - the content's own exit-drain, ahead of the FIFO replay, which the
+    flush's walk then drains, so `c` is never read after a nested
+    broadcast;
+  - hlcache's catch-up pump (`hlcache.c`).
+
+  A flush that finds a walk still active leaves the rect pending and
+  re-arms the pump.
+- New and cloned contents start with nothing pending; a content
+  destroyed during its walk discards it.
+- STATUS, REFORMAT and GETDIMS are still dropped as before. They carry
+  their own data, and REFORMAT has its own recovery (html.c, the
+  comment at 6247).
+
+On the reproducing page the three deferred REDRAWs merged into one
+broadcast, `(20,130) 810x150`.
+
+**Gate page** `IMG-late-redraw`: twelve copies of one image, then three
+of another that land after the page's DONE. It uses its own copies
+(`lr633a/b.png`), so the gate's earlier object-position page cannot
+serve them from the cache. Pixel checks are the three late images
+(R B R) and one early image (R). Chromium paints all four. 632 left the
+late three white in 3 of 3 runs; 633 paints them.
+
+**Gate:** gate633 exit 0 (full suite green; IMG-late-redraw R B R R; the 631 and 632 pages pass).
