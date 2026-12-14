@@ -28914,3 +28914,35 @@ width.
 
 **Gate:** gate626 exit 0 (full suite green; SIA626 12/12; the SVG pages
 pass).
+
+## Scorecard A/B 625 / 626 (same reference) and census 541 / 626 (2026-12-14)
+
+**Scorecard:** `score/sc626` (arm 626 via `--sim`, fresh Chromium
+reference) and `sc625s` (arm 625, `--reuse-ref sc626`). All-mean 85.7 ->
+85.5.
+
+- **google -5.0 is text only** (1.0 -> 0.889; visual flat at 0.516),
+  the trending list again.
+- **claude +1.0 (0.598 -> 0.623) is the run-order swing** recorded at
+  the 623 / 624 A/B: the second run takes 0.598, whatever the build.
+- **wpblog 0.560 -> 0.561:** 626's logo now draws (a 28 px mark), which
+  the metric does not register.
+- bbc +0.4, hackernews +0.5, stackoverflow -0.2 and wpnews +0.1 are
+  drift; ddglite and youtube are unchanged.
+
+**Census** (`score/c21-626`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.0 / 7.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 626 |
+|---|---|---|
+| guardian | 158.5 | 136.4 |
+| stackoverflow | 155.1 | 121.3 |
+| youtube | 139.4 | 134.8 |
+| claude | 46.8 | 114.1 |
+| github | 48.0 | 90.7 |
+| rte | 107.7 | 88.2 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.5 |
+
+**Unit 626 done** (6b65d94; gate626 exit 0; A/B and census clean).
