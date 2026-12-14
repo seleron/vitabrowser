@@ -29855,3 +29855,53 @@ Open items carried forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 635 (2026-12-14, 92f2793): the simulator settles on looping animations
+
+**Why.** This is the owner's lever 635, from 634's open list. Since 634
+a visible animated image repaints the page up to every 200 ms. The
+sim's `settle` and `ready` wait for about a second with no frame, so a
+page with a visible looping animation never settled:
+
+- a scorecard site would time out;
+- a gate page would stall the autotest.
+
+**Change** (`635-netsurf-sim-settle-animation.patch`, plus
+`tools/vita-sim/vitasim.c`): a frame drawn *only* for animation frames
+is shown, but not counted as activity.
+
+- **object.c:** `macsurf_anim_flush_active` is true while
+  `html_anim_flush` broadcasts. The REDRAW reaches
+  `browser_window_invalidate_rect`, and through it the frontend's
+  invalidate, synchronously.
+- **vita/window.c:** `gui_window.dirty_anim_only` means every
+  invalidation since the window's last paint came from an animation
+  flush.
+  - The invalidate handler keeps it only while nothing else has dirtied
+    the window.
+  - The other ten places that dirty the window clear it.
+  - The paint resets it.
+- **vita/main.c** (`VITA_HOST_SIM`): a frame drawn for that alone is
+  flagged for `vitasim_frame_is_anim()` (a weak hook). That means no
+  autotest frame, no dump, and no overlay change.
+- **vitasim.c:** the swap still updates the shown buffer, so screenshots
+  stay current, but an animation-only frame goes to `anim_frames`
+  instead of `frames`. `settle` and `ready` pass over it.
+
+A device build is unchanged: the flag is written and nothing reads it.
+
+**Checks:**
+
+| page | 634 | 635 |
+|---|---|---|
+| a 20 ms GIF looping forever, `settle 2000` | never settled (90 s cap, no screenshot) | settled in ~2 s, animation still running in the shot |
+| the same GIF beside a script changing text every 300 ms for 3 s | | settled at ~4.1 s |
+
+The second row shows that real changes still hold `settle` off.
+
+**Gate page** `IMG-gif-loop`: its own looping GIF (`loop635.gif`). The
+check is that the page's snapshot exists and shows the image on either
+frame. Were the page never to settle, the autotest would stall on it,
+which is the regression this page guards.
+
+**Gate:** gate635 exit 0 (full suite green; IMG-gif-loop settled, image shown; IMG-gif-animate B B; IMG-late-redraw R B R R).
