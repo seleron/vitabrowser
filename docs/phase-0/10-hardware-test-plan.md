@@ -29721,3 +29721,72 @@ redraw item from 632 is closed. Open items carried forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 634 (2026-12-14, ad5b6de): animated images animate, rate-limited and culled off-screen
+
+**Why.** This is the owner's lever 634, from the 633 correction:
+animated images never animated on the page.
+
+**Cause.** An animated image broadcasts `CONTENT_MSG_REDRAW` per frame.
+`html_object_callback`'s REDRAW case maps the frame onto the page and
+broadcasts it there, from inside the image's own broadcast walk, where
+`content_broadcast`'s reentrancy guard drops a REDRAW (fixes954; 633
+keeps only the DONE redraw). So a GIF stayed on its first frame.
+
+Two facts set the shape of the fix:
+
+1. **The Vita frontend repaints the whole screen for any invalidate.**
+   `vita_window_invalidate` marks the window dirty and ignores the rect.
+   Every animation frame that reaches the page is therefore a full-screen
+   repaint, even for a GIF thousands of pixels below the fold. That is
+   how 633's first cut (keep every frame) stopped wpblog from ever
+   settling.
+2. **The sim's `settle` waits for a second with no frame.** A page that
+   keeps repainting never settles there.
+
+**Change** (`634-netsurf-gif-animate.patch`):
+
+- **object.c:** the REDRAW case's rect goes to `html_anim_redraw()`.
+  - **Rate limit:** the rect is merged into the page's pending animation
+    rect (`private.h`: `anim_pending`, `anim_x0..y1`) and flushed by
+    `html_anim_flush()`. That callback is scheduled outside any walk, and
+    runs at most every `HTML_ANIM_MIN_MS` (200 ms), however many
+    animations a page has and however fast they run: at most 5 animation
+    repaints a second per page. It goes through
+    `content_broadcast_redraw_keep` should a walk ever be active.
+  - **Cull:** a frame whose box is more than a viewport above or below
+    the last viewport painted is skipped; the scroll that brings it near
+    repaints it anyway. This does not apply under a fixed, sticky or
+    scrolling ancestor, or in a document that is not the top-level one
+    (a frame's coordinates are its own). The viewport comes from the
+    lazy-image hook the frontend already calls after each paint
+    (`box_special.c`, `macsurf_viewport_get`).
+- **html.c:** `html_destroy` cancels a scheduled flush.
+- **Also fixed:** the REDRAW case scaled a frame's rect vertically only
+  when the box height differed from the image's *width*
+  (`box->height != w`); it now compares with the height.
+
+**Measured:**
+
+- A visible 20 ms looping GIF ran about 90 image frames in 3 s for 14
+  page repaints.
+- wpblog (its GIF far below the fold) loads at 82.5, equal to 633.
+
+**Gate page** `IMG-gif-animate`: `anim634.gif` (generated) is a two-frame
+GIF, red then blue at 0.5 s each, with no loop extension, so it plays
+once and stops on blue and the page can settle. There is a 40×40 copy
+and a stretched 80×40 copy. Chromium ends on blue; 633 shows both red
+(the first frame); 634 shows both blue.
+
+**For the hardware hand-off:**
+
+- **Repaint cost:** 200 ms bounds the cost at one full-screen repaint per
+  200 ms while an animation is on screen. Its real cost on a device is to
+  be measured, and `HTML_ANIM_MIN_MS` tuned to it.
+- **Harness limit:** a page with a *visible* endlessly looping animation
+  still never settles in the sim (`settle` needs a second without a
+  frame). None of the four GIFs in the gate pages loops. A scorecard
+  site that has one will show as a timeout; the A/B below says whether
+  any does.
+
+**Gate:** gate634 exit 0 (full suite green; IMG-gif-animate B B; IMG-late-redraw R B R R).
