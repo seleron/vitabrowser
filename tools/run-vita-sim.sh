@@ -2791,11 +2791,14 @@ echo "  HTML-button-pseudo: ${btp628r:-no result} (BTP628: 12/12 passed)"
 # Unit 629: percentage min-height / max-height resolve against the
 # containing block (the consent-overlay pattern centres), and a definite
 # flex height is clamped before alignment. Chromium's values; 628 9/12.
+# Unit 630: + an empty block's min-height (px, %, over a height) and no
+# margin collapse through it; a min-height parent still collapses its
+# top margin with its first child's. 17 checks; 629 13/17.
 mmh629seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-minmax-height-pct: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
 mmh629r=$(printf '%s\n' "$mmh629seg" | sed -n 's/.*\[js\] \(MMH629: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-echo "  CSS-minmax-height-pct: ${mmh629r:-no result} (MMH629: 12/12 passed)"
+echo "  CSS-minmax-height-pct: ${mmh629r:-no result} (MMH629: 17/17 passed)"
 [ -n "$mmh629seg" ] && printf '%s\n' "$mmh629seg" | grep -o '\[js\] MMH629 FAIL.*' | sed 's/^/  /'
-[ "$mmh629r" = "MMH629: 12/12 passed" ] || fail "percentage min / max-height"
+[ "$mmh629r" = "MMH629: 17/17 passed" ] || fail "percentage min / max-height, empty-block min-height"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
