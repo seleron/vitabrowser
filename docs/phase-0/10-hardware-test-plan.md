@@ -29236,3 +29236,45 @@ carried forward:
 
 Hardware hand-off: (9) exact-alpha cost; 611's shadow paint cost; 616's
 stretch re-layout cost.
+
+## Unit 630 (2026-12-14, 050f426): layout -- an empty block honours min-height; no margin collapse through it
+
+**Why.** It was carried open from unit 629, by the owner's direction: an
+*empty* block ignored min-height, even in px. `mh629.html`: Chromium 150,
+the sim 0, the same on 628.
+
+**Cause.** `layout_block_context` applies min- and max-height
+(`layout_apply_minmax_height`) to a block on its way back *up* the tree,
+once its children are laid out. A block with no children is a leaf: its
+auto height is set to 0 and the walk moves on. It never takes that path,
+so neither limit was applied.
+
+**Change** (`630-netsurf-empty-block-min-height.patch`, layout.c):
+
+- **The leaf branch** now applies min- and max-height to an in-flow
+  block, as the ascent does. Objects, iframes and absolute or fixed boxes
+  are excluded: they size elsewhere.
+- **Margin collapse.** With room of its own, such a block must stop
+  margins collapsing *through* it. CSS 2.1 8.3.1: a box's own top and
+  bottom margins adjoin only with a zero min-height. The first build gave
+  the empty 30 px block its height, but its neighbours' 20 px margins
+  still collapsed through it (50 apart; Chromium 70).
+  `layout_next_margin_block` now treats an empty block with a non-zero
+  min-height as a stop.
+- **Empty only.** My first version of that stop applied to any block
+  with a min-height. That would have kept a min-height parent's top
+  margin from collapsing with its first child's, which CSS does not do
+  (a `min-height: 100vh` section and its `h1`). `mc630.html` checked the
+  restricted rule against Chromium: the section and its `h1` both at 40.
+
+**Gate page** `CSS-minmax-height-pct`, extended from 12 to 17 checks
+(Chromium's values):
+
+- an empty block with `min-height: 150px`, `50%` of a 300 px parent, and
+  `height: 50px` under `min-height: 100px`;
+- an empty `min-height` block keeping its siblings' margins apart;
+- the min-height-parent / first-child margin guard.
+
+Chromium 17/17, 629 13/17, 630 17/17.
+
+**Gate:** gate630 exit 0 (full suite green; MMH629 17/17).
