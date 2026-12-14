@@ -663,6 +663,7 @@ CSS-mask-image-tint file:///app0:/testpages/CSS-mask-image-tint.html
 HTML-button-pseudo file:///app0:/testpages/HTML-button-pseudo.html
 CSS-minmax-height-pct file:///app0:/testpages/CSS-minmax-height-pct.html
 tf631 file:///app0:/testpages/tf631.html
+CSS-object-position-keywords file:///app0:/testpages/CSS-object-position-keywords.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2813,6 +2814,18 @@ if [ -n "$tf631s" ]; then
 fi
 echo "  tf631: [${tf631v}] ([w R R w w R R w w R R w R w R w R w w R w R R w w R R w R w ])"
 [ "$tf631v" = "w R R w w R R w w R R w R w R w R w w R w R R w w R R w R w " ] || fail "transform-origin"
+# Unit 632: object-position. Two points per image (R red, B blue, w white):
+# none in 120x60 -- default, left, right, left top, top left, right
+# bottom, bottom right, left 100%, 10px top, 25% 75%, center bottom, a
+# stylesheet `right top`; cover in 60x60 (red | blue halves) -- left,
+# right, 30% 50%. Chromium's screenshot; 631 6/30.
+op632s=$(ls "$OUT"/snaps/N-*-CSS-object-position-keywords.png 2>/dev/null | head -1)
+op632v=
+if [ -n "$op632s" ]; then
+	op632v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$op632s" 80,70 30,70 180,70 230,70 430,70 380,70 480,45 530,85 630,45 680,85 880,95 830,55 130,185 80,145 180,185 230,145 335,135 390,175 510,182 510,138 670,160 630,160 780,160 820,160 50,250 75,250 230,275 230,235 430,225 380,265 | awk '{c="?"; if ($2 > 200 && $3 < 60 && $4 < 60) c="R"; else if ($2 < 60 && $3 < 60 && $4 > 200) c="B"; else if ($2 > 200 && $3 > 200 && $4 > 200) c="w"; printf "%s ", c}')
+fi
+echo "  CSS-object-position-keywords: [${op632v}] ([R w R w R w R w R w R w R w R w R w R w R R B B R B R w R w ])"
+[ "$op632v" = "R w R w R w R w R w R w R w R w R w R w R R B B R B R w R w " ] || fail "object-position keywords"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

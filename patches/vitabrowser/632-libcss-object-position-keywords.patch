@@ -1,0 +1,456 @@
+# libcss: object-position -- left / right, two-value and numeric forms parse (unit 632, with 632-netsurf)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 631)
+#
+# p_macsurf_object_position.c (-macsurf-object-position, the name
+# css_rewrite.c gives object-position): of the whole grammar, only a lone
+# `top`, `bottom` or `center` ever took effect.
+#  - `left` / `right` were compared with LIBCSS_LEFT / LIBCSS_RIGHT, which
+#    are text-align's `-libcss-left` / `-libcss-right`: never matched, so
+#    `left` alone was dropped and any pair with left / right rejected.
+#  - The keyword loop did not skip the whitespace between two keywords:
+#    `center bottom` stopped at `center` and the leftover `bottom` rejected
+#    the declaration.
+#  - The function returned CSS_INVALID for any value not starting with an
+#    identifier, so fixes201's numeric branch (`25% 75%`, `10px 20px`) was
+#    unreachable.
+#
+# The parser now reads one or two components (keyword, percentage or
+# length) as the 1- and 2-value <position>:
+#  - keywords only -> the keyword form, as before (left / top START,
+#    center CENTER, right / bottom END: 0%, 50%, 100% of the free space,
+#    resolved by the consumer for negative free space under cover too);
+#    two keywords in either order (`top left`);
+#  - any number -> the fixes201 numeric form, a keyword standing for its
+#    percentage (`left 100%`, `10px top`); the first value is
+#    horizontal, the second vertical (`top 10px` is invalid, as in CSS).
+# The 3- and 4-value forms (edge offsets, `right 10px bottom 5px`) are
+# not accepted.
+#
+# Gate page CSS-object-position-keywords (30 pixel checks, Chromium's
+# screenshot): 631 6/30, 632 30/30.
+#
+--- a/src/parse/properties/p_macsurf_object_position.c
++++ b/src/parse/properties/p_macsurf_object_position.c
+@@ -158,6 +158,94 @@
+ 	return 0;
+ }
+ 
++/* VitaBrowser unit 632: one component -- a keyword (its axis and its
++ * keyword value) or a number (percentage / length). 0 on anything else;
++ * the token is consumed only on success. */
++struct macsurf_object_position_comp {
++	enum macsurf_object_position_token_kind kind;	/* INVALID = number */
++	uint8_t kw;		/* START / CENTER / END */
++	float value;		/* number: real units */
++	int is_px;
++};
++
++static int macsurf_object_position_comp(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		struct macsurf_object_position_comp *out)
++{
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	bool match;
++
++	if (token == NULL)
++		return 0;
++	if (token->type == CSS_TOKEN_IDENT) {
++		/* `left` / `right` are the strings LEFT / RIGHT (the
++		 * property names); LIBCSS_LEFT / LIBCSS_RIGHT are
++		 * text-align's `-libcss-left` / `-libcss-right`. */
++		if (lwc_string_caseless_isequal(token->idata,
++				c->strings[LEFT], &match) ==
++				lwc_error_ok && match) {
++			out->kind = MACSURF_OBJECT_POS_TOK_HORIZ;
++			out->kw = CSS_MACSURF_OBJECT_POSITION_START;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[RIGHT], &match) ==
++				lwc_error_ok && match) {
++			out->kind = MACSURF_OBJECT_POS_TOK_HORIZ;
++			out->kw = CSS_MACSURF_OBJECT_POSITION_END;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[TOP], &match) ==
++				lwc_error_ok && match) {
++			out->kind = MACSURF_OBJECT_POS_TOK_VERT;
++			out->kw = CSS_MACSURF_OBJECT_POSITION_START;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[BOTTOM], &match) ==
++				lwc_error_ok && match) {
++			out->kind = MACSURF_OBJECT_POS_TOK_VERT;
++			out->kw = CSS_MACSURF_OBJECT_POSITION_END;
++		} else if (lwc_string_caseless_isequal(token->idata,
++				c->strings[CENTER], &match) ==
++				lwc_error_ok && match) {
++			out->kind = MACSURF_OBJECT_POS_TOK_CENTER;
++			out->kw = CSS_MACSURF_OBJECT_POSITION_CENTER;
++		} else {
++			return 0;
++		}
++		parserutils_vector_iterate(vector, ctx);
++		return 1;
++	}
++	if (macsurf_object_position_read_numeric(token, &out->value,
++			&out->is_px)) {
++		out->kind = MACSURF_OBJECT_POS_TOK_INVALID;
++		parserutils_vector_iterate(vector, ctx);
++		return 1;
++	}
++	return 0;
++}
++
++/* a keyword as the percentage it stands for */
++static float macsurf_object_position_kw_pct(uint8_t kw)
++{
++	return kw == CSS_MACSURF_OBJECT_POSITION_START ? 0.0f :
++		kw == CSS_MACSURF_OBJECT_POSITION_END ? 100.0f : 50.0f;
++}
++
++/*
++ * VitaBrowser unit 632: the 1- and 2-value <position>.
++ *
++ * The old body returned CSS_INVALID for any value not starting with an
++ * identifier (so fixes201's numeric branch was unreachable), compared
++ * `left` / `right` with LIBCSS_LEFT / LIBCSS_RIGHT (never matched), and
++ * did not skip the whitespace between two keywords (so `center bottom`
++ * stopped at `center` and the leftover rejected the declaration). Only a
++ * lone `top`, `bottom` or `center` ever took effect.
++ *
++ * Now: one or two components. Keywords only -> the keyword form (as
++ * before; the consumer resolves it for any free space, negative under
++ * cover too). Any number -> the numeric form, a keyword standing for its
++ * percentage (left / top 0%, center 50%, right / bottom 100%). Two
++ * keywords may come in either order; with a number, the first value is
++ * horizontal and the second vertical (`10px top`, not `top 10px`). The
++ * 3- and 4-value forms (edge offsets) are not accepted.
++ */
+ css_error css__parse_macsurf_object_position(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result)
+@@ -166,233 +254,120 @@
+ 	css_error error;
+ 	const css_token *token;
+ 	bool match;
+-	uint8_t x = CSS_MACSURF_OBJECT_POSITION_CENTER;
+-	uint8_t y = CSS_MACSURF_OBJECT_POSITION_CENTER;
+-	uint8_t value1 = 0, value2 = 0;
+-	enum macsurf_object_position_token_kind kind1 =
+-		MACSURF_OBJECT_POS_TOK_INVALID;
+-	enum macsurf_object_position_token_kind kind2 =
+-		MACSURF_OBJECT_POS_TOK_INVALID;
+-	int consumed = 0;
++	struct macsurf_object_position_comp v[2];
++	struct macsurf_object_position_comp *hx = NULL, *vy = NULL;
++	int n = 0;
++	bool numeric = false;
+ 
+-	token = parserutils_vector_iterate(vector, ctx);
+-	if ((token == NULL) || (token->type != CSS_TOKEN_IDENT)) {
+-		*ctx = orig_ctx;
++	token = parserutils_vector_peek(vector, *ctx);
++	if (token == NULL)
+ 		return CSS_INVALID;
+-	}
+-
+-	if ((lwc_string_caseless_isequal(
+-			token->idata, c->strings[INHERIT],
+-			&match) == lwc_error_ok && match)) {
+-		return css_stylesheet_style_inherit(result,
+-				CSS_PROP_MACSURF_OBJECT_POSITION);
+-	}
+-	if ((lwc_string_caseless_isequal(
+-			token->idata, c->strings[INITIAL],
+-			&match) == lwc_error_ok && match)) {
+-		return css_stylesheet_style_initial(result,
+-				CSS_PROP_MACSURF_OBJECT_POSITION);
+-	}
+-	if ((lwc_string_caseless_isequal(
+-			token->idata, c->strings[REVERT],
+-			&match) == lwc_error_ok && match)) {
+-		return css_stylesheet_style_revert(result,
+-				CSS_PROP_MACSURF_OBJECT_POSITION);
+-	}
+-	if ((lwc_string_caseless_isequal(
+-			token->idata, c->strings[UNSET],
+-			&match) == lwc_error_ok && match)) {
+-		return css_stylesheet_style_unset(result,
+-				CSS_PROP_MACSURF_OBJECT_POSITION);
+-	}
+-
+-	*ctx = orig_ctx;
+-
+-	/* fixes201: numeric (percent / length) path.
+-	 *
+-	 * Peek the first token; if it's a percentage / dimension /
+-	 * number, take the numeric path. Read up to two numeric
+-	 * values (first = horizontal, second = vertical; missing
+-	 * second axis defaults to 50% center).
+-	 *
+-	 * On success this returns directly with a bytecode-stream
+-	 * value; the keyword loop below never runs. On failure (e.g.
+-	 * malformed numeric) the function returns CSS_INVALID without
+-	 * consuming the keyword loop. */
+-	{
+-		const css_token *peek = parserutils_vector_peek(vector, *ctx);
+-		if (peek != NULL && (
+-				peek->type == CSS_TOKEN_PERCENTAGE ||
+-				peek->type == CSS_TOKEN_DIMENSION ||
+-				peek->type == CSS_TOKEN_NUMBER)) {
+-			float h_val = 50.0f;
+-			int h_is_px = 0;
+-			float v_val = 50.0f;
+-			int v_is_px = 0;
+-			int32_t packed_xy;
+-
+-			if (!macsurf_object_position_read_numeric(peek,
+-					&h_val, &h_is_px)) {
+-				*ctx = orig_ctx;
+-				return CSS_INVALID;
+-			}
++	if (token->type == CSS_TOKEN_IDENT) {
++		if ((lwc_string_caseless_isequal(
++				token->idata, c->strings[INHERIT],
++				&match) == lwc_error_ok && match)) {
+ 			parserutils_vector_iterate(vector, ctx);
+-			consumeWhitespace(vector, ctx);
+-
+-			peek = parserutils_vector_peek(vector, *ctx);
+-			if (peek != NULL && (
+-					peek->type == CSS_TOKEN_PERCENTAGE ||
+-					peek->type == CSS_TOKEN_DIMENSION ||
+-					peek->type == CSS_TOKEN_NUMBER)) {
+-				if (!macsurf_object_position_read_numeric(
+-						peek, &v_val, &v_is_px)) {
+-					*ctx = orig_ctx;
+-					return CSS_INVALID;
+-				}
+-				parserutils_vector_iterate(vector, ctx);
+-			}
+-			/* Single-value form: per CSS spec, missing second
+-			 * axis defaults to 50% (centre on Y). h_val stays as
+-			 * parsed. */
+-
+-			packed_xy = macsurf_object_position_pack_xy(
+-					h_val, h_is_px, v_val, v_is_px);
+-
+-			/* Emit the "numeric SET" OPV + the packed value via
+-			 * the bytecode stream (aspect_ratio / background_size
+-			 * pattern). The cascade in s_macsurf_object_position.c
+-			 * detects the 0x0080 SET value and reads the int32. */
+-			error = css__stylesheet_style_appendOPV(result,
+-					CSS_PROP_MACSURF_OBJECT_POSITION,
+-					0, 0x0080 /* numeric SET */);
+-			if (error != CSS_OK) {
+-				*ctx = orig_ctx;
+-				return error;
+-			}
+-			error = css__stylesheet_style_vappend(result, 1,
+-					(css_fixed)packed_xy);
+-			if (error != CSS_OK) {
+-				*ctx = orig_ctx;
+-				return error;
+-			}
+-			return CSS_OK;
+-		}
+-	}
+-
+-	while (consumed < 2) {
+-		token = parserutils_vector_peek(vector, *ctx);
+-		if ((token == NULL) || (token->type != CSS_TOKEN_IDENT)) {
+-			break;
++			return css_stylesheet_style_inherit(result,
++					CSS_PROP_MACSURF_OBJECT_POSITION);
+ 		}
+-
+-		if ((lwc_string_caseless_isequal(token->idata,
+-				c->strings[LIBCSS_LEFT],
+-				&match) == lwc_error_ok && match)) {
+-			if (consumed == 0) {
+-				kind1 = MACSURF_OBJECT_POS_TOK_HORIZ;
+-				value1 = CSS_MACSURF_OBJECT_POSITION_START;
+-			} else {
+-				kind2 = MACSURF_OBJECT_POS_TOK_HORIZ;
+-				value2 = CSS_MACSURF_OBJECT_POSITION_START;
+-			}
+-		} else if ((lwc_string_caseless_isequal(token->idata,
+-				c->strings[LIBCSS_RIGHT],
++		if ((lwc_string_caseless_isequal(
++				token->idata, c->strings[INITIAL],
+ 				&match) == lwc_error_ok && match)) {
+-			if (consumed == 0) {
+-				kind1 = MACSURF_OBJECT_POS_TOK_HORIZ;
+-				value1 = CSS_MACSURF_OBJECT_POSITION_END;
+-			} else {
+-				kind2 = MACSURF_OBJECT_POS_TOK_HORIZ;
+-				value2 = CSS_MACSURF_OBJECT_POSITION_END;
+-			}
+-		} else if ((lwc_string_caseless_isequal(token->idata,
+-				c->strings[TOP],
+-				&match) == lwc_error_ok && match)) {
+-			if (consumed == 0) {
+-				kind1 = MACSURF_OBJECT_POS_TOK_VERT;
+-				value1 = CSS_MACSURF_OBJECT_POSITION_START;
+-			} else {
+-				kind2 = MACSURF_OBJECT_POS_TOK_VERT;
+-				value2 = CSS_MACSURF_OBJECT_POSITION_START;
+-			}
+-		} else if ((lwc_string_caseless_isequal(token->idata,
+-				c->strings[BOTTOM],
++			parserutils_vector_iterate(vector, ctx);
++			return css_stylesheet_style_initial(result,
++					CSS_PROP_MACSURF_OBJECT_POSITION);
++		}
++		if ((lwc_string_caseless_isequal(
++				token->idata, c->strings[REVERT],
+ 				&match) == lwc_error_ok && match)) {
+-			if (consumed == 0) {
+-				kind1 = MACSURF_OBJECT_POS_TOK_VERT;
+-				value1 = CSS_MACSURF_OBJECT_POSITION_END;
+-			} else {
+-				kind2 = MACSURF_OBJECT_POS_TOK_VERT;
+-				value2 = CSS_MACSURF_OBJECT_POSITION_END;
+-			}
+-		} else if ((lwc_string_caseless_isequal(token->idata,
+-				c->strings[CENTER],
++			parserutils_vector_iterate(vector, ctx);
++			return css_stylesheet_style_revert(result,
++					CSS_PROP_MACSURF_OBJECT_POSITION);
++		}
++		if ((lwc_string_caseless_isequal(
++				token->idata, c->strings[UNSET],
+ 				&match) == lwc_error_ok && match)) {
+-			if (consumed == 0) {
+-				kind1 = MACSURF_OBJECT_POS_TOK_CENTER;
+-				value1 = CSS_MACSURF_OBJECT_POSITION_CENTER;
+-			} else {
+-				kind2 = MACSURF_OBJECT_POS_TOK_CENTER;
+-				value2 = CSS_MACSURF_OBJECT_POSITION_CENTER;
+-			}
+-		} else {
+-			break;
++			parserutils_vector_iterate(vector, ctx);
++			return css_stylesheet_style_unset(result,
++					CSS_PROP_MACSURF_OBJECT_POSITION);
+ 		}
++	}
+ 
+-		parserutils_vector_iterate(vector, ctx);
+-		consumed++;
++	while (n < 2 && macsurf_object_position_comp(c, vector, ctx, &v[n])) {
++		if (v[n].kind == MACSURF_OBJECT_POS_TOK_INVALID)
++			numeric = true;
++		n++;
++		consumeWhitespace(vector, ctx);
++	}
++	if (n == 0) {
++		*ctx = orig_ctx;
++		return CSS_INVALID;
+ 	}
+ 
+-	if (consumed == 0) {
++	if (n == 1) {
++		if (v[0].kind == MACSURF_OBJECT_POS_TOK_VERT)
++			vy = &v[0];
++		else
++			hx = &v[0];
++	} else if (!numeric && (v[0].kind == MACSURF_OBJECT_POS_TOK_VERT ||
++			v[1].kind == MACSURF_OBJECT_POS_TOK_HORIZ)) {
++		/* two keywords, vertical first: `top left` */
++		hx = &v[1];
++		vy = &v[0];
++	} else {
++		hx = &v[0];
++		vy = &v[1];
++	}
++	if ((hx != NULL && hx->kind == MACSURF_OBJECT_POS_TOK_VERT) ||
++			(vy != NULL && vy->kind == MACSURF_OBJECT_POS_TOK_HORIZ)) {
+ 		*ctx = orig_ctx;
+ 		return CSS_INVALID;
+ 	}
+ 
+-	if (consumed == 1) {
+-		if (kind1 == MACSURF_OBJECT_POS_TOK_HORIZ) {
+-			x = value1;
+-		} else if (kind1 == MACSURF_OBJECT_POS_TOK_VERT) {
+-			y = value1;
+-		} else if (kind1 != MACSURF_OBJECT_POS_TOK_CENTER) {
+-			*ctx = orig_ctx;
+-			return CSS_INVALID;
++	if (numeric) {
++		/* the fixes201 numeric form: SET + the packed word */
++		float hv = 50.0f, vv = 50.0f;
++		int hpx = 0, vpx = 0;
++
++		if (hx != NULL) {
++			if (hx->kind == MACSURF_OBJECT_POS_TOK_INVALID) {
++				hv = hx->value;
++				hpx = hx->is_px;
++			} else {
++				hv = macsurf_object_position_kw_pct(hx->kw);
++			}
+ 		}
+-	} else {
+-		if (kind1 == MACSURF_OBJECT_POS_TOK_CENTER &&
+-				kind2 == MACSURF_OBJECT_POS_TOK_CENTER) {
+-			/* defaults already correct */
+-		} else if (kind1 == MACSURF_OBJECT_POS_TOK_HORIZ &&
+-				kind2 == MACSURF_OBJECT_POS_TOK_VERT) {
+-			x = value1;
+-			y = value2;
+-		} else if (kind1 == MACSURF_OBJECT_POS_TOK_VERT &&
+-				kind2 == MACSURF_OBJECT_POS_TOK_HORIZ) {
+-			x = value2;
+-			y = value1;
+-		} else if (kind1 == MACSURF_OBJECT_POS_TOK_CENTER &&
+-				kind2 == MACSURF_OBJECT_POS_TOK_HORIZ) {
+-			x = value2;
+-		} else if (kind1 == MACSURF_OBJECT_POS_TOK_CENTER &&
+-				kind2 == MACSURF_OBJECT_POS_TOK_VERT) {
+-			y = value2;
+-		} else if (kind1 == MACSURF_OBJECT_POS_TOK_HORIZ &&
+-				kind2 == MACSURF_OBJECT_POS_TOK_CENTER) {
+-			x = value1;
+-		} else if (kind1 == MACSURF_OBJECT_POS_TOK_VERT &&
+-				kind2 == MACSURF_OBJECT_POS_TOK_CENTER) {
+-			y = value1;
+-		} else {
++		if (vy != NULL) {
++			if (vy->kind == MACSURF_OBJECT_POS_TOK_INVALID) {
++				vv = vy->value;
++				vpx = vy->is_px;
++			} else {
++				vv = macsurf_object_position_kw_pct(vy->kw);
++			}
++		}
++		error = css__stylesheet_style_appendOPV(result,
++				CSS_PROP_MACSURF_OBJECT_POSITION,
++				0, 0x0080 /* numeric SET */);
++		if (error != CSS_OK) {
+ 			*ctx = orig_ctx;
+-			return CSS_INVALID;
++			return error;
+ 		}
++		error = css__stylesheet_style_vappend(result, 1,
++				(css_fixed)macsurf_object_position_pack_xy(
++					hv, hpx, vv, vpx));
++		if (error != CSS_OK)
++			*ctx = orig_ctx;
++		return error;
+ 	}
+ 
+ 	error = css__stylesheet_style_appendOPV(result,
+-			CSS_PROP_MACSURF_OBJECT_POSITION,
+-			0, macsurf_object_position_pack(x, y));
+-	if (error != CSS_OK) {
++			CSS_PROP_MACSURF_OBJECT_POSITION, 0,
++			macsurf_object_position_pack(
++				hx != NULL ? hx->kw :
++					CSS_MACSURF_OBJECT_POSITION_CENTER,
++				vy != NULL ? vy->kw :
++					CSS_MACSURF_OBJECT_POSITION_CENTER));
++	if (error != CSS_OK)
+ 		*ctx = orig_ctx;
+-	}
+-
+ 	return error;
+ }
