@@ -1,0 +1,186 @@
+# netsurf: a REDRAW deferred by the broadcast reentrancy guard keeps its rect -- late images paint (unit 633)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 632)
+#
+# Found in unit 632. An image that finishes loading inside another
+# content's broadcast walk never painted: its own DONE broadcast calls
+# html_object_callback, which broadcasts CONTENT_MSG_REDRAW (the image's
+# box) on the page -- nested, so content_broadcast's reentrancy guard
+# (fixes500/515) caught it. The guard defers only messages that can be
+# replayed without data (fixes954: LOADING / READY / DONE) and dropped
+# the REDRAW ("not replay-safe, dropped"). Once the page itself was DONE
+# nothing else repainted that box: in the sim's still screenshot the
+# image is missing; on a device it appears only on the next scroll or
+# full redraw.
+#
+# content_protected.h / content.c: a REDRAW caught by the guard (with
+# its data) is merged into a per-content pending rect (redraw_pending,
+# redraw_x0..y1) instead of dropped. content_broadcast_flush_redraw()
+# broadcasts it with that rect: from the content's own exit-drain (before
+# the FIFO replay, which the flush's walk then drains, so c is not read
+# after a nested broadcast) and from hlcache's catch-up pump
+# (hlcache.c). A flush that finds a walk still active re-arms the pump.
+# Destroyed / cloned contents start with nothing pending. STATUS,
+# REFORMAT and the other data-carrying messages are still dropped as
+# before (fixes954).
+#
+# Gate page IMG-late-redraw (twelve images of one file, then three of
+# another that land after the page's DONE; Chromium paints all): 632
+# leaves the three late images white (3 of 3 runs), 633 paints them.
+#
+--- a/content/content_protected.h
++++ b/content/content_protected.h
+@@ -312,6 +312,16 @@
+ 	bool broadcast_in_progress;
+ 	content_msg broadcast_pending[CONTENT_BROADCAST_PENDING_MAX];
+ 	int broadcast_pending_count;
++	/** VitaBrowser unit 633: a REDRAW deferred by the reentrancy guard.
++	 * It cannot join broadcast_pending[] (a replay passes no data, and
++	 * REDRAW needs its rect), so it was dropped -- and an image that
++	 * finished loading inside another content's broadcast walk (its own
++	 * DONE -> html_object_callback -> the page's REDRAW) never painted.
++	 * Deferred REDRAWs are merged into one rect, in content
++	 * coordinates (x0, y0 inclusive; x1, y1 exclusive), and broadcast
++	 * with it by content_broadcast_flush_redraw(). */
++	bool redraw_pending;
++	int redraw_x0, redraw_y0, redraw_x1, redraw_y1;
+ 	/** VitaBrowser patch 484: the user the active walk visits next;
+ 	 * content_remove_user moves it past a user it unlinks (and frees) */
+ 	struct content_user *bc_next;
+@@ -440,6 +450,13 @@
+ void content_broadcast(struct content *c, content_msg msg, const union content_msg_data *data);
+ 
+ /**
++ * VitaBrowser unit 633: broadcast the REDRAW the reentrancy guard deferred
++ * for c (its merged rect), if any. A no-op while a broadcast walk is
++ * active (it stays pending) or when nothing is pending.
++ */
++void content_broadcast_flush_redraw(struct content *c);
++
++/**
+  * Send an error message to all users.
+  *
+  * \param c The content whose users should be informed of an error
+--- a/content/content.c
++++ b/content/content.c
+@@ -296,6 +296,7 @@
+ 	c->broadcast_in_progress = false;
+ 	c->bc_next = NULL;	/* patch 484 */
+ 	c->broadcast_pending_count = 0;
++	c->redraw_pending = false;	/* unit 633 */
+ 	c->total_size = 0;
+ 	c->http_code = 0;
+ 
+@@ -1200,7 +1201,33 @@
+ 		/* Append to the FIFO, preserving order.  Dedup only against the
+ 		 * immediately-previous queued message so repeated REDRAW/STATUS
+ 		 * don't flood the queue, while READY-then-DONE is kept intact. */
+-		if (!content_broadcast_replay_safe(msg)) {
++		if (msg == CONTENT_MSG_REDRAW && data != NULL) {
++			/* VitaBrowser unit 633: a REDRAW keeps its rect --
++			 * merged into the content's pending one and broadcast,
++			 * with it, once the active walk has unwound (this
++			 * content's exit-drain, or hlcache's catch-up pump).
++			 * Dropped, an image that finished inside another
++			 * content's walk never painted. */
++			int x0 = data->redraw.x, y0 = data->redraw.y;
++			int x1 = x0 + data->redraw.width;
++			int y1 = y0 + data->redraw.height;
++			if (!c->redraw_pending) {
++				c->redraw_pending = true;
++				c->redraw_x0 = x0;
++				c->redraw_y0 = y0;
++				c->redraw_x1 = x1;
++				c->redraw_y1 = y1;
++			} else {
++				if (x0 < c->redraw_x0) c->redraw_x0 = x0;
++				if (y0 < c->redraw_y0) c->redraw_y0 = y0;
++				if (x1 > c->redraw_x1) c->redraw_x1 = x1;
++				if (y1 > c->redraw_y1) c->redraw_y1 = y1;
++			}
++			macsurf_debug_log_writef(
++				"content_broadcast: REDRAW deferred c=%p (%d,%d)-(%d,%d)",
++				(void *)c, c->redraw_x0, c->redraw_y0,
++				c->redraw_x1, c->redraw_y1);
++		} else if (!content_broadcast_replay_safe(msg)) {
+ 			/* fixes954 - cannot be replayed without its data, so it
+ 			 * is dropped rather than queued.  Dropping a NOTIFICATION
+ 			 * is survivable: the caller already applied the state
+@@ -1359,6 +1386,12 @@
+ 				c->broadcast_pending_count, (void *)c);
+ 			c->broadcast_pending_count = 0;
+ 		}
++		c->redraw_pending = false;	/* unit 633 */
++	} else if (c->redraw_pending) {
++		/* unit 633: the REDRAW deferred for this content, with its
++		 * rect. Its own walk's exit-drain then replays the FIFO
++		 * below, so c is not read again here. */
++		content_broadcast_flush_redraw(c);
+ 	} else if (c->broadcast_pending_count > 0) {
+ 		int k;
+ 		pending_msg = c->broadcast_pending[0];
+@@ -1372,6 +1405,32 @@
+ 
+ 
+ /* exported interface documented in content_protected.h */
++void content_broadcast_flush_redraw(struct content *c)
++{
++	union content_msg_data data;
++
++	if (c == NULL || c->handler == NULL || !c->redraw_pending)
++		return;
++	if (content_broadcast_active || c->broadcast_in_progress) {
++		/* still inside a walk: stays pending, the pump comes back */
++		hlcache_request_broadcast_catchup();
++		return;
++	}
++	memset(&data, 0, sizeof data);
++	data.redraw.x = c->redraw_x0;
++	data.redraw.y = c->redraw_y0;
++	data.redraw.width = c->redraw_x1 - c->redraw_x0;
++	data.redraw.height = c->redraw_y1 - c->redraw_y0;
++	c->redraw_pending = false;
++	macsurf_debug_log_writef(
++		"content_broadcast: REDRAW replay c=%p (%d,%d) %dx%d",
++		(void *)c, data.redraw.x, data.redraw.y,
++		data.redraw.width, data.redraw.height);
++	content_broadcast(c, CONTENT_MSG_REDRAW, &data);
++}
++
++
++/* exported interface documented in content_protected.h */
+ void
+ content_broadcast_error(struct content *c, nserror errorcode, const char *msg)
+ {
+@@ -2073,6 +2132,7 @@
+ 	nc->locked = c->locked;
+ 	nc->broadcast_in_progress = false;
+ 	nc->broadcast_pending_count = 0;
++	nc->redraw_pending = false;	/* unit 633 */
+ 	nc->total_size = c->total_size;
+ 	nc->http_code = c->http_code;
+ 
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -1165,8 +1165,11 @@
+ 				(void *)c);
+ 			continue;
+ 		}
+-		if (c->broadcast_pending_count <= 0)
++		if (c->broadcast_pending_count <= 0) {
++			/* unit 633: a deferred REDRAW only */
++			content_broadcast_flush_redraw(c);
+ 			continue;
++		}
+ 
+ 		/* Pop the FIFO front; content_broadcast's own exit-drain replays
+ 		 * the remainder of this content's queue in order. */
+@@ -1179,6 +1182,8 @@
+ 			"hlcache_catchup: replay msg=%d c=%p",
+ 			(int)msg, (void *)c);
+ 		content_broadcast(c, msg, NULL);
++		/* unit 633: a deferred REDRAW is flushed by that broadcast's
++		 * exit-drain (c is not read again here) */
+ 	}
+ }
+ 

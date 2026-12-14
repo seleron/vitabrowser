@@ -664,6 +664,7 @@ HTML-button-pseudo file:///app0:/testpages/HTML-button-pseudo.html
 CSS-minmax-height-pct file:///app0:/testpages/CSS-minmax-height-pct.html
 tf631 file:///app0:/testpages/tf631.html
 CSS-object-position-keywords file:///app0:/testpages/CSS-object-position-keywords.html
+IMG-late-redraw file:///app0:/testpages/IMG-late-redraw.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2826,6 +2827,16 @@ if [ -n "$op632s" ]; then
 fi
 echo "  CSS-object-position-keywords: [${op632v}] ([R w R w R w R w R w R w R w R w R w R w R R B B R B R w R w ])"
 [ "$op632v" = "R w R w R w R w R w R w R w R w R w R w R R B B R B R w R w " ] || fail "object-position keywords"
+# Unit 633: an image landing inside another content's broadcast walk
+# paints -- its REDRAW was dropped by the reentrancy guard. The three late
+# images (R B R) and an early one (R); 632 left the late ones white.
+lr633s=$(ls "$OUT"/snaps/N-*-IMG-late-redraw.png 2>/dev/null | head -1)
+lr633v=
+if [ -n "$lr633s" ]; then
+	lr633v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$lr633s" 30,150 170,150 230,150 40,60 | awk '{c="?"; if ($2 > 200 && $3 < 60 && $4 < 60) c="R"; else if ($2 < 60 && $3 < 60 && $4 > 200) c="B"; else if ($2 > 200 && $3 > 200 && $4 > 200) c="w"; printf "%s ", c}')
+fi
+echo "  IMG-late-redraw: [${lr633v}] ([R B R R ])"
+[ "$lr633v" = "R B R R " ] || fail "late image redraw"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
