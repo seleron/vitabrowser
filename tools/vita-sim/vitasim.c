@@ -54,6 +54,11 @@ static unsigned int sim_failures;
 static int clip_on;
 static int cx0, cy0, cx1 = W, cy1 = H;
 static unsigned int frames, calls;
+/* VitaBrowser unit 635: frames the frontend drew only for animation
+ * frames (vitasim_frame_is_anim): shown, but not counted in `frames`, so
+ * a page whose only activity is a looping animation still settles. */
+static unsigned int anim_frames;
+int vitasim_frame_is_anim(void) __attribute__((weak));
 
 /* ---- pixels ---------------------------------------------------------- */
 
@@ -114,7 +119,10 @@ void vita2d_clear_screen(void)
 void vita2d_swap_buffers(void)
 {
 	memcpy(shown, back, sizeof(shown));
-	frames++;
+	if (vitasim_frame_is_anim != NULL && vitasim_frame_is_anim())
+		anim_frames++;	/* unit 635 */
+	else
+		frames++;
 }
 /* The front buffer: what vita_diag_screenshot() reads. */
 void *vita2d_get_current_fb(void) { return shown; }
@@ -847,6 +855,9 @@ int sceCtrlPeekBufferPositive(int port, SceCtrlData *pad, int count)
 		snprintf(path, sizeof(path), "%s/page-%02u.png", out, page);
 		write_png(path, shown);
 	}
+	if (anim_frames != 0)	/* unit 635 */
+		printf("vitasim: %u animation-only frames so far (not counted)\n",
+		       anim_frames);
 	printf("vitasim: page %u settled after %u frames, %u draw calls total\n",
 	       page, frames, calls);
 	idle = 0;

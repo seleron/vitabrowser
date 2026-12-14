@@ -1,0 +1,270 @@
+# netsurf: the simulator settles on a page whose only activity is an animation (unit 635, with tools/vita-sim/vitasim.c)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 634)
+#
+# Since unit 634 a visible animated image repaints the page up to every
+# HTML_ANIM_MIN_MS. tools/vita-sim's settle (and ready) wait for ~1 s with
+# no frame, so a page with a visible looping animation never settled: a
+# scorecard site would time out, a gate page would stall the autotest.
+#
+#  - object.c: macsurf_anim_flush_active is true while html_anim_flush
+#    broadcasts (object.h).
+#  - vita/window.c: gui_window.dirty_anim_only -- every invalidation since
+#    the window's last paint came from an animation flush. The invalidate
+#    handler keeps it only while nothing else has dirtied the window;
+#    every other way of dirtying it clears it; the paint resets it.
+#    vita_window_dirty_anim_only() (window.h).
+#  - vita/main.c (VITA_HOST_SIM): a frame drawn for that alone -- no
+#    autotest frame, no dump, no overlay change -- is flagged for
+#    vitasim_frame_is_anim(), which the simulator reads at the swap.
+#
+# vitasim.c (not a patch): such a frame is shown (screenshots stay
+# current) but not counted in `frames`, so settle / ready pass over it.
+# A device build is unchanged: the flag is written, nothing reads it.
+#
+# Gate page IMG-gif-loop (a 20 ms GIF looping forever): 634 never settled
+# (90 s cap, no screenshot); 635 settles in ~2 s with the animation
+# running. A looping GIF beside a script changing text every 300 ms for
+# 3 s settles at ~4.1 s: real changes still count.
+#
+--- a/content/handlers/html/object.h
++++ b/content/handlers/html/object.h
+@@ -70,6 +70,14 @@
+ void macsurf_viewport_get(int *scroll_y, int *viewport_h);
+ 
+ /**
++ * VitaBrowser unit 635: true while an animation-frame flush is being
++ * broadcast (object.c html_anim_flush): an invalidation then is only an
++ * animation frame. vita/window.c uses it so the simulator's settle can
++ * pass over frames drawn for animations alone.
++ */
++extern bool macsurf_anim_flush_active;
++
++/**
+  * close content of content objects associated with a HTML content
+  *
+  * \param html The html content to close the objects from.
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -519,6 +519,11 @@
+  */
+ #define HTML_ANIM_MIN_MS 200
+ 
++/* VitaBrowser unit 635: true while html_anim_flush broadcasts, so the
++ * frontend can tell an invalidation that is only an animation frame
++ * (object.h; vita/window.c, for the simulator's settle) */
++bool macsurf_anim_flush_active = false;
++
+ static void html_anim_flush(void *p)
+ {
+ 	html_content *c = p;
+@@ -535,7 +540,9 @@
+ 	c->anim_pending = false;
+ 	nsu_getmonotonic_ms(&c->anim_last_ms);
+ 	/* outside any walk from the scheduler; kept should one be active */
++	macsurf_anim_flush_active = true;	/* unit 635 */
+ 	content_broadcast_redraw_keep(&c->base, &data);
++	macsurf_anim_flush_active = false;
+ }
+ 
+ /* exported interface documented in html/object.h */
+--- a/frontends/vita/window.h
++++ b/frontends/vita/window.h
+@@ -33,6 +33,14 @@
+ bool vita_window_needs_redraw(struct gui_window *gw);
+ 
+ /**
++ * VitaBrowser unit 635: the window needs a redraw only for animation
++ * frames (object.c's rate-limited flush): nothing else has changed since
++ * its last paint. The simulator does not count such a frame as activity
++ * when it waits for a page to settle.
++ */
++bool vita_window_dirty_anim_only(struct gui_window *gw);
++
++/**
+  * Paint the window's content into the current vita2d frame.
+  * Call between vita2d_start_drawing() and vita2d_end_drawing().
+  */
+--- a/frontends/vita/window.c
++++ b/frontends/vita/window.c
+@@ -51,6 +51,9 @@
+  * viewport + margin and leaves the rest for a later scroll. Called after
+  * every frame's redraw, in content (CSS) pixels. */
+ extern void macsurf_lazyimg_viewport_changed(int scroll_y, int viewport_h);
++/* content/handlers/html/object.c (unit 635): true while an animation
++ * frame's redraw is broadcast */
++extern bool macsurf_anim_flush_active;
+ 
+ #include "vita/diag.h"
+ #include "vita/plot.h"
+@@ -62,6 +65,9 @@
+ 	int scrollx;
+ 	int scrolly;
+ 	bool dirty;
++	/** unit 635: everything that dirtied the window since its last
++	 * paint was an animation frame (vita_window_dirty_anim_only) */
++	bool dirty_anim_only;
+ 	bool loading;	/**< between START_ and STOP_THROBBER */
+ 	unsigned int new_content;	/**< GW_EVENT_NEW_CONTENT count */
+ 	char title[160];		/**< the page's title, for the HUD */
+@@ -86,7 +92,7 @@
+ 	if (gw == NULL)
+ 		return NULL;
+ 	gw->bw = bw;
+-	gw->dirty = true;
++	{ gw->dirty = true; gw->dirty_anim_only = false; }
+ 	/* A new window covers the view until it is closed. */
+ 	gw->below = vita_current;
+ 	vita_current = gw;
+@@ -108,7 +114,7 @@
+ 			}
+ 	}
+ 	if (vita_current != NULL)
+-		vita_current->dirty = true;	/* shown again */
++		{ vita_current->dirty = true; vita_current->dirty_anim_only = false; }	/* shown again */
+ 	free(gw);
+ }
+ 
+@@ -161,6 +167,14 @@
+ static nserror vita_window_invalidate(struct gui_window *gw,
+ 				      const struct rect *rect)
+ {
++	/* unit 635: an animation frame keeps the window animation-only
++	 * only if nothing else had dirtied it */
++	if (macsurf_anim_flush_active) {
++		if (!gw->dirty)
++			gw->dirty_anim_only = true;
++	} else {
++		gw->dirty_anim_only = false;
++	}
+ 	gw->dirty = true;
+ 	return NSERROR_OK;
+ }
+@@ -198,12 +212,12 @@
+ 			sx = (x1 - x0 > VITA_SCREEN_WIDTH) ? x0 :
+ 				(x0 + x1 - VITA_SCREEN_WIDTH) / 2;
+ 		vita_window_scroll_to(gw, sx, sy);
+-		gw->dirty = true;
++		{ gw->dirty = true; gw->dirty_anim_only = false; }
+ 		return NSERROR_OK;
+ 	}
+ 	gw->scrollx = rect->x0;
+ 	gw->scrolly = rect->y0;
+-	gw->dirty = true;
++	{ gw->dirty = true; gw->dirty_anim_only = false; }
+ 	return NSERROR_OK;
+ }
+ 
+@@ -227,15 +241,15 @@
+ 		vita_find_reset(gw);
+ 		gw->scrollx = 0;
+ 		gw->scrolly = 0;
+-		gw->dirty = true;
++		{ gw->dirty = true; gw->dirty_anim_only = false; }
+ 		break;
+ 	case GW_EVENT_START_THROBBER:
+ 		gw->loading = true;
+-		gw->dirty = true;	/* the HUD's loading mark */
++		{ gw->dirty = true; gw->dirty_anim_only = false; }	/* the HUD's loading mark */
+ 		break;
+ 	case GW_EVENT_STOP_THROBBER:
+ 		gw->loading = false;
+-		gw->dirty = true;
++		{ gw->dirty = true; gw->dirty_anim_only = false; }
+ 		/* Memory after every load: two script-heavy pages at once
+ 		 * (a popup over its opener) ran out of it silently (run 22). */
+ 		vita_diag_memory("page done");
+@@ -243,7 +257,7 @@
+ 	case GW_EVENT_UPDATE_EXTENT:
+ 		/* Re-clamp the scroll offset to the new extent. */
+ 		vita_window_scroll_by(gw, 0, 0);
+-		gw->dirty = true;
++		{ gw->dirty = true; gw->dirty_anim_only = false; }
+ 		break;
+ 	default:
+ 		break;
+@@ -255,7 +269,7 @@
+ {
+ 	vita_diag_log("gw title: %s", title);
+ 	snprintf(gw->title, sizeof(gw->title), "%s", title ? title : "");
+-	gw->dirty = true;	/* the HUD shows it */
++	{ gw->dirty = true; gw->dirty_anim_only = false; }	/* the HUD shows it */
+ }
+ 
+ /* exported interface documented in vita/window.h */
+@@ -283,6 +297,12 @@
+ }
+ 
+ /* exported interface documented in vita/window.h */
++/* exported interface documented in vita/window.h */
++bool vita_window_dirty_anim_only(struct gui_window *gw)
++{
++	return gw != NULL && gw->dirty && gw->dirty_anim_only;
++}
++
+ bool vita_window_needs_redraw(struct gui_window *gw)
+ {
+ 	return gw != NULL && gw->dirty && browser_window_redraw_ready(gw->bw);
+@@ -323,6 +343,7 @@
+ 				(int)(VITA_SCREEN_HEIGHT / scale));
+ 	}
+ 	gw->dirty = false;
++	gw->dirty_anim_only = false;	/* unit 635 */
+ }
+ 
+ /* content/handlers/html/box_inspect.h: position: fixed boxes are painted
+@@ -367,7 +388,7 @@
+ 	if (dx != gw->scrollx || dy != gw->scrolly) {
+ 		gw->scrollx = dx;
+ 		gw->scrolly = dy;
+-		gw->dirty = true;
++		{ gw->dirty = true; gw->dirty_anim_only = false; }
+ 	}
+ 	sync_fixed(gw);
+ }
+@@ -420,7 +441,7 @@
+ void vita_window_force_redraw(struct gui_window *gw)
+ {
+ 	if (gw != NULL)
+-		gw->dirty = true;
++		{ gw->dirty = true; gw->dirty_anim_only = false; }
+ }
+ 
+ /* exported interface documented in vita/window.h */
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1074,6 +1074,16 @@
+  * "nav URL" and "eval FILE" (JavaScript run in the current page). */
+ const char *vitasim_take_command(void);
+ 
++/* VitaBrowser unit 635: the frame being drawn is only for animation
++ * frames (vita_window_dirty_anim_only, and nothing else to paint);
++ * tools/vita-sim's settle / ready do not count it (vitasim.c, weak). */
++static bool vitasim_frame_anim;
++int vitasim_frame_is_anim(void);
++int vitasim_frame_is_anim(void)
++{
++	return vitasim_frame_anim;
++}
++
+ /* VitaBrowser patch 435: the window the script's commands act on, for
+  * vitasim_page_ready (set every main-loop pass by vitasim_command). */
+ static struct browser_window *vitasim_bw;
+@@ -1462,8 +1472,17 @@
+ 					 page_name(vita_page));
+ 				snap_name = snap;
+ 			}
++#ifdef VITA_HOST_SIM
++			/* unit 635 */
++			vitasim_frame_anim = kind == FRAME_NONE && !dump_now &&
++				!vita_overlay_dirty &&
++				vita_window_dirty_anim_only(gw);
++#endif
+ 			draw_frame(gw, kind == FRAME_DUMP || dump_now,
+ 				   snap_name);
++#ifdef VITA_HOST_SIM
++			vitasim_frame_anim = false;
++#endif
+ 			if (kind != FRAME_NONE)
+ 				autotest_post(gw, bw, kind);
+ 		} else {

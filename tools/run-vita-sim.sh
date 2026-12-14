@@ -666,6 +666,7 @@ tf631 file:///app0:/testpages/tf631.html
 CSS-object-position-keywords file:///app0:/testpages/CSS-object-position-keywords.html
 IMG-late-redraw file:///app0:/testpages/IMG-late-redraw.html
 IMG-gif-animate file:///app0:/testpages/IMG-gif-animate.html
+IMG-gif-loop file:///app0:/testpages/IMG-gif-loop.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2848,6 +2849,16 @@ if [ -n "$an634s" ]; then
 fi
 echo "  IMG-gif-animate: [${an634v}] ([B B ])"
 [ "$an634v" = "B B " ] || fail "animated image"
+# Unit 635: a page whose only activity is a looping GIF settles (its
+# animation-only frames are not counted); the snapshot shows the image on
+# either frame (A). 634 never settled there.
+lp635s=$(ls "$OUT"/snaps/N-*-IMG-gif-loop.png 2>/dev/null | head -1)
+lp635v=
+if [ -n "$lp635s" ]; then
+	lp635v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$lp635s" 40,60 | awk '{c="?"; if (($2 > 200 && $3 < 60 && $4 < 60) || ($2 < 60 && $3 < 60 && $4 > 200)) c="A"; else if ($2 > 200 && $3 > 200 && $4 > 200) c="w"; printf "%s ", c}')
+fi
+echo "  IMG-gif-loop: [${lp635v}] ([A ])"
+[ "$lp635v" = "A " ] || fail "looping animation settles"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
