@@ -29278,3 +29278,49 @@ so neither limit was applied.
 Chromium 17/17, 629 13/17, 630 17/17.
 
 **Gate:** gate630 exit 0 (full suite green; MMH629 17/17).
+
+## Scorecard A/B 629 / 630 (same reference) and census 541 / 630 (2026-12-14)
+
+**Scorecard:** `score/sc630` (arm 630 via `--sim`, fresh Chromium
+reference) and `sc629s` (arm 629, `--reuse-ref sc630`). All-mean 85.0 ->
+85.3. No site moves because of 630.
+
+- **guardian -0.7** (visual 0.571 -> 0.553) is the known scrollbar load
+  effect. The 629 load came without the page scrollbar and with an ad
+  slot at the top, and the consent dialog sat 8 px right. The 630 shot,
+  with the scrollbar, no ad slot and the dialog at x 180, matches 629's
+  own `gu629` check and its `sc629` run (both 0.553).
+- **google +4.8** (text 0.689 -> 0.8) is trending-search drift between
+  loads.
+- hackernews +0.8 and stackoverflow +0.1 are drift; ddglite and bbc are
+  flat.
+
+**Census** (`score/c21-630`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 6.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 630 |
+|---|---|---|
+| guardian | 163.8 | 144.1 |
+| stackoverflow | 153.3 | 121.8 |
+| youtube | 139.4 | 134.7 |
+| claude | 47.6 | 114.1 |
+| github | 47.8 | 90.6 |
+| rte | 107.6 | 88.0 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.6 |
+
+These are within a few MiB of c21-629.
+
+**Unit 630 done** (050f426; gate630 exit 0; A/B: no real-site change,
+as expected for empty min-height blocks; census clean). The
+"empty-block min-height" open item from 629 is closed. Open items
+carried forward:
+
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an inline abspos child of a flex counts as an item (621);
+- `transform-origin` is ignored (619);
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
