@@ -29090,3 +29090,40 @@ existing wpblog icon-font / font-metrics open item, not as a 628 defect.
 
 **Gate:** gate628 exit 0 (full suite green; BTP628 12/12; the
 pseudo-element pages pass).
+
+## Scorecard A/B 627 / 628 (same reference) and census 541 / 628 (2026-12-14)
+
+**Scorecard:** `score/sc628` (arm 628 via `--sim`, fresh Chromium
+reference) and `sc627s` (arm 627, `--reuse-ref sc628`). All-mean 85.1 ->
+85.2.
+
+- **wpnews +0.6 (visual 0.640 -> 0.654) is 628 on both counts.** The
+  post meta's separator, an inline-block span's pseudo-element, now
+  draws ("RELEASES · December 8"; it was " . "). And, as on make.wordpress
+  (unit 628), the main nav's submenu buttons carry their chevrons and the
+  row overflows with our wider fallback font: Merch and the "..."
+  overflow menu wrap onto a second row. The metric scores the sum as a
+  gain. The overflow is tracked under the wpblog icon-font / font-metrics
+  open item, per the owner's decision.
+- **wpblog +0.1** is the same pair of effects (unit 628).
+- hackernews +1.2 is text drift; google -0.1 and stackoverflow -0.1 are
+  noise (google's text 0.783 on both runs: the reference's trending list
+  differs from both loads); claude is unchanged at 0.598.
+
+**Census** (`score/c21-628`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 6.0. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 628 |
+|---|---|---|
+| guardian | 170.0 | 149.8 |
+| stackoverflow | 160.5 | 122.7 |
+| youtube | 140.4 | 133.7 |
+| claude | 47.6 | 111.7 |
+| github | 47.8 | 90.7 |
+| rte | 107.7 | 88.2 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.7 |
+
+**Unit 628 done** (3541186; gate628 exit 0; A/B: wpnews up, wpblog flat,
+the WordPress nav overflow recorded; census clean).
