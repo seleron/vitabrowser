@@ -668,6 +668,7 @@ IMG-late-redraw file:///app0:/testpages/IMG-late-redraw.html
 IMG-gif-animate file:///app0:/testpages/IMG-gif-animate.html
 IMG-gif-loop file:///app0:/testpages/IMG-gif-loop.html
 CSS-object-position-4value file:///app0:/testpages/CSS-object-position-4value.html
+CSS-object-position-overflow file:///app0:/testpages/CSS-object-position-overflow.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2870,6 +2871,17 @@ if [ -n "$op636s" ]; then
 fi
 echo "  CSS-object-position-4value: [${op636v}] ([R w R w R w R w R w R w ])"
 [ "$op636v" = "R w R w R w R w R w R w " ] || fail "object-position 4-value"
+# Unit 637: object-position offsets past the box hang off it, cut at the
+# box: -20px 0, 100px 30px, right -10px bottom -10px, 150% (entirely
+# outside), cover -50% 0 and 150% 0, and 200px 0 (past the old +-128
+# storage). Chromium; 636 6/14.
+op637s=$(ls "$OUT"/snaps/N-*-CSS-object-position-overflow.png 2>/dev/null | head -1)
+op637v=
+if [ -n "$op637s" ]; then
+	op637v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$op637s" 30,60 50,60 280,85 260,85 420,90 405,90 580,70 530,70 665,70 635,70 785,70 815,70 240,150 160,150 | awk '{c="?"; if ($2 > 200 && $3 < 60 && $4 < 60) c="R"; else if ($2 < 60 && $3 < 60 && $4 > 200) c="B"; else if ($2 > 200 && $3 > 200 && $4 > 200) c="w"; printf "%s ", c}')
+fi
+echo "  CSS-object-position-overflow: [${op637v}] ([R w R w R w w w R w B w R w ])"
+[ "$op637v" = "R w R w R w w w R w B w R w " ] || fail "object-position overflow"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
