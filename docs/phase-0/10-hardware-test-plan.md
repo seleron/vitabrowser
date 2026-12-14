@@ -28703,3 +28703,52 @@ loads:
 
 **Unit 623 done** (612fc26; build-patched applied 703 failed 2; gate623
 exit 0; A/B and census clean).
+
+## Unit 624 (2026-12-14, e63126a): layout -- implicit grid columns; the auto-placement cursor after a column-placed item
+
+**Why.** Unit 623 left this open: `grid-template-areas` with no column
+list makes no columns. `css_rewrite.c` turns area names into line
+numbers, but an item placed past the explicit columns was clamped into
+the last one, so every item of `"a b c"` sat in column 1. The probe
+`ia624.html` (623 against Chromium) showed the same clamp wherever an
+item is placed past the template:
+
+| case | Chromium | 623 |
+|---|---|---|
+| areas `"a b c"`, no columns: area c | x 200 | 0 |
+| areas `"h h" "s m"`: area m | 150, row 2 | 0, row 2 |
+| no template, `grid-column: 3` | x 200 | 0, a new row |
+| `100px` template, `grid-column: 2` | x 100, 200 wide | 0, a new row |
+| areas with `grid-template-columns` | right | right |
+
+**Change** (`624-netsurf-grid-implicit-columns.patch`, layout_grid.c,
+CSS Grid 7.5):
+
+- **The column count:** before sizing, the largest explicit column end
+  among the items sets the column count when there is no template
+  (equal columns, as Chromium gives empty or equal items).
+- **After a template:** that end adds implicit `auto` columns, which the
+  placed path sizes as it does other `auto` columns.
+
+**Found on the way: the auto-placement cursor (8.5 step 4).** My
+expected value for "auto items around a column-placed one" was wrong:
+Chromium puts them on the next row. In sparse row flow, an item with
+only a definite column moves the cursor to its column (a row down if
+that is left of the cursor), and the auto items after it continue from
+there. Our pass 1 found the item a free row but left the cursor, so the
+later auto items backfilled the rows before it. The cursor now moves;
+dense flow and column flow are unchanged.
+
+**Gate page** `CSS-grid-implicit-columns` has 12 checks (Chromium's
+values):
+
+- areas without columns: a single area, two spanning areas, two rows;
+- `grid-column` past a template and with no template, and
+  `2 / span 2`;
+- the cursor after a column-placed item;
+- guards: an unplaced grid, and areas with columns.
+
+Chromium 12/12, 623 4/12, 624 12/12.
+
+**Gate:** gate624 exit 0 (full suite green; GIC624 12/12; the grid pages
+599-623 pass).
