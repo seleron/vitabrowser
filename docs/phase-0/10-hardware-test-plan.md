@@ -29949,3 +29949,58 @@ census clean). The "sim never settles on a looping animation" item from
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 636 (2026-12-14, c83e762): object-position -- the 4-value form, edge offsets
+
+**Why.** This is the owner's lever 636, from 632's open list. The form
+is `[left | right] <length-percentage> && [top | bottom]
+<length-percentage>`, in either order. The parser read at most two
+values; the rest left the declaration invalid, and the image sat
+centred.
+
+**Chromium** (`getComputedStyle`) accepts only the 4-value form, with
+the edges in either order, and computes a far edge as
+`calc(100% - offset)`. Every 3-value form is invalid (`right 10px top`,
+`left top 10px`, `center top 10px`, `right 10px center`,
+`top 5px left`), as in CSS `<position>`.
+
+**Change:**
+
+- **`636-libcss-object-position-4value.patch`:** `p_macsurf_object_position.c`
+  reads up to four components. With four: an edge keyword and an offset
+  per axis, one horizontal and one vertical, `center` not allowed.
+  - A percentage from the far edge folds into one: `right 25%` = 75%.
+  - A length from the far edge cannot fold into the one value per axis
+    the numeric form holds, so it keeps the length and marks the axis
+    END. The mark goes in keyword bits the numeric opv now carries:
+    `0x0080 | pack(x, y)`, still exactly 0x0080 for every other numeric
+    value.
+  - Three components are invalid.
+  - `s_macsurf_object_position.c` turns a numeric opv's keyword bits
+    into the keyword slot (none: the centre default, as before).
+  - `important.c` skips the packed word for any numeric opv
+    (`value & 0x0080`).
+- **`636-netsurf-object-position-far-edge.patch`:**
+  `html_redraw_object_pos_offset` places a px axis whose keyword slot is
+  END at the free space less the length.
+
+**Gate page** `CSS-object-position-4value`: 632's 40×40 red image,
+`object-fit: none` in 120×60 boxes, six cases, 12 pixel points, checked
+against Chromium's screenshot.
+
+- `right 10px bottom 5px`, and the same reversed;
+- `right 25% bottom 50%`;
+- `left 10px top 5px`;
+- `right 10px top 0`;
+- the invalid `right 10px top`, which stays centred.
+
+635 matches 2/12 (the invalid case only); 636 matches 12/12. 632's
+`CSS-object-position-keywords` stays 30/30.
+
+**Not covered:** a far-edge length under `cover` that pushes the image
+past the box's edge. The consumer's clamp keeps the image within the
+free space (fixes201's QuickDraw clip rule), where Chromium lets it hang
+off.
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 720, failed
+2); gate636 exit 0 (full suite green; the 4-value page 12/12; 632's keyword page 30/30).
