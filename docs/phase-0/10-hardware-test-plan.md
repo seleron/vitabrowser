@@ -29790,3 +29790,68 @@ and a stretched 80×40 copy. Chromium ends on blue; 633 shows both red
   any does.
 
 **Gate:** gate634 exit 0 (full suite green; IMG-gif-animate B B; IMG-late-redraw R B R R).
+
+## Scorecard A/B 633 / 634 (same reference) and census 541 / 634 (2026-12-14)
+
+**Scorecard:** `score/sc634` (arm 634, fresh Chromium reference) and
+`sc633s` (arm 633, `--reuse-ref sc634`). All-mean 85.1 -> 85.1, and
+every tier is within drift. **No site timed out**, so no scorecard site
+has a visible, endlessly looping animation, which would keep the sim
+from settling.
+
+Site moves:
+
+- claude +1.0 is its run-order pair (0.598 / 0.623);
+- guardian +0.7 is the scrollbar load effect;
+- hackernews -0.2 and stackoverflow -0.5 are drift.
+
+**Frames now reach the page on real sites.** Count of frame REDRAWs the
+guard dropped:
+
+| site | 633 | 634 |
+|---|---|---|
+| wpblog | 311 | 2 |
+| textfiles | 10 | 0 |
+
+wpblog's GIF is far below the fold, so its frames are culled. Neither
+site's still-screenshot score moved.
+
+**Census** (`score/c21-634`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.3 / 7.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 634 |
+|---|---|---|
+| guardian | 166.2 | 149.2 |
+| stackoverflow | 162.8 | 122.9 |
+| youtube | 139.4 | 134.9 |
+| claude | 47.7 | 113.5 |
+| github | 47.6 | 90.2 |
+| rte | 107.1 | 87.6 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.2 | 119.7 |
+
+These are within run variance of c21-633.
+
+**Unit 634 done** (ad5b6de; gate634 exit 0; A/B: no regression, no
+timeouts; census clean). The animated-images item from 633 is closed.
+
+Hardware hand-off, added:
+
+- the cost of an animation repaint (one full-screen repaint per 200 ms
+  while an animation is on screen), and `HTML_ANIM_MIN_MS` tuned to it.
+
+Open items carried forward:
+
+- a page with a visible looping animation never settles in the sim
+  harness (`settle` needs a second without a frame); no gate page or
+  scorecard site has one today;
+- STATUS / REFORMAT / GETDIMS inside a walk are still dropped
+  (fixes954);
+- `object-position` 3- and 4-value forms (632);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an inline abspos child of a flex counts as an item (621);
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
