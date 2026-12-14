@@ -30051,3 +30051,48 @@ the 3-value forms are invalid by spec. Open items carried forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 637 (2026-12-14, 6cb8cd7): object-position -- offsets hang off the box; +-2048 range
+
+**Why.** This is the owner's lever 637, from 636's open list: an
+`object-position` offset past the box was clamped to it, where Chromium
+lets the image move past the box and cuts it at the content box.
+
+**Two limits, both in the numeric form (fixes201):**
+
+1. **A clamp in `html_redraw_object_pos_offset`.** The offset was kept
+   within the free space ("for QuickDraw"; 632 made it work in either
+   direction). So `-20px 0` drew the image at the left edge instead of
+   20 px past it, `150%` drew it inside the box instead of outside, and
+   under `cover` an offset past either end stopped at the end.
+2. **The storage range.** Each axis was 14 signed bits of Q8.6, which
+   capped every value at ±128: `150%` was stored as 127.98%, and `200px`
+   as 128 px. Removing the clamp alone left `150%` still showing (the
+   first build: 5 of 6 cases right).
+
+**Change:**
+
+- **`637-netsurf-object-position-overflow.patch` (redraw.c):** the clamp
+  is removed. An object's paint is already clipped to its padding box,
+  set in `html_redraw_box_inner` before object-fit is applied. For an
+  `<img>` with no padding that is the content box, so the part outside
+  is cut, as in Chromium; that same clip is what already cropped
+  `cover`. The keyword form never left the box and is unchanged. The
+  decoder reads Q12.2.
+- **`637-libcss-object-position-range.patch`:** the packer writes Q12.2
+  (±2048, in quarters) in the same 14 bits. A quarter of a percent or a
+  pixel is finer than anything the consumer resolves.
+
+**Gate page** `CSS-object-position-overflow`: seven cases, 14 pixel
+points, checked against Chromium's screenshot.
+
+- `object-fit: none` with 632's red image: `-20px 0`, `100px 30px`,
+  `right -10px bottom -10px`, `150%` (entirely outside, so nothing
+  shows), and `200px 0` in a 300 px box (past the old ±128).
+- `cover` with the red/blue image: `-50% 0` and `150% 0`.
+
+636 matches 6/14; 637 matches 14/14. The 632 keyword page (30/30) and
+the 636 4-value page (12/12) are unchanged.
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 722, failed
+2); gate637 exit 0 (full suite green; the three object-position pages match).
