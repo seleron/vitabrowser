@@ -30193,3 +30193,45 @@ the items at 100 / 200; Chromium puts them at 0 / 100. For grid,
 either way.
 
 **Gate:** gate638 exit 0 (full suite green; FAI638 12/12; the flex pages pass).
+
+## Scorecard A/B 637 / 638 (same reference) and census 541 / 638 (2026-12-14)
+
+**Scorecard:** `score/sc638` (arm 638, fresh Chromium reference) and
+`sc637s` (arm 637, `--reuse-ref sc638`). All-mean 85.5 -> 85.7. The
+wordpress tier, home of 621's nav bar, is unchanged at 84.3. No site
+regressed:
+
+- claude +1.0 is its run-order pair (0.598 / 0.623);
+- google +1.7 is trending drift;
+- guardian +0.3, hackernews +1.0 and stackoverflow -0.2 are drift.
+
+**Census** (`score/c21-638`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 638 |
+|---|---|---|
+| guardian | 163.9 | 149.6 |
+| stackoverflow | 161.2 | 123.1 |
+| youtube | 139.8 | 134.4 |
+| claude | 47.5 | 113.5 |
+| github | 47.6 | 90.8 |
+| rte | 107.2 | 87.7 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.6 |
+
+These are within run variance of c21-637.
+
+**Unit 638 done** (fe5db51; gate638 exit 0; A/B: no regression; census
+clean). The inline-abspos-flex-child item from 621 is closed. Open items
+carried forward:
+
+- **grid auto-placement gives an abspos child a cell** (638, new;
+  `gr638.html`: items at 100 / 200, Chromium 0 / 100);
+- STATUS / REFORMAT / GETDIMS inside a walk are still dropped
+  (fixes954);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
