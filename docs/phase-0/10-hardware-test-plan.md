@@ -29519,3 +29519,53 @@ the image; in a still screenshot it is missing.
 
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 715, failed
 2); gate632 exit 0 (full suite green; the object-position page 30/30; tf631 and the transform page pass).
+
+## Scorecard A/B 631 / 632 (same reference) and census 541 / 632 (2026-12-14)
+
+**Scorecard:** `score/sc632` (arm 632 via `--sim`, fresh Chromium
+reference) and `sc631s` (arm 631, `--reuse-ref sc632`). All-mean 84.3 ->
+85.6. No site moves because of 632. I checked the shots of every site
+that moved:
+
+- **google +23.0** (text 0.373 -> 0.843): the 631 load was served the
+  bare homepage variant, without the reference's trending-search text.
+- **ddglite -1.3** (visual 0.403 -> 0.370): the 631 load got real
+  results and the 632 load the "bots use DuckDuckGo too" challenge.
+  This is the server's choice, not layout.
+- hackernews +0.6 and stackoverflow +0.2 are drift; oldreddit is a bot
+  wall on both.
+
+None of the scorecard sites uses `object-position` in a way that
+changed.
+
+**Census** (`score/c21-632`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 6.7. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 632 |
+|---|---|---|
+| guardian | 171.0 | 144.6 |
+| stackoverflow | 165.2 | 121.9 |
+| youtube | 140.6 | 135.3 |
+| claude | 47.6 | 114.5 |
+| github | 47.5 | 90.2 |
+| rte | 107.1 | 87.6 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.7 |
+
+These are within a few MiB of c21-631.
+
+**Unit 632 done** (dcf57ac; build-patched applied 715 / failed 2;
+gate632 exit 0; A/B: no real-site regression; census clean). The
+`object-position: left / right` open item from 631 is closed. Open
+items carried forward:
+
+- an image finishing mid-broadcast is never repainted (632: the
+  `content_broadcast` re-entrancy guard drops msg 9);
+- `object-position` 3- and 4-value edge-offset forms (632);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an inline abspos child of a flex counts as an item (621);
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
