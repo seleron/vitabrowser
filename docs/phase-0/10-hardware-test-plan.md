@@ -28752,3 +28752,40 @@ Chromium 12/12, 623 4/12, 624 12/12.
 
 **Gate:** gate624 exit 0 (full suite green; GIC624 12/12; the grid pages
 599-623 pass).
+
+## Scorecard A/B 623 / 624 (same reference) and census 541 / 624 (2026-12-14)
+
+**Scorecard:** `score/sc624` (arm 624 via `--sim`, fresh Chromium
+reference) and `sc623s` (arm 623, `--reuse-ref sc624`). All-mean 85.5 ->
+85.7.
+
+- **claude +1.0 (visual 0.598 -> 0.623) is the run order, not 624, and
+  this corrects the 622 A/B above.** There I put claude's identical
+  0.598 -> 0.623 down to 622. Here 623, which already contains 622,
+  scored 0.598 again. In the 621 / 622, 622 / 623 and 623 / 624 A/Bs the
+  second run (the older arm, against the reused reference) took 0.598
+  and the first run 0.623, whichever build it was. That is a property of
+  claude.ai's page between the two runs, not of either build; 622's real
+  gain is github's.
+- guardian +0.7 is the scrollbar load effect; hackernews +0.4 and
+  stackoverflow +0.3 are text drift.
+
+No scorecard site visibly uses implicit grid columns or column-only
+placement above the fold, so a flat A/B is what 624 predicts.
+
+**Census** (`score/c21-624`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.7 / 7.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 624 |
+|---|---|---|
+| guardian | 159.2 | 146.6 |
+| stackoverflow | 160.3 | 122.9 |
+| youtube | 140.3 | 135.2 |
+| claude | 46.8 | 112.4 |
+| github | 47.8 | 90.3 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.0 | 119.6 |
+
+**Unit 624 done** (e63126a; gate624 exit 0; A/B and census clean).
