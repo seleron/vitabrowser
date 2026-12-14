@@ -1,0 +1,270 @@
+# netsurf: min-content / max-content grid columns; fr refit with placed items; an inline <svg>'s min-content (unit 623, with 623-libcss)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 622)
+#
+# Layout. GitHub's buttons (Fork 53, Star 198, ...) wrap their content in
+# a grid, `min-content minmax(0px, auto) min-content` placed by area
+# names; the count drew under the label. Three faults:
+#
+#  - css_rewrite.c folded min-content / max-content columns to 1fr: three
+#    equal 66px columns in 200px, and in a shrink-to-fit button the label
+#    column was too narrow and wrapped. They pass through now (623-libcss
+#    packs them), and layout_grid.c sizes them from content as `auto`
+#    (auto_track 2 / 3; 1 is auto) without growing them into free space:
+#    min-content keeps its items' min-content, max-content their
+#    max-content. Only `auto` columns stretch.
+#  - layout_grid.c, placed items (named areas, line numbers): the fr
+#    tracks were given the whole free width before the content tracks
+#    were sized, so the grid overflowed by them (auto + 1fr, placed: the
+#    fr column 200 wide in a 200px grid). The fr tracks now share what
+#    the other tracks leave, in their current proportions.
+#  - layout.c layout_minmax_block_inner: an inline <svg> (SVG_INLINE) has
+#    no children or object in the min/max pass, so its min- and max-
+#    content were 0 (patch 334 later lifted a flex item's max only): a
+#    16px octicon in a flex span got a 0px min-content column. It is
+#    replaced: both are its width (CSS, or from its viewBox), and the
+#    overflow reset (an <svg> is overflow: hidden) no longer zeroes it.
+#
+# Gate page CSS-grid-content-tracks (12 checks, Chromium's values): 622
+# 4/12, 623 12/12. Open: grid-template-areas with no column list does not
+# make columns ("a b c" alone places every item in column 1).
+#
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -528,6 +528,7 @@
+ 	bool is_value = false;
+ 	bool is_auto = false;
+ 	bool is_minmax_marker = false;
++	bool is_content = false;	/* unit 623 */
+ 	char m[24];	/* patch 340: function scope (was a dangling block local) */
+ 
+ 	/* Detect if the token looks like a value (starts with digit, '.',
+@@ -553,6 +554,16 @@
+ 			 tok[1] == 'x' || tok[1] == 'X')) {	/* 337: mx */
+ 		is_minmax_marker = true;
+ 	}
++	/* VitaBrowser unit 623: min-content / max-content verbatim, for
++	 * p_macsurf_grid.c's content-sized, non-stretching column units.
++	 * As 1fr they took equal shares: `min-content minmax(0, auto)
++	 * min-content` (GitHub's button content) was three 66px columns
++	 * in 200px, and in a shrink-to-fit button the label wrapped. Rows
++	 * map them to `auto` before they get here (unit 603). */
++	if (tok_len == 11 && (strncasecmp(tok, "min-content", 11) == 0 ||
++			strncasecmp(tok, "max-content", 11) == 0)) {
++		is_content = true;
++	}
+ 	/* VitaBrowser unit 604: the row minmax markers ("ra30", "rf40q256")
+ 	 * pass through for p_macsurf_grid_rows.c */
+ 	if (tok_len > 2 && tok[0] == 'r' && (tok[1] == 'a' || tok[1] == 'f') &&
+@@ -596,7 +607,7 @@
+ 	 * not a value, `auto` or a marker (min-content, max-content,
+ 	 * fit-content, stray idents) is one 1fr track. Emitted verbatim,
+ 	 * the -macsurf-grid parser ended the whole track list at it. */
+-	if (!is_value && !is_auto && !is_minmax_marker) {
++	if (!is_value && !is_auto && !is_minmax_marker && !is_content) {
+ 		tok_to_emit = fr_fallback;
+ 		emit_len = 3;
+ 	}
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -445,6 +445,10 @@
+ #define MACSURF_GRID_TRACK_UNIT_PX      2
+ #define MACSURF_GRID_TRACK_UNIT_PERCENT 3
+ #define MACSURF_GRID_TRACK_UNIT_AUTO    4  /* fixes817 (#62): content-sized */
++/* VitaBrowser unit 623: content-sized columns that take no free space
++ * (auto_track 2 = min-content, 3 = max-content; 1 = auto, which does) */
++#define MACSURF_GRID_TRACK_UNIT_MIN_CONTENT 12
++#define MACSURF_GRID_TRACK_UNIT_MAX_CONTENT 13
+ #define MACSURF_GRID_TRACK_UNIT_MINMAX_FR 5 /* fixes1214: px floor + 1fr */
+ /* patch 206: repeat(auto-fill|auto-fit, ...) markers (p_macsurf_grid.c) */
+ #define MACSURF_GRID_TRACK_UNIT_AUTOFILL_FR 6
+@@ -624,6 +628,7 @@
+ 	int track_x[MACSURF_GRID_TRACK_MAX];
+ 	int uniform_space = 0;	/* patch 347: exact uniform column share */
+ 	int auto_track[MACSURF_GRID_TRACK_MAX];
++	bool fr_track[MACSURF_GRID_TRACK_MAX];	/* unit 623 */
+ 	int n_tracks = 0;
+ 	bool has_tracks = false;
+ 	/* fixes150 -- row tracks (px-only V1; fr/percent degrade to
+@@ -670,6 +675,7 @@
+ 		track_base[i] = 0;
+ 		track_x[i] = 0;
+ 		auto_track[i] = 0;
++		fr_track[i] = false;	/* unit 623 */
+ 	}
+ 	for (i = 0; i < MACSURF_GRID_ROWS_MAX; i++) {	/* unit 615 */
+ 		row_track_h[i] = 0;
+@@ -907,6 +913,7 @@
+ 				track_widths[i] = px;
+ 				fixed_total += px;
+ 			} else if (unit == MACSURF_GRID_TRACK_UNIT_FR) {
++				fr_track[i] = true;	/* unit 623 */
+ 				/* Marker: negative means "fr placeholder";
+ 				 * the real width is filled in below once the
+ 				 * remainder is known. Stash Q8.8 in the
+@@ -917,7 +924,17 @@
+ 			} else if (unit == MACSURF_GRID_TRACK_UNIT_AUTO) {
+ 				auto_track[i] = 1;
+ 				track_widths[i] = 0;
++			} else if (unit == MACSURF_GRID_TRACK_UNIT_MIN_CONTENT ||
++					unit == MACSURF_GRID_TRACK_UNIT_MAX_CONTENT) {
++				/* unit 623: sized from content as auto is, but
++				 * never stretched (min-content stays at its
++				 * items' min-content, max-content at their
++				 * max-content). They were 1fr. */
++				auto_track[i] = (unit ==
++					MACSURF_GRID_TRACK_UNIT_MIN_CONTENT) ? 2 : 3;
++				track_widths[i] = 0;
+ 			} else if (unit == MACSURF_GRID_TRACK_UNIT_MINMAX_FR) {
++				fr_track[i] = true;	/* unit 623 */
+ 				/* minmax(Npx, 1fr): reserve N before sharing the
+ 				 * remainder among flexible tracks. */
+ 				if (value < 0) value = 0;
+@@ -982,6 +999,12 @@
+ 							col_max[j] = mx;
+ 					}
+ 				}
++				/* unit 623: min-content does not grow toward
++				 * max-content; max-content starts there */
++				if (auto_track[j] == 2)
++					col_max[j] = col_min[j];
++				else if (auto_track[j] == 3)
++					col_min[j] = col_max[j];
+ 				track_widths[j] = col_min[j];
+ 				auto_min_total += col_min[j];
+ 				auto_max_total += col_max[j];
+@@ -1138,7 +1161,7 @@
+ 						CSS_JUSTIFY_CONTENT_NORMAL)
+ 					stretch_auto = false;
+ 				for (i = 0; i < n_tracks; i++) {
+-						if (auto_track[i]) auto_count++;
++						if (auto_track[i] == 1) auto_count++;	/* 623 */
+ 					if (track_widths[i] < 0)
+ 						track_widths[i] = 0;
+ 				}
+@@ -1146,7 +1169,7 @@
+ 					extra_per_auto = remaining / auto_count;
+ 					extra_remainder = remaining % auto_count;
+ 					for (i = 0; i < n_tracks; i++) {
+-						if (!auto_track[i]) continue;
++						if (auto_track[i] != 1) continue;	/* 623 */
+ 						track_widths[i] += extra_per_auto;
+ 						if (extra_remainder > 0) {
+ 							track_widths[i]++;
+@@ -1611,7 +1634,7 @@
+ 					min_track[j] = auto_track[j] ? 0 :
+ 						track_widths[j];
+ 					max_track[j] = min_track[j];
+-					if (auto_track[j]) auto_count++;
++					if (auto_track[j] == 1) auto_count++;	/* 623 */
+ 				}
+ 
+ 				/* First satisfy min-content contributions. */
+@@ -1670,14 +1693,18 @@
+ 					for (j = start; j < end; j++) {
+ 						current += max_track[j];
+ 						if (j > start) current += col_gap;
+-						if (auto_track[j]) eligible++;
++						if (auto_track[j] == 1 ||
++						    auto_track[j] == 3)	/* 623 */
++							eligible++;
+ 					}
+ 					need = mx - current;
+ 					if (need <= 0 || eligible == 0) continue;
+ 					share = need / eligible;
+ 					rem = need % eligible;
+ 					for (j = start; j < end; j++) {
+-						if (!auto_track[j]) continue;
++						if (auto_track[j] != 1 &&
++						    auto_track[j] != 3)	/* 623 */
++							continue;
+ 						max_track[j] += share;
+ 						if (rem-- > 0) max_track[j]++;
+ 					}
+@@ -1685,6 +1712,37 @@
+ 
+ 				for (j = 0; j < n_tracks; j++)
+ 					track_widths[j] = max_track[j];
++				/* VitaBrowser unit 623: the fr tracks were given
++				 * the whole free width before these content tracks
++				 * were sized (they read 0 then), so with items
++				 * placed (named areas, line numbers) the grid
++				 * overflowed by its content tracks: GitHub's button
++				 * content, `min-content minmax(0, auto)
++				 * min-content` by area names, ran 36px past its
++				 * 200px. The fr tracks now share what the other
++				 * tracks leave, in their current proportions (each
++				 * keeps at least 0). */
++				{
++					long fr_sum = 0;
++					int other = col_gap * (n_tracks - 1);
++					int frw;
++					for (j = 0; j < n_tracks; j++) {
++						if (fr_track[j] && !auto_track[j])
++							fr_sum += track_widths[j];
++						else
++							other += track_widths[j];
++					}
++					frw = container_width - other;
++					if (frw < 0)
++						frw = 0;
++					if (fr_sum > 0 && frw < fr_sum) {
++						for (j = 0; j < n_tracks; j++)
++							if (fr_track[j] && !auto_track[j])
++								track_widths[j] = (int)
++									(((long)track_widths[j] *
++									  frw) / fr_sum);
++					}
++				}
+ 				used = col_gap * (n_tracks - 1);
+ 				for (j = 0; j < n_tracks; j++)
+ 					used += track_widths[j];
+@@ -1693,7 +1751,8 @@
+ 					int share = free_space / auto_count;
+ 					int rem = free_space % auto_count;
+ 					for (j = 0; j < n_tracks; j++) {
+-						if (!auto_track[j]) continue;
++						if (auto_track[j] != 1)	/* 623 */
++							continue;
+ 						track_widths[j] += share;
+ 						if (rem-- > 0) track_widths[j]++;
+ 					}
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -1908,9 +1908,35 @@
+ 	 * handling just below re-establishes any DEFINITE minimum, and `max`
+ 	 * (the preferred width) is untouched. Applies to flex items too (a
+ 	 * flex item's automatic min size is likewise 0 when it clips). */
++	/* VitaBrowser unit 623: an inline <svg> is replaced -- its min- and
++	 * max-content widths are its width (CSS, or from its viewBox as
++	 * layout_line sizes it, patch 217). Its box has no children or
++	 * object here, so both were 0 (patch 334 later lifted only a flex
++	 * item's max): in a min-content grid column it got 0px -- GitHub's
++	 * 16px button octicons drew as slivers. Set before the overflow
++	 * reset below (an <svg> is overflow: hidden), which would zero a
++	 * content minimum, not a replaced element's own size. */
++	if ((block->flags & SVG_INLINE) && block->children == NULL) {
++		int sw = AUTO, sh = AUTO;
++		if (wtype == CSS_WIDTH_SET && wunit != CSS_UNIT_PCT)
++			sw = FIXTOINT(css_unit_len2device_px(block->style,
++					&content->unit_len_ctx, width, wunit));
++		if (htype == CSS_HEIGHT_SET && hunit != CSS_UNIT_PCT)
++			sh = FIXTOINT(css_unit_len2device_px(block->style,
++					&content->unit_len_ctx, height, hunit));
++		if (sw == AUTO)
++			vb_inline_svg_resolve_size(block, -1, AUTO, &sw, &sh);
++		if (sw != AUTO && sw > 0 && sw <= LAYOUT_SAFE_MAX) {
++			if (min < sw)
++				min = sw;
++			if (max < sw)
++				max = sw;
++		}
++	}
+ 	if (block->style != NULL &&
+ 			box_overflow_x(block) !=
+-				CSS_OVERFLOW_VISIBLE) {
++				CSS_OVERFLOW_VISIBLE &&
++			!(block->flags & SVG_INLINE)) {	/* unit 623 */
+ 		min = 0;
+ 	}
+ 

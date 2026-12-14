@@ -655,6 +655,7 @@ CSS-transform-scale-zero file:///app0:/testpages/CSS-transform-scale-zero.html
 JS-computed-logical-props file:///app0:/testpages/JS-computed-logical-props.html
 CSS-flex-gap-intrinsic file:///app0:/testpages/CSS-flex-gap-intrinsic.html
 CSS-flex-shorthand-basis file:///app0:/testpages/CSS-flex-shorthand-basis.html
+CSS-grid-content-tracks file:///app0:/testpages/CSS-grid-content-tracks.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2730,6 +2731,14 @@ fsb622r=$(printf '%s\n' "$fsb622seg" | sed -n 's/.*\[js\] \(FSB622: [0-9]*\/[0-9
 echo "  CSS-flex-shorthand-basis: ${fsb622r:-no result} (FSB622: 12/12 passed)"
 [ -n "$fsb622seg" ] && printf '%s\n' "$fsb622seg" | grep -o '\[js\] FSB622 FAIL.*' | sed 's/^/  /'
 [ "$fsb622r" = "FSB622: 12/12 passed" ] || fail "flex shorthand omitted grow"
+# Unit 623: min-content / max-content grid columns (content-sized, no
+# stretch), fr refit with placed items, an inline <svg>'s min-content.
+# Chromium's values; 622 passes 4/12.
+gct623seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-content-tracks: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gct623r=$(printf '%s\n' "$gct623seg" | sed -n 's/.*\[js\] \(GCT623: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-grid-content-tracks: ${gct623r:-no result} (GCT623: 12/12 passed)"
+[ -n "$gct623seg" ] && printf '%s\n' "$gct623seg" | grep -o '\[js\] GCT623 FAIL.*' | sed 's/^/  /'
+[ "$gct623r" = "GCT623: 12/12 passed" ] || fail "grid content-sized columns"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
