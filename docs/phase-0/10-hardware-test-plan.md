@@ -28946,3 +28946,55 @@ loads:
 | wpblog | 136.1 | 119.5 |
 
 **Unit 626 done** (6b65d94; gate626 exit 0; A/B and census clean).
+
+## Unit 627 (2026-12-14, 1b9a54f): rendering -- a CSS mask paints the element's background colour through an SVG mask
+
+**Why.** wpblog's dropdown chevrons were missing. In Chromium each one is
+a `::after` with `content: ""`, a white `background-color` and a
+`mask-image` holding an SVG data URL that strokes a chevron: the
+standard monochrome-icon technique. A Chromium count of elements and
+pseudo-elements with a mask found 63 on MDN, 18 on archwiki (4 on the
+first screen), and a few on guardian, claude and wordpress.org.
+
+**What the engine did.** libcss already read `mask-image` /
+`-webkit-mask-image` as `background-image` (docs/phase-0/11, so masked
+icons stopped drawing as solid blocks). It also made the background
+colour transparent, `!important` (`css__mask_image_hides_colour`). So a
+masked icon drew the SVG in its own colours, and the element's colour,
+which is the icon's colour in a browser, was lost. wordpress.org's white
+chevron was a black stroke on a dark header.
+
+**Change** (`627-libcss-mask-image-tint.patch`,
+`627-netsurf-mask-image-tint.patch`):
+
+- **libcss:** `css__parse_mask_image()` parses the value as
+  `background-image`, with the URL marked by the fragment `#vb-mask`.
+  llcache defragments before fetching, so the fetch is unchanged, and the
+  computed URL still carries the mark. Both the declaration path
+  (language.c) and the `var()` replay (custom_properties.c) use it, and
+  the colour now stays. The `mask` shorthand is unchanged (background,
+  untinted).
+- **redraw.c:** a masked box never fills its colour. Its image draws with
+  `svg_set_tint(true, colour)`; with no colour, nothing draws.
+- **image/svg.c:** while the tint is on, every shape's stroke and fill,
+  and its text, draw in the tint. A bitmap mask still draws in its own
+  colours, as before.
+
+**Gate** `CSS-mask-image-tint` has 8 pixel checks, Chromium's RGB at
+each point: a white mask on a dark bar, a blue `-webkit-mask-image`, a
+mask with no colour (nothing), `mask-image: none` (a plain fill), the
+colour set after the mask rule (Minerva's order), and the corners
+outside each mask. 626 drew all five masks black; 627 matches
+Chromium at all eight points.
+
+**Sites.** mdn, archwiki and wpblog score the same on 627 as on 626
+(`--only`, sc626 reference). archwiki's icons were already blue.
+
+**Still open:** wordpress.org's chevrons are still missing, because they
+sit on `<button>`s and a button's `::before` / `::after` are not
+generated. `mk627b.html`: the same masked `::after` on a span draws, and
+the button is 83 wide where Chromium's is 103.
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 708, failed
+2); gate627 exit 0 (full suite green; the 8 mask points; the SVG pages
+pass).
