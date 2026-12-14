@@ -30143,3 +30143,53 @@ forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 638 (2026-12-14, fe5db51): layout -- an inline abspos child of a flex is not a flex item
+
+**Why.** This is the owner's lever 638, open since unit 621: an inline
+abspos child of a flex was wrapped in an anonymous static item, which
+took a share of the line.
+
+**Cause** (`box_construct.c`). An absolutely positioned inline is built
+as an inline-block on purpose, so it sits in an inline container with
+an inline static position ("Layout expects and handles this"). That is
+right in block layout. Inside a flex container, though,
+`box_normalise_flex` wraps the inline container in an implied flex item,
+and that anonymous item took part in the line. `ab638.html`, Chromium
+against 637:
+
+| case | Chromium | 637 |
+|---|---|---|
+| leading abspos `<b>`, space-between: first item | 0 | 105 |
+| trailing abspos `<a>`: last item | 250 | 146 |
+| `gap: 10px`, leading abspos: first item | 0 | 23 (took a gap) |
+
+CSS Flexbox 4.1: an absolutely positioned child of a flex container is
+not a flex item, and children are blockified.
+
+**Change** (`638-netsurf-flex-abspos-inline.patch`): the special case
+applies only outside flex and grid containers. There the normal mapping
+blockifies the box (`BOX_BLOCK`), and `layout_flex` leaves it out of
+the line through unit 621's in-flow count.
+
+**Gate page** `CSS-flex-abspos-inline` has 12 checks (Chromium's
+values):
+
+- leading, middle and trailing inline abspos children under
+  space-between;
+- space-around;
+- `gap` with a leading abspos child;
+- the trailing `right: 0` child's own position;
+- a middle child's static position;
+- the row height.
+
+Chromium 12/12, 637 5/12, 638 12/12.
+
+**Found on the way (open, separate):** grid auto-placement gives any
+abspos child a cell, block or inline. In `gr638.html`, a
+`position: absolute` `<div>` before two items in a 3-column grid puts
+the items at 100 / 200; Chromium puts them at 0 / 100. For grid,
+638's construction change alters nothing yet: the child takes a cell
+either way.
+
+**Gate:** gate638 exit 0 (full suite green; FAI638 12/12; the flex pages pass).
