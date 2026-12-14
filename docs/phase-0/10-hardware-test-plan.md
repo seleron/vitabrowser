@@ -29398,3 +29398,52 @@ mistake, in `p_macsurf_object_position.c`).
 
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 713, failed 2); gate631 exit
 0 (full suite green; tf631 30/30; the transform pages pass).
+
+## Scorecard A/B 630 / 631 (same reference) and census 541 / 631 (2026-12-14)
+
+**Scorecard:** `score/sc631` (arm 631 via `--sim`, fresh Chromium
+reference) and `sc630s` (arm 630, `--reuse-ref sc631`). All-mean 85.4 ->
+85.9. No site moves because of 631. I checked the shots of every site
+that moved:
+
+- **google +8.0** (text 0.844 -> 1.0) is trending-search drift between
+  loads.
+- **hackernews +1.7** is drift.
+- **claude -1.0** (visual 0.623 -> 0.598) is its run-order swing,
+  recorded in the 624 entry; these are the same two values.
+- **guardian +0.6** (0.553 -> 0.571) is the scrollbar load effect.
+- **rte -0.1** is content: two story cards traded places. rte is the
+  real-site user of transforms here (619's nav bars). Its selected
+  "News" underline is identical on both arms.
+- stackoverflow -0.2 is drift.
+
+**Census** (`score/c21-631`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.0 / 6.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 631 |
+|---|---|---|
+| guardian | 167.7 | 144.0 |
+| stackoverflow | 154.2 | 120.4 |
+| youtube | 140.2 | 134.8 |
+| claude | 47.7 | 113.4 |
+| github | 48.0 | 90.6 |
+| rte | 107.1 | 87.5 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.9 |
+
+These are within a few MiB of c21-630.
+
+**Unit 631 done** (4cfbb76; build-patched applied 713 / failed 2; gate631
+exit 0; A/B: no real-site regression; census clean). The
+`transform-origin` open item from 619 is closed. Open items carried
+forward:
+
+- `object-position: left` / `right` never match (631: the `LIBCSS_LEFT`
+  mistake in `p_macsurf_object_position.c`);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an inline abspos child of a flex counts as an item (621);
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
