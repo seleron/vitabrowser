@@ -1,0 +1,166 @@
+# netsurf: an inline <svg>'s width / height attributes are its intrinsic size; a block-level svg is replaced (unit 626)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 625)
+#
+# Layout. wordpress.org's header logo is `<svg width="28" height="28"
+# viewBox="0 0 28 28">` styled `height: 100%; width: auto` in an
+# inline-flex link: Chromium draws it 30 x 30, the sim drew nothing (0 wide;
+# doc-10 open list: wpblog "logo").
+#
+# vb_inline_svg.c: vb_inline_svg_intrinsic() reads the root's width /
+# height attributes (px: a bare number or one ending in px; one of them
+# and the viewBox ratio give the other), and vb_inline_svg_resolve_size
+# uses it when CSS leaves both dimensions auto (CSS 2.1 10.3.2). It used
+# the viewBox at the room it was handed: none in the min/max pass (0 wide,
+# so the flex item vanished), the whole line in layout (a 40 x 20 svg drew
+# 960 x 480).
+#
+# layout.c layout_block_find_dimensions: a block-level <svg> with an auto
+# dimension is sized as a replaced element (10.3.4) through the same
+# resolver -- attributes, else the viewBox at the available width, else
+# 300 x 150 -- with min / max applied. It was left to layout_solve_width
+# and filled the line, 0 tall.
+#
+# Gate page CSS-svg-intrinsic-attrs (12 checks, Chromium's values; the
+# logo pattern within 2px -- Chromium transfers its 30px percentage height
+# through the ratio, the flex base here is the 28px intrinsic width): 625
+# 3/12, 626 12/12.
+#
+--- a/content/handlers/html/vb_inline_svg.c
++++ b/content/handlers/html/vb_inline_svg.c
+@@ -889,6 +889,60 @@
+ 	return ok;
+ }
+ 
++/* VitaBrowser unit 626: one numeric px attribute of the root (a bare
++ * number or one ending in px; a percentage or anything else is no
++ * size), or -1 */
++static int vb_svg_px_attr(const struct box *box, const char *attr)
++{
++	dom_string *name = NULL, *val = NULL;
++	int px = -1;
++
++	if (dom_string_create((const uint8_t *)attr, strlen(attr), &name) !=
++			DOM_NO_ERR)
++		return -1;
++	if (dom_element_get_attribute((dom_element *)box->node, name,
++			&val) == DOM_NO_ERR && val != NULL) {
++		char tmp[32], *end = NULL;
++		size_t n = dom_string_byte_length(val);
++		double v;
++
++		if (n > sizeof(tmp) - 1)
++			n = sizeof(tmp) - 1;
++		memcpy(tmp, dom_string_data(val), n);
++		tmp[n] = '\0';
++		v = strtod(tmp, &end);
++		if (end != tmp && v > 0 && v < 100000 &&
++				(*end == '\0' || strcmp(end, "px") == 0))
++			px = (int)(v + 0.5);
++		dom_string_unref(val);
++	}
++	dom_string_unref(name);
++	return px;
++}
++
++/* exported interface documented in html/vb_inline_svg.h */
++bool vb_inline_svg_intrinsic(const struct box *box, int *width, int *height)
++{
++	float vw = 0, vh = 0;
++	bool r;
++	int w, h;
++
++	if (box == NULL || box->node == NULL)
++		return false;
++	w = vb_svg_px_attr(box, "width");
++	h = vb_svg_px_attr(box, "height");
++	r = vb_svg_viewbox(box, &vw, &vh);
++	if (w <= 0 && h > 0 && r)
++		w = (int)(h * vw / vh + 0.5f);
++	if (h <= 0 && w > 0)
++		h = r ? (int)(w * vh / vw + 0.5f) : 150;
++	if (w <= 0)
++		return false;
++	*width = w;
++	*height = h;
++	return true;
++}
++
+ /* exported interface documented in html/vb_inline_svg.h */
+ void vb_inline_svg_resolve_size(const struct box *box, int avail,
+ 		int autov, int *width, int *height)
+@@ -897,6 +951,18 @@
+ 	bool r = vb_svg_viewbox(box, &vw, &vh);
+ 
+ 	if (*width == autov && *height == autov) {
++		/* VitaBrowser unit 626: an <svg> with width / height
++		 * attributes has that intrinsic size (CSS 2.1 10.3.2), used
++		 * when CSS leaves both auto -- wordpress.org's logo is
++		 * `svg { height: 100%; width: auto }`. Handed no room (the
++		 * min/max pass) it came out 0 wide and vanished; handed the
++		 * line it filled it (a 40 x 20 svg, 960 x 480). */
++		int iw = 0, ih = 0;
++		if (vb_inline_svg_intrinsic(box, &iw, &ih)) {
++			*width = iw;
++			*height = ih;
++			return;
++		}
+ 		if (r) {
+ 			*width = avail >= 0 ? avail : 0;
+ 			*height = (int)(*width * vh / vw + 0.5f);
+--- a/content/handlers/html/vb_inline_svg.h
++++ b/content/handlers/html/vb_inline_svg.h
+@@ -52,6 +52,14 @@
+ void vb_inline_svg_resolve_size(const struct box *box, int avail,
+ 		int autov, int *width, int *height);
+ 
++/**
++ * VitaBrowser unit 626: an inline <svg>'s intrinsic size, from its root's
++ * width / height attributes (px; one of them and the viewBox ratio give
++ * the other), as browsers take it when CSS leaves both auto. False when
++ * there is no numeric width (nor a height with a viewBox).
++ */
++bool vb_inline_svg_intrinsic(const struct box *box, int *width, int *height);
++
+ /** Drop every cached diagram (memory pressure, content teardown). */
+ void vb_inline_svg_flush(void);
+ 
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -2610,6 +2610,36 @@
+ 		layout_get_object_dimensions(box, &width, &height,
+ 				min_width, max_width, min_height, max_height,
+ 				avail);
++	} else if ((box->flags & SVG_INLINE) &&
++			(width == AUTO || height == AUTO)) {
++		/* VitaBrowser unit 626: a block-level <svg> is replaced too
++		 * (10.3.4): an auto width is its intrinsic one (width /
++		 * height attributes, else the viewBox at the available
++		 * width, else 300 x 150), not the containing block's. It
++		 * was left to layout_solve_width and filled the line, 0
++		 * tall: a `display: block` 40 x 20 svg drew 960 x 0. */
++		int avail = -1;
++		if (available_width >= 0) {
++			int k;
++			avail = available_width;
++			for (k = LEFT; k == LEFT || k == RIGHT;
++					k = (k == LEFT) ? RIGHT : -1) {
++				if (margin[k] != AUTO)
++					avail -= margin[k];
++				avail -= padding[k] + border[k].width;
++			}
++			if (avail < 0)
++				avail = 0;
++		}
++		vb_inline_svg_resolve_size(box, avail, AUTO, &width, &height);
++		if (min_width > 0 && width < min_width)
++			width = min_width;
++		if (max_width >= 0 && width > max_width)
++			width = max_width;
++		if (min_height > 0 && height < min_height)
++			height = min_height;
++		if (max_height >= 0 && height > max_height)
++			height = max_height;
+ 	}
+ 
+ 	/* fixes152: capture pre-solve width/height state for aspect-ratio

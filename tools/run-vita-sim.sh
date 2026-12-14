@@ -658,6 +658,7 @@ CSS-flex-shorthand-basis file:///app0:/testpages/CSS-flex-shorthand-basis.html
 CSS-grid-content-tracks file:///app0:/testpages/CSS-grid-content-tracks.html
 CSS-grid-implicit-columns file:///app0:/testpages/CSS-grid-implicit-columns.html
 HTML-noscript-no-box file:///app0:/testpages/HTML-noscript-no-box.html
+CSS-svg-intrinsic-attrs file:///app0:/testpages/CSS-svg-intrinsic-attrs.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2757,6 +2758,14 @@ nsb625r=$(printf '%s\n' "$nsb625seg" | sed -n 's/.*\[js\] \(NSB625: [0-9]*\/[0-9
 echo "  HTML-noscript-no-box: ${nsb625r:-no result} (NSB625: 12/12 passed)"
 [ -n "$nsb625seg" ] && printf '%s\n' "$nsb625seg" | grep -o '\[js\] NSB625 FAIL.*' | sed 's/^/  /'
 [ "$nsb625r" = "NSB625: 12/12 passed" ] || fail "noscript gets no box"
+# Unit 626: an inline <svg>'s width / height attributes are its intrinsic
+# size with CSS auto / auto; a block-level svg is sized as replaced.
+# Chromium's values (the logo pattern within 2px); 625 passes 3/12.
+sia626seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-intrinsic-attrs: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sia626r=$(printf '%s\n' "$sia626seg" | sed -n 's/.*\[js\] \(SIA626: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-svg-intrinsic-attrs: ${sia626r:-no result} (SIA626: 12/12 passed)"
+[ -n "$sia626seg" ] && printf '%s\n' "$sia626seg" | grep -o '\[js\] SIA626 FAIL.*' | sed 's/^/  /'
+[ "$sia626r" = "SIA626: 12/12 passed" ] || fail "svg intrinsic size from attributes"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
