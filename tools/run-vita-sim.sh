@@ -667,6 +667,7 @@ CSS-object-position-keywords file:///app0:/testpages/CSS-object-position-keyword
 IMG-late-redraw file:///app0:/testpages/IMG-late-redraw.html
 IMG-gif-animate file:///app0:/testpages/IMG-gif-animate.html
 IMG-gif-loop file:///app0:/testpages/IMG-gif-loop.html
+CSS-object-position-4value file:///app0:/testpages/CSS-object-position-4value.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2859,6 +2860,16 @@ if [ -n "$lp635s" ]; then
 fi
 echo "  IMG-gif-loop: [${lp635v}] ([A ])"
 [ "$lp635v" = "A " ] || fail "looping animation settles"
+# Unit 636: object-position's 4-value form -- right 10px bottom 5px (both
+# orders), right 25% bottom 50%, left 10px top 5px, right 10px top 0; and
+# the invalid 3-value right 10px top (centred). Chromium; 635 2/12.
+op636s=$(ls "$OUT"/snaps/N-*-CSS-object-position-4value.png 2>/dev/null | head -1)
+op636v=
+if [ -n "$op636s" ]; then
+	op636v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$op636s" 120,90 65,60 270,90 215,60 415,70 365,70 485,48 540,70 720,45 665,85 830,70 870,70 | awk '{c="?"; if ($2 > 200 && $3 < 60 && $4 < 60) c="R"; else if ($2 < 60 && $3 < 60 && $4 > 200) c="B"; else if ($2 > 200 && $3 > 200 && $4 > 200) c="w"; printf "%s ", c}')
+fi
+echo "  CSS-object-position-4value: [${op636v}] ([R w R w R w R w R w R w ])"
+[ "$op636v" = "R w R w R w R w R w R w " ] || fail "object-position 4-value"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x

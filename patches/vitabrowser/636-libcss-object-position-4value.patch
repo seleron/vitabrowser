@@ -1,0 +1,169 @@
+# libcss: object-position -- the 4-value form, edge offsets (unit 636, with 636-netsurf)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 635)
+#
+# `[left | right] <length-percentage> && [top | bottom]
+# <length-percentage>`, either order (`right 10px bottom 5px`, `bottom 5px
+# right 10px`). The parser read at most two values; the rest left the
+# declaration invalid and the image sat centred.
+#
+# p_macsurf_object_position.c reads up to four components. With four:
+# an edge keyword and an offset per axis, one horizontal and one
+# vertical, `center` not allowed. A percentage from the far edge folds
+# into one (`right 25%` = 75%); a length from the far edge keeps the
+# length and marks the axis END in keyword bits the numeric opv now
+# carries -- 0x0080 | pack(x, y), still exactly 0x0080 for every other
+# numeric value. Three components are invalid, as in CSS <position>
+# (Chromium agrees: `right 10px top`, `left top 10px`, `center top 10px`
+# are rejected).
+#
+# s_macsurf_object_position.c: a numeric opv's keyword bits become the
+# keyword slot (none: the centre default, as before); important.c skips
+# the packed word for any numeric opv (value & 0x0080).
+#
+# Gate page CSS-object-position-4value (12 pixel checks, Chromium's
+# screenshot): 635 2/12 (the invalid 3-value case only), 636 12/12.
+#
+--- a/src/parse/properties/p_macsurf_object_position.c
++++ b/src/parse/properties/p_macsurf_object_position.c
+@@ -243,8 +243,16 @@
+  * cover too). Any number -> the numeric form, a keyword standing for its
+  * percentage (left / top 0%, center 50%, right / bottom 100%). Two
+  * keywords may come in either order; with a number, the first value is
+- * horizontal and the second vertical (`10px top`, not `top 10px`). The
+- * 3- and 4-value forms (edge offsets) are not accepted.
++ * horizontal and the second vertical (`10px top`, not `top 10px`).
++ *
++ * VitaBrowser unit 636: and the 4-value form, `[left | right]
++ * <length-percentage> && [top | bottom] <length-percentage>` (either
++ * order). A percentage from the far edge folds (`right 25%` = 75%); a
++ * length from the far edge keeps the length and marks the axis END in
++ * the keyword bits the numeric opv now carries (0x0080 | pack(x, y): 0x80
++ * alone, as before, for every other value), which the consumer reads as
++ * "free space less the length". 3-value forms stay invalid, as in CSS
++ * <position> (and Chromium).
+  */
+ css_error css__parse_macsurf_object_position(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+@@ -254,7 +262,7 @@
+ 	css_error error;
+ 	const css_token *token;
+ 	bool match;
+-	struct macsurf_object_position_comp v[2];
++	struct macsurf_object_position_comp v[4];
+ 	struct macsurf_object_position_comp *hx = NULL, *vy = NULL;
+ 	int n = 0;
+ 	bool numeric = false;
+@@ -293,17 +301,68 @@
+ 		}
+ 	}
+ 
+-	while (n < 2 && macsurf_object_position_comp(c, vector, ctx, &v[n])) {
++	while (n < 4 && macsurf_object_position_comp(c, vector, ctx, &v[n])) {
+ 		if (v[n].kind == MACSURF_OBJECT_POS_TOK_INVALID)
+ 			numeric = true;
+ 		n++;
+ 		consumeWhitespace(vector, ctx);
+ 	}
+-	if (n == 0) {
++	if (n == 0 || n == 3) {
+ 		*ctx = orig_ctx;
+ 		return CSS_INVALID;
+ 	}
+ 
++	if (n == 4) {
++		/* unit 636: edge + offset, twice, one per axis */
++		struct macsurf_object_position_comp *e[2] = { &v[0], &v[2] };
++		struct macsurf_object_position_comp *o[2] = { &v[1], &v[3] };
++		float val[2] = { 0, 0 };
++		int px[2] = { 0, 0 };
++		uint8_t end[2] = { 0, 0 };
++		int k, hi = -1, vi = -1;
++
++		for (k = 0; k < 2; k++) {
++			if (o[k]->kind != MACSURF_OBJECT_POS_TOK_INVALID)
++				break;
++			if (e[k]->kind == MACSURF_OBJECT_POS_TOK_HORIZ &&
++					hi < 0)
++				hi = k;
++			else if (e[k]->kind == MACSURF_OBJECT_POS_TOK_VERT &&
++					vi < 0)
++				vi = k;
++			else
++				break;
++		}
++		if (k < 2 || hi < 0 || vi < 0) {
++			*ctx = orig_ctx;
++			return CSS_INVALID;
++		}
++		for (k = 0; k < 2; k++) {
++			int a = k == 0 ? hi : vi;
++			bool far = e[a]->kw == CSS_MACSURF_OBJECT_POSITION_END;
++			val[k] = o[a]->value;
++			px[k] = o[a]->is_px;
++			if (far && !px[k])
++				val[k] = 100.0f - val[k];
++			else if (far)
++				end[k] = CSS_MACSURF_OBJECT_POSITION_END;
++		}
++		error = css__stylesheet_style_appendOPV(result,
++				CSS_PROP_MACSURF_OBJECT_POSITION, 0,
++				0x0080 | macsurf_object_position_pack(
++					end[0], end[1]));
++		if (error != CSS_OK) {
++			*ctx = orig_ctx;
++			return error;
++		}
++		error = css__stylesheet_style_vappend(result, 1,
++				(css_fixed)macsurf_object_position_pack_xy(
++					val[0], px[0], val[1], px[1]));
++		if (error != CSS_OK)
++			*ctx = orig_ctx;
++		return error;
++	}
++
+ 	if (n == 1) {
+ 		if (v[0].kind == MACSURF_OBJECT_POS_TOK_VERT)
+ 			vy = &v[0];
+--- a/src/select/properties/s_macsurf_object_position.c
++++ b/src/select/properties/s_macsurf_object_position.c
+@@ -37,11 +37,15 @@
+ 		 * keyword field gets the default centre value so the
+ 		 * keyword-fallback path in the consumer doesn't paint
+ 		 * anywhere unexpected. */
+-		if (value == 0x0080) {
++		/* unit 636: the numeric opv may carry keyword bits
++		 * (0x0080 | pack(x, y)): END on an axis whose length is
++		 * measured from the far edge; none -> the centre default */
++		if (value & 0x0080) {
+ 			is_numeric = true;
+ 			numeric_xy = *((css_fixed *) style->bytecode);
+ 			advance_bytecode(style, sizeof(css_fixed));
+-			value = macsurf_object_position_initial_value();
++			value = (value & 0xf) != 0 ? (value & 0xf) :
++				macsurf_object_position_initial_value();
+ 		}
+ 	}
+ 
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -511,12 +511,18 @@
+ 			case CSS_PROP_MACSURF_ANIMATION_OPACITY:
+ 			case CSS_PROP_MACSURF_ANIMATION_ROTATE:
+ 			case CSS_PROP_MACSURF_GRID_FLOW:
+-			case CSS_PROP_MACSURF_OBJECT_POSITION:
+ 			case CSS_PROP_MACSURF_TORIGIN:	/* VitaBrowser 631 */
+ 				if (value == 0x0080)
+ 					offset++; /* one packed word */
+ 				break;
+ 
++			case CSS_PROP_MACSURF_OBJECT_POSITION:
++				/* unit 636: the numeric opv may carry keyword
++				 * bits (0x0080 | pack(x, y)) */
++				if (value & 0x0080)
++					offset++; /* one packed word */
++				break;
++
+ 			case CSS_PROP_BORDER_RADIUS:
+ 			case CSS_PROP_ROW_GAP:
+ 				if (value == 0x0080)
