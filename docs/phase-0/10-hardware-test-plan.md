@@ -29622,3 +29622,102 @@ serve them from the cache. Pixel checks are the three late images
 late three white in 3 of 3 runs; 633 paints them.
 
 **Gate:** gate633 exit 0 (full suite green; IMG-late-redraw R B R R; the 631 and 632 pages pass).
+
+## Unit 633 correction (2026-12-14, 50dbbfb): keep only the object's DONE redraw
+
+**What was wrong.** The 633 entry above describes the first cut
+(51be2c5). It kept *every* REDRAW the reentrancy guard caught. The gate
+passed, but the scorecard A/B caught a regression: **wpblog timed out**
+(7.5 against 82.5 on 632), on two runs.
+
+**Cause.** An animated image broadcasts a REDRAW per frame, and
+`object.c`'s REDRAW case forwards each one to the page, nested, so the
+guard catches it. These were always dropped, which means animated
+images have never animated on the page. Kept, every frame became a page
+repaint: 7,500 kept and 4,200 replayed, and the page never settled.
+
+**Fix** (`633-netsurf-late-image-redraw.patch` re-cut):
+
+- `content_broadcast` is back to its original behaviour; its diff is now
+  purely additive.
+- Only the DONE case's one redraw goes through the new
+  `content_broadcast_redraw_keep()`. It broadcasts at once outside a
+  walk; inside one it keeps the rect for
+  `content_broadcast_flush_redraw()`, unchanged from the first cut.
+- Per-frame REDRAWs are dropped as before.
+
+Results: wpblog 82.5 (equal to 632; 6 kept, 2 replayed);
+IMG-late-redraw still R B R R. gate633b exit 0 (full suite green).
+
+**Why the gate missed it:** no gate page has an animated image on a
+page that must settle. It is a scorecard-only signal.
+
+## Scorecard A/B 632 / 633 (same reference) and census 541 / 633 (2026-12-14)
+
+The first A/B, on 51be2c5, is superseded:
+
+- wpblog timed out (the regression above);
+- archwiki's 633 load failed to connect to wiki.archlinux.org, a network
+  error; an `--only archwiki` rerun scored 89.6, equal to 632.
+
+It was rerun on 50dbbfb.
+
+**Scorecard:** `score/sc633` (arm 633, fresh Chromium reference) and
+`sc632s` (arm 632, `--reuse-ref sc633`). All-mean 85.3 -> 86.0. The
+wordpress (84.3) and wiki (89.3) tiers equal 632's. No site regresses:
+
+- claude +1.0 is its run-order swing (the same 0.598 / 0.623 pair);
+- ddglite +1.3 is the bot wall varying;
+- google +10.4 is trending-search drift (text 0.78 -> 1.0);
+- guardian -0.7 is the scrollbar load effect;
+- hackernews +1.1 and stackoverflow +1.3 are drift.
+
+**Real sites hit the new path.** Each kept redraw below is one 632
+dropped:
+
+| site | kept | replayed |
+|---|---|---|
+| github | 15 | 6 |
+| textfiles | 6 | 3 |
+| wpblog | 6 | 2 |
+| rte | 1 | 1 |
+
+No still-screenshot score moved for these, because each page's later
+full redraws covered the dropped areas in the sim. On a device, where
+nothing else repaints a static page, those images were missing until
+the next scroll.
+
+**Census** (`score/c21-633`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.0 / 6.0. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 633 |
+|---|---|---|
+| guardian | 167.1 | 151.0 |
+| stackoverflow | 165.3 | 120.3 |
+| youtube | 139.8 | 134.8 |
+| claude | 47.7 | 113.8 |
+| github | 47.8 | 90.4 |
+| rte | 107.2 | 87.6 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.7 |
+
+guardian is within its run-to-run range (144-151 since c21-629).
+
+**Unit 633 done** (51be2c5 + fix 50dbbfb; gate633b exit 0; A/B: no
+real-site regression after the fix; census clean). The late-image
+redraw item from 632 is closed. Open items carried forward:
+
+- **animated images do not animate on the page** (633: their per-frame
+  REDRAWs are dropped by the guard; making them paint costs a page
+  repaint per frame, so it needs a rate limit, which is a unit of its
+  own);
+- STATUS / REFORMAT / GETDIMS inside a walk are still dropped
+  (fixes954);
+- `object-position` 3- and 4-value forms (632);
+- font metrics: wordpress.org's icon font, and its main nav overflowing
+  since 628;
+- an inline abspos child of a flex counts as an item (621);
+- an SVG's percentage height is not transferred through its ratio
+  (626, 2 px);
+- google's search-box variant.
