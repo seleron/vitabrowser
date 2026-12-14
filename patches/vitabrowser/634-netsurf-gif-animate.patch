@@ -1,0 +1,261 @@
+# netsurf: animated images animate on the page, rate-limited and culled off-screen (unit 634)
+# Generated 2026-12-14
+# Base: seleron/vitabrowser (patch stack through 633)
+#
+# An animated image broadcasts CONTENT_MSG_REDRAW for each frame;
+# html_object_callback's REDRAW case maps it onto the page and broadcasts
+# it there -- from inside the image's own broadcast walk, where
+# content_broadcast's reentrancy guard drops a REDRAW (fixes954; 633
+# keeps only the DONE redraw). A GIF therefore stayed on its first frame.
+# Keeping every frame (633's first cut) made each one a page repaint --
+# the Vita frontend repaints the whole screen for any invalidate -- and
+# wpblog, with a GIF 8,000 px below the fold, never settled.
+#
+# object.c: the REDRAW case's rect goes to html_anim_redraw(): merged
+# into the page's pending animation rect (private.h: anim_pending,
+# anim_x0..y1) and flushed by html_anim_flush(), scheduled outside any
+# walk, at most every HTML_ANIM_MIN_MS (200 ms: at most 5 animation
+# repaints a second for a page, however many images and however fast;
+# through content_broadcast_redraw_keep should a walk be active). A frame
+# whose box is more than a viewport above / below the last viewport
+# painted is skipped -- the scroll that brings it near repaints anyway --
+# unless the box is under a fixed / sticky or scrolling ancestor, or the
+# document is not the top-level one. html.c: html_destroy cancels a
+# scheduled flush (html_object_anim_cancel). box_special.c: the viewport
+# macsurf_lazyimg_viewport_changed is given is kept for the cull
+# (macsurf_viewport_get, object.h).
+#
+# Also: the REDRAW case scaled a frame's rect vertically only when the
+# box height differed from the image's WIDTH (`box->height != w`); now
+# its height.
+#
+# Gate page IMG-gif-animate (a two-frame GIF that plays once, red then
+# blue; a 40x40 and a stretched 80x40 copy): 633 shows both red (the
+# first frame), 634 blue, as Chromium. A 20 ms looping GIF ran ~90 image
+# frames in 3 s for 14 page repaints.
+#
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -153,6 +153,15 @@
+ 	/** Whether an initial layout has been done */
+ 	bool had_initial_layout;
+ 
++	/** VitaBrowser unit 634: animation frames waiting to be painted --
++	 * their merged rect (content px, x1 / y1 exclusive), whether a flush
++	 * is scheduled, and when the last one ran (html_anim_flush, object.c;
++	 * cancelled in html_destroy). */
++	bool anim_pending;
++	bool anim_scheduled;
++	int anim_x0, anim_y0, anim_x1, anim_y1;
++	uint64_t anim_last_ms;
++
+ 	/** Collapse fix: set when a minmax pass ran while fetches were still
+ 	 *  active (intrinsic widths frozen against undecoded images / not-yet-
+ 	 *  active fonts). Forces one tree-wide minmax recompute on the first
+--- a/content/handlers/html/object.h
++++ b/content/handlers/html/object.h
+@@ -57,6 +57,19 @@
+ nserror html_object_free_objects(struct html_content *html);
+ 
+ /**
++ * VitaBrowser unit 634: cancel html's scheduled animation-frame flush
++ * (html_destroy).
++ */
++void html_object_anim_cancel(struct html_content *html);
++
++/**
++ * VitaBrowser unit 634: the last viewport the frontend painted, in
++ * document px (box_special.c, set by macsurf_lazyimg_viewport_changed);
++ * viewport_h < 0 until one has been painted.
++ */
++void macsurf_viewport_get(int *scroll_y, int *viewport_h);
++
++/**
+  * close content of content objects associated with a HTML content
+  *
+  * \param html The html content to close the objects from.
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -41,6 +41,8 @@
+ #include "css/utils.h"
+ #include "desktop/scrollbar.h"
+ #include "desktop/gui_internal.h"
++#include "netsurf/browser_window.h"	/* unit 634: browser_window_get_root */
++#include "desktop/browser_private.h"
+ 
+ #include "html/html.h"
+ #include "html/private.h"
+@@ -494,6 +496,113 @@
+ /**
+  * Callback for hlcache_handle_retrieve() for objects with a box.
+  */
++/*
++ * VitaBrowser unit 634: animation frames, rate-limited.
++ *
++ * An animated image broadcasts CONTENT_MSG_REDRAW for each frame; the
++ * REDRAW case below maps it to the page and broadcasts it there -- from
++ * inside the image's own broadcast walk, where content_broadcast drops a
++ * REDRAW (fixes954; 633 keeps only the DONE redraw). So a GIF stayed on
++ * its first frame on the page. Keeping every frame (633's first cut) made
++ * each one a page repaint -- the Vita frontend repaints the whole screen
++ * for any invalidate -- and wpblog, with a GIF 8,000 px below the fold,
++ * never settled.
++ *
++ * Now a frame's rect is merged into the page's pending one and flushed
++ * by a scheduled callback (outside any walk) at most every
++ * HTML_ANIM_MIN_MS: at most 1000 / HTML_ANIM_MIN_MS repaints a second for
++ * a page's animations together, however many and however fast. A frame
++ * whose box is more than a viewport above or below the last viewport
++ * painted is skipped (the next scroll there repaints it anyway), unless
++ * the box is under a fixed / sticky or scrolling ancestor, or the
++ * document is not the top-level one (a frame's coordinates are its own).
++ */
++#define HTML_ANIM_MIN_MS 200
++
++static void html_anim_flush(void *p)
++{
++	html_content *c = p;
++	union content_msg_data data;
++
++	c->anim_scheduled = false;
++	if (!c->anim_pending || c->base.handler == NULL)
++		return;
++	memset(&data, 0, sizeof data);
++	data.redraw.x = c->anim_x0;
++	data.redraw.y = c->anim_y0;
++	data.redraw.width = c->anim_x1 - c->anim_x0;
++	data.redraw.height = c->anim_y1 - c->anim_y0;
++	c->anim_pending = false;
++	nsu_getmonotonic_ms(&c->anim_last_ms);
++	/* outside any walk from the scheduler; kept should one be active */
++	content_broadcast_redraw_keep(&c->base, &data);
++}
++
++/* exported interface documented in html/object.h */
++void html_object_anim_cancel(struct html_content *html)
++{
++	guit->misc->schedule(-1, html_anim_flush, html);
++	html->anim_scheduled = false;
++	html->anim_pending = false;
++}
++
++static bool html_anim_offscreen(html_content *c, struct box *box,
++		int y0, int y1)
++{
++	int sy, vh;
++	struct box *b;
++
++	if (c->page != NULL || c->bw == NULL ||
++			browser_window_get_root(c->bw) != c->bw)
++		return false;
++	macsurf_viewport_get(&sy, &vh);
++	if (vh <= 0)
++		return false;
++	if (y1 >= sy - vh && y0 <= sy + 2 * vh)
++		return false;
++	for (b = box; b != NULL; b = b->parent) {
++		if (b->scroll_x != NULL || b->scroll_y != NULL)
++			return false;
++		if (b->style != NULL &&
++				(css_computed_position(b->style) ==
++					CSS_POSITION_FIXED ||
++				 css_computed_position(b->style) ==
++					CSS_POSITION_STICKY))
++			return false;
++	}
++	return true;
++}
++
++static void html_anim_redraw(html_content *c, struct box *box,
++		const union content_msg_data *data)
++{
++	int x0 = data->redraw.x, y0 = data->redraw.y;
++	int x1 = x0 + data->redraw.width, y1 = y0 + data->redraw.height;
++	uint64_t now = 0, delay = 0;
++
++	if (html_anim_offscreen(c, box, y0, y1))
++		return;
++	if (!c->anim_pending) {
++		c->anim_pending = true;
++		c->anim_x0 = x0;
++		c->anim_y0 = y0;
++		c->anim_x1 = x1;
++		c->anim_y1 = y1;
++	} else {
++		if (x0 < c->anim_x0) c->anim_x0 = x0;
++		if (y0 < c->anim_y0) c->anim_y0 = y0;
++		if (x1 > c->anim_x1) c->anim_x1 = x1;
++		if (y1 > c->anim_y1) c->anim_y1 = y1;
++	}
++	if (c->anim_scheduled)
++		return;
++	nsu_getmonotonic_ms(&now);
++	if (c->anim_last_ms != 0 && now - c->anim_last_ms < HTML_ANIM_MIN_MS)
++		delay = HTML_ANIM_MIN_MS - (now - c->anim_last_ms);
++	c->anim_scheduled = true;
++	guit->misc->schedule((int)delay, html_anim_flush, c);
++}
++
+ static nserror
+ html_object_callback(hlcache_handle *object,
+ 		     const hlcache_event *event,
+@@ -731,7 +840,9 @@
+ 							box->width / w;
+ 				}
+ 
+-				if (h != 0 && box->height != w) {
++				/* unit 634: != h (it compared the height
++				 * with the image's width) */
++				if (h != 0 && box->height != h) {
+ 					/* Not showing image at intrinsic
+ 					 * height; need to scale the redraw
+ 					 * request area. */
+@@ -746,7 +857,9 @@
+ 				data.redraw.y += y + box->padding[TOP];
+ 			}
+ 
+-			content_broadcast(&c->base, CONTENT_MSG_REDRAW, &data);
++			/* unit 634: inside the object's own walk this was
++			 * always dropped; merged and flushed, rate-limited */
++			html_anim_redraw(c, box, &data);
+ 		}
+ 		break;
+ 
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -19499,6 +19499,7 @@
+ 	guit->misc->schedule(-1, html_module_prefetch_poll, c);
+ #endif
+ 	guit->misc->schedule(-1, html_relayout_notify, c);
++	html_object_anim_cancel(html);	/* unit 634 */
+ 
+ #ifdef __MACOS9__
+ 	if (html->ms_diag_doc_id != 0) {
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -2029,6 +2029,16 @@
+  * queued image whose box is within (viewport + margin), drop dead ones, leave
+  * off-screen images queued for a later scroll. scroll_y / viewport_h are the
+  * content-area document scroll offset and pixel height. */
++/* VitaBrowser unit 634: the last viewport painted, for object.c's
++ * animation-frame cull (macsurf_viewport_get, object.h) */
++static int g_vp_scroll_y = 0, g_vp_h = -1;
++
++void macsurf_viewport_get(int *scroll_y, int *viewport_h)
++{
++	*scroll_y = g_vp_scroll_y;
++	*viewport_h = g_vp_h;
++}
++
+ void macsurf_lazyimg_viewport_changed(int scroll_y, int viewport_h)
+ {
+ 	struct lazyimg_entry *keep = NULL;
+@@ -2037,6 +2047,8 @@
+ 	int vp_top = scroll_y - LAZYIMG_MARGIN;
+ 	int vp_bot = scroll_y + viewport_h + LAZYIMG_MARGIN;
+ 
++	g_vp_scroll_y = scroll_y;	/* unit 634 */
++	g_vp_h = viewport_h;
+ 	e = g_lazyimg_head;
+ 	g_lazyimg_head = NULL;
+ 	while (e != NULL) {
