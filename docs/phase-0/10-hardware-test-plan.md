@@ -28514,3 +28514,47 @@ loads:
 
 **Unit 621 done** (9c3a40c; gate621 exit 0; A/B: github up, the rest
 drift; census clean).
+
+## Unit 622 (2026-12-14, 26ce03a): CSS -- the flex shorthand's omitted flex-grow is 1
+
+**Why.** After 621, github's repo header still had its Notifications /
+Fork / Star buttons in the middle of the row (x 332-665), not at its
+right (Chromium 611-944). The row is a wrapping flex holding the title
+wrapper, `flex: 1 1 300px` in Chromium's CSSOM, and the buttons.
+
+Every rebuilt repro of that row matched Chromium (`fw622.html`,
+`fw622b.html`: wrap, gap, `min-width: 0`, the range media query,
+`@layer`). On the live page, setting the same `flex` inline grew the
+title at once (300 -> 579), so the stylesheet rule was the difference.
+The raw minified sheet (`code-view....module.css`) reads
+`.TitleWrapper__4f5JPQ{flex:300px;min-width:0}`. The minifier had
+rewritten `flex: 1 1 300px` to the single-basis form, and Chromium's
+CSSOM expands it back.
+
+**Cause.** CSS Flexbox 7.2: an omitted `<flex-grow>` in the `flex`
+shorthand is 1, so `flex: 300px` is `1 1 300px`; only `none` is
+`0 0 auto`. libcss's `flex.c` defaulted grow to 1 for `flex: auto`
+alone, so every single-basis `flex` (`300px`, `30%`, `0px`, `10em`)
+had grow 0 and never grew (`fx622.html`: Chromium 500 for each, 621
+300 / 180 / 0 / 110).
+
+**Change** (`622-libcss-flex-shorthand-grow.patch`): the omitted grow
+defaults to `short_none ? 0 : 1`, the same rule the shrink default
+beside it already used. On live github the buttons now sit at
+x 611-944, as in Chromium.
+
+**Gate page** `CSS-flex-shorthand-basis` has 12 checks (Chromium's
+values):
+
+- the four single-basis forms;
+- two single-basis items sharing the free space, and one shrinking;
+- guards: `flex: 2`, `2 100px`, `auto` and `none`, and no `flex` at all.
+
+Chromium 12/12, 621 6/12, 622 12/12.
+
+**Scope.** This reaches every stylesheet with a single-basis `flex`, a
+form minifiers produce for `flex: 1 1 <basis>`. The A/B is the check.
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 701, failed
+2); gate622 exit 0 (full suite green; FSB622 12/12; the flex pages
+pass).
