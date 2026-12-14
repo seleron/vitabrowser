@@ -29447,3 +29447,75 @@ forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 632 (2026-12-14, dcf57ac): object-position -- left / right, two-value and numeric forms
+
+**Why.** This is the owner's lever 632, from 631's note: `object-position:
+left` / `right` never matched. Building the gate page showed the whole
+property was nearly dead: of its grammar, only a lone `top`, `bottom` or
+`center` ever took effect.
+
+**Causes** (`p_macsurf_object_position.c`, then the consumer in
+`redraw.c`):
+
+1. `left` / `right` were compared with `LIBCSS_LEFT` / `LIBCSS_RIGHT`.
+   Those are text-align's vendor keywords `-libcss-left` /
+   `-libcss-right` (not length tokens), so they never matched. A lone
+   `left` was dropped, and any pair containing `left` or `right` was
+   rejected.
+2. The keyword loop did not skip whitespace. `center bottom` stopped at
+   `center`, and the leftover `bottom` rejected the declaration.
+3. The function returned `CSS_INVALID` for any value not starting with
+   an identifier, so fixes201's numeric branch (`25% 75%`) was
+   unreachable.
+4. In the consumer, `MACSURF_ALIGN_POS(free, axis_pos)` chose the
+   horizontal or vertical value by `axis_pos == pos_x`. The numeric form
+   stores centre in both keyword slots, so y always took x's value:
+   `25% 75%` sat 25% down.
+5. The numeric offset was clamped to [0, free]. Under `cover` the image
+   is larger than its box and free is negative, so every numeric
+   position went to the far end.
+
+Causes 4 and 5 only surface once 3 is fixed, which is why this unit has
+a netsurf patch as well as the libcss one.
+
+**Change:**
+
+- **`632-libcss-object-position-keywords.patch`:** the parser reads one
+  or two components as the 1- and 2-value `<position>`, matching `left`
+  / `right` against the strings `LEFT` / `RIGHT`.
+  - Keywords only take the keyword form, as before. left / top are 0%,
+    center 50%, right / bottom 100% of the free space, which the
+    consumer already resolved correctly for negative free space. Two
+    keywords may come in either order.
+  - Any number takes the numeric form, with each keyword standing for
+    its percentage (`left 100%`, `10px top`). As in CSS, `top 10px` is
+    invalid.
+  - The 3- and 4-value edge-offset forms are not accepted.
+- **`632-netsurf-object-position-axes.patch`:** each call site names its
+  axis (`MACSURF_ALIGN_POS_H` / `_V`), and the clamp runs between 0 and
+  free in whichever direction free points.
+
+**Gate page** `CSS-object-position-keywords`: two generated images
+(`op632a.png` 40×40 red; `op632b.png` 40×20, red and blue halves), 15
+cases, 30 pixel points, checked against Chromium's screenshot.
+
+- `object-fit: none` in 120×60: the default, `left`, `right`,
+  `left top`, `top left`, `right bottom`, `bottom right`, `left 100%`,
+  `10px top`, `25% 75%`, `center bottom`, and a stylesheet `right top`.
+- `cover` in 60×60: `left`, `right`, `30% 50%`.
+
+631 matches 6/30; 632 matches 30/30.
+
+**Found on the way (open, not fixed):** an image that finishes loading
+while the page is mid-broadcast is never repainted. The page's redraw
+broadcast (msg 9) is dropped by content_broadcast's re-entrancy guard
+("REENTRANT BLOCKED ... not replay-safe, dropped"). On the first page
+draft, op632b landed after twelve op632a images and its three `cover`
+boxes never painted until something else redrew. The page now lists
+the `cover` images first, which changes no layout since every image is
+absolutely positioned. On a device, a later scroll or redraw would show
+the image; in a still screenshot it is missing.
+
+**Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 715, failed
+2); gate632 exit 0 (full suite green; the object-position page 30/30; tf631 and the transform page pass).
