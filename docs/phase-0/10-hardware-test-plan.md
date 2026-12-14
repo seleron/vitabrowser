@@ -28558,3 +28558,36 @@ form minifiers produce for `flex: 1 1 <basis>`. The A/B is the check.
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 701, failed
 2); gate622 exit 0 (full suite green; FSB622 12/12; the flex pages
 pass).
+
+## Scorecard A/B 621 / 622 (same reference) and census 541 / 622 (2026-12-14)
+
+**Scorecard:** `score/sc622` (arm 622 via `--sim`, fresh Chromium
+reference) and `sc621s` (arm 621, `--reuse-ref sc622`). All-mean 84.1
+-> 85.6.
+
+- **github +1.0 (visual 0.609 -> 0.635) is 622:** the repo header's
+  buttons now sit at the row's right edge, as in Chromium.
+- **claude +1.0 (visual 0.598 -> 0.623, text unchanged)** fits 622 too:
+  claude.ai's minified CSS uses the single-basis `flex` form.
+- **google +25.2** is the server-side trending-block difference seen in
+  the 619 / 620 A/B, on 621's load this time (text 0.422, visual 0.435).
+- guardian +0.7 is the scrollbar load effect (unit 618's A/B);
+  hackernews +1.4 and stackoverflow +0.2 are drift.
+
+**Census** (`score/c21-622`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 7.7 / 7.3. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 622 |
+|---|---|---|
+| guardian | 162.4 | 137.8 |
+| stackoverflow | 162.0 | 121.8 |
+| youtube | 139.8 | 135.2 |
+| claude | 47.7 | 113.8 |
+| github | 48.0 | 90.6 |
+| rte | 107.7 | 88.1 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.5 |
+
+**Unit 622 done** (26ce03a; build-patched applied 701 failed 2; gate622
+exit 0; A/B: github and claude up; census clean).
