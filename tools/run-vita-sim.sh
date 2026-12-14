@@ -654,6 +654,7 @@ CSS-flex-specified-min file:///app0:/testpages/CSS-flex-specified-min.html
 CSS-transform-scale-zero file:///app0:/testpages/CSS-transform-scale-zero.html
 JS-computed-logical-props file:///app0:/testpages/JS-computed-logical-props.html
 CSS-flex-gap-intrinsic file:///app0:/testpages/CSS-flex-gap-intrinsic.html
+CSS-flex-shorthand-basis file:///app0:/testpages/CSS-flex-shorthand-basis.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2722,6 +2723,13 @@ fgi621r=$(printf '%s\n' "$fgi621seg" | sed -n 's/.*\[js\] \(FGI621: [0-9]*\/[0-9
 echo "  CSS-flex-gap-intrinsic: ${fgi621r:-no result} (FGI621: 12/12 passed)"
 [ -n "$fgi621seg" ] && printf '%s\n' "$fgi621seg" | grep -o '\[js\] FGI621 FAIL.*' | sed 's/^/  /'
 [ "$fgi621r" = "FGI621: 12/12 passed" ] || fail "flex gaps in intrinsic width / abspos justify-content"
+# Unit 622: the flex shorthand's omitted flex-grow is 1 (`flex: 300px` is
+# 1 1 300px; `none` stays 0 0 auto). Chromium's values; 621 passes 6/12.
+fsb622seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-shorthand-basis: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fsb622r=$(printf '%s\n' "$fsb622seg" | sed -n 's/.*\[js\] \(FSB622: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-flex-shorthand-basis: ${fsb622r:-no result} (FSB622: 12/12 passed)"
+[ -n "$fsb622seg" ] && printf '%s\n' "$fsb622seg" | grep -o '\[js\] FSB622 FAIL.*' | sed 's/^/  /'
+[ "$fsb622r" = "FSB622: 12/12 passed" ] || fail "flex shorthand omitted grow"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
