@@ -660,6 +660,7 @@ CSS-grid-implicit-columns file:///app0:/testpages/CSS-grid-implicit-columns.html
 HTML-noscript-no-box file:///app0:/testpages/HTML-noscript-no-box.html
 CSS-svg-intrinsic-attrs file:///app0:/testpages/CSS-svg-intrinsic-attrs.html
 CSS-mask-image-tint file:///app0:/testpages/CSS-mask-image-tint.html
+HTML-button-pseudo file:///app0:/testpages/HTML-button-pseudo.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2778,6 +2779,14 @@ if [ -n "$mit627s" ]; then
 fi
 echo "  CSS-mask-image-tint: [${mit627v}]"
 [ "$mit627v" = "255,255,255 30,30,30 0,0,255 30,30,30 30,30,30 0,160,0 255,0,0 30,30,30 " ] || fail "mask-image tint"
+# Unit 628: a <button>'s ::before / ::after are generated (not an
+# <input>'s), and an inline-block's text pseudo-element goes inside it.
+# Widths compared within the engine; Chromium 12/12, 627 6/12.
+btp628seg=$(awk '/ page [0-9]+\/[0-9]+ HTML-button-pseudo: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+btp628r=$(printf '%s\n' "$btp628seg" | sed -n 's/.*\[js\] \(BTP628: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  HTML-button-pseudo: ${btp628r:-no result} (BTP628: 12/12 passed)"
+[ -n "$btp628seg" ] && printf '%s\n' "$btp628seg" | grep -o '\[js\] BTP628 FAIL.*' | sed 's/^/  /'
+[ "$btp628r" = "BTP628: 12/12 passed" ] || fail "button / inline-block pseudo-elements"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
