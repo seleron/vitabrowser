@@ -30345,3 +30345,31 @@ carried forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Run 46 staged at 639 (2026-12-14)
+
+The loop stopped at 639 (owner order); the device hand-off folder is
+re-staged for a fresh Vita run. The 541-era set is parked as
+`*.run45` (VPKs, elf, pages, reference-dumps) — sums still verify.
+
+**Build.**
+- `build-patched.sh`: 724 applied, only the known collisions
+  (libhubbub/04, libcss/08) failed.
+- `build-vita.sh` exit 0; both VPKs pass `unzip -t`;
+  `nsvita.elf` (256 MiB) vs `nsvita-default.elf` differ by exactly the
+  heap constant.
+- 639 in the device build: the staged tree carried
+  `lg__out_of_flow` (layout_grid.c:604) into the 17:07 compile; the
+  static is inlined in both the sim and device ELFs (absent from
+  neither), `layout_grid*` symbols all present.
+- No sim-only markers in the ELF (the `*probe*` strings are the
+  on-device netprobe/jsprobe/diag system, present in all prior builds).
+
+**Hand-off folder** (`Desktop/VitaBrowser-hwtest/`):
+- `VitaBrowser.vpk` 5fd0fe6f…, `VitaBrowser-ext.vpk` e31bb950…,
+  `nsvita.elf` b2136331… — `SHA256SUMS-run46.txt`, `sha256sum -c` OK.
+- `pages/`: 721 git-tracked pages (was 572), `diff -r` clean against
+  `testpages/pages/`.
+- `reference-dumps/`: all 646 gate639 `.plot` files.
+- `netlog.cfg`: 192.168.10.131 (re-verified alive this morning;
+  unchanged since 192.168.137.2).
