@@ -30235,3 +30235,54 @@ carried forward:
 - an SVG's percentage height is not transferred through its ratio
   (626, 2 px);
 - google's search-box variant.
+
+## Unit 639 (2026-12-14, 6356619): layout -- an absolutely positioned child of a grid takes no cell
+
+**Why.** This is the owner's lever 639, found in 638: grid
+auto-placement gave any abspos child a cell.
+
+**Cause** (`layout_grid.c`). `layout_grid_inner`'s passes walk
+`grid->children` in step with per-child slots: round-1 track sizing,
+pass 0 and 1 placement, cell layout, and positioning. An abspos child
+got the next cell, so the items after it moved on one (Chromium against
+638):
+
+| case | Chromium | 638 |
+|---|---|---|
+| leading abspos `<div>`, 3-column grid: the two items | columns 1, 2 | columns 2, 3 |
+| trailing abspos: grid height | 20 | 38 (an extra row) |
+| middle abspos: the last item | column 3 | the next row |
+
+CSS Grid 9: an absolutely positioned child is not a grid item.
+
+**Change** (`639-netsurf-grid-abspos-child.patch`). The `layout_grid`
+watchdog wrapper, which every caller uses, unlinks abspos and fixed
+children from the child list for `layout_grid_inner`, and links every
+child back in its place afterwards. That is one change instead of one
+per pass. The absolute pass then lays them out like any abspos box,
+from the static position set here:
+
+- the grid's **padding edge** when the grid is the containing block
+  (CSS Grid 10.1: an auto-placed child's grid area);
+- its **content edge** when an ancestor is (10.2).
+
+**A wrong expectation, corrected.** My first build and first page put
+both at the content edge. Chromium measured 3 for a positioned grid and
+13 for a non-positioned one (grid with a 3 px border and 10 px
+padding), and 7 with a 4 px margin on the child. The page and the code
+were corrected to those values.
+
+The intrinsic width (`layout.c`) already skipped abspos children.
+
+**Gate page** `CSS-grid-abspos-child` has 12 checks (Chromium's
+values):
+
+- leading, middle and trailing abspos children, including the trailing
+  one's `right: 0` position and the grid's height;
+- an inline abspos `<b>` (with 638's construction change);
+- a padded grid;
+- the static position for both kinds of containing block.
+
+Chromium 12/12, 638 2/12, 639 12/12.
+
+**Gate:** gate639 exit 0 (full suite green; GAC639 12/12; the grid pages pass).
