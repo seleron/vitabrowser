@@ -28668,3 +28668,38 @@ areas3: Chromium 133, 623 0).
 **Gate:** BUILD (`build-patched.sh` SKIP_REGEN=1: applied 703, failed
 2); gate623 exit 0 (full suite green; GCT623 12/12; the grid and flex
 pages pass).
+
+## Scorecard A/B 622 / 623 (same reference) and census 541 / 623 (2026-12-14)
+
+**Scorecard:** `score/sc623` (arm 623 via `--sim`, fresh Chromium
+reference) and `sc622s` (arm 622, `--reuse-ref sc623`). All-mean 85.4
+-> 85.5.
+
+- **cnnlite -3.3 (visual 0.717 -> 0.634) is live content.** 622's load
+  had one more top story ("Cyberattacks are ravaging the world..."), so
+  every headline on 623's sits one row higher; the layout is identical.
+  cnnlite has no grid.
+- **github 0.635 -> 0.635: the metric does not register 623.** Its
+  change is inside each header button (whole icons, the count beside its
+  label, the branch and Code buttons' icons and carets), below what the
+  visual score resolves. The live shot shows it (unit 623).
+- google +3.2 and hackernews +1.8 are text drift; bbc +0.2 and mdn -0.1
+  are noise.
+
+**Census** (`score/c21-623`): no load crashed, asserted or failed to
+load. BATCHCAUSE totals per load: 8.3 / 8.0. Peak heap in MiB, mean of 3
+loads:
+
+| site | 541 | 623 |
+|---|---|---|
+| guardian | 174.5 | 137.3 |
+| stackoverflow | 152.5 | 120.0 |
+| youtube | 139.3 | 134.7 |
+| claude | 47.7 | 115.2 |
+| github | 47.9 | 90.4 |
+| rte | 108.0 | 88.1 |
+| mdn | 27.6 | 29.0 |
+| wpblog | 136.1 | 119.5 |
+
+**Unit 623 done** (612fc26; build-patched applied 703 failed 2; gate623
+exit 0; A/B and census clean).
