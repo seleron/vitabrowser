@@ -29127,3 +29127,68 @@ loads:
 
 **Unit 628 done** (3541186; gate628 exit 0; A/B: wpnews up, wpblog flat,
 the WordPress nav overflow recorded; census clean).
+
+## Unit 629 (2026-12-14, 43c5e2f): layout -- percentage min-height / max-height; a definite flex height clamped before alignment
+
+**Why.** This is lever 629, the last unit of the owner's queue, picked
+from the lowest visual scores in sc628:
+
+- ddglite 0.402 and oldreddit 0.521 are bot walls;
+- google 0.492 was served a different page variant (a search box with
+  `+` and an AI icon, and different trending content);
+- youtube 0.508 is mostly fonts;
+- guardian 0.538 had a concrete layout gap. Its consent dialog
+  (Sourcepoint, in an iframe) sat at the top of the screen, where
+  Chromium centres it (y 78-466).
+
+**The structure.** A frame probe (`frprobe.py`, `gu629*.js`) showed
+`div.message-container`: `position: absolute`, a flex box with
+`align-items: center` and `justify-content: center`, under the rules
+`height: auto; min-height: 100%` and `height: 100%`.
+
+**Two faults** (`ab629b.html`, Chromium against 628):
+
+| case | Chromium | 628 |
+|---|---|---|
+| absolute flex, `height: auto; min-height: 100%`: item top | 125 | 0 |
+| flex `height: 100%; max-height: 200px` in 300: item top | 75 | 125 |
+
+- **Percentage min-height and max-height.** `layout_find_dimensions` left
+  both as TODOs (min-height 0, max-height none), so the overlay had no
+  min-height for unit 612's flex min-height step. Blocks already
+  resolved them, in `layout_apply_minmax_height`; flex containers did
+  not.
+- **A definite flex height was clamped by min / max-height only after
+  its lines were placed,** so alignment used the unclamped height.
+
+**Change** (`629-netsurf-minmax-height-pct.patch`):
+
+- **layout_internal.h:** `lh__pct_height_ref()` gives the reference a
+  percentage height uses (CSS 2.1 10.5: the containing block's height
+  when definite, an absolute box's containing block, the viewport for
+  the root and body). Percentage min-height and max-height resolve
+  against it (10.7); with no reference, 0 / no maximum as before.
+- **layout_flex.c:** a definite flex height is clamped by min /
+  max-height before the lines are placed.
+
+On live guardian the dialog is now vertically centred (y 66-476;
+Chromium 78-466), and guardian's visual score rises 0.538 -> 0.553
+(`--only guardian`, sc628 reference).
+
+**Gate page** `CSS-minmax-height-pct` has 12 checks (Chromium's values):
+
+- `height: 100%`; absolute `min-height: 100%` (the overlay);
+- `max-height` with `height: 100%`, in a row and in a column, and the
+  box's clamped height;
+- percentage min-height and max-height against a definite parent and
+  an auto one;
+- guards.
+
+Chromium 12/12, 628 9/12, 629 12/12.
+
+**Still open:** an *empty* block ignores min-height, even in px
+(`mh629.html`: Chromium 150, the sim 0, on 628 too). It is older than
+this unit and separate from it; the page's block checks hold content.
+
+**Gate:** gate629 exit 0 (full suite green; MMH629 12/12; the flex pages
+pass).
