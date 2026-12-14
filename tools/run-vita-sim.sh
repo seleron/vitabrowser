@@ -657,6 +657,7 @@ CSS-flex-gap-intrinsic file:///app0:/testpages/CSS-flex-gap-intrinsic.html
 CSS-flex-shorthand-basis file:///app0:/testpages/CSS-flex-shorthand-basis.html
 CSS-grid-content-tracks file:///app0:/testpages/CSS-grid-content-tracks.html
 CSS-grid-implicit-columns file:///app0:/testpages/CSS-grid-implicit-columns.html
+HTML-noscript-no-box file:///app0:/testpages/HTML-noscript-no-box.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2748,6 +2749,14 @@ gic624r=$(printf '%s\n' "$gic624seg" | sed -n 's/.*\[js\] \(GIC624: [0-9]*\/[0-9
 echo "  CSS-grid-implicit-columns: ${gic624r:-no result} (GIC624: 12/12 passed)"
 [ -n "$gic624seg" ] && printf '%s\n' "$gic624seg" | grep -o '\[js\] GIC624 FAIL.*' | sed 's/^/  /'
 [ "$gic624r" = "GIC624: 12/12 passed" ] || fail "implicit grid columns"
+# Unit 625: with scripting enabled a <noscript> gets no box (no border /
+# background painted, no room taken), and stays in the DOM as raw text.
+# Chromium's values; 624 passes 5/12.
+nsb625seg=$(awk '/ page [0-9]+\/[0-9]+ HTML-noscript-no-box: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+nsb625r=$(printf '%s\n' "$nsb625seg" | sed -n 's/.*\[js\] \(NSB625: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  HTML-noscript-no-box: ${nsb625r:-no result} (NSB625: 12/12 passed)"
+[ -n "$nsb625seg" ] && printf '%s\n' "$nsb625seg" | grep -o '\[js\] NSB625 FAIL.*' | sed 's/^/  /'
+[ "$nsb625r" = "NSB625: 12/12 passed" ] || fail "noscript gets no box"
 # Unit 565: an SVG <img> with a viewBox and no absolute width / height has
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
