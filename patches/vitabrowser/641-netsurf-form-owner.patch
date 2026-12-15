@@ -1,0 +1,231 @@
+# netsurf: a submit button's form owner; a form-less button is a plain button (unit 641)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 640)
+#
+# Run 46: "Warning: form can not be submitted" on BBC and YouTube, and
+# "Warning: button can not be activated" on GitHub's menu. The brief
+# read it as a failed form association. The association fallback
+# (vb_form_for_node) already walks to the nearest <form> ancestor and
+# makes a form struct for one script created; the controls that warned
+# are type-less header <button>s in no form at all (BBC's menu, YouTube's
+# search icon) and type=button controls. In HTML a submit button with no
+# form owner is a plain button: its click reaches the page's script --
+# here, as every click does -- and nothing else happens. Not an error.
+#
+# - The form="id" content attribute names the form owner, over the
+#   <form> ancestor; an id that names no <form> leaves the control with
+#   no owner (HTML "reset the form owner"). vb_form_by_attribute resolves
+#   it; the owner is carried in mas->gadget.form for this action (status,
+#   target, the submit event, form_submit), never stored in
+#   control->form: that field also says which form's control list owns
+#   and frees the control, and clearing it on a control parsed into a
+#   form freed it twice at teardown (found building this unit).
+# - A form-less submit button and a type=button control leave the status
+#   as the page's own (no warning).
+# - 640's button-in-link rule reads the resolved owner.
+#
+# Known limit: form_dom_to_data collects the form's own elements, so a
+# form="id" submitter outside its form does not add its own name=value.
+#
+# Gate: JS-form-owner-tap.html in the gate's scripted-tap run (bg_forms):
+# Chromium "FORMOWNER nope-click,plain,owner".
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -628,6 +628,9 @@
+ 		int box_x;
+ 		int box_y;
+ 		const char *target;
++		/** VitaBrowser unit 641: the form a submit acts on (its
++		 * form owner), resolved by gadget_mouse_action */
++		struct form *form;
+ 	} gadget;
+ 
+ 	/** title */
+@@ -1390,6 +1393,56 @@
+  * VitaBrowser: the form a control's DOM node sits in (its form="" owner or
+  * nearest <form> ancestor), as NetSurf knows it, or NULL.
+  */
++/* VitaBrowser unit 641: the form="id" content attribute names the
++ * control's form owner, and it wins over the <form> ancestor; an id that
++ * names no <form> in the document leaves the control with no owner at
++ * all (HTML "reset the form owner"). *has_attr says whether the
++ * attribute was there; the result is the owner it names, or NULL. */
++static struct form *vb_form_by_attribute(html_content *html, void *node,
++		bool *has_attr)
++{
++	static dom_string *s_form = NULL;
++	dom_string *id = NULL;
++	dom_document *doc = NULL;
++	dom_element *el = NULL;
++	struct form *f = NULL;
++
++	*has_attr = false;
++	if (node == NULL)
++		return NULL;
++	if (s_form == NULL &&
++	    dom_string_create((const uint8_t *)"form", 4, &s_form) !=
++			DOM_NO_ERR)
++		return NULL;
++	if (dom_element_get_attribute((dom_element *)node, s_form, &id) !=
++			DOM_NO_ERR || id == NULL)
++		return NULL;
++	*has_attr = true;
++	if (dom_string_length(id) > 0 &&
++	    dom_node_get_owner_document((dom_node *)node, &doc) ==
++			DOM_NO_ERR && doc != NULL &&
++	    dom_document_get_element_by_id(doc, id, &el) == DOM_NO_ERR &&
++	    el != NULL) {
++		dom_string *name = NULL;
++		if (dom_node_get_node_name(el, &name) == DOM_NO_ERR &&
++		    name != NULL) {
++			if (dom_string_length(name) == 4 &&
++			    strncasecmp(dom_string_data(name), "form",
++					4) == 0)
++				f = html_forms_form_for_node(&html->forms,
++						html->encoding,
++						(dom_node *)el);
++			dom_string_unref(name);
++		}
++	}
++	if (el != NULL)
++		dom_node_unref(el);
++	if (doc != NULL)
++		dom_node_unref(doc);
++	dom_string_unref(id);
++	return f;
++}
++
+ static struct form *vb_form_for_node(html_content *html, void *node)
+ {
+ 	dom_node *n = node, *next;
+@@ -1511,16 +1564,32 @@
+ 		 * (React renders the whole login form) was never associated
+ 		 * with it, so "Continue with email" said "form can not be
+ 		 * submitted" and no submit event reached the page. */
+-		if (mas->gadget.control->form == NULL)
+-			mas->gadget.control->form = vb_form_for_node(html,
+-					mas->gadget.control->node);
+-		if (mas->gadget.control->form) {
++		/* Unit 641: a form="id" attribute names the owner, over
++		 * the ancestor (or no owner, when no <form> has the id).
++		 * It is kept in mas, not in control->form: that field also
++		 * says which form's control list owns (and frees) the
++		 * control, and changing it freed a control twice. */
++		{
++			bool by_attr = false;
++			struct form *fo = vb_form_by_attribute(html,
++					mas->gadget.control->node, &by_attr);
++			if (!by_attr) {
++				if (mas->gadget.control->form == NULL)
++					mas->gadget.control->form =
++						vb_form_for_node(html,
++						mas->gadget.control->node);
++				fo = mas->gadget.control->form;
++			}
++			mas->gadget.form = fo;
++			mas->gadget.target = fo != NULL ? fo->target : NULL;
++		}
++		if (mas->gadget.form) {
+ 			static char status_buffer[200];
+ 
+ 			snprintf(status_buffer,
+ 				 sizeof status_buffer,
+ 				 messages_get("FormSubmit"),
+-				 mas->gadget.control->form->action);
++				 mas->gadget.form->action);
+ 			mas->result.status = status_buffer;
+ 			mas->result.pointer = get_pointer_shape(mas->gadget.box,
+ 								false);
+@@ -1529,7 +1598,14 @@
+ 				mas->result.action = ACTION_SUBMIT;
+ 			}
+ 		} else {
+-			mas->result.status = messages_get("FormBadSubmit");
++			/* Unit 641: a submit button with no form owner is a
++			 * plain button (HTML): its click reaches the page's
++			 * script, as every click does, and nothing else
++			 * happens -- not an error. BBC's and YouTube's
++			 * type-less header <button>s (menu, search) said
++			 * "Warning: form can not be submitted"; the status
++			 * stays the page's own. */
++			mas->result.status = NULL;
+ 		}
+ 		break;
+ 
+@@ -1617,8 +1693,12 @@
+ 		break;
+ 
+ 	case GADGET_BUTTON:
+-		/* This gadget cannot be activated */
+-		mas->result.status = messages_get("FormButton");
++		/* Unit 641: a type=button control has no action of its
++		 * own; its click reaches the page's script (html_mouse_action
++		 * fires pointerdown..click at it), which is what it is for.
++		 * The status said "Warning: button can not be activated"
++		 * (GitHub's menu, run 46) -- it stays the page's own. */
++		mas->result.status = NULL;
+ 		break;
+ 	}
+ 
+@@ -2154,7 +2234,7 @@
+ 		     mas.gadget.control->type == GADGET_RESET ||
+ 		     ((mas.gadget.control->type == GADGET_SUBMIT ||
+ 		       mas.gadget.control->type == GADGET_IMAGE) &&
+-		      mas.gadget.control->form == NULL))) {
++		      mas.gadget.form == NULL))) {
+ 			res = link_mouse_action(html, bw, mouse, x, y, &mas);
+ 		}
+ 
+@@ -2481,8 +2561,15 @@
+ 						"its form" : "no form, nothing sent");
+ 				mas.result.action = ACTION_NONE;
+ 			} else {
++				bool by_attr = false;
++				struct form *fo = vb_form_by_attribute(html,
++						click_ctl, &by_attr);
+ 				mas.gadget.control = nc;
+-				mas.gadget.target = nc->form->target;
++				mas.gadget.form = by_attr ? fo : nc->form;
++				mas.gadget.target = mas.gadget.form != NULL ?
++					mas.gadget.form->target : NULL;
++				if (mas.gadget.form == NULL)
++					mas.result.action = ACTION_NONE;
+ 			}
+ 		}
+ 	}
+@@ -2521,18 +2608,18 @@
+ 			if (fb_submit) {
+ 				macsurf_debug_log_writef(
+ 					"LIFE FBSUBMIT action=%s method=%d control=%d",
+-					(mas.gadget.control->form != NULL &&
+-					 mas.gadget.control->form->action != NULL) ?
+-						mas.gadget.control->form->action : "(none)",
+-					(mas.gadget.control->form != NULL) ?
+-						(int)mas.gadget.control->form->method : -1,
++					(mas.gadget.form != NULL &&
++					 mas.gadget.form->action != NULL) ?
++						mas.gadget.form->action : "(none)",
++					(mas.gadget.form != NULL) ?
++						(int)mas.gadget.form->method : -1,
+ 					(int)mas.gadget.control->type);
+ 			}
+-			if (mas.gadget.control->form != NULL &&
+-			    mas.gadget.control->form->node != NULL) {
++			if (mas.gadget.form != NULL &&
++			    mas.gadget.form->node != NULL) {
+ 				go = fire_generic_dom_event(
+ 					corestring_dom_submit,
+-					(dom_node *)mas.gadget.control->form->node,
++					(dom_node *)mas.gadget.form->node,
+ 					true, true);
+ 			}
+ 			if (!go) {
+@@ -2549,7 +2636,7 @@
+ 				  browser_window_find_target(bw,
+ 							     mas.gadget.target,
+ 							     mouse),
+-				  mas.gadget.control->form,
++				  mas.gadget.form,
+ 				  mas.gadget.control);
+ 		break;
+ 

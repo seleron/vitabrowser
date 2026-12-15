@@ -242,6 +242,10 @@ bg_forms() {
 	# pinned bottom bar's button (JS-sticky-tap.html; the page scrolls
 	# itself 300 ms after load)
 	printf 'nav %s/JS-sticky-tap.html\nsettle 3000\ntap 60 30\nsettle 1000\ntap 250 30\nsettle 1000\ntap 450 30\nsettle 1000\ntap 600 30\nsettle 2000\ntap 660 520\nsettle 2000\n' "$FB" >> "$FS/script.txt"
+	# Unit 641: a submit button's form owner -- form="nope" (no owner:
+	# no submit), a type-less button in no form (a plain button), and
+	# form="fo" outside its form (submits it) (JS-form-owner-tap.html)
+	printf 'nav %s/JS-form-owner-tap.html\nsettle 3000\ntap 70 30\nsettle 1500\ntap 220 30\nsettle 1500\ntap 370 30\nsettle 3000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -4726,6 +4730,15 @@ echo "  target: ${ftap:-no tapped submission arrived} (Chromium: FORMTARGET tap 
 fstk=$(sed -n 's/.*gw title: \(STICKYTAP .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  sticky taps: ${fstk:-no result} (Chromium: STICKYTAP menu,input,div,nested,accept)"
 [ "$fstk" = "STICKYTAP menu,input,div,nested,accept" ] || fbad="$fbad sticky-tap"
+# Unit 641: form owner by form="id" (over the ancestor; none when no
+# <form> has the id); a submit button with no owner is a plain button,
+# with no "can not be submitted" / "can not be activated" warning
+fown=$(sed -n 's/.*gw title: \(FORMOWNER .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  form owner taps: ${fown:-no result} (Chromium: FORMOWNER nope-click,plain,owner)"
+[ "$fown" = "FORMOWNER nope-click,plain,owner" ] || fbad="$fbad form-owner"
+fwarn=$(grep -c 'gw status: Warning: \(form\|button\) can not be' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null || true)
+echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
+[ "${fwarn:-0}" -eq 0 ] || fbad="$fbad form-warning"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the
