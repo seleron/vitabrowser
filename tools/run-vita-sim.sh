@@ -237,6 +237,11 @@ bg_forms() {
 	# iframe (one with no src, one display:none) load there; the page stays
 	# and its title lists what arrived (was: the result replaced the page)
 	printf 'nav %s/JS-form-target.html?tap\nsettle 3000\ntap 160 65\nsettle 2000\ntap 160 135\nsettle 3000\n' "$FB" >> "$FS/script.txt"
+	# Unit 640: scrolled down, taps on a pinned sticky header's button,
+	# text field, click-handler <div> and link-wrapped <button>, and on a
+	# pinned bottom bar's button (JS-sticky-tap.html; the page scrolls
+	# itself 300 ms after load)
+	printf 'nav %s/JS-sticky-tap.html\nsettle 3000\ntap 60 30\nsettle 1000\ntap 250 30\nsettle 1000\ntap 450 30\nsettle 1000\ntap 600 30\nsettle 2000\ntap 660 520\nsettle 2000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -4715,6 +4720,12 @@ done
 ftap=$(sed -n 's/.*gw title: \(FORMTARGET tap .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  target: ${ftap:-no tapped submission arrived} (Chromium: FORMTARGET tap tapped,link)"
 [ "$ftap" = "FORMTARGET tap tapped,link" ] || fbad="$fbad target"
+# Unit 640: a tap on a pinned sticky box reaches what is painted there,
+# and a form-less <button> inside a link follows the link (Chromium's
+# order of arrivals; 639: every tap went to the content under the bars)
+fstk=$(sed -n 's/.*gw title: \(STICKYTAP .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  sticky taps: ${fstk:-no result} (Chromium: STICKYTAP menu,input,div,nested,accept)"
+[ "$fstk" = "STICKYTAP menu,input,div,nested,accept" ] || fbad="$fbad sticky-tap"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the

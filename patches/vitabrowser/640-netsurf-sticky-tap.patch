@@ -1,0 +1,285 @@
+# netsurf: a tap on a pinned sticky box reaches what is painted there (unit 640)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 639)
+#
+# Run 46 (device): BBC's top-left menu icon "did nothing" -- 9 taps. The
+# click DID reach page JS (every tap fires pointerdown..click at the hit
+# node, GADGET_BUTTON included); the tap hit the wrong node. Scrolled
+# down, BBC's header is position:sticky; the renderer paints it pinned to
+# the top of the viewport (redraw.c, fixes191c/201), but hit testing used
+# its laid-out position, so the tap went to the page content painted
+# under it. fixes656 handled only links in a pinned sticky subtree, and
+# even that never ran on the Vita: its scroll offset,
+# macos9_hittest_scroll_x/y, is a stub nothing sets (always 0).
+#
+# - compute_sticky_shift takes the Vita's scroll, vb_fixed_scroll_x/y
+#   (box_inspect.h; the offset the renderer pins against).
+# - get_mouse_action_node: sticky_pinned_at_point finds the topmost
+#   displaced sticky box whose painted border box holds the point; the
+#   walk then runs inside it, at its laid-out place with the point moved
+#   back by the pin shift, and the positions it records (gadget, object,
+#   text) are moved forward again. A hoisted box with a higher z-index
+#   still paints -- and takes taps -- above it.
+# - fixes656's nearest-link (48 px) guess runs only for a tap on a pinned
+#   box where that walk found no link and no form control, so it cannot
+#   move a tap on a pinned header's button to a nearby link.
+# - html_mouse_action: a button with nothing of its own to do (type=button,
+#   reset, a submit button with no form) inside a link lets the link act,
+#   as in Chromium -- BBC's drawer items are <a href="/sport"><button>.
+#
+# Gate: JS-sticky-tap.html in the gate's scripted-tap run (bg_forms):
+# Chromium "STICKYTAP menu,input,div,nested,accept"; 639 sent all five
+# taps to the content under the bars.
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -633,6 +633,9 @@
+ 	/** title */
+ 	const char *title;
+ 
++	/** VitaBrowser unit 640: the pinned sticky box that took the point */
++	struct box *sticky;
++
+ 	/** candidate box for drag operation */
+ 	struct box *drag_candidate;
+ 
+@@ -743,9 +746,15 @@
+  * of sticky boxes for hit-testing, and - because sticky paints on top - let a
+  * link found inside a *displaced* sticky subtree take precedence over whatever
+  * the normal walk found behind it. Scroll offset comes from the frontend
+- * (set just before browser_window_mouse_click). */
+-extern int macos9_hittest_scroll_x;
+-extern int macos9_hittest_scroll_y;
++ * (set just before browser_window_mouse_click).
++ *
++ * VitaBrowser unit 640: that scroll offset was macos9_hittest_scroll_x/y,
++ * a stub nothing on the Vita sets (always 0), so no sticky box ever
++ * counted as pinned here. The Vita frontend publishes its scroll as
++ * vb_fixed_scroll_x/y (box_inspect.h; document px, set before every
++ * redraw and click) -- the same offset the renderer pins against. */
++#define macos9_hittest_scroll_x vb_fixed_scroll_x
++#define macos9_hittest_scroll_y vb_fixed_scroll_y
+ 
+ static void
+ compute_sticky_shift(html_content *html, struct box *box, int bx, int by,
+@@ -871,6 +880,98 @@
+ 	}
+ }
+ 
++/* VitaBrowser unit 640: a tap on a pinned sticky box goes to what is
++ * painted there.
++ *
++ * fixes656 above only re-targets LINKS inside a pinned sticky subtree.
++ * A sticky header's menu <button>, its search field and its click-handler
++ * <div>s were still hit-tested at their laid-out position: scrolled down,
++ * a tap on BBC's pinned menu icon went to the page content painted under
++ * it (run 46: 9 taps, nothing happened). This finds the topmost sticky
++ * box that is displaced (pinned away from its laid-out position) and
++ * whose painted border box holds the point -- the last in tree order, so
++ * a nested sticky beats its sticky ancestor, as painted. *best_bx/by is
++ * its laid-out position (as box_at_point counts it) and *best_sx/sy its
++ * whole pin shift (its own plus its sticky ancestors'). */
++static void
++sticky_pinned_at_point(html_content *html, struct box *box, int bx, int by,
++		int sx, int sy, int x, int y, int depth,
++		struct box **best, int *best_bx, int *best_by,
++		int *best_sx, int *best_sy)
++{
++	struct box *child;
++	int shift_x = sx, shift_y = sy;
++
++	if (box == NULL || depth > 100) {
++		return;
++	}
++	if (box->style != NULL &&
++	    css_computed_position(box->style) == CSS_POSITION_STICKY) {
++		int addx = 0, addy = 0;
++		compute_sticky_shift(html, box, bx + shift_x, by + shift_y,
++			&addx, &addy);
++		shift_x += addx;
++		shift_y += addy;
++		if ((shift_x != 0 || shift_y != 0) &&
++		    css_computed_visibility(box->style) !=
++				CSS_VISIBILITY_HIDDEN &&
++		    css_computed_pointer_events(box->style) !=
++				CSS_POINTER_EVENTS_NONE) {
++			int px = bx + shift_x, py = by + shift_y;
++			int x0 = px - box->border[LEFT].width;
++			int x1 = px + box->padding[LEFT] + box->width +
++				box->padding[RIGHT] + box->border[RIGHT].width;
++			int y0 = py - box->border[TOP].width;
++			int y1 = py + box->padding[TOP] + box->height +
++				box->padding[BOTTOM] +
++				box->border[BOTTOM].width;
++			if (x >= x0 && x < x1 && y >= y0 && y < y1) {
++				*best = box;
++				*best_bx = bx;
++				*best_by = by;
++				*best_sx = shift_x;
++				*best_sy = shift_y;
++			}
++		}
++	}
++	/* children sit at the box's position less its own scroll, as
++	 * box_at_point counts them */
++	bx -= scrollbar_get_offset(box->scroll_x);
++	by -= scrollbar_get_offset(box->scroll_y);
++	for (child = box->children; child != NULL; child = child->next) {
++		sticky_pinned_at_point(html, child, bx + child->x,
++			by + child->y, shift_x, shift_y, x, y, depth + 1,
++			best, best_bx, best_by, best_sx, best_sy);
++	}
++}
++
++/* is b inside a's subtree (or a itself)? */
++static bool
++vb_box_within(const struct box *b, const struct box *a)
++{
++	int depth = 0;
++
++	for (; b != NULL && depth < 512; b = b->parent, depth++) {
++		if (b == a) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* z-index for a hit-test precedence check: auto counts as 0 */
++static int32_t
++vb_box_z(const struct box *b)
++{
++	int32_t z = 0;
++
++	if (b->style == NULL ||
++	    css_computed_z_index(b->style, &z) != CSS_Z_INDEX_SET) {
++		z = 0;
++	}
++	return z;
++}
++
+ static nserror
+ get_mouse_action_node(html_content *html,
+ 		      int x, int y,
+@@ -879,6 +980,8 @@
+ 	struct box *box;
+ 	int box_x = 0;
+ 	int box_y = 0;
++	struct box *sticky_hit = NULL;	/* unit 640 */
++	int sticky_dx = 0, sticky_dy = 0;
+ 
+ 	/* initialise the mouse action state data */
+ 	memset(man, 0, sizeof(struct mouse_action_state));
+@@ -942,7 +1045,34 @@
+ 		int hx, hy;
+ 		struct box *h = box_hoisted_at_point(box, box_x, box_y,
+ 				x, y, &hx, &hy);
+-		if (h != NULL) {
++		int sbx = 0, sby = 0;
++
++		/* unit 640: a pinned sticky box painted under the point
++		 * takes the tap unless a hoisted box paints above it (a
++		 * modal with a higher z-index; a hoisted box inside the
++		 * sticky one, or the sticky one itself at its laid-out
++		 * place, does not count) */
++		sticky_pinned_at_point(html, box, box_x, box_y, 0, 0, x, y, 0,
++				&sticky_hit, &sbx, &sby,
++				&sticky_dx, &sticky_dy);
++		if (sticky_hit != NULL && h != NULL &&
++		    !vb_box_within(h, sticky_hit) &&
++		    (vb_box_within(sticky_hit, h) ||
++		     vb_box_z(h) > vb_box_z(sticky_hit))) {
++			sticky_hit = NULL;
++		}
++		if (sticky_hit != NULL) {
++			/* walk its subtree where layout put it, with the
++			 * point moved back by the pin shift; the positions
++			 * the walk records are moved forward again below */
++			box = sticky_hit;
++			box_x = sbx - scrollbar_get_offset(box->scroll_x);
++			box_y = sby - scrollbar_get_offset(box->scroll_y);
++			box_walk_limit = box;
++			x -= sticky_dx;
++			y -= sticky_dy;
++			man->sticky = sticky_hit;
++		} else if (h != NULL) {
+ 			box = h;
+ 			/* as box_at_point leaves it: minus its own scroll */
+ 			box_x = hx - scrollbar_get_offset(h->scroll_x);
+@@ -1072,6 +1202,20 @@
+ 	} while (box != NULL);
+ 	box_walk_end();
+ 
++	/* unit 640: the walk ran in the pinned sticky box's laid-out place;
++	 * the point and the positions it recorded go back to where it is
++	 * painted (the gadget's caret / range position, an object's or a
++	 * text box's offsets are taken against the painted point later) */
++	if (sticky_hit != NULL) {
++		x += sticky_dx;
++		y += sticky_dy;
++		man->gadget.box_x += sticky_dx;
++		man->gadget.box_y += sticky_dy;
++		man->html_object.pos_x += sticky_dx;
++		man->html_object.pos_y += sticky_dy;
++		man->text.box_x += sticky_dx;
++	}
++
+ 	/* use of box_x, box_y, or content below this point is probably a
+ 	 * mistake; they will refer to the last box returned by box_at_point */
+ 
+@@ -1082,8 +1226,17 @@
+ 	 * <a href> within ~48px; if found, override whatever the normal walk chose.
+ 	 * Runs unconditionally (NOT gated on 'no link') - that's the whole point:
+ 	 * it takes precedence. Only claims clicks on actually-displaced overlays,
+-	 * so ordinary pages are unaffected. */
+-	{
++	 * so ordinary pages are unaffected.
++	 *
++	 * Unit 640: dormant on the Vita until now (its scroll offset was a
++	 * stub, 0). With the real scroll, the exact walk above already finds
++	 * what is painted under the point inside a pinned sticky box, so this
++	 * nearest-link guess runs only for a tap on a pinned box where that
++	 * walk found nothing to act on (no link, no form control) -- it must
++	 * not move a tap on a pinned header's button to a link 40 px away, or
++	 * a tap on the page beside the header to the header. */
++	if (sticky_hit != NULL && man->link.url == NULL &&
++	    man->gadget.control == NULL) {
+ 		struct box *sbest = NULL;
+ 		long sbest_d2 = 48L * 48L;
+ 		sticky_nearest_link(html, html->layout,
+@@ -1967,11 +2120,12 @@
+ 	if (mouse & (BROWSER_MOUSE_CLICK_1 | BROWSER_MOUSE_CLICK_2)) {
+ 		macsurf_debug_log_writef(
+ 			"LIFE CLICKNODE link=%s node=%p box=%p boxtype=%d "
+-			"gadget=%p iframe=%p",
++			"gadget=%p iframe=%p sticky=%p",
+ 			mas.link.url ? "YES" : "no", (void *) mas.node,
+ 			(void *) mas.link.box,
+ 			mas.link.box ? (int) mas.link.box->type : -1,
+-			(void *) mas.gadget.control, (void *) mas.iframe);
++			(void *) mas.gadget.control, (void *) mas.iframe,
++			(void *) mas.sticky);
+ 	}
+ 
+ 	if (mouse & BROWSER_MOUSE_CLICK_4) {
+@@ -1988,6 +2142,21 @@
+ 
+ 	} else if (mas.gadget.control) {
+ 		res = gadget_mouse_action(html, mouse, x, y, &mas);
++		/* VitaBrowser unit 640: a button with nothing of its own to
++		 * do -- type=button, reset, or a submit button with no form
++		 * -- inside a link: the link acts, as in Chromium. BBC's
++		 * navigation drawer is <a href="/sport"><button>Sport
++		 * </button></a>; the tap said "form can not be submitted"
++		 * and went nowhere. A submit button with a form submits. */
++		if (res == NSERROR_OK && mas.link.url != NULL &&
++		    mas.result.action != ACTION_SUBMIT &&
++		    (mas.gadget.control->type == GADGET_BUTTON ||
++		     mas.gadget.control->type == GADGET_RESET ||
++		     ((mas.gadget.control->type == GADGET_SUBMIT ||
++		       mas.gadget.control->type == GADGET_IMAGE) &&
++		      mas.gadget.control->form == NULL))) {
++			res = link_mouse_action(html, bw, mouse, x, y, &mas);
++		}
+ 
+ 	} else if ((mas.object != NULL) && (mouse & BROWSER_MOUSE_MOD_2)) {
+ 
