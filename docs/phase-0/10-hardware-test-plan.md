@@ -30373,3 +30373,89 @@ re-staged for a fresh Vita run. The 541-era set is parked as
 - `reference-dumps/`: all 646 gate639 `.plot` files.
 - `netlog.cfg`: 192.168.10.131 (re-verified alive this morning;
   unchanged since 192.168.137.2).
+
+## Unit 640 (2026-12-15, a412616): interaction -- a tap on a pinned sticky box reaches what is painted there
+
+**The brief's premise was wrong.** Run 46 (doc 27, R1) read
+"`GADGET_BUTTON` sets a status string and stops" as "no click event
+reaches page JS". It does reach it: `html_mouse_action` fires
+pointerdown / mousedown / pointerup / mouseup / click at the hit node
+for every tap, gadgets included. The run-46 device log shows it:
+`LIFE CLICK tag=BUTTON live=1`, and `tag=SVG` inside GitHub's menu
+button. Only the status text stops. So each "click does nothing" had
+its own cause, found in the sim against Chromium:
+
+| site | what happens | cause | where |
+|---|---|---|---|
+| BBC menu (scrolled) | the tap lands on the content under the header | hit test ignores sticky pinning | **640** |
+| BBC drawer item | `<a href="/sport"><button>` goes nowhere | a form-less button blocked its link | **640** |
+| GitHub menu | the click is dispatched, but no handler | landing JS aborted by the 8 s deadline | 643 |
+| YouTube search pill | its handler runs and throws | `location.hash` has no setter | follow-up |
+| old.reddit "email me a one-time link" | the partial is fetched (200) and inserted; UI unchanged | custom-element rendering | open |
+
+On the YouTube pill: the handler calls `location.hash = "searching"`,
+which throws "no setter for property", and YouTube's wrapper swallows
+the error.
+
+**Cause** (`interaction.c`). The renderer paints a `position: sticky`
+box pinned to the viewport edge (redraw.c fixes191c/201). Hit testing
+used its laid-out place. After scrolling 176 px, the BBC menu button's
+rect was at top -151 while it was painted at the top of the screen,
+and the tap went to a content `DIV` at page y 234.
+
+fixes656 had covered only links in a pinned subtree, and it never ran
+on the Vita: its scroll offset, `macos9_hittest_scroll_x/y`, is a stub
+nothing sets (always 0).
+
+**Change** (`640-netsurf-sticky-tap.patch`):
+
+- The sticky shift reads `vb_fixed_scroll_x/y`, the offset the
+  renderer pins against.
+- `sticky_pinned_at_point` finds the topmost displaced sticky box
+  whose painted border box holds the point. The walk then runs inside
+  it, at its laid-out place, with the point moved back by the pin
+  shift. Gadget, object and text offsets are moved forward again
+  afterwards.
+- A hoisted box with a higher z-index still wins.
+- fixes656's 48 px nearest-link guess now runs only when that walk
+  found no link and no control. With a real scroll it would otherwise
+  move a tap on a header button to a nearby link.
+- A button with nothing of its own to do inside a link lets the link
+  act, as in Chromium (checked on five cases). That covers
+  type=button, reset, a submit button with no form, and
+  `<input type=button>`; a submit button inside a form still submits.
+
+**Gate page** `JS-sticky-tap` runs in bg_forms, the scripted-tap run.
+The page scrolls itself to 600 px, then the script taps five targets:
+
+- the pinned header's button, text field and click-handler `<div>`
+  (the header has a z-index, so it is a hoisted box);
+- a type-less `<button>` inside `<a target>`;
+- the button on a pinned bottom bar (no z-index).
+
+Chromium gives "STICKYTAP menu,input,div,nested,accept". 639 sent all
+five taps to the content under the bars; 640 matches.
+
+**Live checks in the sim:**
+
+- BBC, scrolled 176 px: the menu opens its drawer, and the drawer's
+  Sport item navigates to /sport (Chromium too).
+- Not scrolled: the menu opened before 640 as well.
+
+**Gate:** gate640 exit 0 (full suite green; sticky taps match; the
+interaction pass at the Vita's pace is 57/57).
+
+**Unit 640 done** (a412616). Found on the way (open):
+
+- **YouTube:** `location.hash` / `search` / `pathname` are getter-only
+  (`macsurf_qjs.c`, "Extended location properties"), and nothing fires
+  `hashchange`. This is a follow-up unit.
+- **Hit-test paint order:** an abspos button that has no z-index loses
+  the click event to a later in-flow block under it. The gadget action
+  is the button's, but the event target is the block. This is
+  `JS-form-owner-tap`'s first draft; the page was re-laid out to avoid
+  the overlap.
+- **Event coordinates:** `MouseEvent.clientX/Y` are document
+  coordinates; they should be viewport coordinates.
+- **old.reddit magic link:** the `auth-magic-link-login` partial
+  arrives but does not show.
