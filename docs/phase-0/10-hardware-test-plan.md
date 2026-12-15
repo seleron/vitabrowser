@@ -30459,3 +30459,67 @@ interaction pass at the Vita's pace is 57/57).
   coordinates; they should be viewport coordinates.
 - **old.reddit magic link:** the `auth-magic-link-login` partial
   arrives but does not show.
+
+## Unit 641 (2026-12-15, c33c990): forms -- a submit button's form owner; a form-less button is a plain button
+
+**Why.** Run 46 (doc 27, R2) showed two warnings:
+
+- "Warning: form can not be submitted" on BBC and YouTube;
+- "button can not be activated" on GitHub's menu.
+
+The brief read the first as a failed form association, and asked for
+an ancestor-`<form>` fallback.
+
+**The premise was half right.** The fallback already exists:
+`vb_form_for_node` walks to the `<form>` ancestor, and
+`html_forms_form_for_node` makes a form struct for one script created.
+The controls that warned had no form at all:
+
+- type-less `<button>`s in page headers (BBC's menu, YouTube's search
+  icon);
+- `type=button` controls.
+
+In HTML, a submit button with no form owner is a plain button. Its
+click reaches page script, as every click here does (unit 640), and
+nothing else happens. That is not an error.
+
+What *was* missing: the `form="id"` content attribute.
+
+**Change** (`641-netsurf-form-owner.patch`, `interaction.c`):
+
+- `vb_form_by_attribute` resolves `form="id"`. The id names the owner
+  over the `<form>` ancestor. An id that names no `<form>` leaves the
+  control with no owner (HTML "reset the form owner").
+- The owner is carried in `mas->gadget.form` for the action: status,
+  target, the submit event and `form_submit`. It is never written to
+  `control->form`. That field also decides which form's control list
+  frees the control: the first draft cleared it on a control parsed
+  into a form, and teardown freed the control twice (segvtrace:
+  `form_free` <- `html_destroy`).
+- A submit button with no form, and a `type=button` control, leave
+  the status as the page's own. There is no warning.
+- 640's button-in-link rule reads the resolved owner.
+
+**Known limit:** `form_dom_to_data` collects only the form's own
+elements. A `form="id"` submitter outside its form does not add its
+own name=value.
+
+**Gate page** `JS-form-owner-tap` runs in bg_forms, the scripted-tap
+run. Three taps:
+
+- `form="nope"` inside form `fw` submits nothing; its click handler
+  runs;
+- a type-less button in no form;
+- `form="fo"` outside `fo`, which submits `fo`.
+
+The check is Chromium's "FORMOWNER nope-click,plain,owner" and no
+form/button warning in the tap run's log. The 640 arm was not run on
+this page. By the code, 640 would submit `fw` from the `form="nope"`
+button, and the third tap would do nothing.
+
+**Gate:** gate641 exit 0. The form owner taps match, there are 0
+warnings, and the interaction pass at the Vita's pace is 57/57.
+
+**Unit 641 done** (c33c990). Open: the hit-test paint-order gap noted
+at 640. This page's first draft had an in-flow block under abspos
+buttons that have no z-index, and the block took the click event.
