@@ -31012,3 +31012,37 @@ the `REENTRANT BLOCKED msg=14` line; that line is logged before the
 branch.
 
 **Unit 647 done** (c2c2b23).
+
+## Run 47 re-staged at 647 (2026-12-16)
+
+The run-47 set staged at 646 was never run: no results reached this
+PC. It is replaced by a build with unit 647, and the 646 set moved to
+`hwtest-2026-12-16-run47-superseded-646/`, where its sums verify.
+
+**Build.**
+
+- `build-patched.sh SKIP_REGEN=1`: 732 applied. Only the known
+  collisions failed (libhubbub/04, libcss/08). `content.c`,
+  `content_protected.h`, `hlcache.c` and `layout.c` are byte-identical
+  to the tree gate647 passed on, as are the 640-646 files.
+- `build-vita.sh` exit 0, and both VPKs pass `unzip -t`.
+- `_newlib_heap_size_user`: `nsvita.elf` is 256 MiB and
+  `nsvita-default.elf` is 192 MiB.
+- 647's `REFORMAT kept` / `STATUS replay` log strings are in the ELF.
+  There is no `VITA_SIM_TYPE`.
+
+**Hand-off folder** (`Desktop/VitaBrowser-hwtest/`):
+
+- `VitaBrowser.vpk` 3b3c03d0…, `VitaBrowser-ext.vpk` 3e0601d5…,
+  `nsvita.elf` bed94f98…. `SHA256SUMS-run47.txt` passes
+  `sha256sum -c`.
+- `pages/`: 728 git-tracked pages (726 + JS-viewport-media and its
+  frame page). `diff -r` is clean.
+- `reference-dumps/`: all 626 gate647 `.plot` files. There are 20 fewer
+  `-bottom` dumps than at 646: 647's body-fill fix makes those pages fit
+  the screen, as in Chromium.
+- `netlog.cfg`: 192.168.10.131, unchanged.
+
+**What to do on the Vita:** the run-47 checklist above. In addition,
+the autotest's JS-viewport-media page should title
+"VPMEDIA vh=inner frame=2".
