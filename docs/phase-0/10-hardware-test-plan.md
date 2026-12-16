@@ -30685,3 +30685,75 @@ interaction pass at the Vita's pace is 57/57.
 
 **Unit 643 done** (f6d9a62). Device check: github.com should log no
 `DEADLINE hit` during load, and its menu should open.
+
+## Unit 644 (2026-12-16, b45a928): diagnostics -- where a page's time goes, by phase
+
+**Why.** Doc 27 P1.5: github.com on the Vita spent 48.1 s and 31.3 s
+with no fetch in flight, and the log could not say on what. MacSurf's
+PERFACC phase totals (`macsurf_profile_emit_phases`, tls / net / parse
+/ cascade / layout / paint / js) are weak no-ops on the Vita: their
+accumulators are compiled for macOS only. Only a JS total
+(`vita_js_time_us`) was kept, and nothing printed it.
+
+**Change** (`644-netsurf-phase-timers.patch`):
+
+- New `content/handlers/html/vb_phase.h` defines the phases: other,
+  idle, sched, parse, build, css, layout, rebuild, js, paint. The
+  calls are `vb_phase_enter` / `vb_phase_leave`. The no-ops are in
+  `macsurf_frontend_stubs.c`; the Vita keeps the books in
+  `js_platform.c`.
+- **The innermost open phase owns the clock.** A script run by the
+  parser is js. The relayout a script forces is rebuild / build / css
+  / layout. A span's phases add up to its wall time.
+- Where each phase is bracketed:
+  - parse: `html_process_data`;
+  - build: `convert_xml_to_box`'s slices;
+  - css: `nscss_get_style` (`select.c`; `cssh_select.c` is macOS's);
+  - layout: `html_reformat`;
+  - rebuild: the reconvert driver's `flush_now` and its scheduled
+    callback;
+  - js: the outermost JS deadline push / pop, i.e. every JS entry
+    (patch 643's sites). The timer path's direct deadline restore now
+    pops.
+  - In the Vita loop: `vita_schedule_run` and the JS pump (sched),
+    `draw_frame` (paint) and the idle sleeps (idle).
+- **The log line.** `vita_phase_report` writes
+  `phases <span>: <total> ms = js .., rebuild .. (N runs), layout ..,
+  css .., build .., parse .., paint .., sched .., idle .., other .. ms;
+  N js entries; <url>`. The spans:
+  - "before load": the previous page after its own load, closed when
+    the next load starts;
+  - "load";
+  - "load so far": every 30 s of a long load, cumulative;
+  - "30 s after load": a page's init often runs then;
+  - "until quit".
+  The iframe-blind core hooks (`NAV: DONE`, nav begin) are not used:
+  the spans follow the Vita window's own loading edges.
+
+**Simulator, github.com:**
+
+```
+phases load: 4617 ms = js 459, rebuild 115 (340 runs), layout 29, css 1538,
+  build 8, parse 43, paint 18, sched 1548, idle 854, other 1 ms; 508 js entries
+phases 30 s after load: 30009 ms = js 318, rebuild 114 (307 runs), layout 126,
+  css 1089, build 0, parse 0, paint 119, sched 74, idle 28149, other 18 ms
+```
+
+Style selection is github's largest CPU phase on the host, both during
+the load and after it. The scripts' style and geometry reads are
+charged to css (and rebuild / layout), not js: 643's "0.8 s init
+callback" is mostly css. sched during the load (1.5 s) is the fetch
+polls plus the scheduled callbacks not bracketed elsewhere. The Vita
+run will show whether the 48 s / 31 s gaps are css, rebuild or sched.
+
+**Gate:** bg_forms reads the "phases load" line of `JS-load-budget`
+(unit 643's 12 s burn in a script the parser runs). It requires js of
+11000 ms or more and parse under 1000 ms, which proves the nesting.
+The simulator gives js 12001, parse 24.
+
+**Gate:** gate644 exit 0 (the phases check reads js 12001 ms and parse 26 ms; the interaction pass at the Vita's pace is 57/57).
+
+**Cost:** the css bracket reads the clock twice per element selection. On the Vita that is `sceKernelGetProcessTimeWide`. The next device run should compare github's load time with run 46.
+
+**Unit 644 done** (b45a928). Device check: the `phases` lines of a
+github.com load in log.txt.
