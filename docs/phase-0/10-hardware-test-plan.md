@@ -31328,3 +31328,76 @@ test. Each failing case stopped with `FAILED`.
 "106/106 checks passed" and "30/30 checks passed".
 
 **Gate change done** (abf9119)
+
+## Unit 650 (2026-12-16, 5f00e95): layout -- an SVG's percentage height is transferred through its ratio
+
+**Why.** This is a carry-forward item, open since unit 626 (2 px):
+wordpress.org's logo. Its markup is `<svg width="28" height="28"
+viewBox="0 0 28 28">`, styled `height: 100%; width: auto`. It sits in
+an `inline-flex` link that is 60 px tall, border-box, with 15 px of
+vertical padding.
+
+- Chromium draws it 30 x 30: the 30 px height goes through the 1:1
+  ratio to the width.
+- 649 drew it 28 x 30 (sim, live make.wordpress.org/core).
+
+**Cause.** Layout resolved the height (30), but the min / max-content
+pass did not.
+
+- The block site (unit 623's) skipped a percentage height. The svg's
+  min- and max-content widths were therefore its attributes' 28, and
+  so were the flex item's base size and the link's shrink-to-fit width.
+- A float of a fixed height shrank the same way: 28 wide around a
+  40 x 40 svg.
+- The line site read a percentage height as px.
+
+A second gap showed on the gate page. With one dimension auto, the ratio
+came only from the viewBox. `<svg width="40" height="20">` at `height:
+30px` was 300 wide (Chromium 60: the attributes give the ratio).
+
+**Change** (`650-netsurf-svg-pct-height.patch`):
+
+- **layout.c:** in the min / max-content pass, an svg's percentage height
+  resolves against its containing block's height when CSS makes that
+  definite (`layout_definite_content_height`):
+  - a fixed height, or a percentage of a definite height; the root's
+    resolves against the viewport;
+  - border-box sizing subtracts vertical padding and borders; a
+    percentage padding makes it indefinite;
+  - the containing block is the nearest ancestor that is not an inline
+    box (`layout_pct_cb`);
+  - otherwise the height stays auto, as before. Both sites use it.
+- **vb_inline_svg.c:** with one dimension auto, the ratio is the
+  viewBox's, else the `width` / `height` attributes' (when both are
+  given).
+
+**Gate page** `CSS-svg-pct-height` (autotest, after
+CSS-grid-abspos-child), 10 checks with Chromium's values:
+
+- the logo pattern, and the text after it (70);
+- a float of a fixed height, and its width;
+- the attribute ratio, at 100% and at 30 px;
+- a percentage of a percentage of a fixed height;
+- an inline svg in a `span` (the block is the containing block);
+- guards: a percentage of an auto height stays auto, and nothing wider
+  than its row.
+
+Results: Chromium 10/10, 649 5/10, 650 10/10.
+`CSS-svg-intrinsic-attrs`' two logo checks are now exact (they allowed
+2 px): Chromium and 650 12/12, 649 10/12.
+
+**Live (sim, make.wordpress.org/core):** the logo is 30 x 30 at x 20,
+the same as Chromium (649: 28 x 30).
+
+**Gate:** gate650.log exit 0: SPH650 10/10, SIA626 12/12, interaction pass 57/57 at the Vita's pace. Patch stack: 737 applied, the 2 known collisions failed. There are 627 reference dumps; the new page is #386, so the network pages after it each moved up one number. Against gate649's set, matched by page name with the header line ignored, 19 dumps differ:
+
+- `CSS-svg-intrinsic-attrs`: the logo is 30 wide;
+- 18 network pages (stall, streaming, timer, wasm and fetch pages): the
+  run-to-run timing variation already seen between gate649 and the gate
+  re-run (17). None of them has an svg.
+
+All other pages are unchanged.
+
+**Device build:** run 47 is staged at 649, so 650 is not in it.
+
+**Unit 650 done** (5f00e95)
