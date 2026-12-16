@@ -30608,3 +30608,80 @@ Google's box and submit.
 
 Open: the search field itself is not drawn in Google's focused
 (suggestions) mode; only the list shows.
+
+## Unit 643 (2026-12-16, f6d9a62): JS -- a page's init gets a 30 s budget while it loads; 8 s stays for a settled page
+
+**Why.** Doc 27 P0.4 / R3: after a qjs DEADLINE abort, keep the DOM
+interactive and "re-run the click dispatch". In run 46 session 2,
+github.com went like this:
+
+- network work ended at "Fetching, Processing" at 334.9 s; the page
+  was Done at 461.5 s (128.4 s in all);
+- at 420.5 s: `DEADLINE hit`, then
+  `timer exc: InternalError: interrupted [setTimeout]`, with the stack
+  `landing-pages-*.js init` <- `34948-*.js init`;
+- at 644 s, a tap on the menu at 948,9 was dispatched
+  (`LIFE CLICK tag=SVG live=1`) and nothing happened.
+
+**Premise corrections.**
+
+- The budget is not 420 s: 420470 is the absolute deadline timestamp.
+  The budget is `MACSURF_JS_TIMEOUT_MS`, 8000 ms per JS entry. The
+  comments beside it still say 20 s and 30 s.
+- The click reached the page (unit 640's finding), so there is no
+  dispatch to re-run. Nothing was listening because the init that binds
+  the handlers was cut off.
+
+**Measured.** The sim build here instruments timer callbacks over
+300 ms. On the host github's longest callbacks take 0.4-0.8 s, so the
+Vita is more than 10 times slower for this work.
+
+A sim build with every budget scaled 16 times down, to emulate the
+Vita, aborts one of github's init callbacks at 500 ms; the sim's abort
+lands in a different module than the device's. The sim's menu still
+opened, so the inert page itself was not reproduced. What reproduces
+is the mechanism: the abort of a load-time init.
+
+**Change** (`643-netsurf-js-load-budget.patch`, `macsurf_qjs.c`,
+`macos9_js_fetch.c`):
+
+- `qjs_budget_ms(ctx, base)` gives `MACSURF_JS_LOAD_TIMEOUT_MS`
+  (30 s) to every JS entry into a realm from its navigation's start
+  until `MACSURF_JS_LOAD_GRACE_MS` (30 s) after its window load event.
+  A page that never fires load gets it for at most
+  `MACSURF_JS_LOAD_CAP_MS` (300 s) from the start.
+- "Every JS entry" covers top-level scripts, timer callbacks,
+  microtask jobs (by their heap's main realm), dispatch evals and XHR
+  callbacks.
+- `t_loaded` is stamped in `js_fire_window_load`, on the realm owner
+  next to patch 262's `t_origin`.
+- After the grace the 8 s budget stands. The Vita has no hand-stop
+  for a running script (macOS had Cmd-.). A runaway on a settled page
+  still ends at 8 s; one during load now ends at 30 s. Repeating timers
+  that time out are still killed.
+- Why a grace: in the simulator, github's long init callbacks start
+  0.2 s and 1.0 s after load, while the Vita ran one before load.
+
+**Gate page** `JS-load-budget` runs in bg_forms, the background run,
+for about 55 s:
+
+- a 12 s CPU burn in a script the parser runs completes;
+- a 12 s burn in a timer 33 s after load is still stopped at 8 s.
+
+Results:
+
+- 643: "LOADBUDGET early=done late=aborted".
+- 642: early=aborted.
+- Chromium, which has no deadline: early=done late=done.
+
+**Live (sim):** with budgets scaled 16 times down (500 ms and
+1875 ms), github.com loads with **no** DEADLINE in 2 of 2 runs, and
+the menu toggle opens. The 500 ms budget alone aborts one init
+callback.
+
+**Gate:** gate643 exit 0. The load budget check is as designed,
+JS-reflect-proto's endless microtask is still stopped, and the
+interaction pass at the Vita's pace is 57/57.
+
+**Unit 643 done** (f6d9a62). Device check: github.com should log no
+`DEADLINE hit` during load, and its menu should open.
