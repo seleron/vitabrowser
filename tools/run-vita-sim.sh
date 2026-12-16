@@ -262,6 +262,9 @@ bg_forms() {
 	# Unit 647: a viewport question asked inside another broadcast's
 	# walk is answered (an iframe's media queries see its own width)
 	printf 'nav %s/JS-viewport-media.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
+	# Unit 648: @font-face web fonts (woff over http, woff in a data:
+	# URL), matched by family and unicode-range
+	printf 'nav %s/JS-webfont.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -4781,6 +4784,12 @@ echo "  location.hash set from script: ${flh:-no result} (Chromium: LOCHASH set,
 fvp=$(sed -n 's/.*gw title: \(VPMEDIA .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  viewport for media queries: ${fvp:-no result} (Chromium: VPMEDIA vh=inner frame=2)"
 [ "$fvp" = "VPMEDIA vh=inner frame=2" ] || fbad="$fbad viewport-media"
+# Unit 648: text set in the page's @font-face faces (Chromium's widths),
+# and the subset no text on the page uses never fetched
+fwf=$(sed -n 's/.*gw title: \(WEBFONT .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+fwc=$(grep -c 'Retrieve [^ ]*JS-webfont-cyr' "$FS/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null || true)
+echo "  web fonts: ${fwf:-no result}, unused subset fetched ${fwc:-?}x (Chromium: WEBFONT wide=yes icon=yes, 0x)"
+[ "$fwf" = "WEBFONT wide=yes icon=yes" ] && [ "${fwc:-1}" = 0 ] || fbad="$fbad webfont"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the

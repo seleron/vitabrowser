@@ -1,0 +1,295 @@
+# libcss: @font-face unicode-range and font-weight ranges (unit 648, with 648-netsurf)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 647)
+#
+# 648-netsurf loads web fonts. Two @font-face descriptors it needs were
+# lost:
+# - unicode-range was an unknown descriptor (dropped). Google-Fonts-style
+#   families split one face into subsets (latin, latin-ext, cyrillic, ...)
+#   that differ only in unicode-range; without it every subset looks the
+#   same, and all of them would be fetched for any text. Parsed into
+#   first/last code point pairs (U+41, U+0-7F, U+4??);
+#   css_font_face_get_unicode_ranges() returns them, none = every code
+#   point.
+# - font-weight: 100 900 (a variable font's range) kept the first number
+#   and ignored the second. The high end is kept;
+#   css_font_face_font_weight_hi() returns it (the weight itself for a
+#   single value).
+#
+--- a/src/select/font_face.h
++++ b/src/select/font_face.h
+@@ -35,6 +35,13 @@
+ 	 *  1 __wwwwss	font-weight | font-style
+ 	 */
+ 	uint8_t bits[1];
++
++	/* VitaBrowser unit 648: the high end of a font-weight range
++	 * ("100 900"; 0 = a single weight), and the unicode-range, as
++	 * first/last code point pairs (NULL = every code point) */
++	uint8_t weight_hi;
++	uint32_t *ranges;
++	uint32_t n_ranges;
+ };
+ 
+ css_error css__font_face_create(css_font_face **result);
+--- a/src/select/font_face.c
++++ b/src/select/font_face.c
+@@ -27,7 +27,10 @@
+ 	NULL,
+ 	NULL,
+ 	0,
+-	{ (CSS_FONT_WEIGHT_NORMAL << 2) | CSS_FONT_STYLE_NORMAL }
++	{ (CSS_FONT_WEIGHT_NORMAL << 2) | CSS_FONT_STYLE_NORMAL },
++	0,
++	NULL,
++	0
+ };
+ 
+ /**
+@@ -72,6 +75,7 @@
+ 	if (font_face->srcs != NULL)
+ 		font_faces_srcs_destroy(font_face);
+ 
++	free(font_face->ranges);	/* unit 648 */
+ 	free(font_face);
+ 
+ 	return CSS_OK;
+@@ -141,6 +145,27 @@
+ 	return (font_face->bits[0] >> 2) & 0xf;
+ }
+ 
++/* VitaBrowser unit 648: css_font_weight_e of a range's high end, or of the
++ * single weight when the descriptor gave one */
++uint8_t css_font_face_font_weight_hi(const css_font_face *font_face)
++{
++	return font_face->weight_hi != 0 ? font_face->weight_hi :
++			css_font_face_font_weight(font_face);
++}
++
++/* VitaBrowser unit 648: the unicode-range, as n first/last pairs; n 0 (and
++ * ranges NULL) when the rule gave none -- every code point */
++css_error css_font_face_get_unicode_ranges(const css_font_face *font_face,
++		const uint32_t **ranges, uint32_t *n)
++{
++	if (font_face == NULL || ranges == NULL || n == NULL)
++		return CSS_BADPARM;
++
++	*ranges = font_face->ranges;
++	*n = font_face->n_ranges;
++	return CSS_OK;
++}
++
+ /**
+  * Get the number of potential src locations for a font-face
+  *
+--- a/include/libcss/font_face.h
++++ b/include/libcss/font_face.h
+@@ -72,6 +72,12 @@
+ uint8_t css_font_face_font_style(const css_font_face *font_face);
+ uint8_t css_font_face_font_weight(const css_font_face *font_face);
+ 
++/* VitaBrowser unit 648: a font-weight range's high end (the weight itself
++ * for a single value), and the unicode-range as first/last pairs */
++uint8_t css_font_face_font_weight_hi(const css_font_face *font_face);
++css_error css_font_face_get_unicode_ranges(const css_font_face *font_face,
++		const uint32_t **ranges, uint32_t *n);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/src/parse/font_face.c
++++ b/src/parse/font_face.c
+@@ -10,6 +10,7 @@
+ 
+ #include <assert.h>
+ #include <string.h>
++#include <strings.h>
+ 
+ #include "parse/propstrings.h"
+ #include "parse/properties/utils.h"
+@@ -298,11 +299,46 @@
+ 	return error;
+ }
+ 
++static css_error font_face_parse_one_weight(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		enum css_font_weight_e *result);
++
++/* VitaBrowser unit 648: "font-weight: 100 900" -- a range (variable
++ * fonts); the low end is the weight, the high end css_font_face_font_
++ * weight_hi. A single value as before. */
+ static css_error font_face_parse_font_weight(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_font_face *font_face)
+ {
+ 	int32_t orig_ctx = *ctx;
++	enum css_font_weight_e lo = 0, hi = 0;
++	css_error error;
++	const css_token *token;
++
++	error = font_face_parse_one_weight(c, vector, ctx, &lo);
++	if (error != CSS_OK) {
++		*ctx = orig_ctx;
++		return error;
++	}
++	consumeWhitespace(vector, ctx);
++	token = parserutils_vector_peek(vector, *ctx);
++	if (token != NULL && token->type == CSS_TOKEN_NUMBER) {
++		error = font_face_parse_one_weight(c, vector, ctx, &hi);
++		if (error != CSS_OK) {
++			*ctx = orig_ctx;
++			return error;
++		}
++	}
++	font_face->bits[0] = (font_face->bits[0] & 0xc3) | (lo << 2);
++	font_face->weight_hi = (uint8_t) hi;
++	return CSS_OK;
++}
++
++static css_error font_face_parse_one_weight(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		enum css_font_weight_e *result)
++{
++	int32_t orig_ctx = *ctx;
+ 	css_error error = CSS_OK;
+ 	const css_token *token;
+ 	enum css_font_weight_e weight = 0;
+@@ -350,8 +386,7 @@
+ 	}
+ 
+ 	if (error == CSS_OK) {
+-		font_face->bits[0] = (font_face->bits[0] & 0xc3) |
+-				(weight << 2);
++		*result = weight;
+ 	} else {
+ 		*ctx = orig_ctx;
+ 	}
+@@ -359,6 +394,115 @@
+ 	return error;
+ }
+ 
++/* VitaBrowser unit 648: one unicode-range token's text after "U+":
++ * "41", "0-7F", "4??" */
++static bool font_face_one_range(const char *s, size_t len,
++		uint32_t *first, uint32_t *last)
++{
++	uint32_t a = 0, b = 0;
++	size_t i = 0, digits = 0, q = 0;
++
++	for (; i < len && s[i] != '-'; i++) {
++		char ch = s[i];
++		uint32_t v;
++		if (ch == '?') {
++			q++;
++			v = 0;
++		} else if (q > 0) {
++			return false;	/* a digit after a '?' */
++		} else if (ch >= '0' && ch <= '9') {
++			v = (uint32_t) (ch - '0');
++		} else if (ch >= 'a' && ch <= 'f') {
++			v = (uint32_t) (ch - 'a' + 10);
++		} else if (ch >= 'A' && ch <= 'F') {
++			v = (uint32_t) (ch - 'A' + 10);
++		} else {
++			return false;
++		}
++		if (++digits > 6)
++			return false;
++		a = a * 16 + v;
++		b = b * 16 + (ch == '?' ? 15 : v);
++	}
++	if (digits == 0)
++		return false;
++	if (i < len) {	/* '-' last */
++		if (q > 0)
++			return false;
++		b = 0;
++		digits = 0;
++		for (i++; i < len; i++) {
++			char ch = s[i];
++			uint32_t v;
++			if (ch >= '0' && ch <= '9')
++				v = (uint32_t) (ch - '0');
++			else if (ch >= 'a' && ch <= 'f')
++				v = (uint32_t) (ch - 'a' + 10);
++			else if (ch >= 'A' && ch <= 'F')
++				v = (uint32_t) (ch - 'A' + 10);
++			else
++				return false;
++			if (++digits > 6)
++				return false;
++			b = b * 16 + v;
++		}
++		if (digits == 0)
++			return false;
++	}
++	if (b > 0x10ffff)
++		b = 0x10ffff;
++	if (a > b)
++		return false;
++	*first = a;
++	*last = b;
++	return true;
++}
++
++/* VitaBrowser unit 648: unicode-range: U+0-7F, U+0100-024F, U+4??
++ * (the code points the face is fetched for; without it, all of them) */
++static css_error font_face_parse_unicode_range(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_font_face *font_face)
++{
++	int32_t orig_ctx = *ctx;
++	const css_token *token;
++	uint32_t *ranges = NULL, *nr;
++	uint32_t n = 0, first, last;
++
++	(void) c;
++	do {
++		consumeWhitespace(vector, ctx);
++		token = parserutils_vector_iterate(vector, ctx);
++		if (token == NULL || token->type != CSS_TOKEN_UNICODE_RANGE ||
++				token->idata == NULL ||
++				!font_face_one_range(
++					lwc_string_data(token->idata),
++					lwc_string_length(token->idata),
++					&first, &last)) {
++			free(ranges);
++			*ctx = orig_ctx;
++			return CSS_INVALID;
++		}
++		nr = realloc(ranges, (n + 1) * 2 * sizeof(uint32_t));
++		if (nr == NULL) {
++			free(ranges);
++			*ctx = orig_ctx;
++			return CSS_NOMEM;
++		}
++		ranges = nr;
++		ranges[2 * n] = first;
++		ranges[2 * n + 1] = last;
++		n++;
++		consumeWhitespace(vector, ctx);
++		token = parserutils_vector_iterate(vector, ctx);
++	} while (token != NULL && tokenIsChar(token, ','));
++
++	free(font_face->ranges);
++	font_face->ranges = ranges;
++	font_face->n_ranges = n;
++	return CSS_OK;
++}
++
+ /**
+  * Parse a descriptor in an @font-face rule
+  *
+@@ -404,6 +548,12 @@
+ 			c->strings[FONT_WEIGHT], &match) == lwc_error_ok &&
+ 			match) {
+ 		return font_face_parse_font_weight(c, vector, ctx, font_face);
++	} else if (lwc_string_length(descriptor->idata) == 13 &&
++			strncasecmp(lwc_string_data(descriptor->idata),
++				"unicode-range", 13) == 0) {
++		/* unit 648 */
++		return font_face_parse_unicode_range(c, vector, ctx,
++				font_face);
+ 	}
+ 
+ 	return CSS_INVALID;

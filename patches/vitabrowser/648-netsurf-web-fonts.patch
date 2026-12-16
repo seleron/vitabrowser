@@ -1,0 +1,1230 @@
+# netsurf: web fonts -- @font-face TrueType / OpenType / WOFF (unit 648)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 647, and 648-libcss)
+#
+# NetSurf never loaded a page's fonts: every font-family fell back to its
+# generic family's bundled face (DejaVu). Icon fonts drew missing-glyph
+# boxes (wordpress.org's dashicons: U+F475 ...), and text set in a web
+# face took DejaVu's widths (wordpress.org's nav, in Inter, wraps).
+#
+# - content/handlers/html/vb_webfont.{c,h} (new). The frontend names a
+#   font-family it has text in and no face for (vb_webfont_want); the core
+#   looks the name up in each page's @font-face rules
+#   (css_select_font_faces on the page's selection context, again after
+#   each context change: html_css_ctx_changed) and declares each face to
+#   the frontend: family, italic, weight range, unicode-range
+#   (648-libcss), no data. A face no source of which this build reads
+#   (woff2 only, eot, svg, local()) is not declared. The frontend asks for
+#   a face's data (vb_webfont_need) only when it has text in the face's
+#   family, style and weight with a code point the face's unicode-range
+#   holds: a family split into subsets fetches only those the page draws.
+#   The core fetches it (llcache: http(s), data:), sniffs it (TrueType,
+#   OpenType, WOFF; at most 4 MiB a file and 12 MiB loaded), hands it
+#   over (the bytes stay the core's until vb_webfont_face_forget), tries
+#   the face's next source if the frontend cannot read it, and lays the
+#   page out again: every box's measured widths forgotten (text width,
+#   space width where a space follows, min/max), then content__reformat.
+#   A lookup that declares faces lays the page out again too, so its text
+#   is measured against them and asks for what it draws. Lookups, fetch
+#   starts and relayouts run from the scheduler, never inside a layout.
+#   html_destroy withdraws the page's faces and stops their fetches.
+# - macsurf_frontend_stubs.c: weak no-op frontend hooks (no frontend
+#   declares, so nothing is asked for and nothing fetched).
+# - frontends/vita/text.c: up to 64 web faces (FT_New_Memory_Face) after
+#   the bundled ones. A style's font-family list picks the first name
+#   with a declared face (its italic if the family has one, then the
+#   nearest weight); names without one are passed to the core once. A
+#   code point resolves to the loaded faces of that family, style and
+#   weight whose unicode-range holds it, before the generic DejaVu face;
+#   a declared face not here yet is asked for, and the text is drawn with
+#   the others until it comes. Ascent and descent come from the web face.
+#   The advance cache's slot key widens to 16 bits (a web face group's
+#   slots follow the DejaVu ones); it is cleared when a face arrives, and
+#   the glyph cache too when one goes.
+# - text.h: vita_text_style gains weight and web.
+#
+# Gate: JS-webfont.html (rectangle fonts from tools/gen-webfont-testfonts.py:
+# a WOFF over http with a woff2 listed first, a WOFF in a data: URL, and an
+# unused cyrillic subset). Chromium and 648: "WEBFONT wide=yes icon=yes";
+# 647: "wide=no(55) icon=no(13)". The cyrillic subset is never fetched.
+#
+--- a/content/handlers/html/Makefile
++++ b/content/handlers/html/Makefile
+@@ -8,6 +8,7 @@
+ 	box_textarea.c		\
+ 	css.c			\
+ 	css_fetcher.c		\
++	vb_webfont.c		\
+ 	dom_event.c		\
+ 	font.c			\
+ 	form.c			\
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -48,6 +48,7 @@
+ /* VitaBrowser patch 282: Resource Timing (macsurf_frontend_stubs.c) */
+ void macsurf_rt_begin(void *parent, void *handle, const char *initiator);
+ #include "html/css.h"
++#include "html/vb_webfont.h"	/* unit 648 */
+ 
+ #ifdef WITH_QUICKJS
+ /* javascript/quickjs/macos9_reconvert.c: schedule a (debounced) rebuild */
+@@ -105,6 +106,8 @@
+ 	struct html_css_gen_snap *sn;
+ 	unsigned int i;
+ 
++	vb_webfont_ctx_changed(c);	/* unit 648: new @font-face rules */
++
+ 	if (++c->rl_ctx_gen == 0)
+ 		c->rl_ctx_gen = 1;
+ 	/* patch 541: the entries this generation's context holds */
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -144,6 +144,7 @@
+ 
+ #include <libcss/font_face.h>
+ #include "html/private.h"
++#include "html/vb_webfont.h"	/* unit 648 */
+ #include "html/dom_event.h"
+ 
+ #ifdef __MACOS9__
+@@ -19522,6 +19523,8 @@
+ 	html_content *html = (html_content *) c;
+ 	struct form *f, *g;
+ 
++	vb_webfont_html_gone(html);	/* unit 648: its faces withdrawn */
++
+ 	/* patch 483: off the live list; free the inline-extras tables no
+ 	 * live document predates (their environments are gone with them) */
+ 	{
+--- a/content/handlers/html/macsurf_frontend_stubs.c
++++ b/content/handlers/html/macsurf_frontend_stubs.c
+@@ -56,6 +56,7 @@
+ #include "utils/log.h"
+ #include "html/private.h"
+ #include "content/handlers/html/vb_phase.h"	/* unit 644 */
++#include "content/handlers/html/vb_webfont.h"	/* unit 648 */
+ #include "utils/corestrings.h"
+ #include "utils/nsoption.h"
+ 
+@@ -438,3 +439,31 @@
+ {
+ 	(void)handle; (void)msg;
+ }
++
++/* VitaBrowser unit 648: web fonts (html/vb_webfont.h). A frontend that
++ * draws them defines these (frontends/vita/text.c); without one, faces are
++ * declared to nobody, nobody asks for their data, and nothing is fetched. */
++__attribute__((weak)) void vb_webfont_face_declare(unsigned int id,
++		const char *family, bool italic, int wlo, int whi,
++		const uint32_t *ranges, unsigned int n)
++{
++	(void) id; (void) family; (void) italic; (void) wlo; (void) whi;
++	(void) ranges; (void) n;
++}
++
++__attribute__((weak)) bool vb_webfont_face_loaded(unsigned int id,
++		const uint8_t *data, size_t len)
++{
++	(void) id; (void) data; (void) len;
++	return false;
++}
++
++__attribute__((weak)) void vb_webfont_face_failed(unsigned int id)
++{
++	(void) id;
++}
++
++__attribute__((weak)) void vb_webfont_face_forget(unsigned int id)
++{
++	(void) id;
++}
+--- a/frontends/vita/text.h
++++ b/frontends/vita/text.h
+@@ -60,6 +60,9 @@
+ 				 * 1/PLOT_SPACING_SCALE px (patch 227) */
+ 	int word_spacing;	/**< and after each space (CSS word-spacing plus
+ 				 * redraw's justification expansion) */
++	int weight;		/**< unit 648: CSS weight, 100..900 */
++	int web;		/**< unit 648: 1 + the web face that stands for
++				 * the style's @font-face family, 0 = none */
+ };
+ 
+ /** Counters since start-up, for the diagnostics. */
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -53,6 +53,7 @@
+ 
+ #include "vita/diag.h"
+ #include "vita/text.h"
++#include "content/handlers/html/vb_webfont.h"	/* unit 648 */
+ 
+ /* The twelve DejaVu faces, indexed family * 4 + bold * 2 + italic, then the
+  * fallbacks, in the order they are tried. */
+@@ -70,6 +71,37 @@
+ #define FACE_SANS 0
+ #define FACE_FIRST_FALLBACK 12
+ 
++/* Unit 648: web fonts. The core declares a page's @font-face faces (html/
++ * vb_webfont.h); each takes a slot here, and once its data arrives it is
++ * faces[FACE_WEB + slot], the file in memory being the core's (borrowed:
++ * not freed here). A style whose font-family names a declared family
++ * carries one of its faces (`web`); its code points resolve to the faces
++ * of that family, style and weight whose unicode-range holds them, before
++ * the DejaVu faces. A face not loaded yet is asked for the first time a
++ * code point needs it, and the text is drawn with the others until it
++ * comes (the core then lays the page out again). */
++#define WEB_MAX 64
++#define FACE_WEB FACE_COUNT
++#define WEB_NAMES 64
++
++enum web_state { WEB_FREE = 0, WEB_DECLARED, WEB_ASKED, WEB_LOADED,
++		 WEB_FAILED };
++
++struct web_face {
++	enum web_state state;
++	unsigned int id;
++	lwc_string *family;
++	char name[64];
++	bool italic;
++	int wlo, whi;
++	uint32_t *ranges;	/**< n first/last pairs; n 0 = everything */
++	unsigned int n;
++};
++
++static struct web_face web[WEB_MAX];
++static lwc_string *web_asked[WEB_NAMES];	/**< names given to the core */
++static unsigned int web_n_asked;
++
+ /* Unit 548: the code points each fallback face maps, from the shipped
+  * files' own charmaps (tools/gen-font-coverage.c; fetch-fonts.sh pins the
+  * files, run-vita-sim.sh regenerates the table and compares). Opening a
+@@ -125,7 +157,8 @@
+ struct adv_entry {
+ 	uint32_t cp;
+ 	uint16_t px;
+-	uint8_t slot;	/**< style slot the entry is for */
++	uint16_t slot;	/**< style slot the entry is for (unit 648: wider,
++			 * a web face's slots follow the DejaVu ones) */
+ 	uint8_t face;	/**< face the code point resolved to */
+ 	uint32_t gi;	/**< glyph index in that face (0 = missing) */
+ 	int16_t adv;
+@@ -150,7 +183,7 @@
+ struct vita_text_stats vita_text_stats;
+ 
+ static FT_Library ft_lib;
+-static struct face faces[FACE_COUNT];
++static struct face faces[FACE_COUNT + WEB_MAX];
+ static char font_dir[256];
+ static struct adv_entry adv_cache[ADV_CACHE];
+ static struct glyph_entry glyph_cache[GLYPH_CACHE];
+@@ -158,11 +191,73 @@
+ static int page_count, page_cur;
+ static bool flush_pending;
+ 
+-static int style_slot(const struct vita_text_style *s)
++/* the DejaVu face for the style's generic family, bold and italic */
++static int generic_slot(const struct vita_text_style *s)
+ {
+ 	return (int)s->family * 4 + (s->bold ? 2 : 0) + (s->italic ? 1 : 0);
+ }
+ 
++/* the adv_cache key: the generic slot, and (unit 648) the web face group */
++static int style_slot(const struct vita_text_style *s)
++{
++	return generic_slot(s) + (s->web > 0 ? 16 * s->web : 0);
++}
++
++/* unit 648: face j is in the group of the style's web face r */
++static bool web_same_group(int r, int j)
++{
++	bool match;
++
++	if (web[j].state == WEB_FREE || web[j].state == WEB_FAILED ||
++	    web[j].italic != web[r].italic || web[j].wlo != web[r].wlo ||
++	    web[j].whi != web[r].whi)
++		return false;
++	return web[j].family == web[r].family ||
++		(lwc_string_caseless_isequal(web[j].family, web[r].family,
++			&match) == lwc_error_ok && match);
++}
++
++static bool web_covers(int j, uint32_t cp)
++{
++	unsigned int k;
++
++	if (web[j].n == 0)
++		return true;
++	for (k = 0; k < web[j].n; k++)
++		if (cp >= web[j].ranges[2 * k] &&
++		    cp <= web[j].ranges[2 * k + 1])
++			return true;
++	return false;
++}
++
++/* unit 648: the style's web face that has cp (its face index, glyph in
++ * *gi), asking the core for a face of the group that would have it and
++ * is not here yet; -1 if none has it now */
++static int web_resolve(const struct vita_text_style *s, uint32_t cp,
++		       FT_UInt *gi)
++{
++	int r = s->web - 1, j;
++
++	if (r < 0 || r >= WEB_MAX || web[r].state == WEB_FREE)
++		return -1;
++	for (j = 0; j < WEB_MAX; j++) {
++		if (!web_same_group(r, j) || !web_covers(j, cp))
++			continue;
++		if (web[j].state == WEB_DECLARED) {
++			web[j].state = WEB_ASKED;
++			vb_webfont_need(web[j].id);
++			continue;
++		}
++		if (web[j].state != WEB_LOADED ||
++		    faces[FACE_WEB + j].ft == NULL)
++			continue;
++		*gi = FT_Get_Char_Index(faces[FACE_WEB + j].ft, cp);
++		if (*gi != 0)
++			return FACE_WEB + j;
++	}
++	return -1;
++}
++
+ /** The face at index i, opened on first use; NULL if it cannot be. */
+ static FT_Face face_get(int i)
+ {
+@@ -235,6 +330,7 @@
+ 				       uint32_t cp)
+ {
+ 	int slot = style_slot(s);
++	int gslot = generic_slot(s);
+ 	int px = s->px < 1 ? 1 : (s->px > 1000 ? 1000 : s->px);
+ 	struct adv_entry *e = &adv_cache[hash3(cp, (uint32_t)px,
+ 					       (uint32_t)slot) % ADV_CACHE];
+@@ -246,12 +342,14 @@
+ 	if (e->valid && e->cp == cp && e->px == px && e->slot == slot)
+ 		return e;
+ 
+-	order[n++] = slot;
+-	if (slot != FACE_SANS)
++	if (s->web > 0 && cp >= 0x20)
++		face = web_resolve(s, cp, &gi);	/* unit 648 */
++	order[n++] = gslot;
++	if (gslot != FACE_SANS)
+ 		order[n++] = FACE_SANS;
+ 	for (i = FACE_FIRST_FALLBACK; i < FACE_COUNT; i++)
+ 		order[n++] = i;
+-	for (i = 0; i < n; i++) {
++	for (i = 0; i < n && face < 0; i++) {
+ 		if (order[i] >= FACE_FIRST_FALLBACK &&
+ 		    !fallback_covers(order[i], cp))
+ 			continue;	/* unit 548: not in it -- not opened */
+@@ -274,7 +372,7 @@
+ 		}
+ 	}
+ 	if (face < 0) {
+-		face = face_get(slot) != NULL ? slot : FACE_SANS;
++		face = face_get(gslot) != NULL ? gslot : FACE_SANS;
+ 		gi = 0;
+ 		if (cp >= 0x20)
+ 			vita_text_stats.missing++;
+@@ -282,7 +380,7 @@
+ 
+ 	e->cp = cp;
+ 	e->px = (uint16_t)px;
+-	e->slot = (uint8_t)slot;
++	e->slot = (uint16_t)slot;
+ 	e->face = (uint8_t)face;
+ 	e->gi = gi;
+ 	e->adv = 0;
+@@ -344,8 +442,18 @@
+ void vita_text_extents(const struct vita_text_style *style, int *ascent,
+ 		       int *descent)
+ {
+-	FT_Face f = face_at(style_slot(style), style->px < 1 ? 1 : style->px);
++	FT_Face f = NULL;
++	int r = style->web - 1, j;
+ 
++	/* unit 648: a web face's own ascent and descent, once one is here */
++	if (r >= 0 && r < WEB_MAX && web[r].state != WEB_FREE)
++		for (j = 0; j < WEB_MAX && f == NULL; j++)
++			if (web_same_group(r, j) && web[j].state == WEB_LOADED)
++				f = face_at(FACE_WEB + j,
++					    style->px < 1 ? 1 : style->px);
++	if (f == NULL)
++		f = face_at(generic_slot(style),
++			    style->px < 1 ? 1 : style->px);
+ 	if (f == NULL)
+ 		f = face_at(FACE_SANS, style->px < 1 ? 1 : style->px);
+ 	if (f == NULL) {
+@@ -685,6 +793,68 @@
+ 	style->italic = false;
+ 	style->letter_spacing = 0;
+ 	style->word_spacing = 0;
++	style->weight = 400;
++	style->web = 0;
++}
++
++/* unit 648: CSS weight distance from a face's weights */
++static int web_weight_distance(int w, int lo, int hi)
++{
++	if (w >= lo && w <= hi)
++		return 0;
++	return w < lo ? lo - w : w - hi;
++}
++
++/* unit 648: the declared face standing for the first font-family name
++ * that has any (CSS font matching, simply: the style's italic if the
++ * family has it, then the nearest weight); names without one go to the
++ * core once, which looks them up in the page's @font-face rules */
++static int web_pick(const plot_font_style_t *fstyle, bool italic, int w)
++{
++	lwc_string *const *fam;
++	unsigned int k;
++	int j, best = -1, best_d = 0;
++	bool match, has_style;
++
++	if (fstyle->families == NULL)
++		return 0;
++	for (fam = fstyle->families; *fam != NULL; fam++) {
++		has_style = false;
++		for (j = 0; j < WEB_MAX; j++)
++			if (web[j].state != WEB_FREE &&
++			    web[j].state != WEB_FAILED &&
++			    web[j].italic == italic &&
++			    (web[j].family == *fam ||
++			     (lwc_string_caseless_isequal(web[j].family, *fam,
++				&match) == lwc_error_ok && match)))
++				has_style = true;
++		for (j = 0; j < WEB_MAX; j++) {
++			int d;
++			if (web[j].state == WEB_FREE ||
++			    web[j].state == WEB_FAILED ||
++			    (has_style && web[j].italic != italic))
++				continue;
++			if (web[j].family != *fam &&
++			    (lwc_string_caseless_isequal(web[j].family, *fam,
++				&match) != lwc_error_ok || !match))
++				continue;
++			d = web_weight_distance(w, web[j].wlo, web[j].whi);
++			if (best < 0 || d < best_d) {
++				best = j;
++				best_d = d;
++			}
++		}
++		if (best >= 0)
++			return best + 1;
++		for (k = 0; k < web_n_asked; k++)
++			if (web_asked[k] == *fam)
++				break;
++		if (k == web_n_asked && web_n_asked < WEB_NAMES) {
++			web_asked[web_n_asked++] = lwc_string_ref(*fam);
++			vb_webfont_want(*fam);
++		}
++	}
++	return 0;
+ }
+ 
+ /* exported interface documented in vita/text.h */
+@@ -713,6 +883,120 @@
+ 	/* patch 220: px in the core's 96 dpi, as layout measured them */
+ 	style->letter_spacing = fstyle->letter_spacing;
+ 	style->word_spacing = fstyle->word_spacing;
++	style->weight = fstyle->weight;
++	style->web = web_pick(fstyle, style->italic, fstyle->weight);
++}
++
++/* unit 648: what was measured or drawn with the old set of faces */
++static void web_caches_reset(bool glyphs)
++{
++	memset(adv_cache, 0, sizeof(adv_cache));
++	if (glyphs)
++		memset(glyph_cache, 0, sizeof(glyph_cache));
++}
++
++static int web_slot(unsigned int id)
++{
++	int j;
++
++	for (j = 0; j < WEB_MAX; j++)
++		if (web[j].state != WEB_FREE && web[j].id == id)
++			return j;
++	return -1;
++}
++
++/* exported interface documented in html/vb_webfont.h */
++void vb_webfont_face_declare(unsigned int id, const char *family,
++		bool italic, int wlo, int whi, const uint32_t *ranges,
++		unsigned int n)
++{
++	int j;
++
++	for (j = 0; j < WEB_MAX && web[j].state != WEB_FREE; j++)
++		;
++	if (j == WEB_MAX) {
++		vita_diag_log("font: no room for web face %u (%s)", id, family);
++		return;
++	}
++	if (lwc_intern_string(family, strlen(family), &web[j].family) !=
++			lwc_error_ok)
++		return;
++	web[j].ranges = NULL;
++	if (n > 0) {
++		web[j].ranges = malloc(n * 2 * sizeof(uint32_t));
++		if (web[j].ranges == NULL) {
++			lwc_string_unref(web[j].family);
++			return;
++		}
++		memcpy(web[j].ranges, ranges, n * 2 * sizeof(uint32_t));
++	}
++	web[j].n = n;
++	web[j].id = id;
++	snprintf(web[j].name, sizeof web[j].name, "%s", family);
++	web[j].italic = italic;
++	web[j].wlo = wlo;
++	web[j].whi = whi;
++	web[j].state = WEB_DECLARED;
++	faces[FACE_WEB + j].ft = NULL;
++	faces[FACE_WEB + j].data = NULL;
++	faces[FACE_WEB + j].px = 0;
++	faces[FACE_WEB + j].tried = true;	/* never opened from a file */
++}
++
++/* exported interface documented in html/vb_webfont.h */
++bool vb_webfont_face_loaded(unsigned int id, const uint8_t *data,
++		size_t len)
++{
++	int j = web_slot(id);
++	FT_Error err;
++
++	if (j < 0)
++		return false;
++	err = FT_New_Memory_Face(ft_lib, data, (FT_Long) len, 0,
++				 &faces[FACE_WEB + j].ft);
++	if (err != 0) {
++		faces[FACE_WEB + j].ft = NULL;
++		vita_diag_log("font: web face %u (%s): FreeType %d", id,
++			      web[j].name, (int) err);
++		return false;
++	}
++	faces[FACE_WEB + j].px = 0;
++	web[j].state = WEB_LOADED;
++	vita_diag_log("font: web face %u (%s, %s %d-%d) loaded, %lu bytes",
++		      id, web[j].name, web[j].italic ? "italic" : "normal",
++		      web[j].wlo, web[j].whi, (unsigned long) len);
++	web_caches_reset(false);
++	return true;
++}
++
++/* exported interface documented in html/vb_webfont.h */
++void vb_webfont_face_failed(unsigned int id)
++{
++	int j = web_slot(id);
++
++	if (j >= 0) {
++		web[j].state = WEB_FAILED;
++		web_caches_reset(false);
++	}
++}
++
++/* exported interface documented in html/vb_webfont.h */
++void vb_webfont_face_forget(unsigned int id)
++{
++	int j = web_slot(id);
++
++	if (j < 0)
++		return;
++	if (faces[FACE_WEB + j].ft != NULL)
++		FT_Done_Face(faces[FACE_WEB + j].ft);
++	faces[FACE_WEB + j].ft = NULL;
++	faces[FACE_WEB + j].px = 0;
++	free(web[j].ranges);
++	web[j].ranges = NULL;
++	lwc_string_unref(web[j].family);
++	web[j].family = NULL;
++	web[j].state = WEB_FREE;
++	web_caches_reset(true);
+ }
+ 
+ /* exported interface documented in vita/text.h */
+@@ -721,7 +1005,11 @@
+ {
+ 	const struct adv_entry *e = resolve(style, cp);
+ 
+-	return e->gi != 0 ? face_files[e->face] : NULL;
++	if (e->gi == 0)
++		return NULL;
++	if (e->face >= FACE_WEB)	/* unit 648 */
++		return web[e->face - FACE_WEB].name;
++	return face_files[e->face];
+ }
+ 
+ /* exported interface documented in vita/text.h */
+@@ -754,6 +1042,9 @@
+ 		faces[i].tried = false;
+ 		faces[i].px = 0;
+ 	}
++	for (i = 0; i < WEB_MAX; i++)	/* unit 648 */
++		if (web[i].state != WEB_FREE)
++			vb_webfont_face_forget(web[i].id);
+ 	memset(adv_cache, 0, sizeof(adv_cache));
+ 	memset(glyph_cache, 0, sizeof(glyph_cache));
+ 	FT_Done_FreeType(ft_lib);
+--- /dev/null
++++ b/content/handlers/html/vb_webfont.h
+@@ -0,0 +1,75 @@
++/*
++ * VitaBrowser unit 648: web fonts (@font-face).
++ *
++ * The core finds a page's @font-face rules for a family name the frontend
++ * met (css_select_font_faces on the page's selection context) and DECLARES
++ * each face to the frontend: its family, style, weight range and
++ * unicode-range, with no data. The frontend asks for a face's data only
++ * when it has text in that face's family, style and weight with a code
++ * point the face's range holds, so a family split into subsets (latin,
++ * cyrillic, ...) fetches only what the page draws. The core fetches it
++ * (llcache: http(s) and data: URLs), hands the bytes over, and lays the
++ * page out again with them.
++ *
++ * Formats: TrueType / OpenType and WOFF (FreeType reads WOFF with zlib).
++ * WOFF2 needs brotli, which the Vita's FreeType lacks: a woff2 source is
++ * passed over for the face's next one (unit 649 adds it).
++ *
++ * The frontend side (frontends/vita/text.c) defines the vb_webfont_face_*
++ * hooks; others get the no-ops in macsurf_frontend_stubs.c, and never ask.
++ */
++
++#ifndef NETSURF_HTML_VB_WEBFONT_H
++#define NETSURF_HTML_VB_WEBFONT_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <libwapcaplet/libwapcaplet.h>
++
++struct html_content;
++
++/* --- core, called by the frontend --- */
++
++/** A font-family name the frontend has text in and no face for. */
++void vb_webfont_want(lwc_string *family);
++
++/** The frontend has text for declared face `id`: fetch it. */
++void vb_webfont_need(unsigned int id);
++
++/* --- core, called by the HTML handler --- */
++
++/** The page's selection context changed (a sheet came or went). */
++void vb_webfont_ctx_changed(struct html_content *c);
++
++/** The page is going: its faces are withdrawn, its fetches stopped. */
++void vb_webfont_html_gone(struct html_content *c);
++
++/* --- frontend hooks --- */
++
++/**
++ * A face is known. italic: the face is italic or oblique. wlo..whi: its
++ * weights, 100..900 (equal for one weight). ranges: n first/last code
++ * point pairs, n 0 for every code point. Strings and ranges are the
++ * caller's: copy what is kept.
++ */
++void vb_webfont_face_declare(unsigned int id, const char *family,
++		bool italic, int wlo, int whi, const uint32_t *ranges,
++		unsigned int n);
++
++/**
++ * The face's data arrived: a font file in memory, which stays valid until
++ * vb_webfont_face_forget(id). False if the frontend cannot use it (the
++ * core then tries the face's next source).
++ */
++bool vb_webfont_face_loaded(unsigned int id, const uint8_t *data,
++		size_t len);
++
++/** No source of the face could be used: draw its text with others. */
++void vb_webfont_face_failed(unsigned int id);
++
++/** The face is gone (its page went): drop it and anything made from it. */
++void vb_webfont_face_forget(unsigned int id);
++
++#endif
+--- /dev/null
++++ b/content/handlers/html/vb_webfont.c
+@@ -0,0 +1,578 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ *
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 648: web fonts -- see vb_webfont.h.
++ *
++ * The books: the family names the frontend asked about (wanted[]), the
++ * pages (docs: each with the generation of its selection context it last
++ * looked a name up at), and the faces declared (faces: owner page, its
++ * sources, fetch state, data). A lookup runs from the scheduler, never
++ * inside a layout or a broadcast walk: for each page and each name not
++ * yet looked up at the page's current context, css_select_font_faces.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include <libcss/libcss.h>
++#include <libcss/font_face.h>
++
++#include "utils/errors.h"
++#include "utils/log.h"
++#include "utils/nsurl.h"
++#include "netsurf/misc.h"
++#include "netsurf/content.h"
++#include "content/content_protected.h"
++#include "content/llcache.h"
++#include "desktop/gui_internal.h"
++
++#include "html/private.h"
++#include "html/box.h"
++#include "html/vb_webfont.h"
++
++extern void macsurf_debug_log_writef(const char *fmt, ...);
++
++#define VBWF_NAMES 64		/**< family names asked about */
++#define VBWF_FACES 96		/**< faces declared, every page together */
++#define VBWF_SRCS 4		/**< usable sources kept per face */
++#define VBWF_FILE_MAX (4u * 1024 * 1024)	/**< one font file */
++#define VBWF_TOTAL_MAX (12u * 1024 * 1024)	/**< every face loaded */
++
++enum vbwf_state {
++	VBWF_DECLARED, VBWF_QUEUED, VBWF_FETCHING, VBWF_LOADED, VBWF_FAILED
++};
++
++struct vbwf_face {
++	struct vbwf_face *next;
++	struct html_content *owner;
++	unsigned int id;
++	lwc_string *family;
++	bool italic;
++	int wlo, whi;
++	uint32_t range0;	/**< first range's start, for the dedupe */
++	uint32_t n_ranges;
++	nsurl *src[VBWF_SRCS];
++	unsigned int n_src, cur;
++	llcache_handle *h;
++	enum vbwf_state state;
++	uint8_t *data;
++	size_t len;
++};
++
++struct vbwf_doc {
++	struct vbwf_doc *next;
++	struct html_content *c;
++	unsigned int gen;		/**< bumped at each context change */
++	unsigned int qgen[VBWF_NAMES];	/**< gen wanted[i] was looked up at */
++	bool relayout;			/**< a relayout is scheduled */
++};
++
++static lwc_string *wanted[VBWF_NAMES];
++static unsigned int n_wanted;
++static struct vbwf_face *faces;
++static unsigned int n_faces;
++static struct vbwf_doc *docs;
++static unsigned int next_id = 1;
++static size_t total_bytes;
++static bool lookup_scheduled;
++static bool fetch_scheduled;
++
++static void vbwf_lookup(void *p);
++static void vbwf_relayout(void *p);
++static void vbwf_fetch(struct vbwf_face *f);
++
++static void vbwf_schedule_lookup(void)
++{
++	if (lookup_scheduled)
++		return;
++	lookup_scheduled = true;
++	guit->misc->schedule(0, vbwf_lookup, NULL);
++}
++
++static struct vbwf_doc *vbwf_doc_get(struct html_content *c, bool make)
++{
++	struct vbwf_doc *d;
++
++	for (d = docs; d != NULL; d = d->next)
++		if (d->c == c)
++			return d;
++	if (!make)
++		return NULL;
++	d = calloc(1, sizeof *d);
++	if (d == NULL)
++		return NULL;
++	d->c = c;
++	d->gen = 1;
++	d->next = docs;
++	docs = d;
++	return d;
++}
++
++static struct vbwf_face *vbwf_face_find(unsigned int id)
++{
++	struct vbwf_face *f;
++
++	for (f = faces; f != NULL; f = f->next)
++		if (f->id == id)
++			return f;
++	return NULL;
++}
++
++static int vbwf_weight(uint8_t w)
++{
++	if (w >= CSS_FONT_WEIGHT_100 && w <= CSS_FONT_WEIGHT_900)
++		return (w - CSS_FONT_WEIGHT_100 + 1) * 100;
++	if (w == CSS_FONT_WEIGHT_BOLD)
++		return 700;
++	return 400;
++}
++
++/* a source this build can draw: TrueType / OpenType or WOFF, by its
++ * format() hint, or by the URL's extension when it gave none */
++static bool vbwf_src_usable(const css_font_face_src *src, lwc_string *loc)
++{
++	const char *s, *q;
++	size_t n;
++
++	if (css_font_face_src_location_type(src) !=
++			CSS_FONT_FACE_LOCATION_TYPE_URI)
++		return false;	/* local(): the system's fonts -- none */
++	switch (css_font_face_src_format(src)) {
++	case CSS_FONT_FACE_FORMAT_WOFF:
++	case CSS_FONT_FACE_FORMAT_OPENTYPE:
++		return true;
++	case CSS_FONT_FACE_FORMAT_UNSPECIFIED:
++		break;
++	default:	/* woff2 (unknown to libcss), eot, svg */
++		return false;
++	}
++	s = lwc_string_data(loc);
++	n = lwc_string_length(loc);
++	if (n >= 5 && strncasecmp(s, "data:", 5) == 0)
++		return strstr(s, "woff2") == NULL;
++	for (q = s; q < s + n && *q != '?' && *q != '#'; q++)
++		;
++	n = (size_t) (q - s);
++	if (n >= 6 && strncasecmp(q - 6, ".woff2", 6) == 0)
++		return false;
++	if (n >= 4 && (strncasecmp(q - 4, ".eot", 4) == 0 ||
++			strncasecmp(q - 4, ".svg", 4) == 0))
++		return false;
++	return true;
++}
++
++static void vbwf_relayout_soon(struct vbwf_doc *d)
++{
++	if (d->relayout)
++		return;
++	d->relayout = true;
++	guit->misc->schedule(0, vbwf_relayout, d->c);
++}
++
++/* one face of a lookup's answer: declared, unless this page has it */
++static bool vbwf_add_face(struct vbwf_doc *d, const css_font_face *ff)
++{
++	struct vbwf_face *f, *g;
++	lwc_string *family = NULL;
++	const uint32_t *ranges = NULL;
++	uint32_t n_ranges = 0, n_srcs = 0, i;
++	uint8_t st = css_font_face_font_style(ff);
++	char name[128];
++	size_t nl;
++	bool match;
++
++	if (css_font_face_get_font_family(ff, &family) != CSS_OK ||
++	    family == NULL ||
++	    css_font_face_count_srcs(ff, &n_srcs) != CSS_OK ||
++	    css_font_face_get_unicode_ranges(ff, &ranges, &n_ranges) !=
++			CSS_OK)
++		return false;
++	if (n_faces >= VBWF_FACES)
++		return false;
++	f = calloc(1, sizeof *f);
++	if (f == NULL)
++		return false;
++	for (i = 0; i < n_srcs && f->n_src < VBWF_SRCS; i++) {
++		const css_font_face_src *src;
++		lwc_string *loc = NULL;
++		nsurl *u;
++		if (css_font_face_get_src(ff, i, &src) != CSS_OK ||
++		    css_font_face_src_get_location(src, &loc) != CSS_OK ||
++		    loc == NULL || !vbwf_src_usable(src, loc))
++			continue;
++		if (nsurl_create(lwc_string_data(loc), &u) == NSERROR_OK)
++			f->src[f->n_src++] = u;
++	}
++	if (f->n_src == 0) {
++		/* nothing this build reads (woff2 only, eot, local()):
++		 * not declared, so it takes no slot and no matching */
++		free(f);
++		return false;
++	}
++	f->italic = st == CSS_FONT_STYLE_ITALIC || st == CSS_FONT_STYLE_OBLIQUE;
++	f->wlo = vbwf_weight(css_font_face_font_weight(ff));
++	f->whi = vbwf_weight(css_font_face_font_weight_hi(ff));
++	if (f->whi < f->wlo)
++		f->whi = f->wlo;
++	f->n_ranges = n_ranges;
++	f->range0 = n_ranges > 0 ? ranges[0] : 0;
++	/* the same rule again (a later lookup on a bigger context) */
++	for (g = faces; g != NULL; g = g->next) {
++		if (g->owner != d->c || g->italic != f->italic ||
++		    g->wlo != f->wlo || g->whi != f->whi ||
++		    g->n_ranges != f->n_ranges || g->range0 != f->range0 ||
++		    g->n_src != f->n_src)
++			continue;
++		if (lwc_string_caseless_isequal(g->family, family, &match) !=
++				lwc_error_ok || !match)
++			continue;
++		if (f->n_src > 0 && !nsurl_compare(g->src[0], f->src[0],
++				NSURL_COMPLETE))
++			continue;
++		for (i = 0; i < f->n_src; i++)
++			nsurl_unref(f->src[i]);
++		free(f);
++		return false;
++	}
++	f->owner = d->c;
++	f->family = lwc_string_ref(family);
++	f->id = next_id++;
++	f->state = VBWF_DECLARED;
++	f->next = faces;
++	faces = f;
++	n_faces++;
++	nl = lwc_string_length(family);
++	if (nl >= sizeof name)
++		nl = sizeof name - 1;
++	memcpy(name, lwc_string_data(family), nl);
++	name[nl] = '\0';
++	macsurf_debug_log_writef("webfont: face %u declared: '%s' %s %d-%d, "
++		"%u range(s), %u usable source(s)%s%s", f->id, name,
++		f->italic ? "italic" : "normal", f->wlo, f->whi,
++		(unsigned) n_ranges, f->n_src, ", first ",
++		nsurl_access(f->src[0]));
++	vb_webfont_face_declare(f->id, name, f->italic, f->wlo, f->whi,
++			ranges, n_ranges);
++	return true;
++}
++
++static void vbwf_lookup(void *p)
++{
++	struct vbwf_doc *d;
++	unsigned int i, k;
++
++	(void) p;
++	lookup_scheduled = false;
++	for (d = docs; d != NULL; d = d->next) {
++		struct html_content *c = d->c;
++		bool added = false;
++		if (c->select_ctx == NULL)
++			continue;
++		for (i = 0; i < n_wanted; i++) {
++			css_select_font_faces_results *res = NULL;
++			if (d->qgen[i] == d->gen)
++				continue;
++			d->qgen[i] = d->gen;
++			if (css_select_font_faces(c->select_ctx, &c->media,
++					&c->unit_len_ctx, wanted[i], &res) !=
++					CSS_OK ||
++			    res == NULL)
++				continue;
++			for (k = 0; k < res->n_font_faces; k++)
++				if (vbwf_add_face(d, res->font_faces[k]))
++					added = true;
++			css_select_font_faces_results_destroy(res);
++		}
++		/* its text was measured before the faces were known: measured
++		 * again, it asks for the faces it draws with */
++		if (added)
++			vbwf_relayout_soon(d);
++	}
++}
++
++/* exported interface documented in html/vb_webfont.h */
++void vb_webfont_want(lwc_string *family)
++{
++	unsigned int i;
++	bool match;
++
++	if (family == NULL)
++		return;
++	for (i = 0; i < n_wanted; i++)
++		if (wanted[i] == family ||
++		    (lwc_string_caseless_isequal(wanted[i], family, &match) ==
++				lwc_error_ok && match))
++			return;
++	if (n_wanted >= VBWF_NAMES)
++		return;
++	wanted[n_wanted++] = lwc_string_ref(family);
++	vbwf_schedule_lookup();
++}
++
++/* exported interface documented in html/vb_webfont.h */
++void vb_webfont_ctx_changed(struct html_content *c)
++{
++	struct vbwf_doc *d = vbwf_doc_get(c, true);
++
++	if (d == NULL)
++		return;
++	if (++d->gen == 0)
++		d->gen = 1;
++	if (n_wanted > 0)
++		vbwf_schedule_lookup();
++}
++
++static void vbwf_face_free(struct vbwf_face *f)
++{
++	unsigned int i;
++
++	if (f->h != NULL) {
++		llcache_handle_abort(f->h);
++		llcache_handle_release(f->h);
++		f->h = NULL;
++	}
++	vb_webfont_face_forget(f->id);
++	if (f->data != NULL) {
++		total_bytes -= f->len;
++		free(f->data);
++	}
++	for (i = 0; i < f->n_src; i++)
++		nsurl_unref(f->src[i]);
++	lwc_string_unref(f->family);
++	free(f);
++	n_faces--;
++}
++
++/* exported interface documented in html/vb_webfont.h */
++void vb_webfont_html_gone(struct html_content *c)
++{
++	struct vbwf_face **pf = &faces, *f;
++	struct vbwf_doc **pd = &docs, *d;
++
++	guit->misc->schedule(-1, vbwf_relayout, c);
++	while ((f = *pf) != NULL) {
++		if (f->owner == c) {
++			*pf = f->next;
++			vbwf_face_free(f);
++		} else {
++			pf = &f->next;
++		}
++	}
++	while ((d = *pd) != NULL) {
++		if (d->c == c) {
++			*pd = d->next;
++			free(d);
++		} else {
++			pd = &d->next;
++		}
++	}
++}
++
++/* every box's measured widths forgotten: the text is set in a new face */
++static void vbwf_unmeasure(struct box *b)
++{
++	for (; b != NULL; b = b->next) {
++		b->max_width = UNKNOWN_MAX_WIDTH;
++		if (b->space != 0)	/* 0: no space follows */
++			b->space = UNKNOWN_WIDTH;
++		if (b->type == BOX_TEXT)
++			b->width = UNKNOWN_WIDTH;
++		if (b->list_marker != NULL)
++			vbwf_unmeasure(b->list_marker);
++		vbwf_unmeasure(b->children);
++	}
++}
++
++static void vbwf_relayout(void *p)
++{
++	struct html_content *c = p;
++	struct content *base = &c->base;
++	struct vbwf_doc *d = vbwf_doc_get(c, false);
++
++	if (d != NULL)
++		d->relayout = false;
++	if (base->handler == NULL || c->layout == NULL || c->aborted)
++		return;
++	if (base->status != CONTENT_STATUS_READY &&
++	    base->status != CONTENT_STATUS_DONE)
++		return;	/* its first layout is still to come */
++	if (base->locked || c->reflowing) {
++		guit->misc->schedule(10, vbwf_relayout, c);
++		return;
++	}
++	macsurf_debug_log_writef("webfont: page laid out again with its "
++		"new face(s)");
++	vbwf_unmeasure(c->layout);
++	content__reformat(base, false, base->available_width,
++			base->available_height);
++}
++
++static bool vbwf_sniff(const uint8_t *b, size_t n, const char **what)
++{
++	if (n < 12)
++		return false;
++	if (memcmp(b, "wOFF", 4) == 0) {
++		*what = "woff";
++		return true;
++	}
++	if (memcmp(b, "wOF2", 4) == 0) {
++		*what = "woff2 (not readable here)";
++		return false;
++	}
++	if (memcmp(b, "\0\1\0\0", 4) == 0 || memcmp(b, "true", 4) == 0) {
++		*what = "truetype";
++		return true;
++	}
++	if (memcmp(b, "OTTO", 4) == 0) {
++		*what = "opentype";
++		return true;
++	}
++	*what = "not a font";
++	return false;
++}
++
++/* this source failed: the next, or the face is given up */
++static void vbwf_next_src(struct vbwf_face *f)
++{
++	f->cur++;
++	if (f->cur < f->n_src) {
++		vbwf_fetch(f);
++		return;
++	}
++	f->state = VBWF_FAILED;
++	vb_webfont_face_failed(f->id);
++}
++
++static void vbwf_done(struct vbwf_face *f, const uint8_t *src, size_t len)
++{
++	const char *what = "";
++	struct vbwf_doc *d;
++
++	if (!vbwf_sniff(src, len, &what) || len > VBWF_FILE_MAX ||
++	    total_bytes + len > VBWF_TOTAL_MAX) {
++		macsurf_debug_log_writef("webfont: face %u source %u: %s, "
++			"%lu bytes -- not used", f->id, f->cur, what,
++			(unsigned long) len);
++		vbwf_next_src(f);
++		return;
++	}
++	f->data = malloc(len);
++	if (f->data == NULL) {
++		vbwf_next_src(f);
++		return;
++	}
++	memcpy(f->data, src, len);
++	f->len = len;
++	total_bytes += len;
++	if (!vb_webfont_face_loaded(f->id, f->data, f->len)) {
++		macsurf_debug_log_writef("webfont: face %u source %u: %s, "
++			"%lu bytes -- the frontend could not read it", f->id,
++			f->cur, what, (unsigned long) len);
++		total_bytes -= len;
++		free(f->data);
++		f->data = NULL;
++		f->len = 0;
++		vbwf_next_src(f);
++		return;
++	}
++	f->state = VBWF_LOADED;
++	macsurf_debug_log_writef("webfont: face %u loaded: %s, %lu bytes, "
++		"%s", f->id, what, (unsigned long) len,
++		nsurl_access(f->src[f->cur]));
++	d = vbwf_doc_get(f->owner, false);
++	if (d != NULL)
++		vbwf_relayout_soon(d);
++}
++
++static nserror vbwf_cb(llcache_handle *handle, const llcache_event *event,
++		void *pw)
++{
++	unsigned int id = (unsigned int) (uintptr_t) pw;
++	struct vbwf_face *f = vbwf_face_find(id);
++	const uint8_t *data;
++	size_t len = 0;
++
++	if (f == NULL || f->h != handle)
++		return NSERROR_OK;	/* withdrawn (its page went) */
++	switch (event->type) {
++	case LLCACHE_EVENT_DONE:
++		data = llcache_handle_get_source_data(handle, &len);
++		f->h = NULL;
++		if (data != NULL)
++			vbwf_done(f, data, len);
++		else
++			vbwf_next_src(f);
++		llcache_handle_release(handle);
++		break;
++	case LLCACHE_EVENT_ERROR:
++		macsurf_debug_log_writef("webfont: face %u source %u: fetch "
++			"failed (%s)", f->id, f->cur,
++			event->data.error.msg != NULL ?
++			event->data.error.msg : "");
++		f->h = NULL;
++		llcache_handle_release(handle);
++		vbwf_next_src(f);
++		break;
++	default:
++		break;
++	}
++	return NSERROR_OK;
++}
++
++static void vbwf_fetch(struct vbwf_face *f)
++{
++	nsurl *referer = content_get_url(&f->owner->base);
++
++	f->state = VBWF_FETCHING;
++	if (llcache_handle_retrieve(f->src[f->cur], 0, referer, NULL,
++			vbwf_cb, (void *) (uintptr_t) f->id, &f->h) !=
++			NSERROR_OK) {
++		f->h = NULL;
++		vbwf_next_src(f);
++	}
++}
++
++/* the fetches asked for: started from the scheduler -- the asking comes
++ * from text measuring, inside a layout */
++static void vbwf_start(void *p)
++{
++	struct vbwf_face *f;
++
++	(void) p;
++	fetch_scheduled = false;
++	for (f = faces; f != NULL; f = f->next)
++		if (f->state == VBWF_QUEUED)
++			vbwf_fetch(f);
++}
++
++/* exported interface documented in html/vb_webfont.h */
++void vb_webfont_need(unsigned int id)
++{
++	struct vbwf_face *f = vbwf_face_find(id);
++
++	if (f == NULL || f->state != VBWF_DECLARED)
++		return;
++	f->state = VBWF_QUEUED;
++	if (!fetch_scheduled) {
++		fetch_scheduled = true;
++		guit->misc->schedule(0, vbwf_start, NULL);
++	}
++}
