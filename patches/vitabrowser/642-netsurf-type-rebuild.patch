@@ -1,0 +1,265 @@
+# netsurf: typing into a field its own input handler rebuilds (unit 642)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 641)
+#
+# Run 46: the Vita died typing into Google's search box. The log ends at
+# "text field, opening the keyboard", before "typed N characters" (no
+# dump). It reproduces in the simulator. Three faults, found in turn:
+#
+# 1. The first key's `input` event runs Google's handler, which
+#    restyles the box and reads layout, so the field is rebuilt inside
+#    the key: the control comes off its box (gadget->box = NULL), and
+#    textarea_keypress, still running, moved the caret. html_set_focus
+#    -> box_coords read through the NULL box (SIGSEGV). For a field in
+#    no form, the rebuild frees the control itself (textarea and all)
+#    with its old box: a use-after-free (gate page).
+#    Fix: `input` waits until the key is done (box_textarea_keypress
+#    fires it after textarea_keypress returns; browsers fire it after
+#    the edit too). A callback that still finds no box drops caret,
+#    redraw and selection reports.
+# 2. The rebuild also drops the focus to the page
+#    (html_rl_detach_controls), and html_keypress found the field again
+#    only while the focus was TEXTAREA: every key after the first went
+#    nowhere ("a" of "aer lingus"). The re-find (vb_focus_recheck) now
+#    also runs from SELF while the field's node is remembered; a
+#    html_set_focus to the page or an object forgets the node. It runs
+#    again after keydown/keypress/keyup, whose handlers can rebuild
+#    too. A full reconvert drops a focus that points into the tree it
+#    frees (it was left dangling, matched by address only).
+# 3. Google makes <html> position: fixed while its suggestions show.
+#    Unit 638's abspos check read props.containing_block->type before
+#    the root case, and the root has no containing block: SIGSEGV in
+#    the timer-driven full reconvert that follows. The root is left out
+#    of that check (it takes the root mapping, as before 638).
+#
+# Gate: JS-type-rebuild.html in bg_forms: "hello world" typed in one
+# keyboard entry into a form-less textarea whose first `input` restyles
+# its flex wrapper, makes <html> fixed and reads layout. Chromium:
+# "TYPEREBUILD [hello world] 11". 641 crashes (SIGSEGV).
+# Live: google.com in the simulator, "aer lingus" typed: the field
+# holds it, the suggestions show, and a tapped suggestion or the form's
+# submit loads /search?q=aer+lingus... (641: SIGSEGV at the first key).
+#
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -1656,8 +1656,12 @@
+ 	 * the anonymous item took a share of justify-content (a leading
+ 	 * abspos <b> in a space-between row pushed the first item to the
+ 	 * middle). It now takes the normal mapping, which blockifies it, and
+-	 * layout_flex leaves it out of the line (unit 621). */
+-	if ((css_computed_position(box->style) == CSS_POSITION_ABSOLUTE ||
++	 * layout_flex leaves it out of the line (unit 621).
++	 * Unit 642: not the root either -- it has no containing block (the
++	 * test read through NULL when a page made <html> fixed: Google's
++	 * search box does on typing), and it takes the root mapping below. */
++	if (props.node_is_root == false &&
++	    (css_computed_position(box->style) == CSS_POSITION_ABSOLUTE ||
+ 	     css_computed_position(box->style) == CSS_POSITION_FIXED) &&
+ 			props.containing_block->type != BOX_FLEX &&
+ 			props.containing_block->type != BOX_INLINE_FLEX &&
+--- a/content/handlers/html/box_textarea.c
++++ b/content/handlers/html/box_textarea.c
+@@ -92,6 +92,41 @@
+ 	return list[idx];
+ }
+ 
++/* VitaBrowser unit 642: a field's `input` event waits until the key that
++ * changed it is done. The page's handler can rebuild the field (restyle
++ * it and read layout: Google's search box does), and the rebuild takes
++ * the control off its box -- and frees it, textarea and all, when the
++ * field has no form -- while textarea_keypress still had the caret to
++ * move and a redraw to ask for: the first key typed into Google crashed
++ * (box_coords through the NULL box), and a form-less field read freed
++ * memory. Browsers fire `input` after the edit too. Once it has fired,
++ * nothing here touches the box, the control or the textarea again. */
++static int vb_keypress_depth = 0;
++static struct dom_node *vb_pending_input = NULL;
++
++static void vb_fire_pending_input(void)
++{
++	struct dom_node *node = vb_pending_input;
++
++	if (node == NULL || vb_keypress_depth > 0)
++		return;
++	vb_pending_input = NULL;
++	if (macsurf_qjs_event_type_live("input"))
++		(void) fire_generic_dom_event(corestring_dom_input,
++				node, true, false);
++	dom_node_unref(node);
++}
++
++static bool vb_textarea_keypress(struct textarea *ta, uint32_t key)
++{
++	bool r;
++
++	vb_keypress_depth++;
++	r = textarea_keypress(ta, key);
++	vb_keypress_depth--;
++	return r;
++}
++
+ nserror box_textarea_keypress(html_content *html, struct box *box, uint32_t key)
+ {
+ 	struct form_control *gadget = box->gadget;
+@@ -118,11 +153,10 @@
+ 	}
+ 
+ 	if (gadget->type == GADGET_TEXTAREA) {
+-		if (textarea_keypress(ta, key)) {
+-			return NSERROR_OK;
+-		} else {
+-			return NSERROR_INVALID;
+-		}
++		res = vb_textarea_keypress(ta, key) ?
++				NSERROR_OK : NSERROR_INVALID;
++		vb_fire_pending_input();
++		return res;
+ 	}
+ 
+ 	/* non textarea input */
+@@ -146,12 +180,13 @@
+ 
+ 	default:
+ 		/* Pass to textarea widget */
+-		if (!textarea_keypress(ta, key)) {
++		if (!vb_textarea_keypress(ta, key)) {
+ 			res = NSERROR_INVALID;
+ 		}
+ 		break;
+ 	}
+ 
++	vb_fire_pending_input();
+ 	return res;
+ }
+ 
+@@ -166,6 +201,14 @@
+ 	struct html_content *html = d->gadget->html;
+ 	struct box *box = gadget->box;
+ 
++	/* VitaBrowser unit 642: and should a rebuild still take the control
++	 * off its box while it reports (gadget->box = NULL), there is no box
++	 * to place a caret, a redraw or a selection on: the rebuilt box is
++	 * drawn whole, and the next key finds it by its DOM node
++	 * (html_keypress). */
++	if (box == NULL && msg->type != TEXTAREA_MSG_TEXT_MODIFIED)
++		return;
++
+ 	switch (msg->type) {
+ 	case TEXTAREA_MSG_DRAG_REPORT:
+ 		if (msg->data.drag == TEXTAREA_DRAG_NONE) {
+@@ -292,7 +335,11 @@
+ 		 * commit one and fires when the field loses focus with a new value
+ 		 * (vita_polyfill.js focus model), not per keystroke. Gated, so a
+ 		 * page with no listeners pays nothing. */
+-		if (box != NULL && box->node != NULL) {
++		if (box != NULL && box->node != NULL && vb_keypress_depth > 0) {
++			/* unit 642: after the key (box_textarea_keypress) */
++			if (vb_pending_input == NULL)
++				vb_pending_input = dom_node_ref(box->node);
++		} else if (box != NULL && box->node != NULL) {
+ 			if (macsurf_qjs_event_type_live("input")) {
+ 				(void) fire_generic_dom_event(corestring_dom_input,
+ 						box->node, true, false);
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -5077,6 +5077,14 @@
+ 	{	/* fixes1095 - H3 */
+ 		double t0 = html_reconv_now();
+ 		html_reconvert_detach_forms(c);      /* H3: form box pointers */
++		/* unit 642: the focus (a box of the old tree, freed with it)
++		 * goes back to the page; html_keypress finds the field again
++		 * in the new tree by its DOM node */
++		if (c->focus_type == HTML_FOCUS_TEXTAREA ||
++		    c->focus_type == HTML_FOCUS_CONTENT) {
++			c->focus_type = HTML_FOCUS_SELF;
++			c->focus_owner.self = true;
++		}
+ 		imagemap_destroy(c);                 /* rebuilt in done       */
+ 		if (c->sel != NULL)
+ 			selection_destroy(c->sel);
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -2825,25 +2825,32 @@
+ 	return NULL;
+ }
+ 
+-bool html_keypress(struct content *c, uint32_t key)
++/* The focused field after a rebuild: true when the focus is still on
++ * something in the tree, false when it went back to the page. */
++static bool vb_focus_recheck(html_content *html)
+ {
+-	html_content *html = (html_content *) c;
+-	struct selection *sel = html->sel;
+-
+ 	/* VitaBrowser: a page reacting to focus (Google's text fields float
+ 	 * their label) rebuilds the box tree between the tap that placed the
+ 	 * caret and the first key. The field is the same DOM node with a new
+ 	 * box and a new textarea: put the caret at the end of it there, and
+-	 * the key goes where the user is typing instead of nowhere. */
+-	if (html->focus_type == HTML_FOCUS_TEXTAREA && html->layout != NULL &&
++	 * the key goes where the user is typing instead of nowhere.
++	 * Unit 642: the rebuild may also have taken the focus back to the
++	 * page (html_rl_detach_controls, a full reconvert): Google restyles
++	 * its search box on the first key's `input`, and every key after the
++	 * first went nowhere. vb_focus_node outlives that; html_set_focus (a
++	 * tap elsewhere, another field) is what forgets it. */
++	if ((html->focus_type == HTML_FOCUS_TEXTAREA ||
++	     html->focus_type == HTML_FOCUS_SELF) && html->layout != NULL &&
+ 	    vb_focus_html == html && vb_focus_node != NULL &&
+-	    !vb_box_in_tree(html->layout, html->focus_owner.textarea, 0)) {
++	    (html->focus_type == HTML_FOCUS_SELF ||
++	     !vb_box_in_tree(html->layout, html->focus_owner.textarea, 0))) {
+ 		struct box *nb = vb_find_field_box(html->layout,
+ 				vb_focus_node, 0);
+ 		if (nb != NULL) {
+ 			unsigned int len = 0;
+ 			const char *t = textarea_data(nb->gadget->data.text.ta,
+ 					&len);
++			html->focus_type = HTML_FOCUS_TEXTAREA;
+ 			html->focus_owner.textarea = nb;
+ 			(void) textarea_set_caret(nb->gadget->data.text.ta,
+ 					t != NULL ? (int) utf8_bounded_length(t,
+@@ -2867,6 +2874,16 @@
+ 		html->focus_owner.self = true;
+ 		return false;
+ 	}
++	return true;
++}
++
++bool html_keypress(struct content *c, uint32_t key)
++{
++	html_content *html = (html_content *) c;
++	struct selection *sel = html->sel;
++
++	if (!vb_focus_recheck(html))
++		return false;
+ 
+ 	/** \todo
+ 	 * At the moment, the front end interface for keypress only gives
+@@ -2947,6 +2964,8 @@
+ 			macsurf_qjs_clear_event_detail();
+ 		}
+ 	}
++	/* unit 642: a key handler can rebuild the field as well */
++	(void) vb_focus_recheck(html);
+ #ifdef __MACOS9__
+ 	/* fixes160b - was "key=0x%lx". The minimal formatter in
+ 	 * macsurf_debug_log only knows %d/%ld/%p/%s/%%; %lx printed
+@@ -3095,6 +3114,9 @@
+ 	switch (focus_type) {
+ 	case HTML_FOCUS_SELF:
+ 		assert(focus_owner.self == true);
++		/* unit 642: the page takes the keys now, also when a rebuild
++		 * had already dropped the focus (no field to find again) */
++		vb_focus_node = NULL;
+ 		if (html->focus_type == HTML_FOCUS_SELF)
+ 			/* Don't need to tell anyone anything */
+ 			return;
+@@ -3102,6 +3124,7 @@
+ 
+ 	case HTML_FOCUS_CONTENT:
+ 		box_coords(focus_owner.content, &x_off, &y_off);
++		vb_focus_node = NULL;
+ 		break;
+ 
+ 	case HTML_FOCUS_TEXTAREA:
