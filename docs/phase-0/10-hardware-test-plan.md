@@ -30794,3 +30794,60 @@ thresholds are unchanged.
 **Gate:** gate645 exit 0. The summed counts are 7, 7 and 4, gate644's line counts; the interaction pass at the Vita's pace is 57/57.
 
 **Unit 645 done** (87fd7fb).
+
+## Unit 646 (2026-12-16, 9480f41): JS -- location.hash / search / pathname can be set (YouTube's search button)
+
+**Why.** Unit 640's acceptance item: "YouTube search button submits".
+Run 46: the search pill on m.youtube.com did nothing. Unit 640 found
+that its click reached the page. Its handler (bound by YouTube's
+`QBa` through `onclick`, wrapped by `uBa`, which swallows exceptions)
+throws.
+
+**Cause.** The handler is `_.Pp()`, which runs
+`_.Kp("searching")`, i.e. `location.hash = "searching"`, then calls
+`Op?.()`. `location.hash`, `search` and `pathname` were getters only
+(`macsurf_qjs.c`, "Extended location properties"). A strict-mode
+assignment threw "TypeError: no setter for property". A sim inject
+calling the handler directly showed it, with the line and column in
+YouTube's bundle. Chromium's handler, read through CDP, is the same
+code.
+
+**Change** (`646-netsurf-location-setters.patch`):
+
+- **hash:** a new fragment stays in the document. It becomes a
+  pushState entry (the patch 136 machinery), so `location.href` /
+  `.hash`, the address and history read it at once, and the page is
+  not loaded again. The element with that id is scrolled into view,
+  then `hashchange` fires (with `oldURL` / `newURL`). Setting the same
+  fragment does nothing. If pushState refuses, the URL is loaded.
+- **search, pathname:** the URL with that part replaced is loaded
+  (through `location.href`), as in browsers.
+
+**Gate page** `JS-location-hash` runs in bg_forms. It sets
+`location.hash = "searching"` after load.
+
+- Chromium and 646: "LOCHASH set,read:#searching,hc:#searching,scrolled alive=yes".
+- 645: "LOCHASH set,read: alive=yes". In this sloppy-mode script the
+  assignment was dropped silently; YouTube's strict code threw.
+
+**Live** (simulator, m.youtube.com):
+
+- a tap on the search pill opens YouTube's search: `#searching`, its
+  input focused, the page dimmed;
+- "lofi beats" typed and the search button tapped load the results
+  (title "lofi beats - YouTube", result cards drawn).
+
+**Gate:** gate646 exit 0. The location.hash check matches Chromium; the interaction pass at the Vita's pace is 57/57.
+
+**Unit 646 done** (9480f41). Device check: on m.youtube.com, tap the
+search pill, type, and tap search.
+
+With 646, all four of unit 640's site items are covered:
+
+- BBC menu: 640.
+- GitHub menu: works in the sim; on the device it depends on 643.
+- YouTube search: 646.
+- old.reddit "email me a one-time link": its fetch goes out
+  (`magic-link-login` 200, the partial inserted), which is the
+  acceptance item. Its UI still does not change (custom element
+  rendering), which is open.
