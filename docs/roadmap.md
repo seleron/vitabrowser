@@ -384,6 +384,28 @@ progress UI.
 Email login (WS-B2 first), cookie persistence across restarts (done),
 Cloudflare behaviour on the device's residential IP.
 
+### WS-G HTML5 video (P2)
+No media pipeline today (05-capability-reaudit §2.1: `<video>` /
+`<audio>` — no media pipeline, unchanged). The device is the PCH-2000
+(fw 3.65): its silicon decodes **H.264/AVC up to 1080p60 (MP4)** and
+AAC-LC audio in hardware; VP9/AV1 (WebM, YouTube's higher tiers) are
+not decodable. Scope is therefore the H.264 tier only: plain `<video>`
+with MP4 sources (YouTube's H.264 tier, sites serving MP4). WebM and
+anything MSE-streamed stay placeholders (patch 219) with an
+"unsupported source" state.
+Work order: (1) **feasibility spike** — a small homebrew harness
+decodes a test MP4 through the Vita's kernel video API; measure
+on-device memory and fps before committing to the pipeline;
+(2) `<video>` element handling in the content handler (src fetch,
+decode, no MSE at first); (3) frame path to the SGX543 + audio out,
+budgeted against WS-D's per-page memory report; (4) controls and the
+unsupported-source placeholder.
+*Acceptance:* a test MP4 plays with audio in the simulator and on a
+device run at ≥720p30; WebM/VP9/AV1 sources show the placeholder, not
+a crash.
+*Status (2026-12-16):* queued as P2 per owner, after the run-46 P0/P1
+queue; spike first.
+
 ## 5. How work proceeds
 
 1. Run the scorecard (baseline kept in `<WORK>/vitabrowser-work/score/`).
