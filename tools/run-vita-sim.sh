@@ -2087,7 +2087,8 @@ echo "  JS-sib-not: rows differing from the parse-time build $snr (0); conservat
 # parse time.
 scr=$(fl_rows JS-struct-ctx CSS-struct-ctx-ref)
 scseg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-ctx: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
-scx=$(printf '%s\n' "$scseg" | grep -c "LIFE rebuild local: a structural rule's context is not this parent" || true)
+# (unit 645: one line a check, "(xN)" rules ruled out: the counts summed)
+scx=$(printf '%s\n' "$scseg" | sed -n "s/.*LIFE rebuild local: a structural rule's context is not this parent (x\\([0-9]*\\)).*/\\1/p" | awk '{s+=$1} END {print s+0}')
 sch=$(printf '%s\n' "$scseg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
 echo "  JS-struct-ctx: rows differing from the parse-time build $scr (0); contexts ruled out ${scx} (2 or more); real flips found ${sch} (3 or more)"
 [ "$scr" = 0 ] && [ "${scx:-0}" -ge 2 ] && [ "${sch:-0}" -ge 3 ] || fail "structural rules' parent and ancestor context"
@@ -3020,7 +3021,7 @@ echo "  JS-batch-layout: rows differing from the parse-time build $blr (0); batc
 # real flips are still restyled; rows 0 against parse time.
 sor=$(fl_rows JS-struct-outer CSS-struct-outer-ref)
 soseg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-outer: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
-sox=$(printf '%s\n' "$soseg" | grep -c "LIFE rebuild local: a structural rule's context is not this parent" || true)
+sox=$(printf '%s\n' "$soseg" | sed -n "s/.*LIFE rebuild local: a structural rule's context is not this parent (x\\([0-9]*\\)).*/\\1/p" | awk '{s+=$1} END {print s+0}')	# unit 645: summed
 soh=$(printf '%s\n' "$soseg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
 echo "  JS-struct-outer: rows differing from the parse-time build $sor (0); contexts ruled out ${sox} (2 or more); real flips found ${soh} (3 or more)"
 [ "$sor" = 0 ] && [ "${sox:-0}" -ge 2 ] && [ "${soh:-0}" -ge 3 ] || fail "structural rules inside :not() keep their context"
@@ -3662,7 +3663,7 @@ echo "  JS-detach-root: rows $k535r (0), walks stopped outside the document ${k5
 # for each of 5 inserted <div>s.
 k536r=$(fl_rows JS-where-scope CSS-where-scope-ref)
 k536seg=$(awk '/ page [0-9]+\/[0-9]+ JS-where-scope: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
-k536c=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: a structural rule's context is not this parent" || true)
+k536c=$(printf '%s\n' "$k536seg" | sed -n "s/.*LIFE rebuild local: a structural rule's context is not this parent (x\\([0-9]*\\)).*/\\1/p" | awk '{s+=$1} END {print s+0}')	# unit 645: summed
 k536p=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: blocks placed (1 added, 0 removed)" || true)
 k536w=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: a sibling rule may see the child-list change: the parent, built again whole" || true)
 k536f=$(printf '%s\n' "$k536seg" | grep -c "LIFE BATCHCAUSE" || true)
