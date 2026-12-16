@@ -31532,3 +31532,40 @@ P1.6 (MS LIFE churn) deprioritized by 652's evidence (rebuilds small,
 P2 not attempted — a gated unit cannot complete its ~26 min gate
 before the 18:00Z deadline, and late-window core rewrites carry the
 whole remaining budget (owner tie-break: contained/low-risk-first).
+
+## 2026-12-16 18:10Z (finalizer) — run 47 re-staged at HEAD `9a5819d`
+
+The SOLO window closed at the 18:00Z deadline (11:40Z–18:00Z, baseline
+`64bf9e2`). The device VPKs were staged at 649 (07:21Z, SHA `be1406490de7…`),
+so units 650–651 were not in them. The finalizer re-staged run 47 at HEAD.
+
+- **Tree check (precondition):** restage-diff clean — `applied: 738
+ failed: 2` (the two known warts, libhubbub/04 + libcss/08), repo clean
+ (no uncommitted, no unpushed), no sim processes; the only applytest
+ extras are build artifacts. The built stack == the gate651 stack
+ (HEAD is docs-only past `4ec11d7`), so the 16:55Z reference dumps
+ (640 files) match — no re-dump needed.
+- **Build:** fresh `build-vita.sh` at HEAD `9a5819d` (18:08Z, exit 0,
+ both VPKs pass `unzip -t`).
+- **VPK identity (SHA256 first 12 hex):**
+ - `VitaBrowser.vpk` (VBRW00001): `d516778b1b1d`
+ - `VitaBrowser-ext.vpk` (VBRW00002, primary): `62bc97369910`
+ - `nsvita.elf`: `56ab8f7d741d`
+ - Full sums in `SHA256SUMS-run47.txt` (replaced) in both hand-off
+   folders; the previous 649-stage pair is archived in
+   `hwtest-2026-12-16-run47-superseded-649/` (Desktop folder), and the
+   stale run45 pair in `C:\Users\seleron\VitaBrowser-hwtest\` was
+   archived before it too. `reference-dumps/` replaced (old set parked
+   as `reference-dumps.bak-649-20261216`, new set archived as
+   `reference-dumps-run47/`); `pages/` refreshed.
+- **Units now in the VPK (new since the 649 stage):**
+ - **650** (`5f00e95`): SVG percentage height through its ratio —
+   headline check: the wordpress.org logo is 30×30 on
+   make.wordpress.org/core (was 28×30).
+ - **651** (`4ec11d7`): U651I/U651J hoisted-box paint trace — log-only
+   instrumentation, no visual change; the run-48 guide's Google
+   focused-mode search check targets its mechanism.
+ - **652** (`d45c68b`): measurement unit — no code in the VPK.
+- **Next device run = run 48 per `run48-guide.md`:** autotest (hold
+ SELECT, press SQUARE), the unit-651 Google check, then the GitHub /
+ m.youtube.com phase-line measurement — those lines decide unit 653.
