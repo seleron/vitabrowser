@@ -716,6 +716,7 @@ CSS-object-position-4value file:///app0:/testpages/CSS-object-position-4value.ht
 CSS-object-position-overflow file:///app0:/testpages/CSS-object-position-overflow.html
 CSS-flex-abspos-inline file:///app0:/testpages/CSS-flex-abspos-inline.html
 CSS-grid-abspos-child file:///app0:/testpages/CSS-grid-abspos-child.html
+CSS-svg-pct-height file:///app0:/testpages/CSS-svg-pct-height.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2818,12 +2819,20 @@ echo "  HTML-noscript-no-box: ${nsb625r:-no result} (NSB625: 12/12 passed)"
 [ "$nsb625r" = "NSB625: 12/12 passed" ] || fail "noscript gets no box"
 # Unit 626: an inline <svg>'s width / height attributes are its intrinsic
 # size with CSS auto / auto; a block-level svg is sized as replaced.
-# Chromium's values (the logo pattern within 2px); 625 passes 3/12.
+# Chromium's values (the logo pattern exact since unit 650; 626 checked it
+# within 2px); 625 passes 3/12.
 sia626seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-intrinsic-attrs: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
 sia626r=$(printf '%s\n' "$sia626seg" | sed -n 's/.*\[js\] \(SIA626: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-svg-intrinsic-attrs: ${sia626r:-no result} (SIA626: 12/12 passed)"
 [ -n "$sia626seg" ] && printf '%s\n' "$sia626seg" | grep -o '\[js\] SIA626 FAIL.*' | sed 's/^/  /'
 [ "$sia626r" = "SIA626: 12/12 passed" ] || fail "svg intrinsic size from attributes"
+# Unit 650: an svg's percentage height through its ratio, in the
+# min / max-content pass too (Chromium's values)
+sph650seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-pct-height: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sph650r=$(printf '%s\n' "$sph650seg" | sed -n 's/.*\[js\] \(SPH650: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-svg-pct-height: ${sph650r:-no result} (SPH650: 10/10 passed)"
+[ -n "$sph650seg" ] && printf '%s\n' "$sph650seg" | grep -o '\[js\] SPH650 FAIL.*' | sed 's/^/  /'
+[ "$sph650r" = "SPH650: 10/10 passed" ] || fail "svg percentage height through its ratio"
 # Unit 627: a CSS mask paints the element's background colour through an
 # SVG mask (white / blue / no colour / mask-image: none / colour after the
 # mask rule, and the corners outside each). Chromium's RGB at each point;

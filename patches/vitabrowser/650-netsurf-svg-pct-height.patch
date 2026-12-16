@@ -1,0 +1,190 @@
+# netsurf: an <svg>'s percentage height is transferred through its ratio (unit 650)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 649)
+#
+# 626's open residual: wordpress.org's logo, `<svg width=28 height=28
+# viewBox="0 0 28 28">` styled `height: 100%; width: auto` in an
+# inline-flex link 60px tall (border-box, 15px padding), drew 28 x 30;
+# Chromium 30 x 30, its 30px height transferred through the 1:1 ratio.
+# Layout resolved the height (30), but the min / max-content pass skipped
+# a percentage height, so the svg's min- and max-content widths were its
+# attributes' 28 -- the flex item's base size and the link's shrink-to-fit
+# width with it. A float of a fixed height shrank the same way (28 for a
+# 40 x 40 svg).
+#
+# - layout.c: in the min / max-content pass an svg's percentage height
+#   resolves against its containing block's height when CSS makes that
+#   definite (layout_definite_content_height: a fixed height, or a
+#   percentage of a definite one, the root's against the viewport;
+#   box-sizing: border-box less vertical padding and borders; a
+#   percentage padding gives up). The containing block is the nearest
+#   ancestor that is not an inline box (layout_pct_cb). Otherwise the
+#   height stays auto, as before. Both min / max sites: the block one
+#   (unit 623's) skipped the percentage; the line one read it as px.
+# - vb_inline_svg.c: with one dimension auto, the ratio is the viewBox's,
+#   else the width / height attributes' (both given). It was the
+#   viewBox's only: `<svg width=40 height=20>` at height 30px was 300
+#   wide (Chromium 60).
+#
+# Gate: CSS-svg-pct-height.html, 10 checks (Chromium's values); Chromium
+# 10/10, 649 5/10, 650 10/10. CSS-svg-intrinsic-attrs' logo checks are
+# exact now (were within 2px): Chromium and 650 12/12, 649 10/12.
+#
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -882,6 +882,94 @@
+ #endif
+ 
+ /**
++ * VitaBrowser unit 650: the containing block a box's percentage height
++ * resolves against (CSS 2.1 10.1, 10.5): the nearest ancestor that is
++ * not an inline box -- an inline box or a line's container is no
++ * containing block.
++ */
++static const struct box *layout_pct_cb(const struct box *b)
++{
++	const struct box *p = b->parent;
++
++	while (p != NULL && (p->type == BOX_INLINE ||
++			p->type == BOX_INLINE_CONTAINER ||
++			p->type == BOX_INLINE_END || p->style == NULL))
++		p = p->parent;
++	return p;
++}
++
++/**
++ * VitaBrowser unit 650: box b's content height, when CSS makes it
++ * definite before layout -- a fixed height, or a percentage of a
++ * definite one (the root's against the viewport) -- or AUTO.
++ * box-sizing: border-box takes its vertical padding and borders off; a
++ * percentage padding (of a width not known here) gives AUTO.
++ */
++static int layout_definite_content_height(const html_content *content,
++		const struct box *b, int depth)
++{
++	css_fixed value = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int h, side;
++
++	if (b == NULL || b->style == NULL || depth > 16)
++		return AUTO;
++	if (css_computed_height(b->style, &value, &unit) != CSS_HEIGHT_SET)
++		return AUTO;
++	if (unit == CSS_UNIT_PCT) {
++		const struct box *cb = layout_pct_cb(b);
++		int ch = cb != NULL ?
++			layout_definite_content_height(content, cb, depth + 1) :
++			content->base.available_height;	/* the viewport */
++		if (ch == AUTO)
++			return AUTO;
++		h = FPCT_OF_INT_TOINT(value, ch);
++	} else {
++		h = FIXTOINT(css_unit_len2device_px(b->style,
++				&content->unit_len_ctx, value, unit));
++	}
++	if (css_computed_box_sizing(b->style) == CSS_BOX_SIZING_BORDER_BOX) {
++		for (side = TOP; side == TOP || side == BOTTOM;
++				side = (side == TOP) ? BOTTOM : -1) {
++			css_fixed v = 0;
++			css_unit u = CSS_UNIT_PX;
++			padding_funcs[side](b->style, &v, &u);
++			if (u == CSS_UNIT_PCT)
++				return AUTO;
++			h -= FIXTOINT(css_unit_len2device_px(b->style,
++					&content->unit_len_ctx, v, u));
++			if (border_style_funcs[side](b->style) !=
++					CSS_BORDER_STYLE_NONE &&
++			    border_style_funcs[side](b->style) !=
++					CSS_BORDER_STYLE_HIDDEN) {
++				border_width_funcs[side](b->style, &v, &u);
++				h -= FIXTOINT(css_unit_len2device_px(b->style,
++						&content->unit_len_ctx, v, u));
++			}
++		}
++	}
++	return h < 0 ? 0 : h;
++}
++
++/**
++ * VitaBrowser unit 650: an <svg>'s percentage height (value) in the
++ * min / max-content pass, against its containing block's definite
++ * height, or AUTO. It was skipped (or read as px), so the svg's
++ * min / max-content width was its attributes' (wordpress.org's logo:
++ * 28 where its 30 px height gives Chromium 30).
++ */
++static int layout_svg_pct_height(const html_content *content,
++		const struct box *b, css_fixed value)
++{
++	const struct box *cb = layout_pct_cb(b);
++	int ch = cb != NULL ?
++		layout_definite_content_height(content, cb, 0) :
++		content->base.available_height;
++
++	return ch == AUTO ? AUTO : FPCT_OF_INT_TOINT(value, ch);
++}
++
++/**
+  * Calculate minimum and maximum width of a line.
+  *
+  * \param first       a box in an inline container
+@@ -1171,7 +1259,11 @@
+ 
+ 		/* height */
+ 		htype = css_computed_height(b->style, &value, &unit);
+-		if (htype == CSS_HEIGHT_SET) {
++		if (htype == CSS_HEIGHT_SET && unit == CSS_UNIT_PCT &&
++				(b->flags & SVG_INLINE)) {
++			/* unit 650: of the containing block's height */
++			height = layout_svg_pct_height(content, b, value);
++		} else if (htype == CSS_HEIGHT_SET) {
+ 			height = FIXTOINT(css_unit_len2device_px(
+ 					b->style,
+ 					&content->unit_len_ctx,
+@@ -1924,6 +2016,8 @@
+ 		if (htype == CSS_HEIGHT_SET && hunit != CSS_UNIT_PCT)
+ 			sh = FIXTOINT(css_unit_len2device_px(block->style,
+ 					&content->unit_len_ctx, height, hunit));
++		else if (htype == CSS_HEIGHT_SET)	/* unit 650 */
++			sh = layout_svg_pct_height(content, block, height);
+ 		if (sw == AUTO)
+ 			vb_inline_svg_resolve_size(block, -1, AUTO, &sw, &sh);
+ 		if (sw != AUTO && sw > 0 && sw <= LAYOUT_SAFE_MAX) {
+--- a/content/handlers/html/vb_inline_svg.c
++++ b/content/handlers/html/vb_inline_svg.c
+@@ -943,6 +943,24 @@
+ 	return true;
+ }
+ 
++/* VitaBrowser unit 650: the svg's ratio -- its viewBox's, else its
++ * width and height attributes' (both given) */
++static bool vb_svg_ratio(const struct box *box, float *rw, float *rh)
++{
++	int w, h;
++
++	if (vb_svg_viewbox(box, rw, rh))
++		return true;
++	w = vb_svg_px_attr(box, "width");
++	h = vb_svg_px_attr(box, "height");
++	if (w > 0 && h > 0) {
++		*rw = (float) w;
++		*rh = (float) h;
++		return true;
++	}
++	return false;
++}
++
+ /* exported interface documented in html/vb_inline_svg.h */
+ void vb_inline_svg_resolve_size(const struct box *box, int avail,
+ 		int autov, int *width, int *height)
+@@ -971,8 +989,11 @@
+ 			*height = 150;
+ 		}
+ 	} else if (*width == autov) {
++		/* unit 650: the attributes give a ratio too */
++		r = vb_svg_ratio(box, &vw, &vh);
+ 		*width = r ? (int)(*height * vw / vh + 0.5f) : 300;
+ 	} else if (*height == autov) {
++		r = vb_svg_ratio(box, &vw, &vh);
+ 		*height = r ? (int)(*width * vh / vw + 0.5f) : 150;
+ 	}
+ }
