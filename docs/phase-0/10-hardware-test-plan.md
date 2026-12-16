@@ -31449,3 +31449,51 @@ re-stages the run at HEAD. The rebuild-churn fix (P1 item 6) is not first
 from this evidence (114 ms / 129 ms).
 
 **Unit 652 done** (d45c68b)
+
+## Unit 651 — Google search-box variant: U651I/U651J paint ground truth landed
+
+**Scope.** P0 head from 642's open list: the search field reported at
+y=-32 (JS rect) in Google's focused/suggestions mode while the paint
+put the fixed bar at the top of the viewport. Needed ground-truth
+PAINT coordinates, not layout coordinates.
+
+**What landed (patch 651, gate651 GREEN, full suite).** Trace-only
+instrumentation in `content/handlers/html/redraw.c` (the in-flight
+edit from the 11:43Z–15:35Z runs, now in the stack):
+
+- U651I: `html_redraw()` logs the root draw position and the
+  fixed-scroll compensation; `hrbadd()` logs each hoisted
+  (fixed/z-index) box's redraw record vs its layout position
+  (`box_coords`); the hoist draw loop logs the `hrb_fixed_dx/dy`
+  offset applied before `html_redraw_box()`.
+- U651J: `html_redraw_box_inner()` logs, after border computation, the
+  FINAL draw position of every hoisted box and every gadget (input)
+  box — brief pagemap id, `draw=(x,y)`, `boxxy`, `wxh`, fixed offset.
+- Folded compile fixes: `macos9_clip_text_trace_seen` wrapped in
+  `__MACOS9__` (referenced only there; broke `-Werror` builds); a dead
+  `struct box *child;` dropped from the box-shadow locals.
+
+**Ground truth captured (u651-repro run10, old Google DOM, 15:35Z
+build).** The A7Yvie fixed bar LAYS OUT at doc (0,544) — below the
+544px viewport — and DRAWS at (112,160): 384px above its layout
+position, via the hoist's fixed offset. That is the mechanism behind
+the top-of-viewport paint behind the y=-32 JS rect: the fixed
+container is positioned in document space below the fold and the
+paint applies the scroll/hoist compensation, so "off-viewport" (layout)
+and "top of viewport" (paint) are both true at once. U651J verified
+on a second DOM (run10, 16:2xZ): hoisted `DIV._0i90g` draws exactly
+at its boxxy (584,528), fixedoff (0,0) — the trace reports the paint
+engine's own numbers.
+
+**Complication (owner note).** Google flipped the served DOM mid-unit:
+the old A7Yvie/d77490 variant (the unit's bug scenario) is no longer
+served live — runs after ~16:00Z get the new Tailwind `cds-root`
+homepage (no classic IDs; doc height 675; the dark search band is
+static flow, not a hoisted fixed box). The new variant shows a
+separate symptom: a tap inside the dark band (480,185) repaints the
+whole page blank white (activeElement falls back to `<html>`). That
+white-out is a different bug (not the fixed-position hoist) — open
+item, needs the new DOM's layout/paint trace if it is pursued.
+
+**Unit 651 done** (instrumentation landed + mechanism explained; the
+original repro variant is server-side gone).
