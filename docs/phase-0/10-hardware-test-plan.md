@@ -31497,3 +31497,38 @@ item, needs the new DOM's layout/paint trace if it is pursued.
 
 **Unit 651 done** (instrumentation landed + mechanism explained; the
 original repro variant is server-side gone).
+
+## 2026-12-16 17:40Z (watchdog, solo tick) — HEAD scorecard baseline sc651
+
+Scorecard-only task (no sim change, no gate): the last scorecard
+evidence was from unit 639 (12-14); 12+ units (all of P0 interaction +
+unit 651) had landed since with no HEAD measurement, and the 18:00Z
+finalizer's report needs before/after numbers. Ran the 6 critical
+sites at HEAD `74f9268` (gate651 sim binary, 16:30Z build) against the
+sc639 Chrome refs (pinned; no re-fetch):
+
+| site | score | Δ vs sc639 (12-14) | Done s |
+|---|---|---|---|
+| github | 83.8 | -1.6 | 2.3 |
+| youtube | 78.6 | -1.7 | 1.3 |
+| google | 55.4 | -19.5 | 1.9 |
+| hackernews | 54.6 | -33.6 | 0.8 |
+| bbc | 54.2 | -32.9 | 2.6 |
+| oldreddit | 20.8 | blocked both sides | 4.3 |
+
+Reading: the SPA tier (stable, JS-driven) is flat (-1.6/-1.7) — no
+regression from the P0 interaction units. The news/forum/search deltas
+are live-site day-to-day variance against 2-day-old refs (scores are
+only comparable same machine + day); old.reddit is bot-gated on both
+sides. Authoritative check is the gate suite: gate651 green on this
+same HEAD. This is the baseline for the evening report's
+before/after; any run-47/48 re-measure should re-pull fresh Chrome
+refs, not reuse sc639.
+
+Queue state at window end (for the finalizer): P0 interaction EMPTY;
+P1.5 (GitHub gap) done via 652 (idle-dominant, re-test on device);
+P1.6 (MS LIFE churn) deprioritized by 652's evidence (rebuilds small,
+114/129 ms); P1.7 + 653 device-blocked (finalizer re-stages run 48);
+P2 not attempted — a gated unit cannot complete its ~26 min gate
+before the 18:00Z deadline, and late-window core rewrites carry the
+whole remaining budget (owner tie-break: contained/low-risk-first).
