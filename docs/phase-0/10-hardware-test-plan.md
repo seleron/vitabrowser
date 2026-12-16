@@ -31293,3 +31293,38 @@ itself and now includes `JS-webfont` and `JS-webfont-woff2`. Add:
   arrives, then the page is laid out again.
 - `offsetWidth` of an inline is 1 px wider than Chromium's (it predates
   these units).
+
+## Gate (2026-12-16, abf9119): tools/test-vita-renderer.sh runs in the gate
+
+**Why.** `tools/test-vita-renderer.sh` is the frontend's own host test,
+and it takes about 2 s. It checks the plotter against monkey's contract
+(20 hand cases and a 200k-case fuzz), replays the recorded plot streams,
+and tests `text.c` on the real FreeType and fonts. It was not in the
+gate, so unit 648 broke its build and nothing noticed: `text.c` tripped
+`-Wmaybe-uninitialized` at -O1, and it needed libwapcaplet and the core's
+web-font hooks. Unit 649 fixed the build; the owner asked for the test to
+be gated.
+
+**Change** (`tools/run-vita-sim.sh`): a step
+"== renderer + text engine ==" right after the host libraries are built
+(FreeType, curl, QuickJS). It runs the test with
+`OUT=$OUT/renderer-test` and writes its log to `renderer-test.log`.
+The gate fails unless the test exits 0 **and** prints exactly two
+summaries (plotter, text) with every check passed. A half that silently
+stopped running, or a partial pass, fails the gate even when the script
+exits 0.
+
+**Disarm check.** The step was run on its own with four stand-ins for the
+test. Each failing case stopped with `FAILED`.
+
+| Stand-in | Result |
+|---|---|
+| the real test | passes |
+| exits 1 | FAILED |
+| prints one summary | FAILED |
+| prints 106/106 and 29/30 | FAILED |
+
+**Gate:** gate-rt.log exit 0. The new step printed
+"106/106 checks passed" and "30/30 checks passed".
+
+**Gate change done** (abf9119)
