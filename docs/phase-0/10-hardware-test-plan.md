@@ -30523,3 +30523,88 @@ warnings, and the interaction pass at the Vita's pace is 57/57.
 **Unit 641 done** (c33c990). Open: the hit-test paint-order gap noted
 at 640. This page's first draft had an in-flow block under abspos
 buttons that have no z-index, and the block took the click event.
+
+## Unit 642 (2026-12-16, 85988f7): forms/JS -- typing into a field its own input handler rebuilds (Google search crash)
+
+**Why.** Doc 27 P0.3: the Vita died in Google search. Run 46 session 2
+logged, in order:
+
+- the tap on the search box (`input: pointer click at 145,223`);
+- `input: text field, opening the keyboard` at 1411.08;
+- nothing after 1415.44.
+
+There is no `chrome: typed N characters` line. The crash was during the
+keyboard's text entry, not at a submit, and no dump was recovered.
+
+**Repro** (simulator, google.com, `type aer lingus`, then a tap on the
+box). It crashed with SIGSEGV at the first key. The trace came from
+`tools/segvtrace.c` plus addr2line, captured before anything else was
+changed:
+
+```
+box_coords            box_inspect.c:571      (box == NULL)
+html_set_focus        interaction.c
+box_textarea_callback box_textarea.c         (TEXTAREA_MSG_CARET_UPDATE)
+textarea_set_caret_internal / textarea_keypress
+box_textarea_keypress / html_keypress
+vita_chrome_enter_text chrome.c:792
+```
+
+**Three faults**, each found once the one before was fixed:
+
+1. **A rebuild inside the key.** `textarea_keypress` reports
+   TEXT_MODIFIED, and that report fired `input`. Google's handler
+   restyles the field's container and reads layout, so the box is
+   rebuilt synchronously: the control comes off its box
+   (`gadget->box = NULL`, `html_rl_detach_controls`).
+   `textarea_keypress` then moved the caret through the NULL box. A
+   field in no form is worse: the rebuild frees the control, textarea
+   and all, with its old box, which is a use-after-free (the gate page
+   hits it). **Fix:** `input` waits until the key is done.
+   `box_textarea_keypress` fires it after `textarea_keypress` returns,
+   which is the browser order. Nothing touches the box, control or
+   textarea after that. A callback that still finds no box drops its
+   caret, redraw and selection reports.
+2. **Only the first key landed.** With 1 fixed the field held "a" of
+   "aer lingus". The rebuild also gives the focus back to the page
+   (focus SELF), and `html_keypress` re-found the field only while the
+   focus was still TEXTAREA. **Fix:** `vb_focus_recheck` also re-finds
+   from SELF while the field's DOM node is remembered.
+   `html_set_focus` to the page or an object forgets the node. The
+   re-check runs again after keydown/keypress/keyup, whose handlers
+   can rebuild too. A full reconvert now drops a focus owner that
+   points into the tree it frees; before, the owner was left dangling
+   and matched by address only.
+3. **Regression from unit 638.** Google makes `<html>`
+   `position: fixed` while its suggestions show. 638's abspos check
+   read `props.containing_block->type` before the root case, and the
+   root has no containing block: SIGSEGV in the timer-driven full
+   reconvert. The root is now left out of that check, so it takes the
+   root mapping as before 638.
+
+**Gate page** `JS-type-rebuild` runs in bg_forms. "hello world" is
+typed in one keyboard entry, as the Vita's IME delivers it, into a
+textarea with no form. The first `input` restyles the field's flex
+wrapper, makes `<html>` fixed and reads layout.
+
+- Chromium: "TYPEREBUILD [hello world] 11".
+- 641: SIGSEGV (rc 139).
+- 642: matches Chromium.
+
+The step comes last in the forms script, because `type` stays armed
+for every later text field.
+
+**Live:** google.com in the simulator. "aer lingus" lands whole and
+Google's suggestions render. A tapped suggestion loads
+`/search?q=aer+lingus+strike`, and the form's `requestSubmit()` loads
+`/search?q=aer+lingus`; there is no fault. Google answers repeated
+automated searches with its `/sorry` bot check, which is server-side.
+
+**Gate:** gate642 exit 0 (the type-rebuild check matches; the
+interaction pass at the Vita's pace is 57/57).
+
+**Unit 642 done** (85988f7). Device check for the next run: type into
+Google's box and submit.
+
+Open: the search field itself is not drawn in Google's focused
+(suggestions) mode; only the list shows.
