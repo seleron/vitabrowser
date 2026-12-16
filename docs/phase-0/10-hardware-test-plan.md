@@ -31046,3 +31046,107 @@ PC. It is replaced by a build with unit 647, and the 646 set moved to
 **What to do on the Vita:** the run-47 checklist above. In addition,
 the autotest's JS-viewport-media page should title
 "VPMEDIA vh=inner frame=2".
+
+## Unit 648 (2026-12-16, 66a2c80): web fonts -- @font-face TrueType / OpenType / WOFF
+
+**Why.** This is the carry-forward item "font metrics" from wordpress.org:
+its icon font draws missing-glyph boxes, and its main nav overflows (since
+628). Reproduced in the sim on make.wordpress.org/core. Both have one
+cause: VitaBrowser never loaded a page's fonts. Every `font-family` fell
+back to its generic family's bundled DejaVu face.
+
+- The icons are dashicons (U+F475, U+F343, U+F321 ...), in an
+  `@font-face` WOFF in a `data:` URL. The log said "U+F475 is in no
+  fallback face's coverage, none opened".
+- The nav is set in Inter, which wordpress.org ships only as woff2,
+  in 8 unicode-range subsets with `font-weight: 100 900`. DejaVu Sans is
+  wider than Inter, so the nav wraps.
+
+The owner chose the staged fix: this unit loads TrueType / OpenType /
+WOFF web fonts; unit 649 adds WOFF2 (brotli in the Vita's FreeType),
+which the nav needs.
+
+**Change.**
+
+- `648-libcss-font-face-ranges.patch`: libcss dropped two descriptors
+  the loader needs.
+  - `unicode-range` was an unknown descriptor. It is now parsed into
+    first/last code-point pairs (`css_font_face_get_unicode_ranges`).
+    Without it a family's subsets look alike, and every subset would be
+    fetched for any text.
+  - `font-weight: 100 900` kept only 100. The high end is kept
+    (`css_font_face_font_weight_hi`).
+- `648-netsurf-web-fonts.patch`:
+  - **`content/handlers/html/vb_webfont.{c,h}`** (new, core):
+    - The frontend names a family it has text in and no face for. The
+      core looks it up in each page's `@font-face` rules
+      (`css_select_font_faces`, again after each selection-context
+      change) and declares each face to the frontend: family, italic,
+      weight range, unicode-range. A face with no source this build reads
+      (woff2 only, eot, svg, `local()`) is not declared.
+    - The frontend asks for a face's data only when it has text in the
+      face's family, style and weight with a code point in its
+      unicode-range. A family split into subsets fetches only what the
+      page draws.
+    - The core fetches it through llcache (http(s), `data:`), sniffs it
+      (TrueType, OpenType, WOFF; at most 4 MiB a file, 12 MiB loaded in
+      all), and tries the face's next source if it cannot be used.
+    - Then the page is laid out again: every box's measured widths are
+      forgotten (text width; space width where a space follows; min/max),
+      then `content__reformat`. A lookup that declares faces relays out
+      the page too, so its text is measured against them and asks for
+      what it draws. Lookups, fetch starts and relayouts all run from the
+      scheduler, never inside a layout.
+    - `html_destroy` withdraws the page's faces and stops their fetches.
+  - **`macsurf_frontend_stubs.c`**: weak no-op frontend hooks.
+  - **`frontends/vita/text.c` / `text.h`**: up to 64 web faces
+    (`FT_New_Memory_Face`) after the bundled ones.
+    - A style's font-family list picks the first name with a declared
+      face: the style's italic if the family has one, then the nearest
+      weight. Names without one go to the core once.
+    - A code point resolves to the loaded faces of that family, style and
+      weight whose unicode-range holds it, before the DejaVu faces. A face
+      not loaded yet is asked for, and the text draws with DejaVu until
+      it comes.
+    - Ascent and descent come from the web face. The advance cache's slot
+      key widens to 16 bits; the cache is cleared when a face arrives,
+      and the glyph cache too when one goes.
+
+**Gate page** `JS-webfont` (bg_forms), with fonts of rectangles from
+`tools/gen-webfont-testfonts.py` (needs fontTools):
+
+- VBWide A-Z, one em each: a woff2 source listed first (no such file;
+  this build skips it, Chromium's fetch 404s), then a WOFF over http.
+- VBWide's cyrillic subset, by unicode-range. The page has no cyrillic
+  text, so it must never be fetched.
+- VBIcons U+E000, 1.5 em: a WOFF in a `data:` URL, as dashicons ships.
+
+| Build | Title | Widths (WIDE, icon) |
+|---|---|---|
+| Chromium | "WEBFONT wide=yes icon=yes" | 80, 30 |
+| 648 | "WEBFONT wide=yes icon=yes" | 81, 31 |
+| 647 | "WEBFONT wide=no(55) icon=no(13)" | DejaVu, missing-glyph box |
+
+The page accepts +-1 px: this build's `offsetWidth` already gives an
+inline one pixel more than Chromium (DejaVu "WIDE": 55 vs 54). The gate
+also fails if the cyrillic subset is fetched (0 times in 648).
+
+**First gate run failed** (gate648-1-grep-set-e.log) in the new check
+itself: `grep -c` exits 1 on a count of 0 under `set -e`, so the
+script stopped right after the viewport check. The page passed in that
+run (title yes/yes, the wide WOFF fetched once, the cyrillic subset 0
+times). Fixed with `|| true`; the re-run is gate648.log.
+
+**Live (sim, make.wordpress.org/core):** dashicons (face 1, 31728
+bytes) and Genericons (13988 bytes) load from their `data:` URLs within
+about 6 s, and the header's code, history and chevron icons draw. Inter
+(woff2 only) is not declared, so the nav still wraps: unit 649.
+
+**Not measured:** the Vita's cost. Every text measure now scans the
+style's font-family names against the declared faces. On a page with no
+`@font-face` there are none to scan, so that page pays only the per-name
+"asked already" check.
+
+**Gate:** gate648.log exit 0. Web fonts check: "WEBFONT wide=yes icon=yes, unused subset fetched 0x"; interaction pass 57/57 at the Vita's pace; 626 reference dumps, the same count as gate647. Patch stack: 734 applied, the 2 known collisions failed.
+
+**Unit 648 done** (66a2c80)
