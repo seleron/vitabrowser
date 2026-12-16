@@ -31150,3 +31150,99 @@ style's font-family names against the declared faces. On a page with no
 **Gate:** gate648.log exit 0. Web fonts check: "WEBFONT wide=yes icon=yes, unused subset fetched 0x"; interaction pass 57/57 at the Vita's pace; 626 reference dumps, the same count as gate647. Patch stack: 734 applied, the 2 known collisions failed.
 
 **Unit 648 done** (66a2c80)
+
+## Unit 649 (2026-12-16, 89cf894): web fonts -- WOFF2 (Brotli) and variable font weights
+
+**Why.** This is unit 648's second stage, which the owner asked for. 648
+loaded TrueType / OpenType / WOFF, which fixed wordpress.org's dashicons.
+The nav still wrapped: it is set in Inter, which wordpress.org ships only
+as WOFF2 (all 125 of its `@font-face` sources are `format("woff2")`),
+as a variable font (`font-weight: 100 900`). WOFF2 is Brotli-compressed,
+and neither FreeType had Brotli. vitaSDK's FreeType 2.14.3 leaves
+`FT_CONFIG_OPTION_USE_BROTLI` off, and the SDK has no Brotli at all.
+
+**Change.**
+
+- **Build** (tools, no patch):
+  - `tools/build-brotli.sh host|vita`: Brotli 1.1.0's decoder only
+    (`libbrotlidec`, `libbrotlicommon`, static) with `.pc` files. The
+    tarball's sha256 (`e720a6ca...`) is the one distributions record for
+    it.
+  - `tools/build-host-freetype.sh`: now `--with-brotli`. It rebuilds when
+    the installed `ftoption.h` lacks Brotli. Apart from Brotli, its
+    `ftoption.h` is identical to the old one.
+  - `tools/build-vita-freetype.sh` (new, run by `tools/build-vita.sh`
+    after QuickJS): the same 2.14.3 tarball, cross-built into the Vita
+    prefix with the SDK build's options (zlib, bzip2, PNG; no HarfBuzz)
+    plus Brotli. It fails unless the installed `ftoption.h` matches the
+    SDK's in every option but Brotli, so the bundled fonts rasterise as
+    before. The frontend's link finds it ahead of the SDK's
+    `libfreetype.a` (Makefile.tools lists the prefix's pkgconfig first).
+  - `run-vita-sim.sh`: host-brotli on its pkg-config paths.
+  - `tools/test-vita-renderer.sh` / `test_vita_text.c`: since 648 they
+    could not build. `text.c` trips `-Wmaybe-uninitialized` at -O1, and
+    it needs libwapcaplet and the two core hooks. 648's gate does not
+    build this test. It now links libwapcaplet, FreeType `--static` and
+    stand-ins: 106/106 and 30/30 pass.
+- `649-libcss-font-face-woff2.patch`:
+  - `CSS_FONT_FACE_FORMAT_WOFF2` (0x20). A src's format field grows from
+    5 bits to 6; bit 7 of `bits[0]` was free.
+  - `woff2-variations` is WOFF2, `woff-variations` WOFF, and
+    `truetype-` / `opentype-variations` OpenType. Format names compare
+    without case, and `format()` takes a keyword as well as a string.
+- `649-netsurf-woff2.patch`:
+  - `vb_webfont.c`: WOFF2 sources are usable. A `data:` URL is always
+    tried (the bytes say what it is), and the `wOF2` magic is accepted.
+  - `frontends/vita/Makefile`: `-lbrotlidec -lbrotlicommon` on the Vita
+    link, and `pkg-config --static` for the simulator's FreeType.
+  - `text.c`, variable fonts: a web face with a `wght` axis draws other
+    weights from instances. Each instance is the same file opened again,
+    with the axis set to the style's weight, within the `@font-face`
+    rule's range and the axis's range. There are up to 32 instances; the
+    oldest is reused, and they go when their face goes. The weight joins
+    the advance-cache key for web faces. Without this, every weight drew
+    at the font's default weight (Inter: 400).
+  - `text.c`: `match` is initialised (the warning above).
+
+**Gate page** `JS-webfont-woff2` (bg_forms). VBVar is a variable WOFF2
+from `tools/gen-webfont-testfonts.py`: wght 100-900, default 400. Its X is
+1.2 em wide at weight 400 and 1.8 em at 700, so 24 / 36 px in a 20 px
+line.
+
+| Build | Title |
+|---|---|
+| Chromium | "WEBFONT2 w400=yes w700=yes" (24, 36) |
+| 649 | "WEBFONT2 w400=yes w700=yes" (25, 37: the sim's +1 px offsetWidth, see 648) |
+| 648 | "WEBFONT2 w400=no(15) w700=no(16)" (DejaVu) |
+
+The generator now writes the same bytes on every run
+(`SOURCE_DATE_EPOCH`), so 648's two font files and the icon font's
+`data:` URL were regenerated. Their glyphs are unchanged.
+
+On `JS-webfont`, 649 now fetches the woff2 that 648 skipped. The fetch
+gets a 404 page, which is "not a font", and falls through to the WOFF,
+as Chromium does.
+
+**Live (sim vs Chromium 960 px, make.wordpress.org/core):**
+
+- Inter loads: the latin subset (77524 bytes, variable weight), the
+  italic latin subset, and a 2 KB subset. IBM Plex Mono and dashicons
+  load too.
+- The main nav fits on one line, as in Chromium: Showcase ... Merch,
+  with the chevrons.
+- The welcome paragraph and the bullet list break at the same words as
+  Chromium's.
+- `<strong>` (600) draws from a weight-600 instance.
+
+**Gate:** gate649.log exit 0. Web-font checks: "WEBFONT wide=yes icon=yes, unused subset fetched 0x" and "WEBFONT2 w400=yes w700=yes". Interaction pass 57/57 at the Vita's pace; 626 reference dumps. Patch stack: 736 applied, the 2 known collisions failed. Vita build (bv649.log): both ELFs carry `BrotliDecoderDecompress`, FreeType's `woff2_open_font` and `FT_Set_Var_Design_Coordinates`, so they link our FreeType, not the SDK's; heaps 256 / 192 MiB; both VPKs test clean.
+
+**Not measured on the Vita:**
+
+- Memory. FreeType unpacks a WOFF2 into a whole sfnt in RAM (Inter's
+  latin subset is about 300 KB), and each variable-weight instance unpacks
+  it again.
+- Rasterising cost.
+
+Run 48 should show both.
+
+**Unit 649 done** (89cf894)
