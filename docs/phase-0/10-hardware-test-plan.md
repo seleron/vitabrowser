@@ -31246,3 +31246,50 @@ as Chromium does.
 Run 48 should show both.
 
 **Unit 649 done** (89cf894)
+
+## Run 47 re-staged at 649 (2026-12-16)
+
+The 647 set was never run on the Vita: no run-47 results arrived, and the
+newest folder in `results\` is still run 46's. Run 47 is re-staged with
+units 648 and 649 (web fonts) on top.
+
+**Hand-off folder** `Desktop\VitaBrowser-hwtest\`:
+
+| File | sha256 |
+|---|---|
+| `VitaBrowser.vpk` | be140649... |
+| `VitaBrowser-ext.vpk` | 032ddb78... |
+| `nsvita.elf` | 09708c11... |
+
+- The checksums are in `SHA256SUMS-run47.txt`.
+- Built from the tree gate649 passed (patch stack 736 applied, the 2
+  known collisions failed; no edits between the gate and the build).
+  Bundled with:
+  - `pages\`: 733 test pages, identical to the repo's
+    `testpages/pages` (728 plus the 2 web-font pages and their 3 font
+    files);
+  - `reference-dumps\`: gate649's 626 dumps.
+- `netlog.cfg` is still 192.168.10.131, which is still the PC's address.
+- The superseded 647 set is in
+  `hwtest-2026-12-16-run47-superseded-647\`; its checksums still match.
+
+**Checklist.** The run-47 checklist above still applies. Start
+`receive-results.bat` first, then run the ext VPK. The autotest checks
+itself and now includes `JS-webfont` and `JS-webfont-woff2`. Add:
+
+1. **make.wordpress.org/core:**
+   - The main nav (Showcase ... Merch) should fit on one line, in Inter.
+   - The header's code, history and chevron icons should be drawn, not
+     boxes.
+   - Note the load time and any `font:` lines in the log. The
+     `webfont: face N loaded` lines give the bytes per face.
+2. **Memory:** after wordpress.org, note the HUD's heap figure if shown.
+   Each WOFF2 face is unpacked whole into RAM, and each variable-weight
+   instance is unpacked again.
+
+**Known, not failures:**
+
+- Text in a web font draws in DejaVu for the moment before its face
+  arrives, then the page is laid out again.
+- `offsetWidth` of an inline is 1 px wider than Chromium's (it predates
+  these units).
