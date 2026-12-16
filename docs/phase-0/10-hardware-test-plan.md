@@ -30757,3 +30757,40 @@ The simulator gives js 12001, parse 24.
 
 **Unit 644 done** (b45a928). Device check: the `phases` lines of a
 github.com load in log.txt.
+
+## Unit 645 (2026-12-16, 87fd7fb): diagnostics -- the structural-context skip is logged once a check, with its count
+
+**Why.** Doc 27 P1.5 / R4: run 46 had 9169 `MS LIFE rebuild` lines in
+the session, 6930 of them the same "a structural rule's context is not
+this parent". The brief read this as "the conservative rebuild path is
+firing far more often than the rule changes that need it". It asked
+for at least a 75% cut, measured on the github page.
+
+**What the line is.** It is not a rebuild. `html_rl_block_struct_risk`
+writes it when patch 506's parent / ancestor context rules a
+structural rule *out* for this parent. That is the cheap path
+(`continue`), and the line was written once per rule per check.
+github.com's sheets hold about a thousand context-bound structural
+rules, so one check wrote about a thousand identical lines. Each was a
+write to the log on the Vita's memory card.
+
+**Change** (`645-netsurf-struct-ctx-log.patch`, `html.c`): the skips
+are counted and written once per check, as
+`LIFE rebuild local: a structural rule's context is not this parent (xN)`.
+
+**Measured** (simulator, github.com load plus 30 s):
+
+- that line: 7160 -> **6** (the counts still sum to 7160);
+- all `LIFE rebuild` lines: 8580 -> **1409** (-84%).
+
+The time saved is the log I/O, which the host does not show; the
+phases lines vary more run to run than this.
+
+**Gate:** three checks counted the line: JS-struct-ctx (506),
+JS-struct-outer (519) and JS-where-scope (536). They now sum the
+`(xN)` counts. The sums equal the old line counts, so their
+thresholds are unchanged.
+
+**Gate:** gate645 exit 0. The summed counts are 7, 7 and 4, gate644's line counts; the interaction pass at the Vita's pace is 57/57.
+
+**Unit 645 done** (87fd7fb).
