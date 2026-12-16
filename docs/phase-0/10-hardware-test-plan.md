@@ -30915,3 +30915,100 @@ Known open items, so not failures:
 - `clientY` is in document coordinates.
 - A tap on an abspos button without a z-index can be lost to a later
   block.
+
+## Unit 647 (2026-12-16, c2c2b23): engine -- STATUS / REFORMAT kept, GETDIMS answered inside a broadcast walk
+
+**Why.** This is a carry-forward backlog item (fixes954): STATUS,
+REFORMAT and GETDIMS sent from inside a broadcast walk were dropped.
+
+`content_broadcast`'s reentrancy guard defers what a replay can carry
+with no data: LOADING, READY and DONE. Unit 633 also keeps a REDRAW,
+with its rect. Everything else was dropped.
+
+The gate's autotest run (646 page loads, gate646 log) dropped:
+
+| Message | Dropped | Note |
+|---|---|---|
+| GETDIMS | 643 | about one per page load |
+| STATUS | 643 | about one per page load |
+| REFORMAT | 871 | 784 of them inside the content's own walk |
+
+**Change** (`647-netsurf-broadcast-keep.patch`, `content.c`,
+`content_protected.h`, `hlcache.c`, `layout.c`):
+
+- **GETDIMS** is answered at once, not kept. It is a query:
+  `html_get_dimensions` reads the viewport on return, while it selects
+  styles, and then sets the page's media width / height and its
+  vh / vw context. That is the usual time a stylesheet's DONE walk is
+  on the stack.
+  - Dropped, it left 0 x 0. Patch 108's fallback then took the whole
+    screen, divided by the zoom: not an iframe's or an object's own box.
+  - `content_broadcast_query` walks the content's users inside the
+    outer walk:
+    - patch 484's `bc_next` is saved and restored around it;
+    - it keeps fixes511's pointer checks and the drain gate;
+    - it sets no reentrancy flags and does no drain.
+  - The handlers only read sizes and write the two answers
+    (`browser_window_callback`, `html_object_callback`).
+- **REFORMAT** is kept with its background flag, which is false if any
+  kept REFORMAT was false. It is broadcast only once the content's
+  deferred FIFO is empty, so a REFORMAT never reaches the window before
+  a deferred READY.
+- **STATUS** is kept, and the latest wins. An explicit text is copied
+  into the content (256 bytes); otherwise the listener reads the
+  content's own status line.
+- `content_broadcast_flush_kept` broadcasts one kept message per call:
+  633's REDRAW first, then REFORMAT, then STATUS. Each broadcast's exit
+  drain calls it again for the rest. hlcache's catch-up pump calls it
+  where it called `content_broadcast_flush_redraw`.
+
+**Gate page** `JS-viewport-media` (plus its frame page) runs in
+bg_forms. A 300 px iframe whose stylesheet has a
+`(max-width: 400px)` rule, and `100vh` against `innerHeight`:
+
+| Build | Title |
+|---|---|
+| Chromium | "VPMEDIA vh=inner frame=2" |
+| 647 | "VPMEDIA vh=inner frame=2" |
+| 646 | "VPMEDIA vh=inner frame=3" (the iframe's media saw the screen width) |
+
+The top level's vh already matched through the fallback.
+
+**Live (sim, github.com):** loads with no change: 4.3 s vs 4.9 s (host
+noise), the same rebuild runs, and clean exit. Its two kept REFORMATs
+and one kept STATUS are replayed.
+
+**A layout fix the kept REFORMATs exposed.** The first gate647 failed
+one check, "changes on a page with frames taken locally": JS-frames-local
+differed from its reference by 40 rows. Its log is kept as
+`gate647-1-frames-fail.log`.
+
+- **The bug.** The iframe's child page (body margin 0, a `<p>` of
+  margin 4) laid out 44 px tall in its 40 px frame, and drew a
+  scrollbar. `layout_document`'s html/body fill sized the body from its
+  own top margin. The `<p>`'s margin collapses through the body and
+  moves it down (y 4), so the body ran 4 px past the viewport.
+  Chromium draws no scrollbar there.
+- **Why the check failed.** Before 647, the page and its reference
+  both drew that scrollbar, so they matched. With the REFORMATs kept,
+  only the reference lost it.
+- **The fix.** The body is now measured from its border edge (`y`).
+  Neither page draws the scrollbar.
+- **Its reach.** 20 autotest pages were a few px taller than the
+  screen only because of this; for example, L1-layout-basics was
+  960 x 551. Now they are exactly 544 and no longer produce a
+  `-bottom` dump. Chromium, at 960 x 544, says all 20 fit
+  (scrollHeight 544).
+- **Dumps changed.** 68 of gate646's 646 reference dumps changed. The
+  same-page pairs, such as JS-detach-convert / CSS-detach-convert-ref
+  and the frames pairs, changed alike.
+
+**Gate:** gate647 exit 0. JS-frames-local has 0 rows differing from the
+parse-time build, the viewport check matches Chromium, and the
+interaction pass at the Vita's pace is 57/57.
+
+**Log caveat.** A GETDIMS answered inside a walk is still preceded by
+the `REENTRANT BLOCKED msg=14` line; that line is logged before the
+branch.
+
+**Unit 647 done** (c2c2b23).
