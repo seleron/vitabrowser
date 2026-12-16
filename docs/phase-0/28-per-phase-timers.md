@@ -89,3 +89,64 @@ lines, and set the queue's next item to 653 = the table row that hit.
 After Unit 651 (Google focused-mode search field — watchdog-owned as of
 2026-12-16 11:55Z). Tree must be free (no in-flight 651 edits) before the
 sim run so the buckets measure the current tree.
+
+## 6. Sim run result (2026-12-16 15:07Z, Unit 652)
+
+Run: `u652-measure` scaffold, `ready 300000` / `settle 120000` / shot /
+quit, 137.7 s total, clean exit. Binary = the 13:51Z applytest build (it
+carries the in-flight U651I redraw debug only — it does not touch the
+phase brackets, so the buckets measure this tree).
+
+**The phase lines** (`ux0:data/VitaBrowser/netsurf.log`):
+
+```
+DIAG [    10.513] phases load: 10461 ms = js 434, rebuild 114 (337 runs),
+layout 27, css 1334, build 9, parse 42, paint 8, sched 1545, idle 6940,
+other 2 ms; 482 js entries; https://github.com/
+
+DIAG [    40.521] phases 30 s after load: 30008 ms = js 366,
+rebuild 129 (279 runs), layout 170, css 1334, build 0, parse 0, paint
+136, sched 58, idle 27805, other 6 ms; 746 js entries; https://github.com/
+
+DIAG [   137.700] phases until quit: 97178 ms = js 15, rebuild 38
+(3 runs), layout 0, css 318, build 0, parse 0, paint 5, sched 31,
+idle 96737, other 30 ms; 13 js entries; -
+```
+
+Done fired at 10.460 s; host heap 131,457 KiB at Done.
+
+**Cross-checks:**
+
+- `qjs: DEADLINE hit`: **0**. The 420 s landing-bundle abort from run 46
+  no longer happens on this tree.
+- `WORK reconvert`: 0.
+- `LIFE rebuild` lines: 1353 (10 sheet-change, 1343 local; 96 before the
+  load line, 1257 after). The phase lines' run count (337 + 279 + 3 = 619)
+  is a subset: the LIFE log also emits declined / no-op events that do not
+  count as rebuild runs ("style attribute change restyles nothing" x25,
+  "one layout for the batch" x43, "a change before the first box build,
+  nothing to rebuild" x12, the sheet-change lines).
+- Top why-strings: a block with generated content, built again (291);
+  block subtree restyled, full layout (283 logged; the line's own
+  counter reaches 326, first run 321,861 us); style attribute change,
+  restyled in place (176); style attribute change as a class change (173).
+- Observation for 653, not a finding: `css 1334` appears identically in
+  the load and the 30 s windows — consistent with a full recascade per
+  sheet change (the 10 sheet-change lines), not with 1.3 s of steady css
+  work in each window.
+
+**Attribution (table in section 3):** `idle` dominates both measured
+windows (6940/10461 = 66.3% of load; 27805/30008 = 92.7% of the 30 s
+window; 99.5% until quit). That is **row 4**: not a bug — the page
+genuinely waits; doc 27 R4's "CPU not network" for the 48.1 s + 31.3 s
+device gaps must be re-tested on the device before any fix. The largest
+non-idle load buckets are `sched` 1545 ms (14.8%) and `css` 1334 ms
+(12.7%) — row 3's event-loop/timer glue is the secondary candidate.
+Rebuild is small (114 ms / 129 ms in the two windows): the rebuild-churn
+fix (P1 item 6, >=75%) is **not** first from this evidence.
+
+**Consequence for the queue:** 653 = the run-48 device verdict (doc 27
+section 6: GitHub + m.youtube.com), re-testing the silent-gap attribution
+on the Vita. Device is user-paced; the finalizer re-stages the run at
+HEAD. Next sim-buildable unit: resume 651 (the in-flight U651I instrumented
+build is already in place).
