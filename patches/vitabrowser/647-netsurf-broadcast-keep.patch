@@ -1,0 +1,281 @@
+# netsurf: STATUS / REFORMAT kept and GETDIMS answered inside a broadcast walk (unit 647)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 646)
+#
+# fixes954 made content_broadcast's reentrancy guard drop every message a
+# replay cannot carry without its data, and unit 633 kept REDRAW (with its
+# rect). STATUS, REFORMAT and GETDIMS were still dropped. In the gate's
+# autotest run (646 page loads): 643 GETDIMS, 643 STATUS, 871 REFORMAT
+# (784 of them inside the content's own walk).
+#
+# - GETDIMS is a query: html_get_dimensions reads the answer on return,
+#   so it cannot wait. Inside a walk it is now answered at once by a
+#   nested walk of the content's users (content_broadcast_query: 484's
+#   bc_next saved and restored, 511's pointer checks, the drain gate; no
+#   reentrancy flags, no drain). Its handlers only read sizes
+#   (browser_window_callback, html_object_callback). Dropped, it left
+#   0 x 0, and patch 108's fallback took the whole screen: not an
+#   iframe's or object's own box.
+# - REFORMAT is kept, with its background flag (false if any kept one
+#   was false), and broadcast once the content's deferred FIFO is empty,
+#   so it never reaches the window before a deferred READY.
+# - STATUS is kept: the latest wins, its explicit text copied into the
+#   content (256 bytes; the caller's buffer is gone by then), or none
+#   (the listener reads the content's own status).
+# - content_broadcast_flush_kept() broadcasts one kept message per call
+#   (633's REDRAW first, then REFORMAT, then STATUS); each broadcast's
+#   exit drain calls it for the rest. hlcache's catch-up pump calls it
+#   where it called content_broadcast_flush_redraw().
+#
+# - layout.c (layout_document's html/body fill): the body's height is
+#   taken from its border edge (y), not its own top margin. A first
+#   child's top margin collapsing through the body moves the body down
+#   (y 4 for a body of margin 0 holding a <p> of margin 4), and the body
+#   then ran that far past the viewport. The kept REFORMAT exposed it:
+#   JS-frames-local's 40 px iframe page was 44 px tall and drew a
+#   scrollbar (Chromium: none). Before 647 the page and its reference
+#   both drew that scrollbar; with the REFORMATs kept only the reference
+#   lost it (gate check "changes on a page with frames taken locally":
+#   40 rows). With the fix neither draws it.
+#
+# Gate: JS-viewport-media.html in bg_forms. Its 300 px iframe's
+# (max-width: 400px) rule must apply: Chromium and 647
+# "VPMEDIA vh=inner frame=2"; 646 "frame=3" (the iframe saw the screen).
+#
+--- a/content/content.c
++++ b/content/content.c
+@@ -297,6 +297,8 @@
+ 	c->bc_next = NULL;	/* patch 484 */
+ 	c->broadcast_pending_count = 0;
+ 	c->redraw_pending = false;	/* unit 633 */
++	c->reformat_pending = false;	/* unit 647 */
++	c->status_pending = false;
+ 	c->total_size = 0;
+ 	c->http_code = 0;
+ 
+@@ -1150,6 +1152,37 @@
+ 	       msg == CONTENT_MSG_DONE;
+ }
+ 
++/*
++ * VitaBrowser unit 647: walk c's users for a query (GETDIMS) from inside
++ * another broadcast's walk. Same walk as content_broadcast's (patch 484's
++ * bc_next, saved and restored around it; fixes511's pointer checks; the
++ * drain gate), without its reentrancy flags or deferred-message drain:
++ * the query changes no state, and the walk it is nested in still owns
++ * those.
++ */
++static void content_broadcast_query(struct content *c, content_msg msg,
++		const union content_msg_data *data)
++{
++	struct content_user *bc_saved, *user, *next;
++
++	if (c->user_list == NULL)
++		return;
++	macos9_op_depth++;
++	bc_saved = c->bc_next;
++	for (user = c->user_list->next; user != NULL; user = c->bc_next) {
++		if (!macsurf_ptr_is_heap((const void *)user))
++			break;
++		next = user->next;
++		if (next != NULL && !macsurf_ptr_is_heap((const void *)next))
++			next = NULL;
++		c->bc_next = next;
++		if (user->callback != NULL)
++			user->callback(c, msg, data, user->pw);
++	}
++	c->bc_next = bc_saved;
++	macos9_op_depth--;
++}
++
+ void content_broadcast(struct content *c, content_msg msg,
+ 		       const union content_msg_data *data)
+ {
+@@ -1201,7 +1234,43 @@
+ 		/* Append to the FIFO, preserving order.  Dedup only against the
+ 		 * immediately-previous queued message so repeated REDRAW/STATUS
+ 		 * don't flood the queue, while READY-then-DONE is kept intact. */
+-		if (!content_broadcast_replay_safe(msg)) {
++		if (msg == CONTENT_MSG_GETDIMS && data != NULL) {
++			/* unit 647: a query, answered now. The caller reads
++			 * the viewport on return (html_get_dimensions: every
++			 * page's media and vh/vw context); a dropped one left
++			 * 0 x 0, which fell back to the whole screen -- not
++			 * the window's content area, not an iframe's or an
++			 * object's own box. The handlers only read sizes and
++			 * write the two answers (browser_window_callback,
++			 * html_object_callback), so a nested walk of c's
++			 * users is safe here. */
++			content_broadcast_query(c, msg, data);
++			return;
++		} else if (msg == CONTENT_MSG_REFORMAT && data != NULL) {
++			/* unit 647: kept, as 633 keeps a REDRAW */
++			if (!c->reformat_pending) {
++				c->reformat_pending = true;
++				c->reformat_background = data->background;
++			} else if (!data->background) {
++				c->reformat_background = false;
++			}
++			macsurf_debug_log_writef(
++				"content_broadcast: REFORMAT kept c=%p (background %d)",
++				(void *)c, (int)c->reformat_background);
++		} else if (msg == CONTENT_MSG_STATUS && data != NULL) {
++			/* unit 647: kept, the latest wins */
++			c->status_pending = true;
++			c->status_explicit = data->explicit_status_text != NULL;
++			c->status_text[0] = 0;
++			if (c->status_explicit) {
++				strncpy(c->status_text,
++					data->explicit_status_text,
++					sizeof c->status_text - 1);
++				c->status_text[sizeof c->status_text - 1] = 0;
++			}
++			macsurf_debug_log_writef(
++				"content_broadcast: STATUS kept c=%p", (void *)c);
++		} else if (!content_broadcast_replay_safe(msg)) {
+ 			/* fixes954 - cannot be replayed without its data, so it
+ 			 * is dropped rather than queued.  Dropping a NOTIFICATION
+ 			 * is survivable: the caller already applied the state
+@@ -1361,11 +1430,18 @@
+ 			c->broadcast_pending_count = 0;
+ 		}
+ 		c->redraw_pending = false;	/* unit 633 */
++		c->reformat_pending = false;	/* unit 647 */
++		c->status_pending = false;
+ 	} else if (c->redraw_pending) {
+ 		/* unit 633: the REDRAW deferred for this content, with its
+ 		 * rect. Its own walk's exit-drain then replays the FIFO
+ 		 * below, so c is not read again here. */
+ 		content_broadcast_flush_redraw(c);
++	} else if (c->broadcast_pending_count == 0 &&
++		   (c->reformat_pending || c->status_pending)) {
++		/* unit 647: after the FIFO (a kept REFORMAT never reaches
++		 * the window before a deferred READY); c is not read again */
++		content_broadcast_flush_kept(c);
+ 	} else if (c->broadcast_pending_count > 0) {
+ 		int k;
+ 		pending_msg = c->broadcast_pending[0];
+@@ -1442,6 +1518,43 @@
+ 
+ 
+ /* exported interface documented in content_protected.h */
++void content_broadcast_flush_kept(struct content *c)
++{
++	union content_msg_data data;
++
++	if (c == NULL || c->handler == NULL)
++		return;
++	if (c->redraw_pending) {
++		content_broadcast_flush_redraw(c);
++		return;
++	}
++	if (c->broadcast_pending_count > 0 ||
++	    !(c->reformat_pending || c->status_pending))
++		return;
++	if (content_broadcast_active || c->broadcast_in_progress) {
++		/* still inside a walk: stays pending, the pump comes back */
++		hlcache_request_broadcast_catchup();
++		return;
++	}
++	memset(&data, 0, sizeof data);
++	if (c->reformat_pending) {
++		c->reformat_pending = false;
++		data.background = c->reformat_background;
++		macsurf_debug_log_writef(
++			"content_broadcast: REFORMAT replay c=%p (background %d)",
++			(void *)c, (int)data.background);
++		content_broadcast(c, CONTENT_MSG_REFORMAT, &data);
++		return;
++	}
++	c->status_pending = false;
++	data.explicit_status_text = c->status_explicit ? c->status_text : NULL;
++	macsurf_debug_log_writef(
++		"content_broadcast: STATUS replay c=%p", (void *)c);
++	content_broadcast(c, CONTENT_MSG_STATUS, &data);
++}
++
++
++/* exported interface documented in content_protected.h */
+ void
+ content_broadcast_error(struct content *c, nserror errorcode, const char *msg)
+ {
+@@ -2144,6 +2257,8 @@
+ 	nc->broadcast_in_progress = false;
+ 	nc->broadcast_pending_count = 0;
+ 	nc->redraw_pending = false;	/* unit 633 */
++	nc->reformat_pending = false;	/* unit 647 */
++	nc->status_pending = false;
+ 	nc->total_size = c->total_size;
+ 	nc->http_code = c->http_code;
+ 
+--- a/content/content_protected.h
++++ b/content/content_protected.h
+@@ -323,6 +323,19 @@
+ 	 * an animation's per-frame REDRAW is still dropped. */
+ 	bool redraw_pending;
+ 	int redraw_x0, redraw_y0, redraw_x1, redraw_y1;
++	/** VitaBrowser unit 647: a REFORMAT and a STATUS kept across the
++	 * reentrancy guard, the way 633 keeps a REDRAW (fixes954 dropped
++	 * them: a replay passes no data). REFORMAT keeps its background
++	 * flag (false if any kept one was false); STATUS keeps its explicit
++	 * text, copied (the caller's buffer is gone by replay time), or
++	 * none (the listener reads the content's own status). Last wins.
++	 * Broadcast by content_broadcast_flush_kept() once the content's
++	 * deferred FIFO is empty. */
++	bool reformat_pending;
++	bool reformat_background;
++	bool status_pending;
++	bool status_explicit;
++	char status_text[256];
+ 	/** VitaBrowser patch 484: the user the active walk visits next;
+ 	 * content_remove_user moves it past a user it unlinks (and frees) */
+ 	struct content_user *bc_next;
+@@ -466,6 +479,14 @@
+ void content_broadcast_flush_redraw(struct content *c);
+ 
+ /**
++ * VitaBrowser unit 647: broadcast what the reentrancy guard kept for c,
++ * one message per call: its REDRAW (633), then -- once its deferred FIFO
++ * is empty -- its REFORMAT, then its STATUS. Each broadcast's exit drain
++ * calls it again for the rest. A no-op inside a walk (re-arms the pump).
++ */
++void content_broadcast_flush_kept(struct content *c);
++
++/**
+  * Send an error message to all users.
+  *
+  * \param c The content whose users should be informed of an error
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -1166,8 +1166,9 @@
+ 			continue;
+ 		}
+ 		if (c->broadcast_pending_count <= 0) {
+-			/* unit 633: a deferred REDRAW only */
+-			content_broadcast_flush_redraw(c);
++			/* unit 633: a deferred REDRAW; unit 647: or a kept
++			 * REFORMAT / STATUS (one per call, the rest chain) */
++			content_broadcast_flush_kept(c);
+ 			continue;
+ 		}
+ 
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -8609,9 +8609,16 @@
+ 				doc->padding[BOTTOM] +
+ 				doc->border[BOTTOM].width +
+ 				doc->margin[BOTTOM]);
++		/* VitaBrowser unit 647: from the body's border edge (its
++		 * y), not its own top margin: a first child's top margin
++		 * collapsing through the body moves it down (y 4 for a body
++		 * of margin 0 holding a <p> of margin 4), and the body then
++		 * ran that far past the viewport -- a 40 px iframe's page
++		 * was 44 px tall and drew a scrollbar; a short page could
++		 * be scrolled by a few pixels. */
+ 		if (doc->children)
+ 			doc->children->height = doc->height -
+-					(doc->children->margin[TOP] +
++					(doc->children->y +
+ 					 doc->children->border[TOP].width +
+ 					 doc->children->padding[TOP] +
+ 					 doc->children->padding[BOTTOM] +

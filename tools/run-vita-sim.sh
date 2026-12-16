@@ -259,6 +259,9 @@ bg_forms() {
 	# back at once, scrolls to its element and fires hashchange
 	# (JS-location-hash.html; YouTube's search button)
 	printf 'nav %s/JS-location-hash.html\nsettle 3000\n' "$FB" >> "$FS/script.txt"
+	# Unit 647: a viewport question asked inside another broadcast's
+	# walk is answered (an iframe's media queries see its own width)
+	printf 'nav %s/JS-viewport-media.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -4774,6 +4777,10 @@ echo "  phases of JS-load-budget's load: js ${fphj:-?} ms (11000 or more), parse
 flh=$(sed -n 's/.*gw title: \(LOCHASH .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  location.hash set from script: ${flh:-no result} (Chromium: LOCHASH set,read:#searching,hc:#searching,scrolled alive=yes)"
 [ "$flh" = "LOCHASH set,read:#searching,hc:#searching,scrolled alive=yes" ] || fbad="$fbad location-hash"
+# Unit 647: GETDIMS answered inside a walk (Chromium's answer)
+fvp=$(sed -n 's/.*gw title: \(VPMEDIA .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  viewport for media queries: ${fvp:-no result} (Chromium: VPMEDIA vh=inner frame=2)"
+[ "$fvp" = "VPMEDIA vh=inner frame=2" ] || fbad="$fbad viewport-media"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the
