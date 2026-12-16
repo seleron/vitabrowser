@@ -68,6 +68,21 @@ WORK="$WORK" "$ROOT/tools/fetch-certs.sh"
 WORK="$WORK" "$ROOT/tools/build-quickjs.sh" host
 rm -f "$OUT"/shots/*.png
 
+# The frontend's renderer and text engine, on their own (a 2 s host test:
+# the plotter against monkey's contract, recorded streams, and text.c with
+# the real FreeType and fonts). Not part of the gate until unit 649 found
+# unit 648 had broken its build unnoticed. Both halves must report, and
+# report every check passed.
+echo "== renderer + text engine (tools/test-vita-renderer.sh) =="
+OUT="$OUT/renderer-test" WORK="$WORK" "$ROOT/tools/test-vita-renderer.sh" \
+	> "$OUT/renderer-test.log" 2>&1 \
+	|| { tail -20 "$OUT/renderer-test.log"; fail "tools/test-vita-renderer.sh (log: $OUT/renderer-test.log)"; }
+RT=$(grep -E '^[0-9]+/[0-9]+ checks passed$' "$OUT/renderer-test.log" || true)
+echo "$RT" | sed 's/^/  /'
+[ "$(echo "$RT" | grep -c .)" = 2 ] \
+	&& [ -z "$(echo "$RT" | awk -F'[/ ]' '$1 != $2')" ] \
+	|| fail "tools/test-vita-renderer.sh: want two all-passed summaries (plotter, text)"
+
 echo "== stand-in SDK =="
 gcc -std=c99 -D_DEFAULT_SOURCE -O2 -g -Wall -Wextra -Wno-unused-parameter -Werror \
 	-I"$ROOT/tools/vita-stub" \
