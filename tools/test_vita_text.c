@@ -26,8 +26,39 @@
 #include "utils/utf8.h"
 #include "utils/log.h"
 #include "vita/text.h"
+#include "content/handlers/html/vb_webfont.h"
 
 /* ---- what text.c needs from the core ---------------------------------- */
+
+/* Units 648-649: web fonts. No page here, so no family is ever looked up
+ * and no face declared: text.c's web faces stay empty. */
+void vb_webfont_want(lwc_string *family)
+{
+	(void)family;
+}
+
+void vb_webfont_need(unsigned int id)
+{
+	(void)id;
+}
+
+/* MacSurf's libwapcaplet (text.c's font-family names) checks pointers and
+ * logs through the core. Every string here is the heap's. */
+int macsurf_ptr_is_heap(const void *p);
+int macsurf_ptr_is_heap(const void *p)
+{
+	return p != NULL;
+}
+
+void macsurf_debug_log_writef(const char *fmt, ...);
+void macsurf_debug_log_writef(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(stdout, fmt, ap);
+	va_end(ap);
+	fputc('\n', stdout);
+}
 
 uint32_t utf8_to_ucs4(const char *s, size_t l)
 {

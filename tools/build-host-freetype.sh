@@ -7,6 +7,9 @@
 # device-vs-simulator plot dumps would differ for reasons that are not
 # bugs (docs/phase-0/10-hardware-test-plan.md §Run 6).
 #
+# Unit 649: with Brotli (tools/build-brotli.sh host), for WOFF2 web fonts,
+# as tools/build-vita-freetype.sh builds the Vita's.
+#
 # Userspace only: installs into $WORK/host-freetype. Checksum cross-checked
 # between savannah.gnu.org and sourceforge.net (the two official mirrors).
 #
@@ -18,11 +21,14 @@ VER=2.14.3
 SHA=36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f
 PREFIX="$WORK/host-freetype"
 SRC="$WORK/src"
+WORK="$WORK" "$(dirname "$0")/build-brotli.sh" host
+FTOPT="$PREFIX/include/freetype2/freetype/config/ftoption.h"
 
 # freetype2.pc reports the libtool version; the header is the real check.
 if [ -f "$PREFIX/include/freetype2/freetype/freetype.h" ] && \
    grep -q "FREETYPE_MINOR  14" "$PREFIX/include/freetype2/freetype/freetype.h" && \
-   grep -q "FREETYPE_PATCH  3" "$PREFIX/include/freetype2/freetype/freetype.h"; then
+   grep -q "FREETYPE_PATCH  3" "$PREFIX/include/freetype2/freetype/freetype.h" && \
+   grep -q '^#define FT_CONFIG_OPTION_USE_BROTLI' "$FTOPT"; then
 	echo "== host FreeType $VER: installed in $PREFIX =="
 	exit 0
 fi
@@ -39,13 +45,18 @@ if ! { [ -f "$T" ] && echo "$SHA  $T" | sha256sum -c --status; }; then
 fi
 rm -rf "$SRC/freetype-$VER"
 tar -xJf "$T" -C "$SRC"
-# Static, and only what text.c uses: no HarfBuzz, Brotli (WOFF2) or PNG
-# (colour bitmap fonts) -- the bundled fonts are plain TrueType.
+# Static, and only what text.c uses: no HarfBuzz or PNG (colour bitmap
+# fonts) -- the bundled fonts are plain TrueType; zlib (WOFF) and Brotli
+# (WOFF2, unit 649) for web fonts.
+rm -rf "$PREFIX"
 ( cd "$SRC/freetype-$VER" && \
+  PKG_CONFIG_PATH="$WORK/host-brotli/lib/pkgconfig" \
   ./configure --prefix="$PREFIX" --enable-static --disable-shared \
-    --without-harfbuzz --without-brotli --without-png --with-zlib=yes \
+    --without-harfbuzz --with-brotli=yes --without-png --with-zlib=yes \
     --with-bzip2=no > "$SRC/freetype-$VER.log" 2>&1 && \
   make -j4 >> "$SRC/freetype-$VER.log" 2>&1 && \
   make install >> "$SRC/freetype-$VER.log" 2>&1 ) \
   || { echo "  FAILED (see $SRC/freetype-$VER.log)"; exit 1; }
+grep -q '^#define FT_CONFIG_OPTION_USE_BROTLI' "$FTOPT" || \
+	{ echo "  built without Brotli (see $SRC/freetype-$VER.log)"; exit 1; }
 echo "  ok"

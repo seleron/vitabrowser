@@ -123,6 +123,11 @@ done
 echo "== QuickJS-ng (arm-vita-eabi) =="
 WORK="$WORK" VITA_PREFIX="$VP" VITASDK="$VITASDK" "$ROOT/tools/build-quickjs.sh" vita
 
+# Unit 649: FreeType with Brotli (WOFF2 web fonts), vitaSDK's options
+# otherwise; the frontend links it ahead of the SDK's libfreetype.a
+WORK="$WORK" VITA_PREFIX="$VP" VITASDK="$VITASDK" "$ROOT/tools/build-vita-freetype.sh" \
+	|| exit 1
+
 echo "== netsurf TARGET=vita =="
 export CFLAGS="-I$VP/include/libutf8proc -I$ROOT/compat \
 -include macsurf_core_decls.h -Wno-error=unused-variable -Wno-error=comment \

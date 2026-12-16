@@ -46,9 +46,12 @@ FONTS="$WORK/fonts"
 [ -f "$FONTS/DejaVuSans.ttf" ] || WORK="$WORK" "$ROOT/tools/fetch-fonts.sh"
 # The Vita's FreeType release, not the host's (tools/build-host-freetype.sh).
 WORK="$WORK" "$ROOT/tools/build-host-freetype.sh" >/dev/null
-FT_PC="$WORK/host-freetype/lib/pkgconfig"
+# Units 648-649: FreeType with Brotli (WOFF2), and libwapcaplet (text.c
+# matches font-family names).
+FT_PC="$WORK/host-freetype/lib/pkgconfig:$WORK/host-brotli/lib/pkgconfig"
 gcc -std=c99 -D_DEFAULT_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter \
 	-Werror $INC $(PKG_CONFIG_PATH="$FT_PC" pkg-config --cflags freetype2) -o "$OUT-text" \
 	"$ROOT/tools/test_vita_text.c" \
-	"$NS/frontends/vita/text.c" $(PKG_CONFIG_PATH="$FT_PC" pkg-config --libs freetype2) -lz
+	"$NS/frontends/vita/text.c" $(PKG_CONFIG_PATH="$FT_PC" pkg-config --libs --static freetype2) \
+	"$WORK/applytest/prefix/lib/libwapcaplet.a" -lz
 "$OUT-text" "$FONTS"

@@ -100,7 +100,7 @@ fi
 
 echo "== frontends/vita, host simulator build =="
 # Same core flags as tools/build-patched.sh's nsmonkey build.
-export PKG_CONFIG_PATH="$WORK/host-curl/lib/pkgconfig:$WORK/host-freetype/lib/pkgconfig:$OV/lib/pkgconfig:$P/lib/pkgconfig"
+export PKG_CONFIG_PATH="$WORK/host-curl/lib/pkgconfig:$WORK/host-freetype/lib/pkgconfig:$WORK/host-brotli/lib/pkgconfig:$OV/lib/pkgconfig:$P/lib/pkgconfig"
 export CFLAGS="-I$P/include/libutf8proc -I$ROOT/compat \
 -include macsurf_core_decls.h -Wno-error=unused-variable -Wno-error=comment -Wno-error=nested-externs -Wno-error=redundant-decls -Wno-error=missing-prototypes -Wno-error=implicit-function-declaration -Wno-error=int-conversion -DVITABROWSER_ENGINE_TRACE"
 rm -f "$NS/nsvita-sim"	# the overlay changed under it; force the relink
@@ -157,7 +157,7 @@ cp "$WORK"/fonts/*.ttf "$WORK"/fonts/LICENSE-*.txt "$A/res/fonts/"
 # Unit 548: the fallback faces' coverage table in the frontend must be the
 # shipped fonts' own charmaps -- regenerate it from them and compare.
 gcc -O2 -o "$OUT/gen-font-coverage" "$ROOT/tools/gen-font-coverage.c" \
-	$(PKG_CONFIG_PATH="$WORK/host-freetype/lib/pkgconfig" pkg-config --cflags --libs --static freetype2) \
+	$(PKG_CONFIG_PATH="$WORK/host-freetype/lib/pkgconfig:$WORK/host-brotli/lib/pkgconfig" pkg-config --cflags --libs --static freetype2) \
 	&& "$OUT/gen-font-coverage" "$WORK/fonts" "$OUT/font_coverage.h" \
 		DroidSansFallbackFull.ttf NanumGothic-Regular.ttf 2>/dev/null \
 	&& cmp -s "$OUT/font_coverage.h" "$NS/frontends/vita/font_coverage.h" \
@@ -265,6 +265,8 @@ bg_forms() {
 	# Unit 648: @font-face web fonts (woff over http, woff in a data:
 	# URL), matched by family and unicode-range
 	printf 'nav %s/JS-webfont.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
+	# Unit 649: a variable WOFF2 (Brotli), drawn at two weights
+	printf 'nav %s/JS-webfont-woff2.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -4790,6 +4792,10 @@ fwf=$(sed -n 's/.*gw title: \(WEBFONT .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.t
 fwc=$(grep -c 'Retrieve [^ ]*JS-webfont-cyr' "$FS/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null || true)
 echo "  web fonts: ${fwf:-no result}, unused subset fetched ${fwc:-?}x (Chromium: WEBFONT wide=yes icon=yes, 0x)"
 [ "$fwf" = "WEBFONT wide=yes icon=yes" ] && [ "${fwc:-1}" = 0 ] || fbad="$fbad webfont"
+# Unit 649: WOFF2 read, and the weight axis applied (Chromium's widths)
+fw2=$(sed -n 's/.*gw title: \(WEBFONT2 .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  WOFF2 + variable weight: ${fw2:-no result} (Chromium: WEBFONT2 w400=yes w700=yes)"
+[ "$fw2" = "WEBFONT2 w400=yes w700=yes" ] || fbad="$fbad webfont-woff2"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the
