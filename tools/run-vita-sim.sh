@@ -251,6 +251,10 @@ bg_forms() {
 	# (JS-type-rebuild.html). Last: the typed text stays armed for every
 	# later text field tapped.
 	printf 'nav %s/JS-type-rebuild.html\nsettle 3000\ntype hello world\ntap 200 45\nsettle 3000\n' "$FB" >> "$FS/script.txt"
+	# Unit 643: a 12 s CPU burn while the page parses finishes (the load
+	# budget), one 33 s after load is still stopped at 8 s
+	# (JS-load-budget.html; about 55 s, in this background run)
+	printf 'nav %s/JS-load-budget.html\nsettle 60000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -4749,6 +4753,11 @@ echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 ftr=$(sed -n 's/.*gw title: \(TYPEREBUILD \[.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  typing into a field its input handler rebuilds: ${ftr:-no result} (Chromium: TYPEREBUILD [hello world] 11)"
 [ "$ftr" = "TYPEREBUILD [hello world] 11" ] || fbad="$fbad type-rebuild"
+# Unit 643: init during load gets 30 s; a settled page keeps 8 s
+# (Chromium has no deadline: early=done late=done)
+flb=$(sed -n 's/.*gw title: \(LOADBUDGET early=.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  JS budget while loading / settled: ${flb:-no result} (want LOADBUDGET early=done late=aborted)"
+[ "$flb" = "LOADBUDGET early=done late=aborted" ] || fbad="$fbad load-budget"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the

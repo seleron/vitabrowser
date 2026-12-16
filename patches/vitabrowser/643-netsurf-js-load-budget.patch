@@ -1,0 +1,202 @@
+# netsurf: a page's init gets a load budget; 8 s stays for a settled page (unit 643)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 642)
+#
+# Run 46: github.com's landing-pages init ran past the JS deadline on
+# the Vita while the page loaded ("DEADLINE hit", stack in
+# landing-pages-*.js init <- 34948 init, one setTimeout callback) and
+# was aborted. The page finished loading (128 s) with its scripts
+# half-initialised: a tap on the menu reached the page (LIFE CLICK
+# tag=SVG, dispatched), and nothing was listening.
+#
+# The brief read the deadline as a 420 s budget. It is 8 s a JS entry
+# (MACSURF_JS_TIMEOUT_MS; 420470 is the absolute deadline timestamp).
+# "Re-run the click dispatch" (doc 27's P0.4) has nothing to re-run:
+# dispatch works (unit 640). The fix is to let the init finish. On the
+# simulator's host the longest github callback takes 0.8 s, so the
+# Vita's CPU is more than 10 times slower here.
+#
+# - A JS entry (top-level script, timer callback, microtask job,
+#   event-dispatch eval, XHR completion/progress callback) gets
+#   MACSURF_JS_LOAD_TIMEOUT_MS (30 s) from the navigation's start until
+#   MACSURF_JS_LOAD_GRACE_MS (30 s) after the window's load event, at
+#   most MACSURF_JS_LOAD_CAP_MS (300 s) from the start when load never
+#   fires. The window is from the realm's owner record: t_origin
+#   (patch 262) and t_loaded, stamped in js_fire_window_load.
+#   github's long init callbacks start 0.2 and 1.0 s after load on the
+#   host (the Vita ran one before load): the grace covers both at the
+#   Vita's pace.
+# - Afterwards the 8 s budget stands. The Vita cannot stop a running
+#   script by hand (macOS had Cmd-.), so a runaway on a settled page
+#   still ends at 8 s. During load it now ends at 30 s. Repeating
+#   timers that time out are still killed (fixes1001).
+# - A microtask job reads its heap's main realm (the job's own realm
+#   is known only after it ran).
+#
+# Gate: JS-load-budget.html in bg_forms. A 12 s CPU burn while the page
+# parses completes (642: aborted at 8 s), and a 12 s burn in a timer
+# 33 s after load (past the grace) is still aborted:
+# "LOADBUDGET early=done late=aborted" (642: early=aborted).
+# Chromium has no deadline: "early=done late=done".
+# Live (simulator, budgets scaled 16x down to emulate the Vita: 500 ms
+# and 1875 ms): github.com loads with no DEADLINE (the 500 ms build
+# alone aborts one init callback).
+#
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -235,6 +235,8 @@
+ 	 * JS_NewContextRaw on: the polyfill observes during the realm's
+ 	 * build, before heap->ctx and its generation are assigned. */
+ 	int mo_watch;
++	/* unit 643: when the window's load event was fired (0: not yet) */
++	double t_loaded;
+ 	struct qjs_realm_owner *next;
+ };
+ 
+@@ -502,6 +504,24 @@
+ #define MACSURF_JS_TIMEOUT_MS 8000
+ #endif
+ #define QJS_SCRIPT_TIMEOUT_MS MACSURF_JS_TIMEOUT_MS
++/* VitaBrowser unit 643: while its page is still loading, a JS entry gets
++ * this budget instead. Run 46: github.com's landing-pages init (one timer
++ * callback, 0.8 s on the simulator's host) passed the 8 s deadline on the
++ * Vita's CPU mid-load and was aborted; the page finished loading with its
++ * scripts half-initialised and every control dead (the clicks reached
++ * the page; nothing was listening). A page's own init runs while it
++ * loads, or just after. Later (a tap, a timer on a settled page) the
++ * 8 s budget stands: the Vita has no way to stop a running script by
++ * hand, and a runaway there freezes the page the user is reading. */
++#ifndef MACSURF_JS_LOAD_TIMEOUT_MS
++#define MACSURF_JS_LOAD_TIMEOUT_MS 30000
++#endif
++#ifndef MACSURF_JS_LOAD_GRACE_MS
++#define MACSURF_JS_LOAD_GRACE_MS 30000
++#endif
++#ifndef MACSURF_JS_LOAD_CAP_MS
++#define MACSURF_JS_LOAD_CAP_MS 300000
++#endif
+ 
+ /* fixes1285 (#167) - OFF by default.  __d, requireLazy, and
+  * __onBeforeModuleFactory are Facebook implementation details, not browser
+@@ -636,6 +656,36 @@
+ 	return (double)QJS_SCRIPT_TIMEOUT_MS;
+ }
+ 
++/* Unit 643: the budget of a JS entry into ctx's realm -- the load
++ * budget from the navigation's start until MACSURF_JS_LOAD_GRACE_MS
++ * after the window's load event (a page's init often waits for load, or
++ * for a timer after it: on the simulator github.com's ran after load, on
++ * the Vita before it), at most MACSURF_JS_LOAD_CAP_MS from the start for
++ * a page that never finishes loading; base otherwise. */
++static double qjs_budget_ms(JSContext *ctx, double base)
++{
++	struct qjs_realm_owner *o;
++	double now;
++
++	if (base <= 0.0 || (double)MACSURF_JS_LOAD_TIMEOUT_MS <= base ||
++	    ctx == NULL)
++		return base;
++	o = qjs_owner_for_ctx(ctx);
++	if (o == NULL)
++		return base;
++	now = macsurf_qjs_get_now();
++	if (o->t_loaded != 0.0 ?
++	    now - o->t_loaded < (double)MACSURF_JS_LOAD_GRACE_MS :
++	    now - o->t_origin < (double)MACSURF_JS_LOAD_CAP_MS)
++		return (double)MACSURF_JS_LOAD_TIMEOUT_MS;
++	return base;
++}
++
++double macsurf_qjs_budget_ms_for_ctx(JSContext *ctx)
++{
++	return qjs_budget_ms(ctx, (double)QJS_SCRIPT_TIMEOUT_MS);
++}
++
+ /* fixes1071 - WHERE does a slow script actually spend its time?
+  *
+  * The fixes1070 hardware log found ONE 72KB script (hackaday's navigation.js
+@@ -1024,7 +1074,8 @@
+ 	 * js_fire_dom_ready dispatch jQuery-ready + XF init through here), so
+ 	 * it needs the runaway deadline too.  Internal setup evals are tiny and
+ 	 * never notice it. */
+-	double prevdl = qjs_deadline_push((double)QJS_SCRIPT_TIMEOUT_MS);
++	double prevdl = qjs_deadline_push(
++			qjs_budget_ms(qctx, (double)QJS_SCRIPT_TIMEOUT_MS));
+ 	JSValue val;
+ 
+ 	/* #265 - every event dispatch (js_fire_event / js_fire_dom_ready /
+@@ -2641,7 +2692,8 @@
+ 			g_timer_fires++;
+ 			g_timer_t0 = macos9_micros();
+ 		}
+-		prevdl = qjs_deadline_push((double)QJS_TIMER_TIMEOUT_MS);
++		prevdl = qjs_deadline_push(
++				qjs_budget_ms(qctx, (double)QJS_TIMER_TIMEOUT_MS));
+ 		mydl = g_qjs_script_deadline;
+ 		/* fixes876 - HTML spec calls timer callbacks with `this` = the window.
+ 		 * JS_UNDEFINED left strict-mode callbacks with `this === undefined`. */
+@@ -25066,7 +25118,8 @@
+ 		 * other name is a URL, i.e. an external script. */
+ 		unsigned char ctype = (name != NULL && name[0] == '?')
+ 				? SCRIPT_CENSUS_INLINE : SCRIPT_CENSUS_EXTERNAL;
+-		double prevdl = qjs_deadline_push((double)QJS_SCRIPT_TIMEOUT_MS);
++		double prevdl = qjs_deadline_push(qjs_budget_ms(thread->ctx,
++				(double)QJS_SCRIPT_TIMEOUT_MS));
+ 		double t_js = macos9_micros();
+ 		double t_mid;
+ 		long c_us;
+@@ -25612,6 +25665,11 @@
+ 			return 0;
+ 		}
+ 	}
++	{	/* unit 643: the load budget's grace counts from here */
++		struct qjs_realm_owner *o = qjs_owner_for_ctx(thread->ctx);
++		if (o != NULL && o->t_loaded == 0.0)
++			o->t_loaded = macsurf_qjs_get_now();
++	}
+ 	qjs_page_dispatch_eval(thread, s_window_load_src,
+ 		MACSURF_JS_TASK_INTERNAL_NOTIFICATION);
+ 	macsurf_debug_log_writef("LIFE window load fired ctx=%p doc=%p",
+@@ -26022,7 +26080,9 @@
+ 				 * unbounded and froze the browser (claude's sign-in
+ 				 * walk, before first layout); now it throws
+ 				 * InternalError and the queue goes on */
+-				jprev = qjs_deadline_push((double)QJS_TIMER_TIMEOUT_MS);
++				jprev = qjs_deadline_push(qjs_budget_ms(
++						h->ctx,
++						(double)QJS_TIMER_TIMEOUT_MS));
+ 				r = JS_ExecutePendingJob(h->rt, &jctx);
+ 				qjs_deadline_pop(jprev);
+ 				qjs_task_pop();
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.h
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.h
+@@ -47,6 +47,9 @@
+ double macsurf_qjs_deadline_push_ms(double budget_ms);
+ void   macsurf_qjs_deadline_pop(double prev);
+ double macsurf_qjs_default_timeout_ms(void);
++/* Unit 643: the budget for an entry into ctx's realm (longer while its
++ * page loads). */
++double macsurf_qjs_budget_ms_for_ctx(JSContext *ctx);
+ 
+ /* VitaBrowser patch 254: `ms` that were not the script's (spent inside
+  * WebAssembly) -- the runaway deadline's clock stands still for them. */
+--- a/content/handlers/javascript/quickjs/macos9_js_fetch.c
++++ b/content/handlers/javascript/quickjs/macos9_js_fetch.c
+@@ -385,7 +385,7 @@
+ 	fn = JS_GetPropertyStr(ctx, s->xhr_obj, "__onNativeComplete");
+ 	if (JS_IsFunction(ctx, fn)) {
+ 		prevdl = macsurf_qjs_deadline_push_ms(
+-				macsurf_qjs_default_timeout_ms());
++				macsurf_qjs_budget_ms_for_ctx(ctx));
+ 		ret = JS_Call(ctx, fn, s->xhr_obj, 0, NULL);
+ 		macsurf_qjs_deadline_pop(prevdl);
+ 		if (JS_IsException(ret)) {
+@@ -455,7 +455,7 @@
+ 	if (JS_IsFunction(ctx, fn)) {
+ 		JSValue arg = JS_NewFloat64(ctx, (double) s->received);
+ 		prevdl = macsurf_qjs_deadline_push_ms(
+-				macsurf_qjs_default_timeout_ms());
++				macsurf_qjs_budget_ms_for_ctx(ctx));
+ 		ret = JS_Call(ctx, fn, s->xhr_obj, 1, &arg);
+ 		macsurf_qjs_deadline_pop(prevdl);
+ 		if (JS_IsException(ret)) {
