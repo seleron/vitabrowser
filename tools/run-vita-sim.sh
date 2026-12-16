@@ -255,6 +255,10 @@ bg_forms() {
 	# budget), one 33 s after load is still stopped at 8 s
 	# (JS-load-budget.html; about 55 s, in this background run)
 	printf 'nav %s/JS-load-budget.html\nsettle 60000\n' "$FB" >> "$FS/script.txt"
+	# Unit 646: location.hash = "searching" stays in the document, reads
+	# back at once, scrolls to its element and fires hashchange
+	# (JS-location-hash.html; YouTube's search button)
+	printf 'nav %s/JS-location-hash.html\nsettle 3000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -4766,6 +4770,10 @@ fphj=$(printf '%s\n' "$fph" | sed -n 's/.* = js \([0-9]*\),.*/\1/p')
 fphp=$(printf '%s\n' "$fph" | sed -n 's/.*, parse \([0-9]*\),.*/\1/p')
 echo "  phases of JS-load-budget's load: js ${fphj:-?} ms (11000 or more), parse ${fphp:-?} ms (under 1000)"
 [ "${fphj:-0}" -ge 11000 ] && [ "${fphp:-99999}" -lt 1000 ] || fbad="$fbad phases"
+# Unit 646: a fragment set from script (Chromium's answer)
+flh=$(sed -n 's/.*gw title: \(LOCHASH .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  location.hash set from script: ${flh:-no result} (Chromium: LOCHASH set,read:#searching,hc:#searching,scrolled alive=yes)"
+[ "$flh" = "LOCHASH set,read:#searching,hc:#searching,scrolled alive=yes" ] || fbad="$fbad location-hash"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the
