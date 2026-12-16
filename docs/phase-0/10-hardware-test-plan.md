@@ -31401,3 +31401,51 @@ All other pages are unchanged.
 **Device build:** run 47 is staged at 649, so 650 is not in it.
 
 **Unit 650 done** (5f00e95)
+
+## Unit 652 (2026-12-16, d45c68b): speed — the GitHub gap attribution, measured (sim)
+
+**Why.** Doc 27 P1 item 5: run 46's GitHub load took 128.4 s to Done with
+48.1 s + 31.3 s of silent gaps, 9,169 LIFE rebuilds, and a 420 s qjs
+DEADLINE abort of the landing bundle. Doc 28 spec'd 652 as the
+measurement + attribution run (the unit-644 phase timers already ship);
+the largest exclusive bucket decides 653.
+
+**Run.** `u652-measure` scaffold, 137.7 s sim run, clean exit. The 13:51Z
+binary carries the in-flight U651I redraw debug only (no phase-bracket
+impact). Full result in doc 28 section 6.
+
+**The lines.**
+
+- `phases load: 10461 ms = js 434, rebuild 114 (337 runs), layout 27,
+  css 1334, build 9, parse 42, paint 8, sched 1545, idle 6940, other 2 ms`
+  (Done at 10.460 s, heap 131,457 KiB)
+- `phases 30 s after load: 30008 ms = js 366, rebuild 129 (279 runs),
+  layout 170, css 1334, build 0, parse 0, paint 136, sched 58,
+  idle 27805, other 6 ms`
+- `phases until quit: 97178 ms = ... idle 96737 ...` (99.5% idle)
+
+**Findings.**
+
+- `idle` dominates every window: 66.3% of load, 92.7% of the 30 s window,
+  99.5% until quit. Post-Done churn is minimal (279 rebuild runs in 30 s;
+  3 in the next 97 s).
+- `qjs: DEADLINE hit`: 0 — run 46's 420 s landing-bundle abort no longer
+  happens on this tree.
+- `WORK reconvert`: 0.
+- LIFE rebuild 1353 (96 before load, 1257 after): top why-strings are
+  generated-content blocks (291), block subtree full layout (283; first
+  run 322 ms), style-attribute in-place restyle (176), class changes
+  (173). The phase lines count 619 runs; the difference is declined /
+  no-op LIFE events.
+- Largest non-idle load buckets: sched 1545 ms (14.8%), css 1334 ms
+  (12.7%). The css figure repeats identically in both windows — a full
+  recascade per sheet change is the working hypothesis (doc 28, for 653).
+
+**Decision (doc 28 table, row 4).** idle large = not a bug — the page
+genuinely waits; doc 27 R4's "CPU not network" must be re-tested on the
+device before any fix. 653 = the run-48 device verdict (doc 27 section 6:
+GitHub + m.youtube.com); device is user-paced, and the finalizer
+re-stages the run at HEAD. The rebuild-churn fix (P1 item 6) is not first
+from this evidence (114 ms / 129 ms).
+
+**Unit 652 done** (d45c68b)
