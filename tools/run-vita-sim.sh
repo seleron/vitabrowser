@@ -4758,6 +4758,13 @@ echo "  typing into a field its input handler rebuilds: ${ftr:-no result} (Chrom
 flb=$(sed -n 's/.*gw title: \(LOADBUDGET early=.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  JS budget while loading / settled: ${flb:-no result} (want LOADBUDGET early=done late=aborted)"
 [ "$flb" = "LOADBUDGET early=done late=aborted" ] || fbad="$fbad load-budget"
+# Unit 644: the phase line of JS-load-budget's load charges its 12 s
+# parse-time burn to js, not to the parser running the script
+fph=$(grep 'phases load: .*JS-load-budget.html' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+fphj=$(printf '%s\n' "$fph" | sed -n 's/.* = js \([0-9]*\),.*/\1/p')
+fphp=$(printf '%s\n' "$fph" | sed -n 's/.*, parse \([0-9]*\),.*/\1/p')
+echo "  phases of JS-load-budget's load: js ${fphj:-?} ms (11000 or more), parse ${fphp:-?} ms (under 1000)"
+[ "${fphj:-0}" -ge 11000 ] && [ "${fphp:-99999}" -lt 1000 ] || fbad="$fbad phases"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the

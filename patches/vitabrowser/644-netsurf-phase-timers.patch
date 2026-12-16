@@ -1,0 +1,558 @@
+# netsurf: where a page's time goes, by phase (unit 644)
+# Generated 2026-12-16
+# Base: seleron/vitabrowser (patch stack through 643)
+#
+# Run 46 / doc 27 P1.5: github.com spent 48.1 s and 31.3 s with no
+# fetch in flight, and nothing in the log said on what. MacSurf's PERFACC
+# phase totals (macsurf_profile_emit_phases) are weak no-ops on the Vita;
+# only the JS total was kept, and it was never printed.
+#
+# - html/vb_phase.h: phases other, idle, sched, parse, build, css,
+#   layout, rebuild, js, paint, and vb_phase_enter / vb_phase_leave. The
+#   no-ops are in macsurf_frontend_stubs.c; the Vita keeps the books
+#   (js_platform.c). The innermost open phase owns the clock, so a script
+#   run by the parser is js, the relayout a script forces is rebuild /
+#   build / css / layout, and the phases of a span add up to its wall
+#   time.
+# - Brackets: html_process_data (parse), convert_xml_to_box's slices
+#   (build), nscss_get_style (css), html_reformat (layout), the reconvert
+#   driver's flush_now and scheduled callback (rebuild), the outermost
+#   JS deadline push/pop, i.e. every JS entry (js; the timer path's
+#   direct deadline restore now pops), and in the Vita loop
+#   vita_schedule_run + the JS pump (sched), draw_frame (paint), and the
+#   idle sleeps (idle).
+# - The Vita logs one line per span (vita_phase_report): when a load
+#   starts ("before load": the previous page after its load), when it
+#   ends ("load"), every 30 s of a long load ("load so far", cumulative),
+#   30 s after it ended ("30 s after load": a page's init often runs
+#   then), and at quit. For example (simulator, github.com):
+#     phases load: 4617 ms = js 459, rebuild 115 (340 runs), layout 29,
+#       css 1538, build 8, parse 43, paint 18, sched 1548, idle 854,
+#       other 1 ms; 508 js entries; https://github.com/
+#   Style selection is github's largest CPU phase on the host, during
+#   the load and after it: its scripts' getComputedStyle reads are
+#   charged to css, not js.
+#
+# Gate: bg_forms reads the "phases load" line of JS-load-budget.html
+# (unit 643's page; a 12 s burn in a script the parser runs): js 11000 ms
+# or more, parse under 1000 ms.
+#
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -38,6 +38,7 @@
+ #include "dom/html/html_text_area_element.h"
+ #include "dom/html/html_option_element.h"
+ #include "dom/html/html_opt_group_element.h"
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ 
+ static css_error node_name(void *pw, void *node, css_qname *qname);
+ static css_error node_classes(void *pw, void *node,
+@@ -294,11 +295,30 @@
+ 	return visited_memo_hits;
+ }
+ 
++static css_select_results *nscss_get_style_inner(nscss_select_ctx *ctx,
++		dom_node *n, const css_media *media,
++		const css_unit_ctx *unit_len_ctx,
++		const css_stylesheet *inline_style);
++
++/* unit 644: style selection's time */
+ css_select_results *nscss_get_style(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media,
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const css_stylesheet *inline_style)
+ {
++	css_select_results *r;
++
++	vb_phase_enter(VB_PH_CSS);
++	r = nscss_get_style_inner(ctx, n, media, unit_len_ctx, inline_style);
++	vb_phase_leave(VB_PH_CSS);
++	return r;
++}
++
++static css_select_results *nscss_get_style_inner(nscss_select_ctx *ctx,
++		dom_node *n, const css_media *media,
++		const css_unit_ctx *unit_len_ctx,
++		const css_stylesheet *inline_style)
++{
+ 	css_computed_style *composed;
+ 	css_select_results *styles;
+ 	int pseudo_element;
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -112,6 +112,7 @@
+ 
+ #include "macsurf_debug.h"
+ #include "macos9_deathrow.h"
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ 
+ /* fixes553 - extend the fixes552 writer-side free guard from the single walked
+  * content to its ENTIRE tree.  The box walk dereferences not just the
+@@ -3182,7 +3183,9 @@
+ 	g_walk_content = c;
+ 	g_walk_gen = macos9_content_token(c);
+ 
++	vb_phase_enter(VB_PH_BUILD);	/* unit 644 */
+ 	convert_xml_to_box_inner(ctx);   /* may free ctx and/or reschedule */
++	vb_phase_leave(VB_PH_BUILD);
+ 
+ 	g_walk_content = NULL;
+ 	g_walk_gen = 0;
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -219,6 +219,7 @@
+ #include "html/imagemap.h"
+ #include "html/layout.h"
+ #include "html/textselection.h"
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ 
+ #define CHUNK 4096
+ 
+@@ -2518,8 +2519,25 @@
+ }
+ 
+ static bool
++html_process_data_inner(struct content *c, const char *data,
++		unsigned int size);
++
++/* unit 644: the parser's time (scripts it runs are charged as JS) */
++static bool
+ html_process_data(struct content *c, const char *data, unsigned int size)
+ {
++	bool r;
++
++	vb_phase_enter(VB_PH_PARSE);
++	r = html_process_data_inner(c, data, size);
++	vb_phase_leave(VB_PH_PARSE);
++	return r;
++}
++
++static bool
++html_process_data_inner(struct content *c, const char *data,
++		unsigned int size)
++{
+ 	html_content *html = (html_content *) c;
+ 	dom_hubbub_error dom_ret;
+ 	nserror err = NSERROR_OK; /* assume its all going to be ok */
+@@ -5376,8 +5394,18 @@
+ 	return html_reconvert_has_droppable_inflight((html_content *) c);
+ }
+ 
++static void html_reformat_inner(struct content *c, int width, int height);
++
++/* unit 644: layout's time */
+ static void html_reformat(struct content *c, int width, int height)
+ {
++	vb_phase_enter(VB_PH_LAYOUT);
++	html_reformat_inner(c, width, height);
++	vb_phase_leave(VB_PH_LAYOUT);
++}
++
++static void html_reformat_inner(struct content *c, int width, int height)
++{
+ 	html_content *htmlc = (html_content *) c;
+ 	struct box *layout;
+ 	uint64_t ms_before;
+--- a/content/handlers/html/macsurf_frontend_stubs.c
++++ b/content/handlers/html/macsurf_frontend_stubs.c
+@@ -55,6 +55,7 @@
+ #include "utils/errors.h"
+ #include "utils/log.h"
+ #include "html/private.h"
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ #include "utils/corestrings.h"
+ #include "utils/nsoption.h"
+ 
+@@ -326,6 +327,18 @@
+ {
+ }
+ 
++/* VitaBrowser unit 644: phase accounting (html/vb_phase.h), kept by a
++ * frontend that defines these */
++__attribute__((weak)) void vb_phase_enter(enum vb_phase ph)
++{
++	(void) ph;
++}
++
++__attribute__((weak)) void vb_phase_leave(enum vb_phase ph)
++{
++	(void) ph;
++}
++
+ __attribute__((weak)) void macsurf_diag_nav_done(unsigned long nav_id)
+ {
+ 	(void) nav_id;
+--- /dev/null
++++ b/content/handlers/html/vb_phase.h
+@@ -0,0 +1,32 @@
++/*
++ * VitaBrowser unit 644: where a page's time goes, by phase.
++ *
++ * The core brackets its stages with vb_phase_enter / vb_phase_leave; a
++ * frontend that keeps the books defines them (frontends/vita/
++ * js_platform.c), others get the no-ops in macsurf_frontend_stubs.c.
++ * Phases nest -- a script runs inside the parser, a relayout inside a
++ * script -- and each is charged only its own time (the innermost phase
++ * owns the clock), so the phases of a load add up to its wall time.
++ */
++
++#ifndef NETSURF_HTML_VB_PHASE_H
++#define NETSURF_HTML_VB_PHASE_H
++
++enum vb_phase {
++	VB_PH_OTHER = 0,	/**< the main loop itself, input, unbracketed */
++	VB_PH_IDLE,		/**< the main loop sleeping */
++	VB_PH_SCHED,		/**< scheduled callbacks (fetch polls, ...) */
++	VB_PH_PARSE,		/**< the HTML parser building the DOM */
++	VB_PH_BUILD,		/**< box tree construction (dom_to_box) */
++	VB_PH_CSS,		/**< style selection, element by element */
++	VB_PH_LAYOUT,		/**< layout (html_reformat) */
++	VB_PH_REBUILD,		/**< script-driven relayout: the driver */
++	VB_PH_JS,		/**< JavaScript (every deadline-bounded entry) */
++	VB_PH_PAINT,		/**< drawing a frame */
++	VB_PH_COUNT
++};
++
++void vb_phase_enter(enum vb_phase ph);
++void vb_phase_leave(enum vb_phase ph);
++
++#endif
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -34,6 +34,7 @@
+ #include "content/content_protected.h"	/* content_get_url                */
+ #include "utils/nsurl.h"		/* nsurl_get_component, NSURL_HOST */
+ #include "content/handlers/html/css.h"	/* patch 321 B1: the reach census */
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ 
+ /* core re-convert trigger: 0 = NSERROR_OK (queued), non-zero = busy/skip. */
+ extern int html_reconvert_content(struct content *c);
+@@ -1859,9 +1860,24 @@
+ 			NULL);
+ }
+ 
++static int macos9_reconvert_flush_now_inner(void *cv);
++
++/* unit 644: script-driven relayout's time (the driver; the box build,
++ * style and layout it runs are charged to those) */
+ int
+ macos9_reconvert_flush_now(void *cv)
+ {
++	int r;
++
++	vb_phase_enter(VB_PH_REBUILD);
++	r = macos9_reconvert_flush_now_inner(cv);
++	vb_phase_leave(VB_PH_REBUILD);
++	return r;
++}
++
++static int
++macos9_reconvert_flush_now_inner(void *cv)
++{
+ 	static int in_flush = 0;
+ 	extern int macsurf_reconvert_in_progress;
+ 	extern struct gui_window *macos9_paint_gw;
+@@ -2024,9 +2040,19 @@
+ }
+ 
+ 
++static void macos9_reconvert_cb_inner(void *p);
++
+ static void
+ macos9_reconvert_cb(void *p)
+ {
++	vb_phase_enter(VB_PH_REBUILD);	/* unit 644 */
++	macos9_reconvert_cb_inner(p);
++	vb_phase_leave(VB_PH_REBUILD);
++}
++
++static void
++macos9_reconvert_cb_inner(void *p)
++{
+ 	struct content *c;
+ 	unsigned long now;
+ 	int rc;
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -52,6 +52,7 @@
+ #include "content/handlers/html/box_inspect.h"
+ #include "content/handlers/html/box_construct.h"
+ #include "content/handlers/html/css.h"	/* unit 590: html_css_sheets_settled */
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ /* cross-realm frame bridge (window.parent / iframe.contentWindow /
+  * postMessage): struct browser_window's jsheap/name/parent fields for
+  * resolving an iframe realm's parent and child windows from the box tree.
+@@ -623,6 +624,11 @@
+  * site appeared to wander between builds.  Fix: push a deadline around EVERY
+  * JS entry point.  push never EXTENDS an outer deadline (nest-safe); pop
+  * restores the caller's value. */
++/* VitaBrowser unit 644: every JS entry pushes a deadline, so the
++ * outermost push / pop is where JavaScript starts and stops running:
++ * the JS phase (html/vb_phase.h). */
++static int g_js_phase_on = 0;
++
+ static double qjs_deadline_push(double budget_ms)
+ {
+ 	double prev = g_qjs_script_deadline;
+@@ -634,10 +640,18 @@
+ 	want = qjs_script_now() + budget_ms;
+ 	if (prev == 0.0 || want < prev)
+ 		g_qjs_script_deadline = want;
++	if (prev == 0.0 && !g_js_phase_on) {
++		g_js_phase_on = 1;
++		vb_phase_enter(VB_PH_JS);
++	}
+ 	return prev;
+ }
+ static void qjs_deadline_pop(double prev)
+ {
++	if (prev == 0.0 && g_js_phase_on) {
++		g_js_phase_on = 0;
++		vb_phase_leave(VB_PH_JS);
++	}
+ 	g_qjs_script_deadline = prev;
+ }
+ 
+@@ -2729,7 +2743,7 @@
+ 		}
+ 		JS_FreeValue(qctx, ret);
+ 		qjs_task_pop();
+-		g_qjs_script_deadline = prevdl;
++		qjs_deadline_pop(prevdl);	/* unit 644: the JS phase too */
+ 		JS_FreeValue(qctx, fn);
+ 		for (a = 0; a < call_nargs; a++)
+ 			JS_FreeValue(qctx, call_args[a]);
+--- a/frontends/vita/js_platform.c
++++ b/frontends/vita/js_platform.c
+@@ -63,6 +63,7 @@
+ #include "vita/window.h"
+ #include "vita/js_platform.h"
+ #include "vita/text.h"
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ 
+ /* Time spent in JavaScript, us, as the bridge reports it. */
+ long vita_js_time_us;
+@@ -153,6 +154,104 @@
+ }
+ 
+ /* ------------------------------------------------------------------ */
++/* Phase accounting (unit 644, html/vb_phase.h)                         */
++/* ------------------------------------------------------------------ */
++
++/* The innermost open phase owns the clock: on every enter and leave the
++ * time since the last switch goes to the phase that was running, so
++ * nested phases are charged only their own time and all of them add up
++ * to the wall time. Deeper than the stack's slots, the deepest phase
++ * kept goes on being charged. */
++#define VB_PH_STACK 64
++static double ph_acc[VB_PH_COUNT];	/* us */
++static unsigned long ph_entries[VB_PH_COUNT];
++static unsigned char ph_stack[VB_PH_STACK];
++static int ph_depth;
++static double ph_last;			/* us, the last switch */
++static double ph_since;			/* us, the last report's reset */
++static unsigned int ph_mismatch;
++
++extern double macos9_micros(void);
++
++static void ph_charge(double now)
++{
++	int top = ph_depth < VB_PH_STACK ? ph_depth : VB_PH_STACK;
++	int cur = top > 0 ? ph_stack[top - 1] : VB_PH_OTHER;
++
++	if (ph_last != 0.0 && now > ph_last)
++		ph_acc[cur] += now - ph_last;
++	ph_last = now;
++	if (ph_since == 0.0)
++		ph_since = now;
++}
++
++void vb_phase_enter(enum vb_phase ph)
++{
++	ph_charge(macos9_micros());
++	if (ph_depth < VB_PH_STACK)
++		ph_stack[ph_depth] = (unsigned char) ph;
++	ph_depth++;
++	ph_entries[ph]++;
++}
++
++void vb_phase_leave(enum vb_phase ph)
++{
++	int top = ph_depth < VB_PH_STACK ? ph_depth : VB_PH_STACK;
++
++	ph_charge(macos9_micros());
++	if (ph_depth == 0)
++		return;
++	if (top > 0 && ph_depth <= VB_PH_STACK && ph_stack[top - 1] != ph)
++		ph_mismatch++;
++	ph_depth--;
++}
++
++/* exported interface documented in vita/js_platform.h */
++void vita_phase_report(const char *label, const char *url, bool reset)
++{
++	static const char *const name[VB_PH_COUNT] = {
++		"other", "idle", "sched", "parse", "build", "css", "layout",
++		"rebuild", "js", "paint"
++	};
++	static const int order[VB_PH_COUNT] = {
++		VB_PH_JS, VB_PH_REBUILD, VB_PH_LAYOUT, VB_PH_CSS, VB_PH_BUILD,
++		VB_PH_PARSE, VB_PH_PAINT, VB_PH_SCHED, VB_PH_IDLE, VB_PH_OTHER
++	};
++	char buf[400];
++	size_t n = 0;
++	double now = macos9_micros();
++	unsigned long total;
++	int i;
++
++	ph_charge(now);
++	total = (unsigned long) ((now - ph_since) / 1000.0);
++	for (i = 0; i < VB_PH_COUNT && n < sizeof(buf); i++) {
++		int ph = order[i];
++		int w = snprintf(buf + n, sizeof(buf) - n, "%s%s %lu",
++				i ? ", " : "", name[ph],
++				(unsigned long) (ph_acc[ph] / 1000.0));
++		if (w < 0)
++			break;
++		n += (size_t) w;
++		if (ph == VB_PH_REBUILD && n < sizeof(buf)) {
++			w = snprintf(buf + n, sizeof(buf) - n, " (%lu runs)",
++					ph_entries[ph]);
++			if (w > 0)
++				n += (size_t) w;
++		}
++	}
++	vita_diag_log("phases %s: %lu ms = %s ms; %lu js entries%s; %s",
++			label, total, buf, ph_entries[VB_PH_JS],
++			ph_mismatch ? ", MISMATCHED leaves" : "",
++			url != NULL ? url : "-");
++	if (reset) {
++		memset(ph_acc, 0, sizeof(ph_acc));
++		memset(ph_entries, 0, sizeof(ph_entries));
++		ph_since = now;
++	}
++}
++
++/* ------------------------------------------------------------------ */
+ /* Window services (quickjs/macos9.h, MACSURF_WINDOW_SERVICES)          */
+ /* ------------------------------------------------------------------ */
+ 
+--- a/frontends/vita/js_platform.h
++++ b/frontends/vita/js_platform.h
+@@ -35,6 +35,11 @@
+ /** Time spent in JavaScript so far, us, as the bridge reports it. */
+ extern long vita_js_time_us;
+ 
++/** Unit 644: log where the time went since the last reset, by phase
++ * (html/vb_phase.h): "phases <label>: <total> ms = js .., ... ms"; reset
++ * starts the next span. */
++void vita_phase_report(const char *label, const char *url, bool reset);
++
+ /** crypto.getRandomValues() requests the kernel could not fill. */
+ extern unsigned long vita_js_random_failures;
+ 
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -69,6 +69,7 @@
+ #include "vita/net.h"
+ #include "vita/netlog.h"
+ #include "vita/js_platform.h"
++#include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ #include "content/handlers/javascript/quickjs/macos9.h"	/* patch 254 */
+ #include "vita/download.h"
+ #include "vita/resolve.h"
+@@ -1348,6 +1349,35 @@
+ 	}
+ }
+ 
++/* Unit 644: where the time went, by phase (html/vb_phase.h), at each edge
++ * of a load, every 30 s of a long one, and 30 s after it ended (a page's
++ * init often runs once it has loaded). Run 46: github.com spent 48 s and
++ * 31 s with no fetch in flight, and nothing in the log said on what. The
++ * next load's start closes the span of the page before it. */
++static void phase_watch(struct gui_window *gw)
++{
++	static bool loading, after_done;
++	static unsigned int last_ms;
++	struct browser_window *bw = vita_window_browser(gw);
++	nsurl *u = bw != NULL ? browser_window_access_url(bw) : NULL;
++	const char *url = u != NULL ? nsurl_access(u) : NULL;
++	bool l = vita_window_loading(gw);
++	unsigned int now = vita_diag_ms();
++
++	if (l != loading) {
++		vita_phase_report(l ? "before load" : "load", url, true);
++		loading = l;
++		after_done = false;
++		last_ms = now;
++	} else if (l && now - last_ms >= 30000) {
++		vita_phase_report("load so far", url, false);
++		last_ms = now;
++	} else if (!l && !after_done && now - last_ms >= 30000) {
++		vita_phase_report("30 s after load", url, true);
++		after_done = true;
++	}
++}
++
+ static void vita_run(struct browser_window *bw0)
+ {
+ 	unsigned int last_flush = 0, cookies_saved = 0;
+@@ -1364,7 +1394,9 @@
+ 		bool dump_now = false;
+ 		int step;
+ 
++		vb_phase_enter(VB_PH_SCHED);	/* unit 644 */
+ 		vita_schedule_run();
++		vb_phase_leave(VB_PH_SCHED);
+ 		/* A scheduled run may just have closed the window on top (a
+ 		 * popup's close_run frees its gui_window and browser_window), so
+ 		 * the gw and bw read at the loop top are now dangling non-NULL
+@@ -1376,7 +1408,9 @@
+ 		/* JavaScript's event loop, as MacSurf's main loop runs it once a
+ 		 * pass (fixes321): due setTimeout / setInterval callbacks, the
+ 		 * promise job queue, queued events. Cheap when nothing is due. */
++		vb_phase_enter(VB_PH_SCHED);	/* unit 644 */
+ 		macsurf_qjs_pump_all();
++		vb_phase_leave(VB_PH_SCHED);
+ 		/* Name lookups finished off the main thread (vita/resolve.c):
+ 		 * log them here, where logging is safe. */
+ 		vita_resolve_poll();
+@@ -1385,10 +1419,13 @@
+ 			vita_diag_engine_flush();
+ 		}
+ 		if (gw == NULL) {
++			vb_phase_enter(VB_PH_IDLE);	/* unit 644 */
+ 			sceKernelDelayThread(vita_idle_us());
++			vb_phase_leave(VB_PH_IDLE);
+ 			continue;
+ 		}
+ 		watch_load(gw);
++		phase_watch(gw);	/* unit 644 */
+ 
+ 		/* Load timing comes from the throbber events. */
+ 		if (vita_window_loading(gw)) {
+@@ -1478,8 +1515,10 @@
+ 				!vita_overlay_dirty &&
+ 				vita_window_dirty_anim_only(gw);
+ #endif
++			vb_phase_enter(VB_PH_PAINT);	/* unit 644 */
+ 			draw_frame(gw, kind == FRAME_DUMP || dump_now,
+ 				   snap_name);
++			vb_phase_leave(VB_PH_PAINT);
+ #ifdef VITA_HOST_SIM
+ 			vitasim_frame_anim = false;
+ #endif
+@@ -1489,10 +1528,13 @@
+ 			/* Nothing to paint: yield for about a frame -- or until
+ 			 * a JavaScript timer is due (patch 281: a 4 ms timer
+ 			 * waited 16, and HTML clamps chained ones to 4). */
++			vb_phase_enter(VB_PH_IDLE);	/* unit 644 */
+ 			sceKernelDelayThread(vita_idle_us());
++			vb_phase_leave(VB_PH_IDLE);
+ 		}
+ 	}
+ 	vita_diag_log("quit requested");
++	vita_phase_report("until quit", NULL, true);	/* unit 644 */
+ 	urldb_save_cookies(VITA_COOKIE_FILE);
+ 	urldb_save(VITA_URLDB_FILE);
+ 	vita_diag_engine_flush();
