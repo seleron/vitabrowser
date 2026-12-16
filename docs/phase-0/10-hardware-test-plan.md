@@ -30851,3 +30851,67 @@ With 646, all four of unit 640's site items are covered:
   (`magic-link-login` 200, the partial inserted), which is the
   acceptance item. Its UI still does not change (custom element
   rendering), which is open.
+
+## Run 47 staged at 646 (2026-12-16)
+
+Units 640-646 (the run-46 P0/P1 queue, doc 27) are in the device
+build. The run-46 set is parked as `*.run46`. The run-45 set moved
+from `*.run45` into `hwtest-2026-11-30-run45/`, where its sums still
+verify.
+
+**Build.**
+
+- `build-patched.sh SKIP_REGEN=1`: 731 applied. Only the known
+  collisions failed (libhubbub/04, libcss/08). The 14 files 640-646
+  touch are byte-identical to the tree gate646 passed on.
+- `build-vita.sh` exit 0, and both VPKs pass `unzip -t`.
+- `_newlib_heap_size_user`: `nsvita.elf` is 0x10000000 (256 MiB) and
+  `nsvita-default.elf` is 0x0c000000 (192 MiB).
+- The new code is in the ELF: the `phases %s` report, the
+  `(x%d)` structural-context line and the `hashSet` location setter.
+  There is no `VITA_SIM_TYPE`.
+
+**Hand-off folder** (`Desktop/VitaBrowser-hwtest/`):
+
+- `VitaBrowser.vpk` 60832a8d…, `VitaBrowser-ext.vpk` b9ff5c6c…,
+  `nsvita.elf` cc19a3e2…. `SHA256SUMS-run47.txt` passes
+  `sha256sum -c`.
+- `pages/`: 726 git-tracked pages (721 + the 5 new gate pages).
+  `diff -r` against `testpages/pages/` is clean.
+- `reference-dumps/`: all 646 gate646 `.plot` files.
+- `netlog.cfg`: 192.168.10.131, still this PC's address.
+  `vita-netlog.py` is identical to `tools/`.
+
+**What to do on the Vita** (one session, the ext VPK, with
+`receive-results.bat` started first):
+
+1. **Autotest.** It checks itself. It now includes JS-sticky-tap,
+   JS-form-owner-tap, JS-type-rebuild, JS-load-budget (about 55 s:
+   wait for its title) and JS-location-hash.
+2. **Google.** On google.com, tap the search box, type a query and
+   press Enter or tap a suggestion. 642: run 46 died here. The run
+   passes if the results page or Google's /sorry page loads with no
+   crash.
+3. **BBC.** On bbc.co.uk, scroll down a screen, then tap the top-left
+   menu. 640: the drawer should open, and a tap on an item should
+   navigate. There should be no "form can not be submitted" (641).
+4. **GitHub.** Load github.com and wait for Done.
+   - 643: the log should have no `DEADLINE hit` during the load, and
+     the top-nav menu should open.
+   - 644: the `phases load` / `phases 30 s after load` lines show
+     where run 46's 48 s and 31 s CPU gaps went. Compare the load time
+     with run 46's 128 s (the css clock reads cost something on the
+     device).
+   - 645: `LIFE rebuild` lines should be a few hundred, not about
+     6900.
+5. **YouTube.** On m.youtube.com, tap the search pill, type, and tap
+   the search icon. 646: the results should load.
+6. **old.reddit.** Tap "email me a one-time link". The fetch should
+   go out. Its UI not changing is a known open item.
+
+Known open items, so not failures:
+
+- Google's field is not drawn while its suggestions show.
+- `clientY` is in document coordinates.
+- A tap on an abspos button without a z-index can be lost to a later
+  block.
