@@ -31623,3 +31623,46 @@ Verification: gate655b exit 0 (21/21 identical, 57/57 interaction,
 element in 3.5 ms** (was 1546 in 373 ms), 1545 elements outside the
 scope. Load css 994, 30s css 1305 (residual = local restyle churn,
 next attribution target). Committed + pushed.
+
+## 2026-12-19 03:24Z (solo, unit 656) — residual 30s css attributed: 9 heavy block-subtree rebuilds, not sheet walks
+
+Re-ran the u652 measurement scaffold at HEAD `cc85a0f` (patch 542,
+binary 02:29Z, `app0:` bundle copied in; `u656-measure/run2`,
+exit 0, clean). Phase lines:
+
+- `phases load: 4407 ms = js 364, rebuild 74 (337 runs), layout 15,
+  css 981, build 8, parse 42, paint 5, sched 1805, idle 1109,
+  other 0 ms` (css 981 vs 1334 pre-542)
+- `phases 30 s after load: 30011 ms = js 376, rebuild 115 (275 runs),
+  layout 141, css 1273, build 0, parse 0, paint 115, sched 80,
+  idle 27903, other 5 ms` (css 1273 vs 1305 in the u655b re-measure —
+  live-site variance, same shape)
+- `phases until quit: ... css 3 ms` (was 318 pre-542 — patch 542
+  holds under a fresh run). `qjs: DEADLINE hit`: 0.
+
+Attribution of the 30s window (LIFE lines between the two phase
+lines; 1177 local LIFE lines, of which 297 carry an `in X us`
+duration summing 1648 ms — the phase counter's 275 runs excludes
+declined/no-op LIFE answers, as in 652):
+
+- **Sheet walks: ~4 ms.** One in-window sheet change (1 element
+  re-cascaded in 3843 µs, scoped to 8 subjects, 1544 outside).
+  Sheet changes are dead as a cost source after 541/542.
+- **Steady churn: ~100 ms.** 257 "block subtree restyled, full
+  layout" runs: median 0.41 ms, 240 of 257 at ≤1 ms.
+- **The residual: 9 runs >10 ms (~1.1 s of the 1209.6 ms
+  block-subtree total).** Top two: 315.0 and 316.1 ms. Every heavy
+  event is preceded by `box_free` bursts + `form_free_control` —
+  JS freeing/recreating form controls, which rebuilds the whole
+  enclosing block subtree. With the layout bucket at only 141 ms,
+  the heavy runs' cost lands in **css** (re-cascade of the subtree),
+  not layout.
+
+Verdict: the 30s css ~1300 is not sheet work and not uniform
+churn — it is ~9 control-churn subtree rebuilds. Next candidate
+unit 657: scope the control-replacement restyle (rebuild only the
+control's box when the enclosing subtree's other children are
+unchanged), fixture first. No sim change this unit (attribution
+only, no gate). Push of `cc85a0f` (and this entry) blocked by the
+cron remote-write guard — local only until the user enables
+`approvals.cron_mode: approve`.
