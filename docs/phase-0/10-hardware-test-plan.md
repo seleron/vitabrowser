@@ -31811,3 +31811,70 @@ Next (unit 660, gated): one reason tag at each of the 12 call
 sites plus patch-373 entry, then a 30 s measurement window on
 live github to attribute the >10 ms runs by entry point. Push
 blocked by the cron remote-write guard (local only).
+
+## 2026-12-19 08:00Z (finalizer) — loop closed at deadline; run 48 re-staged at HEAD `f83a848`
+
+First action was disarm: watchdog `3c85827d538b` and heartbeat
+`90f0bdd3da46` paused via `hermes cron pause` and verified
+`[paused]` before anything else. No new unit was started after
+the disarm.
+
+- **Ground truth:** HEAD `f83a848`, tree clean, no sim/gate
+  processes. `af68f7c..HEAD` = 7 commits: `bd12e26` (unit 654
+  state log), `cc85a0f` (655, patch 542), `db95a74` (656),
+  `4ae93d9` (657, patch 652), `684bdc5` (658), `6bb29cf` (659,
+  patch 659), `f83a848` (660a census). Unpushed: 6
+  (`cc85a0f`..`f83a848`; `origin/master` = `bd12e26`).
+  Push was attempted once and blocked by the cron
+  remote-write guard (`approvals.cron_mode` not set to
+  `approve`) — not retried by another route; the 6 commits
+  remain local only until the user enables it.
+- **Restage-diff:** healthy — `applied: 741 failed: 2`, the
+  two known warts only (libhubbub/04 + libcss/08). The only
+  `Only in applytest` lines are build artifacts
+  (`build/Linux-vita-sim`, generated `res/*` locales,
+  `nsvita-sim`). No in-flight applytest edits vs the
+  committed stack, so nothing to finish, gate, or commit;
+  the tree was already fully committed and gated.
+- **Gates / numbers:** `gate655b`, `gate657d`, `gate659`
+  exit 0. Unit 655: sheet removals 1546/373 ms -> 1 element
+  / 3.5 ms; load css 1334->981 ms. Unit 657: 3 scoped control
+  replacements on its fixture, live github inert. Unit 658:
+  30 s css 1389 vs 1273 ms at `cc85a0f` (live variance),
+  0 scoped fires, 268 heavy runs / 1315.9 ms. Unit 659:
+  0 decline lines, 0 scoped fires — the one-line child-list
+  branch is never taken; 266 heavy runs / 1272.8 ms. No new
+  scorecard this window; latest is `sc651` (2026-12-16):
+  all-tier mean 65.3 (github 83.8, youtube 78.6, google
+  55.4, bbc 54.2, hackernews 54.6).
+- **Run 48 re-stage (required):** new code units 655/657/659
+  (patches 542/652/659, plus `testpages/` fixtures and
+  `tools/run-vita-sim.sh`) landed past the 12-16 re-stage
+  tip `9a5819d`, so this is not docs-only. Fresh
+  `build-vita.sh` at HEAD `f83a848` (08:05Z, exit 0; both
+  VPKs pass `unzip -t`; `nsvita.elf` contains patch-659
+  `control replace declined` and patch-652 `control replaced
+  in place` markers). Reference dumps are the gate659
+  07:06Z set. SHA256 first 12 hex: `VitaBrowser.vpk`
+  `a08b5fbedd50`, `VitaBrowser-ext.vpk` `e08f5d447b97`,
+  `nsvita.elf` `97a4ff98a30d`. Archive:
+  `~/vitabrowser-work/hwtest-2026-12-19-run48/` (VPKs,
+  `nsvita.elf`, `SHA256SUMS`, `reference-dumps/` 684 files,
+  `pages/` 736 files, `sim/`). Both hand-off folders
+  updated (`C:\Users\seleron\Desktop\VitaBrowser-hwtest\`
+  and `C:\Users\seleron\VitaBrowser-hwtest\`): run-47
+  canonical files archived as `*.run47`, `SHA256SUMS-run48.txt`
+  copied, old `reference-dumps/` parked as
+  `reference-dumps.bak-run47-20261219`, new set in
+  `reference-dumps/` and archived as `reference-dumps-run48/`;
+  `sha256sum -c` OK in the archive and both folders. The
+  headline device check for run 48 is unit 653's: GitHub +
+  m.youtube.com per-phase timers on the Vita (idle-dominated
+  in sim: 66.3%/92.7% — doc 27 R4 'CPU not network' must be
+  re-tested on hardware before any fix).
+- **State:** `~/.hermes/scripts/vitabrowser-watch-state.json`
+  closed (`loop-closed`, `loop_stopped: true`, deadline
+  kept). `pending_next` carried over verbatim. Next work is
+  unit 660 (gated: reason tag at the 12 `html_rl_flex_restyle`
+  sites + patch-373 entry, 30 s github measurement) and
+  run-48 device verdict (unit 653, hardware-blocked).
