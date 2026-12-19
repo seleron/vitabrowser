@@ -31775,3 +31775,39 @@ other callers, which free and remake the controls. Next: trace
 >10 ms runs; a wider scoped path has to hook those entry points,
 not the child-list branch. Push blocked by the cron remote-write
 guard (local only).
+
+## 2026-12-19 (solo, unit 660a census) — html_rl_flex_restyle entry-point census (static, no gate)
+
+No code change, no gate (analysis only; a gated instrumentation unit
+needs ~24 min and the 08:00Z deadline was ~16 min away). `html.c`
+has 12 direct `html_rl_flex_restyle(c, ...)` call sites:
+
+- `html_rl_struct_hits_restyle:12198` — structural (child-list)
+  change, leaf restyle declined.
+- `html_rl_struct_parent_rebuild:12274` — structural change,
+  parent built whole.
+- `html_rl_block_restyle:17237` — block in a table cell;
+  `:17281` — list marker with image/background (patch 420);
+  `:17304` — parent holds more than block siblings (patch 460).
+  Reached from class/style changes (`html_reconvert_local_change:19372`)
+  and from the patch-373 generated-content / empty-block path
+  (`:19616`).
+- `html_rl_block_whole:18018` and `html_rl_flex_whole:18041` —
+  whole-block / flex-grid container rebuilds, fed by structural
+  paths (`:12483, 12722, 12811, 12843, 12953, 13275, 13291,
+  13303, 13317`), anonymous boxes (`:16912, 16915`), parent-whole
+  (`:18074, 18076`) and coalesced marks (`:18894, 18903`).
+- `html_reconvert_local_change` — `:19388` class change on a
+  flex/grid container's own box (patch 372); `:19506` change below
+  a flex/grid box (patch 422); `:19673` not one line of plain
+  content (patch 434); `:19713` object in the line (patch 474);
+  `:19767` new content not plain inline (patch 425).
+
+Generated-content churn (the 260 LIFE lines in the 659 window)
+enters via patch 373 at `:19567` -> `html_rl_block_restyle:19616`;
+only the runs that fall through its declines land in
+`html_rl_flex_restyle`, via the three block_restyle sites above.
+Next (unit 660, gated): one reason tag at each of the 12 call
+sites plus patch-373 entry, then a 30 s measurement window on
+live github to attribute the >10 ms runs by entry point. Push
+blocked by the cron remote-write guard (local only).
