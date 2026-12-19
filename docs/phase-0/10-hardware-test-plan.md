@@ -31567,5 +31567,35 @@ so units 650–651 were not in them. The finalizer re-staged run 47 at HEAD.
    focused-mode search check targets its mechanism.
  - **652** (`d45c68b`): measurement unit — no code in the VPK.
 - **Next device run = run 48 per `run48-guide.md`:** autotest (hold
- SELECT, press SQUARE), the unit-651 Google check, then the GitHub /
- m.youtube.com phase-line measurement — those lines decide unit 653.
+SELECT, press SQUARE), the unit-651 Google check, then the GitHub /
+m.youtube.com phase-line measurement — those lines decide unit 653.
+
+## 2026-12-19 01:45Z (solo, unit 654) — Google new-DOM white-out NOT reproduced
+
+Unit 654 (pending_next head after kickoff): the unit-651 complication — a tap
+inside the dark search band (480,185) repaints the whole page blank white,
+`activeElement` falls back to `<html>` (reported on the Tailwind `cds-root`
+DOM, doc height 675). Two sim runs against the LIVE site:
+
+- **u654** (`livescript.sh u654`, `u654-repro/u654.script`): ready 90s + 20s,
+  probe + shot, `tap 480 185`, settle 5s, probe + shot. Live DOM is a
+  **third variant** since 651: docH 939, `cdsRoot=false`, `#i58Mw.os-s`
+  960x544 at (0,0) `vis=hidden` (the focused-mode overlay), hit at
+  (480,185) = that hidden overlay. `AE=BODY` before AND after. Before-shot
+  mid-load (`[loading]`); after-shot fully rendered (Trending searches
+  list present). No white-out.
+- **u654b** (transient check): ready 90s + 30s, shot, `tap 480 185`,
+  **immediate shot**, settle 3s, shot. Both post-tap shots show the
+  rendered homepage (logo, search box, Gaeilge line). No transient
+  white-out either.
+
+Verdict: **not reproducible** against any DOM Google currently serves
+(the `cds-root` variant that produced the report is no longer served;
+the new variant's dark band is not even the tap target — the hidden
+`#i58Mw` overlay covers the point). Moving-target live-site symptom with
+no stable repro DOM → documented, parked (owner tie-break:
+document-and-move-on for a no-value sink until a pinned fixture of the
+`cds-root` DOM exists). Next sim-buildable unit: **655 — CSS recascade
+attribution** (doc 28 §6: `css 1334` identical in the load and 30s
+windows; full recascade per sheet change hypothesis, 10 sheet-change
+lines).
