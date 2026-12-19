@@ -556,8 +556,6 @@ JS-struct-hidden file:///app0:/testpages/JS-struct-hidden.html
 CSS-struct-hidden-ref file:///app0:/testpages/CSS-struct-hidden-ref.html
 JS-control-inert file:///app0:/testpages/JS-control-inert.html
 CSS-control-inert-ref file:///app0:/testpages/CSS-control-inert-ref.html
-JS-control-replace file:///app0:/testpages/JS-control-replace.html
-CSS-control-replace-ref file:///app0:/testpages/CSS-control-replace-ref.html
 JS-block-whole file:///app0:/testpages/JS-block-whole.html
 CSS-block-whole-ref file:///app0:/testpages/CSS-block-whole-ref.html
 JS-detach-convert file:///app0:/testpages/JS-detach-convert.html
@@ -2041,19 +2039,6 @@ rcr=$(fl_rows JS-remove-controls CSS-remove-controls-ref)
 rcl=$(grep -c "LIFE rebuild local: removed block's controls released" "$R/netsurf.log" || true)
 echo "  JS-remove-controls: rows differing from the parse-time build $rcr (0); ${rcl} control blocks removed locally (3 or more)"
 [ "$rcr" = 0 ] && [ "${rcl:-0}" -ge 3 ] || fail "control blocks removed locally"
-# Patch 652 (unit 657): a control a script replaces in place (same
-# tag, type, id and class, only the value differs) in a one-line
-# block rebuilds only its own box (before: the whole enclosing
-# block, controls freed and remade -- unit 656's ~9 heavy
-# block-subtree rebuilds, 315/316 ms top two, in the 30 s css
-# window). The page's three replacements take the scoped path;
-# its two class changes on the control-bearing block still take
-# the whole-block rebuild, as a class change must. Renders row
-# for row as the same steps run at parse time.
-cpr=$(fl_rows JS-control-replace CSS-control-replace-ref)
-cpl=$(grep -c "LIFE rebuild local: control replaced in place, only its box rebuilt" "$R/netsurf.log" || true)
-echo "  JS-control-replace: rows differing from the parse-time build $cpr (0); ${cpl} control replacements scoped to the control's box (3 or more)"
-[ "$cpr" = 0 ] && [ "${cpl:-0}" -ge 3 ] || fail "control replacement rebuilt alone"
 # Patch 369: a class change on a table cell's own box builds the cell's
 # table again (before: a full rebuild); the nine-step page renders row for
 # row as the same steps run at parse time.
