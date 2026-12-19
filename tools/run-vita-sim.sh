@@ -574,6 +574,8 @@ JS-root-var file:///app0:/testpages/JS-root-var.html
 CSS-root-var-ref file:///app0:/testpages/CSS-root-var-ref.html
 JS-sheet-scope2 file:///app0:/testpages/JS-sheet-scope2.html
 CSS-sheet-scope2-ref file:///app0:/testpages/CSS-sheet-scope2-ref.html
+JS-sheet-remove-scope file:///app0:/testpages/JS-sheet-remove-scope.html
+CSS-sheet-remove-scope-ref file:///app0:/testpages/CSS-sheet-remove-scope-ref.html
 JS-textdecode file:///app0:/testpages/JS-textdecode.html
 CSS-textdecode-ref file:///app0:/testpages/CSS-textdecode-ref.html
 JS-flex-own file:///app0:/testpages/JS-flex-own.html
@@ -3785,6 +3787,21 @@ k541i=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: 1 
 k541o=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* elements outside the scope" || true)
 echo "  JS-sheet-scope2: rows $k541r (0), walks scoped to an added sheet ${k541s} (1), .added-x restyled in place with 2 elements re-cascaded ${k541i} (1), walks with elements outside the scope ${k541o} (1)"
 [ "$k541r" = 0 ] && [ "${k541s:-0}" -eq 1 ] && [ "${k541i:-0}" -eq 1 ] && [ "${k541o:-0}" -eq 1 ] || fail "a sheet change's walk against the boxes' sheets"
+# Patch 542 (unit 655): the mirror of 541 for REMOVALS -- a <style> and a
+# <link> removed after layout, styling elements (inherited properties,
+# descendant and sibling selectors, a cascade fallback). The removal
+# walks scoped to the removed sheet's selector subjects (not the whole
+# document); a removed subject matching the root, and an unbounded (*)
+# subject, decline and walk all. (The link's own content is released
+# on DOM removal, so its scan falls back to the full walk -- correct,
+# just unscoped; the scoped path is proven by the <style> removal.)
+k542r=$(fl_rows JS-sheet-remove-scope CSS-sheet-remove-scope-ref)
+k542seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sheet-remove-scope: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k542s=$(printf '%s\n' "$k542seg" | grep -c "LIFE rebuild local: sheet removal: scoped to [0-9]* selector subject(s) of the removed sheet(s)" || true)
+k542d=$(printf '%s\n' "$k542seg" | grep -c "LIFE rebuild local: sheet removal: a removed subject matches the root, walking all" || true)
+k542u=$(printf '%s\n' "$k542seg" | grep -c "LIFE rebuild local: sheet removal: a removed selector cannot be scoped, walking all" || true)
+echo "  JS-sheet-remove-scope: rows $k542r (0), removals scoped to the removed sheet's subjects ${k542s} (>=1), root-match declines ${k542d} (>=1), unbounded declines ${k542u} (>=1)"
+[ "$k542r" = 0 ] && [ "${k542s:-0}" -ge 1 ] && [ "${k542d:-0}" -ge 1 ] && [ "${k542u:-0}" -ge 1 ] || fail "a sheet removal's walk against the boxes' sheets"
 # Patch 438: the child list of an inline-block <button> (its block built
 # again whole), innerHTML / text set on a flex box itself and a boxed
 # child appended to one (the flex box built again whole); before:
