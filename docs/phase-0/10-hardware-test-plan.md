@@ -31698,3 +31698,44 @@ siblings, correctly kept whole). On the tiny fixture the saving
 is small; the mechanism is what scales to github's 315 ms
 enclosing blocks. Push blocked by the cron remote-write guard —
 local only until the user enables `approvals.cron_mode: approve`.
+
+## 2026-12-19 06:19Z (solo, unit 658) — re-measure of the 30s window at 4ae93d9: patch 652 does not move it
+
+Re-ran the u652 measurement scaffold at HEAD `4ae93d9` (patch 652,
+binary 05:20Z, `app0:` bundle copied in; `u658-measure/run2`,
+exit 3 only on the final screenshot — `VITA_SIM_OUT/shots` not
+pre-created; phases logged before that, run otherwise clean).
+Phase lines:
+
+- `phases load: 4866 ms = js 395, rebuild 85 (334 runs), layout 17,
+  css 1054, build 11, parse 44, paint 6, sched 1958, idle 1245,
+  other 47 ms` (css 1054 vs 981 at `cc85a0f`)
+- `phases 30 s after load: 30001 ms = js 424, rebuild 161 (267 runs),
+  layout 173, css 1389, build 0, parse 0, paint 126, sched 82,
+  idle 27412, other 232 ms` (css 1389 vs 1273 at `cc85a0f` —
+  live-site variance, same shape)
+- `qjs: DEADLINE hit`: 0 (as in 656).
+
+Attribution of the 30s window (4898 lines between the two phase
+lines):
+
+- **Scoped control replacements: 0.** Patch 652's
+  `html_rl_control_replace` never fired on live github. The
+  fixture trigger (one-line block, single gadget box, same
+  tag/type/id/class) does not occur in the live churn path.
+- **Heavy runs unchanged:** 268 `block subtree restyled` runs,
+  total 1315.9 ms, median 0.47 ms, 9 runs >10 ms (6 >50 ms,
+  top 352.8 / 333.1 ms — cf. 656: 9 >10 ms, top 315.0 / 316.1 ms).
+  The top run is still preceded by `box_free` bursts +
+  `form_free_control` (74 control frees, 606 box frees in window).
+- Steady churn and sheet work as in 656 (3 sheet lines).
+
+Verdict: patch 652 is correct on its fixture but inert on the
+live site — the 30s css ~1300 is still ~9 control-churn subtree
+rebuilds, and their enclosing blocks decline the scoped path
+(not one-line / not a single gadget / identity differs — needs a
+decline-instrumentation pass to pin which guard). Next: WS-G spike
+steps 1/4 (doc 29) or instrument the decline guards if time
+permits before 08:00Z. No sim change this unit (measurement only,
+no gate). Push blocked by the cron remote-write guard — local
+only until the user enables `approvals.cron_mode: approve`.
