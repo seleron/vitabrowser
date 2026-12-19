@@ -1,0 +1,264 @@
+# netsurf: restyle a block with nested blocks / generated content
+# locally, not with a whole-page layout (patch 662)
+# Generated 2026-12-19
+# Base: seleron/vitabrowser (patch stack through 661)
+#
+# Unit 662 (unit 660b census): 317 "block subtree restyled, full
+# layout" entries on live GitHub, 1642 ms of the 30 s window
+# (mean 5.2 ms). html_rl_block_restyle sent every non-inline block
+# to html_rl_flex_restyle, which rebuilds the block and lays the
+# whole page out -- the local path rebuilds the block from the
+# DOM too (box_build_element regenerates generated content and
+# nested blocks), only its placement was one-line-only.
+#
+# layout_relayout_block keeps the one-line fast path and gains a
+# general branch: layout_block_context(nb) -- the call the full
+# build makes for the block -- then the same y/delta shift. The
+# html_rl_block_restyle branch now falls through to the local
+# path when html_rl_local_block_ok (no objects, controls, frames,
+# markers, floats, counting, unrelinkable objects); a marker with
+# an image still declines, and html_rl_relink_subtree now carries
+# a marker's object to the new marker (node NULL, identity is
+# its item's).
+#
+# 662b (gate 662 fix): the sibling loop moved above the branch,
+# and the fall-through now also declines when full is already set
+# (a flex or grid item, a float sibling). Pre-662b those blocks
+# fell through to the local placement, which ends in
+# html_rl_reformat -- a full reconvert (~0.26 s) -- instead of the
+# flex_restyle whole-page layout; JS-block-subtree lost two of its
+# seven counted subtree restyles (ops s1, box).
+#
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -7068,7 +7068,22 @@
+ 		dom_node *node = o->box->node;
+ 
+ 		next = o->next;
+-		newbox = node != NULL ? box_for_node(node) : NULL;
++		if (node == NULL && o->box->parent != NULL &&
++		    o->box->parent->list_marker == o->box) {
++			/* Patch 662: a list marker's object. The marker box
++			 * has no DOM node of its own (box_construct_marker
++			 * makes it with node NULL); its identity is its
++			 * item's -- the new marker of the new box for the
++			 * old marker's parent. The build fetched its own
++			 * entry for the new marker (html_fetch_object's
++			 * adoption matches on node, so it cannot take this
++			 * one): the dedup below keeps the loaded entry. */
++			struct box *np = box_for_node(o->box->parent->node);
++
++			newbox = np != NULL ? np->list_marker : NULL;
++		} else {
++			newbox = node != NULL ? box_for_node(node) : NULL;
++		}
+ 		if (newbox == NULL || html_rl_box_under(newbox, old_root)) {
+ 			o->next = drop;
+ 			drop = o;
+@@ -17206,6 +17221,23 @@
+ #undef RL_FNO
+ }
+ 
++/* Patch 662: the guards for taking a restyled block through the local
++ * path (rebuild it, place it with layout_relayout_block) instead of
++ * html_rl_flex_restyle (rebuild it, lay out the whole page). The local
++ * path rebuilds the block from the DOM either way -- box_build_element
++ * regenerates its generated content and nested blocks -- so the
++ * guards are what it cannot carry: objects, controls, frames, a list
++ * marker, floats, counting, unrelinkable objects. */
++static bool html_rl_local_block_ok(html_content *c, struct box *ob)
++{
++	return ob->object == NULL && ob->gadget == NULL &&
++	       !HTML_RL_FRAME(ob) && ob->list_marker == NULL &&
++	       ob->float_children == NULL &&
++	       !html_rl_subtree_controls_frames(ob->children) &&
++	       !html_rl_box_counts(ob) &&
++	       html_rl_objects_relinkable(c, ob);
++}
++
+ static int html_rl_block_restyle(html_content *c, dom_node *el,
+ 		struct box *ob, double t0, const char *old_class)
+ {
+@@ -17287,31 +17319,6 @@
+ 		full = true;
+ 		why = "a flex or grid item";
+ 	}
+-	if (!html_rl_block_tag(el) || !html_rl_inline_subtree(el)) {
+-		/* Patch 376: a block that holds more than text -- child
+-		 * blocks, images (rte's slick slides: div.slick-slide, 2-17
+-		 * nested blocks, in its flex track) -- is built again whole,
+-		 * as a flex or grid container is (372): cascaded afresh, its
+-		 * objects carried over (375), the page laid out whole, so its
+-		 * siblings may be anything.
+-		 * Patch 420: floats and list markers too (rte's float
+-		 * columns, google's and archwiki's list items -- 14 declines,
+-		 * once 417 sent attribute changes here): a marker's number is
+-		 * worked out at layout (box_construct_marker: "numerical list
+-		 * counters get handled in layout"), not from construction
+-		 * state, and the ancestors' float lists, which may hold the
+-		 * old floats, are emptied before those boxes go
+-		 * (html_rl_flex_restyle; the full layout after it builds
+-		 * them again, layout_block_context). Not a marker with an
+-		 * image: its object would not be carried over. */
+-		if ((ob->list_marker != NULL &&
+-		     (ob->list_marker->object != NULL ||
+-		      ob->list_marker->background != NULL)) ||
+-		    html_rl_marker_objects(ob->children))
+-			RL_RNO("restyled block holds a list marker image");
+-		return html_rl_flex_restyle(c, el, ob, t0, old_class, true,
+-					"restyle block with a list marker image");
+-	}
+ 	for (b = pbox->children; b != NULL; b = b->next) {
+ 		if (b->type == BOX_BLOCK && b->node != NULL)
+ 			continue;
+@@ -17329,12 +17336,46 @@
+ 		 * instead -- the block built again whole where it is, the
+ 		 * page laid out whole, so its siblings may be anything (that
+ 		 * rebuild's own checks: controls, objects, counting, sibling
+-		 * risk) */
++		 * risk). Patch 662b: the loop runs before the local-path
++		 * fall-through below, so a block that would take it is
++		 * already ruled out by a float sibling. */
+ 		macsurf_debug_log_writef("LIFE rebuild local: restyled block's "
+ 			"parent holds more than blocks, the block built again "
+ 			"whole");
+ 		return html_rl_flex_restyle(c, el, ob, t0, old_class, true,
+-					"restyle block, parent holds more than blocks");
++				"restyle block, parent holds more than blocks");
++	}
++	if (!html_rl_block_tag(el) || !html_rl_inline_subtree(el)) {
++		/* Patch 376: a block that holds more than text -- child
++		 * blocks, images (rte's slick slides: div.slick-slide, 2-17
++		 * nested blocks, in its flex track) -- is built again whole,
++		 * as a flex or grid container is (372): cascaded afresh, its
++		 * objects carried over (375), the page laid out whole, so its
++		 * siblings may be anything.
++		 * Patch 420: floats and list markers too (rte's float
++		 * columns, google's and archwiki's list items -- 14 declines,
++		 * once 417 sent attribute changes here): a marker's number is
++		 * worked out at layout (box_construct_marker: "numerical list
++		 * counters get handled in layout"), not from construction
++		 * state, and the ancestors' float lists, which may hold the
++		 * old floats, are emptied before those boxes go
++		 * (html_rl_flex_restyle; the full layout after it builds
++		 * them again, layout_block_context). Not a marker with an
++		 * image: its object would not be carried over.
++		 * Patch 662: a block the local path can carry takes it
++		 * instead -- the placement now lays out nested blocks
++		 * (layout_relayout_block, layout_block_context for the
++		 * general case), so the full-page layout is only for what
++		 * the local path cannot carry. */
++		if ((ob->list_marker != NULL &&
++		     (ob->list_marker->object != NULL ||
++		      ob->list_marker->background != NULL)) ||
++		    html_rl_marker_objects(ob->children))
++			RL_RNO("restyled block holds a list marker image");
++		if (full || !html_rl_block_tag(el) ||
++		    !html_rl_local_block_ok(c, ob))
++			return html_rl_flex_restyle(c, el, ob, t0, old_class, true,
++					"restyle block, local path declined");
+ 	}
+ 	/* patch 375: objects (backgrounds) are carried over */
+ 	if (ob->object != NULL || ob->gadget != NULL || HTML_RL_FRAME(ob) ||
+@@ -17345,8 +17386,9 @@
+ 		RL_RNO("the restyled block takes part in counting");
+ 	if (!html_rl_objects_relinkable(c, ob))	/* patch 375 */
+ 		RL_RNO("an <object> or <embed> is in the restyled block");
+-	if (!html_rl_block_tag(el) || !html_rl_inline_subtree(el))
+-		RL_RNO("restyled element is not a plain block of text");
++	if (!html_rl_block_tag(el)) /* Patch 662: inline-ness is settled
++		above; the local path now lays out nested blocks too */
++		RL_RNO("restyled element is not a block tag");
+ 	/* a class on this block could restyle its following siblings, but
+ 	 * only if a sibling selector's left compound actually matches the
+ 	 * element differently under the old vs new class (patch 186) */
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -9247,6 +9247,7 @@
+ 	struct box *b, *c, *ic = NULL, *doc = content->layout;
+ 	unsigned int n = 0, i;
+ 	int delta;
++	bool one_line = false;
+ 
+ 	if (delta_out != NULL)
+ 		*delta_out = 0;
+@@ -9294,26 +9295,28 @@
+ 	if (nb != NULL) {
+ 		if (!lr_margin_block(nb))
+ 			LR_NO("new block not plain");
+-		ic = nb->children;
+-		if (ic == NULL || ic->next != NULL ||
+-		    ic->type != BOX_INLINE_CONTAINER)
+-			LR_NO("new block is not one line container");
+-		for (c = ic->children; c != NULL; c = c->next) {
+-			switch (c->type) {
+-			case BOX_INLINE:
+-			case BOX_TEXT:
+-			case BOX_INLINE_END:
+-			case BOX_BR:
+-				break;
+-			default:
+-				LR_NO("new block's line has more than text");
++		one_line = nb->children != NULL &&
++			   nb->children->next == NULL &&
++			   nb->children->type == BOX_INLINE_CONTAINER;
++		if (one_line) {
++			ic = nb->children;
++			for (c = ic->children; c != NULL; c = c->next) {
++				switch (c->type) {
++				case BOX_INLINE:
++				case BOX_TEXT:
++				case BOX_INLINE_END:
++				case BOX_BR:
++					break;
++				default:
++					LR_NO("new block's line has more than text");
++				}
++				if ((c->style != NULL &&
++				     css_computed_position(c->style) !=
++						CSS_POSITION_STATIC) ||
++				    c->iframe != NULL || c->children != NULL ||
++				    c->object != NULL)
++					LR_NO("new block's line has more than text");
+ 			}
+-			if ((c->style != NULL &&
+-			     css_computed_position(c->style) !=
+-					CSS_POSITION_STATIC) ||
+-			    c->iframe != NULL || c->children != NULL ||
+-			    c->object != NULL)
+-				LR_NO("new block's line has more than text");
+ 		}
+ 	}
+ 
+@@ -9327,12 +9330,25 @@
+ 			LR_NO("new block has a height");
+ 		nb->x = parent->padding[LEFT] + nb->margin[LEFT] +
+ 			nb->border[LEFT].width;
+-		ic->x = nb->padding[LEFT];
+-		ic->y = nb->padding[TOP];
+-		ic->width = nb->width;
+-		if (!layout_inline_container(ic, nb->width, nb, 0, 0, content))
+-			LR_NO("line layout failed");
+-		nb->height = ic->height;
++		if (one_line) {
++			ic->x = nb->padding[LEFT];
++			ic->y = nb->padding[TOP];
++			ic->width = nb->width;
++			if (!layout_inline_container(ic, nb->width, nb, 0, 0,
++						     content))
++				LR_NO("line layout failed");
++			nb->height = ic->height;
++		} else {
++			/* Patch 662: a block with nested blocks, generated
++			 * content or images, laid out whole -- the same
++			 * call the full build makes for it. Children are
++			 * placed in block-local coordinates; y and the
++			 * delta below are as for one line. */
++			if (!layout_block_context(nb, vb_viewport_h, content))
++				LR_NO("block layout failed");
++			if (nb->height == AUTO)
++				nb->height = 0;
++		}
+ 		if (prev != NULL) {
+ 			nb->y = lr_bottom(prev) + nb->border[TOP].width +
+ 				lr_collapse(prev->margin[BOTTOM],

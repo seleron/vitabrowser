@@ -31954,3 +31954,29 @@ both hand-off folders updated (previous run-48 pair archived as
 `*.run48`, run-47 pair kept as `*.run47`, `sha256sum -c` OK in the
 archive and both folders). Push of `master` attempted after this entry
 (see final report / commit).
+
+2026-12-19 22:40Z (Item 6, patch 662): unit 662 done -- restyle a block
+with nested blocks / generated content locally. layout_relayout_block
+keeps the one-line fast path, gains a layout_block_context branch for
+the general case; html_rl_block_restyle falls through to the local path
+when html_rl_local_block_ok (no objects, controls, frames, markers,
+floats, counting, unrelinkable objects); a marker with an image
+declines, and html_rl_relink_subtree carries a marker's object to the
+new marker. Gate 662 FAILED at first: 662's fall-through sent two
+JS-block-subtree ops (s1, a flex item; box, a float sibling) down the
+local placement, which ends in html_rl_reformat -- a full reconvert
+(~0.26 s) -- where pre-662 took the flex_restyle whole-page layout; the
+page counted 5 of its 7 subtree restyles. 662b: the sibling loop moved
+above the branch and the fall-through declines when full is already
+set; the page counts 7 again with zero row differences (the pre-662
+binary, rebuilt from restage-full, is the A/B baseline). Full gate
+`gate663.log`: `GATE_EXIT:0` (gate 663 log overwritten by this run;
+the 13:54Z gate 663 result stands as logged above). The watchdog's
+concurrent-tick marker-carry-over hunk (7068) and its staged test asset
+testpages/pages/lm665.png are committed in the same patch (no test
+references the image yet; next unit: list-marker-image flex_restyle,
+the patch 420 site). Owner directive 2026-12-19: finalize patch 662
+and stop the loop -- watchdog 3c85827d538b stays paused, state file
+LOOP CLOSED, no deadline, no finalizer; the 15-minute no_agent
+heartbeat (90f0bdd3da46) stays enabled but sends nothing while the
+state file says closed (its 2026-12-09 gate).
