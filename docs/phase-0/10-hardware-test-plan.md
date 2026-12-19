@@ -31938,3 +31938,19 @@ is not rewritten; these entries correct the record:
   window css median 1385 ms (1344-1386). The solid unit-655 result
   remains the until-quit sheet-removal measurement: 1-gone removal
   re-cascades 1 element in 3.5 ms, was 1546 elements in 373 ms.
+
+## 2026-12-19 (review work order, Part 3, Item 5) — run 48 re-staged at `72edd2a`
+
+Code changed since the 08:00Z re-stage at `f83a848` (patches 652/659
+reverted, patch 661 dedup), so run 48 was re-staged at HEAD `72edd2a`:
+`build-vita.sh` exit 0 (14:29Z); both VPKs pass `unzip -t`; `nsvita.elf`
+has no patch-652 marker, carries the patch-660/661 strings.
+Reference dumps are the gate664 set (644 files, 14:23Z); pages 737 files.
+SHA256 first 12 hex: `VitaBrowser.vpk` `b41a890c064d`,
+`VitaBrowser-ext.vpk` `bf8cd6fdda55`, `nsvita.elf` `452ce0011563`.
+Archive `~/vitabrowser-work/hwtest-2026-12-19-run48/` refreshed in
+place (previous `f83a848` staging parked as `*.bak-20261219-143010`);
+both hand-off folders updated (previous run-48 pair archived as
+`*.run48`, run-47 pair kept as `*.run47`, `sha256sum -c` OK in the
+archive and both folders). Push of `master` attempted after this entry
+(see final report / commit).
