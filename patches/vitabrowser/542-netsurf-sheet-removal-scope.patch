@@ -1,0 +1,230 @@
+# netsurf: scope a sheet removal to the removed sheet's selector subjects (patch 542)
+# Generated 2026-12-19
+# Base: seleron/vitabrowser (patch stack through 541)
+#
+# Unit 655 attribution (doc 28 sec 6, u652 GitHub measure): the "css
+# 1334" identical in the load and 30 s windows was a coincidence. Sheet
+# additions are already scoped (541: 3 ms in the 30 s window); sheet
+# removals walked the whole document every time -- 1556-1559 elements,
+# 352-370 ms each, 3 times in 2.5 minutes of GitHub browsing, the
+# entire css budget in the until-quit window.
+#
+# html_rl_removal_scan() runs in html_rl_doc_noop() just before the
+# prune frees DONE detached sheets, scanning their source for selector
+# subjects (kind 3). The scope is kept only when the sheet diff shows
+# sheets gone and nothing added, the viewport unchanged, and no subject
+# matches the root -- the same conditions as the addition scope. A
+# removed sheet can only have matched an element whose compound its
+# selectors name, so skipping the rest is sound.
+# Fallbacks keep the old behaviour: in-flight sheets, an unbounded
+# subject, a root match, or a diff that does not qualify all walk all.
+#
+# The capture runs at the two prune sites that lead into the
+# "sheet removal" walk (18839, 18939), which prune before calling
+# doc_noop -- scanning inside doc_noop alone always missed (the
+# first cut walked all in the u655 re-measure). An armed flag
+# carries the scope into the walk; it is disarmed at the diff
+# gate or by any other walk.
+#
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10837,6 +10837,75 @@
+ 	return ok;
+ }
+ 
++/* Patch 542 (unit 655): the scope for sheets pruned from the cascade --
++ * the subjects of every selector in a sheet whose element has left the
++ * document and whose content is DONE (prune frees those, so the scan
++ * must run before html_css_prune_detached_sheets). A removed sheet can
++ * only have matched an element whose compound its selectors name: the
++ * walk skips the rest, as for sheets added (541). In-flight sheets are
++ * left alone -- their own batch re-cascades when they settle. The
++ * root-match check is left to the caller (the root is fetched with the
++ * context). false: none scanned, or give up (walk all).
++ * The prune sites (18839, 18939) scan before pruning and arm the
++ * scope; html_rl_doc_noop reuses it instead of scanning again (the
++ * sheets are gone by then). */
++static bool html_rl_removal_scope_armed;
++static bool html_rl_removal_scan(html_content *c)
++{
++	unsigned int i;
++	bool any = false;
++
++	html_rl_removal_scope_armed = false;
++	html_rl_rootscope_clear();
++	html_rl_rootscope_n = 0;
++	html_rl_scope_kind = 3;
++	if (c->stylesheets == NULL || c->document == NULL)
++		return false;
++	for (i = STYLESHEET_START; i != c->stylesheet_count; i++) {
++		struct html_stylesheet *hsheet = &c->stylesheets[i];
++		dom_node *walk;
++		bool attached = false;
++		const uint8_t *data;
++		size_t size = 0;
++
++		if (hsheet->unused || hsheet->node == NULL ||
++		    hsheet->sheet == NULL ||
++		    content_get_status(hsheet->sheet) != CONTENT_STATUS_DONE)
++			continue;
++		walk = hsheet->node;
++		while (walk != NULL) {
++			dom_node *up = NULL;
++			dom_node *next;
++			if (dom_node_get_parent_node(walk, &up) != DOM_NO_ERR)
++				break;
++			if (up == NULL) {
++				dom_node_type type;
++				attached = dom_node_get_node_type(walk, &type) ==
++						DOM_NO_ERR &&
++						type == DOM_DOCUMENT_NODE;
++				break;
++			}
++			next = up;
++			dom_node_unref(up);
++			walk = next;
++		}
++		if (attached)
++			continue;
++		data = content_get_source_data(hsheet->sheet, &size);
++		if (data == NULL || !html_rl_ss_sheet(data, size)) {
++			html_rl_rootscope_clear();
++			return false;
++		}
++		any = true;
++	}
++	if (!any) {
++		html_rl_rootscope_clear();
++		return false;
++	}
++	html_rl_removal_scope_armed = true;
++	return true;
++}
++
+ static bool html_rl_rs_ieq(const uint8_t *a, const char *b, size_t n)
+ {
+ 	size_t i;
+@@ -11381,6 +11450,8 @@
+ 	int nskip = 0;		/* patch 538 */
+ 	int env_swaps = 0;	/* patch 539 */
+ 	bool skip_walk = false;	/* patch 541 */
++	bool rem_scope = false;	/* patch 542: detached DONE sheets scanned */
++	bool rem_kept = false;	/* patch 542: removal scope stood on the diff */
+ 	/* Patch 447: the elements whose style the sheet change changes.
+ 	 * Patch 451: for a sheet removal and a root change too -- they run
+ 	 * inside a local change whose mark state is saved and cleared around
+@@ -11411,6 +11482,12 @@
+ 	if (c == NULL || c->document == NULL || c->layout == NULL ||
+ 	    c->select_ctx == NULL || c->aborted)
+ 		return -1;
++	/* Patch 542: a removal scope only belongs to a "sheet removal"
++	 * walk; any other walk drops it rather than skip on it */
++	if (strcmp(what, "sheet removal") != 0 && html_rl_scope_kind == 3) {
++		html_rl_rootscope_clear();
++		html_rl_removal_scope_armed = false;
++	}
+ 	if (c->reflowing || c->box_conversion_context != NULL ||
+ 	    macsurf_reconvert_in_progress != 0 || macos9_paint_gw != NULL ||
+ 	    base_c->locked)
+@@ -11420,7 +11497,13 @@
+ 		 * the fresh context below is made without it, so the walk
+ 		 * sees what its going changes (was: declined). Patch 432:
+ 		 * before the settle check -- one pruned in flight is unused
+-		 * now, and no longer holds the check up */
++		 * now, and no longer holds the check up. Patch 542 (unit
++		 * 655): scan detached DONE sheets' selector subjects into
++		 * the scope before the prune frees them; gated on the
++		 * sheet diff below */
++		rem_scope = strcmp(what, "sheet removal") == 0 &&
++				(html_rl_removal_scope_armed ||
++				 html_rl_removal_scan(c));
+ 		int pruned = html_css_prune_detached_sheets(c);
+ 		if (pruned > 0)
+ 			macsurf_debug_log_writef("LIFE rebuild local: %s: %d "
+@@ -11517,8 +11600,12 @@
+ 	 * inputs as the context the boxes were cascaded with -- the DOM is
+ 	 * not this batch's change -- re-cascade to the styles the boxes
+ 	 * hold: the walk is skipped (stackoverflow: a sheet mark whose
+-	 * sheets all stood as they were, 1383 elements in 96 ms) */
+-	if (strcmp(what, "sheet change") == 0 && !use_live) {
++	 * sheets all stood as they were, 1383 elements in 96 ms).
++	 * Patch 542 (unit 655): a removal too -- its subjects were scanned
++	 * into the scope before the prune; kept only when the diff shows
++	 * sheets gone and nothing added, the viewport unchanged. */
++	if ((strcmp(what, "sheet change") == 0 ||
++	     strcmp(what, "sheet removal") == 0) && !use_live) {
+ 		unsigned int sadd[HTML_RL_SHEETS_ADDED_MAX];
+ 		int na = 0, nr = 0;
+ 		bool msame = false;
+@@ -11540,8 +11627,49 @@
+ 					"%s: scoped to %d selector subject(s) "
+ 					"of the added sheet(s)", what,
+ 					html_rl_rootscope_n);
++			/* only gone: what the removed sheets could reach,
++			 * their selectors' subjects, scanned pre-prune */
++			else if (strcmp(what, "sheet removal") == 0 &&
++				 rem_scope && nr > 0 && na == 0 &&
++				 msame) {
++				struct html_rl_struct_el rel;
++				bool ok = true;
++				int k;
++				memset(&rel, 0, sizeof(rel));
++				rel.tag = html_rl_struct_tag(root);
++				rel.id = html_rl_struct_attr(root,
++					corestring_dom_id);
++				rel.cls = html_rl_struct_attr(root,
++					corestring_dom_class);
++				rel.node = root;
++				for (k = 0; ok && k < html_rl_rootscope_n; k++)
++					if (html_rl_struct_cp_matches(
++						    &html_rl_rootscope_cps[k],
++						    &rel))
++						ok = false;
++				free(rel.tag);
++				free(rel.id);
++				free(rel.cls);
++				if (ok) {
++					rem_kept = true;
++					html_rl_removal_scope_armed = false;
++					macsurf_debug_log_writef("LIFE rebuild local: "
++						"%s: scoped to %d selector subject(s) "
++						"of the removed sheet(s)", what,
++						html_rl_rootscope_n);
++				} else {
++					macsurf_debug_log_writef("LIFE rebuild local: "
++						"%s: a removed subject matches the root, "
++						"walking all", what);
++					html_rl_rootscope_clear();
++				}
++			}
+ 		}
+ 	}
++	if (html_rl_scope_kind == 3 && !rem_kept) {
++		html_rl_rootscope_clear();
++		html_rl_removal_scope_armed = false;
++	}
+ 	cst = 64;
+ 	ckeep = 256;
+ 	st = malloc(sizeof(*st) * cst);
+@@ -18724,6 +18852,10 @@
+ 	 * loses them, patch 425); the sheet-removal walk comes AFTER the
+ 	 * subtree is rebuilt -- before, it met the batch's new elements in
+ 	 * the subtree, still without boxes, and declined (github) */
++	/* Patch 542 (unit 655): scan the removed sheets' selector
++	 * subjects before the prune frees them; the walk below reuses
++	 * the armed scope */
++	(void)html_rl_removal_scan(c);
+ 	pruned = html_css_prune_detached_sheets(c);
+ 	if (!html_rl_in_document((dom_node *)vnode)) {
+ 		if (pruned > 0 && html_rl_doc_noop(c, "sheet removal") != 0)
+@@ -18824,6 +18956,10 @@
+ 	 * dead sheet. */
+ 	{
+ 		int pruned, rr = 0;
++		/* Patch 542 (unit 655): scan the removed sheets' selector
++		 * subjects before the prune frees them; the walk below
++		 * reuses the armed scope */
++		(void)html_rl_removal_scan(c);
+ 		pruned = html_css_prune_detached_sheets(c);
+ 		if (pruned > 0)
+ 			rr = html_rl_doc_noop(c, "sheet removal");

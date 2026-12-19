@@ -31599,3 +31599,27 @@ document-and-move-on for a no-value sink until a pinned fixture of the
 attribution** (doc 28 §6: `css 1334` identical in the load and 30s
 windows; full recascade per sheet change hypothesis, 10 sheet-change
 lines).
+
+## 2026-12-19 02:31Z (solo, unit 655) — sheet removals scoped (patch 542)
+
+Attribution from the u652 GitHub log refuted the doc-28 hypothesis:
+the "identical css 1334" in the load and 30s windows was a
+coincidence. Sheet additions were already scoped (541: 1–3 ms); the
+30s window's sheet walks totalled 2.7 ms and its css 1334 was local
+restyle churn (301 runs). The unscoped path was sheet **removal**:
+3 walks of 1556–1559 elements, 352–370 ms each — the whole css budget
+in the until-quit window.
+
+Patch 542 reuses the subject-anchored scope as kind 3: before the
+prune frees DONE detached sheets, scan their selector subjects and
+gate the scope on the sheet diff (sheets gone, none added, viewport
+unchanged, no root match). First cut scanned inside
+`html_rl_doc_noop` and missed — the prune sites prune *before*
+calling the walk. The capture now runs at both prune sites and an
+armed flag carries the scope into the walk.
+
+Verification: gate655b exit 0 (21/21 identical, 57/57 interaction,
+18/18 JS). Re-measure u655b: the 1-gone removal re-cascades **1
+element in 3.5 ms** (was 1546 in 373 ms), 1545 elements outside the
+scope. Load css 994, 30s css 1305 (residual = local restyle churn,
+next attribution target). Committed + pushed.
