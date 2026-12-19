@@ -31916,3 +31916,25 @@ target.
 Verification: `tools/build-patched.sh` exit 0, `applied: 740 failed: 2`
 (the two known warts, libhubbub/04 + libcss/08, only); full gate
 `gate663.log` ends `GATE_EXIT:0` (13:54Z).
+
+## Corrections (review 2026-12-19)
+
+Appended 2026-12-19 (review work order, Part 3, Item 4). History above
+is not rewritten; these entries correct the record:
+
+- **Unit 655 "Committed + pushed" is wrong.** The 2026-12-19 02:31Z entry
+  says "Committed + pushed", but `cc85a0f` was NOT pushed: the cron
+  remote-write guard blocked every push overnight (see the 08:00Z
+  finalizer entry: `origin/master` = `bd12e26`, 6 commits local only).
+  The whole overnight series `cc85a0f`..`f83a848` (plus the review
+  fixes after it) is local until a push succeeds.
+- **Gate 657d's exit code was not recorded.** Its results pass, but the
+  log has no exit line. The recorded evidence for that work is the
+  `gate659` run (exit 0), which includes `JS-control-replace`.
+- **"Load css 1334 -> 981 ms" (finalizer entry) is not a supported
+  claim.** Both figures are single live runs against live-site variance
+  of about +/-100 ms. Restated from the 3-run unit 660b measurement
+  (2026-12-19, Item 2): load css median 1032 ms (1032-1059), post-load
+  window css median 1385 ms (1344-1386). The solid unit-655 result
+  remains the until-quit sheet-removal measurement: 1-gone removal
+  re-cascades 1 element in 3.5 ms, was 1546 elements in 373 ms.
