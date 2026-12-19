@@ -31666,3 +31666,35 @@ unchanged), fixture first. No sim change this unit (attribution
 only, no gate). Push of `cc85a0f` (and this entry) blocked by the
 cron remote-write guard — local only until the user enables
 `approvals.cron_mode: approve`.
+
+## Unit 657 (2026-12-19) — control replaced in place: only its box rebuilt (patch 652)
+
+Fixture first: `JS-control-replace.html` + `CSS-control-replace-ref.html`
+(three control replacements in one-line `<p>`s of an unchanged
+block, two class toggles on a control-bearing `#row` div; same
+steps at parse time in the ref). Probe gate 657a (fixture only,
+exit 0): all five steps took "new content is not plain inline,
+the block built again whole" into `html_rl_flex_restyle` —
+`box_free` + `form_free_control`, 42/157/82 µs on the fixture,
+the unit 656 trigger isolated.
+
+Patch 652: `html_rl_control_replace()` in `html_reconvert_local_change`
+answers a child-list change that is a control replaced in place
+(one `input`/`select`/`textarea` removed, one inserted at the
+same element ordinal in a one-line block, same tag, type, id and
+class — only the value/options differ; old line holds exactly
+one gadget box, no objects or frames). The new box is built with
+`box_build_element`, spliced into the old box's place in the
+line, the block normalised, the old box freed, page laid out
+whole. Anything else declines untouched; a failure after boxes
+moved takes the full reconvert. Class changes on a control-
+bearing block still take the whole-block rebuild.
+
+Gate 657d: exit 0. `JS-control-replace`: rows differing from
+the parse-time build 0; 3 control replacements scoped to the
+control's box (33/84/68 µs), the two `#row` class toggles still
+"block subtree restyled" (26/156 µs — class changes restyle
+siblings, correctly kept whole). On the tiny fixture the saving
+is small; the mechanism is what scales to github's 315 ms
+enclosing blocks. Push blocked by the cron remote-write guard —
+local only until the user enables `approvals.cron_mode: approve`.
