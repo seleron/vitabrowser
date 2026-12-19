@@ -31878,3 +31878,41 @@ the disarm.
   unit 660 (gated: reason tag at the 12 `html_rl_flex_restyle`
   sites + patch-373 entry, 30 s github measurement) and
   run-48 device verdict (unit 653, hardware-blocked).
+
+## 2026-12-19 (review work order, Part 3, Item 2) — patch 652 + patch 659 reverted: inert on live GitHub
+
+Decision (work order Item 2 rule): REVERT. The dominant heavy-run entry
+point does not enter via control replacement, so widening 652 would be
+speculation; no inert code stays in the stack. Patch 652
+(`html_rl_control_replace`, 276 lines) and its diagnostic patch 659
+(`CR_NO` decline lines, 191 lines) are removed completely, with their
+two testpages (`JS-control-replace.html`, `CSS-control-replace-ref.html`)
+and the 15-line gate block in `tools/run-vita-sim.sh`. Patch 660 was
+regenerated against the post-revert stack (line offsets shifted by the
+removal; hunk 12's context is the pre-659 log line). Verified: no
+remaining references to `html_rl_control_replace`, `CR_NO`, or
+`JS-control-replace` in `patches/`, `tools/`, `testpages/`, or `compat/`
+(`grep -rn` empty; doc-10 history above untouched).
+
+Evidence — unit 660b 3-run live-GitHub measurement
+(`~/vitabrowser-work/u660b-measure/run1..3`, binary at `c98b819`,
+reason-tagged `html_rl_flex_restyle` entry counts per run):
+
+| entry point | run1 | run2 | run3 | median (range) |
+|---|---|---|---|---|
+| restyle block with a list marker image (patch 420 site) | 330 | 267 | 291 | 291 (267-330) |
+| sibling selector can match on the class attribute: the parent | 34 | 27 | 33 | 33 (27-34) |
+| class change on a flex or grid container | 13 | 13 | 13 | 13 (13-13) |
+| all flex_restyle entries | 390 | 319 | 351 | 351 (319-390) |
+
+Load css: 1032 / 1032 / 1059 ms — median 1032 ms (1032-1059).
+Post-load window css: 1386 (26,637 ms until quit) / 1344 (30 s after
+load) / 1385 (29,477 ms until quit) — median 1385 ms (1344-1386).
+Control replacement is not a factor in any run (consistent with units
+658/659: 0 scoped fires, 0 declines). The dominant heavy entry is the
+list-marker-image restyle (patch 420 site) — the next optimisation
+target.
+
+Verification: `tools/build-patched.sh` exit 0, `applied: 740 failed: 2`
+(the two known warts, libhubbub/04 + libcss/08, only); full gate
+`gate663.log` ends `GATE_EXIT:0` (13:54Z).
