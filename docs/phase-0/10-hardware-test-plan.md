@@ -31739,3 +31739,39 @@ steps 1/4 (doc 29) or instrument the decline guards if time
 permits before 08:00Z. No sim change this unit (measurement only,
 no gate). Push blocked by the cron remote-write guard — local
 only until the user enables `approvals.cron_mode: approve`.
+
+## 2026-12-19 07:10Z (solo, unit 659) — patch-652 decline instrumentation: the scoped path is never attempted on live github
+
+Gate `gate659.log` exit 0 (full suite, incl. JS-control-replace).
+Measurement: `u659-measure/run1` (same scaffold as 658, binary
+06:43Z with patch 659, shots pre-created so the run exited 0).
+Phase lines:
+
+- `phases load: 4614 ms = js 393, rebuild 83 (334 runs), layout 16,
+  css 1031, build 11, parse 45, paint 6, sched 1926, idle 1052,
+  other 47 ms`
+- `phases 30 s after load: 30014 ms = js 381, rebuild 152 (266 runs),
+  layout 148, css 1340, build 0, parse 0, paint 123, sched 74,
+  idle 27568, other 225 ms` (css 1340 vs 1389 at `4ae93d9` — same
+  shape)
+- Heavy runs unchanged: 266 `block subtree restyled` runs, total
+  1272.8 ms, 8 >10 ms, top 375.9 / 331.9 ms.
+
+Instrumentation (patch 659, diagnostic only, no behaviour change):
+every `html_rl_control_replace` guard now logs its reason via
+`CR_NO`, and the caller-side multi-line bypass logs its line-
+container / gadget-box counts. Result in the whole run: **zero
+`control replace declined` lines and zero scoped fires, and zero
+`not one line of plain content` / `new content is not plain
+inline` / `old content has an object or control` lines.** The
+one-line child-list branch of `html_reconvert_local_change` is
+never taken in the 30 s window — patch 652 is not declining, it
+is not being reached. The churn instead arrives as class/style
+changes and generated-content blocks (260 `a block with
+generated content, the block built again` in the window, the
+dominant LIFE line), entering `html_rl_flex_restyle` from its
+other callers, which free and remake the controls. Next: trace
+`html_rl_flex_restyle` entry reasons (caller + shape) for the
+>10 ms runs; a wider scoped path has to hook those entry points,
+not the child-list branch. Push blocked by the cron remote-write
+guard (local only).
