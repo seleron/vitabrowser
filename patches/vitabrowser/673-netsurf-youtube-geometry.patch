@@ -59,20 +59,15 @@
 #    before-load + load it is 1312 -> 1528 ms, layout 17 -> 19 ms,
 #    visual -0.002, text identical, frames visually identical.
 #
-diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
---- a/content/handlers/html/box.h
-+++ b/content/handlers/html/box.h
-@@ -110,6 +110,10 @@
- 					 * positioned box whose height comes
- 					 * from top + bottom: percentage
- 					 * heights inside resolve against it */
-+	VB_STRETCH_HEIGHT = 1 << 23, /* Patch 673: during a flex cross-axis
-+				 * stretch relayout of a row-flex item,
-+				 * the preset (stretched) height is
-+				 * definite for this pass only */
- 	VB_COUNTS = 1 << 22,	/* patch 374: a child element of this box
- 				 * (or one of its pseudo-elements) reset,
- 				 * incremented or showed a counter while the
+
+Integration note (controller, 2026-12-21): units 673 and 674 fixed the same
+flex-stretch bug independently (673: a new VB_STRETCH_HEIGHT flag; 674: holding
+VB_DEFINITE_HEIGHT for the stretch relayout, so the stretched height is definite
+for percentage heights as the flexbox spec says, set and cleared bit-only).
+674's version is the one that lands, here, ahead of the rest of 674; 673's
+box.h / layout_flex.c hunks are dropped. CSS-pivot-stretch (673) and
+CSS-674-flexstretch both pass with it.
+
 diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
 --- a/content/handlers/html/box_ink.h
 +++ b/content/handlers/html/box_ink.h
@@ -133,43 +128,55 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
 --- a/content/handlers/html/layout_flex.c
 +++ b/content/handlers/html/layout_flex.c
-@@ -2137,12 +2137,27 @@
+@@ -2137,11 +2137,43 @@
  					 b->type == BOX_INLINE_GRID) &&
  					layout_grid_stretch_begin(b, stretched);
  
-+				/* Patch 673: a row-flex item's stretched height is
-+				 * definite for the relayout below. Without this,
-+				 * layout_flex_inner re-reads the item's CSS height
-+				 * (auto) and lays its children out at content
-+				 * height, so a nested flex item (YouTube's pivot
-+				 * bar: item -> tab) kept its content height and
-+				 * justify-content:center had no free space. The
-+				 * flag is cleared immediately after the relayout;
-+				 * the restore below still covers non-flex items. */
-+				if (ctx->horizontal)
-+					b->flags |= VB_STRETCH_HEIGHT;
- 				/* Relayout children for stretch. */
- 				if (!layout_flex_item(ctx, item, b->width)) {
-+					if (ctx->horizontal)
-+						b->flags &= ~VB_STRETCH_HEIGHT;
- 					if (gst)
- 						layout_grid_stretch_end();
- 					return;
+-				/* Relayout children for stretch. */
+-				if (!layout_flex_item(ctx, item, b->width)) {
+-					if (gst)
+-						layout_grid_stretch_end();
+-					return;
++				/* Patch 674: a nested flex container's stretch
++				 * relayout re-derives its height from the CSS
++				 * (auto) and resets it to its content height, so
++				 * its children align against the content height
++				 * instead of the stretched one (GitHub's header:
++				 * .LogoSlot / .toggleSlot are stretched to the
++				 * 52px row but their 24px / 32px children were
++				 * laid out at y 0 instead of centred at 14 / 10,
++				 * under the title-bar overlay). Hold the flag
++				 * layout_flex_inner already uses to keep a preset
++				 * height across an auto-height re-read for this
++				 * one relayout, then drop it: the stretched size
++				 * is a used size for this pass, not a permanent
++				 * definite height. */
++				{
++					/* Patch 674 (Review 1): touch only the
++					 * VB_DEFINITE_HEIGHT bit. Restoring the
++					 * whole flags word (the first version) also
++					 * wiped any flag the relayout itself set
++					 * on b. Set the bit only if it was not
++					 * already set, and clear only that bit
++					 * afterwards. */
++					bool had_definite = (b->flags & VB_DEFINITE_HEIGHT) != 0;
++					bool hold = ctx->horizontal &&
++						(b->type == BOX_FLEX ||
++						 b->type == BOX_INLINE_FLEX);
++					if (hold && !had_definite)
++						b->flags |= VB_DEFINITE_HEIGHT;
++					if (!layout_flex_item(ctx, item, b->width)) {
++						if (hold && !had_definite)
++							b->flags &= ~VB_DEFINITE_HEIGHT;
++						if (gst)
++							layout_grid_stretch_end();
++						return;
++					}
++					if (hold && !had_definite)
++						b->flags &= ~VB_DEFINITE_HEIGHT;
  				}
-+				if (ctx->horizontal)
-+					b->flags &= ~VB_STRETCH_HEIGHT;
  				if (gst)
  					layout_grid_stretch_end();
- 				/* VitaBrowser: the stretched size is the item's used
-@@ -2571,7 +2586,7 @@
- 				flex, flex->style, NULL, &flex->height,
- 				NULL, NULL, &max_height, &min_height,
- 				flex->margin, flex->padding, flex->border);
--		if ((flex->flags & VB_DEFINITE_HEIGHT) &&
-+		if ((flex->flags & (VB_DEFINITE_HEIGHT | VB_STRETCH_HEIGHT)) &&
- 				flex->height == AUTO && preset_h != AUTO)
- 			flex->height = preset_h;
- 	}
 diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
 --- a/content/handlers/javascript/quickjs/macsurf_qjs.c
 +++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
