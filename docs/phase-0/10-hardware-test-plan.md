@@ -32778,7 +32778,16 @@ reference on its root, released by the libdom DELETED user-data handler; the
 root's link to its host is weak and cleared there; the ancestor walk in
 `vb_shadow_root_containing` unrefs every parent. Frames checked: Google's
 "Trending searches" list now draws as in Chrome (before: page footer in its
-place), MDN's search pill draws, GitHub shows relative dates. Known gaps, not
+place), MDN's search pill draws, GitHub shows relative dates.
+**Correction (controller, later the same day):** the Google gain is NOT this
+unit. Master before 677 already drew "Trending searches" (sc675: google 92.5,
+visual 0.956), and unit 679's census, built without 677, shows the same
+64 -> 80 jump between two runs with no shadow change. The block loads
+asynchronously and is sometimes missing when the frame is taken; the junior's
+base run and fix run fell on different sides of that. I accepted the
+attribution without checking it against sc675 -- a single-run wide check
+cannot attribute a live-site jump that large, and the frames should have been
+compared with the previous full scorecard first. Known gaps, not
 fixed here: `:host` and `::slotted()` rules do not apply (needs cascade work in
 libcss), MDN's Theme / language switchers draw in 1 of 3 runs (attach timing),
 the Scrimba banner never renders its lit fallback. Main-tree gate with 677
