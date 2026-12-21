@@ -1,0 +1,207 @@
+# Patch 673: YouTube m.youtube.com -- three geometry defects
+#
+# 1. Everything between the top bar and the bottom nav sat ~16px too
+#    high (rich-grid-renderer-contents had no .rich-grid-top-margin).
+#    Cause: ytm-rich-grid-renderer measures its own host once on mount
+#    (_.Or effect in ytmweb.js) and caches the layout decision. The
+#    first getBoundingClientRect runs during parsing, before any box
+#    exists, so it answered a fabricated zero and the grid stayed
+#    single-column. Fix: qjs_el_get_rect latches a declined read while
+#    the document is LOADING; html_reformat fires ONE synthetic window
+#    resize after the first layout_document, so the page's own resize
+#    handler re-measures against real boxes. Live: rich-grid-top-margin
+#    present, card y 267 -> 283, rich-grid y 48 -> 64. Test:
+#    JS-prelayout-measure.html (2/2; disarm: no resize, script never
+#    completes).
+#
+# 2. Bottom nav icons/labels sat ~10px high. Cause: a row-flex item
+#    that is itself a flex container stretches to 56px, but
+#    layout_flex_inner re-read the item's CSS height (auto) for the
+#    stretch relayout, so its children laid out at content height and
+#    justify-content:center had no free space. Fix: VB_STRETCH_HEIGHT
+#    keeps the preset stretched height definite for the relayout only
+#    (mirrors VB_DEFINITE_HEIGHT). Live: pivot tabs 36 -> 56px,
+#    titles y 512 -> 522. Test: CSS-pivot-stretch.html (3/3; disarm:
+#    1/3).
+#
+# 3. The feed-nudge card's shadow ended in a hard edge at y=407
+#    instead of fading to y=414. Cause: box_ink_outset grew shadow ink
+#    by spread + blur/2, but html_redraw_shadow_bands paints to
+#    offset + spread + blur; the half-blur bound shrank every
+#    ancestor's descendant-extent clip by blur/2. Fix: grow by the
+#    full blur (conservative for the flat-ring fallback too).
+#    Test: CSS-shadow-ink.html pixel check at (480,208)/(480,210)
+#    grey, not white (disarm: 255,255,255).
+#
+# Scorecard (same Chrome reference): youtube 86.9 -> 96.9, text 1.0,
+# visual 0.672 -> 0.922, err 2 (unchanged).
+#
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -110,6 +110,10 @@
+ 					 * positioned box whose height comes
+ 					 * from top + bottom: percentage
+ 					 * heights inside resolve against it */
++	VB_STRETCH_HEIGHT = 1 << 23, /* Patch 673: during a flex cross-axis
++				 * stretch relayout of a row-flex item,
++				 * the preset (stretched) height is
++				 * definite for this pass only */
+ 	VB_COUNTS = 1 << 22,	/* patch 374: a child element of this box
+ 				 * (or one of its pseudo-elements) reset,
+ 				 * incremented or showed a counter while the
+diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -218,12 +218,19 @@
+ 
+ 	if (css_computed_box_shadow_full(style) != NULL) {
+ 		/* VitaBrowser (patch 97): outer shadows from the full list,
+-		 * grown by spread and half the blur as redraw.c paints them. */
++		 * grown by spread and the FULL blur. The banded painter
++		 * (html_redraw_shadow_bands, unit 611) paints the outer
++		 * extent at offset + spread + blur, not half the blur; the
++		 * flat-ring fallback paints within half the blur, so full
++		 * blur is the conservative bound for both. Half the blur
++		 * here cut every shadow by blur/2 in its ancestors'
++		 * descendant-extent clips (YouTube's feed-nudge card:
++		 * 0 4px 16px, ink bottom 12 instead of 20). */
+ 		const int32_t *full = css_computed_box_shadow_full(style);
+ 		int i;
+ 		for (i = 0; i < full[0]; i++) {
+ 			const int32_t *s = full + 1 + CSS_BOX_SHADOW_FIELDS * i;
+-			int grow = s[3] + (s[2] > 0 ? s[2] / 2 : 0);
++			int grow = s[3] + (s[2] > 0 ? s[2] : 0);
+ 			if (s[4] & CSS_BOX_SHADOW_FLAG_INSET)
+ 				continue;
+ 			if ((float)(grow - s[0]) > fl) fl = (float)(grow - s[0]);
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -6166,6 +6166,22 @@
+ 	htmlc->had_initial_layout = true;
+ 	htmlc->late_reflow_pending = false;
+ 
++	/* Patch 673: if a geometry read was declined before this first
++	 * layout (no box tree yet), the page may have cached a fabricated
++	 * zero measurement. Fire ONE synthetic resize now that boxes are
++	 * real, so mount-time measure-once code re-measures (YouTube's
++	 * rich-grid layout-sizing effect). The latch is content-keyed and
++	 * taken exactly once; later reformats do not re-fire. */
++#ifdef WITH_QUICKJS
++	{
++		extern int qjs_geom_prelayout_take(void *c);
++		if (htmlc->js_thread != NULL &&
++				qjs_geom_prelayout_take(c))
++			js_fire_event(htmlc->js_thread, "resize",
++					(htmlc->document), NULL);
++	}
++#endif
++
+ 	/* calculate next reflow time at three times what it took to reflow */
+ 	nsu_getmonotonic_ms(&ms_after);
+ 
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -2137,12 +2137,27 @@
+ 					 b->type == BOX_INLINE_GRID) &&
+ 					layout_grid_stretch_begin(b, stretched);
+ 
++				/* Patch 673: a row-flex item's stretched height is
++				 * definite for the relayout below. Without this,
++				 * layout_flex_inner re-reads the item's CSS height
++				 * (auto) and lays its children out at content
++				 * height, so a nested flex item (YouTube's pivot
++				 * bar: item -> tab) kept its content height and
++				 * justify-content:center had no free space. The
++				 * flag is cleared immediately after the relayout;
++				 * the restore below still covers non-flex items. */
++				if (ctx->horizontal)
++					b->flags |= VB_STRETCH_HEIGHT;
+ 				/* Relayout children for stretch. */
+ 				if (!layout_flex_item(ctx, item, b->width)) {
++					if (ctx->horizontal)
++						b->flags &= ~VB_STRETCH_HEIGHT;
+ 					if (gst)
+ 						layout_grid_stretch_end();
+ 					return;
+ 				}
++				if (ctx->horizontal)
++					b->flags &= ~VB_STRETCH_HEIGHT;
+ 				if (gst)
+ 					layout_grid_stretch_end();
+ 				/* VitaBrowser: the stretched size is the item's used
+@@ -2571,7 +2586,7 @@
+ 				flex, flex->style, NULL, &flex->height,
+ 				NULL, NULL, &max_height, &min_height,
+ 				flex->margin, flex->padding, flex->border);
+-		if ((flex->flags & VB_DEFINITE_HEIGHT) &&
++		if ((flex->flags & (VB_DEFINITE_HEIGHT | VB_STRETCH_HEIGHT)) &&
+ 				flex->height == AUTO && preset_h != AUTO)
+ 			flex->height = preset_h;
+ 	}
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -3063,6 +3063,27 @@
+ static int g_geom_settled = 0;
+ static void *g_geom_settled_c = NULL;
+ 
++/* Patch 673: a getBoundingClientRect that answered from no box while the
++ * document was still LOADING necessarily answered a fabricated zero
++ * (no layout tree existed yet, or the element's box had not been built).
++ * Frameworks that measure once on mount and cache the decision (YouTube's
++ * rich-grid layout-sizing effect) never re-measure, so the page renders
++ * in the fallback layout forever. Latch the content; html_reformat fires
++ * ONE synthetic window resize after the first layout_document, which
++ * re-runs the page's own resize re-measurement against real boxes. */
++static int g_geom_prelayout_declined = 0;
++static void *g_geom_prelayout_c = NULL;
++
++int qjs_geom_prelayout_take(void *c)
++{
++	if (g_geom_prelayout_declined && g_geom_prelayout_c == c) {
++		g_geom_prelayout_declined = 0;
++		g_geom_prelayout_c = NULL;
++		return 1;
++	}
++	return 0;
++}
++
+ static void qjs_geom_settle_begin(void)
+ {
+ 	g_geom_settled = 0;
+@@ -11247,6 +11268,32 @@
+ 
+ 	qjs_geometry_flush(ctx);	/* fixes1073 (#265) */
+ 	b = qjs_box_for(ctx, this_val);
++	if (b == NULL) {
++		/* Patch 673: a declined read during LOADING (see the latch
++		 * above). Only a node actually in the document counts -- a
++		 * detached template measure is not a layout decision. */
++		struct content *tc = qjs_get_content_for_ctx(ctx);
++		dom_node *nd = qjs_get_node(this_val);
++		if (tc != NULL && nd != NULL &&
++				tc->status == CONTENT_STATUS_LOADING) {
++			dom_node *anc = nd;
++			int in_doc = 0;
++			for (;;) {
++				dom_node_type nt = (dom_node_type)0;
++				if (dom_node_get_node_type(anc, &nt) !=
++						DOM_NO_ERR)
++					break;
++				if ((int)nt == 9) { in_doc = 1; break; }
++				if (dom_node_get_parent_node(anc, &anc) !=
++						DOM_NO_ERR || anc == NULL)
++					break;
++			}
++			if (in_doc) {
++				g_geom_prelayout_declined = 1;
++				g_geom_prelayout_c = (void *) tc;
++			}
++		}
++	}
+ 	if (b != NULL && qjs_inline_extent(b, &ix0, &iy0, &ix1, &iy1)) {
+ 		/* patch 202: an inline's rect is its fragments' union */
+ 		qjs_box_origin(b, &x, &y);

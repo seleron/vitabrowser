@@ -384,6 +384,7 @@ CSS-bgsizepct file:///app0:/testpages/CSS-background-size-pct.html
 CSS-iswhere file:///app0:/testpages/CSS-is-where.html
 CSS-bigsheet file:///app0:/testpages/CSS-rewrite-bigsheet.html
 CSS-shadow file:///app0:/testpages/CSS-box-shadow.html
+CSS-shadow-ink file:///app0:/testpages/CSS-shadow-ink.html
 CSS-color file:///app0:/testpages/CSS-modern-color.html
 CSS-spacing file:///app0:/testpages/CSS-spacing.html
 CSS-overflow-x file:///app0:/testpages/CSS-overflow-x.html
@@ -796,6 +797,8 @@ NET-css-archwiki-sitenotice http://127.0.0.1:$HP/CSS-archwiki-sitenotice.html
 NET-css-archwiki-titlebar http://127.0.0.1:$HP/CSS-archwiki-titlebar.html
 NET-css-archwiki-header-lineheight http://127.0.0.1:$HP/CSS-archwiki-header-lineheight.html
 NET-css-mix-baseline http://127.0.0.1:$HP/CSS-mix-baseline.html
+NET-css-pivot-stretch http://127.0.0.1:$HP/CSS-pivot-stretch.html
+NET-js-prelayout-measure http://127.0.0.1:$HP/JS-prelayout-measure.html
 NET-css-account-bar http://127.0.0.1:$HP/CSS-account-bar.html
 NET-css-appearance http://127.0.0.1:$HP/CSS-appearance.html
 NET-css-gcs-props http://127.0.0.1:$HP/CSS-gcs-props.html
@@ -4577,6 +4580,35 @@ PY
 mx669ok=$(printf '%s\n' "$mx669px" | tail -1)
 echo "  CSS-mix-baseline ink bottoms: ${mx669px:-none} (want equal within 1px)"
 [ "${mx669ok:-none}" = "ok" ] || fail "mix-baseline ink bottoms ${mx669px:-none}"
+# Pivot stretch (Patch 673): a row-flex item that is itself a flex
+# container stretches to the row's cross size and the stretched height
+# is definite for the relayout, so justify-content:center centres the
+# icon+title group (YouTube's pivot bar).
+pvp=$(ls "$R"/*NET-css-pivot-stretch*.plot 2>/dev/null)
+pvr=$(sed -n 's/.*STR \(PIVOT: [0-9]*\/[0-9]* passed\).*/\1/p' $pvp 2>/dev/null | head -1)
+echo "  CSS-pivot-stretch: ${pvr:-no summary}"
+[ -n "$pvp" ] && grep -aho 'STR [0-9] [^"]*FAIL' $pvp | sort -u | sed 's/^STR /  /'
+[ "$pvr" = "PIVOT: 3/3 passed" ] || fail "nested flex item stretch (Patch 673)"
+# Pre-layout measure (Patch 673): a getBoundingClientRect declined
+# before any box exists latches, and one synthetic resize after the
+# first layout lets the page re-measure against real geometry.
+prm=$(ls "$R"/*NET-js-prelayout-measure*.plot 2>/dev/null)
+prr=$(sed -n 's/.*STR \(PRELAYOUT: [0-9]*\/[0-9]* passed\).*/\1/p' $prm 2>/dev/null | head -1)
+echo "  JS-prelayout-measure: ${prr:-no summary}"
+[ -n "$prm" ] && grep -aho 'STR [0-9] [^"]*FAIL' $prm | sort -u | sed 's/^STR /  /'
+[ "$prr" = "PRELAYOUT: 2/2 passed" ] || fail "pre-layout geometry latch / resize (Patch 673)"
+# Shadow ink (Patch 673): a shadowed box that is the only descendant
+# of its ancestors paints to offset + spread + blur. Pixel samples at
+# x=480 below the card's bottom edge (y=192): y=208 and y=210 are
+# grey, not white -- the half-blur ink clip cut the falloff at y=206.
+si_snap=$(ls "$OUT"/snaps/N-*-CSS-shadow-ink.png 2>/dev/null | head -1)
+si_px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$si_snap" 480,208 480,210 2>/dev/null | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+echo "  CSS-shadow-ink: pixels [${si_px:-none}] (grey, grey)"
+si_ok=1
+[ -n "$si_snap" ] || si_ok=0
+set -- $si_px; [ $# -eq 2 ] || si_ok=0
+for si_v in $si_px; do [ "${si_v%%,*}" -lt 255 ] || si_ok=0; done
+[ "$si_ok" = 1 ] || fail "box-shadow ink extent (Patch 673)"
 # Account bar (Patch 182): a script innerHTML on a standards-mode page
 # must not switch the page into quirks; the absolutely-positioned
 # sign-in button stays top-right, live class matching stays case-sensitive.
