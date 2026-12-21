@@ -2618,7 +2618,8 @@ echo "  CSS-table-height: ${th581r:-no result} (TBLH581: 6/6 passed)"
 # line-height: 0 !important + font-size: 0 !important on its row). And a
 # nowrap text box after a zero-width inline start box is forced in, not
 # left for the next line (GitHub's commit-message <a> came out 3 lines
-# tall). Chromium 11/11 + 7/7, 669 3/11 + 1/7.
+# tall). Chromium 11/11 + 9/9 (Review 1: +2 mid-line nowrap checks),
+# 669 3/11 + 1/7.
 lh670seg=$(pgseg CSS-line-height-zero)
 lh670r=$(printf '%s\n' "$lh670seg" | sed -n 's/.*\[js\] \(LH670: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-line-height-zero: ${lh670r:-no result} (LH670: 11/11 passed)"
@@ -2626,9 +2627,9 @@ echo "  CSS-line-height-zero: ${lh670r:-no result} (LH670: 11/11 passed)"
 [ "$lh670r" = "LH670: 11/11 passed" ] || fail "line-height: 0 / below-font-size line-heights"
 nw670seg=$(pgseg CSS-nowrap-inline)
 nw670r=$(printf '%s\n' "$nw670seg" | sed -n 's/.*\[js\] \(NW670: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-echo "  CSS-nowrap-inline: ${nw670r:-no result} (NW670: 7/7 passed)"
+echo "  CSS-nowrap-inline: ${nw670r:-no result} (NW670: 9/9 passed)"
 [ -n "$nw670seg" ] && printf '%s\n' "$nw670seg" | grep -o '\[js\] NW670 [0-9] FAIL.*' | sed 's/^/  /'
-[ "$nw670r" = "NW670: 7/7 passed" ] || fail "white-space: nowrap through inline elements"
+[ "$nw670r" = "NW670: 9/9 passed" ] || fail "white-space: nowrap through inline elements"
 # Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
 # U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
 # the 32px item's marker ends further from its text than the 16px one's.
