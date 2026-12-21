@@ -1675,6 +1675,16 @@ m676p=$(ls "$R"/*NET-css-iframe-media-resize.plot 2>/dev/null | head -1)
 m676r=$(sed -n 's/.*STR \(IFRAMEMEDIA676: [0-9]*\/[0-9]* passed\).*/\1/p' "$m676p" 2>/dev/null | head -1)
 echo "  css-iframe-media-resize: ${m676r:-no summary}"
 [ -n "$m676p" ] && grep -o 'STR [0-9]* [^"]*FAIL' "$m676p" | sed 's/^STR /  /'
+# Patch 676 Review 1: the log must show a MEDIA676 reconvert for a
+# breakpoint-crossing resize (iframe B, 300 -> 960, cascaded at
+# 300) and none whose old and new widths are both above the child's
+# 659px breakpoint (iframe C, 960 -> 900: no reconvert), and no
+# gave-up.
+m676seg=$(pgseg NET-css-iframe-media-resize)
+m676reconv=$(printf '%s\n' "$m676seg" | grep -c 'MEDIA676 reconvert' || true)
+m676wide=$(printf '%s\n' "$m676seg" | awk '/MEDIA676 reconvert/ { match($0, /MEDIA676 reconvert ([0-9]+) x [0-9]+ -> ([0-9]+) x/, a); if (a[1] > 659 && a[2] > 659) n++ } END { print n+0 }')
+m676gaveup=$(printf '%s\n' "$m676seg" | grep -c 'MEDIA676 gave up' || true)
+echo "  css-iframe-media-resize: MEDIA676 reconverts=${m676reconv} non-crossing=${m676wide} gave-up=${m676gaveup}"
 # Patch 214: line-height: normal is the font's own (1.164).
 l214p=$(ls "$R"/*NET-css-line-height-normal.plot 2>/dev/null | head -1)
 l214r=$(sed -n 's/.*STR \(LINEH214: [0-9]*\/[0-9]* passed\).*/\1/p' "$l214p" 2>/dev/null | head -1)
@@ -4955,7 +4965,7 @@ soft_pass "$dsr" "DOMSTALL: 8/8 passed" "$dsp" 8 && [ "${ds_local:-0}" -ge 3 ] &
 [ "$n211r" = "NEST211: 6/6 passed" ] && \
 [ "$a212r" = "ALPHA212: 4/4 passed" ] && \
 [ "$m213r" = "MQFEAT213: 4/4 passed" ] && \
-[ "$m676r" = "IFRAMEMEDIA676: 3/3 passed" ] && \
+[ "$m676r" = "IFRAMEMEDIA676: 6/6 passed" ] && [ "$m676reconv" -ge 1 ] && [ "$m676wide" = "0" ] && [ "$m676gaveup" = "0" ] && \
 [ "$l214r" = "LINEH214: 3/3 passed" ] && \
 [ "$s215r" = "SUBTLE215: 5/5 passed" ] && \
 [ "$u216r" = "SUPABS216: 3/3 passed" ] && \

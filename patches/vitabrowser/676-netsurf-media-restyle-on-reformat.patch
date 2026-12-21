@@ -21,30 +21,510 @@
 # re-cascades. Deduped, retried while the reconvert refuses, cancelled
 # in html_destroy. No site-specific code.
 #
-# Test: CSS-iframe-media-resize.html (+ -child.html) -- an iframe
-# first laid out at 300px, resized to 960px; the child's @media
-# (max-width: 659px) box must go 200px -> 600px. Chrome 3/3; unpatched
-# 2/3 (iw=960 mm659=false box=200); fixed 3/3. Registered as
-# NET-css-iframe-media-resize with an IFRAMEMEDIA676 gate check.
-# Live: 5/5 modal after the fix; scorecard (same Chrome reference)
-# visual 0.408 -> 0.838, score 72.0 -> 89.2, text 0.905 both.
+# Review 1 (2026-12-21): the baseline is now the media viewport the
+# box tree was CASCADED with (htmlc->rl_cascade_w/h, stored by
+# html_get_dimensions() at conversion and at every reconvert), not
+# the previous reformat -- a first reformat already at 960x544 after
+# a 300x150 cascade no longer misses. A reconvert is only scheduled
+# when a stylesheet has a width/height @media breakpoint between the
+# cascade size and the new size: breakpoints are scanned from the
+# sheet text at nscss_convert (libcss exposes no parsed media
+# lists), px/em/rem/pt, plus range syntax; orientation /
+# aspect-ratio / unparseable features reconvert conservatively.
+# Each reconvert and each give-up is logged (MEDIA676 ...).
+# Test: CSS-iframe-media-resize.html (+ -child.html) -- A laid out
+# at 300px then resized to 960px; B resized on the child's first
+# message (cascade at 300, first reformat already large); C resized
+# 960px -> 900px crossing no breakpoint (must not reconvert, checked
+# in the gate log). Chrome 6/6; fixed 6/6, exactly one MEDIA676
+# reconvert (B, 300 x 150 -> 960 x 150). Wide check against
+# score/sc675: guardian 73.4 -> 90.3 (visual 0.404 -> 0.826), all
+# other sites unchanged except live-site churn (hackernews -0.017,
+# ddglite -0.031 on a DuckDuckGo bot wall, bbc +0.065; 0 MEDIA676
+# reconverts on those sites). Live: 5/5 modal after the fix;
+# scorecard (same Chrome reference) visual 0.408 -> 0.838, score
+# 72.0 -> 89.2, text 0.905 both.
 #
+diff --git a/content/handlers/css/css.c b/content/handlers/css/css.c
+--- a/content/handlers/css/css.c
++++ b/content/handlers/css/css.c
+@@ -20,6 +20,7 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <string.h>
++#include <ctype.h>
+ #include <assert.h>
+ #include <libwapcaplet/libwapcaplet.h>
+ #include <dom/dom.h>
+@@ -70,6 +71,13 @@
+ 	uint32_t next_to_register;	/**< Index of next import to register */
+ 	nscss_done_callback done;	/**< Completion callback */
+ 	void *pw;			/**< Client data */
++	/* Patch 676: @media width/height breakpoints scanned from the
++	 * sheet's text at nscss_convert (see nscss_scan_media_bp), so
++	 * html_reformat_inner can tell whether a new size can change
++	 * any cascaded rule. */
++	struct nscss_media_bp *media_bps;
++	unsigned int media_bp_count, media_bp_cap;
++	int media_flags;
+ };
+ 
+ /**
+@@ -418,6 +426,210 @@
+ 			(const uint8_t *) data, size);
+ }
+ 
++/* Patch 676: scan a sheet's text for @media width/height breakpoints.
++ * Libcss exposes no enumeration of the parsed media lists (its
++ * stylesheet API is create/append/data_done only), and the sheets'
++ * text is only ever whole here -- nscss_convert, just before the
++ * text is handed to libcss -- so this is the cheapest reliable
++ * source. The scan is conservative in the safe direction: a
++ * feature it cannot reduce to a px/em/rem/pt breakpoint sets
++ * NSCSS_MQ_OTHER, which makes a size change reconvert rather than
++ * miss a restyle. Orientation / aspect-ratio set their own flags.
++ * Only the @media prelude is scanned (up to the opening brace);
++ * declaration values such as width: 300px in a rule body are not
++ * breakpoints. */
++#define NSCSS_BP_MAX 256
++
++static css_fixed nscss_bp_fixed(double v)
++{
++	if (v < 0.0) v = 0.0;
++	if (v > 100000.0) v = 100000.0;
++	return (css_fixed)(v * 1024.0 + 0.5); /* CSS_RADIX_POINT 10 */
++}
++
++/* 1 = length found and unit is px/em/rem/pt (*unit set);
++ * -1 = length found with some other unit; 0 = no length in range. */
++static int nscss_bp_find_length(const char *s, const char *end,
++			double *val, int *unit)
++{
++	const char *p = s;
++	while (p < end) {
++		if (isdigit((unsigned char)*p) ||
++		    (*p == '.' && p + 1 < end && isdigit((unsigned char)p[1]))) {
++			double v = 0.0, scale = 0.1;
++			char ubuf[8];
++			int ui = 0;
++			while (p < end && isdigit((unsigned char)*p)) {
++				v = v * 10.0 + (*p - '0');
++				p++;
++			}
++			if (p < end && *p == '.') {
++				p++;
++				while (p < end && isdigit((unsigned char)*p)) {
++					v += (*p - '0') * scale;
++					scale *= 0.1;
++					p++;
++				}
++			}
++			while (p < end && ui < (int)sizeof(ubuf) - 1 &&
++			       isalpha((unsigned char)*p)) {
++				ubuf[ui++] = (char)tolower((unsigned char)*p);
++				p++;
++			}
++			ubuf[ui] = '\0';
++			if (strcmp(ubuf, "px") == 0) { *val = v; *unit = NSCSS_BP_PX; return 1; }
++			if (strcmp(ubuf, "em") == 0) { *val = v; *unit = NSCSS_BP_EM; return 1; }
++			if (strcmp(ubuf, "rem") == 0) { *val = v; *unit = NSCSS_BP_REM; return 1; }
++			if (strcmp(ubuf, "pt") == 0) { *val = v; *unit = NSCSS_BP_PT; return 1; }
++			return -1; /* a length, but not one we can place */
++		}
++		p++;
++	}
++	return 0;
++}
++
++static void nscss_scan_media_bp(const char *d, size_t n,
++				struct content_css_data *css)
++{
++	size_t i = 0;
++
++	while (i + 6 <= n) {
++		const char *prelude, *pend;
++		size_t j;
++
++		/* An @media inside a comment is not a rule. */
++		if (d[i] == '/' && i + 1 < n && d[i + 1] == '*') {
++			i += 2;
++			while (i + 1 < n && !(d[i] == '*' && d[i + 1] == '/'))
++				i++;
++			i += 2;
++			continue;
++		}
++		if (strncasecmp(d + i, "@media", 6) != 0 ||
++		    (i + 6 < n && (isalnum((unsigned char)d[i + 6]) || d[i + 6] == '-'))) {
++			i++;
++			continue;
++		}
++		prelude = d + i + 6;
++		pend = prelude;
++		while ((size_t)(pend - d) < n && *pend != '{' && *pend != ';') {
++			if (*pend == '/' && pend + 1 < d + n && pend[1] == '*') {
++				pend += 2;
++				while ((size_t)(pend - d) < n &&
++				       !(pend[0] == '*' && pend + 1 < d + n && pend[1] == '/'))
++					pend++;
++				if ((size_t)(pend - d) < n) pend += 2;
++			} else {
++				pend++;
++			}
++		}
++		if ((size_t)(pend - d) >= n || *pend != '{') {
++			i = (size_t)(pend - d) + 1;
++			continue;
++		}
++		/* Scan the prelude for media features. j is an offset
++		 * into d throughout; prelude is d + i + 6. */
++		j = (size_t)(prelude - d);
++		while (j < (size_t)(pend - d)) {
++			const char *id_start, *id_end, *p;
++			size_t id_len;
++			char idbuf[24];
++			size_t k;
++
++			if (d[j] == '/' && j + 1 < (size_t)(pend - d) && d[j + 1] == '*') {
++				j += 2;
++				while (j < (size_t)(pend - d) &&
++				       !(d[j] == '*' && j + 1 < (size_t)(pend - d) &&
++				         d[j + 1] == '/'))
++					j++;
++				j += 2;
++				continue;
++			}
++			if (!isalpha((unsigned char)d[j]) && d[j] != '-') {
++				j++;
++				continue;
++			}
++			id_start = d + j;
++			while (j < (size_t)(pend - d) &&
++			       (isalnum((unsigned char)d[j]) || d[j] == '-'))
++				j++;
++			id_end = d + j;
++			id_len = (size_t)(id_end - id_start);
++			if (id_len >= sizeof(idbuf)) continue;
++			for (k = 0; k < id_len; k++)
++				idbuf[k] = (char)tolower((unsigned char)id_start[k]);
++			idbuf[k] = '\0';
++			if (strcmp(idbuf, "orientation") == 0) {
++				css->media_flags |= NSCSS_MQ_ORIENTATION;
++				continue;
++			}
++			if (strcmp(idbuf, "aspect-ratio") == 0 ||
++			    strcmp(idbuf, "min-aspect-ratio") == 0 ||
++			    strcmp(idbuf, "max-aspect-ratio") == 0) {
++				css->media_flags |= NSCSS_MQ_ASPECT;
++				continue;
++			}
++			if (strcmp(idbuf, "width") != 0 &&
++			    strcmp(idbuf, "min-width") != 0 &&
++			    strcmp(idbuf, "max-width") != 0 &&
++			    strcmp(idbuf, "height") != 0 &&
++			    strcmp(idbuf, "min-height") != 0 &&
++			    strcmp(idbuf, "max-height") != 0) {
++				continue; /* device-width etc.: not the viewport */
++			}
++			/* Boolean feature, e.g. (width): no threshold. */
++			p = id_end;
++			while (p < pend && isspace((unsigned char)*p)) p++;
++			if (p < pend && *p == ')') continue;
++			/* Length after the feature: (max-width: 659px),
++			 * (width >= 659px). Then before it:
++			 * (659px <= width). */
++			{
++				double v = 0.0;
++				int unit = 0;
++				int found = nscss_bp_find_length(id_end,
++								 pend, &v, &unit);
++				if (found == 0) {
++					const char *lo = prelude;
++					if ((size_t)(id_start - prelude) > 32)
++						lo = id_start - 32;
++					found = nscss_bp_find_length(lo, id_start, &v, &unit);
++				}
++				if (found == 1) {
++					if (css->media_bp_count < NSCSS_BP_MAX) {
++						if (css->media_bp_count == css->media_bp_cap) {
++							unsigned int nc = css->media_bp_cap ?
++									css->media_bp_cap * 2 : 16;
++							struct nscss_media_bp *nb =
++								realloc(css->media_bps,
++									nc * sizeof(*nb));
++							if (nb == NULL) {
++								css->media_flags |= NSCSS_MQ_OTHER;
++								continue;
++							}
++							css->media_bps = nb;
++							css->media_bp_cap = nc;
++						}
++						css->media_bps[css->media_bp_count].value =
++							nscss_bp_fixed(v);
++						css->media_bps[css->media_bp_count].unit = unit;
++						css->media_bps[css->media_bp_count].is_height =
++							(strcmp(idbuf, "height") == 0 ||
++							 strcmp(idbuf, "min-height") == 0 ||
++							 strcmp(idbuf, "max-height") == 0);
++						css->media_bp_count++;
++					} else {
++						css->media_flags |= NSCSS_MQ_OTHER;
++					}
++				} else {
++					css->media_flags |= NSCSS_MQ_OTHER;
++				}
++			}
++		}
++		i = (size_t)(pend - d) + 1;
++	}
++}
++
+ /**
+  * Convert a CSS content ready for use
+  *
+@@ -444,11 +656,17 @@
+ 		      (unsigned long)(rw != NULL ? len : css->pending_len),
+ 		      (unsigned int)(t1 - t0),
+ 		      nsurl_access(content_get_url(c)));
++		/* Patch 676: scan the text actually handed to libcss
++		 * (the rewrite, when one was made) for @media
++		 * breakpoints, before either copy is freed. */
+ 		if (rw != NULL) {
++			nscss_scan_media_bp(rw, len, &css->data);
+ 			error = nscss_process_css_data(&css->data, rw,
+ 					(unsigned int)len);
+ 			free(rw);
+ 		} else {
++			nscss_scan_media_bp(css->pending, css->pending_len,
++					&css->data);
+ 			error = nscss_process_css_data(&css->data,
+ 					css->pending,
+ 					(unsigned int)css->pending_len);
+@@ -541,6 +759,11 @@
+ 		c->imports[i].c = NULL;
+ 	}
+ 
++	free(c->media_bps);
++	c->media_bps = NULL;
++	c->media_bp_count = c->media_bp_cap = 0;
++	c->media_flags = 0;
++
+ 	free(c->imports);
+ 
+ 	if (c->sheet != NULL) {
+@@ -632,6 +855,27 @@
+ 	return c->data.imports;
+ }
+ 
++/* exported interface documented in content/handlers/css/css.h */
++bool nscss_get_media_breakpoints(hlcache_handle *h,
++			 const struct nscss_media_bp **bps,
++			 unsigned int *n, int *flags)
++{
++	nscss_content *c;
++
++	if (h == NULL || content_get_type(h) != CONTENT_CSS)
++		return false;
++	c = (nscss_content *) hlcache_handle_get_content(h);
++	if (c == NULL)
++		return false;
++	if (bps != NULL)
++		*bps = c->data.media_bps;
++	if (n != NULL)
++		*n = c->data.media_bp_count;
++	if (flags != NULL)
++		*flags = c->data.media_flags;
++	return true;
++}
++
+ /**
+  * Compute the type of a content
+  *
+diff --git a/content/handlers/css/css.h b/content/handlers/css/css.h
+--- a/content/handlers/css/css.h
++++ b/content/handlers/css/css.h
+@@ -58,4 +58,43 @@
+  */
+ struct nscss_import *nscss_get_imports(struct hlcache_handle *h, uint32_t *n);
+ 
++/**
++ * Patch 676: one @media width/height breakpoint found in a sheet's
++ * text at conversion (content/handlers/css/css.c). The value is raw
++ * (unconverted); the caller converts em/rem against the document's
++ * font_size_default and pt at 96/72 px. Only px/em/rem/pt lengths
++ * are recorded here -- anything else (vw, %, calc(), a feature with
++ * no parseable length) sets a flag on the sheet instead.
++ */
++typedef enum {
++	NSCSS_BP_PX,
++	NSCSS_BP_EM,
++	NSCSS_BP_REM,
++	NSCSS_BP_PT
++} nscss_media_bp_unit;
++
++struct nscss_media_bp {
++	css_fixed value;
++	int unit; /* nscss_media_bp_unit */
++	bool is_height; /* height feature, else width */
++};
++
++/* Flags returned by nscss_get_media_breakpoints(). */
++#define NSCSS_MQ_ORIENTATION 1 /* (orientation: ...) present */
++#define NSCSS_MQ_ASPECT      2 /* (aspect-ratio: ...) present */
++#define NSCSS_MQ_OTHER       4 /* a width/height feature whose outcome a
++				 * size change could flip but which has no
++				 * recorded breakpoint (unknown unit, calc,
++				 * no length, or too many breakpoints) */
++
++/**
++ * Retrieve the @media width/height breakpoints recorded for a CSS
++ * content at conversion, and its orientation / aspect-ratio / other
++ * flags. Returns false when the handle is not a CSS content or has
++ * not been converted yet.
++ */
++bool nscss_get_media_breakpoints(struct hlcache_handle *h,
++			 const struct nscss_media_bp **bps,
++			 unsigned int *n, int *flags);
++
+ #endif
 diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 --- a/content/handlers/html/html.c
 +++ b/content/handlers/html/html.c
-@@ -5396,6 +5396,32 @@
+@@ -64,6 +64,7 @@
+ 
+ #include "html/html.h"
+ #include "css/select.h"	/* patch 511: nscss_get_blank_style */
++#include "css/css.h"	/* patch 676: nscss_get_media_breakpoints */
+ 
+ /* VitaBrowser: file-scope declarations for symbols MacSurf declared inside the
+  * functions that call them. Upstream builds with -Wnested-externs, so an
+@@ -1644,6 +1645,17 @@
+ 	 * media queries naturally match the desktop branch. */
+ 	htmlc->media.width  = w;
+ 	htmlc->media.height = h;
++	/* Patch 676: remember the viewport this cascade used, in the
++	 * units htmlc->media uses. html_reformat_inner compares a new
++	 * reformat size against this, not against the previous
++	 * reformat: the first reformat may already be at the new size
++	 * (an iframe unhidden before its first layout), and comparing
++	 * reformats against each other then never fires. This runs at
++	 * conversion and again inside html_reconvert, so a reconvert
++	 * re-reads the baseline. */
++	htmlc->rl_cascade_w = htmlc->media.width;
++	htmlc->rl_cascade_h = htmlc->media.height;
++	htmlc->rl_cascade_known = true;
+ 	/* fixes273 (#52) - derive orientation from viewport dims so
+ 	 * @media (orientation: landscape) / (orientation: portrait)
+ 	 * evaluates correctly. Without this, orientation defaults to
+@@ -5396,6 +5408,156 @@
  	return html_reconvert_has_droppable_inflight((html_content *) c);
  }
  
++/* Patch 676: does any @media width/height breakpoint lie between the
++ * cascade viewport and the new size? Breakpoints come from the
++ * sheet text scanned at nscss_convert (libcss exposes no parsed
++ * media lists); em/rem convert against this document's
++ * font_size_default, pt at 96/72 px. A sheet flagged orientation /
++ * aspect-ratio / other reconverts conservatively when the relevant
++ * geometry can have flipped. vw/vh units are not media features
++ * here: layout already re-evaluates them on every reformat. */
++static css_fixed html_media676_bp_css_px(const struct nscss_media_bp *bp,
++					 css_fixed font_size_default)
++{
++	switch (bp->unit) {
++	case NSCSS_BP_EM:
++	case NSCSS_BP_REM:
++		return FMUL(bp->value,
++			    font_size_default != 0 ? font_size_default :
++						     INTTOFIX(16));
++	case NSCSS_BP_PT:
++		return FDIV(FMUL(bp->value, INTTOFIX(96)), INTTOFIX(72));
++	case NSCSS_BP_PX:
++	default:
++		return bp->value;
++	}
++}
++
++static bool html_media676_sheet_crossed(hlcache_handle *h,
++					css_fixed old_w, css_fixed old_h,
++					css_fixed new_w, css_fixed new_h,
++					css_fixed font_size_default,
++					int depth)
++{
++	const struct nscss_media_bp *bps = NULL;
++	unsigned int n = 0, i;
++	int flags = 0;
++	struct nscss_import *imports = NULL;
++	uint32_t ni = 0, k;
++
++	if (h == NULL || depth > 4)
++		return false;
++	if (!nscss_get_media_breakpoints(h, &bps, &n, &flags))
++		return false;
++	for (i = 0; i < n; i++) {
++		css_fixed t = html_media676_bp_css_px(&bps[i],
++						      font_size_default);
++		css_fixed lo = bps[i].is_height ?
++			(old_h < new_h ? old_h : new_h) :
++			(old_w < new_w ? old_w : new_w);
++		css_fixed hi = bps[i].is_height ?
++			(old_h < new_h ? new_h : old_h) :
++			(old_w < new_w ? new_w : old_w);
++		if (lo <= t && t <= hi)
++			return true;
++	}
++	if ((flags & NSCSS_MQ_ORIENTATION) != 0 &&
++	    ((old_w > old_h) != (new_w > new_h)))
++		return true;
++	if (((flags & NSCSS_MQ_ASPECT) != 0 ||
++	     (flags & NSCSS_MQ_OTHER) != 0) &&
++	    (old_w != new_w || old_h != new_h))
++		return true;
++	imports = nscss_get_imports(h, &ni);
++	if (imports == NULL)
++		return false;
++	for (k = 0; k < ni; k++) {
++		if (html_media676_sheet_crossed(imports[k].c,
++						old_w, old_h, new_w, new_h,
++						font_size_default, depth + 1))
++			return true;
++	}
++	return false;
++}
++
++static bool html_media676_breakpoint_crossed(html_content *htmlc,
++					     css_fixed old_w, css_fixed old_h,
++					     css_fixed new_w, css_fixed new_h)
++{
++	unsigned int i;
++
++	if (htmlc->stylesheets == NULL)
++		return false;
++	for (i = 0; i < htmlc->stylesheet_count; i++) {
++		if (htmlc->stylesheets[i].sheet == NULL ||
++		    htmlc->stylesheets[i].unused)
++			continue;
++		if (content_get_status(htmlc->stylesheets[i].sheet) ==
++		    CONTENT_STATUS_ERROR)
++			continue;
++		if (html_media676_sheet_crossed(htmlc->stylesheets[i].sheet,
++						old_w, old_h, new_w, new_h,
++						htmlc->unit_len_ctx.font_size_default,
++						0))
++			return true;
++	}
++	return false;
++}
++
 +/* Patch 676: a reformat at a new size re-lays-out with the styles the
 + * box tree was cascaded with, whose @media (width) rules were decided
-+ * at the build's media viewport (html_get_dimensions). Re-convert:
-+ * it re-reads the viewport and re-cascades. Scheduled, never called
-+ * from inside html_reformat_inner (reflowing), and retried while the
-+ * reconvert's own preconditions refuse it. */
++ * at the cascade viewport (htmlc->rl_cascade_*, html_get_dimensions).
++ * Re-convert: it re-reads the viewport and re-cascades. Scheduled,
++ * never called from inside html_reformat_inner (reflowing), and
++ * retried while the reconvert's own preconditions refuse it. */
 +static void html_media_restyle_cb(void *p)
 +{
 +	html_content *htmlc = p;
++	css_fixed old_w, old_h, new_w, new_h;
 +	int rc;
 +
 +	if (macos9_content_is_live(&htmlc->base) == 0 || htmlc->aborted) {
@@ -52,12 +532,39 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 +		htmlc->rl_media_restyle_tries = 0;
 +		return;
 +	}
++	old_w = htmlc->rl_cascade_w;
++	old_h = htmlc->rl_cascade_h;
++	new_w = htmlc->rl_pending_w;
++	new_h = htmlc->rl_pending_h;
++	/* A later reconvert may already have cascaded at the pending
++	 * size, or the size may have returned to the cascade size. */
++	if (!htmlc->rl_cascade_known || (new_w == old_w && new_h == old_h)) {
++		htmlc->rl_media_restyle_pending = false;
++		htmlc->rl_media_restyle_tries = 0;
++		return;
++	}
 +	rc = html_reconvert_content(&htmlc->base);
-+	if (rc != NSERROR_OK && htmlc->rl_media_restyle_tries < 5) {
++	if (rc == NSERROR_OK) {
++		macsurf_debug_log_writef(
++			"MEDIA676 reconvert %d x %d -> %d x %d %s",
++			(int)FIXTOINT(old_w), (int)FIXTOINT(old_h),
++			(int)FIXTOINT(new_w), (int)FIXTOINT(new_h),
++			nsurl_access(content_get_url((struct content *) htmlc)));
++		htmlc->rl_media_restyle_pending = false;
++		htmlc->rl_media_restyle_tries = 0;
++		return;
++	}
++	if (htmlc->rl_media_restyle_tries < 5) {
 +		htmlc->rl_media_restyle_tries++;
 +		guit->misc->schedule(80, html_media_restyle_cb, htmlc);
 +		return;
 +	}
++	macsurf_debug_log_writef(
++		"MEDIA676 gave up %d x %d -> %d x %d after %d tries %s",
++		(int)FIXTOINT(old_w), (int)FIXTOINT(old_h),
++		(int)FIXTOINT(new_w), (int)FIXTOINT(new_h),
++		htmlc->rl_media_restyle_tries,
++		nsurl_access(content_get_url((struct content *) htmlc)));
 +	htmlc->rl_media_restyle_pending = false;
 +	htmlc->rl_media_restyle_tries = 0;
 +}
@@ -65,43 +572,53 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
  static void html_reformat_inner(struct content *c, int width, int height);
  
  /* unit 644: layout's time */
-@@ -5606,6 +5632,35 @@
+@@ -5606,6 +5768,45 @@
  	 * invalidator, and its prototype are retained for that work). */
  	(void) htmlc->minmax_measured_while_active;
  
 +	/* Patch 676: the box tree was cascaded with the media viewport
-+	 * of its build, so a reformat alone re-lays-out with @media
-+	 * (width) rules decided at that first size. An iframe loaded
-+	 * box-less at 300x150 and then unhidden full-screen kept the
-+	 * narrow branch (the Sourcepoint consent dialog's sheet layout
-+	 * at 960px) while innerWidth and matchMedia already read the
-+	 * new size. A changed reformat size after READY schedules a
-+	 * reconvert, which re-reads the viewport and re-cascades. */
-+	if (width > 0 && height > 0) {
-+		if (htmlc->rl_reformat_w == 0) {
-+			htmlc->rl_reformat_w = width;
-+			htmlc->rl_reformat_h = height;
-+		} else if (width != htmlc->rl_reformat_w ||
-+			   height != htmlc->rl_reformat_h) {
-+			htmlc->rl_reformat_w = width;
-+			htmlc->rl_reformat_h = height;
-+			if (!htmlc->rl_media_restyle_pending &&
-+			    (content__get_status(&htmlc->base) ==
-+				CONTENT_STATUS_READY ||
-+			     content__get_status(&htmlc->base) ==
-+				CONTENT_STATUS_DONE)) {
-+				htmlc->rl_media_restyle_pending = true;
-+				htmlc->rl_media_restyle_tries = 0;
-+				guit->misc->schedule(0, html_media_restyle_cb,
-+					    htmlc);
-+			}
++	 * recorded in htmlc->rl_cascade_* (html_get_dimensions), so a
++	 * reformat alone re-lays-out with @media (width) rules decided
++	 * at that size. An iframe loaded box-less at 300x150 and then
++	 * unhidden full-screen kept the narrow branch (the Sourcepoint
++	 * consent dialog's sheet layout at 960px) while innerWidth and
++	 * matchMedia already read the new size. Compare against the
++	 * cascade viewport -- not the previous reformat, whose first
++	 * call may already be at the new size -- and reconvert only
++	 * when a stylesheet breakpoint lies between the two sizes:
++	 * iframes and auto-height embeds resize often, and a full
++	 * reconvert of a big page is not free. */
++	if (width > 0 && height > 0 && htmlc->rl_cascade_known) {
++		css_fixed dpi = htmlc->unit_len_ctx.device_dpi != 0 ?
++			htmlc->unit_len_ctx.device_dpi : nscss_screen_dpi;
++		css_fixed new_w = css_unit_device2css_px(INTTOFIX(width), dpi);
++		css_fixed new_h = css_unit_device2css_px(INTTOFIX(height), dpi);
++
++		if (htmlc->rl_media_restyle_pending) {
++			/* Keep the newest target while one is in flight. */
++			htmlc->rl_pending_w = new_w;
++			htmlc->rl_pending_h = new_h;
++		} else if ((new_w != htmlc->rl_cascade_w ||
++			    new_h != htmlc->rl_cascade_h) &&
++			   (content__get_status(&htmlc->base) ==
++			     CONTENT_STATUS_READY ||
++			    content__get_status(&htmlc->base) ==
++			     CONTENT_STATUS_DONE) &&
++			   html_media676_breakpoint_crossed(
++					htmlc, htmlc->rl_cascade_w,
++					htmlc->rl_cascade_h, new_w, new_h)) {
++			htmlc->rl_pending_w = new_w;
++			htmlc->rl_pending_h = new_h;
++			htmlc->rl_media_restyle_pending = true;
++			htmlc->rl_media_restyle_tries = 0;
++			guit->misc->schedule(0, html_media_restyle_cb, htmlc);
 +		}
 +	}
 +
  	MS_LOG("html_reformat: pre-layout_document");
  	/* VitaBrowser: MacSurf bracketed this call with QuickDraw font-measure
  	 * counters and Mac Memory Manager heap probes (macos9_font_measure_*,
-@@ -19770,6 +19825,7 @@
+@@ -19770,6 +19971,7 @@
  	guit->misc->schedule(-1, html_module_prefetch_poll, c);
  #endif
  	guit->misc->schedule(-1, html_relayout_notify, c);
@@ -112,14 +629,19 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
 --- a/content/handlers/html/private.h
 +++ b/content/handlers/html/private.h
-@@ -226,6 +226,12 @@
+@@ -226,6 +226,17 @@
  	 * boxes' generation was recorded (rl_boxes_gen) */
  	css_fixed rl_bm_mw, rl_bm_mh, rl_bm_vw, rl_bm_vh;
  	lwc_string *rl_bm_scheme;	/* compared, never dereferenced */
-+	/* VitaBrowser patch 676: the size of the last html_reformat, and a
-+	 * media-restyle reconvert scheduled when it changes after READY
-+	 * (the box tree was cascaded at its build's media viewport) */
-+	int rl_reformat_w, rl_reformat_h;
++	/* VitaBrowser patch 676: the media viewport (htmlc->media, in
++	 * CSS px) the box tree was last cascaded with -- recorded by
++	 * html_get_dimensions() at conversion and at every reconvert.
++	 * A reformat at a different size only needs a reconvert when a
++	 * @media breakpoint lies between this size and the new one.
++	 * The pending pair is the newest reformat size awaiting one. */
++	css_fixed rl_cascade_w, rl_cascade_h;
++	bool rl_cascade_known;
++	css_fixed rl_pending_w, rl_pending_h;
 +	bool rl_media_restyle_pending;
 +	int rl_media_restyle_tries;
  	/**< Style selection media specification */

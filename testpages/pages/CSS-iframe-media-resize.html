@@ -9,15 +9,33 @@ body { font-family: sans-serif; margin: 10px; }
 .pass { background: #cfc; }
 </style>
 <script>
-/* Patch 676: an iframe first laid out at 300x150 (the box-less size
- * a display:none iframe loads at, as Sourcepoint's consent dialog on
- * theguardian.com does) must re-evaluate @media (width) rules when
- * resized to full width. Before the fix a reformat re-laid-out with
- * the styles cascaded at 300px: matchMedia already read 960, but
- * #box stayed at the narrow 200px rule -- the dialog rendered as a
- * bottom sheet instead of a modal. */
+/* Patch 676 (Review 1): an iframe's @media (width) rules are cascaded
+ * at the media viewport of its first build (html_get_dimensions), so
+ * a reformat alone -- even the first one, if it is already at full
+ * width -- must re-evaluate them when the size crosses a breakpoint.
+ * Before the fix a reformat re-laid-out with the styles cascaded at
+ * 300px: matchMedia already read 960, but #box stayed at the narrow
+ * 200px rule -- the Sourcepoint consent dialog rendered as a bottom
+ * sheet instead of a modal.
+ *
+ * Three iframes, same child (@media max-width: 659px, #box 600px
+ * wide, 200px narrow):
+ *  A (#f): laid out at 300px, then resized to 960px (crossing).
+ *  B (#g): resized from 300px to 960px on the child's first message,
+ *          before its first reformat -- the cascade-at-300,
+ *          first-reformat-already-large case. Comparing reformats
+ *          against the previous reformat misses this; only the
+ *          cascade viewport is the right baseline.
+ *  C (#h): laid out at 960px, then resized to 900px (no breakpoint
+ *          crossed): the box must stay 600px and, in the engine log,
+ *          no MEDIA676 reconvert may fire for this resize -- a
+ *          resize that crosses no breakpoint must not rebuild the
+ *          document. The JS checks below cover the layout; the gate
+ *          covers the log. */
 (function () {
-	var k = 0, N = 3, last = '', seen = false;
+	var k = 0, N = 6, lastByTag = {};
+	function getLast(tag) { return lastByTag[tag] || ''; }
+	function setLast(tag, v) { lastByTag[tag] = v; }
 	function $(id) { return document.getElementById(id); }
 	function t(n, ok, text) {
 		var p = $('r' + n);
@@ -28,42 +46,74 @@ body { font-family: sans-serif; margin: 10px; }
 		$('sum').textContent = 'IFRAMEMEDIA676: ' + k + '/' + N + ' passed';
 		document.title = 'CSS iframe media resize (' + k + '/' + N + ')';
 	}
+	function parse(s) {
+		var m = (s || '').match(/iw=(\d+) mm659=(\w+) box=(-?\d+)/);
+		return m ? { iw: +m[1], mm: m[2], box: +m[3] } : null;
+	}
 	window.addEventListener('message', function (e) {
 		if (typeof e.data === 'string' && e.data.indexOf('iframemedia676 ') === 0) {
-			seen = true;
-			last = e.data.slice(11);
+			setLast(e.data.slice(15, 16), e.data.slice(11));
 		}
 	});
-	/* Gate NET pages get about a second of settle: wait for the
-	 * child's first message (it has laid out at 300px by then),
-	 * resize, and check after a few of its 150 ms polls. */
-	document.addEventListener('DOMContentLoaded', function () {
+	function waitFor(tag, cb) {
 		var waited = 0;
 		var iv = setInterval(function () {
 			waited += 50;
-			if (seen || waited >= 800) {
+			if (getLast(tag) || waited >= 800) {
 				clearInterval(iv);
-				$('f').style.width = '960px';
-				setTimeout(function () {
-					var iw = 0, mm = '?', box = -1;
-					var m = last.match(/iw=(\d+) mm659=(\w+) box=(-?\d+)/);
-					if (m) { iw = +m[1]; mm = m[2]; box = +m[3]; }
-					console.log('RESIZE676 final=' + last);
-					t(1, iw >= 900, 'final iframe innerWidth=' + iw + ' (last: ' + last + ')');
-					t(2, mm === 'false', 'final matchMedia(max-width:659px)=' + mm);
-					t(3, box >= 500, 'final #box width=' + box + 'px (wide rule, not stuck narrow 200px)');
-				}, 600);
+				cb(getLast(tag));
 			}
 		}, 50);
+	}
+	document.addEventListener('DOMContentLoaded', function () {
+		/* B: resize on the child's first message (its DOMContentLoaded),
+		 * before its first reformat -- the cascade-at-300,
+		 * first-reformat-already-large case. */
+		waitFor('B', function () {
+			$('g').style.width = '960px';
+			setTimeout(function () {
+				var v = parse(getLast('B'));
+				console.log('RESIZE676 B final=' + getLast('B'));
+				t(4, !!(v && v.iw >= 900 && v.box >= 500), 'B (first-msg 300->960) final iw=' + (v ? v.iw : '?') + ' box=' + (v ? v.box : '?') + 'px (wide rule, not stuck narrow 200px)');
+			}, 400);
+		});
+
+		/* A: laid out at 300px, then resized to 960px. */
+		waitFor('A', function (first) {
+			$('f').style.width = '960px';
+			setTimeout(function () {
+				var v = parse(getLast('A'));
+				console.log('RESIZE676 A final=' + getLast('A'));
+				t(1, !!(v && v.iw >= 900), 'A final iframe innerWidth=' + (v ? v.iw : '?') + ' (last: ' + getLast('A') + ')');
+				t(2, !!(v && v.mm === 'false'), 'A final matchMedia(max-width:659px)=' + (v ? v.mm : '?'));
+				t(3, !!(v && v.box >= 500), 'A final #box width=' + (v ? v.box : '?') + 'px (wide rule, not stuck narrow 200px)');
+			}, 600);
+		});
+
+		/* C: 960px -> 900px crosses no breakpoint; box stays 600px. */
+		waitFor('C', function () {
+			$('h').style.width = '900px';
+			setTimeout(function () {
+				var v = parse(getLast('C'));
+				console.log('RESIZE676 C final=' + getLast('C'));
+				t(5, !!(v && v.iw >= 800 && v.iw <= 950), 'C (960->900) final iframe innerWidth=' + (v ? v.iw : '?'));
+				t(6, !!(v && v.box >= 500), 'C (960->900) final #box width=' + (v ? v.box : '?') + 'px (still wide rule)');
+			}, 500);
+		});
 	});
 })();
 </script>
 </head>
 <body>
-<div id="sum">IFRAMEMEDIA676: 0/3 passed</div>
+<div id="sum">IFRAMEMEDIA676: 0/6 passed</div>
 <p id="r1" class="wait">1 pending</p>
 <p id="r2" class="wait">2 pending</p>
 <p id="r3" class="wait">3 pending</p>
-<iframe id="f" src="CSS-iframe-media-resize-child.html" width="300" height="150" style="border:0;"></iframe>
+<p id="r4" class="wait">4 pending</p>
+<p id="r5" class="wait">5 pending</p>
+<p id="r6" class="wait">6 pending</p>
+<iframe id="f" src="CSS-iframe-media-resize-child.html?tag=A" width="300" height="150" style="border:0;"></iframe>
+<iframe id="g" src="CSS-iframe-media-resize-child.html?tag=B" width="300" height="150" style="border:0;"></iframe>
+<iframe id="h" src="CSS-iframe-media-resize-child.html?tag=C" width="960" height="150" style="border:0;"></iframe>
 </body>
 </html>
