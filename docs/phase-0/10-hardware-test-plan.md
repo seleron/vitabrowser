@@ -31980,3 +31980,68 @@ and stop the loop -- watchdog 3c85827d538b stays paused, state file
 LOOP CLOSED, no deadline, no finalizer; the 15-minute no_agent
 heartbeat (90f0bdd3da46) stays enabled but sends nothing while the
 state file says closed (its 2026-12-09 gate).
+
+## 2026-12-21 — pi-orchestrated units 663, 664, 666 landed; 665 held (Claude controller, pi juniors on Glimmer)
+
+New way of working (owner directive 2026-12-21): Claude plans, reviews and
+integrates; pi agents on the local Glimmer server implement in private
+sandboxes (`~/vitabrowser-work/pi/<name>`: a git worktree on branch
+`pi/<name>`, a private engine copy, its own ports). Every unit is re-checked
+by the controller before it lands: its gate re-run, the diff read, and a
+disarm redone.
+
+- **Patch 666 (gate time, sim only): 1514 s → ~195 s.** Profiled: 93 % of
+  the serial gate was one nsvita-sim walking pass N (542 network pages,
+  each waiting on a wall-clock settle) with the CPU idle. `GATE_SHARDS=K`
+  (default 8; 0 = the old single run) splits pass N over K workers
+  (`VITA_SIM_SHARD=main|A-B`, frontends/vita/main.c under
+  `VITA_HOST_SIM`). Each worker loads the page before its range first,
+  unrecorded, because pages depend on their predecessor: a stride split
+  failed NET-js-sheet-gen. Workers 2..K get their own httpd, because
+  `/fetch-count` is per process: one shared httpd failed JS-lazyimg 1/4.
+  `tools/vita-sim/merge-shards.py` merges the logs and dumps in page
+  order and fails unless every page merged exactly once (a disarm
+  dropping one page: "541 pages merged, 542 in the page list").
+  `split-pages.py` + `pgseg NAME` replace 165 awk scans of netsurf.log;
+  the output is byte-identical for all 163 names. The screenshot run is
+  now backgrounded. Strict runs (`GATE_TIMING_SOFT=0`): 8 workers
+  193-198 s, 12 workers 180 s, exit 0. The check output matches the
+  serial run except counters that depend on what other pages left in
+  the cache (all `>=` thresholds), per-port storage file names and
+  whole-run font totals.
+- **Patch 663: MouseEvent clientX/Y in viewport coordinates.** Before,
+  native events passed the document point through as clientX/Y.
+  pageX/Y stay document coordinates; offsetX/Y (always 0 before) are
+  measured from the target's padding edge. The synthetic MouseEvent
+  constructors gain pageX/Y. Review fix (controller): the junior's
+  version forced a geometry flush (a box-tree rebuild) for every
+  listener of every tap, inside html_mouse_action. offsetX/Y now read
+  the current tree only when no reconvert is pending. JS-event-coords:
+  `EVCOORDS ok client=250,240 page=250,640 offset=40,30`; with the
+  clientY subtraction disarmed it fails for all four event types.
+  Audit: elementFromPoint was already in viewport space (it compares
+  against getBoundingClientRect).
+- **Patch 664: hit testing follows paint order.** `box_is_hoisted` now
+  hoists every positioned box with z-index auto or >= 0, except sticky
+  with no z-index (unit 640 handles it) and negative z-index; text and
+  inline-end boxes are never hoisted. Only the hit-test code calls it, so
+  painting is unchanged. JS-hit-order: `HITORDER ok a b c d`; with the
+  old rule restored it reads `a=aBlock` (the event went to the later
+  in-flow block while the gadget stayed on the abspos button).
+- **Gate at master 7c9132c:** stack applied 745, failed 2 (the known
+  warts); `gate666.log` exit 0, 224 s including the sim build.
+  Pushed to origin.
+- **Unit 665 (GitHub post-662 attribution) — fix NOT landed.** The
+  3-run attribution: 246/246 post-load generated-content rebuilds are
+  `span.RepositoryNameText__qSvci4`, a display:block span with
+  ::before/::after inside a CSS grid; `full` came from the grid parent
+  (243 of 251). The junior's fix (a local grid relayout plus removing
+  the block-tag whitelist) moves the counters (block subtree 256 → 25)
+  but css/layout/rebuild time is unchanged over 3+3 live runs: 249 of
+  277 grid placements already found `html_rl_layout_pending` set, so
+  the batch-end whole-page layout happens anyway. On 6 other sites
+  (wikipedia, bbc, guardian, hackaday, stackoverflow, reddit) every
+  counter is the same with and without it. Wikipedia's 82-vs-5 is page
+  variance: base 82/82/5, fix 5/82/5. Kept off master (owner
+  confirmed). Branch `pi/listmarker` keeps it. **The next GitHub
+  target is the batch-end whole-page layout itself.**
