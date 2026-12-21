@@ -784,6 +784,10 @@ NET-js-appearance196 http://127.0.0.1:$HP/JS-appearance196.html
 NET-js-selectors http://127.0.0.1:$HP/JS-selectors.html
 NET-js-chardata http://127.0.0.1:$HP/JS-chardata.html
 NET-css-flex-header http://127.0.0.1:$HP/CSS-flex-header.html
+NET-css-archwiki-margin-collapse http://127.0.0.1:$HP/CSS-archwiki-margin-collapse.html
+NET-css-archwiki-sitenotice http://127.0.0.1:$HP/CSS-archwiki-sitenotice.html
+NET-css-archwiki-titlebar http://127.0.0.1:$HP/CSS-archwiki-titlebar.html
+NET-css-archwiki-header-lineheight http://127.0.0.1:$HP/CSS-archwiki-header-lineheight.html
 NET-css-account-bar http://127.0.0.1:$HP/CSS-account-bar.html
 NET-css-appearance http://127.0.0.1:$HP/CSS-appearance.html
 NET-css-gcs-props http://127.0.0.1:$HP/CSS-gcs-props.html
@@ -4447,6 +4451,35 @@ fhp=$(ls "$R"/*NET-css-flex-header*.plot 2>/dev/null)
 fhr=$(sed -n 's/.*STR \(FLEXHDR: [0-9]*\/[0-9]* passed\).*/\1/p' $fhp 2>/dev/null | head -1)
 echo "  CSS-flex-header: ${fhr:-no summary}"
 [ -n "$fhp" ] && grep -aho 'STR [0-9] [^"]*FAIL' $fhp | sort -u | sed 's/^STR /  /'
+# Patch 669 (ArchWiki): margin collapsing stops at a padded parent and is
+# not applied twice; a child's net-negative margins shrink its parent's
+# intrinsic width; line-height >> font-size centres the baseline on the
+# half-leading. Four reduced pages: deep-margin collapse, the sitenotice
+# chain, the titlebar flex row, and the 45px header line-height.
+mc669p=$(ls "$R"/*NET-css-archwiki-margin-collapse*.plot 2>/dev/null | head -1)
+mc669r=$(sed -n 's/.*STR \(MARGCOL: [0-9]*\/[0-9]* passed\).*/\1/p' "$mc669p" 2>/dev/null | head -1)
+echo "  CSS-archwiki-margin-collapse: ${mc669r:-no summary}"
+[ -n "$mc669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$mc669p" | sort -u | sed 's/^STR /  /'
+sn669p=$(ls "$R"/*NET-css-archwiki-sitenotice*.plot 2>/dev/null | head -1)
+sn669r=$(sed -n 's/.*STR \(NOTICE: [0-9]*\/[0-9]* passed\).*/\1/p' "$sn669p" 2>/dev/null | head -1)
+echo "  CSS-archwiki-sitenotice: ${sn669r:-no summary}"
+[ -n "$sn669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$sn669p" | sort -u | sed 's/^STR /  /'
+tb669p=$(ls "$R"/*NET-css-archwiki-titlebar*.plot 2>/dev/null | head -1)
+tb669r=$(sed -n 's/.*STR \(TITLEBAR: [0-9]*\/[0-9]* passed\).*/\1/p' "$tb669p" 2>/dev/null | head -1)
+echo "  CSS-archwiki-titlebar: ${tb669r:-no summary}"
+[ -n "$tb669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$tb669p" | sort -u | sed 's/^STR /  /'
+hl669p=$(ls "$R"/*NET-css-archwiki-header-lineheight*.plot 2>/dev/null | head -1)
+hl669r=$(sed -n 's/.*STR \(HDR45: [0-9]*\/[0-9]* passed\).*/\1/p' "$hl669p" 2>/dev/null | head -1)
+echo "  CSS-archwiki-header-lineheight: ${hl669r:-no summary}"
+[ -n "$hl669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$hl669p" | sort -u | sed 's/^STR /  /'
+# The header baseline is paint, not a rect: pixel check on the snapshot.
+# (692,29) is ink (153,153,153) and (692,38) background (51,51,51) with
+# the half-leading baseline; the old 0.75*line_height baseline paints
+# the other way round.
+hl669s=$(ls "$OUT"/snaps/N-*-NET-css-archwiki-header-lineheight.png 2>/dev/null | head -1)
+hl669px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$hl669s" 692,29 692,38 2>/dev/null | awk '{printf "%s ", $2}')
+echo "  CSS-archwiki-header-lineheight pixels: ${hl669px:-none} (153 51)"
+[ "${hl669px:-none}" = "153 51 " ] || fail "archwiki header-lineheight baseline pixels ${hl669px:-none}"
 # Account bar (Patch 182): a script innerHTML on a standards-mode page
 # must not switch the page into quirks; the absolutely-positioned
 # sign-in button stays top-right, live class matching stays case-sensitive.
