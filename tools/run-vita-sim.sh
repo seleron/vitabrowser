@@ -371,6 +371,10 @@ NET-js-fetch-http http://127.0.0.1:$HP/JS-fetch.html
 NET-js-fetch-https https://127.0.0.1:$((HP + 1))/JS-fetch.html
 NET-dns-name http://localhost:$HP/L1-layout-basics.html
 NET-dns-hang http://dead.sim-hang:$HP/L1-layout-basics.html
+# Unit 679: blob: URLs (createObjectURL registry + fetcher), over http
+# so the URL format check sees a real http origin. After the dns pages:
+# their gate check hardcodes the plot file's page number (24).
+NET-js-blob-url http://127.0.0.1:$HP/JS-blob-url.html
 NET-js-module-tls https://127.0.0.1:$((HP + 1))/JS-module-tls.html
 CSS-ovf file:///app0:/testpages/CSS-overflow-viewport.html
 CSS-space file:///app0:/testpages/CSS-inline-space.html
@@ -1215,6 +1219,15 @@ for port in "$HP" $((HP + 1)); do
 	[ "$c" -ge 4 ] || jsf_bad=$((jsf_bad + 1))
 done
 [ "$jsf_bad" -eq 0 ]
+
+# blob: URLs (unit 679): URL.createObjectURL registers the Blob's bytes
+# in the C registry and the blob fetcher serves them, so <script>,
+# <img>, fetch() and XHR all load them; revokeObjectURL makes fetch()
+# reject and <img> error. The page logs its result.
+blobseg=$(pgseg NET-js-blob-url)
+blobr=$(printf '%s\n' "$blobseg" | sed -n 's/.*\[js\] \(BLOBURL: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-blob-url: ${blobr:-no result} (BLOBURL: 7/7 passed)"
+[ "$blobr" = "BLOBURL: 7/7 passed" ] || fail "blob: URLs (createObjectURL / blob fetcher / revokeObjectURL)"
 
 # Streaming transport (Patch 131, S5/B1): XHR progress (readyState 2/3,
 # onprogress) and a real EventSource over the local server's /sse and

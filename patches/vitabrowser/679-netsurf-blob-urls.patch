@@ -1,0 +1,802 @@
+# netsurf: real blob: URLs (URL.createObjectURL registry + fetcher)
+# (patch 679)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 678)
+#
+# Unit 679: URL.createObjectURL was a stub in vita_polyfill.js that
+# discarded the bytes and returned a URL nothing could load, so
+# <script src="blob:...">, <img>, CSS url(blob:...), fetch() and XHR
+# on blob: URLs all failed. There was no blob fetcher.
+#
+# New content/fetchers/blob.c (+ blob.h, Makefile line, registration
+# in content/fetch.c, corestring_lwc_blob): a C-side registry
+# (uuid -> bytes + MIME type, owned by the creating JSContext) and a
+# blob fetcher modelled on data.c that answers 200 with the blob's
+# type as Content-Type, or FETCH_ERROR for unknown/revoked URLs.
+# The bytes are copied exactly once, from the Blob's native buffer
+# (macsurf_qjs_blob_bytes) into the registry; fetches serve the
+# stored buffer directly. Entries are freed on revokeObjectURL and
+# by vita_blob_drop_owner() at realm teardown (js_destroyheap and
+# the js_newthread navigation path, before JS_FreeContext), so
+# nothing leaks across navigations. Cap: 2 MiB, as for data: URLs.
+#
+# macsurf_qjs.c gains __vitaBlobCreateObjectURL /
+# __vitaBlobRevokeObjectURL next to Blob; vita_polyfill.js formats
+# blob:<origin>/<uuid> (origin 'null' for opaque origins) and throws
+# instead of minting an unloadable URL when the native call fails.
+# fetch()/XHR need no JS change: they already go through
+# fetch_start(), so the fetcher serves them too.
+#
+# Test: JS-blob-url.html (7/7 in sim and Chromium; base 1/7),
+# registered over HTTP in tools/run-vita-sim.sh with a BLOBURL 7/7
+# gate check. Disarm: fetcher always errors -> 2/7; drop_owner
+# disabled -> 0 BLOBURL teardown lines on navigation (restored:
+# entries=7 bytes=142). Wide census vs score/sc666: all sites
+# 83.4 -> 84.2 (google +15.7 from async trending content, 0 blob
+# creates there); no visual drop over 0.005; stackoverflow still
+# stops at "Just a moment..." with no blob: worker created
+# (Workers are the follow-up unit).
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -58,6 +58,7 @@
+ #include "content/fetchers/curl.h"
+ #endif
+ #include "content/fetchers/data.h"
++#include "content/fetchers/blob.h"
+ #include "content/fetchers/file/file.h"
+ #include "javascript/fetcher.h"
+ #include "content/urldb.h"
+@@ -386,6 +387,12 @@
+ 	if (ret != NSERROR_OK) {
+ 		return ret;
+ 	}
++
++	/* VitaBrowser unit 679: blob: URLs from URL.createObjectURL */
++	ret = fetch_blob_register();
++	if (ret != NSERROR_OK) {
++		return ret;
++	}
+ 
+ 	ret = fetch_file_register();
+ 	if (ret != NSERROR_OK) {
+diff --git a/content/fetchers/Makefile b/content/fetchers/Makefile
+--- a/content/fetchers/Makefile
++++ b/content/fetchers/Makefile
+@@ -1,6 +1,6 @@
+ # Content fetchers sources
+ 
+-S_FETCHERS_YES := data.c resource.c
++S_FETCHERS_YES := data.c resource.c blob.c
+ S_FETCHERS_NO :=
+ S_FETCHERS_$(NETSURF_USE_CURL) += curl.c
+ 
+diff --git a/content/fetchers/blob.c b/content/fetchers/blob.c
+new file mode 100644
+--- /dev/null
++++ b/content/fetchers/blob.c
+@@ -0,0 +1,445 @@
++/*
++ * Copyright 2026 VitaBrowser contributors.
++ *
++ * This file is part of NetSurf.
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ *
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * blob: scheme handling (VitaBrowser unit 679).
++ *
++ * URL.createObjectURL(blob) registers the Blob's bytes in a C-side
++ * registry (vita_blob_register, called from the QuickJS bridge) and
++ * returns blob:<origin>/<uuid>. This fetcher answers such URLs from
++ * the registry -- no JS is involved -- so <script>, <img>, CSS and
++ * the fetch()/XHR layer (all fetch_start() callers) load them.
++ *
++ * Memory: the bytes are copied exactly once, from the Blob's own
++ * buffer into the registry entry; a fetch hands the entry's buffer
++ * to the consumer directly. Entries are freed on revokeObjectURL
++ * and when the creating realm is destroyed (vita_blob_drop_owner,
++ * called from the bridge before JS_FreeContext).
++ */
++
++#include <stdbool.h>
++#include <string.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <libwapcaplet/libwapcaplet.h>
++
++#include "netsurf/inttypes.h"
++#include "utils/url.h"
++#include "utils/nsurl.h"
++#include "utils/corestrings.h"
++#include "utils/log.h"
++#include "utils/utils.h"
++#include "utils/ring.h"
++
++#include "content/fetch.h"
++#include "content/fetchers.h"
++#include "content/fetchers/blob.h"
++
++/* The Vita has little RAM and a Blob has no size limit in JS: cap the
++ * registry copy at the data: URL cap (unit 607). Bigger Blobs get a
++ * TypeError from createObjectURL instead of a registry entry. */
++#define BLOB_REGISTRY_MAX_LEN (2 * 1024 * 1024)
++
++extern void macsurf_debug_log_writef(const char *fmt, ...);
++extern void OSTLS_RandomBytes(void *out, unsigned long len);
++
++struct blob_entry {
++	char uuid[37];
++	uint8_t *bytes;
++	size_t len;
++	char *type;
++	void *owner;		/* creating realm (JSContext*), for teardown */
++	struct blob_entry *next;
++};
++
++static struct blob_entry *blob_registry = NULL;
++
++static void blob_entry_free(struct blob_entry *e)
++{
++	free(e->bytes);
++	free(e->type);
++	free(e);
++}
++
++static int blob_uuid_free(const char *uuid)
++{
++	struct blob_entry *e;
++	for (e = blob_registry; e != NULL; e = e->next)
++		if (strcmp(e->uuid, uuid) == 0)
++			return 0;
++	return 1;
++}
++
++static void blob_uuid_make(char out[37])
++{
++	static const char hex[] = "0123456789abcdef";
++	unsigned char b[16];
++	int i, p = 0;
++
++	OSTLS_RandomBytes(b, 16UL);
++	b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);	/* version 4 */
++	b[8] = (unsigned char)((b[8] & 0x3F) | 0x80);	/* RFC 4122 variant */
++	for (i = 0; i < 16; i++) {
++		if (i == 4 || i == 6 || i == 8 || i == 10)
++			out[p++] = '-';
++		out[p++] = hex[(b[i] >> 4) & 0x0F];
++		out[p++] = hex[b[i] & 0x0F];
++	}
++	out[p] = '\0';
++}
++
++/* exported interface documented in content/fetchers/blob.h */
++char *vita_blob_register(const uint8_t *bytes, size_t len,
++		const char *type, void *owner)
++{
++	struct blob_entry *e;
++	char *out;
++	int attempt;
++
++	if ((bytes == NULL && len != 0) || len > BLOB_REGISTRY_MAX_LEN)
++		return NULL;
++
++	e = (struct blob_entry *)calloc(1, sizeof(*e));
++	if (e == NULL) return NULL;
++	if (len != 0) {
++		e->bytes = (uint8_t *)malloc(len);
++		if (e->bytes == NULL) {
++			free(e);
++			return NULL;
++		}
++		memcpy(e->bytes, bytes, len);	/* the one and only copy */
++	}
++	e->len = len;
++	e->type = strdup(type != NULL ? type : "");
++	if (e->type == NULL) {
++		blob_entry_free(e);
++		return NULL;
++	}
++	e->owner = owner;
++
++	/* UUID v4 from the same entropy pool as crypto.randomUUID.
++	 * Retry on the (astronomically unlikely) collision with a live
++	 * entry so uniqueness does not rest on randomness alone. */
++	for (attempt = 0; attempt < 8; attempt++) {
++		blob_uuid_make(e->uuid);
++		if (blob_uuid_free(e->uuid)) break;
++	}
++	if (attempt == 8) {
++		blob_entry_free(e);
++		return NULL;
++	}
++	e->next = blob_registry;
++	blob_registry = e;
++
++	out = strdup(e->uuid);
++	if (out == NULL) {
++		vita_blob_revoke(e->uuid);
++		return NULL;
++	}
++	macsurf_debug_log_writef("BLOBURL create %s %lu",
++			e->type[0] != '\0' ? e->type : "(no type)",
++			(unsigned long)e->len);
++	return out;
++}
++
++/* exported interface documented in content/fetchers/blob.h */
++void vita_blob_revoke(const char *uuid)
++{
++	struct blob_entry **pp;
++
++	if (uuid == NULL) return;
++	for (pp = &blob_registry; *pp != NULL; pp = &(*pp)->next) {
++		if (strcmp((*pp)->uuid, uuid) == 0) {
++			struct blob_entry *dead = *pp;
++			*pp = dead->next;
++			blob_entry_free(dead);
++			return;
++		}
++	}
++}
++
++/* exported interface documented in content/fetchers/blob.h */
++bool vita_blob_lookup(const char *uuid, const uint8_t **bytes,
++		size_t *len, const char **type)
++{
++	struct blob_entry *e;
++
++	if (uuid == NULL) return false;
++	for (e = blob_registry; e != NULL; e = e->next) {
++		if (strcmp(e->uuid, uuid) == 0) {
++			*bytes = e->bytes;
++			*len = e->len;
++			*type = e->type;
++			return true;
++		}
++	}
++	return false;
++}
++
++/* exported interface documented in content/fetchers/blob.h */
++void vita_blob_drop_owner(void *owner)
++{
++	struct blob_entry **pp;
++	size_t freed = 0;
++	size_t freed_bytes = 0;
++
++	if (owner == NULL) return;
++	for (pp = &blob_registry; *pp != NULL; ) {
++		if ((*pp)->owner == owner) {
++			struct blob_entry *dead = *pp;
++			*pp = dead->next;
++			freed++;
++			freed_bytes += dead->len;
++			blob_entry_free(dead);
++		} else {
++			pp = &(*pp)->next;
++		}
++	}
++	if (freed != 0) {
++		macsurf_debug_log_writef("BLOBURL teardown entries=%lu bytes=%lu",
++				(unsigned long)freed, (unsigned long)freed_bytes);
++	}
++}
++
++/* The UUID is the last path segment: blob:<origin>/<uuid>. The origin
++ * (http://host:port or null) is not consulted -- see design.md. */
++static bool blob_uuid_from_url(const char *url, char out[37])
++{
++	const char *slash, *end;
++	size_t n;
++
++	if (url == NULL) return false;
++	slash = strrchr(url, '/');
++	if (slash == NULL || slash[1] == '\0') return false;
++	end = slash + 1;
++	while (*end != '\0' && *end != '?' && *end != '#') end++;
++	n = (size_t)(end - (slash + 1));
++	if (n != 36) return false;
++	memcpy(out, slash + 1, 36);
++	out[36] = '\0';
++	return true;
++}
++
++struct fetch_blob_context {
++	struct fetch *parent_fetch;
++	nsurl *url;
++	bool aborted;
++	bool locked;
++
++	struct fetch_blob_context *r_next, *r_prev;
++};
++
++static struct fetch_blob_context *ring = NULL;
++
++static bool fetch_blob_initialise(lwc_string *scheme)
++{
++	NSLOG(netsurf, INFO, "fetch_blob_initialise called for %s",
++	      lwc_string_data(scheme));
++	return true;
++}
++
++static void fetch_blob_finalise(lwc_string *scheme)
++{
++	NSLOG(netsurf, INFO, "fetch_blob_finalise called for %s",
++	      lwc_string_data(scheme));
++}
++
++static bool fetch_blob_can_fetch(const nsurl *url)
++{
++	return true;
++}
++
++static void fetch_blob_send_callback(const fetch_msg *msg,
++		struct fetch_blob_context *c)
++{
++	c->locked = true;
++	fetch_send_callback(msg, c->parent_fetch);
++	c->locked = false;
++}
++
++static void fetch_blob_send_header(struct fetch_blob_context *ctx,
++		const char *fmt, ...)
++{
++	char header[512];
++	fetch_msg msg;
++	va_list ap;
++	int len;
++
++	va_start(ap, fmt);
++	len = vsnprintf(header, sizeof(header), fmt, ap);
++	va_end(ap);
++
++	if (len >= (int)sizeof(header) || len < 0)
++		return;
++
++	msg.type = FETCH_HEADER;
++	msg.data.header_or_data.len = len;
++	msg.data.header_or_data.buf = (const uint8_t *)header;
++	fetch_blob_send_callback(&msg, ctx);
++}
++
++static void *fetch_blob_setup(struct fetch *parent_fetch, nsurl *url,
++		bool only_2xx, bool downgrade_tls, const char *post_urlenc,
++		const struct fetch_multipart_data *post_multipart,
++		const char **headers)
++{
++	struct fetch_blob_context *ctx = calloc(1, sizeof(*ctx));
++
++	if (ctx == NULL)
++		return NULL;
++
++	ctx->parent_fetch = parent_fetch;
++	ctx->url = nsurl_ref(url);
++
++	RING_INSERT(ring, ctx);
++
++	return ctx;
++}
++
++static bool fetch_blob_start(void *ctx)
++{
++	return true;
++}
++
++static void fetch_blob_free(void *ctx)
++{
++	struct fetch_blob_context *c = ctx;
++
++	nsurl_unref(c->url);
++	free(ctx);
++}
++
++static void fetch_blob_abort(void *ctx)
++{
++	/* As data.c: flag only; the poll loop performs cleanup. */
++	((struct fetch_blob_context *)ctx)->aborted = true;
++}
++
++static bool fetch_blob_process(struct fetch_blob_context *c)
++{
++	char uuid[37];
++	const uint8_t *bytes = NULL;
++	size_t len = 0;
++	const char *type = NULL;
++	fetch_msg msg;
++
++	NSLOG(netsurf, DEEPDEBUG, "url: %.140s", nsurl_access(c->url));
++
++	if (!blob_uuid_from_url(nsurl_access(c->url), uuid) ||
++			!vita_blob_lookup(uuid, &bytes, &len, &type)) {
++		/* Unknown, revoked or owner-destroyed: a network error,
++		 * as for a 404 -- fetch() rejects, XHR errors, and
++		 * <script>/<img> fire their error events. */
++		msg.type = FETCH_ERROR;
++		msg.data.error = "blob: URL not found";
++		fetch_blob_send_callback(&msg, c);
++		return false;
++	}
++
++	macsurf_debug_log_writef("BLOBURL fetch %s %lu",
++			uuid, (unsigned long)len);
++	return true;
++}
++
++static void fetch_blob_poll(lwc_string *scheme)
++{
++	fetch_msg msg;
++	struct fetch_blob_context *c, *save_ring = NULL;
++
++	(void)scheme;
++	while (ring != NULL) {
++		c = ring;
++		RING_REMOVE(ring, c);
++
++		if (c->locked == true) {
++			RING_INSERT(save_ring, c);
++			continue;
++		}
++
++		if (c->aborted == false && fetch_blob_process(c) == true) {
++			/* Re-lookup: the entry is borrowed, but the
++			 * callback below must not touch it after a
++			 * callback can have revoked it; re-read the
++			 * pointers for each send instead. */
++			char uuid[37];
++			const uint8_t *bytes = NULL;
++			size_t len = 0;
++			const char *type = NULL;
++
++			if (!blob_uuid_from_url(nsurl_access(c->url), uuid) ||
++					!vita_blob_lookup(uuid, &bytes, &len, &type)) {
++				NSLOG(netsurf, INFO,
++				      "Processing of %.140s failed!",
++				      nsurl_access(c->url));
++				assert(c->locked == false);
++				fetch_remove_from_queues(c->parent_fetch);
++				fetch_free(c->parent_fetch);
++				continue;
++			}
++
++			fetch_set_http_code(c->parent_fetch, 200);
++			/* An empty Blob type means application/octet-stream
++			 * on the wire (fetch spec default for a blob body). */
++			fetch_blob_send_header(c, "Content-Type: %s",
++					type[0] != '\0' ? type :
++						"application/octet-stream");
++			if (c->aborted == false) {
++				fetch_blob_send_header(c, "Content-Length: %"
++						PRIsizet, len);
++			}
++			if (c->aborted == false) {
++				msg.type = FETCH_DATA;
++				msg.data.header_or_data.buf = bytes;
++				msg.data.header_or_data.len = len;
++				fetch_blob_send_callback(&msg, c);
++			}
++			if (c->aborted == false) {
++				msg.type = FETCH_FINISHED;
++				fetch_blob_send_callback(&msg, c);
++			}
++		} else {
++			NSLOG(netsurf, INFO, "Processing of %.140s failed!",
++			      nsurl_access(c->url));
++			assert(c->locked == false);
++		}
++
++		fetch_remove_from_queues(c->parent_fetch);
++		fetch_free(c->parent_fetch);
++	}
++
++	ring = save_ring;
++}
++
++nserror fetch_blob_register(void)
++{
++	lwc_string *scheme = lwc_string_ref(corestring_lwc_blob);
++	const struct fetcher_operation_table fetcher_ops = {
++		.initialise = fetch_blob_initialise,
++		.acceptable = fetch_blob_can_fetch,
++		.setup = fetch_blob_setup,
++		.start = fetch_blob_start,
++		.abort = fetch_blob_abort,
++		.free = fetch_blob_free,
++		.poll = fetch_blob_poll,
++		.finalise = fetch_blob_finalise
++	};
++
++	return fetcher_add(scheme, &fetcher_ops);
++}
+diff --git a/content/fetchers/blob.h b/content/fetchers/blob.h
+new file mode 100644
+--- /dev/null
++++ b/content/fetchers/blob.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright 2026 VitaBrowser contributors.
++ *
++ * This file is part of NetSurf.
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ *
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * blob: scheme registry and fetcher interface (VitaBrowser unit 679).
++ */
++
++#ifndef NETSURF_CONTENT_FETCHERS_FETCH_BLOB_H
++#define NETSURF_CONTENT_FETCHERS_FETCH_BLOB_H
++
++#include <stdint.h>
++#include <stddef.h>
++
++/**
++ * Register blob scheme handler.
++ *
++ * \return NSERROR_OK on successful registration or error code on failure.
++ */
++nserror fetch_blob_register(void);
++
++/**
++ * Store one copy of bytes for a blob: URL and return its UUID
++ * (36 characters, NUL-terminated, caller frees), or NULL on failure.
++ *
++ * The bytes are copied exactly once, here; fetches serve the stored
++ * copy directly. owner identifies the creating realm (the bridge
++ * passes its JSContext*); entries are freed by vita_blob_drop_owner()
++ * when that realm is destroyed. The type is stored as given (may be
++ * "" for no type).
++ */
++char *vita_blob_register(const uint8_t *bytes, size_t len,
++		const char *type, void *owner);
++
++/**
++ * Free the registry entry for a UUID (36 chars), if any. Revoking an
++ * unknown UUID is a no-op.
++ */
++void vita_blob_revoke(const char *uuid);
++
++/**
++ * Look up a live entry by UUID. Returns NULL when unknown/revoked.
++ * The returned pointers borrow the registry entry; valid only until
++ * the entry is freed (revoke / owner drop).
++ */
++bool vita_blob_lookup(const char *uuid, const uint8_t **bytes,
++		size_t *len, const char **type);
++
++/**
++ * Free every entry owned by owner and log how many entries and bytes
++ * were freed (the leak counter for document teardown). Call before
++ * the owner's JSContext is freed, so a recycled context address can
++ * never match a live realm's entries.
++ */
++void vita_blob_drop_owner(void *owner);
++
++#endif
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -71,6 +71,7 @@
+  * uses for the same guard). */
+ #include "utils/nsurl.h"
+ #include "content/fetch.h"
++#include "content/fetchers/blob.h" /* VitaBrowser unit 679: blob: registry */
+ #include "content/urldb.h"
+ #include "content/content_protected.h"
+ #include "content/hlcache.h"	/* patch 282: Resource Timing */
+@@ -5775,6 +5776,69 @@
+ 			end - start, type);
+ }
+ 
++/* VitaBrowser unit 679: URL.createObjectURL / revokeObjectURL natives.
++ * The polyfill formats blob:<origin>/<uuid>; these only register the
++ * Blob's bytes (one copy, in the C registry the blob fetcher serves
++ * from) and drop entries. Owner is this JSContext*, so
++ * vita_blob_drop_owner() at realm teardown frees exactly this
++ * document's URLs and no other realm's. */
++static JSValue qjs_blob_create_object_url(JSContext *ctx,
++		JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	const uint8_t *bytes;
++	size_t len;
++	const char *type;
++	const char *origin;
++	char *uuid;
++	JSValue r;
++
++	(void)this_val;
++	if (argc < 1 || !macsurf_qjs_blob_bytes(argv[0], &bytes, &len,
++			&type)) {
++		return JS_ThrowTypeError(ctx,
++			"Failed to execute 'createObjectURL' on 'URL': "
++			"parameter 1 is not of type 'Blob'.");
++	}
++	origin = "null";
++	if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
++		origin = JS_ToCString(ctx, argv[1]);
++		if (origin == NULL) return JS_EXCEPTION;
++	}
++	uuid = vita_blob_register(bytes, len, type != NULL ? type : "",
++			ctx);
++	if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
++		JS_FreeCString(ctx, origin);
++	if (uuid == NULL) {
++		return JS_ThrowRangeError(ctx,
++			"Failed to execute 'createObjectURL' on 'URL': "
++			"blob is too large or out of memory");
++	}
++	r = JS_NewStringLen(ctx, uuid, 36);
++	free(uuid);
++	return r;
++}
++
++static JSValue qjs_blob_revoke_object_url(JSContext *ctx,
++		JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	const char *url, *slash;
++	char uuid[37];
++
++	(void)this_val;
++	if (argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
++	url = JS_ToCString(ctx, argv[0]);
++	if (url == NULL) return JS_UNDEFINED;
++	slash = strrchr(url, '/');
++	if (slash != NULL && slash[1] != '\0' &&
++			strlen(slash + 1) == 36) {
++		memcpy(uuid, slash + 1, 36);
++		uuid[36] = '\0';
++		vita_blob_revoke(uuid);
++	}
++	JS_FreeCString(ctx, url);
++	return JS_UNDEFINED;
++}
++
+ /* exported interface documented in macsurf_qjs.h */
+ bool macsurf_qjs_blob_bytes(JSValueConst v, const uint8_t **bytes,
+ 		size_t *len, const char **type)
+@@ -17542,6 +17606,12 @@
+ 	/* Blob is a real byte-owning browser object, registered before any JS
+ 	 * wrapper (including navigator.sendBeacon) can receive one. */
+ 	qjs_blob_install(ctx, global);
++	/* VitaBrowser unit 679: URL.createObjectURL / revokeObjectURL
++	 * natives, consumed by vita_polyfill.js's URL block. */
++	qjs_set_func(ctx, global, "__vitaBlobCreateObjectURL",
++		qjs_blob_create_object_url, 2);
++	qjs_set_func(ctx, global, "__vitaBlobRevokeObjectURL",
++		qjs_blob_revoke_object_url, 1);
+ 
+ 	/* --- crypto (getRandomValues / randomUUID) - fixes717 --- */
+ 	crypto_obj = JS_NewObject(ctx);
+@@ -24379,6 +24449,9 @@
+ 	if (heap->ctx != NULL) {
+ 		qjs_owner_unregister(heap->ctx);
+ 		qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++		/* VitaBrowser unit 679: this realm's blob: URLs die with it,
++		 * before the context address can be recycled. */
++		vita_blob_drop_owner(heap->ctx);
+ 		JS_FreeContext(heap->ctx);
+ 		/* fixes888 (#304) - same rule as js_newthread: a freed context
+ 		 * pointer must never stay visible on g_heap_list. This heap is not
+@@ -24504,6 +24577,10 @@
+ 				macsurf_debug_log_writef("LIFE QJS JOBDROP n=%d", dropped);
+ 			}
+ 			qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++			/* VitaBrowser unit 679: the old realm's blob: URLs die
++			 * with it; the fresh realm's entries (new context)
++			 * survive. Before JS_FreeContext, as above. */
++			vita_blob_drop_owner(heap->ctx);
+ 			macsurf_debug_log_writef("LIFE selmemo: %lu of %lu "
+ 				"selector calls answered from the memo",
+ 				qjs_selmemo_hits, qjs_selmemo_calls);
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -485,12 +485,30 @@
+ "\t\tif (typeof g.URL[k] === 'function') define(URL, k, g.URL[k]);\n"
+ "\t});\n"
+ "}\n"
++"/* Unit 679: blob: URLs are real. The bytes live in a C registry the\n"
++" * blob fetcher serves from (content/fetchers/blob.c), so a URL made\n"
++" * here loads in <script>, <img>, CSS, fetch() and XHR alike. The\n"
++" * native call returns only the UUID; this formats blob:<origin>/<uuid>\n"
++" * with the creating document's origin ('null' for opaque origins).\n"
++" * If the native call is unavailable or refuses the Blob, throw\n"
++" * rather than mint a URL nothing can load (the old stub did). */\n"
+ "if (typeof URL.createObjectURL !== 'function') {\n"
+-"\tvar blobs = 0;\n"
+-"\tdefine(URL, 'createObjectURL', function () {\n"
+-"\t\treturn 'blob:' + (g.location ? g.location.origin : 'null') + '/vita-' + (++blobs);\n"
++"\tdefine(URL, 'createObjectURL', function (blob) {\n"
++"\t\tif (!(blob instanceof Blob))\n"
++"\t\t\tthrow new TypeError(\"Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.\");\n"
++"\t\tif (typeof g.__vitaBlobCreateObjectURL !== 'function')\n"
++"\t\t\tthrow new TypeError(\"Failed to execute 'createObjectURL' on 'URL': blob: URLs are not supported\");\n"
++"\t\tvar uuid = g.__vitaBlobCreateObjectURL(blob,\n"
++"\t\t\tg.location ? g.location.origin : 'null');\n"
++"\t\tif (typeof uuid !== 'string' || uuid.length !== 36)\n"
++"\t\t\tthrow new TypeError(\"Failed to execute 'createObjectURL' on 'URL': blob could not be registered\");\n"
++"\t\treturn 'blob:' + (g.location ? g.location.origin : 'null') + '/' + uuid;\n"
++"\t});\n"
++"\tdefine(URL, 'revokeObjectURL', function (url) {\n"
++"\t\tif (typeof url === 'string' &&\n"
++"\t\t\t\ttypeof g.__vitaBlobRevokeObjectURL === 'function')\n"
++"\t\t\ttry { g.__vitaBlobRevokeObjectURL(url); } catch (e) { /* */ }\n"
+ "\t});\n"
+-"\tdefine(URL, 'revokeObjectURL', function () {});\n"
+ "}\n"
+ "\n"
+ "define(g, 'URL', URL);\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -484,12 +484,30 @@
+ 		if (typeof g.URL[k] === 'function') define(URL, k, g.URL[k]);
+ 	});
+ }
++/* Unit 679: blob: URLs are real. The bytes live in a C registry the
++ * blob fetcher serves from (content/fetchers/blob.c), so a URL made
++ * here loads in <script>, <img>, CSS, fetch() and XHR alike. The
++ * native call returns only the UUID; this formats blob:<origin>/<uuid>
++ * with the creating document's origin ('null' for opaque origins).
++ * If the native call is unavailable or refuses the Blob, throw
++ * rather than mint a URL nothing can load (the old stub did). */
+ if (typeof URL.createObjectURL !== 'function') {
+-	var blobs = 0;
+-	define(URL, 'createObjectURL', function () {
+-		return 'blob:' + (g.location ? g.location.origin : 'null') + '/vita-' + (++blobs);
++	define(URL, 'createObjectURL', function (blob) {
++		if (!(blob instanceof Blob))
++			throw new TypeError("Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.");
++		if (typeof g.__vitaBlobCreateObjectURL !== 'function')
++			throw new TypeError("Failed to execute 'createObjectURL' on 'URL': blob: URLs are not supported");
++		var uuid = g.__vitaBlobCreateObjectURL(blob,
++			g.location ? g.location.origin : 'null');
++		if (typeof uuid !== 'string' || uuid.length !== 36)
++			throw new TypeError("Failed to execute 'createObjectURL' on 'URL': blob could not be registered");
++		return 'blob:' + (g.location ? g.location.origin : 'null') + '/' + uuid;
++	});
++	define(URL, 'revokeObjectURL', function (url) {
++		if (typeof url === 'string' &&
++				typeof g.__vitaBlobRevokeObjectURL === 'function')
++			try { g.__vitaBlobRevokeObjectURL(url); } catch (e) { /* */ }
+ 	});
+-	define(URL, 'revokeObjectURL', function () {});
+ }
+ 
+ define(g, 'URL', URL);
+diff --git a/utils/corestringlist.h b/utils/corestringlist.h
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -52,6 +52,7 @@
+ CORESTRING_LWC_STRING(applet);
+ CORESTRING_LWC_STRING(base);
+ CORESTRING_LWC_STRING(baseline);
++CORESTRING_LWC_STRING(blob);
+ CORESTRING_LWC_STRING(body);
+ CORESTRING_LWC_STRING(bottom);
+ CORESTRING_LWC_STRING(button);
