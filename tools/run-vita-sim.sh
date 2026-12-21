@@ -829,6 +829,7 @@ NET-css-ch-unit http://127.0.0.1:$HP/CSS-ch-unit.html
 NET-css-nesting http://127.0.0.1:$HP/CSS-nesting.html
 NET-js-computed-alpha http://127.0.0.1:$HP/JS-computed-alpha.html
 NET-css-media-features http://127.0.0.1:$HP/CSS-media-features.html
+NET-css-iframe-media-resize http://127.0.0.1:$HP/CSS-iframe-media-resize.html
 NET-css-line-height-normal http://127.0.0.1:$HP/CSS-line-height-normal.html
 NET-js-crypto-subtle http://127.0.0.1:$HP/JS-crypto-subtle.html
 NET-css-supports-absent http://127.0.0.1:$HP/CSS-supports-absent.html
@@ -1667,6 +1668,13 @@ m213p=$(ls "$R"/*NET-css-media-features.plot 2>/dev/null | head -1)
 m213r=$(sed -n 's/.*STR \(MQFEAT213: [0-9]*\/[0-9]* passed\).*/\1/p' "$m213p" 2>/dev/null | head -1)
 echo "  css-media-features: ${m213r:-no summary}"
 [ -n "$m213p" ] && grep -o 'STR [0-9] [^"]*FAIL' "$m213p" | sed 's/^STR /  /'
+# Patch 676: an iframe resized after layout re-evaluates @media
+# (width) rules instead of keeping the styles cascaded at its first
+# size (the Sourcepoint consent dialog's sheet instead of modal).
+m676p=$(ls "$R"/*NET-css-iframe-media-resize.plot 2>/dev/null | head -1)
+m676r=$(sed -n 's/.*STR \(IFRAMEMEDIA676: [0-9]*\/[0-9]* passed\).*/\1/p' "$m676p" 2>/dev/null | head -1)
+echo "  css-iframe-media-resize: ${m676r:-no summary}"
+[ -n "$m676p" ] && grep -o 'STR [0-9]* [^"]*FAIL' "$m676p" | sed 's/^STR /  /'
 # Patch 214: line-height: normal is the font's own (1.164).
 l214p=$(ls "$R"/*NET-css-line-height-normal.plot 2>/dev/null | head -1)
 l214r=$(sed -n 's/.*STR \(LINEH214: [0-9]*\/[0-9]* passed\).*/\1/p' "$l214p" 2>/dev/null | head -1)
@@ -4947,6 +4955,7 @@ soft_pass "$dsr" "DOMSTALL: 8/8 passed" "$dsp" 8 && [ "${ds_local:-0}" -ge 3 ] &
 [ "$n211r" = "NEST211: 6/6 passed" ] && \
 [ "$a212r" = "ALPHA212: 4/4 passed" ] && \
 [ "$m213r" = "MQFEAT213: 4/4 passed" ] && \
+[ "$m676r" = "IFRAMEMEDIA676: 3/3 passed" ] && \
 [ "$l214r" = "LINEH214: 3/3 passed" ] && \
 [ "$s215r" = "SUBTLE215: 5/5 passed" ] && \
 [ "$u216r" = "SUPABS216: 3/3 passed" ] && \

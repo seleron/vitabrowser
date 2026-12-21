@@ -1,0 +1,127 @@
+# netsurf: restyle on reformat at a new viewport size (patch 676)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 675)
+#
+# Unit 676: theguardian.com/uk at 960x544 opened with the Sourcepoint
+# consent dialog as a centred modal in Chrome (visual 0.84) but
+# sometimes as a full-width bottom sheet in this engine (visual 0.41),
+# same binary. Evidence (notes/cause.md): Chrome 5/5 and ours 5/5 all
+# served message_id 1533641, "Consent_Or_Pay_Not_Signed_In_Euro -
+# Redirect"; the layout is the message CSS's @media (max-width: 659px)
+# branch (#notice full-width bottom:0, buttons stacked). The parent
+# wrapper creates the iframe in a display:none container and unhides
+# it on onload; this engine loads such an iframe box-less at 300x150
+# (patch 244) and cascades it there, then patch 246's reformat to
+# 960x544 only re-laid-out with the cached styles. innerWidth and
+# matchMedia read 960; the computed styles stayed narrow.
+#
+# Fix: html_reformat_inner now notices a reformat at a new size after
+# READY and schedules a deferred reconvert (html_media_restyle_cb),
+# which re-reads the media viewport (html_get_dimensions) and
+# re-cascades. Deduped, retried while the reconvert refuses, cancelled
+# in html_destroy. No site-specific code.
+#
+# Test: CSS-iframe-media-resize.html (+ -child.html) -- an iframe
+# first laid out at 300px, resized to 960px; the child's @media
+# (max-width: 659px) box must go 200px -> 600px. Chrome 3/3; unpatched
+# 2/3 (iw=960 mm659=false box=200); fixed 3/3. Registered as
+# NET-css-iframe-media-resize with an IFRAMEMEDIA676 gate check.
+# Live: 5/5 modal after the fix; scorecard (same Chrome reference)
+# visual 0.408 -> 0.838, score 72.0 -> 89.2, text 0.905 both.
+#
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -5396,6 +5396,32 @@
+ 	return html_reconvert_has_droppable_inflight((html_content *) c);
+ }
+ 
++/* Patch 676: a reformat at a new size re-lays-out with the styles the
++ * box tree was cascaded with, whose @media (width) rules were decided
++ * at the build's media viewport (html_get_dimensions). Re-convert:
++ * it re-reads the viewport and re-cascades. Scheduled, never called
++ * from inside html_reformat_inner (reflowing), and retried while the
++ * reconvert's own preconditions refuse it. */
++static void html_media_restyle_cb(void *p)
++{
++	html_content *htmlc = p;
++	int rc;
++
++	if (macos9_content_is_live(&htmlc->base) == 0 || htmlc->aborted) {
++		htmlc->rl_media_restyle_pending = false;
++		htmlc->rl_media_restyle_tries = 0;
++		return;
++	}
++	rc = html_reconvert_content(&htmlc->base);
++	if (rc != NSERROR_OK && htmlc->rl_media_restyle_tries < 5) {
++		htmlc->rl_media_restyle_tries++;
++		guit->misc->schedule(80, html_media_restyle_cb, htmlc);
++		return;
++	}
++	htmlc->rl_media_restyle_pending = false;
++	htmlc->rl_media_restyle_tries = 0;
++}
++
+ static void html_reformat_inner(struct content *c, int width, int height);
+ 
+ /* unit 644: layout's time */
+@@ -5606,6 +5632,35 @@
+ 	 * invalidator, and its prototype are retained for that work). */
+ 	(void) htmlc->minmax_measured_while_active;
+ 
++	/* Patch 676: the box tree was cascaded with the media viewport
++	 * of its build, so a reformat alone re-lays-out with @media
++	 * (width) rules decided at that first size. An iframe loaded
++	 * box-less at 300x150 and then unhidden full-screen kept the
++	 * narrow branch (the Sourcepoint consent dialog's sheet layout
++	 * at 960px) while innerWidth and matchMedia already read the
++	 * new size. A changed reformat size after READY schedules a
++	 * reconvert, which re-reads the viewport and re-cascades. */
++	if (width > 0 && height > 0) {
++		if (htmlc->rl_reformat_w == 0) {
++			htmlc->rl_reformat_w = width;
++			htmlc->rl_reformat_h = height;
++		} else if (width != htmlc->rl_reformat_w ||
++			   height != htmlc->rl_reformat_h) {
++			htmlc->rl_reformat_w = width;
++			htmlc->rl_reformat_h = height;
++			if (!htmlc->rl_media_restyle_pending &&
++			    (content__get_status(&htmlc->base) ==
++				CONTENT_STATUS_READY ||
++			     content__get_status(&htmlc->base) ==
++				CONTENT_STATUS_DONE)) {
++				htmlc->rl_media_restyle_pending = true;
++				htmlc->rl_media_restyle_tries = 0;
++				guit->misc->schedule(0, html_media_restyle_cb,
++					    htmlc);
++			}
++		}
++	}
++
+ 	MS_LOG("html_reformat: pre-layout_document");
+ 	/* VitaBrowser: MacSurf bracketed this call with QuickDraw font-measure
+ 	 * counters and Mac Memory Manager heap probes (macos9_font_measure_*,
+@@ -19770,6 +19825,7 @@
+ 	guit->misc->schedule(-1, html_module_prefetch_poll, c);
+ #endif
+ 	guit->misc->schedule(-1, html_relayout_notify, c);
++	guit->misc->schedule(-1, html_media_restyle_cb, html);
+ 	html_object_anim_cancel(html);	/* unit 634 */
+ 
+ #ifdef __MACOS9__
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -226,6 +226,12 @@
+ 	 * boxes' generation was recorded (rl_boxes_gen) */
+ 	css_fixed rl_bm_mw, rl_bm_mh, rl_bm_vw, rl_bm_vh;
+ 	lwc_string *rl_bm_scheme;	/* compared, never dereferenced */
++	/* VitaBrowser patch 676: the size of the last html_reformat, and a
++	 * media-restyle reconvert scheduled when it changes after READY
++	 * (the box tree was cascaded at its build's media viewport) */
++	int rl_reformat_w, rl_reformat_h;
++	bool rl_media_restyle_pending;
++	int rl_media_restyle_tries;
+ 	/**< Style selection media specification */
+ 	css_media media;
+ 	/** CSS length conversion context for document. */
