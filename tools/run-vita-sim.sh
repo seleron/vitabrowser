@@ -743,6 +743,15 @@ CSS-object-position-overflow file:///app0:/testpages/CSS-object-position-overflo
 CSS-flex-abspos-inline file:///app0:/testpages/CSS-flex-abspos-inline.html
 CSS-grid-abspos-child file:///app0:/testpages/CSS-grid-abspos-child.html
 CSS-svg-pct-height file:///app0:/testpages/CSS-svg-pct-height.html
+CSS-674-flexstretch file:///app0:/testpages/CSS-674-flexstretch.html
+CSS-674-flexcenter file:///app0:/testpages/CSS-674-flexcenter.html
+CSS-674-pseudo-last file:///app0:/testpages/CSS-674-pseudo-last.html
+CSS-674-crumb file:///app0:/testpages/CSS-674-crumb.html
+CSS-674-separator file:///app0:/testpages/CSS-674-separator.html
+CSS-674-separator-ib file:///app0:/testpages/CSS-674-separator-ib.html
+CSS-674-heading file:///app0:/testpages/CSS-674-heading.html
+CSS-674-themevar file:///app0:/testpages/CSS-674-themevar.html
+SVG-674-currentcolor file:///app0:/testpages/SVG-674-currentcolor.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2710,6 +2719,76 @@ iwr678r=$(printf '%s\n' "$iwr678seg" | sed -n 's/.*\[js\] \(IWR678: [0-9]*\/[0-9
 echo "  CSS-inline-wrap-rect: ${iwr678r:-no result} (IWR678: 10/10 passed)"
 [ -n "$iwr678seg" ] && printf '%s\n' "$iwr678seg" | grep -o '\[js\] IWR678 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$iwr678r" = "IWR678: 10/10 passed" ] || fail "inline rect of a wrapped inline element"
+# Unit 674: GitHub repo header. A stretched nested flex container's
+# relayout kept the stretched height (header icons centred, not at
+# y 0), a content:none pseudo-element generates no box (no extra
+# breadcrumb separator), a border takes the box transform (separator
+# slants), and a childless inline-block hangs on the line baseline.
+# Chromium: FS674 6/6 (incl. the two-level column tab), FC674 6/6,
+# PL674 4/4, CR674 3/5, HD674 4/4, TV674 5/5. CR674's checks 1-2
+# (crumb colour) are the known @layer gap (DOC.md): the unlayered
+# dark rule must beat the layered link rule, and our cascade
+# flattens @layer -- so 3/5 is the expected result until cascade
+# layers land; update this check then. Checks 3-5 (bold via var,
+# ::after advance, :last-child content:none) do guard fixes here.
+fs674seg=$(pgseg CSS-674-flexstretch)
+fs674r=$(printf '%s\n' "$fs674seg" | sed -n 's/.*\[js\] \(FS674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-674-flexstretch: ${fs674r:-no result} (FS674: 6/6 passed)"
+[ -n "$fs674seg" ] && printf '%s\n' "$fs674seg" | grep -o '\[js\] FS674 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$fs674r" = "FS674: 6/6 passed" ] || fail "flex stretch relayout keeps the stretched height"
+fc674seg=$(pgseg CSS-674-flexcenter)
+fc674r=$(printf '%s\n' "$fc674seg" | sed -n 's/.*\[js\] \(FC674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-674-flexcenter: ${fc674r:-no result} (FC674: 6/6 passed)"
+[ -n "$fc674seg" ] && printf '%s\n' "$fc674seg" | grep -o '\[js\] FC674 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$fc674r" = "FC674: 6/6 passed" ] || fail "flex align-items: center in a 52px row"
+pl674seg=$(pgseg CSS-674-pseudo-last)
+pl674r=$(printf '%s\n' "$pl674seg" | sed -n 's/.*\[js\] \(PL674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-674-pseudo-last: ${pl674r:-no result} (PL674: 4/4 passed)"
+[ -n "$pl674seg" ] && printf '%s\n' "$pl674seg" | grep -o '\[js\] PL674 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$pl674r" = "PL674: 4/4 passed" ] || fail "content: none suppresses a pseudo-element"
+cr674seg=$(pgseg CSS-674-crumb)
+cr674r=$(printf '%s\n' "$cr674seg" | sed -n 's/.*\[js\] \(CR674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-674-crumb: ${cr674r:-no result} (CR674: 3/5 passed -- checks 1-2 are the @layer gap)"
+[ -n "$cr674seg" ] && printf '%s\n' "$cr674seg" | grep -o '\[js\] CR674 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$cr674r" = "CR674: 3/5 passed" ] || fail "breadcrumb crumb: bold via var, ::after advance, last-child content:none (checks 3-5)"
+# Unit 674 pixel checks: the separator ::after (rotated border) and a
+# real inline-block bar, both in text lines -- slanted, 11px tall,
+# hanging on the baseline (y 24..34; Chromium 25..35), not straight
+# and not top-aligned (y 20..30). Grey is rgb(89,99,110).
+sep674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator.png 2>/dev/null | head -1)
+sep674v=
+if [ -n "$sep674s" ]; then
+	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,24 77,34 80,34 77,24 279,24 279,34 280,30 279,22 279,36 80,22 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-674-separator: [${sep674v}] ([89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 ])"
+[ "$sep674v" = "89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "breadcrumb separator: rotated border, baseline-aligned, 11px tall"
+sepib674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator-ib.png 2>/dev/null | head -1)
+sepib674v=
+if [ -n "$sepib674s" ]; then
+	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,24 77,34 280,24 277,34 278,24 280,34 279,22 279,36 80,22 77,24 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-674-separator-ib: [${sepib674v}] ([89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 ])"
+[ "$sepib674v" = "89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "inline-block separator: rotated border, baseline-aligned, 11px tall"
+# Unit 674: currentColor in inline SVG resolves from the CSS colour
+# (header icons are not dim by colour -- they were misplaced). Five
+# white forms, one orange control (255,136,0).
+svg674s=$(ls "$OUT"/snaps/N-*-SVG-674-currentcolor.png 2>/dev/null | head -1)
+svg674v=
+if [ -n "$svg674s" ]; then
+	svg674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$svg674s" 20,60 20,92 20,124 20,156 20,188 20,220 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  SVG-674-currentcolor: [${svg674v}] ([255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,136,0 ])"
+[ "$svg674v" = "255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,136,0 " ] || fail "inline SVG fill=currentColor"
+hd674seg=$(pgseg CSS-674-heading)
+hd674r=$(printf '%s\n' "$hd674seg" | sed -n 's/.*\[js\] \(HD674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-674-heading: ${hd674r:-no result} (HD674: 4/4 passed, in isolation -- live size is the @layer gap)"
+[ -n "$hd674seg" ] && printf '%s\n' "$hd674seg" | grep -o '\[js\] HD674 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$hd674r" = "HD674: 4/4 passed" ] || fail "heading font shorthand via nested var()"
+tv674seg=$(pgseg CSS-674-themevar)
+tv674r=$(printf '%s\n' "$tv674seg" | sed -n 's/.*\[js\] \(TV674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-674-themevar: ${tv674r:-no result} (TV674: 5/5 passed)"
+[ -n "$tv674seg" ] && printf '%s\n' "$tv674seg" | grep -o '\[js\] TV674 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$tv674r" = "TV674: 5/5 passed" ] || fail "double-attribute theme var selectors"
 # Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
 # U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
 # the 32px item's marker ends further from its text than the 16px one's.
