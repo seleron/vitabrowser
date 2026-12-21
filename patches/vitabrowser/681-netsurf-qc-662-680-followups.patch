@@ -1,0 +1,753 @@
+# netsurf: QC follow-ups to patches 662-664, 668, 671 and 673-680 (patch 681)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser master 318c304 (patch stack through 680)
+#
+# Daily QC of the 2026-12-21 units. The 662-671 fixes were first
+# written as patch 678 and renumbered twice as units landed under
+# the number (673 youtube, 676 dialog, 678 inline wrap); 681 is the
+# first free number above the 673-680 batch.
+#
+# 662-671 (written earlier, gate-verified on a7aaca4, re-gated here):
+# 1. 664 box_is_hoisted: sticky z-index:-1 was hoisted above in-flow
+#    blocks; only sticky z-index >= 0 hoists. Gate JS-hit-order e.
+# 2. 662 html_rl_local_block_ok: a float in a nested plain block
+#    took the local restyle path, leaving an ancestor float_children
+#    list pointing at freed boxes. Declines on subtree floats now.
+# 3. 663 offsetX/Y: inline target measured from border edge, not
+#    padding edge. Border added back. (Tap still targets the
+#    containing block for inlines -- flagged, not fixed here.)
+# 4. 671 getComputedStyle fontFamily: snprintf would-be length
+#    could push foff past fbuf[512]; clamped. Gate VARFF long list.
+# 5. 668 calc fold: cast-before-range-check UB; translate match
+#    had no identifier boundary (--mytranslateX rewritten). Fixed.
+# 6. 669 gate verdicts echoed, never enforced (run-vita-sim.sh).
+#
+# 673-680 (this run):
+# 7. 679 blob.c called the Vita frontend's OSTLS_RandomBytes from a
+#    core fetcher: nsmonkey (build-patched.sh) failed to link with
+#    an undefined reference on clean 318c304. getentropy directly
+#    (same kernel source), and entropy failure now throws instead
+#    of producing a predictable all-zero UUID.
+# 8. 679 registry was unbounded: per-entry 2 MiB cap only, so a
+#    createObjectURL loop retained copies until MAIN ran out, and
+#    lookup/revoke list scans went quadratic. Caps: 1024 entries,
+#    32 MiB aggregate (type strings counted); revoke/teardown free
+#    room. Gate JS-blob-url row 8.
+# 9. 679 fetch: header callbacks can run JS that revokes the URL;
+#    FETCH_DATA then sent freed memory (aborted flag does not cover
+#    revoke). Re-lookup before FETCH_DATA, type copied before the
+#    header sends. Empty type sends no Content-Type (Chromium),
+#    not application/octet-stream. POST to blob: errors instead of
+#    answering 200. Gate rows 9 (CSS url(blob:), claimed by 679 but
+#    ungated) and 10 (empty type, POST).
+# 10. 676 breakpoint scanner searched the rest of the prelude for
+#    the first length: (max-width: calc(100px + 50vw)) recorded
+#    100px, (max-width: var(--bp)) and (min-height: 500px)
+#    recorded 500px as a width, (400px <= width <= 700px) missed
+#    400. Lengths now come only from the feature's own group, all
+#    of them; a nested '(' (calc/var/...) sets NSCSS_MQ_OTHER.
+#    Gate: iframe E, range child 300 -> 500px.
+# 11. 674 childless inline-block hang double-counted margin-top +
+#    border-top (d->y already includes both): a margined/bordered
+#    item sat that much too low, in both baseline and bottom
+#    cases. Every 674 test box had both at 0. Gate IB674 rows 7-8.
+# 12. 678 rewind run broke on any INLINE_END, including one closing
+#    an empty inline nested inside the wrapping element
+#    (<span><i></i><b nowrap>), stranding the outer start on line 1
+#    -- the bug 678 fixes, one nesting pattern over. INLINE_END back-pointer decides.
+#    Gate IWR678 row 11.
+# 13. 673 pre-layout latch was a single global slot: concurrent
+#    documents/iframes overwrote each other, only the last got its
+#    resize; and every declined read walked ancestors with
+#    refcounting even when already latched. Eight slots, early-out.
+#    PRELAYOUT_RESIZE now logs after the fire. Shadow-ink grow
+#    clamped (huge blur+spread overflowed int).
+# 14. Gate strength (run-vita-sim.sh): shadow-ink pixel check
+#    accepted any red channel < 255 (black text/HUD passed); now
+#    grey and bounded. CR674 was count-only 3/5 (a checks 3-5
+#    regression masked by 1-2 passing still read 3/5); the failing
+#    checks must now be exactly 1 and 2. The 676 A/B reconvert
+#    count is timing-dependent (cascade can already be wide, layout
+#    correct, zero reconverts -- reproduced twice on clean
+#    318c304 in this environment, GATE_EXIT:1); the deterministic
+#    E case carries the reconvert requirement by tag instead.
+#
+# Flagged, not fixed here (design decisions for Yiğit): blob:
+# origin isolation (fetcher ignores origin; leaked URL fetchable
+# cross-origin), >2 MiB Blob throwing RangeError, 676 conditions
+# in <link media>/@import (invisible to the sheet-text scanner),
+# OTHER/aspect sheets reconverting on any size change, 677
+# shadow-tree walk cost and __vbShadowAttach reachability.
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -663,7 +663,13 @@
+ 	 * position:sticky with no explicit z-index (unit 640 hit-tests
+ 	 * pinned sticky boxes at their painted position separately). */
+ 	if (pos == CSS_POSITION_STICKY)
+-		return css_computed_z_index(b->style, &z) == CSS_Z_INDEX_SET;
++		/* Patch 681: sticky with a negative z-index paints in
++		 * phase b like any positioned box; 664 returned on
++		 * "z-index set" alone and hoisted it above in-flow
++		 * blocks. Only sticky z-index >= 0 hoists here;
++		 * sticky auto stays with unit 640's path. */
++		return css_computed_z_index(b->style, &z) ==
++				CSS_Z_INDEX_SET && z >= 0;
+ 	if (css_computed_z_index(b->style, &z) == CSS_Z_INDEX_SET && z < 0)
+ 		return false;
+ 	return true;
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -6411,13 +6411,14 @@
+ 		extern int qjs_geom_prelayout_take(void *c);
+ 		if (htmlc->js_thread != NULL &&
+ 				qjs_geom_prelayout_take(c)) {
++			js_fire_event(htmlc->js_thread, "resize",
++					(htmlc->document), NULL);
+ 			/* Patch 673 review 1: one log line per firing, so a
+ 			 * wide-effect scorecard can tell which pages the
+-			 * synthetic resize touched (grep PRELAYOUT_RESIZE). */
++			 * synthetic resize touched (grep PRELAYOUT_RESIZE).
++			 * Patch 681: logged after the fire, not before. */
+ 			macsurf_debug_log_writef("PRELAYOUT_RESIZE fired %s",
+ 					nsurl_access(content_get_url(c)));
+-			js_fire_event(htmlc->js_thread, "resize",
+-					(htmlc->document), NULL);
+ 		}
+ 	}
+ #endif
+@@ -17489,6 +17490,14 @@
+ 	return ob->object == NULL && ob->gadget == NULL &&
+ 	       !HTML_RL_FRAME(ob) && ob->list_marker == NULL &&
+ 	       ob->float_children == NULL &&
++	       /* Patch 681: a float anywhere below ob, not only one
++		* whose formatting-context container is ob itself.
++		* A float in a nested plain block is registered in
++		* an ancestor's float_children list; the local path
++		* frees the old subtree without clearing that list
++		* (html_rl_flex_restyle does, patch 420), leaving it
++		* pointing at freed boxes. Decline to that path. */
++	       !html_rl_subtree_floats(ob->children) &&
+ 	       !html_rl_subtree_controls_frames(ob->children) &&
+ 	       !html_rl_box_counts(ob) &&
+ 	       html_rl_objects_relinkable(c, ob);
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5110,8 +5110,11 @@
+  * box that can carry width (text, replaced, inline-block/flex/grid),
+  * or when the run is the whole line (nothing with width precedes it:
+  * the empty-line case, where the existing b != first assert guards
+- * the *y advance). An INLINE_END between a start and split_box
+- * breaks the run: an empty inline is not stranded by a later wrap. */
++ * the *y advance). An INLINE_END that closes the run's first start
++ * breaks the run: an empty inline is not stranded by a later wrap.
++ * Patch 681: an INLINE_END closing a start nested inside the run
++ * (an empty <i></i> inside the wrapping <span>) does not break it,
++ * so the outer start still moves with its text. */
+ static struct box *
+ layout_678_rewind_inline_starts(struct box *first, struct box *split_box)
+ {
+@@ -5133,10 +5136,30 @@
+ 		 * and no content of its own */
+ 		if (b->type == BOX_INLINE && b->inline_end != NULL &&
+ 		    !b->text && b->width == 0 && !lh__box_is_replace(b) &&
+-		    b->object == NULL && !(b->flags & REPLACE_DIM))
+-			run = (run != NULL) ? run : b;
+-		else
++		    b->object == NULL && !(b->flags & REPLACE_DIM)) {
++			if (run == NULL)
++				run = b;
++		} else if (b->type == BOX_INLINE && b->inline_end == NULL &&
++			   !b->text && b->width == 0 && run != NULL) {
++			/* Patch 681: an empty inline element is a
++			 * single zero-width BOX_INLINE with no
++			 * INLINE_END (<i></i> inside the wrapping
++			 * <span>). Nested in the run it must not
++			 * break it; at top level run is NULL here
++			 * (preceding text reset it), so an empty
++			 * sibling still stays on its own line. */
++		} else if (b->type == BOX_INLINE_END && run != NULL &&
++			   b->inline_end != run) {
++			/* Patch 681: closes an inline nested inside
++			 * the run (its start is not the run's first
++			 * box; INLINE_END back-points at its start),
++			 * e.g. an empty <i></i> inside the wrapping
++			 * <span>. The run survives. An INLINE_END
++			 * closing the run's first start breaks it:
++			 * that inline is empty and not stranded. */
++		} else {
+ 			run = NULL;
++		}
+ 	}
+ 
+ 	if (run != NULL && run != first)
+@@ -6245,8 +6268,13 @@
+ 						d->padding[TOP] + d->height +
+ 						d->padding[BOTTOM] + d->border[BOTTOM].width +
+ 						d->margin[BOTTOM];
+-					d->y += used_height - mb +
+-						d->margin[TOP] + d->border[TOP].width;
++					/* Patch 681: d->y already
++					 * includes margin[TOP] +
++					 * border[TOP] (pass 2); adding
++					 * them again put a margined /
++					 * bordered childless inline-block
++					 * that much too low. */
++					d->y += used_height - mb;
+ 				} else {
+ 					d->y += used_height - d->height;
+ 				}
+@@ -6283,10 +6311,13 @@
+ 				 * bottom, so the offset is
+ 				 * used_height - mb (0 when mb ==
+ 				 * used_height) instead of a hang that
+-				 * would move a tallest item up. The
+-				 * +margin[TOP] + border[TOP] term preserves
+-				 * the pre-rebase offset formula, which the
+-				 * separator / tallest-ib pages pinned. */
++				 * would move a tallest item up.
++				 * Patch 681: no +margin[TOP] +
++				 * border[TOP] term -- d->y already
++				 * includes both (pass 2), so the term
++				 * double-counted them for a margined /
++				 * bordered item (every 674 test box had
++				 * margin-top and border-top 0). */
+ 				if (empty_baseline) {
+ 					int mb = d->margin[TOP] + d->border[TOP].width +
+ 						d->padding[TOP] + d->height +
+@@ -6295,8 +6326,7 @@
+ 					int target = (line_baseline >= 0 &&
+ 						      mb < used_height) ?
+ 						line_baseline : used_height;
+-					d->y += target - mb +
+-						d->margin[TOP] + d->border[TOP].width;
++					d->y += target - mb;
+ 				} else if (line_baseline >= 0 && d->height > 0 &&
+ 				    d->style != NULL) {
+ 					plot_font_style_t bl_fstyle;
+diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -230,7 +230,14 @@
+ 		int i;
+ 		for (i = 0; i < full[0]; i++) {
+ 			const int32_t *s = full + 1 + CSS_BOX_SHADOW_FIELDS * i;
+-			int grow = s[3] + (s[2] > 0 ? s[2] : 0);
++			/* Patch 681: clamp before adding -- a huge
++			 * blur+spread (0 0 2e9px 2e9px) overflowed
++			 * int; no page is 100000px of shadow. */
++			int blur = s[2] > 100000 ? 100000 :
++					(s[2] > 0 ? s[2] : 0);
++			int spread = s[3] > 100000 ? 100000 :
++					(s[3] < -100000 ? -100000 : s[3]);
++			int grow = spread + blur;
+ 			if (s[4] & CSS_BOX_SHADOW_FLAG_INSET)
+ 				continue;
+ 			if ((float)(grow - s[0]) > fl) fl = (float)(grow - s[0]);
+diff --git a/content/handlers/css/css.c b/content/handlers/css/css.c
+--- a/content/handlers/css/css.c
++++ b/content/handlers/css/css.c
+@@ -450,7 +450,7 @@
+ /* 1 = length found and unit is px/em/rem/pt (*unit set);
+  * -1 = length found with some other unit; 0 = no length in range. */
+ static int nscss_bp_find_length(const char *s, const char *end,
+-			double *val, int *unit)
++			double *val, int *unit, const char **next)
+ {
+ 	const char *p = s;
+ 	while (p < end) {
+@@ -477,6 +477,7 @@
+ 				p++;
+ 			}
+ 			ubuf[ui] = '\0';
++			if (next != NULL) *next = p;
+ 			if (strcmp(ubuf, "px") == 0) { *val = v; *unit = NSCSS_BP_PX; return 1; }
+ 			if (strcmp(ubuf, "em") == 0) { *val = v; *unit = NSCSS_BP_EM; return 1; }
+ 			if (strcmp(ubuf, "rem") == 0) { *val = v; *unit = NSCSS_BP_REM; return 1; }
+@@ -581,49 +582,104 @@
+ 			p = id_end;
+ 			while (p < pend && isspace((unsigned char)*p)) p++;
+ 			if (p < pend && *p == ')') continue;
+-			/* Length after the feature: (max-width: 659px),
+-			 * (width >= 659px). Then before it:
+-			 * (659px <= width). */
++			/* Patch 681: lengths are searched only inside
++			 * this feature's own parenthesised group, and
++			 * every length in the group is recorded. The
++			 * old search ran to the end of the prelude, so
++			 * (max-width: calc(100px + 50vw)) recorded a
++			 * 100px breakpoint, (max-width: var(--bp)) and
++			 * (min-height: 500px) recorded 500px as a width,
++			 * and (400px <= width <= 700px) missed 400 --
++			 * a resize crossing the real threshold but not
++			 * the recorded one never reconverted, the bug
++			 * class 676 exists to fix. A nested '(' in the
++			 * group (calc/var/min/max/clamp) is a computed
++			 * threshold: NSCSS_MQ_OTHER, reconvert on any
++			 * size change, as css.h already claimed. */
+ 			{
+-				double v = 0.0;
+-				int unit = 0;
+-				int found = nscss_bp_find_length(id_end,
+-								 pend, &v, &unit);
+-				if (found == 0) {
+-					const char *lo = prelude;
+-					if ((size_t)(id_start - prelude) > 32)
+-						lo = id_start - 32;
+-					found = nscss_bp_find_length(lo, id_start, &v, &unit);
+-				}
+-				if (found == 1) {
+-					if (css->media_bp_count < NSCSS_BP_MAX) {
+-						if (css->media_bp_count == css->media_bp_cap) {
+-							unsigned int nc = css->media_bp_cap ?
+-									css->media_bp_cap * 2 : 16;
+-							struct nscss_media_bp *nb =
+-								realloc(css->media_bps,
+-									nc * sizeof(*nb));
+-							if (nb == NULL) {
+-								css->media_flags |= NSCSS_MQ_OTHER;
+-								continue;
+-							}
+-							css->media_bps = nb;
+-							css->media_bp_cap = nc;
++				const char *gs = id_start, *ge, *cur;
++				int depth = 0, recorded = 0;
++				bool computed = false;
++
++				while (gs > prelude && gs[-1] != '(' &&
++				       gs[-1] != ')' && gs[-1] != ',')
++					gs--;
++				if (gs == prelude || gs[-1] != '(') {
++					css->media_flags |= NSCSS_MQ_OTHER;
++					continue;
++				}
++				gs--; /* the '(' */
++				ge = gs;
++				while (ge < pend) {
++					if (*ge == '(') depth++;
++					else if (*ge == ')' && --depth == 0)
++						break;
++					ge++;
++				}
++				if (ge >= pend) {
++					css->media_flags |= NSCSS_MQ_OTHER;
++					continue;
++				}
++				for (cur = gs + 1; cur < ge; cur++)
++					if (*cur == '(')
++						computed = true;
++				if (computed) {
++					css->media_flags |= NSCSS_MQ_OTHER;
++					continue;
++				}
++				cur = gs + 1;
++				while (cur < ge) {
++					double v = 0.0;
++					int unit = 0;
++					const char *next = NULL;
++					int found = nscss_bp_find_length(
++							cur, ge, &v, &unit,
++							&next);
++					if (found == 0)
++						break;
++					cur = (next != NULL && next > cur) ?
++							next : ge;
++					if (found != 1) {
++						css->media_flags |=
++							NSCSS_MQ_OTHER;
++						continue;
++					}
++					if (css->media_bp_count >=
++					    NSCSS_BP_MAX) {
++						css->media_flags |=
++							NSCSS_MQ_OTHER;
++						continue;
++					}
++					if (css->media_bp_count ==
++					    css->media_bp_cap) {
++						unsigned int nc =
++							css->media_bp_cap ?
++							css->media_bp_cap * 2 :
++							16;
++						struct nscss_media_bp *nb =
++							realloc(css->media_bps,
++								nc * sizeof(*nb));
++						if (nb == NULL) {
++							css->media_flags |=
++								NSCSS_MQ_OTHER;
++							continue;
+ 						}
+-						css->media_bps[css->media_bp_count].value =
+-							nscss_bp_fixed(v);
+-						css->media_bps[css->media_bp_count].unit = unit;
+-						css->media_bps[css->media_bp_count].is_height =
+-							(strcmp(idbuf, "height") == 0 ||
+-							 strcmp(idbuf, "min-height") == 0 ||
+-							 strcmp(idbuf, "max-height") == 0);
+-						css->media_bp_count++;
+-					} else {
+-						css->media_flags |= NSCSS_MQ_OTHER;
++						css->media_bps = nb;
++						css->media_bp_cap = nc;
+ 					}
+-				} else {
+-					css->media_flags |= NSCSS_MQ_OTHER;
++					css->media_bps[css->media_bp_count].value =
++							nscss_bp_fixed(v);
++					css->media_bps[css->media_bp_count].unit = unit;
++					css->media_bps[css->media_bp_count].is_height =
++						(strcmp(idbuf, "height") == 0 ||
++						 strcmp(idbuf, "min-height") == 0 ||
++						 strcmp(idbuf, "max-height") == 0);
++					css->media_bp_count++;
++					recorded++;
+ 				}
++				if (recorded == 0 &&
++				    (css->media_flags & NSCSS_MQ_OTHER) == 0)
++					css->media_flags |= NSCSS_MQ_OTHER;
+ 			}
+ 		}
+ 		i = (size_t)(pend - d) + 1;
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -4757,7 +4757,8 @@
+ static int macsurf__tcalc_format(char *rep, size_t rep_size, double v,
+ 		const char *unit)
+ {
+-	if (v == (double)(long)v && v > -1e9 && v < 1e9)
++	/* QC 681: range first -- casting 1e30/NaN to long is UB. */
++	if (v > -1e9 && v < 1e9 && v == (double)(long)v)
+ 		return snprintf(rep, rep_size, "%ld%s", (long)v, unit);
+ 	return snprintf(rep, rep_size, "%.4f%s", v, unit);
+ }
+@@ -4830,6 +4831,14 @@
+ 			i++;
+ 			continue;
+ 		}
++		/* QC 681: not the tail of a longer name (--mytranslateX(). */
++		if (i > 0 && ((out[i - 1] >= 'a' && out[i - 1] <= 'z') ||
++				(out[i - 1] >= 'A' && out[i - 1] <= 'Z') ||
++				(out[i - 1] >= '0' && out[i - 1] <= '9') ||
++				out[i - 1] == '_' || out[i - 1] == '-')) {
++			i++;
++			continue;
++		}
+ 		if (!macsurf__tcalc_name_at(out, i, in_size, "translateX", 10) &&
+ 				!macsurf__tcalc_name_at(out, i, in_size, "translateY", 10) &&
+ 				!macsurf__tcalc_name_at(out, i, in_size, "translate", 9)) {
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -3072,15 +3072,45 @@
+  * in the fallback layout forever. Latch the content; html_reformat fires
+  * ONE synthetic window resize after the first layout_document, which
+  * re-runs the page's own resize re-measurement against real boxes. */
+-static int g_geom_prelayout_declined = 0;
+-static void *g_geom_prelayout_c = NULL;
++/* Patch 681: eight slots, not one -- concurrent documents/iframes
++ * declining reads during LOADING overwrote each other's latch, so
++ * only the last got its resize. A slot is taken exactly once. */
++#define QJS_PRELAYOUT_LATCHES 8
++static void *g_geom_prelayout_c[QJS_PRELAYOUT_LATCHES];
++
++static int qjs_geom_prelayout_latched(void *c)
++{
++	int i;
++	for (i = 0; i < QJS_PRELAYOUT_LATCHES; i++)
++		if (g_geom_prelayout_c[i] == c)
++			return 1;
++	return 0;
++}
++
++static void qjs_geom_prelayout_latch(void *c)
++{
++	int i;
++	for (i = 0; i < QJS_PRELAYOUT_LATCHES; i++) {
++		if (g_geom_prelayout_c[i] == NULL) {
++			g_geom_prelayout_c[i] = c;
++			return;
++		}
++	}
++	/* All slots held by documents that never laid out: drop the
++	 * oldest rather than grow without bound. */
++	memmove(&g_geom_prelayout_c[0], &g_geom_prelayout_c[1],
++		(QJS_PRELAYOUT_LATCHES - 1) * sizeof(void *));
++	g_geom_prelayout_c[QJS_PRELAYOUT_LATCHES - 1] = c;
++}
+ 
+ int qjs_geom_prelayout_take(void *c)
+ {
+-	if (g_geom_prelayout_declined && g_geom_prelayout_c == c) {
+-		g_geom_prelayout_declined = 0;
+-		g_geom_prelayout_c = NULL;
+-		return 1;
++	int i;
++	for (i = 0; i < QJS_PRELAYOUT_LATCHES; i++) {
++		if (g_geom_prelayout_c[i] == c) {
++			g_geom_prelayout_c[i] = NULL;
++			return 1;
++		}
+ 	}
+ 	return 0;
+ }
+@@ -11386,8 +11416,12 @@
+ 		 * detached template measure is not a layout decision. */
+ 		struct content *tc = qjs_get_content_for_ctx(ctx);
+ 		dom_node *nd = qjs_get_node(this_val);
++		/* Patch 681: already latched for this content -- skip
++		 * the ancestor walk (1000 declined reads on a deep DOM
++		 * was 1000 refcount walks for one latch). */
+ 		if (tc != NULL && nd != NULL &&
+-				tc->status == CONTENT_STATUS_LOADING) {
++				tc->status == CONTENT_STATUS_LOADING &&
++				!qjs_geom_prelayout_latched(tc)) {
+ 			/* Patch 673 review 1: dom_node_get_parent_node returns a
+ 			 * REFERENCED node, so the walk holds one ref on `cur`
+ 			 * (starting with the borrowed start node) and drops it
+@@ -11415,10 +11449,8 @@
+ 				}
+ 			}
+ 			if (cur != NULL) dom_node_unref(cur);
+-			if (in_doc) {
+-				g_geom_prelayout_declined = 1;
+-				g_geom_prelayout_c = (void *) tc;
+-			}
++			if (in_doc)
++				qjs_geom_prelayout_latch(tc);
+ 		}
+ 	}
+ 	if (b != NULL && qjs_inline_extent(b, &ix0, &iy0, &ix1, &iy1)) {
+@@ -12026,6 +12058,10 @@
+ 				size_t gl = strlen(generic);
+ 				if (foff < gl || strcasecmp(fbuf + foff - gl, generic) != 0) {
+ 					foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, ", %s", generic);
++				/* QC 681: snprintf returns the would-be length;
++				 * a near-full list would push foff past fbuf and
++				 * JS_NewStringLen would read stack past it. */
++				if (foff >= sizeof fbuf) foff = sizeof fbuf - 1;
+ 				}
+ 			}
+ 			if (foff == 0 && generic != NULL) {
+@@ -12643,7 +12679,16 @@
+ 						int bx = 0, by = 0, ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+ 						qjs_box_origin(ev_b, &bx, &by);
+ 						if (qjs_inline_extent(ev_b, &ix0, &iy0, &ix1, &iy1)) {
+-							bx += ix0; by += iy0;
++							/* Patch 681: the inline
++							 * extent is the border
++							 * box (descendant_x0 is
++							 * -border-left), but
++							 * offsetX/Y are from the
++							 * padding edge, as for a
++							 * block target above:
++							 * add the border back. */
++							bx += ix0 + ev_b->border[LEFT].width;
++							by += iy0 + ev_b->border[TOP].width;
+ 						}
+ 						ev_ox = g_qjs_ev_x - bx;
+ 						ev_oy = g_qjs_ev_y - by;
+diff --git a/content/fetchers/blob.c b/content/fetchers/blob.c
+--- a/content/fetchers/blob.c
++++ b/content/fetchers/blob.c
+@@ -35,6 +35,7 @@
+ 
+ #include <stdbool.h>
+ #include <string.h>
++#include <unistd.h> /* Patch 681: getentropy (see blob_uuid_make) */
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -54,11 +55,18 @@
+ 
+ /* The Vita has little RAM and a Blob has no size limit in JS: cap the
+  * registry copy at the data: URL cap (unit 607). Bigger Blobs get a
+- * TypeError from createObjectURL instead of a registry entry. */
++ * TypeError from createObjectURL instead of a registry entry.
++ * Patch 681: the per-entry cap alone did not bound the registry --
++ * a page loop of createObjectURL(new Blob([2MiB])) retained a fresh
++ * copy per call after the Blob itself was GC'd, until the Vita ran
++ * out of MAIN, and lookup/revoke are list scans, so entry count is
++ * capped too. Over either cap, createObjectURL throws the same way
++ * an over-size Blob does; revoking (or realm teardown) frees room. */
+ #define BLOB_REGISTRY_MAX_LEN (2 * 1024 * 1024)
++#define BLOB_REGISTRY_MAX_ENTRIES 1024
++#define BLOB_REGISTRY_MAX_TOTAL (32 * 1024 * 1024)
+ 
+ extern void macsurf_debug_log_writef(const char *fmt, ...);
+-extern void OSTLS_RandomBytes(void *out, unsigned long len);
+ 
+ struct blob_entry {
+ 	char uuid[37];
+@@ -70,6 +78,8 @@
+ };
+ 
+ static struct blob_entry *blob_registry = NULL;
++static unsigned int blob_registry_count = 0;	/* Patch 681 caps */
++static size_t blob_registry_bytes = 0;	/* bytes + type strings */
+ 
+ static void blob_entry_free(struct blob_entry *e)
+ {
+@@ -87,13 +97,21 @@
+ 	return 1;
+ }
+ 
+-static void blob_uuid_make(char out[37])
++/* Patch 681: getentropy directly, not the Vita frontend's
++ * OSTLS_RandomBytes -- blob.c is a core fetcher, built into every
++ * frontend, and the frontend symbol left nsmonkey (build-patched.sh)
++ * with an undefined reference. getentropy is newlib's
++ * sceKernelGetRandomNumber on the Vita and libc's on the host, the
++ * same source OSTLS_RandomBytes wraps. Failure is reported, not
++ * zero-filled: a predictable UUID is worse than a thrown error. */
++static bool blob_uuid_make(char out[37])
+ {
+ 	static const char hex[] = "0123456789abcdef";
+ 	unsigned char b[16];
+ 	int i, p = 0;
+ 
+-	OSTLS_RandomBytes(b, 16UL);
++	if (getentropy(b, sizeof(b)) != 0)
++		return false;
+ 	b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);	/* version 4 */
+ 	b[8] = (unsigned char)((b[8] & 0x3F) | 0x80);	/* RFC 4122 variant */
+ 	for (i = 0; i < 16; i++) {
+@@ -103,6 +121,7 @@
+ 		out[p++] = hex[b[i] & 0x0F];
+ 	}
+ 	out[p] = '\0';
++	return true;
+ }
+ 
+ /* exported interface documented in content/fetchers/blob.h */
+@@ -115,6 +134,12 @@
+ 
+ 	if ((bytes == NULL && len != 0) || len > BLOB_REGISTRY_MAX_LEN)
+ 		return NULL;
++	/* Patch 681: aggregate caps (see the defines above). The type
++	 * string is registry memory too, so it counts. */
++	if (blob_registry_count >= BLOB_REGISTRY_MAX_ENTRIES ||
++	    len + strlen(type != NULL ? type : "") >
++		    BLOB_REGISTRY_MAX_TOTAL - blob_registry_bytes)
++		return NULL;
+ 
+ 	e = (struct blob_entry *)calloc(1, sizeof(*e));
+ 	if (e == NULL) return NULL;
+@@ -138,7 +163,10 @@
+ 	 * Retry on the (astronomically unlikely) collision with a live
+ 	 * entry so uniqueness does not rest on randomness alone. */
+ 	for (attempt = 0; attempt < 8; attempt++) {
+-		blob_uuid_make(e->uuid);
++		if (!blob_uuid_make(e->uuid)) {
++			blob_entry_free(e);
++			return NULL;
++		}
+ 		if (blob_uuid_free(e->uuid)) break;
+ 	}
+ 	if (attempt == 8) {
+@@ -147,6 +175,8 @@
+ 	}
+ 	e->next = blob_registry;
+ 	blob_registry = e;
++	blob_registry_count++;
++	blob_registry_bytes += e->len + strlen(e->type);
+ 
+ 	out = strdup(e->uuid);
+ 	if (out == NULL) {
+@@ -169,6 +199,8 @@
+ 		if (strcmp((*pp)->uuid, uuid) == 0) {
+ 			struct blob_entry *dead = *pp;
+ 			*pp = dead->next;
++			blob_registry_count--;
++			blob_registry_bytes -= dead->len + strlen(dead->type);
+ 			blob_entry_free(dead);
+ 			return;
+ 		}
+@@ -207,6 +239,8 @@
+ 			*pp = dead->next;
+ 			freed++;
+ 			freed_bytes += dead->len;
++			blob_registry_count--;
++			blob_registry_bytes -= dead->len + strlen(dead->type);
+ 			blob_entry_free(dead);
+ 		} else {
+ 			pp = &(*pp)->next;
+@@ -242,6 +276,7 @@
+ 	nsurl *url;
+ 	bool aborted;
+ 	bool locked;
++	bool has_post;	/* Patch 681: a blob: fetch is GET-only */
+ 
+ 	struct fetch_blob_context *r_next, *r_prev;
+ };
+@@ -307,6 +342,11 @@
+ 
+ 	ctx->parent_fetch = parent_fetch;
+ 	ctx->url = nsurl_ref(url);
++	/* Patch 681: POST to a blob: URL is a network error in
++	 * Chromium; the setup used to ignore the body and answer
++	 * 200 with the blob. */
++	ctx->has_post = post_urlenc != NULL || post_multipart != NULL;
++	(void)only_2xx; (void)downgrade_tls; (void)headers;
+ 
+ 	RING_INSERT(ring, ctx);
+ 
+@@ -342,6 +382,12 @@
+ 
+ 	NSLOG(netsurf, DEEPDEBUG, "url: %.140s", nsurl_access(c->url));
+ 
++	if (c->has_post) {
++		msg.type = FETCH_ERROR;
++		msg.data.error = "blob: URL does not accept POST";
++		fetch_blob_send_callback(&msg, c);
++		return false;
++	}
+ 	if (!blob_uuid_from_url(nsurl_access(c->url), uuid) ||
+ 			!vita_blob_lookup(uuid, &bytes, &len, &type)) {
+ 		/* Unknown, revoked or owner-destroyed: a network error,
+@@ -395,15 +441,38 @@
+ 			}
+ 
+ 			fetch_set_http_code(c->parent_fetch, 200);
+-			/* An empty Blob type means application/octet-stream
+-			 * on the wire (fetch spec default for a blob body). */
+-			fetch_blob_send_header(c, "Content-Type: %s",
+-					type[0] != '\0' ? type :
+-						"application/octet-stream");
++			/* Patch 681: an empty Blob type sends no
++			 * Content-Type header, as in Chromium (the
++			 * octet-stream default is for a blob *body*,
++			 * not for fetching a blob: URL). The type is
++			 * copied first: a header callback can run JS
++			 * that revokes the entry. */
++			if (type[0] != '\0' && strlen(type) < 480) {
++				char type_copy[512];
++				snprintf(type_copy, sizeof(type_copy),
++						"%s", type);
++				fetch_blob_send_header(c,
++						"Content-Type: %s", type_copy);
++			}
+ 			if (c->aborted == false) {
+ 				fetch_blob_send_header(c, "Content-Length: %"
+ 						PRIsizet, len);
+ 			}
++			/* Patch 681: re-lookup before FETCH_DATA. The
++			 * header callbacks above can run JS (XHR
++			 * readystatechange at HEADERS_RECEIVED) that
++			 * revokes this URL or tears the realm down;
++			 * the borrowed bytes would be freed memory.
++			 * The aborted flag does not cover revoke. */
++			if (c->aborted == false &&
++			    !vita_blob_lookup(uuid, &bytes, &len, &type)) {
++				msg.type = FETCH_ERROR;
++				msg.data.error = "blob: URL revoked";
++				fetch_blob_send_callback(&msg, c);
++				fetch_remove_from_queues(c->parent_fetch);
++				fetch_free(c->parent_fetch);
++				continue;
++			}
+ 			if (c->aborted == false) {
+ 				msg.type = FETCH_DATA;
+ 				msg.data.header_or_data.buf = bytes;

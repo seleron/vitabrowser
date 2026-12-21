@@ -146,9 +146,11 @@ def merge_log(main, workers, fname):
     for _, c in chunks:
         out += c
     out += summaries + mlines[cut:]
-    with open(os.path.join(main, fname), 'wb') as f:
-        f.write(''.join(out).encode('latin-1'))
-    return len(chunks)
+    # QC 2026-12-21: return the merged log instead of writing it here.
+    # main() validates --expect (and file collisions) for BOTH logs
+    # before anything in MAIN is touched, so a failed merge leaves
+    # the main run's logs exactly as they were.
+    return len(chunks), ''.join(out).encode('latin-1')
 
 
 def union_dir(src, dst):
@@ -214,7 +216,8 @@ def main():
             expect = int(args[1])
         args = args[2:]
     main_dir, workers = args[0], args[1:]
-    n = {f: merge_log(main_dir, workers, f) for f in LOGS}
+    merged = {f: merge_log(main_dir, workers, f) for f in LOGS}
+    n = {f: k for f, (k, _) in merged.items()}
     # every pass N page loaded by exactly one worker: a worker that ends
     # early or skips a page must not merge into a shorter reference that
     # the per-page checks then partly read as missing.
@@ -222,6 +225,22 @@ def main():
         if expect is not None and k != expect:
             sys.exit(f'merge-shards: {f}: {k} pages merged, '
                      f'{expect} in the page list')
+    # A worker file main also wrote is a failure too: check before
+    # writing anything, so no failure leaves MAIN half-merged.
+    seen_files = set()
+    for w in workers:
+        for fn in os.listdir(w):
+            if fn in SKIP or fn.startswith('warm-') or \
+                    os.path.isdir(os.path.join(w, fn)):
+                continue
+            if os.path.exists(os.path.join(main_dir, fn)):
+                sys.exit(f'merge-shards: {fn} written by main and a worker')
+            if fn in seen_files:
+                sys.exit(f'merge-shards: {fn} written by two workers')
+            seen_files.add(fn)
+    for f in LOGS:
+        with open(os.path.join(main_dir, f), 'wb') as fh:
+            fh.write(merged[f][1])
     files = 0
     for w in workers:
         for fn in os.listdir(w):

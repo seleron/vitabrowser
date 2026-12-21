@@ -273,7 +273,7 @@ bg_forms() {
 	# under one, two abspos elements with no z-index, and a
 	# z-index:1 abspos under a later relative z-index:auto block
 	# (JS-hit-order.html)
-	printf 'nav %s/JS-hit-order.html\nsettle 3000\ntap 120 70\nsettle 1000\ntap 120 170\nsettle 1000\ntap 150 290\nsettle 1000\ntap 130 380\nsettle 2000\n' "$FB" >> "$FS/script.txt"
+	printf 'nav %s/JS-hit-order.html\nsettle 3000\ntap 120 70\nsettle 1000\ntap 120 170\nsettle 1000\ntap 150 290\nsettle 1000\ntap 130 380\nsettle 1000\ntap 120 450\nsettle 2000\n' "$FB" >> "$FS/script.txt"
 	# Unit 642: "hello world" typed in one keyboard entry into a field
 	# whose first `input` rebuilds it and makes <html> fixed
 	# (JS-type-rebuild.html). Last: the typed text stays armed for every
@@ -1242,8 +1242,8 @@ done
 # reject and <img> error. The page logs its result.
 blobseg=$(pgseg NET-js-blob-url)
 blobr=$(printf '%s\n' "$blobseg" | sed -n 's/.*\[js\] \(BLOBURL: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
-echo "  JS-blob-url: ${blobr:-no result} (BLOBURL: 7/7 passed)"
-[ "$blobr" = "BLOBURL: 7/7 passed" ] || fail "blob: URLs (createObjectURL / blob fetcher / revokeObjectURL)"
+echo "  JS-blob-url: ${blobr:-no result} (BLOBURL: 10/10 passed)"
+[ "$blobr" = "BLOBURL: 10/10 passed" ] || fail "blob: URLs (createObjectURL / blob fetcher / revokeObjectURL)"
 
 # Streaming transport (Patch 131, S5/B1): XHR progress (readyState 2/3,
 # onprogress) and a real EventSource over the local server's /sse and
@@ -1695,7 +1695,14 @@ m676seg=$(pgseg NET-css-iframe-media-resize)
 m676reconv=$(printf '%s\n' "$m676seg" | grep -c 'MEDIA676 reconvert' || true)
 m676wide=$(printf '%s\n' "$m676seg" | awk '/MEDIA676 reconvert/ { match($0, /MEDIA676 reconvert ([0-9]+) x [0-9]+ -> ([0-9]+) x/, a); if (a[1] > 659 && a[2] > 659) n++ } END { print n+0 }')
 m676gaveup=$(printf '%s\n' "$m676seg" | grep -c 'MEDIA676 gave up' || true)
-echo "  css-iframe-media-resize: MEDIA676 reconverts=${m676reconv} non-crossing=${m676wide} gave-up=${m676gaveup}"
+# Patch 681: iframe E (range syntax, resized only after the child
+# confirms narrow) must reconvert exactly once. The A/B reconvert
+# total is timing-dependent -- the cascade can already be wide, the
+# layout correct, with zero reconverts (reproduced on clean 318c304:
+# 6/6 passed, reconverts=0, gate failed) -- so E carries the
+# deterministic reconvert requirement, by tag.
+m676ecount=$(printf '%s\n' "$m676seg" | grep -c 'MEDIA676 reconvert.*tag=E' || true)
+echo "  css-iframe-media-resize: MEDIA676 reconverts=${m676reconv} tag=E=${m676ecount} non-crossing=${m676wide} gave-up=${m676gaveup}"
 # Patch 676 Review 2: a box-less (300x150) cross-origin iframe
 # resized to 960px, then five parent relayouts, must reconvert
 # exactly once -- the reconvert cascades with the reformat size,
@@ -2081,7 +2088,7 @@ for g in "js-innerhtml-raw IHRAW 6" "js-offsetparent OFFPARENT 8" \
 	 "js-form-values FORMVAL 8" "js-form-named FORMNAMED 7" \
 	 "js-form-target FORMTARGET 5" "js-charref CHARREF 6" \
 	 "js-link-click LINKCLICK 5" "js-block-oc-insert OCINS 7" \
-	 "js-polyfill-once POLYONCE 7" "js-url-opaque-path URLPATH 24" "css-var-font-family VARFF 4" "css-var-line-height VARLH 4"; do
+	 "js-polyfill-once POLYONCE 7" "js-url-opaque-path URLPATH 24" "css-var-font-family VARFF 5" "css-var-line-height VARLH 4"; do
 	set -- $g
 	gp=$(ls "$R"/*NET-$1.plot 2>/dev/null | head -1)
 	gr=$(sed -n "s/.*STR \($2: [0-9]*\/[0-9]* passed\).*/\1/p" "$gp" 2>/dev/null | head -1)
@@ -2717,9 +2724,9 @@ echo "  CSS-nowrap-inline: ${nw670r:-no result} (NW670: 9/9 passed)"
 # 5/10 (only the no-wrap controls passed).
 iwr678seg=$(pgseg CSS-inline-wrap-rect)
 iwr678r=$(printf '%s\n' "$iwr678seg" | sed -n 's/.*\[js\] \(IWR678: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-echo "  CSS-inline-wrap-rect: ${iwr678r:-no result} (IWR678: 10/10 passed)"
+echo "  CSS-inline-wrap-rect: ${iwr678r:-no result} (IWR678: 11/11 passed)"
 [ -n "$iwr678seg" ] && printf '%s\n' "$iwr678seg" | grep -o '\[js\] IWR678 [0-9] FAIL.*' | sed 's/^/  /'
-[ "$iwr678r" = "IWR678: 10/10 passed" ] || fail "inline rect of a wrapped inline element"
+[ "$iwr678r" = "IWR678: 11/11 passed" ] || fail "inline rect of a wrapped inline element"
 # Unit 674: GitHub repo header. A stretched nested flex container's
 # relayout kept the stretched height (header icons centred, not at
 # y 0), a content:none pseudo-element generates no box (no extra
@@ -2752,6 +2759,10 @@ cr674r=$(printf '%s\n' "$cr674seg" | sed -n 's/.*\[js\] \(CR674: [0-9]*\/[0-9]* 
 echo "  CSS-674-crumb: ${cr674r:-no result} (CR674: 3/5 passed -- checks 1-2 are the @layer gap)"
 [ -n "$cr674seg" ] && printf '%s\n' "$cr674seg" | grep -o '\[js\] CR674 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$cr674r" = "CR674: 3/5 passed" ] || fail "breadcrumb crumb: bold via var, ::after advance, last-child content:none (checks 3-5)"
+# Patch 681: count alone masks a checks 3-5 regression if 1-2 start
+# passing; the failing checks must be exactly 1 and 2.
+cr674fails=$(printf '%s\n' "$cr674seg" | grep -o '\[js\] CR674 [0-9] FAIL' | sort -u | tr '\n' ' ')
+[ "$cr674fails" = "[js] CR674 1 FAIL [js] CR674 2 FAIL " ] || fail "breadcrumb crumb: failing checks are not exactly 1 and 2 (${cr674fails:-none})"
 # Unit 674 pixel checks: the separator ::after (rotated border) and a
 # real inline-block bar, both in text lines -- slanted, 11px tall,
 # hanging on the baseline, not straight and not top-aligned
@@ -2802,9 +2813,9 @@ echo "  CSS-674-themevar: ${tv674r:-no result} (TV674: 5/5 passed)"
 # (offsets -48 on rows 1, 2, 4, 5, 6).
 ib674seg=$(pgseg CSS-674-tallest-ib)
 ib674r=$(printf '%s\n' "$ib674seg" | sed -n 's/.*\[js\] \(IB674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-echo "  CSS-674-tallest-ib: ${ib674r:-no result} (IB674: 6/6 passed)"
+echo "  CSS-674-tallest-ib: ${ib674r:-no result} (IB674: 8/8 passed)"
 [ -n "$ib674seg" ] && printf '%s\n' "$ib674seg" | grep -o '\[js\] IB674 [0-9] FAIL.*' | sed 's/^/  /'
-[ "$ib674r" = "IB674: 6/6 passed" ] || fail "childless inline-block that sets the line height stays at the line top"
+[ "$ib674r" = "IB674: 8/8 passed" ] || fail "childless inline-block that sets the line height stays at the line top"
 # Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
 # U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
 # the 32px item's marker ends further from its text than the 16px one's.
@@ -4630,18 +4641,26 @@ mc669p=$(ls "$R"/*NET-css-archwiki-margin-collapse*.plot 2>/dev/null | head -1)
 mc669r=$(sed -n 's/.*STR \(MARGCOL: [0-9]*\/[0-9]* passed\).*/\1/p' "$mc669p" 2>/dev/null | head -1)
 echo "  CSS-archwiki-margin-collapse: ${mc669r:-no summary}"
 [ -n "$mc669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$mc669p" | sort -u | sed 's/^STR /  /'
+# QC 681: verdict enforced, not just echoed.
+[ "$mc669r" = "MARGCOL: 3/3 passed" ] || fail "archwiki margin-collapse ${mc669r:-no summary}"
 sn669p=$(ls "$R"/*NET-css-archwiki-sitenotice*.plot 2>/dev/null | head -1)
 sn669r=$(sed -n 's/.*STR \(NOTICE: [0-9]*\/[0-9]* passed\).*/\1/p' "$sn669p" 2>/dev/null | head -1)
 echo "  CSS-archwiki-sitenotice: ${sn669r:-no summary}"
 [ -n "$sn669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$sn669p" | sort -u | sed 's/^STR /  /'
+# QC 681: verdict enforced, not just echoed.
+[ "$sn669r" = "NOTICE: 3/3 passed" ] || fail "archwiki sitenotice ${sn669r:-no summary}"
 tb669p=$(ls "$R"/*NET-css-archwiki-titlebar*.plot 2>/dev/null | head -1)
 tb669r=$(sed -n 's/.*STR \(TITLEBAR: [0-9]*\/[0-9]* passed\).*/\1/p' "$tb669p" 2>/dev/null | head -1)
 echo "  CSS-archwiki-titlebar: ${tb669r:-no summary}"
 [ -n "$tb669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$tb669p" | sort -u | sed 's/^STR /  /'
+# QC 681: verdict enforced, not just echoed.
+[ "$tb669r" = "TITLEBAR: 4/4 passed" ] || fail "archwiki titlebar ${tb669r:-no summary}"
 hl669p=$(ls "$R"/*NET-css-archwiki-header-lineheight*.plot 2>/dev/null | head -1)
 hl669r=$(sed -n 's/.*STR \(HDR45: [0-9]*\/[0-9]* passed\).*/\1/p' "$hl669p" 2>/dev/null | head -1)
 echo "  CSS-archwiki-header-lineheight: ${hl669r:-no summary}"
 [ -n "$hl669p" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$hl669p" | sort -u | sed 's/^STR /  /'
+# QC 681: verdict enforced, not just echoed.
+[ "$hl669r" = "HDR45: 2/2 passed" ] || fail "archwiki header-lineheight ${hl669r:-no summary}"
 # The header baseline is paint, not a rect: pixel check on the snapshot.
 # (692,29) is ink (153,153,153) and (692,38) background (51,51,51) with
 # the half-leading baseline; the old 0.75*line_height baseline paints
@@ -4660,6 +4679,8 @@ mx669p=$(ls "$R"/*NET-css-mix-baseline*.plot 2>/dev/null | head -1)
 mx669r=$(sed -n 's/.*STR \(MIX: [0-9]*\/[0-9]* passed\).*/\1/p' "$mx669p" 2>/dev/null | head -1)
 echo "  CSS-mix-baseline: ${mx669r:-no summary}"
 [ -n "$mx669p" ] && grep -aho 'STR [0-9] [^"]* FAIL' "$mx669p" | sort -u | sed 's/^STR /  /'
+# QC 681: verdict enforced, not just echoed.
+[ "$mx669r" = "MIX: 3/3 passed" ] || fail "mix-baseline ${mx669r:-no summary}"
 mx669s=$(ls "$OUT"/snaps/N-*-NET-css-mix-baseline.png 2>/dev/null | head -1)
 mx669px=$(python3 - "$mx669s" <<'PY' 2>/dev/null
 import sys, struct, zlib
@@ -4711,18 +4732,18 @@ echo "  CSS-mix-baseline ink bottoms: ${mx669px:-none} (want equal within 1px)"
 # container stretches to the row's cross size and the stretched height
 # is definite for the relayout, so justify-content:center centres the
 # icon+title group (YouTube's pivot bar).
-pvp=$(ls "$R"/*NET-css-pivot-stretch*.plot 2>/dev/null)
-pvr=$(sed -n 's/.*STR \(PIVOT: [0-9]*\/[0-9]* passed\).*/\1/p' $pvp 2>/dev/null | head -1)
+pvp=$(ls "$R"/*NET-css-pivot-stretch*.plot 2>/dev/null | head -1)
+pvr=$(sed -n 's/.*STR \(PIVOT: [0-9]*\/[0-9]* passed\).*/\1/p' "$pvp" 2>/dev/null | head -1)
 echo "  CSS-pivot-stretch: ${pvr:-no summary}"
-[ -n "$pvp" ] && grep -aho 'STR [0-9] [^"]*FAIL' $pvp | sort -u | sed 's/^STR /  /'
+[ -n "$pvp" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$pvp" | sort -u | sed 's/^STR /  /'
 [ "$pvr" = "PIVOT: 3/3 passed" ] || fail "nested flex item stretch (Patch 673)"
 # Pre-layout measure (Patch 673): a getBoundingClientRect declined
 # before any box exists latches, and one synthetic resize after the
 # first layout lets the page re-measure against real geometry.
-prm=$(ls "$R"/*NET-js-prelayout-measure*.plot 2>/dev/null)
-prr=$(sed -n 's/.*STR \(PRELAYOUT: [0-9]*\/[0-9]* passed\).*/\1/p' $prm 2>/dev/null | head -1)
+prm=$(ls "$R"/*NET-js-prelayout-measure*.plot 2>/dev/null | head -1)
+prr=$(sed -n 's/.*STR \(PRELAYOUT: [0-9]*\/[0-9]* passed\).*/\1/p' "$prm" 2>/dev/null | head -1)
 echo "  JS-prelayout-measure: ${prr:-no summary}"
-[ -n "$prm" ] && grep -aho 'STR [0-9] [^"]*FAIL' $prm | sort -u | sed 's/^STR /  /'
+[ -n "$prm" ] && grep -aho 'STR [0-9] [^"]*FAIL' "$prm" | sort -u | sed 's/^STR /  /'
 [ "$prr" = "PRELAYOUT: 2/2 passed" ] || fail "pre-layout geometry latch / resize (Patch 673)"
 # Shadow ink (Patch 673): a shadowed box that is the only descendant
 # of its ancestors paints to offset + spread + blur. Pixel samples at
@@ -4734,7 +4755,12 @@ echo "  CSS-shadow-ink: pixels [${si_px:-none}] (grey, grey)"
 si_ok=1
 [ -n "$si_snap" ] || si_ok=0
 set -- $si_px; [ $# -eq 2 ] || si_ok=0
-for si_v in $si_px; do [ "${si_v%%,*}" -lt 255 ] || si_ok=0; done
+# Patch 681: grey and bounded, not any red channel < 255 (black
+# text or the HUD passed the old check).
+for si_v in $si_px; do
+	si_r=${si_v%%,*}; si_rest=${si_v#*,}; si_g=${si_rest%%,*}; si_b=${si_rest#*,}
+	[ "$si_r" = "$si_g" ] && [ "$si_g" = "$si_b" ] && [ "$si_r" -ge 200 ] && [ "$si_r" -lt 255 ] || si_ok=0
+done
 [ "$si_ok" = 1 ] || fail "box-shadow ink extent (Patch 673)"
 # Patch 680: a non-replaced inline's border/background/rect is its
 # content area (own font ascent + descent), not the line-height;
@@ -5073,7 +5099,7 @@ soft_pass "$dsr" "DOMSTALL: 8/8 passed" "$dsp" 8 && [ "${ds_local:-0}" -ge 3 ] &
 [ "$n211r" = "NEST211: 6/6 passed" ] && \
 [ "$a212r" = "ALPHA212: 4/4 passed" ] && \
 [ "$m213r" = "MQFEAT213: 4/4 passed" ] && \
-[ "$m676r" = "IFRAMEMEDIA676: 6/6 passed" ] && [ "$m676reconv" -ge 1 ] && [ "$m676wide" = "0" ] && [ "$m676gaveup" = "0" ] && [ "$m676dr" = "IFRAMEMEDIAD676: 2/2 passed" ] && [ "$m676dcount" = "1" ] && [ "$m676dgaveup" = "0" ] && \
+[ "$m676r" = "IFRAMEMEDIA676: 8/8 passed" ] && [ "$m676ecount" = "1" ] && [ "$m676wide" = "0" ] && [ "$m676gaveup" = "0" ] && [ "$m676dr" = "IFRAMEMEDIAD676: 2/2 passed" ] && [ "$m676dcount" = "1" ] && [ "$m676dgaveup" = "0" ] && \
 [ "$l214r" = "LINEH214: 3/3 passed" ] && \
 [ "$s215r" = "SUBTLE215: 5/5 passed" ] && \
 [ "$u216r" = "SUPABS216: 3/3 passed" ] && \
@@ -5272,8 +5298,8 @@ echo "  event coordinates: ${fec:-no result} (want EVCOORDS ok client=250,240 pa
 # positioned z-index:auto above in-flow blocks, negative z-index
 # below them, document order among equals, z-index:1 above auto
 fhit=$(sed -n 's/.*gw title: \(HITORDER .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
-echo "  hit-test paint order: ${fhit:-no result} (Chromium: HITORDER ok a b c d)"
-[ "$fhit" = "HITORDER ok a b c d" ] || fbad="$fbad hit-order"
+echo "  hit-test paint order: ${fhit:-no result} (Chromium: HITORDER ok a b c d e)"
+[ "$fhit" = "HITORDER ok a b c d e" ] || fbad="$fbad hit-order"
 fwarn=$(grep -c 'gw status: Warning: \(form\|button\) can not be' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null || true)
 echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 [ "${fwarn:-0}" -eq 0 ] || fbad="$fbad form-warning"
