@@ -749,6 +749,7 @@ CSS-674-pseudo-last file:///app0:/testpages/CSS-674-pseudo-last.html
 CSS-674-crumb file:///app0:/testpages/CSS-674-crumb.html
 CSS-674-separator file:///app0:/testpages/CSS-674-separator.html
 CSS-674-separator-ib file:///app0:/testpages/CSS-674-separator-ib.html
+CSS-674-tallest-ib file:///app0:/testpages/CSS-674-tallest-ib.html
 CSS-674-heading file:///app0:/testpages/CSS-674-heading.html
 CSS-674-themevar file:///app0:/testpages/CSS-674-themevar.html
 SVG-674-currentcolor file:///app0:/testpages/SVG-674-currentcolor.html
@@ -2789,6 +2790,17 @@ tv674r=$(printf '%s\n' "$tv674seg" | sed -n 's/.*\[js\] \(TV674: [0-9]*\/[0-9]* 
 echo "  CSS-674-themevar: ${tv674r:-no result} (TV674: 5/5 passed)"
 [ -n "$tv674seg" ] && printf '%s\n' "$tv674seg" | grep -o '\[js\] TV674 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$tv674r" = "TV674: 5/5 passed" ] || fail "double-attribute theme var selectors"
+# Unit 674 Review 2: a childless inline-block that itself sets the
+# line height (rte.ie's lead <img> in an overflow:hidden container)
+# must stay at the line top -- the unguarded 0.75*used_height
+# baseline hang moved it up 48px and clipped 48px off its bottom.
+# Chromium: IB674 6/6. Without the Review 2 guard: IB674 1/6 passed
+# (offsets -48 on rows 1, 2, 4, 5, 6).
+ib674seg=$(pgseg CSS-674-tallest-ib)
+ib674r=$(printf '%s\n' "$ib674seg" | sed -n 's/.*\[js\] \(IB674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-674-tallest-ib: ${ib674r:-no result} (IB674: 6/6 passed)"
+[ -n "$ib674seg" ] && printf '%s\n' "$ib674seg" | grep -o '\[js\] IB674 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$ib674r" = "IB674: 6/6 passed" ] || fail "childless inline-block that sets the line height stays at the line top"
 # Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
 # U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
 # the 32px item's marker ends further from its text than the 16px one's.

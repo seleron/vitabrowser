@@ -42,6 +42,18 @@
 #    with children keep the pre-674 top alignment (their baseline
 #    comes from their content, which this pass does not model --
 #    the CSS-inline-grid button stays on its line).
+#    Review 2 (rte regression): the 0.75*used_height baseline
+#    formula assumed text sets the line height. A childless
+#    inline-block that itself is tallest (rte.ie's lead <img>,
+#    340x191 in an overflow:hidden container) was moved up 48px
+#    and clipped to 143px. Now: when the item's margin box fills
+#    the line (mb >= used_height) or the line has no text, the
+#    baseline is the line bottom, so the offset is
+#    used_height - mb (0 when mb == used_height); the
+#    0.75*used_height hang applies only in a text line with a
+#    shorter item. Guard: CSS-674-tallest-ib.html (IB674 6/6;
+#    1/6 without the guard, offsets -48). rte scorecard vs sc675:
+#    visual 0.668 (Review 1) -> 0.700, 3 runs fixed.
 #
 # NOT in this patch (write-up in DOC.md): crumb link colour, "About"
 # heading size (24 vs 16px) and the UnderlineNav gap (pb 16 vs 4px,
@@ -57,7 +69,8 @@
 # CSS-674-flexcenter.html (6/6), CSS-674-pseudo-last.html (4/4),
 # CSS-674-crumb.html (3/5 - the 2 colour checks are the @layer
 # write-up), CSS-674-separator.html / -ib.html (pixel checks:
-# slanted, 11px, baseline-aligned in a text line), SVG-674-
+# slanted, 11px, baseline-aligned in a text line),
+# CSS-674-tallest-ib.html (IB674 6/6, Review 2), SVG-674-
 # currentcolor.html (pixels), CSS-674-heading.html (4/4, in
 # isolation), CSS-674-themevar.html (5/5). Live GitHub probe:
 # header y 0 -> 14, crumb OL width 224 -> 209 (last separator
@@ -101,7 +114,25 @@ diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_c
 diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
 --- a/content/handlers/html/layout.c
 +++ b/content/handlers/html/layout.c
-@@ -6070,9 +6070,46 @@
+@@ -6066,13 +6066,72 @@
+ 
+ 	/* handle vertical-align by adjusting box y values */
+ 	/** \todo  proper vertical alignment handling */
++	/* Patch 674 (Review 2): whether this line has any text box.
++	 * A childless inline-block's baseline is its bottom margin
++	 * edge, but the line baseline is only at
++	 * *y + 0.75*used_height when text sets the line height.
++	 * With no text, the baseline is the bottom of the tallest
++	 * item (the line bottom), and an item that itself sets
++	 * used_height must not be moved at all. */
++	bool has_text = false;
++	for (d = first; d != b; d = d->next) {
++		if (d->type == BOX_TEXT) {
++			has_text = true;
++			break;
++		}
++	}
+ 	for (d = first; d != b; d = d->next) {
  		if ((d->type == BOX_INLINE && d->inline_end) ||
  				d->type == BOX_BR ||
  				d->type == BOX_TEXT ||
@@ -125,15 +156,23 @@ diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
 +			 * inline-level container (GitHub's border-only
 +			 * breadcrumb li::after) takes its baseline from
 +			 * its bottom margin edge; hang that edge on the
-+			 * line's baseline, which the text adjustment
-+			 * above places at *y + 0.75*used_height. Anything
-+			 * with children takes its baseline from its
-+			 * content, which this pass does not model --
-+			 * leave it top-aligned as before (the plain
++			 * line's baseline. Anything with children
++			 * takes its baseline from its content, which
++			 * this pass does not model -- leave it
++			 * top-aligned as before (the plain
 +			 * 0.75*(used_height - d->height) text formula
 +			 * overshoots for these: d->y already includes
 +			 * the top border/margin and d->height is
-+			 * content-only.) */
++			 * content-only.) Review 2: the baseline is
++			 * at *y + 0.75*used_height only when text
++			 * sets used_height; when the item itself is
++			 * the tallest (mb >= used_height) or the line
++			 * has no text, the baseline is the line
++			 * bottom, so hang on used_height instead
++			 * (offset 0 when mb == used_height --
++			 * rte.ie's lead <img>, which the unguarded
++			 * 0.75*used_height formula moved up 48px
++			 * under its overflow:hidden container). */
 +			bool empty_baseline =
 +				d->type == BOX_INLINE_BLOCK &&
 +				d->children == NULL;
@@ -149,7 +188,7 @@ diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
  			switch (css_computed_vertical_align(d->style, &value,
  					&unit)) {
  			case CSS_VERTICAL_ALIGN_TOP:
-@@ -6081,7 +6118,16 @@
+@@ -6081,7 +6140,16 @@
  				break;
  			case CSS_VERTICAL_ALIGN_BOTTOM:
  			case CSS_VERTICAL_ALIGN_TEXT_BOTTOM:
@@ -167,7 +206,7 @@ diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
  				break;
  			case CSS_VERTICAL_ALIGN_SUPER:
  				/* fixes276 (#59): shift baseline up by ~30%
-@@ -6095,11 +6141,21 @@
+@@ -6095,11 +6163,29 @@
  				/* fixes276 (#59): shift baseline down by ~30%. */
  				d->y += (int)(0.75 * (used_height -
  						d->height)) +
@@ -182,9 +221,17 @@ diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
 +						d->padding[TOP] + d->height +
 +						d->padding[BOTTOM] + d->border[BOTTOM].width +
 +						d->margin[BOTTOM];
-+					/* bottom margin edge on the baseline */
-+					d->y += (int)(0.75 * used_height) - mb +
-+						d->margin[TOP] + d->border[TOP].width;
++					/* bottom margin edge on the baseline:
++					 * the text baseline (0.75*used_height)
++					 * only when text sets the line height;
++					 * otherwise the line bottom. */
++					if (mb >= used_height || !has_text) {
++						d->y += used_height - mb +
++							d->margin[TOP] + d->border[TOP].width;
++					} else {
++						d->y += (int)(0.75 * used_height) - mb +
++							d->margin[TOP] + d->border[TOP].width;
++					}
 +				} else {
 +					d->y += 0.75 * (used_height - d->height);
 +				}
