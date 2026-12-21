@@ -262,6 +262,12 @@ bg_forms() {
 	# no submit), a type-less button in no form (a plain button), and
 	# form="fo" outside its form (submits it) (JS-form-owner-tap.html)
 	printf 'nav %s/JS-form-owner-tap.html\nsettle 3000\ntap 70 30\nsettle 1500\ntap 220 30\nsettle 1500\ntap 370 30\nsettle 3000\n' "$FB" >> "$FS/script.txt"
+	# Unit 663: MouseEvent clientX/Y are viewport coordinates -- the
+	# target is tapped at the same document point (250,640) un-scrolled
+	# and after the page scrolls itself to 400 (viewport 250,240),
+	# with offset 40,30 from its padding edge both times
+	# (JS-event-coords.html)
+	printf 'nav %s/JS-event-coords.html\nsettle 3000\ntap 250 640\nsettle 1500\ntap 250 240\nsettle 1500\n' "$FB" >> "$FS/script.txt"
 	# Unit 642: "hello world" typed in one keyboard entry into a field
 	# whose first `input` rebuilds it and makes <html> fixed
 	# (JS-type-rebuild.html). Last: the typed text stays armed for every
@@ -4909,6 +4915,11 @@ echo "  sticky taps: ${fstk:-no result} (Chromium: STICKYTAP menu,input,div,nest
 fown=$(sed -n 's/.*gw title: \(FORMOWNER .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  form owner taps: ${fown:-no result} (Chromium: FORMOWNER nope-click,plain,owner)"
 [ "$fown" = "FORMOWNER nope-click,plain,owner" ] || fbad="$fbad form-owner"
+# Unit 663: clientY is viewport-relative (pageY - clientY == scrollY),
+# pageX/Y stay document coordinates, offset is from the padding edge
+fec=$(sed -n 's/.*gw title: \(EVCOORDS .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  event coordinates: ${fec:-no result} (want EVCOORDS ok client=250,240 page=250,640 offset=40,30)"
+[ "$fec" = "EVCOORDS ok client=250,240 page=250,640 offset=40,30" ] || fbad="$fbad event-coords"
 fwarn=$(grep -c 'gw status: Warning: \(form\|button\) can not be' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null || true)
 echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 [ "${fwarn:-0}" -eq 0 ] || fbad="$fbad form-warning"

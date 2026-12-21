@@ -1,0 +1,145 @@
+# netsurf: MouseEvent clientX/Y in viewport coordinates, offsetX/Y
+# from the target's padding edge (patch 663)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 662)
+#
+# Unit 663 (open item after unit 640): native mouse/pointer events
+# carried clientX/Y in DOCUMENT coordinates -- the frontend adds
+# the scroll to the screen point (window_xy, frontends/vita/input.c)
+# and the is_mouse block in qjs_dom_listener_cb handed that straight
+# through, so on a page scrolled 400px a tap at the top reported
+# clientY ~400. Menus, drag code and tooltip positioning using
+# clientX/Y were wrong whenever the page was scrolled.
+#
+# The is_mouse block now subtracts the scroll that
+# __scrollX/__scrollY report (macsurf_qjs_scroll_x/y -- the same
+# vita_window_scroll_pos() source the frontend added), exactly as
+# qjs_el_get_rect does for getBoundingClientRect. pageX/Y stay
+# document coordinates; screenX/Y are client + 0 (no window chrome
+# offset on the Vita). offsetX/Y, formerly always 0, are the
+# document point minus the event TARGET's box origin: box x/y is
+# the padding edge (qjs_box_origin), read as an event task with
+# the settled/heap/chain guards qjs_box_for uses, falling back to
+# 0 when the tree is not settled or the target has no box.
+#
+# The synthetic MouseEvent constructors (the authoritative one
+# and the fallback) gained pageX/pageY, derived from client +
+# scroll when not explicitly supplied; every other field is
+# unchanged. No vita_polyfill.js change: the audit
+# (notes/audit.md) found elementsFromPoint/elementFromPoint
+# already viewport-space (they compare against
+# getBoundingClientRect), no caret*FromPoint anywhere, and no
+# Touch objects to fix (TouchEvent is deliberately undefined).
+#
+# Test: testpages/pages/JS-event-coords.html, registered in
+# bg_forms with taps at the same document point (250,640)
+# un-scrolled and scrolled to 400 (viewport 250,240), offset
+# 40,30 both times; the gate fails unless the title is
+# "EVCOORDS ok client=250,240 page=250,640 offset=40,30".
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -12363,18 +12363,61 @@
+ 		}
+ 		int is_key = (tl >= 3 && strncmp(t, "key", 3) == 0);
+ 		if (is_mouse) {
++			/* Patch 663: g_qjs_ev_x / g_qjs_ev_y are DOCUMENT
++			 * coordinates -- the frontend adds the scroll to the
++			 * screen point before html_mouse_action (window_xy in
++			 * frontends/vita/input.c). clientX/Y are viewport
++			 * coordinates, so subtract the scroll that
++			 * __scrollX/__scrollY report (macsurf_qjs_scroll_x/y,
++			 * the same vita_window_scroll_pos() source), exactly
++			 * as qjs_el_get_rect does for getBoundingClientRect.
++			 * pageX/Y stay document coordinates; screenX/Y are
++			 * client + 0 (the Vita has no window chrome offset
++			 * that pages can see). offsetX/Y are the point
++			 * relative to the TARGET's padding edge: box x/y is
++			 * the padding edge (qjs_box_origin), in document
++			 * coordinates, so document point - origin. The
++			 * geometry read runs as an event task, like a
++			 * handler's own getBoundingClientRect, and degrades
++			 * to 0 when the tree is not settled or the target
++			 * has no box -- never a wild box_coords walk. */
++			int ev_cx = g_qjs_ev_x - macsurf_qjs_scroll_x();
++			int ev_cy = g_qjs_ev_y - macsurf_qjs_scroll_y();
++			int ev_ox = 0, ev_oy = 0;
++			qjs_task_push(MACSURF_JS_TASK_EVENT);
++			qjs_geometry_flush(ctx);
++			if (qjs_geometry_settled(ctx)) {
++				dom_event_target *ev_tt = NULL;
++				if (dom_event_get_target(evt, &ev_tt) == DOM_NO_ERR &&
++				    ev_tt != NULL) {
++					struct box *ev_b = box_for_node((dom_node *) ev_tt);
++					if (ev_b != NULL &&
++					    macsurf_ptr_is_heap((const void *) ev_b) &&
++					    qjs_box_chain_ok(ev_b)) {
++						int bx = 0, by = 0, ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
++						qjs_box_origin(ev_b, &bx, &by);
++						if (qjs_inline_extent(ev_b, &ix0, &iy0, &ix1, &iy1)) {
++							bx += ix0; by += iy0;
++						}
++						ev_ox = g_qjs_ev_x - bx;
++						ev_oy = g_qjs_ev_y - by;
++					}
++					macsurf_dom_node_unref((dom_node *) ev_tt);
++				}
++			}
++			qjs_task_pop();
+ 			JS_SetPropertyStr(ctx, evobj, "clientX",
+-					JS_NewInt32(ctx, g_qjs_ev_x));
++					JS_NewInt32(ctx, ev_cx));
+ 			JS_SetPropertyStr(ctx, evobj, "clientY",
+-					JS_NewInt32(ctx, g_qjs_ev_y));
++					JS_NewInt32(ctx, ev_cy));
+ 			JS_SetPropertyStr(ctx, evobj, "pageX",
+ 					JS_NewInt32(ctx, g_qjs_ev_x));
+ 			JS_SetPropertyStr(ctx, evobj, "pageY",
+ 					JS_NewInt32(ctx, g_qjs_ev_y));
+ 			JS_SetPropertyStr(ctx, evobj, "screenX",
+-					JS_NewInt32(ctx, g_qjs_ev_x));
++					JS_NewInt32(ctx, ev_cx));
+ 			JS_SetPropertyStr(ctx, evobj, "screenY",
+-					JS_NewInt32(ctx, g_qjs_ev_y));
++					JS_NewInt32(ctx, ev_cy));
+ 			JS_SetPropertyStr(ctx, evobj, "button",
+ 					JS_NewInt32(ctx, g_qjs_ev_button));
+ 			JS_SetPropertyStr(ctx, evobj, "buttons",
+@@ -12384,9 +12427,9 @@
+ 					JS_NewInt32(ctx, g_qjs_ev_button + 1));
+ 			JS_SetPropertyStr(ctx, evobj, "relatedTarget", JS_NULL);
+ 			JS_SetPropertyStr(ctx, evobj, "offsetX",
+-					JS_NewInt32(ctx, 0));
++					JS_NewInt32(ctx, ev_ox));
+ 			JS_SetPropertyStr(ctx, evobj, "offsetY",
+-					JS_NewInt32(ctx, 0));
++					JS_NewInt32(ctx, ev_oy));
+ 			JS_SetPropertyStr(ctx, evobj, "movementX",
+ 					JS_NewInt32(ctx, 0));
+ 			JS_SetPropertyStr(ctx, evobj, "movementY",
+@@ -17670,6 +17713,13 @@
+ 			"opts=opts||{};"
+ 			"this.clientX=opts.clientX||0;this.clientY=opts.clientY||0;"
+ 			"this.screenX=opts.screenX||0;this.screenY=opts.screenY||0;"
++			/* Patch 663: pageX/pageY are document coordinates: an
++			 * explicit value wins, else client + the current scroll
++			 * (clientX/Y above are viewport coordinates). */
++			"this.pageX=opts.pageX!==undefined?opts.pageX:this.clientX+"
++			"(typeof __scrollX==='function'?__scrollX():0);"
++			"this.pageY=opts.pageY!==undefined?opts.pageY:this.clientY+"
++			"(typeof __scrollY==='function'?__scrollY():0);"
+ 			"this.button=opts.button||0;"
+ 			"this.shiftKey=!!opts.shiftKey;"
+ 			"this.ctrlKey=!!opts.ctrlKey;this.altKey=!!opts.altKey;"
+@@ -20451,6 +20501,11 @@
+ 		"button:opts.button||0,which:opts.which||1,"
+ 		"altKey:!!opts.altKey,ctrlKey:!!opts.ctrlKey,"
+ 		"shiftKey:!!opts.shiftKey,metaKey:!!opts.metaKey};"
++		/* Patch 663: pageX/pageY = explicit value, else client + scroll. */
++		"e.pageX=opts.pageX!==undefined?opts.pageX:e.clientX+"
++		"(typeof __scrollX==='function'?__scrollX():0);"
++		"e.pageY=opts.pageY!==undefined?opts.pageY:e.clientY+"
++		"(typeof __scrollY==='function'?__scrollY():0);"
+ 		"e.preventDefault=function(){};e.stopPropagation=function(){};"
+ 		"return e;};}"
+ 		"if(typeof g.FocusEvent!=='function'){"
