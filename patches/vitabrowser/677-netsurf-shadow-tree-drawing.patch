@@ -1,0 +1,782 @@
+# netsurf: draw shadow trees -- the composed tree (patch 677)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 672)
+#
+# Unit 677 (re-land the parked shadow-drawing WIP, 488, 2026-11-27):
+# shadow roots were created and filled by scripts, but box
+# construction walked the light DOM only, so a web component's own
+# content never drew -- MDN's search pill / hamburger / sidebar /
+# Theme / language controls, GitHub's <relative-time> dates and
+# old.reddit's login fields were all 0-1 px wide.
+#
+# Re-landed WIP, with two 677 changes:
+# - the polyfill registers every attachShadow root with the engine
+#   (__vbShadowAttach), in the prototype wrapper and in the stub
+#   attachShadow itself (a prototype the wrapper misses still draws);
+# - a slotless shadow root no longer appends its host's light children
+#   after its own content (the WIP fallback): <relative-time> drew
+#   "2 days agoDec 19, 2026". Unassigned light children are not drawn.
+#   An empty shadow root still falls back to the light children.
+#
+# Composed tree in box_construct.c: a host's children are its shadow
+# root's; a <slot> draws its assigned light children (else fallback);
+# both construction walks and both parent climbs in
+# box_extract_properties go through it; marks inside shadow trees are
+# remapped to the outermost host (macos9_reconvert.c). slot gets
+# display: contents. Shadow <style> applies to shadow-tree elements;
+# :host and ::slotted do not (see REPORT).
+#
+# Tests: JS-shadow-draw 9/9 (sim and Chromium; check 9 is the slotless
+# rule), IN-shadow-drawing tap opens the keyboard. Disarm: host's
+# composed first child back to the light first child -> 6/9, restored
+# -> 9/9. Wide check vs sc666: no site's visual drops > 0.01; Google
+# +0.263 (Trending searches now draw), GitHub -0.003 (relative dates
+# draw; one row wraps).
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -114,6 +114,15 @@
+ #include "macos9_deathrow.h"
+ #include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ 
++/* VitaBrowser patch 488: the composed tree (defined by box_for_node) */
++dom_node *vb_shadow_root_of(dom_node *n);
++dom_node *vb_shadow_host_of_root(dom_node *n);
++void *vb_shadow_host_for(void *node);
++static dom_exception vb_composed_first_child(dom_node *n, dom_node **out);
++static dom_exception vb_composed_next_sibling(dom_node *n, dom_node **out);
++static dom_exception vb_composed_parent(dom_node *n, dom_node **out);
++static dom_exception vb_composed_has_children(dom_node *n, bool *has);
++
+ /* fixes553 - extend the fixes552 writer-side free guard from the single walked
+  * content to its ENTIRE tree.  The box walk dereferences not just the
+  * html_content itself but the sub-resource contents hanging off its object_list
+@@ -330,7 +339,8 @@
+ 
+ 		/* Find ancestor node containing parent box */
+ 		while (true) {
+-			err = dom_node_get_parent_node(current_node,
++			/* patch 488: the composed parent (slot / host) */
++			err = vb_composed_parent(current_node,
+ 					&parent_node);
+ 			if (err != DOM_NO_ERR || parent_node == NULL)
+ 				break;
+@@ -362,7 +372,8 @@
+ 		while (true) {
+ 			struct box *b;
+ 
+-			err = dom_node_get_parent_node(current_node,
++			/* patch 488: the composed parent here too */
++			err = vb_composed_parent(current_node,
+ 					&parent_node);
+ 			if (err != DOM_NO_ERR || parent_node == NULL) {
+ 				if (current_node != n)
+@@ -2179,21 +2190,21 @@
+ 		return NULL;
+ 	}
+ 
+-	err = dom_node_has_child_nodes(n, &has_children);
++	err = vb_composed_has_children(n, &has_children);
+ 	if (err != DOM_NO_ERR) {
+ 		dom_node_unref(n);
+ 		return NULL;
+ 	}
+ 
+ 	if (convert_children && has_children) {
+-		err = dom_node_get_first_child(n, &next);
++		err = vb_composed_first_child(n, &next);
+ 		if (err != DOM_NO_ERR) {
+ 			dom_node_unref(n);
+ 			return NULL;
+ 		}
+ 		dom_node_unref(n);
+ 	} else {
+-		err = dom_node_get_next_sibling(n, &next);
++		err = vb_composed_next_sibling(n, &next);
+ 		if (err != DOM_NO_ERR) {
+ 			dom_node_unref(n);
+ 			return NULL;
+@@ -2211,7 +2222,7 @@
+ 				dom_node *parent = NULL;
+ 				dom_node *parent_next = NULL;
+ 
+-				err = dom_node_get_parent_node(n, &parent);
++				err = vb_composed_parent(n, &parent);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(n);
+ 					return NULL;
+@@ -2226,7 +2237,7 @@
+ 					return NULL;
+ 				}
+ 
+-				err = dom_node_get_next_sibling(parent,
++				err = vb_composed_next_sibling(parent,
+ 						&parent_next);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(parent);
+@@ -2253,7 +2264,7 @@
+ 			if (box_is_root(n) == false) {
+ 				dom_node *parent = NULL;
+ 
+-				err = dom_node_get_parent_node(n, &parent);
++				err = vb_composed_parent(n, &parent);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(n);
+ 					return NULL;
+@@ -2268,7 +2279,7 @@
+ 					return NULL;
+ 				}
+ 
+-				err = dom_node_get_next_sibling(parent, &next);
++				err = vb_composed_next_sibling(parent, &next);
+ 				if (err != DOM_NO_ERR) {
+ 					dom_node_unref(parent);
+ 					dom_node_unref(n);
+@@ -3517,6 +3528,359 @@
+ 
+ 
+ /* exported function documented in html/box_construct.h */
++/* ---- VitaBrowser patch 488: the composed tree --------------------------
++ * Shadow trees are drawn. A shadow host's children in the box tree are its
++ * shadow root's children; a <slot> in a shadow tree stands for the host's
++ * light children assigned to it (its own children are fallback content,
++ * drawn only when nothing is assigned); light children assigned to no slot
++ * are not drawn. The shadow root is a fragment the polyfill registers with
++ * the engine (__vbShadowAttach, macsurf_qjs.c): the host holds it as user
++ * data (__vb_shadow_root, referenced) and the root names its host
++ * (__vb_shadow_host, weak). The construction walks below use these
++ * instead of the plain DOM links. Styles inside shadow trees (their own
++ * <style> sheets) are not applied yet: shadow content takes the document's
++ * rules and the UA's. */
++
++/* a host's shadow root, borrowed; NULL for anything else */
++dom_node *vb_shadow_root_of(dom_node *n)
++{
++	void *r = NULL;
++	dom_node_type t;
++
++	if (n == NULL || dom_node_get_node_type(n, &t) != DOM_NO_ERR ||
++	    t != DOM_ELEMENT_NODE)
++		return NULL;
++	if (dom_node_get_user_data(n, corestring_dom___vb_shadow_root, &r) !=
++			DOM_NO_ERR)
++		return NULL;
++	return (dom_node *) r;
++}
++
++/* a shadow root's host, borrowed; NULL for anything else */
++dom_node *vb_shadow_host_of_root(dom_node *n)
++{
++	void *h = NULL;
++	dom_node_type t;
++
++	if (n == NULL || dom_node_get_node_type(n, &t) != DOM_NO_ERR ||
++	    t != DOM_DOCUMENT_FRAGMENT_NODE)
++		return NULL;
++	if (dom_node_get_user_data(n, corestring_dom___vb_shadow_host, &h) !=
++			DOM_NO_ERR)
++		return NULL;
++	return (dom_node *) h;
++}
++
++/* the shadow root node n is in, borrowed (NULL: not in one) */
++static dom_node *vb_shadow_root_containing(dom_node *n)
++{
++	dom_node *cur = n, *p = NULL;
++	int depth = 0;
++
++	if (cur == NULL)
++		return NULL;
++	dom_node_ref(cur);
++	while (depth++ < 4096) {
++		if (dom_node_get_parent_node(cur, &p) != DOM_NO_ERR) {
++			dom_node_unref(cur);
++			return NULL;
++		}
++		if (p == NULL) {
++			dom_node *host = vb_shadow_host_of_root(cur);
++			dom_node_unref(cur);
++			return host != NULL ? cur : NULL;	/* borrowed: the
++					host's user data holds a reference */
++		}
++		dom_node_unref(cur);
++		cur = p;
++	}
++	dom_node_unref(cur);
++	return NULL;
++}
++
++/* the document node a change inside shadow trees shows on: the outermost
++ * host, climbing out of nested shadow roots (NULL: n is in no shadow
++ * root). Borrowed. */
++void *vb_shadow_host_for(void *node)
++{
++	dom_node *n = node, *host = NULL, *sr;
++	int depth = 0;
++
++	while (depth++ < 64 && (sr = vb_shadow_root_containing(n)) != NULL) {
++		host = vb_shadow_host_of_root(sr);
++		if (host == NULL)
++			break;
++		n = host;
++	}
++	return host;
++}
++
++static bool vb_is_tag(dom_node *n, lwc_string *tag)
++{
++	dom_string *name = NULL;
++	dom_node_type t;
++	bool is = false;
++
++	if (dom_node_get_node_type(n, &t) != DOM_NO_ERR ||
++	    t != DOM_ELEMENT_NODE)
++		return false;
++	if (dom_node_get_node_name(n, &name) != DOM_NO_ERR || name == NULL)
++		return false;
++	is = dom_string_caseless_lwc_isequal(name, tag);
++	dom_string_unref(name);
++	return is;
++}
++
++/* does slot (an element in a shadow root) take light child c? -- c's slot
++ * attribute (an element's; '' for text and for no attribute) equals the
++ * slot's name ('' for the default slot) */
++static bool vb_slot_name_matches(dom_node *slot, dom_node *c)
++{
++	dom_string *sn = NULL, *cn = NULL;
++	dom_node_type t;
++	bool eq;
++
++	if (dom_element_get_attribute(slot, corestring_dom_name, &sn) !=
++			DOM_NO_ERR)
++		sn = NULL;
++	if (dom_node_get_node_type(c, &t) == DOM_NO_ERR &&
++	    t == DOM_ELEMENT_NODE) {
++		if (dom_element_get_attribute(c, corestring_dom_slot, &cn) !=
++				DOM_NO_ERR)
++			cn = NULL;
++	}
++	{
++		size_t sl = sn != NULL ? dom_string_byte_length(sn) : 0;
++		size_t cl = cn != NULL ? dom_string_byte_length(cn) : 0;
++		eq = sl == cl && (sl == 0 || memcmp(dom_string_data(sn),
++				dom_string_data(cn), sl) == 0);
++	}
++	if (sn != NULL)
++		dom_string_unref(sn);
++	if (cn != NULL)
++		dom_string_unref(cn);
++	return eq;
++}
++
++/* the slot light child c of host is assigned to: the first <slot> in
++ * tree order in the shadow root whose name matches. Borrowed. */
++static dom_node *vb_assigned_slot(dom_node *sr, dom_node *c)
++{
++	dom_node *n = NULL, *next = NULL;
++	dom_node_type t;
++	int steps = 0;
++
++	if (dom_node_get_node_type(c, &t) != DOM_NO_ERR ||
++	    (t != DOM_ELEMENT_NODE && t != DOM_TEXT_NODE))
++		return NULL;
++	if (dom_node_get_first_child(sr, &n) != DOM_NO_ERR)
++		return NULL;
++	while (n != NULL && steps++ < 100000) {
++		if (vb_is_tag(n, corestring_lwc_slot) &&
++		    vb_slot_name_matches(n, c)) {
++			dom_node_unref(n);	/* the tree holds it */
++			return n;
++		}
++		/* depth-first within sr, not into nested shadow roots */
++		if (dom_node_get_first_child(n, &next) == DOM_NO_ERR &&
++		    next != NULL) {
++			dom_node_unref(n);
++			n = next;
++			continue;
++		}
++		while (n != NULL) {
++			if (dom_node_get_next_sibling(n, &next) != DOM_NO_ERR)
++				next = NULL;
++			if (next != NULL) {
++				dom_node_unref(n);
++				n = next;
++				break;
++			}
++			if (dom_node_get_parent_node(n, &next) != DOM_NO_ERR)
++				next = NULL;
++			dom_node_unref(n);
++			n = (next == sr) ? NULL : next;
++			if (n == NULL && next != NULL)
++				dom_node_unref(next);
++		}
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	return NULL;
++}
++
++/* does the shadow root hold a <slot>? Only a slotless root's light
++ * children are never assigned (patch 677 dropped the WIP's fallback
++ * that drew them after the root's own content -- <relative-time>).
++ * An empty root still falls back to them in vb_composed_first_child. */
++static bool vb_root_has_slot(dom_node *sr)
++{
++	dom_node *n = NULL, *next = NULL;
++	int steps = 0;
++
++	if (dom_node_get_first_child(sr, &n) != DOM_NO_ERR)
++		return false;
++	while (n != NULL && steps++ < 100000) {
++		if (vb_is_tag(n, corestring_lwc_slot)) {
++			dom_node_unref(n);
++			return true;
++		}
++		if (dom_node_get_first_child(n, &next) == DOM_NO_ERR &&
++		    next != NULL) {
++			dom_node_unref(n);
++			n = next;
++			continue;
++		}
++		while (n != NULL) {
++			if (dom_node_get_next_sibling(n, &next) != DOM_NO_ERR)
++				next = NULL;
++			if (next != NULL) {
++				dom_node_unref(n);
++				n = next;
++				break;
++			}
++			if (dom_node_get_parent_node(n, &next) != DOM_NO_ERR)
++				next = NULL;
++			dom_node_unref(n);
++			n = (next == sr) ? NULL : next;
++			if (n == NULL && next != NULL)
++				dom_node_unref(next);
++		}
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	return false;
++}
++
++/* host's first light child at or after `from` assigned to slot (ref'd) */
++static dom_node *vb_next_assigned(dom_node *sr, dom_node *slot,
++		dom_node *from)
++{
++	dom_node *c = from, *next = NULL;
++
++	if (c != NULL)
++		dom_node_ref(c);
++	while (c != NULL) {
++		if (vb_assigned_slot(sr, c) == slot)
++			return c;
++		if (dom_node_get_next_sibling(c, &next) != DOM_NO_ERR)
++			next = NULL;
++		dom_node_unref(c);
++		c = next;
++	}
++	return NULL;
++}
++
++/* composed first child (ref'd, *out NULL when none) */
++static dom_exception vb_composed_first_child(dom_node *n, dom_node **out)
++{
++	dom_node *sr = vb_shadow_root_of(n);
++	dom_node *root, *host, *first = NULL;
++	dom_exception err;
++
++	*out = NULL;
++	if (sr != NULL) {
++		err = dom_node_get_first_child(sr, out);
++		if (err == DOM_NO_ERR && *out == NULL && !vb_root_has_slot(sr))
++			return dom_node_get_first_child(n, out);
++		return err;
++	}
++	if (vb_is_tag(n, corestring_lwc_slot) &&
++	    (root = vb_shadow_root_containing(n)) != NULL &&
++	    (host = vb_shadow_host_of_root(root)) != NULL &&
++	    vb_shadow_root_of(host) == root) {
++		err = dom_node_get_first_child(host, &first);
++		if (err != DOM_NO_ERR)
++			return err;
++		*out = vb_next_assigned(root, n, first);
++		if (first != NULL)
++			dom_node_unref(first);
++		if (*out != NULL)
++			return DOM_NO_ERR;
++		/* nothing assigned: the slot's fallback content */
++	}
++	return dom_node_get_first_child(n, out);
++}
++
++/* composed next sibling (ref'd) */
++static dom_exception vb_composed_next_sibling(dom_node *n, dom_node **out)
++{
++	dom_node *p = NULL, *sr, *slot, *sib = NULL;
++	dom_exception err;
++
++	*out = NULL;
++	err = dom_node_get_parent_node(n, &p);
++	if (err != DOM_NO_ERR)
++		return err;
++	if (p != NULL && (sr = vb_shadow_root_of(p)) != NULL &&
++	    vb_root_has_slot(sr)) {
++		/* a host's light child: the next one its slot takes */
++		slot = vb_assigned_slot(sr, n);
++		dom_node_unref(p);
++		if (slot == NULL)
++			return DOM_NO_ERR;
++		err = dom_node_get_next_sibling(n, &sib);
++		if (err != DOM_NO_ERR)
++			return err;
++		*out = vb_next_assigned(sr, slot, sib);
++		if (sib != NULL)
++			dom_node_unref(sib);
++		return DOM_NO_ERR;
++	}
++	{
++		err = dom_node_get_next_sibling(n, out);
++		/* Patch 677: no slotless fallback here. The WIP appended a
++		 * slotless root's host light children after its own content;
++		 * for a healthy slotless component (<relative-time> on
++		 * github.com) that draws the light fallback date beside the
++		 * shadow one. A light child with no slot to take it is
++		 * unassigned and is not drawn. (An empty shadow root still
++		 * falls back to the light children in vb_composed_first_child.) */
++	}
++	if (p != NULL)
++		dom_node_unref(p);
++	return err;
++}
++
++/* composed parent (ref'd): a host's light child -> its slot; a shadow
++ * root's child -> the host */
++static dom_exception vb_composed_parent(dom_node *n, dom_node **out)
++{
++	dom_node *p = NULL, *sr, *host, *slot;
++	dom_exception err;
++
++	*out = NULL;
++	err = dom_node_get_parent_node(n, &p);
++	if (err != DOM_NO_ERR || p == NULL)
++		return err;
++	if ((sr = vb_shadow_root_of(p)) != NULL &&
++	    (slot = vb_assigned_slot(sr, n)) != NULL) {
++		dom_node_unref(p);
++		dom_node_ref(slot);
++		*out = slot;
++		return DOM_NO_ERR;
++	}
++	if ((host = vb_shadow_host_of_root(p)) != NULL) {
++		dom_node_unref(p);
++		dom_node_ref(host);
++		*out = host;
++		return DOM_NO_ERR;
++	}
++	*out = p;
++	return DOM_NO_ERR;
++}
++
++static dom_exception vb_composed_has_children(dom_node *n, bool *has)
++{
++	dom_node *c = NULL;
++	dom_exception err = vb_composed_first_child(n, &c);
++
++	*has = (err == DOM_NO_ERR && c != NULL);
++	if (c != NULL)
++		dom_node_unref(c);
++	return err;
++}
++
+ struct box *box_for_node(dom_node *n)
+ {
+ 	struct box *box = NULL;
+@@ -3659,17 +4023,17 @@
+ 	bool has_children = false;
+ 	dom_exception err;
+ 
+-	err = dom_node_has_child_nodes(n, &has_children);
++	err = vb_composed_has_children(n, &has_children);
+ 	if (err != DOM_NO_ERR) {
+ 		dom_node_unref(n);
+ 		return NULL;
+ 	}
+ 	if (convert_children && has_children) {
+-		err = dom_node_get_first_child(n, &next);
++		err = vb_composed_first_child(n, &next);
+ 		dom_node_unref(n);
+ 		return err == DOM_NO_ERR ? next : NULL;
+ 	}
+-	err = dom_node_get_next_sibling(n, &next);
++	err = vb_composed_next_sibling(n, &next);
+ 	if (err != DOM_NO_ERR) {
+ 		dom_node_unref(n);
+ 		return NULL;
+@@ -3683,7 +4047,7 @@
+ 	/* last child: climb, finishing each element left, up to stop */
+ 	while (true) {
+ 		dom_node *parent = NULL;
+-		err = dom_node_get_parent_node(n, &parent);
++		err = vb_composed_parent(n, &parent);
+ 		dom_node_unref(n);
+ 		if (err != DOM_NO_ERR || parent == NULL)
+ 			return NULL;
+@@ -3693,7 +4057,7 @@
+ 		}
+ 		if (box_for_node(parent) != NULL)
+ 			box_construct_element_after(ctx, parent, content);
+-		err = dom_node_get_next_sibling(parent, &next);
++		err = vb_composed_next_sibling(parent, &next);
+ 		if (err != DOM_NO_ERR) {
+ 			dom_node_unref(parent);
+ 			return NULL;
+@@ -3712,7 +4076,7 @@
+ {
+ 	dom_node *n = NULL;
+ 
+-	if (dom_node_get_first_child(element, &n) != DOM_NO_ERR)
++	if (vb_composed_first_child(element, &n) != DOM_NO_ERR)
+ 		return false;
+ 	while (n != NULL) {
+ 		dom_node_type type;
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -2445,6 +2445,8 @@
+ 	macos9_js_mark_dom_dirty_node(c, NULL, MACOS9_DOMMUT_UNKNOWN);
+ }
+ 
++void *vb_shadow_host_for(void *node);	/* box_construct.c, patch 488 */
++
+ static void
+ macos9_js_mark_dom_dirty_node3(struct content *c, void *node, int kind,
+ 		const char *old_class, const char *attr_name)
+@@ -2456,6 +2458,21 @@
+ 	if (!g_reconvert_enabled)
+ 		return;
+ 
++	/* VitaBrowser patch 488: shadow trees are drawn (box_construct.c's
++	 * composed tree), but a change inside one is on a node outside the
++	 * document -- every later stage would answer it with "nothing to
++	 * rebuild" (461). It shows on the host: the host's content is rebuilt
++	 * (the outermost host in the document, for nested components). */
++	if (node != NULL) {
++		void *host = vb_shadow_host_for(node);
++		if (host != NULL) {
++			node = host;
++			kind = MACOS9_DOMMUT_INNERHTML;
++			old_class = NULL;
++			attr_name = NULL;
++		}
++	}
++
+ 	/* fixes874 (#303) - the facebook.com-family allow-list that used to sit
+ 	 * here is GONE. JS-mutated DOM now repaints on every site.
+ 	 *
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4308,6 +4308,52 @@
+  * naturalHeight] (state 0 loading / unknown, 1 loaded, 2 broken) for the
+  * element's current src, or null when nothing is known of it; it backs
+  * complete / naturalWidth / naturalHeight / decode(). */
++/* VitaBrowser patch 488: the polyfill's attachShadow hands the engine the
++ * new shadow root (a document fragment) so box construction draws it: the
++ * host holds it as user data (referenced, released when the host is
++ * deleted), the root names its host (weak, cleared then). The host is
++ * marked for a rebuild -- its light children are no longer what draws. */
++dom_node *vb_shadow_root_of(dom_node *n);
++static void qjs_mark_dom_dirty(JSContext *ctx, void *node, int kind);
++static void qjs_vb_shadow_root_ud(dom_node_operation op, dom_string *key,
++		void *data, struct dom_node *src, struct dom_node *dst)
++{
++	dom_node *root = data;
++	void *old = NULL;
++	(void)key; (void)src; (void)dst;
++	if (op != DOM_NODE_DELETED || root == NULL)
++		return;
++	(void)dom_node_set_user_data(root, corestring_dom___vb_shadow_host,
++			NULL, NULL, &old);
++	dom_node_unref(root);
++}
++
++static JSValue qjs_vb_shadow_attach(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	dom_node *host, *root;
++	void *old = NULL;
++	struct content *c;
++	(void)this_val;
++	if (argc < 2 || (host = qjs_get_node(argv[0])) == NULL ||
++	    (root = qjs_get_node(argv[1])) == NULL)
++		return JS_FALSE;
++	if (vb_shadow_root_of(host) != NULL)
++		return JS_FALSE;	/* one shadow root per host */
++	dom_node_ref(root);
++	if (dom_node_set_user_data(host, corestring_dom___vb_shadow_root,
++			root, qjs_vb_shadow_root_ud, &old) != DOM_NO_ERR) {
++		dom_node_unref(root);
++		return JS_FALSE;
++	}
++	(void)dom_node_set_user_data(root, corestring_dom___vb_shadow_host,
++			host, NULL, &old);
++	c = qjs_get_content_for_ctx(ctx);
++	if (c != NULL)
++		qjs_mark_dom_dirty(ctx, (void *) host, MACOS9_DOMMUT_INNERHTML);
++	return JS_TRUE;
++}
++
+ static JSValue qjs_img_state(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv)
+ {
+@@ -4722,6 +4768,8 @@
+ 	JS_SetPropertyStr(ctx, global, "__vitaIframeKey", f);	/* 244 */
+ 	f = JS_NewCFunction(ctx, qjs_img_state, "__vitaImgState", 1);
+ 	JS_SetPropertyStr(ctx, global, "__vitaImgState", f);	/* 250 */
++	f = JS_NewCFunction(ctx, qjs_vb_shadow_attach, "__vbShadowAttach", 2);
++	JS_SetPropertyStr(ctx, global, "__vbShadowAttach", f);	/* 485 */
+ 	f = JS_NewCFunction(ctx, qjs_img_fetch, "__vitaImgFetch", 2);
+ 	JS_SetPropertyStr(ctx, global, "__vitaImgFetch", f);	/* 250 */
+ 	macsurf_canvas_install(ctx, global, &qjs_canvas_ops);	/* 251 */
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6503,8 +6503,9 @@
+ "\t})();\n"
+ "\t/* patch 242: a minimal Shadow DOM API -- Element.attachShadow, a\n"
+ "\t * ShadowRoot (a document fragment with host, mode, innerHTML and\n"
+-"\t * getElementById), element.shadowRoot for an open root. The shadow\n"
+-"\t * tree is NOT drawn: the host's light DOM stays what is rendered.\n"
++"\t * getElementById), element.shadowRoot for an open root. Patch 677:\n"
++"\t * attachShadow registers the root with the engine (__vbShadowAttach)\n"
++"\t * and the composed tree is drawn (box_construct.c).\n"
+ "\t * The engine had none, and github.com's invoker-commands polyfill\n"
+ "\t * wraps HTMLElement.prototype.attachShadow unconditionally (it calls\n"
+ "\t * the saved original), so every component that attaches a shadow\n"
+@@ -6552,6 +6553,14 @@
+ "\t\t\t\tObject.defineProperty(r, 'adoptedStyleSheets', { value: [], writable: true, configurable: true });\n"
+ "\t\t\t} catch (e) { /* */ }\n"
+ "\t\t\tPV(this).__vbShadow = r;\n"
++"\t\t\t/* patch 677: register with the engine here too, not only\n"
++"\t\t\t * in the wrapAttach wrapper below -- a prototype the\n"
++"\t\t\t * wrapper does not reach (e.g. SVGElement) must still draw.\n"
++"\t\t\t * __vbShadowAttach is idempotent: the wrapper's second\n"
++"\t\t\t * call returns false when already registered. */\n"
++"\t\t\tif (typeof g.__vbShadowAttach === 'function') {\n"
++"\t\t\t\ttry { g.__vbShadowAttach(this, r); } catch (x) { /* */ }\n"
++"\t\t\t}\n"
+ "\t\t\tif (mode === 'open') {\n"
+ "\t\t\t\ttry { Object.defineProperty(this, 'shadowRoot', { get: function () { return r; }, configurable: true }); } catch (e) { /* */ }\n"
+ "\t\t\t}\n"
+@@ -7031,6 +7040,10 @@
+ "\t\t\tif (r && g.__vbCustomEl && typeof g.__vbCustomEl.observeRoot === 'function') {\n"
+ "\t\t\t\ttry { g.__vbCustomEl.observeRoot(r); } catch (x) { /* */ }\n"
+ "\t\t\t}\n"
++"\t\t\t/* patch 488: the engine draws the shadow tree */\n"
++"\t\t\tif (r && typeof g.__vbShadowAttach === 'function') {\n"
++"\t\t\t\ttry { g.__vbShadowAttach(h, r); } catch (x) { /* */ }\n"
++"\t\t\t}\n"
+ "\t\t\treturn r;\n"
+ "\t\t};\n"
+ "\t\tPV(na).__vbRelayWrap = true;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6502,8 +6502,9 @@
+ 	})();
+ 	/* patch 242: a minimal Shadow DOM API -- Element.attachShadow, a
+ 	 * ShadowRoot (a document fragment with host, mode, innerHTML and
+-	 * getElementById), element.shadowRoot for an open root. The shadow
+-	 * tree is NOT drawn: the host's light DOM stays what is rendered.
++	 * getElementById), element.shadowRoot for an open root. Patch 677:
++	 * attachShadow registers the root with the engine (__vbShadowAttach)
++	 * and the composed tree is drawn (box_construct.c).
+ 	 * The engine had none, and github.com's invoker-commands polyfill
+ 	 * wraps HTMLElement.prototype.attachShadow unconditionally (it calls
+ 	 * the saved original), so every component that attaches a shadow
+@@ -6551,6 +6552,14 @@
+ 				Object.defineProperty(r, 'adoptedStyleSheets', { value: [], writable: true, configurable: true });
+ 			} catch (e) { /* */ }
+ 			PV(this).__vbShadow = r;
++			/* patch 677: register with the engine here too, not only
++			 * in the wrapAttach wrapper below -- a prototype the
++			 * wrapper does not reach (e.g. SVGElement) must still draw.
++			 * __vbShadowAttach is idempotent: the wrapper's second
++			 * call returns false when already registered. */
++			if (typeof g.__vbShadowAttach === 'function') {
++				try { g.__vbShadowAttach(this, r); } catch (x) { /* */ }
++			}
+ 			if (mode === 'open') {
+ 				try { Object.defineProperty(this, 'shadowRoot', { get: function () { return r; }, configurable: true }); } catch (e) { /* */ }
+ 			}
+@@ -7030,6 +7039,10 @@
+ 			if (r && g.__vbCustomEl && typeof g.__vbCustomEl.observeRoot === 'function') {
+ 				try { g.__vbCustomEl.observeRoot(r); } catch (x) { /* */ }
+ 			}
++			/* patch 488: the engine draws the shadow tree */
++			if (r && typeof g.__vbShadowAttach === 'function') {
++				try { g.__vbShadowAttach(h, r); } catch (x) { /* */ }
++			}
+ 			return r;
+ 		};
+ 		PV(na).__vbRelayWrap = true;
+diff --git a/frontends/vita/interact.c b/frontends/vita/interact.c
+--- a/frontends/vita/interact.c
++++ b/frontends/vita/interact.c
+@@ -153,6 +153,13 @@
+ 	  0, 0, 0, 0, 0, C_URL, "IN-shadow-taps.html", 0, NULL },
+ 	{ "tap reaches a shadow tree's link", A_TAP, NULL, 300, 125, 0, 0, 0,
+ 	  C_URL, "IN-target.html?via=shadow", 0, "IN-shadow-taps" },
++	/* patch 488: an <input> inside a web component's shadow tree is
++	 * drawn and takes the caret (IN-shadow-drawing.html, old.reddit.com's
++	 * login fields) */
++	{ "open IN-shadow-drawing", A_OPEN, T "IN-shadow-drawing.html",
++	  0, 0, 0, 0, 0, C_URL, "IN-shadow-drawing.html", 0, NULL },
++	{ "tap puts the caret in a shadow tree's field", A_TAP, NULL,
++	  250, 140, 0, 0, 0, C_EDITING, NULL, 0, "IN-shadow-drawing" },
+ 	{ "open IN-events", A_OPEN, T "IN-events.html", 0, 0, 0, 0, 0,
+ 	  C_URL, "IN-events.html", 0, NULL },
+ 	{ "tap a field that relayouts on focus", A_TAP, NULL, 300, 120, 0, 0,
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -184,6 +184,9 @@
+  * Without them every [hidden] element, closed <dialog>, <template> and
+  * closed <details> body was shown. */
+ [hidden], template, datalist, dialog, source, track, param, area { display: none; }
++/* patch 488: a <slot> in a shadow tree draws what is assigned to it (or
++ * its fallback) and no box of its own, as in browsers */
++slot { display: contents; }
+ dialog[open] { display: block; position: absolute; left: 0; right: 0;
+ 	width: fit-content; height: fit-content; margin: auto; border: solid;
+ 	padding: 1em; background-color: white; color: black; }
+diff --git a/utils/corestringlist.h b/utils/corestringlist.h
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -117,6 +117,7 @@
+ CORESTRING_LWC_STRING(right);
+ CORESTRING_LWC_STRING(search);
+ CORESTRING_LWC_STRING(select);
++CORESTRING_LWC_STRING(slot);	/* patch 488 */
+ CORESTRING_LWC_STRING(src);
+ CORESTRING_LWC_STRING(style);
+ /* fixes195 - inline SVG corestrings (used by box_construct +
+@@ -318,6 +319,7 @@
+ CORESTRING_DOM_STRING(seeking);
+ CORESTRING_DOM_STRING(select);
+ CORESTRING_DOM_STRING(selected);
++CORESTRING_DOM_STRING(slot);	/* patch 488 */
+ CORESTRING_DOM_STRING(shape);
+ CORESTRING_DOM_STRING(show);
+ CORESTRING_DOM_STRING(size);
+@@ -378,6 +380,9 @@
+ CORESTRING_DOM_STRING(toggle);
+ /* DOM userdata keys, not really CSS */
+ CORESTRING_DOM_STRING(__ns_key_box_node_data);
++/* patch 488: a shadow host's root, and a shadow root's host */
++CORESTRING_DOM_STRING(__vb_shadow_root);
++CORESTRING_DOM_STRING(__vb_shadow_host);
+ CORESTRING_DOM_STRING(__ns_key_libcss_node_data);
+ CORESTRING_DOM_STRING(__ns_key_file_name_node_data);
+ CORESTRING_DOM_STRING(__ns_key_image_coords_node_data);
