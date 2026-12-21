@@ -32690,3 +32690,96 @@ accept), and the dialog now paints with "Accept All" / "Show Purposes".
 Junior's wide check (8 sites): rte +0.133 visual, cnnlite +0.073, nothing
 below -0.005. Main-tree gate with 675 (8 shards, HTTPD_PORT=45460): exit 0,
 245 s.
+
+## 2026-12-21 — unit 677: shadow trees are drawn
+
+**The problem as a user sees it.** Web components rendered their
+own content into shadow roots, but the engine never drew it. On
+MDN (960x544) the search pill and hamburger were missing from the
+logo row, there was no sidebar toggle at the left of the
+breadcrumb and no Theme / English (US) at its right; GitHub's
+file list showed only absolute dates, and old.reddit.com's login
+showed the field labels with no username/password boxes to type
+into. The hosts existed and their shadow roots were filled -- box
+construction simply walked the light DOM only.
+
+**The cause.** `content/handlers/html/box_construct.c`: the box
+walk (`box_for_node`, `box_construct_element_after`,
+`box_extract_properties`) used the plain DOM links
+(`dom_node_get_first_child` / `_next_sibling` / `_parent_node`)
+and the polyfill's `attachShadow` never told the engine a shadow
+root existed. Re-landing the parked patch 488 WIP (2026-11-27,
+held because lit had not yet rendered on old.reddit; attribute
+names with `$` are fixed since, patch 485).
+
+**The fix.** A composed tree in `box_construct.c`: a host's
+children are its shadow root's; a `<slot>` draws its assigned
+light children (its `slot` attribute matching the slot's `name`,
+else its fallback); light children assigned to no slot are not
+drawn. Both construction walks and both parent climbs go through
+it. Roots are registered with `__vbShadowAttach`
+(`macsurf_qjs.c`: the host holds the root as referenced user data,
+the root names its host weakly); the polyfill registers in the
+prototype wrapper and in the stub `attachShadow` itself, so a
+prototype the wrapper misses still draws. Marks inside shadow
+trees are remapped to the outermost host
+(`quickjs/macos9_reconvert.c`), and `slot { display: contents }`
+in `resources/default.css`. One change beyond the WIP: a slotless
+shadow root no longer appends its host's light children after its
+own content -- GitHub's `<relative-time>` drew `2 days ago` and
+its light fallback `Dec 19, 2026` jammed together; an empty
+shadow root still falls back to the light children.
+
+**The test page and gate check, and what it proves.**
+`testpages/pages/JS-shadow-draw.html` (SHADOWDRAW, gate
+`js-shadow-draw SHADOWDRAW 9` in `tools/run-vita-sim.sh`):
+shadow-own element, slotted child inside its wrapper, unassigned
+child not drawn, fallback shown/hidden, input drawn, late
+shadow and late light additions, and (check 9, new) a slotless
+root drawing its own content but not its light child.
+`IN-shadow-drawing.html` in `frontends/vita/interact.c`: a tap
+on a shadow `<input>` opens the keyboard. Disarm: taking a host's
+composed first child from the light DOM instead of its shadow
+root gives 6/9 (asserted landed by grep); restored, 9/9. Sim
+9/9, Chromium 9/9 with matching geometry; base build 2/8.
+
+**Numbers before/after.** MDN (scorecard `--reuse-ref
+score/sc666`, 3 runs per arm): score 95.7 -> 95.7-96.0 (visual
+0.893 -> 0.893-0.900); search pill and sidebar toggle draw in
+all 3 fix runs, Theme/English in 1 of 3 (timing variance), the
+Scrimba banner never. GitHub: 87.6 -> 87.5, visual 0.690 ->
+0.687; relative dates now draw (one row wraps). old.reddit
+login: username/password fields drawn, previously labels only.
+Wide check, 1 run per arm, all 21 sites against sc666: no
+visual drop over 0.01; Google +0.263 (Trending searches now
+draw), HackerNews +0.015, oldreddit +0.013. Cost: `phases load`
+identical within noise on JS-shadow-draw (195-196 ms both arms)
+and CSS-big-inline (252-254 base, 252-257 fix). Gate
+`gate1.log`: `GATE_EXIT:0`; checkpatch `PATCH OK` (8 files).
+
+**Still open.** Shadow `<style>` applies to shadow-tree
+elements, but `:host` and `::slotted` rules do not (probe page:
+sim 2/4, Chromium 4/4) -- the toggle renders as text and shadow
+content is partly unstyled; fixing needs libcss/libdom cascade
+work. The MDN placement-top banner never draws (its shadow
+content stays empty in our engine). GitHub's "11 months ago"
+row wraps. MDN Theme/language drawing is intermittent.
+
+**Reviewer note (controller, 2026-12-21):** accepted on first delivery. The unit
+re-lands the shadow-drawing work parked on 2026-11-27 for priority reasons; the
+junior added registration on the stub `attachShadow` path and removed the
+slotless-root fallback (a slotless component's unassigned light children no
+longer draw next to its shadow content, e.g. GitHub's `<relative-time>`).
+Controller checks: JS-shadow-draw 9/9 in the sim and 9/9 in Chromium (run by
+the controller); own disarm, a different mechanism from the junior's
+(`__vbShadowAttach` refuses every registration, asserted) gives 2/9, restored
+9/9; checkpatch PATCH OK (8 files). Reference counting read: the host holds one
+reference on its root, released by the libdom DELETED user-data handler; the
+root's link to its host is weak and cleared there; the ancestor walk in
+`vb_shadow_root_containing` unrefs every parent. Frames checked: Google's
+"Trending searches" list now draws as in Chrome (before: page footer in its
+place), MDN's search pill draws, GitHub shows relative dates. Known gaps, not
+fixed here: `:host` and `::slotted()` rules do not apply (needs cascade work in
+libcss), MDN's Theme / language switchers draw in 1 of 3 runs (attach timing),
+the Scrimba banner never renders its lit fallback. Main-tree gate with 677
+(8 shards, HTTPD_PORT=45460): exit 0, 249 s, SHADOWDRAW 9/9, interaction 59/59.
