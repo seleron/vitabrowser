@@ -1,0 +1,228 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>JS dedicated Workers (script not run)</title>
+<!-- Unit 682: dedicated Web Workers (new Worker(url)), blob: and http:
+     scripts, pumped cooperatively from the main loop. Checks run one
+     at a time (the engine caps concurrent workers at 4).
+     1 blob: worker echoes an object (onmessage + self.postMessage)
+     2 worker addEventListener('message') receives
+     3 postMessage is async (not delivered synchronously)
+     4 Uint8Array round trip (type + values)
+     5 ArrayBuffer round trip
+     6 importScripts(blob:) defines a global the worker then uses
+     7 setTimeout inside the worker fires
+     8 MessageEvent fields (type/data/ports)
+     9 worker globals: self, location, navigator, performance, atob/btoa,
+        TextEncoder/TextDecoder, crypto.getRandomValues
+     10 worker.onerror on a top-level script error (message/filename)
+     11 http worker (JS-worker-echo.js) echoes
+     12 worker.terminate() stops replies
+     13 worker.close() stops replies
+     14 worker cap: 5th concurrent worker throws
+     Logs "WORKER: N/14 passed" and sets document.title to it. -->
+<style>body { font: 14px sans-serif; margin: 8px; } p { margin: 3px 0; }</style>
+</head><body>
+<p id="sum">WORKER: script did not run</p>
+<p id="r1">1 blob echo: waiting</p>
+<p id="r2">2 addEventListener: waiting</p>
+<p id="r3">3 async: waiting</p>
+<p id="r4">4 typed array: waiting</p>
+<p id="r5">5 ArrayBuffer: waiting</p>
+<p id="r6">6 importScripts: waiting</p>
+<p id="r7">7 setTimeout: waiting</p>
+<p id="r8">8 MessageEvent: waiting</p>
+<p id="r9">9 globals: waiting</p>
+<p id="r10">10 onerror: waiting</p>
+<p id="r11">11 http worker: waiting</p>
+<p id="r12">12 terminate: waiting</p>
+<p id="r13">13 close: waiting</p>
+<p id="r14">14 cap: waiting</p>
+<script>
+(function () {
+	var ok = 0, fails = [], doneAll = false, rows = 14, live = [];
+	function row(n, pass, why) {
+		var p = document.getElementById('r' + n);
+		if (/^\d+: (pass|FAIL)/.test(p.textContent)) return;
+		if (pass) { ok++; p.textContent = n + ': pass'; }
+		else { p.textContent = n + ': FAIL ' + why; fails.push(n + ' ' + why); }
+	}
+	function fin() {
+		if (doneAll) return; doneAll = true;
+		var s = 'WORKER: ' + ok + '/' + rows + ' passed' +
+			(fails.length ? ' FAIL ' + fails.join('; ') : '');
+		document.getElementById('sum').textContent = s;
+		document.title = s;
+		console.log(s);
+	}
+	function blobWorker(src) {
+		var w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+		live.push(w); return w;
+	}
+	function killAll() { live.forEach(function (w) { try { w.terminate(); } catch (e) {} }); live = []; }
+	var checks = [
+		function (done) { /* 1, 3, 8 */
+			var w = blobWorker(
+				"onmessage = function (e) { postMessage({ echo: e.data, type: e.type, ports: Array.isArray(e.ports) }); };");
+			var delivered = false;
+			w.onmessage = function (e) {
+				delivered = true;
+				if (e.type === 'message' && e.data && e.data.echo && e.data.echo.hello === 'world' &&
+				    e.data.type === 'message' && e.data.ports === true) {
+					row(1, true); row(8, true);
+				} else row(1, false, 'bad event ' + JSON.stringify(e.data));
+				done();
+			};
+			w.onerror = function (e) { row(1, false, 'worker error ' + e.message); done(); };
+			w.postMessage({ hello: 'world' });
+			row(3, !delivered, 'delivered synchronously');
+		},
+		function (done) { /* 2 */
+			var w = blobWorker(
+				"addEventListener('message', function (e) { postMessage('listener:' + e.data); });");
+			w.onmessage = function (e) { row(2, e.data === 'listener:hi', 'got ' + e.data); done(); };
+			w.onerror = function (e) { row(2, false, 'worker error ' + e.message); done(); };
+			w.postMessage('hi');
+		},
+		function (done) { /* 4 */
+			var w = blobWorker(
+				"onmessage = function (e) { postMessage({ kind: e.data.constructor.name, vals: Array.from(e.data) }); };");
+			w.onmessage = function (e) {
+				row(4, e.data && e.data.kind === 'Uint8Array' && e.data.vals.join(',') === '1,2,255', JSON.stringify(e.data));
+				done();
+			};
+			w.onerror = function (e) { row(4, false, 'worker error ' + e.message); done(); };
+			w.postMessage(new Uint8Array([1, 2, 255]));
+		},
+		function (done) { /* 5 */
+			var w = blobWorker(
+				"onmessage = function (e) { var b = new Uint8Array(e.data); postMessage({ kind: e.data.constructor.name, vals: Array.from(b) }); };");
+			w.onmessage = function (e) {
+				row(5, e.data && e.data.kind === 'ArrayBuffer' && e.data.vals.join(',') === '9,8,7', JSON.stringify(e.data));
+				done();
+			};
+			w.onerror = function (e) { row(5, false, 'worker error ' + e.message); done(); };
+			w.postMessage(new Uint8Array([9, 8, 7]).buffer);
+		},
+		function (done) { /* 6 */
+			var chunk = URL.createObjectURL(new Blob(
+				['var IMPORTED_VALUE = 41;'], { type: 'text/javascript' }));
+			var w = blobWorker(
+				"importScripts('" + chunk + "'); onmessage = function () { postMessage(IMPORTED_VALUE + 1); };");
+			w.onmessage = function (e) { row(6, e.data === 42, 'got ' + e.data); done(); };
+			w.onerror = function (e) { row(6, false, 'worker error ' + e.message); done(); };
+			w.postMessage('go');
+		},
+		function (done) { /* 7 */
+			var w = blobWorker(
+				"onmessage = function () { setTimeout(function () { postMessage('fired'); }, 50); };");
+			var t0 = Date.now();
+			w.onmessage = function (e) {
+				row(7, e.data === 'fired' && Date.now() - t0 >= 40, e.data + ' after ' + (Date.now() - t0) + 'ms');
+				done();
+			};
+			w.onerror = function (e) { row(7, false, 'worker error ' + e.message); done(); };
+			w.postMessage('go');
+		},
+		function (done) { /* 9 */
+			var w = blobWorker(
+				"onmessage = function () { var enc = new TextEncoder(); var dec = new TextDecoder(); " +
+				"var r = new Uint8Array(4); crypto.getRandomValues(r); " +
+				"postMessage({ selfOk: typeof self !== 'undefined' && self === globalThis, " +
+				"loc: String(location.href).indexOf('blob:') === 0, " +
+				"nav: typeof navigator.userAgent === 'string' && navigator.userAgent.length > 0, " +
+				"perf: typeof performance.now === 'function' && typeof performance.now() === 'number', " +
+				"b64: btoa('hi') === 'aGk=' && atob('aGk=') === 'hi', " +
+				"enc: dec.decode(enc.encode('h\\u00e9llo')) === 'h\\u00e9llo', " +
+				"rand: r.some(function (b) { return b !== 0; }) }); };");
+			w.onmessage = function (e) {
+				var d = e.data || {};
+				row(9, d.selfOk && d.loc && d.nav && d.perf && d.b64 && d.enc && d.rand,
+					JSON.stringify(d));
+				done();
+			};
+			w.onerror = function (e) { row(9, false, 'worker error ' + e.message); done(); };
+			w.postMessage('go');
+		},
+		function (done) { /* 10 */
+			var w = blobWorker("throw new Error('boom-682');");
+			w.onerror = function (e) {
+				row(10, /boom-682/.test(String(e.message || '')) && String(e.filename || '').indexOf('blob:') === 0,
+					'message=' + e.message + ' filename=' + e.filename + ' lineno=' + e.lineno);
+				done();
+			};
+			w.onmessage = function () { row(10, false, 'unexpected message'); done(); };
+		},
+		function (done) { /* 11 */
+			var w = new Worker('JS-worker-echo.js');
+			live.push(w);
+			w.onmessage = function (e) {
+				row(11, e.data && e.data.echo === 'http-hello' && e.data.from === 'http-worker',
+					JSON.stringify(e.data));
+				done();
+			};
+			w.onerror = function (e) { row(11, false, 'worker error ' + e.message); done(); };
+			w.postMessage('http-hello');
+		},
+		function (done) { /* 12 */
+			var w = blobWorker("onmessage = function () { postMessage('alive'); };");
+			var got = 0;
+			w.onmessage = function () { got++; };
+			w.postMessage('one');
+			setTimeout(function () {
+				if (got !== 1) { row(12, false, 'pre-terminate got=' + got); done(); return; }
+				w.terminate();
+				w.postMessage('two');
+				setTimeout(function () { row(12, got === 1, 'post-terminate got=' + got); done(); }, 300);
+			}, 300);
+		},
+		function (done) { /* 13 */
+			var w = blobWorker(
+				"onmessage = function (e) { if (e.data === 'close') { postMessage('closing'); close(); } else postMessage('alive'); };");
+			var got = [];
+			w.onmessage = function (e) { got.push(e.data); };
+			w.postMessage('hi');
+			setTimeout(function () {
+				w.postMessage('close');
+				setTimeout(function () {
+					if (got[0] !== 'alive' || got[1] !== 'closing') { row(13, false, 'got=' + got.join(',')); done(); return; }
+					w.postMessage('after');
+					setTimeout(function () { row(13, got.length === 2, 'got=' + got.join(',')); done(); }, 300);
+				}, 300);
+			}, 300);
+		},
+		function (done) { /* 14: cap */
+			var held = [];
+			try {
+				for (var i = 0; i < 4; i++) held.push(blobWorker("onmessage = function () {};"));
+				var threw = false;
+				try { var extra = blobWorker("onmessage = function () {};"); extra.terminate(); }
+				catch (e) { threw = true; }
+				row(14, threw, '5th worker did not throw');
+			} finally { held.forEach(function (w) { try { w.terminate(); } catch (e) {} }); }
+			done();
+		}
+	];
+	var primary = [1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14];
+	var idx = 0;
+	function next() {
+		killAll();
+		if (idx >= checks.length) { fin(); return; }
+		var n = primary[idx], settled = false, i = idx++;
+		setTimeout(function () {
+			if (settled) return; settled = true;
+			row(n, false, 'timeout');
+			next();
+		}, 5000);
+		try {
+			checks[i](function () {
+				if (settled) return; settled = true;
+				next();
+			});
+		} catch (e) {
+			if (!settled) { settled = true; row(n, false, 'threw ' + e); next(); }
+		}
+	}
+	next();
+	setTimeout(fin, 30000);
+})();
+</script>
+</body></html>
