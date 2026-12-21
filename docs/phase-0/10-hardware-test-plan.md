@@ -33283,3 +33283,246 @@ reconverts. Known gap: the GETDIMS 300x150 answer for that iframe is still
 stale; any other full reconvert of it cascades at 300x150 once more. Main-tree
 gate (8 shards, HTTPD_PORT=45460): exit 0, 253 s, IFRAMEMEDIA676 6/6,
 IFRAMEMEDIAD676 2/2, reconverts=1 non-crossing=0 gave-up=0.
+
+# Unit 674 — write-up: `@layer` cascade priority
+
+## The defect
+
+Three live defects on `https://github.com/netsurf-browser/netsurf`
+(960×544, mobile UA) share one root cause:
+
+1. Breadcrumb links compute link-blue `rgb(9,105,218)`; Chrome:
+   dark `rgb(31,35,40)`.
+2. The "About" `<h2 data-variant="small">` computes 24px; Chrome:
+   16px / weight 600.
+3. The `.center` wrapper computes `padding-bottom: 16px`, `gap: 0`;
+   Chrome: 4px / 8px. Its height is 64 vs 52, pushing the tab row
+   (Code etc.) 12px low.
+
+All three are cascade-layer priority losses. In each case the
+winning-in-Chrome rule sits in a **later** `@layer` and loses in
+ours to an **earlier-layer** rule with higher specificity:
+
+| case | Chrome winner (later layer) | Ours winner (earlier layer, higher specificity) |
+|---|---|---|
+| crumb colour | unlayered `.contextCrumb__Q8nET8 { color: var(--fgColor-default) }` (specificity 0,1,0) | `@layer primer-react` `[data-variant="normal"] .prc-Breadcrumbs-Item-jcraJ { color: var(--fgColor-link) }` (0,2,0) |
+| About size | `@layer primer-react` `:where(.prc-Heading-Heading-MtWFE)` + small-variant `font: var(--text-title-shorthand-small, …)` (specificity 0) | `@layer primer-css-base` `h2 { font-size: var(--h2-size, 24px) }` (0,0,1) |
+| `.center` padding/gap | later module rule `padding: 16px 16px 4px; gap: 8px` | earlier primer Stack default `padding: 16px` |
+
+Layer order is declared in `primer-primitives.css`
+(`@layer primer-css-base, primer-react, …`).
+
+## Why this is not a contained patch
+
+`content/handlers/css/css_rewrite.c`
+(`macsurf__rewrite_at_rules_impl`, fixes273) **flattens** `@layer`
+blocks: block contents are copied verbatim, declaration-only
+`@layer a, b;` statements are stripped. libcss in this vintage has
+no cascade-layer concept, so after flattening, only specificity +
+source order remain — exactly what produces the three losses above.
+
+The only hook available to a contained patch is therefore a
+text-level emulation in `css_rewrite.c`. The obvious emulation —
+wrap every layered selector in `:where(…)` so all layered rules
+have specificity 0 and layer order is decided by emission order —
+was tested and **rejected**: our selector matcher, like Chrome's,
+drops rules whose pseudo-element sits inside `:where()`
+(`repo/testpages/pages/CSS-674-where-pseudo.html`: 2/4, `::after`
+inside `:where()` never generates). That kills precisely the
+rules this unit cares about (the crumb `li::after` separator).
+
+A correct emulation needs more than wrapping:
+
+- two-pass segment collection (layer order must be learned from
+  `@layer a, b;` declarations before any rule is emitted, and rules
+  from different layers interleave in one sheet);
+- specificity neutralisation that survives pseudo-elements (e.g.
+  appending `:not(.never)` boosts before the pseudo-element,
+  inserted per layer rank, with unlayered rules boosted above all
+  layers — fragile selector-text surgery on arbitrary author CSS);
+- `!important` reversal: inside layers, `!important` declarations
+  from *earlier* layers beat later ones, and all layered
+  `!important` beat unlayered `!important` — the opposite of the
+  normal source-order rule, requiring declaration-level splitting.
+
+That is a mini cascade engine in a preprocessor that runs on every
+stylesheet, with wide blast radius on the sites that already use
+`@layer` (GitHub, Tailwind-4 sites). It belongs in libcss (a layer
+field on rules + cascade comparison) or as a carefully reviewed
+`css_rewrite` rewrite with its own test corpus — not in a 4-hour
+unit whose other fixes are all contained.
+
+## What was verified before giving up on a shortcut
+
+- The isolated CSS works: `CSS-674-heading.html` 4/4 (literal and
+  nested-`var()` small-variant), `CSS-674-themevar.html` 5/5
+  (double-attribute theme-token selectors).
+- With the real sheets embedded (`notes/CSS-674-real-sheets.html`,
+  ~445 KB: primer-primitives + light theme + primer-react), a
+  static heading computes 16px correctly and JS-inserted headings
+  restyle correctly — so the failure is purely the live multi-sheet
+  cascade, not `var()` chains, theme attributes, or restyle.
+- `currentColor` is not implicated in item 1
+  (`SVG-674-currentcolor.html`, pixel-verified in all six forms).
+
+## Suggested next unit
+
+Implement cascade layers properly, in this order:
+
+1. libcss: record the layer name / layer rank on each rule at parse
+   time (including nested `@layer` and `@layer a, b;` ordering);
+   compare layers before specificity in the cascade, with the
+   `!important` reversal. This is shared-library work.
+2. If libcss surgery is out of scope, a `css_rewrite` emulation
+   with the `:not()`-boost approach above, gated behind a corpus of
+   `@layer` test pages (including pseudo-elements, `!important`,
+   unlayered-vs-layered, and nested layers) — do not ship the
+   `:where()` variant.
+
+Until then, the three defects above should be expected on any
+Primer/Tailwind-4 page where a later layer's low-specificity rule
+overrides an earlier layer's higher-specificity one.
+
+## 2026-12-21 -- unit 674 (Review 1): header fixes landed, @layer still open
+
+**The problem as a user sees it.** On `github.com/netsurf-browser/netsurf`
+(960x544, mobile UA) the black header's octocat, person and hamburger
+icons sit under the title bar (or look dim grey against it), the
+breadcrumb shows raised `|` bars — one after the last crumb too — instead
+of the grey tilted separator on the text baseline, and the sidebar
+"About" heading is oversized.
+
+**Cause and fix (four contained changes).** The icons' colour was
+never wrong (`fill="currentColor"` resolves from the CSS colour;
+`SVG-674-currentcolor.html`, pixel-verified). Their position was:
+a stretched nested flex container re-derived its height from `auto`
+during the stretch relayout in `content/handlers/html/layout_flex.c`
+(`layout_flex_item`), so children aligned against the content height
+(24px) instead of the stretched row (52px). The stretch relayout now
+holds `VB_DEFINITE_HEIGHT` for one pass and clears only that bit
+(Review 1: restoring the whole flags word wiped flags the relayout
+itself set). The breadcrumb separator is an `li::after` border:
+`box_construct.c` (`box_construct_generate`) only suppressed pseudos
+for `content: normal`, so `content: none` on `:last-child` still
+painted a bar; `redraw_border.c` (`html_redraw_border_set_transform`,
+`html_redraw_border_plot`) plotted borders without the box transform,
+so the rotated bar was straight; `layout.c`'s vertical-align loop
+skipped inline-blocks, so the bar sat at the line-box top instead of
+hanging on the baseline. The three defects above (crumb colour, About
+size, tab-row gap) are the `@layer` losses written up at the top of
+this file; the `:where()` emulation page was moved to `notes/` and is
+not a regression test.
+
+**Test pages and gate checks.** All in `tools/run-vita-sim.sh`,
+`GATE_EXIT:0` (`gate4.log`): `CSS-674-flexstretch.html` FS674 6/6
+(including the two-level column tab — a `height: 100%` tab in a
+stretched slot, `justify-content: center`, icon offset 8 — the
+YouTube bottom-bar shape); `CSS-674-pseudo-last.html` PL674 4/4;
+`CSS-674-crumb.html` CR674 **3/5 by design** (checks 1-2 are the
+`@layer` gap, 3-5 guard the fixes); pixel checks on
+`CSS-674-separator.html` and `CSS-674-separator-ib.html` (slanted,
+11px, y 24-34 in a text line, Chromium 25-35); `SVG-674-currentcolor.html`
+and `CSS-674-heading.html` / `CSS-674-themevar.html` as passing
+guards. Every check was disarmed once (flex hold off → FS674 3/6;
+`content: none` restored → PL674 3/4, CR674 2/5; border transform
+off → rotated bar straight at x79; baseline off → control bar at
+y 20-30) and restored to passing.
+
+**Numbers.** Scorecard against `score/sc666`, 3 runs per arm:
+github fix 87.6 / visual 0.690 vs base 87.7 / 0.692. Wide check,
+8 sites, both arms: identical or within 0.005 visual except
+wikipedia (fix run hit a Wikimedia robot-block page; re-run alone
+95.3 / 0.883 both arms) and youtube (−0.013: the fix puts the
+bottom-bar icon at y 502, Chrome 503, base 495 — correct, with the
+sim HUD covering the labels). Cost: 300 rotated bordered spans,
+paint 3 ms both arms; `CSS-big-inline` identical (3 / 5 ms).
+
+**Still open.** Real `@layer` priority (libcss or a `css_rewrite`
+emulation with pseudo-element-safe specificity work), which would
+fix crumb colour, the About heading and the tab row together; the
+CR674 gate expectation then goes from 3/5 to 5/5.
+
+## 2026-12-21 -- unit 674 (Review 2): tallest childless inline-block regression on rte.ie
+
+**The problem as a user sees it.** On `rte.ie/news/` the lead story's picture was cut to 143px tall in the 674 build (191px in the pre-674 build, ~198px in Chrome); the smaller story pictures were likewise short. The scorecard visual fell from 0.700 to 0.668.
+
+**Cause.** The Review 1 `layout.c` baseline hang put a childless inline-block's bottom margin edge on `*y + 0.75*used_height` — the engine's text-baseline approximation. The lead `<img>` (340x191, `display: inline-block`, `vertical-align: middle`) inside an `overflow:hidden` container is itself the tallest box in its line, so `used_height` is its own height and the formula moved it up by `(int)(0.75*191) - 191 = -48` (y 66 vs container y 113), clipping 48px off its bottom. Bisect (each of the three non-flex 674 changes reverted in turn, `rte --only rte --reuse-ref sc675`): reverting `box_construct.c` or `redraw_border.c` left 82.4 / 0.668; reverting `layout.c` restored 83.7 / 0.700.
+
+**Fix.** In `content/handlers/html/layout.c`'s vertical-align loop, scan the line for a `BOX_TEXT` box. For a childless inline-block, hang on the line bottom (`used_height - mb`, offset 0 when `mb == used_height`) when the item's margin box fills the line (`mb >= used_height`) or the line has no text; keep the `0.75*used_height` hang only in a text line with a shorter item — the GitHub separator case, unchanged. The flex hunk is untouched (controller integrates it with 673).
+
+**Test page and gate check.** `repo/testpages/pages/CSS-674-tallest-ib.html` (IB674 6/6 in Chromium and in the gate, `gate5.log` `GATE_EXIT:0`): tall alone in an `overflow:hidden` container (middle and baseline), tall + small with no text, text + small, text + tall, and a replaced `<img>`. On the Review 1 build it gives 1/6 (offsets -48); disarming the guard (`if (0)`) reproduces 1/6, restoring gives 6/6.
+
+**Numbers.** rte vs `sc675`, 3 runs fixed: 82.8 / text 0.885 / visual **0.700** (was 0.668); live probe lead img y 66 -> 113. GitHub sanity vs `sc666`, 2 runs: 86.9 / 0.687 (Review 1: 87.6 / 0.690; text 0.986 vs 1.0 is live-page drift — visual -0.003, frame inspected, header and separator correct).
+
+**Still open.** Unchanged from Review 1: real `@layer` priority (crumb colour, About heading, tab row).
+
+## 2026-12-21 -- unit 674 (Review 3): baseline rule re-ported into 669's line_baseline pass
+
+**The problem as a user sees it.** The rebased 674 did not build, and
+the GitHub breadcrumb separator (and the rte.ie lead picture) depended
+on a layout.c change that no longer applied: 669 had replaced the old
+half-leading vertical-align pass with a `line_baseline` computed by
+`font_plot_style_baseline`, and the surviving 674 hunk used an
+`empty_baseline` variable only the rejected hunks defined.
+
+**Cause.** In `content/handlers/html/layout.c`'s vertical-align loop,
+inline-blocks were never admitted, so a childless inline-block (the
+separator `li::after`) never hung on the baseline; and the pre-rebase
+hang used `0.75*used_height` as a text-baseline approximation, which
+moved a tallest item up (Review 2, rte.ie). Measured on the rebased
+tree with no layout.c change: IB674 4/6 (checks 2-3 fail), separator
+bars at the line top (y 20..30).
+
+**Fix.** The rule is re-ported into 669's pass, not added beside it:
+the vertical-align loop admits `BOX_INLINE_BLOCK` / `INLINE_FLEX` /
+`INLINE_GRID`; containers with children are skipped (top alignment
+preserved); a childless inline-block hangs its bottom margin edge on
+`line_baseline` (font_plot_style_baseline, the painter's function)
+when a text baseline exists and the item is shorter than the line,
+else on `used_height` (line bottom, the no-text / tallest case).
+`BOTTOM` / `TEXT_BOTTOM` use the same margin-box measure. Because
+`font_plot_style_baseline` gives 14 where `0.75*used_height` gave 15,
+the separator bars sit at y 23..33 (Chromium 24..34) and the gate
+pixel expectations were re-pinned accordingly.
+
+**Test page and gate check.** `CSS-674-tallest-ib.html` (IB674 6/6;
+4/6 without the re-port), the separator / separator-ib pixel checks
+in `tools/run-vita-sim.sh` (fail on the unshifted base), PL674 4/4
+and CR674 3/5 unchanged, and the 669/680 pages still pass
+(CSS-mix-baseline 3/3, CSS-archwiki-header-lineheight 2/2,
+CSS-archwiki-titlebar 4/4, CSS-inline-content-area 8/8,
+JS-inline-rect 6/6). Disarm (empty_baseline forced false): IB674
+6/6 -> 4/6 and separator pixels fail; restored, mkdiff
+byte-identical. Gate: `./gate.sh 6`, `GATE_EXIT:0`.
+
+**Numbers.** Scorecard vs `sc675`, base = rebased tree without the
+layout.c change, fix = with it (rte/github twice, identical):
+rte 86.7 / 0.819 -> 86.6 / 0.818, github 86.7 / 0.683 -> 86.6 / 0.682,
+archwiki 93.9 / 0.847 -> 93.9 / 0.847, wpblog 91.7 / 0.922 ->
+91.7 / 0.922. No visual drop over 0.01.
+
+**Still open.** Unchanged: real `@layer` priority (crumb colour,
+About heading, tab row). Also noted for the record: the rebased tree
+as delivered needed a `touch` of `macsurf_qjs.c` to rebuild a stale
+object hiding `qjs_geom_prelayout_take` -- a re-sync artefact, not a
+674 change.
+
+**Reviewer note (controller, 2026-12-21):** returned three times. Review 1: no
+gate registration, nothing committed, flags restored wrongly, no wide check.
+Review 2: the controller's 13-site check found rte's lead picture clipped from
+191 to 143 px (visual 0.700 -> 0.668); the junior bisected it to the childless
+inline-block baseline rule (it assumed the line baseline is always at
+0.75 x line height, wrong when the inline-block is the tallest item) and fixed
+it. Review 3: the controller found the sandbox predated units 669 and 680, so
+the rule had been written against the old vertical-align code; the controller
+rebased the sandbox and the junior re-ported the rule into 669's
+line_baseline pass. The flex-stretch hunk landed earlier inside 673 and is
+not in this patch. Controller checks on the final version: own disarm
+(empty_baseline forced false, asserted landed) IB674 4/6, restored 6/6;
+Chromium IB674 6/6; CSS-mix-baseline 3/3, INLCA 8/8, PL674 4/4 unaffected.
+The separator pixel expectations were re-pinned 1 px higher (23..33; Chromium
+24..34) because 669's font baseline gives 14 where the old formula gave 15.
+On master after integration (sc675 reference): github 86.6 (header icons
+centred, single slanted separator), rte 86.7 / visual 0.819. Open: CR674
+checks 1-2 and the live heading size need `@layer` support. Main-tree gate
+(8 shards, HTTPD_PORT=45460): exit 0, 239 s, all ten 674 pages present.
