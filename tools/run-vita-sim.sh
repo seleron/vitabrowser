@@ -268,6 +268,12 @@ bg_forms() {
 	# with offset 40,30 from its padding edge both times
 	# (JS-event-coords.html)
 	printf 'nav %s/JS-event-coords.html\nsettle 3000\ntap 250 640\nsettle 1500\ntap 250 240\nsettle 1500\n' "$FB" >> "$FS/script.txt"
+	# Unit 664: hit testing follows paint order -- an abspos button
+	# with no z-index over a later in-flow block, a z-index:-1 button
+	# under one, two abspos elements with no z-index, and a
+	# z-index:1 abspos under a later relative z-index:auto block
+	# (JS-hit-order.html)
+	printf 'nav %s/JS-hit-order.html\nsettle 3000\ntap 120 70\nsettle 1000\ntap 120 170\nsettle 1000\ntap 150 290\nsettle 1000\ntap 130 380\nsettle 2000\n' "$FB" >> "$FS/script.txt"
 	# Unit 642: "hello world" typed in one keyboard entry into a field
 	# whose first `input` rebuilds it and makes <html> fixed
 	# (JS-type-rebuild.html). Last: the typed text stays armed for every
@@ -4920,6 +4926,12 @@ echo "  form owner taps: ${fown:-no result} (Chromium: FORMOWNER nope-click,plai
 fec=$(sed -n 's/.*gw title: \(EVCOORDS .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  event coordinates: ${fec:-no result} (want EVCOORDS ok client=250,240 page=250,640 offset=40,30)"
 [ "$fec" = "EVCOORDS ok client=250,240 page=250,640 offset=40,30" ] || fbad="$fbad event-coords"
+# Unit 664: hit testing follows paint order (CSS 2.1 Appendix E):
+# positioned z-index:auto above in-flow blocks, negative z-index
+# below them, document order among equals, z-index:1 above auto
+fhit=$(sed -n 's/.*gw title: \(HITORDER .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  hit-test paint order: ${fhit:-no result} (Chromium: HITORDER ok a b c d)"
+[ "$fhit" = "HITORDER ok a b c d" ] || fbad="$fbad hit-order"
 fwarn=$(grep -c 'gw status: Warning: \(form\|button\) can not be' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null || true)
 echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 [ "${fwarn:-0}" -eq 0 ] || fbad="$fbad form-warning"

@@ -1,0 +1,91 @@
+# netsurf: hit testing follows paint order for positioned z-index:auto
+# boxes (patch 664)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 662)
+#
+# Unit 664 (recorded after unit 640): an absolutely positioned button
+# with no z-index lost the click event to a later in-flow block under
+# it -- the gadget action was the button's, the event target the
+# block's. get_mouse_action_node makes both from one box_at_point
+# walk, but the walk visited boxes in document order and only
+# "hoisted" (stacking-aware) fixed or explicit-z-index boxes, so a
+# later in-flow sibling overwrote man->node after the button had set
+# man->gadget. Negative z-index was wrong the other way: hoisted
+# unconditionally, although Appendix E paints it below in-flow blocks.
+#
+# box_is_hoisted now hoists every positioned box with z-index:auto or
+# >= 0 (box_hoist_search's highest-z, later-in-tree-order-wins rule
+# then orders them as painted), leaving negative z-index and
+# position:sticky with no explicit z-index in the document-order walk
+# (unit 640's pinned-sticky path handles the latter). BOX_TEXT and
+# BOX_INLINE_END are never hoisted: they carry their parent element's
+# style, so a hoisted button's text child used to be returned
+# instead of the button, losing the gadget.
+#
+# New test page testpages/pages/JS-hit-order.html (four taps, title
+# "HITORDER ok a b c d", Chromium-verified by elementFromPoint):
+# a) abspos button, no z-index, over a later in-flow block -> button
+# b) abspos button, z-index:-1, under a later in-flow block -> block
+# c) two abspos elements, no z-index -> the later one in DOM order
+# d) abspos z-index:1 under a later relative z-index:auto block ->
+#    the z-index:1 element. Registered in bg_forms with a gate check
+#    that fails unless the title is "HITORDER ok a b c d".
+# Disarming (restoring the old box_is_hoisted) fails case a
+# ("HITORDER a=aBlock ..."); restored, all four pass. Painting is
+# unchanged (redraw.c untouched).
+#
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -640,11 +640,33 @@
+ 
+ 	if (b->style == NULL)
+ 		return false;
++	/* Text and inline-end boxes carry their parent element's style
++	 * but are not elements of their own: never hoist them, or the
++	 * search inside a hoisted button would return its text child
++	 * and lose the gadget (Patch 664). */
++	if (b->type == BOX_TEXT || b->type == BOX_INLINE_END)
++		return false;
+ 	pos = css_computed_position(b->style);
+ 	if (pos == CSS_POSITION_STATIC)
+ 		return false;
+-	return pos == CSS_POSITION_FIXED ||
+-		css_computed_z_index(b->style, &z) == CSS_Z_INDEX_SET;
++	/* Patch 664: hoist positioned z-index:auto and z-index >= 0 as
++	 * well as fixed / explicit-z boxes. Appendix E paints positioned
++	 * z-index:auto (phase f) above in-flow non-positioned blocks
++	 * (phase c) whatever the document order, so a hit test that
++	 * hoisted only explicit-z boxes let a later in-flow sibling
++	 * overwrite the event target while the gadget stayed on the
++	 * earlier positioned box. box_hoist_search's highest-z, later-in-
++	 * tree-order-wins rule then orders them as painted.
++	 * Two exceptions stay in the document-order walk: a positioned
++	 * box with a negative z-index (phase b paints below in-flow
++	 * blocks, so a later overlapping in-flow sibling must win), and
++	 * position:sticky with no explicit z-index (unit 640 hit-tests
++	 * pinned sticky boxes at their painted position separately). */
++	if (pos == CSS_POSITION_STICKY)
++		return css_computed_z_index(b->style, &z) == CSS_Z_INDEX_SET;
++	if (css_computed_z_index(b->style, &z) == CSS_Z_INDEX_SET && z < 0)
++		return false;
++	return true;
+ }
+ 
+ /* exported interface documented in html/box_inspect.h */
+diff --git a/content/handlers/html/box_inspect.h b/content/handlers/html/box_inspect.h
+--- a/content/handlers/html/box_inspect.h
++++ b/content/handlers/html/box_inspect.h
+@@ -74,8 +74,10 @@
+  * VitaBrowser: stacking-aware hit testing (see redraw.c's "stacking
+  * contexts across levels").
+  *
+- * A "hoisted" box -- position: fixed, or positioned with an explicit
+- * z-index -- is painted by its nearest stacking context above the flow,
++ * A "hoisted" box -- any positioned box with z-index: auto or >= 0
++ * (position: sticky with no explicit z-index and negative z-index are
++ * not: see box_is_hoisted) -- is painted by its nearest stacking
++ * context above the flow,
+  * and fixed boxes are painted vb_fixed_scroll_x/y further on, so they stay
+  * put while the page scrolls. box_at_point() walks in tree order, so page
+  * content that follows a modal in the DOM won clicks aimed at the modal.
