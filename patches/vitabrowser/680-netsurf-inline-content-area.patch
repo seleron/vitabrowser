@@ -1,0 +1,242 @@
+# netsurf: an inline box's border/background/rect is its content area,
+# not the line height (patch 680)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 675)
+#
+# CSS 2.1 10.6.1: a non-replaced inline's content area height is its
+# font's ascent + descent; line-height only adds half-leading around
+# it for line-box building. layout_line() set every inline start
+# box's height to its line-height, so borders, backgrounds and the
+# descendant-bbox rect (patch 202's qjs_inline_extent) spanned the
+# whole line. Patch 669 put the glyphs on the half-leading baseline,
+# exposing the gap: on make.wordpress.org/core the dotted underline
+# of "core" and "bug?" ran ~17 px under the words, across the next
+# line; wpblog visual 0.981 -> 0.922 in the controller's run.
+#
+# Fix, two files, line box untouched:
+# - layout.c layout_line() pass 1: an inline start box (!b->text)
+#   gets height layout_inline_content_height() -- 1.164 x font size
+#   in device px, the same natural-height metric
+#   font_plot_style_baseline() (669) uses, ascent 0.75 x it. TEXT
+#   boxes keep the line-height, so the painter, the line-baseline
+#   computation and used_height (the line box) are unchanged.
+# - layout.c vertical-align pass: INLINE/INLINE_END shifts add no
+#   padding back, so the padding-box top is baseline - ascent -
+#   padding[TOP] (font_plot_style_baseline(style, content height)
+#   is the ascent).
+# - layout.c layout_update_descendant_bbox(): when the destination
+#   is an INLINE start box, a TEXT fragment's contribution is
+#   shrunk to its content area, offset by baseline(line-height) -
+#   baseline(content) (its y is the line-height box origin), so the
+#   fragments' union that qjs_inline_extent() answers is the
+#   content area. Blocks/inline-containers keep line-height extents.
+# - redraw.c html_redraw_box() inline background/border wrap reset:
+#   a wrapped fragment's border box is anchored on the fragment's
+#   baseline (ib_y + baseline offset for ib's own height) minus the
+#   inline's ascent and padding/border, instead of ib_y.
+#
+# Test: testpages/pages/CSS-inline-content-area.html (INLCA, 8
+# checks, Chromium 8/8): abbr border-bottom top 5 h 20, span
+# background top 5 h 19, padding+border inline top 0 h 29, 32px
+# span h 37 (own font), 16px/10px span h 19 top -2 with line box
+# 10, <a> background top 5 h 19, nested inlines top 5 h 19, div
+# heights 30/30/30/30/60 unchanged. Gate: summary must be 8/8 and
+# the #p5 link's yellow background must span snapshot rows
+# 105..123 (base: 100..129). Disarm (start box height forced back
+# to line-height): 2/8; restored: 8/8. Scorecard vs sc675, one run
+# per arm: 13 sites identical visual, wpblog 0.922 in both arms
+# (the 16px-block IoU metric does not see 183 changed underline
+# pixels; frames show the underlines now hug the words, as in
+# Chrome). See REPORT.md for the full table and the google /
+# hackernews / cnnlite live-content explanations.
+#
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -4996,6 +4996,33 @@
+  * border and no content, so a tap on the lower half of its 48px pill
+  * landed on the wrapper -- no focus, no keyboard (device run 43).
+  */
++/* Patch 680: a non-replaced inline box's content-area height --
++ * ascent + descent of its own font, not its line-height (CSS 2.1
++ * 10.6.1). Same metric font_plot_style_baseline() (patch 669) uses:
++ * natural = 1.164 x font size in device px (patch 214's normal
++ * line height). With line-height == natural the baseline offset is
++ * 0.75 * natural, so this height is the ascent + descent that
++ * borders, backgrounds and getBoundingClientRect() span. The line
++ * box itself still uses line_height(); only the inline box's own
++ * height (and so its border/background/descendant bbox) is this. */
++static int layout_inline_content_height(
++		const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style)
++{
++	plot_font_style_t fstyle;
++	int size, natural;
++
++	if (style == NULL)
++		return 0;
++	font_plot_style_from_css(unit_len_ctx, style, &fstyle);
++	/* points (fixed) -> device px, as in font_plot_style_baseline */
++	size = (fstyle.size * 4 + 1536) / 3072;
++	if (size <= 0)
++		return 0;
++	natural = (size * 1164 + 500) / 1000;
++	return natural;
++}
++
+ static int vb_textarea_natural_height(
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const struct box *box)
+@@ -5254,11 +5281,29 @@
+ 
+ 		if (lh__box_is_replace(b) == false) {
+ 			/* inline non-replaced, 10.3.1 and 10.6.1 */
+-			b->height = line_height(&content->unit_len_ctx,
++			int lh = line_height(&content->unit_len_ctx,
+ 					b->style ? b->style :
+ 					b->parent->parent->style);
+-			if (height < b->height)
+-				height = b->height;
++			if (height < lh)
++				height = lh;
++			if (b->type == BOX_INLINE && !b->text) {
++				/* Patch 680: an inline start box spans its
++				 * content area (own font's ascent + descent),
++				 * not the line-height. TEXT boxes keep the
++				 * line-height -- the painter and the line box
++				 * use it; the vertical-align pass below
++				 * aligns both onto the line baseline, and
++				 * layout_update_descendant_bbox shrinks a
++				 * text fragment's contribution to an inline's
++				 * union to the content area too. */
++				int ch = layout_inline_content_height(
++					&content->unit_len_ctx,
++					b->style ? b->style :
++							b->parent->parent->style);
++				b->height = ch > 0 ? ch : lh;
++			} else {
++				b->height = lh;
++			}
+ 
+ 			if (!b->text) {
+ 				b->width = 0;
+@@ -6146,11 +6191,23 @@
+ 						&content->unit_len_ctx, d->style,
+ 						&bl_fstyle);
+ 					/* d->y was set to *y - padding[TOP],
+-					 * so add the padding back. */
++					 * so add the padding back. Patch 680:
++					 * not for INLINE / INLINE_END -- their
++					 * y is the padding-box top and, with
++					 * height now the content area,
++					 * font_plot_style_baseline(style,
++					 * d->height) is the ascent, so the
++					 * padding-box top must be
++					 * baseline - ascent - padding[TOP],
++					 * i.e. the shift adds no padding back.
++					 * TEXT boxes carry no padding, so the
++					 * old term is a no-op for them. */
+ 					d->y += line_baseline -
+ 						font_plot_style_baseline(
+ 							&bl_fstyle, d->height) +
+-						d->padding[TOP];
++						((d->type == BOX_INLINE ||
++						  d->type == BOX_INLINE_END) ?
++						 0 : d->padding[TOP]);
+ 				} else {
+ 					d->y += (used_height - d->height) / 2;
+ 				}
+@@ -8538,6 +8595,38 @@
+ 		child_desc_y1 = child->descendant_y1;
+ 	}
+ 
++	/* Patch 680: an inline's descendant bbox (its rect) is the
++	 * union of its fragments' content areas. A TEXT fragment's
++	 * own bbox spans its line-height; when the destination is an
++	 * INLINE start box (the BOX_INLINE_END branch below), shrink
++	 * its bottom to the fragment's content area -- its own
++	 * font's ascent + descent -- so the union does not re-expand
++	 * to the line-height. Other destinations (blocks,
++	 * inline-containers) keep the line-height extent, which
++	 * their clip and line-box bookkeeping rely on. */
++	if (box->type == BOX_INLINE && child->type == BOX_TEXT &&
++	    child->style != NULL) {
++		int ch = layout_inline_content_height(unit_len_ctx,
++							child->style);
++		if (ch > 0) {
++			plot_font_style_t tfstyle;
++			/* A TEXT fragment's y/height are its line-height
++			 * box: content top sits half-leading below y.
++			 * Shift both ends by baseline(line-height) -
++			 * baseline(content) (the half-leading, signed). */
++			int off;
++			font_plot_style_from_css(unit_len_ctx, child->style,
++						&tfstyle);
++			off = font_plot_style_baseline(&tfstyle,
++				line_height(unit_len_ctx, child->style)) -
++				font_plot_style_baseline(&tfstyle, ch);
++			child_desc_y0 = off - child->border[TOP].width;
++			child_desc_y1 = off + child->padding[TOP] + ch +
++				child->padding[BOTTOM] +
++				child->border[BOTTOM].width;
++		}
++	}
++
+ 	child_desc_x0 += child_x;
+ 	child_desc_y0 += child_y;
+ 	child_desc_x1 += child_x;
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -6198,11 +6198,47 @@
+ 						scale, first || bdb_clone,
+ 						bdb_clone, ctx))
+ 					return false;
+-				/* reset coords */
++				/* reset coords. Patch 680: the new fragment's
++				 * border box spans the content area, anchored
++				 * on the fragment's baseline -- not ib_y (a
++				 * TEXT fragment's y is its line-height box
++				 * origin, half-leading above the content area).
++				 * Baseline = ib_y + (padding + baseline offset
++				 * for ib's own height, line-height for text,
++				 * content height for an inline); the inline's
++				 * ascent is the baseline offset for its own
++				 * (content) height. Then the border box is
++				 * padding_top + content + padding_bottom
++				 * tall, as for the first fragment. */
+ 				b.x0 = ib_x - ib_b_left;
+-				b.y0 = ib_y - border_top - padding_top;
+-				b.y1 = ib_y + padding_height - padding_top +
+-						border_bottom;
++				if (ib->style != NULL && box->style != NULL) {
++					plot_font_style_t ib_fstyle;
++					plot_font_style_t st_fstyle;
++					int ib_base, st_ascent;
++					font_plot_style_from_css(
++						&html->unit_len_ctx, ib->style,
++						&ib_fstyle);
++					font_plot_style_from_css(
++						&html->unit_len_ctx, box->style,
++						&st_fstyle);
++					ib_base = ib_y +
++						((ib->type == BOX_INLINE ||
++						  ib->type == BOX_INLINE_END) ?
++						 (scale == 1.0 ? ib->padding[TOP] :
++						  ib->padding[TOP] * scale) : 0) +
++						font_plot_style_baseline(
++							&ib_fstyle,
++							(int)(ib->height * scale));
++					st_ascent = font_plot_style_baseline(
++						&st_fstyle,
++						(int)(box->height * scale));
++					b.y0 = ib_base - st_ascent - padding_top -
++						border_top;
++				} else {
++					b.y0 = ib_y - border_top - padding_top;
++				}
++				b.y1 = b.y0 + padding_height + border_top +
++					border_bottom;
+ 
+ 				p.x0 = b.x0 < r.x0 ? r.x0 : b.x0;
+ 				p.y0 = b.y0 < r.y0 ? r.y0 : b.y0;

@@ -799,6 +799,7 @@ NET-css-archwiki-header-lineheight http://127.0.0.1:$HP/CSS-archwiki-header-line
 NET-css-mix-baseline http://127.0.0.1:$HP/CSS-mix-baseline.html
 NET-css-pivot-stretch http://127.0.0.1:$HP/CSS-pivot-stretch.html
 NET-js-prelayout-measure http://127.0.0.1:$HP/JS-prelayout-measure.html
+NET-css-inline-content-area http://127.0.0.1:$HP/CSS-inline-content-area.html
 NET-css-account-bar http://127.0.0.1:$HP/CSS-account-bar.html
 NET-css-appearance http://127.0.0.1:$HP/CSS-appearance.html
 NET-css-gcs-props http://127.0.0.1:$HP/CSS-gcs-props.html
@@ -4609,6 +4610,22 @@ si_ok=1
 set -- $si_px; [ $# -eq 2 ] || si_ok=0
 for si_v in $si_px; do [ "${si_v%%,*}" -lt 255 ] || si_ok=0; done
 [ "$si_ok" = 1 ] || fail "box-shadow ink extent (Patch 673)"
+# Patch 680: a non-replaced inline's border/background/rect is its
+# content area (own font ascent + descent), not the line-height;
+# line box heights are unchanged. 8 getBoundingClientRect checks
+# (abbr, span background, padding+border, larger font, 16px/10px,
+# <a> background, nested inlines, div heights) plus a pixel check:
+# the #p5 link's yellow background spans snapshot rows 105..123
+# (content top 100 + half-leading 5, height 19), not 100..129.
+ic680p=$(ls "$R"/*NET-css-inline-content-area*.plot 2>/dev/null | head -1)
+ic680r=$(sed -n 's/.*STR \(INLCA: [0-9]*\/[0-9]* passed\).*/\1/p' "$ic680p" 2>/dev/null | head -1)
+echo "  CSS-inline-content-area: ${ic680r:-no summary}"
+[ -n "$ic680p" ] && grep -aho 'STR [0-9] [^"]* FAIL' "$ic680p" | sort -u | sed 's/^STR /  /'
+[ "$ic680r" = "INLCA: 8/8 passed" ] || fail "inline content-area rects ${ic680r:-none}"
+ic680s=$(ls "$OUT"/snaps/N-*-NET-css-inline-content-area.png 2>/dev/null | head -1)
+ic680px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$ic680s" 26,104 26,106 26,123 26,124 2>/dev/null | awk '{printf "%s ", $3}')
+echo "  CSS-inline-content-area link pixels: ${ic680px:-none} (want 255 204 204 255)"
+[ "${ic680px:-none}" = "255 204 204 255 " ] || fail "inline content-area link pixels ${ic680px:-none}"
 # Account bar (Patch 182): a script innerHTML on a standards-mode page
 # must not switch the page into quirks; the absolutely-positioned
 # sign-in button stays top-right, live class matching stays case-sensitive.
