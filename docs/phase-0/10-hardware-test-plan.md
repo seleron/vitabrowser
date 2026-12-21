@@ -32229,7 +32229,7 @@ zero-width start box on the previous line, so its getBoundingClientRect().top
 reports the old line (the two NWREV checks assert box height for that
 reason). Main-tree gate with 670 (8 shards, HTTPD_PORT=45460): exit 0, 213 s.
 
-2026-12-21 -- unit 668: calc() inside translate*() hides docs.python.org's mobile sidebar
+## 2026-12-21 — unit 668: calc() inside translate*() hides docs.python.org's mobile sidebar
 
 **Problem as a user sees it.** On docs.python.org at the Vita's
 960x544 with the mobile user agent, the sidebar menu (language
@@ -32365,3 +32365,110 @@ sidebar no longer covers the page). The fold only touches sheets with a
 wide scorecard was run. The red gates during the unit were the sharded
 gate's fault (patch 672), not this change. Main-tree gate with 668 (8 shards,
 HTTPD_PORT=45460): exit 0, 244 s.
+
+## 2026-12-21 — unit 669: ArchWiki header links and title row sit too low
+
+Written by the controller from the unit's first report (the junior's v1
+entry was overwritten in its review round). ArchWiki's title row sat 22 px
+low and its header links 7 px low, against Chromium at 960x544. Three
+independent causes, all in shared layout code:
+
+1. **Vertical margins collapsed twice.** An empty `#siteNotice { margin: 24px
+   0 }` collapses through empty wrappers and stops at `main`'s padding. In
+   `layout_block_context()` the collapsed group was applied at the first box
+   with a height, re-accumulated on the way up, and applied again after
+   descending past `main`. Now a first child of a parent with top padding or
+   border ends the pending group, and a group already applied is discarded
+   when re-found.
+2. **The text baseline was `0.75 * line-height`.** That only matches
+   half-leading + ascent when the line-height is the font's natural height;
+   with `line-height: 45px` on 14 px text the baseline sat 34 px down instead
+   of ~26. `font_plot_style_baseline()` (a weak stub until now) gets a real
+   definition: half of (line height - natural height) + the ascent.
+3. **Negative margins clamped in the min/max pass.** A flex item's intrinsic
+   width is its child's outer width; `layout_minmax_block_inner()` (and the
+   table variant) clamped a net-negative margin sum to 0, so a 44 px child
+   with margins `0 8px 0 -12px` reported 44 instead of 40.
+
+Checks: CSS-archwiki-margin-collapse (3/3), CSS-archwiki-sitenotice (3/3),
+CSS-archwiki-titlebar (4/4), CSS-archwiki-header-lineheight (2/2 + a pixel
+check of the painted baseline), each Chromium-verified with disarm evidence.
+
+### Review 1: mixed-size text in one line shared no baseline
+
+- **Problem as seen:** after patch 669's first delivery fixed the
+  ArchWiki header/title-row shifts, a line mixing 16px and 48px
+  text drew the two sizes on different baselines -- ink bottoms
+  50/57 and 135/143 in `notes/MIX-baseline.html` against
+  Chromium's 64/64 and 150/150 (master: 60/60, 151/151). The
+  header link baseline was right; the alignment between sizes
+  was not.
+- **Cause:** `layout_line()` in
+  `content/handlers/html/layout.c` shifted every box by
+  `(used_height - d->height) / 2` while
+  `font_plot_style_baseline()` in `content/handlers/html/font.c`
+  places a box's baseline at half-leading + 0.75 * its own
+  natural height. A box's painted baseline therefore landed at
+  `used_height/2 + 0.25 * its own natural height` -- a function
+  of its own font size. (A second, smaller error in the same
+  function: `fstyle->size` is in points but `line_height` is in
+  device px, so the natural height mixed units.)
+- **Fix:** `layout_line()` computes the line's baseline as the
+  largest `font_plot_style_baseline(style, height)` among the
+  line's text boxes -- the same function the painter uses -- and
+  shifts every baseline-aligned box onto it (single-font lines
+  shift by zero, as before). `font_plot_style_baseline()` now
+  converts the size to device px first and drops the monospace
+  floor (`baseline >= font size`) copied from MacSurf's dead
+  `html_font.c`; the live stub never had it. `line_height()` is
+  untouched (unit 670 removes its font-size floor; the senior
+  integrates 670 first).
+- **Test page + gate check:** `CSS-mix-baseline.html` (16px
+  `xxxxxx` with a 48px `xxxx` span, `line-height: normal` and
+  `1.6`). Its JS verdict checks the line heights (Chromium
+  56 / 76.8 / 56; ours 55 / 76 / 55, 3/3 in both). Baseline
+  equality is paint, not a rect, so the gate pixel-scans the
+  snapshot: ink bottoms of the small and big runs must agree
+  within 1px in both paragraphs. Disarm (half-leading shift
+  restored): 51/61 and 136/146 -- the pixel check fails while
+  the JS verdict still says 3/3; restored: 61/61 and 146/146.
+- **Numbers:** MIX ink bottoms 50/57, 135/143 (v1) -> 61/61,
+  146/146; still 3-5px above Chromium, a `0.75 * natural`
+  ascent-model residual. Scorecard, same Chrome reference
+  (sc666): archwiki visual 0.690 -> 0.847, guardian 0.405 ->
+  0.838, wikipedia 0.883 -> 0.886, jquery 0.857 -> 0.850, all
+  others unchanged or up. GitHub 0.692 -> 0.631 is unit 670's
+  `line_height()` floor (already staged, absent from this
+  sandbox's base: the pre-fix sandbox build scores 0.626 there),
+  not this patch -- like-for-like it is 0.626 -> 0.631. Gate:
+  `gate1.log`, `GATE_EXIT:0`.
+- **Still open:** the absolute baseline is a font-metric
+  residual (ascent model, whole-px truncation); the monospace
+  floor removal is measured only (16px monospace at
+  `line-height: 16px`: ink 24-32 ours = Chromium) and has no
+  gate check; the live ArchWiki nav child is 49px wide vs
+  Chrome's 44px and the Tools chevron size is uninvestigated.
+  Patch 669, committed `7c4414c` on `pi/archwiki` (parent
+  `1172f62`).
+
+**Reviewer note (controller, 2026-12-21):** returned once. v1's half-leading
+shift put each inline box's baseline at `used/2 + 0.25 * its own natural
+height`, so text of different sizes in one line no longer shared a baseline
+(16 px + 48 px in one line, ink bottoms: Chromium 64/64, master 60/60, v1
+50/57). It also carried a monospace floor copied from MacSurf's dead
+`html_font.c`. Review 1 aligns every box on one line baseline computed with
+the painter's own function, fixes a pt/px unit mix in the natural height, and
+drops the monospace floor. Controller re-checks on the final build: all five
+pages pass; own disarm (stop recording the line baseline) splits the mixed
+page to 51/61 and 136/146, restored 61/61 and 146/146; sandbox diff
+identical to the committed patch; load time on CSS-big-inline unchanged
+(257/259/257 ms vs 259/255/255 ms). The stack applies 669 before 670 cleanly
+(both touch `layout.c`). Combined effect of 668+669+670 against master
+before them (same Chrome reference): archwiki visual 0.690 -> 0.847, python
+0.664 -> 0.762, wikipedia +0.003, mdn +0.005, github -0.002, jquery -0.007,
+hackernews unchanged. The junior's wide check showed a +0.433 Guardian jump;
+that is not this unit -- Guardian's consent dialog flips between two layouts
+across runs of the same build (queued). Absolute baselines remain 3-5 px
+above Chromium (font-metric residual: the ascent is modelled as 0.75 x the
+natural height). Main-tree gate with 668+669+670 (8 shards,
+HTTPD_PORT=45460): exit 0, 219 s.
