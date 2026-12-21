@@ -28,8 +28,23 @@
 #    what the vita build linked; html_font.c is not in the handler
 #    Makefile): baseline = (line_height - natural)/2 + 0.75*natural,
 #    natural = 1.164 * font-size (patch 214's line_height()).
-#    layout_line's baseline alignment becomes half-leading too.
-#    Link ink 33-43 -> 24-34.
+#    layout_line aligns every box onto the line's baseline, the
+#    largest font_plot_style_baseline() among the line's text boxes
+#    (the same function the painter uses). Link ink 33-43 -> 24-34.
+#
+#    Review 1: the first delivery shifted each box by
+#    (used_height - d->height) / 2, putting its baseline at
+#    used_height/2 + 0.25 * its own natural height, so 16px and
+#    48px text in one line shared no baseline (ink bottoms
+#    50/57 and 135/143 vs Chromium 64/64 and 150/150). The
+#    line-baseline alignment above replaces that shift, and
+#    font_plot_style_baseline() now converts fstyle->size from
+#    points (len2pt; the plotter draws at 96/72) to device px
+#    before computing the natural height, and drops the monospace
+#    floor from MacSurf's dead html_font.c. Mixed-size ink:
+#    61/61 and 146/146 (absolute 3-5px above Chromium, a
+#    0.75*natural ascent-model residual). Test page:
+#    CSS-mix-baseline (pixel ink-bottom scan in the gate).
 #
 # 3. The nav width: layout_minmax_block_inner clamped a negative
 #    extra_fixed (horizontal margins) to 0, so a flex item whose
@@ -39,16 +54,21 @@
 #    the same clamp is dropped from layout_minmax_table(). Nav
 #    44 -> 40, h1 x 44 -> 40 (Chrome).
 #
-# Scorecard: archwiki 87.6 / visual 0.690 -> 93.4 / visual 0.834;
-# wikipedia unchanged at 95.2 / 0.879. Test pages:
+# Scorecard, same Chrome reference (sc666): archwiki 87.6 /
+# visual 0.690 -> 93.9 / 0.847; wikipedia 95.3 / 0.883 -> 95.4 /
+# 0.886; guardian 73.3 / 0.405 -> 90.6 / 0.838; github's drop
+# (0.692 -> 0.631) is unit 670's line-height floor, already in the
+# staged tree but not in this sandbox's base -- the pre-fix
+# sandbox build scores 0.626 there too. Test pages:
 # CSS-archwiki-margin-collapse, CSS-archwiki-sitenotice,
 # CSS-archwiki-titlebar, CSS-archwiki-header-lineheight (pixel
-# check on the header baseline).
+# check on the header baseline), CSS-mix-baseline (pixel check on
+# mixed-size baselines).
 #
 diff --git a/content/handlers/html/font.c b/content/handlers/html/font.c
 --- a/content/handlers/html/font.c
 +++ b/content/handlers/html/font.c
-@@ -192,3 +192,45 @@
+@@ -192,3 +192,47 @@
  	 * into the style at paint time. 0 = opaque, never stack garbage. */
  	fstyle->opacity = 0;
  }
@@ -62,17 +82,25 @@ diff --git a/content/handlers/html/font.c b/content/handlers/html/font.c
 + * font-size (patch 214's line_height()). The old 0.75 * line_height
 + * only agrees when line_height is the natural height; for
 + * line-height: 45px on 14px text it put the baseline 34px down
-+ * instead of ~26, drawing the ArchWiki header links 7px low. */
++ * instead of ~26, drawing the ArchWiki header links 7px low.
++ * Review 1: fstyle->size is in POINTS (font_plot_style_from_css
++ * uses css_unit_font_size_len2pt and the Vita plotter converts
++ * points to device px at 96/72), while line_height is in device
++ * px, so convert the size to px first -- 1.164 x the point size
++ * mixed the two units and put every baseline a few px too high.
++ * The monospace floor (baseline >= font size) from MacSurf's dead
++ * html_font.c is dropped: the live stub never had it and no
++ * Chromium measurement needs it. */
 +int font_plot_style_baseline(const struct plot_font_style *fstyle,
 +			     int line_height)
 +{
 +	int size = 12;
 +	int baseline;
-+	int family_floor;
 +	int natural;
 +
 +	if (fstyle != NULL) {
-+		size = (int)(fstyle->size >> PLOT_STYLE_RADIX);
++		/* points (fixed) -> device px: * 96/72, rounded */
++		size = (fstyle->size * 4 + 1536) / 3072;
 +		if (size <= 0)
 +			size = 12;
 +	}
@@ -82,14 +110,8 @@ diff --git a/content/handlers/html/font.c b/content/handlers/html/font.c
 +	natural = (size * 1164 + 500) / 1000;
 +	baseline = (line_height - natural) / 2 + (natural * 3 + 2) / 4;
 +
-+	if (fstyle != NULL &&
-+		    fstyle->family == PLOT_FONT_FAMILY_MONOSPACE)
-+		family_floor = size;
-+	else
-+		family_floor = (size * 3 + 3) / 4;
-+
-+	if (baseline < family_floor)
-+		baseline = family_floor;
++	if (baseline < (size * 3 + 3) / 4)
++		baseline = (size * 3 + 3) / 4;
 +	if (baseline < 1)
 +		baseline = 1;
 +	return baseline;
@@ -124,23 +146,82 @@ diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
  	if (extra_frac < 0)
  		extra_frac = 0;
  	if (1.0 <= extra_frac)
-@@ -6047,7 +6052,14 @@
+@@ -6012,8 +6017,38 @@
+ 
+ 	assert(b != first || (move_y && 0 < used_height && (left || right)));
+ 
+-	/* handle vertical-align by adjusting box y values */
+-	/** \todo  proper vertical alignment handling */
++	/* Patch 669 (Review 1): the line's baseline is the largest
++	 * baseline offset among the line's text boxes, each computed
++	 * with the SAME function the painter uses --
++	 * font_plot_style_baseline(style, height) -- so every box can
++	 * be shifted onto it in the vertical-align pass below. The
++	 * previous half-leading shift, (used_height - d->height) / 2,
++	 * put a box's baseline at used_height/2 + 0.25 * its own
++	 * natural height, so text of different sizes in one line
++	 * shared no baseline at all. (With a single font the largest
++	 * offset is that box's own, so its shift is zero, as before.) */
++	{
++		int line_baseline = -1;
++		for (d = first; d != b; d = d->next) {
++			css_fixed va_value = 0;
++			css_unit va_unit = CSS_UNIT_PX;
++			plot_font_style_t va_fstyle;
++			int bl;
++			if (d->type != BOX_TEXT || d->height <= 0 ||
++			    d->style == NULL)
++				continue;
++			if (css_computed_vertical_align(d->style, &va_value,
++							&va_unit) !=
++				    CSS_VERTICAL_ALIGN_BASELINE)
++				continue;
++			font_plot_style_from_css(&content->unit_len_ctx,
++						 d->style, &va_fstyle);
++			bl = font_plot_style_baseline(&va_fstyle, d->height);
++			if (bl > line_baseline)
++				line_baseline = bl;
++		}
++		/* handle vertical-align by adjusting box y values */
++		/** \todo  proper vertical alignment handling */
+ 	for (d = first; d != b; d = d->next) {
+ 		if ((d->type == BOX_INLINE && d->inline_end) ||
+ 				d->type == BOX_BR ||
+@@ -6047,11 +6082,31 @@
  				break;
  			default:
  			case CSS_VERTICAL_ALIGN_BASELINE:
 -				d->y += 0.75 * (used_height - d->height);
-+				/* Patch 669: half-leading, as
-+				 * font_plot_style_baseline now
-+				 * places the baseline at half of
-+				 * (line_height - natural) plus the
-+				 * ascent -- the old 0.75 factor
-+				 * aligned baselines only under the
-+				 * old 0.75 * line_height baseline. */
-+				d->y += (used_height - d->height) / 2;
++				/* Patch 669 (Review 1): shift this box so
++				 * its painter baseline lands on the line's
++				 * baseline computed above. Boxes without a
++				 * text baseline in the line keep the old
++				 * half-leading shift. */
++				if (line_baseline >= 0 && d->height > 0 &&
++				    d->style != NULL) {
++					plot_font_style_t bl_fstyle;
++					font_plot_style_from_css(
++						&content->unit_len_ctx, d->style,
++						&bl_fstyle);
++					/* d->y was set to *y - padding[TOP],
++					 * so add the padding back. */
++					d->y += line_baseline -
++						font_plot_style_baseline(
++							&bl_fstyle, d->height) +
++						d->padding[TOP];
++				} else {
++					d->y += (used_height - d->height) / 2;
++				}
  				break;
  			}
  		}
-@@ -6606,11 +6618,21 @@
+-	}
++	}	/* end of the vertical-align loop */
++	}	/* Patch 669 (Review 1) line_baseline block */
+ 
+ 	/* handle clearance for br */
+ 	if (br_box && css_computed_clear(br_box->style) != CSS_CLEAR_NONE) {
+@@ -6606,11 +6661,21 @@
  			cy += box->border[TOP].width;
  		}
  
@@ -163,7 +244,7 @@ diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
  		     (box->type == BOX_INLINE_CONTAINER &&
  		      !box_is_first_child(box)) ||
  		     margin_collapse == box) &&
-@@ -6781,8 +6803,16 @@
+@@ -6781,8 +6846,16 @@
  
  			if (box == margin_collapse) {
  				/* Current margin collapsed though to this box.

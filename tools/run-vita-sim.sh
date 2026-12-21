@@ -788,6 +788,7 @@ NET-css-archwiki-margin-collapse http://127.0.0.1:$HP/CSS-archwiki-margin-collap
 NET-css-archwiki-sitenotice http://127.0.0.1:$HP/CSS-archwiki-sitenotice.html
 NET-css-archwiki-titlebar http://127.0.0.1:$HP/CSS-archwiki-titlebar.html
 NET-css-archwiki-header-lineheight http://127.0.0.1:$HP/CSS-archwiki-header-lineheight.html
+NET-css-mix-baseline http://127.0.0.1:$HP/CSS-mix-baseline.html
 NET-css-account-bar http://127.0.0.1:$HP/CSS-account-bar.html
 NET-css-appearance http://127.0.0.1:$HP/CSS-appearance.html
 NET-css-gcs-props http://127.0.0.1:$HP/CSS-gcs-props.html
@@ -4480,6 +4481,63 @@ hl669s=$(ls "$OUT"/snaps/N-*-NET-css-archwiki-header-lineheight.png 2>/dev/null 
 hl669px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$hl669s" 692,29 692,38 2>/dev/null | awk '{printf "%s ", $2}')
 echo "  CSS-archwiki-header-lineheight pixels: ${hl669px:-none} (153 51)"
 [ "${hl669px:-none}" = "153 51 " ] || fail "archwiki header-lineheight baseline pixels ${hl669px:-none}"
+# Mixed font sizes in one line (Patch 669, Review 1): the small and
+# big 'xxxx' runs must share a baseline -- their ink bottoms (the
+# 'x' bottom sits on the baseline) must agree within 1px in both
+# paragraphs. JS cannot see the paint baseline, so scan the
+# snapshot: first two ink runs per column (the third run is the
+# page's own summary paragraph). Chromium: 64/64 and 150/150.
+mx669p=$(ls "$R"/*NET-css-mix-baseline*.plot 2>/dev/null | head -1)
+mx669r=$(sed -n 's/.*STR \(MIX: [0-9]*\/[0-9]* passed\).*/\1/p' "$mx669p" 2>/dev/null | head -1)
+echo "  CSS-mix-baseline: ${mx669r:-no summary}"
+[ -n "$mx669p" ] && grep -aho 'STR [0-9] [^"]* FAIL' "$mx669p" | sort -u | sed 's/^STR /  /'
+mx669s=$(ls "$OUT"/snaps/N-*-NET-css-mix-baseline.png 2>/dev/null | head -1)
+mx669px=$(python3 - "$mx669s" <<'PY' 2>/dev/null
+import sys, struct, zlib
+def decode(path):
+    data = open(path, 'rb').read()
+    pos, idat, w, h = 8, b'', 0, 0
+    while pos < len(data):
+        n, typ = struct.unpack('>I4s', data[pos:pos+8])
+        body = data[pos+8:pos+8+n]
+        if typ == b'IHDR':
+            w, h, depth, ctype = struct.unpack('>IIBB', body[:10])
+            bpp = 3 if ctype == 2 else 4
+        elif typ == b'IDAT':
+            idat += body
+        pos += 12 + n
+    raw, stride, rows, prev = zlib.decompress(idat), w*bpp, [], None
+    for y in range(h):
+        f, line = raw[y*(stride+1)], bytearray(raw[y*(stride+1)+1:(y+1)*(stride+1)])
+        for i in range(stride):
+            a = line[i-bpp] if i >= bpp else 0
+            b = prev[i] if prev else 0
+            c = prev[i-bpp] if prev and i >= bpp else 0
+            if f == 1: line[i] = (line[i]+a) & 255
+            elif f == 2: line[i] = (line[i]+b) & 255
+            elif f == 3: line[i] = (line[i]+(a+b)//2) & 255
+            elif f == 4:
+                p = a+b-c; pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+                line[i] = (line[i]+(a if pa<=pb and pa<=pc else b if pb<=pc else c)) & 255
+        rows.append(line); prev = line
+    return rows, bpp
+rows, bpp = decode(sys.argv[1])
+def bottoms(x0, x1):
+    runs, start = [], None
+    for y in range(20, 522):
+        dark = any(all(v < 128 for v in rows[y][x*bpp:x*bpp+3]) for x in range(x0, x1+1))
+        if dark and start is None: start = y
+        if not dark and start is not None: runs.append((start, y-1)); start = None
+    if start is not None: runs.append((start, 521))
+    return [r[1] for r in runs[:2]]
+small, big = bottoms(12, 40), bottoms(85, 160)
+print('small %s big %s' % (small, big))
+print('ok' if len(small) == 2 and len(big) == 2 and all(abs(a-b) <= 1 for a, b in zip(small, big)) else 'FAIL')
+PY
+)
+mx669ok=$(printf '%s\n' "$mx669px" | tail -1)
+echo "  CSS-mix-baseline ink bottoms: ${mx669px:-none} (want equal within 1px)"
+[ "${mx669ok:-none}" = "ok" ] || fail "mix-baseline ink bottoms ${mx669px:-none}"
 # Account bar (Patch 182): a script innerHTML on a standards-mode page
 # must not switch the page into quirks; the absolutely-positioned
 # sign-in button stays top-right, live class matching stays case-sensitive.
