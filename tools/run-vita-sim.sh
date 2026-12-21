@@ -178,20 +178,21 @@ gcc -O2 -o "$OUT/gen-font-coverage" "$ROOT/tools/gen-font-coverage.c" \
 	&& cmp -s "$OUT/font_coverage.h" "$NS/frontends/vita/font_coverage.h" \
 	|| { echo "  frontends/vita/font_coverage.h is not the shipped fonts' coverage (tools/gen-font-coverage.c)"; exit 1; }
 
-echo "== run: $PAGES pages =="
+echo "== run: $PAGES pages (in the background; checked after the autotest) =="
 # Started on the first test page (the Vita starts on its home page), so
-# page-00.png is L1 as before.
-( cd "$OUT/run" && VITA_SIM_OUT="$OUT/shots" VITA_SIM_PAGES="$PAGES" \
-	timeout 300 "$NS/nsvita-sim" file:///app0:/testpages/L1-layout-basics.html )
-ls "$OUT"/shots
-# Every page must have parsed. With the wrong libparserutils linked (see
-# LDFLAGS above) each one fails with BADENCODING and draws nothing, and
-# the later comparisons of blank against blank would pass. (A symbol
-# check cannot tell: NetSurf's utils/utf8.c references iconv itself.)
-NSLOG="$OUT/run/ux0:data/VitaBrowser/netsurf.log"
-[ -f "$NSLOG" ] || fail "no netsurf.log from the page run"
-nfail=$(grep -c 'hlcache content create FAILED' "$NSLOG" || true)
-[ "$nfail" -eq 0 ] || fail "$nfail contents failed to create (parser/charset?)"
+# page-00.png is L1 as before. Patch 666 (gate time): it runs beside the
+# autotest, in its own run directory with its own LAN-listener port (it
+# used to hold $OUT/run, 21 s before anything else could start).
+SR="$OUT/shotrun"
+rm -rf "$SR"; mkdir -p "$SR/ux0:data/VitaBrowser"
+ln -s "$OUT/run/app0:" "$SR/app0:"
+echo off > "$SR/ux0:data/VitaBrowser/netlog.cfg"
+( cd "$SR" && VITA_SIM_OUT="$OUT/shots" VITA_SIM_PAGES="$PAGES" \
+	VITA_SIM_REMOTE_PORT=$((VITA_SIM_REMOTE_PORT + 9)) \
+	exec timeout 300 "$NS/nsvita-sim" file:///app0:/testpages/L1-layout-basics.html \
+	> "$SR/stdout.log" 2>&1 ) &
+SHOT_JOB=$!
+echo "$SHOT_JOB" > "$OUT/shotrun.pids"
 
 # A window's first page joins its session history only when it is ready,
 # and its scripts may read history.length while it parses: that walked the
@@ -916,8 +917,9 @@ AC="$OUT/autotest-cache"; AKEY=; AFRESH=
 [ "${GATE_REUSE_AUTOTEST:-0}" = 1 ] && AKEY=$(autotest_key)
 if [ -n "$AKEY" ] && [ -f "$AC/$AKEY/ok" ]; then
 	echo "  autotest: inputs unchanged (key $AKEY), reusing the last passing gate's run (GATE_REUSE_AUTOTEST=1)"
-	rm -rf "$OUT/run/ux0:data/VitaBrowser" "$OUT/snaps" "$OUT/net"
+	rm -rf "$OUT/run/ux0:data/VitaBrowser" "$OUT/snaps" "$OUT/net" "$OUT/mirror-ref"
 	cp -r "$AC/$AKEY/VitaBrowser" "$OUT/run/ux0:data/VitaBrowser"
+	cp -r "$AC/$AKEY/mirror-ref" "$OUT/mirror-ref"
 	cp -r "$AC/$AKEY/snaps" "$OUT/snaps"
 	cp -r "$AC/$AKEY/net" "$OUT/net"
 	cp "$AC/$AKEY/httpd.log" "$AC/$AKEY/netlog-receiver.log" "$OUT/"
@@ -946,11 +948,93 @@ else
 	# patch 411: the engine log is not capped mid-run (16 MiB capped it
 	# at page 267 of 277), and the run has room past 900 s (886 s with
 	# 277 pages)
-	( cd "$OUT/run" && VITA_SIM_AUTOTEST=1 VITA_SIM_SNAP="$OUT/snaps" \
+	# Patch 666 (gate time): GATE_SHARDS=K (default 8) runs the network
+	# pages (pass N: 85% of the gate's wall time with the machine idle --
+	# every page waits on the wall clock to settle) as K worker processes
+	# beside the main one (VITA_SIM_SHARD, frontends/vita/main.c), each a
+	# contiguous range of the page list after a warm-up load of the page
+	# before it (some pages depend on their predecessor: NET-js-sheet-gen
+	# on NET-js-sheet-inflight's slow sheet), in its own run directory with
+	# its own LAN-listener port (and its own httpd: below). The ranges are cut to equal time from the last run's page times
+	# ($WORK/autotest-page-times.txt; equal page counts without it). The
+	# main process keeps passes A-D, the netlog mirror, the interaction
+	# pass and the probes. tools/vita-sim/merge-shards.py then folds the
+	# workers' dumps and log lines into this run's directory in page
+	# order, so every check below reads what a single process writes.
+	# GATE_SHARDS=0: the old single run. Measured at patch 666 (24 cores):
+	# whole gate 1514 s serial, 198 s with 8 workers, 180 s with 12 (the
+	# main process's own 125 s is then the longest leg).
+	# Worker 1 shares the main httpd (its range holds NET-js-fetch-http/
+	# -https, whose requests the JS-fetch check counts on :$HP / :$HP+1);
+	# every other worker gets its own httpd (http, https, rogue https on
+	# three ports from SHARD_HTTPD_BASE, below the ephemeral range like the
+	# background runs') and a page list pointing at it, because httpd's
+	# /fetch-count is per server process: JS-lazyimg counts its own image
+	# GETs there, and later pages fetching the same images at the same
+	# time would be counted too.
+	SHB="${SHARD_HTTPD_BASE:-$((30000 + (HP - 45280) * 5))}"
+	[ "$SHB" -ge 1024 ] 2>/dev/null || SHB=30000
+	GS="${GATE_SHARDS:-8}"; MSH=; WDIRS=; WPIDS=; WHTTPD=
+	if [ "$GS" -gt 0 ]; then
+		MSH=main
+		rm -rf "$OUT/shards"; mkdir -p "$OUT/shards"
+		k=0
+		for rg in $(python3 "$ROOT/tools/vita-sim/merge-shards.py" plan \
+				"$OUT/run/ux0:data/VitaBrowser/nettest.txt" \
+				"$WORK/autotest-page-times.txt" "$GS"); do
+			k=$((k + 1))
+			d="$OUT/shards/w$k"
+			mkdir -p "$d/ux0:data"
+			ln -s "$OUT/run/app0:" "$d/app0:"
+			cp -r "$OUT/run/ux0:data/VitaBrowser" "$d/ux0:data/"
+			echo off > "$d/ux0:data/VitaBrowser/netlog.cfg"
+			if [ "$k" -gt 1 ]; then
+				wp=$((SHB + 3 * (k - 2)))
+				python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
+					--http "$wp" --https $((wp + 1)) "$T/leaf.pem" "$T/leaf.key" \
+					--https-bad $((wp + 2)) "$T/rogue.pem" "$T/rogue.key" \
+					> "$d/httpd.log" 2>&1 &
+				WHTTPD="$WHTTPD $!"
+				sed -i -e "s#:$((HP + 2))/#:$((wp + 2))/#g" \
+					-e "s#:$((HP + 1))/#:$((wp + 1))/#g" \
+					-e "s#:$HP/#:$wp/#g" "$d/ux0:data/VitaBrowser/nettest.txt"
+			fi
+			( cd "$d" && VITA_SIM_SHARD="$rg" VITA_SIM_AUTOTEST=1 \
+				VITA_SIM_SNAP="$OUT/snaps" \
+				VITA_SIM_REMOTE_PORT=$((VITA_SIM_REMOTE_PORT + k)) \
+				VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
+				VITA_SIM_ENGINE_LOG_CAP=256 VB_CPENV_LOG=1 VB_BCTX_LOG=1 \
+				exec timeout 1600 "$NS/nsvita-sim" > "$d/stdout.log" 2>&1 ) &
+			WPIDS="$WPIDS $!"
+			WDIRS="$WDIRS $d/ux0:data/VitaBrowser"
+		done
+		echo "$WHTTPD $WPIDS" > "$OUT/shards.pids"
+		sleep 1	# the workers' httpds listening
+	fi
+	( cd "$OUT/run" && VITA_SIM_SHARD="$MSH" VITA_SIM_AUTOTEST=1 VITA_SIM_SNAP="$OUT/snaps" \
 		VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
 		VITA_SIM_ENGINE_LOG_CAP=256 VB_CPENV_LOG=1 VB_BCTX_LOG=1 \
 		timeout 1600 "$NS/nsvita-sim" )
+	wrc=0
+	for p in $WPIDS; do wait "$p" || wrc=$?; done
+	kill $WHTTPD 2>/dev/null || true
+	rm -f "$OUT/shards.pids"
+	cat "$OUT"/shards/w*/httpd.log >> "$OUT/httpd.log" 2>/dev/null || true
 	wait $RX || true
+	# what the netlog mirror is compared with: the main process's own
+	# files (the workers mirror nothing)
+	rm -rf "$OUT/mirror-ref"
+	cp -r "$OUT/run/ux0:data/VitaBrowser" "$OUT/mirror-ref"
+	if [ "$GS" -gt 0 ]; then
+		for d in $WDIRS; do
+			[ -f "$d/autotest.done" ] || { tail -5 "${d%/ux0:data/VitaBrowser}/stdout.log"; \
+				fail "autotest shard worker ${d%/ux0:data/VitaBrowser} did not finish (exit $wrc)"; }
+		done
+		python3 "$ROOT/tools/vita-sim/merge-shards.py" \
+			--times "$WORK/autotest-page-times.txt" \
+			--expect "$(grep -c '] net page [0-9]*: ' "$OUT/run/ux0:data/VitaBrowser/log.txt")" \
+			"$OUT/run/ux0:data/VitaBrowser" $WDIRS || fail "merging the autotest shards"
+	fi
 	kill $HTTPD 2>/dev/null || true
 # AUTOTEST RUN END
 	if [ -n "$AKEY" ]; then
@@ -958,6 +1042,7 @@ else
 		# into the cache only if the gate passes
 		rm -rf "$OUT/autotest-fresh"; mkdir -p "$OUT/autotest-fresh"
 		cp -r "$OUT/run/ux0:data/VitaBrowser" "$OUT/snaps" "$OUT/net" \
+			"$OUT/mirror-ref" \
 			"$OUT/httpd.log" "$OUT/netlog-receiver.log" "$OUT/autotest-fresh/"
 		AFRESH=1
 	fi
@@ -972,6 +1057,22 @@ if grep -q 'nettest.txt: [0-9]* pages ignored' "$OUT/reference/log.txt"; then
 	fail "network page list longer than VITA_NET_PAGES_MAX (frontends/vita/main.c)"
 fi
 ls "$OUT/reference" | head -40
+
+# Patch 666: the page run (started before the autotest, in the background)
+echo "== run: $PAGES pages (screenshots) =="
+s_rc=0; wait "$SHOT_JOB" || s_rc=$?
+rm -f "$OUT/shotrun.pids"
+cat "$SR/stdout.log"
+[ "$s_rc" -eq 0 ] || fail "the $PAGES-page run exited $s_rc"
+ls "$OUT"/shots
+# Every page must have parsed. With the wrong libparserutils linked (see
+# LDFLAGS above) each one fails with BADENCODING and draws nothing, and
+# the later comparisons of blank against blank would pass. (A symbol
+# check cannot tell: NetSurf's utils/utf8.c references iconv itself.)
+NSLOG="$SR/ux0:data/VitaBrowser/netsurf.log"
+[ -f "$NSLOG" ] || fail "no netsurf.log from the page run"
+nfail=$(grep -c 'hlcache content create FAILED' "$NSLOG" || true)
+[ "$nfail" -eq 0 ] || fail "$nfail contents failed to create (parser/charset?)"
 
 # The autotest renders every page once per pass (frontends/vita/main.c
 # vita_passes[]). Clocks do nothing here, but the clip modes must not change
@@ -998,7 +1099,7 @@ echo "== network mirror (netlog) =="
 NET=$(ls -d "$OUT"/net/net-* 2>/dev/null | tail -1)
 [ -n "$NET" ] || { echo "  no boot reached the receiver"; cat "$OUT/netlog-receiver.log"; exit 1; }
 same=0; bad=0
-for f in "$OUT"/reference/*; do
+for f in "$OUT"/mirror-ref/*; do
 	n=${f##*/}
 	# What the mirror carries: dumps, logs, markers (not LocalStorage/,
 	# the home page, bookmarks or the cookie jar).
@@ -1023,6 +1124,15 @@ echo "  mirror vs memory card: $same identical, $bad differ"
 # certificate must be refused.
 echo "== network pages (curl + mbedTLS) =="
 R="$OUT/reference"
+# Patch 666 (gate time): every page's engine-log lines, split once
+# (tools/vita-sim/split-pages.py). pgseg NAME prints exactly what the
+# page-range awk over "$R/netsurf.log" printed -- the lines after each
+# "page N/M NAME: navigate" up to the next page's -- without reading the
+# 90 MB log again for each of the 165 checks that ask.
+rm -rf "$OUT/pageseg"
+python3 "$ROOT/tools/vita-sim/split-pages.py" "$R/netsurf.log" "$OUT/pageseg" \
+	|| fail "splitting the engine log by page"
+pgseg() { cat "$OUT/pageseg/$1" 2>/dev/null || true; }
 body() { tail -n +2 "$1"; }	# line 1 names the dump
 body "$R/01-L1-layout-basics.plot" > "$OUT/l1.body"
 nbad=0
@@ -1899,7 +2009,7 @@ echo "  js-form-submit: ${fsr:-no echoed body (the form was not submitted)}"
 # and its frame check the polyfill's surfaces (POLYONCE above); the engine
 # log shows one run per document realm plus the frame's document-less
 # heap: 2 document realms -> 3 runs (old: 2 a document realm + 1 = 5).
-poseg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-polyfill-once: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+poseg=$(pgseg NET-js-polyfill-once)
 pon=$(printf '%s\n' "$poseg" | grep -c "LIFE vita_polyfill: [0-9]* us" || true)
 pod=$(printf '%s\n' "$poseg" | grep -c "qjs: thread document wired" || true)
 pof=$(printf '%s\n' "$poseg" | grep -c "LIFE vita_polyfill: deferred to the thread's document wiring" || true)
@@ -2084,7 +2194,7 @@ echo "  JS-flex-items: rows differing from the parse-time build $fir (0); ${fip}
 # Patch 503: an <img> or <iframe> into a flex box is placed alone too (the
 # builder blockifies it); eight steps render row for row as at parse time
 flr=$(fl_rows JS-flex-leaf CSS-flex-leaf-ref)
-flseg=$(awk '/ page [0-9]+\/[0-9]+ JS-flex-leaf: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+flseg=$(pgseg JS-flex-leaf)
 flp=$(printf '%s\n' "$flseg" | grep -c "LIFE rebuild local: a flex box's items in or out" || true)
 flw=$(printf '%s\n' "$flseg" | grep -c "child list the local path declined, the box built again whole" || true)
 echo "  JS-flex-leaf: rows differing from the parse-time build $flr (0); leaf changes placed alone ${flp} (6 or more); the <input> to the whole box ${flw} (1 or more)"
@@ -2095,7 +2205,7 @@ echo "  JS-flex-leaf: rows differing from the parse-time build $flr (0); leaf ch
 # new <script> + <div> into a single child) are still restyled. Six steps
 # render row for row as at parse time.
 ocr=$(fl_rows JS-only-child CSS-only-child-ref)
-ocseg=$(awk '/ page [0-9]+\/[0-9]+ JS-only-child: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ocseg=$(pgseg JS-only-child)
 ocn=$(printf '%s\n' "$ocseg" | grep -c "LIFE rebuild local: an :only-\* rule cannot flip here" || true)
 ocf=$(printf '%s\n' "$ocseg" | grep -c "LIFE rebuild local: structural change: [0-9]* matching siblings\{0,1\} restyled alone\|LIFE rebuild local: structural change: the parent's subtree rebuilt" || true)
 echo "  JS-only-child: rows differing from the parse-time build $ocr (0); :only-* rules ruled out ${ocn} (2 or more); real flips restyled ${ocf} (3 or more)"
@@ -2105,7 +2215,7 @@ echo "  JS-only-child: rows differing from the parse-time build $ocr (0); :only-
 # still rebuild the parent, and an unrelated insert is placed locally. Six
 # steps render row for row as at parse time.
 snr=$(fl_rows JS-sib-not CSS-sib-not-ref)
-snseg=$(awk '/ page [0-9]+\/[0-9]+ JS-sib-not: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+snseg=$(pgseg JS-sib-not)
 snc=$(printf '%s\n' "$snseg" | grep -c "conservative sibling check" || true)
 snp=$(printf '%s\n' "$snseg" | grep -c "a sibling rule may see the child-list change: the parent, built again whole" || true)
 snl=$(printf '%s\n' "$snseg" | grep -c "LIFE rebuild local: blocks placed\|LIFE rebuild local: blocks rebuilt" || true)
@@ -2116,7 +2226,7 @@ echo "  JS-sib-not: rows differing from the parse-time build $snr (0); conservat
 # boxes' flips are still restyled. Five steps render row for row as at
 # parse time.
 scr=$(fl_rows JS-struct-ctx CSS-struct-ctx-ref)
-scseg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-ctx: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+scseg=$(pgseg JS-struct-ctx)
 # (unit 645: one line a check, "(xN)" rules ruled out: the counts summed)
 scx=$(printf '%s\n' "$scseg" | sed -n "s/.*LIFE rebuild local: a structural rule's context is not this parent (x\\([0-9]*\\)).*/\\1/p" | awk '{s+=$1} END {print s+0}')
 sch=$(printf '%s\n' "$scseg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
@@ -2127,7 +2237,7 @@ echo "  JS-struct-ctx: rows differing from the parse-time build $scr (0); contex
 # while new <p>s / <div>s and a removal still find their flips. Four steps
 # render row for row as at parse time.
 ntr=$(fl_rows JS-nth-type CSS-nth-type-ref)
-ntseg=$(awk '/ page [0-9]+\/[0-9]+ JS-nth-type: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ntseg=$(pgseg JS-nth-type)
 ntx=$(printf '%s\n' "$ntseg" | grep -c "LIFE rebuild local: a typeless :\*-of-type rule cannot reach" || true)
 nth=$(printf '%s\n' "$ntseg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
 echo "  JS-nth-type: rows differing from the parse-time build $ntr (0); typeless :*-of-type ruled out ${ntx} (2 or more); real flips found ${nth} (3 or more)"
@@ -2145,7 +2255,7 @@ echo "  JS-cdp: rows differing from the written-in answers $cdr (0)"
 # reconvert -- without the fix that asserted in layout_minmax_table, as
 # Wikipedia's #toc did.
 ktr=$(fl_rows JS-kept-table CSS-kept-table-ref)
-ktseg=$(awk '/ page [0-9]+\/[0-9]+ JS-kept-table: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ktseg=$(pgseg JS-kept-table)
 ktn=$(printf '%s\n' "$ktseg" | grep -c "LIFE rebuild local: kept box in a table, the table normalised again$" || true)
 kth=$(printf '%s\n' "$ktseg" | grep -c "LIFE test hook: a reformat before the full reconvert" || true)
 # (Patch 526: the flex box in the table is placed in its old anonymous
@@ -2161,7 +2271,7 @@ echo "  JS-kept-table: rows differing from the parse-time build $ktr (0); kept b
 # escape-spelled data-esc restyle. Four steps render row for row as at
 # parse time.
 asr=$(fl_rows JS-attr-scan CSS-attr-scan-ref)
-asseg=$(awk '/ page [0-9]+\/[0-9]+ JS-attr-scan: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+asseg=$(pgseg JS-attr-scan)
 asi=$(printf '%s\n' "$asseg" | grep -c "LIFE rebuild local: \[data-quiet\] in a sheet only beside :hover / :active / :focus" || true)
 asl=$(printf '%s\n' "$asseg" | grep -c "LIFE rebuild local: data-live attribute change, as a class change" || true)
 ase=$(printf '%s\n' "$asseg" | grep -c "LIFE rebuild local: data-esc attribute change, as a class change" || true)
@@ -2181,7 +2291,7 @@ echo "  JS-attr-scan: rows differing from the parse-time build $asr (0); inert b
 # character after the '(' and p:lang(fr) has 'f' (node_is_lang is a stub,
 # so 0 is what selection does too).
 air=$(fl_rows JS-attr-index CSS-attr-index-ref)
-aiseg=$(awk '/ page [0-9]+\/[0-9]+ JS-attr-index: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+aiseg=$(pgseg JS-attr-index)
 aix=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: attribute index of sheet " || true)
 aif=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: attribute index of sheet [0-9]*: full" || true)
 air2=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-live\|data-esc\|title\|checked\|data-ns\|data-late\) attribute change, as a class change" || true)
@@ -2198,7 +2308,7 @@ echo "  JS-attr-index: rows $air (0); indexes built ${aix} (5), full ${aif} (0);
 asp=$(ls "$R"/*-JS-attr-seed.plot 2>/dev/null | head -1)
 ass=$(sed -n 's/.*STR \(ATTRSEED: [0-9]*\/[0-9]* passed\).*/\1/p' "$asp" 2>/dev/null | tail -1)
 asr2=$(fl_rows JS-attr-seed CSS-attr-seed-ref)
-asseg2=$(awk '/ page [0-9]+\/[0-9]+ JS-attr-seed: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+asseg2=$(pgseg JS-attr-seed)
 asq2=$(printf '%s\n' "$asseg2" | sed -n 's/.*ATTRSEED ratio \([0-9.]*\).*/\1/p' | head -1)
 echo "  JS-attr-seed: ${ass:-no summary (script did not run?)}, rows $asr2 (0); absent attribute / absent class time ${asq2:-none} (under 2)"
 [ "$ass" = "ATTRSEED: 8/8 passed" ] && [ "$asr2" = 0 ] && [ -n "$asq2" ] && awk -v q="$asq2" 'BEGIN { exit !(q < 2) }' || fail "attribute presence in jsQuery's seed"
@@ -2211,7 +2321,7 @@ echo "  JS-attr-seed: ${ass:-no summary (script did not run?)}, rows $asr2 (0); 
 # bindings when VB_CPENV_LOG is set (the main autotest run above): 546
 # arm 0 lines, 547 12.
 cpr=$(fl_rows JS-cpenv-drop CSS-cpenv-drop-ref)
-cpseg=$(awk '/ page [0-9]+\/[0-9]+ JS-cpenv-drop: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cpseg=$(pgseg JS-cpenv-drop)
 cpd=$(printf '%s\n' "$cpseg" | grep -c "LIFE custom properties: [0-9]* of [0-9]* own bindings dropped" || true)
 echo "  JS-cpenv-drop: rows $cpr (0); environments that dropped inherited copies ${cpd} (6 or more)"
 [ "$cpr" = 0 ] && [ "${cpd:-0}" -ge 6 ] || fail "custom property copies of the inherited values dropped"
@@ -2240,7 +2350,7 @@ echo "  JS-style-shared: ${sss:-no summary (script did not run?)}, rows $ssr (0)
 grp=$(ls "$R"/*-JS-gcs-retain.plot 2>/dev/null | head -1)
 grs=$(sed -n 's/.*STR \(GCSRETAIN: [0-9]*\/[0-9]* passed\).*/\1/p' "$grp" 2>/dev/null | tail -1)
 grr=$(fl_rows JS-gcs-retain CSS-gcs-retain-ref)
-grseg=$(awk '/ page [0-9]+\/[0-9]+ JS-gcs-retain: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+grseg=$(pgseg JS-gcs-retain)
 grg=$(printf '%s\n' "$grseg" | sed -n 's/.*GCSRETAIN heap grew \([0-9-]*\) bytes.*/\1/p' | tail -1)
 echo "  JS-gcs-retain: ${grs:-no summary (script did not run?)}, rows $grr (0); heap growth over 3000 dropped results ${grg:-none} bytes (under 1048576)"
 [ "$grs" = "GCSRETAIN: 5/5 passed" ] && [ "$grr" = 0 ] || fail "getComputedStyle results freed when dropped"
@@ -2250,7 +2360,7 @@ echo "  JS-gcs-retain: ${grs:-no summary (script did not run?)}, rows $grr (0); 
 # VB_BCTX_LOG (the main run above) the engine logs the box context after
 # each image URL. Old code: 21 -> 751 KiB; 551: 3 -> 4 KiB. Growth under 64.
 isr=$(fl_rows JS-img-scratch CSS-img-scratch-ref)
-isseg=$(awk '/ page [0-9]+\/[0-9]+ JS-img-scratch: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+isseg=$(pgseg JS-img-scratch)
 isn=$(printf '%s\n' "$isseg" | grep -c "LIFE image url: box context [0-9]* KiB" || true)
 is1=$(printf '%s\n' "$isseg" | sed -n 's/.*LIFE image url: box context \([0-9]*\) KiB.*/\1/p' | head -1)
 is2=$(printf '%s\n' "$isseg" | sed -n 's/.*LIFE image url: box context \([0-9]*\) KiB.*/\1/p' | tail -1)
@@ -2261,7 +2371,7 @@ echo "  JS-img-scratch: rows $isr (0); image URLs resolved ${isn} (20 or more); 
 # the rewrite: an @layer block) is processed twice; the second must come
 # from the cache (551: rewritten both times, 18 + 19 ms).
 bir=$(fl_rows CSS-big-inline CSS-big-inline-ref)
-biseg=$(awk '/ page [0-9]+\/[0-9]+ CSS-big-inline: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+biseg=$(pgseg CSS-big-inline)
 bih=$(printf '%s\n' "$biseg" | grep -c "css rewrite: 574332 bytes from the cache" || true)
 bia=$(printf '%s\n' "$biseg" | grep -c "css rewrite: 574332 -> " || true)
 bif=$(( ${bia:-0} - ${bih:-0} ))	# each hit also logs its (cheap) "N -> M" line
@@ -2282,7 +2392,7 @@ echo "  CSS-light-dark-one: rows $ldr (0) -- the page loads (552: a crash)"
 # The page's rows prove the forced read equals the scheduler's batch;
 # they run over ~6 s of timer steps (past the first settle's frame), so
 # the page logs its result and the gate reads it from the log.
-gdseg=$(awk '/ page [0-9]+\/[0-9]+ JS-geom-batch-dedupe: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gdseg=$(pgseg JS-geom-batch-dedupe)
 gdr=$(printf '%s\n' "$gdseg" | sed -n 's/.*\[js\] \(GEOMDUP: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 gds=$(printf '%s\n' "$gdseg" | grep -c "built whole earlier in the batch: nothing to rebuild" || true)
 echo "  JS-geom-batch-dedupe: ${gdr:-no result} (GEOMDUP: 5/5 passed); coalesced rebuilds skipped ${gds} (3 or more; 554: 0)"
@@ -2290,7 +2400,7 @@ echo "  JS-geom-batch-dedupe: ${gdr:-no result} (GEOMDUP: 5/5 passed); coalesced
 # Unit 557: a data: URL under 256 bytes in an <img> loads (MacSurf's
 # fixes168b took it for a lazy-load spacer and dropped it when no
 # data-src followed: no fetch, no replaced box). The page logs its result.
-diseg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-img: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+diseg=$(pgseg JS-data-img)
 dir=$(printf '%s\n' "$diseg" | sed -n 's/.*\[js\] \(DATAIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-data-img: ${dir:-no result} (DATAIMG: 11/11 passed)"
 [ "$dir" = "DATAIMG: 11/11 passed" ] || fail "data: URL images in <img>"
@@ -2330,7 +2440,7 @@ echo "  CSS-revert-many: rows $rmr (0); eager selections $rme (1 or more), redos
 # must render as the ref; VB_CPENV_LOG lines "560: ... var-free bindings
 # dropped uncopied" in its segment (559: none).
 cvr=$(fl_rows JS-cpenv-varfree CSS-cpenv-varfree-ref)
-cvseg=$(awk '/ page [0-9]+\/[0-9]+ JS-cpenv-varfree: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cvseg=$(pgseg JS-cpenv-varfree)
 cvn=$(printf '%s\n' "$cvseg" | grep -c "LIFE custom properties 560: [0-9]* of [0-9]* var-free bindings dropped uncopied" || true)
 echo "  JS-cpenv-varfree: rows $cvr (0); var-free bindings dropped uncopied in ${cvn} environments (6 or more; 559: 0)"
 [ "$cvr" = 0 ] && [ "${cvn:-0}" -ge 6 ] || fail "var-free custom properties not copied before the drop"
@@ -2338,7 +2448,7 @@ echo "  JS-cpenv-varfree: rows $cvr (0); var-free bindings dropped uncopied in $
 # The sim hook (data-vb-selfail) fails one selection; before 561 the run
 # aborted on heap corruption here (the whole autotest stops). Now: the
 # hook fired and the page settled (NetSurf's BoxConvert error page).
-sfseg=$(awk '/ page [0-9]+\/[0-9]+ CSS-select-fail: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sfseg=$(pgseg CSS-select-fail)
 sfh=$(printf '%s\n' "$sfseg" | grep -c "LIFE selfail: a selection made to fail" || true)
 sfs=$(printf '%s\n' "$sfseg" | grep -c "settled" || true)
 echo "  CSS-select-fail: selection failed by the hook ${sfh} (1), page settled after it ${sfs} (1 or more)"
@@ -2355,7 +2465,7 @@ echo "  JS-cpvar-memo: rows $cmr (0); var() consumer parses from the memo $cmh (
 # ";base64" (ASan evidence: 562 heap-buffer-overflow at data.c:204, 563
 # clean), and Content-Type kept for a long type (562: 5/6, row 5 type
 # null). The page logs its result.
-dmseg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-url-mime: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+dmseg=$(pgseg JS-data-url-mime)
 dmr=$(printf '%s\n' "$dmseg" | sed -n 's/.*\[js\] \(DATAMIME: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-data-url-mime: ${dmr:-no result} (DATAMIME: 6/6 passed)"
 [ "$dmr" = "DATAMIME: 6/6 passed" ] || fail "data: URL types: short ones read in bounds, long ones kept"
@@ -2364,7 +2474,7 @@ echo "  JS-data-url-mime: ${dmr:-no result} (DATAMIME: 6/6 passed)"
 # first <img> of each SVG URL -- most logos and icons). Reformatted to the
 # box (or the 300 x 150 default) at hand-over; new Image() too. The page
 # logs its result (563: 1/7).
-svseg=$(awk '/ page [0-9]+\/[0-9]+ JS-svg-img: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+svseg=$(pgseg JS-svg-img)
 svr=$(printf '%s\n' "$svseg" | sed -n 's/.*\[js\] \(SVGIMG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-svg-img: ${svr:-no result} (SVGIMG: 8/8 passed)"
 [ "$svr" = "SVGIMG: 8/8 passed" ] || fail "SVG images get their intrinsic size"
@@ -2373,7 +2483,7 @@ echo "  JS-svg-img: ${svr:-no result} (SVGIMG: 8/8 passed)"
 # script never ran, a 1.2 MB data: <img> had no src (and fetched its own
 # page), a 1.1 MB inline sheet, a 1.5 MB setAttribute, a 1.2 MB text node
 # and a 1.2 MB data: new Image() were all empty. 572: 0/7.
-big573seg=$(awk '/ page [0-9]+\/[0-9]+ JS-big-strings: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+big573seg=$(pgseg JS-big-strings)
 big573r=$(printf '%s\n' "$big573seg" | sed -n 's/.*\[js\] \(BIGSTR: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 big573g=$(printf '%s\n' "$big573seg" | grep -c 'fixes446[fg]\|fixes569 LEN' || true)
 echo "  JS-big-strings: ${big573r:-no result} (BIGSTR: 7/7 passed); length guards hit ${big573g:-?} (0)"
@@ -2385,7 +2495,7 @@ echo "  JS-big-strings: ${big573r:-no result} (BIGSTR: 7/7 passed); length guard
 # change: 4000 seeded random relative / absolute URLs (spaces, quotes, <>,
 # non-ASCII, %, dot segments, data:, up to 3000 characters) through
 # new URL() and a.href, checksummed. -984580591 on 573 and 574.
-urlf574seg=$(awk '/ page [0-9]+\/[0-9]+ JS-url-fuzz: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+urlf574seg=$(pgseg JS-url-fuzz)
 urlf574r=$(printf '%s\n' "$urlf574seg" | sed -n 's/.*\[js\] URLFUZZ: sum \(-*[0-9]*\).*/\1/p' | head -1)
 echo "  JS-url-fuzz: checksum ${urlf574r:-no result} (-984580591)"
 [ "$urlf574r" = "-984580591" ] || fail "URL normalisation changed (JS-url-fuzz)"
@@ -2394,7 +2504,7 @@ echo "  JS-url-fuzz: checksum ${urlf574r:-no result} (-984580591)"
 # and aborted -- a snapshot of the whole page source each time. Five such
 # images (parsed "", "   ", newline; setAttribute ""; new Image() " "):
 # 574 5 self-fetches, 575 0; complete true / naturalWidth 0 on both.
-ie575seg=$(awk '/ page [0-9]+\/[0-9]+ JS-img-empty-src: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ie575seg=$(pgseg JS-img-empty-src)
 ie575r=$(printf '%s\n' "$ie575seg" | sed -n 's/.*\[js\] \(IMGEMPTY: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 ie575f=$(printf '%s\n' "$ie575seg" | grep 'LIFE UNACCEPT' | grep -c 'accepted=8 .*url=file:///app0:/testpages/JS-img-empty-src.html' || true)
 echo "  JS-img-empty-src: ${ie575r:-no result} (IMGEMPTY: 5/5 passed); fetches of the page itself ${ie575f:-?} (0)"
@@ -2446,7 +2556,7 @@ echo "  CSS-svg-smooth-curve: path dots match the circles ${sc577ok} (yes)"
 # 14/14 at 960 x 544: orientation, compound, ranges, `not`, em, print,
 # lists) + 4 @media rules (screen, print / print, screen / not all and
 # (max-width / min-width)). 577: 9/18.
-mm578seg=$(awk '/ page [0-9]+\/[0-9]+ JS-match-media: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mm578seg=$(pgseg JS-match-media)
 mm578r=$(printf '%s\n' "$mm578seg" | sed -n 's/.*\[js\] \(MQ578: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-match-media: ${mm578r:-no result} (MQ578: 18/18 passed)"
 [ -n "$mm578seg" ] && printf '%s\n' "$mm578seg" | grep -o '\[js\] MQ578 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2456,7 +2566,7 @@ echo "  JS-match-media: ${mm578r:-no result} (MQ578: 18/18 passed)"
 # / inline-block around it is 0 wide and it is 0 x 0 (Chromium); with text
 # the inline-block is the text's width and the image fills it. 578: 2/5
 # (the containers took its natural 300 px).
-sk579seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-shrink-fit: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sk579seg=$(pgseg CSS-svg-shrink-fit)
 sk579r=$(printf '%s\n' "$sk579seg" | sed -n 's/.*\[js\] \(SHRINK579: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-svg-shrink-fit: ${sk579r:-no result} (SHRINK579: 5/5 passed)"
 [ -n "$sk579seg" ] && printf '%s\n' "$sk579seg" | grep -o '\[js\] SHRINK579 [0-9] FAIL.*' | sed 's/^/  /'
@@ -2484,7 +2594,7 @@ if [ -n "$(ls580x LSDELTA)" ] && [ -n "$(ls580x LSSITEB)" ] && [ -n "$(ls580x LS
 # border box, spare height distributed to the rows (content centred,
 # rows in proportion; a rowspan table keeps the old way). Chromium 6/6,
 # 580 0/6.
-th581seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-table-height: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+th581seg=$(pgseg CSS-table-height)
 th581r=$(printf '%s\n' "$th581seg" | sed -n 's/.*\[js\] \(TBLH581: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-table-height: ${th581r:-no result} (TBLH581: 6/6 passed)"
 [ -n "$th581seg" ] && printf '%s\n' "$th581seg" | grep -o '\[js\] TBLH581 [0-9] FAIL.*' | sed 's/^/  /'
@@ -2521,7 +2631,7 @@ echo "  CSS-float-stacking: ${fs583px:-none}(255,255,0 255,255,0 255,255,0)"
 [ "$fs583px" = "255,255,0 255,255,0 255,255,0 " ] || fail "float inside a hoisted stacking context"
 # Unit 584: the `all` shorthand (inherit / initial / unset / revert on every
 # property but direction / unicode-bidi). Chromium 6/6, 583 0/6.
-all584seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-all-shorthand: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+all584seg=$(pgseg CSS-all-shorthand)
 all584r=$(printf '%s\n' "$all584seg" | sed -n 's/.*\[js\] \(ALL584: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-all-shorthand: ${all584r:-no result} (ALL584: 6/6 passed)"
 [ -n "$all584seg" ] && printf '%s\n' "$all584seg" | grep -o '\[js\] ALL584 [0-9] FAIL.*' | sed 's/^/  /'
@@ -2530,7 +2640,7 @@ echo "  CSS-all-shorthand: ${all584r:-no result} (ALL584: 6/6 passed)"
 # (max-width:100% in a 24px flex button: 24 x 24, was the natural 80 x 80).
 # Chromium 5/5, 584 3/5. Unit 588 adds the column flex rows (the main
 # size used to be the natural height: 24 x 80): Chromium 7/7, 587 5/7.
-fm585seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-replaced-max: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fm585seg=$(pgseg CSS-flex-replaced-max)
 fm585r=$(printf '%s\n' "$fm585seg" | sed -n 's/.*\[js\] \(FXMAX585: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-flex-replaced-max: ${fm585r:-no result} (FXMAX585: 7/7 passed)"
 [ -n "$fm585seg" ] && printf '%s\n' "$fm585seg" | grep -o '\[js\] FXMAX585 [0-9] FAIL.*' | sed 's/^/  /'
@@ -2538,7 +2648,7 @@ echo "  CSS-flex-replaced-max: ${fm585r:-no result} (FXMAX585: 7/7 passed)"
 # Unit 586: an SVG <img> sized by CSS (max-width, width) keeps its ratio --
 # svg_reformat reports the root's own size, and a height:auto box took it
 # (an 80 x 80 icon at width 40 came out 40 x 80). Chromium 5/5, 585 4/5.
-sm586seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-img-maxwidth: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sm586seg=$(pgseg CSS-svg-img-maxwidth)
 sm586r=$(printf '%s\n' "$sm586seg" | sed -n 's/.*\[js\] \(SVGMAX586: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-svg-img-maxwidth: ${sm586r:-no result} (SVGMAX586: 5/5 passed)"
 [ -n "$sm586seg" ] && printf '%s\n' "$sm586seg" | grep -o '\[js\] SVGMAX586 [0-9] FAIL.*' | sed 's/^/  /'
@@ -2546,14 +2656,14 @@ echo "  CSS-svg-img-maxwidth: ${sm586r:-no result} (SVGMAX586: 5/5 passed)"
 # Unit 587: the table DOM (rows, tBodies, tHead, tFoot, caption, cells,
 # rowIndex, sectionRowIndex, cellIndex, insertRow / insertCell / deleteRow
 # / deleteCell / createTHead / createTBody). Chromium 20/20, 586 0/20.
-tb587seg=$(awk '/ page [0-9]+\/[0-9]+ JS-table-api: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+tb587seg=$(pgseg JS-table-api)
 tb587r=$(printf '%s\n' "$tb587seg" | sed -n 's/.*\[js\] \(TABLE587: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-table-api: ${tb587r:-no result} (TABLE587: 20/20 passed)"
 [ -n "$tb587seg" ] && printf '%s\n' "$tb587seg" | grep -o '\[js\] TABLE587 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$tb587r" = "TABLE587: 20/20 passed" ] || fail "the table DOM"
 # Unit 589: getComputedStyle(el).zIndex is the integer, not libcss's
 # css_fixed (z-index:5 read 5120). Chromium 8/8, 588 3/8.
-zx589seg=$(awk '/ page [0-9]+\/[0-9]+ JS-zindex-computed: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+zx589seg=$(pgseg JS-zindex-computed)
 zx589r=$(printf '%s\n' "$zx589seg" | sed -n 's/.*\[js\] \(ZIDX589: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-zindex-computed: ${zx589r:-no result} (ZIDX589: 8/8 passed)"
 [ -n "$zx589seg" ] && printf '%s\n' "$zx589seg" | grep -o '\[js\] ZIDX589 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2561,7 +2671,7 @@ echo "  JS-zindex-computed: ${zx589r:-no result} (ZIDX589: 8/8 passed)"
 # Unit 590: getComputedStyle before the page's selection context exists
 # (a deferred script) answers from the loaded sheets, not initial values.
 # Chromium 8/8, 589 1/8.
-ea590seg=$(awk '/ page [0-9]+\/[0-9]+ JS-computed-style-early: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ea590seg=$(pgseg JS-computed-style-early)
 ea590r=$(printf '%s\n' "$ea590seg" | sed -n 's/.*\[js\] \(EARLY590: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-computed-style-early: ${ea590r:-no result} (EARLY590: 8/8 passed)"
 [ -n "$ea590seg" ] && printf '%s\n' "$ea590seg" | grep -o '\[js\] EARLY590 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2569,7 +2679,7 @@ echo "  JS-computed-style-early: ${ea590r:-no result} (EARLY590: 8/8 passed)"
 # Unit 591: document.compatMode is the document's mode -- BackCompat on
 # this doctype-less page, CSS1Compat in its <!doctype html> iframe.
 # Chromium 4/4, 590 3/4.
-cm591seg=$(awk '/ page [0-9]+\/[0-9]+ JS-compat-mode: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cm591seg=$(pgseg JS-compat-mode)
 cm591r=$(printf '%s\n' "$cm591seg" | sed -n 's/.*\[js\] \(COMPAT591: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-compat-mode: ${cm591r:-no result} (COMPAT591: 4/4 passed)"
 [ -n "$cm591seg" ] && printf '%s\n' "$cm591seg" | grep -o '\[js\] COMPAT591 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2577,21 +2687,21 @@ echo "  JS-compat-mode: ${cm591r:-no result} (COMPAT591: 4/4 passed)"
 # Unit 592: the dir attribute sets direction (UA sheet), computed
 # direction answers from the cascade, textAlign's initial is "start".
 # Chromium 10/10, 591 4/10.
-dr592seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-dir-attribute: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+dr592seg=$(pgseg CSS-dir-attribute)
 dr592r=$(printf '%s\n' "$dr592seg" | sed -n 's/.*\[js\] \(DIR592: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-dir-attribute: ${dr592r:-no result} (DIR592: 10/10 passed)"
 [ -n "$dr592seg" ] && printf '%s\n' "$dr592seg" | grep -o '\[js\] DIR592 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$dr592r" = "DIR592: 10/10 passed" ] || fail "the dir attribute and computed direction"
 # Unit 593: the attribute selector's `i` flag parses (the rule was
 # dropped); `s` stays invalid, as in Chromium. Chromium 7/7, 592 2/7.
-cf593seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-attr-case-flag: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cf593seg=$(pgseg CSS-attr-case-flag)
 cf593r=$(printf '%s\n' "$cf593seg" | sed -n 's/.*\[js\] \(FLAG593: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-attr-case-flag: ${cf593r:-no result} (FLAG593: 7/7 passed)"
 [ -n "$cf593seg" ] && printf '%s\n' "$cf593seg" | grep -o '\[js\] FLAG593 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$cf593r" = "FLAG593: 7/7 passed" ] || fail "the attribute selector's i flag"
 # Unit 594: ::before / ::after of flex and grid containers are generated
 # (blockified items). Chromium 8/8, 593 2/8.
-fp594seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-pseudo: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fp594seg=$(pgseg CSS-flex-pseudo)
 fp594r=$(printf '%s\n' "$fp594seg" | sed -n 's/.*\[js\] \(FLEXPS594: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-flex-pseudo: ${fp594r:-no result} (FLEXPS594: 8/8 passed)"
 [ -n "$fp594seg" ] && printf '%s\n' "$fp594seg" | grep -o '\[js\] FLEXPS594 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2599,7 +2709,7 @@ echo "  CSS-flex-pseudo: ${fp594r:-no result} (FLEXPS594: 8/8 passed)"
 # Unit 595: justify-content start / end / left / right / normal /
 # stretch parse; a grid stretches auto tracks only for normal / stretch.
 # Chromium 11/11, 594 5/11.
-jc595seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-justify-content-keywords: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+jc595seg=$(pgseg CSS-justify-content-keywords)
 jc595r=$(printf '%s\n' "$jc595seg" | sed -n 's/.*\[js\] \(JC595: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-justify-content-keywords: ${jc595r:-no result} (JC595: 11/11 passed)"
 [ -n "$jc595seg" ] && printf '%s\n' "$jc595seg" | grep -o '\[js\] JC595 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2615,7 +2725,7 @@ echo "  CSS-justify-content-keywords: ${jc595r:-no result} (JC595: 11/11 passed)
 # Chromium 12/12; 597 with a STALE prefix (598 libcss not compiled in)
 # scored 5/16 on the original 16-check page; v2 with the fresh prefix
 # scored 10/12 (normal/stretch expectations corrected 10 -> 40).
-ak598seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-align-keywords: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ak598seg=$(pgseg CSS-align-keywords)
 ak598r=$(printf '%s\n' "$ak598seg" | sed -n 's/.*\[js\] \(AK598: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-align-keywords: ${ak598r:-no result} (AK598: 12/12 passed)"
 [ -n "$ak598seg" ] && printf '%s\n' "$ak598seg" | grep -o '\[js\] AK598 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2623,7 +2733,7 @@ echo "  CSS-align-keywords: ${ak598r:-no result} (AK598: 12/12 passed)"
 # Unit 599: grid items stretch to their cell (align stretch / normal),
 # and the grid in-cell start / end / center AK598 left out.
 # Chromium 12/12, 598 7/12.
-gs599seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-stretch: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gs599seg=$(pgseg CSS-grid-stretch)
 gs599r=$(printf '%s\n' "$gs599seg" | sed -n 's/.*\[js\] \(GST599: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-stretch: ${gs599r:-no result} (GST599: 12/12 passed)"
 [ -n "$gs599seg" ] && printf '%s\n' "$gs599seg" | grep -o '\[js\] GST599 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2631,7 +2741,7 @@ echo "  CSS-grid-stretch: ${gs599r:-no result} (GST599: 12/12 passed)"
 # Unit 600: safe / unsafe before a position keyword in align-content /
 # align-items / align-self / justify-content; invalid elsewhere.
 # Chromium 12/12, 599 4/12.
-ov600seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-align-overflow-position: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+ov600seg=$(pgseg CSS-align-overflow-position)
 ov600r=$(printf '%s\n' "$ov600seg" | sed -n 's/.*\[js\] \(OVP600: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-align-overflow-position: ${ov600r:-no result} (OVP600: 12/12 passed)"
 [ -n "$ov600seg" ] && printf '%s\n' "$ov600seg" | grep -o '\[js\] OVP600 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2639,7 +2749,7 @@ echo "  CSS-align-overflow-position: ${ov600r:-no result} (OVP600: 12/12 passed)
 # Unit 601: grid-template-rows from a sheet without grid-template-columns
 # is converted (the rows rewrite ran only after a columns change).
 # Chromium 8/8, 600 1/8.
-rs601seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-rows-sheet: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+rs601seg=$(pgseg CSS-grid-rows-sheet)
 rs601r=$(printf '%s\n' "$rs601seg" | sed -n 's/.*\[js\] \(GRS601: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-rows-sheet: ${rs601r:-no result} (GRS601: 8/8 passed)"
 [ -n "$rs601seg" ] && printf '%s\n' "$rs601seg" | grep -o '\[js\] GRS601 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2647,7 +2757,7 @@ echo "  CSS-grid-rows-sheet: ${rs601r:-no result} (GRS601: 8/8 passed)"
 # Unit 602: fr row tracks (definite height: share the free height;
 # auto height: largest content per fr), auto row tracks not 1fr.
 # Chromium 8/8, 601 2/8.
-fr602seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-fr-rows: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fr602seg=$(pgseg CSS-grid-fr-rows)
 fr602r=$(printf '%s\n' "$fr602seg" | sed -n 's/.*\[js\] \(FRR602: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-fr-rows: ${fr602r:-no result} (FRR602: 8/8 passed)"
 [ -n "$fr602seg" ] && printf '%s\n' "$fr602seg" | grep -o '\[js\] FRR602 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2655,28 +2765,28 @@ echo "  CSS-grid-fr-rows: ${fr602r:-no result} (FRR602: 8/8 passed)"
 # Unit 603: keyword row tracks stay content-sized after 602 (mdn drew
 # blank), an `auto`-first row list parses, fr rows fill min-height.
 # Chromium 8/8, 602 3/8.
-rk603seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-rows-keywords: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+rk603seg=$(pgseg CSS-grid-rows-keywords)
 rk603r=$(printf '%s\n' "$rk603seg" | sed -n 's/.*\[js\] \(RKW603: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-rows-keywords: ${rk603r:-no result} (RKW603: 8/8 passed)"
 [ -n "$rk603seg" ] && printf '%s\n' "$rk603seg" | grep -o '\[js\] RKW603 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$rk603r" = "RKW603: 8/8 passed" ] || fail "keyword row tracks and the min-height fill"
 # Unit 604: minmax() row tracks keep floor and max (auto or fr), also
 # inside repeat(). Chromium 10/10, 603 1/10.
-mm604seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-minmax-rows: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mm604seg=$(pgseg CSS-grid-minmax-rows)
 mm604r=$(printf '%s\n' "$mm604seg" | sed -n 's/.*\[js\] \(MMR604: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-minmax-rows: ${mm604r:-no result} (MMR604: 10/10 passed)"
 [ -n "$mm604seg" ] && printf '%s\n' "$mm604seg" | grep -o '\[js\] MMR604 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$mm604r" = "MMR604: 10/10 passed" ] || fail "minmax() row tracks"
 # Unit 605: an SVG image's intrinsic size -- the missing side from the
 # viewBox ratio, em sizes. Chromium 10/10, 604 5/10.
-sv605seg=$(awk '/ page [0-9]+\/[0-9]+ IMG-svg-intrinsic-size: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sv605seg=$(pgseg IMG-svg-intrinsic-size)
 sv605r=$(printf '%s\n' "$sv605seg" | sed -n 's/.*\[js\] \(SVS605: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  IMG-svg-intrinsic-size: ${sv605r:-no result} (SVS605: 10/10 passed)"
 [ -n "$sv605seg" ] && printf '%s\n' "$sv605seg" | grep -o '\[js\] SVS605 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$sv605r" = "SVS605: 10/10 passed" ] || fail "SVG image intrinsic size"
 # Unit 606: canvas drawImage / createPattern of an SVG <img> draws it
 # (rasterised from its diagram). Chromium 11/11, 605 3/11.
-cs606seg=$(awk '/ page [0-9]+\/[0-9]+ JS-canvas-draw-svg: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+cs606seg=$(pgseg JS-canvas-draw-svg)
 cs606r=$(printf '%s\n' "$cs606seg" | sed -n 's/.*\[js\] \(CSVG606: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-canvas-draw-svg: ${cs606r:-no result} (CSVG606: 11/11 passed)"
 [ -n "$cs606seg" ] && printf '%s\n' "$cs606seg" | grep -o '\[js\] CSVG606 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2701,7 +2811,7 @@ echo "  CSS-box-shadow-blur: falloff, offset, rounding ${bs611ok} (yes) [${bs611
 # Unit 612: an auto-height flex container's min-height in alignment
 # (row: the line's cross size; column: the main size flex-grow and
 # justify-content share). Chromium 10/10, 611 3/10.
-fm612seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-min-height: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fm612seg=$(pgseg CSS-flex-min-height)
 fm612r=$(printf '%s\n' "$fm612seg" | sed -n 's/.*\[js\] \(FMH612: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-flex-min-height: ${fm612r:-no result} (FMH612: 10/10 passed)"
 [ -n "$fm612seg" ] && printf '%s\n' "$fm612seg" | grep -o '\[js\] FMH612 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2711,7 +2821,7 @@ echo "  CSS-flex-min-height: ${fm612r:-no result} (FMH612: 10/10 passed)"
 # refuses a corrupt image. Rows 2, 5 and 7 pass only with the cap (before,
 # the oversized payloads loaded / resolved in full); 1, 3, 4, 6 and 8 are
 # guards against an over-eager cap.
-dc607seg=$(awk '/ page [0-9]+\/[0-9]+ JS-data-url-cap: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+dc607seg=$(pgseg JS-data-url-cap)
 dc607r=$(printf '%s\n' "$dc607seg" | sed -n 's/.*\[js\] \(DCAP607: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-data-url-cap: ${dc607r:-no result} (DCAP607: 8/8 passed)"
 [ -n "$dc607seg" ] && printf '%s\n' "$dc607seg" | grep -o '\[js\] DCAP607 [0-9]* FAIL.*' | sed 's/^/  /'
@@ -2721,7 +2831,7 @@ echo "  JS-data-url-cap: ${dc607r:-no result} (DCAP607: 8/8 passed)"
 # rows with a fixed maximum (max(L, M) px, items do not resize them),
 # plus in-cell align-items / align-self. Expected values are Chromium's;
 # 613 passes 3/12.
-grz614seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-row-sizing: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+grz614seg=$(pgseg CSS-grid-row-sizing)
 grz614r=$(printf '%s\n' "$grz614seg" | sed -n 's/.*\[js\] \(GRZ614: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-row-sizing: ${grz614r:-no result} (GRZ614: 12/12 passed)"
 [ -n "$grz614seg" ] && printf '%s\n' "$grz614seg" | grep -o '\[js\] GRZ614 FAIL.*' | sed 's/^/  /'
@@ -2729,7 +2839,7 @@ echo "  CSS-grid-row-sizing: ${grz614r:-no result} (GRZ614: 12/12 passed)"
 # Unit 615: grid-auto-rows (implicit rows: px, minmax(N, auto), a cycle,
 # fr, %), a nested grid not on its ancestor's rows, and minified
 # grid-template-rows / grid-auto-rows. Chromium's values; 614 passes 2/12.
-gar615seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-auto-rows: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gar615seg=$(pgseg CSS-grid-auto-rows)
 gar615r=$(printf '%s\n' "$gar615seg" | sed -n 's/.*\[js\] \(GAR615: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-auto-rows: ${gar615r:-no result} (GAR615: 12/12 passed)"
 [ -n "$gar615seg" ] && printf '%s\n' "$gar615seg" | grep -o '\[js\] GAR615 FAIL.*' | sed 's/^/  /'
@@ -2737,7 +2847,7 @@ echo "  CSS-grid-auto-rows: ${gar615r:-no result} (GAR615: 12/12 passed)"
 # Unit 616: a stretched grid item that is a grid is laid out again at its
 # stretched height (auto / fr / % rows, align-content, three levels, in a
 # row flex, set height and % width guards). Chromium's values; 615 4/12.
-gsn616seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-stretch-nested: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gsn616seg=$(pgseg CSS-grid-stretch-nested)
 gsn616r=$(printf '%s\n' "$gsn616seg" | sed -n 's/.*\[js\] \(GSN616: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-stretch-nested: ${gsn616r:-no result} (GSN616: 12/12 passed)"
 [ -n "$gsn616seg" ] && printf '%s\n' "$gsn616seg" | grep -o '\[js\] GSN616 FAIL.*' | sed 's/^/  /'
@@ -2745,7 +2855,7 @@ echo "  CSS-grid-stretch-nested: ${gsn616r:-no result} (GSN616: 12/12 passed)"
 # Unit 617: auto margins on grid items take the cell's free space before
 # justify-self / align-self (both axes, spans, fit-content width, guards).
 # Chromium's values; 616 passes 1/12.
-gam617seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-auto-margins: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gam617seg=$(pgseg CSS-grid-auto-margins)
 gam617r=$(printf '%s\n' "$gam617seg" | sed -n 's/.*\[js\] \(GAM617: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-auto-margins: ${gam617r:-no result} (GAM617: 12/12 passed)"
 [ -n "$gam617seg" ] && printf '%s\n' "$gam617seg" | grep -o '\[js\] GAM617 FAIL.*' | sed 's/^/  /'
@@ -2754,7 +2864,7 @@ echo "  CSS-grid-auto-margins: ${gam617r:-no result} (GAM617: 12/12 passed)"
 # width in main-axis placement (images, a block item, rte's all: unset
 # button, box-sizing, %, a long word; auto width / min-width / wide
 # guards). Chromium's values; 617 passes 3/12.
-fsm618seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-specified-min: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fsm618seg=$(pgseg CSS-flex-specified-min)
 fsm618r=$(printf '%s\n' "$fsm618seg" | sed -n 's/.*\[js\] \(FSM618: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-flex-specified-min: ${fsm618r:-no result} (FSM618: 12/12 passed)"
 [ -n "$fsm618seg" ] && printf '%s\n' "$fsm618seg" | grep -o '\[js\] FSM618 FAIL.*' | sed 's/^/  /'
@@ -2775,7 +2885,7 @@ echo "  CSS-transform-scale-zero: [${tsz619v}] ([w w w R w R R w R w ])"
 # / inset / border inline & block sides, shorthands, rtl, inline / block
 # sizes) and the offsets, min / max sizes and border widths under them.
 # Chromium's values; 619 passes 0/12.
-lgp620seg=$(awk '/ page [0-9]+\/[0-9]+ JS-computed-logical-props: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+lgp620seg=$(pgseg JS-computed-logical-props)
 lgp620r=$(printf '%s\n' "$lgp620seg" | sed -n 's/.*\[js\] \(LGP620: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  JS-computed-logical-props: ${lgp620r:-no result} (LGP620: 12/12 passed)"
 [ -n "$lgp620seg" ] && printf '%s\n' "$lgp620seg" | grep -o '\[js\] LGP620 FAIL.*' | sed 's/^/  /'
@@ -2783,14 +2893,14 @@ echo "  JS-computed-logical-props: ${lgp620r:-no result} (LGP620: 12/12 passed)"
 # Unit 621: a row flex's intrinsic widths include its column gaps, and a
 # block-level abspos child takes no share of justify-content or a gap.
 # Chromium's values; 620 passes 4/12.
-fgi621seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-gap-intrinsic: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fgi621seg=$(pgseg CSS-flex-gap-intrinsic)
 fgi621r=$(printf '%s\n' "$fgi621seg" | sed -n 's/.*\[js\] \(FGI621: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-flex-gap-intrinsic: ${fgi621r:-no result} (FGI621: 12/12 passed)"
 [ -n "$fgi621seg" ] && printf '%s\n' "$fgi621seg" | grep -o '\[js\] FGI621 FAIL.*' | sed 's/^/  /'
 [ "$fgi621r" = "FGI621: 12/12 passed" ] || fail "flex gaps in intrinsic width / abspos justify-content"
 # Unit 622: the flex shorthand's omitted flex-grow is 1 (`flex: 300px` is
 # 1 1 300px; `none` stays 0 0 auto). Chromium's values; 621 passes 6/12.
-fsb622seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-shorthand-basis: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fsb622seg=$(pgseg CSS-flex-shorthand-basis)
 fsb622r=$(printf '%s\n' "$fsb622seg" | sed -n 's/.*\[js\] \(FSB622: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-flex-shorthand-basis: ${fsb622r:-no result} (FSB622: 12/12 passed)"
 [ -n "$fsb622seg" ] && printf '%s\n' "$fsb622seg" | grep -o '\[js\] FSB622 FAIL.*' | sed 's/^/  /'
@@ -2798,7 +2908,7 @@ echo "  CSS-flex-shorthand-basis: ${fsb622r:-no result} (FSB622: 12/12 passed)"
 # Unit 623: min-content / max-content grid columns (content-sized, no
 # stretch), fr refit with placed items, an inline <svg>'s min-content.
 # Chromium's values; 622 passes 4/12.
-gct623seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-content-tracks: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gct623seg=$(pgseg CSS-grid-content-tracks)
 gct623r=$(printf '%s\n' "$gct623seg" | sed -n 's/.*\[js\] \(GCT623: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-content-tracks: ${gct623r:-no result} (GCT623: 12/12 passed)"
 [ -n "$gct623seg" ] && printf '%s\n' "$gct623seg" | grep -o '\[js\] GCT623 FAIL.*' | sed 's/^/  /'
@@ -2806,7 +2916,7 @@ echo "  CSS-grid-content-tracks: ${gct623r:-no result} (GCT623: 12/12 passed)"
 # Unit 624: implicit grid columns (areas with no column list, grid-column
 # past the template) and the auto-placement cursor after a column-placed
 # item. Chromium's values; 623 passes 4/12.
-gic624seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-implicit-columns: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gic624seg=$(pgseg CSS-grid-implicit-columns)
 gic624r=$(printf '%s\n' "$gic624seg" | sed -n 's/.*\[js\] \(GIC624: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-implicit-columns: ${gic624r:-no result} (GIC624: 12/12 passed)"
 [ -n "$gic624seg" ] && printf '%s\n' "$gic624seg" | grep -o '\[js\] GIC624 FAIL.*' | sed 's/^/  /'
@@ -2814,7 +2924,7 @@ echo "  CSS-grid-implicit-columns: ${gic624r:-no result} (GIC624: 12/12 passed)"
 # Unit 625: with scripting enabled a <noscript> gets no box (no border /
 # background painted, no room taken), and stays in the DOM as raw text.
 # Chromium's values; 624 passes 5/12.
-nsb625seg=$(awk '/ page [0-9]+\/[0-9]+ HTML-noscript-no-box: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+nsb625seg=$(pgseg HTML-noscript-no-box)
 nsb625r=$(printf '%s\n' "$nsb625seg" | sed -n 's/.*\[js\] \(NSB625: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  HTML-noscript-no-box: ${nsb625r:-no result} (NSB625: 12/12 passed)"
 [ -n "$nsb625seg" ] && printf '%s\n' "$nsb625seg" | grep -o '\[js\] NSB625 FAIL.*' | sed 's/^/  /'
@@ -2823,14 +2933,14 @@ echo "  HTML-noscript-no-box: ${nsb625r:-no result} (NSB625: 12/12 passed)"
 # size with CSS auto / auto; a block-level svg is sized as replaced.
 # Chromium's values (the logo pattern exact since unit 650; 626 checked it
 # within 2px); 625 passes 3/12.
-sia626seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-intrinsic-attrs: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sia626seg=$(pgseg CSS-svg-intrinsic-attrs)
 sia626r=$(printf '%s\n' "$sia626seg" | sed -n 's/.*\[js\] \(SIA626: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-svg-intrinsic-attrs: ${sia626r:-no result} (SIA626: 12/12 passed)"
 [ -n "$sia626seg" ] && printf '%s\n' "$sia626seg" | grep -o '\[js\] SIA626 FAIL.*' | sed 's/^/  /'
 [ "$sia626r" = "SIA626: 12/12 passed" ] || fail "svg intrinsic size from attributes"
 # Unit 650: an svg's percentage height through its ratio, in the
 # min / max-content pass too (Chromium's values)
-sph650seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-svg-pct-height: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+sph650seg=$(pgseg CSS-svg-pct-height)
 sph650r=$(printf '%s\n' "$sph650seg" | sed -n 's/.*\[js\] \(SPH650: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-svg-pct-height: ${sph650r:-no result} (SPH650: 10/10 passed)"
 [ -n "$sph650seg" ] && printf '%s\n' "$sph650seg" | grep -o '\[js\] SPH650 FAIL.*' | sed 's/^/  /'
@@ -2849,7 +2959,7 @@ echo "  CSS-mask-image-tint: [${mit627v}]"
 # Unit 628: a <button>'s ::before / ::after are generated (not an
 # <input>'s), and an inline-block's text pseudo-element goes inside it.
 # Widths compared within the engine; Chromium 12/12, 627 6/12.
-btp628seg=$(awk '/ page [0-9]+\/[0-9]+ HTML-button-pseudo: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+btp628seg=$(pgseg HTML-button-pseudo)
 btp628r=$(printf '%s\n' "$btp628seg" | sed -n 's/.*\[js\] \(BTP628: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  HTML-button-pseudo: ${btp628r:-no result} (BTP628: 12/12 passed)"
 [ -n "$btp628seg" ] && printf '%s\n' "$btp628seg" | grep -o '\[js\] BTP628 FAIL.*' | sed 's/^/  /'
@@ -2860,7 +2970,7 @@ echo "  HTML-button-pseudo: ${btp628r:-no result} (BTP628: 12/12 passed)"
 # Unit 630: + an empty block's min-height (px, %, over a height) and no
 # margin collapse through it; a min-height parent still collapses its
 # top margin with its first child's. 17 checks; 629 13/17.
-mmh629seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-minmax-height-pct: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mmh629seg=$(pgseg CSS-minmax-height-pct)
 mmh629r=$(printf '%s\n' "$mmh629seg" | sed -n 's/.*\[js\] \(MMH629: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-minmax-height-pct: ${mmh629r:-no result} (MMH629: 17/17 passed)"
 [ -n "$mmh629seg" ] && printf '%s\n' "$mmh629seg" | grep -o '\[js\] MMH629 FAIL.*' | sed 's/^/  /'
@@ -2944,7 +3054,7 @@ echo "  CSS-object-position-overflow: [${op637v}] ([R w R w R w w w R w B w R w 
 # Unit 638: an inline abspos child of a flex is not a flex item (it was
 # wrapped in an implied item and shared justify-content / gap).
 # Chromium's values; 637 5/12.
-fai638seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-flex-abspos-inline: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fai638seg=$(pgseg CSS-flex-abspos-inline)
 fai638r=$(printf '%s\n' "$fai638seg" | sed -n 's/.*\[js\] \(FAI638: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-flex-abspos-inline: ${fai638r:-no result} (FAI638: 12/12 passed)"
 [ -n "$fai638seg" ] && printf '%s\n' "$fai638seg" | grep -o '\[js\] FAI638 FAIL.*' | sed 's/^/  /'
@@ -2952,7 +3062,7 @@ echo "  CSS-flex-abspos-inline: ${fai638r:-no result} (FAI638: 12/12 passed)"
 # Unit 639: an abspos child of a grid takes no cell; its static position
 # is the padding edge (grid is the containing block) or the content edge
 # (an ancestor is). Chromium's values; 638 2/12.
-gac639seg=$(awk '/ page [0-9]+\/[0-9]+ CSS-grid-abspos-child: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gac639seg=$(pgseg CSS-grid-abspos-child)
 gac639r=$(printf '%s\n' "$gac639seg" | sed -n 's/.*\[js\] \(GAC639: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-grid-abspos-child: ${gac639r:-no result} (GAC639: 12/12 passed)"
 [ -n "$gac639seg" ] && printf '%s\n' "$gac639seg" | grep -o '\[js\] GAC639 FAIL.*' | sed 's/^/  /'
@@ -2961,7 +3071,7 @@ echo "  CSS-grid-abspos-child: ${gac639r:-no result} (GAC639: 12/12 passed)"
 # a ratio and no natural size: width:auto takes the containing block's
 # width (block and inline), height from the ratio; naturalWidth is 300 x
 # 150 fitted to the ratio. The page logs its result (564: 1/11).
-vbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-svg-vb: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+vbseg=$(pgseg JS-svg-vb)
 vbr=$(printf '%s\n' "$vbseg" | sed -n 's/.*\[js\] \(SVGVB: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-svg-vb: ${vbr:-no result} (SVGVB: 11/11 passed)"
 [ "$vbr" = "SVGVB: 11/11 passed" ] || fail "viewBox-only SVG images fill their container"
@@ -2972,14 +3082,14 @@ echo "  JS-svg-vb: ${vbr:-no result} (SVGVB: 11/11 passed)"
 # names) are left to jsQuery (565: a 37-character custom tag found
 # nothing). Every answer is checked in order against the polyfill's
 # matcher over every element. The page logs its result (565: 8/9).
-seseg=$(awk '/ page [0-9]+\/[0-9]+ JS-selector-engine: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+seseg=$(pgseg JS-selector-engine)
 ser=$(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] \(SELENG: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-selector-engine: ${ser:-no result} (SELENG: 9/9 passed); $(printf '%s\n' "$seseg" | sed -n 's/.*\[js\] SELENG ratio \(.*\)/\1/p' | head -1)"
 [ "$ser" = "SELENG: 9/9 passed" ] || fail "selector engine answers in order, exact"
 # Unit 569: module scripts fetched on a new TLS connection verify against
 # the real CA store (fetch_get_blocking's handles had no SSL context
 # function: since patch 477 they carried a placeholder CA only).
-mtseg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-module-tls: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mtseg=$(pgseg NET-js-module-tls)
 mtr=$(printf '%s\n' "$mtseg" | sed -n 's/.*\[js\] \(MODTLS: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 mtc=$(printf '%s\n' "$mtseg" | grep -c "SSL peer certificate or SSH remote key was not OK" || true)
 echo "  NET-js-module-tls: ${mtr:-no result} (MODTLS: 1/1 passed); certificate failures ${mtc} (0)"
@@ -3002,7 +3112,7 @@ echo "  JS-selector-engine (568 memo): repeat/fresh ${serr:-?} (under 0.5)"
 # or a child's style keeps the rebuild. Six steps render row for row as
 # at parse time.
 sir=$(fl_rows JS-style-inplace CSS-style-inplace-ref)
-siseg=$(awk '/ page [0-9]+\/[0-9]+ JS-style-inplace: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+siseg=$(pgseg JS-style-inplace)
 sip=$(printf '%s\n' "$siseg" | grep -c "LIFE rebuild local: style attribute change, the box restyled in place" || true)
 sid=$(printf '%s\n' "$siseg" | grep -c "LIFE rebuild local: style in place: declined (an inherited property changes)\|LIFE rebuild local: style in place: declined (its custom properties change)\|LIFE rebuild local: style in place: declined (a child's style changes)" || true)
 echo "  JS-style-inplace: rows differing from the parse-time build $sir (0); restyled in place ${sip} (2 or more); inherited / custom property / child declines ${sid} (3 or more)"
@@ -3022,7 +3132,7 @@ echo "  JS-regex-prefilter: rows differing from the written-in verdict $rpr (0)"
 # time over 4000 string keys' -- one chain before (~26 on the host),
 # ~1 mixed. The ratio must be under 4.
 mhr=$(fl_rows JS-map-hash CSS-map-hash-ref)
-mhseg=$(awk '/ page [0-9]+\/[0-9]+ JS-map-hash: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+mhseg=$(pgseg JS-map-hash)
 mhq=$(printf '%s\n' "$mhseg" | sed -n 's/.*MAPHASH ratio \([0-9.]*\).*/\1/p' | head -1)
 echo "  JS-map-hash: rows differing from the written-in verdict $mhr (0); int-key / string-key time ${mhq:-none} (under 4)"
 [ "$mhr" = 0 ] && [ -n "$mhq" ] && awk -v q="$mhq" 'BEGIN { exit !(q < 4) }' || fail "Map / Set key hashing"
@@ -3034,10 +3144,10 @@ echo "  JS-map-hash: rows differing from the written-in verdict $mhr (0); int-ke
 # Also an inline-block restyled in place, a box-less element that stays
 # box-less (nothing), one that gets a box (rebuilt).
 idr=$(fl_rows JS-is-depth CSS-is-depth-ref)
-idseg=$(awk '/ page [0-9]+\/[0-9]+ JS-is-depth: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+idseg=$(pgseg JS-is-depth)
 idp=$(printf '%s\n' "$idseg" | grep -c "LIFE rebuild local: style attribute change, the box restyled in place" || true)
 wsr=$(fl_rows JS-where-subject CSS-where-subject-ref)
-wsseg=$(awk '/ page [0-9]+\/[0-9]+ JS-where-subject: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+wsseg=$(pgseg JS-where-subject)
 wsp=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style attribute change, the box restyled in place" || true)
 wsn=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style attribute change on an element without a box that stays without one" || true)
 wsd=$(printf '%s\n' "$wsseg" | grep -c "LIFE rebuild local: style in place: declined (an element without a box would get one)" || true)
@@ -3049,7 +3159,7 @@ echo "  JS-is-depth: rows $idr (0); restyled in place $idp (0). JS-where-subject
 # once): rows 0 against the same steps at parse time, the heights read
 # written in; at least two batches fold layouts.
 blr=$(fl_rows JS-batch-layout CSS-batch-layout-ref)
-blseg=$(awk '/ page [0-9]+\/[0-9]+ JS-batch-layout: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+blseg=$(pgseg JS-batch-layout)
 blf=$(printf '%s\n' "$blseg" | grep -c "LIFE rebuild local: one layout for the batch" || true)
 echo "  JS-batch-layout: rows differing from the parse-time build $blr (0); batches laid out once with layouts folded ${blf} (2 or more)"
 [ "$blr" = 0 ] && [ "${blf:-0}" -ge 2 ] || fail "one layout per batch"
@@ -3058,7 +3168,7 @@ echo "  JS-batch-layout: rows differing from the parse-time build $blr (0); batc
 # compounds): appends and inserts outside the context have no hits, the
 # real flips are still restyled; rows 0 against parse time.
 sor=$(fl_rows JS-struct-outer CSS-struct-outer-ref)
-soseg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-outer: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+soseg=$(pgseg JS-struct-outer)
 sox=$(printf '%s\n' "$soseg" | sed -n "s/.*LIFE rebuild local: a structural rule's context is not this parent (x\\([0-9]*\\)).*/\\1/p" | awk '{s+=$1} END {print s+0}')	# unit 645: summed
 soh=$(printf '%s\n' "$soseg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
 echo "  JS-struct-outer: rows differing from the parse-time build $sor (0); contexts ruled out ${sox} (2 or more); real flips found ${soh} (3 or more)"
@@ -3066,7 +3176,7 @@ echo "  JS-struct-outer: rows differing from the parse-time build $sor (0); cont
 # Patch 520: an element an id change gives a box is placed in its parent
 # (flex and block) as an insertion, not its parent restyled whole; rows 0.
 gbr=$(fl_rows JS-gains-box CSS-gains-box-ref)
-gbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-gains-box: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+gbseg=$(pgseg JS-gains-box)
 gbp=$(printf '%s\n' "$gbseg" | grep -c "an element gets a box, placed in its parent" || true)
 echo "  JS-gains-box: rows differing from the parse-time build $gbr (0); new boxes placed in their parents ${gbp} (2 or more)"
 [ "$gbr" = 0 ] && [ "${gbp:-0}" -ge 2 ] || fail "an element that gains a box placed in its parent"
@@ -3081,7 +3191,7 @@ echo "  JS-text-join: rows differing from the answers written in $tjr (0)"
 # cleared; 300 setImmediate; 50 rAF) all run, in order, none cleared; the
 # arena grows instead of evicting (no "arena FULL" in the page's segment).
 tbr=$(fl_rows JS-timer-burst CSS-timer-burst-ref)
-tbseg=$(awk '/ page [0-9]+\/[0-9]+ JS-timer-burst: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+tbseg=$(pgseg JS-timer-burst)
 tbe=$(printf '%s\n' "$tbseg" | grep -c "arena FULL" || true)
 echo "  JS-timer-burst: rows differing from the answers written in $tbr (0); timers evicted ${tbe} (0)"
 [ "$tbr" = 0 ] && [ "${tbe:-1}" -eq 0 ] || fail "a burst of timers past 256 all run"
@@ -3102,7 +3212,7 @@ echo "  JS-doc-tree: rows differing from Chromium's answers $dtr (0)"
 # Patch 526: a flex box rebuilt whole in a display: table element is placed
 # in its old anonymous cell (3), no full reconvert; rows 0.
 fitr=$(fl_rows JS-flex-in-table CSS-flex-in-table-ref)
-fitseg=$(awk '/ page [0-9]+\/[0-9]+ JS-flex-in-table: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+fitseg=$(pgseg JS-flex-in-table)
 fitp=$(printf '%s\n' "$fitseg" | grep -c "placed in its old anonymous cell" || true)
 fitf=$(printf '%s\n' "$fitseg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 echo "  JS-flex-in-table: rows differing from the parse-time build $fitr (0); placed in the old cell ${fitp} (2 or more); full reconverts ${fitf} (0)"
@@ -3111,7 +3221,7 @@ echo "  JS-flex-in-table: rows differing from the parse-time build $fitr (0); pl
 # script's class on <html>); rows 0. (Fragment links unvisited: file: pages
 # never enter the history, so only http pages show it -- wikipedia.)
 vfr=$(fl_rows JS-visited-frag CSS-visited-frag-ref)
-vfseg=$(awk '/ page [0-9]+\/[0-9]+ JS-visited-frag: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+vfseg=$(pgseg JS-visited-frag)
 vfb=$(printf '%s\n' "$vfseg" | grep -c "a change before the first box build, nothing to rebuild" || true)
 echo "  JS-visited-frag: rows differing from the parse-time build $vfr (0); marks before the first build dropped ${vfb} (1 or more)"
 [ "$vfr" = 0 ] && [ "${vfb:-0}" -ge 1 ] || fail "a mark before the first box build is dropped"
@@ -3119,7 +3229,7 @@ echo "  JS-visited-frag: rows differing from the parse-time build $vfr (0); mark
 # (jQuery's selector support test) is nothing to rebuild -- no
 # whole-document walk; rows 0.
 idr=$(fl_rows JS-id-detached CSS-id-detached-ref)
-idseg=$(awk '/ page [0-9]+\/[0-9]+ JS-id-detached: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+idseg=$(pgseg JS-id-detached)
 ido=$(printf '%s\n' "$idseg" | grep -c "id change on an element outside the document, nothing to rebuild" || true)
 idw=$(printf '%s\n' "$idseg" | grep -c "id change on an element with no box, the document re-cascaded" || true)
 echo "  JS-id-detached: rows differing from the parse-time build $idr (0); outside the document ${ido} (1 or more); whole-document walks ${idw} (0)"
@@ -3157,7 +3267,7 @@ echo "  JS-gen-empty: rows differing from the parse-time build $ger (0), sibling
 # line holding a span that shows or increments the counter, and a flex
 # holding a counting item keep the full rebuild.
 k374r=$(fl_rows JS-counters-local CSS-counters-local-ref)
-k374l=$(awk '/ page [0-9]+\/[0-9]+ JS-counters-local: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+k374l=$(pgseg JS-counters-local |
 	grep -c "LIFE rebuild local: \(rebuilt and laid out\|flex or grid box restyled\|table restyled\|.*the block built again\)" || true)
 k374b=$(grep -c "LIFE rebuild local: declined (the restyled block takes part in counting)" "$R/netsurf.log" || true)
 k374n=$(grep -c "LIFE rebuild local: declined (the line takes part in counting)" "$R/netsurf.log" || true)
@@ -3190,7 +3300,7 @@ echo "  JS-bg-objects: rows differing from the parse-time build $k374bgr (0); fl
 # (before: declined). The page renders row for row as the same steps at
 # parse time -- every image still drawn -- with four changes local.
 k375r=$(fl_rows JS-objects-relink CSS-objects-relink-ref)
-k375l=$(awk '/ page [0-9]+\/[0-9]+ JS-objects-relink: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+k375l=$(pgseg JS-objects-relink |
 	grep -c "LIFE rebuild local: \(flex or grid box restyled\|block restyled\|table restyled\|style attribute change, the box restyled in place\)" || true)
 # (Patch 511: the first step's style change keeps the box and its objects
 # -- restyled in place, nothing to relink -- and counts as local.)
@@ -3204,7 +3314,7 @@ echo "  JS-objects-relink: rows differing from the parse-time build $k375r (0); 
 # full rebuild). The page renders row for row as the same steps at parse
 # time; a list and a block holding a float keep the full rebuild.
 k376r=$(fl_rows JS-block-subtree CSS-block-subtree-ref)
-k376l=$(awk '/ page [0-9]+\/[0-9]+ JS-block-subtree: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+k376l=$(pgseg JS-block-subtree |
 	grep -c "LIFE rebuild local: block subtree restyled\|LIFE rebuild local: style attribute change, the box restyled in place" || true)
 # (Patch 511: the style steps whose change reaches nothing below are
 # restyled in place -- local too; rows 0 says they lay out right.)
@@ -3221,12 +3331,12 @@ echo "  JS-block-subtree: rows differing from the parse-time build $k376r (0); $
 # at parse time; a block that would split a line, a removal that would
 # join two lines and a removed inline element keep the full rebuild.
 k377r=$(fl_rows JS-mixed-siblings CSS-mixed-siblings-ref)
-k377l=$(awk '/ page [0-9]+\/[0-9]+ JS-mixed-siblings: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+k377l=$(pgseg JS-mixed-siblings |
 	grep -c "LIFE rebuild local: blocks rebuilt ([0-9]* added, [0-9]* removed), full layout (\(flex, grid or table\|inline content\) among the blocks)" || true)
 k377s=$(grep -c "LIFE rebuild local: declined (new block would split a line)" "$R/netsurf.log" || true)
 # Patch 444: the removal that joins two lines is now built again whole
 # (k377j counts that, in this page's window; a join decline anywhere fails)
-k377j=$(awk '/ page [0-9]+\/[0-9]+ JS-mixed-siblings: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+k377j=$(pgseg JS-mixed-siblings |
 	grep -c "LIFE rebuild local: a removal joining two lines, built again whole" || true)
 k377jd=$(grep -c "LIFE rebuild local: declined (removal would join two lines)" "$R/netsurf.log" || true)
 k377e=$(grep -c "LIFE rebuild local: declined (inline content among the blocks lost an element)" "$R/netsurf.log" || true)
@@ -3249,9 +3359,9 @@ k378r=$(fl_rows JS-late-append CSS-late-append-ref)
 k378s=$(fl_rows JS-late-append-struct CSS-late-append-struct-ref)
 k378n=$(grep -c "LIFE rebuild local: child list changed only in elements with no box" "$R/netsurf.log" || true)
 k378a=$(grep -c "LIFE rebuild local: an iframe or image appended at the end, built alone" "$R/netsurf.log" || true)
-k378g=$(awk '/ page [0-9]+\/[0-9]+ JS-late-append-struct: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+k378g=$(pgseg JS-late-append-struct |
 	grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
-k378h=$(awk '/ page [0-9]+\/[0-9]+ JS-late-append-struct: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+k378h=$(pgseg JS-late-append-struct |
 	grep -c "LIFE rebuild local: structural change: the parent's subtree rebuilt\|LIFE rebuild local: structural change: [0-9]* matching siblings\{0,1\} restyled alone\|LIFE rebuild local: declined (structural selectors or counters in page CSS)" || true)
 echo "  JS-late-append: rows differing from the parse-time build $k378r (0), :first-child page $k378s (0); ${k378n} child-list changes needing no rebuild (2 or more); ${k378a} iframes/images appended alone (2 or more); :first-child guard ${k378g} (1 or more), answered ${k378h} (1 or more)"
 [ "$k378r" = 0 ] && [ "$k378s" = 0 ] && [ "${k378n:-0}" -ge 2 ] &&
@@ -3264,7 +3374,7 @@ echo "  JS-late-append: rows differing from the parse-time build $k378r (0), :fi
 # <li> into the striped list, a <p> among the paragraphs and the counting
 # headings decline. Renders row for row as the same steps at parse time.
 k379r=$(fl_rows JS-struct-scoped CSS-struct-scoped-ref)
-k379seg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-scoped: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k379seg=$(pgseg JS-struct-scoped)
 k379l=$(printf '%s\n' "$k379seg" | grep -c "LIFE rebuild local: blocks placed\|LIFE rebuild local: child list changed only" || true)
 k379s=$(printf '%s\n' "$k379seg" | grep -c "LIFE rebuild local: structural check: a structural rule matches a sibling" || true)
 k379c=$(printf '%s\n' "$k379seg" | grep -c "declined (a removed block takes part in counting)\|building a new block takes part in counting" || true)
@@ -3279,7 +3389,7 @@ echo "  JS-struct-scoped: rows differing from the parse-time build $k379r (0); $
 # changes local, three declined (two positional, a <script> removal
 # whole).
 k380r=$(fl_rows JS-struct-dir CSS-struct-dir-ref)
-k380seg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-dir: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k380seg=$(pgseg JS-struct-dir)
 k380l=$(printf '%s\n' "$k380seg" | grep -c "LIFE rebuild local: blocks rebuilt\|LIFE rebuild local: blocks placed\|LIFE rebuild local: child list changed only" || true)
 k380p=$(printf '%s\n' "$k380seg" | grep -c "LIFE rebuild local: structural range positional" || true)
 k380w=$(printf '%s\n' "$k380seg" | grep -c "LIFE rebuild local: structural range whole" || true)
@@ -3299,7 +3409,7 @@ echo "  JS-struct-dir: rows differing from the parse-time build $k380r (0); ${k3
 # inserted first, .item:first-child + .item) still takes the full rebuild
 # (patch 198's sibling check declines it before any narrowing).
 k405r=$(fl_rows JS-struct-hits CSS-struct-hits-ref)
-k405seg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-hits: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k405seg=$(pgseg JS-struct-hits)
 k405n=$(printf '%s\n' "$k405seg" | grep -c "LIFE rebuild local: structural change: [0-9]* matching siblings\{0,1\} restyled alone" || true)
 k405d=$(printf '%s\n' "$k405seg" | grep -c "LIFE rebuild local: declined (" || true)
 k406l=$(printf '%s\n' "$k405seg" | grep -c "restyled alone in [0-9]* us ([0-9]* so far), leaf boxes in place" || true)
@@ -3316,7 +3426,7 @@ echo "  JS-struct-hits: rows differing from the parse-time build $k405r (0); mat
 # to inline text still takes the full rebuild. Row for row as the
 # parse-time build.
 k407r=$(fl_rows JS-leaf-insert CSS-leaf-insert-ref)
-k407seg=$(awk '/ page [0-9]+\/[0-9]+ JS-leaf-insert: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k407seg=$(pgseg JS-leaf-insert)
 k407a=$(printf '%s\n' "$k407seg" | grep -c "LIFE rebuild local: a leaf element inserted between blocks, built alone" || true)
 k407m=$(printf '%s\n' "$k407seg" | grep -c "LIFE rebuild local: leaf element placed in a line of its own" || true)
 k407d=$(printf '%s\n' "$k407seg" | grep -c "LIFE rebuild local: declined (" || true)
@@ -3342,8 +3452,8 @@ echo "  JS-leaf-insert (flex container): box-less child-list no-op ${k408c} (1 o
 # may hold 384.)
 k409lr=$(fl_rows JS-style-sib-local CSS-style-sib-local-ref)
 k409rr=$(fl_rows JS-style-sib-risk CSS-style-sib-risk-ref)
-k409lseg=$(awk '/ page [0-9]+\/[0-9]+ JS-style-sib-local: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
-k409rseg=$(awk '/ page [0-9]+\/[0-9]+ JS-style-sib-risk: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k409lseg=$(pgseg JS-style-sib-local)
+k409rseg=$(pgseg JS-style-sib-risk)
 k409l=$(printf '%s\n' "$k409lseg" | grep -c "LIFE rebuild local: style attribute change, as a class change" || true)
 k409ld=$(printf '%s\n' "$k409lseg" | grep -c "declined (a sibling selector can match on the style attribute)" || true)
 k409rd=$(printf '%s\n' "$k409rseg" | grep -c "declined (a sibling selector can match on the style attribute)" || true)
@@ -3358,7 +3468,7 @@ echo "  JS-style-sib: local page rows $k409lr (0), style changes local ${k409l} 
 # and removal are placed locally; the style-sib-risk page, whose sheet
 # keeps an unreadable "+" selector, still declines its block insert.
 k412r=$(fl_rows JS-sib-unreadable CSS-sib-unreadable-ref)
-k412seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sib-unreadable: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k412seg=$(pgseg JS-sib-unreadable)
 k412l=$(printf '%s\n' "$k412seg" | grep -c "LIFE rebuild local: blocks placed\|LIFE rebuild local: blocks rebuilt" || true)
 k412d=$(printf '%s\n' "$k412seg" | grep -c "declined (sibling combinator may restyle on insert/remove)" || true)
 # Patch 446: the style-sib-risk page's block insert (its sheet keeps an
@@ -3372,7 +3482,7 @@ echo "  JS-sib-unreadable: rows $k412r (0), block changes local ${k412l} (3 or m
 # inserted into .u is placed locally -- while the .a inserted after the
 # first-child .a still declines (broad matches of both cannot be compared).
 k413r=$(fl_rows JS-sib-universal CSS-sib-universal-ref)
-k413seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sib-universal: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k413seg=$(pgseg JS-sib-universal)
 k413l=$(printf '%s\n' "$k413seg" | grep -c "LIFE rebuild local: blocks placed\|LIFE rebuild local: blocks rebuilt" || true)
 k413d=$(printf '%s\n' "$k413seg" | grep -c "declined (sibling combinator may restyle on insert/remove)" || true)
 # Patch 446: the .a insert builds the parent again whole (was a decline)
@@ -3386,10 +3496,10 @@ echo "  JS-sib-universal: rows $k413r (0), block changes local ${k413l} (2 or mo
 # (<html>, <body>, a div: 4); .dark on <html>, .md\3a hide and a [class*=]
 # class still restyle -- those three are never answered as no-ops.
 k414r=$(fl_rows JS-class-unnamed CSS-class-unnamed-ref)
-k414seg=$(awk '/ page [0-9]+\/[0-9]+ JS-class-unnamed: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k414seg=$(pgseg JS-class-unnamed)
 k414n=$(printf '%s\n' "$k414seg" | grep -c "class change names no selector" || true)
 k414ar=$(fl_rows JS-class-unnamed-attr CSS-class-unnamed-attr-ref)
-k414aseg=$(awk '/ page [0-9]+\/[0-9]+ JS-class-unnamed-attr: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k414aseg=$(pgseg JS-class-unnamed-attr)
 k414an=$(printf '%s\n' "$k414aseg" | grep -c "class change names no selector" || true)
 echo "  JS-class-unnamed: rows $k414r (0), class changes answered as no-ops ${k414n} (4); [class*=] page rows $k414ar (0), no-ops ${k414an} (0)"
 [ "$k414r" = 0 ] && [ "${k414n:-0}" -eq 4 ] && [ "$k414ar" = 0 ] && [ "${k414an:-1}" -eq 0 ] || fail "class changes no selector names"
@@ -3399,7 +3509,7 @@ echo "  JS-class-unnamed: rows $k414r (0), class changes answered as no-ops ${k4
 # and a sheet that restyles the paragraphs, took the full rebuild (the
 # re-cascade declined, 2). Patch 447: those two are restyled in place.
 k415r=$(fl_rows JS-sheet-noop CSS-sheet-noop-ref)
-k415seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sheet-noop: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k415seg=$(pgseg JS-sheet-noop)
 k415n=$(printf '%s\n' "$k415seg" | grep -c "sheet change restyles nothing" || true)
 k415d=$(printf '%s\n' "$k415seg" | grep -c "sheet change: declined (an element's style changes" || true)
 k415i=$(printf '%s\n' "$k415seg" | grep -c "sheet change: [0-9]* element(s) restyled in place" || true)
@@ -3409,7 +3519,7 @@ echo "  JS-sheet-noop: rows $k415r (0), sheet batches restyling nothing ${k415n}
 # moved into a line of their own (2), one appended after a block gets a
 # line at the end (1); a span holding an image still declines (1).
 k416r=$(fl_rows JS-inline-mid CSS-inline-mid-ref)
-k416seg=$(awk '/ page [0-9]+\/[0-9]+ JS-inline-mid: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k416seg=$(pgseg JS-inline-mid)
 k416m=$(printf '%s\n' "$k416seg" | grep -c "an inline element inserted between blocks, built alone" || true)
 k416e=$(printf '%s\n' "$k416seg" | grep -c "an inline element appended at the end, built alone" || true)
 k416p=$(printf '%s\n' "$k416seg" | grep -c "leaf element placed in a line of its own" || true)
@@ -3423,7 +3533,7 @@ echo "  JS-inline-mid: rows $k416r (0), between blocks ${k416m} (2), lines of th
 # id change keeps the kind decline -- two full rebuilds on the page
 # (445: one; 472: none).
 k417r=$(fl_rows JS-attr-restyle CSS-attr-restyle-ref)
-k417seg=$(awk '/ page [0-9]+\/[0-9]+ JS-attr-restyle: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k417seg=$(pgseg JS-attr-restyle)
 k417a=$(printf '%s\n' "$k417seg" | grep -c "attribute change, as a class change" || true)
 k417n=$(printf '%s\n' "$k417seg" | grep -c "attribute on an element that renders nothing" || true)
 k417d=$(printf '%s\n' "$k417seg" | grep -c "declined (a sibling selector can match on the data-y attribute)" || true)
@@ -3443,7 +3553,7 @@ echo "  JS-attr-restyle: rows $k417r (0), re-selected ${k417a} (3 or more), rend
 k418r=$(fl_rows JS-domparser-svg CSS-domparser-svg-ref)
 k418p=$(ls "$R"/*-JS-domparser-svg.plot 2>/dev/null | head -1)
 k418s=$(sed -n 's/.*STR \(DOMPARSER: [0-9]*\/[0-9]* passed\).*/\1/p' "$k418p" 2>/dev/null | head -1)
-k418seg=$(awk '/ page [0-9]+\/[0-9]+ JS-domparser-svg: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k418seg=$(pgseg JS-domparser-svg)
 k418l=$(printf '%s\n' "$k418seg" | grep -c "a leaf element inserted between blocks, built alone" || true)
 k418f=$(printf '%s\n' "$k418seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 echo "  JS-domparser-svg: ${k418s:-no summary}; rows $k418r (0), svg placed locally ${k418l} (1), full rebuilds ${k418f} (0)"
@@ -3453,7 +3563,7 @@ echo "  JS-domparser-svg: ${k418s:-no summary}; rows $k418r (0), svg placed loca
 # the body, declined into the full rebuild (1); patch 451: it is restyled
 # in place (the body), no decline.
 k419r=$(fl_rows JS-root-noop CSS-root-noop-ref)
-k419seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-noop: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k419seg=$(pgseg JS-root-noop)
 k419n=$(printf '%s\n' "$k419seg" | grep -c "root change restyles nothing" || true)
 k419d=$(printf '%s\n' "$k419seg" | grep -c "root change: declined (an element's style changes" || true)
 k419i=$(printf '%s\n' "$k419seg" | grep -c "root change: [0-9]* element(s) restyled in place" || true)
@@ -3462,7 +3572,7 @@ echo "  JS-root-noop: rows $k419r (0), root changes restyling nothing ${k419n} (
 # Patch 420: blocks holding floats or list markers restyled whole (the
 # float block, two list items, a list: 4 or more), none declined for it.
 k420r=$(fl_rows JS-float-marker CSS-float-marker-ref)
-k420seg=$(awk '/ page [0-9]+\/[0-9]+ JS-float-marker: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k420seg=$(pgseg JS-float-marker)
 k420l=$(printf '%s\n' "$k420seg" | grep -c "block subtree restyled, full layout\|block restyled" || true)
 k420d=$(printf '%s\n' "$k420seg" | grep -c "holds floats or list markers\|holds a list marker image" || true)
 k420f=$(printf '%s\n' "$k420seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3473,7 +3583,7 @@ echo "  JS-float-marker: rows $k420r (0), restyled ${k420l} (4 or more), float/m
 # (no "detached stylesheet pruned" decline, no full rebuild). The 388-390
 # pages, whose removed sheets do matter, keep their declines above.
 k421r=$(fl_rows JS-style-detach-noop CSS-style-detach-noop-ref)
-k421seg=$(awk '/ page [0-9]+\/[0-9]+ JS-style-detach-noop: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k421seg=$(pgseg JS-style-detach-noop)
 k421n=$(printf '%s\n' "$k421seg" | grep -c "sheet removal restyles nothing" || true)
 k421d=$(printf '%s\n' "$k421seg" | grep -c "declined (detached stylesheet pruned)" || true)
 k421f=$(printf '%s\n' "$k421seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3483,7 +3593,7 @@ echo "  JS-style-detach-noop: rows $k421r (0), removals restyling nothing ${k421
 # flex and a grid container; the flex container's own text) rebuild the
 # container whole: 2 or more, no "nearest box" declines, no full rebuild.
 k422r=$(fl_rows JS-flex-below CSS-flex-below-ref)
-k422seg=$(awk '/ page [0-9]+\/[0-9]+ JS-flex-below: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k422seg=$(pgseg JS-flex-below)
 k422b=$(printf '%s\n' "$k422seg" | grep -c "a change below a flex or grid box" || true)
 k422d=$(printf '%s\n' "$k422seg" | grep -c "declined (nearest box is not a block)" || true)
 k422f=$(printf '%s\n' "$k422seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3498,7 +3608,7 @@ echo "  JS-flex-below: rows $k422r (0), containers rebuilt ${k422b} (2 or more),
 # as the parse-time page): 3 restyles, no controls declines, no full
 # rebuild.
 k423r=$(fl_rows JS-control-restyle CSS-control-restyle-ref)
-k423seg=$(awk '/ page [0-9]+\/[0-9]+ JS-control-restyle: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k423seg=$(pgseg JS-control-restyle)
 k423l=$(printf '%s\n' "$k423seg" | grep -c "flex or grid box restyled\|block subtree restyled" || true)
 k423d=$(printf '%s\n' "$k423seg" | grep -c "holds controls or frames" || true)
 k423f=$(printf '%s\n' "$k423seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3510,7 +3620,7 @@ echo "  JS-control-restyle: rows $k423r (0), restyled ${k423l} (3), controls dec
 # from its element (checkbox, the radio pair, the text field): row for row
 # as the parse-time page, the syncs in the log, no full rebuild.
 k424r=$(fl_rows JS-control-js CSS-control-js-ref)
-k424seg=$(awk '/ page [0-9]+\/[0-9]+ JS-control-js: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k424seg=$(pgseg JS-control-js)
 k424s=$(printf '%s\n' "$k424seg" | grep -c "LIFE control [a-z]* synced from its element" || true)
 k424f=$(printf '%s\n' "$k424seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 echo "  JS-control-js: rows $k424r (0), controls synced ${k424s} (3 or more), full rebuilds ${k424f} (0)"
@@ -3518,7 +3628,7 @@ echo "  JS-control-js: rows $k424r (0), controls synced ${k424s} (3 or more), fu
 # Patch 425: blocks given an image, child blocks, a custom element are
 # built again whole (3), no full rebuild, row for row as parse time.
 k425r=$(fl_rows JS-content-whole CSS-content-whole-ref)
-k425seg=$(awk '/ page [0-9]+\/[0-9]+ JS-content-whole: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k425seg=$(pgseg JS-content-whole)
 k425w=$(printf '%s\n' "$k425seg" | grep -c "new content is not plain inline, the block built again whole" || true)
 k425f=$(printf '%s\n' "$k425seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 echo "  JS-content-whole: rows $k425r (0), blocks built whole ${k425w} (3), full rebuilds ${k425f} (0)"
@@ -3529,14 +3639,14 @@ echo "  JS-content-whole: rows $k425r (0), blocks built whole ${k425w} (3), full
 # forever is stopped by the job deadline and the run goes on.
 k426p=$(ls "$R"/*-JS-reflect-proto.plot 2>/dev/null | head -1)
 k426s=$(sed -n 's/.*STR \(REFLECTPROTO: [0-9]*\/[0-9]* passed\).*/\1/p' "$k426p" 2>/dev/null | head -1)
-k426seg=$(awk '/ page [0-9]+\/[0-9]+ JS-reflect-proto: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k426seg=$(pgseg JS-reflect-proto)
 k426i=$(printf '%s\n' "$k426seg" | grep -c "LIFE job exc: InternalError: interrupted" || true)
 echo "  JS-reflect-proto: ${k426s:-no summary}; endless microtask stopped ${k426i} (1)"
 [ "$k426s" = "REFLECTPROTO: 25/25 passed" ] && [ "${k426i:-0}" -ge 1 ] || fail "prototype accessors and the job deadline"
 # Patch 427: style attribute changes on an inline-block that leave its
 # style as it is need no rebuild (3); the color change still takes one.
 k427r=$(fl_rows JS-style-noop CSS-style-noop-ref)
-k427seg=$(awk '/ page [0-9]+\/[0-9]+ JS-style-noop: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k427seg=$(pgseg JS-style-noop)
 # (Patch 513: an inline-block now reaches 511's in-place path first, which
 # answers the same changes "restyles nothing (the element's style is the
 # same)" -- no rebuild either way.)
@@ -3552,7 +3662,7 @@ echo "  JS-style-noop: rows $k427r (0), style changes needing no rebuild ${k427n
 # Patch 448: those two precise risks rebuild the parent instead (no full
 # rebuild).
 k427br=$(fl_rows JS-sib-func CSS-sib-func-ref)
-k427bseg=$(awk '/ page [0-9]+\/[0-9]+ JS-sib-func: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k427bseg=$(pgseg JS-sib-func)
 k427bc=$(printf '%s\n' "$k427bseg" | grep -c "sibling risk (page CSS needs conservative sibling check)" || true)
 k427bm=$(printf '%s\n' "$k427bseg" | grep -c "sibling risk (class change moves a sibling selector)" || true)
 k427bp=$(printf '%s\n' "$k427bseg" | grep -c "a sibling selector can match on the class attribute: the parent" || true)
@@ -3563,7 +3673,7 @@ echo "  JS-sib-func: rows $k427br (0), conservative risks ${k427bc} (0), precise
 # carried over to its new box (twice: shown, then hidden), and the page
 # renders row for row as the same steps run at parse time.
 k428r=$(fl_rows NET-js-flex-frame NET-css-flex-frame-ref)
-k428seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-flex-frame: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k428seg=$(pgseg NET-js-flex-frame)
 k428h=$(printf '%s\n' "$k428seg" | grep -c "frames handed to the new boxes" || true)
 k428x=$(printf '%s\n' "$k428seg" | grep -c "flex or grid box restyled, full layout" || true)
 k428d=$(printf '%s\n' "$k428seg" | grep -c "declined (restyled flex or grid box holds controls or frames)" || true)
@@ -3573,7 +3683,7 @@ echo "  NET-js-flex-frame: rows $k428r (0), container restyled alone ${k428x} (3
 # built alone, like a block holding images (364), and the page renders
 # row for row as the same steps run at parse time.
 k429r=$(fl_rows NET-js-block-frame NET-css-block-frame-ref)
-k429seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-block-frame: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k429seg=$(pgseg NET-js-block-frame)
 k429l=$(printf '%s\n' "$k429seg" | grep -c "LIFE rebuild local: blocks rebuilt" || true)
 k429d=$(printf '%s\n' "$k429seg" | grep -c "declined (new element is not a plain block" || true)
 echo "  NET-js-block-frame: rows $k429r (0), blocks with frames built locally ${k429l} (2 or more), not-plain declines ${k429d} (0)"
@@ -3581,7 +3691,7 @@ echo "  NET-js-block-frame: rows $k429r (0), blocks with frames built locally ${
 # Patch 430: a new block holding a fieldset (with its legend) or custom
 # elements is built alone, the page renders row for row as at parse time.
 k430r=$(fl_rows JS-block-oc2 CSS-block-oc2-ref)
-k430seg=$(awk '/ page [0-9]+\/[0-9]+ JS-block-oc2: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k430seg=$(pgseg JS-block-oc2)
 k430l=$(printf '%s\n' "$k430seg" | grep -c "LIFE rebuild local: blocks rebuilt" || true)
 k430d=$(printf '%s\n' "$k430seg" | grep -c "declined (new element is not a plain block" || true)
 k430f=$(printf '%s\n' "$k430seg" | grep -c "LIFE BATCHCAUSE cause=local" || true)
@@ -3590,7 +3700,7 @@ echo "  JS-block-oc2: rows $k430r (0), blocks built locally ${k430l} (2 or more)
 # Patch 431: matching siblings with no box that stay hidden (a <script>, a
 # <style>, a hidden <div>) no longer decline the structural restyle.
 k431r=$(fl_rows JS-struct-hidden CSS-struct-hidden-ref)
-k431seg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-hidden: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k431seg=$(pgseg JS-struct-hidden)
 k431h=$(printf '%s\n' "$k431seg" | grep -c "restyled alone in [0-9]* us ([0-9]* so far), hidden ones still hidden" || true)
 k431d=$(printf '%s\n' "$k431seg" | grep -c "declined (structural selectors or counters" || true)
 k431f=$(printf '%s\n' "$k431seg" | grep -c "LIFE BATCHCAUSE cause=local" || true)
@@ -3600,7 +3710,7 @@ echo "  JS-struct-hidden: rows $k431r (0), hidden siblings skipped ${k431h} (1 o
 # holds the sheet-change walk up: the <style> removal restyles nothing and
 # no full rebuild follows.
 k432r=$(fl_rows NET-js-sheet-inflight NET-css-sheet-inflight-ref)
-k432seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-sheet-inflight: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k432seg=$(pgseg NET-js-sheet-inflight)
 k432n=$(printf '%s\n' "$k432seg" | grep -c "sheet removal restyles nothing" || true)
 k432w=$(printf '%s\n' "$k432seg" | grep -c "declined (a sheet is still loading or changing)" || true)
 k432f=$(printf '%s\n' "$k432seg" | grep -c "LIFE BATCHCAUSE cause=local" || true)
@@ -3611,7 +3721,7 @@ echo "  NET-js-sheet-inflight: rows $k432r (0), removals restyling nothing ${k43
 # full rebuild); the slow sheet's mark joins it and the re-cascade finds no
 # style changed: no full rebuild of any cause in the page's window.
 k442r=$(fl_rows NET-js-sheet-wait NET-css-sheet-wait-ref)
-k442seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-sheet-wait: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k442seg=$(pgseg NET-js-sheet-wait)
 # patch 455: the batch is answered at once against the live cascade (a
 # full rebuild during the load would cascade that same context); either
 # that or 442's wait counts
@@ -3626,7 +3736,7 @@ echo "  NET-js-sheet-wait: rows $k442r (0), batches waiting for a sheet or answe
 # settled, and the box tree holds its generation; before: "a sheet is still
 # loading or changing" and the full rebuild.
 k443r=$(fl_rows NET-js-sheet-gen NET-css-sheet-gen-ref)
-k443seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-sheet-gen: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k443seg=$(pgseg NET-js-sheet-gen)
 k443n=$(printf '%s\n' "$k443seg" | grep -c "the boxes hold the current cascade -- nothing to rebuild until it settles" || true)
 k443d=$(printf '%s\n' "$k443seg" | grep -c "declined (a sheet is still loading or changing)" || true)
 k443f=$(printf '%s\n' "$k443seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3637,7 +3747,7 @@ echo "  NET-js-sheet-gen: rows $k443r (0), sheet changes answered against the he
 # sheet): its elements restyled in place, no "still loading" decline, no
 # full rebuild; rows as the static page with the sheet never there.
 k453r=$(fl_rows NET-js-removal-loading NET-css-removal-loading-ref)
-k453seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-removal-loading: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k453seg=$(pgseg NET-js-removal-loading)
 k453l=$(printf '%s\n' "$k453seg" | grep -c "sheet removal: a sheet is still loading, against the live cascade" || true)
 k453i=$(printf '%s\n' "$k453seg" | grep -c "sheet removal: [0-9]* element(s) restyled in place\|sheet removal restyles nothing" || true)
 k453d=$(printf '%s\n' "$k453seg" | grep -c "sheet removal: declined" || true)
@@ -3649,7 +3759,7 @@ echo "  NET-js-removal-loading: rows $k453r (0), against the live cascade ${k453
 # replaced, so html_reconvert_local_attr answers it first ("attribute on an
 # object's box") -- either line counts.
 k433r=$(fl_rows JS-control-inert CSS-control-inert-ref)
-k433seg=$(awk '/ page [0-9]+\/[0-9]+ JS-control-inert: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k433seg=$(pgseg JS-control-inert)
 k433n=$(printf '%s\n' "$k433seg" | grep -c "attribute on a box that is not a block, nothing to rebuild\|attribute on an object's box, nothing to rebuild" || true)
 k433d=$(printf '%s\n' "$k433seg" | grep -c "declined (nearest box is not a block)" || true)
 k433f=$(printf '%s\n' "$k433seg" | grep -c "LIFE BATCHCAUSE cause=local" || true)
@@ -3659,7 +3769,7 @@ echo "  JS-control-inert: rows $k433r (0), inert attributes on controls needing 
 # (a display:block <button>, an <li> with its marker) builds the block again
 # whole, the page renders row for row as at parse time.
 k434r=$(fl_rows JS-block-whole CSS-block-whole-ref)
-k434seg=$(awk '/ page [0-9]+\/[0-9]+ JS-block-whole: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k434seg=$(pgseg JS-block-whole)
 k434w=$(printf '%s\n' "$k434seg" | grep -c "not one line of plain content, built again whole" || true)
 k434d=$(printf '%s\n' "$k434seg" | grep -c "declined (block is not one line container of plain content)" || true)
 k434f=$(printf '%s\n' "$k434seg" | grep -c "LIFE BATCHCAUSE cause=local" || true)
@@ -3673,7 +3783,7 @@ echo "  JS-block-whole: rows $k434r (0), blocks built again whole ${k434w} (2 or
 # for row as the same DOM written statically. The race fired on 8 of 8
 # direct loads; the 434 binary segfaults on this page.
 k437r=$(fl_rows JS-detach-convert CSS-detach-convert-ref)
-k437seg=$(awk '/ page [0-9]+\/[0-9]+ JS-detach-convert: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k437seg=$(pgseg JS-detach-convert)
 k437s=$(printf '%s\n' "$k437seg" | grep -c "LIFE box: conversion walk left the document" || true)
 echo "  JS-detach-convert: rows $k437r (0), walks stopped outside the document ${k437s} (1 or more)"
 [ "$k437r" = 0 ] && [ "${k437s:-0}" -ge 1 ] || fail "a conversion walk whose subtree a script removed"
@@ -3687,7 +3797,7 @@ echo "  JS-detach-convert: rows $k437r (0), walks stopped outside the document $
 # the document. The 532 binary stopped there 0 times in 4 loads; 535, 4
 # of 4.
 k535r=$(fl_rows JS-detach-root CSS-detach-root-ref)
-k535seg=$(awk '/ page [0-9]+\/[0-9]+ JS-detach-root: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k535seg=$(pgseg JS-detach-root)
 k535s=$(printf '%s\n' "$k535seg" | grep -c "LIFE box: conversion walk left the document" || true)
 echo "  JS-detach-root: rows $k535r (0), walks stopped outside the document ${k535s} (1 or more)"
 [ "$k535r" = 0 ] && [ "${k535s:-0}" -ge 1 ] || fail "a removed node taken for the root by the first build"
@@ -3700,7 +3810,7 @@ echo "  JS-detach-root: rows $k535r (0), walks stopped outside the document ${k5
 # parent (3). WordPress's sheets: wpblog's <body> was built again whole
 # for each of 5 inserted <div>s.
 k536r=$(fl_rows JS-where-scope CSS-where-scope-ref)
-k536seg=$(awk '/ page [0-9]+\/[0-9]+ JS-where-scope: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k536seg=$(pgseg JS-where-scope)
 k536c=$(printf '%s\n' "$k536seg" | sed -n "s/.*LIFE rebuild local: a structural rule's context is not this parent (x\\([0-9]*\\)).*/\\1/p" | awk '{s+=$1} END {print s+0}')	# unit 645: summed
 k536p=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: blocks placed (1 added, 0 removed)" || true)
 k536w=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: a sibling rule may see the child-list change: the parent, built again whole" || true)
@@ -3713,7 +3823,7 @@ echo "  JS-where-scope: rows $k536r (0), contexts not the parent ${k536c} (1 or 
 # to the appended <div> (the old last child restyled alone), and the page
 # renders row for row as its static ref.
 k537r=$(fl_rows JS-struct-case CSS-struct-case-ref)
-k537seg=$(awk '/ page [0-9]+\/[0-9]+ JS-struct-case: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k537seg=$(pgseg JS-struct-case)
 k537h=$(printf '%s\n' "$k537seg" | grep -c "LIFE rebuild local: structural change: 1 matching sibling restyled alone" || true)
 echo "  JS-struct-case: rows $k537r (0), uppercase :LAST-CHILD sibling restyled alone ${k537h} (1 or more)"
 [ "$k537r" = 0 ] && [ "${k537h:-0}" -ge 1 ] || fail "structural tokens found in any case"
@@ -3726,7 +3836,7 @@ echo "  JS-struct-case: rows $k537r (0), uppercase :LAST-CHILD sibling restyled 
 # "html.rs-on .later" (without the reset: 20 rows wrong). stackoverflow's
 # root class change: 1411 elements, 88 ms -> 2 elements.
 k538r=$(fl_rows JS-root-scope CSS-root-scope-ref)
-k538seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-scope: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k538seg=$(pgseg JS-root-scope)
 k538s=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: scoped to" || true)
 k538o=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: [0-9]* elements outside the scope" || true)
 k538i=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: 1 element(s) restyled in place (3 elements re-cascaded" || true)
@@ -3739,7 +3849,7 @@ echo "  JS-root-scope: rows $k538r (0), scoped root changes ${k538s} (1), walks 
 # them read the new values (538: 50 rows wrong). An inline --v set by
 # script on a <div> was already right (511's decline).
 k539r=$(fl_rows JS-root-var CSS-root-var-ref)
-k539seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-var: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k539seg=$(pgseg JS-root-var)
 k539e=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: root change: [0-9]* boxes took a new custom property environment" || true)
 k539s=$(printf '%s\n' "$k539seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* boxes took a new custom property environment" || true)
 # patch 541: the sheet change walk is scoped to the added sheet's subject
@@ -3766,7 +3876,7 @@ echo "  JS-root-var: sheet change hands down to exactly 1 box ${k540s} (1), cust
 # the root matches) walks everything. (The walk skipped outright -- no
 # sheet added or gone -- is stackoverflow's: 1383 elements, 96 ms.)
 k541r=$(fl_rows JS-sheet-scope2 CSS-sheet-scope2-ref)
-k541seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sheet-scope2: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k541seg=$(pgseg JS-sheet-scope2)
 k541s=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: scoped to 1 selector subject(s) of the added sheet(s)" || true)
 k541i=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: 1 element(s) restyled in place (2 elements re-cascaded" || true)
 k541o=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* elements outside the scope" || true)
@@ -3781,7 +3891,7 @@ echo "  JS-sheet-scope2: rows $k541r (0), walks scoped to an added sheet ${k541s
 # on DOM removal, so its scan falls back to the full walk -- correct,
 # just unscoped; the scoped path is proven by the <style> removal.)
 k542r=$(fl_rows JS-sheet-remove-scope CSS-sheet-remove-scope-ref)
-k542seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sheet-remove-scope: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k542seg=$(pgseg JS-sheet-remove-scope)
 k542s=$(printf '%s\n' "$k542seg" | grep -c "LIFE rebuild local: sheet removal: scoped to [0-9]* selector subject(s) of the removed sheet(s)" || true)
 k542d=$(printf '%s\n' "$k542seg" | grep -c "LIFE rebuild local: sheet removal: a removed subject matches the root, walking all" || true)
 k542u=$(printf '%s\n' "$k542seg" | grep -c "LIFE rebuild local: sheet removal: a removed selector cannot be scoped, walking all" || true)
@@ -3794,7 +3904,7 @@ echo "  JS-sheet-remove-scope: rows $k542r (0), removals scoped to the removed s
 # in elements with a box" and the full rebuild. Each step is flushed alone
 # by a layout read (see 433).
 k438r=$(fl_rows JS-flex-own CSS-flex-own-ref)
-k438seg=$(awk '/ page [0-9]+\/[0-9]+ JS-flex-own: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k438seg=$(pgseg JS-flex-own)
 k438w=$(printf '%s\n' "$k438seg" | grep -c "the box built again whole" || true)
 k438d=$(printf '%s\n' "$k438seg" | grep -c "declined (nearest box is not a block)\|declined (a flex or grid box's child list changed" || true)
 # patch 502: the boxed <div> appended to the flex row is placed alone now
@@ -3808,7 +3918,7 @@ echo "  JS-flex-own: rows $k438r (0), flex boxes built again whole ${k438w} (2 o
 # whole; before: "new element is not a plain block, list item or block of
 # blocks" and the full rebuild. Each step flushed alone (see 433).
 k439r=$(fl_rows JS-media-new CSS-media-new-ref)
-k439seg=$(awk '/ page [0-9]+\/[0-9]+ JS-media-new: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k439seg=$(pgseg JS-media-new)
 k439b=$(printf '%s\n' "$k439seg" | grep -c "LIFE rebuild local: blocks rebuilt (1 added" || true)
 k439w=$(printf '%s\n' "$k439seg" | grep -c "child list the local path declined, the box built again whole" || true)
 k439d=$(printf '%s\n' "$k439seg" | grep -c "declined (new element is not a plain block" || true)
@@ -3822,7 +3932,7 @@ echo "  JS-media-new: rows $k439r (0), new blocks built alone ${k439b} (2), flex
 # text renders nothing (before: "no inserted or removed block found" and
 # the full rebuild). Each step flushed alone (see 433).
 k440r=$(fl_rows JS-block-blocks CSS-block-blocks-ref)
-k440seg=$(awk '/ page [0-9]+\/[0-9]+ JS-block-blocks: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k440seg=$(pgseg JS-block-blocks)
 k440w=$(printf '%s\n' "$k440seg" | grep -c "a block of blocks with no block in or out, built again whole" || true)
 k440h=$(printf '%s\n' "$k440seg" | grep -c "a change inside <head>, nothing rendered" || true)
 k440n=$(printf '%s\n' "$k440seg" | grep -c "child list changed only in elements with no box" || true)
@@ -3834,7 +3944,7 @@ echo "  JS-block-blocks: rows $k440r (0), blocks of blocks built again whole ${k
 # the parent again whole (one line, as a full build makes); before:
 # "removal would join two lines" and the full rebuild.
 k444r=$(fl_rows JS-join-lines CSS-join-lines-ref)
-k444seg=$(awk '/ page [0-9]+\/[0-9]+ JS-join-lines: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k444seg=$(pgseg JS-join-lines)
 k444w=$(printf '%s\n' "$k444seg" | grep -c "a removal joining two lines, built again whole" || true)
 k444d=$(printf '%s\n' "$k444seg" | grep -c "declined (removal would join two lines)" || true)
 k444f=$(printf '%s\n' "$k444seg" | grep -c "LIFE BATCHCAUSE cause=local" || true)
@@ -3846,7 +3956,7 @@ echo "  JS-join-lines: rows $k444r (0), joining removals built again whole ${k44
 # block, a sibling-rule target, an inline span, a block of blocks, a
 # ::before, flex items. Ten list items are more than 8: the full rebuild.
 k447r=$(fl_rows JS-sheet-inplace CSS-sheet-inplace-ref)
-k447seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sheet-inplace: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k447seg=$(pgseg JS-sheet-inplace)
 k447i=$(printf '%s\n' "$k447seg" | grep -c "sheet change: [0-9]* element(s) restyled in place" || true)
 k447e=$(printf '%s\n' "$k447seg" | sed -n 's/.*sheet change: \([0-9]*\) element(s) restyled in place.*/\1/p' | awk '{n+=$1} END {print n+0}')
 k447m=$(printf '%s\n' "$k447seg" | grep -c "declined (more than 8 elements' styles change" || true)
@@ -3857,7 +3967,7 @@ echo "  JS-sheet-inplace: rows $k447r (0), batches restyled in place ${k447i} (3
 # block, a flex box: 2); class / attribute changes on an inline-block span
 # and a button go up to their line or block; no full rebuild.
 k448r=$(fl_rows JS-class-sib-parent CSS-class-sib-parent-ref)
-k448seg=$(awk '/ page [0-9]+\/[0-9]+ JS-class-sib-parent: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k448seg=$(pgseg JS-class-sib-parent)
 k448p=$(printf '%s\n' "$k448seg" | grep -c "a sibling selector can match on the class attribute: the parent" || true)
 k448d=$(printf '%s\n' "$k448seg" | grep -c "declined (class change may move a sibling selector)\|declined (class change on an element with a non-inline" || true)
 k448f=$(printf '%s\n' "$k448seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3867,7 +3977,7 @@ echo "  JS-class-sib-parent: rows $k448r (0), parent rebuilds ${k448p} (2), clas
 # :empty builds the parent again whole (a line emptied, an empty block
 # filled: blocks; a flex item emptied: the flex box) -- no full rebuild.
 k450r=$(fl_rows JS-empty-sib-parent CSS-empty-sib-parent-ref)
-k450seg=$(awk '/ page [0-9]+\/[0-9]+ JS-empty-sib-parent: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k450seg=$(pgseg JS-empty-sib-parent)
 k450p=$(printf '%s\n' "$k450seg" | grep -c "a sibling rule tests :empty: the parent" || true)
 k450d=$(printf '%s\n' "$k450seg" | grep -c "declined (a sibling rule tests :empty)" || true)
 k450f=$(printf '%s\n' "$k450seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3877,7 +3987,7 @@ echo "  JS-empty-sib-parent: rows $k450r (0), parent rebuilds ${k450p} (3), :emp
 # builds the parent again whole, its objects re-pointed or retired (375);
 # a removed frame keeps the full rebuild (371's JS-frames-local check).
 k454r=$(fl_rows JS-rm-objects CSS-rm-objects-ref)
-k454seg=$(awk '/ page [0-9]+\/[0-9]+ JS-rm-objects: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k454seg=$(pgseg JS-rm-objects)
 k454p=$(printf '%s\n' "$k454seg" | grep -c "a removed block holds objects: the parent" || true)
 k454o=$(printf '%s\n' "$k454seg" | grep -c "objects re-pointed [0-9]* (in flight [0-9]*), retired [1-9]" || true)
 k454d=$(printf '%s\n' "$k454seg" | grep -c "declined (removed block holds objects or frames)" || true)
@@ -3888,7 +3998,7 @@ echo "  JS-rm-objects: rows $k454r (0), parent rebuilds ${k454p} (1 or more), wi
 # or inline-flex box builds the enclosing block again whole (2), no full
 # rebuild.
 k456r=$(fl_rows JS-inline-block-inner CSS-inline-block-inner-ref)
-k456seg=$(awk '/ page [0-9]+\/[0-9]+ JS-inline-block-inner: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k456seg=$(pgseg JS-inline-block-inner)
 k456e=$(printf '%s\n' "$k456seg" | grep -c "a box in an inline-level box: the enclosing" || true)
 k456d=$(printf '%s\n' "$k456seg" | grep -c "declined (restyled flex or grid box is not in a block)" || true)
 k456f=$(printf '%s\n' "$k456seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3898,7 +4008,7 @@ echo "  JS-inline-block-inner: rows $k456r (0), enclosing blocks built again who
 # <a> holding a <div>, a custom element, an inline <svg>) builds the parent
 # again whole; no "not a plain block" decline, no full rebuild.
 k457r=$(fl_rows JS-new-nonplain CSS-new-nonplain-ref)
-k457seg=$(awk '/ page [0-9]+\/[0-9]+ JS-new-nonplain: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k457seg=$(pgseg JS-new-nonplain)
 k457p=$(printf '%s\n' "$k457seg" | grep -c "a new element that is not a plain block: the parent" || true)
 k457d=$(printf '%s\n' "$k457seg" | grep -c "declined (new element is not a plain block" || true)
 k457f=$(printf '%s\n' "$k457seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3908,7 +4018,7 @@ echo "  JS-new-nonplain: rows $k457r (0), parent rebuilds ${k457p} (1 or more), 
 # walked against the live cascade (the full reconvert would cascade it as
 # it is), no still-loading decline, no full rebuild.
 k458r=$(fl_rows JS-sheet-pending CSS-sheet-pending-ref)
-k458seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sheet-pending: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k458seg=$(pgseg JS-sheet-pending)
 k458l=$(printf '%s\n' "$k458seg" | grep -c "sheet change: a sheet is still loading, against the live cascade" || true)
 k458d=$(printf '%s\n' "$k458seg" | grep -c "sheet change: declined (a sheet is still loading" || true)
 k458f=$(printf '%s\n' "$k458seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3918,7 +4028,7 @@ echo "  JS-sheet-pending: rows $k458r (0), against the live cascade ${k458l} (1 
 # root's own (non-inherited) style restyle the root in place (2), the page
 # laid out whole; no root-style decline, no full rebuild.
 k459r=$(fl_rows JS-root-restyle CSS-root-restyle-ref)
-k459seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-restyle: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k459seg=$(pgseg JS-root-restyle)
 k459i=$(printf '%s\n' "$k459seg" | grep -c "the root restyled in place" || true)
 k459d=$(printf '%s\n' "$k459seg" | grep -c "declined (an element's style changes, HTML" || true)
 k459f=$(printf '%s\n' "$k459seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3928,7 +4038,7 @@ echo "  JS-root-restyle: rows $k459r (0), roots restyled in place ${k459i} (2), 
 # or a list marker builds the block again whole where it is (2), no
 # "parent holds more than blocks" decline, no full rebuild.
 k460r=$(fl_rows JS-restyle-mixed-parent CSS-restyle-mixed-parent-ref)
-k460seg=$(awk '/ page [0-9]+\/[0-9]+ JS-restyle-mixed-parent: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k460seg=$(pgseg JS-restyle-mixed-parent)
 k460w=$(printf '%s\n' "$k460seg" | grep -c "restyled block's parent holds more than blocks, the block built again whole" || true)
 k460d=$(printf '%s\n' "$k460seg" | grep -c "declined (restyled block's parent holds more than blocks)" || true)
 k460f=$(printf '%s\n' "$k460seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3938,7 +4048,7 @@ echo "  JS-restyle-mixed-parent: rows $k460r (0), blocks built again whole ${k46
 # answered once it is detached: nothing to rebuild (2), its removal placed
 # locally; no full rebuild.
 k461r=$(fl_rows JS-detached-attr CSS-detached-attr-ref)
-k461seg=$(awk '/ page [0-9]+\/[0-9]+ JS-detached-attr: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k461seg=$(pgseg JS-detached-attr)
 k461o=$(printf '%s\n' "$k461seg" | grep -c "a change outside the document, nothing to rebuild" || true)
 k461f=$(printf '%s\n' "$k461seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
 echo "  JS-detached-attr: rows $k461r (0), changes outside the document answered ${k461o} (1 or more), full rebuilds ${k461f} (0)"
@@ -3946,7 +4056,7 @@ echo "  JS-detached-attr: rows $k461r (0), changes outside the document answered
 # Patch 462: a sheet removal that un-hides a <div> and a <span> restyles
 # their parents in place (2), no "would get one" decline, no full rebuild.
 k462r=$(fl_rows JS-unhide-removal CSS-unhide-removal-ref)
-k462seg=$(awk '/ page [0-9]+\/[0-9]+ JS-unhide-removal: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k462seg=$(pgseg JS-unhide-removal)
 # (Patch 520: the new box placed in its parent, as an insertion, is the
 # same answer, made smaller.)
 k462p=$(printf '%s\n' "$k462seg" | grep -c "an element gets a box, its parent restyled\|an element gets a box, placed in its parent" || true)
@@ -3959,7 +4069,7 @@ echo "  JS-unhide-removal: rows $k462r (0), parents restyled for a new box ${k46
 # under #list (the head mark kept) and builds its block again whole; no
 # "over" full rebuild.
 k464r=$(fl_rows JS-over-coalesce CSS-over-coalesce-ref)
-k464seg=$(awk '/ page [0-9]+\/[0-9]+ JS-over-coalesce: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k464seg=$(pgseg JS-over-coalesce)
 k464c=$(printf '%s\n' "$k464seg" | grep -c "LIFE over: [0-9]* marks coalesced under <div>.*, 1 in <head> kept" || true)
 k464w=$(printf '%s\n' "$k464seg" | grep -c "coalesced marks: their common block, built again whole" || true)
 k464f=$(printf '%s\n' "$k464seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3970,7 +4080,7 @@ echo "  JS-over-coalesce: rows $k464r (0), batches coalesced with the head mark 
 # answered locally; #mid's data-t (a <p> after it) still builds the parent
 # again whole (445); no full rebuild.
 k465r=$(fl_rows JS-sib-root-attr CSS-sib-root-attr-ref)
-k465seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sib-root-attr: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k465seg=$(pgseg JS-sib-root-attr)
 k465n=$(printf '%s\n' "$k465seg" | grep -c "but nothing with a box follows the element" || true)
 k465p=$(printf '%s\n' "$k465seg" | grep -c "a sibling selector can match on the data-t attribute: the parent, built again whole" || true)
 k465f=$(printf '%s\n' "$k465seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3981,7 +4091,7 @@ echo "  JS-sib-root-attr: rows $k465r (0), sibling risks reaching nothing ${k465
 # id on an element with no box): both answered by the whole-document walk,
 # no full rebuild.
 k466r=$(fl_rows JS-root-struct CSS-root-struct-ref)
-k466seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-struct: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k466seg=$(pgseg JS-root-struct)
 k466s=$(printf '%s\n' "$k466seg" | grep -c "sibling change at the root: [0-9]* element(s) restyled in place" || true)
 k466i=$(printf '%s\n' "$k466seg" | grep -c "id change on an element with no box, the document re-cascaded" || true)
 k466f=$(printf '%s\n' "$k466seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -3991,7 +4101,7 @@ echo "  JS-root-struct: rows $k466r (0), root sibling changes restyled in place 
 # table (a display: table-cell child among the blocks) build the parent
 # again whole; no "parent holds more than blocks" decline, no full rebuild.
 k467r=$(fl_rows JS-mixed-anon CSS-mixed-anon-ref)
-k467seg=$(awk '/ page [0-9]+\/[0-9]+ JS-mixed-anon: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k467seg=$(pgseg JS-mixed-anon)
 k467w=$(printf '%s\n' "$k467seg" | grep -c "a child-list change among more than blocks: the parent, built again whole" || true)
 k467d=$(printf '%s\n' "$k467seg" | grep -c "declined (parent holds more than blocks)" || true)
 k467f=$(printf '%s\n' "$k467seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -4001,7 +4111,7 @@ echo "  JS-mixed-anon: rows $k467r (0), parents built again whole ${k467w} (1 or
 # aria-hidden) on a display:block <img>, in a structural batch: nothing to
 # rebuild; no "not one line container" decline, no full rebuild.
 k468r=$(fl_rows JS-img-inert-attr CSS-img-inert-attr-ref)
-k468seg=$(awk '/ page [0-9]+\/[0-9]+ JS-img-inert-attr: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k468seg=$(pgseg JS-img-inert-attr)
 k468n=$(printf '%s\n' "$k468seg" | grep -c "attribute on an object's box, nothing to rebuild" || true)
 k468d=$(printf '%s\n' "$k468seg" | grep -c "declined (block is not one line container of plain content)" || true)
 k468f=$(printf '%s\n' "$k468seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -4011,7 +4121,7 @@ echo "  JS-img-inert-attr: rows $k468r (0), inert attributes on the object's box
 # <button> whose parent <li> is display: contents in a flex <ul>: the
 # nearest flex box above the parent built again whole; no full rebuild.
 k469r=$(fl_rows JS-sib-noparent CSS-sib-noparent-ref)
-k469seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sib-noparent: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k469seg=$(pgseg JS-sib-noparent)
 k469w=$(printf '%s\n' "$k469seg" | grep -c "a sibling rule's reach: the nearest \(block\|flex or grid box\) above the parent" || true)
 k469d=$(printf '%s\n' "$k469seg" | grep -c "declined (a sibling selector can match on the aria-expanded attribute)" || true)
 k469f=$(printf '%s\n' "$k469seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -4023,7 +4133,7 @@ echo "  JS-sib-noparent: rows $k469r (0), nearest box above the parent built aga
 # or with their enclosing block; no "restyled block's parent is not a
 # block" decline, no full rebuild.
 k470r=$(fl_rows JS-restyle-odd-parent CSS-restyle-odd-parent-ref)
-k470seg=$(awk '/ page [0-9]+\/[0-9]+ JS-restyle-odd-parent: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k470seg=$(pgseg JS-restyle-odd-parent)
 k470c=$(printf '%s\n' "$k470seg" | grep -c "restyled block in a table cell, built again whole" || true)
 k470e=$(printf '%s\n' "$k470seg" | grep -c "restyled block in a float or inline-level box, the enclosing block built again whole" || true)
 k470d=$(printf '%s\n' "$k470seg" | grep -c "declined (restyled block's parent is not a block)" || true)
@@ -4034,7 +4144,7 @@ echo "  JS-restyle-odd-parent: rows $k470r (0), cell blocks ${k470c} (1), float 
 # unchanged, the counter its items show entering it at 0) rebuilt alone; doubled increments (counting
 # changed) given up into the full rebuild; the counter after it right.
 k471r=$(fl_rows JS-count-flex CSS-count-flex-ref)
-k471seg=$(awk '/ page [0-9]+\/[0-9]+ JS-count-flex: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k471seg=$(pgseg JS-count-flex)
 k471u=$(printf '%s\n' "$k471seg" | grep -c "restyled box counts, its counting unchanged (shown counters enter it at 0)" || true)
 k471c=$(printf '%s\n' "$k471seg" | grep -c "restyled box's counting changed, full reconvert" || true)
 k471d=$(printf '%s\n' "$k471seg" | grep -c "declined (the restyled flex or grid box takes part in counting)" || true)
@@ -4043,7 +4153,7 @@ echo "  JS-count-flex: rows $k471r (0), counting unchanged rebuilt alone ${k471u
 # Patch 472: an id a sibling rule watches (#on + p) set on a boxed <div>:
 # the parent built again whole; no decline, no full rebuild.
 k472r=$(fl_rows JS-id-sib CSS-id-sib-ref)
-k472seg=$(awk '/ page [0-9]+\/[0-9]+ JS-id-sib: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k472seg=$(pgseg JS-id-sib)
 k472p=$(printf '%s\n' "$k472seg" | grep -c "a sibling selector can match on the id attribute: the parent" || true)
 k472d=$(printf '%s\n' "$k472seg" | grep -c "declined (an id change" || true)
 k472f=$(printf '%s\n' "$k472seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -4053,7 +4163,7 @@ echo "  JS-id-sib: rows $k472r (0), parent rebuilt for a sibling-watched id ${k4
 # leaves inline-blocks carrying data-vb-unmeasured unmeasured; line layout
 # measures them (441) and names them (449). One at load, one appended.
 k473r=$(fl_rows JS-unmeasured-ib CSS-unmeasured-ib-ref)
-k473seg=$(awk '/ page [0-9]+\/[0-9]+ JS-unmeasured-ib: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k473seg=$(pgseg JS-unmeasured-ib)
 k473h=$(printf '%s\n' "$k473seg" | grep -c "test hook: an inline-block left unmeasured" || true)
 k473g=$(printf '%s\n' "$k473seg" | grep -c "an inline-block with no min/max widths, measured in line layout" || true)
 k473p=$(printf '%s\n' "$k473seg" | grep -ci "LIFE layout: the inline-block: <span" || true)
@@ -4063,7 +4173,7 @@ echo "  JS-unmeasured-ib: rows $k473r (0), hook left unmeasured ${k473h} (2 or m
 # root in place (static / relative are the same to box construction); no
 # root-style decline, no full rebuild.
 k475r=$(fl_rows JS-root-pos CSS-root-pos-ref)
-k475seg=$(awk '/ page [0-9]+\/[0-9]+ JS-root-pos: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k475seg=$(pgseg JS-root-pos)
 k475i=$(printf '%s\n' "$k475seg" | grep -c "the root restyled in place" || true)
 k475d=$(printf '%s\n' "$k475seg" | grep -c "declined (an element's style changes, HTML" || true)
 k475f=$(printf '%s\n' "$k475seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
@@ -4076,7 +4186,7 @@ echo "  JS-root-pos: rows $k475r (0), roots restyled in place ${k475i} (1), root
 # image this page left fresh in llcache would load CSS-late-link's /slow/
 # image at once and finish that page before its late sheet (gate478).
 k478r=$(fl_rows NET-js-img-shared-release NET-css-img-shared-release-ref)
-k478seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-img-shared-release: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k478seg=$(pgseg NET-js-img-shared-release)
 k478o=$(printf '%s\n' "$k478seg" | grep -c "Created object .*/slow/lazyimg-01.png?shared478" || true)
 echo "  NET-js-img-shared-release: rows $k478r (0), llcache objects for the shared slow image ${k478o} (1)"
 [ "$k478r" = 0 ] && [ "${k478o:-0}" -eq 1 ] || fail "a shared fetch released without a snapshot copy"
@@ -4087,7 +4197,7 @@ echo "  NET-js-img-shared-release: rows $k478r (0), llcache objects for the shar
 # Renders row for row as the same steps at parse time; four changes take
 # the tail path, a first insertion and an :empty fill decline.
 k381r=$(fl_rows JS-sib-tail CSS-sib-tail-ref)
-k381seg=$(awk '/ page [0-9]+\/[0-9]+ JS-sib-tail: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k381seg=$(pgseg JS-sib-tail)
 k381t=$(printf '%s\n' "$k381seg" | grep -c "LIFE rebuild local: sibling check at the tail" || true)
 k381l=$(printf '%s\n' "$k381seg" | grep -c "LIFE rebuild local: blocks rebuilt\|LIFE rebuild local: child list changed only" || true)
 # Patch 446: the first insertion builds the parent again whole (it
@@ -4102,7 +4212,7 @@ echo "  JS-sib-tail: rows differing from the parse-time build $k381r (0); ${k381
 # the same steps at parse time; the rebuilt button still clicks; a flex
 # holding a typed text field keeps the full rebuild.
 k382r=$(fl_rows JS-flex-buttons CSS-flex-buttons-ref)
-k382seg=$(awk '/ page [0-9]+\/[0-9]+ JS-flex-buttons: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k382seg=$(pgseg JS-flex-buttons)
 k382h=$(printf '%s\n' "$k382seg" | grep -c "LIFE rebuild local: restyled box's controls handed to the new boxes" || true)
 k382d=$(printf '%s\n' "$k382seg" | grep -c "LIFE rebuild local: declined (restyled flex or grid box holds controls or frames)" || true)
 # (Patch 423: the typed text field is rebuilt too now, its value read
@@ -4115,7 +4225,7 @@ echo "  JS-flex-buttons: rows differing from the parse-time build $k382r (0); ${
 # role...) on a block of blocks. Renders row for row as the same steps at
 # parse time -- the <style> appended to <head> still applies.
 k383r=$(fl_rows JS-head-attr CSS-head-attr-ref)
-k383seg=$(awk '/ page [0-9]+\/[0-9]+ JS-head-attr: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k383seg=$(pgseg JS-head-attr)
 k383h=$(printf '%s\n' "$k383seg" | grep -c "LIFE rebuild local: <head>'s children changed, nothing rendered" || true)
 k383a=$(printf '%s\n' "$k383seg" | grep -c "LIFE rebuild local: attribute on a block of blocks, nothing to rebuild" || true)
 echo "  JS-head-attr: rows differing from the parse-time build $k383r (0); ${k383h} <head> changes needing no rebuild (3 or more); ${k383a} inert attributes (2 or more)"
@@ -4127,7 +4237,7 @@ echo "  JS-head-attr: rows differing from the parse-time build $k383r (0); ${k38
 # was dropped (14 stale rows); now it waits for its window and the page
 # renders row for row as the same changes at parse time.
 k385r=$(fl_rows JS-class-churn CSS-class-churn-ref)
-k385seg=$(awk '/ page [0-9]+\/[0-9]+ JS-class-churn: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k385seg=$(pgseg JS-class-churn)
 k385d=$(printf '%s\n' "$k385seg" | grep -c "LIFE cosmetic rebuild deferred" || true)
 k385l=$(printf '%s\n' "$k385seg" | grep -c "LIFE rebuild local: rebuilt and laid out" || true)
 echo "  JS-class-churn: rows differing from the parse-time build $k385r (0); ${k385d} class rebuilds deferred past the cap (1 or more); ${k385l} answered locally (1 or more)"
@@ -4138,7 +4248,7 @@ echo "  JS-class-churn: rows differing from the parse-time build $k385r (0); ${k
 # reference of the final state. Before 386 every object drew blank
 # (180 rows); the relink retired the new tree's own entries.
 k386r=$(fl_rows JS-object-rebuild CSS-object-rebuild-ref)
-k386seg=$(awk '/ page [0-9]+\/[0-9]+ JS-object-rebuild: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k386seg=$(pgseg JS-object-rebuild)
 k386k=$(printf '%s\n' "$k386seg" | grep -c "LIFE full rebuild kept [0-9]* new object/embed entries" || true)
 echo "  JS-object-rebuild: rows differing from the static final state $k386r (0); ${k386k} full rebuilds keeping the new tree's objects (2 or more)"
 [ "$k386r" = 0 ] && [ "${k386k:-0}" -ge 2 ] ||
@@ -4155,7 +4265,7 @@ echo "  JS-object-rebuild: rows differing from the static final state $k386r (0)
 # ends it on the document's type; without that fix both boxes stay
 # red and the rows differ.)
 k388r=$(fl_rows JS-style-detach CSS-style-detach-ref)
-k388seg=$(awk '/ page [0-9]+\/[0-9]+ JS-style-detach: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k388seg=$(pgseg JS-style-detach)
 # patch 451: a removal that restyles a few elements is answered in place
 k388d=$(printf '%s\n' "$k388seg" | grep -c "LIFE rebuild local: declined (detached stylesheet pruned)\|sheet removal: [0-9]* element(s) restyled in place" || true)
 k388p=$(printf '%s\n' "$k388seg" | grep -c "WORK reconvert: pruned" || true)
@@ -4173,7 +4283,7 @@ fail "a removed <style> stops cascading"
 # it lands; the class toggle forces the rebuild whose up-front prune
 # drops both. Final state vs the static reference, row for row.
 k389r=$(fl_rows NET-js-link-detach CSS-link-detach-ref)
-k389seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-link-detach: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k389seg=$(pgseg NET-js-link-detach)
 # patch 451: a removal that restyles a few elements is answered in place
 k389d=$(printf '%s\n' "$k389seg" | grep -c "LIFE rebuild local: declined (detached stylesheet pruned)\|sheet removal: [0-9]* element(s) restyled in place" || true)
 k389p=$(printf '%s\n' "$k389seg" | grep -c "WORK reconvert: pruned" || true)
@@ -4191,7 +4301,7 @@ fail "a removed <link> stops cascading"
 # (the class toggle forces the rebuild whose up-front prune drops it).
 # Final state vs the static reference, row for row.
 k390r=$(fl_rows NET-js-link-preload CSS-link-preload-ref)
-k390seg=$(awk '/ page [0-9]+\/[0-9]+ NET-js-link-preload: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log")
+k390seg=$(pgseg NET-js-link-preload)
 # patch 451: a removal that restyles a few elements is answered in place
 k390d=$(printf '%s\n' "$k390seg" | grep -c "LIFE rebuild local: declined (detached stylesheet pruned)\|sheet removal: [0-9]* element(s) restyled in place" || true)
 k390p=$(printf '%s\n' "$k390seg" | grep -c "WORK reconvert: pruned" || true)
@@ -4207,7 +4317,7 @@ fail "a preload never cascades; the same-URL stylesheet does, and prunes"
 # removed block, or below a line's top level in an inline-block -- still
 # takes the full rebuild.
 frr=$(fl_rows NET-js-frames-local NET-css-frames-local-ref)
-frl=$(awk '/ page [0-9]+\/[0-9]+ NET-js-frames-local: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+frl=$(pgseg NET-js-frames-local |
 	grep -c "LIFE rebuild local: \(rebuilt\|block restyled\|blocks rebuilt\)" || true)
 frd=$(grep -c "LIFE rebuild local: declined (old content has a frame)" "$R/netsurf.log" || true)
 frb=$(grep -c "LIFE rebuild local: declined (removed block holds objects or frames)" "$R/netsurf.log" || true)
@@ -4238,7 +4348,7 @@ sbr=$(sed -n 's/.*STR \(SIBINS: [0-9]*\/[0-9]* passed\).*/\1/p' $sbp 2>/dev/null
 # Patch 446: those changes build the parent again whole now (the page's
 # own SIBINS assertions still check the siblings' computed colours);
 # sbd counts the parent rebuilds in the page's window, sbdd any decline
-sbd=$(awk '/ page [0-9]+\/[0-9]+ NET-js-block-sibling-insert: navigate/ {on=1; next} on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ {on=0} on' "$R/netsurf.log" |
+sbd=$(pgseg NET-js-block-sibling-insert |
 	grep -c 'LIFE rebuild local: a sibling rule may see the child-list change: the parent, built again whole' || true)
 sbdd=$(grep -c 'LIFE rebuild local: declined (sibling combinator may restyle on insert/remove)' "$R/netsurf.log" || true)
 echo "  JS-block-sibling-insert: ${sbr:-no summary}; ${sbd} insert/remove sibling changes, parent built again whole (2 or more); ${sbdd} sibling declines anywhere"

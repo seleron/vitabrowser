@@ -1,0 +1,202 @@
+# netsurf: sharded simulator autotest -- the gate's 542 network pages
+# split over parallel nsvita-sim processes (patch 666)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 662)
+#
+# Gate time. The serial gate took 25 minutes, 21 of them in one
+# nsvita-sim walking pass N (542 network pages, each settled on a wall
+# clock: 700 ms plus up to 7 s on tall pages) with the CPU idle.
+#
+# Simulator only (#ifdef VITA_HOST_SIM); the Vita build is unchanged.
+# VITA_SIM_SHARD selects the process's share of the autotest:
+#   unset   -- everything, as before.
+#   "main"  -- passes A-D, the interaction pass and the probes; pass N
+#              is skipped whole.
+#   "A-B"   -- a worker: pass N's pages A..B only (0-based, inclusive),
+#              then quit (no interaction pass, no probes). A worker
+#              first loads the page before A (for A = 0, pass D's last)
+#              and waits for it to settle, unrecorded, so page A sees the
+#              same predecessor (cache, memo, cookies) as in the serial
+#              walk: NET-js-sheet-gen counts on NET-js-sheet-inflight's
+#              warm sheet, for one.
+# tools/run-vita-sim.sh runs one "main" and GATE_SHARDS workers (8 by
+# default, time-balanced contiguous ranges from the last run's per-page
+# times) and merges their logs and dumps into the one reference tree
+# the checks read (tools/vita-sim/merge-shards.py).
+#
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -704,10 +704,89 @@
+ 	return vita_passes[i].net ? VITA_PAGE_COUNT : VITA_LOCAL_PAGES;
+ }
+ 
++#ifdef VITA_HOST_SIM
++/* Patch 666 (simulator only): VITA_SIM_SHARD splits one autotest over
++ * several simulator processes, so the gate (tools/run-vita-sim.sh) runs
++ * them side by side. The pages are wall-clock bound (each waits
++ * VITA_SETTLE_MS without a repaint, the network pages up to
++ * VITA_SETTLE_EXTRA_MS more), not CPU bound: the serial pass N was 85%
++ * of the gate's time with the machine idle.
++ *   "main"  passes A-D, no network pages, then the interaction pass and
++ *           the probes, as before.
++ *   "A-B"   a worker: only the network pages A..B (offsets in pass N,
++ *           0-based, inclusive), then autotest.done (no interaction pass,
++ *           no probes). It first loads the page before A (for A = 0,
++ *           pass D's last) as a warm-up with no dumps, no snapshot and
++ *           no measurement: some pages depend on the one before them (a
++ *           sheet still in flight from it, its cache entries), so every
++ *           page is still loaded straight after its own predecessor.
++ * Every page keeps its own index, so its dumps, snapshots and log lines
++ * are named as in a single run; the gate merges the workers' output in
++ * page order (tools/vita-sim/merge-shards.py). Unset: one process does
++ * everything, as before. The device build has none of this. */
++static int vita_shard_mode = -2;	/* -1 off, 0 main, 1 worker */
++static unsigned int vita_shard_a, vita_shard_b;
++static bool vita_shard_warm;		/* the warm-up page is loading */
++
++static void shard_init(void)
++{
++	const char *e;
++	unsigned int a, b;
++
++	if (vita_shard_mode != -2)
++		return;
++	vita_shard_mode = -1;
++	e = getenv("VITA_SIM_SHARD");
++	if (e == NULL || *e == 0)
++		return;
++	if (strcmp(e, "main") == 0) {
++		vita_shard_mode = 0;
++		vita_diag_log("autotest: shard main (VITA_SIM_SHARD)");
++	} else if (sscanf(e, "%u-%u", &a, &b) == 2 && a <= b) {
++		vita_shard_mode = 1;
++		vita_shard_a = a;
++		vita_shard_b = b;
++		vita_diag_log("autotest: shard worker, pages %u-%u "
++			      "(VITA_SIM_SHARD)", a + 1, b + 1);
++	}
++}
++
++/** Does this process load page `idx` of pass `i`? */
++static bool shard_owns(unsigned int i, unsigned int idx)
++{
++	shard_init();
++	if (vita_shard_mode < 0)
++		return true;
++	if (!vita_passes[i].net)
++		return vita_shard_mode == 0;
++	if (vita_shard_mode == 0)
++		return false;
++	return idx - pass_first(i) >= vita_shard_a &&
++	       idx - pass_first(i) <= vita_shard_b;
++}
++
++static bool shard_worker(void)
++{
++	shard_init();
++	return vita_shard_mode == 1;
++}
++#else
++#define shard_owns(i, idx) true
++#endif
++
++/** The first page at or after `idx` that pass `i` loads here. */
++static unsigned int pass_next(unsigned int i, unsigned int idx)
++{
++	while (idx < pass_end(i) && !shard_owns(i, idx))
++		idx++;
++	return idx;
++}
++
+ /** Begin pass `i` (skipping passes with no pages); false if none left. */
+ static bool autotest_begin_pass(struct browser_window *bw, unsigned int i)
+ {
+-	while (i < VITA_PASS_COUNT && pass_first(i) >= pass_end(i))
++	while (i < VITA_PASS_COUNT &&
++	       pass_next(i, pass_first(i)) >= pass_end(i))
+ 		i++;
+ 	if (i >= VITA_PASS_COUNT)
+ 		return false;
+@@ -730,9 +809,21 @@
+ 	}
+ 	vita_autotest = AT_SETTLE;
+ 	vita_input_auto_keyboard = false;
+-	set_message(0, "AUTOTEST pass %c page 1/%u - do not touch",
+-		    vita_passes[i].tag, pass_end(i) - pass_first(i));
+-	open_test_page(bw, pass_first(i));
++#ifdef VITA_HOST_SIM
++	if (vita_passes[i].net && shard_worker()) {
++		/* Patch 666: the page before this worker's first, loaded
++		 * and left as soon as it settles (autotest_pre) */
++		vita_shard_warm = true;
++		set_message(0, "AUTOTEST shard warm-up - do not touch");
++		open_test_page(bw, pass_first(i) + vita_shard_a - 1);
++		return true;
++	}
++#endif
++	set_message(0, "AUTOTEST pass %c page %u/%u - do not touch",
++		    vita_passes[i].tag,
++		    pass_next(i, pass_first(i)) + 1 - pass_first(i),
++		    pass_end(i) - pass_first(i));
++	open_test_page(bw, pass_next(i, pass_first(i)));
+ 	return true;
+ }
+ 
+@@ -803,19 +894,34 @@
+ /** Next page, next pass, or the end of the autotest. */
+ static void autotest_next(struct browser_window *bw)
+ {
+-	if (vita_page + 1 < pass_end(vita_pass)) {
++	unsigned int nx = pass_next(vita_pass, vita_page + 1);
++
++	if (nx < pass_end(vita_pass)) {
+ 		vita_autotest = AT_SETTLE;
+ 	vita_input_auto_keyboard = false;
+ 		set_message(0, "AUTOTEST pass %c page %u/%u - do not touch",
+ 			    vita_passes[vita_pass].tag,
+-			    vita_page + 2 - pass_first(vita_pass),
++			    nx + 1 - pass_first(vita_pass),
+ 			    pass_end(vita_pass) - pass_first(vita_pass));
+-		open_test_page(bw, vita_page + 1);
++		open_test_page(bw, nx);
+ 		return;
+ 	}
+ 	log_pass_summary();
+ 	if (autotest_begin_pass(bw, vita_pass + 1))
+ 		return;
++#ifdef VITA_HOST_SIM
++	if (shard_worker()) {
++		/* Patch 666: a worker's pages are done; the main process
++		 * runs the interaction pass and the probes */
++		vita_autotest = AT_OFF;
++		vita_input_auto_keyboard = true;
++		vita_js_dialog_auto = false;
++		vita_diag_log("autotest: done (shard worker, pages %u-%u)",
++			      vita_shard_a + 1, vita_shard_b + 1);
++		vita_diag_marker("autotest.done");
++		return;
++	}
++#endif
+ 	/* The controls, scripted (vita/interact.c), in the browsing
+ 	 * profile; autotest_finish() once the script is done. */
+ 	apply_run_profile();
+@@ -855,6 +961,18 @@
+ 		if (!page_settled(gw) && !page_timed_out())
+ 			return FRAME_NONE;
+ #ifdef VITA_HOST_SIM
++		if (vita_shard_warm) {
++			/* Patch 666: the warm-up page settled; on to this
++			 * worker's first page (nothing dumped or measured) */
++			vita_shard_warm = false;
++			set_message(0, "AUTOTEST pass %c page %u/%u - do not "
++				    "touch", vita_passes[vita_pass].tag,
++				    vita_shard_a + 1, pass_end(vita_pass) -
++				    pass_first(vita_pass));
++			open_test_page(vita_window_browser(gw),
++				       pass_first(vita_pass) + vita_shard_a);
++			return FRAME_NONE;
++		}
+ 		if (vita_autotest == AT_BOTTOM_SETTLE &&
+ 				vita_passes[vita_pass].tag == 'N' &&
+ 				!page_timed_out() &&
