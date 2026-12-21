@@ -731,3 +731,45 @@ Phase 1 bar: forum still fails (stackoverflow Cloudflare: needs blob: URLs,
 unit 679, then Workers; old.reddit blocks Chrome too). Lowest loaded
 visuals now: ddglite 0.371, guardian 0.410 (flip), youtube 0.667 (unit 673
 in review: 0.922), github 0.690.
+
+## 2026-12-21 (evening) -- batch 673-680 landed (sc-final, master 7f2741b)
+
+Full 21-site run, fresh Chrome references
+(`~/vitabrowser-work/score/sc-final`). Compared with sc675 (master 4fcf679,
+this morning's run):
+
+| tier | sc675 | sc-final |
+|---|---|---|
+| static | 92.7 | 92.7 |
+| wiki | 94.7 | 94.7 |
+| news | 89.6 | **93.6** |
+| forum | 57.5 | 56.9 |
+| wordpress | 93.7 | 93.7 |
+| jquery | 94.0 | 94.0 |
+| docs | 92.1 | 92.1 |
+| search | 92.5 | 90.7 |
+| spa | 87.5 | **90.9** |
+| **all** | **87.8** | **89.0** |
+
+Gains match the units: youtube 86.7 -> 97.2 (673: pre-layout measurement,
+nested flex stretch, shadow ink), guardian 76.3 -> 93.3 (676: the consent
+dialog is now Chrome's centred modal on every run -- the sc675 drop was its
+iframe cascading at the 300x150 default size).
+
+Drops, looked at against frames and earlier runs, none from the batch:
+- google 92.5 -> 90.7 (visual 0.956 -> 0.887): the async "Trending searches"
+  block is missing at shot time in some runs (same variance recorded for 677
+  and 680).
+- hackernews 94.7 -> 92.6, bbc 94.4 -> 93.1: live content churn (story order,
+  headlines); no layout change between the units' base and fix arms.
+
+Not visible in the score: 674 (GitHub header icons centred, single slanted
+separator; github 87.4, its remaining gap is the `@layer` cascade), 677
+(MDN search pill, GitHub relative dates, old.reddit login fields), 678
+(wrapped inline rects), 679 (real `blob:` URLs; Stack Overflow's Cloudflare
+check now stops at the missing Web Worker), 680 (wpblog's abbr underlines
+under their words; the 16 px ink-block visual metric does not see them).
+
+Phase 1 bar: only the forum tier fails (stackoverflow needs Workers;
+old.reddit blocks Chrome too). Lowest loaded visuals: ddglite 0.402 (Chrome
+reference blocked), github 0.684, claude 0.736, python 0.763.
