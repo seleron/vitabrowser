@@ -1,0 +1,477 @@
+# netsurf: fold calc() inside translate*() before the -macsurf-transform
+# rename (patch 668)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 666)
+#
+# docs.python.org at 960x544 hides its mobile sidebar with
+#   transform: translateX(calc(-100% - 10px))
+# (pydoctheme.css, @media (max-width: 1023px)). libcss's
+# -macsurf-transform parser calls css__parse_unit_specifier, which
+# takes only DIMENSION / NUMBER / PERCENTAGE tokens, so a calc()
+# FUNCTION token makes the whole declaration invalid and the panel
+# painted over the left 290px of the page. Plain translateX(-100%)
+# and translateX(-50px) already worked (fixes610 percent path).
+#
+# css_rewrite.c gains a same-size, copy-on-write pass
+# (macsurf__rewrite_transform_calc_w) run before the transform:
+# -> -macsurf-transform: rename in both the sheet chain and the
+# inline-style chain. It folds calc() arguments of translate(),
+# translateX() and translateY() whose terms are only %, px,
+# unitless numbers and + - * / in parentheses to the single
+# dimension/percentage the parser accepts: pure percent and pure px
+# exactly; a mixed pct+px term keeps its percent component (the
+# packed storage holds one int8 per axis, flagged percent or px,
+# so both cannot be stored -- exact mixed support is proposed in
+# notes/libcss-proposal.md, a -macsurf-transform-px property).
+# Anything else (em/rem/vw, var(), length * length) is left
+# byte-for-byte unchanged.
+#
+# Gate page CSS-offcanvas-calc (18 pixel checks, Chromium extents):
+# with the fold disarmed the vector is all-unshifted (check fails);
+# restored, 18/18.
+# Scorecard python, same Chrome reference: 84.5 -> 87.9,
+# visual 0.664 -> 0.748, text 0.955 unchanged. The mobile top bar
+# (.mobile-nav flex children) still does not paint: separate issue,
+# left open.
+#
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -4501,6 +4501,408 @@
+ }
+ 
+ 
++/* VitaBrowser unit 668: fold calc() inside translate*() arguments.
++ *
++ * docs.python.org hides its mobile sidebar with
++ *   transform: translateX(calc(-100% - 10px));
++ * and libcss's -macsurf-transform parser calls
++ * css__parse_unit_specifier, which takes only DIMENSION / NUMBER /
++ * PERCENTAGE tokens: a FUNCTION token (calc) makes the whole
++ * declaration invalid, so the panel stayed at left:0 covering the
++ * page. The packed storage holds one int8 per axis, flagged percent
++ * or px (fixes610), so a mixed pct+px term cannot be represented
++ * exactly; this pass folds what the storage can represent:
++ *   pure percent -> -100%      (exact)
++ *   pure px      -> -310px     (exact, within the int8 range the
++ *                               plain-px parser already clamps to)
++ *   mixed        -> percent component only (the px term is dropped:
++ *                   calc(-100% - 10px) -> -100%, still fully
++ *                   off-screen; the exact form needs a libcss
++ *                   storage change, see notes/libcss-proposal.md)
++ * Only %, px, unitless numbers and + - * / in parentheses are
++ * evaluated; anything else (em/rem/vw, var(), % * px) is left
++ * byte-for-byte unchanged. Same-size, copy-on-write; runs before
++ * the transform: -> -macsurf-transform: rename in both chains. */
++enum macsurf__tcalc_kind {
++	MACSURF_TCALC_NUM,  /* unitless number */
++	MACSURF_TCALC_PCT,  /* percentage */
++	MACSURF_TCALC_PX,   /* pixels */
++	MACSURF_TCALC_MIX   /* pct + px */
++};
++struct macsurf__tcalc_val {
++	enum macsurf__tcalc_kind kind;
++	double pct;  /* percent component (PCT, MIX) */
++	double px;   /* pixel component (PX, MIX) */
++	double num;  /* unitless value (NUM) */
++	bool ok;     /* false: not foldable (bad unit, length*length, ...) */
++};
++
++static struct macsurf__tcalc_val
++macsurf__tcalc_sum(const char *s, int len, int *p);
++
++static struct macsurf__tcalc_val
++macsurf__tcalc_primary(const char *s, int len, int *p)
++{
++	struct macsurf__tcalc_val v;
++	double num;
++	int q;
++
++	v.kind = MACSURF_TCALC_NUM;
++	v.pct = 0.0;
++	v.px = 0.0;
++	v.num = 0.0;
++	v.ok = true;
++	q = macsurf__cc_skip_ws(s, len, *p);
++	if (q < len && s[q] == '(') {
++		struct macsurf__tcalc_val inner;
++		q++;
++		inner = macsurf__tcalc_sum(s, len, &q);
++		q = macsurf__cc_skip_ws(s, len, q);
++		if (q >= len || s[q] != ')') {
++			v.ok = false;
++			*p = q;
++			return v;
++		}
++		*p = q + 1;
++		return inner;
++	}
++	if (!macsurf__cc_read_number(s, len, &q, &num)) {
++		v.ok = false;
++		*p = q;
++		return v;
++	}
++	q = macsurf__cc_skip_ws(s, len, q);
++	if (q < len && s[q] == '%') {
++		v.kind = MACSURF_TCALC_PCT;
++		v.pct = num;
++		*p = q + 1;
++		return v;
++	}
++	if (q + 1 < len && s[q] == 'p' &&
++			(s[q + 1] == 'x' || s[q + 1] == 'X')) {
++		v.kind = MACSURF_TCALC_PX;
++		v.px = num;
++		*p = q + 2;
++		return v;
++	}
++	if (q < len && ((s[q] >= 'a' && s[q] <= 'z') ||
++			(s[q] >= 'A' && s[q] <= 'Z') || s[q] == '.')) {
++		v.ok = false;  /* some other unit: not foldable */
++		*p = q;
++		return v;
++	}
++	v.kind = MACSURF_TCALC_NUM;
++	v.num = num;
++	*p = q;
++	return v;
++}
++
++static bool macsurf__tcalc_is_num(const struct macsurf__tcalc_val *v,
++		double *out)
++{
++	if (v->kind != MACSURF_TCALC_NUM) return false;
++	*out = v->num;
++	return true;
++}
++
++/* Length-ish value as (pct, px); NUM counts as 0 only. */
++static bool macsurf__tcalc_as_len(const struct macsurf__tcalc_val *v,
++		double *pct, double *px)
++{
++	switch (v->kind) {
++	case MACSURF_TCALC_NUM:
++		if (v->num != 0.0) return false;
++		*pct = 0.0; *px = 0.0;
++		return true;
++	case MACSURF_TCALC_PCT:
++		*pct = v->pct; *px = 0.0;
++		return true;
++	case MACSURF_TCALC_PX:
++		*pct = 0.0; *px = v->px;
++		return true;
++	case MACSURF_TCALC_MIX:
++		*pct = v->pct; *px = v->px;
++		return true;
++	}
++	return false;
++}
++
++static struct macsurf__tcalc_val
++macsurf__tcalc_factor(const char *s, int len, int *p)
++{
++	struct macsurf__tcalc_val v;
++
++	*p = macsurf__cc_skip_ws(s, len, *p);
++	if (*p < len && (s[*p] == '+' || s[*p] == '-')) {
++		bool neg = s[*p] == '-';
++		(*p)++;
++		v = macsurf__tcalc_primary(s, len, p);
++		if (neg) {
++			if (v.kind == MACSURF_TCALC_NUM) v.num = -v.num;
++			v.pct = -v.pct;
++			v.px = -v.px;
++		}
++		return v;
++	}
++	return macsurf__tcalc_primary(s, len, p);
++}
++
++static struct macsurf__tcalc_val
++macsurf__tcalc_product(const char *s, int len, int *p)
++{
++	struct macsurf__tcalc_val lhs = macsurf__tcalc_factor(s, len, p);
++
++	for (;;) {
++		int q = macsurf__cc_skip_ws(s, len, *p);
++		struct macsurf__tcalc_val rhs;
++		char op;
++
++		if (q >= len || (s[q] != '*' && s[q] != '/'))
++			return lhs;
++		op = s[q];
++		q++;
++		*p = q;
++		rhs = macsurf__tcalc_factor(s, len, p);
++		if (!lhs.ok || !rhs.ok) {
++			lhs.ok = false;
++			continue;
++		}
++		if (op == '*') {
++			double rn, ln, lp, lx, rp, rx;
++			if (macsurf__tcalc_is_num(&rhs, &rn) &&
++					macsurf__tcalc_is_num(&lhs, &ln)) {
++				lhs.num = ln * rn;
++			} else if (macsurf__tcalc_is_num(&rhs, &rn) &&
++					macsurf__tcalc_as_len(&lhs, &lp, &lx)) {
++				lp *= rn; lx *= rn;
++				lhs.pct = lp; lhs.px = lx;
++				lhs.kind = (lp != 0.0 && lx != 0.0) ?
++					MACSURF_TCALC_MIX :
++					(lp != 0.0 ? MACSURF_TCALC_PCT :
++					 MACSURF_TCALC_PX);
++			} else if (macsurf__tcalc_is_num(&lhs, &ln) &&
++					macsurf__tcalc_as_len(&rhs, &rp, &rx)) {
++				rp *= ln; rx *= ln;
++				lhs.pct = rp; lhs.px = rx;
++				lhs.kind = (rp != 0.0 && rx != 0.0) ?
++					MACSURF_TCALC_MIX :
++					(rp != 0.0 ? MACSURF_TCALC_PCT :
++					 MACSURF_TCALC_PX);
++			} else {
++				lhs.ok = false;  /* length * length */
++			}
++		} else {  /* '/' */
++			double rn, ln;
++			if (!macsurf__tcalc_is_num(&rhs, &rn) || rn == 0.0) {
++				lhs.ok = false;
++			} else if (macsurf__tcalc_is_num(&lhs, &ln)) {
++				lhs.num = ln / rn;
++			} else {
++				lhs.pct /= rn;
++				lhs.px /= rn;
++			}
++		}
++	}
++}
++
++static struct macsurf__tcalc_val
++macsurf__tcalc_sum(const char *s, int len, int *p)
++{
++	struct macsurf__tcalc_val lhs = macsurf__tcalc_product(s, len, p);
++
++	for (;;) {
++		int q = macsurf__cc_skip_ws(s, len, *p);
++		struct macsurf__tcalc_val rhs;
++		double lp, lx, rp, rx;
++		char op;
++
++		if (q >= len || (s[q] != '+' && s[q] != '-'))
++			return lhs;
++		op = s[q];
++		q++;
++		*p = q;
++		rhs = macsurf__tcalc_product(s, len, p);
++		if (!lhs.ok || !rhs.ok) {
++			lhs.ok = false;
++			continue;
++		}
++		if (!macsurf__tcalc_as_len(&lhs, &lp, &lx) ||
++				!macsurf__tcalc_as_len(&rhs, &rp, &rx)) {
++			lhs.ok = false;  /* unitless non-zero added to a length */
++			continue;
++		}
++		if (op == '+') { lp += rp; lx += rx; }
++		else { lp -= rp; lx -= rx; }
++		lhs.pct = lp; lhs.px = lx;
++		lhs.num = 0.0;
++		lhs.kind = (lp != 0.0 && lx != 0.0) ? MACSURF_TCALC_MIX :
++			(lp != 0.0 ? MACSURF_TCALC_PCT :
++			 (lx != 0.0 ? MACSURF_TCALC_PX : MACSURF_TCALC_NUM));
++	}
++}
++
++/* Format one component, patch 92 style: whole numbers as integers. */
++static int macsurf__tcalc_format(char *rep, size_t rep_size, double v,
++		const char *unit)
++{
++	if (v == (double)(long)v && v > -1e9 && v < 1e9)
++		return snprintf(rep, rep_size, "%ld%s", (long)v, unit);
++	return snprintf(rep, rep_size, "%.4f%s", v, unit);
++}
++
++/* Evaluate the calc(...) whose '(' is at start-1 and whose ')' is at
++ * end. True + formatted token on success. */
++static bool
++macsurf__tcalc_eval(const char *s, size_t start, size_t end,
++		char *rep, size_t rep_size)
++{
++	struct macsurf__tcalc_val v;
++	int p = (int)start;
++	int rlen;
++
++	v = macsurf__tcalc_sum(s, (int)end, &p);
++	p = macsurf__cc_skip_ws(s, (int)end, p);
++	if (!v.ok || p != (int)end) return false;  /* bad or trailing junk */
++	if (v.kind == MACSURF_TCALC_NUM) {
++		if (v.num != 0.0) return false;  /* unitless non-zero */
++		return snprintf(rep, rep_size, "0") >= 0;
++	}
++	if (v.px == 0.0 && v.pct != 0.0)
++		rlen = macsurf__tcalc_format(rep, rep_size, v.pct, "%");
++	else if (v.pct == 0.0 && v.px != 0.0)
++		rlen = macsurf__tcalc_format(rep, rep_size, v.px, "px");
++	else if (v.pct != 0.0)  /* mixed: percent component only */
++		rlen = macsurf__tcalc_format(rep, rep_size, v.pct, "%");
++	else
++		return snprintf(rep, rep_size, "0") >= 0;
++	return rlen > 0 && (size_t)rlen < rep_size;
++}
++
++static bool macsurf__tcalc_name_at(const char *s, size_t i, size_t n,
++		const char *name, size_t name_len)
++{
++	if (i + name_len >= n) return false;
++	if (s[i + name_len] != '(') return false;
++	for (size_t k = 0; k < name_len; k++) {
++		char a = s[i + k];
++		char b = name[k];
++		if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
++		if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
++		if (a != b) return false;
++	}
++	return true;
++}
++
++static bool
++macsurf__rewrite_transform_calc_run(const char *data, char **w,
++		size_t in_size)
++{
++	const char *out = data;  /* unit 555: read here until first write */
++	size_t i;
++	int changed = 0;
++
++	i = 0;
++	while (i < in_size) {
++		size_t j;
++		size_t close_pos;
++		int depth;
++		if (out[i] != 't' && out[i] != 'T') {
++			const char *cp = (const char *)memchr(out + i, 't',
++					in_size - i);
++			const char *cT = (const char *)memchr(out + i, 'T',
++					in_size - i);
++			if (cp == NULL && cT == NULL) break;
++			if (cp == NULL) cp = cT;
++			else if (cT != NULL && cT < cp) cp = cT;
++			i = (size_t)(cp - out);
++			continue;
++		}
++		if (!macsurf__tcalc_name_at(out, i, in_size, "translateX", 10) &&
++				!macsurf__tcalc_name_at(out, i, in_size, "translateY", 10) &&
++				!macsurf__tcalc_name_at(out, i, in_size, "translate", 9)) {
++			i++;
++			continue;
++		}
++		/* Find this call's matching ')'. */
++		j = i + 1;
++		while (j < in_size && out[j] != '(') j++;
++		if (j >= in_size) break;
++		depth = 1;
++		close_pos = j;
++		for (size_t k = j + 1; k < in_size && depth > 0; k++) {
++			if (out[k] == '(') depth++;
++			else if (out[k] == ')') {
++				depth--;
++				if (depth == 0) close_pos = k;
++			}
++		}
++		if (depth != 0) break;
++		/* Fold every calc(...) inside this call's arguments. */
++		for (size_t a = j + 1; a < close_pos;) {
++			char rep[40];
++			size_t cc, cc_close, span;
++			int cdepth;
++			if ((out[a] != 'c' && out[a] != 'C') ||
++					!macsurf__tcalc_name_at(out, a, in_size, "calc", 4) ||
++					(a > 0 && ((out[a - 1] >= 'a' && out[a - 1] <= 'z') ||
++						(out[a - 1] >= 'A' && out[a - 1] <= 'Z') ||
++						(out[a - 1] >= '0' && out[a - 1] <= '9') ||
++						out[a - 1] == '_' || out[a - 1] == '-'))) {
++				a++;
++				continue;
++			}
++			cc = a + 4;  /* the '(' of calc( */
++			cdepth = 1;
++			cc_close = cc;
++			for (size_t k = cc + 1; k < close_pos && cdepth > 0; k++) {
++				if (out[k] == '(') cdepth++;
++				else if (out[k] == ')') {
++					cdepth--;
++					if (cdepth == 0) cc_close = k;
++				}
++			}
++			if (cdepth != 0) break;
++			if (macsurf__tcalc_eval(out, cc + 1, cc_close, rep,
++					sizeof rep)) {
++				size_t rlen = strlen(rep);
++				span = cc_close - a + 1;
++				if (rlen <= span) {
++					if (!macsurf__rw_cow(w, &out, in_size))
++						return false;
++					memcpy((char *)out + a, rep, rlen);
++					memset((char *)out + a + rlen, ' ', span - rlen);
++					changed = 1;
++					a += span;
++					continue;
++				}
++			}
++			a = cc_close + 1;
++		}
++		i = close_pos + 1;
++	}
++	return changed != 0;
++}
++
++static bool
++macsurf__rewrite_transform_calc_w(const char *data, size_t in_size,
++		char **w)
++{
++	static const char *const keys[] = { "translateX(", "translateY(",
++		"translate(", "calc(", NULL };
++	if (!macsurf__has_any_ci(data, in_size, keys))
++		return false;
++	return macsurf__rewrite_transform_calc_run(data, w, in_size);
++}
++
++static char *
++macsurf__rewrite_transform_calc(const char *data, size_t in_size)
++{
++	char *w = NULL;
++	bool ch = macsurf__rewrite_transform_calc_w(data, in_size, &w);
++	return macsurf__rw_cow_result(ch, w);
++}
++
++
+ /* fixes364 - emit `-macsurf-hstripe-bg: c1 c2;` for each
+  * `repeating-linear-gradient(to bottom, ...)` encountered.
+  *
+@@ -7903,6 +8305,16 @@
+ 		src_size = cur_size;
+ 	}
+ 
++	/* VitaBrowser unit 668: calc() inside translate*() in inline
++	 * styles, before the transform rename below (see the sheet
++	 * chain). */
++	next = macsurf__rewrite_transform_calc(src, src_size);
++	if (next != NULL) {
++		if (cur != NULL) free(cur);
++		cur = next; cur_size = src_size;
++		src = (const char *)cur; src_size = cur_size;
++	}
++
+ 	next = macsurf__rewrite_transform(src, src_size, &next_size);
+ 	if (next != NULL) {
+ 		if (cur != NULL) free(cur);
+@@ -9424,6 +9836,11 @@
+ 	 * In-place same-size rewrite. */
+ 	macsurf__rw_same(&t, macsurf__rewrite_calc_aspect_w);
+ 
++	/* VitaBrowser unit 668: fold calc() inside translate*() args
++	 * (calc(-100% - 10px) -> -100%) before the transform rename
++	 * below -- libcss's -macsurf-transform parser takes no calc. */
++	macsurf__rw_same(&t, macsurf__rewrite_transform_calc_w);
++
+ 	/* fixes364 - emit `-macsurf-hstripe-bg: c1 c2;` for each
+ 	 * `repeating-linear-gradient(to bottom, ...)` so the plotter can
+ 	 * paint real alternating-row stripes for Platinum title bars.
