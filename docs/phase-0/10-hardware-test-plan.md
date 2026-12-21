@@ -32132,3 +32132,99 @@ The `navigator.vendor` / `hardwareConcurrency` inconsistencies it noted
 are queued as a small follow-up (they are wrong whatever Cloudflare
 does). No code change; the unit's notes stay in
 `~/vitabrowser-work/pi/cfwall/notes/`.
+
+## 2026-12-21 — unit 670: GitHub file list header row and tall rows
+
+The GitHub repository page showed a "Name | Last commit message |
+Last commit date" header row above the file list and only two file
+rows on screen. The header is not hidden with a visually-hidden
+class or clip-path: GitHub collapses it with
+`.OverviewHeaderRow__Z_ScMh { height: 0px !important; line-height:
+0 !important }` and `font-size: 0px !important` on its row, and
+Chrome's `innerText` still contains the header text. The rows were
+~100 px tall in ours against 41 px in Chrome (border rows at
+y=358, 458 in the base frame against Chrome's 346, 387, 428...).
+
+Cause, both in `content/handlers/html/layout.c`: `line_height()`
+floored every line-height at the font size (fixes276), so
+`line-height: 0` rendered as a full 14 px line and the header row
+stayed visible; and `layout_line()` pass 2 "left for the next line"
+a `white-space: nowrap` text box whenever a zero-width inline
+start box preceded it, stranding the start box on one line and the
+inline-end on a third -- GitHub's commit-message `<a>` inside a
+nowrap div came out 3 lines tall instead of 1.
+
+Fix (patch 670, one file, `layout.c`): the font-size floor is
+removed from `line_height()` (the `>1000` garbage-value guard is
+kept, falling back to the font size), and the force-in branch in
+`layout_line()` now also fires for nowrap boxes when there are no
+floats, placing the following zero-width inline-ends on the same
+line. This is shared layout code (line height and inline line
+breaking), not GitHub-specific.
+
+Tests: `testpages/pages/CSS-line-height-zero.html` (LH670, 11/11)
+and `CSS-nowrap-inline.html` (NW670, 7/7), both Chromium-verified
+and registered in `tools/run-vita-sim.sh` with gate blocks that
+fail on any missed summary. Disarms bite: restoring the floor
+gives LH670 6/11; reverting the force-in condition gives NW670
+2/7. Full gate `gate1.log` ends `GATE_EXIT:0`.
+
+Numbers (scorecard, same Chrome reference via `--reuse-ref`):
+score 85.0 -> 87.7, visual 0.626 -> 0.692, text 1.0 both; file
+rows 41 px apart with the header gone, 4 rows on screen. The date
+column still shows the absolute date: `relative-time` renders its
+text from a shadow root, which this engine does not render --
+separate work, as are the header icons, the breadcrumb "/" drawn
+as "|", and the oversized "About" heading (noted in
+`notes/other.md`).
+
+## 2026-12-21 -- unit 670, Review 1: nowrap force-in must not fire after real content
+
+The first delivery's nowrap force-in fired for any nowrap box,
+including one after real words, so a mid-line nowrap span stayed
+on line 1 and overflowed a 200 px box instead of moving whole to
+line 2 (Chromium: box height 40, span offset 20; the v1 build:
+one overflowing line). Cause: the force-in condition in
+`layout_line()` (`content/handlers/html/layout.c`) was
+`(inline_count == 1 || no_wrap)` with no test of what had already
+been placed on the line.
+
+Fix: the condition is now `(inline_count == 1 || (no_wrap &&
+x == 0))`. At that point `x` has been restored to `x_previous`,
+so `x == 0` means nothing with width has been placed -- only
+zero-width inline start boxes precede the box, the GitHub case.
+After real content `x > 0` and the box is left for the next line.
+
+Tests: `CSS-nowrap-inline.html` gained the two NWREV cases as
+checks 8-9 (direct `<span>` and `<span>` inside `<a>`); NW670 is
+now 9/9 in Chromium and in our engine, gate expectation updated.
+The checks assert the box height (40, not the forced-in 20): an
+inline element's rect in this engine reports its zero-width
+inline-start box, which stays on line 1 even when the text wraps.
+Disarm: dropping the `x == 0` guard fails exactly checks 8 and 9
+(7/9, box 20); restored, 9/9. Full gate `gate2.log` ends
+`GATE_EXIT:0`; patch rebuilt, `PATCH OK`.
+
+Wide-effect check (the line-height floor removal touches every
+page with a line-height below its font size): scorecard against
+the shared sc666 Chrome reference, master binary vs fix binary,
+for github, wikipedia, bbc, guardian, hackernews, jquery,
+python, rte. No visual drops by more than 0.01 (worst: jquery
+-0.001; guardian visual identical, score -0.1 on text recall);
+github 85.0 -> 87.7, visual 0.626 -> 0.692, the only mover.
+Mean 86.5 -> 86.9.
+
+**Reviewer note (controller, 2026-12-21):** returned once. v1 forced any
+nowrap box onto the current line, so a nowrap span after ordinary words
+overflowed its box instead of moving to the next line; the gate did not
+cover that case. Shown with a 200px page (Chromium and master: span on
+line 2; v1: one overflowing line). Review 1 added the `x == 0` guard and two
+checks. Controller re-checks on the final build: NW670 9/9, LH670 11/11, the
+regression page renders as master; own disarm of the guard (back to
+`(no_wrap)`) gives NW670 7/9, restored 9/9; sandbox diff identical to the
+committed patch body. Wide effect (8 sites, same Chrome reference, both arms):
+github visual 0.626 -> 0.692, the other seven within 0.003. Known gap,
+queued: an inline element whose text moves to the next line keeps its
+zero-width start box on the previous line, so its getBoundingClientRect().top
+reports the old line (the two NWREV checks assert box height for that
+reason). Main-tree gate with 670 (8 shards, HTTPD_PORT=45460): exit 0, 213 s.
