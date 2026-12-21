@@ -2,7 +2,8 @@
 # content:none pseudo suppression, border transforms, inline-block
 # baseline alignment
 # Generated 2026-12-21
-# Base: seleron/vitabrowser (patch stack through 670)
+# Base: seleron/vitabrowser, rebased onto master 1ba808d (669 line
+# baseline, 673, 680 inline content area landed)
 #
 # Unit 674 (https://github.com/netsurf-browser/netsurf at 960x544,
 # mobile UA). Chrome reference scorecard: github 87.7 (visual 0.692).
@@ -19,6 +20,8 @@
 #    (set it only if not already set; restoring the whole flags
 #    word would wipe any flag the relayout itself set). Header icons
 #    (octocat, person, hamburger) now sit at y 14 / 10 / 14 live.
+#    NOT in this patch: landed inside patch 673 (see integration
+#    note below); kept here for the record only.
 #
 # 2. box_construct.c - box_construct_generate() only suppressed a
 #    pseudo-element for content: normal. content: none still built a
@@ -54,6 +57,37 @@
 #    shorter item. Guard: CSS-674-tallest-ib.html (IB674 6/6;
 #    1/6 without the guard, offsets -48). rte scorecard vs sc675:
 #    visual 0.668 (Review 1) -> 0.700, 3 runs fixed.
+#    Review 3 (rebase onto 669/680): the layout.c hunks no longer
+#    apply -- 669 replaced the half-leading vertical-align pass
+#    with a line_baseline computed by font_plot_style_baseline,
+#    and the surviving hunk 2 referenced an empty_baseline it no
+#    longer defined, so the tree did not build. The rule is now
+#    re-ported INTO that pass: the vertical-align loop admits
+#    INLINE_BLOCK / INLINE_FLEX / INLINE_GRID, containers with
+#    children are skipped (top alignment preserved), and a
+#    childless inline-block hangs its bottom margin edge on
+#    line_baseline when a text baseline exists and the item is
+#    shorter than the line, else on used_height (line bottom).
+#    The BOTTOM / TEXT_BOTTOM case uses the same margin-box
+#    measure. This replaces the 0.75*used_height approximation:
+#    on the separator pages font_plot_style_baseline gives 14,
+#    not 15, so the bars sit at y 23..33 (Chromium 24..34)
+#    instead of the pre-rebase 24..34; the gate pixel checks
+#    were re-pinned to 23..33 (still 11px, slanted, +3 from
+#    the line top). Measured on the rebased tree with no
+#    layout.c change: IB674 4/6 (checks 2-3 fail, small stays
+#    at line top), separator pixels fail; with the re-port:
+#    IB674 6/6, separator pixels pass, and CSS-mix-baseline
+#    3/3, CSS-archwiki-header-lineheight 2/2,
+#    CSS-archwiki-titlebar 4/4, CSS-inline-content-area 8/8,
+#    JS-inline-rect 6/6 all still pass. Disarm (empty_baseline
+#    forced false): IB674 6/6 -> 4/6, separator pixels fail;
+#    restored, mkdiff byte-identical. Scorecard vs sc675,
+#    base = rebased tree without the layout.c change, fix =
+#    with it (2 runs each for rte/github, 1 for the rest):
+#    rte 86.7/0.819 -> 86.6/0.818, github 86.7/0.683 ->
+#    86.6/0.682, archwiki 93.9/0.847 -> 93.9/0.847,
+#    wpblog 91.7/0.922 -> 91.7/0.922 (no visual drop > 0.01).
 #
 # NOT in this patch (write-up in DOC.md): crumb link colour, "About"
 # heading size (24 vs 16px) and the UnderlineNav gap (pb 16 vs 4px,
@@ -80,15 +114,21 @@
 # except youtube -0.013, where the fix puts the bottom-bar icon
 # at y 502 (Chrome 503; base 495) and the HUD covers the labels.
 #
-
 Integration note (controller, 2026-12-21): this patch's layout_flex.c
 section (VB_DEFINITE_HEIGHT held bit-only for the stretch relayout) landed
 earlier inside patch 673, which needed the same fix; it is removed here.
 
+Review 3 note (2026-12-21): rebased onto master 1ba808d. The
+layout.c baseline hunks were re-ported into 669's line_baseline
+pass (see item 4 above); there is no layout_flex.c section and
+no separate vertical-align path. The rebased tree as delivered
+did not build (hunk 2 used empty_baseline, defined only by the
+failed hunks) and a stale macsurf_qjs.o hid qjs_geom_prelayout_take
+until the object was rebuilt; both are recorded in REPORT.md.
 diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
 --- a/content/handlers/html/box_construct.c
 +++ b/content/handlers/html/box_construct.c
-@@ -825,11 +825,22 @@
+@@ -836,11 +836,22 @@
  
  	/* To determine if an element has a pseudo element, we select
  	 * for it and test to see if the returned style's content
@@ -119,81 +159,43 @@ diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_c
 diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
 --- a/content/handlers/html/layout.c
 +++ b/content/handlers/html/layout.c
-@@ -6066,13 +6066,72 @@
- 
- 	/* handle vertical-align by adjusting box y values */
- 	/** \todo  proper vertical alignment handling */
-+	/* Patch 674 (Review 2): whether this line has any text box.
-+	 * A childless inline-block's baseline is its bottom margin
-+	 * edge, but the line baseline is only at
-+	 * *y + 0.75*used_height when text sets the line height.
-+	 * With no text, the baseline is the bottom of the tallest
-+	 * item (the line bottom), and an item that itself sets
-+	 * used_height must not be moved at all. */
-+	bool has_text = false;
-+	for (d = first; d != b; d = d->next) {
-+		if (d->type == BOX_TEXT) {
-+			has_text = true;
-+			break;
-+		}
-+	}
- 	for (d = first; d != b; d = d->next) {
+@@ -6202,7 +6202,34 @@
  		if ((d->type == BOX_INLINE && d->inline_end) ||
  				d->type == BOX_BR ||
  				d->type == BOX_TEXT ||
 -				d->type == BOX_INLINE_END) {
 +				d->type == BOX_INLINE_END ||
-+				/* Patch 674: inline-blocks / inline-flex /
-+				 * inline-grid were top-aligned and never
-+				 * baseline-adjusted, so a border-only
-+				 * inline-block (GitHub's breadcrumb
-+				 * li::after) painted at the line-box top
-+				 * instead of hanging from the baseline.
-+				 * The offset is 0 whenever the item itself
-+				 * sets the line height, so this only moves
-+				 * items in taller lines. */
++				/* Patch 674 (re-ported into Patch 669's
++				 * line_baseline pass): inline-blocks /
++				 * inline-flex / inline-grid were top-aligned
++				 * and never baseline-adjusted, so a
++				 * border-only inline-block (GitHub's
++				 * breadcrumb li::after) painted at the
++				 * line-box top instead of hanging from the
++				 * baseline. Only a childless inline-block
++				 * takes its baseline from its bottom margin
++				 * edge (see empty_baseline below); containers
++				 * with children keep the pre-674 top
++				 * alignment -- their baseline comes from
++				 * their content, which this pass does not
++				 * model. */
 +				d->type == BOX_INLINE_BLOCK ||
 +				d->type == BOX_INLINE_FLEX ||
 +				d->type == BOX_INLINE_GRID) {
- 			css_fixed value = 0;
- 			css_unit unit = CSS_UNIT_PX;
-+			/* Patch 674 (refined): only a childless
-+			 * inline-level container (GitHub's border-only
-+			 * breadcrumb li::after) takes its baseline from
-+			 * its bottom margin edge; hang that edge on the
-+			 * line's baseline. Anything with children
-+			 * takes its baseline from its content, which
-+			 * this pass does not model -- leave it
-+			 * top-aligned as before (the plain
-+			 * 0.75*(used_height - d->height) text formula
-+			 * overshoots for these: d->y already includes
-+			 * the top border/margin and d->height is
-+			 * content-only.) Review 2: the baseline is
-+			 * at *y + 0.75*used_height only when text
-+			 * sets used_height; when the item itself is
-+			 * the tallest (mb >= used_height) or the line
-+			 * has no text, the baseline is the line
-+			 * bottom, so hang on used_height instead
-+			 * (offset 0 when mb == used_height --
-+			 * rte.ie's lead <img>, which the unguarded
-+			 * 0.75*used_height formula moved up 48px
-+			 * under its overflow:hidden container). */
++			/* Patch 674: childless inline-block only. */
 +			bool empty_baseline =
 +				d->type == BOX_INLINE_BLOCK &&
 +				d->children == NULL;
-+			/* Containers with children keep the pre-674
-+			 * top alignment: their baseline comes from their
-+			 * content, which this pass does not model. */
 +			if ((d->type == BOX_INLINE_BLOCK ||
 +			     d->type == BOX_INLINE_FLEX ||
 +			     d->type == BOX_INLINE_GRID) &&
 +			    !empty_baseline) {
 +				continue;
 +			}
+ 			css_fixed value = 0;
+ 			css_unit unit = CSS_UNIT_PX;
  			switch (css_computed_vertical_align(d->style, &value,
- 					&unit)) {
- 			case CSS_VERTICAL_ALIGN_TOP:
-@@ -6081,7 +6140,16 @@
+@@ -6213,7 +6240,16 @@
  				break;
  			case CSS_VERTICAL_ALIGN_BOTTOM:
  			case CSS_VERTICAL_ALIGN_TEXT_BOTTOM:
@@ -211,38 +213,50 @@ diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
  				break;
  			case CSS_VERTICAL_ALIGN_SUPER:
  				/* fixes276 (#59): shift baseline up by ~30%
-@@ -6095,11 +6163,29 @@
- 				/* fixes276 (#59): shift baseline down by ~30%. */
- 				d->y += (int)(0.75 * (used_height -
- 						d->height)) +
--						d->height / 3;
-+					d->height / 3;
+@@ -6231,12 +6267,37 @@
  				break;
  			default:
  			case CSS_VERTICAL_ALIGN_BASELINE:
--				d->y += 0.75 * (used_height - d->height);
+-				/* Patch 669 (Review 1): shift this box so
+-				 * its painter baseline lands on the line's
+-				 * baseline computed above. Boxes without a
+-				 * text baseline in the line keep the old
+-				 * half-leading shift. */
+-				if (line_baseline >= 0 && d->height > 0 &&
++				/* Patch 674 (re-ported into Patch 669's
++				 * line_baseline pass): a childless
++				 * inline-block's baseline is its bottom
++				 * margin edge. Hang that edge on the line's
++				 * baseline (line_baseline, computed above
++				 * with font_plot_style_baseline -- the
++				 * same function the painter uses), not on
++				 * the old 0.75*used_height approximation.
++				 * When there is no text baseline in the
++				 * line (line_baseline < 0), or the item's
++				 * margin box fills the line (mb >=
++				 * used_height -- rte.ie's lead <img>,
++				 * Review 2), the baseline is the line
++				 * bottom, so the offset is
++				 * used_height - mb (0 when mb ==
++				 * used_height) instead of a hang that
++				 * would move a tallest item up. The
++				 * +margin[TOP] + border[TOP] term preserves
++				 * the pre-rebase offset formula, which the
++				 * separator / tallest-ib pages pinned. */
 +				if (empty_baseline) {
 +					int mb = d->margin[TOP] + d->border[TOP].width +
 +						d->padding[TOP] + d->height +
 +						d->padding[BOTTOM] + d->border[BOTTOM].width +
 +						d->margin[BOTTOM];
-+					/* bottom margin edge on the baseline:
-+					 * the text baseline (0.75*used_height)
-+					 * only when text sets the line height;
-+					 * otherwise the line bottom. */
-+					if (mb >= used_height || !has_text) {
-+						d->y += used_height - mb +
-+							d->margin[TOP] + d->border[TOP].width;
-+					} else {
-+						d->y += (int)(0.75 * used_height) - mb +
-+							d->margin[TOP] + d->border[TOP].width;
-+					}
-+				} else {
-+					d->y += 0.75 * (used_height - d->height);
-+				}
- 				break;
- 			}
- 		}
++					int target = (line_baseline >= 0 &&
++						      mb < used_height) ?
++						line_baseline : used_height;
++					d->y += target - mb +
++						d->margin[TOP] + d->border[TOP].width;
++				} else if (line_baseline >= 0 && d->height > 0 &&
+ 				    d->style != NULL) {
+ 					plot_font_style_t bl_fstyle;
+ 					font_plot_style_from_css(
 diff --git a/content/handlers/html/redraw_border.c b/content/handlers/html/redraw_border.c
 --- a/content/handlers/html/redraw_border.c
 +++ b/content/handlers/html/redraw_border.c

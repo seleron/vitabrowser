@@ -2754,19 +2754,23 @@ echo "  CSS-674-crumb: ${cr674r:-no result} (CR674: 3/5 passed -- checks 1-2 are
 [ "$cr674r" = "CR674: 3/5 passed" ] || fail "breadcrumb crumb: bold via var, ::after advance, last-child content:none (checks 3-5)"
 # Unit 674 pixel checks: the separator ::after (rotated border) and a
 # real inline-block bar, both in text lines -- slanted, 11px tall,
-# hanging on the baseline (y 24..34; Chromium 25..35), not straight
-# and not top-aligned (y 20..30). Grey is rgb(89,99,110).
+# hanging on the baseline, not straight and not top-aligned
+# (y 20..30). Review 3 re-port: the hang now uses 669's
+# line_baseline (font_plot_style_baseline = 14 here), not the old
+# 0.75*used_height approximation (15), so the bar sits at y 23..33
+# (Chromium 24..34), 1px above the pre-rebase 24..34. Grey is
+# rgb(89,99,110).
 sep674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator.png 2>/dev/null | head -1)
 sep674v=
 if [ -n "$sep674s" ]; then
-	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,24 77,34 80,34 77,24 279,24 279,34 280,30 279,22 279,36 80,22 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,23 77,33 80,33 77,23 279,23 279,33 280,28 279,21 279,35 80,21 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-674-separator: [${sep674v}] ([89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 ])"
 [ "$sep674v" = "89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "breadcrumb separator: rotated border, baseline-aligned, 11px tall"
 sepib674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator-ib.png 2>/dev/null | head -1)
 sepib674v=
 if [ -n "$sepib674s" ]; then
-	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,24 77,34 280,24 277,34 278,24 280,34 279,22 279,36 80,22 77,24 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,23 77,33 280,23 277,33 278,23 280,33 279,21 279,35 80,21 77,23 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-674-separator-ib: [${sepib674v}] ([89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 ])"
 [ "$sepib674v" = "89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "inline-block separator: rotated border, baseline-aligned, 11px tall"
