@@ -2012,7 +2012,7 @@ for g in "js-innerhtml-raw IHRAW 6" "js-offsetparent OFFPARENT 8" \
 	 "js-form-values FORMVAL 8" "js-form-named FORMNAMED 7" \
 	 "js-form-target FORMTARGET 5" "js-charref CHARREF 6" \
 	 "js-link-click LINKCLICK 5" "js-block-oc-insert OCINS 7" \
-	 "js-polyfill-once POLYONCE 7" "js-url-opaque-path URLPATH 8" "css-var-font-family VARFF 4" "css-var-line-height VARLH 4"; do
+	 "js-polyfill-once POLYONCE 7" "js-url-opaque-path URLPATH 24" "css-var-font-family VARFF 4" "css-var-line-height VARLH 4"; do
 	set -- $g
 	gp=$(ls "$R"/*NET-$1.plot 2>/dev/null | head -1)
 	gr=$(sed -n "s/.*STR \($2: [0-9]*\/[0-9]* passed\).*/\1/p" "$gp" 2>/dev/null | head -1)

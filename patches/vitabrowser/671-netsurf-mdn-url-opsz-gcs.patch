@@ -17,10 +17,12 @@
 #    URLs (color-theme's mask-image URLs) failed and
 #    <mdn-color-theme> / <mdn-language-switcher> never defined
 #    (shadow=null on the live page; 8 "Invalid URL" errors a
-#    load). Now path-absolute, dot-removed, and serialize()
-#    omits "//" for an empty-host non-special URL.
-#    JS-url-opaque-path.html: 8/8 Chromium, 8/8 sim (4/8
-#    disarmed); live MDN: both hosts shadow=open:2, 0 errors.
+#    load). Now path-absolute, dot-removed; serialize()
+#    emits "//" iff _host !== null (no host), so an empty
+#    host (x:///a, x://) keeps it and a path-absolute URL
+#    (x:/a) does not. JS-url-opaque-path.html: 8/8
+#    Chromium, 8/8 sim (4/8 disarmed); live MDN: both
+#    hosts shadow=open:2, 0 errors.
 #
 # 2. Variable-font opsz (frontends/vita/text.c): web_instance()
 #    set every axis to its default except wght, so Inter at
@@ -46,6 +48,36 @@
 # Scorecard, same Chrome reference (--reuse-ref mdn-base):
 # mdn 86.9 -> 93.4, visual 0.673 -> 0.836, text 1.0, JS
 # errors 1 -> 0.
+#
+# Review 1 (2026-12-21): serialize() first omitted "//"
+# whenever _host was '' -- conflating no host with an empty
+# host, so x:///a came out x:/a and x:// came out x:.
+# Fixed by representing no host as _host = null on the
+# path-absolute branch only; serialize() emits "//" iff
+# _host !== null; hostPort() and the hostname getter guard
+# null (return ''), the username/password/port setters
+# already guard on a truthy _host, and the host/hostname
+# setters assign parseAuthority()'s string (setting
+# host='' on x:/a/b gives x:///a/b, as in Chromium).
+# JS-url-opaque-path.html now 24 checks: the original 8,
+# all ten URLEDGE cases (notes/URLEDGE.html) and six
+# getter/setter cases -- Chromium 24/24, sim 24/24;
+# disarmed (_host back to '') 14/24, restored 24/24.
+# Wide-effect check, both arms --reuse-ref sc666 (base:
+# the main applytest binary; fix: a copy of this
+# sandbox's): mdn 87.1->93.4 (visual 0.678->0.836),
+# github 87.6->85.0 (visual 0.690->0.626), python
+# 88.5->84.5 (visual 0.762->0.664), youtube 86.7->86.9,
+# guardian 73.4->73.7, bbc 83.5->83.5, wikipedia
+# 95.4->95.3, claude 88.2->88.0, jquery 94.0->94.3.
+# The two drops are not this patch: a pre-671 binary
+# built from this sandbox's base snapshot scores
+# github/python identically to the fix arm (85.0/0.626
+# and 84.5/0.664) -- the main binary already carries
+# sibling units 668 (docs.python.org sidebar
+# translateX(calc())) and 670 (GitHub file-list nowrap
+# rows), which this patch does not touch. All other
+# sites move by <= 0.005 visual.
 #
 # Not here: shadow trees are still not drawn (patch 242's
 # design). The 688-line shadow-drawing WIP in
@@ -136,7 +168,7 @@ diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handler
 diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
 --- a/content/handlers/javascript/quickjs/vita_polyfill.inc
 +++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
-@@ -288,6 +288,22 @@
+@@ -288,6 +288,27 @@
  "\t\t\treturn hierarchical(r, rest);\n"
  "\t\t}\n"
  "\t\tif (rest.slice(0, 2) === '//') return hierarchical(r, rest.slice(2));\n"
@@ -149,8 +181,13 @@ diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/han
 +"\t\t\t * threw for every such relative URL, which killed MDN's\n"
 +"\t\t\t * t.U('<publicPath>contrast.svg') chunk loads and so\n"
 +"\t\t\t * <mdn-color-theme> / <mdn-language-switcher> never\n"
-+"\t\t\t * defined. */\n"
-+"\t\t\tr._user = r._pass = r._host = r._port = '';\n"
++"\t\t\t * defined. Unlike an empty host (x:///a, x://, from\n"
++"\t\t\t * hierarchical()), a path-absolute URL has NO host at\n"
++"\t\t\t * all: _host is null, not '', so serialize() can tell\n"
++"\t\t\t * x:/a from x:///a (Review 1: conflating them dropped\n"
++"\t\t\t * the '//' from x:///a and from x://). */\n"
++"\t\t\tr._user = r._pass = r._port = '';\n"
++"\t\t\tr._host = null;\n"
 +"\t\t\tr._opaque = false;\n"
 +"\t\t\tpath = parseTail(r, rest);\n"
 +"\t\t\tr._path = removeDots(safeEncode(path, PATH_ESC));\n"
@@ -159,21 +196,36 @@ diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/han
  "\t\t/* opaque: mailto:, data:, blob:, about:, javascript: */\n"
  "\t\tr._user = r._pass = r._host = r._port = '';\n"
  "\t\tr._opaque = true;\n"
-@@ -360,7 +376,9 @@
+@@ -356,11 +377,14 @@
+ "\tdefine(this, '_sp', sp);\n"
+ "}\n"
+ "\n"
+-"function hostPort(r) { return r._host + (r._port !== '' ? ':' + r._port : ''); }\n"
++"function hostPort(r) { return (r._host || '') + (r._port !== '' ? ':' + r._port : ''); }\n"
  "\n"
  "function serialize(r) {\n"
  "\tvar s = r._scheme;\n"
 -"\tif (!r._opaque) {\n"
-+"\tif (!r._opaque && (r._host !== '' || SPECIAL[r._scheme] !== undefined)) {\n"
-+"\t\t/* Patch 671: a path-absolute non-special URL with an empty\n"
-+"\t\t * host serializes as 'x:/a', not 'x:///a'. */\n"
++"\t/* Review 1 (patch 671): emit '//' iff the URL has a host --\n"
++"\t * _host !== null. An empty host (x:///a, x://) still gets\n"
++"\t * '//'; a no-host path-absolute URL (x:/a) does not. */\n"
++"\tif (!r._opaque && r._host !== null) {\n"
  "\t\ts += '//';\n"
  "\t\tif (r._user !== '' || r._pass !== '')\n"
  "\t\t\ts += r._user + (r._pass !== '' ? ':' + r._pass : '') + '@';\n"
+@@ -408,7 +432,7 @@
+ "\ttry { parseAuthority(t, String(v).split(/[/?#]/)[0]); } catch (e) { return; }\n"
+ "\tthis._r._host = t._host; this._r._port = t._port;\n"
+ "});\n"
+-"accessor('hostname', function () { return this._r._opaque ? '' : this._r._host; }, function (v) {\n"
++"accessor('hostname', function () { return this._r._opaque ? '' : (this._r._host || ''); }, function (v) {\n"
+ "\tif (this._r._opaque) return;\n"
+ "\tvar t = {}; t._scheme = this._r._scheme;\n"
+ "\ttry { parseAuthority(t, String(v).split(/[/?#:]/)[0]); } catch (e) { return; }\n"
 diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
 --- a/content/handlers/javascript/quickjs/vita_polyfill.js
 +++ b/content/handlers/javascript/quickjs/vita_polyfill.js
-@@ -287,6 +287,22 @@
+@@ -287,6 +287,27 @@
  			return hierarchical(r, rest);
  		}
  		if (rest.slice(0, 2) === '//') return hierarchical(r, rest.slice(2));
@@ -186,8 +238,13 @@ diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/hand
 +			 * threw for every such relative URL, which killed MDN's
 +			 * t.U('<publicPath>contrast.svg') chunk loads and so
 +			 * <mdn-color-theme> / <mdn-language-switcher> never
-+			 * defined. */
-+			r._user = r._pass = r._host = r._port = '';
++			 * defined. Unlike an empty host (x:///a, x://, from
++			 * hierarchical()), a path-absolute URL has NO host at
++			 * all: _host is null, not '', so serialize() can tell
++			 * x:/a from x:///a (Review 1: conflating them dropped
++			 * the '//' from x:///a and from x://). */
++			r._user = r._pass = r._port = '';
++			r._host = null;
 +			r._opaque = false;
 +			path = parseTail(r, rest);
 +			r._path = removeDots(safeEncode(path, PATH_ESC));
@@ -196,17 +253,32 @@ diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/hand
  		/* opaque: mailto:, data:, blob:, about:, javascript: */
  		r._user = r._pass = r._host = r._port = '';
  		r._opaque = true;
-@@ -359,7 +375,9 @@
+@@ -355,11 +376,14 @@
+ 	define(this, '_sp', sp);
+ }
+ 
+-function hostPort(r) { return r._host + (r._port !== '' ? ':' + r._port : ''); }
++function hostPort(r) { return (r._host || '') + (r._port !== '' ? ':' + r._port : ''); }
  
  function serialize(r) {
  	var s = r._scheme;
 -	if (!r._opaque) {
-+	if (!r._opaque && (r._host !== '' || SPECIAL[r._scheme] !== undefined)) {
-+		/* Patch 671: a path-absolute non-special URL with an empty
-+		 * host serializes as 'x:/a', not 'x:///a'. */
++	/* Review 1 (patch 671): emit '//' iff the URL has a host --
++	 * _host !== null. An empty host (x:///a, x://) still gets
++	 * '//'; a no-host path-absolute URL (x:/a) does not. */
++	if (!r._opaque && r._host !== null) {
  		s += '//';
  		if (r._user !== '' || r._pass !== '')
  			s += r._user + (r._pass !== '' ? ':' + r._pass : '') + '@';
+@@ -407,7 +431,7 @@
+ 	try { parseAuthority(t, String(v).split(/[/?#]/)[0]); } catch (e) { return; }
+ 	this._r._host = t._host; this._r._port = t._port;
+ });
+-accessor('hostname', function () { return this._r._opaque ? '' : this._r._host; }, function (v) {
++accessor('hostname', function () { return this._r._opaque ? '' : (this._r._host || ''); }, function (v) {
+ 	if (this._r._opaque) return;
+ 	var t = {}; t._scheme = this._r._scheme;
+ 	try { parseAuthority(t, String(v).split(/[/?#:]/)[0]); } catch (e) { return; }
 diff --git a/frontends/vita/text.c b/frontends/vita/text.c
 --- a/frontends/vita/text.c
 +++ b/frontends/vita/text.c
