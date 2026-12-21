@@ -1,0 +1,142 @@
+# netsurf: line-height below the font size, and nowrap in inlines
+# (patch 670)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 666)
+#
+# Unit 670 (GitHub's file list at 960x544): the file-list header row
+# "Name | Last commit message | Last commit date" showed, and every
+# file row was ~100px tall instead of 41px. The header is not
+# sr-only/clip-path -- it is hidden by
+# .OverviewHeaderRow__Z_ScMh { height: 0 !important; line-height: 0
+# !important } and .OverviewHeaderRow__Z_ScMh tr { height: 0
+# !important; font-size: 0 !important }, and Chrome's innerText still
+# contains it. Two layout.c defects:
+#
+# 1. line_height() floored every line-height at the font size
+# (fixes276), so line-height: 0 rendered as a full 14px line and the
+# header stayed visible; 0.9 on 14px text rendered as 14px, not
+# 12.6. The floor is gone; only the >1000 garbage-value guard (CW8
+# PPC) is kept, falling back to the font size.
+#
+# 2. layout_line() pass 2 "left for the next line" a white-space:
+# nowrap text box whenever an inline start box preceded it
+# (inline_count > 1), stranding the start box on one line and the
+# inline-end on a third. GitHub's commit-message <a> inside a nowrap
+# div came out 3 lines tall (63px). A nowrap box now forces in when
+# there are no floats, and the run of zero-width inline-ends that
+# follow it is placed on the same line. Wrapping text is unchanged.
+#
+# Tests: testpages/pages/CSS-line-height-zero.html (LH670 11/11,
+# Chromium 11/11) and CSS-nowrap-inline.html (NW670 7/7, Chromium
+# 7/7), registered in tools/run-vita-sim.sh. Live GitHub scorecard
+# (same Chrome reference, --reuse-ref): score 85.0 -> 87.7, visual
+# 0.626 -> 0.692, text 1.0; file rows 41px apart, header gone.
+# The date column still shows the absolute date: relative-time's
+# shadow-root text is not rendered (separate unit).
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -4949,25 +4949,32 @@
+ 
+ 	{
+ 		int lh_px = FIXTOINT(line_height);
+-		/* fixes276 (#55): floor at the element's font-size, not a
+-		 * hardcoded 16px. Cascade-correct unitless line-height (1.0,
+-		 * 0.9, etc.) should produce lh_px <= font_size for tight
+-		 * layouts. Falling back to font-size still protects against
+-		 * cascade-zero (which manifests as font-size = 0 and lh = 0,
+-		 * caught by the absolute floor below). Upper cap at 1000
+-		 * preserved for CW8 PPC garbage-value guard. */
+-		css_fixed fsize = 0;
+-		css_unit funit = CSS_UNIT_PX;
+-		int font_px = 12;
+-		css_computed_font_size(style, &fsize, &funit);
+-		if (fsize > 0) {
+-			css_fixed fpx = css_unit_len2device_px(style,
+-					unit_len_ctx, fsize, funit);
+-			font_px = FIXTOINT(fpx);
+-			if (font_px < 8) font_px = 8;
++		/* Patch 670: no floor at the element's font-size. The
++		 * fixes276 floor raised every line-height below the font
++		 * size to the font size, so line-height: 0 (GitHub's file
++		 * list header: .OverviewHeaderRow__Z_ScMh line-height: 0
++		 * !important, with font-size: 0 !important on its row)
++		 * rendered as a full 14px line and the header row stayed
++		 * visible, and tight line-heights (0.9, 12px on 14px text)
++		 * were inflated too. Chrome uses the specified value as
++		 * given: 0 -> 0, 0.9 on 14px -> 12.6, 12px -> 12. Only the
++		 * >1000 garbage-value guard (CW8 PPC) is kept, falling
++		 * back to the font size. A font-size of 0 with a normal
++		 * line-height needs no special case: normal is 1.164 x the
++		 * font size, i.e. 0, as in Chrome. */
++		if (lh_px > 1000) {
++			css_fixed fsize = 0;
++			css_unit funit = CSS_UNIT_PX;
++			int font_px = 12;
++			css_computed_font_size(style, &fsize, &funit);
++			if (fsize > 0) {
++				css_fixed fpx = css_unit_len2device_px(style,
++						unit_len_ctx, fsize, funit);
++				font_px = FIXTOINT(fpx);
++				if (font_px < 8) font_px = 8;
++			}
++			lh_px = font_px;
+ 		}
+-		if (lh_px > 1000) lh_px = font_px;
+-		if (lh_px < font_px) lh_px = font_px;
+ 		return lh_px;
+ 	}
+ }
+@@ -5770,13 +5777,50 @@
+ 		      inline_count);
+ 
+ 		if ((split == 0 || x1 - x0 <= x + space_before + w) &&
+-				!left && !right && inline_count == 1) {
++				!left && !right &&
++				(inline_count == 1 || no_wrap)) {
+ 			/* first word of box doesn't fit, but no floats and
+-			 * first box on line so force in */
++			 * first box on line so force in. Patch 670: a
++			 * white-space:nowrap box too -- split is 0 by
++			 * definition, and leaving it for the next line
++			 * (the branch below) strands the zero-width
++			 * inline start box that preceded it on its own
++			 * line, and the inline-end on a third: GitHub's
++			 * commit-message <a> inside a nowrap div came
++			 * out 3 lines tall (63px) instead of 1 (21px),
++			 * inflating every file-list row. A nowrap box
++			 * is unbreakable, so it stays on this line and
++			 * overflows, as in Chrome. */
+ 			if (split == 0 || split == split_box->length) {
+ 				/* only one word in this box, or not text
+ 				 * or white-space:nowrap */
+ 				b = split_box->next;
++				/* Patch 670: the pass-2 loop has already
++				 * exited (x > avail), so an inline-end
++				 * following a forced-in nowrap text box
++				 * would be left as the next line's only
++				 * box and cost a second 21px line. Place
++				 * the run of zero-width inline-ends here
++				 * (the same bookkeeping pass 2 does) so
++				 * the line ends with them. */
++				if (no_wrap) {
++					while (b != NULL &&
++						       b->type == BOX_INLINE_END) {
++						b->width = 0;
++						if (b->space == UNKNOWN_WIDTH) {
++							font_plot_style_from_css(
++								&content->unit_len_ctx,
++								b->style, &fstyle);
++							font_func->width(&fstyle, " ", 1,
++								&b->space);
++						}
++						b->x = x;
++						x += b->padding[RIGHT] +
++							b->border[RIGHT].width +
++							b->margin[RIGHT];
++						b = b->next;
++					}
++				}
+ 			} else {
+ 				/* cut off first word for this line */
+ 				if (!layout_text_box_split(content, &fstyle,

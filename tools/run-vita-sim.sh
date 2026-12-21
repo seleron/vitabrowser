@@ -681,6 +681,8 @@ JS-match-media file:///app0:/testpages/JS-match-media.html
 CSS-svg-shrink-fit file:///app0:/testpages/CSS-svg-shrink-fit.html
 CSS-line-start-space file:///app0:/testpages/CSS-line-start-space.html
 CSS-table-height file:///app0:/testpages/CSS-table-height.html
+CSS-line-height-zero file:///app0:/testpages/CSS-line-height-zero.html
+CSS-nowrap-inline file:///app0:/testpages/CSS-nowrap-inline.html
 CSS-list-markers file:///app0:/testpages/CSS-list-markers.html
 CSS-float-stacking file:///app0:/testpages/CSS-float-stacking.html
 CSS-all-shorthand file:///app0:/testpages/CSS-all-shorthand.html
@@ -2611,6 +2613,22 @@ th581r=$(printf '%s\n' "$th581seg" | sed -n 's/.*\[js\] \(TBLH581: [0-9]*\/[0-9]
 echo "  CSS-table-height: ${th581r:-no result} (TBLH581: 6/6 passed)"
 [ -n "$th581seg" ] && printf '%s\n' "$th581seg" | grep -o '\[js\] TBLH581 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$th581r" = "TBLH581: 6/6 passed" ] || fail "table height attribute / quirks percentage / rows"
+# Unit 670: line-height below the font size is honoured, not floored at
+# the font size (GitHub's file-list header: height: 0 !important +
+# line-height: 0 !important + font-size: 0 !important on its row). And a
+# nowrap text box after a zero-width inline start box is forced in, not
+# left for the next line (GitHub's commit-message <a> came out 3 lines
+# tall). Chromium 11/11 + 7/7, 669 3/11 + 1/7.
+lh670seg=$(pgseg CSS-line-height-zero)
+lh670r=$(printf '%s\n' "$lh670seg" | sed -n 's/.*\[js\] \(LH670: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-line-height-zero: ${lh670r:-no result} (LH670: 11/11 passed)"
+[ -n "$lh670seg" ] && printf '%s\n' "$lh670seg" | grep -o '\[js\] LH670 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$lh670r" = "LH670: 11/11 passed" ] || fail "line-height: 0 / below-font-size line-heights"
+nw670seg=$(pgseg CSS-nowrap-inline)
+nw670r=$(printf '%s\n' "$nw670seg" | sed -n 's/.*\[js\] \(NW670: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-nowrap-inline: ${nw670r:-no result} (NW670: 7/7 passed)"
+[ -n "$nw670seg" ] && printf '%s\n' "$nw670seg" | grep -o '\[js\] NW670 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$nw670r" = "NW670: 7/7 passed" ] || fail "white-space: nowrap through inline elements"
 # Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
 # U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
 # the 32px item's marker ends further from its text than the 16px one's.
