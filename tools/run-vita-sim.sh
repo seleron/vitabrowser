@@ -799,6 +799,7 @@ NET-css-table-caption http://127.0.0.1:$HP/CSS-table-caption.html
 NET-js-inline-rect http://127.0.0.1:$HP/JS-inline-rect.html
 NET-html-hidden-details http://127.0.0.1:$HP/HTML-hidden-details.html
 NET-css-flow-root http://127.0.0.1:$HP/CSS-flow-root.html
+NET-css-fixed-maxheight http://127.0.0.1:$HP/CSS-fixed-maxheight.html
 NET-css-grid-autofill http://127.0.0.1:$HP/CSS-grid-autofill.html
 NET-js-img-shared-release http://127.0.0.1:$HP/JS-img-shared-release.html
 NET-css-img-shared-release-ref http://127.0.0.1:$HP/CSS-img-shared-release-ref.html
@@ -1604,6 +1605,14 @@ f204p=$(ls "$R"/*NET-css-flow-root.plot 2>/dev/null | head -1)
 f204r=$(sed -n 's/.*STR \(FLOWROOT204: [0-9]*\/[0-9]* passed\).*/\1/p' "$f204p" 2>/dev/null | head -1)
 echo "  CSS-flow-root: ${f204r:-no summary}"
 [ -n "$f204p" ] && grep -o 'STR [0-9] [^"]*FAIL' "$f204p" | sed 's/^STR /  /'
+# Patch 675: a fixed box's percentage max-height resolves against the
+# viewport (its containing block), not its parent -- OneTrust's banner
+# inside the 0-height #onetrust-consent-sdk was clamped to height 0.
+fm675p=$(ls "$R"/*NET-css-fixed-maxheight.plot 2>/dev/null | head -1)
+fm675r=$(sed -n 's/.*STR \(FIXMAX675: [0-9]*\/[0-9]* passed\).*/\1/p' "$fm675p" 2>/dev/null | head -1)
+echo "  CSS-fixed-maxheight: ${fm675r:-no summary}"
+[ -n "$fm675p" ] && grep -o 'STR [0-9] [^"]*FAIL' "$fm675p" | sed 's/^STR /  /'
+[ "$fm675r" = "FIXMAX675: 5/5 passed" ] || fail "fixed percentage max-height against the viewport (675)"
 # Patch 206: grid auto-fill/auto-fit by container width; spaced grid-area.
 g206p=$(ls "$R"/*NET-css-grid-autofill.plot 2>/dev/null | head -1)
 g206r=$(sed -n 's/.*STR \(GRIDFILL206: [0-9]*\/[0-9]* passed\).*/\1/p' "$g206p" 2>/dev/null | head -1)
