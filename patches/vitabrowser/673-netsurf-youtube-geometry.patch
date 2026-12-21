@@ -36,6 +36,29 @@
 # Scorecard (same Chrome reference): youtube 86.9 -> 96.9, text 1.0,
 # visual 0.672 -> 0.922, err 2 (unchanged).
 #
+# Review 1 (2026-12-21): two fixes.
+#  - Leak in the latch's ancestor walk: dom_node_get_parent_node
+#    returns a REFERENCED node and the loop overwrote `anc` without
+#    unref, leaking one reference per ancestor (document included)
+#    per box-less read during LOADING. The walk now holds one ref
+#    (qjs_fbind_attached pattern) and drops it before taking each
+#    parent and on every exit path. Measured with a temporary
+#    refs-taken/refs-dropped counter in the walk on
+#    JS-prelayout-leak.html (1000 reads on an 11-ancestor element):
+#    broken 11000 taken / 0 dropped, fixed 12000 / 12000; probe
+#    removed before this rebuild. The engine reports no DOM-node
+#    or leak counter at teardown, so no counter comparison exists.
+#  - `PRELAYOUT_RESIZE fired <url>` log line at the single firing
+#    site in html_reformat_inner. Wide-effect check (one run each,
+#    --reuse-ref sc666, base = pre-673 binary, fix = this binary,
+#    12 sites): the resize fired on 7 sites; no visual drop > 0.01
+#    (worst -0.003 github, -0.002 claude); youtube 87.4 -> 96.9 /
+#    0.686 -> 0.922. Claude's 'phases load' JS alone reads
+#    550 -> 1523 ms because the base run split its load into two
+#    cycles (an extra 757 ms 'phases before load' segment); summed
+#    before-load + load it is 1312 -> 1528 ms, layout 17 -> 19 ms,
+#    visual -0.002, text identical, frames visually identical.
+#
 diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
 --- a/content/handlers/html/box.h
 +++ b/content/handlers/html/box.h
@@ -78,7 +101,7 @@ diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
 diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 --- a/content/handlers/html/html.c
 +++ b/content/handlers/html/html.c
-@@ -6166,6 +6166,22 @@
+@@ -6166,6 +6166,28 @@
  	htmlc->had_initial_layout = true;
  	htmlc->late_reflow_pending = false;
  
@@ -92,9 +115,15 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 +	{
 +		extern int qjs_geom_prelayout_take(void *c);
 +		if (htmlc->js_thread != NULL &&
-+				qjs_geom_prelayout_take(c))
++				qjs_geom_prelayout_take(c)) {
++			/* Patch 673 review 1: one log line per firing, so a
++			 * wide-effect scorecard can tell which pages the
++			 * synthetic resize touched (grep PRELAYOUT_RESIZE). */
++			macsurf_debug_log_writef("PRELAYOUT_RESIZE fired %s",
++					nsurl_access(content_get_url(c)));
 +			js_fire_event(htmlc->js_thread, "resize",
 +					(htmlc->document), NULL);
++		}
 +	}
 +#endif
 +
@@ -172,7 +201,7 @@ diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handler
  static void qjs_geom_settle_begin(void)
  {
  	g_geom_settled = 0;
-@@ -11247,6 +11268,32 @@
+@@ -11247,6 +11268,47 @@
  
  	qjs_geometry_flush(ctx);	/* fixes1073 (#265) */
  	b = qjs_box_for(ctx, this_val);
@@ -184,18 +213,33 @@ diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handler
 +		dom_node *nd = qjs_get_node(this_val);
 +		if (tc != NULL && nd != NULL &&
 +				tc->status == CONTENT_STATUS_LOADING) {
-+			dom_node *anc = nd;
++			/* Patch 673 review 1: dom_node_get_parent_node returns a
++			 * REFERENCED node, so the walk holds one ref on `cur`
++			 * (starting with the borrowed start node) and drops it
++			 * before taking the next parent, and drops the last one
++			 * on every exit path -- the qjs_fbind_attached pattern.
++			 * The old loop overwrote `anc` without unref, leaking one
++			 * reference on every ancestor (document included) per
++			 * box-less read during LOADING. */
++			dom_node *cur = nd;
 +			int in_doc = 0;
-+			for (;;) {
++			dom_node_ref(cur);
++			while (cur != NULL) {
 +				dom_node_type nt = (dom_node_type)0;
-+				if (dom_node_get_node_type(anc, &nt) !=
++				if (dom_node_get_node_type(cur, &nt) !=
 +						DOM_NO_ERR)
 +					break;
 +				if ((int)nt == 9) { in_doc = 1; break; }
-+				if (dom_node_get_parent_node(anc, &anc) !=
-+						DOM_NO_ERR || anc == NULL)
-+					break;
++				{
++					dom_node *parent = NULL;
++					if (dom_node_get_parent_node(cur, &parent) !=
++							DOM_NO_ERR)
++						parent = NULL;
++					dom_node_unref(cur);
++					cur = parent;
++				}
 +			}
++			if (cur != NULL) dom_node_unref(cur);
 +			if (in_doc) {
 +				g_geom_prelayout_declined = 1;
 +				g_geom_prelayout_c = (void *) tc;
