@@ -1,0 +1,132 @@
+# netsurf: sharded simulator autotest -- the warm-up page runs the whole
+# per-page flow (patch 672, fixes patch 666)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 666)
+#
+# Simulator only (#ifdef VITA_HOST_SIM; the Vita build gets an empty
+# shard_warm_prefix()).
+#
+# Patch 666 left a worker's warm-up page (the page before its range) at
+# its first settle. But the next page's NAV: DONE writes the audit block
+# (LIFE JSSYNC, JSGEOM, SHEETREACHCENSUS ...) that counts what the
+# previous page did AFTER it loaded -- its timers, the measure frames,
+# the bottom scroll and settle -- and the gate reads that block in the
+# next page's chunk. A shortened warm-up therefore wrote a shortened
+# block into the worker's first page: NET-js-sheet-scope-quirks (sheet
+# edits at 0.6, 1.8 and 3.0 s) as a warm-up left after ~2 s, and its
+# census read admission=0 instead of 2. The gate failed whenever the
+# time-balanced shard plan put that page last in a worker (unit 668's
+# five red gates).
+#
+# Now the warm-up goes through the same states as any page (settle,
+# measure frames, dump, bottom scroll and settle with the pass-N extra
+# wait, bottom dump); autotest_next() then opens the worker's first page
+# as usual. Its dumps are written as warm-*.plot, which
+# tools/vita-sim/merge-shards.py leaves out, and its measurements are
+# not added to the pass totals. Cost: one more full page per worker.
+#
+# Measured (one worker, range 400-400, warm-up = the quirks page, 3 runs
+# each): before, warm-up 2.0 s and census admission=0 (3/3); after,
+# 9.1 s and admission=2 (3/3), the serial run's value.
+#
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -770,8 +770,16 @@
+ 	shard_init();
+ 	return vita_shard_mode == 1;
+ }
++
++/* Patch 672: the warm-up page's dumps get their own names, which
++ * tools/vita-sim/merge-shards.py leaves out of the merged tree. */
++static const char *shard_warm_prefix(void)
++{
++	return vita_shard_warm ? "warm-" : "";
++}
+ #else
+ #define shard_owns(i, idx) true
++#define shard_warm_prefix() ""
+ #endif
+ 
+ /** The first page at or after `idx` that pass `i` loads here. */
+@@ -812,7 +820,14 @@
+ #ifdef VITA_HOST_SIM
+ 	if (vita_passes[i].net && shard_worker()) {
+ 		/* Patch 666: the page before this worker's first, loaded
+-		 * and left as soon as it settles (autotest_pre) */
++		 * unrecorded. Patch 672: through the whole per-page flow
++		 * (settle, measure frames, both dumps as warm-*.plot,
++		 * bottom settle), not left at its first settle: the next
++		 * page's NAV: DONE writes the audit block (JSSYNC, the sheet
++		 * censuses...) that counts what this page did AFTER it
++		 * loaded, and the gate reads that block in the next page's
++		 * chunk (NET-js-sheet-scope-quirks: admission=2 only after
++		 * the bottom settle). */
+ 		vita_shard_warm = true;
+ 		set_message(0, "AUTOTEST shard warm-up - do not touch");
+ 		open_test_page(bw, pass_first(i) + vita_shard_a - 1);
+@@ -896,6 +911,12 @@
+ {
+ 	unsigned int nx = pass_next(vita_pass, vita_page + 1);
+ 
++#ifdef VITA_HOST_SIM
++	/* Patch 672: the warm-up page ran the whole per-page flow (settle,
++	 * measure frames, dumps under warm-*, bottom settle); vita_page is
++	 * the page before this worker's range, so nx is its first page. */
++	vita_shard_warm = false;
++#endif
+ 	if (nx < pass_end(vita_pass)) {
+ 		vita_autotest = AT_SETTLE;
+ 	vita_input_auto_keyboard = false;
+@@ -961,18 +982,6 @@
+ 		if (!page_settled(gw) && !page_timed_out())
+ 			return FRAME_NONE;
+ #ifdef VITA_HOST_SIM
+-		if (vita_shard_warm) {
+-			/* Patch 666: the warm-up page settled; on to this
+-			 * worker's first page (nothing dumped or measured) */
+-			vita_shard_warm = false;
+-			set_message(0, "AUTOTEST pass %c page %u/%u - do not "
+-				    "touch", vita_passes[vita_pass].tag,
+-				    vita_shard_a + 1, pass_end(vita_pass) -
+-				    pass_first(vita_pass));
+-			open_test_page(vita_window_browser(gw),
+-				       pass_first(vita_pass) + vita_shard_a);
+-			return FRAME_NONE;
+-		}
+ 		if (vita_autotest == AT_BOTTOM_SETTLE &&
+ 				vita_passes[vita_pass].tag == 'N' &&
+ 				!page_timed_out() &&
+@@ -988,8 +997,9 @@
+ 		log_page_summary(gw, vita_autotest == AT_SETTLE ?
+ 				 "settled" : "settled at bottom");
+ 		if (vita_autotest == AT_BOTTOM_SETTLE) {
+-			snprintf(name, sizeof(name), "%02u-%s-bottom",
+-				 vita_page + 1, page_name(vita_page));
++			snprintf(name, sizeof(name), "%s%02u-%s-bottom",
++				 shard_warm_prefix(), vita_page + 1,
++				 page_name(vita_page));
+ 			vita_diag_trace_begin(name);
+ 			vita_autotest = AT_BOTTOM_DUMP;
+ 			return FRAME_DUMP;
+@@ -1001,8 +1011,8 @@
+ 	case AT_MEASURE:
+ 		return FRAME_MEASURE;
+ 	case AT_DUMP:
+-		snprintf(name, sizeof(name), "%02u-%s", vita_page + 1,
+-			 page_name(vita_page));
++		snprintf(name, sizeof(name), "%s%02u-%s", shard_warm_prefix(),
++			 vita_page + 1, page_name(vita_page));
+ 		vita_diag_trace_begin(name);
+ 		return FRAME_DUMP;
+ 	default:
+@@ -1032,6 +1042,9 @@
+ 		vita_measure.cpu_sum += c;
+ 		if (++vita_measure.n < VITA_MEASURE_FRAMES)
+ 			return;
++#ifdef VITA_HOST_SIM
++		if (!vita_shard_warm)	/* patch 672: not one of its pages */
++#endif
+ 		log_measure();
+ 		if (vita_passes[vita_pass].dumps)
+ 			vita_autotest = AT_DUMP;

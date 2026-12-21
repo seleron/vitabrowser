@@ -21,7 +21,11 @@ ux0:data/VitaBrowser directory, workers in page order. This writes, into MAIN:
 
 A page chunk starts at its "screen: AUTOTEST pass N page" line and runs to
 the next one (or the worker's "pass N summary"). A worker's warm-up page (its
-"screen: AUTOTEST shard warm-up" line up to its first page) is dropped. Exits
+"screen: AUTOTEST shard warm-up" line up to its first page) is dropped, and so
+are its dumps (warm-*.plot): since patch 672 the warm-up runs the whole
+per-page flow, because the first page's NAV: DONE writes the audit block
+(JSSYNC, the sheet censuses) that counts what the warm-up page did after it
+loaded, and the gate reads that block in the first page's chunk. Exits
 1, saying why, when a worker's log is missing its pass N or a page index
 appears twice.
 
@@ -222,7 +226,7 @@ def main():
     for w in workers:
         for fn in os.listdir(w):
             src = os.path.join(w, fn)
-            if fn in SKIP:
+            if fn in SKIP or fn.startswith('warm-'):
                 continue
             if os.path.isdir(src):
                 union_dir(src, os.path.join(main_dir, fn))
