@@ -1,0 +1,125 @@
+# netsurf: inline-start box moves with its wrapped content
+# (patch 678)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 672)
+#
+# An inline element (span, a, ...) whose first text box was left for
+# the next line reported the rect of line 1: "aaa bbb ccc " then a
+# white-space:nowrap span in a 200px box drew the span on line 2
+# (correct since unit 670) but span.getBoundingClientRect().top was
+# the top of line 1 (Chromium: 20px below the div; ours: 0). Cause:
+# layout_line()'s overflow handling set b = split_box (the text box
+# left for the next line) and left the zero-width inline-start box
+# that opens the inline on the line being finished; an inline's
+# rect is the union of its fragments measured from that start box
+# (layout_calculate_descendant_bboxes at the INLINE_END), so the
+# union started at line 1. The same stranded the left
+# border/padding/background painting.
+#
+# Fix, in the inline line-breaking code only (layout.c: the new
+# layout_678_rewind_inline_starts() helper, and its two call sites
+# in layout_line()'s "moving below float" and "leaving for next
+# line" branches): when a content box is left for the next line,
+# take the run of consecutive zero-width inline-start boxes
+# immediately before it with it, so the inline's first fragment is
+# on the next line, as in Chrome. A run that is the whole line
+# (nothing with width precedes it), a split_box that is not a
+# content box, and any INLINE_END between start and split_box all
+# leave b alone, so line-start inlines, inlines with content on
+# both lines, and empty inlines are unchanged. The unit 670
+# nowrap force-in rule is untouched.
+#
+# The NWREV-mid.html repro page's title stayed "pending" for a
+# different reason, not a JS error: its timer fired and set the
+# title, but a title-only change draws no new frame, so the
+# simulator settled and quit before the title reached log.txt.
+# Test pages therefore report via console.log + textContent +
+# title, as CSS-nowrap-inline.html does.
+#
+# Tests: testpages/pages/CSS-inline-wrap-rect.html (IWR678 10/10,
+# Chromium 10/10, base 5/10 -- checks 1,2,3,5,8 fail with top 0),
+# registered in tools/run-vita-sim.sh. Wide check, one run per
+# arm against the shared sc666 Chrome reference: all eight sites
+# identical (scores and visual to the printed precision; only the
+# load-time column moves, and Hacker News' first frame differs by
+# live content -- point counts and item order -- not layout).
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5070,6 +5070,53 @@
+ 		dom_string_unref(cl);
+ }
+ 
++/* Patch 678: when layout_line() leaves split_box for the next line, a
++ * run of zero-width inline-start boxes (the BOX_INLINE boxes that open
++ * inline elements, with no text of their own) immediately before it
++ * would stay on the line being finished. The inline's rect -- and the
++ * painting of its left border/padding/background -- is measured from
++ * the start box, so the element reported line 1's top while all of its
++ * text was on line 2 (Chromium puts the first fragment on line 2).
++ * Return the first box of that trailing run, so the caller can start
++ * the next line there instead of at split_box. Returns split_box
++ * itself when there is no such run, when split_box is not a content
++ * box that can carry width (text, replaced, inline-block/flex/grid),
++ * or when the run is the whole line (nothing with width precedes it:
++ * the empty-line case, where the existing b != first assert guards
++ * the *y advance). An INLINE_END between a start and split_box
++ * breaks the run: an empty inline is not stranded by a later wrap. */
++static struct box *
++layout_678_rewind_inline_starts(struct box *first, struct box *split_box)
++{
++	struct box *b;
++	struct box *run = NULL;
++
++	if (split_box == NULL ||
++	    !(split_box->type == BOX_TEXT ||
++	      split_box->type == BOX_INLINE_BLOCK ||
++	      split_box->type == BOX_INLINE_FLEX ||
++	      split_box->type == BOX_INLINE_GRID ||
++	      lh__box_is_replace(split_box)))
++		return split_box;
++
++	for (b = first; b != NULL && b != split_box; b = b->next) {
++		/* an inline-start box: BOX_INLINE whose inline_end
++		 * points at its matching BOX_INLINE_END (pass 2 and
++		 * the position loop both key on this), with no text
++		 * and no content of its own */
++		if (b->type == BOX_INLINE && b->inline_end != NULL &&
++		    !b->text && b->width == 0 && !lh__box_is_replace(b) &&
++		    b->object == NULL && !(b->flags & REPLACE_DIM))
++			run = (run != NULL) ? run : b;
++		else
++			run = NULL;
++	}
++
++	if (run != NULL && run != first)
++		return run;
++	return split_box;
++}
++
+ static bool
+ layout_line(struct box *first,
+ 	    int *width,
+@@ -5872,14 +5919,19 @@
+ 			if (used_height < 0)
+ 				used_height = 0;
+ 
+-			b = split_box;
++			/* Patch 678: take any trailing zero-width
++			 * inline-start boxes with the box below the float. */
++			b = layout_678_rewind_inline_starts(first, split_box);
+ 
+ 			NSLOG(layout, DEBUG,  "moving below float");
+ 
+ 		} else if (split == 0 || x1 - x0 <= x + space_before + w) {
+ 			/* first word of box doesn't fit so leave box for next
+-			 * line */
+-			b = split_box;
++			 * line. Patch 678: take any trailing zero-width
++			 * inline-start boxes with it, so the inline's first
++			 * fragment (and its rect) is on the next line, not
++			 * stranded on this one. */
++			b = layout_678_rewind_inline_starts(first, split_box);
+ 
+ 			NSLOG(layout, DEBUG,  "leaving for next line");
+ 

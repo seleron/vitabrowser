@@ -685,6 +685,7 @@ CSS-line-start-space file:///app0:/testpages/CSS-line-start-space.html
 CSS-table-height file:///app0:/testpages/CSS-table-height.html
 CSS-line-height-zero file:///app0:/testpages/CSS-line-height-zero.html
 CSS-nowrap-inline file:///app0:/testpages/CSS-nowrap-inline.html
+CSS-inline-wrap-rect file:///app0:/testpages/CSS-inline-wrap-rect.html
 CSS-list-markers file:///app0:/testpages/CSS-list-markers.html
 CSS-float-stacking file:///app0:/testpages/CSS-float-stacking.html
 CSS-all-shorthand file:///app0:/testpages/CSS-all-shorthand.html
@@ -2651,6 +2652,16 @@ nw670r=$(printf '%s\n' "$nw670seg" | sed -n 's/.*\[js\] \(NW670: [0-9]*\/[0-9]* 
 echo "  CSS-nowrap-inline: ${nw670r:-no result} (NW670: 9/9 passed)"
 [ -n "$nw670seg" ] && printf '%s\n' "$nw670seg" | grep -o '\[js\] NW670 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$nw670r" = "NW670: 9/9 passed" ] || fail "white-space: nowrap through inline elements"
+# Unit 678: an inline element whose text wrapped to the next line
+# reported line 1's rect (the zero-width inline-start box stayed on
+# line 1). layout_line() now takes trailing zero-width inline-start
+# boxes with the box left for the next line. Chromium 10/10, base
+# 5/10 (only the no-wrap controls passed).
+iwr678seg=$(pgseg CSS-inline-wrap-rect)
+iwr678r=$(printf '%s\n' "$iwr678seg" | sed -n 's/.*\[js\] \(IWR678: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-inline-wrap-rect: ${iwr678r:-no result} (IWR678: 10/10 passed)"
+[ -n "$iwr678seg" ] && printf '%s\n' "$iwr678seg" | grep -o '\[js\] IWR678 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$iwr678r" = "IWR678: 10/10 passed" ] || fail "inline rect of a wrapped inline element"
 # Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
 # U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
 # the 32px item's marker ends further from its text than the 16px one's.
