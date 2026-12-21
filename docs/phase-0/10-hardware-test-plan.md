@@ -33108,3 +33108,91 @@ passes 673's PIVOT page 3/3, and the controller's disarm of it gives FS674 3/6.
 On master after integration (sc675 reference, one run): youtube 97.2 (visual
 0.931; 86.7 / 0.667 in sc675). Main-tree gate (8 shards, HTTPD_PORT=45460):
 exit 0, 245 s, PIVOT 3/3, PRELAYOUT 2/2, shadow-ink pixels grey.
+
+## 2026-12-21 -- unit 680: inline border/background/rect is its content area, not the line height
+
+On a page with `font: 16px/30px`, an `<abbr>`'s dotted
+`border-bottom` and a `<span>`'s background spanned the whole
+30 px line instead of the text's ~19 px content area, and
+`getBoundingClientRect()` agreed with the wrong box. Unit 669
+had put the glyphs on the correct half-leading baseline, so the
+gap became visible: on make.wordpress.org/core the dotted
+underline of "core" and "bug?" ran ~17 px under the words,
+across the next line of text.
+
+Cause, in `content/handlers/html/layout.c:layout_line()` pass 1:
+every non-replaced inline box got `height = line_height(style)`.
+Paint (`content/handlers/html/redraw.c:html_redraw_box()`) and
+the patch 202 rect (`qjs_inline_extent()`, reading the inline's
+descendant bbox) both consume that height, so all three were
+line-height tall.
+
+Fix (patch 680, `layout.c` + `redraw.c`). An inline start box
+now gets a content-area height from a new
+`layout_inline_content_height()` -- 1.164 x font size in device
+px, the same natural-height metric `font_plot_style_baseline()`
+(patch 669) uses -- while TEXT boxes keep the line-height, so
+glyphs, the line-baseline computation and the line box itself
+are unchanged. The vertical-align pass aligns inline boxes on
+baseline - ascent - padding (no padding added back for
+INLINE/INLINE_END); `layout_update_descendant_bbox()` shrinks a
+text fragment's contribution to an inline's union to its
+content area, offset by baseline(line-height) - baseline(content);
+and a wrapped fragment's border box in `html_redraw_box()` is
+anchored on the fragment's baseline minus the inline's ascent
+and padding/border. Only these functions were touched in
+`layout.c`, keeping 674/678's overlap minimal.
+
+Test: `testpages/pages/CSS-inline-content-area.html` (INLCA,
+8 checks, Chromium-verified 8/8, registered as
+`NET-css-inline-content-area` in `tools/run-vita-sim.sh` with a
+gate block that fails unless the summary is 8/8 and the #p5
+link's yellow background spans snapshot rows 105..123).
+Checks: abbr top 5 / h 20, span background top 5 / h 19,
+padding+border inline top 0 / h 29, 32px span h 37 (own font),
+16px/10px span h 19 with line box 10, `<a>` background top 5 /
+h 19, nested inlines top 5 / h 19, and div heights 30/30/30/30/60
+unchanged. Disarm: forcing the start box's height back to the
+line-height gives 2/8; restored, 8/8. Full gate: `GATE_EXIT:0`.
+
+Numbers, scorecard against the shared sc675 reference, one run
+per arm (base = pre-edit build saved first, fix = this patch):
+13 of 21 sites identical visual, including archwiki, wikipedia,
+mdn, python, github, youtube and claude. wpblog visual 0.922 in
+both arms -- the 16 px-block ink metric does not see the 183
+pixels that moved (the underlines now hug the words, as in
+Chrome; the 0.922 ceiling is other pre-existing differences).
+The only drops over 0.01 were live-content timing/rotation,
+not this patch: google -0.277 (fix-arm frame missed the
+JS-loaded "Trending searches"; a single-site control gives fix
+0.950 vs base 0.934 visual), hackernews -0.027 (ranking
+rotated between runs), cnnlite -0.018 (a new top story).
+
+Still open: `vertical-align: top/sup/sub` for bordered
+inlines was left as it was (only the content-height change
+moves it); wrapped-fragment background paint has no permanent
+gate check (verified by hand on a scratch page); the content
+height uses 669's 1.164 natural-height model rather than true
+font ascent/descent tables. The 16px/10px top is -2 here vs
+-5 in Chrome, the 669 baseline floor shared by glyphs, borders
+and rects.
+
+**Reviewer note (controller, 2026-12-21):** accepted on first delivery. Checks
+re-run by the controller: INLCA 8/8 with the final sandbox build, checkpatch OK
+(2 files). Own disarm, on the second mechanism the junior did not break (the
+TEXT-fragment shrink in `layout_update_descendant_bbox`, `if (0 && ...)`,
+asserted landed): INLCA 3/8, restored 8/8. Hit testing follows the new extent
+like Chrome: `elementFromPoint` 10 px into a link at y = 1/3/5/15/25/28/29 gives
+Chrome `p p a a p p p`, base `a a a a a a a` (the whole line-height was the
+link), 680 `p p a a p p p`. wpblog frames: 183 changed pixels, all in rows
+306-537 -- the dotted underlines under "core" and "bug?" and the link underlines
+now sit under their words instead of on the next line; the scorecard visual
+(16 px ink blocks) does not move (0.922 both arms), as the junior explained.
+The junior's google -0.277 is the async "Trending searches" block (same
+variance as recorded for 677); its other wide-check drops are live content.
+Cost: no direct timing (forced relayouts in the sim are cached, so a JS
+relayout loop measures nothing); by reading, the new work is a constant per
+TEXT fragment inside an inline, no allocation. Open (from the junior):
+vertical-align top/sup/sub with borders unchecked; wrapped-fragment paint has no
+gate check. Main-tree gate (8 shards, HTTPD_PORT=45460): exit 0, 246 s, INLCA
+8/8, link pixels 255 204 204 255.
