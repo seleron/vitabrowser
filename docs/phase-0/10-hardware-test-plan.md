@@ -32472,3 +32472,148 @@ across runs of the same build (queued). Absolute baselines remain 3-5 px
 above Chromium (font-metric residual: the ascent is modelled as 0.75 x the
 natural height). Main-tree gate with 668+669+670 (8 shards,
 HTTPD_PORT=45460): exit 0, 219 s.
+
+## 2026-12-21 — unit 671: MDN header controls missing, page title too large
+
+**Problem as a user sees it.** On developer.mozilla.org/en-US/docs/Web/HTML
+at 960x544 the header is empty where Chrome shows a Scrimba partner
+banner at the very top, a search pill and a hamburger, and a sidebar
+toggle plus "Theme" and "English (US)" switchers in the breadcrumb bar.
+The title "HTML: HyperText Markup Language" wraps onto two lines.
+
+**Cause.** The controls are open shadow roots of custom elements
+(`mdn-placement-top`, `mdn-search-button`, `mdn-toggle-sidebar`,
+`mdn-color-theme`, `mdn-language-switcher`), and shadow trees are not
+drawn -- the engine never registers a shadow root with the box
+builder (patch 242's design). Two of the five hosts were also not
+defined at all, and the title wrapped for a third, unrelated reason:
+
+1. **URL polyfill** (`content/handlers/javascript/quickjs/vita_polyfill.js`,
+   `parse()`): a non-special scheme with a path-absolute rest (`x:/a/b`)
+   was marked an opaque path. rspack's runtime builds every asset URL
+   with `new URL(s, "x:/")`; every relative asset threw `Invalid URL`,
+   so chunks building CSS from asset URLs failed and
+   `<mdn-color-theme>` / `<mdn-language-switcher>` never defined
+   (live log: 8 such errors a load; both hosts `shadow=null`).
+2. **Variable-font opsz** (`frontends/vita/text.c`, `web_instance()`):
+   every axis was set to its default except `wght`, so Inter at 40px
+   drew at its default `opsz` 14 (698px wide) instead of the font
+   size (619px in Chromium). The h1's 656px column therefore wrapped
+   it. The `font-size` rule itself was correct: `var(--font-size-largest)`
+   = `2.5rem` = 40px, as in Chrome.
+3. **Reporting only** (`content/handlers/javascript/quickjs/macsurf_qjs.c`,
+   `qjs_get_computed_style`): `fontFamily` and `lineHeight` were never
+   answered, so scripts read the polyfill's initials
+   (`sans-serif`, `normal`) although the cascade had Inter and 1.25.
+
+**Fix.** `parse()` now treats a `/`-starting rest as a path-absolute,
+non-opaque URL (dot-removed; `serialize()` omits `//` for an
+empty-host non-special URL). `text.c` records the `opsz` axis at load
+and sets it to `clamp(px, min, max)` in `web_instance()`, keyed with
+the weight in the instance cache. `qjs_get_computed_style` answers
+`fontFamily` (from `css_computed_font_family`, Chromium serialization)
+and `lineHeight` (used px from `css_computed_line_height`) from the
+cascade.
+
+**Tests.** `JS-url-opaque-path.html` (URLPATH, 8), `CSS-webfont-var.html`
+(WEBFONTVAR, 3, using MDN's own `inter-latin.woff2` as a test asset),
+`CSS-var-font-family.html` (VARFF, 4), `CSS-var-line-height.html`
+(VARLH, 4) -- all Chromium-verified, all in the gate
+(`js-url-opaque-path`, `css-var-font-family`, `css-var-line-height` in
+the NET/o2 loop; `CSS-webfont-var` in the bg_forms pass, settle 4000).
+Disarm: flipping the new branch back to opaque gives URLPATH 4/8;
+making `web_opsz_for` always return -1 gives WEBFONTVAR 1/3 at 698px;
+deleting the two `qjs_get_computed_style` blocks gives VARFF 1/4 and
+VARLH 2/4. Restored, all pass.
+
+**Numbers.** Scorecard against the same Chrome reference
+(`--reuse-ref score/mdn-base`): mdn **86.9 -> 93.4**, visual
+**0.673 -> 0.836**, text 1.0, JS errors 1 -> 0. Live inject probe
+after the fix: h1 rect 656x50 (was 656x100), computed `40px` /
+`50px` / `Inter, sans-serif`; both switcher hosts now have shadow
+roots. Full gate `gate1.log`: `GATE_EXIT:0`.
+
+**Still open.** Shadow trees are not drawn, so the search pill,
+sidebar toggle, Theme, English (US) and the Scrimba banner are
+still invisible, and the light-DOM hamburger measures 0x24 (its
+`::before` mask icon is unsupported). The parked shadow-drawing WIP
+(`wip-shadow-draw/`, 688-line diff) does not apply to the current
+base -- four hunks fail -- and needs a rebase plus a
+`__vbShadowAttach` registration in the polyfill, then re-verification
+on `JS-shadow-draw` / `IN-shadow-drawing`, old.reddit's login and
+MDN. Canvas `measureText` also still ignores the style's font
+(718px for any family); layout does not use it.
+
+### Review 1: URL no-host vs empty host; wide-effect check
+
+**Problem as a user sees it.** None directly -- the first version of
+the fix could turn `x:///a` into `x:/a` and `x://` into `x:` for any
+script using a non-special scheme with an empty host. The senior
+caught it with ten edge cases (notes/URLEDGE.html) that the original
+eight checks did not cover.
+
+**Cause.** `vita_polyfill.js` `parse()` set `_host = ''` on the new
+path-absolute branch, and `serialize()` omitted `//` whenever
+`_host === ''` -- so "no host" and "empty host" were the same
+record. The opaque branch also used `''`, which is fine there only
+because `serialize()` checks `_opaque` first.
+
+**Fix.** No host is now represented distinctly: `_host = null` on
+the path-absolute branch only; `serialize()` emits `//` iff
+`_host !== null`. Every other reader was audited: `hostPort()` and
+the `hostname` getter now guard null and return `''`; `host` goes
+through `hostPort`; `origin` returns `'null'` for non-special
+schemes before touching the host; the username/password/port
+setters already guard on a truthy `_host`; the host/hostname
+setters assign `parseAuthority()`'s string (setting `host=''` on
+`x:/a/b` gives `x:///a/b`, as in Chromium). `copy()` carries
+`_host` verbatim, so relative resolution against a no-host or an
+empty-host base keeps the distinction. `vita_polyfill.inc`
+regenerated from the `.js`.
+
+**Tests.** `JS-url-opaque-path.html` expanded from 8 to 24 checks:
+the original 8, all ten URLEDGE cases, and six getter/setter cases
+on no-host and empty-host URLs. Chromium-verified 24/24, sim 24/24.
+Disarm: restoring `_host = ''` on the path-absolute branch (the
+mechanism itself) gives 14/24, with `x:///a`-style `//` appearing
+everywhere; restored, 24/24. Gate expectation updated to
+`URLPATH 24`.
+
+**Numbers.** Wide-effect scorecard, both arms `--reuse-ref
+score/sc666` (base: the main applytest binary; fix: a copy of this
+sandbox's): mdn 87.1 -> 93.4 (visual 0.678 -> 0.836, JS err 1 -> 0),
+youtube 86.7 -> 86.9, guardian 73.4 -> 73.7, bbc 83.5 -> 83.5,
+wikipedia 95.4 -> 95.3, claude 88.2 -> 88.0, jquery 94.0 -> 94.3 --
+all within 0.005 visual. Two drops: github 87.6 -> 85.0 (visual
+0.690 -> 0.626) and python 88.5 -> 84.5 (visual 0.762 -> 0.664).
+Frame inspection and a control run show neither is this patch:
+python's sidebar stays at left:0 because its hiding
+`translateX(calc(-100% - 10px))` is unit 668's case, github's
+file-list header row is unit 670's nowrap case, and a pre-671
+binary built from this sandbox's base snapshot scores github and
+python identically to the fix arm (85.0/0.626 and 84.5/0.664) --
+the main binary already carries 668/669/670. Full gate
+`gate2.log`: `GATE_EXIT:0` (URLPATH 24/24). Patch rebuilt,
+checkpatch `PATCH OK`.
+
+**Still open.** As in the unit entry: shadow trees are not drawn.
+The wide-effect numbers are one run per arm; the github/python
+attribution rests on the exact pre-671 control match and the
+frame inspection, not on repeated runs.
+
+**Reviewer note (controller, 2026-12-21):** returned once. v1's URL fix used
+`''` for both "no host" and "empty host", so `new URL("x:///a").href` became
+`x:/a` and `x://` became `x:` (master and Chromium keep both); found with a
+ten-case page compared in Chromium, master and v1. Review 1 gives "no host"
+its own value (`null`), audits every reader of it, and grows the URL page to
+24 Chromium-verified cases. Controller re-checks on the final build: all ten
+edge cases now match Chromium exactly; URLPATH 24/24, VARFF 4/4, VARLH 4/4,
+WEBFONTVAR 3/3; own disarm (the new getComputedStyle lineHeight answers
+renamed away) gives VARLH 2/4, restored 4/4; sandbox diff identical to the
+committed patch. The junior's wide check attributed its github/python drops
+to the sandbox lacking 668/670, which a build of its unmodified base
+confirmed. On master after integration (same Chrome reference, one run):
+mdn 95.7 (visual 0.893; 86.9/0.673 before the unit), github 87.6, python
+88.5, youtube 86.7, all as before. Still open: shadow trees are not drawn
+(the parked shadow-draw WIP needs a rebase) -- the next MDN gap. Main-tree
+gate with 671 (8 shards, HTTPD_PORT=45460): exit 0, 257 s.
