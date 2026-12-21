@@ -33196,3 +33196,90 @@ TEXT fragment inside an inline, no allocation. Open (from the junior):
 vertical-align top/sup/sub with borders unchecked; wrapped-fragment paint has no
 gate check. Main-tree gate (8 shards, HTTPD_PORT=45460): exit 0, 246 s, INLCA
 8/8, link pixels 255 204 204 255.
+
+## 2026-12-21 — unit 676: Guardian consent dialog flips between modal and bottom sheet
+
+- **Problem as a user sees it:** theguardian.com/uk at 960x544 opens
+  with the Sourcepoint consent dialog as a centred modal in Chrome,
+  but in VitaBrowser the same build sometimes showed it as a
+  full-width bottom sheet with the buttons stacked at the left, so
+  the news-tier visual score swung 0.41 <-> 0.84 run to run.
+- **Cause:** the dialog's layout is the message CSS's
+  `@media (max-width: 659px)` branch (full-width `bottom: 0` sheet,
+  stacked buttons) vs the 583px centred modal above 659px. The
+  parent wrapper creates the iframe inside a `display:none`
+  container and unhides it on `onload`; this engine loads such an
+  iframe box-less at 300x150 and cascades it there (patch 244), then
+  on unhide only re-lays it out at 960x544 (`html_reformat_inner`
+  in `content/handlers/html/html.c` -> `layout_document`). A reformat
+  never refreshed `htmlc->media` and never re-cascaded, so the
+  narrow styles stuck while `innerWidth` and `matchMedia` already
+  read 960. Evidence: Chrome 5/5 and ours 5/5 served the same
+  `message_id=1533641`; ours 5/5 bottom sheet unpatched.
+- **Fix:** `html_reformat_inner` notices a reformat at a new size
+  after READY and schedules a deferred reconvert
+  (`html_media_restyle_cb`, deduped, retried while the reconvert
+  refuses, cancelled in `html_destroy`), which re-reads the media
+  viewport (`html_get_dimensions`) and re-cascades. New fields
+  `rl_reformat_w/h`, `rl_media_restyle_pending/tries` in
+  `content/handlers/html/private.h`. No site-specific code.
+- **Test page + gate check:** `CSS-iframe-media-resize.html` (+
+  `-child.html`): the child is first laid out at 300px and resized
+  to 960px; its `@media (max-width: 659px)` box must go 200px ->
+  600px. Registered as `NET-css-iframe-media-resize` with an
+  `IFRAMEMEDIA676: 3/3 passed` gate assertion. It proves the
+  cascaded style follows a viewport change, not just the JS reads
+  (unpatched: `iw=960 mm659=false box=200`).
+- **Disarm result:** suppressing the `html_media_restyle_cb`
+  schedule: `2/3`, `box=200`; restored: `3/3`, `box=600`.
+- **Numbers before/after:** scorecard against the same Chrome
+  reference (sc666): visual 0.408 -> 0.838, score 72.0 -> 89.2,
+  text recall 0.905 both. Live: 5/5 bottom sheet -> 5/5 modal.
+  Full gate `gate2.log`: `GATE_EXIT:0`.
+- **Still open:** window-resize restyling now also reconverts on a
+  size change (correct, but the cost on large pages is unmeasured);
+  the local test only covers an iframe resize, not the
+  display:none-unhide path itself (same-origin iframes do not load
+  while hidden, so that path is exercised only by the live runs).
+  Patch 676, committed `828ec27` on `pi/guardian`.
+
+## 2026-12-21 — unit 676 Review 1: cascade-viewport baseline, breakpoint-gated reconvert
+
+- **Problem as a user sees it:** the Guardian consent dialog (unit 676, first pass) was fixed by reconverting on any reformat size change, but that trigger was too broad and compared reformats against each other: an iframe cascaded at 300x150 whose first reformat was already 960x544 never reconverted, and every size change after READY rebuilt the whole document.
+- **Cause:** the baseline was the previous `html_reformat` size, not the media viewport the box tree was cascaded with (`htmlc->media`, set by `html_get_dimensions()` in `html_finish_conversion` / `html_reconvert`). Comparing reformats against each other misses the first-reformat-already-large case.
+- **Fix:** `htmlc->rl_cascade_w/h` is stored by `html_get_dimensions()` in the units `htmlc->media` uses (css_fixed CSS px); `html_reformat_inner` compares the new reformat size (converted with the same `css_unit_device2css_px`) against it, and only schedules `html_media_restyle_cb` when a stylesheet has a width/height `@media` breakpoint between the two sizes. Breakpoints are scanned from sheet text at `nscss_convert` (`nscss_scan_media_bp`, `content/handlers/css/css.c`; libcss exposes no parsed media lists), px/em/rem/pt, plain and range syntax, `@import` chains walked; orientation flips and aspect-ratio / unparseable features reconvert conservatively. Reconverts and give-ups are logged as `MEDIA676 reconvert <old>x<h> -> <new>x<h> <url>` / `MEDIA676 gave up ...`. No site-specific code; `html.c` only in `html_get_dimensions`, `html_reformat_inner` and the new `html_media676_*` helpers, plus `private.h`, `css/css.c`, `css/css.h`.
+- **Test page + gate check:** `CSS-iframe-media-resize.html` (+ `-child.html`), 6 checks: A 300 -> 960 after first message; B 300 -> 960 on the child's first message (cascade at 300, first reformat already large); C 960 -> 900 crossing no breakpoint. Gate additionally requires, in the page's log segment, at least one `MEDIA676 reconvert`, none with both widths > 659, no `MEDIA676 gave up`. Chrome 6/6; fixed build 6/6 with exactly one reconvert (B, 300 x 150 -> 960 x 150).
+- **Disarm result:** D1 schedule suppressed: B `box=200`, 5/6, no MEDIA676 lines. D2 baseline = last reformat: A/C pass, B `box=200`, 5/6. D3 breakpoint gate forced true: JS 6/6 but a non-crossing `960 x 150 -> 900 x 150` reconvert (gate log check fails). Restored: 6/6, one reconvert.
+- **Numbers before/after:** wide scorecard, one run per arm, `--reuse-ref score/sc675` (`score/review1-base` / `score/review1-fix`): guardian 73.4 -> 90.3 (visual 0.404 -> 0.826, 1 reconvert); all other sites identical except live churn with 0 reconverts in either arm (bbc +1.5, hackernews -0.017 on ranking churn, ddglite -0.031 on a DuckDuckGo bot wall, frames inspected); tier means all 85.1 -> 86.1. One full reconvert costs 71-342 ms (RECONVPHASE; dom_to_box build dominates). Live Guardian, final build: modal 3/3. Full gate `gate3.log`: `GATE_EXIT:0`.
+- **Still open:** aspect-ratio / unparseable media features reconvert on any dimension change (conservative, rarer than width queries); case A cascades wide on its own in this harness and is a regression guard only — case B is the discriminator. Patch 676, committed `30cb606` on `pi/guardian`.
+
+## 2026-12-21 — unit 676 Review 2: reconvert loop — cascade with the reformat size
+
+- **Problem as a user sees it:** the Review 1 fix worked on the Guardian dialog, but on youtube the Google sign-in iframe reconverted nine times identically (300x150 -> 284x134) in one run — a full document rebuild on every parent relayout, for as long as the page lived.
+- **Cause:** `html_get_dimensions()` (`content/handlers/html/html.c`) re-reads the viewport through `CONTENT_MSG_GETDIMS` at every reconvert. For that box-less (patch 244) iframe the answer stayed the 300x150 default instead of the 284x134 box the parent had laid it out at, so the cascade baseline `rl_cascade_w/h` snapped back to 300x150 after each reconvert and the next parent relayout crossed the breakpoint again. The exact window answering 300x150 on youtube was not pinned down: every local construction tried (boxed and box-less cross-origin iframes, 300->960 and 300->284, 5-10 parent relayouts) answered GETDIMS correctly and reconverted once.
+- **Fix:** `html_media_restyle_cb` sets `rl_media676_force_w/h` from the pending reformat size (already in `htmlc->media` units) before calling `html_reconvert_content()`, re-arming on every retry; `html_get_dimensions()` consumes the flag and uses that size instead of the GETDIMS answer, storing it as the cascade baseline. `dom_to_box` and `html_reconvert_done`'s reformat use the same size, so this cascades correctly rather than merely re-baselining. `html.c` (`html_get_dimensions`, `html_media_restyle_cb`) and `private.h` only. Making GETDIMS answer the real box size was not taken, since the stale answer does not reproduce locally; forcing the pending size is correct regardless of which window answers GETDIMS.
+- **Test page + gate check:** new standalone `CSS-iframe-media-resize-d.html` (own page: a `display:none` iframe in the A/B/C document breaks their local rebuilds): box-less cross-origin iframe resized 300x150 -> 960x150, then five parent relayouts. Gate requires `IFRAMEMEDIAD676: 2/2 passed` and exactly one `MEDIA676 reconvert ... tag=D` in the page's log segment, no `MEDIA676 gave up`.
+- **Disarm result:** schedule suppressed: D `1/2`, `box=200`, 0 reconverts; restored: `2/2`, `box=600`, 1 reconvert. The count==1 check does not discriminate locally (the Review 1 binary also gives 1 on D, GETDIMS answers correctly there); the live youtube run discriminates: 9 reconverts (old) vs 1 (fixed).
+- **Numbers before/after:** youtube, one run per arm, `--reuse-ref score/sc675`: old binary 9 reconverts, fixed 1, score 86.7 / visual 0.667 in both arms. Guardian with the Review 2 build: 90.1 / visual 0.831, 1 reconvert (message_id 1533641). Full gate `gate4.log`: `GATE_EXIT:0`.
+- **Still open:** why GETDIMS answers 300x150 for the youtube sign-in iframe (likely a second window sharing the content) is unidentified — the fix sidesteps it for MEDIA676 reconverts, but other `html_get_dimensions()` callers (initial cascade, other reconverts) still trust GETDIMS. Patch 676, committed `6e6754d` on `pi/guardian`.
+
+**Reviewer note (controller, 2026-12-21):** returned twice. Review 1: v1
+compared each reformat with the previous reformat (not with the size the
+cascade used) and reconverted on any size change; fixed to a cascade-viewport
+baseline plus a breakpoint scan of the sheet text (libcss exposes no parsed
+media lists). Review 2: the controller found nine identical reconverts of
+YouTube's Google sign-in iframe in the junior's own wide-check log -- GETDIMS
+kept answering the box-less 300x150 default, so every parent relayout
+"crossed" again; fixed by cascading a MEDIA676 reconvert with the reformat
+size that triggered it. The junior could not reproduce the stale GETDIMS
+locally and said so; its local D page does not discriminate (1 reconvert with
+or without the fix). The discriminating evidence is live and the controller
+re-did it: own disarm of the force block (`if (0 && ...)`, asserted landed),
+youtube 9 reconverts; restored, 1. On master after integration (sc675
+reference, one run): guardian 90.0 (visual 0.831; 76.3 / dialog flip in
+sc675), modal frame with both buttons side by side as in Chrome, 1 reconvert;
+youtube 97.2 unchanged, 1 reconvert; claude and wpblog unchanged, 0
+reconverts. Known gap: the GETDIMS 300x150 answer for that iframe is still
+stale; any other full reconvert of it cascades at 300x150 once more. Main-tree
+gate (8 shards, HTTPD_PORT=45460): exit 0, 253 s, IFRAMEMEDIA676 6/6,
+IFRAMEMEDIAD676 2/2, reconverts=1 non-crossing=0 gave-up=0.
