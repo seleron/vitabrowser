@@ -32783,3 +32783,84 @@ fixed here: `:host` and `::slotted()` rules do not apply (needs cascade work in
 libcss), MDN's Theme / language switchers draw in 1 of 3 runs (attach timing),
 the Scrimba banner never renders its lit fallback. Main-tree gate with 677
 (8 shards, HTTPD_PORT=45460): exit 0, 249 s, SHADOWDRAW 9/9, interaction 59/59.
+
+## 2026-12-21 — unit 678: inline element whose text wrapped reports line 1's rect
+
+**Problem as a user sees it.** A 200px div holding "aaa bbb ccc "
+then `<span style="white-space:nowrap">ddd eee fff ggg</span>`
+draws the span on line 2, but `span.getBoundingClientRect().top`
+is the top of line 1 (ours: 0; Chromium: 20 below the div, div
+height 40). The same happens with an `<a>` wrapper. Anything that
+reads geometry of wrapped inlines gets it wrong: hit testing of
+links at line starts, scroll-into-view, sites positioning
+tooltips or dropdowns under a link, the scorecard's own element
+rects.
+
+**Cause.** `content/handlers/html/layout.c:layout_line()` — the
+overflow handling after pass 2 set `b = split_box` (the text box
+left for the next line) and left the zero-width inline-start box
+that opens the inline on the line being finished. An inline's
+rect is the union of its fragments measured from that start box
+(`layout_calculate_descendant_bboxes`, at the `INLINE_END`), so
+the union started at line 1; the left border/padding/background
+painted there too. The text itself was on line 2 since unit 670.
+
+**Fix.** `layout.c` only, inside the inline line-breaking code:
+new helper `layout_678_rewind_inline_starts()`, called from
+`layout_line()`'s "moving below float" and "leaving for next
+line" branches in place of `b = split_box`. When a content box
+(text, replaced, inline-block/flex/grid) is left for the next
+line, the run of consecutive zero-width inline-start boxes
+immediately before it goes with it, so the inline's first
+fragment is on the next line, as in Chrome. A run that is the
+whole line, a non-content split_box, and any `INLINE_END`
+between start and split_box all leave `b` alone, so line-start
+inlines, inlines with content on both lines and empty inlines
+are unchanged. The unit 670 nowrap force-in rule is untouched
+(`CSS-nowrap-inline.html` still 9/9).
+
+**Tests.** `testpages/pages/CSS-inline-wrap-rect.html` (IWR678
+10/10, Chromium 10/10, base 5/10 — checks 1, 2, 3, 5, 8 fail
+with top 0), registered in `tools/run-vita-sim.sh` with a gate
+block failing unless `IWR678: 10/10 passed`. Disarm: flipping
+the helper's start-box predicate back to `inline_end == NULL`
+(the original bug shape) gives 5/10 with the same five FAIL
+lines; restored, 10/10. The border/background on line 2 was
+verified by screenshot against Chrome; there is no gate check
+for the painting itself (check 4's rect left/top is the proxy),
+and hit testing of a wrapped link has no check.
+
+**Numbers.** Full gate `gate1.log`: `GATE_EXIT:0`. Wide check,
+one run per arm against the shared `sc666` Chrome reference
+(`--reuse-ref`): wikipedia 95.4, github 87.6, hackernews 72.3,
+python 88.5, bbc 81.8, mdn 95.7, jquery 94.0, archwiki 93.9 —
+identical in both arms, scores and visual to the printed
+precision. Hacker News' first frame differs by 6.47% of pixels
+between the arms but that is live content (point counts, item
+order), not layout; all other sites differ by ≤0.02% of pixels.
+
+**Still open.** The NWREV-mid.html repro page's title stayed
+"pending" for a separate, harness-side reason: the timer fired
+and set the title, but a title-only change draws no new frame,
+so the simulator settled and quit before the title reached
+`log.txt` — no JS error. Test pages report via console.log +
+textContent + title for this reason; whether a title change
+should schedule a redraw is undecided. Inline-start boxes
+before a `<br>` are not rewound and are unverified in Chrome.
+`layout_line()`'s returned `*width` still includes a rewound
+start box's padding/border advance, overestimating the
+container width by that amount (harmless in the cases
+exercised, uncorrected).
+
+**Reviewer note (controller, 2026-12-21):** accepted on first delivery. One
+helper in `layout_line()` moves a run of zero-width inline-start boxes to the
+next line together with the content box that wrapped, so an inline whose text
+all wrapped has its first fragment (rect, left border/padding/background, hit
+area) on line 2 as in Chromium. Controller checks: IWR678 10/10 in the sim and
+10/10 in Chromium (run by the controller); own disarm (the helper always
+returns split_box, asserted) gives 5/10, restored 10/10; NW670 9/9 unchanged;
+checkpatch PATCH OK; frames checked: the bordered yellow span paints on line 2
+like Chrome's. The NWREV page's "pending" title was a simulator settle quirk
+(a title-only change draws no frame, so the run settles before it is logged),
+not an engine bug. Junior's 8-site wide check: identical on every site.
+Main-tree gate with 678 (8 shards, HTTPD_PORT=45460): exit 0, 225 s.
