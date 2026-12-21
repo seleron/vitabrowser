@@ -32617,3 +32617,76 @@ mdn 95.7 (visual 0.893; 86.9/0.673 before the unit), github 87.6, python
 88.5, youtube 86.7, all as before. Still open: shadow trees are not drawn
 (the parked shadow-draw WIP needs a rebase) -- the next MDN gap. Main-tree
 gate with 671 (8 shards, HTTPD_PORT=45460): exit 0, 257 s.
+
+## 2026-12-21 — unit 675: OneTrust consent dialog never appeared
+
+On www.rte.ie/news/ at 960x544, Chrome showed OneTrust's centred
+consent dialog ("We Care About Your Privacy", Show Purposes /
+Allow Only Necessary / Allow All) over the page; ours showed the
+bare page, even though the page underneath matched well. The SDK
+was not at fault: otSDKStub.js ran, the consent JSONs and
+geolocation were fetched, otBannerSdk.js and otTCF.js ran, and the
+banner DOM and its text were in our page. The banner box itself was
+576x0 in the paint pass, so its overflow:hidden clipped all of it.
+
+Cause, in `content/handlers/html/layout.c:layout_block_context()`:
+the final min/max-height pass excluded `position:absolute` but not
+`position:fixed`. `layout_absolute()` lays a fixed box out through
+`layout_block_context()` and applies min/max-height itself
+afterwards against the real containing block (the viewport). The
+premature pass, with a NULL container, fell back to the parent --
+for OneTrust, `#onetrust-consent-sdk`, a plain static div whose
+only child is the fixed banner, so height 0 -- resolved
+`max-height:90%` against 0 and clamped the banner to height 0.
+`layout_absolute()` then adopted the 0, which its correct final
+pass could only clamp further. `getBoundingClientRect()` hid the
+bug by reporting the descendant extent; `clientHeight` showed 0.
+
+Fix (patch 675, one file): also exclude `CSS_POSITION_FIXED` from
+that in-flow pass, as the leaf-block pass above it already excludes
+both absolute and fixed. The fixed box's min/max-height is now
+applied once, in `layout_absolute()`, against the viewport. No
+OneTrust- or site-specific code.
+
+Test: `testpages/pages/CSS-fixed-maxheight.html` (FIXMAX675,
+registered as `NET-css-fixed-maxheight` in
+`tools/run-vita-sim.sh` with a gate block that fails unless the
+summary is 5/5). A `position:fixed; max-height:90%` box in a
+0-height parent had `clientHeight` 0; it is 120, as in Chromium.
+Disarm bites: removing the `CSS_POSITION_FIXED` clause gives 3/5
+(rows 2 and 5 at `ch=0 FAIL`); restored, 5/5. Full gate
+`gate1.log` ends `GATE_EXIT:0`.
+
+Numbers, scorecard against the same Chrome reference: RTE visual
+0.708 -> 0.780 (score 88.3 -> 87.5; text recall fell on live
+headline rotation, banner text present in both). Wide check
+against the shared sc666 reference, upstream binary vs fixed copy,
+on rte, guardian, bbc, cnnlite, wikipedia, github, youtube and
+mdn: no visual drop over 0.005; rte 0.647 -> 0.780, cnnlite
+0.725 -> 0.798. ESPN (same `otCenterRounded` template) now shows
+its banner at 576x444, as in Chrome, and Al Jazeera's `otFlat`
+banner paints full width.
+
+Still open: inside the now-visible banner the button row and text
+wrapping still differ from Chrome in places (RTE buttons split
+left/right; ESPN's buttons are below the fold in the scrollable
+banner) -- pre-existing layout differences, not the height bug.
+Percentage `min-height` on fixed boxes goes through the same
+excluded pass but was not separately checked (the final
+`layout_absolute()` call rescued it even before the fix). The
+change touches `layout.c`, which unit 669 also touches.
+
+**Reviewer note (controller, 2026-12-21):** accepted on first delivery. The
+change is one condition: the in-flow min/max-height pass in
+`layout_block_context()` now skips `position: fixed` as well as absolute,
+matching the leaf-block pass that already skipped both; fixed boxes get
+min/max-height once, in `layout_absolute()`, against the viewport box. Controller
+checks: CSS-fixed-maxheight 5/5 in the sim and 5/5 in Chromium (run by the
+controller); own disarm (the FIXED clause removed, asserted) gives 3/5 with
+rows 2 and 5 failing, restored 5/5; sandbox diff identical to the patch.
+Frames checked: RTE's dialog now matches Chrome's; on lite.cnn.com the page
+was greyed by the consent overlay with NO dialog before (nothing to tap to
+accept), and the dialog now paints with "Accept All" / "Show Purposes".
+Junior's wide check (8 sites): rte +0.133 visual, cnnlite +0.073, nothing
+below -0.005. Main-tree gate with 675 (8 shards, HTTPD_PORT=45460): exit 0,
+245 s.
