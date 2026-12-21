@@ -32968,3 +32968,143 @@ Google jump in it is async-load variance -- see the unit 677 correction); blob:
 URLs are created on bbc, claude and old.reddit. Stack Overflow is unchanged:
 its challenge stops at the missing `Worker` before it creates a blob: URL.
 Main-tree gate with 679 (8 shards, HTTPD_PORT=45460): exit 0, 252 s.
+
+## 2026-12-21 — unit 673: YouTube m.youtube.com: pre-layout measurement, nested flex stretch, shadow ink
+
+YouTube's mobile home page rendered with everything between the top
+bar and the bottom nav ~16 px too high, the bottom-nav icons and
+labels ~10 px too high, and the "Try searching to get started"
+card's shadow ending in a hard horizontal edge. Three separate
+causes, one patch (`673-netsurf-youtube-geometry.patch`). Scorecard
+against one Chrome reference (960×544, mobile UA): **86.9 → 96.9,
+text 1.0, visual 0.672 → 0.922, err 2** (unchanged). Full gate
+`GATE_EXIT:0`.
+
+### 1. The 16 px: a layout decision cached from a zero measurement
+
+`ytm-rich-grid-renderer` measures its own host once on mount and
+caches the decision in a signal (`_.Or(()=>{d.value&&g(d.value
+.getBoundingClientRect().width)})`, `d = _.es("ytm-rich-grid-
+renderer")` in `ytmweb.js`). The first read runs during parsing,
+before any box exists — probe log: first `getRect` at line 2578,
+`dom_to_box START` at 3275, `status=0 locked=1 pending=0 settled=1
+b=(nil)` — so it answered a fabricated zero and `m()` took the
+`clientWidth:0` branch (`Ju:1, oy:true`): single-column, no
+`.rich-grid-top-margin` (the plain CSS rule `margin-top:16px` in
+sheet 3). Later real reads (width 960) never invalidated the cached
+decision. Margin collapsing itself was probed and is correct in
+both engines; the class was never added.
+
+Fix: `qjs_el_get_rect` (`content/handlers/javascript/quickjs/
+macsurf_qjs.c`) latches a declined read when the box is missing, the
+node is in the document, and the content is still `LOADING`;
+`html_reformat_inner` (`content/handlers/html/html.c`) fires ONE
+synthetic window `resize` after the first `layout_document`,
+content-keyed and taken exactly once, so the page's own resize
+handler re-measures against real boxes. Live: `rich-grid-top-margin`
+present, contents y 48 → 64, card y 267 → 283.
+
+### 2. The 10 px: stretched height lost in the relayout
+
+Each `.pivot-bar-item-tab` is a column flex container inside a
+row-flex item. `place_line_items_cross` stretched the item to
+56 px, but `layout_flex_inner` re-read the item's CSS height
+(`auto` → `AUTO`) for the stretch relayout, so its children laid
+out at content height and `justify-content:center` had no free
+space. Fix: new `VB_STRETCH_HEIGHT` flag (`box.h`) set around the
+stretch relayout for horizontal flex only and cleared immediately
+after; `layout_flex_inner` treats it like `VB_DEFINITE_HEIGHT`
+when restoring the preset height. Live: tabs 36 → 56 px, titles
+y 512 → 522 (Chrome 522).
+
+### 3. The hard shadow edge: ink bound half the blur
+
+`box_ink_outset` (`box_ink.h`) grew shadow ink by `spread +
+blur/2`, but the banded painter `html_redraw_shadow_bands`
+(`redraw.c`, unit 611) paints to `offset + spread + blur`. The
+half-blur bound shrank every ancestor's descendant-extent clip by
+`blur/2`: the card's `0 4px 16px` shadow got ink bottom 12 instead
+of 20, `rich-section-content`'s `r.y1` was 407 (instrumented), and
+the falloff cut white at 408. Fix: grow by the full blur —
+conservative for the flat-ring fallback, which paints within half
+the blur. Pixel falloff now matches Chrome within one grey level.
+
+### Tests and disarms
+
+- `CSS-pivot-stretch.html` (NET, `PIVOT: 3/3`): tab height 56,
+  icon+title group centred. Disarm (base `layout_flex.c`/`box.h`):
+  1/3.
+- `JS-prelayout-measure.html` (NET, `PRELAYOUT: 2/2`): parse-time
+  read declined (0), resize re-measurement 960. Disarm (base
+  `html.c`, no synthetic resize): script never completes.
+- `CSS-shadow-ink.html` (file://, pixel check): (480,208) and
+  (480,210) grey. Disarm (base `box_ink.h`): 255,255,255.
+- Gate blocks for all three end in `|| fail ...` and pass in the
+  full gate.
+
+### Still open
+
+The synthetic resize is one-shot after the first layout; pages
+that measure pre-layout but do not re-measure on `resize` will
+still cache a zero. `getBoundingClientRect` still answers zero
+(not `undefined`) for missing boxes during LOADING. The err count
+of 2 is pre-existing and was not investigated.
+
+### Review 1: pre-layout latch ref leak, resize log, wide-effect check
+
+Review 1 returned the original patch with two items; both are
+fixed in commit `3957f60` (patch rebuilt, `PATCH OK (5 files
+byte-identical)`, full gate `GATE_EXIT:0` on re-run).
+
+### The leak
+
+The latch added in `qjs_el_get_rect` (`macsurf_qjs.c`) walked
+ancestors with `dom_node_get_parent_node`, which returns a
+*referenced* node, and overwrote `anc` without unref — one leaked
+reference per ancestor, document included, per box-less read
+during LOADING. The walk now follows `qjs_fbind_attached`:
+`dom_node_ref` the borrowed start node, unref before each parent
+step, unref the last node on every exit path.
+
+Evidence: `JS-prelayout-leak.html` (unregistered in the gate —
+its title cannot observe refcounts) measures a deep element 1000x
+during parsing, then navigates away. The engine reports no
+DOM-node/leak counter at teardown, so a temporary refs-taken /
+refs-dropped counter in the walk was used and then removed:
+broken 11000 taken / 0 dropped, fixed 12000 / 12000 (12 per read).
+
+### The wide-effect check
+
+`html_reformat_inner` (`html.c`) now logs one
+`PRELAYOUT_RESIZE fired <url>` line at the single firing site.
+Scorecard, one run each against the sc666 reference, pre-673 base
+binary vs this binary, 12 sites: the resize fired on 7 sites
+(bbc, claude, github, guardian, mdn, rte, youtube twice);
+**no visual drop over 0.01** (worst -0.003 github); youtube
+87.4 → 96.9, visual 0.686 → 0.922. Claude's `phases load` JS
+(550 → 1523 ms) is a load-segmentation artefact: the base run
+split into two load cycles; summed `phases before load` + `load`
+it is 1312 → 1528 ms, layout 17 → 19 ms, visual -0.002, text
+identical, frames visually identical. Guardian's score drop is
+text only — its frames are byte-identical between arms. The first
+gate re-run failed transiently on NET-http/https-local and
+NET-https-rogue (worker log: zero `PRELAYOUT_RESIZE` lines);
+the re-run passed with all Patch 673 checks green (PIVOT 3/3,
+PRELAYOUT 2/2, shadow-ink grey).
+
+**Reviewer note (controller, 2026-12-21):** returned once. v1's latch walk
+leaked a reference on every ancestor (document included) per box-less read
+during loading, and the unit skipped the wide check its own spec required for a
+mechanism (a synthetic `resize`) that fires on many pages. Review 1 fixed the
+walk to the file's existing ref/unref pattern (the junior's temporary counter:
+12000 refs / 12000 unrefs, 11000 / 0 with the old loop) and ran 12 sites: the
+resize fires on 7 of them, no visual drop over 0.003; claude.ai shows 2 more JS
+errors after the resize (unsupported WebCrypto), no visual change. Controller
+checks: walk read and correct; YouTube 96.9 with the final sandbox binary,
+frame matches Chrome. **Integration:** units 673 and 674 fixed the same flex
+bug; 674's version (VB_DEFINITE_HEIGHT held bit-only for the stretch relayout)
+lands inside this patch and 673's own flex hunks are dropped -- 674's fix
+passes 673's PIVOT page 3/3, and the controller's disarm of it gives FS674 3/6.
+On master after integration (sc675 reference, one run): youtube 97.2 (visual
+0.931; 86.7 / 0.667 in sc675). Main-tree gate (8 shards, HTTPD_PORT=45460):
+exit 0, 245 s, PIVOT 3/3, PRELAYOUT 2/2, shadow-ink pixels grey.
