@@ -1,0 +1,365 @@
+# netsurf: MDN -- rspack asset URLs, Inter opsz, getComputedStyle family/line-height
+# (patch 671)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 666)
+#
+# Unit 671 (scorecard mdn 86.9, visual 0.673): the MDN header's
+# search button, sidebar toggle, Theme and English (US) switchers
+# and the Scrimba banner are shadow roots of custom elements that
+# were not drawn, and the h1 "HTML: HyperText Markup Language"
+# wrapped onto two lines. Three contained causes, all fixed:
+#
+# 1. URL polyfill (vita_polyfill.js/.inc): a non-special scheme
+#    with a path-absolute rest (x:/a/b) is not an opaque path.
+#    rspack's runtime builds every asset URL with
+#    new URL(s, "x:/"); marking "x:/" opaque threw for every
+#    relative asset, so MDN chunks that build CSS from asset
+#    URLs (color-theme's mask-image URLs) failed and
+#    <mdn-color-theme> / <mdn-language-switcher> never defined
+#    (shadow=null on the live page; 8 "Invalid URL" errors a
+#    load). Now path-absolute, dot-removed, and serialize()
+#    omits "//" for an empty-host non-special URL.
+#    JS-url-opaque-path.html: 8/8 Chromium, 8/8 sim (4/8
+#    disarmed); live MDN: both hosts shadow=open:2, 0 errors.
+#
+# 2. Variable-font opsz (frontends/vita/text.c): web_instance()
+#    set every axis to its default except wght, so Inter at
+#    40px drew at its default opsz 14 -- 698px for the h1,
+#    wider than its 656px column, wrapping it. Browsers set
+#    opsz to the font size (font-optical-sizing:auto): 619px
+#    in Chromium, 626px here after this fix. The opsz axis is
+#    recorded at load and set to clamp(px, min, max), keyed
+#    with the weight in the instance cache.
+#    CSS-webfont-var.html (MDN's own inter-latin.woff2):
+#    3/3 Chromium and sim (1/3 disarmed, 698px). Live h1:
+#    656x100 -> 656x50.
+#
+# 3. getComputedStyle (macsurf_qjs.c): fontFamily and
+#    lineHeight were never answered by qjs_get_computed_style,
+#    so the polyfill reported its initial values
+#    ('sans-serif', 'normal') for every element although the
+#    cascade had Inter and 1.25. Both are now answered from
+#    css_computed_font_family / css_computed_line_height.
+#    CSS-var-font-family.html 4/4, CSS-var-line-height.html
+#    4/4 (disarmed 1/4 and 2/4).
+#
+# Scorecard, same Chrome reference (--reuse-ref mdn-base):
+# mdn 86.9 -> 93.4, visual 0.673 -> 0.836, text 1.0, JS
+# errors 1 -> 0.
+#
+# Not here: shadow trees are still not drawn (patch 242's
+# design). The 688-line shadow-drawing WIP in
+# wip-shadow-draw/ does not apply to the current base and
+# needs a rebase plus __vbShadowAttach registration; until
+# then the search button, toggle, Theme, English (US) and
+# the banner exist as shadow trees but draw nothing. See
+# notes/cause.md and DOC.md.
+#
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -11813,6 +11813,74 @@
+ 		if (css_computed_font_size(s, &len, &unit) == CSS_FONT_SIZE_DIMENSION) {
+ 			qjs_cs_px(ctx, out, "fontSize", FIXTOINT(len));
+ 		}
++		/* Patch 671 (MDN h1 probe): fontFamily and lineHeight were
++		 * never answered here, so the polyfill's wrapper reported
++		 * its initial values ('sans-serif', 'normal') for every
++		 * element -- a script reading MDN's h1 saw no Inter and no
++		 * 1.25 line-height although the cascade had both. Answer
++		 * them from the cascade: the family list as Chromium
++		 * serializes it (a name with a space quoted), line-height
++		 * as the used px value (a number times the computed
++		 * font-size, a length as-is), 'normal' left as 'normal'. */
++		{
++			lwc_string **fams = NULL;
++			uint8_t ftype = css_computed_font_family(s, &fams);
++			char fbuf[512];
++			size_t foff = 0;
++			int fi;
++			const char *generic = NULL;
++			if (ftype == CSS_FONT_FAMILY_SERIF) generic = "serif";
++			else if (ftype == CSS_FONT_FAMILY_SANS_SERIF) generic = "sans-serif";
++			else if (ftype == CSS_FONT_FAMILY_CURSIVE) generic = "cursive";
++			else if (ftype == CSS_FONT_FAMILY_FANTASY) generic = "fantasy";
++			else if (ftype == CSS_FONT_FAMILY_MONOSPACE) generic = "monospace";
++			fbuf[0] = '\0';
++			if (fams != NULL) {
++				for (fi = 0; fams[fi] != NULL && foff + 8 < sizeof fbuf; fi++) {
++					const char *nm = lwc_string_data(fams[fi]);
++					size_t nl = lwc_string_length(fams[fi]);
++					if (foff > 0) foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, ", ");
++					if (strchr(nm, ' ') != NULL && foff + nl + 3 < sizeof fbuf)
++						foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, "\"%.*s\"", (int)nl, nm);
++					else if (foff + nl + 1 < sizeof fbuf)
++						foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, "%.*s", (int)nl, nm);
++				}
++			}
++			if (generic != NULL && foff > 0) {
++				/* append the generic only if the list does not
++				 * already end with it */
++				size_t gl = strlen(generic);
++				if (foff < gl || strcasecmp(fbuf + foff - gl, generic) != 0) {
++					foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, ", %s", generic);
++				}
++			}
++			if (foff == 0 && generic != NULL) {
++				snprintf(fbuf, sizeof fbuf, "%s", generic);
++				foff = strlen(fbuf);
++			}
++			if (foff > 0)
++				JS_SetPropertyStr(ctx, out, "fontFamily", JS_NewStringLen(ctx, fbuf, (int)foff));
++		}
++		{
++			css_fixed lh = 0, fs = 0;
++			css_unit lhu = CSS_UNIT_PX, fsu = CSS_UNIT_PX;
++			uint8_t lt = css_computed_line_height(s, &lh, &lhu);
++			if (lt == CSS_LINE_HEIGHT_NUMBER) {
++				if (css_computed_font_size(s, &fs, &fsu) == CSS_FONT_SIZE_DIMENSION)
++					qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(FMUL(lh, fs)));
++			} else if (lt == CSS_LINE_HEIGHT_DIMENSION && lhu == CSS_UNIT_PX) {
++				qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(lh));
++			} else if (lt == CSS_LINE_HEIGHT_DIMENSION) {
++				struct content *lc = qjs_get_content_for_ctx(ctx);
++				struct html_content *hc = lc != NULL ? (struct html_content *)lc : NULL;
++				if (hc != NULL)
++					qjs_cs_px(ctx, out, "lineHeight",
++						FIXTOINT(css_unit_len2device_px(s,
++							&hc->unit_len_ctx, lh, lhu)));
++			}
++			/* NORMAL (and INHERIT): leave unanswered, the polyfill's
++			 * initial 'normal' is the correct answer. */
++		}
+ 		/* VitaBrowser unit 620: the offsets and min / max sizes, so
+ 		 * the logical properties (insetInlineStart, maxBlockSize, ...)
+ 		 * that the polyfill maps onto them have an answer. Keywords as
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -288,6 +288,22 @@
+ "\t\t\treturn hierarchical(r, rest);\n"
+ "\t\t}\n"
+ "\t\tif (rest.slice(0, 2) === '//') return hierarchical(r, rest.slice(2));\n"
++"\t\tif (rest.charAt(0) === '/') {\n"
++"\t\t\t/* Patch 671: a non-special scheme with a path-absolute\n"
++"\t\t\t * rest (x:/a/b, the base rspack's t.U uses) is NOT an\n"
++"\t\t\t * opaque path -- it has an empty host and a hierarchical\n"
++"\t\t\t * path, so relative URLs resolve against it (Chrome:\n"
++"\t\t\t * new URL('/a', 'x:/') is 'x:/a'). Marking it opaque\n"
++"\t\t\t * threw for every such relative URL, which killed MDN's\n"
++"\t\t\t * t.U('<publicPath>contrast.svg') chunk loads and so\n"
++"\t\t\t * <mdn-color-theme> / <mdn-language-switcher> never\n"
++"\t\t\t * defined. */\n"
++"\t\t\tr._user = r._pass = r._host = r._port = '';\n"
++"\t\t\tr._opaque = false;\n"
++"\t\t\tpath = parseTail(r, rest);\n"
++"\t\t\tr._path = removeDots(safeEncode(path, PATH_ESC));\n"
++"\t\t\treturn r;\n"
++"\t\t}\n"
+ "\t\t/* opaque: mailto:, data:, blob:, about:, javascript: */\n"
+ "\t\tr._user = r._pass = r._host = r._port = '';\n"
+ "\t\tr._opaque = true;\n"
+@@ -360,7 +376,9 @@
+ "\n"
+ "function serialize(r) {\n"
+ "\tvar s = r._scheme;\n"
+-"\tif (!r._opaque) {\n"
++"\tif (!r._opaque && (r._host !== '' || SPECIAL[r._scheme] !== undefined)) {\n"
++"\t\t/* Patch 671: a path-absolute non-special URL with an empty\n"
++"\t\t * host serializes as 'x:/a', not 'x:///a'. */\n"
+ "\t\ts += '//';\n"
+ "\t\tif (r._user !== '' || r._pass !== '')\n"
+ "\t\t\ts += r._user + (r._pass !== '' ? ':' + r._pass : '') + '@';\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -287,6 +287,22 @@
+ 			return hierarchical(r, rest);
+ 		}
+ 		if (rest.slice(0, 2) === '//') return hierarchical(r, rest.slice(2));
++		if (rest.charAt(0) === '/') {
++			/* Patch 671: a non-special scheme with a path-absolute
++			 * rest (x:/a/b, the base rspack's t.U uses) is NOT an
++			 * opaque path -- it has an empty host and a hierarchical
++			 * path, so relative URLs resolve against it (Chrome:
++			 * new URL('/a', 'x:/') is 'x:/a'). Marking it opaque
++			 * threw for every such relative URL, which killed MDN's
++			 * t.U('<publicPath>contrast.svg') chunk loads and so
++			 * <mdn-color-theme> / <mdn-language-switcher> never
++			 * defined. */
++			r._user = r._pass = r._host = r._port = '';
++			r._opaque = false;
++			path = parseTail(r, rest);
++			r._path = removeDots(safeEncode(path, PATH_ESC));
++			return r;
++		}
+ 		/* opaque: mailto:, data:, blob:, about:, javascript: */
+ 		r._user = r._pass = r._host = r._port = '';
+ 		r._opaque = true;
+@@ -359,7 +375,9 @@
+ 
+ function serialize(r) {
+ 	var s = r._scheme;
+-	if (!r._opaque) {
++	if (!r._opaque && (r._host !== '' || SPECIAL[r._scheme] !== undefined)) {
++		/* Patch 671: a path-absolute non-special URL with an empty
++		 * host serializes as 'x:/a', not 'x:///a'. */
+ 		s += '//';
+ 		if (r._user !== '' || r._pass !== '')
+ 			s += r._user + (r._pass !== '' ? ':' + r._pass : '') + '@';
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -94,6 +94,7 @@
+ struct web_inst {
+ 	int web;	/**< web[] slot it is an instance of, -1 = free */
+ 	int weight;	/**< CSS weight it is set to */
++	int opsz;	/**< Patch 671: optical size it is set to, -1 = axis default */
+ };
+ 
+ static struct web_inst inst[INST_MAX];
+@@ -115,6 +116,8 @@
+ 	size_t len;
+ 	int wght;		/**< unit 649: index of the 'wght' axis, -1 */
+ 	FT_Fixed wght_min, wght_max, wght_def;
++	int opsz;		/**< Patch 671: index of the 'opsz' axis, -1 */
++	FT_Fixed opsz_min, opsz_max, opsz_def;
+ };
+ 
+ static struct web_face web[WEB_MAX];
+@@ -238,23 +241,46 @@
+ 	return w < lo ? lo : (w > hi ? hi : w);
+ }
+ 
+-/* unit 649: face j at weight w -- the face itself at its default weight,
+- * otherwise an instance (made here, the oldest reused when all are taken);
+- * the face itself if no instance can be made */
+-static int web_instance(int j, int w)
++/* Patch 671: the optical size the style draws face j at -- the font
++ * size in px, clamped to the 'opsz' axis, as font-optical-sizing:auto
++ * (the default, and what MDN's CSS sets nowhere) does in Chrome.
++ * Inter's default opsz is 14: at 40px the sim drew at opsz 14, 698px
++ * for MDN's h1 where Chrome (opsz 32, clamped) draws 619px, so the
++ * title wrapped in a 656px column. -1 when the face has no opsz axis. */
++static int web_opsz_for(int j, int px)
++{
++	int lo, hi;
++
++	if (web[j].opsz < 0)
++		return -1;
++	lo = (int) (web[j].opsz_min >> 16);
++	hi = (int) (web[j].opsz_max >> 16);
++	return px < lo ? lo : (px > hi ? hi : px);
++}
++
++/* unit 649: face j at weight w and pixel size px -- the face itself
++ * when both axes are at their defaults, otherwise an instance (made
++ * here, the oldest reused when all are taken); the face itself if no
++ * instance can be made */
++static int web_instance(int j, int w, int px)
+ {
+ 	FT_MM_Var *mm = NULL;
+ 	FT_Fixed coords[16];
+ 	FT_Face f;
+ 	unsigned int a, k;
++	int opsz;
+ 
+-	if (web[j].wght < 0)
++	if (web[j].wght < 0 && web[j].opsz < 0)
+ 		return FACE_WEB + j;
+-	w = web_weight_for(j, w);
+-	if (((FT_Fixed) w << 16) == web[j].wght_def)
++	if (web[j].wght >= 0)
++		w = web_weight_for(j, w);
++	opsz = web_opsz_for(j, px);
++	if ((web[j].wght < 0 || ((FT_Fixed) w << 16) == web[j].wght_def) &&
++	    (opsz < 0 || ((FT_Fixed) opsz << 16) == web[j].opsz_def))
+ 		return FACE_WEB + j;
+ 	for (k = 0; k < INST_MAX; k++)
+ 		if (inst[k].web == j && inst[k].weight == w &&
++		    inst[k].opsz == opsz &&
+ 		    faces[FACE_INST + k].ft != NULL)
+ 			return FACE_INST + (int) k;
+ 	for (k = 0; k < INST_MAX && inst[k].web >= 0; k++)
+@@ -278,7 +304,10 @@
+ 	}
+ 	for (a = 0; a < mm->num_axis; a++)
+ 		coords[a] = mm->axis[a].def;
+-	coords[web[j].wght] = (FT_Fixed) w << 16;
++	if (web[j].wght >= 0)
++		coords[web[j].wght] = (FT_Fixed) w << 16;
++	if (opsz >= 0)
++		coords[web[j].opsz] = (FT_Fixed) opsz << 16;
+ 	if (FT_Set_Var_Design_Coordinates(f, mm->num_axis, coords) != 0) {
+ 		FT_Done_MM_Var(ft_lib, mm);
+ 		FT_Done_Face(f);
+@@ -291,6 +320,7 @@
+ 	faces[FACE_INST + k].data = NULL;
+ 	inst[k].web = j;
+ 	inst[k].weight = w;
++	inst[k].opsz = opsz;
+ 	return FACE_INST + (int) k;
+ }
+ 
+@@ -359,7 +389,7 @@
+ 			continue;
+ 		*gi = FT_Get_Char_Index(faces[FACE_WEB + j].ft, cp);
+ 		if (*gi != 0)	/* unit 649: at the style's weight */
+-			return web_instance(j, s->weight);
++			return web_instance(j, s->weight, s->px);
+ 	}
+ 	return -1;
+ }
+@@ -555,7 +585,8 @@
+ 	if (r >= 0 && r < WEB_MAX && web[r].state != WEB_FREE)
+ 		for (j = 0; j < WEB_MAX && f == NULL; j++)
+ 			if (web_same_group(r, j) && web[j].state == WEB_LOADED)
+-				f = face_at(web_instance(j, style->weight),
++				f = face_at(web_instance(j, style->weight,
++						    style->px < 1 ? 1 : style->px),
+ 					    style->px < 1 ? 1 : style->px);
+ 	if (f == NULL)
+ 		f = face_at(generic_slot(style),
+@@ -1045,6 +1076,7 @@
+ 	web[j].state = WEB_DECLARED;
+ 	web[j].data = NULL;
+ 	web[j].wght = -1;
++	web[j].opsz = -1;
+ 	faces[FACE_WEB + j].ft = NULL;
+ 	faces[FACE_WEB + j].data = NULL;
+ 	faces[FACE_WEB + j].px = 0;
+@@ -1073,17 +1105,25 @@
+ 	web[j].data = data;
+ 	web[j].len = len;
+ 	web[j].wght = -1;
++	web[j].opsz = -1;
+ 	if (FT_HAS_MULTIPLE_MASTERS(faces[FACE_WEB + j].ft)) {
+ 		FT_MM_Var *mm = NULL;
+ 		unsigned int a;
+ 		if (FT_Get_MM_Var(faces[FACE_WEB + j].ft, &mm) == 0) {
+-			for (a = 0; a < mm->num_axis; a++)
++			for (a = 0; a < mm->num_axis; a++) {
+ 				if (mm->axis[a].tag == FT_MAKE_TAG('w', 'g', 'h', 't')) {
+ 					web[j].wght = (int) a;
+ 					web[j].wght_min = mm->axis[a].minimum;
+ 					web[j].wght_max = mm->axis[a].maximum;
+ 					web[j].wght_def = mm->axis[a].def;
++				} else if (mm->axis[a].tag == FT_MAKE_TAG('o', 'p', 's', 'z')) {
++					/* Patch 671: record the optical-size axis too */
++					web[j].opsz = (int) a;
++					web[j].opsz_min = mm->axis[a].minimum;
++					web[j].opsz_max = mm->axis[a].maximum;
++					web[j].opsz_def = mm->axis[a].def;
+ 				}
++			}
+ 			FT_Done_MM_Var(ft_lib, mm);
+ 		}
+ 	}
+@@ -1120,6 +1160,7 @@
+ 	faces[FACE_WEB + j].px = 0;
+ 	web[j].data = NULL;
+ 	web[j].wght = -1;
++	web[j].opsz = -1;
+ 	free(web[j].ranges);
+ 	web[j].ranges = NULL;
+ 	lwc_string_unref(web[j].family);

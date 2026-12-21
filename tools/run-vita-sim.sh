@@ -295,6 +295,8 @@ bg_forms() {
 	printf 'nav %s/JS-webfont.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
 	# Unit 649: a variable WOFF2 (Brotli), drawn at two weights
 	printf 'nav %s/JS-webfont-woff2.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
+	# Patch 671: a variable font's opsz axis follows the font size
+	printf 'nav %s/CSS-webfont-var.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -908,6 +910,9 @@ NET-css-calc-nested http://127.0.0.1:$HP/CSS-calc-nested.html
 NET-css-not-list http://127.0.0.1:$HP/CSS-not-list.html
 NET-css-var-order http://127.0.0.1:$HP/CSS-var-order.html
 NET-css-font-size-calc http://127.0.0.1:$HP/CSS-font-size-calc.html
+NET-js-url-opaque-path http://127.0.0.1:$HP/JS-url-opaque-path.html
+NET-css-var-font-family http://127.0.0.1:$HP/CSS-var-font-family.html
+NET-css-var-line-height http://127.0.0.1:$HP/CSS-var-line-height.html
 NET-css-flex-auto-min-max http://127.0.0.1:$HP/CSS-flex-auto-min-max.html
 NET-css-flex-blockify http://127.0.0.1:$HP/CSS-flex-blockify.html
 NET-css-flex-item-width-contrib http://127.0.0.1:$HP/CSS-flex-item-width-contrib.html
@@ -2007,7 +2012,7 @@ for g in "js-innerhtml-raw IHRAW 6" "js-offsetparent OFFPARENT 8" \
 	 "js-form-values FORMVAL 8" "js-form-named FORMNAMED 7" \
 	 "js-form-target FORMTARGET 5" "js-charref CHARREF 6" \
 	 "js-link-click LINKCLICK 5" "js-block-oc-insert OCINS 7" \
-	 "js-polyfill-once POLYONCE 7"; do
+	 "js-polyfill-once POLYONCE 7" "js-url-opaque-path URLPATH 8" "css-var-font-family VARFF 4" "css-var-line-height VARLH 4"; do
 	set -- $g
 	gp=$(ls "$R"/*NET-$1.plot 2>/dev/null | head -1)
 	gr=$(sed -n "s/.*STR \($2: [0-9]*\/[0-9]* passed\).*/\1/p" "$gp" 2>/dev/null | head -1)
@@ -5097,6 +5102,11 @@ echo "  web fonts: ${fwf:-no result}, unused subset fetched ${fwc:-?}x (Chromium
 fw2=$(sed -n 's/.*gw title: \(WEBFONT2 .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  WOFF2 + variable weight: ${fw2:-no result} (Chromium: WEBFONT2 w400=yes w700=yes)"
 [ "$fw2" = "WEBFONT2 w400=yes w700=yes" ] || fbad="$fbad webfont-woff2"
+# Patch 671: Inter at 40px draws at opsz 32 (clamped), not the 14 default --
+# 626px here, 619 in Chromium, 698 at opsz 14, 718 in DejaVu
+fwv=$(sed -n 's/.*gw title: \(WEBFONTVAR .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  webfont opsz: ${fwv:-no result} (Chromium: WEBFONTVAR 3/3 passed)"
+[ "$fwv" = "WEBFONTVAR 3/3 passed" ] || fbad="$fbad webfont-var"
 [ "$frc" -eq 0 ] && [ -z "$fbad" ] || fail "form submissions:$fbad (exit $frc)"
 
 # The controls, scripted (vita/interact.c, after pass N): taps, the
