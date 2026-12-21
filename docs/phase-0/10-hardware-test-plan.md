@@ -32228,3 +32228,140 @@ queued: an inline element whose text moves to the next line keeps its
 zero-width start box on the previous line, so its getBoundingClientRect().top
 reports the old line (the two NWREV checks assert box height for that
 reason). Main-tree gate with 670 (8 shards, HTTPD_PORT=45460): exit 0, 213 s.
+
+2026-12-21 -- unit 668: calc() inside translate*() hides docs.python.org's mobile sidebar
+
+**Problem as a user sees it.** On docs.python.org at the Vita's
+960x544 with the mobile user agent, the sidebar menu (language
+select, Theme, "Previous topic", "Next topic", "This page") was
+drawn on top of the left ~290 px of the page, covering the heading
+and the start of every line, and the mobile top bar was broken
+behind it. In Chrome the page shows the tutorial text full width
+and the sidebar is off-screen until the hamburger is pressed.
+Python scored 84.5 with visual 0.664 on the docs tier.
+
+**Cause.** The sidebar is hidden by one rule, in `pydoctheme.css`
+inside `@media (max-width: 1023px)`:
+
+```css
+.menu-wrapper { position: fixed; transform: translateX(calc(-100% - 10px)); width: 300px; height: 100%; }
+```
+
+There is no `visibility` / `display` default: the panel is hidden
+purely by the translate (Chrome: rect x=-310, right=-10). Our
+engine dropped the whole declaration. `css_rewrite.c` renames
+`transform:` to `-macsurf-transform:`, and libcss's parser for
+that property (`p_macsurf_transform.c`, shared and prebuilt)
+calls `css__parse_unit_specifier`, which takes only DIMENSION /
+NUMBER / PERCENTAGE tokens: a `calc()` FUNCTION token makes the
+whole declaration invalid. Plain `translateX(-100%)` already
+worked; only the `calc()` form failed. The stored value is one
+int8 per axis, flagged percent or px (fixes610), so a mixed
+`pct + px` term cannot be represented exactly without a libcss
+storage change.
+
+**Fix.** `content/handlers/css/css_rewrite.c` gains a same-size,
+copy-on-write pass, `macsurf__rewrite_transform_calc`, run before
+the `transform:` -> `-macsurf-transform:` rename in both the
+stylesheet chain and the inline-style chain. It folds `calc()`
+arguments of `translate()` / `translateX()` / `translateY()` whose
+terms are only `%`, `px`, unitless numbers and `+ - * /` in
+parentheses to the single dimension/percentage the parser
+accepts: pure percent and pure px exactly; a mixed pct+px term
+keeps its percent component only (the px term is dropped, so
+`calc(-100% - 10px)` becomes `-100%` -- still fully off-screen).
+Anything else (em/rem/vw, `var()`, length * length) is left
+byte-for-byte unchanged. Exact mixed support is proposed, not
+applied, in `notes/libcss-proposal.md` (a new
+`-macsurf-transform-px` property holding int16 px components;
+libcss is a shared prebuilt symlink in this sandbox).
+
+**Test page and gate check.** `testpages/pages/CSS-offcanvas-calc.html`
+-- nine red boxes, rows a-i covering pure percent, pure px, mixed
+pct+px, `*`, `/`, `translateY` and two-argument `translate()`.
+The check in `tools/run-vita-sim.sh` is pixel-based (18 points via
+`png-pixel.py`), because our engine does not reflect transforms
+in `getBoundingClientRect` or `getComputedStyle().transform` at
+all. It proves the fold runs for the sheet chain and that the
+mixed rows land where the percent component alone puts them.
+Disarm: with `macsurf__rewrite_transform_calc_w` returning
+`false` early, the vector is all-unshifted
+`R R R R R R R R R R R w R w R w R w` and the check fails;
+restored, 18/18 (`w w w w R w R w w R R w w R w R w w`). The
+inline-style call site shares the same function but has no
+separate gate page.
+
+**Numbers.** Scorecard for python, same Chrome reference
+(`--reuse-ref score/py-base`): 84.5 -> 87.9, visual 0.664 ->
+0.748, text 0.955 unchanged (re-confirmed in the resume run,
+`score/py-fix2`). Full gate with `GATE_SHARDS=5`: `gate7.log`
+ends `GATE_EXIT:0` (543 pages, 5 workers; the `js-sheet-scope-quirks`
+census failure seen at 4 shards is a patch-666 sharding artifact
+-- the page was last in its worker -- and passes mid-worker at 5
+shards, census `admission=2`). Patch
+`patches/vitabrowser/668-netsurf-transform-calc-fold.patch`
+(`PATCH OK`); commit `913bda1` on branch `pi/pydocs`.
+
+**Still open.** The mobile top bar (`.mobile-nav` flex children)
+still does not paint in the fix frames -- a separate flex-children
+issue, present before this fix and unchanged by it. Hyphenation
+of long words ("ob-ject-oriented") was noted and not worked on.
+Plain `translateX(-310px)` still clamps to -128 px (libcss int8
+pack), which the proposed libcss change would also fix.
+
+### Review 1 (2026-12-21)
+
+The senior returned the unit for three safety/performance
+defects in the rewrite pass and one missing test row; fixed in
+commit `9a4112e` (patch rebuilt, `PATCH OK`).
+
+- **Quadratic scan.** `macsurf__rewrite_transform_calc_run` used
+  to re-run `memchr` for both `'t'` and `'T'` at every
+  non-matching `'t'`, re-scanning the remaining buffer per `'t'`
+  on sheets with no uppercase `'T'`. The skip is now a single
+  linear pass testing `(c | 0x20) == 't'`, with `name_at`
+  (constant few bytes) only at `'t'`/`'T'` positions. Same
+  harness as the senior's (`notes/review-scan-bench-fixed.c`
+  vs `review-scan-bench.c`, host `-O2`): 50/100/200/400 KB took
+  0.0 / 0.1 / 0.1 / 0.2 ms, against 1.5 / 6.8 / 28.3 / 117.2 ms
+  before. The whole pass on a 400 KB sheet is that scan plus
+  `name_at` only at `'t'` positions plus the `memchr`-on-rarest-byte
+  key pre-check, all O(n) with a small constant.
+- **Keys.** `macsurf__rewrite_transform_calc_w` no longer enters
+  the scan on `"calc("` anywhere; the keys are `translate*()`
+  only, the functions ever rewritten.
+- **Unbounded recursion.** The calc evaluator is capped at
+  `MACSURF_TCALC_MAX_DEPTH` 16 nested parentheses; deeper
+  expressions are left byte-for-byte unchanged instead of
+  recursing without a limit.
+- **Test rows.** Row j is the off-canvas calc in an inline
+  `style=` (guards the inline call site); row k nests 40
+  parentheses deep and stays unshifted under the depth limit
+  (Chromium folds it, x=-180 -- the difference is intentional).
+  Gate check is now 22 pixel points.
+
+Disarm (this delivery): discarding the inline fold flips only
+row j (`w w -> R R`); raising the depth limit to 1000 folds only
+row k (`R R -> w w`); restored, 22/22. Full gate with
+`GATE_SHARDS=5`: `gate8.log` ends `GATE_EXIT:0` (543 pages,
+`CSS-offcanvas-calc` 22/22, `js-sheet-scope-quirks` census
+`admission=2`). The scan's linearity is guarded only by the
+bench, not the gate. The mobile top bar still does not paint:
+still open, as above.
+
+**Reviewer note (controller, 2026-12-21):** returned once. v1's skip loop
+re-ran `memchr(..., 'T', rest)` at every lowercase `t`, so the pass was
+quadratic in the sheet size (benchmark of that loop: 50 KB 1.5 ms, 400 KB
+117 ms on the host; seconds on the Vita); it also entered on any `calc(`
+and recursed without a depth limit. Review 1 made the scan one linear pass,
+keyed it on the `translate*(` names only and capped nesting at 16. Controller
+re-checks on the final build: the 22-point pixel vector matches the expected
+one; own disarm (early return at the pass's single entry point) gives
+`R R R R R R R R R R R w R w R w R w R R R R`, restored matches; sandbox diff
+identical to the committed patch; python 84.5 -> 87.9 (visual 0.664 ->
+0.748) with the final binary against the base reference, frame checked (the
+sidebar no longer covers the page). The fold only touches sheets with a
+`translate*(calc(...))`, whose declarations were dropped whole before, so no
+wide scorecard was run. The red gates during the unit were the sharded
+gate's fault (patch 672), not this change. Main-tree gate with 668 (8 shards,
+HTTPD_PORT=45460): exit 0, 244 s.
