@@ -691,3 +691,43 @@ stackoverflow serves Cloudflare's "Just a moment..." to us (Chrome
 passes), and old.reddit blocks both sides (its reference is blocked
 too). Lowest loaded visuals: github 0.626, python 0.664, youtube
 0.672, mdn 0.673, archwiki 0.690, rte 0.714.
+
+## 2026-12-21 (evening) — sc675: after units 668-672 and 675 (master 4fcf679)
+
+Fresh Chrome references, all 21 sites, one run, binary = master at
+`4fcf679` (`~/vitabrowser-work/score/sc675`). Compared with `sc666-aligned`
+(same metric):
+
+| tier | sc666 | sc675 |
+|---|---|---|
+| static | 92.9 | 92.7 |
+| wiki | 91.4 | **94.7** |
+| news | 91.5 | 89.6 |
+| forum | 57.0 | 57.5 |
+| wordpress | 94.8 | 93.7 |
+| jquery | 94.3 | 94.0 |
+| docs | 85.7 | **92.1** |
+| search | 89.1 | **92.5** |
+| spa | 86.6 | 87.5 |
+| **all** | **87.0** | **87.8** |
+
+Gains match the units: mdn 86.9 -> 95.7 (671 + 669), archwiki 87.6 -> 93.9
+(669), python 84.5 -> 88.5 (668), rte 88.6 -> 93.7 and cnnlite 90.0 -> 93.9
+(675: OneTrust dialogs paint), github 85.0 -> 87.6 (670).
+
+Two drops, both looked at frame by frame:
+- **guardian 93.2 -> 76.3** is not a regression: its Sourcepoint consent
+  dialog renders as Chrome's centred modal in some runs and as a full-width
+  bottom sheet in others, with the same binary (unit 676 investigates).
+- **wpblog 94.1 -> 91.7 (visual 0.981 -> 0.922) is real.** An inline box's
+  border and background span the whole line-height instead of the font's
+  content area (Chrome at `16px/30px`: abbr top 5, height 20; ours top 0,
+  height 31, on binaries both before and after 669). It was hidden while
+  glyphs sat at `0.75 x line-height`; 669 put them at the correct
+  half-leading position, so `<abbr>`'s dotted border-bottom now runs ~17 px
+  under the word, across the next line. Queued as the next unit (P0).
+
+Phase 1 bar: forum still fails (stackoverflow Cloudflare: needs blob: URLs,
+unit 679, then Workers; old.reddit blocks Chrome too). Lowest loaded
+visuals now: ddglite 0.371, guardian 0.410 (flip), youtube 0.667 (unit 673
+in review: 0.922), github 0.690.
