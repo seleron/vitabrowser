@@ -26,9 +26,22 @@
 # Anything else (em/rem/vw, var(), length * length) is left
 # byte-for-byte unchanged.
 #
-# Gate page CSS-offcanvas-calc (18 pixel checks, Chromium extents):
-# with the fold disarmed the vector is all-unshifted (check fails);
-# restored, 18/18.
+# Review 1 (senior, 2026-12-21): the pass is linear and bounded.
+# The skip loop is now a single (c | 0x20) == 't' pass (the old
+# loop re-ran memchr for 't' and 'T' at every non-matching 't':
+# 400 KB took 117.2 ms on host, ~x4 per x2; now 0.2 ms, doubling
+# linearly). The entry keys are translate*() only (the old "calc("
+# key entered the scan for nearly every modern sheet). Paren
+# nesting in the calc evaluator is capped at 16
+# (MACSURF_TCALC_MAX_DEPTH); deeper expressions are left unchanged
+# instead of recursing without a limit.
+#
+# Gate page CSS-offcanvas-calc (22 pixel checks): rows a-i sheet
+# calcs, row j the same calc in an inline style=, row k 40-deep
+# nesting (over the depth limit, left unshifted). With the fold
+# disarmed the vector is all-unshifted (check fails); restored,
+# 22/22. Inline-only disarm flips only row j; raising the depth
+# limit to 1000 folds only row k.
 # Scorecard python, same Chrome reference: 84.5 -> 87.9,
 # visual 0.664 -> 0.748, text 0.955 unchanged. The mobile top bar
 # (.mobile-nav flex children) still does not paint: separate issue,
@@ -37,7 +50,7 @@
 diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
 --- a/content/handlers/css/css_rewrite.c
 +++ b/content/handlers/css/css_rewrite.c
-@@ -4501,6 +4501,408 @@
+@@ -4501,6 +4501,424 @@
  }
  
  
@@ -77,11 +90,18 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +	bool ok;     /* false: not foldable (bad unit, length*length, ...) */
 +};
 +
-+static struct macsurf__tcalc_val
-+macsurf__tcalc_sum(const char *s, int len, int *p);
++/* Patch 668 review 1: paren nesting is bounded. tcalc_primary ->
++ * tcalc_sum -> ... recurses once per '(', so an unbounded calc()
++ * could overflow a small Vita thread stack. Deeper than this is
++ * not foldable: leave the declaration unchanged (libcss drops it,
++ * as it did before this pass), never crash. */
++#define MACSURF_TCALC_MAX_DEPTH 16
 +
 +static struct macsurf__tcalc_val
-+macsurf__tcalc_primary(const char *s, int len, int *p)
++macsurf__tcalc_sum(const char *s, int len, int *p, int depth);
++
++static struct macsurf__tcalc_val
++macsurf__tcalc_primary(const char *s, int len, int *p, int depth)
 +{
 +	struct macsurf__tcalc_val v;
 +	double num;
@@ -95,8 +115,13 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +	q = macsurf__cc_skip_ws(s, len, *p);
 +	if (q < len && s[q] == '(') {
 +		struct macsurf__tcalc_val inner;
++		if (depth >= MACSURF_TCALC_MAX_DEPTH) {
++			v.ok = false;  /* too deep: not foldable */
++			*p = len;
++			return v;
++		}
 +		q++;
-+		inner = macsurf__tcalc_sum(s, len, &q);
++		inner = macsurf__tcalc_sum(s, len, &q, depth + 1);
 +		q = macsurf__cc_skip_ws(s, len, q);
 +		if (q >= len || s[q] != ')') {
 +			v.ok = false;
@@ -168,7 +193,7 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +}
 +
 +static struct macsurf__tcalc_val
-+macsurf__tcalc_factor(const char *s, int len, int *p)
++macsurf__tcalc_factor(const char *s, int len, int *p, int depth)
 +{
 +	struct macsurf__tcalc_val v;
 +
@@ -176,7 +201,7 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +	if (*p < len && (s[*p] == '+' || s[*p] == '-')) {
 +		bool neg = s[*p] == '-';
 +		(*p)++;
-+		v = macsurf__tcalc_primary(s, len, p);
++		v = macsurf__tcalc_primary(s, len, p, depth);
 +		if (neg) {
 +			if (v.kind == MACSURF_TCALC_NUM) v.num = -v.num;
 +			v.pct = -v.pct;
@@ -184,13 +209,13 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +		}
 +		return v;
 +	}
-+	return macsurf__tcalc_primary(s, len, p);
++	return macsurf__tcalc_primary(s, len, p, depth);
 +}
 +
 +static struct macsurf__tcalc_val
-+macsurf__tcalc_product(const char *s, int len, int *p)
++macsurf__tcalc_product(const char *s, int len, int *p, int depth)
 +{
-+	struct macsurf__tcalc_val lhs = macsurf__tcalc_factor(s, len, p);
++	struct macsurf__tcalc_val lhs = macsurf__tcalc_factor(s, len, p, depth);
 +
 +	for (;;) {
 +		int q = macsurf__cc_skip_ws(s, len, *p);
@@ -202,7 +227,7 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +		op = s[q];
 +		q++;
 +		*p = q;
-+		rhs = macsurf__tcalc_factor(s, len, p);
++		rhs = macsurf__tcalc_factor(s, len, p, depth);
 +		if (!lhs.ok || !rhs.ok) {
 +			lhs.ok = false;
 +			continue;
@@ -246,9 +271,9 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +}
 +
 +static struct macsurf__tcalc_val
-+macsurf__tcalc_sum(const char *s, int len, int *p)
++macsurf__tcalc_sum(const char *s, int len, int *p, int depth)
 +{
-+	struct macsurf__tcalc_val lhs = macsurf__tcalc_product(s, len, p);
++	struct macsurf__tcalc_val lhs = macsurf__tcalc_product(s, len, p, depth);
 +
 +	for (;;) {
 +		int q = macsurf__cc_skip_ws(s, len, *p);
@@ -261,7 +286,7 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +		op = s[q];
 +		q++;
 +		*p = q;
-+		rhs = macsurf__tcalc_product(s, len, p);
++		rhs = macsurf__tcalc_product(s, len, p, depth);
 +		if (!lhs.ok || !rhs.ok) {
 +			lhs.ok = false;
 +			continue;
@@ -300,7 +325,7 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +	int p = (int)start;
 +	int rlen;
 +
-+	v = macsurf__tcalc_sum(s, (int)end, &p);
++	v = macsurf__tcalc_sum(s, (int)end, &p, 0);
 +	p = macsurf__cc_skip_ws(s, (int)end, p);
 +	if (!v.ok || p != (int)end) return false;  /* bad or trailing junk */
 +	if (v.kind == MACSURF_TCALC_NUM) {
@@ -346,15 +371,16 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +		size_t j;
 +		size_t close_pos;
 +		int depth;
-+		if (out[i] != 't' && out[i] != 'T') {
-+			const char *cp = (const char *)memchr(out + i, 't',
-+					in_size - i);
-+			const char *cT = (const char *)memchr(out + i, 'T',
-+					in_size - i);
-+			if (cp == NULL && cT == NULL) break;
-+			if (cp == NULL) cp = cT;
-+			else if (cT != NULL && cT < cp) cp = cT;
-+			i = (size_t)(cp - out);
++		/* Patch 668 review 1: one linear pass. The old skip
++		 * re-ran memchr for both 't' and 'T' at every 't' that
++		 * was not a translate name, so a sheet with no uppercase
++		 * 'T' re-scanned the whole remaining buffer per 't'
++		 * (quadratic: 400 KB took ~117 ms on host, seconds on
++		 * the Vita). A single (c | 0x20) == 't' test per byte
++		 * is O(in_size); name_at below runs only at 't'/'T'
++		 * positions and costs a constant few bytes each. */
++		if (((unsigned char)out[i] | 0x20) != 't') {
++			i++;
 +			continue;
 +		}
 +		if (!macsurf__tcalc_name_at(out, i, in_size, "translateX", 10) &&
@@ -427,8 +453,11 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 +macsurf__rewrite_transform_calc_w(const char *data, size_t in_size,
 +		char **w)
 +{
++	/* Patch 668 review 1: translate keys only. The old "calc("
++	 * key entered the scan for nearly every modern sheet, although
++	 * only translate*() arguments are ever rewritten. */
 +	static const char *const keys[] = { "translateX(", "translateY(",
-+		"translate(", "calc(", NULL };
++		"translate(", NULL };
 +	if (!macsurf__has_any_ci(data, in_size, keys))
 +		return false;
 +	return macsurf__rewrite_transform_calc_run(data, w, in_size);
@@ -446,7 +475,7 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
  /* fixes364 - emit `-macsurf-hstripe-bg: c1 c2;` for each
   * `repeating-linear-gradient(to bottom, ...)` encountered.
   *
-@@ -7903,6 +8305,16 @@
+@@ -7903,6 +8321,16 @@
  		src_size = cur_size;
  	}
  
@@ -463,7 +492,7 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
  	next = macsurf__rewrite_transform(src, src_size, &next_size);
  	if (next != NULL) {
  		if (cur != NULL) free(cur);
-@@ -9424,6 +9836,11 @@
+@@ -9424,6 +9852,11 @@
  	 * In-place same-size rewrite. */
  	macsurf__rw_same(&t, macsurf__rewrite_calc_aspect_w);
  

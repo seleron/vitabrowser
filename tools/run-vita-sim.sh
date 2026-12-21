@@ -2919,14 +2919,16 @@ echo "  CSS-transform-scale-zero: [${tsz619v}] ([w w w R w R R w R w ])"
 # painted over the page. css_rewrite folds calc() in translate args to
 # the single dimension/percentage the parser accepts. Rows a-i: hidden
 # / shifted / mixed / Y / two-arg (see the page header); row g is the
-# mixed pct+px case, percent component only.
+# mixed pct+px case, percent component only. Row j: same calc in an
+# inline style= (inline call site). Row k: 40-deep nesting, over the
+# fold's depth limit of 16, so left unchanged and unshifted (R).
 occ668s=$(ls "$OUT"/snaps/N-*-CSS-offcanvas-calc.png 2>/dev/null | head -1)
 occ668v=
 if [ -n "$occ668s" ]; then
-	occ668v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$occ668s" 30,50 100,50 30,90 100,90 30,130 130,130 30,170 195,170 30,210 50,210 30,250 130,250 100,290 30,305 30,330 30,380 30,365 150,380 | awk '{printf "%s ", ($4 == 0 ? "R" : ($4 == 255 ? "w" : "?"))}')
+	occ668v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$occ668s" 30,50 100,50 30,90 100,90 30,130 130,130 30,170 195,170 30,210 50,210 30,250 130,250 100,290 30,305 30,330 30,380 30,365 150,380 30,410 100,410 30,450 100,450 | awk '{printf "%s ", ($4 == 0 ? "R" : ($4 == 255 ? "w" : "?"))}')
 fi
-echo "  CSS-offcanvas-calc: [${occ668v}] ([w w w w R w R w w R R w w R w R w w ])"
-[ "$occ668v" = "w w w w R w R w w R R w w R w R w w " ] || fail "calc() in translate*()"
+echo "  CSS-offcanvas-calc: [${occ668v}] ([w w w w R w R w w R R w w R w R w w w w R R ])"
+[ "$occ668v" = "w w w w R w R w w R R w w R w R w w w w R R " ] || fail "calc() in translate*()"
 # Unit 620: getComputedStyle answers logical properties (padding / margin
 # / inset / border inline & block sides, shorthands, rtl, inline / block
 # sizes) and the offsets, min / max sizes and border widths under them.
