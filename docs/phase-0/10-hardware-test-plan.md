@@ -32873,3 +32873,98 @@ like Chrome's. The NWREV page's "pending" title was a simulator settle quirk
 (a title-only change draws no frame, so the run settles before it is logged),
 not an engine bug. Junior's 8-site wide check: identical on every site.
 Main-tree gate with 678 (8 shards, HTTPD_PORT=45460): exit 0, 225 s.
+
+## 2026-12-21 — unit 679: Real blob: URLs (URL.createObjectURL registry + fetcher)
+
+**Problem as a user sees it.** `URL.createObjectURL(blob)` returned a
+`blob:` URL that nothing could load: `<script src="blob:...">` failed
+(`LIFE SCRIPTFETCHFAIL ... rc=3`), `<img>`, CSS `url(blob:...)`,
+`fetch()` and `XMLHttpRequest` on blob: URLs got nothing, and a blob:
+Worker could not even be attempted. Sites build script chunks, decoded
+or cropped avatar/preview images and downloads this way.
+
+**Cause.** The polyfill's `createObjectURL` (vita_polyfill.js, the
+URL block) was a stub that discarded the bytes and returned
+`blob:<origin>/vita-<n>` with no byte store behind it, and
+`content/fetchers/` had no `blob` fetcher (only about, curl, data,
+file, resource), so `fetch_start()` had no scheme handler for the
+URLs it minted.
+
+**Fix.** A C-side registry and a fetcher, modelled on `data.c`.
+New `content/fetchers/blob.c` / `blob.h`: `vita_blob_register()`
+copies the native `Blob` buffer (macsurf_qjs.c `struct qjs_blob`,
+via `macsurf_qjs_blob_bytes()`) exactly once into a registry entry
+keyed by a v4 UUID from `OSTLS_RandomBytes`, with the Blob's MIME
+type; the `blob` fetcher answers 200 with that type as
+`Content-Type` and serves the stored buffer directly (no per-fetch
+copy), or `FETCH_ERROR` for unknown/revoked URLs. Entries are freed
+on `revokeObjectURL` and by `vita_blob_drop_owner()` called from
+`js_destroyheap()` and the `js_newthread()` navigation path
+immediately before `JS_FreeContext()`, so a document's URLs die
+with it and the recycled-context-address (ABA) problem cannot match
+a dead realm's entries. A 2 MiB cap, as for `data:` URLs, stops a
+page RAM-bombing the registry. `macsurf_qjs.c` gains
+`__vitaBlobCreateObjectURL` / `__vitaBlobRevokeObjectURL` next to
+`Blob`; `vita_polyfill.js` formats `blob:<origin>/<uuid>` (`null`
+for opaque origins) and throws rather than minting an unloadable
+URL. `fetch()`/`XMLHttpRequest` needed no change: both already go
+through `fetch_start()`, so the fetcher serves them, along with
+`<script>`, `<img>` and CSS. Overlap note for the controller:
+`macsurf_qjs.c` hunks are only the `blob.h` include, the two natives
+beside `macsurf_qjs_blob_bytes`, their install beside
+`qjs_blob_install`, and the two `vita_blob_drop_owner` hooks; the
+`vita_polyfill.js` hunk is only the `URL.createObjectURL` block.
+
+**Tests.** `JS-blob-url.html` (7 checks: URL format and uniqueness,
+`<script src=blob:>` runs and fires `load`, `<img>` of a PNG built
+from bytes loads at 16×16, `fetch()` text + Content-Type, XHR
+`responseText`, revoke then fetch rejects with `TypeError` and
+`<img>` errors, multi-part Blob string + `Uint8Array` + Blob),
+registered over HTTP in `tools/run-vita-sim.sh` with a
+`BLOBURL: 7/7 passed` gate check. Chromium-verified 7/7; base
+build 1/7. Disarm: making the fetcher always error gives 2/7
+(only format and revoke pass); disabling `vita_blob_drop_owner`
+gives 0 `BLOBURL teardown` lines on navigation (restored:
+`BLOBURL teardown entries=7 bytes=142`). Full gate:
+`gate1.log`, `GATE_EXIT:0`.
+
+**Numbers.** Wide census, one run each, base vs fix,
+`scorecard.py --reuse-ref score/sc666` (20 sites): all sites
+83.4 → 84.2; no visual drop over 0.005 (largest movement is google
+64.4 → 80.1, visual 0.659 → 0.934 — frame inspection shows the fix
+run simply captured Google's async "Trending searches" block, and
+the fix arm logged 0 `BLOBURL create` lines there, so it is
+live-site async variance, not this patch). Blob activity in the
+fix arm: bbc 1 create (0 fetch), claude 1 create (0 fetch),
+oldreddit 1 create / 1 fetch / 1 teardown; no other site created a
+blob: URL in these 15 s windows. Stack Overflow with the fix still
+stops at "Just a moment..." with no `BLOBURL` lines at all: the
+challenge does not reach `createObjectURL` before stopping, so
+nothing gets further yet.
+
+**Still open.** Workers (`new Worker(blobURL)`) are a separate,
+later unit — the second half of the Cloudflare case. Cross-origin
+access control on blob: URLs is not enforced (the fetcher serves
+any live UUID regardless of the requester's origin). Revoking a
+URL does not abort a fetch already in flight, and `URL.createObjectURL`
+on a `File` is untested (File is a polyfill Blob subclass in
+practice here, but the native check only accepts the native Blob
+class).
+
+**Reviewer note (controller, 2026-12-21):** accepted on first delivery. A C-side
+registry (UUID -> one copy of the bytes + type, owned by the creating
+JSContext) and a `blob` fetcher modelled on `data.c`; fetch, XHR, `<script>`,
+`<img>` and CSS reach it through the normal fetch path. Controller checks:
+BLOBURL 7/7 in the sim and 7/7 in Chromium (the junior's chrome-check script,
+run by the controller); own disarm (entries minted but never stored, asserted)
+gives 2/7 (only format and revoke pass), restored 7/7; checkpatch PATCH OK
+(8 files); registry and poll code read: entries are freed at both
+`JS_FreeContext` sites before the free (no address reuse), the fetcher re-looks
+up the entry at poll time. Known gaps, documented by the junior: no origin check
+on blob: fetches; a revoke during a transfer is not handled (the transfer is a
+single synchronous FETCH_DATA, so only a header callback that ran JS could hit
+it); `File` objects are rejected. Census: no visual change on any site (the
+Google jump in it is async-load variance -- see the unit 677 correction); blob:
+URLs are created on bbc, claude and old.reddit. Stack Overflow is unchanged:
+its challenge stops at the missing `Worker` before it creates a blob: URL.
+Main-tree gate with 679 (8 shards, HTTPD_PORT=45460): exit 0, 252 s.
