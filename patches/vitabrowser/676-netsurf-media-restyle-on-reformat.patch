@@ -45,6 +45,33 @@
 # scorecard (same Chrome reference) visual 0.408 -> 0.838, score
 # 72.0 -> 89.2, text 0.905 both.
 #
+# Review 2 (2026-12-21): reconvert loop. On youtube the Google
+# sign-in iframe reconverted 9 times identically, 300 x 150 ->
+# 284 x 134: html_get_dimensions() at each reconvert asks GETDIMS,
+# which for this box-less (patch 244) iframe still answers the
+# 300x150 default, not the 284x134 box the parent laid it out at,
+# so the cascade baseline snapped back to 300x150 and every later
+# parent relayout crossed again. Fix (second option offered in the
+# review): html_media_restyle_cb now cascades with the reformat
+# size that triggered the reconvert -- rl_media676_force_w/h,
+# consumed by html_get_dimensions() and stored as the baseline --
+# instead of trusting GETDIMS. This also cascades correctly, not
+# merely re-baselines: the reconvert's dom_to_box and
+# html_reconvert_done's reformat both use that size. First option
+# (make GETDIMS answer the real box size) was not taken: the stale
+# answer reproduces on youtube but not in any local harness
+# construction tried (boxed, box-less cross-origin, 300->960 and
+# 300->284), so the exact window that answers 300x150 there is not
+# pinned down; forcing the pending size is correct in every case
+# regardless of which window answers GETDIMS. Test:
+# CSS-iframe-media-resize-d.html (new, standalone page -- a
+# display:none iframe in the A/B/C document interferes with their
+# local rebuilds): box-less cross-origin iframe resized 300x150 ->
+# 960x150, then five parent relayouts; gate requires 2/2 and
+# exactly one MEDIA676 reconvert for tag=D. Live youtube,
+# --reuse-ref score/sc675, one run per arm: old binary 9
+# reconverts, fixed binary 1, score 86.7 / visual 0.667 both arms.
+#
 diff --git a/content/handlers/css/css.c b/content/handlers/css/css.c
 --- a/content/handlers/css/css.c
 +++ b/content/handlers/css/css.c
@@ -397,7 +424,34 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
  
  /* VitaBrowser: file-scope declarations for symbols MacSurf declared inside the
   * functions that call them. Upstream builds with -Wnested-externs, so an
-@@ -1644,6 +1645,17 @@
+@@ -1633,6 +1634,26 @@
+ 	w = css_unit_device2css_px(INTTOFIX(w), device_dpi);
+ 	h = css_unit_device2css_px(INTTOFIX(h), device_dpi);
+ 
++	/* Patch 676 (Review 2): a MEDIA676 reconvert is cascading for a
++	 * specific reformat size (html_media_restyle_cb set the force
++	 * pair from rl_pending_*). Use it instead of the GETDIMS
++	 * answer: for a box-less iframe window GETDIMS still answers
++	 * the 300x150 default after the parent has laid the iframe out
++	 * at its real size, so the cascade -- and the baseline stored
++	 * below -- snapped back to 300x150 and every later reformat
++	 * at the real size looked like a new breakpoint crossing and
++	 * reconverted again (youtube: 9 identical reconverts). The
++	 * force values are already in htmlc->media's units (the same
++	 * css_unit_device2css_px conversion html_reformat_inner used
++	 * on the reformat size), and html_reconvert_done re-lays-out
++	 * at that same size. Consume the flag here so a later,
++	 * unrelated reconvert never inherits it. */
++	if (htmlc->rl_media676_force_known) {
++		w = (unsigned) htmlc->rl_media676_force_w;
++		h = (unsigned) htmlc->rl_media676_force_h;
++		htmlc->rl_media676_force_known = false;
++	}
++
+ 	/* fixes124: reverted fixes122's media-query viewport lie.
+ 	 * Atari and RISC OS NetSurf frontends report real window
+ 	 * dimensions to libcss for `@media` matching. Lying about
+@@ -1644,6 +1665,17 @@
  	 * media queries naturally match the desktop branch. */
  	htmlc->media.width  = w;
  	htmlc->media.height = h;
@@ -415,7 +469,7 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
  	/* fixes273 (#52) - derive orientation from viewport dims so
  	 * @media (orientation: landscape) / (orientation: portrait)
  	 * evaluates correctly. Without this, orientation defaults to
-@@ -5396,6 +5408,156 @@
+@@ -5396,6 +5428,169 @@
  	return html_reconvert_has_droppable_inflight((html_content *) c);
  }
  
@@ -543,7 +597,20 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 +		htmlc->rl_media_restyle_tries = 0;
 +		return;
 +	}
++	/* Patch 676 (Review 2): cascade with the reformat size that
++	 * triggered this reconvert, not with whatever GETDIMS answers
++	 * (see html_get_dimensions). Set on every attempt: a retry
++	 * after html_reconvert refuses (NEED_DATA) re-arms it, and
++	 * html_get_dimensions consumes it if it runs. */
++	htmlc->rl_media676_force_w = new_w;
++	htmlc->rl_media676_force_h = new_h;
++	htmlc->rl_media676_force_known = true;
 +	rc = html_reconvert_content(&htmlc->base);
++	/* html_get_dimensions consumes the flag when it runs; if the
++	 * reconvert was refused before it, drop it here so an
++	 * unrelated reconvert cannot inherit it (the next retry
++	 * re-arms it from rl_pending_*). */
++	htmlc->rl_media676_force_known = false;
 +	if (rc == NSERROR_OK) {
 +		macsurf_debug_log_writef(
 +			"MEDIA676 reconvert %d x %d -> %d x %d %s",
@@ -572,7 +639,7 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
  static void html_reformat_inner(struct content *c, int width, int height);
  
  /* unit 644: layout's time */
-@@ -5606,6 +5768,45 @@
+@@ -5606,6 +5801,45 @@
  	 * invalidator, and its prototype are retained for that work). */
  	(void) htmlc->minmax_measured_while_active;
  
@@ -618,7 +685,7 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
  	MS_LOG("html_reformat: pre-layout_document");
  	/* VitaBrowser: MacSurf bracketed this call with QuickDraw font-measure
  	 * counters and Mac Memory Manager heap probes (macos9_font_measure_*,
-@@ -19770,6 +19971,7 @@
+@@ -19770,6 +20004,7 @@
  	guit->misc->schedule(-1, html_module_prefetch_poll, c);
  #endif
  	guit->misc->schedule(-1, html_relayout_notify, c);
@@ -629,7 +696,7 @@ diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
 diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
 --- a/content/handlers/html/private.h
 +++ b/content/handlers/html/private.h
-@@ -226,6 +226,17 @@
+@@ -226,6 +226,29 @@
  	 * boxes' generation was recorded (rl_boxes_gen) */
  	css_fixed rl_bm_mw, rl_bm_mh, rl_bm_vw, rl_bm_vh;
  	lwc_string *rl_bm_scheme;	/* compared, never dereferenced */
@@ -644,6 +711,18 @@ diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
 +	css_fixed rl_pending_w, rl_pending_h;
 +	bool rl_media_restyle_pending;
 +	int rl_media_restyle_tries;
++	/* VitaBrowser patch 676 (Review 2): the size a MEDIA676
++	 * reconvert must cascade with, set by html_media_restyle_cb
++	 * from rl_pending_* before it calls html_reconvert_content
++	 * and consumed by html_get_dimensions. GETDIMS can still
++	 * answer a box-less iframe window's 300x150 default after
++	 * the parent has laid the iframe out at its real size, so
++	 * trusting it snapped rl_cascade_* back to 300x150 and
++	 * every later reformat at the real size reconverted again.
++	 * The reformat size is authoritative: html_reconvert_done
++	 * re-lays-out at the available (reformat) size. */
++	css_fixed rl_media676_force_w, rl_media676_force_h;
++	bool rl_media676_force_known;
  	/**< Style selection media specification */
  	css_media media;
  	/** CSS length conversion context for document. */

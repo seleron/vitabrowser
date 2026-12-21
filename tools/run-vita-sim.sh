@@ -830,6 +830,7 @@ NET-css-nesting http://127.0.0.1:$HP/CSS-nesting.html
 NET-js-computed-alpha http://127.0.0.1:$HP/JS-computed-alpha.html
 NET-css-media-features http://127.0.0.1:$HP/CSS-media-features.html
 NET-css-iframe-media-resize http://127.0.0.1:$HP/CSS-iframe-media-resize.html
+NET-css-iframe-media-resize-d http://127.0.0.1:$HP/CSS-iframe-media-resize-d.html
 NET-css-line-height-normal http://127.0.0.1:$HP/CSS-line-height-normal.html
 NET-js-crypto-subtle http://127.0.0.1:$HP/JS-crypto-subtle.html
 NET-css-supports-absent http://127.0.0.1:$HP/CSS-supports-absent.html
@@ -1685,6 +1686,18 @@ m676reconv=$(printf '%s\n' "$m676seg" | grep -c 'MEDIA676 reconvert' || true)
 m676wide=$(printf '%s\n' "$m676seg" | awk '/MEDIA676 reconvert/ { match($0, /MEDIA676 reconvert ([0-9]+) x [0-9]+ -> ([0-9]+) x/, a); if (a[1] > 659 && a[2] > 659) n++ } END { print n+0 }')
 m676gaveup=$(printf '%s\n' "$m676seg" | grep -c 'MEDIA676 gave up' || true)
 echo "  css-iframe-media-resize: MEDIA676 reconverts=${m676reconv} non-crossing=${m676wide} gave-up=${m676gaveup}"
+# Patch 676 Review 2: a box-less (300x150) cross-origin iframe
+# resized to 960px, then five parent relayouts, must reconvert
+# exactly once -- the reconvert cascades with the reformat size,
+# not with GETDIMS' stale 300x150, which looped (youtube: 9).
+m676dp=$(ls "$R"/*NET-css-iframe-media-resize-d.plot 2>/dev/null | head -1)
+m676dr=$(sed -n 's/.*STR \(IFRAMEMEDIAD676: [0-9]*\/[0-9]* passed\).*/\1/p' "$m676dp" 2>/dev/null | head -1)
+echo "  css-iframe-media-resize-d: ${m676dr:-no summary}"
+[ -n "$m676dp" ] && grep -o 'STR [0-9]* [^"]*FAIL' "$m676dp" | sed 's/^STR /  /'
+m676dseg=$(pgseg NET-css-iframe-media-resize-d)
+m676dcount=$(printf '%s\n' "$m676dseg" | grep -c 'MEDIA676 reconvert.*tag=D' || true)
+m676dgaveup=$(printf '%s\n' "$m676dseg" | grep -c 'MEDIA676 gave up' || true)
+echo "  css-iframe-media-resize-d: tag=D MEDIA676 reconverts=${m676dcount} gave-up=${m676dgaveup}"
 # Patch 214: line-height: normal is the font's own (1.164).
 l214p=$(ls "$R"/*NET-css-line-height-normal.plot 2>/dev/null | head -1)
 l214r=$(sed -n 's/.*STR \(LINEH214: [0-9]*\/[0-9]* passed\).*/\1/p' "$l214p" 2>/dev/null | head -1)
@@ -4965,7 +4978,7 @@ soft_pass "$dsr" "DOMSTALL: 8/8 passed" "$dsp" 8 && [ "${ds_local:-0}" -ge 3 ] &
 [ "$n211r" = "NEST211: 6/6 passed" ] && \
 [ "$a212r" = "ALPHA212: 4/4 passed" ] && \
 [ "$m213r" = "MQFEAT213: 4/4 passed" ] && \
-[ "$m676r" = "IFRAMEMEDIA676: 6/6 passed" ] && [ "$m676reconv" -ge 1 ] && [ "$m676wide" = "0" ] && [ "$m676gaveup" = "0" ] && \
+[ "$m676r" = "IFRAMEMEDIA676: 6/6 passed" ] && [ "$m676reconv" -ge 1 ] && [ "$m676wide" = "0" ] && [ "$m676gaveup" = "0" ] && [ "$m676dr" = "IFRAMEMEDIAD676: 2/2 passed" ] && [ "$m676dcount" = "1" ] && [ "$m676dgaveup" = "0" ] && \
 [ "$l214r" = "LINEH214: 3/3 passed" ] && \
 [ "$s215r" = "SUBTLE215: 5/5 passed" ] && \
 [ "$u216r" = "SUPABS216: 3/3 passed" ] && \
