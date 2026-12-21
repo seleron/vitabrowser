@@ -62,7 +62,12 @@ APP0 = os.path.join(WORK, "vita-sim/run/app0:")
 UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like "
       "Gecko) Chrome/140.0.0.0 Mobile Safari/537.36")
 W, H = 960, 544
-# the simulator's frame: a 20 px title bar on top, a 22 px HUD below
+# the simulator's frame: a 20 px title bar on top, a 22 px HUD below.
+# Both are translucent OVERLAYS drawn over the page (draw_overlay in
+# frontends/vita/main.c): page row y is frame row y, as in Chrome's
+# 960x544 shot. So the same rows, 20..522, are compared on both sides
+# (2026-12-21: Chrome's rows 0..502 were compared before, every page
+# 20 px out of line, which the 16 px ink blocks punish hard).
 SIM_TOP, SIM_BOTTOM = 20, 522
 
 # Text extraction, the same function on both sides. Our engine may lack
@@ -425,7 +430,7 @@ def score(res, ref, name, refdir):
     res["visual"] = None
     if res["shot"] and os.path.isfile(refpng):
         ours = read_png(res["shot"])[SIM_TOP:SIM_BOTTOM]
-        chrome = read_png(refpng)[:SIM_BOTTOM - SIM_TOP]
+        chrome = read_png(refpng)[SIM_TOP:SIM_BOTTOM]
         res["visual"] = visual_similarity(ours, chrome)
     loaded = {"loaded": 1.0, "timeout": 0.5}.get(res["state"], 0.0)
     t = res["text_recall"] if res["text_recall"] is not None else loaded

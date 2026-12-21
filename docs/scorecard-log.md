@@ -649,3 +649,45 @@ r7-google (patch 173 on top, regression check): 55.9, text 0.50, visual
 0.459, 0 JS errors -- no regression (the text change is the live trend
 list moving against the r3 reference).
 
+
+## sc666 — full 21-site run at 7c9132c, and a measurement fix (2026-12-21)
+
+Fresh Chrome references, all 21 sites, master `7c9132c` (patches up to
+666). **Measurement fix, not a browser change:** the visual metric
+compared our frame's rows 20..522 with Chrome's rows 0..502. The
+simulator's title bar and HUD are translucent overlays drawn over the
+page (`draw_overlay`, frontends/vita/main.c), so page row y is frame row
+y on both sides, and every comparison was 20 px out of line. The 16-px
+ink blocks punish that hard: wordpress.org/news looked near-identical to
+Chrome but scored visual 0.514. `tools/scorecard/scorecard.py` now
+compares rows 20..522 on both sides. Checks:
+- Best-offset scan (−4..24 px) per site: 15 of 21 sites line up best at
+  0 ± 4 px. The ones that don't are real layout offsets, now listed as
+  work: archwiki 14 px, python 16, github 10, textfiles 6, stackoverflow
+  6 (its challenge page).
+- Negative control: our frame against ANOTHER site's reference scores
+  0.40-0.63 (wpblog vs wpnews 0.40, its own 0.981), so the corrected
+  metric still separates pages.
+
+Same run, both ways (`sc666` original, `sc666-aligned` rescored):
+
+| tier | before fix | after fix |
+|---|---|---|
+| static | 89.3 | 92.9 |
+| wiki | 89.3 | 91.4 |
+| news | 86.4 | 91.5 |
+| forum | 55.4 | 57.0 |
+| wordpress | 78.9 | 94.8 |
+| jquery | 88.4 | 94.3 |
+| docs | 84.1 | 85.7 |
+| search | 75.5 | 89.1 |
+| spa | 82.2 | 86.6 |
+| **all** | **81.6** | **87.0** |
+
+All earlier visual numbers carry the same offset, so comparisons
+before/after this entry need a `--rescore` of the older run first.
+Phase 1 bar (every tier except spa ≥ 85): only **forum** fails —
+stackoverflow serves Cloudflare's "Just a moment..." to us (Chrome
+passes), and old.reddit blocks both sides (its reference is blocked
+too). Lowest loaded visuals: github 0.626, python 0.664, youtube
+0.672, mdn 0.673, archwiki 0.690, rte 0.714.
