@@ -32045,3 +32045,90 @@ disarm redone.
   variance: base 82/82/5, fix 5/82/5. Kept off master (owner
   confirmed). Branch `pi/listmarker` keeps it. **The next GitHub
   target is the batch-end whole-page layout itself.**
+
+## 2026-12-21 — unit 667: Cloudflare "Just a moment...": no Worker, no second stage
+
+Stack Overflow's challenge (score 21.1–21.2 in sc666, "Just a
+moment...", 0 JS errors) was investigated against the same
+machine/IP/UA in Chromium. **No fix landed: the blocker is the
+absence of a real Web Worker** — a multi-day subsystem, not a
+contained patch. Detail: `S/notes/cause.md` (this sandbox).
+
+## What actually happens
+
+Chromium (desktop UA; the Android scorecard UA now passes outright
+on IP reputation, so the challenge is intermittent):
+
+```
+precursor_interstitial/v1 (831 KB)
+Blob(13 B, '"you"==="bot"') -> Worker(blob:)            probe
+POST /cdn-cgi/challenge-platform/h/g/fo/...  -> 200 (~120–178 KB)
+Blob(460 B) -> Worker(blob:)                            second stage
+main thread: eval(1.33 MB VM script) every ~550 ms      the poller
+POST fo/ #2 -> 200 text/html, load main.js, real page
+```
+
+Our engine does the first two steps identically (same precursor,
+same single `fo/` POST, 200 / 120,400 bytes) and then stalls. The
+only activity for 20 s+ is the 550 ms poller re-arming itself; no
+second POST, no `main.js`, no `cf_clearance`. Engine-level
+instrumentation (temporary, reverted) showed the fo response
+handler runs and does not throw, and never calls `Blob`,
+`createObjectURL`, `fetch`, `crypto.subtle`, `WebAssembly` or
+`Worker`. Timers fire on schedule (`setTimeout` 100/500/2000 ms
+probe), `readyState` reaches `complete`, XHR delivers exact bytes
+(`macos9_js_fetch.c` patch 256), canvas 2d works. The precursor
+never even *constructs* a Worker or Blob in our engine — it takes a
+different branch — and even if it did, `Worker` is the `failing()`
+stub (`vita_polyfill.js:6167-6193`: `error` then `close` via
+`setTimeout(0)`, `postMessage` a no-op) and `URL.createObjectURL`
+discards the bytes (`vita_polyfill.js:463-469`; `<script
+src="blob:...">` fails `SCRIPTFETCHFAIL rc=3`). The worker-driven
+second stage cannot run, so the poller waits forever. This is the
+hCaptcha lesson applied in reverse: here the missing API is the
+causal one, proven by the Chromium API trace — not by "it's
+missing".
+
+Ruled out with evidence: missing `DecompressionStream`
+(`undefined` here, but never looked up), `ServiceWorker`/`Client`/
+`RTCPeerConnection` (the only `WANT` misses), timer starvation,
+XHR delivery, exceptions, iframes (precursor's two are synchronous
+document probes), canvas, `readyState`, `crypto.subtle.digest`.
+`navigator.hardwareConcurrency` is 1 (bridge) vs 4 (polyfill's dead
+`prop()`), and `vendor='Anthropic/MPLS'` — fingerprint warts, but
+no evidence they gate the worker probe, and not fixable by
+spoofing.
+
+## What a fix needs
+
+1. A real `blob:` registry (`createObjectURL` stores bytes; fetch,
+   script, and Worker loading resolve `blob:`). Contained,
+   ~200–400 lines.
+2. A real `Worker`: separate QuickJS heap (`js_newheap`, the iframe
+   model), `WorkerGlobalScope`, script fetch, `postMessage` both
+   ways pumped from `macsurf_qjs_pump_all`, `terminate()`. Same
+   shape as WS-B2 cross-origin frames
+   (`docs/phase-0/12-cross-realm-frames.md`).
+3. Re-measure CF afterwards: even with workers the server may
+   refuse on fingerprint grounds; that is a separate question from
+   this one.
+
+Nothing changed in the engine (`mkdiff.sh` empty, repo clean, no
+patch file, no gate check added — a check for a subsystem that does
+not exist would be vacuous). The one clean follow-up that stands
+alone is (1); it unblocks `fetch(blob:)` but not the challenge.
+
+**Reviewer note (controller, 2026-12-21):** verified in the source that
+`Worker`/`SharedWorker` are the `failing()` stub (vita_polyfill.js ~6167)
+and that `URL.createObjectURL` returns a URL with no bytes behind it
+(~463); the Chromium trace in the unit's notes shows the blob: worker
+stage. One gap in the causal chain stays open: in our engine the
+precursor never even CONSTRUCTS the probe Worker, so it branches away
+before the worker stage on some earlier check. "No Worker" is the most
+likely blocker, but the divergence point is not identified. A Worker
+subsystem unit should start by finding that branch (diff the
+precursor's feature probes against Chromium) before building anything.
+The `navigator.vendor` / `hardwareConcurrency` inconsistencies it noted
+are queued as a small follow-up (they are wrong whatever Cloudflare
+does). No code change; the unit's notes stay in
+`~/vitabrowser-work/pi/cfwall/notes/`.
