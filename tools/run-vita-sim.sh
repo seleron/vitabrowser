@@ -814,6 +814,7 @@ DOM-702-adjacent file:///app0:/testpages/DOM-702-adjacent.html
 DOM-702-context file:///app0:/testpages/DOM-702-context.html
 CSS-698-line-height file:///app0:/testpages/CSS-698-line-height.html
 CSS-705-linebreak file:///app0:/testpages/CSS-705-linebreak.html
+CSS-707-strokes file:///app0:/testpages/CSS-707-strokes.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3236,6 +3237,22 @@ lb705r=$(printf '%s\n' "$lb705seg" | sed -n 's/.*\[js\] \(LB705: [0-9]*\/[0-9]* 
 echo "  CSS-705-linebreak: ${lb705r:-no result} (LB705: 55/55 passed)"
 [ -n "$lb705seg" ] && printf '%s\n' "$lb705seg" | grep -o '\[js\] LB705 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$lb705r" = "LB705: 55/55 passed" ] || fail "line breaks without a space"
+# Unit 707: SVG strokes keep their fractional width and take their cap,
+# join and miter limit (libsvgtiny, plot_style, vita/pathstroke.c), and
+# <use> copies move by x/y and transform and take the use's paint.
+# CSS-707-strokes samples every row's discriminating pixels.
+s707s=$(ls "$OUT"/snaps/N-*-CSS-707-strokes.png 2>/dev/null | head -1)
+s707px=
+if [ -n "$s707s" ]; then
+	s707px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s707s" \
+		24,72 24,70 24,73 24,69 24,126 24,125 24,130 24,124 \
+		24,176 6,176 4,176 6,221 \
+		24,268 24,270 24,258 24,316 24,318 24,320 \
+		24,364 24,366 24,368 32,428 32,416 12,428 | \
+		awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-707-strokes: ${s707px:-none} (255,0,0 255,191,191 255,191,191 255,255,255 255,0,0 255,127,127 255,127,127 255,255,255 0,0,255 0,0,255 255,255,255 0,0,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 0,0,255 255,255,255 255,255,255)"
+[ "$s707px" = "255,0,0 255,191,191 255,191,191 255,255,255 255,0,0 255,127,127 255,127,127 255,255,255 0,0,255 0,0,255 255,255,255 0,0,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 0,0,255 255,255,255 255,255,255 " ] || fail "SVG stroke width, cap, join or use"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

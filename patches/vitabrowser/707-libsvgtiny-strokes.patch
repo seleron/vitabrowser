@@ -1,0 +1,202 @@
+# libsvgtiny: stroke width, cap, join and miter limit; <use> moves (patch 707)
+# Generated 2026-12-22 (solo fallback, Claude at usage limit)
+# Base: seleron/vitabrowser (patch stack through 705)
+#
+# - svgtiny_shape.stroke_width is a float in diagram px (was an int
+#   rounded at the transform's mean scale, which is 0 for a quarter
+#   turn): scaled by sqrt(|det(ctm)|), and stroke_width now parses as
+#   a LENGTH, not an INTLENGTH. stroke-linecap / stroke-linejoin /
+#   stroke-miterlimit are parsed into the shape (defaults butt /
+#   miter / 4).
+# - The SVGTIOP_LENGTH handler converts the float viewport size to
+#   the callee's int (it read the float bits as an int, breaking %
+#   lengths).
+# - <use>: the copy inherits the use element's paint, then its
+#   transform, then its x and y (previously x/y/transform/paint on
+#   <use> were ignored).
+#
+# CSS-707-strokes (background row, via svg.c): all 24 pixels.
+diff --git a/include/svgtiny.h b/include/svgtiny.h
+--- a/include/svgtiny.h
++++ b/include/svgtiny.h
+@@ -22,6 +22,11 @@
+ #define svgtiny_BLUE(c) ((c) & 0xff)
+ #endif
+ 
++enum svgtiny_cap { svgtiny_CAP_BUTT, svgtiny_CAP_ROUND, svgtiny_CAP_SQUARE };
++enum svgtiny_join {
++	svgtiny_JOIN_MITER, svgtiny_JOIN_ROUND, svgtiny_JOIN_BEVEL
++};
++
+ struct svgtiny_shape {
+ 	float *path;
+ 	unsigned int path_length;
+@@ -29,7 +34,11 @@
+ 	float text_x, text_y;
+ 	svgtiny_colour fill;
+ 	svgtiny_colour stroke;
+-	int stroke_width;
++	/* VitaBrowser unit 707: the stroke in diagram px, not rounded */
++	float stroke_width;
++	unsigned char stroke_cap;	/* enum svgtiny_cap */
++	unsigned char stroke_join;	/* enum svgtiny_join */
++	float stroke_miterlimit;
+ };
+ 
+ struct svgtiny_diagram {
+diff --git a/src/svgtiny.c b/src/svgtiny.c
+--- a/src/svgtiny.c
++++ b/src/svgtiny.c
+@@ -226,9 +226,24 @@
+ 		}, {
+ 			/* stroke width */
+ 			state->interned_stroke_width,
+-			SVGTIOP_INTLENGTH,
++			SVGTIOP_LENGTH,		/* unit 707: 1.3 was 1 */
+ 			&state->viewport_width,
+ 			&state->stroke_width
++		}, {
++			state->interned_stroke_linecap,
++			SVGTIOP_LINECAP,
++			NULL,
++			&state->stroke_cap
++		}, {
++			state->interned_stroke_linejoin,
++			SVGTIOP_LINEJOIN,
++			NULL,
++			&state->stroke_join
++		}, {
++			state->interned_stroke_miterlimit,
++			SVGTIOP_LENGTH,
++			&state->viewport_width,
++			&state->stroke_miterlimit
+ 		},{
+ 			NULL, SVGTIOP_NONE, NULL, NULL
+ 		},
+@@ -953,6 +968,16 @@
+ 		 */
+ 		res = is_ancestor_node((dom_node *)ref, (dom_node *)use);
+ 		if (res != svgtiny_OK) {
++			/* unit 707: the copy inherits the use's paint, and is
++			 * moved by its transform, then its x and y */
++			float x, y, width, height;
++
++			svgtiny_parse_position_attributes(use, state,
++					&x, &y, &width, &height);
++			svgtiny_parse_paint_attributes(use, &state);
++			svgtiny_parse_transform_attributes(use, &state);
++			state.ctm.e += state.ctm.a * x + state.ctm.c * y;
++			state.ctm.f += state.ctm.b * x + state.ctm.d * y;
+ 			res = parse_element(ref, &state);
+ 		}
+ 		dom_node_unref(ref);
+@@ -1177,6 +1202,9 @@
+ 	state->fill = 0x000000;
+ 	state->stroke = svgtiny_TRANSPARENT;
+ 	state->stroke_width = 1;
++	state->stroke_cap = svgtiny_CAP_BUTT;
++	state->stroke_join = svgtiny_JOIN_MITER;
++	state->stroke_miterlimit = 4;
+ 	return svgtiny_OK;
+ }
+ 
+@@ -1293,10 +1321,14 @@
+ 		shape->text = 0;
+ 		shape->fill = state->fill;
+ 		shape->stroke = state->stroke;
+-		shape->stroke_width = lroundf((float) state->stroke_width *
+-					      (state->ctm.a + state->ctm.d) / 2.0);
+-		if (0 < state->stroke_width && shape->stroke_width == 0)
+-			shape->stroke_width = 1;
++		/* unit 707: by the transform's mean scale, whatever its
++		 * rotation ((a + d) / 2 is 0 for a quarter turn) */
++		shape->stroke_width = state->stroke_width *
++			sqrtf(fabsf(state->ctm.a * state->ctm.d -
++				    state->ctm.b * state->ctm.c));
++		shape->stroke_cap = state->stroke_cap;
++		shape->stroke_join = state->stroke_join;
++		shape->stroke_miterlimit = state->stroke_miterlimit;
+ 	}
+ 	return shape;
+ }
+diff --git a/src/svgtiny_internal.h b/src/svgtiny_internal.h
+--- a/src/svgtiny_internal.h
++++ b/src/svgtiny_internal.h
+@@ -58,7 +58,10 @@
+ 	/* paint attributes */
+ 	svgtiny_colour fill;
+ 	svgtiny_colour stroke;
+-	int stroke_width;
++	float stroke_width;		/* user units (unit 707) */
++	unsigned char stroke_cap;
++	unsigned char stroke_join;
++	float stroke_miterlimit;
+ 
+ 	/* gradients */
+ 	struct svgtiny_parse_state_gradient fill_grad;
+@@ -85,6 +88,8 @@
+ 		SVGTIOP_LENGTH,
+ 		SVGTIOP_INTLENGTH,
+ 		SVGTIOP_OFFSET,
++		SVGTIOP_LINECAP,	/* unit 707 */
++		SVGTIOP_LINEJOIN,
+ 	} operation;
+ 	void *param;
+ 	void *value;
+diff --git a/src/svgtiny_parse.c b/src/svgtiny_parse.c
+--- a/src/svgtiny_parse.c
++++ b/src/svgtiny_parse.c
+@@ -1067,9 +1067,12 @@
+ 		break;
+ 
+ 	case SVGTIOP_LENGTH:
++		/* unit 707: param is a float viewport size; the callee takes
++		 * an int, so convert (the old code read the float bits as
++		 * an int, which broke % lengths). */
+ 		res = svgtiny_parse_length(value,
+ 				     value_len,
+-				     *((int *)styleop->param),
++				     (int) *((float *)styleop->param),
+ 				     styleop->value);
+ 		break;
+ 
+@@ -1081,6 +1084,26 @@
+ 		*((int *)styleop->value) = parse_len;
+ 		break;
+ 
++	case SVGTIOP_LINECAP:	/* unit 707; an unknown word changes nothing */
++		if (value_len == 5 && memcmp(value, "round", 5) == 0)
++			*((unsigned char *)styleop->value) = svgtiny_CAP_ROUND;
++		else if (value_len == 6 && memcmp(value, "square", 6) == 0)
++			*((unsigned char *)styleop->value) = svgtiny_CAP_SQUARE;
++		else if (value_len == 4 && memcmp(value, "butt", 4) == 0)
++			*((unsigned char *)styleop->value) = svgtiny_CAP_BUTT;
++		res = svgtiny_OK;
++		break;
++
++	case SVGTIOP_LINEJOIN:
++		if (value_len == 5 && memcmp(value, "round", 5) == 0)
++			*((unsigned char *)styleop->value) = svgtiny_JOIN_ROUND;
++		else if (value_len == 5 && memcmp(value, "bevel", 5) == 0)
++			*((unsigned char *)styleop->value) = svgtiny_JOIN_BEVEL;
++		else if (value_len == 5 && memcmp(value, "miter", 5) == 0)
++			*((unsigned char *)styleop->value) = svgtiny_JOIN_MITER;
++		res = svgtiny_OK;
++		break;
++
+ 	case SVGTIOP_OFFSET:
+ 		res = svgtiny_parse_offset(value, value_len, styleop->value);
+ 		break;
+diff --git a/src/svgtiny_strings.h b/src/svgtiny_strings.h
+--- a/src/svgtiny_strings.h
++++ b/src/svgtiny_strings.h
+@@ -52,6 +52,9 @@
+ SVGTINY_STRING_ACTION(userSpaceOnUse)
+ SVGTINY_STRING_ACTION(use)
+ SVGTINY_STRING_ACTION2(stroke_width,stroke-width)
++SVGTINY_STRING_ACTION2(stroke_linecap,stroke-linecap)
++SVGTINY_STRING_ACTION2(stroke_linejoin,stroke-linejoin)
++SVGTINY_STRING_ACTION2(stroke_miterlimit,stroke-miterlimit)
+ SVGTINY_STRING_ACTION2(stop_color,stop-color)
+ SVGTINY_STRING_ACTION2(zero_percent,0%)
+ SVGTINY_STRING_ACTION2(hundred_percent,100%)

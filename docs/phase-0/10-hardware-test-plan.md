@@ -35139,3 +35139,46 @@ verdicts, layout changes match Chromium.
 
 **Gate.** gate705.log exit 0, LB705 55/55. Restage before landing:
 applied: 778 failed: 2 (the known libhubbub/04 and libcss/08 warts).
+
+## 2026-12-22 -- unit 707: SVG strokes take their width, caps, joins and use (solo fallback)
+
+**Problem.** On example.com the icon's strokes were drawn about 1 px with
+butt ends and its `<use>` copy was missing. libsvgtiny rounded the
+stroke width to an int at the transform's mean scale (0 for a quarter
+turn), parsed no `stroke-linecap` / `stroke-linejoin` /
+`stroke-miterlimit`, and `svgtiny_parse_use()` ignored the `<use>`'s
+x, y, transform and paint. The Vita path plotter then drew one
+integer-width line per segment.
+
+**Fix (patches 707-libsvgtiny + 707-netsurf).** The shape's
+stroke width is a float in diagram px, scaled by `sqrt(|det(ctm)|)`;
+cap / join / miter limit are parsed into the shape (defaults butt /
+miter / 4). The `SVGTIOP_LENGTH` handler converts the float viewport
+size to the callee's int -- it read the float bits as an int, which
+broke % lengths. `<use>` inherits the use element's paint, then its
+transform, then its x and y. `plot_style_t` gains `stroke_cap`,
+`stroke_join`, `stroke_miterlimit` (libsvgtiny enums; 0 means butt /
+miter, a zero miter limit means 4; the 33 positional literals gain
+three zeros). `frontends/vita/pathstroke.[ch]` outlines a stroked
+polyline -- a quad per segment, a wedge per join and cap, all wound
+the same way -- and `vita_plot_path()` fills the union nonzero through
+the antialiased scanline filler, so a stroke takes its fractional
+width and a translucent stroke is even at overlaps. `svg.c` and
+`vb_inline_svg.c` pass the shape's float width and cap / join / miter
+limit through; `tools/test-vita-renderer.sh` links pathstroke.c.
+
+**Tests.** `CSS-707-strokes` (24 snapshot pixels, hard-fail): a
+background-image row through svg.c at stroke-width 2.5
+(quarter-covered edge pixels, 191), an inline width row (5 device px,
+half-covered edges, 127), round and square caps, miter (limit 10) /
+round / bevel joins on a sharp apex, and a `<use>` copy moved by
+x/y + transform with paint inherited from the use. First run found
+the check's row tops wrong (the svgs have no margin, so rows step
+48px after the first, not 56); the snapshot itself was right in
+every row. The build also caught the 33 positional `plot_style_t`
+literals, which gained three zeros.
+
+**Gate.** gate707.log exit 0 and, on a fresh restage from the two
+patches alone, gate707-patched.log exit 0. Restage before landing:
+applied: 779 failed: 2; after landing: applied: 781 failed: 2 (the
+known libhubbub/04 and libcss/08 warts).
