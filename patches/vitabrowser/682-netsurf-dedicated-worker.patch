@@ -50,6 +50,26 @@
 # flagged); the worker subsystem itself is proven by the test
 # pages, not by SO.
 #
+# Review 1 (2026-12-22): the BBC teardown crash now has a check.
+# worker.c: worker_destroy() reports leaked_main_obj in the
+# "WORKER stats" line when called with free_main_obj == 0, so a
+# drop_owner that abandons the dup'd main-side Worker object is
+# visible in the log even when live=0; crypto.getRandomValues now
+# uses getentropy() (256-byte chunks, <unistd.h>) instead of the
+# Vita frontend's OSTLS_RandomBytes, so core code links in the
+# nsmonkey (host) build (same fix as unit 681's blob_uuid_make).
+# Test pages JS-worker-teardown.html (three live workers at
+# navigation: closure-capturing handlers, a running setInterval,
+# a pending http postMessage) and JS-worker-oom-probe.html
+# (allocate 1 MiB ArrayBuffers until the 16 MiB cap throws ->
+# worker.onerror, page alive, fresh worker echoes) are registered
+# in tools/run-vita-sim.sh; the leak check's stats regex was
+# updated for the new leaked_main_obj field. Gate: GATE_EXIT:0
+# (gate2.log). Disarm (drop_owner -> worker_destroy(w, 0)):
+# leaked_main_obj=3 and an abort at JS_FreeRuntime
+# (quickjs.c:2414 list_empty(&rt->gc_obj_list)) at quit, whereas
+# JS-worker.html still passes 14/14 -- its killAll() terminates
+# every worker before the verdict, so drop_owner finds none.
 diff --git a/content/handlers/javascript/quickjs/Makefile b/content/handlers/javascript/quickjs/Makefile
 --- a/content/handlers/javascript/quickjs/Makefile
 +++ b/content/handlers/javascript/quickjs/Makefile
@@ -263,7 +283,7 @@ diff --git a/content/handlers/javascript/quickjs/worker.c b/content/handlers/jav
 new file mode 100644
 --- /dev/null
 +++ b/content/handlers/javascript/quickjs/worker.c
-@@ -0,0 +1,1451 @@
+@@ -0,0 +1,1477 @@
 +/*
 + * VitaBrowser unit 682: dedicated Web Workers (new Worker(url)).
 + *
@@ -317,6 +337,7 @@ new file mode 100644
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <unistd.h>  /* getentropy() for crypto.getRandomValues */
 +
 +#include "utils/ns_errors.h"
 +#include "utils/nsurl.h"
@@ -331,7 +352,11 @@ new file mode 100644
 +#include "macsurf_qjs.h"
 +#include "worker.h"
 +
-+extern void OSTLS_RandomBytes(void *out, unsigned long len);
++/* crypto.getRandomValues uses getentropy() (the kernel CSPRNG), not
++ * the Vita frontend's OSTLS_RandomBytes: core code must link in the
++ * nsmonkey (host) build, which has no such symbol (unit 682 Review 1;
++ * same fix as unit 681's blob_uuid_make). getentropy() fills at most
++ * 256 bytes per call, so loop. */
 +
 +#define WORKER_MAX 4
 +#define WORKER_MAX_SCRIPT (4L * 1024L * 1024L)
@@ -390,6 +415,13 @@ new file mode 100644
 +static int g_worker_terminated = 0;
 +static int g_worker_live = 0;	/* not DEAD (incl. loading) */
 +static int g_worker_probe_starts = 0;
++/* VitaBrowser unit 682 Review 1: dup'd main-side Worker objects freed
++ * with free_main_obj == 0. Every real destroy path passes 1 (all
++ * callers run while main_ctx is still live); a non-zero count means a
++ * dup was abandoned into JS_FreeRuntime's GC -- the leak the stats
++ * line now reports so a disarm is visible in the log, not only as a
++ * late assertion at window close. */
++static int g_worker_leaked_main_obj = 0;
 +
 +/* ------------------------------------------------------------------ */
 +/* small helpers                                                       */
@@ -528,6 +560,8 @@ new file mode 100644
 +	}
 +	if (free_main_obj && w->main_ctx != NULL)
 +		JS_FreeValue(w->main_ctx, w->main_obj);
++	else if (w->main_ctx != NULL)
++		g_worker_leaked_main_obj++;
 +	q_drain_all(w->in_q, w->in_n);
 +	q_drain_all(w->out_q, w->out_n);
 +	free(w->in_q);
@@ -539,8 +573,9 @@ new file mode 100644
 +	if (w->fetch_url != NULL) nsurl_unref(w->fetch_url);
 +	g_worker_live--;
 +	g_worker_terminated++;
-+	macsurf_debug_log_writef("WORKER stats: created=%d terminated=%d live=%d",
-+			g_worker_created, g_worker_terminated, g_worker_live);
++	macsurf_debug_log_writef("WORKER stats: created=%d terminated=%d leaked_main_obj=%d live=%d",
++			g_worker_created, g_worker_terminated,
++			g_worker_leaked_main_obj, g_worker_live);
 +	free(w);
 +}
 +
@@ -947,7 +982,18 @@ new file mode 100644
 +		return JS_ThrowRangeError(ctx,
 +			"crypto.getRandomValues: array exceeds 65536 bytes");
 +	}
-+	OSTLS_RandomBytes(ptr + byte_off, (unsigned long)byte_len);
++	{
++		size_t done = 0;
++		while (done < byte_len) {
++			size_t chunk = byte_len - done > 256 ? 256 : byte_len - done;
++			if (getentropy(ptr + byte_off + done, chunk) != 0) {
++				JS_FreeValue(ctx, ab);
++				return JS_ThrowInternalError(ctx,
++					"crypto.getRandomValues: getentropy failed");
++			}
++			done += chunk;
++		}
++	}
 +	JS_FreeValue(ctx, ab);
 +	return JS_DupValue(ctx, argv[0]);
 +}

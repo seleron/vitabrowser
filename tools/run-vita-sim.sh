@@ -380,6 +380,10 @@ NET-js-blob-url http://127.0.0.1:$HP/JS-blob-url.html
 # 50-cycle create/terminate leak probe, over http.
 NET-js-worker http://127.0.0.1:$HP/JS-worker.html
 NET-js-worker-leak http://127.0.0.1:$HP/JS-worker-leak.html
+# Unit 682 Review 1: workers left alive at navigation (BBC shape) and
+# a worker that allocates until the 16 MiB cap fails.
+NET-js-worker-teardown http://127.0.0.1:$HP/JS-worker-teardown.html
+NET-js-worker-oom http://127.0.0.1:$HP/JS-worker-oom-probe.html
 NET-js-module-tls https://127.0.0.1:$((HP + 1))/JS-module-tls.html
 CSS-ovf file:///app0:/testpages/CSS-overflow-viewport.html
 CSS-space file:///app0:/testpages/CSS-inline-space.html
@@ -1261,9 +1265,30 @@ leakseg=$(pgseg NET-js-worker-leak)
 leakr=$(printf '%s\n' "$leakseg" | sed -n 's/.*\[js\] \(WORKERLEAK: [0-9]*\/[0-9]* cycles passed.*\)/\1/p' | head -1)
 echo "  JS-worker-leak: ${leakr:-no result} (WORKERLEAK: 50/50 cycles passed)"
 [ "$leakr" = "WORKERLEAK: 50/50 cycles passed" ] || fail "worker create/terminate leak probe (50 cycles)"
-wkstats=$(printf '%s\n' "$leakseg" | grep -o 'WORKER stats: created=[0-9]* terminated=[0-9]* live=[0-9]*' | tail -1)
+wkstats=$(printf '%s\n' "$leakseg" | grep -o 'WORKER stats: created=[0-9]* terminated=[0-9]* leaked_main_obj=[0-9]* live=[0-9]*' | tail -1)
 echo "  JS-worker-leak engine stats: ${wkstats:-no stats line}"
 case "$wkstats" in *live=0) ;; *) fail "worker leak probe: engine WORKER stats do not end at live=0";; esac
+# Unit 682 Review 1: JS-worker-teardown.html leaves three workers alive
+# (closure-capturing handlers, a running setInterval, a pending http
+# postMessage) and the next navigation must drop them all, freeing the
+# dup'd main-side Worker objects. drop_owner runs in js_newthread, so
+# its stats lines may land in this page's segment or the next page's:
+# scan both. A disarmed drop_owner reports leaked_main_obj>0 (and
+# aborts at JS_FreeRuntime), even when live=0.
+tseg=$(pgseg NET-js-worker-teardown)
+tdarm=$(printf '%s\n' "$tseg" | sed -n 's/.*\[js\] \(WORKERTEARDOWN: armed.*\)/\1/p' | head -1)
+echo "  JS-worker-teardown: ${tdarm:-no result} (WORKERTEARDOWN: armed)"
+[ -n "${tdarm}" ] || fail "worker teardown probe: page did not arm its workers"
+tdstats=$(printf '%s\n%s\n' "$tseg" "$(pgseg NET-js-module-tls)" | grep -o 'WORKER stats: created=[0-9]* terminated=[0-9]* leaked_main_obj=[0-9]* live=[0-9]*' | tail -1)
+echo "  JS-worker-teardown engine stats: ${tdstats:-no stats line}"
+case "$tdstats" in *leaked_main_obj=0*live=0) ;; *) fail "worker teardown: drop_owner did not free all main-side Worker objects (live=0, leaked_main_obj=0 required)";; esac
+# Unit 682 Review 1: a worker allocating until the 16 MiB cap throws
+# must surface as worker.onerror and leave the page able to run a
+# fresh worker.
+omseg=$(pgseg NET-js-worker-oom)
+omr=$(printf '%s\n' "$omseg" | sed -n 's/.*\[js\] \(OOMPROBE: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-worker-oom-probe: ${omr:-no result} (OOMPROBE: 2/2 passed)"
+[ "$omr" = "OOMPROBE: 2/2 passed" ] || fail "worker OOM: allocation failure inside a worker must surface as onerror and not take the page down"
 
 # Streaming transport (Patch 131, S5/B1): XHR progress (readyState 2/3,
 # onprogress) and a real EventSource over the local server's /sse and

@@ -1,0 +1,75 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>JS worker teardown probe (script not run)</title>
+<!-- Unit 682 Review 1: a page that LEAVES its workers alive when the
+     gate navigates to the next page -- the BBC shape that crashed
+     JS_FreeRuntime's gc_obj_list assertion when drop_owner abandoned
+     the dup'd main-side Worker object. Three workers, three states:
+       1. main-side onmessage / addEventListener closures capturing a
+          page-level object graph (pageState, nested object, DOM node);
+       2. a running worker setInterval posting ticks (handlers append
+          to pageState only -- no DOM writes, so the page can settle
+          and the gate can navigate away);
+       3. an http worker, postMessage'd immediately after creation
+          (pending in the inbound queue until the pump / fetch lets
+          it run) and re-posted every 300 ms.
+     Nothing here terminates, closes or clears anything. The verdict
+     is only that the workers came up (worker 1 echoed); the check
+     that bites is engine-side: after the next page's navigate line
+     the gate expects the WORKER stats line from drop_owner to end
+     live=0 with leaked_main_obj=0. Logs "WORKERTEARDOWN: armed ..." -->
+<style>body { font: 14px sans-serif; margin: 8px; } p { margin: 3px 0; }</style>
+</head><body>
+<p id="sum">WORKERTEARDOWN: script did not run</p>
+<p id="r1">teardown workers: waiting</p>
+<p id="node">node-value: initial</p>
+<script>
+(function () {
+	var armed = false, done = false;
+	var pageState = {
+		seen: [], ticks: [], nested: { depth: { leaf: 'keep-me' } },
+		count: 0
+	};
+	var node = document.getElementById('node');
+	function arm(ok, why) {
+		if (done) return; done = true;
+		var s = 'WORKERTEARDOWN: ' + (ok ? 'armed' : 'FAIL ' + why) +
+			' (seen=' + pageState.seen.length +
+			' ticks=' + pageState.ticks.length + ')';
+		document.getElementById('sum').textContent = s;
+		document.getElementById('r1').textContent = '1: ' + (ok ? 'pass' : 'FAIL ' + why);
+		document.title = s;
+		console.log(s);
+	}
+	/* 1. Echo worker; both main-side handlers close over pageState
+	 * and the DOM node. */
+	var w1 = new Worker(URL.createObjectURL(new Blob([
+		"onmessage = function (e) { postMessage({ echo: e.data, stamp: Date.now() }); };",
+	], { type: 'text/javascript' })));
+	w1.onmessage = function (e) {
+		pageState.seen.push(e.data);
+		pageState.count++;
+		pageState.nested.depth.leaf = 'seen-' + pageState.count;
+		if (!armed) { armed = true; arm(true, ''); }
+	};
+	w1.addEventListener('message', function (e) {
+		pageState.seen.push({ via: 'listener', echo: e.data });
+	});
+	w1.postMessage({ probe: 'teardown-1' });
+	/* 2. Interval worker: posts a tick every 50 ms, forever. */
+	var w2 = new Worker(URL.createObjectURL(new Blob([
+		"var n = 0; setInterval(function () { n++; postMessage('tick-' + n); }, 50);",
+	], { type: 'text/javascript' })));
+	w2.onmessage = function (e) { pageState.ticks.push(e.data); };
+	w2.postMessage('start');
+	/* 3. http worker: posted immediately (queue it) and re-posted on
+	 * a main-side interval; never terminated. */
+	var w3 = new Worker('JS-worker-echo.js');
+	w3.onmessage = function (e) { pageState.seen.push(e.data); };
+	w3.postMessage('teardown-http');
+	setInterval(function () { try { w3.postMessage('teardown-http-again'); } catch (e) {} }, 300);
+	/* Failsafe: if worker 1 never echoes, say so instead of hanging
+	 * the gate's settle on a silent page. */
+	setTimeout(function () { if (!armed) arm(false, 'worker 1 never echoed'); }, 5000);
+})();
+</script>
+</body></html>
