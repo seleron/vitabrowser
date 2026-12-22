@@ -34060,3 +34060,90 @@ existence checks in JS-apis.html); the scorecard dips the junior saw (google, bb
 were re-run and are live variance. hardwareConcurrency 3 = the cores the Vita gives
 apps. Main-tree gate exit 0, 260 s (NAVCONS 8/8, WORKER 14/14). Not guarded by the
 gate: the worker's platform/vendor/productSub per UA (probe dumps only).
+
+# Hyphenation (patch 686)
+
+Text-heavy sites set `hyphens: auto` (and `-webkit-hyphens: auto`)
+to fill narrow columns; Chrome hyphenates English words there,
+VitaBrowser did not — it broke text only at spaces, and
+`&shy;` was ignored. This patch adds English hyphenation, sized
+for the Vita.
+
+## Behaviour
+
+- `hyphens: auto` breaks English words with a hyphen when a line
+  would overflow, using the hyph-en en-US patterns. A break needs
+  at least 2 letters before and 3 after the hyphen, and the word
+  must be at least 5 letters long. The language is taken from
+  `lang` / `xml:lang` (nearest ancestor wins; an empty value
+  means no language, as in Chrome). Non-English languages are not
+  hyphenated (no pattern data shipped).
+- `hyphens: manual` breaks only at soft hyphens (`&shy;`,
+  `U+00AD`); `hyphens: none` breaks at neither.
+- `-webkit-hyphens` is accepted as an alias for `hyphens`.
+- A hyphen break is only taken when it fits further right than
+  the space break, so lines never get worse.
+
+## Break positions (Review 1)
+
+The first version of the matcher applied a pattern's digit as
+soon as the next letter matched, before the rest of the pattern
+was checked, and treated every non-zero maximum as a break.
+Both were wrong: a long word-shaped pattern forbids or allows
+breaks on a mere prefix (so `programming` broke after 8 letters,
+`standard` after 5), and in Liang's algorithm only odd maxima
+allow a break — even maxima forbid one. The matcher now commits
+a pattern's digits only when the pattern matches in full (and
+accepts patterns ending in the trailing `.`), and `vb_run_breaks`
+takes only odd maxima. Break positions are gated, not just line
+heights: `VB_HYPH_SELFTEST` hyphenates 2,628 words through the
+same `vb_run_breaks`/`vb_mark_word` layout uses and the gate
+compares every word exactly against a pyphen reference
+(`testpages/pages/hyphens686-{words,reference}.txt`).
+
+## Size and cost
+
+- Pattern data: 150,826 bytes in `.rodata` (11,125 patterns) —
+  present whether or not a page uses hyphenation.
+- Heap: ~1.2 KB, built lazily on the first `hyphens: auto` +
+  English break attempt; nothing at startup, nothing for pages
+  that do not hyphenate.
+- Layout time measured on live pages: no regression within
+  run-to-run variance (wikipedia median 89 → 84 ms, python
+  12 → 15 ms).
+
+## Files
+
+- `content/handlers/html/hyphens.c/.h` — pattern matcher and
+  language detection.
+- `content/handlers/html/hyphens_en.h` — generated pattern data
+  (BSD-style licence, `notes/licence.md`).
+- `content/handlers/html/font.c` — carries the computed
+  `hyphens` value.
+- `content/handlers/html/layout.c` — hyphen-break decision and
+  painting of the `-`.
+- `frontends/vita/layout.c` — soft-hyphen break opportunities.
+- `content/handlers/css/css_rewrite.c` —
+  `macsurf__rewrite_webkit_hyphens` alias pass.
+- `repo/testpages/pages/CSS-hyphens.html` — height checks
+  (HY686, 12/12).
+- `repo/testpages/pages/hyphens686-{words,reference}.txt` —
+  break-position word test (HY686 words, 2628/2628).
+
+**Reviewer note (controller, 2026-12-22):** returned once. v1's 12 checks measured
+box HEIGHTS, so they could not see WHERE a word broke; its own python frame painted
+"programm-/ing". Review 1 found and fixed three matcher bugs (any nonzero Liang value
+taken as a break instead of odd values only; pattern digits applied on a prefix
+match before the whole pattern matched; patterns ending in the word-end marker
+rejected) and added a gated 2,628-word test against an independent reference
+(pyphen en_US, left 2 / right 3) through the same vb_run_breaks/vb_mark_word that
+layout uses (env hook VB_HYPH_SELFTEST, sim only; getenv is NULL on the Vita).
+Controller checks: own disarm (`mark[b] & 1` -> `mark[b] > 0`) -> 1,439 of 2,628
+words wrong (pr-o-gram-ming, st-a-n-d-ard), restored 0 wrong; on master the python
+frame breaks program-/ming, point-/ers, Lan-, all legal. python 88.5 -> 88.3
+(visual 0.763 -> 0.758): our wider fallback font breaks lines at different places
+from Chrome's, so new hyphens land where Chrome has none -- correct behaviour,
+not a regression to chase. wikipedia/archwiki unchanged. Main-tree gate exit 0,
+267 s (HY686 12/12, words 2628/2628). Cost: 150 KB of pattern tables in .rodata;
+1 KB index + word cache built lazily on the first English hyphens:auto break.
+English only.
