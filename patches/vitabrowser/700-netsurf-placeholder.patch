@@ -1,0 +1,721 @@
+# netsurf: a text field's placeholder is drawn (patch 700)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 697)
+#
+# Nothing painted the placeholder attribute, so search boxes and login forms
+# gave no hint of what to type (jquery.com's "Search", left open by 691).
+#
+# - redraw.c html_redraw_placeholder(): the attribute, read at each paint of an
+#   empty field, handed to the new textarea_redraw_placeholder() (textarea.c):
+#   the widget's font, baseline and scroll, clipped to the content box, wrapped
+#   in a textarea. #757575 as Chromium; none in date and time inputs.
+# - css_rewrite.c macsurf__rewrite_placeholder(): libcss parses ::placeholder
+#   and never matches it, so a rule's colour and opacity are carried on the
+#   field in its unused column-rule-* properties, specificity unchanged.
+# - nest_skip_atom() read one byte past a sheet ending in a backslash inside a
+#   string.
+#
+# Font properties of ::placeholder are not carried.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -10859,7 +10859,7 @@
+ 		while (i < n && s[i] != q) {
+ 			if (s[i] == '\\')
+ 				i++;
+-			if (s[i] == '\n')
++			if (i < n && s[i] == '\n')	/* (an escape may end the text) */
+ 				break;
+ 			i++;
+ 		}
+@@ -11352,6 +11352,403 @@
+ 
+ 
+ 
++/* ---- Patch 700: ::placeholder ---------------------------------------------
++ *
++ * libcss parses ::placeholder and never matches it (::-webkit-input-placeholder
++ * it drops the whole rule for), and a field's text is drawn by the textarea
++ * widget, not by a box with a style.
++ * The two properties that decide what a placeholder looks like, colour and
++ * opacity, are carried on the field itself in properties that mean nothing
++ * on a text field, the multi-column rule's:
++ *
++ *   .a::placeholder { color: C; opacity: N }  ->
++ *   input.a,textarea.a { column-rule-color: C; column-rule-style: solid;
++ *                        column-rule-width: Npx }
++ *
++ * html_redraw_placeholder() (redraw.c) reads them back:
++ *   column-rule-style  none (initial): the default placeholder colour;
++ *                      solid: column-rule-color; dashed: the field's colour
++ *                      at half strength (Tailwind 4's preflight, a color-mix
++ *                      with currentcolor, which libcss cannot resolve)
++ *   column-rule-width  the opacity in px; 1px and more (initial: medium)
++ *                      is opaque
++ * None of them inherits, as a pseudo-element's own style does not.
++ *
++ * The specificity stays what it was: the pseudo-element's (0,0,1) becomes
++ * the type selector's, or a :not(type) on a selector that names the field's
++ * type already. An ordinary selector in the same list keeps the rule as it
++ * was. Nothing else of a ::placeholder rule (font, transform, ...) is
++ * carried. */
++
++static bool ph_ci(const char *s, size_t n, const char *lit)
++{
++	return strlen(lit) == n && strncasecmp(s, lit, n) == 0;
++}
++
++/* The offset of the selector's final ::placeholder (or Chrome's older name
++ * for it); n when it has none; n + 1 when it stands anywhere but at the end
++ * (nothing this pass can carry). */
++static size_t ph_pseudo_at(const char *s, size_t n)
++{
++	static const char *const names[] = { "::placeholder",
++			"::-webkit-input-placeholder" };
++	size_t k;
++
++	for (k = 0; k < 2; k++) {
++		size_t l = strlen(names[k]);
++		if (n >= l && strncasecmp(s + n - l, names[k], l) == 0)
++			return n - l;
++	}
++	for (k = 0; k < 2; k++)
++		if (macsurf__has_ascii_ci(s, n, names[k]))
++			return n + 1;
++	return n;
++}
++
++/* One selector s[0, e) (its ::placeholder cut off) as selectors of the
++ * fields it is the placeholder of, appended to the list in out. */
++static void ph_put_selector(struct nest_sb *out, const char *s, size_t e)
++{
++	static const char *const types[] = { "input", "textarea" };
++	size_t i = 0, cs = 0, te;
++	int depth = 0, k;
++
++	/* cs: where the last compound starts */
++	while (i < e) {
++		size_t j = nest_skip_atom(s, i, e);
++		if (j != i) {
++			i = j;
++			continue;
++		}
++		if (s[i] == '(' || s[i] == '[')
++			depth++;
++		else if ((s[i] == ')' || s[i] == ']') && depth > 0)
++			depth--;
++		else if (depth == 0 && (nest_ws(s[i]) || s[i] == '>' ||
++				s[i] == '+' || s[i] == '~'))
++			cs = i + 1;
++		i++;
++	}
++	if (cs < e && s[cs] == '*')
++		te = cs + 1;		/* * is any field */
++	else if (cs == e || s[cs] == '.' || s[cs] == '#' || s[cs] == '[' ||
++			s[cs] == ':')
++		te = cs;
++	else {
++		for (te = cs; te < e && (isalnum((unsigned char)s[te]) ||
++				s[te] == '-' || s[te] == '_' ||
++				s[te] == '\\' || (s[te] & 0x80)); te++)
++			;
++		if (ph_ci(s + cs, te - cs, "input") ||
++		    ph_ci(s + cs, te - cs, "textarea")) {
++			if (out->n > 0)
++				nest_puts(out, ",");
++			nest_put(out, s, e);
++			nest_puts(out, ":not(vb-ph)");
++		}
++		return;		/* no other element has a placeholder */
++	}
++	for (k = 0; k < 2; k++) {
++		if (out->n > 0)
++			nest_puts(out, ",");
++		nest_put(out, s, cs);
++		nest_puts(out, types[k]);
++		nest_put(out, s + te, e - te);
++	}
++}
++
++/* The next declaration of the block s[*i, n): its name and its value,
++ * trimmed, !important cut off the value. False at the end. */
++static bool ph_next_decl(const char *s, size_t *i, size_t n,
++		size_t *na, size_t *nb, size_t *va, size_t *vb, bool *imp)
++{
++	while (*i < n) {
++		size_t a = *i, e = nest_scan(s, a, n, ";{"), c, b;
++
++		if (e < n && s[e] == '{')
++			return false;	/* not a plain block */
++		*i = e < n ? e + 1 : n;
++		c = nest_scan(s, a, e, ":");
++		if (c >= e)
++			continue;
++		while (a < c && nest_ws(s[a]))
++			a++;
++		b = c;
++		while (b > a && nest_ws(s[b - 1]))
++			b--;
++		*na = a;
++		*nb = b;
++		a = c + 1;
++		b = e;
++		while (a < b && nest_ws(s[a]))
++			a++;
++		while (b > a && nest_ws(s[b - 1]))
++			b--;
++		*imp = false;
++		if (b - a > 9 && strncasecmp(s + b - 9, "important", 9) == 0) {
++			size_t t = b - 9;
++			while (t > a && nest_ws(s[t - 1]))
++				t--;
++			if (t > a && s[t - 1] == '!') {
++				*imp = true;
++				b = t - 1;
++				while (b > a && nest_ws(s[b - 1]))
++					b--;
++			}
++		}
++		*va = a;
++		*vb = b;
++		return true;
++	}
++	return false;
++}
++
++/* The value v with the custom properties the same block defines put in
++ * (Tailwind 3: --tw-text-opacity: 1; color: rgb(... / var(--tw-text-opacity))).
++ * They are the pseudo-element's own, so they cannot go on the field: its
++ * text uses the same names. */
++static void ph_put_value(struct nest_sb *out, const char *s, size_t n,
++		const char *v, size_t vn, int depth)
++{
++	size_t i = 0;
++
++	while (i < vn) {
++		size_t a, b, e, p, na, nb, va, vb;
++		bool imp, hit = false;
++		int d = 1;
++
++		if (depth > 4 || vn - i < 7 ||
++		    strncasecmp(v + i, "var(--", 6) != 0) {
++			nest_put(out, v + i, 1);
++			i++;
++			continue;
++		}
++		a = i + 4;
++		for (b = a; b < vn && v[b] != ',' && v[b] != ')' &&
++				!nest_ws(v[b]); b++)
++			;
++		for (e = a; e < vn; e++) {	/* var()'s own ')' */
++			if (v[e] == '(')
++				d++;
++			else if (v[e] == ')' && --d == 0)
++				break;
++		}
++		for (p = 0; e < vn && ph_next_decl(s, &p, n, &na, &nb, &va,
++				&vb, &imp); ) {
++			if (nb - na == b - a && memcmp(s + na, v + a,
++					b - a) == 0) {
++				ph_put_value(out, s, n, s + va, vb - va,
++						depth + 1);
++				hit = true;
++				break;
++			}
++		}
++		if (hit) {
++			i = e + 1;
++		} else {
++			nest_put(out, v + i, 4);
++			i += 4;
++		}
++	}
++}
++
++/* color-mix(in S, currentcolor [P%], transparent)? */
++static bool ph_is_faded_current(const char *v, size_t n)
++{
++	return n > 10 && strncasecmp(v, "color-mix(", 10) == 0 &&
++		macsurf__has_ascii_ci(v, n, "currentcolor") &&
++		macsurf__has_ascii_ci(v, n, "transparent");
++}
++
++/* A ::placeholder block s[0, n)'s colour and opacity as the carrier's
++ * declarations. */
++static void ph_put_body(struct nest_sb *out, const char *s, size_t n)
++{
++	size_t i = 0, na, nb, va, vb;
++	bool imp;
++
++	while (ph_next_decl(s, &i, n, &na, &nb, &va, &vb, &imp)) {
++		const char *bang = imp ? "!important;" : ";";
++		struct nest_sb v = { NULL, 0, 0, false };
++		bool col = ph_ci(s + na, nb - na, "color");
++
++		if (!col && !ph_ci(s + na, nb - na, "opacity"))
++			continue;
++		ph_put_value(&v, s, n, s + va, vb - va, 0);
++		if (v.oom || v.n == 0) {
++			out->oom |= v.oom;
++			free(v.p);
++			continue;
++		}
++		if (!col) {
++			char *end = NULL;
++			double o = strtod(v.p, &end);
++			char num[24];
++
++			if (end != v.p && *end == '%')
++				o /= 100;
++			if (end != v.p && (*end == '\0' || *end == '%')) {
++				int m = o <= 0 ? 0 : o >= 1 ? 1000 :
++						(int)(o * 1000 + 0.5);
++				snprintf(num, sizeof(num), "%d.%03dpx",
++						m / 1000, m % 1000);
++				nest_puts(out, "column-rule-width:");
++				nest_puts(out, num);
++				nest_puts(out, bang);
++			}
++		} else if (ph_is_faded_current(v.p, v.n)) {
++			nest_puts(out, "column-rule-style:dashed");
++			nest_puts(out, bang);
++		} else if (ph_ci(v.p, v.n, "revert") ||
++				ph_ci(v.p, v.n, "revert-layer")) {
++			nest_puts(out, "column-rule-style:none");
++			nest_puts(out, bang);
++		} else {
++			/* the default first: a colour libcss cannot parse is
++			 * dropped, and must not leave the field's own colour */
++			nest_puts(out, "column-rule-color:#757575");
++			nest_puts(out, bang);
++			nest_puts(out, "column-rule-color:");
++			if (ph_ci(v.p, v.n, "inherit") ||
++			    ph_ci(v.p, v.n, "unset"))
++				nest_puts(out, "currentcolor");
++			else if (ph_ci(v.p, v.n, "initial"))
++				nest_puts(out, "#000");
++			else
++				nest_put(out, v.p, v.n);
++			nest_puts(out, bang);
++			nest_puts(out, "column-rule-style:solid");
++			nest_puts(out, bang);
++		}
++		free(v.p);
++	}
++}
++
++/* One rule, its prelude d[a, b) and its block's inside d[c, e): written to
++ * out rewritten, or false (nothing written) when it is to stay as it is. */
++static bool ph_rule(struct nest_sb *out, const char *d, size_t a, size_t b,
++		size_t c, size_t e)
++{
++	struct nest_sb list = { NULL, 0, 0, false };
++	struct nest_sb plain = { NULL, 0, 0, false };
++	struct nest_sb ph = { NULL, 0, 0, false };
++	struct nest_sb body = { NULL, 0, 0, false };
++	const char *s;
++	bool ok = true, any = false;
++	int count, k;
++
++	count = nest_split(d, a, b, &list);
++	for (k = 0, s = list.p; ok && k < count; k++, s += strlen(s) + 1) {
++		size_t n = strlen(s), at;
++
++		while (n > 0 && nest_ws(s[n - 1]))
++			n--;	/* (a comment became a space) */
++		at = ph_pseudo_at(s, n);
++		if (at > n || macsurf__has_ascii_ci(s, n, ":-moz-") ||
++		    macsurf__has_ascii_ci(s, n, ":-ms-")) {
++			/* a selector Chrome does not know drops the rule */
++			ok = false;
++		} else if (at < n) {
++			any = true;
++			ph_put_selector(&ph, s, at);
++		} else {
++			if (plain.n > 0)
++				nest_puts(&plain, ",");
++			nest_put(&plain, s, n);
++		}
++	}
++	if (list.oom || plain.oom || ph.oom)
++		ok = false;
++	if (ok && any && ph.n > 0) {
++		struct nest_sb text = { NULL, 0, 0, false };
++
++		nest_put_clean(&text, d, c, e);
++		if (text.p != NULL)
++			ph_put_body(&body, text.p, text.n);
++		ok = !text.oom && !body.oom;
++		free(text.p);
++	}
++	if (ok && any) {
++		if (plain.n > 0) {
++			nest_put(out, plain.p, plain.n);
++			nest_put(out, d + b, e + 1 - b);
++		}
++		if (ph.n > 0 && body.n > 0) {
++			nest_put(out, ph.p, ph.n);
++			nest_puts(out, "{");
++			nest_put(out, body.p, body.n);
++			nest_puts(out, "}");
++		}
++	}
++	free(list.p);
++	free(plain.p);
++	free(ph.p);
++	free(body.p);
++	return ok && any;
++}
++
++/* The ::placeholder rules of a sheet (nesting flattened already), at top
++ * level and in group rules. NULL when there is nothing to change. */
++static char *
++macsurf__rewrite_placeholder(const char *d, size_t n, size_t *out_size_p)
++{
++	struct nest_sb out = { NULL, 0, 0, false };
++	size_t i = 0, start = 0, copied = 0;
++	bool changed = false;
++
++	if (!macsurf__has_ascii_ci(d, n, "::placeholder") &&
++	    !macsurf__has_ascii_ci(d, n, "::-webkit-input-placeholder"))
++		return NULL;
++
++	while (i < n) {
++		size_t j = nest_skip_atom(d, i, n), end;
++
++		if (j != i) {
++			i = j;
++			continue;
++		}
++		if (d[i] == '{' && (macsurf__has_ascii_ci(d + start, i - start,
++					"::placeholder") ||
++				macsurf__has_ascii_ci(d + start, i - start,
++					"::-webkit-input-placeholder")) &&
++				(end = nest_block_end(d, i, n)) < n) {
++			size_t a = start;
++			struct nest_sb r = { NULL, 0, 0, false };
++
++			while (a < i && nest_ws(d[a]))
++				a++;
++			if (d[a] != '@' && ph_rule(&r, d, a, i, i + 1, end)) {
++				nest_put(&out, d + copied, a - copied);
++				nest_put(&out, r.p, r.n);
++				out.oom |= r.oom;
++				copied = end + 1;
++				changed = true;
++			}
++			free(r.p);
++			if (d[a] != '@') {
++				i = start = end + 1;
++				continue;
++			}
++		}
++		if (d[i] == '{' || d[i] == '}' || d[i] == ';')
++			start = i + 1;
++		i++;
++	}
++	if (!changed || out.oom) {
++		free(out.p);
++		return NULL;
++	}
++	nest_put(&out, d + copied, n - copied);
++	if (out.oom) {
++		free(out.p);
++		return NULL;
++	}
++	if (out.p == NULL)	/* the sheet was only rules with no effect */
++		out.p = calloc(1, 1);
++	*out_size_p = out.n;
++	return out.p;
++}
++
+ /* exported interface documented in content/handlers/css/css_rewrite.h */
+ /* VitaBrowser unit 554: the census, light-dark() and @media calc()
+  * passes run the whole rewrite again on what they produced, until it
+@@ -11563,6 +11960,14 @@
+ 		macsurf__rw_take(&t, p, nh_size);
+ 	}
+ 
++	/* Patch 700: ::placeholder colour and opacity, carried on the field
++	 * (after nesting and the at-rules: plain rules only from here) */
++	{
++		size_t ph_size = 0;
++		char *p = macsurf__rewrite_placeholder(t.d, t.n, &ph_size);
++		macsurf__rw_take(&t, p, ph_size);
++	}
++
+ 	{
+ 		size_t ga_size = 0;
+ 		char *p = macsurf__rewrite_grid_alignment(t.d, t.n, &ga_size);
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -5524,6 +5524,90 @@
+ 	return (unsigned char)(b < 1 ? 1 : (b > 255 ? 255 : b));
+ }
+ 
++/* Patch 700: does this text box show a placeholder? The date and time types
++ * are text boxes here, but browsers give them no placeholder. */
++static bool html_placeholder_applies(const struct box *box)
++{
++	static const char *const without[] = { "date", "datetime-local",
++			"month", "time", "week" };
++	dom_string *type = NULL;
++	bool ret = true;
++	size_t i;
++
++	if (box->gadget->type != GADGET_TEXTBOX)
++		return true;
++	if (dom_element_get_attribute((dom_element *)box->node,
++			corestring_dom_type, &type) != DOM_NO_ERR ||
++			type == NULL)
++		return true;
++	for (i = 0; ret && i < sizeof(without) / sizeof(without[0]); i++)
++		ret = dom_string_byte_length(type) != strlen(without[i]) ||
++			strncasecmp(dom_string_data(type), without[i],
++				strlen(without[i])) != 0;
++	dom_string_unref(type);
++	return ret;
++}
++
++/* Patch 700: the placeholder of an empty text field.
++ *
++ * Read from the element at each paint, so that it is always the page's
++ * current one, and drawn over the (empty) text widget in its own text
++ * style. Its colour is darkgray (#757575 in Chrome, whatever the field's
++ * own colour or background) unless a ::placeholder rule set one: css_rewrite.c
++ * (macsurf__rewrite_placeholder) carries that rule's colour and opacity in
++ * the field's column-rule properties, which have no other use on it. */
++static void html_redraw_placeholder(const html_content *html,
++		const struct box *box, int x, int y, float scale,
++		const struct rect *clip, const struct redraw_context *ctx)
++{
++	struct textarea *ta = box->gadget->data.text.ta;
++	dom_string *text = NULL;
++	css_color col = 0xff757575;
++	css_fixed op = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int64_t opacity = PLOT_STYLE_SCALE;
++
++	if (ta == NULL || box->node == NULL || box->style == NULL ||
++			textarea_get_text(ta, NULL, 0) != 1)
++		return;		/* (the count includes the NUL) */
++	if (dom_element_get_attribute((dom_element *)box->node,
++			corestring_dom_placeholder, &text) != DOM_NO_ERR ||
++			text == NULL)
++		return;
++	if (dom_string_byte_length(text) == 0 ||
++			!html_placeholder_applies(box)) {
++		dom_string_unref(text);
++		return;
++	}
++
++	switch (css_computed_column_rule_style(box->style)) {
++	case CSS_COLUMN_RULE_STYLE_SOLID:
++		(void) css_computed_column_rule_color(box->style, &col);
++		break;
++	case CSS_COLUMN_RULE_STYLE_DASHED:
++		css_computed_color(box->style, &col);
++		opacity /= 2;
++		break;
++	default:
++		break;
++	}
++	(void) css_computed_column_rule_width(box->style, &op, &unit);
++	if (op < 0)
++		op = 0;
++	if (unit == CSS_UNIT_PX && op < INTTOFIX(1))
++		opacity = opacity * op / INTTOFIX(1);
++	opacity = opacity * ((col >> 24) & 0xff) / 255;
++	opacity = opacity * g_group_opacity / PLOT_STYLE_SCALE;
++
++	/* (0 is "not set" to the plotters: opaque) */
++	if (opacity > 0)
++		textarea_redraw_placeholder(ta, x, y, dom_string_data(text),
++				dom_string_byte_length(text),
++				nscss_color_to_ns(col | 0xff000000),
++				(plot_style_fixed)opacity, scale, clip, ctx);
++	dom_string_unref(text);
++}
++
+ static bool html_redraw_box_inner(const html_content *html, struct box *box,
+ 		int x_parent, int y_parent,
+ 		const struct rect *clip, const float scale,
+@@ -6867,6 +6951,7 @@
+ 			box->gadget->type == GADGET_TEXTBOX)) {
+ 		textarea_redraw(box->gadget->data.text.ta, x, y,
+ 				current_background_color, scale, &r, ctx);
++		html_redraw_placeholder(html, box, x, y, scale, &r, ctx);
+ 
+ 	} else if (box->text) {
+ 		if (!html_redraw_text_box(html, box, x, y, &r, scale,
+diff --git a/desktop/textarea.c b/desktop/textarea.c
+--- a/desktop/textarea.c
++++ b/desktop/textarea.c
+@@ -150,6 +150,12 @@
+ 	struct textarea_drag drag_info;	/**< Drag information */
+ 
+ 	struct textarea_undo undo; /**< Undo/redo information */
++
++	/** Patch 700: the placeholder last drawn, its newlines normalised.
++	 * Kept here because the knockout plotter holds the text it is given
++	 * until the end of the redraw. */
++	char *placeholder;
++	size_t placeholder_alloc;
+ };
+ 
+ 
+@@ -1938,6 +1944,8 @@
+ 	ret->undo.text.len = 0;
+ 	ret->undo.text.utf8_len = 0;
+ 
++	ret->placeholder = NULL;
++	ret->placeholder_alloc = 0;
+ 
+ 	ret->text.data = malloc(TA_ALLOC_STEP);
+ 	if (ret->text.data == NULL) {
+@@ -2012,6 +2020,7 @@
+ 
+ 	free(ta->undo.text.data);
+ 	free(ta->undo.details);
++	free(ta->placeholder);
+ 
+ 	free(ta->text.data);
+ 	free(ta->lines);
+@@ -2474,6 +2483,91 @@
+ }
+ 
+ 
++/* exported interface, documented in textarea.h */
++void textarea_redraw_placeholder(struct textarea *ta, int x, int y,
++		const char *text, size_t len, colour fg,
++		plot_style_fixed opacity, float scale,
++		const struct rect *clip, const struct redraw_context *ctx)
++{
++	bool multi = (ta->flags & TEXTAREA_MULTILINE) != 0;
++	int left = ta->border_width + ta->pad_left;
++	int avail = ta->vis_width - ta->border_width - ta->pad_right - left;
++	int line_y = ta->text_y_offset_baseline - ta->scroll_y;
++	plot_font_style_t fstyle = ta->fstyle;
++	struct rect r;
++	char *buf;
++	size_t i, n = 0;
++
++	if (ta->text.len > 1 || len == 0 || avail <= 0)
++		return;
++
++	/* clip to the field's content box across, its padding box down */
++	r.x0 = max(clip->x0, x + (int)(left * scale));
++	r.x1 = min(clip->x1, x + (int)((left + avail) * scale));
++	r.y0 = max(clip->y0, y + (int)(ta->border_width * scale));
++	r.y1 = min(clip->y1, y + (int)((ta->vis_height - ta->border_width) *
++			scale));
++	if (r.x0 >= r.x1 || r.y0 >= r.y1)
++		return;
++
++	/* newlines: CR LF and CR are LF in a multi-line field, and none is
++	 * kept in a single-line one (HTML's placeholder attribute) */
++	if (len > ta->placeholder_alloc) {
++		buf = realloc(ta->placeholder, len);
++		if (buf == NULL)
++			return;
++		ta->placeholder = buf;
++		ta->placeholder_alloc = len;
++	}
++	buf = ta->placeholder;
++	for (i = 0; i < len; i++) {
++		if (text[i] != '\r' && text[i] != '\n')
++			buf[n++] = text[i];
++		else if (multi && !(text[i] == '\r' && i + 1 < len &&
++				text[i + 1] == '\n'))
++			buf[n++] = '\n';
++	}
++
++	fstyle.foreground = fg;
++	fstyle.opacity = opacity;
++	ctx->plot->clip(ctx, &r);
++
++	for (i = 0; i < n && y + (line_y - ta->line_height) * scale < r.y1; ) {
++		size_t para = i, fit, next;
++
++		while (para < n && buf[para] != '\n')
++			para++;
++		fit = next = para - i;
++		if (multi && fit > 0) {
++			int w = 0;
++
++			fstyle.size = ta->fstyle.size;
++			guit->layout->split(&fstyle, buf + i, para - i, avail,
++					&fit, &w);
++			/* the split is at a space, which ends the line, or
++			 * past a word too long for it */
++			if (fit == 0 || fit > para - i)
++				fit = para - i;
++			next = fit;
++			while (i + next < para && buf[i + next] == ' ')
++				next++;
++		}
++		if (fit > 0) {
++			fstyle.size = ta->fstyle.size * scale;
++			ctx->plot->text(ctx, &fstyle, x + (int)(left * scale),
++					y + (int)(line_y * scale),
++					buf + i, fit);
++		}
++		i += next;
++		if (i == para)
++			i++;	/* the newline */
++		line_y += ta->line_height;
++	}
++
++	ctx->plot->clip(ctx, clip);
++}
++
++
+ /* exported interface, documented in textarea.h */
+ bool textarea_keypress(struct textarea *ta, uint32_t key)
+ {
+diff --git a/desktop/textarea.h b/desktop/textarea.h
+--- a/desktop/textarea.h
++++ b/desktop/textarea.h
+@@ -249,6 +249,30 @@
+ 
+ 
+ /**
++ * Patch 700: draw a placeholder in an empty text area.
++ *
++ * In the widget's own text style and place, wrapped to its width when it is
++ * multi-line. Draws nothing when the text area holds text. To be called
++ * after textarea_redraw() with the same position, scale and clip.
++ *
++ * \param ta	textarea to render
++ * \param x	x coordinate of textarea left
++ * \param y	y coordinate of textarea top
++ * \param text	the placeholder, UTF-8 (need not be NUL-terminated)
++ * \param len	its length in bytes
++ * \param fg	text colour
++ * \param opacity text opacity (plot_font_style_t's: 0 is opaque)
++ * \param scale	scale to render at
++ * \param clip	clip rectangle
++ * \param ctx	current redraw context
++ */
++void textarea_redraw_placeholder(struct textarea *ta, int x, int y,
++		const char *text, size_t len, colour fg,
++		plot_style_fixed opacity, float scale,
++		const struct rect *clip, const struct redraw_context *ctx);
++
++
++/**
+  * Key press handling for text areas.
+  *
+  * \param ta	The text area which got the keypress
+diff --git a/utils/corestringlist.h b/utils/corestringlist.h
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -301,6 +301,7 @@
+ CORESTRING_DOM_STRING(pageshow);
+ CORESTRING_DOM_STRING(PageUp);
+ CORESTRING_DOM_STRING(pause);
++CORESTRING_DOM_STRING(placeholder); /* patch 700 */
+ CORESTRING_DOM_STRING(play);
+ CORESTRING_DOM_STRING(playing);
+ CORESTRING_DOM_STRING(popstate);

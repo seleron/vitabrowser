@@ -297,6 +297,11 @@ bg_forms() {
 	printf 'nav %s/JS-webfont-woff2.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
 	# Patch 671: a variable font's opsz axis follows the font size
 	printf 'nav %s/CSS-webfont-var.html\nsettle 4000\n' "$FB" >> "$FS/script.txt"
+	# Unit 700: a placeholder goes with the first key and comes back when
+	# the field is emptied (\b is the backspace key), in a text field and
+	# a wrapped textarea; then one set by script on an idle page
+	# (CSS-700-placeholder.html)
+	printf 'nav %s/CSS-700-placeholder.html\nsettle 3000\ntype ab\ntap 100 45\nsettle 1000\nshot ph700-typed\ntype \b\b\ntap 100 45\nsettle 1500\nshot ph700-emptied\ntype ab\ntap 100 300\nsettle 1000\nshot ph700-atyped\ntype \b\b\ntap 100 300\nsettle 1000\nshot ph700-aemptied\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -799,6 +804,7 @@ CSS-691-gnav file:///app0:/testpages/CSS-691-gnav.html
 CSS-691-nav file:///app0:/testpages/CSS-691-nav.html
 CSS-691-search file:///app0:/testpages/CSS-691-search.html
 CSS-691-download file:///app0:/testpages/CSS-691-download.html
+CSS-700-placeholder file:///app0:/testpages/CSS-700-placeholder.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3079,6 +3085,36 @@ bs697r=$(printf '%s\n' "$bs697seg" | sed -n 's/.*\[js\] \(BS697: [0-9]*\/[0-9]* 
 echo "  CSS-697-blank-selector: ${bs697r:-no result} (BS697: 26/26 passed)"
 [ -n "$bs697seg" ] && printf '%s\n' "$bs697seg" | grep -o '\[js\] BS697 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$bs697r" = "BS697: 26/26 passed" ] || fail "a class/id named like a property is rewritten as a declaration (rule and the next one lost)"
+# Unit 700: placeholders. The script checks what a page can see; the
+# placeholders themselves (runs of U+2588) are read as pixels, Chromium's
+# values (its 126 is our 127 at opacity .5).
+ph700seg=$(pgseg CSS-700-placeholder)
+ph700r=$(printf '%s\n' "$ph700seg" | sed -n 's/.*\[js\] \(PH700: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-700-placeholder: ${ph700r:-no result} (PH700: 7/7 passed)"
+[ -n "$ph700seg" ] && printf '%s\n' "$ph700seg" | grep -o '\[js\] PH700 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$ph700r" = "PH700: 7/7 passed" ] || fail "::placeholder rules and the placeholder attribute, as script sees them"
+ph700s=$(ls "$OUT"/snaps/N-*-CSS-700-placeholder.png 2>/dev/null | head -1)
+ph700px() {	# WHAT WANT POINT... : the snapshot's colours at the points
+	ph700what=$1; ph700want=$2; shift 2; ph700got=
+	[ -n "$ph700s" ] && ph700got=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$ph700s" "$@" | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	echo "  CSS-700-placeholder $ph700what: ${ph700got:-none} ($ph700want)"
+	[ "$ph700got" = "$ph700want " ] || fail "placeholder pixels: $ph700what"
+}
+ph700px "default colour (text, search on blue, password, email, number, tel, unknown type)" \
+	"117,117,117 117,117,117 117,117,117 117,117,117 117,117,117 117,117,117 117,117,117" \
+	40,45 280,45 520,45 760,45 40,420 520,420 760,420
+ph700px "none over a value, in a date field, after a script value, once removed" \
+	"255,255,255 255,255,255 255,255,255 255,255,255" 40,95 330,95 520,295 760,295
+ph700px "set by script, back when a script empties the value" \
+	"117,117,117 117,117,117" 520,95 760,95
+ph700px "author colour (var, -webkit-input-, own --tw var, currentcolor, transparent)" \
+	"180,239,255 200,0,0 0,0,200 0,136,0 255,255,255" 40,145 280,145 760,145 280,195 520,195
+ph700px "opacity .5, half currentcolor, group opacity" \
+	"127,127,127 127,127,127 127,127,127" 520,145 40,195 760,245
+ph700px "lists, specificity, nesting, class set by script, descendant ::placeholder" \
+	"120,0,120 117,117,117 0,128,128 200,100,0 0,0,255 90,0,0" 760,195 40,245 280,245 520,245 40,370 280,420
+ph700px "textarea: wrapped, newline; clipped to the content box" \
+	"117,117,117 117,117,117 255,255,255 117,117,117 117,117,117 255,255,255" 40,292 40,312 280,292 280,312 280,370 400,370
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -5718,6 +5754,16 @@ echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 ftr=$(sed -n 's/.*gw title: \(TYPEREBUILD \[.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  typing into a field its input handler rebuilds: ${ftr:-no result} (Chromium: TYPEREBUILD [hello world] 11)"
 [ "$ftr" = "TYPEREBUILD [hello world] 11" ] || fbad="$fbad type-rebuild"
+# Unit 700: typing takes the placeholder away, emptying brings it back
+fph7=
+for s in typed:100,45 emptied:100,45 emptied:760,295 atyped:100,292 atyped:100,312 aemptied:100,292 aemptied:100,312; do
+	[ -f "$FS/ph700-${s%%:*}.png" ] || continue
+	fph7="$fph7$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$FS/ph700-${s%%:*}.png" "${s#*:}" | awk '{printf "%s ", $2}')"
+done
+fph7k=$(grep -o '\[js\] PH700T \(def\|area\) \[[^]]*\]' "$FS/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | sed 's/.*PH700T //' | tr -d '\n')
+echo "  placeholder while typing: ${fph7:-no result}(255 117 117 255 255 117 117) keys: ${fph7k:-none}"
+[ "$fph7" = "255 117 117 255 255 117 117 " ] || fbad="$fbad placeholder-typing"
+[ "$fph7k" = "def [a]def [ab]def [a]def []area [a]area [ab]area [a]area []" ] || fbad="$fbad placeholder-keys"
 # Unit 643: init during load gets 30 s; a settled page keeps 8 s
 # (Chromium has no deadline: early=done late=done)
 flb=$(sed -n 's/.*gw title: \(LOADBUDGET early=.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)

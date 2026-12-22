@@ -34776,3 +34776,112 @@ claude.ai sheet takes 44.7 ms (46.0 before, ranges overlap).
 (`[style*="transition: x"]`) is still read as a declaration.
 
 **Gate.** `gate697.log` exit 0, with the layers and the QC patch (both 696) in the tree.
+
+## 2026-12-22 -- unit 700: a text field's placeholder is drawn
+
+### Problem
+
+jquery.com's header search field was empty where Chrome shows "Search" (left
+open by unit 691). It was not that site: no text field on any page showed its
+`placeholder`, so search boxes and login forms had no hint of what to type.
+
+### Cause
+
+Nothing read the attribute to paint it. A field's text is drawn by the
+textarea widget (`desktop/textarea.c: textarea_redraw()`, called from
+`content/handlers/html/redraw.c: html_redraw_box_inner()`), which knows only
+the field's value. In script the attribute already worked (`el.placeholder`,
+`:placeholder-shown` in selectors). libcss parses `::placeholder` but never
+matches it, and drops the whole rule for `::-webkit-input-placeholder`,
+ordinary selectors in the same list included.
+
+### Fix
+
+- `redraw.c: html_redraw_placeholder()` reads the attribute from the element
+  at each paint of an empty field and hands it to the new
+  `desktop/textarea.c: textarea_redraw_placeholder()`: the widget's own font,
+  baseline and scroll, clipped to the content box, newlines dropped in an
+  input and kept in a textarea, wrapped in a textarea. The default colour is
+  #757575, measured in Chromium 151 for black and white text, on a disabled
+  field and under `color-scheme: dark`. Date and time inputs show none, as
+  in Chromium.
+- Author colour and opacity, without a libcss change:
+  `css_rewrite.c: macsurf__rewrite_placeholder()` turns
+  `.a::placeholder { color: C; opacity: N }` into
+  `input.a,textarea.a { column-rule-color: C; column-rule-style: solid;
+  column-rule-width: Npx }`. Those properties do nothing on a text field, do
+  not inherit, and take `var()`. The specificity is unchanged: the
+  pseudo-element's (0,0,1) becomes the type selector's, or a `:not(type)` where
+  the selector names the type. Custom properties a rule sets for itself
+  (Tailwind 3) are put into its values. Tailwind 4's
+  `color-mix(in oklab, currentcolor 50%, transparent)` is half the field's
+  colour.
+- `nest_skip_atom()` read one byte past a sheet that ends in a backslash
+  inside a string (found by the new pass's fuzz run; the nesting pass had it
+  too).
+
+No code was needed for typing or script changes: `html_texty_element_update()`
+(`dom_event.c`) already redraws a text control when an attribute changes, the
+widget asks for a redraw when it is edited, and the Vita frontend repaints the
+whole screen.
+
+### Tests and disarms
+
+`testpages/pages/CSS-700-placeholder.html`: 31 fields whose placeholders are
+runs of U+2588, so a pixel inside a field is the placeholder's colour. Script
+cannot see a placeholder, so the pixels are the check; the page's own verdict
+(`PH700: 7/7 passed`) covers what script can see. The `bg_forms` run types
+"ab" into an input and a textarea and deletes it again.
+
+| | script | pixels |
+|---|---|---|
+| Chromium 151 | 7/7 | the reference |
+| master 66edb64 | 6/7 | 10/40 |
+| this unit | 7/7 | 40/40 (within 2 of Chromium) |
+
+Seventeen disarms, each rebuilt from a source edit asserted to have landed, all
+fail: draw call off 10/40; CSS pass off 27/40; drawn over a value 35/40; no
+wrap, no newlines and no `-webkit-` name 38/40 each; date types, clip, opacity,
+own custom properties, half colour, group opacity, colour alpha, specificity,
+type selector, `-moz-` lists and the default for an unknown colour 39/40 each,
+each at its own field.
+
+71 test pages with a text field or form, base against fix: 69 frames are
+identical; `IN-searchfield` and `CSS-691-search` differ only by their
+placeholder, now drawn. No verdict changed.
+
+### Numbers
+
+jquery.com live: "Search" is drawn in rgb(180, 239, 255), the page's own
+`::placeholder` colour, at Chromium's place.
+
+Scorecard, one run per arm on all 21 sites with a shared Chromium reference:
+jquery 96.8 -> 96.9 (visual 0.919 -> 0.922). 16 sites score the same.
+Wikipedia (96.9 -> 97.1), Stack Overflow (90.9 -> 91.3), Hacker News (93.1 ->
+91.9) and Google (80.5 -> 64.4) moved. Three more runs per arm: Hacker News is
+91.4 on both. Google is 80.5, 80.5, 64.4 on master and 64.3, 64.4, 73.6 with
+the fix: it serves changing trending lists and search box variants, and
+master's 64.4 frame is pixel-identical to the fix's 64.4 frame.
+Wikipedia and Stack Overflow were not repeated.
+
+The CSS pass costs 0.6 ms on Bootstrap 3 (121 KB) and 17 ms on the full
+Tailwind 2 build (3.6 MB) on the PC; a sheet without `::placeholder` is only
+searched for the name.
+
+### Still open
+
+- Only colour and opacity of `::placeholder` are carried, not its font,
+  letter-spacing or text-transform.
+- `text-align` and `text-overflow: ellipsis` do not apply to a field's text
+  in this engine, so not to its placeholder either.
+- `:focus` rules are not applied when a field is tapped (on master too: a
+  `#a:focus { background }` stays off), so `:focus::placeholder` colours do
+  not show.
+- `form.reset()` after a script set `.value` leaves that value in place (on
+  master too), so the placeholder does not come back.
+- A `color-mix()` of `currentcolor` and `transparent` is drawn at 50% whatever
+  its percentage.
+- jquery.com's magnifier (`filter: invert()`; sites in the unit's
+  `notes/filter-invert.md`) and the "/" missing from its key hint.
+
+**Gate.** `gate700.log` exit 0 on the second run. The first failed one check, the `event order` page's row 7: median gap 128 ms where 100 is allowed, a timing the patch does not touch.
