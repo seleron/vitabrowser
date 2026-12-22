@@ -1,0 +1,708 @@
+# netsurf: nodes land where a page inserts them, and markup parses in its context (patch 702)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 701)
+#
+# example.com's paragraphs came out in reverse order, and rows, cells, options
+# and SVG shapes assigned through innerHTML or insertAdjacentHTML vanished.
+#
+# - ChildNode.after/before, append, prepend and replaceWith took their nodes
+#   one by one against a reference that moved: several arguments, a fragment,
+#   a string, or a node that is itself the neighbour. They now go through one
+#   fragment and a fixed next sibling, as the DOM standard says.
+# - innerHTML, outerHTML, insertAdjacentHTML and createContextualFragment
+#   parsed everything as body content, so the parser dropped <tr>, <td>,
+#   <option>, <path>. qjs_frag_parse() wraps the markup for its context
+#   element (table parts, select, svg, template, body) and
+#   qjs_frag_move_children() takes the content back out.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -6902,8 +6902,8 @@
+  * codebase before this.
+  *
+  * This libdom binding's dom_hubbub_fragment_parser_create() has NO context-
+- * element parameter (confirmed by reading bindings/hubbub/parser.c) -- it
+- * just runs a normal from-scratch parse with the fragment standing in for
++ * element parameter (confirmed by reading bindings/hubbub/parser.c; patch 702
++ * works around that, see qjs_frag_ctxs) -- it just runs a normal from-scratch parse with the fragment standing in for
+  * the document node. Per the HTML5 tree-construction algorithm's "before
+  * html" / "before head" insertion modes, that means hubbub IMPLICITLY
+  * wraps the input in html>head+body, same as parsing a full page. Naively
+@@ -6926,12 +6926,120 @@
+  * the markup, so leading text and comments land in <body> in order; the
+  * sentinel is taken out before the children are moved. */
+ #define QJS_FRAG_SENTINEL "<vb-frag-start></vb-frag-start>"
+-static void qjs_frag_parse(dom_hubbub_parser *parser, const char *src,
+-		size_t len)
++
++/* VitaBrowser patch 702: the context element. Parsed as body content, the
++ * markup of `tbody.innerHTML = "<tr><td>1</td></tr>"` lost its <tr> and <td>
++ * (the parser ignores them outside a table), and `g.innerHTML = "<path/>"`
++ * made an HTML element that draws nothing. The parser has no context to be
++ * given, so it is put in the right state: start tags fed first open what the
++ * element would be inside, and the content is taken out of them after. */
++struct qjs_frag_ctx {
++	const char *open;	/* the start tags fed before the markup */
++	const char *path[4];	/* the elements they open, outermost first */
++};
++enum { FRAG_BODY = 0, FRAG_TABLE, FRAG_TBODY, FRAG_TR, FRAG_COLGROUP,
++		FRAG_SVG, FRAG_MATH };
++static const struct qjs_frag_ctx qjs_frag_ctxs[] = {
++	{ "", { NULL } },
++	{ "<table>", { "table", NULL } },
++	{ "<table><tbody>", { "table", "tbody", NULL } },
++	{ "<table><tbody><tr>", { "table", "tbody", "tr", NULL } },
++	{ "<table><colgroup>", { "table", "colgroup", NULL } },
++	{ "<svg>", { "svg", NULL } },
++	{ "<math>", { "math", NULL } },
++};
++
++/* A <template>'s contents are parsed by what they start with (HTML's
++ * "in template" insertion mode): past white space and comments. */
++static int qjs_frag_template_ctx(const char *s, size_t len)
++{
++	static const struct { const char *tag; int ctx; } tags[] = {
++		{ "tr", FRAG_TBODY }, { "td", FRAG_TR }, { "th", FRAG_TR },
++		{ "tbody", FRAG_TABLE }, { "thead", FRAG_TABLE },
++		{ "tfoot", FRAG_TABLE }, { "caption", FRAG_TABLE },
++		{ "colgroup", FRAG_TABLE }, { "col", FRAG_COLGROUP },
++	};
++	size_t i = 0, e, k;
++
++	while (i < len) {
++		if (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r')) {
++			i++;
++		} else if (len - i >= 4 && memcmp(s + i, "<!--", 4) == 0) {
++			for (i += 4; i < len && !(s[i] == '>' &&
++					s[i - 1] == '-' && s[i - 2] == '-');
++					i++)
++				;
++			if (i < len)
++				i++;
++		} else {
++			break;
++		}
++	}
++	if (i >= len || s[i] != '<')
++		return FRAG_BODY;
++	for (e = ++i; e < len && ((s[e] | 0x20) >= 'a' &&
++			(s[e] | 0x20) <= 'z'); e++)
++		;
++	if (e < len && s[e] != '>' && s[e] != '/' && s[e] != ' ' &&
++			!(s[e] >= '\t' && s[e] <= '\r'))
++		return FRAG_BODY;	/* a longer name: <tr-x>, <th1> */
++	for (k = 0; k < sizeof(tags) / sizeof(tags[0]); k++)
++		if (e - i == strlen(tags[k].tag) &&
++				strncasecmp(s + i, tags[k].tag, e - i) == 0)
++			return tags[k].ctx;
++	return FRAG_BODY;
++}
++
++static const struct qjs_frag_ctx *qjs_frag_context(dom_node *el,
++		const char *src, size_t len)
++{
++	static const struct { const char *tag; int ctx; } tags[] = {
++		{ "table", FRAG_TABLE }, { "tbody", FRAG_TBODY },
++		{ "thead", FRAG_TBODY }, { "tfoot", FRAG_TBODY },
++		{ "tr", FRAG_TR }, { "colgroup", FRAG_COLGROUP },
++	};
++	dom_string *name = NULL, *ns = NULL;
++	int ctx = FRAG_BODY;
++	const char *n;
++	size_t k;
++
++	if (dom_node_get_node_name(el, &name) != DOM_NO_ERR || name == NULL)
++		return &qjs_frag_ctxs[FRAG_BODY];
++	n = dom_string_data(name);
++	if (dom_node_get_namespace(el, &ns) == DOM_NO_ERR && ns != NULL) {
++		if (strcmp(dom_string_data(ns),
++				"http://www.w3.org/2000/svg") == 0)
++			ctx = FRAG_SVG;
++		else if (strcmp(dom_string_data(ns),
++				"http://www.w3.org/1998/Math/MathML") == 0)
++			ctx = FRAG_MATH;
++		dom_string_unref(ns);
++	}
++	if (ctx == FRAG_SVG && (strcasecmp(n, "foreignObject") == 0 ||
++			strcasecmp(n, "desc") == 0 ||
++			strcasecmp(n, "title") == 0)) {
++		ctx = FRAG_BODY;	/* these hold HTML */
++	} else if (ctx == FRAG_BODY) {
++		for (k = 0; k < sizeof(tags) / sizeof(tags[0]); k++)
++			if (strcasecmp(n, tags[k].tag) == 0)
++				ctx = tags[k].ctx;
++		if (strcasecmp(n, "template") == 0)
++			ctx = qjs_frag_template_ctx(src, len);
++	}
++	dom_string_unref(name);
++	return &qjs_frag_ctxs[ctx];
++}
++
++static void qjs_frag_parse(dom_hubbub_parser *parser,
++		const struct qjs_frag_ctx *ctx, const char *src, size_t len)
+ {
+ 	dom_hubbub_parser_parse_chunk(parser,
+ 			(const uint8_t *) QJS_FRAG_SENTINEL,
+ 			sizeof(QJS_FRAG_SENTINEL) - 1);
++	if (ctx->open[0] != '\0')
++		dom_hubbub_parser_parse_chunk(parser,
++				(const uint8_t *) ctx->open,
++				strlen(ctx->open));
+ 	dom_hubbub_parser_parse_chunk(parser, (const uint8_t *) src, len);
+ }
+ static void qjs_frag_drop_sentinel(dom_node *parent)
+@@ -6955,13 +7063,93 @@
+ 	macsurf_dom_node_unref(c);
+ }
+ 
++/* Move from's children, up to stop (NULL: all of them), to the end of to.
++ * dom_node_append_child MOVES a node attached elsewhere; the first child is
++ * fetched again each time, since that changes the list. */
++static void qjs_frag_move_children(dom_node *from, dom_node *to,
++		const dom_node *stop)
++{
++	dom_node *child = NULL, *res;
++
++	macsurf_dom_node_get_first_child(from, &child);
++	while (child != NULL && child != stop) {
++		dom_exception err;
++
++		res = NULL;
++		err = macsurf_dom_node_append_child(to, child, &res);
++		if (res != NULL)
++			macsurf_dom_node_unref(res);
++		macsurf_dom_node_unref(child);
++		child = NULL;
++		if (err != DOM_NO_ERR)
++			break;		/* it is still there: no progress */
++		macsurf_dom_node_get_first_child(from, &child);
++	}
++	if (child != NULL)
++		macsurf_dom_node_unref(child);
++}
++
++/* Move what was parsed into frag to the end of el, in source order.
++ *
++ * The parser wraps the markup in an implied <html><head/><body> as if it
++ * were a page (fixes846). <head>'s children come first (fixes1007: markup
++ * that starts with a <script>, <style>, <link>, <meta> or <title> has them
++ * put there), then <body>'s. Patch 702: with a context, the content is
++ * inside the elements ctx opened; what stands before those (text the parser
++ * moved out of the table) or after them (the markup closed them itself) goes
++ * along, so that nothing is lost. */
++static void qjs_frag_move(dom_document_fragment *frag, dom_node *el,
++		const struct qjs_frag_ctx *ctx)
++{
++	dom_node *html_el, *head_el, *body_el, *src = (dom_node *) frag;
++	dom_node *level[4];
++	int n = 0;
++
++	html_el = qjs_find_child_element_by_tag((dom_node *) frag, "html");
++	body_el = NULL;
++	if (html_el != NULL) {
++		head_el = qjs_find_child_element_by_tag(html_el, "head");
++		if (head_el != NULL) {
++			qjs_frag_move_children(head_el, el, NULL);
++			macsurf_dom_node_unref(head_el);
++		}
++		body_el = qjs_find_child_element_by_tag(html_el, "body");
++		src = body_el != NULL ? body_el : html_el;
++	}
++	qjs_frag_drop_sentinel(src);	/* patch 488 */
++
++	while (n < 4 && ctx->path[n] != NULL) {
++		dom_node *w = qjs_find_child_element_by_tag(
++				n > 0 ? level[n - 1] : src, ctx->path[n]);
++		if (w == NULL)
++			break;
++		qjs_frag_move_children(n > 0 ? level[n - 1] : src, el, w);
++		level[n++] = w;
++	}
++	qjs_frag_move_children(n > 0 ? level[n - 1] : src, el, NULL);
++	while (n > 0) {
++		dom_node *parent = n > 1 ? level[n - 2] : src, *gone = NULL;
++
++		/* the emptied wrapper out, then what followed it */
++		macsurf_dom_node_remove_child(parent, level[n - 1], &gone);
++		if (gone != NULL)
++			macsurf_dom_node_unref(gone);
++		macsurf_dom_node_unref(level[--n]);
++		qjs_frag_move_children(parent, el, NULL);
++	}
++	if (body_el != NULL)
++		macsurf_dom_node_unref(body_el);
++	if (html_el != NULL)
++		macsurf_dom_node_unref(html_el);
++}
++
+ static JSValue qjs_el_set_inner_html_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+ {
+ 	dom_element *el;
+-	dom_node *child, *next, *removed, *append_result;
+-	dom_node *src_parent, *html_el, *body_el, *head_el;
++	dom_node *child, *next, *removed;
++	const struct qjs_frag_ctx *fctx;	/* patch 702 */
+ 	dom_hubbub_parser_params params;
+ 	dom_hubbub_parser *parser = NULL;
+ 	dom_hubbub_error herr;
+@@ -6990,7 +7178,8 @@
+ 		JS_FreeCString(ctx, html_src);
+ 		return JS_UNDEFINED;
+ 	}
+-	qjs_frag_parse(parser, html_src, html_len);	/* patch 488 */
++	fctx = qjs_frag_context((dom_node *) el, html_src, html_len);
++	qjs_frag_parse(parser, fctx, html_src, html_len);	/* patch 488 */
+ 	dom_hubbub_parser_completed(parser);
+ 	dom_hubbub_parser_destroy(parser);
+ 	/* fixes1015 - audit with the markup head while the string is alive. */
+@@ -7031,70 +7220,7 @@
+ 		child = next;
+ 	}
+ 
+-	src_parent = (dom_node *) frag;
+-	html_el = qjs_find_child_element_by_tag((dom_node *) frag, "html");
+-	if (html_el != NULL) {
+-		/* fixes1007 - TAKE <head>'s CHILDREN TOO, and take them FIRST.
+-		 *
+-		 * This binding's fragment parser has no context-element support
+-		 * (fixes846): it wraps the markup in an implied <html><head>/<body>
+-		 * exactly as if parsing a whole page. So markup that STARTS with a
+-		 * head-only element -- <script>, <style>, <link>, <meta>, <title> --
+-		 * has it placed in <head>, and descending straight to <body> dropped
+-		 * it on the floor, silently.
+-		 *
+-		 * Measured: `div.innerHTML = '<script src=...></script>'` produced
+-		 * ZERO children and empty textContent. That is not a corner case --
+-		 * it is what document.write() hands us on hackaday (its ad script
+-		 * writes a <script> tag), and it is a common innerHTML pattern in its
+-		 * own right.
+-		 *
+-		 * Head first, then body, so source order survives the round trip.
+-		 * The move loop below re-fetches first_child each iteration, so it is
+-		 * safe to run it twice over different parents. */
+-		head_el = qjs_find_child_element_by_tag(html_el, "head");
+-		if (head_el != NULL) {
+-			child = NULL;
+-			macsurf_dom_node_get_first_child(head_el, &child);
+-			while (child != NULL) {
+-				append_result = NULL;
+-				macsurf_dom_node_append_child((dom_node *) el,
+-						child, &append_result);
+-				if (append_result != NULL)
+-					macsurf_dom_node_unref(append_result);
+-				macsurf_dom_node_unref(child);
+-				child = NULL;
+-				macsurf_dom_node_get_first_child(head_el, &child);
+-			}
+-			macsurf_dom_node_unref(head_el);
+-		}
+-		body_el = qjs_find_child_element_by_tag(html_el, "body");
+-		if (body_el != NULL) {
+-			src_parent = body_el;
+-		} else {
+-			src_parent = html_el;
+-		}
+-	}
+-
+-	/* Move src_parent's children into el one at a time (dom_node_
+-	 * append_child MOVES a node already attached elsewhere -- no clone
+-	 * needed). Re-fetch first_child each iteration since removing/
+-	 * appending mutates src_parent's child list. */
+-	child = NULL;
+-	qjs_frag_drop_sentinel(src_parent);	/* patch 488 */
+-	macsurf_dom_node_get_first_child(src_parent, &child);
+-	while (child != NULL) {
+-		append_result = NULL;
+-		macsurf_dom_node_append_child((dom_node *) el, child,
+-				&append_result);
+-		if (append_result != NULL) macsurf_dom_node_unref(append_result);
+-		macsurf_dom_node_unref(child);
+-		child = NULL;
+-		macsurf_dom_node_get_first_child(src_parent, &child);
+-	}
+-	if (html_el != NULL) macsurf_dom_node_unref(html_el);
+-	if (src_parent != html_el && src_parent != (dom_node *) frag)
+-		macsurf_dom_node_unref(src_parent);
++	qjs_frag_move(frag, (dom_node *) el, fctx);
+ 	macsurf_dom_node_unref((dom_node *) frag);
+ 
+ 	observed_added = JS_GetPropertyStr(ctx, this_val, "childNodes");
+@@ -8811,8 +8937,8 @@
+ 		JSValueConst this_val, int argc, JSValueConst *argv)
+ {
+ 	struct qjs_fnode_state *st = qjs_fnode_valid(this_val);
+-	dom_node *child, *next, *removed, *append_result;
+-	dom_node *src_parent, *html_el, *body_el, *head_el;
++	dom_node *child, *next, *removed;
++	const struct qjs_frag_ctx *fctx;	/* patch 702 */
+ 	dom_hubbub_parser_params params;
+ 	dom_hubbub_parser *parser = NULL;
+ 	dom_hubbub_error herr;
+@@ -8839,7 +8965,8 @@
+ 		JS_FreeCString(ctx, html_src);
+ 		return JS_UNDEFINED;
+ 	}
+-	qjs_frag_parse(parser, html_src, html_len);	/* patch 488 */
++	fctx = qjs_frag_context(st->node, html_src, html_len);
++	qjs_frag_parse(parser, fctx, html_src, html_len);	/* patch 488 */
+ 	dom_hubbub_parser_completed(parser);
+ 	dom_hubbub_parser_destroy(parser);
+ 	JS_FreeCString(ctx, html_src);
+@@ -8858,54 +8985,7 @@
+ 		child = next;
+ 	}
+ 
+-	/* Descend fragment -> <html> -> <body> (fixes846): the
+-	 * binding's fragment parser wraps the markup in an implied
+-	 * document; take <head>'s children first (fixes1007), then
+-	 * <body>'s, so source order survives. */
+-	src_parent = (dom_node *) frag;
+-	html_el = qjs_find_child_element_by_tag((dom_node *) frag, "html");
+-	if (html_el != NULL) {
+-		head_el = qjs_find_child_element_by_tag(html_el, "head");
+-		if (head_el != NULL) {
+-			child = NULL;
+-			macsurf_dom_node_get_first_child(head_el, &child);
+-			while (child != NULL) {
+-				append_result = NULL;
+-				macsurf_dom_node_append_child(st->node,
+-						child, &append_result);
+-				if (append_result != NULL)
+-					macsurf_dom_node_unref(append_result);
+-				macsurf_dom_node_unref(child);
+-				child = NULL;
+-				macsurf_dom_node_get_first_child(head_el,
+-						&child);
+-			}
+-			macsurf_dom_node_unref(head_el);
+-		}
+-		body_el = qjs_find_child_element_by_tag(html_el, "body");
+-		if (body_el != NULL) {
+-			src_parent = body_el;
+-		} else {
+-			src_parent = html_el;
+-		}
+-	}
+-
+-	child = NULL;
+-	qjs_frag_drop_sentinel(src_parent);	/* patch 488 */
+-	macsurf_dom_node_get_first_child(src_parent, &child);
+-	while (child != NULL) {
+-		append_result = NULL;
+-		macsurf_dom_node_append_child(st->node, child,
+-				&append_result);
+-		if (append_result != NULL)
+-			macsurf_dom_node_unref(append_result);
+-		macsurf_dom_node_unref(child);
+-		child = NULL;
+-		macsurf_dom_node_get_first_child(src_parent, &child);
+-	}
+-	if (html_el != NULL) macsurf_dom_node_unref(html_el);
+-	if (src_parent != html_el && src_parent != (dom_node *) frag)
+-		macsurf_dom_node_unref(src_parent);
++	qjs_frag_move(frag, st->node, fctx);
+ 	macsurf_dom_node_unref((dom_node *) frag);
+ 
+ 	qjs_mark_dom_dirty(st->bind->child->ctx, (void *)st->node,
+@@ -10307,49 +10387,65 @@
+ 		"P.replaceChild=function(nw,old){"
+ 			"if(!nw||!old)return old;"
+ 			"this.insertBefore(nw,old);this.removeChild(old);return old;};"
+-		"P.append=function(){var i;for(i=0;i<arguments.length;i++){"
+-			"var a=arguments[i];"
+-			"this.appendChild(typeof a==='string'?"
+-				"document.createTextNode(a):a);}};"
+-		"P.prepend=function(){var i,f=this.firstChild;"
+-			"for(i=0;i<arguments.length;i++){var a=arguments[i];"
+-			"this.insertBefore(typeof a==='string'?"
+-				"document.createTextNode(a):a,f);}};"
+-		"P.before=function(){var p=this.parentNode;if(!p)return;var i;"
+-			"for(i=0;i<arguments.length;i++){var a=arguments[i];"
+-			"p.insertBefore(typeof a==='string'?"
+-				"document.createTextNode(a):a,this);}};"
+-		"P.after=function(){var p=this.parentNode;if(!p)return;"
+-			"var r=this.nextSibling,i;"
+-			"for(i=0;i<arguments.length;i++){var a=arguments[i];"
+-			"var n=(typeof a==='string')?document.createTextNode(a):a;"
+-			"if(r)p.insertBefore(n,r);else p.appendChild(n);}};"
+-		"P.replaceWith=function(){"
+-			"this.before.apply(this,arguments);this.remove();};"
++		/* Patch 702: the arguments as nodes (anything that is not one is
++		 * text: append(5, null) gives "5null"), and the first of a node and
++		 * its next siblings that is not itself an argument: inserting before
++		 * the node's plain nextSibling lost the place when that moved too
++		 * (e.after(e.nextSibling, x)), and replaceWith(x, this) removed the
++		 * node it had just put in. */
++		"function vbN(a){var r=[],i,n;for(i=0;i<a.length;i++){n=a[i];"
++			"r.push(n&&typeof n==='object'&&n.nodeType?n:"
++			"document.createTextNode(String(n)));}return r;}"
++		"function vbF(n,a){while(n&&a.indexOf(n)>=0)n=n.nextSibling;"
++			"return n;}"
++		"function vbI(p,a,r){var i;for(i=0;i<a.length;i++){"
++			"if(r)p.insertBefore(a[i],r);else p.appendChild(a[i]);}}"
++		"P.append=function(){vbI(this,vbN(arguments),null);};"
++		"P.prepend=function(){var a=vbN(arguments);"
++			"vbI(this,a,vbF(this.firstChild,a));};"
++		"P.before=function(){var p=this.parentNode,a;if(!p)return;"
++			"a=vbN(arguments);vbI(p,a,vbF(this,a));};"
++		"P.after=function(){var p=this.parentNode,a;if(!p)return;"
++			"a=vbN(arguments);vbI(p,a,vbF(this.nextSibling,a));};"
++		"P.replaceWith=function(){var p=this.parentNode,a;if(!p)return;"
++			"a=vbN(arguments);vbI(p,a,vbF(this,a));"
++			"if(a.indexOf(this)<0)p.removeChild(this);};"
+ 		/* insertAdjacent* -- the four spec positions, on the real fragment
+ 		 * parser (so a written <script> is a real script element, same as
+ 		 * document.write). */
+ 		"P.insertAdjacentElement=function(pos,n){"
+ 			"if(!n)return null;pos=String(pos).toLowerCase();"
+-			"if(pos==='beforebegin')this.before(n);"
+-			"else if(pos==='afterbegin')this.prepend(n);"
++			"if(pos==='beforebegin'||pos==='afterend'){"
++				"if(!this.parentNode)return null;"
++				"if(pos==='afterend')P.after.call(this,n);"
++				"else P.before.call(this,n);}"
++			"else if(pos==='afterbegin')P.prepend.call(this,n);"
+ 			"else if(pos==='beforeend')this.appendChild(n);"
+-			"else if(pos==='afterend')this.after(n);"
++			"else throw new DOMException('Not a position: '+pos,"
++				"'SyntaxError');"
+ 			"return n;};"
++		/* Patch 702: the nodes go in together, in the string's order (one
++		 * by one, beforebegin and afterend came out reversed: example.com's
++		 * paragraphs), and are parsed for the element they go into: rows
++		 * for a tbody, shapes for an <svg>. */
+ 		"P.insertAdjacentHTML=function(pos,html){"
+-			"var h=document.createElement('div');"
++			"var q=String(pos).toLowerCase(),c=this,h,k=[],n;"
++			"if(q==='beforebegin'||q==='afterend'){c=this.parentNode;"
++				"if(!c||c.nodeType===9)throw new DOMException("
++				"'The element has no parent.','NoModificationAllowedError');}"
++			"else if(q!=='afterbegin'&&q!=='beforeend')"
++				"throw new DOMException('Not a position: '+pos,"
++				"'SyntaxError');"
++			"n=c.nodeType===1?String(c.localName||''):'';"
++			"if(c.namespaceURI&&c.namespaceURI!=='http://www.w3.org/1999/xhtml')"
++				"h=document.createElementNS(c.namespaceURI,n);"
++			"else h=document.createElement("
++				"/^(table|tbody|thead|tfoot|tr|colgroup)$/i.test(n)?n:'div');"
+ 			"try{h.innerHTML=String(html);}catch(e){return;}"
+-			"var kids=[],c=h.firstChild;"
+-			"while(c){kids.push(c);c=c.nextSibling;}"
+-			"var i;"
+-			"if(String(pos).toLowerCase()==='afterbegin'||"
+-			   "String(pos).toLowerCase()==='beforebegin'){"
+-				"for(i=kids.length-1;i>=0;i--)"
+-					"this.insertAdjacentElement(pos,kids[i]);"
+-			"}else{"
+-				"for(i=0;i<kids.length;i++)"
+-					"this.insertAdjacentElement(pos,kids[i]);"
+-			"}};"
++			"n=h.firstChild;while(n){k.push(n);n=n.nextSibling;}"
++			"if(!k.length)return;"
++			"(q==='beforebegin'?P.before:q==='afterend'?P.after:"
++				"q==='afterbegin'?P.prepend:P.append).apply(this,k);};"
+ 		"P.insertAdjacentText=function(pos,t){"
+ 			"this.insertAdjacentElement(pos,document.createTextNode(String(t)));};"
+ 		/* attributes / getAttributeNames: reconstructed from the reflected
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4540,10 +4540,15 @@
+ "\t}\n"
+ "\n"
+ "\t/* Range.createContextualFragment: parse into a fragment through a\n"
+-"\t * detached <div> of this document (its innerHTML runs no scripts),\n"
+-"\t * so the nodes are this document's without an adoption step */\n"
++"\t * detached element of this document (its innerHTML runs no scripts),\n"
++"\t * so the nodes are this document's without an adoption step. Patch 702:\n"
++"\t * parsed for the element the range starts in (rows for a <tbody>). */\n"
+ "\tfunction fragmentOf(html) {\n"
+-"\t\tvar f = d.createDocumentFragment(), holder = d.createElement('div');\n"
++"\t\tvar f = d.createDocumentFragment(), c = this && this.startContainer, holder;\n"
++"\t\tif (c && c.nodeType !== 1) c = c.parentNode;\n"
++"\t\tif (c && c.nodeType === 1 && c.namespaceURI && c.namespaceURI !== 'http://www.w3.org/1999/xhtml')\n"
++"\t\t\tholder = d.createElementNS(c.namespaceURI, c.localName);\n"
++"\t\telse holder = d.createElement(c && /^(table|tbody|thead|tfoot|tr|colgroup)$/i.test(c.localName) ? c.localName : 'div');\n"
+ "\t\tholder.innerHTML = String(html);\n"
+ "\t\twhile (holder.firstChild) f.appendChild(holder.firstChild);\n"
+ "\t\treturn f;\n"
+@@ -7180,27 +7185,20 @@
+ "\t\tfor (var i = 0; i < r.length; i++) if (r[i].id === String(id)) return r[i];\n"
+ "\t\treturn null;\n"
+ "\t});\n"
++"\t/* patch 702: an argument that is not a node is text (append(1)) */\n"
++"\tfunction node(n) { return n && typeof n === 'object' && n.nodeType ? n : d.createTextNode(String(n)); }\n"
+ "\tdef('append', function () {\n"
+-"\t\tfor (var i = 0; i < arguments.length; i++) {\n"
+-"\t\t\tvar n = arguments[i];\n"
+-"\t\t\tthis.appendChild(typeof n === 'string' ? d.createTextNode(n) : n);\n"
+-"\t\t}\n"
++"\t\tfor (var i = 0; i < arguments.length; i++) this.appendChild(node(arguments[i]));\n"
+ "\t});\n"
+ "\t/* patch 242: replaceChildren on fragments (and so shadow roots):\n"
+ "\t * github.com's <relative-time> renders into its root with it */\n"
+ "\tdef('replaceChildren', function () {\n"
+ "\t\twhile (this.firstChild) this.removeChild(this.firstChild);\n"
+-"\t\tfor (var i = 0; i < arguments.length; i++) {\n"
+-"\t\t\tvar n = arguments[i];\n"
+-"\t\t\tthis.appendChild(typeof n === 'string' ? d.createTextNode(n) : n);\n"
+-"\t\t}\n"
++"\t\tfor (var i = 0; i < arguments.length; i++) this.appendChild(node(arguments[i]));\n"
+ "\t});\n"
+ "\tdef('prepend', function () {\n"
+ "\t\tvar first = this.firstChild;\n"
+-"\t\tfor (var i = 0; i < arguments.length; i++) {\n"
+-"\t\t\tvar n = arguments[i];\n"
+-"\t\t\tthis.insertBefore(typeof n === 'string' ? d.createTextNode(n) : n, first);\n"
+-"\t\t}\n"
++"\t\tfor (var i = 0; i < arguments.length; i++) this.insertBefore(node(arguments[i]), first);\n"
+ "\t});\n"
+ "\tfunction acc(n, get) {\n"
+ "\t\tif (n in F) return;\n"
+@@ -7415,23 +7413,29 @@
+ "\tfunction nodes(args) {\n"
+ "\t\tvar out = [];\n"
+ "\t\tfor (var i = 0; i < args.length; i++)\n"
+-"\t\t\tout.push(typeof args[i] === 'string' ? d.createTextNode(args[i]) : args[i]);\n"
++"\t\t\tout.push(args[i] && typeof args[i] === 'object' && args[i].nodeType ? args[i] :\n"
++"\t\t\t\td.createTextNode(String(args[i])));\t/* patch 702 */\n"
+ "\t\treturn out;\n"
+ "\t}\n"
++"\t/* patch 702: n, or its first next sibling that is not being moved */\n"
++"\tfunction stay(n, moved) {\n"
++"\t\twhile (n && moved.indexOf(n) >= 0) n = n.nextSibling;\n"
++"\t\treturn n;\n"
++"\t}\n"
+ "\tvar M = {\n"
+ "\t\tremove: function () { if (this.parentNode) this.parentNode.removeChild(this); },\n"
+ "\t\tbefore: function () {\n"
+-"\t\t\tvar p = this.parentNode, n = nodes(arguments);\n"
+-"\t\t\tif (p) for (var i = 0; i < n.length; i++) p.insertBefore(n[i], this);\n"
++"\t\t\tvar p = this.parentNode, n = nodes(arguments), ref = stay(this, n);\n"
++"\t\t\tif (p) for (var i = 0; i < n.length; i++) p.insertBefore(n[i], ref);\n"
+ "\t\t},\n"
+ "\t\tafter: function () {\n"
+-"\t\t\tvar p = this.parentNode, n = nodes(arguments), ref = this.nextSibling;\n"
++"\t\t\tvar p = this.parentNode, n = nodes(arguments), ref = stay(this.nextSibling, n);\n"
+ "\t\t\tif (p) for (var i = 0; i < n.length; i++) p.insertBefore(n[i], ref);\n"
+ "\t\t},\n"
+ "\t\treplaceWith: function () {\n"
+-"\t\t\tvar p = this.parentNode, n = nodes(arguments), ref = this.nextSibling;\n"
++"\t\t\tvar p = this.parentNode, n = nodes(arguments), ref = stay(this.nextSibling, n);\n"
+ "\t\t\tif (!p) return;\n"
+-"\t\t\tp.removeChild(this);\n"
++"\t\t\tif (n.indexOf(this) < 0) p.removeChild(this);\n"
+ "\t\t\tfor (var i = 0; i < n.length; i++) p.insertBefore(n[i], ref);\n"
+ "\t\t},\n"
+ "\t\tappend: function () {\n"
+@@ -7439,7 +7443,7 @@
+ "\t\t\tfor (var i = 0; i < n.length; i++) this.appendChild(n[i]);\n"
+ "\t\t},\n"
+ "\t\tprepend: function () {\n"
+-"\t\t\tvar n = nodes(arguments), first = this.firstChild;\n"
++"\t\t\tvar n = nodes(arguments), first = stay(this.firstChild, n);\n"
+ "\t\t\tfor (var i = 0; i < n.length; i++) this.insertBefore(n[i], first);\n"
+ "\t\t},\n"
+ "\t\treplaceChildren: function () {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4539,10 +4539,15 @@
+ 	}
+ 
+ 	/* Range.createContextualFragment: parse into a fragment through a
+-	 * detached <div> of this document (its innerHTML runs no scripts),
+-	 * so the nodes are this document's without an adoption step */
++	 * detached element of this document (its innerHTML runs no scripts),
++	 * so the nodes are this document's without an adoption step. Patch 702:
++	 * parsed for the element the range starts in (rows for a <tbody>). */
+ 	function fragmentOf(html) {
+-		var f = d.createDocumentFragment(), holder = d.createElement('div');
++		var f = d.createDocumentFragment(), c = this && this.startContainer, holder;
++		if (c && c.nodeType !== 1) c = c.parentNode;
++		if (c && c.nodeType === 1 && c.namespaceURI && c.namespaceURI !== 'http://www.w3.org/1999/xhtml')
++			holder = d.createElementNS(c.namespaceURI, c.localName);
++		else holder = d.createElement(c && /^(table|tbody|thead|tfoot|tr|colgroup)$/i.test(c.localName) ? c.localName : 'div');
+ 		holder.innerHTML = String(html);
+ 		while (holder.firstChild) f.appendChild(holder.firstChild);
+ 		return f;
+@@ -7179,27 +7184,20 @@
+ 		for (var i = 0; i < r.length; i++) if (r[i].id === String(id)) return r[i];
+ 		return null;
+ 	});
++	/* patch 702: an argument that is not a node is text (append(1)) */
++	function node(n) { return n && typeof n === 'object' && n.nodeType ? n : d.createTextNode(String(n)); }
+ 	def('append', function () {
+-		for (var i = 0; i < arguments.length; i++) {
+-			var n = arguments[i];
+-			this.appendChild(typeof n === 'string' ? d.createTextNode(n) : n);
+-		}
++		for (var i = 0; i < arguments.length; i++) this.appendChild(node(arguments[i]));
+ 	});
+ 	/* patch 242: replaceChildren on fragments (and so shadow roots):
+ 	 * github.com's <relative-time> renders into its root with it */
+ 	def('replaceChildren', function () {
+ 		while (this.firstChild) this.removeChild(this.firstChild);
+-		for (var i = 0; i < arguments.length; i++) {
+-			var n = arguments[i];
+-			this.appendChild(typeof n === 'string' ? d.createTextNode(n) : n);
+-		}
++		for (var i = 0; i < arguments.length; i++) this.appendChild(node(arguments[i]));
+ 	});
+ 	def('prepend', function () {
+ 		var first = this.firstChild;
+-		for (var i = 0; i < arguments.length; i++) {
+-			var n = arguments[i];
+-			this.insertBefore(typeof n === 'string' ? d.createTextNode(n) : n, first);
+-		}
++		for (var i = 0; i < arguments.length; i++) this.insertBefore(node(arguments[i]), first);
+ 	});
+ 	function acc(n, get) {
+ 		if (n in F) return;
+@@ -7414,23 +7412,29 @@
+ 	function nodes(args) {
+ 		var out = [];
+ 		for (var i = 0; i < args.length; i++)
+-			out.push(typeof args[i] === 'string' ? d.createTextNode(args[i]) : args[i]);
++			out.push(args[i] && typeof args[i] === 'object' && args[i].nodeType ? args[i] :
++				d.createTextNode(String(args[i])));	/* patch 702 */
+ 		return out;
+ 	}
++	/* patch 702: n, or its first next sibling that is not being moved */
++	function stay(n, moved) {
++		while (n && moved.indexOf(n) >= 0) n = n.nextSibling;
++		return n;
++	}
+ 	var M = {
+ 		remove: function () { if (this.parentNode) this.parentNode.removeChild(this); },
+ 		before: function () {
+-			var p = this.parentNode, n = nodes(arguments);
+-			if (p) for (var i = 0; i < n.length; i++) p.insertBefore(n[i], this);
++			var p = this.parentNode, n = nodes(arguments), ref = stay(this, n);
++			if (p) for (var i = 0; i < n.length; i++) p.insertBefore(n[i], ref);
+ 		},
+ 		after: function () {
+-			var p = this.parentNode, n = nodes(arguments), ref = this.nextSibling;
++			var p = this.parentNode, n = nodes(arguments), ref = stay(this.nextSibling, n);
+ 			if (p) for (var i = 0; i < n.length; i++) p.insertBefore(n[i], ref);
+ 		},
+ 		replaceWith: function () {
+-			var p = this.parentNode, n = nodes(arguments), ref = this.nextSibling;
++			var p = this.parentNode, n = nodes(arguments), ref = stay(this.nextSibling, n);
+ 			if (!p) return;
+-			p.removeChild(this);
++			if (n.indexOf(this) < 0) p.removeChild(this);
+ 			for (var i = 0; i < n.length; i++) p.insertBefore(n[i], ref);
+ 		},
+ 		append: function () {
+@@ -7438,7 +7442,7 @@
+ 			for (var i = 0; i < n.length; i++) this.appendChild(n[i]);
+ 		},
+ 		prepend: function () {
+-			var n = nodes(arguments), first = this.firstChild;
++			var n = nodes(arguments), first = stay(this.firstChild, n);
+ 			for (var i = 0; i < n.length; i++) this.insertBefore(n[i], first);
+ 		},
+ 		replaceChildren: function () {

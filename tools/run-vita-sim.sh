@@ -810,6 +810,8 @@ JS-699-sib-mixed file:///app0:/testpages/JS-699-sib-mixed.html
 CSS-701-shadow-scroll file:///app0:/testpages/CSS-701-shadow-scroll.html
 CSS-701-text-alpha file:///app0:/testpages/CSS-701-text-alpha.html
 CSS-701-shadow-corners file:///app0:/testpages/CSS-701-shadow-corners.html
+DOM-702-adjacent file:///app0:/testpages/DOM-702-adjacent.html
+DOM-702-context file:///app0:/testpages/DOM-702-context.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3190,6 +3192,19 @@ sc701bad=$(echo "$sc701px" | awk '{ split("0 255 0 255 127 255 127 255 0 0 255 2
 echo "  CSS-701-shadow-corners: ${sc701r:-no result} (SC701: 4/4 passed); reds ${sc701px:-none}; off by more than 2: ${sc701bad:-?} (0)"
 [ "$sc701r" = "SC701: 4/4 passed" ] || fail "shadow-corners layout"
 [ "$sc701bad" = 0 ] || fail "box-shadow around rounded corners"
+# Unit 702: nodes land where after() / before() / append() / prepend() /
+# replaceWith() / insertAdjacent*() put them, several at once and in order
+# (example.com's paragraphs were reversed: base 9/30); markup is parsed for
+# the element it goes into (rows, cells, options, SVG shapes, templates:
+# base 10/26). Row texts are in the pages; Chromium passes all of them.
+for dp702 in "DOM-702-adjacent DA702 30" "DOM-702-context FC702 26"; do
+	set -- $dp702
+	dp702seg=$(pgseg "$1")
+	dp702r=$(printf '%s\n' "$dp702seg" | sed -n "s/.*\[js\] \($2: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $1: ${dp702r:-no result} ($2: $3/$3 passed)"
+	[ -n "$dp702seg" ] && printf '%s\n' "$dp702seg" | grep -o "\[js\] $2 [0-9]* FAIL.*" | sed 's/^/  /'
+	[ "$dp702r" = "$2: $3/$3 passed" ] || fail "$1: nodes or markup a script inserts"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

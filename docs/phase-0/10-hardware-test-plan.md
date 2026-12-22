@@ -34993,3 +34993,39 @@ touch device 32 px buttons. Chromium with a touch profile puts it at 568,276 384
 10px and line-height 22px, Chromium 8 and 20.
 
 **Gate.** `gate701.log` exit 0, with nothing else running. The run before it (`gate701-timing.log`) failed one timing row, `JS-list-nested-stall` 7 (147 ms, and 130 ms when measured again, against a bound of 100) while three agents were building and testing. Five paired runs of the 699 and 701 binaries spent the same layout time (median 736 and 718 ms).
+
+## 2026-12-22 -- unit 702: nodes land in order, markup parses in its context (example.com)
+
+**Problem.** example.com builds its text by script. Its paragraphs came out in reverse
+order, 89.7 on the scorecard. The probe page written for it showed more: rows and cells
+given to a `<tbody>` or `<tr>`, `<option>`s given to a `<select>` and shapes given to an
+`<svg>` through `innerHTML` or `insertAdjacentHTML` disappeared.
+
+**Cause** (`macsurf_qjs.c`, `vita_polyfill.js`).
+- `after(a, b)` inserted each node next to the element itself, so later ones came first;
+  a node that was its own neighbour, strings and fragments had similar faults in
+  `before`, `prepend`, `replaceWith` and `insertAdjacentElement`.
+- Every fragment was parsed as body content. The HTML parser drops `<tr>` there, and
+  `<path>` becomes an unknown HTML element that nothing draws.
+
+**Fix.** The helpers collect their arguments in one fragment and insert it before a next
+sibling chosen first (the DOM standard's "viable next sibling"). `qjs_frag_parse()` picks a
+wrapper for the context element, or from the first tag for a `<template>`, parses, and
+moves the wrapped content out; the two copies of the moving code became one.
+
+**Tests.** Chromium passes both pages. `DOM-702-adjacent`: before 9/30, after 30/30.
+`DOM-702-context`: before 10/26, after 26/26. 65 existing pages that insert nodes or
+markup print the same verdicts on both builds.
+
+**Disarms.** Context ignored: rows 10, 11, 12, 15 and 16 of 26 context rows. Template
+content as body: 14-16. SVG as HTML: 10, 11 and adjacent 15. Order reversed: 14 rows.
+Neighbour that moves, native: 16; polyfill: 28. Table part taken as its own holder: 10-12.
+Range context ignored: 18. Restored source identical, both pages complete.
+
+**Numbers.** example.com 89.7 -> 95.1 on the same Chromium reference.
+
+**Still open** (example.com). The Arabic paragraph is drawn left to right and unshaped
+(unit 706), the Chinese one does not wrap (unit 705), the icon's strokes are 1 px and its
+`<use>` copy is missing (unit 707).
+
+**Gate.** gate702.log exit 0, DOM-702-adjacent 30/30, DOM-702-context 26/26
