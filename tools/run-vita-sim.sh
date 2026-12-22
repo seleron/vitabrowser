@@ -831,6 +831,8 @@ CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
 JS-713-title file:///app0:/testpages/JS-713-title.html
 JS-714-srcset file:///app0:/testpages/JS-714-srcset.html
+JS-708-remeasure file:///app0:/testpages/JS-708-remeasure.html
+JS-708-thrash file:///app0:/testpages/JS-708-thrash.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3317,6 +3319,19 @@ ss714r=$(printf '%s\n' "$ss714seg" | sed -n 's/.*\[js\] \(SS714: [0-9]*\/[0-9]* 
 echo "  JS-714-srcset: ${ss714r:-no result} (SS714: 13/13 passed)"
 [ -n "$ss714seg" ] && printf '%s\n' "$ss714seg" | grep -o '\[js\] SS714 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ss714r" = "SS714: 13/13 passed" ] || fail "state of a srcset image"
+# Unit 708: a script that changes the page and measures it again and again in
+# one run gets the answers of the page as it is then, not of its first
+# measurement; and one that never stops doing so is held to a time limit.
+rm708seg=$(pgseg JS-708-remeasure)
+rm708r=$(printf '%s\n' "$rm708seg" | sed -n 's/.*\[js\] \(RM708: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-708-remeasure: ${rm708r:-no result} (RM708: 185/185 passed)"
+[ -n "$rm708seg" ] && printf '%s\n' "$rm708seg" | grep -o '\[js\] RM708 [0-9]* FAIL.*' | head -20 | sed 's/^/  /'
+[ "$rm708r" = "RM708: 185/185 passed" ] || fail "sizes read after a later DOM change in the same run of script"
+th708seg=$(pgseg JS-708-thrash)
+th708r=$(printf '%s\n' "$th708seg" | sed -n 's/.*\[js\] \(TH708: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-708-thrash: ${th708r:-no result} (TH708: 7/7 passed)"
+[ -n "$th708seg" ] && printf '%s\n' "$th708seg" | grep -o '\[js\] TH708 \([0-9]* FAIL\|time\).*' | head -20 | sed 's/^/  /'
+[ "$th708r" = "TH708: 7/7 passed" ] || fail "the time limit on layouts forced by measuring"
 
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,

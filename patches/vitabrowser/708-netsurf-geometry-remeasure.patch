@@ -1,0 +1,410 @@
+# netsurf: sizes read after a later change in the same run of script (patch 708)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 722)
+#
+# Only the first geometry read of a run of script laid the page out; a later
+# read answered from the boxes as they were, so an inserted element measured
+# undefined and a changed one its old size. qjs_geometry_again() lays the
+# page out again when the DOM has changed since, within a measured time
+# limit per run and per document. A textarea's scrollHeight is the height of
+# its text, not of its box.
+#
+# - html.c / private.h: the per-document geometry budget (html_geom_budget).
+# - macos9_reconvert.c: macos9_reconvert_flush_extra(), kept out of the
+#   first-layout budget.
+# - macsurf_qjs.c: qjs_geometry_again() and its callers.
+# - desktop/textarea.c/h: textarea_get_content_height().
+
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -20596,6 +20596,12 @@
+ 	html_content *html = (html_content *) c;
+ 	struct form *f, *g;
+ 
++	/* unit 708: what laying it out again within a run of script cost */
++	if (html->vb_geom.flushes != 0 || html->vb_geom.refused != 0)
++		macsurf_debug_log_writef("LIFE geometry: %ld extra flushes, "
++			"%ld us, %ld refused", html->vb_geom.flushes,
++			html->vb_geom.total_us, html->vb_geom.refused);
++
+ 	vb_webfont_html_gone(html);	/* unit 648: its faces withdrawn */
+ 
+ 	/* patch 483: off the live list; free the inline-extras tables no
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -89,12 +89,29 @@
+ 	struct box *content;
+ };
+ 
++/** VitaBrowser unit 708: what script's geometry reads have spent on laying
++ * this document out again within one run of script (qjs_geometry_again in
++ * macsurf_qjs.c). All zero at first (html_create callocs the content). */
++struct html_geom_budget {
++	unsigned int burst;	/**< the run of script burst_us and shut are of */
++	unsigned char shut;	/**< the kinds of read that get no more in it */
++	long burst_us;		/**< spent in it */
++	long last_us;		/**< cost of the last flush */
++	long page_us;		/**< spent by the document, less what refilled */
++	double page_t;		/**< when page_us was last brought up to date */
++	long flushes;		/**< census: flushes, */
++	long total_us;		/**< their time, */
++	long refused;		/**< and how often the budget said no */
++};
++
+ /**
+  * Data specific to CONTENT_HTML.
+  */
+ typedef struct html_content {
+ 	struct content base;
+ 
++	struct html_geom_budget vb_geom;	/**< unit 708 */
++
+ 	/** VitaBrowser patch 483: the inline-extras generation this document
+ 	 * was created in (css_inline_extras_generation), and the live-document
+ 	 * list html_destroy scans to free retired tables no one can read */
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1314,6 +1314,11 @@
+ 	g_fc_total++;
+ }
+ static long g_sync_us           = 0;	/* cumulative cost of the flushes   */
++/* Unit 708: the part of g_sync_us spent on a burst's further flushes. They
++ * have a budget of their own (qjs_geometry_again), so they do not count
++ * against MACOS9_SYNC_BUDGET_US: that one is what a burst's first flush
++ * lives on, and a long-lived page must not lose it to them. */
++static long g_sync_extra_us     = 0;
+ 
+ /* fixes1075 - WHY a flush was refused, because the first hardware log of
+  * fixes1073 reported declined=660 flush=0 on hackaday and the instrument could
+@@ -1454,6 +1459,7 @@
+ 	g_sync_flushes  = 0;
+ 	g_sync_declined = 0;
+ 	g_sync_us       = 0;
++	g_sync_extra_us = 0;	/* unit 708 */
+ 	g_sync_r_notdone = 0; g_sync_r_active = 0; g_sync_r_paint = 0;
+ 	g_sync_r_inprog = 0;  g_sync_r_budget = 0; g_sync_r_busy = 0;
+ 	g_consecutive_cosmetic = 0;
+@@ -1883,6 +1889,18 @@
+ 	return r;
+ }
+ 
++/* unit 708: a further flush in a burst that has had its first one */
++int macos9_reconvert_flush_extra(void *cv);
++int
++macos9_reconvert_flush_extra(void *cv)
++{
++	long before = g_sync_us;
++	int r = macos9_reconvert_flush_now(cv);
++
++	g_sync_extra_us += g_sync_us - before;
++	return r;
++}
++
+ static int
+ macos9_reconvert_flush_now_inner(void *cv)
+ {
+@@ -1964,7 +1982,7 @@
+ 		macos9_reconvert_sync_retry();
+ 		return 0;
+ 	}
+-	if (g_sync_us >= MACOS9_SYNC_BUDGET_US) {
++	if (g_sync_us - g_sync_extra_us >= MACOS9_SYNC_BUDGET_US) {
+ 		g_sync_r_budget++; g_sync_declined++; return 0;
+ 	}
+ 	/* VitaBrowser: DOMContentLoaded runs inside html_box_convert_done,
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -62,6 +62,7 @@
+  * must be included first (frontends/vita/js_platform.c does the same). */
+ #include "netsurf/browser_window.h"
+ #include "desktop/browser_private.h"
++#include "desktop/textarea.h"	/* unit 708: a textarea's scrollHeight */
+ /* fixes1013 - corestring_dom_scroll / _resize for the scroll/resize fan-out. */
+ #include "utils/corestrings.h"
+ #include "utils/libdom.h"
+@@ -3076,9 +3077,19 @@
+  * runtime must not silence flushes for another. A DECLINED flush leaves
+  * the flag 0 so the next read retries -- today's retry semantics are
+  * preserved. qjs_geometry_settled() still independently gates every
+- * read on tree stability/liveness. */
++ * read on tree stability/liveness.
++ *
++ * Unit 708: "settled" no longer means "no more flushes this burst". What
++ * was written after the settle was never laid out for the burst's reads:
++ * an element inserted after the first read answered undefined, a resized
++ * one its old size. Most changes are now answered by a local rebuild that
++ * costs a small part of the 1.2 s above, so a settled burst may flush
++ * again as long as the measured time allows it (qjs_geometry_again). Past
++ * that budget all of the above still holds. */
+ static int g_geom_settled = 0;
+ static void *g_geom_settled_c = NULL;
++/* unit 708: which burst is running (qjs_geom_settle_begin counts them) */
++static unsigned int g_geom_burst = 1;
+ 
+ /* Patch 673: a getBoundingClientRect that answered from no box while the
+  * document was still LOADING necessarily answered a fabricated zero
+@@ -3135,6 +3146,7 @@
+ {
+ 	g_geom_settled = 0;
+ 	g_geom_settled_c = NULL;
++	g_geom_burst++;		/* unit 708 */
+ }
+ 
+ 
+@@ -11283,6 +11295,118 @@
+ 			strstr(path, "/two_step_verification/") != NULL;
+ }
+ 
++/* Unit 708: what the flushes after a burst's first may cost, in measured
++ * microseconds (so a slow device or a dear page does fewer of them).
++ *   STALE   per burst, for a read whose element has a box: without the
++ *           flush it answers the size from before the last writes
++ *   NOBOX   per burst, for a read whose element has none: without the
++ *           flush it answers undefined, and the page computes NaN
++ *   PAGE    per document, refilled by a tenth of the time that passes: a
++ *           page that thrashes in every burst cannot spend more than that
++ *           tenth, and one that lives for hours still gets its answers */
++#define QJS_GEOM_STALE_US 125000L
++#define QJS_GEOM_NOBOX_US 500000L
++#define QJS_GEOM_PAGE_US  2500000L
++#define QJS_GEOM_REFILL   10
++
++#define QJS_GEOM_SHUT_STALE 1
++#define QJS_GEOM_SHUT_NOBOX 2
++
++/* Unit 708: is n certainly in no document? Then it has no box whatever is
++ * laid out. A tree under a fragment is not certain: that may be a shadow
++ * root, which is drawn. */
++static int qjs_geom_detached(dom_node *n)
++{
++	dom_node *cur = n;
++	dom_node_type t = 0;
++	int r = 1;
++
++	if (n == NULL)
++		return 0;
++	macsurf_dom_node_ref(cur);
++	for (;;) {
++		dom_node *parent = NULL;
++
++		if (macsurf_dom_node_get_parent_node(cur, &parent) !=
++				DOM_NO_ERR)
++			parent = NULL;
++		if (parent == NULL)
++			break;
++		macsurf_dom_node_unref(cur);
++		cur = parent;
++	}
++	if (macsurf_dom_node_get_node_type(cur, &t) != DOM_NO_ERR ||
++	    t == DOM_DOCUMENT_NODE || t == DOM_DOCUMENT_FRAGMENT_NODE)
++		r = 0;
++	macsurf_dom_node_unref(cur);
++	return r;
++}
++
++/* Unit 708: this burst has had its flush and the DOM changed again since.
++ * Lay it out once more if there is time left for it. n is the element the
++ * read is about, or NULL when the read answers without its box too
++ * (getComputedStyle: from the cascade). */
++static void qjs_geometry_again(struct content *content, dom_node *n)
++{
++	extern int macos9_reconvert_flush_extra(void *cv);
++	extern double macos9_micros(void);
++	struct html_geom_budget *g = &((html_content *) content)->vb_geom;
++	unsigned char shut = QJS_GEOM_SHUT_STALE;
++	long limit = QJS_GEOM_STALE_US;
++	double t0;
++	long us;
++
++	if (g->burst != g_geom_burst) {
++		/* One dear flush must not end them for the document's life:
++		 * a burst that was refused leaves half of its cost believed. */
++		if (g->shut != 0)
++			g->last_us /= 2;
++		g->burst = g_geom_burst;
++		g->shut = 0;
++		g->burst_us = 0;
++	}
++	if (g->shut == (QJS_GEOM_SHUT_STALE | QJS_GEOM_SHUT_NOBOX))
++		return;
++	if (n != NULL && box_for_node(n) == NULL) {
++		shut = QJS_GEOM_SHUT_NOBOX;
++		limit = QJS_GEOM_NOBOX_US;
++	}
++	if (g->shut & shut)
++		return;
++	if (shut == QJS_GEOM_SHUT_NOBOX && qjs_geom_detached(n))
++		return;		/* no layout gives it a box */
++
++	t0 = macos9_micros();
++	if (g->page_us > 0) {
++		double back = (t0 - g->page_t) / QJS_GEOM_REFILL;
++		g->page_us = back >= (double) g->page_us ? 0 :
++				g->page_us - (long) back;
++	}
++	g->page_t = t0;
++
++	/* The next flush is taken to cost what the last one did. */
++	if (g->burst_us + g->last_us > limit ||
++	    g->page_us + g->last_us > QJS_GEOM_PAGE_US) {
++		g->shut |= shut;
++		g->refused++;
++		return;
++	}
++	if (!macos9_reconvert_flush_extra((void *) content)) {
++		/* Declined (locked, painting, a fetch in the air...): that
++		 * does not change while this burst runs. */
++		g->shut = QJS_GEOM_SHUT_STALE | QJS_GEOM_SHUT_NOBOX;
++		us = (long)(macos9_micros() - t0);
++	} else {
++		us = (long)(macos9_micros() - t0);
++		g->last_us = us;
++		g->flushes++;
++	}
++	g->burst_us += us;
++	g->page_us += us;
++	g->total_us += us;
++	g_geom_us += us;
++}
++
+ /* fixes1073 (#265) - force layout before answering, the measure/mutate contract.
+  *
+  * Called at the top of every geometry entry point. If script has mutated the
+@@ -11292,8 +11416,11 @@
+  * would be unsafe -- see macos9_reconvert_flush_now for the guard stack.
+  *
+  * This is the whole difference between a browser that a widget can lay itself
+- * out against and one that hands back nothing and gets laid out wrong. */
+-static void qjs_geometry_flush(JSContext *ctx)
++ * out against and one that hands back nothing and gets laid out wrong.
++ *
++ * n is the element the read is about, NULL for getComputedStyle (see
++ * qjs_geometry_again above). */
++static void qjs_geometry_flush(JSContext *ctx, dom_node *n)
+ {
+ 	extern int macos9_reconvert_flush_now(void *cv);
+ 	extern int macos9_reconvert_pending_for(void *cv);
+@@ -11313,9 +11440,13 @@
+ 	 * counters): one flush per JS burst is all a script needs, so once
+ 	 * settled, answer from the current box tree without paying for
+ 	 * another reconvert. Content-keyed so an iframe runtime's settle
+-	 * cannot silence the parent's flushes. */
+-	if (g_geom_settled && g_geom_settled_c == (void *) content)
++	 * cannot silence the parent's flushes.
++	 * Unit 708: unless the DOM has changed again since. */
++	if (g_geom_settled && g_geom_settled_c == (void *) content) {
++		if (macos9_reconvert_pending_for(content))
++			qjs_geometry_again(content, n);
+ 		return;
++	}
+ 
+ 	/* Nothing pending: the box tree already answers for the current DOM.
+ 	 * Settle without even paying for the flush call. */
+@@ -11621,7 +11752,7 @@
+ 	n = qjs_get_node(this_val);
+ 	if (n == NULL)
+ 		return JS_NULL;
+-	qjs_geometry_flush(ctx);
++	qjs_geometry_flush(ctx, n);
+ 	if (qjs_geometry_settled(ctx)) {
+ 		struct content *c = qjs_get_content_for_ctx(ctx);
+ 		b = qjs_box_for(ctx, this_val);
+@@ -11645,7 +11776,7 @@
+ 	int ix0, iy0, ix1, iy1;
+ 	(void)this_val; (void)argc; (void)argv; (void)magic;
+ 
+-	qjs_geometry_flush(ctx);	/* fixes1073 (#265) */
++	qjs_geometry_flush(ctx, qjs_get_node(this_val));	/* fixes1073 (#265) */
+ 	b = qjs_box_for(ctx, this_val);
+ 	if (b == NULL) {
+ 		/* Patch 673: a declined read during LOADING (see the latch
+@@ -11793,7 +11924,7 @@
+ 	 * width/height and the damage outlived the measurement. Once settled, a
+ 	 * missing box really does mean "not rendered" and 0 is the true answer
+ 	 * (jQuery :hidden relies on it). */
+-	qjs_geometry_flush(ctx);	/* fixes1073 (#265) */
++	qjs_geometry_flush(ctx, qjs_get_node(this_val));	/* fixes1073 (#265) */
+ 	if (!qjs_geometry_settled(ctx)) {
+ 		g_geom_undef++;			/* fixes1087 */
+ 		qjs_geom_audit(qjs_metric_name(magic), this_val,
+@@ -11814,7 +11945,11 @@
+ 		 * it measured its just-inserted slides, got 0, and wrote it
+ 		 * back as inline sizes. */
+ 		extern int macos9_reconvert_pending_for(void *cv);
+-		if (macos9_reconvert_pending_for(content)) {
++		/* unit 708: 0 for an element in no document, whatever is
++		 * pending: no layout gives it a box */
++		if (macos9_reconvert_pending_for(content) &&
++		    !(content->status == CONTENT_STATUS_DONE &&
++		      qjs_geom_detached(qjs_get_node(this_val)))) {
+ 			g_geom_undef++;		/* fixes1087 */
+ 			qjs_geom_audit(qjs_metric_name(magic), this_val,
+ 					"undefined (mutation pending)");
+@@ -11918,6 +12053,17 @@
+ 	case QJS_M_SCRH:
+ 		v = qjs_sane(b->overflow_y1) > 0 ? qjs_sane(b->overflow_y1)
+ 			: (qjs_sane(b->height) + py);
++		/* unit 708: a textarea's text is its widget's, not boxes: the
++		 * box alone answered its own height, so a script that sets
++		 * height 0 and then scrollHeight closed the field */
++		if (b->gadget != NULL && b->gadget->type == GADGET_TEXTAREA &&
++		    b->gadget->data.text.ta != NULL) {
++			int th = textarea_get_content_height(
++					b->gadget->data.text.ta);
++			v = qjs_sane(b->height) + py;
++			if (th > v)
++				v = th;
++		}
+ 		break;
+ 	default: v = 0; break;
+ 	}
+@@ -12140,7 +12286,7 @@
+ 	css_computed_style *s0 = NULL;
+ 	(void)this_val;
+ 
+-	qjs_geometry_flush(ctx);	/* fixes1073 (#265) */
++	qjs_geometry_flush(ctx, NULL);	/* fixes1073 (#265) */
+ 	out = JS_NewObject(ctx);
+ 	if (argc >= 1 && JS_IsObject(argv[0])) {
+ 		b = qjs_box_for(ctx, argv[0]);
+diff --git a/desktop/textarea.c b/desktop/textarea.c
+--- a/desktop/textarea.c
++++ b/desktop/textarea.c
+@@ -3445,6 +3445,13 @@
+ 
+ 
+ /* exported interface, documented in textarea.h */
++int textarea_get_content_height(const struct textarea *ta)
++{
++	return ta->v_extent;
++}
++
++
++/* exported interface, documented in textarea.h */
+ void textarea_set_dimensions(struct textarea *ta, int width, int height)
+ {
+ 	struct rect r = {0, 0, 0, 0};
+diff --git a/desktop/textarea.h b/desktop/textarea.h
+--- a/desktop/textarea.h
++++ b/desktop/textarea.h
+@@ -327,6 +327,16 @@
+ 
+ 
+ /**
++ * VitaBrowser unit 708: the height of a textarea's text and padding, whatever
++ * height the widget has (the scrollHeight of a <textarea>).
++ *
++ * \param ta		textarea widget
++ * \return height in pixels
++ */
++int textarea_get_content_height(const struct textarea *ta);
++
++
++/**
+  * Set the dimensions of a textarea.
+  *
+  * This causes a reflow of the text and does not emit a redraw

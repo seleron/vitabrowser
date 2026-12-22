@@ -35444,3 +35444,65 @@ check looked for two of the test page's seven titles, and those two were the one
 **Tests.** The check of `JS-713-title` now wants all seven titles, in order: before 2, now 7.
 
 **Gate.** gate722.log exit 0.
+
+## 2026-12-22 -- unit 708: sizes read after a later change in the same run of script
+
+Landed solo by Hermes (Claude at the 5-hour limit, resets 2026-12-23T02:20:00
+Europe/London) from the finished `pi/a708geometry` sandbox, re-based onto
+HEAD 2b8d9c0 and gated here. The sandbox diff applied with offsets only.
+
+**Problem.** A script that inserts an element, measures it, inserts another
+and measures that one got `undefined` for the second, and NaN in every sum
+made with it. An element that had changed since the first measurement
+answered its old size.
+
+**Cause** (`macsurf_qjs.c: qjs_geometry_flush()`). Only the first geometry
+read of a run of script laid the page out. After it `g_geom_settled`
+answered every read from the boxes as they were. That was deliberate (#265):
+slick interleaves 1280 reads and writes, and each layout was a whole
+rebuild of 1.2 s on a Mac. Most changes are rebuilt locally now.
+
+**Fix (patch 708).**
+- `qjs_geometry_again()`: when the DOM has changed since the run's first
+  layout, a read lays the page out again while measured time allows it:
+  125 ms per run for an element with a box, 500 ms for one with none, 2.5 s
+  per document, refilled by a tenth of the time that passes. A layout is
+  taken to cost what the last one did, and is not started when that exceeds
+  what is left. A run that was refused halves this estimate for the next.
+  When one is declined (locked, painting, a fetch in the air), the run asks
+  no more. Past the limit a read answers as it did before.
+- The document's limit refills because a page may live for hours.
+- These layouts do not count against `MACOS9_SYNC_BUDGET_US`, which the
+  runs' first layouts live on (`macos9_reconvert_flush_extra()`).
+- An element in no document measures 0 and costs no layout.
+- A `<textarea>`'s `scrollHeight` is the height of its text
+  (`textarea_get_content_height()`). It was the box's own height.
+
+**Tests.** `JS-708-remeasure` (insert, move, remove, text, class, style,
+hide and show, `getBoundingClientRect`, `getComputedStyle`, text box and
+bisection in a timer, click handler, animation frame, MutationObserver,
+promise and message handler, the first part in the load handler, and in a
+frame) and `JS-708-thrash` (the time limits, on 250 and 4000 blocks).
+
+| | remeasure | thrash |
+|---|---|---|
+| Chromium | 185/185 | 7/7 |
+| before (sandbox) | 62/185 | -- |
+| after | 185/185 | 7/7 |
+
+**Disarms** (sandbox, each rebuilt from an edit asserted to have landed):
+no further layout 63/185; no limit per run thrash 5/7 (2473 ms of 1200
+allowed); no refill thrash 6/7; one limit for both kinds of read thrash
+6/7; estimate not halved thrash 1; elements in no document laid out thrash
+3; `scrollHeight` of the box, the six text box rows; counted in the old
+budget, thrash 7.
+
+**Still open.** Not run on the Vita. The limits are times, so it will do
+fewer such layouts than the PC. An element with `display: none` still
+measures `undefined` in the load handler, where Chromium answers 0.
+`getComputedStyle()` returns the values of the moment it is called.
+The old budget for the runs' first layouts, 120 s, is never refilled while
+a page lives. No test covers the "declined, ask no more" path.
+
+**Gate.** gate708.log exit 0: RM708 185/185, TH708 7/7; restage
+applied: 792 failed: 2 (known warts libhubbub/04 + libcss/08 only).
