@@ -829,6 +829,7 @@ CSS-707-strokes file:///app0:/testpages/CSS-707-strokes.html
 CSS-709-values file:///app0:/testpages/CSS-709-values.html
 CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
+JS-713-title file:///app0:/testpages/JS-713-title.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3301,6 +3302,14 @@ pf712n=$(ls "$OUT/pageseg" 2>/dev/null | wc -l)
 pf712e=$(cat "$OUT"/pageseg/* 2>/dev/null | grep -ac 'no setter for property' || true)
 echo "  polyfill errors over $pf712n pages: $pf712e (0)"
 [ "$pf712n" -gt 100 ] && [ "$pf712e" = 0 ] || fail "polyfill in a realm with no document"
+# Unit 713: a title written after load reaches the window ("gw title") and
+# the URL's record; one set after pushState reaches the window only.
+ti713seg=$(pgseg JS-713-title)
+ti713r=$(printf '%s\n' "$ti713seg" | sed -n 's/.*\[js\] \(TI713: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+ti713w=$(printf '%s\n' "$ti713seg" | grep -o 'gw title: T713 \(five\|moved\)' | uniq | tr '\n' ' ')
+echo "  JS-713-title: ${ti713r:-no result}, ${ti713w:-no late title} (TI713: 8/8 passed, gw title: T713 five gw title: T713 moved)"
+[ -n "$ti713seg" ] && printf '%s\n' "$ti713seg" | grep -o '\[js\] TI713 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$ti713r$ti713w" = "TI713: 8/8 passedgw title: T713 five gw title: T713 moved " ] || fail "a title set after load"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

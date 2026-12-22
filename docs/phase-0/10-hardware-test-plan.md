@@ -35376,3 +35376,30 @@ build. It did not happen again in 72 loads of that page on this build and 72 on 
 third of them quiet and the rest with 48 pages at once. The failing row (6) waits for messages from a frame; the cause is not known.
 
 **Gate.** gate712.log exit 0: no polyfill error over 640 pages; js-polyfill-once 2 runs for 2 documents.
+
+## 2026-12-22 -- unit 713: a title set after load reaches the window and the history
+
+**Problem.** Found while probing unit 709: a page that sets `document.title` once it has loaded
+kept its old title in the status line and the history. Single-page apps do this on every page.
+
+**Cause.** The script side writes the `<title>` element's text. `html.c` answers that change with
+"title text, nothing rendered" (patch 300) and told nobody.
+
+**Fix (patch 713).** Where a change inside `<head>` is answered, `html_title_refresh()` takes the
+text of the first `<title>` there; when it is new, `browser_window_title_changed()` gives it to the
+window and to the URL's record. After `pushState` or `replaceState` has moved the page to another URL, the
+record is left alone: this browser does not show or store that URL. `document.title = x` makes
+a `<title>` when the page has none.
+
+**Tests.** `JS-713-title`, 8 rows, Chromium 8/8, before 6/8. The gate also reads the window's title
+from the log: `T713 five`, then `T713 moved`; before, neither came. In the URL database the page is
+`T713 five` after and `T713 start` before.
+
+**Neighbours.** Units 712, 713, 714 and the first part of 716 together against 711 on 689 pages:
+besides the new pages, `JS-module` now shows its final title (713), and 11 pages differ only in
+times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four quiet runs.
+
+**Still open.** A `<title>` outside `<head>` is not followed. Addresses made by `pushState` are still
+not in the history.
+
+**Gate.** gate713.log exit 0.

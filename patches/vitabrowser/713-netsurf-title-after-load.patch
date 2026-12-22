@@ -1,0 +1,272 @@
+# netsurf: a title set after load reaches the window and the history (patch 713)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 712)
+#
+# A script's document.title, a changed <title> text or a replaced <title>
+# element changed the DOM only: the window and the history kept the title the
+# page loaded with.
+#
+# - html.c: html_title_refresh() takes the first <title> of <head> when a
+#   change inside <head> is answered, and hands a new one on.
+# - browser_window.c: browser_window_title_changed() sets the window's title and
+#   the URL's in urldb. Not the URL's after pushState or replaceState moved the
+#   page to another one (html_content.js_url_moved).
+# - vita_polyfill.js: document.title = x makes a <title> when there is none.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -1951,6 +1951,7 @@
+ 	c->img_spec_budget = 10;	/* ...and speculative fetches of them */
+ 	c->late_reflow_pending = false;
+ 	c->flex_reason_seen_n = 0;	/* patch 660: log each reason once */
++	c->js_url_moved = false;	/* unit 713 */
+ 	c->forms = NULL;
+ 	c->imagemaps = NULL;
+ 	c->bw = NULL;
+@@ -18373,6 +18374,74 @@
+ 	return empty;
+ }
+ 
++/* VitaBrowser unit 713: the first child element of parent with this name
++ * (referenced), or NULL */
++static dom_node *html_title_child(dom_node *parent, const char *name)
++{
++	dom_node *n = NULL, *next;
++
++	if (dom_node_get_first_child(parent, &n) != DOM_NO_ERR)
++		return NULL;
++	while (n != NULL) {
++		dom_node_type type;
++		dom_string *nm = NULL;
++		bool hit = false;
++
++		if (dom_node_get_node_type(n, &type) == DOM_NO_ERR &&
++		    type == DOM_ELEMENT_NODE &&
++		    dom_node_get_node_name(n, &nm) == DOM_NO_ERR &&
++		    nm != NULL) {
++			hit = strcasecmp(dom_string_data(nm), name) == 0;
++			dom_string_unref(nm);
++		}
++		if (hit)
++			return n;
++		next = NULL;
++		if (dom_node_get_next_sibling(n, &next) != DOM_NO_ERR)
++			next = NULL;
++		dom_node_unref(n);
++		n = next;
++	}
++	return NULL;
++}
++
++/* VitaBrowser unit 713: something in <head> changed. Give the page the title
++ * its first <title> has now: scripts write it after load (document.title, a
++ * <title> replaced), and the window and the history kept the old one. */
++static void html_title_refresh(html_content *c)
++{
++	dom_element *root = NULL;
++	dom_node *head = NULL, *t = NULL;
++	dom_string *text = NULL;
++	char *title = NULL;
++	const char *old;
++
++	if (c->document == NULL ||
++	    dom_document_get_document_element(c->document, &root) !=
++			DOM_NO_ERR || root == NULL)
++		return;
++	head = html_title_child((dom_node *) root, "head");
++	if (head != NULL)
++		t = html_title_child(head, "title");
++	if (t != NULL && dom_node_get_text_content(t, &text) == DOM_NO_ERR)
++		title = squash_whitespace(text != NULL ?
++				dom_string_data(text) : "");
++	if (text != NULL)
++		dom_string_unref(text);
++	if (t != NULL)
++		dom_node_unref(t);
++	if (head != NULL)
++		dom_node_unref(head);
++	dom_node_unref((dom_node *) root);
++
++	old = content__get_title(&c->base);
++	if (title != NULL && (old == NULL || strcmp(old, title) != 0) &&
++	    content__set_title(&c->base, title))
++		browser_window_title_changed(c->bw, &c->base,
++				!c->js_url_moved);
++	free(title);
++}
++
+ /* Patch 440: is n, or an element above it, a <head> with no box? Not when n
+  * is a <base> or <meta> (the build reads them). */
+ static bool html_rl_in_boxless_head(dom_node *n)
+@@ -19892,6 +19961,7 @@
+ 		if (in_title) {
+ 			macsurf_debug_log_writef("LIFE rebuild local: "
+ 				"title text, nothing rendered");
++			html_title_refresh(c);	/* unit 713 */
+ 			return 0;
+ 		}
+ 	}
+@@ -19920,6 +19990,7 @@
+ 		if (head && box_for_node((dom_node *) vnode) == NULL) {
+ 			macsurf_debug_log_writef("LIFE rebuild local: <head>'s "
+ 				"children changed, nothing rendered");
++			html_title_refresh(c);	/* unit 713 */
+ 			return 0;
+ 		}
+ 	}
+@@ -19935,6 +20006,7 @@
+ 	if (html_rl_in_boxless_head((dom_node *) vnode)) {
+ 		macsurf_debug_log_writef("LIFE rebuild local: a change inside "
+ 			"<head>, nothing rendered");
++		html_title_refresh(c);	/* unit 713 */
+ 		return 0;
+ 	}
+ 
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -353,6 +353,10 @@
+ 	unsigned long ms_diag_doc_id;
+ 	unsigned long ms_diag_frame_id;
+ 
++	/** VitaBrowser unit 713: pushState / replaceState shows another URL
++	 * than the one fetched, so the title is not that URL's any more */
++	bool js_url_moved;
++
+ } html_content;
+ 
+ /**
+diff --git a/desktop/browser_window.c b/desktop/browser_window.c
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -4256,6 +4256,29 @@
+ 
+ 
+ /* Exported interface, documented in netsurf/browser_window.h */
++void browser_window_title_changed(struct browser_window *bw,
++		struct content *c, bool history)
++{
++	const char *title;
++
++	/* before it is shown, browser_window_content_ready() does this */
++	if (bw == NULL || bw->browser_window_type != BROWSER_WINDOW_NORMAL ||
++	    bw->current_content == NULL ||
++	    hlcache_handle_get_content(bw->current_content) != c)
++		return;
++
++	title = content_get_title(bw->current_content);
++	guit->window->set_title(bw->window, title);
++	if (history && !bw->internal_nav) {
++		nsurl *url = hlcache_handle_get_url(bw->current_content);
++
++		if (urldb_get_url_data(url) != NULL)
++			urldb_set_url_title(url, title);
++	}
++}
++
++
++/* Exported interface, documented in browser_window.h */
+ const char* browser_window_get_title(struct browser_window *bw)
+ {
+ 	assert(bw != NULL);
+diff --git a/include/netsurf/browser_window.h b/include/netsurf/browser_window.h
+--- a/include/netsurf/browser_window.h
++++ b/include/netsurf/browser_window.h
+@@ -268,6 +268,18 @@
+  */
+ const char* browser_window_get_title(struct browser_window *bw);
+ 
++struct content;
++
++/**
++ * VitaBrowser unit 713: a script changed the title of a page being shown.
++ *
++ * \param bw       The browser window the page is in
++ * \param c        The page; ignored unless it is what bw shows
++ * \param history  Also record it as the title of the page's URL
++ */
++void browser_window_title_changed(struct browser_window *bw,
++		struct content *c, bool history);
++
+ /**
+  * Get a browser window's history object.
+  *
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -1980,7 +1980,22 @@
+ 		}
+ 	}
+ #else
+-	(void)argc; (void)argv;
++	/* VitaBrowser unit 713: nothing shows the URL here, but the page's
++	 * title is no longer that of the URL it was fetched from */
++	if (argc > 0) {
++		html_content *hc = (html_content *) qjs_get_content_for_ctx(ctx);
++		const char *s = JS_ToCString(ctx, argv[0]);
++		nsurl *u = NULL;
++
++		if (s != NULL && hc != NULL &&
++		    nsurl_create(s, &u) == NSERROR_OK) {
++			hc->js_url_moved = !nsurl_compare(u,
++				content_get_url(&hc->base), NSURL_COMPLETE);
++			nsurl_unref(u);
++		}
++		if (s != NULL)
++			JS_FreeCString(ctx, s);
++	}
+ #endif
+ 	return JS_UNDEFINED;
+ }
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -7275,7 +7275,8 @@
+ })();
+ 
+ /* ---- document.title from <title> ---------------------------------------
+- * The bridge's getter only knew what script had assigned. */
++ * The bridge's getter only knew what script had assigned. With no <title>,
++ * setting makes one (unit 713; HTML 3.1.5). */
+ 
+ (function () {
+ 	var d = g.document;
+@@ -7297,7 +7298,11 @@
+ 			set: function (v) {
+ 				if (set) set.call(d, v);
+ 				var t = d.getElementsByTagName('title')[0];
+-				if (t) t.textContent = String(v);
++				if (!t && d.head) {
++					t = d.createElement('title');
++					t.textContent = String(v);
++					d.head.appendChild(t);
++				} else if (t) t.textContent = String(v);
+ 			} });
+ 	} catch (e) { /* */ }
+ })();
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -7276,7 +7276,8 @@
+ "})();\n"
+ "\n"
+ "/* ---- document.title from <title> ---------------------------------------\n"
+-" * The bridge's getter only knew what script had assigned. */\n"
++" * The bridge's getter only knew what script had assigned. With no <title>,\n"
++" * setting makes one (unit 713; HTML 3.1.5). */\n"
+ "\n"
+ "(function () {\n"
+ "\tvar d = g.document;\n"
+@@ -7298,7 +7299,11 @@
+ "\t\t\tset: function (v) {\n"
+ "\t\t\t\tif (set) set.call(d, v);\n"
+ "\t\t\t\tvar t = d.getElementsByTagName('title')[0];\n"
+-"\t\t\t\tif (t) t.textContent = String(v);\n"
++"\t\t\t\tif (!t && d.head) {\n"
++"\t\t\t\t\tt = d.createElement('title');\n"
++"\t\t\t\t\tt.textContent = String(v);\n"
++"\t\t\t\t\td.head.appendChild(t);\n"
++"\t\t\t\t} else if (t) t.textContent = String(v);\n"
+ "\t\t\t} });\n"
+ "\t} catch (e) { /* */ }\n"
+ "})();\n"
