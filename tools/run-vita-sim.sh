@@ -827,6 +827,7 @@ CSS-698-line-height file:///app0:/testpages/CSS-698-line-height.html
 CSS-705-linebreak file:///app0:/testpages/CSS-705-linebreak.html
 CSS-707-strokes file:///app0:/testpages/CSS-707-strokes.html
 CSS-709-values file:///app0:/testpages/CSS-709-values.html
+CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3278,6 +3279,13 @@ s709px=
 [ -n "$s709" ] && s709px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s709" 880,37 880,60 880,32 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 echo "  CSS-709-values ring: ${s709px:-none} (255,0,0 255,255,255 255,255,255)"
 [ "$s709px" = "255,0,0 255,255,255 255,255,255 " ] || fail "outline-style: auto"
+# Unit 710: justify-items / justify-self place the item in its cell and leave
+# the text in it alone. Lefts of 28 boxes and 2 with !important (Chromium's).
+ji710seg=$(pgseg CSS-710-justify-items)
+ji710r=$(printf '%s\n' "$ji710seg" | sed -n 's/.*\[js\] \(JI710: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-710-justify-items: ${ji710r:-no result} (JI710: 30/30 passed)"
+[ -n "$ji710seg" ] && printf '%s\n' "$ji710seg" | grep -o '\[js\] JI710 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$ji710r" = "JI710: 30/30 passed" ] || fail "justify-items sets text-align"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

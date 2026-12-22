@@ -35302,3 +35302,27 @@ spaces. `text-align: start` and `end`, `float: inline-*` assume left-to-right te
 (unit 710 for the centring).
 
 **Gate.** gate709.log exit 0: VL709 62/62, MO703 15/15. The LISTNEST timing row failed once under load (169 ms) and passed measured alone (36 ms).
+
+## 2026-12-22 -- unit 710: justify-items and justify-self no longer set text-align
+
+**Problem.** bbc's headlines and summaries were centred; browsers set them left.
+
+**Cause.** `css_rewrite.c` gave every `justify-items`, `justify-self`, `place-items` and
+`place-self` a second declaration, `text-align` of the same side. It dates from before the grid
+layout placed items (fixes274). `text-align` inherits, so everything inside a centring grid was
+centred, at any depth.
+
+**Fix (patch 710).** The extra declaration is gone. `layout_grid.c` places the items, and bare
+text in a grid sits in an anonymous item that it centres. `place-*: x !important` now puts
+`!important` on both longhands; the value used to be split at the space.
+
+**Tests.** `CSS-710-justify-items`: the left edge of 30 boxes, Chromium's values. The build
+before it fails five of the 28 boxes without `!important`. Bare text in eight centring, end
+and start grids sits at the same pixels before and after, and within one pixel of Chromium.
+
+**Disarm.** `!important` not split off: 28/30.
+
+**Still open.** Only the first screens of the test pages were compared, not live sites, before
+this unit's gate; the next scorecard covers them.
+
+**Gate.** gate710.log exit 0: JI710 30/30.
