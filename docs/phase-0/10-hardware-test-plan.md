@@ -35248,3 +35248,57 @@ for the pseudo-element. Enter in a text field fires no `change`.
 `getAttribute('value')` gives the current value, not the markup's.
 
 **Gate.** gate703.log exit 0: FO703 26/26, FT703 9/9, VA703 14/14, TY703 6/6, RE703 20/20.
+
+## 2026-12-22 -- unit 709: values browsers accept no longer drop the declaration
+
+**Problem.** bbc fell from 95.3 to 90.5 on the scorecard. One cause: its headlines
+were in the fallback font. Listing what libcss drops (`CSSGAP`) on 21 sites showed the same
+fault for many values: one unknown word loses the whole declaration, and an older
+rule or none applies.
+
+**Cause** (libcss `src/parse`).
+- `css__ident_list_to_string` refused a generic family's word anywhere in an
+  unquoted name, so `font-family: BBC Reith Serif, ...` was invalid. So was `PT Serif`.
+- The keyword parsers know the CSS 2.1 words and those added since one at a time.
+- `env()` was not known at all.
+
+**Fix (patch 709, libcss and netsurf).**
+- Font names keep such words; only a whole name is a generic.
+- `font-weight` takes any number from 1 to 1000 (kept as the nearest hundred), `opacity` a
+  percentage, `justify-items` and `justify-self` `end`; `layout_grid.c` places it.
+- `css__value_alias()` holds a table of about fifty keywords and the known keyword that means the
+  same: `text-align: start`, `float: inline-start`, `height: fit-content`,
+  `width: -webkit-fit-content`, `white-space: break-spaces`, `outline-style: auto` ... It runs on written
+  values and on the result of a `var()`.
+- `css__resolve_env()`: `env(safe-area-*)` is 0px, an unknown name gives its fallback.
+- `text-wrap: nowrap` sets `white-space: nowrap`.
+- `getComputedStyle().fontWeight` is "400" or "700"; it was "normal" or "bold".
+
+**Tests.** `CSS-709-values`, 62 rows, each over an earlier, different value; Chromium passes
+all. A 60-row version gave 14 on the build before this unit. The gate also reads an
+`outline-style: auto` ring from the snapshot. `FORM-703-more` (unit 703, 15 rows) joins the
+gate here.
+
+**Disarms.** Each fails its own rows: family words refused, 5 rows; no aliases, 18; no aliases
+after `var()`, 1; `text-wrap` off, 1; `env()` off, 9; nine weights only, 2; no percentage
+opacity, 4; `end` not placed, 4, not kept, 1. Four edits from the first
+version changed no row and were removed (`word-break: break-word`, `text-decoration` resets, two
+white-space skips).
+
+**Wide check.** First screens of all 685 test pages before and after, on the first version of
+the patch: 17 differ. Thirteen are pages with scripts or an animation that show times or ports, or were caught
+mid-run; the three of them whose verdict differed agree when given longer. The others are this unit's page, the
+two `CSS-674` pages that print `fontWeight`, and `PROBE-text`, whose `white-space: break-spaces`
+line now keeps its spaces, as in Chromium.
+
+**Sanitizer.** ASan, libcss and netsurf instrumented: no report on this unit's page, six CSS and SVG
+pages, and a generated page of 4,000 declarations with malformed `env()`, keywords and stray brackets.
+Leak checking was off.
+
+**Still open.** `text-wrap: nowrap` on an element with `white-space: pre` also collapses its
+spaces. `text-align: start` and `end`, `float: inline-*` assume left-to-right text. Still dropped:
+`scale`, `rotate`, `clip-path: inset()`, `filter`, `-webkit-text-fill-color`,
+`text-underline-offset`. bbc's grey lead image and centred headlines are other causes
+(unit 710 for the centring).
+
+**Gate.** gate709.log exit 0: VL709 62/62, MO703 15/15. The LISTNEST timing row failed once under load (169 ms) and passed measured alone (36 ms).

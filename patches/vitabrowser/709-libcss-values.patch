@@ -1,0 +1,581 @@
+# libcss: values browsers accept no longer drop the declaration (patch 709)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 707)
+#
+# libcss threw away the whole declaration for these (CSSGAP over 21 sites), and
+# an older rule or none applied:
+#
+# - font-family: an unquoted name may hold a generic's word (BBC Reith Serif,
+#   PT Serif). Only a whole name is a generic.
+# - font-weight: any number 1-1000, kept as the nearest hundred.
+# - opacity: a percentage.
+# - justify-items, justify-self: end, flex-end. justify-items moved out of its
+#   two bits, which cannot hold a fifth value.
+# - text-wrap: nowrap sets white-space: nowrap.
+# - css__value_alias(): keywords that mean the same as one libcss knows
+#   (text-align: start / end, float: inline-start, height: fit-content,
+#   -webkit- content widths, white-space: break-spaces ...), written and in a
+#   var() value.
+# - css__resolve_env(): env(safe-area-*) is 0px; an unknown name gives its
+#   fallback.
+diff --git a/include/libcss/properties.h b/include/libcss/properties.h
+--- a/include/libcss/properties.h
++++ b/include/libcss/properties.h
+@@ -605,7 +605,8 @@
+ 	CSS_JUSTIFY_ITEMS_INHERIT		= 0x0,
+ 	CSS_JUSTIFY_ITEMS_STRETCH		= 0x1,
+ 	CSS_JUSTIFY_ITEMS_START			= 0x2,
+-	CSS_JUSTIFY_ITEMS_CENTER		= 0x3
++	CSS_JUSTIFY_ITEMS_CENTER		= 0x3,
++	CSS_JUSTIFY_ITEMS_END			= 0x4	/* unit 709 */
+ };
+ 
+ /* #279 follow-up - justify-self. Scalar-tail property: the bits[] array is
+@@ -615,7 +616,8 @@
+ 	CSS_JUSTIFY_SELF_AUTO			= 0x1,
+ 	CSS_JUSTIFY_SELF_STRETCH		= 0x2,
+ 	CSS_JUSTIFY_SELF_START			= 0x3,
+-	CSS_JUSTIFY_SELF_CENTER			= 0x4
++	CSS_JUSTIFY_SELF_CENTER			= 0x4,
++	CSS_JUSTIFY_SELF_END			= 0x5	/* unit 709 */
+ };
+ 
+ enum css_overflow_wrap_e {
+diff --git a/src/parse/custom_properties.c b/src/parse/custom_properties.c
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -2146,6 +2146,7 @@
+ 	ctx_idx = 0;
+ 	if (mask_image)	/* unit 627, as in language.c */
+ 		handler = css__parse_mask_image;
++	css__value_alias(&stub_lang, prop_id, replay, ctx_idx, false);	/* 709 */
+ 	error = handler(&stub_lang, replay, &ctx_idx, scratch_style);
+ #ifdef MACSURF_DEBUG
+ 	{
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -1000,6 +1000,8 @@
+ 	/* Strip any leading whitespace (can happen if in nested block) */
+ 	consumeWhitespace(vector, &ctx);
+ 
++	css__resolve_env(vector, ctx);	/* unit 709 */
++
+ 	/* CSS Custom Property definitions start with "--". The lexer fix in
+ 	 * fixes139 now emits "--foo" as a single IDENT token whose idata
+ 	 * starts with two dashes. Detect that and route the whole
+@@ -2736,6 +2738,12 @@
+ 
+ 	/* Find property index (the mask properties map to background ones) */
+ 	i = css__property_id(c, property->idata, &mask_image);
++	/* VitaBrowser unit 709: text-wrap: nowrap is what white-space: nowrap
++	 * says of lines (CSS Text 4); its other values are the default */
++	if (i < 0 && (vb_ident_is(property, "text-wrap") ||
++		      vb_ident_is(property, "text-wrap-mode")) &&
++	    vb_ident_is(parserutils_vector_peek(vector, *ctx), "nowrap"))
++		i = WHITE_SPACE;
+ 	if (i < 0) {
+ 		css__gap_note("property", property, vector, *ctx);
+ 		return CSS_INVALID;
+@@ -2798,6 +2806,7 @@
+ 
+ 	/* Call the handler */
+ 	vb_skip_overflow_position(i, vector, ctx);	/* unit 600 */
++	css__value_alias(c, i, vector, *ctx, true);	/* unit 709 */
+ 	value_ctx = *ctx;
+ 	/* VitaBrowser unit 627: mask-image keeps its colour and marks its
+ 	 * URL (css__parse_mask_image); the colour was made transparent */
+diff --git a/src/parse/properties/font_weight.c b/src/parse/properties/font_weight.c
+--- a/src/parse/properties/font_weight.c
++++ b/src/parse/properties/font_weight.c
+@@ -73,24 +73,34 @@
+ 	} else if (token->type == CSS_TOKEN_NUMBER) {
+ 		size_t consumed = 0;
+ 		css_fixed num = css__number_from_lwc_string(token->idata,
+-				true, &consumed);
++				false, &consumed);
++		int n;
+ 		/* Invalid if there are trailing characters */
+ 		if (consumed != lwc_string_length(token->idata)) {
+ 			*ctx = orig_ctx;
+ 			return CSS_INVALID;
+ 		}
+ 
+-		switch (FIXTOINT(num)) {
+-		case 100: value = FONT_WEIGHT_100; break;
+-		case 200: value = FONT_WEIGHT_200; break;
+-		case 300: value = FONT_WEIGHT_300; break;
+-		case 400: value = FONT_WEIGHT_400; break;
+-		case 500: value = FONT_WEIGHT_500; break;
+-		case 600: value = FONT_WEIGHT_600; break;
+-		case 700: value = FONT_WEIGHT_700; break;
+-		case 800: value = FONT_WEIGHT_800; break;
+-		case 900: value = FONT_WEIGHT_900; break;
+-		default: *ctx = orig_ctx; return CSS_INVALID;
++		/* VitaBrowser unit 709: any number from 1 to 1000 is a weight
++		 * (CSS Fonts 4, for variable fonts); it takes the nearest
++		 * of the nine kept. 450 dropped the declaration. */
++		if (num < INTTOFIX(1) || num > INTTOFIX(1000)) {
++			*ctx = orig_ctx;
++			return CSS_INVALID;
++		}
++		n = (FIXTOINT(num) + 50) / 100;
++		if (n < 1)
++			n = 1;
++		else if (n > 9)
++			n = 9;
++		{
++			static const uint16_t w[9] = {
++				FONT_WEIGHT_100, FONT_WEIGHT_200,
++				FONT_WEIGHT_300, FONT_WEIGHT_400,
++				FONT_WEIGHT_500, FONT_WEIGHT_600,
++				FONT_WEIGHT_700, FONT_WEIGHT_800,
++				FONT_WEIGHT_900 };
++			value = w[n - 1];
+ 		}
+ 	} else if ((lwc_string_caseless_isequal(
+ 			token->idata, c->strings[NORMAL],
+diff --git a/src/parse/properties/opacity.c b/src/parse/properties/opacity.c
+--- a/src/parse/properties/opacity.c
++++ b/src/parse/properties/opacity.c
+@@ -36,7 +36,8 @@
+ 	enum flag_value flag_value;
+ 
+ 	token = parserutils_vector_iterate(vector, ctx);
+-	if ((token == NULL) || ((token->type != CSS_TOKEN_IDENT) && (token->type != CSS_TOKEN_NUMBER))) {
++	if ((token == NULL) || ((token->type != CSS_TOKEN_IDENT) && (token->type != CSS_TOKEN_NUMBER) &&
++			(token->type != CSS_TOKEN_PERCENTAGE))) {
+ 		*ctx = orig_ctx;
+ 		return CSS_INVALID;
+ 	}
+@@ -47,7 +48,8 @@
+ 		error = css_stylesheet_style_flag_value(result, flag_value,
+ 				CSS_PROP_OPACITY);
+ 
+-	} else if (token->type == CSS_TOKEN_NUMBER) {
++	} else if (token->type == CSS_TOKEN_NUMBER ||
++		   token->type == CSS_TOKEN_PERCENTAGE) {
+ 		css_fixed num = 0;
+ 		size_t consumed = 0;
+ 
+@@ -58,6 +60,10 @@
+ 			return CSS_INVALID;
+ 		}
+ 
++		/* VitaBrowser unit 709: opacity: 80% (CSS Color 4) */
++		if (token->type == CSS_TOKEN_PERCENTAGE)
++			num = FDIV(num, INTTOFIX(100));
++
+ 		/* Clamp to range [0,1] */
+ 		if (num < 0)
+ 			num = 0;
+diff --git a/src/parse/properties/p_justify_items.c b/src/parse/properties/p_justify_items.c
+--- a/src/parse/properties/p_justify_items.c
++++ b/src/parse/properties/p_justify_items.c
+@@ -84,6 +84,16 @@
+ 				CSS_PROP_JUSTIFY_ITEMS,
+ 				0, CSS_JUSTIFY_ITEMS_CENTER);
+ 
++	} else if (((lwc_string_caseless_isequal(	/* unit 709 */
++			token->idata, c->strings[END],
++			&match) == lwc_error_ok && match)) ||
++		   ((lwc_string_caseless_isequal(
++			token->idata, c->strings[FLEX_END],
++			&match) == lwc_error_ok && match))) {
++		error = css__stylesheet_style_appendOPV(result,
++				CSS_PROP_JUSTIFY_ITEMS,
++				0, CSS_JUSTIFY_ITEMS_END);
++
+ 	} else {
+ 		error = CSS_INVALID;
+ 	}
+diff --git a/src/parse/properties/p_justify_self.c b/src/parse/properties/p_justify_self.c
+--- a/src/parse/properties/p_justify_self.c
++++ b/src/parse/properties/p_justify_self.c
+@@ -89,6 +89,16 @@
+ 				CSS_PROP_JUSTIFY_SELF,
+ 				0, CSS_JUSTIFY_SELF_CENTER);
+ 
++	} else if (((lwc_string_caseless_isequal(	/* unit 709 */
++			token->idata, c->strings[END],
++			&match) == lwc_error_ok && match)) ||
++		   ((lwc_string_caseless_isequal(
++			token->idata, c->strings[FLEX_END],
++			&match) == lwc_error_ok && match))) {
++		error = css__stylesheet_style_appendOPV(result,
++				CSS_PROP_JUSTIFY_SELF,
++				0, CSS_JUSTIFY_SELF_END);
++
+ 	} else {
+ 		error = CSS_INVALID;
+ 	}
+diff --git a/src/parse/properties/properties.c b/src/parse/properties/properties.c
+--- a/src/parse/properties/properties.c
++++ b/src/parse/properties/properties.c
+@@ -474,6 +474,188 @@
+ 	return -1;
+ }
+ 
++/* VitaBrowser unit 709: a value keyword browsers accept and the generated
++ * parsers do not know, and the keyword they do that means the same here.
++ * Chosen by what 21 real sites lost (CSSGAP): the whole declaration was
++ * dropped, and an earlier one or none applied. */
++static const struct { uint16_t prop; const char *from; uint16_t to; }
++		alias_values[] = {
++	/* logical sides, for left-to-right text; text-align's initial value is
++	 * `start`, resolved against each element's own direction */
++	{ TEXT_ALIGN, "start", INITIAL },
++	{ TEXT_ALIGN, "end", RIGHT },
++	{ TEXT_ALIGN, "-webkit-match-parent", INHERIT },
++	{ TEXT_ALIGN, "-webkit-left", LIBCSS_LEFT },
++	{ TEXT_ALIGN, "-webkit-center", LIBCSS_CENTER },
++	{ TEXT_ALIGN, "-webkit-right", LIBCSS_RIGHT },
++	{ LIBCSS_FLOAT, "inline-start", LEFT },
++	{ LIBCSS_FLOAT, "inline-end", RIGHT },
++	{ CLEAR, "inline-start", LEFT },
++	{ CLEAR, "inline-end", RIGHT },
++	{ JUSTIFY_SELF, "self-start", START },
++	{ JUSTIFY_SELF, "self-end", END },
++	{ JUSTIFY_SELF, "left", START },
++	{ JUSTIFY_SELF, "right", END },
++	{ JUSTIFY_ITEMS, "self-start", START },
++	{ JUSTIFY_ITEMS, "self-end", END },
++	{ JUSTIFY_ITEMS, "left", START },
++	{ JUSTIFY_ITEMS, "right", END },
++	/* a content height is the automatic one */
++	{ HEIGHT, "fit-content", AUTO },
++	{ HEIGHT, "min-content", AUTO },
++	{ HEIGHT, "max-content", AUTO },
++	{ HEIGHT, "-webkit-fit-content", AUTO },
++	{ MAX_HEIGHT, "fit-content", NONE },
++	{ MAX_HEIGHT, "min-content", NONE },
++	{ MAX_HEIGHT, "max-content", NONE },
++	{ MAX_HEIGHT, "-webkit-fit-content", NONE },
++	{ WIDTH, "-webkit-fit-content", FIT_CONTENT },
++	{ WIDTH, "-webkit-max-content", MAX_CONTENT },
++	{ WIDTH, "-webkit-min-content", MIN_CONTENT },
++	{ MIN_WIDTH, "-webkit-fit-content", FIT_CONTENT },
++	{ MIN_WIDTH, "-webkit-max-content", MAX_CONTENT },
++	{ MIN_WIDTH, "-webkit-min-content", MIN_CONTENT },
++	{ MAX_WIDTH, "-webkit-fit-content", FIT_CONTENT },
++	{ MAX_WIDTH, "-webkit-max-content", MAX_CONTENT },
++	{ MAX_WIDTH, "-webkit-min-content", MIN_CONTENT },
++	{ FLEX_BASIS, "max-content", CONTENT },
++	{ FLEX_BASIS, "fit-content", CONTENT },
++	{ OUTLINE_STYLE, "auto", SOLID },
++	{ WHITE_SPACE, "break-spaces", PRE_WRAP },
++	{ WHITE_SPACE, "wrap", NORMAL },
++	/* only SVG content tells these from auto; inherited, so unset and
++	 * revert are inherit */
++	{ POINTER_EVENTS, "all", AUTO },
++	{ POINTER_EVENTS, "initial", AUTO },
++	{ POINTER_EVENTS, "unset", INHERIT },
++	{ POINTER_EVENTS, "revert", INHERIT },
++	{ POINTER_EVENTS, "visible", AUTO },
++	{ POINTER_EVENTS, "painted", AUTO },
++	{ POINTER_EVENTS, "visiblepainted", AUTO },
++	{ POINTER_EVENTS, "fill", AUTO },
++	{ POINTER_EVENTS, "stroke", AUTO },
++	{ POINTER_EVENTS, "bounding-box", AUTO },
++};
++
++/* exported interface documented in properties.h */
++void css__value_alias(css_language *c, int prop,
++		const parserutils_vector *vector, int32_t ctx, bool owned)
++{
++	css_token *t;
++	const char *d;
++	size_t n, k;
++
++	consumeWhitespace(vector, &ctx);
++	t = (css_token *) parserutils_vector_peek(vector, ctx);
++	if (t == NULL || t->type != CSS_TOKEN_IDENT || t->idata == NULL)
++		return;
++	d = lwc_string_data(t->idata);
++	n = lwc_string_length(t->idata);
++	for (k = 0; k < sizeof(alias_values) / sizeof(alias_values[0]); k++) {
++		const char *a = alias_values[k].from;
++		lwc_string *to;
++
++		if (alias_values[k].prop != prop || strlen(a) != n ||
++		    strncasecmp(d, a, n) != 0)
++			continue;
++		to = c->strings[alias_values[k].to];
++		if (owned) {
++			lwc_string_ref(to);
++			lwc_string_unref(t->idata);
++		}
++		t->idata = to;
++		return;
++	}
++}
++
++/* Take the tokens [from, to) out of the value: the rest moves up, and white
++ * space, which every parser skips there, fills the end */
++static void vb_cut(const parserutils_vector *vector, int32_t from, int32_t to)
++{
++	css_token *d, *t;
++	int32_t k;
++
++	for (k = from; k < to; k++) {
++		t = (css_token *) parserutils_vector_peek(vector, k);
++		if (t->idata != NULL)
++			lwc_string_unref(t->idata);
++	}
++	for (; (t = (css_token *) parserutils_vector_peek(vector, k)) != NULL;
++			k++) {
++		d = (css_token *) parserutils_vector_peek(vector,
++				from + (k - to));
++		*d = *t;
++	}
++	for (k -= to - from; (t = (css_token *) parserutils_vector_peek(vector,
++			k)) != NULL; k++) {
++		t->idata = NULL;
++		t->type = CSS_TOKEN_S;
++	}
++}
++
++static bool vb_tok_is(const css_token *t, css_token_type type, const char *s)
++{
++	return t != NULL && t->type == type && t->idata != NULL &&
++		lwc_string_length(t->idata) == strlen(s) &&
++		strncasecmp(lwc_string_data(t->idata), s, strlen(s)) == 0;
++}
++
++/* exported interface documented in properties.h */
++void css__resolve_env(const parserutils_vector *vector, int32_t ctx)
++{
++	static lwc_string *zero;
++	css_token *t, *name;
++	int32_t i, k, end, comma;
++	int depth;
++
++	for (i = ctx; (t = (css_token *) parserutils_vector_peek(vector, i)) !=
++			NULL; i++) {
++		if (!vb_tok_is(t, CSS_TOKEN_FUNCTION, "env"))
++			continue;
++		k = i + 1;
++		consumeWhitespace(vector, &k);
++		name = (css_token *) parserutils_vector_peek(vector, k);
++		if (name == NULL || name->type != CSS_TOKEN_IDENT)
++			continue;
++		comma = end = -1;
++		for (depth = 1; end < 0; k++) {
++			const css_token *u = parserutils_vector_peek(vector, k);
++			if (u == NULL)
++				break;
++			if (u->type == CSS_TOKEN_FUNCTION ||
++			    vb_tok_is(u, CSS_TOKEN_CHAR, "("))
++				depth++;
++			else if (vb_tok_is(u, CSS_TOKEN_CHAR, ")") &&
++					--depth == 0)
++				end = k;
++			else if (depth == 1 && comma < 0 &&
++					vb_tok_is(u, CSS_TOKEN_CHAR, ","))
++				comma = k;
++		}
++		if (end < 0)
++			return;
++		if (lwc_string_length(name->idata) > 10 &&
++		    strncasecmp(lwc_string_data(name->idata), "safe-area-",
++				10) == 0) {
++			if (zero == NULL && lwc_intern_string("0px", 3,
++					&zero) != lwc_error_ok) {
++				zero = NULL;
++				return;
++			}
++			lwc_string_unref(t->idata);
++			t->idata = lwc_string_ref(zero);
++			t->type = CSS_TOKEN_DIMENSION;
++			vb_cut(vector, i + 1, end + 1);
++		} else if (comma >= 0) {
++			vb_cut(vector, end, end + 1);
++			comma++;
++			consumeWhitespace(vector, &comma);
++			vb_cut(vector, i, comma);
++			i--;	/* the fallback may hold another */
++		}
++	}
++}
++
+ /* VitaBrowser unit 627: mask-image as a background-image whose URL carries
+  * the fragment `#vb-mask`. The fetch drops the fragment (llcache
+  * defragments), so the image loads as before; redraw sees the mark in the
+diff --git a/src/parse/properties/properties.h b/src/parse/properties/properties.h
+--- a/src/parse/properties/properties.h
++++ b/src/parse/properties/properties.h
+@@ -23,6 +23,27 @@
+ #include "parse/propstrings.h"
+ 
+ /**
++ * VitaBrowser unit 709: put the keyword the property's parser knows in place
++ * of a value keyword that means the same.
++ *
++ * \param c       Language context (its strings)
++ * \param prop    The property's string id (css__property_id)
++ * \param vector  The declaration's tokens; the one at ctx may change
++ * \param ctx     Where its value starts
++ * \param owned   The tokens hold references (parsing), or borrow them (the
++ *                replay of a var() value)
++ */
++void css__value_alias(css_language *c, int prop,
++		const parserutils_vector *vector, int32_t ctx, bool owned);
++
++/**
++ * VitaBrowser unit 709: env() in a declaration's tokens, which hold
++ * references. The safe-area insets are 0px on this screen; any other name is
++ * not defined, so its fallback stands.
++ */
++void css__resolve_env(const parserutils_vector *vector, int32_t ctx);
++
++/**
+  * Type of property handler function
+  */
+ typedef css_error (*css_prop_handler)(css_language *c,
+diff --git a/src/parse/properties/utils.c b/src/parse/properties/utils.c
+--- a/src/parse/properties/utils.c
++++ b/src/parse/properties/utils.c
+@@ -2113,7 +2113,7 @@
+  * \param c          Parsing context
+  * \param vector     Vector containing tokens
+  * \param ctx        Vector iteration context
+- * \param reserved   Callback to determine if an identifier is reserved
++ * \param reserved   Unused (unit 709): asked about the first ident by the caller
+  * \param result     Pointer to location to receive resulting string
+  * \return CSS_OK on success, appropriate error otherwise.
+  *
+@@ -2135,6 +2135,9 @@
+ 	lwc_string *interned;
+ 	lwc_error lerror;
+ 
++	(void) c;
++	(void) reserved;
++
+ 	perror = parserutils_buffer_create(&buffer);
+ 	if (perror != PARSERUTILS_OK)
+ 		return css_error_from_parserutils_error(perror);
+@@ -2146,12 +2149,11 @@
+ 	while (token != NULL && (token->type == CSS_TOKEN_IDENT ||
+ 			token->type == CSS_TOKEN_S)) {
+ 		if (token->type == CSS_TOKEN_IDENT) {
+-			/* IDENT -- if reserved, reject style */
+-			if (reserved != NULL && reserved(c, token)) {
+-				error = CSS_INVALID;
+-				goto cleanup;
+-			}
+-
++			/* VitaBrowser unit 709: a reserved word (serif,
++			 * monospace ...) is one only as the whole name --
++			 * the callers ask about the first ident. Refused
++			 * here, `BBC Reith Serif`, `PT Serif` or `IBM Plex
++			 * Serif` without quotes dropped the declaration. */
+ 			perror = parserutils_buffer_append(buffer,
+ 					(const uint8_t *) lwc_string_data(token->idata),
+ 					lwc_string_length(token->idata));
+diff --git a/src/select/autogenerated_computed.h b/src/select/autogenerated_computed.h
+--- a/src/select/autogenerated_computed.h
++++ b/src/select/autogenerated_computed.h
+@@ -429,6 +429,9 @@
+ 	 * justify-items consumed bits[15] shift 30 and the packed array is
+ 	 * full. Values are CSS_JUSTIFY_SELF_*; initial/unset is AUTO. */
+ 	int32_t justify_self;
++	/* VitaBrowser unit 709: justify-items moved here from its two bits,
++	 * which cannot hold a fifth value (end) */
++	int32_t justify_items;
+ 	/* fixes357 (#44): text-decoration extended sub-properties.
+ 	 *   text_decoration_color_status: CSS_TEXT_DECORATION_COLOR_*
+ 	 *   text_decoration_color: resolved css_color (valid when
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -1161,7 +1161,12 @@
+ /* #279 */
+ uint8_t css_computed_justify_items(const css_computed_style *style)
+ {
+-	return get_justify_items(style);
++	int32_t v = style->i.justify_items;
++
++	if (v < CSS_JUSTIFY_ITEMS_STRETCH || v > CSS_JUSTIFY_ITEMS_END)
++		return CSS_JUSTIFY_ITEMS_STRETCH;
++
++	return (uint8_t)v;
+ }
+ 
+ /* VitaBrowser 332 */
+@@ -1203,7 +1208,7 @@
+ {
+ 	int32_t v = style->i.justify_self;
+ 
+-	if (v < CSS_JUSTIFY_SELF_AUTO || v > CSS_JUSTIFY_SELF_CENTER)
++	if (v < CSS_JUSTIFY_SELF_AUTO || v > CSS_JUSTIFY_SELF_END)
+ 		return CSS_JUSTIFY_SELF_AUTO;
+ 
+ 	return (uint8_t)v;
+diff --git a/src/select/properties/s_justify_items.c b/src/select/properties/s_justify_items.c
+--- a/src/select/properties/s_justify_items.c
++++ b/src/select/properties/s_justify_items.c
+@@ -35,12 +35,15 @@
+ 		case CSS_JUSTIFY_ITEMS_CENTER:
+ 			value = CSS_JUSTIFY_ITEMS_CENTER;
+ 			break;
++		case CSS_JUSTIFY_ITEMS_END:	/* unit 709 */
++			value = CSS_JUSTIFY_ITEMS_END;
++			break;
+ 		}
+ 	}
+ 
+ 	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
+ 			getFlagValue(opv))) {
+-		return set_justify_items(state->computed, (uint8_t)value);
++		state->computed->i.justify_items = value;
+ 	}
+ 
+ 	return CSS_OK;
+@@ -49,12 +52,14 @@
+ css_error css__set_justify_items_from_hint(const css_hint *hint,
+ 		css_computed_style *style)
+ {
+-	return set_justify_items(style, hint->status);
++	style->i.justify_items = hint->status;
++	return CSS_OK;
+ }
+ 
+ css_error css__initial_justify_items(css_select_state *state)
+ {
+-	return set_justify_items(state->computed, CSS_JUSTIFY_ITEMS_STRETCH);
++	state->computed->i.justify_items = CSS_JUSTIFY_ITEMS_STRETCH;
++	return CSS_OK;
+ }
+ 
+ css_error css__copy_justify_items(
+@@ -65,14 +70,15 @@
+ 		return CSS_OK;
+ 	}
+ 
+-	return set_justify_items(to, get_justify_items(from));
++	to->i.justify_items = from->i.justify_items;
++	return CSS_OK;
+ }
+ 
+ css_error css__compose_justify_items(const css_computed_style *parent,
+ 		const css_computed_style *child,
+ 		css_computed_style *result)
+ {
+-	uint8_t type = get_justify_items(child);
++	int32_t type = child->i.justify_items;	/* unit 709 */
+ 
+ 	return css__copy_justify_items(
+ 			type == CSS_JUSTIFY_ITEMS_INHERIT ? parent : child,
+diff --git a/src/select/properties/s_justify_self.c b/src/select/properties/s_justify_self.c
+--- a/src/select/properties/s_justify_self.c
++++ b/src/select/properties/s_justify_self.c
+@@ -37,6 +37,9 @@
+ 		case CSS_JUSTIFY_SELF_CENTER:
+ 			value = CSS_JUSTIFY_SELF_CENTER;
+ 			break;
++		case CSS_JUSTIFY_SELF_END:	/* unit 709 */
++			value = CSS_JUSTIFY_SELF_END;
++			break;
+ 		}
+ 	}
+ 

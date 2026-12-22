@@ -312,6 +312,7 @@ bg_forms() {
 	printf 'nav %s/FORM-703-value.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-type.html\nsettle 1500\ntype ab\ntap 100 60\nsettle 900\ntap 800 300\nsettle 900\ntype cd\ntap 340 60\nsettle 900\ntap 800 300\nsettle 900\ntap 595 60\nsettle 900\ntype ef\ntap 100 160\nsettle 900\ntap 800 300\nsettle 900\ntap 340 160\nsettle 900\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-reset.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
+	printf 'nav %s/FORM-703-more.html\nsettle 3000\ntap 100 420\nsettle 900\ntap 340 420\nsettle 900\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -825,6 +826,7 @@ DOM-702-context file:///app0:/testpages/DOM-702-context.html
 CSS-698-line-height file:///app0:/testpages/CSS-698-line-height.html
 CSS-705-linebreak file:///app0:/testpages/CSS-705-linebreak.html
 CSS-707-strokes file:///app0:/testpages/CSS-707-strokes.html
+CSS-709-values file:///app0:/testpages/CSS-709-values.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3263,6 +3265,19 @@ if [ -n "$s707s" ]; then
 fi
 echo "  CSS-707-strokes: ${s707px:-none} (255,0,0 255,191,191 255,191,191 255,255,255 255,0,0 255,127,127 255,127,127 255,255,255 0,0,255 0,0,255 255,255,255 0,0,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 0,0,255 255,255,255 255,255,255)"
 [ "$s707px" = "255,0,0 255,191,191 255,191,191 255,255,255 255,0,0 255,127,127 255,127,127 255,255,255 0,0,255 0,0,255 255,255,255 0,0,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 255,0,0 255,255,255 255,255,255 255,0,0 0,0,255 255,255,255 255,255,255 " ] || fail "SVG stroke width, cap, join or use"
+# Unit 709: values libcss dropped with the whole declaration. Each row has an
+# earlier, different value that a dropped one leaves standing. The ring is
+# outline-style: auto, read from the snapshot (its top edge, and its inside).
+vl709seg=$(pgseg CSS-709-values)
+vl709r=$(printf '%s\n' "$vl709seg" | sed -n 's/.*\[js\] \(VL709: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-709-values: ${vl709r:-no result} (VL709: 62/62 passed)"
+[ -n "$vl709seg" ] && printf '%s\n' "$vl709seg" | grep -o '\[js\] VL709 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$vl709r" = "VL709: 62/62 passed" ] || fail "CSS values browsers accept"
+s709=$(ls "$OUT"/snaps/N-*-CSS-709-values.png 2>/dev/null | head -1)
+s709px=
+[ -n "$s709" ] && s709px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s709" 880,37 880,60 880,32 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+echo "  CSS-709-values ring: ${s709px:-none} (255,0,0 255,255,255 255,255,255)"
+[ "$s709px" = "255,0,0 255,255,255 255,255,255 " ] || fail "outline-style: auto"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -5958,6 +5973,9 @@ for want in "FO703: 26/26 passed" "FT703: 9/9 passed" "VA703: 14/14 passed" "TY7
 done
 echo "  FORM-703 focus/value/type/reset: ${f703ok:-0} (FO703 26/26, FT703 9/9, VA703 14/14, TY703 6/6, RE703 20/20)"
 [ "$f703ok" = 1 ] || fbad="$fbad form-703"
+f703m=$(sed -n 's/.*gw title: \(MO703: [0-9]*\/[0-9]* passed\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  FORM-703-more: ${f703m:-no result} (Chromium: MO703: 15/15 passed)"
+[ "$f703m" = "MO703: 15/15 passed" ] || fbad="$fbad form-703-more"
 # Unit 643: init during load gets 30 s; a settled page keeps 8 s
 # (Chromium has no deadline: early=done late=done)
 flb=$(sed -n 's/.*gw title: \(LOADBUDGET early=.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
