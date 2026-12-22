@@ -34147,3 +34147,110 @@ not a regression to chase. wikipedia/archwiki unchanged. Main-tree gate exit 0,
 267 s (HY686 12/12, words 2628/2628). Cost: 150 KB of pattern tables in .rodata;
 1 KB index + word cache built lazily on the first English hyphens:auto break.
 English only.
+
+# Patch 689 — wp underline / welcome chevron
+
+Unit 689 fixed two visible defects on make.wordpress.org/core at
+960×544. Engine-only patch (netsurf); no libcss/libdom changes.
+
+## 1. Underlines: baseline-anchored, full colour, continuous
+
+`content/handlers/html/redraw.c`
+
+- New `html_redraw_decoration_y()` computes the decoration row from
+  `font_plot_style_baseline()` for the *same* text box the painter
+  draws, plus a generic offset below the baseline (~1/6em, converted
+  from points to px). This replaces `y + c->y + c->height * 0.9`,
+  which put the line ~4–5 px below the baseline on a 30 px line
+  height whatever the font.
+- Underline runs are now drawn once per line, spanning the first to
+  the last text box, instead of one run per `BOX_TEXT` sibling —
+  closing the gap at word splits.
+- The `blend_colour()` 50% blend with the background is gone; the
+  decoration colour is painted as specified.
+
+Measured: "Create a ticket" row y=381 (Chrome 383), "patches
+needing testing" 441 (Chrome 443), "handbook for contributors" 501
+(Chrome 503) — all continuous, full rgb(56,88,233). The remaining
+2 px is the site's explicit `text-underline-offset: .15em`, which
+libcss cannot parse yet (see below).
+
+## 2. "Hide welcome box" chevron no longer wraps
+
+`content/handlers/html/layout.c`, `layout_float_find_dimensions()`
+
+The generated `button::after` is a shrink-to-fit inline-block laid
+out through the float-dimension path, which reserved 16 px of
+scrollbar padding for `overflow: auto`/`scroll` even when both
+dimensions are `auto` — shrinking the content area until the chevron
+wrapped to a second line. The reserve now applies only where the
+scrolling dimension is definite (width for the bottom reserve,
+height for the right one), matching the guard already in
+`layout_block_add_scrollbar`. Button: 154×25 (was 154×66), span
+flush with the left edge, one line.
+
+## Tests
+
+- `testpages/pages/CSS-689-welcome.html` (gate `WL689`): button
+  height ~25 px, span flush left, span centred.
+- `testpages/pages/CSS-689-underline.html` (gate snapshot pixels):
+  underline row y=62 in full rgb(56,88,233) across a word-wrapping
+  link, rows 61/63 background.
+- Disarm check: with both files restored to base, WL689 falls to
+  1/4 and the underline row is y=67 in blended (155,171,244).
+
+## Follow-up (not in this patch)
+
+`text-underline-offset` needs a libcss property (shared symlink,
+not edited here). Proposal: `notes/libcss-proposal.md` — mirrors
+the existing `text-decoration-thickness` plumbing.
+
+## 2026-12-22 — unit 689, Review 1
+
+The "one run per line" change now has a working check, and the
+wide check was re-run on the final build.
+
+The live word-split gap is not nested markup: "patches needing
+testing" is a single text node in a single `<a>` (Chrome
+childNodes probe). `layout_line()` splits the text box at a
+soft-wrap opportunity (`layout_text_box_split`, `layout.c`)
+when the line is first laid out narrow; a wider relayout reuses
+the box tree and puts both fragments on one line, so the old
+per-`BOX_TEXT` runs left the first fragment's consumed space
+un-underlined. New gate page `CSS-689-underline-split`
+reproduces that state (container 180px, JS widens to 600px):
+disarmed run loops leave x 133..136 at y 62 background;
+restored, all rgb(56,88,233). The earlier `CSS-689-underline`
+page is a single text box and cannot show the gap.
+
+Final wide check: scorecard, all 21 sites, base vs fix on the
+shared `sc685` Chrome reference — overall 91.0 vs 90.9,
+wpblog/wpnews visual identical (0.922/0.891). The only visual
+drops over 0.01 are stackoverflow (−0.031) and hackernews
+(−0.015), both live-feed variance (different question lists /
+rankings between the arms and the reference, inspected frame
+by frame), not the decoration change. Gate: `GATE_EXIT:0`.
+The float scrollbar reserve is dropped only for
+`overflow: auto` with an auto dimension; `overflow: scroll`
+keeps its reserve.
+
+Still open: `text-underline-offset` (libcss, above) and
+underlines across nested inline elements (`<a>foo
+<strong>bar</strong></a>` gaps at the inline boundary in both
+builds — a different split from the live one).
+
+**Reviewer note (controller, 2026-12-22):** returned once. v1's "one underline run
+per line" change had no working check: the controller disarmed both run loops and
+CSS-689-underline stayed byte-identical (its link text is one box, nothing to gap).
+Review 1 found the real cause of the live gap -- one text node split by
+layout_text_box_split() in a narrow first layout, rejoined on one line by a later
+full-width relayout, the space left in the first fragment's ->space -- and added
+CSS-689-underline-split.html, which reproduces it. Controller checks: own disarm on
+that page -> the split space (x 133-136) white, restored blue; base vs fix
+scorecard in the same minutes on stackoverflow/hackernews/wpblog/wikipedia
+against sc686 refs: identical visuals (the junior's two drops were live feeds).
+The controller changed one line: the float scrollbar reserve is dropped only for
+overflow:auto (overflow:scroll always shows its scrollbar). Main-tree gate exit 0,
+252 s (WL689 4/4, both underline pixel checks). Not done: text-underline-offset
+and text-decoration-thickness need libcss properties (proposal in the unit's
+notes/libcss-proposal.md); the default offset is a generic ~1/6 em.
