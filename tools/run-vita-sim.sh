@@ -3562,15 +3562,24 @@ echo "  JS-block-subtree: rows differing from the parse-time build $k376r (0); $
 # subject compound and that leaves the element's style as it is answers
 # as a no-op, not a sibling-risk parent rebuild (GitHub: 441-781
 # re-selections saved per change). The page's title is Chromium-verified
-# (PASS with all three computed colours); the no-op line is the counter
-# that bites: without patch 684 the value-only data-probe change still
-# renders right but takes the parent rebuild, and the count is 0.
+# (PASS with all six computed colours). The counters bite where the
+# title cannot: the data-probe value-only change still renders right
+# without patch 684 but takes the parent rebuild (no-op count 0);
+# the three sibling controls ([data-sib] + #sib2, [data-sib2] ~ #sib3,
+# [aria-expanded] + .menu) change only a following sibling's match, so
+# dropping the non-subject guard in html_rl_attr_change_noop no-ops
+# them and the title FAILs; and data-y inside :has() must not no-op
+# either (patch 684 Review 1: :has() is not subject-only), even
+# though this libcss never matches :has() so #hasnext's colour cannot
+# be asserted in the title -- hence 6 rebuilds, one per control.
 k684t=$(sed -n 's/.*gw title: \(684 PASS.*\)/\1/p' "$R/log.txt" | tail -1)
 k684n=$(pgseg JS-attr-noop |
 	grep -c "names no selector and leaves the style as it is" || true)
 k684r=$(pgseg JS-attr-noop | grep -c "block subtree restyled" || true)
-echo "  JS-attr-noop: title '${k684t:-MISSING}'; attr no-ops ${k684n} (1 or more); parent rebuilds for the two controls ${k684r} (2 or more)"
-[ -n "$k684t" ] && [ "${k684n:-0}" -ge 1 ] && [ "${k684r:-0}" -ge 2 ] ||
+k684y=$(pgseg JS-attr-noop |
+	grep -c "data-y attribute change names no selector" || true)
+echo "  JS-attr-noop: title '${k684t:-MISSING}'; attr no-ops ${k684n} (1 or more); parent rebuilds for the six controls ${k684r} (6 or more); data-y no-ops ${k684y} (0)"
+[ -n "$k684t" ] && [ "${k684n:-0}" -ge 1 ] && [ "${k684r:-0}" -ge 6 ] && [ "${k684y:-1}" -eq 0 ] ||
 	fail "inert attribute change not answered as a no-op"
 # Patch 377: blocks inserted into or removed from a parent that also
 # holds flex/grid/table boxes, inline content or a <script> are placed
