@@ -33977,3 +33977,86 @@ master against the sc685 references: claude 88.0 -> 89.4 (visual 0.736 ->
 minute: identical (90.2 / 0.835), so content drift. Main-tree gate exit 0,
 262 s, all seven 683 checks. Not fixed: the Download label is grey on the black
 button (Chrome: white).
+
+## 2026-12-22 -- unit 690: navigator says one consistent device (vendor, product, cores, DNT)
+
+**The problem as a user sees it.** Scripts, bot checks and analytics
+read `navigator` and cross-check it against the user agent. Ours
+contradicted itself: with the default Chrome-on-Android UA a page
+saw `vendor "Anthropic/MPLS"`, `product "MacSurf"`,
+`productSub "20260531"`, `hardwareConcurrency 1` and
+`doNotTrack "1"` -- and a Dedicated Worker saw yet another set
+(`vendor ""`, `hardwareConcurrency 1`, no `product`/`doNotTrack` at
+all). Any site gating on `product === 'Gecko'`, a plausible
+`vendor`, or a consistent core count could reject us for lying,
+even though the HTTP user agent was right.
+
+**Cause and fix.** `content/handlers/javascript/quickjs/macsurf_qjs.c`
+set `vendor` correctly from `user_agent_string()` in its navigator
+block, then the "navigator extended shims" `macsurf_qjs__safe_eval`
+immediately overwrote it and five other fields; `vita_polyfill.js`
+only filled in its own `hardwareConcurrency 4` / `doNotTrack null`
+when undefined, so the shim won. `content/handlers/javascript/quickjs/worker.c`
+hard-coded its worker navigator instead of deriving it from the UA.
+Fix: one source of truth -- the `MACSURF_WINDOW_SERVICES` block in
+`macsurf_qjs.c` now sets `product` (`"Gecko"` in every browser,
+HTML spec), `productSub` (`"20100101"` for Firefox UAs, `"20030107"`
+for Chrome/Safari and others), `doNotTrack` (`null`, no user
+preference) and `hardwareConcurrency` (3) from the same
+`user_agent_string()` as `userAgent`/`vendor`; the shim's five
+assignments are now `undefined`-guarded, so they fire only on
+non-Vita builds (MacSurf untouched, `#else` branches untouched);
+`vita_polyfill.js` reports `hardwareConcurrency 3` as its fallback;
+`worker.c` derives the same fields from the same UA. The chosen
+core count is **3**: the Vita has 4 ARM cores, but the system
+firmware reserves one, so 3 are usable by apps -- `hardwareConcurrency`
+is "processors available to the agent", and reporting 4 would
+overstate what a script can actually use, while 1 understated it.
+
+**Test pages and gate checks.** `testpages/pages/JS-navigator-consistency.html`
+derives its expectations from `navigator.userAgent` (so it passes
+under the chrome, safari, firefox and vita presets and custom UAs
+alike) and checks, in the main realm and in a blob: Dedicated
+Worker: `product`, `productSub`, `vendor`, `doNotTrack`,
+`hardwareConcurrency` (≥ 1, same value in both realms); verdict in
+`document.title`, registered in `tools/run-vita-sim.sh` as
+`NET-js-navigator-consistency` with a `NAVCONS: 8/8 passed` gate
+block. `./gate.sh 1` -> `GATE_EXIT:0`. Chromium (Playwright,
+960x544): 8/8 under genuine Chrome UAs; under spoofed Safari /
+Firefox UAs Chromium keeps its host-determined vendor/productSub,
+so it is not an oracle for those two fields -- ours derives them
+from the UA in use, as specified. Disarms bite: C `product`
+`"Gecko"` -> `"MacSurf"` gives 7/8 (check 1); worker
+`hardwareConcurrency` 3 -> 1 gives 7/8 (check 6); both restored,
+8/8. `WorkerNavigator` does not exist in ours (worker navigator is
+a plain object; Chromium also reports it undefined under
+Playwright) -- not added, per the SPEC.
+
+**Numbers.** Scorecard, one run per arm, `--reuse-ref
+/home/seleron/vitabrowser-work/score/sc685` (stackoverflow 87.8 ->
+88.3, re-run 87.7; google 84.1 -> 63.5 on the first fix run -- a
+trending-search fetch timing miss, re-run 83.9 with identical text
+score 0.805; youtube 97.2, github 87.4, guardian 93.6, claude 89.4
+unchanged; bbc 94.2 -> 93.4, visual identical 0.899, text diff is
+headline rotation). No navigator-caused change on any site.
+
+**Still open.** Worker `platform`/`vendor`/`productSub`/`appVersion`
+are covered only by the `notes/sources.md` dump probes, not by the
+gate page (the gate page checks `hardwareConcurrency`, `product`
+and `doNotTrack` in workers). `tools/run-vita-sim.sh` is mode 644
+in git, so `gate.sh` needs a local `chmod +x` to run at all.
+`navigator.platform` for a custom UA falls back to
+`"PlayStation Vita"` in workers (main realm already had this
+fallback via `MACSURF_JS_PLATFORM`).
+
+**Reviewer note (controller, 2026-12-22):** accepted on first delivery. Three
+writers disagreed and the last won: the C block set vendor from the UA, the shim
+eval overwrote it with `Anthropic/MPLS` (plus product `MacSurf`, productSub
+`20260531`, cores 1, Do-Not-Track on), and worker realms hard-coded their own
+values. Now the C block is the one source for both realms. Controller checks: own
+disarm (shim vendor made unconditional again) -> `NAVCONS: 7/8 FAIL 3 got
+"Anthropic/MPLS"`, restored 8/8; nothing in our tree tests the old values (only
+existence checks in JS-apis.html); the scorecard dips the junior saw (google, bbc)
+were re-run and are live variance. hardwareConcurrency 3 = the cores the Vita gives
+apps. Main-tree gate exit 0, 260 s (NAVCONS 8/8, WORKER 14/14). Not guarded by the
+gate: the worker's platform/vendor/productSub per UA (probe dumps only).
