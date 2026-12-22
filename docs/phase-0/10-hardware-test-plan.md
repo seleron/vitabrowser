@@ -33635,3 +33635,195 @@ and are not used. Remaining GitHub css: class-change, :empty and structural
 parent rebuilds (open). Main-tree gate (8 shards, HTTPD_PORT=45460): exit 0,
 273 s, JS-attr-noop PASS with no-op/rebuild counters. Landed with a scorecard
 fix (08f2948): sandbox-aware remote-control ports.
+
+# Dedicated Web Workers (unit 682) — how it works
+
+## Design
+
+A `Worker` is a separate QuickJS runtime + context, created on the
+same allocator and interrupt handler as a page heap by
+`macsurf_qjs_new_runtime()` (16 MiB memory cap, so a worker cannot
+eat the Vita's heap). Only `WorkerGlobalScope` intrinsics are
+installed; there is no DOM, no `fetch`/XHR/`WebSocket`, no
+`SharedWorker`/`ServiceWorker`.
+
+There are **no threads**. The main loop calls
+`macsurf_worker_pump()` from `macsurf_qjs_pump_all()` after
+`qjs_xrealm_drain()`. The pump:
+
+1. starts workers whose script has arrived (`WORKER_READY`),
+2. fires due timers/intervals,
+3. drains pending jobs,
+4. delivers queued inbound messages to the worker and outbound
+   messages back to the main realm.
+
+Only opaque `char*` wire text crosses between runtimes; each realm
+encodes/decodes its own side with `__vitaEncodeWire` /
+`__vitaDecodeWire` (JSON + base64 markers for typed arrays,
+`ArrayBuffers` and `Dates`).
+
+## Lifecycle
+
+* `new Worker(url)` → polyfill `Worker` class → `__vitaWorkerCreate`.
+  `blob:` scripts resolve synchronously from the unit-679 registry
+  (`vita_blob_lookup()`); `http`/`https`/`file`/`data:` go through
+  `fetch_start()`, whose callback only accumulates bytes (no JS
+  runs from a fetch callback). Same-origin is enforced; at most
+  **4 live workers** — the 5th constructor call throws.
+* `terminate()` and `self.close()` free the heap immediately
+  (`worker_destroy`). Top-level script errors are queued and
+  delivered once to `worker.onerror` (message/filename/lineno),
+  then the heap is freed.
+* Page teardown (`js_destroyheap`, `js_newthread`) calls
+  `macsurf_worker_drop_owner()` **before** `JS_FreeContext`, which
+  destroys the realm's workers and frees the main-side
+  `main_obj` reference. The context must still be live for that
+  free — and freeing it matters: leaving the ref alive keeps the
+  Worker object reachable into `JS_FreeRuntime`'s GC, which
+  trips its `assert(list_empty(&rt->gc_obj_list))` (found via
+  the BBC scorecard crash; the fix is in `drop_owner`).
+
+## Testing
+
+* `testpages/pages/JS-worker.html` — 14 checks (blob/http
+  scripts, echo, async delivery, typed arrays, `ArrayBuffer`,
+  `importScripts`, timers, globals, `onerror`, `terminate`,
+  `close`, cap). Verdict in `document.title` and `console.log`.
+* `testpages/pages/JS-worker-leak.html` — 50 create/run/terminate
+  cycles; the gate checks `WORKERLEAK: 50/50 cycles passed` and
+  that the last engine `WORKER stats:` line ends `live=0`.
+* Both pages repaint a heartbeat row every 100 ms: the autotest
+  settles a page after 700 ms with no repaint, which otherwise
+  cuts off silent `setTimeout` chains mid-check.
+* Registered in `tools/run-vita-sim.sh` as `NET-js-worker` and
+  `NET-js-worker-leak`.
+
+## Limits
+
+No `SharedWorker`, `ServiceWorker`, real `MessagePort`s,
+`fetch`/XHR/`WebSocket`/`indexedDB` inside workers, or
+`http` `importScripts`. Worker scripts are not cached.
+
+## 2026-12-22 -- unit 682 Review 1: teardown check, OOM probe, getentropy
+
+The BBC crash fixed in the first pass (a worker left alive at
+navigation tripped `JS_FreeRuntime`'s `gc_obj_list` assertion)
+had no gate check: `JS-worker.html` terminates every worker
+with `killAll()` before its verdict, so `drop_owner` never
+runs there. Asserts are on in the sim build (no `-DNDEBUG` in
+`build-quickjs.sh`); the gap was the page, not the build.
+
+* `testpages/pages/JS-worker-teardown.html` leaves three
+  workers alive at navigation -- closure-capturing handlers, a
+  running `setInterval`, a pending http `postMessage` -- and the
+  gate (`NET-js-worker-teardown`) requires the last `WORKER
+  stats:` line in its segment or the next page's to end
+  `leaked_main_obj=0 live=0`. Disarming `drop_owner` to
+  `worker_destroy(w, 0)` gives `leaked_main_obj=3` and an abort
+  at `quickjs.c:2414` at quit; restored gives `leaked_main_obj=0`,
+  exit 0. `worker_destroy` now reports `leaked_main_obj` when
+  called with `free_main_obj == 0`, so the leak is log-visible
+  even when `live=0`.
+* `testpages/pages/JS-worker-oom-probe.html` (`NET-js-worker-oom`):
+  a worker allocating 1 MiB `ArrayBuffer`s until the 16 MiB
+  runtime cap throws surfaces as `worker.onerror` and the page
+  still runs a fresh worker -- `OOMPROBE: 2/2 passed`. Worst
+  case memory is 16 MiB x 4 workers = 64 MiB on a ~256 MiB
+  device; an allocation failure inside a worker throws inside
+  that worker's runtime only and never takes the page down.
+* `crypto.getRandomValues` in `worker.c` now uses `getentropy()`
+  (256-byte chunks, `<unistd.h>`) instead of the Vita frontend's
+  `OSTLS_RandomBytes`, so core code links in the nsmonkey host
+  build (same fix as unit 681's `blob_uuid_make`).
+* Gate `./gate.sh 2`: `GATE_EXIT:0` (`gate2.log`), including
+  the two new checks. Patch 682 rebuilt; checkpatch: PATCH OK.
+
+**Reviewer note (controller, 2026-12-22):** returned once. v1 had no check for
+its own BBC teardown-crash fix: the controller disarmed it
+(`worker_destroy(w, 0)` in `macsurf_worker_drop_owner`) and JS-worker.html still
+passed, because that page terminates every worker before it is left. Review 1
+added JS-worker-teardown.html (three workers left alive: closure-capturing
+handlers, a running setInterval, a pending http post), a `leaked_main_obj`
+counter, an out-of-memory probe (a worker allocating to its 16 MiB cap gets
+onerror, the page survives), and replaced the Vita-only `OSTLS_RandomBytes`
+with `getentropy()` (the QC agent's fix for blob.c, d79d405). Controller checks:
+own disarm of drop_owner -> `leaked_main_obj=3` and the `JS_FreeRuntime`
+gc_obj_list assertion; restored clean. The controller re-scored the six sites
+whose scores dropped in the junior's wide check, base and fix in the same
+minutes: identical, so live drift. At integration the main gate failed once:
+the teardown check expected the stats line in NET-js-module-tls's segment,
+which is not the next page in the sharded gate; the controller made the page
+navigate itself to JS-worker-teardown-after.html so the drop happens inside
+its own segment in any shard (verified fixed and disarmed, commit "Unit 682
+gate fix"). Limits: no fetch/XHR in workers, no SharedWorker/MessageChannel,
+4 workers x 16 MiB.
+
+## 2026-12-22 -- unit 685: Cloudflare precursor never built its Worker -- Blob rejected Proxy-wrapped parts
+
+**The problem as a user sees it.** Stack Overflow (every Cloudflare-protected
+site) stays on "Just a moment..." forever. Scorecard: `stackoverflow blocked
+21.3, text 0.05, visual 0.476`. Units 679 (real `blob:` URLs) and 682 (real
+Workers) had landed, yet the challenge still never constructed a Worker --
+unit 682 measured zero `WORKER` creates on the site.
+
+**Cause.** One branch point, in the `fo/` #1 response handler:
+`qjs_blob_ctor` in `content/handlers/javascript/quickjs/macsurf_qjs.c`
+gated `new Blob(parts, ...)` on `JS_IsArray()`. The precursor passes its
+17 string parts wrapped in a `Proxy` over an array; QuickJS's `JS_IsArray`
+compares the class id directly and does not punch through Proxies
+(`quickjs.h:960`; `Array.isArray` does), so the constructor threw
+`TypeError: Blob parts must be an array`, the handler died, and the 550 ms
+poller waited forever. Blob's `parts` is a WebIDL sequence, converted by
+length + indexed property access, not by Array-ness. (Wrapping
+`window.eval`/`Function` in a probe broke the precursor's decoder step and
+hid this for a while; with those wraps removed, the decode and first POST
+work. The navigator self-contradictions unit 667 noted -- `vendor:
+"Anthropic/MPLS"`, `hardwareConcurrency: 1` -- are real but do **not** gate
+this challenge: it cleared with them still in place.)
+
+**Fix.** `qjs_blob_ctor` now requires an object with a `length` and uses
+the existing length + `JS_GetPropertyUint32` loop, so proxy traps fire as
+sequence conversion does. Non-objects and length-less objects still throw.
+No Cloudflare-specific code, no fake values. The 679 registry and 682
+Worker then carry the rest unmodified: `Blob` -> `createObjectURL` ->
+`Worker` -> second `fo/` POST -> real page.
+
+**Test page and gate check.** `repo/testpages/pages/JS-blob-parts.html`
+(`BLOB: 17/19 passed`; Chromium 16/19 -- a bare array-like without
+`@@iterator` is accepted here, a superset), registered as
+`NET-js-blob-parts` in `tools/run-vita-sim.sh` with a gate block that
+`fail`s unless the segment reports `BLOB: 17/19 passed`. Disarmed (the
+`JS_IsArray` guard restored, verified landed with `grep -c`): **14/19**,
+`proxy-array: THROW`, and a live run back to "Just a moment..."; restored:
+**17/19**.
+
+**Numbers.** Plain `live-measure.sh`, 3 runs × 30 s per arm: before, all
+3 end on "Just a moment...", 1 `fo/` POST, 0 Workers; after, all 3 load
+"Newest Questions - Stack Overflow" (~14.1 s), 2 `fo/` POSTs,
+`WORKER stats: created=1 terminated=1 live=0`. Wide check, one run per
+arm, all 24 sites against `score/sc-final`: **84.4 -> 87.2**;
+stackoverflow 21.3 / 0.476 -> **76.6 / 0.691**, forum tier 42.0 -> 68.8.
+Every other site identical except hackernews visual −0.007 and ddglite
+−0.032, whose fix-arm frame is DuckDuckGo's bot-challenge page (server
+gate, no Blob involved) -- live-site variance, not a regression.
+
+**Still open.** The navigator contradictions above; `DecompressionStream` /
+`CompressionStream` still `undefined` (never looked up by this precursor);
+fetch/XHR inside Workers is still absent (682's known limits). The
+460-byte worker's inner behaviour was not probed beyond: it ran, the
+worker terminated cleanly, and the server accepted the second POST.
+
+**Reviewer note (controller, 2026-12-22):** accepted on first delivery -- the
+night's best find. The Cloudflare challenge never failed on a fingerprint: the
+precursor builds its worker with `new Blob(parts)` where `parts` is a Proxy over
+an array, and our Blob constructor used `JS_IsArray`, which does not see through
+Proxies, so it threw and the handler died before any Worker. One hunk makes the
+parts a WebIDL sequence (length + indexed get). Controller checks: BLOB 17/19
+(the two "failures" are null and string parts, which throw in Chrome too -- the
+page counts a correct throw as not passed; the gate pins 17/19), checkpatch OK.
+On master after integration (with 682): stackoverflow loads "Newest Questions"
+-- 21.3 -> 76.0 (visual 0.476 -> 0.693); bbc/oldreddit/github unchanged.
+Main-tree gate (8 shards, HTTPD_PORT=45460): exit 0, 247 s, WORKER 14/14,
+WORKERLEAK 50/50, teardown leaked_main_obj=0, OOMPROBE 2/2, BLOB 17/19. Open:
+navigator self-contradictions (vendor "Anthropic/MPLS", hardwareConcurrency
+1, product "MacSurf") left as they are; Stack Overflow's layout is unit 688.
