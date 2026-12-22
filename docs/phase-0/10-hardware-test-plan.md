@@ -35326,3 +35326,21 @@ and start grids sits at the same pixels before and after, and within one pixel o
 this unit's gate; the next scorecard covers them.
 
 **Gate.** gate710.log exit 0: JI710 30/30.
+
+## 2026-12-22 -- unit 711: SVG fill-rule
+
+**Problem.** bbc's magnifier was a black disc: every SVG path was filled with the nonzero
+rule, so an icon exported with `fill-rule="evenodd"` lost its holes.
+
+**Fix (patch 711, libsvgtiny and netsurf).** libsvgtiny reads `fill-rule` as an attribute or in
+`style=""`, lets it inherit, and puts it in the shape. `PLOT_OP_TYPE_SOLID_EVENODD` carries it
+through `svg.c` (image files) and `vb_inline_svg.c` (inline) to `vita_plot_path()`. The scanline
+filler already knew both rules.
+
+**Tests.** `CSS-711-fill-rule`, twelve snapshot pixels over eight shapes: attribute, none, style,
+inherited, nonzero inside an evenodd group, a hole by winding, a star, a background image. All
+match Chromium (one edge pixel is 255,1,1 for 255,0,0). Before, five shapes were filled in.
+
+**Still open.** `fill-rule` set from a stylesheet, `clip-rule`, and gradients (always nonzero).
+
+**Gate.** gate711.log exit 0: twelve pixels of CSS-711-fill-rule as in Chromium but for one edge pixel; CSS-707-strokes unchanged.

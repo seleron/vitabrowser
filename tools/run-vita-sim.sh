@@ -828,6 +828,7 @@ CSS-705-linebreak file:///app0:/testpages/CSS-705-linebreak.html
 CSS-707-strokes file:///app0:/testpages/CSS-707-strokes.html
 CSS-709-values file:///app0:/testpages/CSS-709-values.html
 CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
+CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3286,6 +3287,15 @@ ji710r=$(printf '%s\n' "$ji710seg" | sed -n 's/.*\[js\] \(JI710: [0-9]*\/[0-9]* 
 echo "  CSS-710-justify-items: ${ji710r:-no result} (JI710: 30/30 passed)"
 [ -n "$ji710seg" ] && printf '%s\n' "$ji710seg" | grep -o '\[js\] JI710 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ji710r" = "JI710: 30/30 passed" ] || fail "justify-items sets text-align"
+# Unit 711: SVG fill-rule. The middle of eight shapes, and the ring around it:
+# evenodd attribute, none, style, from <g>, nonzero inside an evenodd <g>, a
+# hole by winding, a star, and the first one as a background image.
+s711=$(ls "$OUT"/snaps/N-*-CSS-711-fill-rule.png 2>/dev/null | head -1)
+s711px=
+[ -n "$s711" ] && s711px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s711" 20,60 5,45 80,60 140,60 125,45 200,60 260,60 320,60 380,60 380,43 440,60 425,45 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+s711w="255,255,255 255,0,0 255,0,0 255,255,255 255,0,0 255,255,255 255,0,0 255,255,255 255,255,255 255,1,1 255,255,255 0,0,255 "
+echo "  CSS-711-fill-rule: ${s711px:-none} ($s711w)"
+[ "$s711px" = "$s711w" ] || fail "SVG fill-rule"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
