@@ -1,0 +1,164 @@
+# netsurf: an image from a srcset can be complete; img.currentSrc (patch 714)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 713)
+#
+# img.complete compared the src attribute with the URL that was loaded. An image
+# taken from a srcset has another one, so it read "still loading" for good, with
+# naturalWidth 0. bbc.com removes its grey placeholder when the photo is
+# complete.
+#
+# - object.c: with a srcset, or in a <picture>, src is not compared.
+# - macsurf_qjs.c, vita_polyfill.js: img.currentSrc, the URL that was loaded.
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -2096,9 +2096,46 @@
+ 	dom_string_unref(src);
+ }
+ 
++/* VitaBrowser unit 714: may the engine have chosen another URL than src for
++ * this <img>? With a srcset, or in a <picture>, it picks a candidate. */
++static bool img_has_candidates(dom_node *node)
++{
++	static const char *const names[] = { "srcset", "data-srcset" };
++	dom_node *up = NULL;
++	bool yes = false;
++	unsigned int i;
++
++	for (i = 0; i < 2 && !yes; i++) {
++		dom_string *name = NULL, *v = NULL;
++
++		if (dom_string_create((const uint8_t *) names[i],
++				strlen(names[i]), &name) != DOM_NO_ERR)
++			continue;
++		if (dom_element_get_attribute(node, name, &v) == DOM_NO_ERR &&
++		    v != NULL) {
++			yes = !html_img_src_is_blank(dom_string_data(v));
++			dom_string_unref(v);
++		}
++		dom_string_unref(name);
++	}
++	if (!yes && dom_node_get_parent_node(node, &up) == DOM_NO_ERR &&
++	    up != NULL) {
++		dom_string *name = NULL;
++
++		if (dom_node_get_node_name(up, &name) == DOM_NO_ERR &&
++		    name != NULL) {
++			yes = strcasecmp(dom_string_data(name),
++					"picture") == 0;
++			dom_string_unref(name);
++		}
++		dom_node_unref(up);
++	}
++	return yes;
++}
++
+ /* exported interface documented in html/html.h */
+ bool html_image_state(struct content *cc, dom_node *node, const char *src,
+-		int *state, int *width, int *height)
++		int *state, int *width, int *height, const char **url)
+ {
+ 	html_content *c = (html_content *) cc;
+ 	struct html_img_state *s;
+@@ -2108,11 +2145,15 @@
+ 	*state = s->state;
+ 	*width = s->w;
+ 	*height = s->ht;
++	*url = s->url != NULL ? nsurl_access(s->url) : NULL;
+ 	if (src != NULL && *src != '\0' && s->url != NULL &&
+ 	    c->base_url != NULL) {
+ 		nsurl *u = NULL;
+ 		if (img_src_join(c, src, &u) == NSERROR_OK) {
+-			if (!nsurl_compare(u, s->url, NSURL_COMPLETE)) {
++			/* unit 714: a candidate's URL is not src's; complete
++			 * stayed false for a srcset image on screen */
++			if (!nsurl_compare(u, s->url, NSURL_COMPLETE) &&
++			    !img_has_candidates(node)) {
+ 				*state = 0;	/* a newer src is loading */
+ 				*width = *height = 0;
+ 			}
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -166,9 +166,12 @@
+ void html_image_fetch_hidden(struct html_content *c, struct dom_node *node);
+ /** What the element's image is: state 0 loading / unknown, 1 loaded,
+  * 2 broken, with its natural size; false when nothing is known. When src
+- * is given and differs from what was loaded, the state is 0. */
++ * is given and differs from what was loaded, the state is 0, unless a srcset
++ * or <picture> chose the image (unit 714). url: what was loaded, borrowed,
++ * or NULL. */
+ bool html_image_state(struct content *c, struct dom_node *node,
+-		const char *src, int *state, int *width, int *height);
++		const char *src, int *state, int *width, int *height,
++		const char **url);
+ /** VitaBrowser patch 251: the decoded image an <img> shows (its box's
+  * object, or the image its detached fetch loaded), or NULL: what a canvas
+  * drawImage() draws. */
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4373,7 +4373,7 @@
+ static dom_string *qjs_make_domstr(const char *s);
+ 
+ /* VitaBrowser patch 250: __vitaImgState(img) -> [state, naturalWidth,
+- * naturalHeight] (state 0 loading / unknown, 1 loaded, 2 broken) for the
++ * naturalHeight, URL] (state 0 loading / unknown, 1 loaded, 2 broken) for the
+  * element's current src, or null when nothing is known of it; it backs
+  * complete / naturalWidth / naturalHeight / decode(). */
+ /* VitaBrowser patch 488: the polyfill's attachShadow hands the engine the
+@@ -4429,6 +4429,7 @@
+ 	dom_node *n;
+ 	dom_string *nm, *v = NULL;
+ 	int st = 0, w = 0, h = 0;
++	const char *url = NULL;
+ 	bool known;
+ 	JSValue a;
+ 	(void)this_val;
+@@ -4444,7 +4445,7 @@
+ 		macsurf_dom_string_unref(nm);
+ 	}
+ 	known = html_image_state(c, n, v != NULL ? dom_string_data(v) : NULL,
+-			&st, &w, &h);
++			&st, &w, &h, &url);
+ 	if (v != NULL) macsurf_dom_string_unref(v);
+ 	if (!known)
+ 		return JS_NULL;
+@@ -4452,6 +4453,7 @@
+ 	JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, st));
+ 	JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, w));
+ 	JS_SetPropertyUint32(ctx, a, 2, JS_NewInt32(ctx, h));
++	JS_SetPropertyUint32(ctx, a, 3, JS_NewString(ctx, url ? url : ""));
+ 	return a;
+ }
+ 
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -2847,6 +2847,11 @@
+ 		var s = state(this);
+ 		return !!s && s[0] !== 0;
+ 	});
++	/* unit 714: the candidate the engine chose, or src */
++	acc('currentSrc', function () {
++		var s = state(this);
++		return s && s[0] !== 0 && s[3] || (srcOf(this) ? this.src : '');
++	});
+ 	acc('naturalWidth', function () { var s = state(this); return s && s[0] === 1 ? s[1] : 0; });
+ 	acc('naturalHeight', function () { var s = state(this); return s && s[0] === 1 ? s[2] : 0; });
+ 	function dim(attr, natural, offset) {
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -2848,6 +2848,11 @@
+ "\t\tvar s = state(this);\n"
+ "\t\treturn !!s && s[0] !== 0;\n"
+ "\t});\n"
++"\t/* unit 714: the candidate the engine chose, or src */\n"
++"\tacc('currentSrc', function () {\n"
++"\t\tvar s = state(this);\n"
++"\t\treturn s && s[0] !== 0 && s[3] || (srcOf(this) ? this.src : '');\n"
++"\t});\n"
+ "\tacc('naturalWidth', function () { var s = state(this); return s && s[0] === 1 ? s[1] : 0; });\n"
+ "\tacc('naturalHeight', function () { var s = state(this); return s && s[0] === 1 ? s[2] : 0; });\n"
+ "\tfunction dim(attr, natural, offset) {\n"

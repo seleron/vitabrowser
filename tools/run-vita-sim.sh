@@ -830,6 +830,7 @@ CSS-709-values file:///app0:/testpages/CSS-709-values.html
 CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
 JS-713-title file:///app0:/testpages/JS-713-title.html
+JS-714-srcset file:///app0:/testpages/JS-714-srcset.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3310,6 +3311,12 @@ ti713w=$(printf '%s\n' "$ti713seg" | grep -o 'gw title: T713 \(five\|moved\)' | 
 echo "  JS-713-title: ${ti713r:-no result}, ${ti713w:-no late title} (TI713: 8/8 passed, gw title: T713 five gw title: T713 moved)"
 [ -n "$ti713seg" ] && printf '%s\n' "$ti713seg" | grep -o '\[js\] TI713 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ti713r$ti713w" = "TI713: 8/8 passedgw title: T713 five gw title: T713 moved " ] || fail "a title set after load"
+# Unit 714: complete, naturalWidth, currentSrc of an image from a srcset.
+ss714seg=$(pgseg JS-714-srcset)
+ss714r=$(printf '%s\n' "$ss714seg" | sed -n 's/.*\[js\] \(SS714: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-714-srcset: ${ss714r:-no result} (SS714: 13/13 passed)"
+[ -n "$ss714seg" ] && printf '%s\n' "$ss714seg" | grep -o '\[js\] SS714 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$ss714r" = "SS714: 13/13 passed" ] || fail "state of a srcset image"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

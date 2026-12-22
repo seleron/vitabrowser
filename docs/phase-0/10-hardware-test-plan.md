@@ -35371,9 +35371,10 @@ times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four 
 
 **Still open.** The first run compiles the polyfill (about 28 ms of the 49 on the host).
 
-**Gate.** `js-mo-delivery` read 5/6 in one of this unit's gates and 6/6 in the next, on the same
-build. It did not happen again in 72 loads of that page on this build and 72 on the one before, a
-third of them quiet and the rest with 48 pages at once. The failing row (6) waits for messages from a frame; the cause is not known.
+**Gate.** `js-mo-delivery` read 5/6 in one of this unit's gates and once more in unit 714's. The
+test was at fault: its row 4 reported 1600 ms after the script, and the gate takes a page's result
+700 ms after its last repaint, about 50 ms earlier. This unit made frames load a little faster, which
+used up what was left. The row now reports after 1200 ms (changed with unit 714).
 
 **Gate.** gate712.log exit 0: no polyfill error over 640 pages; js-polyfill-once 2 runs for 2 documents.
 
@@ -35403,3 +35404,27 @@ times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four 
 not in the history.
 
 **Gate.** gate713.log exit 0.
+
+## 2026-12-22 -- unit 714: an image from a srcset can be complete; img.currentSrc
+
+**Problem.** bbc's lead photo stays a grey box. Its script removes the placeholder on top when
+`img.complete` is true or `load` arrives after it has started.
+
+**Cause.** `html_image_state()` compares the URL that was loaded with the `src` attribute, and
+answers "still loading" when they differ. An image taken from a `srcset` has another URL, so
+`complete` was false and `naturalWidth` 0 for good.
+
+**Fix (patch 714).** With a `srcset`, or in a `<picture>`, `src` is not compared. `img.currentSrc`, which did not
+exist, is the URL that was loaded.
+
+**Tests.** `JS-714-srcset`, 13 rows, Chromium 13/13. The build before stops at the second row
+(`currentSrc` is undefined).
+
+**Neighbours.** Units 712, 713, 714 and the first part of 716 together against 711 on 689 pages:
+besides the new pages, `JS-module` now shows its final title (713), and 11 pages differ only in
+times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four quiet runs.
+
+**Still open.** After a script changes `srcset`, `complete` stays true until the new image arrives.
+`naturalWidth` ignores a candidate's density (`2x`).
+
+**Gate.** gate714.log exit 0.
