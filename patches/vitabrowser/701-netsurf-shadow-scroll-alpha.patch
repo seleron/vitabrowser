@@ -1,0 +1,932 @@
+# netsurf: shadows do not scroll, text keeps its colour's alpha, shadow rings are round (patch 701)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 700)
+#
+# On claude.ai/login the cookie dialog had two scrollbars Chrome does not
+# draw, grey text painted plain black or white, and the card showed square
+# light patches at its rounded corners.
+#
+# - layout.c: a box-shadow's reach is ink, not scrollable overflow. New box
+#   fields overflow_x1/y1 leave it out; scrollbars, scrollWidth/Height and the
+#   page size use them, the redraw clips keep descendant_*.
+# - font.c, redraw.c: the colour's alpha travels in the font style and is
+#   multiplied by the group opacity; underlines too. Transparent text under
+#   background-clip: text stays solid (the clipped background is not painted).
+# - redraw_border.c: html_redraw_shadow_ring_rounded() fills the shadow shape
+#   minus the box shape, both with their CSS radii, outer and inset.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -366,6 +366,14 @@
+ 	int descendant_x1;  /**< right edge of descendants */
+ 	int descendant_y1;  /**< bottom edge of descendants */
+ 
++	/* Patch 701: the right and bottom edges of the SCROLLABLE overflow
++	 * area (CSS Overflow 3, 2.2): descendant_[xy]1 without box-shadow
++	 * ink. A shadow paints outside a box but is never scrolled to, so
++	 * the redraw clips use descendant_*, while scrollbars, scrollWidth/
++	 * Height and the page size use these. */
++	int overflow_x1;    /**< right edge of the scrollable overflow */
++	int overflow_y1;    /**< bottom edge of the scrollable overflow */
++
+ 	/**
+ 	 * Margin: TOP, RIGHT, BOTTOM, LEFT.
+ 	 */
+diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -120,10 +120,13 @@
+  * \param bw     border-box width, in the units of the result
+  * \param bh     border-box height, in the units of the result
+  * \param scale  device px per CSS px (the units of the result)
++ * \param shadows  count box-shadow (Patch 701: false gives the part that is
++ *               also scrollable overflow -- a transform's, never a shadow's)
+  * \param l, t, r, b  updated to the outset past each edge, >= 0
+  */
+ static inline void box_ink_outset(const css_computed_style *style,
+-		int bw, int bh, float scale, int *l, int *t, int *r, int *b)
++		int bw, int bh, float scale, bool shadows,
++		int *l, int *t, int *r, int *b)
+ {
+ 	int32_t tfm = 0, tfm_b = 0x01000100, anim_rot = 0, bsh = 0;
+ 	bool animated;
+@@ -216,7 +219,9 @@
+ 		fb = ey - (float)bh / 2.0f + ty + 1.0f;
+ 	}
+ 
+-	if (css_computed_box_shadow_full(style) != NULL) {
++	if (!shadows) {
++		/* the transform's outset only */
++	} else if (css_computed_box_shadow_full(style) != NULL) {
+ 		/* VitaBrowser (patch 97): outer shadows from the full list,
+ 		 * grown by spread and the FULL blur. The banded painter
+ 		 * (html_redraw_shadow_bands, unit 611) paints the outer
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -1111,7 +1111,7 @@
+ 		box->height +
+ 		box->padding[BOTTOM] +
+ 		box->border[BOTTOM].width + BOX_SCROLLBAR_SLOP <
+-			box->descendant_y1;
++			box->overflow_y1;
+ }
+ 
+ 
+@@ -1122,7 +1122,7 @@
+ 		box->width +
+ 		box->padding[RIGHT] +
+ 		box->border[RIGHT].width + BOX_SCROLLBAR_SLOP <
+-			box->descendant_x1;
++			box->overflow_x1;
+ }
+ 
+ 
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -243,6 +243,7 @@
+ 	box->height = 0;
+ 	box->descendant_x0 = box->descendant_y0 = 0;
+ 	box->descendant_x1 = box->descendant_y1 = 0;
++	box->overflow_x1 = box->overflow_y1 = 0;
+ 	for (i = 0; i != 4; i++)
+ 		box->margin[i] = box->padding[i] = box->border[i].width = 0;
+ 	box->scroll_x = box->scroll_y = NULL;
+@@ -448,13 +449,13 @@
+ 	visible_width = box->width + box->padding[RIGHT] + box->padding[LEFT];
+ 	visible_height = box->height + box->padding[TOP] + box->padding[BOTTOM];
+ 
+-	full_width = ((box->descendant_x1 - box->border[RIGHT].width) >
++	full_width = ((box->overflow_x1 - box->border[RIGHT].width) >
+ 			visible_width) ?
+-			box->descendant_x1 + box->padding[RIGHT] :
++			box->overflow_x1 + box->padding[RIGHT] :
+ 			visible_width;
+-	full_height = ((box->descendant_y1 - box->border[BOTTOM].width) >
++	full_height = ((box->overflow_y1 - box->border[BOTTOM].width) >
+ 			visible_height) ?
+-			box->descendant_y1 + box->padding[BOTTOM] :
++			box->overflow_y1 + box->padding[BOTTOM] :
+ 			visible_height;
+ 
+ 	if (right) {
+diff --git a/content/handlers/html/font.c b/content/handlers/html/font.c
+--- a/content/handlers/html/font.c
++++ b/content/handlers/html/font.c
+@@ -194,8 +194,16 @@
+ 	 * is the live font_plot_style_from_css. */
+ 	fstyle->hyphens = (int)css_computed_hyphens(css);
+ 	/* patch 311: no group opacity here -- the redraw composes it
+-	 * into the style at paint time. 0 = opaque, never stack garbage. */
+-	fstyle->opacity = 0;
++	 * into the style at paint time. 0 = opaque, never stack garbage.
++	 * Patch 701: the colour's own alpha travels here, as
++	 * nscss_color_to_ns() drops it (rgb(0 0 0 / .6) painted solid
++	 * black). A fully transparent colour is 1, which every plotter
++	 * rounds to nothing, because 0 means "not supplied". */
++	{
++		unsigned int alpha = (col >> 24) & 0xff;
++		fstyle->opacity = (alpha == 0xff) ? 0 : (alpha == 0) ? 1 :
++			(plot_style_fixed)(alpha * PLOT_STYLE_SCALE / 255);
++	}
+ }
+ 
+ /* exported function documented in html/font.h. The weak stub in
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -5881,12 +5881,16 @@
+ 	}
+ 	if (layout->descendant_x1 > 1000000)
+ 		layout->descendant_x1 = 1000000;
++	if (layout->overflow_x1 > 1000000)
++		layout->overflow_x1 = 1000000;
+ 	if (layout->descendant_y1 > 1000000)
+ 		layout->descendant_y1 = 1000000;
+-	if (c->width < layout->x + layout->descendant_x1)
+-		c->width = layout->x + layout->descendant_x1;
+-	if (c->height < layout->y + layout->descendant_y1)
+-		c->height = layout->y + layout->descendant_y1;
++	if (layout->overflow_y1 > 1000000)
++		layout->overflow_y1 = 1000000;
++	if (c->width < layout->x + layout->overflow_x1)
++		c->width = layout->x + layout->overflow_x1;
++	if (c->height < layout->y + layout->overflow_y1)
++		c->height = layout->y + layout->overflow_y1;
+ 
+ 	/* fixes311 -- post-layout dimensions probe. */
+ 	macsurf_debug_log_writef(
+@@ -6641,12 +6645,16 @@
+ 		layout->margin[BOTTOM];
+ 	if (layout->descendant_x1 > 1000000)
+ 		layout->descendant_x1 = 1000000;
++	if (layout->overflow_x1 > 1000000)
++		layout->overflow_x1 = 1000000;
+ 	if (layout->descendant_y1 > 1000000)
+ 		layout->descendant_y1 = 1000000;
+-	if (c->width < layout->x + layout->descendant_x1)
+-		c->width = layout->x + layout->descendant_x1;
+-	if (c->height < layout->y + layout->descendant_y1)
+-		c->height = layout->y + layout->descendant_y1;
++	if (layout->overflow_y1 > 1000000)
++		layout->overflow_y1 = 1000000;
++	if (c->width < layout->x + layout->overflow_x1)
++		c->width = layout->x + layout->overflow_x1;
++	if (c->height < layout->y + layout->overflow_y1)
++		c->height = layout->y + layout->overflow_y1;
+ 	/* patch 253: the text is unchanged -- relabel the image's lines only
+ 	 * (the full labelling walked all 5000 paragraphs, twice per image) */
+ 	if (!html_textselection_relabel(c, box))
+@@ -13549,10 +13557,10 @@
+ 	base_c->height = layout->y + layout->padding[TOP] + layout->height +
+ 		layout->padding[BOTTOM] + layout->border[BOTTOM].width +
+ 		layout->margin[BOTTOM];
+-	if (base_c->width < layout->x + layout->descendant_x1)
+-		base_c->width = layout->x + layout->descendant_x1;
+-	if (base_c->height < layout->y + layout->descendant_y1)
+-		base_c->height = layout->y + layout->descendant_y1;
++	if (base_c->width < layout->x + layout->overflow_x1)
++		base_c->width = layout->x + layout->overflow_x1;
++	if (base_c->height < layout->y + layout->overflow_y1)
++		base_c->height = layout->y + layout->overflow_y1;
+ 	selection_reinit(c->sel);
+ 	macsurf_debug_log_writef("LIFE rebuild local: blocks placed (%u "
+ 		"added, %u removed) %+d px in %ld us, page %dx%d (%lu so far)",
+@@ -17838,10 +17846,10 @@
+ 	base_c->height = layout->y + layout->padding[TOP] + layout->height +
+ 		layout->padding[BOTTOM] + layout->border[BOTTOM].width +
+ 		layout->margin[BOTTOM];
+-	if (base_c->width < layout->x + layout->descendant_x1)
+-		base_c->width = layout->x + layout->descendant_x1;
+-	if (base_c->height < layout->y + layout->descendant_y1)
+-		base_c->height = layout->y + layout->descendant_y1;
++	if (base_c->width < layout->x + layout->overflow_x1)
++		base_c->width = layout->x + layout->overflow_x1;
++	if (base_c->height < layout->y + layout->overflow_y1)
++		base_c->height = layout->y + layout->overflow_y1;
+ 	selection_reinit(c->sel);
+ 	macsurf_debug_log_writef("LIFE rebuild local: block restyled %+d px "
+ 		"in %ld us, page %dx%d (%lu so far)", total,
+@@ -20116,10 +20124,10 @@
+ 	base_c->height = layout->y + layout->padding[TOP] + layout->height +
+ 		layout->padding[BOTTOM] + layout->border[BOTTOM].width +
+ 		layout->margin[BOTTOM];
+-	if (base_c->width < layout->x + layout->descendant_x1)
+-		base_c->width = layout->x + layout->descendant_x1;
+-	if (base_c->height < layout->y + layout->descendant_y1)
+-		base_c->height = layout->y + layout->descendant_y1;
++	if (base_c->width < layout->x + layout->overflow_x1)
++		base_c->width = layout->x + layout->overflow_x1;
++	if (base_c->height < layout->y + layout->overflow_y1)
++		base_c->height = layout->y + layout->overflow_y1;
+ 	selection_reinit(c->sel);
+ 	macsurf_debug_log_writef("LIFE rebuild local: rebuilt and laid out "
+ 		"%+d px in %ld us, page %dx%d (%lu local, %lu relaid)", delta,
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -8808,13 +8808,16 @@
+  * \param  desc_y0  updated to top of box's bbox
+  * \param  desc_x1  updated to right of box's bbox
+  * \param  desc_y1  updated to bottom of box's bbox
++ * \param  over_x1  updated to right of box's bbox without shadow ink
++ * \param  over_y1  updated to bottom of box's bbox without shadow ink
+  */
+ static void
+ layout_get_box_bbox(
+ 		const css_unit_ctx *unit_len_ctx,
+ 		struct box *box,
+ 		int *desc_x0, int *desc_y0,
+-		int *desc_x1, int *desc_y1)
++		int *desc_x1, int *desc_y1,
++		int *over_x1, int *over_y1)
+ {
+ 	{
+ 		/* fixes625 (split-scrollbar root fix, propagator catch-all):
+@@ -8855,6 +8858,9 @@
+ 		if (*desc_y1 <= *desc_y0) *desc_y1 = *desc_y0 + ((bh > 0) ? bh : 1);
+ 	}
+ 
++	*over_x1 = *desc_x1;
++	*over_y1 = *desc_y1;
++
+ 	/* The box's own drop shadow / transformed quad paints outside its
+ 	 * border edge (ink overflow, content/handlers/html/box_ink.h).
+ 	 * Include it, or every ancestor's redraw clip cuts it off. Text,
+@@ -8863,8 +8869,16 @@
+ 	if (box->style != NULL && box->type != BOX_TEXT &&
+ 			box->type != BOX_BR && box->type != BOX_INLINE_END) {
+ 		int ink_l, ink_t, ink_r, ink_b;
++		/* Patch 701: a transform's outset is scrollable overflow, a
++		 * shadow's is not (claude.ai's cookie dialog, overflow:auto
++		 * with a 0 8px 24px shadow, grew two scrollbars). */
++		box_ink_outset(box->style, *desc_x1 - *desc_x0,
++				*desc_y1 - *desc_y0, 1.0f, false,
++				&ink_l, &ink_t, &ink_r, &ink_b);
++		*over_x1 += ink_r;
++		*over_y1 += ink_b;
+ 		box_ink_outset(box->style, *desc_x1 - *desc_x0,
+-				*desc_y1 - *desc_y0, 1.0f,
++				*desc_y1 - *desc_y0, 1.0f, true,
+ 				&ink_l, &ink_t, &ink_r, &ink_b);
+ 		*desc_x0 -= ink_l;
+ 		*desc_y0 -= ink_t;
+@@ -8910,6 +8924,7 @@
+ 		int off_y)
+ {
+ 	int child_desc_x0, child_desc_y0, child_desc_x1, child_desc_y1;
++	int child_over_x1, child_over_y1;	/* Patch 701 */
+ 
+ 	/* get coordinates of child relative to box */
+ 	int child_x = child->x - off_x;
+@@ -8929,19 +8944,22 @@
+ 	/* Get child's border edge */
+ 	layout_get_box_bbox(unit_len_ctx, child,
+ 			&child_desc_x0, &child_desc_y0,
+-			&child_desc_x1, &child_desc_y1);
++			&child_desc_x1, &child_desc_y1,
++			&child_over_x1, &child_over_y1);
+ 
+ 	if (overflow_x == CSS_OVERFLOW_VISIBLE &&
+ 			html_object == false) {
+ 		/* get child's descendant bbox relative to box */
+ 		child_desc_x0 = child->descendant_x0;
+ 		child_desc_x1 = child->descendant_x1;
++		child_over_x1 = child->overflow_x1;
+ 	}
+ 	if (overflow_y == CSS_OVERFLOW_VISIBLE &&
+ 			html_object == false) {
+ 		/* get child's descendant bbox relative to box */
+ 		child_desc_y0 = child->descendant_y0;
+ 		child_desc_y1 = child->descendant_y1;
++		child_over_y1 = child->overflow_y1;
+ 	}
+ 
+ 	/* Patch 680: an inline's descendant bbox (its rect) is the
+@@ -8973,6 +8991,7 @@
+ 			child_desc_y1 = off + child->padding[TOP] + ch +
+ 				child->padding[BOTTOM] +
+ 				child->border[BOTTOM].width;
++			child_over_y1 = child_desc_y1;
+ 		}
+ 	}
+ 
+@@ -8980,6 +8999,8 @@
+ 	child_desc_y0 += child_y;
+ 	child_desc_x1 += child_x;
+ 	child_desc_y1 += child_y;
++	child_over_x1 += child_x;
++	child_over_y1 += child_y;
+ 
+ 	/* increase box's descendant bbox to contain descendants */
+ 	if (child_desc_x0 < box->descendant_x0)
+@@ -8998,6 +9019,14 @@
+ 		child_desc_y1 = LAYOUT_SAFE_MAX;
+ 	if (box->descendant_y1 < child_desc_y1)
+ 		box->descendant_y1 = child_desc_y1;
++	if (child_over_x1 > LAYOUT_SAFE_MAX)
++		child_over_x1 = LAYOUT_SAFE_MAX;
++	if (box->overflow_x1 < child_over_x1)
++		box->overflow_x1 = child_over_x1;
++	if (child_over_y1 > LAYOUT_SAFE_MAX)
++		child_over_y1 = LAYOUT_SAFE_MAX;
++	if (box->overflow_y1 < child_over_y1)
++		box->overflow_y1 = child_over_y1;
+ }
+ 
+ 
+@@ -9021,14 +9050,19 @@
+ 	/* Initialise box's descendant box to border edge box */
+ 	layout_get_box_bbox(unit_len_ctx, box,
+ 			&box->descendant_x0, &box->descendant_y0,
+-			&box->descendant_x1, &box->descendant_y1);
++			&box->descendant_x1, &box->descendant_y1,
++			&box->overflow_x1, &box->overflow_y1);
+ 
+ 	/* Extend it to contain HTML contents if box is replaced */
+ 	if (box->object && content_get_type(box->object) == CONTENT_HTML) {
+ 		if (box->descendant_x1 < content_get_width(box->object))
+ 			box->descendant_x1 = content_get_width(box->object);
++		if (box->overflow_x1 < content_get_width(box->object))
++			box->overflow_x1 = content_get_width(box->object);
+ 		if (box->descendant_y1 < content_get_height(box->object))
+ 			box->descendant_y1 = content_get_height(box->object);
++		if (box->overflow_y1 < content_get_height(box->object))
++			box->overflow_y1 = content_get_height(box->object);
+ 	}
+ 
+ 	if (box->iframe != NULL) {
+@@ -9099,6 +9133,8 @@
+ 			int save_x1 = box->descendant_x1;
+ 			int save_y0 = box->descendant_y0;
+ 			int save_y1 = box->descendant_y1;
++			int save_ox1 = box->overflow_x1;
++			int save_oy1 = box->overflow_y1;
+ 
+ 			if (ox_hidden && oy_hidden)
+ 				continue;
+@@ -9109,10 +9145,12 @@
+ 			if (ox_hidden) {
+ 				box->descendant_x0 = save_x0;
+ 				box->descendant_x1 = save_x1;
++				box->overflow_x1 = save_ox1;
+ 			}
+ 			if (oy_hidden) {
+ 				box->descendant_y0 = save_y0;
+ 				box->descendant_y1 = save_y1;
++				box->overflow_y1 = save_oy1;
+ 			}
+ 		}
+ 	}
+@@ -9333,6 +9371,8 @@
+ 		doc->descendant_y0 = 0;
+ 		doc->descendant_x1 = doc->width;
+ 		doc->descendant_y1 = doc->height;
++		doc->overflow_x1 = doc->width;
++		doc->overflow_y1 = doc->height;
+ 	}
+ 
+ 	/* fixes161d - see entry probe. */
+@@ -9454,10 +9494,11 @@
+ 
+ 	layout_get_box_bbox(unit_len_ctx, box,
+ 			&box->descendant_x0, &box->descendant_y0,
+-			&box->descendant_x1, &box->descendant_y1);
++			&box->descendant_x1, &box->descendant_y1,
++			&box->overflow_x1, &box->overflow_y1);
+ 	for (child = box->children; child; child = child->next) {
+ 		bool ox_hidden, oy_hidden;
+-		int sx0, sx1, sy0, sy1;
++		int sx0, sx1, sy0, sy1, so_x1, so_y1;
+ 		if (child->type == BOX_FLOAT_LEFT ||
+ 				child->type == BOX_FLOAT_RIGHT)
+ 			continue;
+@@ -9471,14 +9512,17 @@
+ 			continue;
+ 		sx0 = box->descendant_x0; sx1 = box->descendant_x1;
+ 		sy0 = box->descendant_y0; sy1 = box->descendant_y1;
++		so_x1 = box->overflow_x1; so_y1 = box->overflow_y1;
+ 		layout_update_descendant_bbox(unit_len_ctx, box, child, 0, 0);
+ 		if (ox_hidden) {
+ 			box->descendant_x0 = sx0;
+ 			box->descendant_x1 = sx1;
++			box->overflow_x1 = so_x1;
+ 		}
+ 		if (oy_hidden) {
+ 			box->descendant_y0 = sy0;
+ 			box->descendant_y1 = sy1;
++			box->overflow_y1 = so_y1;
+ 		}
+ 	}
+ }
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -461,6 +461,17 @@
+ 		const plot_style_t *style, const struct rect *clip,
+ 		const float outer[4], const float rx[4], const float ry[4],
+ 		const float *inner, const float *irx, const float *iry);
++/* Patch 701: one box-shadow ring of a rounded box, antialiased: the part
++ * of rect o (the shadow, or an inset shadow's padding box) outside rect h
++ * (the border box, or an inset shadow's hole), both with their CSS corner
++ * radii; grow is the shadow's spread plus its share of the blur, in device
++ * px. false: not drawn (square corners, or no path plotter). */
++bool html_redraw_shadow_ring_rounded(const struct redraw_context *ctx,
++		const plot_style_t *style, const struct box *box,
++		const css_unit_ctx *unit_len_ctx, float scale,
++		const struct rect *border_box, const struct rect *padding_box,
++		const struct rect *o, const struct rect *h, int grow,
++		bool inset);
+ /* True when the box's border can be drawn rounded: no side draws, or
+  * every side that does is solid and one colour (*colour, *any). A box
+  * whose border cannot keeps a square background too. */
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -847,6 +847,54 @@
+ }
+ 
+ /**
++ * Patch 701: the opacity a text run or its decoration paints at: its
++ * colour's alpha times the composed group opacity.
++ *
++ * \param own  the colour's alpha as font_plot_style_from_css leaves it
++ *             (0 = opaque)
++ */
++static plot_style_fixed html_redraw_text_opacity(plot_style_fixed own)
++{
++	plot_style_fixed op;
++
++	if (own <= 0 || own >= (plot_style_fixed)PLOT_STYLE_SCALE)
++		return g_group_opacity;
++	op = (plot_style_fixed)(((int64_t)own * g_group_opacity) /
++			PLOT_STYLE_SCALE);
++	return op > 0 ? op : 1;	/* 0 would read as opaque */
++}
++
++/**
++ * Patch 701: is this text filled by a background-clip:text background?
++ * Such text is "color: transparent" over a gradient. The Vita does not
++ * paint the clipped background (html_redraw_background skips it), so the
++ * text itself has to stay visible.
++ */
++static bool html_redraw_text_is_clip_fill(const struct box *box)
++{
++	const struct box *b, *s, *e;
++
++	for (b = box; b != NULL; b = b->parent) {
++		if (b->style != NULL && css_computed_background_clip(b->style)
++				== CSS_BACKGROUND_CLIP_TEXT)
++			return true;
++		/* an inline's content is its following siblings, up to its
++		 * INLINE_END */
++		for (s = b->prev; s != NULL; s = s->prev) {
++			if (s->type != BOX_INLINE || s->style == NULL ||
++			    s->inline_end == NULL ||
++			    css_computed_background_clip(s->style) !=
++					CSS_BACKGROUND_CLIP_TEXT)
++				continue;
++			for (e = b; e != NULL; e = e->next)
++				if (e == s->inline_end)
++					return true;
++		}
++	}
++	return false;
++}
++
++/**
+  * Redraw a short text string, complete with highlighting
+  * (for selection/search)
+  *
+@@ -893,8 +941,9 @@
+ 
+ 	/* patch 311: the text paints at the composed group opacity
+ 	 * (html_redraw_box). Text/borders/images at partial opacity
+-	 * used to paint opaque; text now follows the group. */
+-	plot_fstyle.opacity = g_group_opacity;
++	 * used to paint opaque; text now follows the group.
++	 * Patch 701: times the colour's own alpha. */
++	plot_fstyle.opacity = html_redraw_text_opacity(fstyle->opacity);
+ 
+ 	/* is this box part of a selection? */
+ 	if (!excluded && ctx->interactive == true) {
+@@ -1008,6 +1057,9 @@
+ 				}
+ 			}
+ 
++			/* Patch 701: the highlight is solid, and so is the
++			 * contrasting text on it, whatever the colour's alpha */
++			fstyle_hback.opacity = g_group_opacity;
+ 			fstyle_hback.background =
+ 				pstyle_fill_hback.fill_colour;
+ 			fstyle_hback.foreground = colour_to_bw_furthest(
+@@ -1400,7 +1452,7 @@
+ 	font_plot_style_from_css(unit_len_ctx, box->style, &fstyle);
+ 	fstyle.background = background_colour;
+ 	/* patch 311: gadget text follows the group opacity too */
+-	fstyle.opacity = g_group_opacity;
++	fstyle.opacity = html_redraw_text_opacity(fstyle.opacity);
+ 
+ 	if (box->gadget->value) {
+ 		text = box->gadget->value;
+@@ -1549,7 +1601,7 @@
+  * top, so it is painted last.
+  *
+  * Approximations: blur widens the shadow by half the blur radius and fades
+- * it by 2 / (2 + blur); border-radius is ignored. A 1px ring
++ * it by 2 / (2 + blur). A rounded box's ring is rounded (Patch 701). A 1px ring
+  * ("inset 0 0 0 1px c", Tailwind's ring and shadow-field) is exact.
+  */
+ /* VitaBrowser unit 611: the share of a blurred shadow's edge covered at
+@@ -1881,6 +1933,15 @@
+ 			h.y0 += vy + grow;
+ 			h.y1 += vy - grow;
+ 		}
++		/* Patch 701: around a rounded box the ring is rounded: the
++		 * border shape's corners (outer shadow) or the padding
++		 * shape's (inset). The square ring left the page's colour in
++		 * the notches of the box's corners. */
++		if (box != NULL && ulc != NULL && box->style == style &&
++		    html_redraw_shadow_ring_rounded(ctx, &ps, box, ulc,
++				scale, border_box, padding_box, &o, &h,
++				grow, inset))
++			continue;
+ 		if (!html_redraw_rect_minus(ctx, &ps, o, h))
+ 			return false;
+ 	}
+@@ -3713,6 +3774,7 @@
+  * \param  y       y coordinate of parent of box
+  * \param  scale   scale for redraw
+  * \param  colour  colour for decorations
++ * \param  opacity opacity for decorations (Patch 701)
+  * \param  kind    0 underline, 1 overline, 2 line-through (Patch 689)
+  * \param  dstyle  text-decoration-style (#249)
+  * \param  html    html content (Patch 689: unit context for baselines)
+@@ -3726,6 +3788,7 @@
+ 				   int x, int y,
+ 				   float scale,
+ 				   colour colour,
++				   plot_style_fixed opacity,
+ 				   unsigned int kind,
+ 				   uint8_t dstyle,
+ 				   int dthick,
+@@ -3757,6 +3820,7 @@
+ 		0   /* transform_oy */
+ 	};
+ 	plot_style_box.stroke_colour = colour;
++	plot_style_box.opacity = opacity;	/* Patch 701 */
+ 
+ 	/* Patch 689: one run per line, spanning first text box to last.
+ 	 * Drawing per BOX_TEXT sibling left a gap at every word split
+@@ -3798,6 +3862,7 @@
+  * \param  y       y coordinate of box
+  * \param  scale   scale for redraw
+  * \param  colour  colour for decorations
++ * \param  opacity opacity for decorations (Patch 701)
+  * \param  kind    0 underline, 1 overline, 2 line-through (Patch 689)
+  * \param  html    html content (Patch 689: unit context for baselines)
+  * \param  ctx	   current redraw context
+@@ -3810,6 +3875,7 @@
+ 				  int x, int y,
+ 				  float scale,
+ 				  colour colour,
++				  plot_style_fixed opacity,
+ 				  unsigned int kind,
+ 				  uint8_t dstyle,
+ 				  int dthick,
+@@ -3841,6 +3907,7 @@
+ 		0   /* transform_oy */
+ 	};
+ 	plot_style_box.stroke_colour = colour;
++	plot_style_box.opacity = opacity;	/* Patch 701 */
+ 
+ 	/* Draw through text descendants. Patch 689: as in the inline
+ 	 * case, consecutive text children on one line form a single run
+@@ -3868,7 +3935,7 @@
+ 			   (c->type == BOX_BLOCK)) {
+ 			if (!html_redraw_text_decoration_block(html, c,
+ 					x + c->x, y + c->y,
+-					scale, colour, kind, dstyle,
++					scale, colour, opacity, kind, dstyle,
+ 					dthick, ctx))
+ 				return false;
+ 			c = c->next;
+@@ -3907,6 +3974,8 @@
+ 	uint8_t dcstatus;
+ 	uint8_t dstyle;
+ 	int dthick;
++	unsigned int alpha;
++	plot_style_fixed opacity;
+ 
+ 	css_computed_color(box->style, &col);
+ 	fgcol = nscss_color_to_ns(col);
+@@ -3917,6 +3986,16 @@
+ 	dcstatus = css_computed_text_decoration_color(box->style, &dcol);
+ 	if (dcstatus == CSS_TEXT_DECORATION_COLOR_COLOR)
+ 		fgcol = nscss_color_to_ns(dcol);
++	else
++		dcol = col;
++
++	/* Patch 701: the line fades with its colour's alpha and with the
++	 * group, as the text does (both were dropped: solid lines). */
++	alpha = (dcol >> 24) & 0xff;
++	if (alpha == 0)
++		return true;
++	opacity = html_redraw_text_opacity(
++			(plot_style_fixed)(alpha * PLOT_STYLE_SCALE / 255));
+ 
+ 	/* #249: text-decoration-style (solid/double/dotted/dashed/wavy). */
+ 	dstyle = css_computed_text_decoration_style(box->style);
+@@ -3945,7 +4024,7 @@
+ 					decoration[i])
+ 				if (!html_redraw_text_decoration_inline(html, box,
+ 						x_parent, y_parent, scale,
+-						fgcol, i, dstyle,
++						fgcol, opacity, i, dstyle,
+ 						dthick, ctx))
+ 					return false;
+ 	} else {
+@@ -3956,7 +4035,7 @@
+ 						x_parent + box->x,
+ 						y_parent + box->y,
+ 						scale,
+-						fgcol, i, dstyle,
++						fgcol, opacity, i, dstyle,
+ 						dthick, ctx))
+ 				return false;
+ 	}
+@@ -4338,10 +4417,9 @@
+ 
+ 	font_plot_style_from_css(&html->unit_len_ctx, box->style, &fstyle);
+ 	fstyle.background = current_background_color;
+-	/* patch 311: the overflow ellipsis paints via this style
+-	 * directly, so it takes the group opacity here (body text
+-	 * takes it in text_redraw). */
+-	fstyle.opacity = g_group_opacity;
++	/* Patch 701: transparent text that a clipped background would fill */
++	if (fstyle.opacity == 1 && html_redraw_text_is_clip_fill(box))
++		fstyle.opacity = 0;
+ 
+ 	/* #251: text-align:justify spreads leftover width across spaces by
+ 	 * adding a per-space delta (computed per justified line in
+@@ -4466,7 +4544,12 @@
+ 			(void) ctx->plot->rectangle(ctx, &fill_style, &r);
+ 
+ 			/* Paint the ellipsis at the cleared slot. Use the
+-			 * same baseline math text_redraw uses. */
++			 * same baseline math text_redraw uses. patch 311:
++			 * it paints via this style directly, so it takes the
++			 * group opacity here (body text takes it in
++			 * text_redraw). */
++			fstyle.opacity = html_redraw_text_opacity(
++					fstyle.opacity);
+ 			(void) ctx->plot->text(ctx, &fstyle,
+ 					ell_x,
+ 					y + font_plot_style_baseline(
+@@ -6276,7 +6359,7 @@
+ 				int by1 = y + padding_height + border_bottom;
+ 				int ink_l, ink_t, ink_r, ink_b;
+ 				box_ink_outset(bg_box->style, bx1 - bx0,
+-						by1 - by0, scale, &ink_l, &ink_t,
++						by1 - by0, scale, true, &ink_l, &ink_t,
+ 						&ink_r, &ink_b);
+ 				if (ink_l || ink_t || ink_r || ink_b) {
+ 					struct rect ink;
+diff --git a/content/handlers/html/redraw_border.c b/content/handlers/html/redraw_border.c
+--- a/content/handlers/html/redraw_border.c
++++ b/content/handlers/html/redraw_border.c
+@@ -1178,7 +1178,8 @@
+ #define M_PI 3.14159265358979323846
+ #endif
+ #define HTML_RR_SEG_MAX 16
+-#define HTML_RR_FLOATS (2 * (4 * (HTML_RR_SEG_MAX + 1) * 3 + 1))
++#define HTML_RR_POINTS (4 * (HTML_RR_SEG_MAX + 1))
++#define HTML_RR_FLOATS (2 * (HTML_RR_POINTS * 3 + 1))
+ 
+ bool html_redraw_corner_radii(const struct box *box,
+ 		const css_unit_ctx *unit_len_ctx, float scale, float bw,
+@@ -1227,17 +1228,15 @@
+ 	return true;
+ }
+ 
+-/* Append one rounded rectangle as a closed subpath: corners clockwise
+- * from the top left, or anticlockwise (the ring's hole). */
+-static unsigned int html_rr_subpath(float *p, unsigned int n,
+-		const float r[4], const float rx[4], const float ry[4],
+-		bool anticlockwise)
++/* A rounded rectangle's outline, clockwise from the top left corner:
++ * at most HTML_RR_POINTS points. */
++static unsigned int html_rr_points(float pts[][2],
++		const float r[4], const float rx[4], const float ry[4])
+ {
+ 	/* each corner's centre and start angle (y down, so increasing
+ 	 * angle runs clockwise on screen) */
+ 	float cx[4], cy[4], a0[4];
+-	float pts[4 * (HTML_RR_SEG_MAX + 1)][2];
+-	unsigned int np = 0, i;
++	unsigned int np = 0;
+ 	int k, s;
+ 
+ 	cx[0] = r[0] + rx[0]; cy[0] = r[1] + ry[0]; a0[0] = (float)M_PI;
+@@ -1265,6 +1264,16 @@
+ 			np++;
+ 		}
+ 	}
++	return np;
++}
++
++/* Append a polygon as a closed subpath, in its own order or reversed
++ * (a ring's hole). */
++static unsigned int html_rr_emit(float *p, unsigned int n,
++		float pts[][2], unsigned int np, bool anticlockwise)
++{
++	unsigned int i;
++
+ 	for (i = 0; i < np; i++) {
+ 		unsigned int j = anticlockwise ? np - 1 - i : i;
+ 		p[n++] = (float)(i == 0 ? PLOTTER_PATH_MOVE :
+@@ -1276,6 +1285,138 @@
+ 	return n;
+ }
+ 
++/* Append one rounded rectangle as a closed subpath: corners clockwise
++ * from the top left, or anticlockwise (the ring's hole). */
++static unsigned int html_rr_subpath(float *p, unsigned int n,
++		const float r[4], const float rx[4], const float ry[4],
++		bool anticlockwise)
++{
++	float pts[HTML_RR_POINTS][2];
++
++	return html_rr_emit(p, n, pts, html_rr_points(pts, r, rx, ry),
++			anticlockwise);
++}
++
++/* Patch 701: cut a convex polygon to the inside of a convex clockwise
++ * (y down) one, edge by edge (Sutherland-Hodgman). Each edge adds at most
++ * one point. in[] is overwritten; the result is in in[], its length
++ * returned. */
++static unsigned int html_rr_intersect(float in[][2], unsigned int n,
++		float by[][2], unsigned int nby, float tmp[][2],
++		unsigned int size)
++{
++	unsigned int e, i, m;
++
++	for (e = 0; e < nby && n > 0; e++) {
++		const float *a = by[e], *b = by[(e + 1) % nby];
++		float ex = b[0] - a[0], ey = b[1] - a[1];
++
++		if (ex * ex + ey * ey < 1e-6f)
++			continue;	/* a repeated point: no edge */
++		m = 0;
++		/* rounding on a shared edge could add more: stay in tmp */
++		for (i = 0; i < n && m + 2 <= size; i++) {
++			const float *p = in[i], *q = in[(i + 1) % n];
++			/* >= 0: right of a->b, the inside */
++			float dp = ex * (p[1] - a[1]) - ey * (p[0] - a[0]);
++			float dq = ex * (q[1] - a[1]) - ey * (q[0] - a[0]);
++
++			if (dp >= 0) {
++				tmp[m][0] = p[0];
++				tmp[m][1] = p[1];
++				m++;
++			}
++			if ((dp >= 0) != (dq >= 0)) {
++				float t = dp / (dp - dq);
++				tmp[m][0] = p[0] + t * (q[0] - p[0]);
++				tmp[m][1] = p[1] + t * (q[1] - p[1]);
++				m++;
++			}
++		}
++		memcpy(in, tmp, m * sizeof(tmp[0]));
++		n = m;
++	}
++	return n;
++}
++
++/* exported function documented in html/private.h */
++bool html_redraw_shadow_ring_rounded(const struct redraw_context *ctx,
++		const plot_style_t *style, const struct box *box,
++		const css_unit_ctx *unit_len_ctx, float scale,
++		const struct rect *border_box, const struct rect *padding_box,
++		const struct rect *o, const struct rect *h, int grow,
++		bool inset)
++{
++	static const float identity[6] = { 1, 0, 0, 1, 0, 0 };
++	/* the hole gains at most a point per edge of the outer shape */
++	float opts[HTML_RR_POINTS][2], hpts[2 * HTML_RR_POINTS][2];
++	float tmp[2 * HTML_RR_POINTS][2];
++	float p[3 * (HTML_RR_POINTS * 3 + 1)];
++	float rx[4], ry[4], gx[4], gy[4], or[4], hr[4];
++	float bl = 0, bt = 0, br = 0, bb = 0;
++	unsigned int n, no, nh = 0;
++	plot_style_t st = *style;
++	int k;
++
++	if (ctx->plot->path == NULL || o->x0 >= o->x1 || o->y0 >= o->y1 ||
++	    !html_redraw_corner_radii(box, unit_len_ctx, scale,
++			(float)(border_box->x1 - border_box->x0),
++			(float)(border_box->y1 - border_box->y0), rx, ry))
++		return false;
++
++	if (inset) {
++		/* the padding edge's radii: less the border widths */
++		bl = (float)(padding_box->x0 - border_box->x0);
++		bt = (float)(padding_box->y0 - border_box->y0);
++		br = (float)(border_box->x1 - padding_box->x1);
++		bb = (float)(border_box->y1 - padding_box->y1);
++	}
++	for (k = 0; k < 4; k++) {
++		float g = inset ? -(float)grow : (float)grow;
++
++		rx[k] -= (k == 0 || k == 3) ? bl : br;
++		ry[k] -= (k < 2) ? bt : bb;
++		if (rx[k] <= 0 || ry[k] <= 0)
++			rx[k] = ry[k] = 0;
++		/* the spread shape: a sharp corner stays sharp, a radius
++		 * smaller than the spread grows by less (CSS Backgrounds 3,
++		 * 6.1.1) */
++		gx[k] = rx[k] + g;
++		gy[k] = ry[k] + g;
++		if (g > 0) {
++			float m = rx[k] < ry[k] ? rx[k] : ry[k];
++			if (m < g) {
++				float d = m / g - 1.0f;
++				gx[k] = rx[k] + g * (1.0f + d * d * d);
++				gy[k] = ry[k] + g * (1.0f + d * d * d);
++			}
++		}
++		if (gx[k] <= 0 || gy[k] <= 0)
++			gx[k] = gy[k] = 0;
++	}
++	or[0] = (float)o->x0; or[1] = (float)o->y0;
++	or[2] = (float)o->x1; or[3] = (float)o->y1;
++	hr[0] = (float)h->x0; hr[1] = (float)h->y0;
++	hr[2] = (float)h->x1; hr[3] = (float)h->y1;
++
++	/* The fill is nonzero, so a hole wound the other way is empty only
++	 * where the outer shape covers it: the hole is cut to that shape
++	 * first (an offset larger than the spread puts part of it outside). */
++	no = html_rr_points(opts, or, inset ? rx : gx, inset ? ry : gy);
++	if (hr[2] > hr[0] && hr[3] > hr[1]) {
++		nh = html_rr_points(hpts, hr, inset ? gx : rx,
++				inset ? gy : ry);
++		nh = html_rr_intersect(hpts, nh, opts, no, tmp,
++				2 * HTML_RR_POINTS);
++	}
++	n = html_rr_emit(p, 0, opts, no, false);
++	if (nh >= 3)
++		n = html_rr_emit(p, n, hpts, nh, true);
++	st.stroke_type = PLOT_OP_TYPE_NONE;
++	st.fill_type = PLOT_OP_TYPE_SOLID;
++	return ctx->plot->path(ctx, &st, p, n, identity) == NSERROR_OK;
++}
++
+ nserror html_redraw_rounded_shape(const struct redraw_context *ctx,
+ 		const plot_style_t *style, const struct rect *clip,
+ 		const float outer[4], const float rx[4], const float ry[4],
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -11496,8 +11496,8 @@
+ 			b->border[TOP].width + b->border[BOTTOM].width;
+ 		/* fixes1132 - same sentinel-height→descendant-extent
+ 		 * fallback as qjs_el_metric's QJS_M_OFFH above. */
+-		if (h <= 1 && qjs_sane(b->descendant_y1) > h + 10)
+-			h = qjs_sane(b->descendant_y1)
++		if (h <= 1 && qjs_sane(b->overflow_y1) > h + 10)
++			h = qjs_sane(b->overflow_y1)
+ 				+ b->padding[TOP] + b->padding[BOTTOM]
+ 				+ b->border[TOP].width
+ 				+ b->border[BOTTOM].width;
+@@ -11655,8 +11655,8 @@
+ 		 * clamped), but descendant_y1 is the real content extent
+ 		 * (250+). When the explicit height is a clear sentinel (≤1)
+ 		 * and content is meaningfully taller, answer content. */
+-		if (v <= 1 && qjs_sane(b->descendant_y1) > v + 10)
+-			v = qjs_sane(b->descendant_y1) + py + by;
++		if (v <= 1 && qjs_sane(b->overflow_y1) > v + 10)
++			v = qjs_sane(b->overflow_y1) + py + by;
+ 		break;
+ 	/* clientWidth/Height EXCLUDE the border and include padding. */
+ 	case QJS_M_CLIW: v = qjs_sane(b->width) + px; break;
+@@ -11689,15 +11689,16 @@
+ 			x - b->border[LEFT].width - pxo;
+ 		break;
+ 	}
+-	/* scrollWidth/Height are the DESCENDANT extent -- how big the content
++	/* scrollWidth/Height are the scrollable overflow extent (Patch 701:
++	 * the descendants' without shadow ink) -- how big the content
+ 	 * is, not how big the box is. That distinction is the entire point of
+ 	 * the property: overflow checks compare it against clientWidth. */
+ 	case QJS_M_SCRW:
+-		v = qjs_sane(b->descendant_x1) > 0 ? qjs_sane(b->descendant_x1)
++		v = qjs_sane(b->overflow_x1) > 0 ? qjs_sane(b->overflow_x1)
+ 			: (qjs_sane(b->width) + px);
+ 		break;
+ 	case QJS_M_SCRH:
+-		v = qjs_sane(b->descendant_y1) > 0 ? qjs_sane(b->descendant_y1)
++		v = qjs_sane(b->overflow_y1) > 0 ? qjs_sane(b->overflow_y1)
+ 			: (qjs_sane(b->height) + py);
+ 		break;
+ 	default: v = 0; break;

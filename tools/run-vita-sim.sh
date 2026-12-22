@@ -807,6 +807,9 @@ CSS-691-download file:///app0:/testpages/CSS-691-download.html
 CSS-700-placeholder file:///app0:/testpages/CSS-700-placeholder.html
 JS-699-sib-reach file:///app0:/testpages/JS-699-sib-reach.html
 JS-699-sib-mixed file:///app0:/testpages/JS-699-sib-mixed.html
+CSS-701-shadow-scroll file:///app0:/testpages/CSS-701-shadow-scroll.html
+CSS-701-text-alpha file:///app0:/testpages/CSS-701-text-alpha.html
+CSS-701-shadow-corners file:///app0:/testpages/CSS-701-shadow-corners.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3138,6 +3141,55 @@ xm699r=$(printf '%s\n' "$xm699seg" | sed -n 's/.*\[js\] \(XM699: [0-9]*\/[0-9]* 
 echo "  JS-699-sib-mixed: ${xm699r:-no result} (XM699: 3/3 passed)"
 [ -n "$xm699seg" ] && printf '%s\n' "$xm699seg" | grep -o '\[js\] XM699 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$xm699r" = "XM699: 3/3 passed" ] || fail "a sibling rule with a dropped :has() branch and a live one"
+# Unit 701 (claude.ai): a box-shadow is not scrollable overflow. Chromium
+# 10/10, before 3/10. The bars are drawn, not scriptable: snapshot reds at
+# the shadowed box's right and bottom edge and a child ring (no bars: 221
+# 221 180; before 249 249 76), then the tall and wide controls, which keep
+# their bars (not the box's 221).
+so701seg=$(pgseg CSS-701-shadow-scroll)
+so701r=$(printf '%s\n' "$so701seg" | sed -n 's/.*\[js\] \(SO701: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+so701s=$(ls "$OUT"/snaps/N-*-CSS-701-shadow-scroll.png 2>/dev/null | head -1)
+so701px=
+[ -n "$so701s" ] && so701px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$so701s" \
+	172,80 100,112 372,112 572,80 700,112 | awk '{printf "%s ", $2}')
+echo "  CSS-701-shadow-scroll: ${so701r:-no result} (SO701: 10/10 passed); reds ${so701px:-none}(221 221 180, then two bars, not 221)"
+[ -n "$so701seg" ] && printf '%s\n' "$so701seg" | grep -o '\[js\] SO701 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$so701r" = "SO701: 10/10 passed" ] || fail "box-shadow counted as scrollable overflow"
+echo "$so701px" | awk '{ exit !(NF == 5 && $1 == 221 && $2 == 221 && $3 == 180 && $4 != 221 && $5 != 221) }' || fail "scrollbars from a box-shadow (or none on real overflow)"
+# Unit 701: text and its underline paint at their colour's alpha. Full-block
+# glyphs, snapshot reds, Chromium's values within 2: black .6, white .57 on
+# #303030, #000, #666, .5 in an opacity .5 group, transparent, transparent
+# under background-clip:text (block, inline: must stay visible), inherited
+# .6, an input's text, an underline at .5, an opaque underline.
+# Before: 0 255 0 102 127 0 0 0 0 0 0 0. The script part is a control.
+ta701seg=$(pgseg CSS-701-text-alpha)
+ta701r=$(printf '%s\n' "$ta701seg" | sed -n 's/.*\[js\] \(TA701: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+ta701s=$(ls "$OUT"/snaps/N-*-CSS-701-text-alpha.png 2>/dev/null | head -1)
+ta701px=
+[ -n "$ta701s" ] && ta701px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$ta701s" \
+	36,70 136,70 236,70 336,70 436,70 536,70 636,70 836,70 736,70 36,170 240,189 440,189 | awk '{printf "%s ", $2}')
+ta701bad=$(echo "$ta701px" | awk '{ split("102 165 0 102 191 255 0 0 102 102 127 0", w, " ")
+	n = 0; for (i = 1; i <= 12; i++) { d = $i - w[i]; if (d < 0) d = -d; if (d > 2 || $i == "") n++ }
+	print n }')
+echo "  CSS-701-text-alpha: ${ta701r:-no result} (TA701: 4/4 passed); reds ${ta701px:-none}(102 165 0 102 191 255 0 0 102 102 127 0, within 2); off by more ${ta701bad:-?} (0)"
+[ "$ta701r" = "TA701: 4/4 passed" ] || fail "computed colour alpha"
+[ "$ta701bad" = 0 ] || fail "text colour alpha not painted"
+# Unit 701: a box-shadow ring follows the box's rounded corners. Snapshot
+# reds, Chromium's values within 2 (points in the page's comment); before,
+# a square ring: 255 0 0 255 255 127 127 0 255 0 255 255 0 255 0 0 0 255.
+sc701seg=$(pgseg CSS-701-shadow-corners)
+sc701r=$(printf '%s\n' "$sc701seg" | sed -n 's/.*\[js\] \(SC701: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+sc701s=$(ls "$OUT"/snaps/N-*-CSS-701-shadow-corners.png 2>/dev/null | head -1)
+sc701px=
+[ -n "$sc701s" ] && sc701px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sc701s" \
+	63,63 44,44 150,50 150,110 303,63 286,49 400,170 541,61 552,72 640,65 640,110 \
+	150,250 150,350 150,265 288,228 285,225 525,225 640,280 | awk '{printf "%s ", $2}')
+sc701bad=$(echo "$sc701px" | awk '{ split("0 255 0 255 127 255 127 255 0 0 255 255 0 255 0 255 0 255", w, " ")
+	n = 0; for (i = 1; i <= 18; i++) { d = $i - w[i]; if (d < 0) d = -d; if (d > 2 || $i == "") n++ }
+	print n }')
+echo "  CSS-701-shadow-corners: ${sc701r:-no result} (SC701: 4/4 passed); reds ${sc701px:-none}; off by more than 2: ${sc701bad:-?} (0)"
+[ "$sc701r" = "SC701: 4/4 passed" ] || fail "shadow-corners layout"
+[ "$sc701bad" = 0 ] || fail "box-shadow around rounded corners"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

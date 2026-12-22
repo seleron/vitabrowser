@@ -34944,3 +34944,52 @@ restyles guardian's `<body>` whole (~173 ms); a removal that joins two lines bui
 parent again (~64 ms, bbc).
 
 **Gate.** `gate699.log` exit 0. An earlier run (`gate699-timing.log`) failed one row, `JS-list-nested-stall` 7: median gap 121 ms against a bound of 100, as gate 700 had at 128 ms before this patch. Nine runs each of the 700 and 699 binaries side by side spent the same engine time (median 1799 and 1770 ms), and the page alone measures 54 ms. The gate now repeats such a page once, alone, when nothing but its timing row fails; the bound is unchanged.
+
+## 2026-12-22 -- unit 701: shadows do not scroll, text keeps its alpha, shadow rings are round
+
+**Problem.** On claude.ai/login the cookie dialog had a vertical and a horizontal
+scrollbar, its grey text was plain white, the card's grey text plain black, and the white
+card showed square light patches at its corners. RTE's consent dialog had a scrollbar
+Chrome does not draw.
+
+**Cause.** Three separate ones, all in `content/handlers/html`:
+
+- `layout.c: layout_get_box_bbox()` adds the box-shadow's reach to the descendant extent, so
+  that ancestors' clips do not cut the shadow. `box_vscrollbar_present()`,
+  `box_handle_scrollbars()`, `scrollWidth/Height` and the page size read the same extent: an
+  `overflow: auto` box with `0 8px 24px` overflowed itself by 24 and 32 px.
+- `font.c: font_plot_style_from_css()` converts the colour with `nscss_color_to_ns()`, which
+  drops its alpha. `rgb(0 0 0 / .6)` painted black; `color: transparent` did too.
+- `redraw.c: html_redraw_box_shadows()` drew a shadow without blur (or with unequal corner
+  radii) as a square ring around the border rectangle; the notches of the rounded corners
+  kept the page's colour.
+
+**Fix (patch 701).** `struct box` gains `overflow_x1/y1`, the descendant extent without
+shadow ink (a transform's reach still counts); scrollbars, scroll sizes, the page size and
+the zero-height fallback of `offsetHeight` use it, the clips keep the old extent. The
+colour's alpha travels in the font style and is multiplied by the group opacity at paint
+time; underlines take their colour's alpha and the group's as well. Transparent text under
+`background-clip: text` stays solid, because the Vita does not paint the clipped background.
+`redraw_border.c: html_redraw_shadow_ring_rounded()` fills the shadow shape minus the box
+shape, both with their CSS radii, outer and inset.
+
+**Checks.** `CSS-701-shadow-scroll` (Chromium 10/10, before 3, after 10, plus snapshot
+pixels for the bars; tall and wide content keep theirs), `CSS-701-text-alpha` (12 snapshot
+points) and `CSS-701-shadow-corners` (18 points): every point equals Chromium's, before 7
+and 7 were wrong. Twelve deliberate breaks each fail a check. The script rows of the last
+two pages are controls and pass before the fix too; their pixels are the test.
+
+**Numbers.** Same references, one run per arm: claude 89.8 -> 90.2 (visual 0.781 -> 0.789),
+rte 93.7 -> 94.1 (0.843 -> 0.852); mdn 95.7, github 94.6, youtube 97.2, guardian 94.1 and
+python 91.5 unchanged. On claude.ai a frame costs more plot calls, 568 -> 942 (the rounded
+rings are filled row by row); the simulator's CPU time did not move (16 and 17 ms), the
+device has not been measured.
+
+**Not a bug.** The dialog is 260 px high here and 252 in the reference: the page gives a
+touch device 32 px buttons. Chromium with a touch profile puts it at 568,276 384x260, as we do.
+
+**Still open.** A blurred shadow of a box without an opaque background is still a flat ring
+(now rounded). `scrollWidth` counts the right border. The dialog's buttons compute radius
+10px and line-height 22px, Chromium 8 and 20.
+
+**Gate.** `gate701.log` exit 0, with nothing else running. The run before it (`gate701-timing.log`) failed one timing row, `JS-list-nested-stall` 7 (147 ms, and 130 ms when measured again, against a bound of 100) while three agents were building and testing. Five paired runs of the 699 and 701 binaries spent the same layout time (median 736 and 718 ms).
