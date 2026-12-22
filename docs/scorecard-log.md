@@ -840,3 +840,45 @@ stackoverflow +0.5, google -0.2: live content.
 Lowest loaded visuals: ddglite 0.402 (Chrome reference blocked), github 0.684
 (@layer, unit 681 held for its CSS cost), stackoverflow 0.746 (unit 688),
 python 0.758 (font metrics), claude 0.771, example 0.776 (language variants).
+
+## 2026-12-22 07:10 -- after units 688, 689, 692 (+693 page); NEW BASELINE: Vita-only reference fonts (unit 695)
+
+Same binary for both runs (master ba30b75, copied to
+`~/vitabrowser-work/score/bin/nsvita-sim.ba30b75`), fresh references each run:
+- `sc692h` -- `--host-fonts`, the old method, comparable with every entry above;
+- `sc692v` -- the NEW default: the reference Chromium sees only the 14 faces the
+  Vita ships (unit 695). From now on entries use this mode.
+
+| tier | sc686 (host) | sc692h (host) | **sc692v (Vita fonts)** |
+|---|---|---|---|
+| static | 92.7 | 92.6 | 92.1 |
+| wiki | 94.7 | 94.7 | 94.8 |
+| news | 94.1 | 94.2 | 95.0 |
+| forum | 91.2 | 93.0 | 92.8 |
+| wordpress | 96.2 | 96.2 | 96.2 |
+| jquery | 94.0 | 94.0 | 94.0 |
+| docs | 92.2 | 92.0 | 93.6 |
+| search | 98.9 | 94.3 | 94.2 |
+| spa | 91.3 | 91.3 | 91.3 |
+| **all** | **93.5** | **93.5** | **93.8** |
+
+From the units (host-fonts column, same method as sc686):
+- stackoverflow 89.2 -> 91.7 (visual 0.746 -> 0.805): 688 (OneTrust banner no
+  longer above the viewport, header Log in / Sign up, badge, chevron) and 692
+  (More / Filter lose the UA-grey fill).
+- 689 (link underlines on the baseline, full colour) is below the 16 px visual
+  block size: wpblog/wpnews unchanged.
+
+Live variance, not the units: google 98.9 -> 94.3 (its async "Trending searches"
+block missing at shot time -- recorded in earlier entries), example (language
+variants), bbc/rte/hackernews content churn; ddglite's reference is blocked.
+
+From the reference change alone (sc692h -> sc692v, same binary): cnnlite 93.9 ->
+97.4 (visual 0.848 -> 0.935) and python 88.3 -> 91.5 (0.758 -> 0.838) -- their font
+lists name Ubuntu, which the host has and the Vita does not (unit 693's finding);
+example 90.8 -> 89.7 (its language variant differs per visit). Every other site
+within 0.4.
+
+Lowest loaded visuals now (Vita fonts): ddglite 0.370 (reference blocked), github
+0.684 (@layer -- needs native libcss, docs/libcss-cascade-layers-proposal.md),
+example 0.742, claude 0.771, stackoverflow 0.806.
