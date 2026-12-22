@@ -34254,3 +34254,145 @@ overflow:auto (overflow:scroll always shows its scrollbar). Main-tree gate exit 
 252 s (WL689 4/4, both underline pixel checks). Not done: text-underline-offset
 and text-decoration-thickness need libcss properties (proposal in the unit's
 notes/libcss-proposal.md); the default offset is a generic ~1/6 em.
+
+# 688 — Stack Overflow layout: notes for the next unit
+
+## Four small engine fixes, one patch
+
+All four fixes are in the private engine copy
+(`applytest/upstream/netsurf/content/handlers/html/`), no site
+specifics, no `libcss`/`libdom` changes.
+
+1. **`layout_absolute()` — bottom-anchored + min/max-height.**
+   Capture `top_auto`/`bottom_anchored` *before* the 10.6.4 solve
+   (after it, `bottom` is non-AUTO even for static-position boxes).
+   After `layout_apply_minmax_height()`, if the box was
+   bottom-anchored and the clamp changed the height, shift `box->y`
+   by `pre_clamp − post_clamp`. General rule: the clamp must move
+   the box, not eat into its anchor edge. Top-anchored boxes are
+   untouched.
+2. **`VB_FLEX_ITEM_SIZE` flag (`box.h`, `layout_flex_item()`,
+   `layout_flex_inner()`)** — the fixes176 ancestor-width rescue
+   (`paired <= 0` → use an ancestor's width) must not override a
+   size the flex parent already resolved, including 0. The flag
+   distinguishes "parent resolved this" from "unresolved width";
+   an AUTO-only guard would break the Apple-nav case where
+   `flex->width` also resolves to 0. Set only when
+   `available_width == b->width` (every call site passes the
+   parent's resolved size as both).
+3. **`layout_line()` baseline pass** — inline-blocks *with*
+   children now get the baseline shift (previously only childless
+   ones), using the box's font baseline minus padding/border/margin.
+   The `line_baseline` scan also descends into
+   `BOX_INLINE_BLOCK`/`BOX_INLINE_FLEX`/`BOX_INLINE_GRID` children
+   (font metrics offset by margin/border/padding). Needed when the
+   text sits inside a nested flex container, as in `.s-btn--badge`.
+4. **`redraw.c` hoisting collection** — `hrb_collect()` and the
+   Pass 1 loop now descend into gadget boxes to collect hoisted
+   (positioned + definite z-index) descendants. Drawing still
+   doesn't descend into gadgets; only collection does. A z-indexed
+   `::after` inside a `<button>` was previously orphaned.
+
+## The libcss wall (do not retry blindly)
+
+The remaining SO symptoms — invisible blue buttons, default-blue
+"Log in", UA-grey Filter/More, square corners — all come from
+`var()`/`calc()` handling in shared `libcss` (`css_rewrite.c`), which
+is owned by the @layer unit. Bisected, Chromium-verified evidence in
+`notes/` (`CSS-688-*` probe pages were deleted after bisection; the
+key facts):
+
+- `background-color: var(--x, inherit)` dropped; `inherit` alone and
+  `color: var(--x, inherit)` fine.
+- `border-radius: calc(6px)` dropped; `width: calc(...)` fine.
+- Same-rule custom-property order dependence: a guaranteed-invalid
+  (`hsl(var(--never-defined))`) custom property defined *after* a
+  consumer's `var(--that, fallback)` suppresses the fallback.
+  Reversing the order works. This is what kills `--blue-400` for
+  `--theme-secondary-400` on the real `stacks.css`.
+
+If the @layer unit touches var expansion, re-probe
+`notes/stacks.css` (fetched, 830 KB) via `CSS-688-stacksreal.html`
+(recreate from `notes/probe4_css.py` output if needed) and the
+`notes/causes.md` findings. A fix there would unblock Sign up /
+Ask Question / Log in / Filter / More fills and radii in one go.
+
+## Scorecard caution
+
+The recorded `text` recall re-captures Chrome ref text per run and
+is not comparable across runs (base 0.998 vs fix 0.635–0.662 recorded,
+but 0.792 vs 0.765/0.72 against one fixed ref). Use `visual` for
+arm comparisons on live pages, or pin the ref text. `visual`
+improved 0.747 → 0.765–0.767.
+
+## Gate caution (superseded by Review 1)
+
+`JS-worker-teardown` fails on base too (drop_owner stats line lands
+in a neighbouring page's segment; `pgseg` scans two segments but the
+line can land further). It aborts the gate before the 674/688 check
+blocks run — verify those blocks directly against
+`vita-sim/pageseg/*` and `vita-sim/snaps/` after a gate run, as
+done here. `run-vita-sim.sh` needs `chmod +x` (was committed
+non-executable).
+
+## 2026-12-22 — unit 688, Review 1: gate to the end, wide check, text recall
+
+After the controller rebased `pi/solayout` onto master `8171dc0`
+(682/683/684/685/686/690 + the 682 teardown gate fix) and refreshed
+the applytest tree, the first gate run stopped at unit 690's
+`JS-navigator-consistency` (`NAVCONS: 6/8`, worker `hardwareConcurrency`
+1, `product` undefined). The cause was not source: the refreshed
+`build/Linux-vita-sim/content_handlers_javascript_quickjs_worker.o`
+was timestamped newer than `worker.c` but contained no `Gecko`
+strings — a pre-690 object that incremental make never rebuilt.
+Deleting it (then, for safety, all 175 objects in the sim build dir)
+and rebuilding from scratch fixed it: `NAVCONS: 8/8`, and
+`./gate.sh 1` runs to the end with `GATE_EXIT:0`, printing all four
+688 checks: `SO688: 6/6`, `SO688F: 5/5`, `SO688B: 3/3`, and the
+zindex pixels `[59,64,69 221,221,221 ]`. Lesson: a refreshed tree
+can carry objects newer than the sources they claim to build — if a
+check reports old behaviour, `grep -a` the object for a distinctive
+string from the fix before suspecting the source.
+
+Wide check, one run per arm, all 21 sites, `--reuse-ref`
+`/home/seleron/vitabrowser-work/score/sc686`, base
+`notes/nsvita-sim.master-base` vs fix `notes/nsvita-sim.688-fix`:
+16 sites identical; rte visual 0.841 → 0.844 (the 674 lead-picture
+area is intact); **stackoverflow 88.5 → 90.4** (text 0.965 → 0.965,
+visual 0.753 → 0.800). The only drop over 0.01 was google
+(84.0 → 63.6, visual 0.902 → 0.694): the fix frame lacks the async
+"Trending searches" list present in the base frame. A fix-only
+re-run reproduced base exactly (84.0 / 0.732 / 0.902) — a
+trending-fetch timing race, not any of the four 688 changes (none
+touch JS, fetch or timers).
+
+Stack Overflow text recall, settled with a shared reference: early
+fix runs scored text 0.03 because both arms were hitting a
+Cloudflare "Performing security verification" wall that stopped
+clearing from this IP (base blocked too, even at `--settle 45000`).
+Interleaved back-to-back pairs, all loaded: base text 0.958 / 0.953,
+visual 0.754 / 0.754; fix text 0.965 / 0.960, visual 0.800 / 0.800.
+The fix is not lower — the earlier 0.998 → 0.66 drop was a
+stale-reference artefact plus wall runs. Extracted-text diff:
+both arms miss the same rare words (rotating question-title
+numbers below the fold); no fix-specific loss. Still open, as
+before: the `var()`/`calc()` button fills and radii in shared
+`libcss` (the @layer unit's area) and sticky pinning to the
+nearest scrollport.
+
+**Reviewer note (controller, 2026-12-22):** returned once. v1 was uncommitted, its
+four gate checks had never run (its gate stopped at the pre-fix 682 teardown check),
+its wide check covered Stack Overflow only, and it blamed a 0.998 -> 0.66 SO text
+drop on stale references. The controller committed and rebased it onto master;
+Review 1 then found a stale build object the controller's rebase recipe had left
+(rsync keeps the source's older mtime, so make kept a pre-690 worker.o -- the
+recipe now deletes the build objects), ran the gate to the end, and ran all 21
+sites against the shared sc686 references: 16 sites bit-identical, stackoverflow
+88.5 -> 90.4 (visual 0.753 -> 0.800, text unchanged 0.965), rte +0.003 (its lead
+picture, the area 674 once broke, intact), google's one-off drop reproduced as
+base on re-run (its async trending-fetch race). The SO "text drop" was Cloudflare
+walls in some runs, not the fix. Controller checks: own disarm (the
+VB_FLEX_ITEM_SIZE flag set removed) -> SO688F 0/5, restored 5/5; patch applies to
+master after 689. Main-tree gate exit 0, 264 s (SO688 6/6, SO688F 5/5, SO688B 3/3,
+zindex pixels). Not fixed: SO's invisible Ask Question / Sign up fills (var()
+fallbacks, unit 692) and sticky pinning to nested scrollports.
