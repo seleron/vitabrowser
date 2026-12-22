@@ -34396,3 +34396,105 @@ VB_FLEX_ITEM_SIZE flag set removed) -> SO688F 0/5, restored 5/5; patch applies t
 master after 689. Main-tree gate exit 0, 264 s (SO688 6/6, SO688F 5/5, SO688B 3/3,
 zindex pixels). Not fixed: SO's invisible Ask Question / Sign up fills (var()
 fallbacks, unit 692) and sticky pinning to nested scrollports.
+
+# Unit 692 -- Stack Overflow buttons: var() fallbacks with inherit, calc() radius, invalid-at-computed-time order
+
+## 2026-12-22 -- unit 692: var() fallback whitespace and border-radius calc() folding
+
+**The problem as a user sees it.** Unit 688 fixed Stack Overflow's
+geometry, but "Ask Question" and "Sign up" were invisible (white
+text on a transparent background), "Log in" was default blue, and
+Filter/More had UA-grey backgrounds and square corners. Three
+suspected causes: `background-color: var(--_bu-bg, inherit)` dropped,
+`border-radius: calc(6px)` (also through `var(--br-md)`) dropped,
+and a guaranteed-invalid custom property declared *after* its user
+suppressing the fallback.
+
+**Cause and fix (all in `content/handlers/css/css_rewrite.c`, the
+one file this unit owned; new functions, plus three small touches).**
+
+1. Whitespace after the comma in `var()`. libcss drops a `var()`
+   whose fallback is a bare keyword preceded by whitespace after
+   the comma: `var(--_bu-bg, inherit)` computed to transparent
+   while `var(--_bu-bg,inherit)` inherited (probe: background and
+   margin-top fail spaced, colour and width pass; `rgb(...)`
+   fallbacks are unaffected). New
+   `macsurf__rewrite_var_fallback_ws()` drops whitespace after the
+   top-level comma of every `var()` (nested-function commas and
+   strings untouched), wired first into `macsurf_css_rewrite()`
+   and into `macsurf__rewrite_inline_style()`. The whitespace is
+   insignificant in a fallback token stream.
+2. `border-radius: calc(...)` through `var()`. Three gaps in the
+   unit-683 `macsurf__rewrite_px_calc` pass: (a) its entry guard
+   matched only literal `calc(`, so a sheet whose only calc() lives
+   in a custom-property definition in an *earlier* sheet (`:root`
+   `--br-md`) never entered the pass; (b) `macsurf__calc_eval_factor`
+   had no nested-`calc()` primary, so `calc(var(--br-md))` expanding
+   to `calc(calc(6px))` did not fold; (c) only a value that was one
+   whole `calc()` folded, so `calc(6px) calc(6px)` and
+   `calc(6px) / calc(6px)` stayed dropped. The guard now also
+   matches `var(`; nested `calc()` is a primary; new
+   `macsurf__692_fold_calc_tokens()` folds each *literal* calc()
+   token in multi-value radius values. Literal-only matters: the
+   var() expansion is sheet-wide (last definition), so folding its
+   output would leak one element's `--_bu-br` onto an element where
+   it is undefined -- check 17 of the gate page pins that at 0px,
+   as in Chrome. `macsurf__692_format_calc()` is the whole-calc
+   formatting, shared with the token fold.
+
+**Test pages and gate checks.** `CSS-692-var-inherit.html`
+(VI692: 7/7, was 5/7) and `CSS-692-calc-radius.html` (CR692: 17/17,
+including cross-sheet chains, nested calc, multi-value forms and
+the undefined-var case), both Chromium-verified and registered in
+`tools/run-vita-sim.sh` with `|| fail` blocks after the unit-683
+checks. Disarms bite exactly where intended: removing the fallback
+whitespace pass gives VI692 5/7 (checks 1 and 6 FAIL); reverting
+the px_calc guard gives CR692 15/17 (x7/x8 FAIL, the calc-free
+sheet); disabling the nested-calc primary gives 16/17 (x3 FAIL);
+disabling the multi-value fold gives 15/17 (x5/x6 FAIL). All
+restored, pages pass again.
+
+**What was not fixed.** Item 3 (guaranteed-invalid order). The
+resolution is in libcss, not netsurf: `libcss/src/parse/custom_properties.c`
+`css__cp_env_finalise()` substitutes an element's custom-property
+bindings in a single pass in declaration order, so a binding
+substituted before an invalid one is classified poisons it
+(`substitute_tokens()` propagates the failure instead of using the
+fallback), while the reverse order works. No netsurf-side reorder
+was attempted -- declaration order must not matter, and a text
+reorder would not fix the cross-rule form either. The change is
+specified in `notes/libcss-proposal.md` (fixed-point iteration in
+`css__cp_env_finalise()`); `CSS-692-invalid-order.html` stays as
+its test, ungated at 3/5 (Chromium 5/5).
+
+**Numbers.** Scorecard, one run per arm, `--reuse-ref
+/home/seleron/vitabrowser-work/score/sc686`, all sites: overall
+91.3 -> 91.4; youtube visual 0.829 -> 0.931; no visual drop over
+0.01 anywhere (stackoverflow 0.734 -> 0.729, text 0.938 -> 0.932,
+on frames dominated by the OneTrust consent banner, with the live
+question list ageing between runs -- the button fix is verified on
+the test pages, not in this capture). Gate result: see REPORT.md.
+
+**Still open.** The libcss proposal above; the
+`--m: inherit` custom-property case in the diagnostic probe (ours
+inherits, Chrome gives transparent) is a separate libcss quirk
+and was not chased.
+
+**Reviewer note (controller, 2026-12-22):** accepted on first delivery, as a
+PARTIAL fix. On Stack Overflow, "More" and "Filter" lose their wrong UA-grey
+backgrounds (frame checked against Chrome); "Ask Question" / "Sign up" stay
+invisible because their blue fill depends on item 3, a libcss ordering bug in
+css__cp_env_finalise (single pass in declaration order; proposal: fixed-point
+iteration, in the unit's notes/libcss-proposal.md; CSS-692-invalid-order.html is
+an ungated diagnostic, 3/5, to gate at 5/5 when libcss is fixed). The junior's
+"YouTube +0.102 visual gain" is NOT from this patch: youtube scored 97.2 in sc686
+without it, so its base arm (93.2) was a bad run. Controller checks: own disarm
+(multi-value calc fold returns NULL) -> CR692 15/17, restored 17/17; patch applies
+to master after 688/689. Main-tree gate exit 0, 254 s (VI692 7/7, CR692 17/17).
+
+Landed with it: unit 693's regression page CSS-693-onetrust-font.html (OT693 8/8).
+Unit 693 found NO engine bug: OneTrust's computed font sizes match Chrome exactly;
+the banner is taller in ours because host Chrome draws OneTrust's (and
+docs.python.org's) font lists with the host's Ubuntu font, 12-18% narrower than
+DejaVu Sans, the only family the Vita ships. The scorecard reference is being
+changed to Vita-only fonts (unit 695).
