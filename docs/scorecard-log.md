@@ -773,3 +773,45 @@ under their words; the 16 px ink-block visual metric does not see them).
 Phase 1 bar: only the forum tier fails (stackoverflow needs Workers;
 old.reddit blocks Chrome too). Lowest loaded visuals: ddglite 0.402 (Chrome
 reference blocked), github 0.684, claude 0.736, python 0.763.
+
+## 2026-12-22 02:44 -- after units 684, 682, 685 (master b76bebd, fresh Chrome refs)
+
+Run: `~/vitabrowser-work/score/sc685` (21 sites, fresh references).
+
+| tier | sc-final | sc685 |
+|---|---|---|
+| static | 92.7 | 92.7 |
+| wiki | 94.7 | 94.7 |
+| news | 93.6 | **94.4** |
+| forum | 56.9 | **90.0** |
+| wordpress | 93.7 | **96.2** |
+| jquery | 94.0 | 94.0 |
+| docs | 92.1 | 92.1 |
+| search | 90.7 | **99.1** |
+| spa | 90.9 | 90.9 |
+| **all** | **89.0** | **93.4** |
+
+**Phase 1 bar met: every tier is at or above 85 for the first time.** The
+forum tier was the last one failing.
+
+Gain from the units: stackoverflow 21.3 -> 88.7 (visual 0.476 -> 0.747) --
+the real "Newest Questions" page instead of Cloudflare's "Just a moment...".
+Unit 685 (Blob accepts a Proxy-wrapped parts array, which the challenge's
+precursor uses to build its worker) plus unit 682 (dedicated Web Workers).
+Frame checked: the question list renders; its remaining gaps (OneTrust card
+above the viewport, header scrollbar, no Ask Question button) are unit 688.
+
+Not from the units -- live variance, checked against frames and earlier runs:
+- google 90.7 -> 99.1: the async "Trending searches" block was present at shot
+  time this run (its known variance, see the sc-final entry).
+- wpblog 91.7 -> 96.9: text 0.885 -> 1.0, page content changed; visual identical
+  (0.922).
+- bbc 93.1 -> 96.0, rte +0.2, guardian +0.3, hackernews 92.6 -> 91.2: live
+  content churn.
+
+684 (GitHub post-load CSS 776 -> 550 ms) is a speed change; the score does not
+measure it. Fifteen sites score exactly as in sc-final: deterministic pages.
+
+Lowest loaded visuals: ddglite 0.402 (Chrome reference blocked), github 0.684
+(@layer, unit 681), claude 0.736 (unit 683 landing next: 88.0 -> 89.4 in its
+own check), stackoverflow 0.747 (unit 688), python 0.763 (font metrics).
