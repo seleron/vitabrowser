@@ -34557,3 +34557,108 @@ and make_vita_fonts_conf() fails loudly if fontconfig rejects the generated file
 (the junior's own first config was silently ignored because an XML comment held
 "--"). Scores step once with this change; the next scorecard-log entry records
 both modes on the same binary.
+
+# Unit 691 — jquery.com home page
+
+## 2026-12-22 -- unit 691: jquery.com home (feature columns, header logo icons, nav bar, search)
+
+### Problem as a user sees it
+
+On https://jquery.com/ at 960x544 the page looked broken in five ways:
+the three feature columns sat ~260 px too far right and overlapped the
+orange "Download jQuery" box; the five project icons from the dark top
+strip were painted a second time over the jQuery logo; the menu bar was
+light grey instead of a dark-blue rounded panel; the search box showed
+only a "/" hint (no magnifier, no "Search" placeholder); and the
+Download button had no download-arrow icon.
+
+### Cause
+
+Five separate engine bugs, none site-specific:
+
+1. `content/handlers/html/layout.c: layout_compute_offsets()` — libcss
+   reports a synthesised negated `position:relative` offset with unit
+   PX whatever the set side was, so a percentage pull/push pair
+   (`.pull-four` / `.push-eight`) offset by the wrong amount.
+2. `content/handlers/html/redraw.c: hrb_collect()` — float-wrapper
+   `x/y` are float-container-relative, but were accumulated from the
+   DOM parent, doubling the offset for hoisted float descendants.
+3. `content/handlers/html/redraw.c: html_redraw_box_children()` —
+   absolutely positioned children painted in DOM order, so an in-flow
+   `<input>` covered its own `form::before` magnifier.
+4. `content/handlers/css/css_rewrite.c` — libcss's `background`
+   shorthand parser never parses `/ size`, so
+   `background: url(…) 0 50% / contain no-repeat` (magnifier) and
+   `… / 100% 100%` (download icon) were dropped wholesale.
+5. `desktop/knockout.c: knockout_plot_rectangle()` —
+   `knockout_calculate()` ran for translucent fills, cutting a hole in
+   the opaque backdrop and blending `rgba(0,0,0,0.18)` over cleared
+   white (light grey) instead of over the blue.
+   A sixth, smaller change (`content/handlers/html/object.c`) broadcasts
+   a redraw when a background image finishes loading.
+
+### Fix
+
+- `layout.c`: when both offsets of a relative box are SET, use
+  different units and are exact negations, drop the PX side to AUTO.
+- `redraw.c`: new `hrb_child_origin()` uses `box_coords()` for
+  `BOX_FLOAT_*` children; new positioned (Appendix E (f)) pass after
+  floats, before the z-index buckets.
+- `css_rewrite.c`: new `macsurf__rewrite_background_size_slash()`
+  expands single-`url()` `background: … / size …` shorthands into
+  longhands, chained into both rewrite passes.
+- `knockout.c`: `knockout_calculate()` only for `opacity == 0` or
+  fully opaque fills.
+- `object.c`: `CONTENT_MSG_DONE` broadcasts a redraw for background
+  images too, not only `REPLACE_DIM` foreground images.
+- Also removed two stray `if (box->node == NULL && box->width == 12)`
+  debug guards left in `redraw.c` (one made `bg_mask` only compute for
+  12px boxes, breaking the unit 627 mask-image tint check — found by
+  the Review 1 gate run).
+
+### Tests and disarms
+
+`testpages/pages/CSS-691-{features,gnav,nav,search,download}.html`,
+registered in `tools/run-vita-sim.sh` with JS checks plus pixel checks
+for gnav, nav, search and download. Disarm evidence (break the
+mechanism, rebuild, run, restore, rebuild, run; target-text counts
+asserted before and after): features 4/8 → 8/8; gnav pixel
+`0,0,255`/`0,0,255` → `255,255,0`/`255,255,255`; nav pixel
+`209,209,209` → `5,86,141`; positioned-pass-off search pixel
+`7,105,173` → `3,52,86`; `/ size`-off search `7,105,173` →
+`3,52,86` and download `7,105,173` → `0,0,0`. The `object.c` disarm
+does not bite in the `run-page.sh` harness (data-URI fetched before
+first paint) — that change has no biting check. The JS checks for
+gnav/nav/search/download are geometry/computed-style only; the pixel
+checks are the biting guards. Full gate: `GATE_EXIT:0` (`gate1.log`).
+
+### Numbers
+
+Wide check, ONE scorecard run per arm, all 21 sites,
+`--reuse-ref` sc686, base built from `S/base` (master incl. 688/689,
+no 691): jquery visual 0.851 → 0.919, score 94.0 → 96.8; wikipedia
+0.886 → 0.917; no site dropped in visual or score (mean 91.0 → 91.3).
+
+### Still open
+
+- "Search" placeholder: no `::placeholder` in libcss; input text is
+  drawn by the frontend gadget.
+- `filter: invert()` on the magnifier (engine-wide gap).
+- Feature-row residual ~12–27 px vs Chrome.
+- `object.c` background-DONE redraw has no biting local check.
+
+**Reviewer note (controller, 2026-12-22):** returned once (v1 had no gate, no
+disarms, no wide check). Review 1 ran all three and found a real defect in its own
+v1 diff: two stray debug guards (`if (box->node == NULL && box->width == 12)`) that
+broke the unit 627 mask-image tint check -- removed, so they never reached master.
+The controller DROPPED the html/object.c background-DONE redraw described above:
+its disarm did not bite in any harness, and live jquery.com scored the same 96.8
+without it (controller run, reuse-ref sc686) -- an unguarded change does not land.
+Wide check (all 21 sites, base = master with 688/689): jquery 94.0 -> 96.8 (visual
+0.851 -> 0.919), wikipedia visual 0.886 -> 0.917 (its header account icon, a
+`background: url() ... / size` shorthand, now renders -- frames compared), no site
+dropped. Controller checks: own disarm of the engine-wide knockout opacity guard
+-> nav pixel 60,21 back to the light grey 209,209,209, restored 5,86,141; all five
+691 pages pass without the object.c hunk. Main-tree gate exit 0, 234 s (five 691
+checks plus their pixel checks, mask-image tint intact). Not fixed: the "Search"
+placeholder (no ::placeholder in libcss), filter: invert() on the magnifier.
