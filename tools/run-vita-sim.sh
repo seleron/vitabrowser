@@ -771,6 +771,7 @@ CSS-674-separator-ib file:///app0:/testpages/CSS-674-separator-ib.html
 CSS-674-tallest-ib file:///app0:/testpages/CSS-674-tallest-ib.html
 CSS-674-heading file:///app0:/testpages/CSS-674-heading.html
 CSS-674-themevar file:///app0:/testpages/CSS-674-themevar.html
+CSS-hyphens file:///app0:/testpages/CSS-hyphens.html
 SVG-674-currentcolor file:///app0:/testpages/SVG-674-currentcolor.html
 CSS-683-varcalc file:///app0:/testpages/CSS-683-varcalc.html
 CSS-683-pxcalc file:///app0:/testpages/CSS-683-pxcalc.html
@@ -1088,6 +1089,7 @@ else
 	( cd "$OUT/run" && VITA_SIM_SHARD="$MSH" VITA_SIM_AUTOTEST=1 VITA_SIM_SNAP="$OUT/snaps" \
 		VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
 		VITA_SIM_ENGINE_LOG_CAP=256 VB_CPENV_LOG=1 VB_BCTX_LOG=1 \
+		VB_HYPH_SELFTEST="$ROOT/testpages/pages/hyphens686-words.txt" \
 		timeout 1600 "$NS/nsvita-sim" )
 	wrc=0
 	for p in $WPIDS; do wait "$p" || wrc=$?; done
@@ -2845,6 +2847,54 @@ echo "  CSS-674-crumb: ${cr674r:-no result} (CR674: 3/5 passed -- checks 1-2 are
 # passing; the failing checks must be exactly 1 and 2.
 cr674fails=$(printf '%s\n' "$cr674seg" | grep -o '\[js\] CR674 [0-9] FAIL' | sort -u | tr '\n' ' ')
 [ "$cr674fails" = "[js] CR674 1 FAIL [js] CR674 2 FAIL " ] || fail "breadcrumb crumb: failing checks are not exactly 1 and 2 (${cr674fails:-none})"
+# Unit 686: hyphens:auto for English (Liang en-US patterns),
+# the -webkit-hyphens alias, and &shy; with hyphens:manual. No
+# hyphenation without a language (lang="" / none), for lang=fr
+# (English-only patterns), for hyphens:none, or for a 4-letter
+# word; 5 letters with 2 before / 3 after breaks. Chromium
+# (notes/chrome_probe*.py): hyphenation 60px vs none 20px,
+# &shy; manual 80px vs none 20px, paragraph auto 320 vs none 340.
+hy686seg=$(pgseg CSS-hyphens)
+hy686r=$(printf '%s\n' "$hy686seg" | sed -n 's/.*\[js\] \(HY686: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-hyphens: ${hy686r:-no result} (HY686: 12/12 passed)"
+[ -n "$hy686seg" ] && printf '%s\n' "$hy686seg" | grep -o '\[js\] HY686 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$hy686r" = "HY686: 12/12 passed" ] || fail "hyphens:auto (English, -webkit- alias) and &shy; manual"
+# Unit 686 Review 1: break POSITIONS, not just heights. The main
+# autotest run set VB_HYPH_SELFTEST, so on its first hyphens:auto
+# attempt the engine logged `HY686 word <word> <hyphenated>` for
+# every word in hyphens686-words.txt via vb_run_breaks/vb_mark_word.
+# Compare exactly against the pyphen reference (notes/
+# gen_hyphens_words.py). This is what catches `> 0` for odd-only
+# and prefix-applied digits, which the height checks above cannot.
+hy686w_rc=0
+python3 - "$R/netsurf.log" "$ROOT/testpages/pages/hyphens686-reference.txt" > "$OUT/hy686-words.txt" <<'PY' || hy686w_rc=$?
+import re, sys
+expected = {}
+for line in open(sys.argv[2], encoding='utf-8'):
+    line = line.rstrip('\n')
+    if line:
+        w, hyph = line.split('\t')
+        expected[w] = hyph
+got, dups = {}, []
+for line in open(sys.argv[1], encoding='utf-8', errors='replace'):
+    m = re.search(r'HY686 word (\S+) (\S+)', line)
+    if m:
+        if m.group(1) in got:
+            dups.append(m.group(1))
+        got[m.group(1)] = m.group(2)
+bad = [(w, h, got.get(w)) for w, h in expected.items() if got.get(w) != h]
+extra = sorted(set(got) - set(expected))
+print(f"HY686 words: {len(expected) - len(bad)}/{len(expected)} passed")
+for w, h, g in bad[:20]:
+    print(f'  HY686 word FAIL {w}: want {h} got {g}')
+if extra:
+    print(f'  HY686 word extra: {extra[:20]}')
+if dups:
+    print(f'  HY686 word duplicates: {dups[:20]}')
+sys.exit(0 if not bad and not extra and not dups else 1)
+PY
+sed 's/^/  /' "$OUT/hy686-words.txt"
+[ "$hy686w_rc" = 0 ] || fail "hyphens word-list: engine breaks vs pyphen reference (log: $OUT/hy686-words.txt)"
 # Unit 674 pixel checks: the separator ::after (rotated border) and a
 # real inline-block bar, both in text lines -- slanted, 11px tall,
 # hanging on the baseline, not straight and not top-aligned
