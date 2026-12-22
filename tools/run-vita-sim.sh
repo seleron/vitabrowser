@@ -772,6 +772,10 @@ CSS-674-tallest-ib file:///app0:/testpages/CSS-674-tallest-ib.html
 CSS-674-heading file:///app0:/testpages/CSS-674-heading.html
 CSS-674-themevar file:///app0:/testpages/CSS-674-themevar.html
 CSS-hyphens file:///app0:/testpages/CSS-hyphens.html
+CSS-688-fixed-maxheight file:///app0:/testpages/CSS-688-fixed-maxheight.html
+CSS-688-flex-hidden file:///app0:/testpages/CSS-688-flex-hidden.html
+CSS-688-badge file:///app0:/testpages/CSS-688-badge.html
+CSS-688-zindex file:///app0:/testpages/CSS-688-zindex.html
 SVG-674-currentcolor file:///app0:/testpages/SVG-674-currentcolor.html
 CSS-683-varcalc file:///app0:/testpages/CSS-683-varcalc.html
 CSS-683-pxcalc file:///app0:/testpages/CSS-683-pxcalc.html
@@ -3032,6 +3036,34 @@ if [ -n "$wl689ss" ]; then
 fi
 echo "  CSS-689-underline-split: [${wl689sv}] ([56,88,233 x14, 255,255,255 x2 ])"
 [ "$wl689sv" = "56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 255,255,255 255,255,255 " ] || fail "underline continuous across a soft-wrap split (split space x 133..136)"
+# Unit 688: Stack Overflow layout. OneTrust fixed banner clamped by
+# max-height moves with the clamp (SO688); a flex item whose children
+# are all display:none is 0 wide, not the container width (SO688F);
+# a baseline-aligned inline-block with content (the .s-btn--badge with
+# -100% margins) hangs on the line baseline (SO688B); a z-indexed
+# ::after inside a <button> is hoisted (CSS-688-zindex pixels).
+fm688seg=$(pgseg CSS-688-fixed-maxheight)
+fm688r=$(printf '%s\n' "$fm688seg" | sed -n 's/.*\[js\] \(SO688: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-688-fixed-maxheight: ${fm688r:-no result} (SO688: 6/6 passed)"
+[ -n "$fm688seg" ] && printf '%s\n' "$fm688seg" | grep -o '\[js\] SO688 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$fm688r" = "SO688: 6/6 passed" ] || fail "bottom-anchored fixed box moves with the max-height clamp"
+fh688seg=$(pgseg CSS-688-flex-hidden)
+fh688r=$(printf '%s\n' "$fh688seg" | sed -n 's/.*\[js\] \(SO688F: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-688-flex-hidden: ${fh688r:-no result} (SO688F: 5/5 passed)"
+[ -n "$fh688seg" ] && printf '%s\n' "$fh688seg" | grep -o '\[js\] SO688F [0-9] FAIL.*' | sed 's/^/  /'
+[ "$fh688r" = "SO688F: 5/5 passed" ] || fail "flex item with only display:none children is 0 wide"
+b688seg=$(pgseg CSS-688-badge)
+b688r=$(printf '%s\n' "$b688seg" | sed -n 's/.*\[js\] \(SO688B: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-688-badge: ${b688r:-no result} (SO688B: 3/3 passed)"
+[ -n "$b688seg" ] && printf '%s\n' "$b688seg" | grep -o '\[js\] SO688B [0-9] FAIL.*' | sed 's/^/  /'
+[ "$b688r" = "SO688B: 3/3 passed" ] || fail "badge inline-block with -100% margins aligns on the line baseline"
+z688s=$(ls "$OUT"/snaps/N-*-CSS-688-zindex.png 2>/dev/null | head -1)
+z688v=
+if [ -n "$z688s" ]; then
+	z688v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$z688s" 104,41 104,46 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-688-zindex: [${z688v}] ([59,64,69 221,221,221 ])"
+[ "$z688v" = "59,64,69 221,221,221 " ] || fail "z-indexed ::after inside a button paints"
 # Unit 674 Review 2: a childless inline-block that itself sets the
 # line height (rte.ie's lead <img> in an overflow:hidden container)
 # must stay at the line top -- the unguarded 0.75*used_height

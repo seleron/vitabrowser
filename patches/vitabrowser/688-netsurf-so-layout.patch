@@ -1,0 +1,203 @@
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -106,6 +106,13 @@
+ 					 * color>: redraw paints the widget */
+ 	VB_FIELDSET = 1 << 21,	/* patch 228: <fieldset>: its first legend
+ 				 * is lifted onto the top border */
++	VB_FLEX_ITEM_SIZE = 1 << 23,	/* VitaBrowser patch 688: a flex
++					 * parent resolved this flex
++					 * container item's main size
++					 * (layout_flex_item passes it
++					 * as available_width); the
++					 * fixes176 ancestor-width
++					 * rescue must not override it */
+ 	VB_DEFINITE_HEIGHT = 1 << 17,	/* VitaBrowser: an absolutely
+ 					 * positioned box whose height comes
+ 					 * from top + bottom: percentage
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -6206,8 +6206,7 @@
+ 			css_unit va_unit = CSS_UNIT_PX;
+ 			plot_font_style_t va_fstyle;
+ 			int bl;
+-			if (d->type != BOX_TEXT || d->height <= 0 ||
+-			    d->style == NULL)
++			if (d->height <= 0 || d->style == NULL)
+ 				continue;
+ 			if (css_computed_vertical_align(d->style, &va_value,
+ 							&va_unit) !=
+@@ -6215,7 +6214,27 @@
+ 				continue;
+ 			font_plot_style_from_css(&content->unit_len_ctx,
+ 						 d->style, &va_fstyle);
+-			bl = font_plot_style_baseline(&va_fstyle, d->height);
++			if (d->type == BOX_TEXT) {
++				bl = font_plot_style_baseline(&va_fstyle, d->height);
++			} else if ((d->type == BOX_INLINE_BLOCK ||
++				    d->type == BOX_INLINE_FLEX ||
++				    d->type == BOX_INLINE_GRID) &&
++				   d->children != NULL) {
++				/* Patch 688: a line whose text sits inside an
++				 * inline-block / inline-flex (Stack Overflow's
++				 * .s-btn--text) has no direct BOX_TEXT: use the
++				 * box's own font baseline, offset by the
++				 * margin/border/padding already above its
++				 * content, so baseline-aligned siblings (the
++				 * .s-btn--badge) have a line baseline to hang
++				 * on instead of -1. */
++				bl = d->margin[TOP] + d->border[TOP].width +
++				     d->padding[TOP] +
++				     font_plot_style_baseline(&va_fstyle,
++								      d->height);
++			} else {
++				continue;
++			}
+ 			if (bl > line_baseline)
+ 				line_baseline = bl;
+ 		}
+@@ -6251,6 +6270,39 @@
+ 			     d->type == BOX_INLINE_FLEX ||
+ 			     d->type == BOX_INLINE_GRID) &&
+ 			    !empty_baseline) {
++				/* Patch 688: an inline-block WITH content has
++				 * a baseline (its last line box), and
++				 * vertical-align: baseline must align it with
++				 * the line's -- the old top alignment placed
++				 * Stack Overflow's .s-btn--badge (margins
++				 * -100% of the button width) 78px above its
++				 * tab. d->y is the padding-box top (*y +
++				 * border + margin), so shift by the line
++				 * baseline minus this box's baseline offset
++				 * from its content top, minus the
++				 * padding/border/margin already in d->y.
++				 * Other vertical-align values keep the
++				 * pre-674 top alignment. */
++				css_fixed va_v = 0;
++				css_unit va_u = CSS_UNIT_PX;
++
++				if (d->type == BOX_INLINE_BLOCK &&
++				    line_baseline >= 0 && d->height > 0 &&
++				    d->style != NULL &&
++				    css_computed_vertical_align(d->style,
++								&va_v, &va_u) ==
++					    CSS_VERTICAL_ALIGN_BASELINE) {
++					plot_font_style_t bl_fstyle;
++					font_plot_style_from_css(
++						&content->unit_len_ctx, d->style,
++						&bl_fstyle);
++					d->y += line_baseline -
++						font_plot_style_baseline(
++							&bl_fstyle, d->height) -
++						d->padding[TOP] -
++						d->border[TOP].width -
++						d->margin[TOP];
++				}
+ 				continue;
+ 			}
+ 			css_fixed value = 0;
+@@ -8195,6 +8247,13 @@
+ 		box->float_container = NULL;
+ 	}
+ 
++	/* Patch 688: remember whether the author anchored this box to the
++	 * bottom before the 10.6.4 solve below fills `bottom` in for every
++	 * branch -- the post-solve `bottom` is non-AUTO even for a box
++	 * positioned only by its static position. */
++	bool top_auto = top == AUTO;
++	bool bottom_anchored = bottom != AUTO;
++
+ 	/* 10.6.4 */
+ 	NSLOG(layout, DEBUG,
+ 	      "%i + %i + %i + %i + %i + %i + %i + %i + %i = %i",
+@@ -8301,7 +8360,23 @@
+ 		/** \todo Inline ancestors */
+ 	}
+ 	box->height = height;
+-	layout_apply_minmax_height(&content->unit_len_ctx, box, containing_block);
++	/* Patch 688: a min-/max-height clamp changes the height the 10.6.4
++	 * solve above used for `top`. A bottom-anchored box (top AUTO,
++	 * bottom set) must move with the clamp -- its bottom edge stays
++	 * `bottom` from the containing block's bottom. OneTrust's banner
++	 * (position:fixed, height:570px, max-height:70%, bottom:1em) was
++	 * clamped 570 -> 380 but kept the top computed for 570 (y=-42),
++	 * painting its bottom at 338 and cutting its title off-screen.
++	 * Top-anchored boxes stay put (the clamp eats into `bottom`). */
++	{
++		int pre_clamp_height = box->height;
++
++		layout_apply_minmax_height(&content->unit_len_ctx, box,
++					  containing_block);
++		if (top_auto && bottom_anchored &&
++			    box->height != pre_clamp_height)
++			box->y += pre_clamp_height - box->height;
++	}
+ 
+ 	return true;
+ }
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -477,6 +477,16 @@
+ 		return true;
+ 	}
+ 
++	/* Patch 688: every call site passes the parent flex's resolved
++	 * size as both b->width and available_width. Mark a flex
++	 * container item so layout_flex_inner's fixes176 rescue does
++	 * not replace a resolved 0 (an item whose only children are
++	 * display:none) with an ancestor's width. */
++	if ((b->type == BOX_FLEX || b->type == BOX_INLINE_FLEX) &&
++			available_width >= 0 && available_width == b->width) {
++		b->flags |= VB_FLEX_ITEM_SIZE;
++	}
++
+ 	switch (b->type) {
+ 	case BOX_BLOCK:
+ 	case BOX_INLINE_BLOCK:
+@@ -2651,7 +2661,13 @@
+ 		 * ancestors) so a broken tree cannot loop. */
+ 		int orig_avail = available_width;
+ 		int paired = min(orig_avail, flex->width);
+-		if (paired <= 0) {
++		if (flex->flags & VB_FLEX_ITEM_SIZE) {
++			/* Patch 688: a flex parent already resolved this
++			 * item's used size (possibly 0 for an item with
++			 * no in-flow content); honour it instead of the
++			 * ancestor rescue below. */
++			available_width = flex->width;
++		} else if (paired <= 0) {
+ 			struct box *anc = flex->parent;
+ 			int depth = 0;
+ 			int cand = 0;
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -4905,8 +4905,12 @@
+ 		}
+ 		if (cls != HRBSC_NONE)
+ 			continue;	/* its own stacking context */
+-		if (c->children == NULL || c->gadget != NULL ||
+-		    (c->flags & SVG_INLINE))
++		/* Patch 688: descend into gadget boxes too -- a z-indexed
++		 * positioned descendant (e.g. a button's ::after chevron)
++		 * inside a <button> was orphaned: this walk skipped it, and
++		 * the gadget's own children loop skips hoisted children
++		 * expecting the stacking context to paint them. */
++		if (c->children == NULL || (c->flags & SVG_INLINE))
+ 			continue;
+ 		hrb_collect(bk, c,
+ 			x_off + c->x - scrollbar_get_offset(c->scroll_x),
+@@ -4995,7 +4999,10 @@
+ 				hrb_add(&bk, c, x_off, y_off, cls, zval);
+ 				continue;
+ 			}
+-			if (c->children != NULL && c->gadget == NULL &&
++			/* Patch 688: descend into gadget boxes too (see
++			 * hrb_collect): a z-indexed positioned descendant
++			 * inside a <button> must be hoisted, not orphaned. */
++			if (c->children != NULL &&
+ 			    !(c->flags & SVG_INLINE))
+ 				hrb_collect(&bk, c,
+ 					x_off + c->x -
