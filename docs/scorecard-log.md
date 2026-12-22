@@ -815,3 +815,28 @@ measure it. Fifteen sites score exactly as in sc-final: deterministic pages.
 Lowest loaded visuals: ddglite 0.402 (Chrome reference blocked), github 0.684
 (@layer, unit 681), claude 0.736 (unit 683 landing next: 88.0 -> 89.4 in its
 own check), stackoverflow 0.747 (unit 688), python 0.763 (font metrics).
+
+## 2026-12-22 05:00 -- after units 683, 690, 686 (master 388a709, fresh Chrome refs)
+
+Run: `~/vitabrowser-work/score/sc686` (21 sites, fresh references).
+All **93.4 -> 93.5**; every tier still at or above 85 (forum 91.2, news 94.1,
+spa 91.3, docs 92.2, search 98.9).
+
+From the units:
+- claude 88.0 -> 89.4 (visual 0.736 -> 0.771): 683 (app card, 40 px Download bar,
+  one-line "Continue with Google", orange logo).
+- python 88.5 -> 88.3 (visual 0.763 -> 0.758): 686 hyphenates English text
+  (program-/ming, point-/ers); our wider fallback font breaks lines at other
+  places than Chrome's, so new hyphens land where Chrome has none. Correct
+  behaviour; the gap is the font, not hyphenation.
+- 690 (navigator consistency) is not visible in the score.
+
+Live variance, checked: bbc 96.0 -> 95.3, rte 94.0 -> 93.6, cnnlite 94.1 -> 94.0
+were re-run with the pre-690/686 binary and the master binary in the same
+minute against the sc686 references: identical (bbc 93.0, rte 93.6, cnnlite
+94.0 both), so content churn. hackernews 91.2 -> 93.2, mdn +0.3,
+stackoverflow +0.5, google -0.2: live content.
+
+Lowest loaded visuals: ddglite 0.402 (Chrome reference blocked), github 0.684
+(@layer, unit 681 held for its CSS cost), stackoverflow 0.746 (unit 688),
+python 0.758 (font metrics), claude 0.771, example 0.776 (language variants).
