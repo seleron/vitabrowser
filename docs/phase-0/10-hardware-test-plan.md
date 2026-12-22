@@ -33526,3 +33526,112 @@ On master after integration (sc675 reference): github 86.6 (header icons
 centred, single slanted separator), rte 86.7 / visual 0.819. Open: CR674
 checks 1-2 and the live heading size need `@layer` support. Main-tree gate
 (8 shards, HTTPD_PORT=45460): exit 0, 239 s, all ten 674 pages present.
+
+## 2026-12-21 -- unit 684: inert attribute changes no longer rebuild the parent
+
+**The problem as a user sees it.** On `github.com/netsurf-browser/netsurf`
+the page keeps doing CSS work for 30 s after it loads: ~0.8 s of the
+sim's time in the `css` phase (about 8 s on the Vita, whose CPU is
+~10x slower), even though nothing visibly changes. Scripts write
+inert attributes (`data-catalyst`, analytics markers) and the engine
+re-selected the styles of 441-1270 elements for each one.
+
+**Cause.** The `css` phase is `nscss_get_style` (content/handlers/css/
+select.c), 92% of it libcss `css_select_style` at ~100 us per element.
+A temporary instrumentation split (notes/attribution.md, removed
+before the patch) showed ~6,800 post-load selections for ~16 DOM
+changes. The changed element is a sole element child of the rebuilt
+parent, so the sibling-risk parent rebuild in
+content/handlers/html/html.c (`html_rl_sib_parent_rebuild` →
+`html_rl_parent_whole`) re-selects the changed element's whole
+subtree — 441 selections for one `data-catalyst` write on the
+header, 781 for `<main>`. Compose passes (34 ms) and inline
+`style=""` parsing (11 ms, outside the css bracket) are not the cost.
+
+**Fix.** In `html_rl_sib_parent_rebuild`, probe first for inert
+attributes (`html_rl_attr_inert`: data-*, aria-*, ...): if no used
+sheet selects on the attribute outside a selector's subject compound
+(310's cached scan, `html_rl_sheet_refs_attr_others`) and a fresh
+selection of the element — own style, `::before` / `::after`, custom
+properties — is the style its box holds, no element's match can have
+moved and the change restyles nothing. The attribute name of a
+change answered as a class change is carried in the new
+`html_rl_attr_change_name` global (saved/restored with the other
+mark globals), since the class-change sibling gates see only
+"class". Any doubt falls through to the existing parent rebuild.
+
+**Test page and gate check.** `repo/testpages/pages/JS-attr-noop.html`,
+registered in `tools/run-vita-sim.sh` (`GATE_EXIT:0`, gate1.log):
+title Chromium-verified PASS (target colour, a descendant turned
+red by a non-subject `[data-desc] span` rule that must NOT no-op, a
+sibling turned green by a class rule); the gate requires the
+`names no selector and leaves the style as it is` line ≥1 and the
+two control parent rebuilds ≥2. Disarming the probe (forced
+`return false`) kept the title PASS but dropped the no-op count to
+0 and added a third parent rebuild; restoring gave 1 no-op and 2
+rebuilds.
+
+**Numbers.** Live post-load `css`, 3 runs: github 776 ms (773-924)
+→ 550 ms (545-684); youtube 0 (0-6) → 0 (0-6); bbc 7 (0-14) → 13
+(0-15). Scorecard vs `sc-final`: github 87.4, youtube 97.2, bbc
+78.1, identical base vs fix. Patch 684, `checkpatch.sh` PATCH OK.
+
+**Still open.** The remaining parent rebuilds are class changes
+(header, 441 ×4/run), `:empty` parents (1265) and structural-change
+parents (BODY, 1270). A probe for class changes would need a
+descendant-combinator scan the sheet analysis does not have, and
+was left out rather than guessed. On the SPEC's sibling URL
+(`github.com/` root, unit 665's 256 restyles) this unit was not
+re-measured; the mechanism is the same, the numbers were not.
+
+## 2026-12-22 -- unit 684 Review 1: the sibling guard is now tested
+
+**The gap.** The original test page's controls did not depend on
+the guard the fix relies on: the `[data-desc] span` change restyles
+`#desc`'s own subtree first, and the sibling control was a class
+change, which the no-op probe never answers. An inert attribute
+used only in a sibling selector — the case the guard protects —
+was untested.
+
+**Fix.** `JS-attr-noop.html` gained three controls, each changing
+only a following sibling's match while the preceding element's own
+style is unchanged: `[data-sib="on"] + #sib2`, `[data-sib2="on"] ~
+#sib3` (a gap element between them), and `[aria-expanded="true"] +
+.menu`. The gate now requires ≥6 control rebuilds and ≥1 no-op.
+Separately, `html_rl_attr_compound_subject`
+(content/handlers/html/html.c) treats an attribute inside `:has()`
+as NOT subject-only (was: subject, relying on libcss parsing but
+never matching `:has()`, patch 416). The scan saw `.x:has([data-y])`
+as parseable, not unparseable; the new `.x:has([data-y="on"]) +
+#hasnext` step is gated on the rebuild counter (0 data-y no-ops),
+not a colour, because this libcss never matches `:has()` in CSS
+(Chromium turns `#hasnext` red; the engine keeps it black even
+when restyled correctly). Unit 683, adding `:has()` matching,
+should not need to revisit this.
+
+**Test page and gate check.** Disarming the guard
+(`html_rl_sheet_refs_attr_others` ignored in
+`html_rl_attr_change_noop`, asserted landed) gives `684 FAIL` —
+sib2, sib3 and menu stay `rgb(0, 0, 0)`, 5 no-ops, 2 rebuilds.
+Restored: `684 PASS`, 1 no-op, 6 rebuilds, 0 data-y no-ops.
+`./gate.sh 2` → `GATE_EXIT:0` (JS-attr-noop line 454; a first
+run failed only on a shared-port bind, `errno 98` on `:45260`,
+from a concurrent sandbox gate). Patch 684 rebuilt,
+`checkpatch.sh` PATCH OK, commit `c92714f`.
+
+**Reviewer note (controller, 2026-12-22):** returned once. v1's test could not fail
+on the one thing that makes the shortcut safe: the controller disarmed the
+non-subject guard (`html_rl_sheet_refs_attr_others` ignored) and the page still
+passed, because descendants are restyled before the sibling-risk path and the
+page's sibling case was a class change the probe never answers. Review 1 added
+three inert-attribute sibling controls (`+`, `~` with a gap element,
+`aria-expanded + .menu`), Chromium PASS; the controller's own disarm of the guard
+now fails all three (sib2/sib3/menu black), restored PASS. It also made an
+attribute inside `:has()` count as non-subject, ahead of any `:has()` matching.
+Patch applies to master unchanged. On master the probe fires on GitHub (2 no-ops
+per load; 0 on the base build); the css-time figures are the junior's (3 runs:
+776 -> 550 ms post-load), the controller's live re-runs had inconsistent windows
+and are not used. Remaining GitHub css: class-change, :empty and structural
+parent rebuilds (open). Main-tree gate (8 shards, HTTPD_PORT=45460): exit 0,
+273 s, JS-attr-noop PASS with no-op/rebuild counters. Landed with a scorecard
+fix (08f2948): sandbox-aware remote-control ports.
