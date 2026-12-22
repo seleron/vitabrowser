@@ -779,6 +779,8 @@ CSS-688-zindex file:///app0:/testpages/CSS-688-zindex.html
 SVG-674-currentcolor file:///app0:/testpages/SVG-674-currentcolor.html
 CSS-683-varcalc file:///app0:/testpages/CSS-683-varcalc.html
 CSS-683-pxcalc file:///app0:/testpages/CSS-683-pxcalc.html
+CSS-692-var-inherit file:///app0:/testpages/CSS-692-var-inherit.html
+CSS-692-calc-radius file:///app0:/testpages/CSS-692-calc-radius.html
 CSS-683-cds-host file:///app0:/testpages/CSS-683-cds-host.html
 CSS-683-cds-served file:///app0:/testpages/CSS-683-cds-served.html
 CSS-683-served-has file:///app0:/testpages/CSS-683-served-has.html
@@ -2958,6 +2960,22 @@ pc683r=$(printf '%s\n' "$pc683seg" | sed -n 's/.*\[js\] \(PC683: [0-9]*\/[0-9]* 
 echo "  CSS-683-pxcalc: ${pc683r:-no result} (PC683: 5/5 passed)"
 [ -n "$pc683seg" ] && printf '%s\n' "$pc683seg" | grep -o '\[js\] PC683 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$pc683r" = "PC683: 5/5 passed" ] || fail "px/rem calc() folding in line-height/border-radius"
+# Unit 692 (Stack Overflow buttons): var() fallbacks with whitespace
+# after the comma (bare-keyword fallbacks such as inherit), and
+# border-radius calc() through cross-sheet var() definitions, nested
+# calc() and multi-value forms. CSS-692-invalid-order is NOT gated:
+# its cause is libcss's css__cp_env_finalise single-pass order (see
+# notes/libcss-proposal.md); the page stays as the proposal's test.
+vi692seg=$(pgseg CSS-692-var-inherit)
+vi692r=$(printf '%s\n' "$vi692seg" | sed -n 's/.*\[js\] \(VI692: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-692-var-inherit: ${vi692r:-no result} (VI692: 7/7 passed)"
+[ -n "$vi692seg" ] && printf '%s\n' "$vi692seg" | grep -o '\[js\] VI692 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$vi692r" = "VI692: 7/7 passed" ] || fail "var() fallback with whitespace before a bare-keyword fallback (inherit)"
+cr692seg=$(pgseg CSS-692-calc-radius)
+cr692r=$(printf '%s\n' "$cr692seg" | sed -n 's/.*\[js\] \(CR692: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-692-calc-radius: ${cr692r:-no result} (CR692: 17/17 passed)"
+[ -n "$cr692seg" ] && printf '%s\n' "$cr692seg" | grep -o '\[js\] CR692 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$cr692r" = "CR692: 17/17 passed" ] || fail "border-radius calc() via cross-sheet var(), nested calc() and multi-value forms"
 ch683seg=$(pgseg CSS-683-cds-host)
 ch683r=$(printf '%s\n' "$ch683seg" | sed -n 's/.*\[js\] \(CH683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-683-cds-host: ${ch683r:-no result} (CH683: 6/6 passed)"

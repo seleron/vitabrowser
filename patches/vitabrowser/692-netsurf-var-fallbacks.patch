@@ -1,0 +1,406 @@
+# netsurf: Stack Overflow buttons -- var() fallbacks, calc() radius (patch 692)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 690)
+#
+# Unit 692 (unit 688 leftovers): Stack Overflow's "Ask Question" /
+# "Sign up" buttons were invisible (white text, transparent fill),
+# "Log in" default blue, Filter/More UA-grey, border-radius 0. Two
+# of the three suspected causes are libcss gaps in the text handed
+# to it; both fixed in content/handlers/css/css_rewrite.c, the one
+# file this unit owns, with new functions only plus the three
+# touches listed below. The third (a guaranteed-invalid custom
+# property suppressing a var() fallback when declared after its
+# user) is in libcss's css__cp_env_finalise single-pass order and
+# is left unfixed -- see notes/libcss-proposal.md.
+#
+# - macsurf__rewrite_var_fallback_ws (new, wired first into
+#   macsurf_css_rewrite() and into macsurf__rewrite_inline_style()):
+#   drops whitespace after the top-level comma of every var().
+#   libcss drops a var() whose fallback is a bare keyword preceded
+#   by that whitespace -- "background-color: var(--_bu-bg, inherit)"
+#   computed to transparent while "var(--_bu-bg,inherit)" inherited
+#   (probe5: background/margin-top fail spaced, colour/width pass).
+#   Whitespace is insignificant in a fallback token stream; commas
+#   in nested functions and in strings are untouched.
+# - macsurf__rewrite_px_calc: entry guard now also matches "var("
+#   (was "calc(" only) -- a sheet whose only calc() lives in a
+#   custom-property definition in an EARLIER sheet (SO's :root
+#   --br-md) never entered the pass, so the var() expansion + fold
+#   never ran.
+# - macsurf__calc_eval_factor: a nested calc() is a primary, so
+#   calc(calc(6px)) -- what var(--br-md) with --br-md: calc(6px)
+#   expands to -- folds.
+# - macsurf__692_fold_calc_tokens (new): multi-value border-radius
+#   folds each literal calc() token ("calc(6px) calc(6px)",
+#   "calc(6px) / calc(6px)"). Literal tokens only, in the original
+#   value: the sheet-wide var() expansion must not leak one
+#   element's --_bu-br onto an element where it is undefined
+#   (CR692 check 17 stays 0px, as in Chrome). macsurf__692_format_calc
+#   (new) is the px_calc whole-calc formatting, shared with the
+#   token fold.
+#
+# Tests (Chromium-verified, in repo/tools/run-vita-sim.sh):
+# CSS-692-var-inherit 7/7 (was 5/7), CSS-692-calc-radius 17/17
+# (cross-sheet chains, nested calc, multi-value; was 9/9 on the
+# original single-sheet page, 0/4 on cross-sheet probes).
+# CSS-692-invalid-order stays ungated at 3/5 (libcss, proposal).
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -7609,6 +7609,23 @@
+ 		*kind = k;
+ 		return true;
+ 	}
++	/* Patch 692: a nested calc() is a primary, e.g. calc(calc(6px))
++	 * (what var(--br-md) with --br-md: calc(6px) expands to). */
++	if (e->p + 5 <= e->end && strncasecmp(e->s + e->p, "calc(", 5) == 0) {
++		e->p += 5;
++		if (!macsurf__calc_eval_expr(e, &v, &k))
++			return false;
++		while (e->p < e->end && (e->s[e->p] == ' ' ||
++				e->s[e->p] == '\t' || e->s[e->p] == '\n' ||
++				e->s[e->p] == '\r'))
++			e->p++;
++		if (e->p >= e->end || e->s[e->p] != ')')
++			return false;
++		e->p++;
++		*out = v;
++		*kind = k;
++		return true;
++	}
+ 	if (e->p < e->end && e->s[e->p] == '(') {
+ 		e->p++;
+ 		if (!macsurf__calc_eval_expr(e, &v, &k))
+@@ -8019,6 +8036,114 @@
+ 	return (int)n;
+ }
+ 
++/* Patch 692: format a folded calc() result, as the px_calc whole-
++ * calc path did inline. Returns the length written, or <= 0. */
++static int
++macsurf__692_format_calc(double result, int kind, char *rep, size_t rep_size)
++{
++	int rn;
++
++	if (result == (double)(long)result && result > -1e9 && result < 1e9) {
++		rn = kind ? snprintf(rep, rep_size, "%ldpx", (long)result) :
++			snprintf(rep, rep_size, "%ld", (long)result);
++	} else {
++		rn = kind ? snprintf(rep, rep_size, "%.2fpx", result) :
++			snprintf(rep, rep_size, "%.2f", result);
++		if (rn > 0 && rep[rn - 1] == 'x') {
++			/* trim a trailing .00 / .x0 before px */
++			char *dot = strchr(rep, '.');
++			if (dot != NULL && dot[1] != '\0' &&
++					strchr(dot, 'x') != NULL) {
++				size_t rn2 = (size_t)(rn - 2); /* last digit, before "px" */
++				while (rn2 > 0 && rep[rn2 - 1] == '0') rn2--;
++				if (rn2 > 0 && rep[rn2 - 1] == '.') rn2--;
++				memmove(rep + rn2, "px", 3);
++				rn = (int)rn2 + 2;
++			}
++		}
++	}
++	if (rn <= 0 || (size_t)rn >= rep_size)
++		return -1;
++	return rn;
++}
++
++static bool
++macsurf__692_is_radius_prop(const char *prop)
++{
++	return strcmp(prop, "border-radius") == 0 ||
++		strcmp(prop, "border-top-left-radius") == 0 ||
++		strcmp(prop, "border-top-right-radius") == 0 ||
++		strcmp(prop, "border-bottom-left-radius") == 0 ||
++		strcmp(prop, "border-bottom-right-radius") == 0;
++}
++
++/* Patch 692: fold every px/rem-only calc() inside a multi-value
++ * border-radius value ("calc(6px) calc(6px)", "calc(6px) / calc(6px)")
++ * -- the unit-683 pass only folded a value that was ONE whole calc().
++ * Non-calc text is copied verbatim and a calc() that does not evaluate
++ * is left as-is, so a partial fold is always safe. Returns the new
++ * length, or -1 when nothing folded / the buffer would overflow. */
++static int
++macsurf__692_fold_calc_tokens(const char *val, size_t vlen, char *buf,
++				size_t cap)
++{
++	size_t n = 0, i = 0;
++	int folded_any = 0;
++
++	while (i < vlen) {
++		if (val[i] == '"' || val[i] == '\'') {
++			char q = val[i++];
++			while (i < vlen) {
++				if (n + 1 >= cap) return -1;
++				buf[n++] = val[i];
++				if (val[i] == '\\' && i + 1 < vlen) {
++					i++;
++					if (n + 1 >= cap) return -1;
++					buf[n++] = val[i];
++					i++;
++					continue;
++				}
++				if (val[i++] == q) break;
++			}
++			continue;
++		}
++		if (vlen - i >= 5 && strncasecmp(val + i, "calc(", 5) == 0 &&
++			(i == 0 || !(isalnum((unsigned char)val[i - 1]) ||
++					val[i - 1] == '-' || val[i - 1] == '_' ||
++					val[i - 1] == '%'))) {
++			size_t k;
++			int depth = 0;
++			bool closed = false;
++			for (k = i; k < vlen; k++) {
++				if (val[k] == '(') depth++;
++				else if (val[k] == ')' && --depth == 0) { closed = true; break; }
++			}
++			if (closed) {
++				macsurf__calc_eval e;
++				double result;
++				int kind, rn;
++				char rep[48];
++				e.s = val; e.end = k; e.p = i + 5;
++				if (macsurf__calc_eval_expr(&e, &result, &kind)) {
++					while (e.p < e.end && isspace((unsigned char)e.s[e.p])) e.p++;
++					if (e.p == e.end &&
++							(rn = macsurf__692_format_calc(result, kind, rep, sizeof(rep))) > 0) {
++						if (n + (size_t)rn + 1 >= cap) return -1;
++						memcpy(buf + n, rep, (size_t)rn);
++						n += (size_t)rn;
++						folded_any = 1;
++						i = k + 1;
++						continue;
++					}
++				}
++			}
++		}
++		if (n + 1 >= cap) return -1;
++		buf[n++] = val[i++];
++	}
++	return folded_any ? (int)n : -1;
++}
++
+ static char *
+ macsurf__rewrite_px_calc_impl(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+@@ -8134,9 +8259,42 @@
+ 					have_val = false;
+ 				}
+ 			}
+-			if (!have_val || !macsurf__whole_calc(val, 0, vlen, &ia, &ib)) {
+-				goto copy_one;
++			if (!macsurf__whole_calc(val, 0, vlen, &ia, &ib)) {
++				/* Patch 692: multi-value border-radius -- fold
++				 * each calc() token ("calc(6px) calc(6px)",
++				 * "calc(6px) / calc(6px)"). Fold LITERAL calc()
++				 * tokens in the original value only: the var()
++				 * expansion above is sheet-wide (last definition),
++				 * so folding its output would apply one element's
++				 * --_bu-br to another element where it is
++				 * undefined (probe2 x4: Chrome 0px). Leave var()
++				 * tokens to libcss, which resolves them per element. */
++				if (!macsurf__692_is_radius_prop(prop))
++					goto copy_one;
++				{
++					char folded[2048];
++					int fl = macsurf__692_fold_calc_tokens(data + vstart,
++							vend - vstart, folded, sizeof(folded));
++					if (fl <= 0)
++						goto copy_one;
++					while (out_pos + (vstart - i) + (size_t)fl + 1 >= cap) {
++						char *bigger;
++						cap *= 2;
++						bigger = (char *)realloc(out, cap);
++						if (bigger == NULL) { free(out); return NULL; }
++						out = bigger;
++					}
++					memcpy(out + out_pos, data + i, vstart - i);
++					out_pos += vstart - i;
++					memcpy(out + out_pos, folded, (size_t)fl);
++					out_pos += (size_t)fl;
++					i = vend;
++					changed = 1;
++					continue;
++				}
+ 			}
++			if (!have_val)
++				goto copy_one;
+ 			{
+ 				macsurf__calc_eval e;
+ 				e.s = val;
+@@ -8149,28 +8307,8 @@
+ 				if (e.p != e.end)
+ 					goto copy_one;
+ 			}
+-			if (result == (double)(long)result &&
+-					result > -1e9 && result < 1e9) {
+-				rn = kind ? snprintf(rep, sizeof(rep), "%ldpx",
+-								(long)result) :
+-					snprintf(rep, sizeof(rep), "%ld", (long)result);
+-			} else {
+-				rn = kind ? snprintf(rep, sizeof(rep), "%.2fpx", result) :
+-					snprintf(rep, sizeof(rep), "%.2f", result);
+-				if (rn > 0 && rep[rn - 1] == 'x') {
+-					/* trim a trailing .00 / .x0 before px */
+-					char *dot = strchr(rep, '.');
+-					if (dot != NULL && dot[1] != '\0' &&
+-							strchr(dot, 'x') != NULL) {
+-							size_t rn2 = (size_t)(rn - 2); /* last digit, before "px" */
+-							while (rn2 > 0 && rep[rn2 - 1] == '0') rn2--;
+-							if (rn2 > 0 && rep[rn2 - 1] == '.') rn2--;
+-							memmove(rep + rn2, "px", 3);
+-							rn = (int)rn2 + 2;
+-					}
+-				}
+-			}
+-			if (rn <= 0 || (size_t)rn >= sizeof(rep))
++			rn = macsurf__692_format_calc(result, kind, rep, sizeof(rep));
++			if (rn <= 0)
+ 				goto copy_one;
+ 			while (out_pos + (vstart - i) + (size_t)rn + 1 >= cap) {
+ 				char *bigger;
+@@ -8492,12 +8630,108 @@
+ macsurf__rewrite_px_calc(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+ {
+-	static const char *const keys[] = { "calc(", NULL };
++	/* Patch 692: a "var(" alone must also enter the pass -- a sheet
++	 * whose only calc() lives in a custom-property definition in an
++	 * EARLIER sheet (SO's :root --br-md) has no literal calc( here,
++	 * and the var() expansion + fold never ran. */
++	/* Patch 692: a "var(" alone must also enter the pass -- a sheet
++	 * whose only calc() lives in a custom-property definition in an
++	 * EARLIER sheet (SO's :root --br-md) has no literal calc( here,
++	 * and the var() expansion + fold never ran. */
++	static const char *const keys[] = { "calc(", "var(", NULL };
+ 	if (!macsurf__has_any_ci(data, in_size, keys))
+ 		return NULL;
+ 	return macsurf__rewrite_px_calc_impl(data, in_size, out_size_p);
+ }
+ 
++/* Patch 692: libcss drops a var() whose fallback is a bare keyword
++ * preceded by whitespace after the comma -- "background-color:
++ * var(--_bu-bg, inherit)" computes to transparent while
++ * "var(--_bu-bg,inherit)" inherits (probe5: colour/width happen to
++ * parse the spaced form, background/margin-top do not). The
++ * whitespace is insignificant in a var() fallback token stream, so
++ * drop it: after the top-level comma of every var(), skip following
++ * whitespace. Commas inside nested functions (rgb(), calc()) and
++ * inside strings are untouched. */
++static char *
++macsurf__rewrite_var_fallback_ws_impl(const char *data, size_t in_size,
++						size_t *out_size_p)
++{
++	char *out;
++	size_t out_pos = 0, i = 0;
++	bool var_paren[128];
++	int depth = 0, changed = 0;
++
++	if (data == NULL || in_size == 0)
++		return NULL;
++	out = (char *)malloc(in_size + 1);
++	if (out == NULL)
++		return NULL;
++	while (i < in_size) {
++		if (data[i] == '"' || data[i] == '\'') {
++			char q = data[i];
++			out[out_pos++] = data[i++];
++			while (i < in_size) {
++				out[out_pos++] = data[i];
++				if (data[i] == '\\' && i + 1 < in_size) {
++					i++;
++					out[out_pos++] = data[i];
++					i++;
++					continue;
++				}
++				if (data[i++] == q) break;
++			}
++			continue;
++		}
++		if (depth < 128 && in_size - i >= 4 &&
++			strncasecmp(data + i, "var(", 4) == 0 &&
++			(i == 0 || !(isalnum((unsigned char)data[i - 1]) ||
++					data[i - 1] == '-' || data[i - 1] == '_' ||
++					data[i - 1] == '%'))) {
++			memcpy(out + out_pos, data + i, 4);
++			out_pos += 4;
++			var_paren[depth++] = true;
++			i += 4;
++			continue;
++		}
++		if (data[i] == '(' && depth < 128) {
++			var_paren[depth++] = false;
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		if (data[i] == ')') {
++			if (depth > 0) depth--;
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		if (data[i] == ',' && depth > 0 && var_paren[depth - 1]) {
++			out[out_pos++] = data[i++];
++			while (i < in_size && isspace((unsigned char)data[i])) {
++				i++;
++				changed = 1;
++			}
++			continue;
++		}
++		out[out_pos++] = data[i++];
++	}
++	if (!changed) {
++		free(out);
++		return NULL;
++	}
++	*out_size_p = out_pos;
++	return out;
++}
++
++static char *
++macsurf__rewrite_var_fallback_ws(const char *data, size_t in_size,
++					size_t *out_size_p)
++{
++	static const char *const keys[] = { "var(", NULL };
++	if (!macsurf__has_any_ci(data, in_size, keys))
++		return NULL;
++	return macsurf__rewrite_var_fallback_ws_impl(data, in_size, out_size_p);
++}
++
+ static char *
+ macsurf__rewrite_grid_alignment_impl(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+@@ -9327,6 +9561,16 @@
+ 		return NULL;
+ 	}
+ 
++	/* Patch 692: var() fallback whitespace, as in the sheet chain. */
++	next = macsurf__rewrite_var_fallback_ws(src, src_size, &next_size);
++	if (next != NULL) {
++		if (cur != NULL) free(cur);
++		cur = next;
++		cur_size = next_size;
++		src = (const char *)cur;
++		src_size = cur_size;
++	}
++
+ 	next = macsurf__rewrite_text_shadow(src, src_size, &next_size);
+ 	if (next != NULL) {
+ 		if (cur != NULL) free(cur);
+@@ -10859,6 +11103,14 @@
+ 	 * line-height and border-radius, which libcss's parsers drop.
+ 	 * Both run after @layer/@supports unwrapping, so definitions
+ 	 * inside layers are already visible to the lookup. */
++	/* Patch 692: drop whitespace after the comma of var() fallbacks
++	 * (libcss drops a bare-keyword fallback such as " inherit").
++	 * First, so the var() passes below see the cleaned form. */
++	{
++		size_t vw_size = 0;
++		char *p = macsurf__rewrite_var_fallback_ws(t.d, t.n, &vw_size);
++		macsurf__rw_take(&t, p, vw_size);
++	}
+ 	{
+ 		size_t vc_size = 0;
+ 		char *p = macsurf__rewrite_var_calc_custom(t.d, t.n, &vc_size);
