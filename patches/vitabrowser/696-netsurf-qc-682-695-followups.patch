@@ -1,0 +1,459 @@
+# netsurf: QC follow-ups to patches 682-695 (patch 696)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser master 66edb64 (patch stack through 695)
+#
+# Daily QC of the 2026-12-22 units (682-695, 36 commits). Baseline
+# on clean 66edb64: build-patched ok (771 applied), gate FAILED at
+# the simulator build -- worker.c:982 'slash' may be used
+# uninitialized under -Werror, so the recorded main-tree
+# GATE_EXIT:0 claims do not reproduce with this compiler/flags.
+#
+# Fixes (all verified by reading the applied tree):
+# 1. 682 worker.c slash uninitialised (build break above).
+# 2. 682 pump UAF: deliveries run main-realm JS; a handler
+#    terminating a different worker left the pump's captured next
+#    pointer dangling. Iterate a snapshot of ids, re-find each.
+#    Gate JS-worker-qc696 row 1.
+# 3. 682 fetch UAF: oversize/OOM script fetch cleared w->fetch
+#    without fetch_abort, so the pump destroyed the worker while
+#    the fetch still held pw=w. Abort; realloc through a temp.
+# 4. 682 same-origin: url_scheme did not lowercase, so
+#    new Worker('HTTP://evil/x.js') skipped the check (gate row
+#    2); redirects were not rechecked and the redirect body
+#    prefixed the script. Recheck + reset body. url_origin
+#    leaked on the file:/data: branch.
+# 5. 682 queues unbounded (C strdups outside the JS heap limit):
+#    cap 1024 queued messages; q_push strdup failure left a NULL
+#    slot that delivered as a phantom null.
+# 6. 686 hyphens word cache overflow: bound was on letters (96),
+#    copy by bytes, vb_is_letter accepts >= 0x80 -- a 50-letter
+#    two-byte word overflowed the 97-byte static buffer. Sized
+#    4*96+1. (The cache-hit uninitialised-breaks claim from
+#    review was wrong: vb_run_breaks memsets breaks first.)
+# 7. 686 perf: the lang ancestor walk (DOM attribute enumeration
+#    per box) ran on every overflowing line of every page, before
+#    the hyphens:auto check. Gated on fstyle.hyphens.
+# 8. 683 var_calc heap overflow: output growth checked prefix and
+#    replacement separately, never the sum. Grow for both.
+# 9. 683/692 memo.ix leak: both var_calc and px_calc stack
+#    memos never freed the lazily allocated @media index;
+#    ~1-2 KB leaked per sheet with a candidate + @media.
+# 10. 692 format_calc UB/OOB: cast before range check (inf/NaN/
+#    huge), and snprintf would-be length indexed rep[rn-1] past
+#    the 48-byte buffer for finite huge results. Range first.
+# 11. 691 background-slash pass allocated in_size + 16*in_size
+#    (~2.3 MB for a 137 KB sheet) on every sheet, background or
+#    not. Entry guard + 2x cap (BG_APPEND backstop). Gate row 4.
+# 12. 685 Blob parts: {length:-1} -> 4294967295 appends of
+#    "undefined", unbounded malloc outside the JS heap. Cap
+#    1048576 parts, RangeError. Gate row 3.
+# 13. 689 overline/line-through used points as pixels (size is
+#    pt; underline already converted). Convert like underline.
+#
+# Flagged, not fixed here (see QC report): 682 runaway worker
+# hangs the browser (no deadline armed), CSP worker-src, blob:
+# origin segment ignored, codec marker collisions, location
+# fields; 683 selector/media-blind var substitution + cross-page
+# registry, SVG serializer duplicate fill / black-fill, :has()
+# drop holes; 684 body NULL-parent probe risk; 685 not WebIDL
+# iterator sequence; 686 shy width, relayout stray hyphen;
+# 688 stale VB_FLEX_ITEM_SIZE; 691 background shorthand
+# validation/reset semantics, hrb_child_origin paint mapping,
+# relative-position paint order; 695 fonts.json never read on
+# --reuse-ref; scorecard 21-site means over 19 sites.
+diff --git a/content/handlers/javascript/quickjs/worker.c b/content/handlers/javascript/quickjs/worker.c
+--- a/content/handlers/javascript/quickjs/worker.c
++++ b/content/handlers/javascript/quickjs/worker.c
+@@ -149,16 +149,25 @@
+ 	return NULL;
+ }
+ 
++/* Patch 696: cap queued messages. WORKER_MAX_MSG bounds one
++ * message; without a count cap a postMessage loop grew the queue
++ * (C strdups, outside the QuickJS heap limit) without bound. */
++#define WORKER_MAX_QUEUED 1024
+ static int q_push(char ***q, int *n, int *cap, const char *s)
+ {
++	if (*n >= WORKER_MAX_QUEUED)
++		return 0;
+ 	if (*n >= *cap) {
+ 		int nc = *cap != 0 ? *cap * 2 : 8;
+ 		char **nq = (char **)realloc(*q, (size_t)nc * sizeof(*nq));
+ 		if (nq == NULL) return 0;
+ 		*q = nq; *cap = nc;
+ 	}
+-	(*q)[(*n)++] = strdup(s);
+-	return (*q)[*n - 1] != NULL;
++	(*q)[*n] = strdup(s);
++	if ((*q)[*n] == NULL)
++		return 0; /* Patch 696: no NULL slot / phantom message */
++	(*n)++;
++	return 1;
+ }
+ 
+ static void q_drain_all(char **q, int n)
+@@ -191,8 +200,10 @@
+ 			return out;
+ 		}
+ 	}
+-	if (strncmp(out, "file:", 5) == 0 || strncmp(out, "data:", 5) == 0)
++	if (strncmp(out, "file:", 5) == 0 || strncmp(out, "data:", 5) == 0) {
++		free(out); /* Patch 696: was leaked */
+ 		return strdup("null");
++	}
+ 	return out;
+ }
+ 
+@@ -208,6 +219,15 @@
+ 	n = (size_t)(colon - url);
+ 	memcpy(buf, url, n);
+ 	buf[n] = '\0';
++	/* Patch 696: schemes are case-insensitive; without this,
++	 * new Worker('HTTP://evil/x.js') skipped the same-origin
++	 * check below, which compares against lowercase. */
++	{
++		size_t k;
++		for (k = 0; k < n; k++)
++			if (buf[k] >= 'A' && buf[k] <= 'Z')
++				buf[k] = (char)(buf[k] - 'A' + 'a');
++	}
+ 	return buf;
+ }
+ 
+@@ -331,16 +351,26 @@
+ 				snprintf(w->err_msg, sizeof(w->err_msg),
+ 					"Worker script exceeds %ld bytes",
+ 					WORKER_MAX_SCRIPT);
++				/* Patch 696: abort the fetch. Clearing w->fetch
++				 * alone left it in flight holding pw=w; the pump
++				 * then destroyed the worker and later callbacks
++				 * dereferenced freed memory. */
++				if (w->fetch != NULL) fetch_abort(w->fetch);
+ 				w->fetch = NULL;
+ 				break;
+ 			}
+-			w->body = (char *)realloc(w->body, w->body_len + (size_t)l + 1);
+-			if (w->body == NULL) {
+-				w->state = WORKER_ERROR;
+-				snprintf(w->err_msg, sizeof(w->err_msg),
+-					"out of memory fetching worker script");
+-				w->fetch = NULL;
+-				break;
++			{
++				char *nb = (char *)realloc(w->body,
++						w->body_len + (size_t)l + 1);
++				if (nb == NULL) {
++					w->state = WORKER_ERROR;
++					snprintf(w->err_msg, sizeof(w->err_msg),
++						"out of memory fetching worker script");
++					if (w->fetch != NULL) fetch_abort(w->fetch);
++					w->fetch = NULL;
++					break;
++				}
++				w->body = nb;
+ 			}
+ 			memcpy(w->body + w->body_len, b, (size_t)l);
+ 			w->body_len += (size_t)l;
+@@ -361,6 +391,27 @@
+ 		w->fetch = NULL;
+ 		if (target != NULL && w->hops < WORKER_MAX_HOPS &&
+ 		    nsurl_join(w->fetch_url, target, &joined) == NSERROR_OK) {
++			/* Patch 696: a redirect must not escape the
++			 * same-origin check worker_create applied, and the
++			 * redirect response body must not prefix the script. */
++			const char *rs = url_scheme(nsurl_access(joined));
++			if ((strcmp(rs, "http") == 0 || strcmp(rs, "https") == 0) &&
++			    w->main_origin != NULL &&
++			    strcmp(w->main_origin, "null") != 0) {
++				char *ro = url_origin(nsurl_access(joined));
++				int ok = ro != NULL &&
++					strcmp(ro, w->main_origin) == 0;
++				free(ro);
++				if (!ok) {
++					nsurl_unref(joined);
++					w->state = WORKER_ERROR;
++					snprintf(w->err_msg, sizeof(w->err_msg),
++						"Worker: cross-origin redirect not allowed");
++					break;
++				}
++			}
++			w->body_len = 0;
++			if (w->body != NULL) w->body[0] = '\0';
+ 			w->hops++;
+ 			if (w->fetch_url != NULL) nsurl_unref(w->fetch_url);
+ 			w->fetch_url = joined;
+@@ -959,7 +1010,7 @@
+ 	JSValue loc = JS_NewObject(ctx);
+ 	const char *url = w->url != NULL ? w->url : "";
+ 	const char *colon = strchr(url, ':');
+-	const char *host = NULL, *path = url, *slash;
++	const char *host = NULL, *path = url, *slash = NULL;
+ 	size_t proto_len = colon != NULL ? (size_t)(colon - url) : 0;
+ 	char proto[32];
+ 	if (proto_len >= sizeof(proto)) proto_len = sizeof(proto) - 1;
+@@ -1276,11 +1327,27 @@
+ 
+ void macsurf_worker_pump(void)
+ {
+-	struct worker *w, *next;
+-	for (w = g_workers; w != NULL; w = next) {
+-		next = w->next;
+-		if (w->state == WORKER_READY)
+-			worker_start(w);
++	/* Patch 696: iterate a snapshot of ids, re-finding each worker.
++	 * Deliveries run main-realm JS, whose handler may terminate a
++	 * *different* worker; the old captured `next` pointer then
++	 * dangled into freed memory. Workers created during the pump
++	 * wait for the next pump, as before. */
++	int ids[WORKER_MAX];
++	int nids = 0, ii;
++	struct worker *w;
++	for (w = g_workers; w != NULL && nids < WORKER_MAX; w = w->next)
++		ids[nids++] = w->id;
++	for (ii = 0; ii < nids; ii++) {
++		w = worker_find(ids[ii]);
++		if (w == NULL)
++			continue;
++		if (w->state == WORKER_READY) {
++			int sid = w->id;
++			worker_start(w); /* runs worker JS */
++			w = worker_find(sid);
++			if (w == NULL)
++				continue;
++		}
+ 		if (w->state == WORKER_ERROR) {
+ 			/* Deliver once, then free the heap -- by id, not by
+ 			 * pointer: the error handler may have terminated this
+diff --git a/content/handlers/html/hyphens.c b/content/handlers/html/hyphens.c
+--- a/content/handlers/html/hyphens.c
++++ b/content/handlers/html/hyphens.c
+@@ -290,7 +290,11 @@
+ /* ---- word cache ------------------------------------------------------ */
+ 
+ #define VB_HYPH_CACHE_MAX 96
+-static char vb_cache_word[VB_HYPH_CACHE_MAX + 1];
++/* Patch 696: the cache bound is on letters, but the word is copied
++ * by bytes and vb_is_letter accepts every code point >= 0x80, so a
++ * 50-letter two-byte word overflowed this 97-byte buffer. Size it
++ * for the worst case, 4 bytes per letter. */
++static char vb_cache_word[VB_HYPH_CACHE_MAX * 4 + 1];
+ static size_t vb_cache_len;
+ static uint8_t vb_cache_breaks[VB_HYPH_CACHE_MAX + 1]; /* by letter index */
+ static int vb_cache_nletters;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5878,7 +5878,12 @@
+ 				 * mirror DOM nesting; text boxes carry
+ 				 * no node). */
+ 				bool is_english = false;
+-				{
++				/* Patch 696: only walk ancestors (DOM attribute
++				 * enumeration per box) when this text can
++				 * hyphenate at all; vb_hyphen_break re-checks,
++				 * but the walk was paid on every overflowing
++				 * line of every page. */
++				if (fstyle.hyphens == CSS_HYPHENS_AUTO) {
+ 					struct box *ab;
+ 					for (ab = split_box; ab != NULL;
+ 					     ab = ab->parent) {
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -4018,7 +4018,17 @@
+ 	size_t cap, pos = 0, i = 0;
+ 	int changed = 0;
+ 
+-	cap = in_size + (in_size / 16 + 4) * 256 + 256;
++	/* Patch 696: this pass ran on every sheet, allocating
++	 * in_size + 16*in_size + ... (~2.3 MB for a 137 KB sheet)
++	 * even with no background: declaration present. Guard on the
++	 * candidate, and size for expansions with the BG_APPEND
++	 * overflow check as the backstop (NULL = no rewrite). */
++	{
++		static const char *const bg_keys[] = { "background", NULL };
++		if (!macsurf__has_any_ci(data, in_size, bg_keys))
++			return NULL;
++	}
++	cap = in_size * 2 + 1024;
+ 	out = (char *)malloc(cap);
+ 	if (out == NULL) return NULL;
+ 	macsurf__cand_init_w(cand, "", "b");
+@@ -8026,7 +8036,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 				out = bigger;
+ 			}
+ 			out[out_pos++] = data[i++];
+@@ -8044,7 +8054,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 				out = bigger;
+ 			}
+ 			out[out_pos++] = data[i++];
+@@ -8112,21 +8122,16 @@
+ 			}
+ 		}
+ 		if (repl != NULL) {
+-			while (out_pos + repl_len + 1 >= cap) {
+-				char *bigger;
+-				cap *= 2;
+-				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
+-				out = bigger;
+-			}
+-			/* copy the prefix up to the value, then the replacement */
++			/* copy the prefix up to the value, then the replacement.
++			 * Patch 696: grow for pre + repl_len together; checking
++			 * each separately let both memcpys write past cap. */
+ 			{
+ 				size_t pre = vstart - i;
+-				if (out_pos + pre >= cap) {
++				while (out_pos + pre + repl_len + 1 >= cap) {
+ 					char *bigger;
+ 					cap *= 2;
+ 					bigger = (char *)realloc(out, cap);
+-					if (bigger == NULL) { free(out); return NULL; }
++					if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 					out = bigger;
+ 				}
+ 				memcpy(out + out_pos, data + i, pre);
+@@ -8142,15 +8147,16 @@
+ 			char *bigger;
+ 			cap *= 2;
+ 			bigger = (char *)realloc(out, cap);
+-			if (bigger == NULL) { free(out); return NULL; }
++			if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 			out = bigger;
+ 		}
+ 		out[out_pos++] = data[i++];
+ 	}
+ 	if (changed == 0) {
+-		free(out);
++		free(out); free(memo.ix); /* Patch 696: memo index was leaked per sheet */
+ 		return NULL;
+ 	}
++	free(memo.ix); /* Patch 696 */
+ 	*out_size_p = out_pos;
+ 	return out;
+ }
+@@ -8280,13 +8286,18 @@
+ {
+ 	int rn;
+ 
+-	if (result == (double)(long)result && result > -1e9 && result < 1e9) {
++	/* Patch 696: range-check before the cast (inf/NaN/huge was UB,
++	 * and a finite 1e100 made snprintf return ~103, so rep[rn-1]
++	 * read past the caller's 48-byte buffer). */
++	if (!(result > -1e9 && result < 1e9))
++		return -1;
++	if (result == (double)(long)result) {
+ 		rn = kind ? snprintf(rep, rep_size, "%ldpx", (long)result) :
+ 			snprintf(rep, rep_size, "%ld", (long)result);
+ 	} else {
+ 		rn = kind ? snprintf(rep, rep_size, "%.2fpx", result) :
+ 			snprintf(rep, rep_size, "%.2f", result);
+-		if (rn > 0 && rep[rn - 1] == 'x') {
++		if (rn > 0 && (size_t)rn < rep_size && rep[rn - 1] == 'x') {
+ 			/* trim a trailing .00 / .x0 before px */
+ 			char *dot = strchr(rep, '.');
+ 			if (dot != NULL && dot[1] != '\0' &&
+@@ -8422,7 +8433,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 				out = bigger;
+ 			}
+ 			out[out_pos++] = data[i++];
+@@ -8437,7 +8448,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 				out = bigger;
+ 			}
+ 			out[out_pos++] = data[i++];
+@@ -8518,7 +8529,7 @@
+ 						char *bigger;
+ 						cap *= 2;
+ 						bigger = (char *)realloc(out, cap);
+-						if (bigger == NULL) { free(out); return NULL; }
++						if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 						out = bigger;
+ 					}
+ 					memcpy(out + out_pos, data + i, vstart - i);
+@@ -8551,7 +8562,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 				out = bigger;
+ 			}
+ 			memcpy(out + out_pos, data + i, vstart - i);
+@@ -8567,15 +8578,16 @@
+ 			char *bigger;
+ 			cap *= 2;
+ 			bigger = (char *)realloc(out, cap);
+-			if (bigger == NULL) { free(out); return NULL; }
++			if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
+ 			out = bigger;
+ 		}
+ 		out[out_pos++] = data[i++];
+ 	}
+ 	if (changed == 0) {
+-		free(out);
++		free(out); free(memo.ix); /* Patch 696: memo index was leaked per sheet */
+ 		return NULL;
+ 	}
++	free(memo.ix); /* Patch 696 */
+ 	*out_size_p = out_pos;
+ 	return out;
+ }
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -5740,6 +5740,12 @@
+ 			return JS_EXCEPTION;
+ 		}
+ 		JS_FreeValue(ctx, length_value);
++		/* Patch 696: {length: -1} converts to 4294967295 and the
++		 * loop appended "undefined" per index, unbounded malloc
++		 * outside the QuickJS heap limit. Cap the part count. */
++		if (count > 1048576)
++			return JS_ThrowRangeError(ctx,
++				"Blob parts: too many parts");
+ 		for (i = 0; i < count; i++) {
+ 			part = JS_GetPropertyUint32(ctx, argv[0], i);
+ 			if (JS_IsException(part)) {
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -3692,13 +3692,14 @@
+ 		offset = 1;
+ 
+ 	switch (kind) {
+-	case 1: /* overline: above the cap height */
++	case 1: /* overline: above the cap height (Patch 696: size is
++		 * points; convert to px like the underline offset) */
+ 		return (y_parent + text_box->y) * scale +
+-			(baseline - (int)(size * scale * 0.7) > 1 ?
+-			 baseline - (int)(size * scale * 0.7) : 1);
++			(baseline - (int)(size * 4 / 3 * scale * 0.7) > 1 ?
++			 baseline - (int)(size * 4 / 3 * scale * 0.7) : 1);
+ 	case 2: /* line-through: through the x-height */
+ 		return (y_parent + text_box->y) * scale +
+-			(baseline - (int)(size * scale / 4.0));
++			(baseline - (int)(size * 4 / 3 * scale / 4.0));
+ 	default: /* underline */
+ 		return (y_parent + text_box->y) * scale + baseline + offset;
+ 	}

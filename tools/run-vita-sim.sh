@@ -393,6 +393,9 @@ NET-js-blob-parts http://127.0.0.1:$HP/JS-blob-parts.html
 # derives expectations from navigator.userAgent, so it passes under
 # any UA preset. Same http origin.
 NET-js-navigator-consistency http://127.0.0.1:$HP/JS-navigator-consistency.html
+# Patch 696: QC follow-ups (sibling terminate, uppercase
+# cross-origin, Blob huge length, Blob parts normal).
+NET-js-worker-qc696 http://127.0.0.1:$HP/JS-worker-qc696.html
 NET-js-module-tls https://127.0.0.1:$((HP + 1))/JS-module-tls.html
 CSS-ovf file:///app0:/testpages/CSS-overflow-viewport.html
 CSS-space file:///app0:/testpages/CSS-inline-space.html
@@ -1304,6 +1307,10 @@ echo "  JS-worker-leak: ${leakr:-no result} (WORKERLEAK: 50/50 cycles passed)"
 wkstats=$(printf '%s\n' "$leakseg" | grep -o 'WORKER stats: created=[0-9]* terminated=[0-9]* leaked_main_obj=[0-9]* live=[0-9]*' | tail -1)
 echo "  JS-worker-leak engine stats: ${wkstats:-no stats line}"
 case "$wkstats" in *live=0) ;; *) fail "worker leak probe: engine WORKER stats do not end at live=0";; esac
+qc696seg=$(pgseg NET-js-worker-qc696)
+qc696r=$(printf '%s\n' "$qc696seg" | sed -n 's/.*\[js\] \(QC696: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-worker-qc696: ${qc696r:-no result} (QC696: 4/4 passed)"
+[ "$qc696r" = "QC696: 4/4 passed" ] || fail "patch 696 QC follow-ups (sibling terminate / uppercase cross-origin / Blob length cap / Blob parts normal)"
 # Unit 682 Review 1: JS-worker-teardown.html leaves three workers alive
 # (closure-capturing handlers, a running setInterval, a pending http
 # postMessage) and the next navigation must drop them all, freeing the
