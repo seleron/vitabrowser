@@ -34,6 +34,16 @@ Wikipedia's occasional image carousel (Chrome side) remains.
 Usage:
   tools/scorecard/scorecard.py --out DIR [--only a,b] [--reuse-ref DIR]
       [--jobs 4] [--settle 15000] [--baseline DIR/scores.json]
+      [--host-fonts]
+
+Reference captures use only the fonts the Vita ships (unit 695): the
+reference Chromium is launched with FONTCONFIG_FILE pointing at a
+rendering of tools/scorecard/fonts.conf whose only <dir> holds symlinks
+to the 14 faces of frontends/vita/text.c face_files[]. Page font lists
+naming "Ubuntu" therefore fall back to DejaVu Sans, as they do on the
+Vita, instead of picking up the host's Ubuntu. Web fonts (@font-face)
+still load: Chromium fetches them directly, fontconfig only sees
+system fonts. --host-fonts turns this off for comparison runs.
 
 Needs: an nsvita-sim build (tools/run-vita-sim.sh or the simbuild), the
 simulator's app0: tree ($WORK/vita-sim/run/app0:), python3 + numpy, and
@@ -51,6 +61,8 @@ import subprocess
 import sys
 import time
 import zlib
+
+import tempfile
 
 import numpy as np
 
@@ -377,37 +389,135 @@ def _blocker(hosts):
     return handle
 
 
-def run_chrome(refdir, sites, settle_ms):
+# ---- Vita fonts for the reference (unit 695) ---------------------------
+
+# frontends/vita/text.c face_files[], in order. The reference browser
+# sees exactly these faces and no others (fonts.conf).
+FACE_FILES = ("DejaVuSans.ttf", "DejaVuSans-Oblique.ttf",
+              "DejaVuSans-Bold.ttf", "DejaVuSans-BoldOblique.ttf",
+              "DejaVuSerif.ttf", "DejaVuSerif-Italic.ttf",
+              "DejaVuSerif-Bold.ttf", "DejaVuSerif-BoldItalic.ttf",
+              "DejaVuSansMono.ttf", "DejaVuSansMono-Oblique.ttf",
+              "DejaVuSansMono-Bold.ttf", "DejaVuSansMono-BoldOblique.ttf",
+              "DroidSansFallbackFull.ttf", "NanumGothic-Regular.ttf")
+
+
+def find_face_files():
+    """{basename: path} for each shipped face found on this host.
+
+    $WORK/fonts first (the shipped bundle, where DroidSansFallbackFull
+    and NanumGothic-Regular live -- they are not in the system font
+    directories), then a walk of /usr/share/fonts. A face not found is
+    simply absent from the staged set; the caller reports it."""
+    roots = [os.path.join(WORK, "fonts"), "/usr/share/fonts"]
+    found = {}
+    for base in FACE_FILES:
+        for root in roots:
+            p = os.path.join(root, base)
+            if os.path.isfile(p):
+                found[base] = p
+                break
+            if root == "/usr/share/fonts":
+                for dirpath, _, files in os.walk(root):
+                    if base in files:
+                        found[base] = os.path.join(dirpath, base)
+                        break
+            if base in found:
+                break
+    return found
+
+
+def make_vita_fonts_conf():
+    """Stage the shipped faces and render fonts.conf for them.
+
+    Returns (conf_path, staging_dir, found, missing). The caller owns
+    staging_dir: Chromium must be closed before it is removed."""
+    found = find_face_files()
+    stage = tempfile.mkdtemp(prefix="scfonts-")
+    for base, path in found.items():
+        os.symlink(path, os.path.join(stage, base))
+    with open(os.path.join(HERE, "fonts.conf")) as f:
+        conf = f.read().replace("@@STAGE@@", stage)
+    conf_path = os.path.join(stage, "fonts.conf")
+    with open(conf_path, "w") as f:
+        f.write(conf)
+    # Validate loudly: a malformed fonts.conf makes fontconfig fall
+    # back to the system config, silently restoring the host fonts
+    # (this happened once -- an illegal "--" inside an XML comment).
+    if shutil.which("fc-match"):
+        env = dict(os.environ, FONTCONFIG_FILE=conf_path)
+        try:
+            r = subprocess.run(["fc-match", "Ubuntu"], env=env,
+                               capture_output=True, text=True, timeout=30)
+            ok = r.returncode == 0 and os.path.basename(
+                r.stdout.split(":", 1)[0].strip()) in found
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        if not ok:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise RuntimeError(
+                "generated fonts.conf failed fc-match validation: %s"
+                % conf_path)
+    return conf_path, stage, found, [b for b in FACE_FILES
+                                     if b not in found]
+
+
+def run_chrome(refdir, sites, settle_ms, host_fonts=False):
     from playwright.sync_api import sync_playwright
     os.makedirs(refdir, exist_ok=True)
     out = {}
-    with sync_playwright() as pw:
-        b = pw.chromium.launch()
-        for tier, name, url in sites:
-            ctx = b.new_context(viewport={"width": W, "height": H},
-                                user_agent=UA, locale="en-IE")
-            ctx.add_cookies([{"name": "SOCS", "value": "CAI", "domain": d,
-                              "path": "/"} for d in (".google.com",
-                                                     ".youtube.com")])
-            if BLOCK.get(name):
-                ctx.route("**/*", _blocker(BLOCK[name]))
-            p = ctx.new_page()
-            errors = []
-            p.on("pageerror", lambda e: errors.append(str(e)[:160]))
-            r = {"ok": False}
-            try:
-                p.goto(url, wait_until="load", timeout=45000)
-                p.wait_for_timeout(min(settle_ms, 6000))
-                p.screenshot(path=os.path.join(refdir, name + ".png"))
-                r = {"ok": True, "title": p.title(),
-                     "text": p.evaluate(TEXT_JS), "errors": len(errors)}
-            except Exception as e:  # noqa: BLE001 -- recorded, not fatal
-                r = {"ok": False, "why": str(e)[:200]}
-            out[name] = r
-            ctx.close()
-        b.close()
+    stage = None
+    launch_env = None
+    if host_fonts:
+        fonts_info = {"mode": "host"}
+    else:
+        conf_path, stage, found, missing = make_vita_fonts_conf()
+        if missing:
+            print("fonts: shipped face(s) not found on host, "
+                  "staged without them: %s" % ", ".join(missing),
+                  file=sys.stderr)
+        launch_env = dict(os.environ, FONTCONFIG_FILE=conf_path)
+        fonts_info = {"mode": "vita", "faces": found,
+                      "missing": missing}
+        print("fonts: reference uses Vita faces only (%d/%d, "
+              "FONTCONFIG_FILE=%s)" % (len(found), len(FACE_FILES),
+                                        conf_path), flush=True)
+    try:
+        with sync_playwright() as pw:
+            b = pw.chromium.launch(env=launch_env) if launch_env else \
+                pw.chromium.launch()
+            for tier, name, url in sites:
+                ctx = b.new_context(viewport={"width": W, "height": H},
+                                    user_agent=UA, locale="en-IE")
+                ctx.add_cookies([{"name": "SOCS", "value": "CAI", "domain": d,
+                                  "path": "/"} for d in (".google.com",
+                                                         ".youtube.com")])
+                if BLOCK.get(name):
+                    ctx.route("**/*", _blocker(BLOCK[name]))
+                p = ctx.new_page()
+                errors = []
+                p.on("pageerror", lambda e: errors.append(str(e)[:160]))
+                r = {"ok": False}
+                try:
+                    p.goto(url, wait_until="load", timeout=45000)
+                    p.wait_for_timeout(min(settle_ms, 6000))
+                    p.screenshot(path=os.path.join(refdir, name + ".png"))
+                    r = {"ok": True, "title": p.title(),
+                         "text": p.evaluate(TEXT_JS), "errors": len(errors)}
+                except Exception as e:  # noqa: BLE001 -- recorded, not fatal
+                    r = {"ok": False, "why": str(e)[:200]}
+                out[name] = r
+                ctx.close()
+            b.close()
+    finally:
+        if stage:
+            shutil.rmtree(stage, ignore_errors=True)
     with open(os.path.join(refdir, "ref.json"), "w") as f:
         json.dump(out, f)
+    # Which fonts the reference saw: a --reuse-ref run inherits this
+    # file's mode, so it must travel with the reference.
+    with open(os.path.join(refdir, "fonts.json"), "w") as f:
+        json.dump(fonts_info, f, indent=1)
     return out
 
 
@@ -469,6 +579,10 @@ def main():
                          "applytest build; an arms/NNN binary scores an old "
                          "unit against the same reference without swapping "
                          "the staged build)")
+    ap.add_argument("--host-fonts", action="store_true",
+                    help="reference Chromium with the host's full font "
+                         "set instead of only the Vita's faces (unit 695); "
+                         "for comparison runs")
     ap.add_argument("--rescore", action="store_true",
                     help="recompute scores of an existing --out run")
     a = ap.parse_args()
@@ -503,7 +617,7 @@ def main():
     if a.reuse_ref:
         ref = json.load(open(os.path.join(refdir, "ref.json")))
     else:
-        ref = run_chrome(refdir, sites, a.settle)
+        ref = run_chrome(refdir, sites, a.settle, a.host_fonts)
 
     results = {}
     if a.rescore:
