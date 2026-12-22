@@ -34885,3 +34885,62 @@ searched for the name.
   `notes/filter-invert.md`) and the "/" missing from its key hint.
 
 **Gate.** `gate700.log` exit 0 on the second run. The first failed one check, the `event order` page's row 7: median gap 128 ms where 100 is allowed, a timing the patch does not touch.
+
+## 2026-12-22 -- unit 699: what a sibling rule reaches, read exactly (GitHub after load)
+
+**Problem.** After GitHub had loaded, its scripts kept the main thread busy for about two
+more seconds (host) per 30 s window. Measured on master 66edb64, 3 runs a site, the time
+was style selection (1270 ms of 2187), nearly all in six or so rebuilds of a whole
+parent. guardian, wikipedia, bbc and mdn spend 0.2-0.5 s in the same window.
+The two open items this unit started from are not in it: list-marker images (patch 420)
+had 0 hits in 15 runs, and every full layout together was 67 ms on GitHub.
+
+**Cause** (`content/handlers/html/html.c`).
+- `html_rl_scan_sheet` gives a sheet up as "conservative" when it cannot read one
+  selector. GitHub has one: `.x:where(:has(+ .y...)) .z`. `html_rl_class_sibling_risk`
+  then sees a sibling risk in every class change, and `html_rl_parent_whole` builds the
+  parent again: 4 times, 617 ms a window.
+- `html_rl_empty_sibling_risk` said yes for any emptied element when any sheet had an
+  `X:empty + Y` rule: 4 times, 362 ms, most of it the page's outer `<div>` for the
+  emptied `#js-flash-container`.
+
+**Fix.** This libcss never matches `:has()` (patch 328), and `:is()` / `:where()` match only
+through a branch. `html_rl_prelude_drop_has` (416) now follows that out of nested lists: a
+list whose every branch is dropped drops the selector it stands in; one with a live
+branch is kept. The `:empty` check matches the rule's tag, id, classes and attributes on
+the element. Two faults of 416 went with it: a dead branch dropped the live ones too
+(`.a:is(.b, .c:not(:has(i))) + .d` left `.d` stale), and a comment naming `:has()` dropped
+the rule after it.
+
+**Tests.** `JS-699-sib-reach` (6 cases) and `JS-699-sib-mixed` (3 cases) change one copy of
+some markup by script and compare every element's offset and size with a copy built at
+parse time. The gate also counts the log: 0 conservative checks, exactly 2 parents
+rebuilt for a class and 2 for `:empty`. Master: 3 / 3 / 3, and `sib-mixed` 1/3.
+
+**Disarms.** List result not propagated: counts 3 / 3 / 3. Live branch ignored: `sib-mixed`
+2/3. `:empty` for any element: 3 `:empty` parents. Comments not skipped: `sib-mixed` 2/3.
+`:empty` risk never: `sib-reach` 4/6. Class risk never: 4/6. Restored: 6/6 and 3/3.
+
+**Numbers.** 67 script pages with sibling, `:empty` or `:has()` CSS, base against fix: the 65
+existing ones log the same rebuild reasons. Live GitHub, 5 rounds, both arms at the same
+time (host ms, median [range]):
+
+| | base | fix |
+|---|---|---|
+| post-load css | 841 [392-1646] | 591 [576-989] |
+| post-load busy | 1248 [621-2444] | 1015 [956-1847] |
+| css + rebuild + layout, load + 30 s | 1819 [1577-2966] | 1401 [1323-2121] |
+| conservative checks, 5 runs | 33 | 0 |
+| parents rebuilt for a class / `:empty`, 5 runs | 20 / 20 | 0 / 0 |
+
+Post-load busy improved in 4 of 5 pairs. In the fifth, the base run did 14 of its 15
+rebuilds before "Done", outside the window; over load and window together all 5 improved
+(14-33%). The other four sites never take these paths and do not change.
+
+**Still open** (measured, design in the unit's `notes/699-levers.md`): a structural rule
+matching `<body>`'s children rebuilds all of it (~380 ms, GitHub); a batch rebuilds a
+subtree and then its ancestor (prototype, a further ~9%, untested); a root change
+restyles guardian's `<body>` whole (~173 ms); a removal that joins two lines builds the
+parent again (~64 ms, bbc).
+
+**Gate.** `gate699.log` exit 0. An earlier run (`gate699-timing.log`) failed one row, `JS-list-nested-stall` 7: median gap 121 ms against a bound of 100, as gate 700 had at 128 ms before this patch. Nine runs each of the 700 and 699 binaries side by side spent the same engine time (median 1799 and 1770 ms), and the page alone measures 54 ms. The gate now repeats such a page once, alone, when nothing but its timing row fails; the bound is unchanged.

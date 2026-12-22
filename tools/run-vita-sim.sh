@@ -805,6 +805,8 @@ CSS-691-nav file:///app0:/testpages/CSS-691-nav.html
 CSS-691-search file:///app0:/testpages/CSS-691-search.html
 CSS-691-download file:///app0:/testpages/CSS-691-download.html
 CSS-700-placeholder file:///app0:/testpages/CSS-700-placeholder.html
+JS-699-sib-reach file:///app0:/testpages/JS-699-sib-reach.html
+JS-699-sib-mixed file:///app0:/testpages/JS-699-sib-mixed.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3115,6 +3117,27 @@ ph700px "lists, specificity, nesting, class set by script, descendant ::placehol
 	"120,0,120 117,117,117 0,128,128 200,100,0 0,0,255 90,0,0" 760,195 40,245 280,245 520,245 40,370 280,420
 ph700px "textarea: wrapped, newline; clipped to the content box" \
 	"117,117,117 117,117,117 255,255,255 117,117,117 117,117,117 255,255,255" 40,292 40,312 280,292 280,312 280,370 400,370
+# Unit 699: a selector that can never match here (":where(:has(...))", every
+# branch dropped; github's DataTable rule) no longer makes its whole sheet
+# conservative, and an ":empty + / ~" rule counts only for an element its
+# compound names. Each case ends with the geometry of a copy built at parse
+# time; the counts say who rebuilt the parent: exactly the two class changes
+# and the two :empty flips a rule does name, none "conservatively".
+xx699seg=$(pgseg JS-699-sib-reach)
+xx699r=$(printf '%s\n' "$xx699seg" | sed -n 's/.*\[js\] \(XX699: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+xx699c=$(printf '%s\n' "$xx699seg" | grep -c "sibling risk (page CSS needs conservative sibling check)" || true)
+xx699p=$(printf '%s\n' "$xx699seg" | grep -c "a sibling selector can match on the class attribute: the parent, built again whole" || true)
+xx699e=$(printf '%s\n' "$xx699seg" | grep -c "a sibling rule tests :empty: the parent, built again whole" || true)
+echo "  JS-699-sib-reach: ${xx699r:-no result} (XX699: 6/6 passed); conservative checks ${xx699c} (0), parents rebuilt for a class ${xx699p} (2), for :empty ${xx699e} (2)"
+[ -n "$xx699seg" ] && printf '%s\n' "$xx699seg" | grep -o '\[js\] XX699 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$xx699r" = "XX699: 6/6 passed" ] && [ "${xx699c:-1}" -eq 0 ] && [ "${xx699p:-0}" -eq 2 ] && [ "${xx699e:-0}" -eq 2 ] || fail "what a sibling rule reaches (never-matching :has() lists, :empty)"
+# ...and a list with a live branch beside the dropped one, or a rule after a
+# comment naming :has(), still restyles the sibling.
+xm699seg=$(pgseg JS-699-sib-mixed)
+xm699r=$(printf '%s\n' "$xm699seg" | sed -n 's/.*\[js\] \(XM699: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  JS-699-sib-mixed: ${xm699r:-no result} (XM699: 3/3 passed)"
+[ -n "$xm699seg" ] && printf '%s\n' "$xm699seg" | grep -o '\[js\] XM699 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$xm699r" = "XM699: 3/3 passed" ] || fail "a sibling rule with a dropped :has() branch and a live one"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -5477,6 +5500,45 @@ soft_pass() {
 	echo "  $sp_name: only timing check $4 failed -- accepted, GATE_TIMING_SOFT=1"
 	return 0
 }
+# The three "stall" pages' last row is a median of host wall-clock gaps, taken
+# while the forms and Vita's-pace runs of this script (and whatever else the
+# host does) share the CPU: 90-99 ms against a bound of 100 on an idle one,
+# 119-128 in three runs of 2026-12-22 whose engine time was the same. When
+# that row is the only one that fails, the page is measured ONCE more, alone in
+# a fresh simulator after those jobs have ended, and must pass whole; the
+# bound does not move, so a real slowdown fails twice.
+# timing_again RESULT NAME PLOTS ROW PAGE-ID PAGE: prints the result to judge
+timing_again() {
+	ta_n=${3:+$(grep -h -o 'STR [0-9] [^"]*FAIL' $3 2>/dev/null | sort -u)}
+	ta_t=${1#*/}; ta_t=${ta_t%% *}
+	if [ "$1" != "$2: $((ta_t - 1))/$ta_t passed" ] 2>/dev/null || \
+	   [ "$(printf '%s\n' "$ta_n" | grep -c .)" -ne 1 ] || \
+	   ! printf '%s\n' "$ta_n" | grep -q "^STR $4 .*gap"; then
+		echo "$1"; return 0
+	fi
+	echo "  $2: only timing row $4 failed (${ta_n#STR }) -- measuring once more, alone" >&2
+	while kill -0 "${FORMS_JOB:-0x}" 2>/dev/null || kill -0 "${SLOW_JOB:-0x}" 2>/dev/null; do sleep 1; done
+	ta_d="$OUT/timing-again"
+	rm -rf "$ta_d"; mkdir -p "$ta_d/ux0:data/VitaBrowser"
+	cp -r "$OUT/run/app0:" "$ta_d/"
+	echo off > "$ta_d/ux0:data/VitaBrowser/netlog.cfg"
+	echo "$5 http://127.0.0.1:$HP/$6" > "$ta_d/ux0:data/VitaBrowser/nettest.txt"
+	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
+		--http "$HP" > "$OUT/httpd-again.log" 2>&1 &
+	ta_h=$!
+	sleep 1
+	( cd "$ta_d" && VITA_SIM_AUTOTEST=1 \
+		VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
+		timeout 900 "$NS/nsvita-sim" > "$ta_d/stdout.log" 2>&1 ) || true
+	kill $ta_h 2>/dev/null || true
+	ta_p=$(find "$ta_d" -name "*$5*.plot" 2>/dev/null)
+	ta_r=$(sed -n "s/.*STR \($2: [0-9]*\/[0-9]* passed\).*/\1/p" $ta_p /dev/null | head -1)
+	echo "  $2 again: ${ta_r:-no summary}; $(grep -h -o "STR $4 [^\"]*" $ta_p /dev/null | sort -u | head -1 | sed 's/^STR //')" >&2
+	echo "${ta_r:-$1}"
+}
+clr=$(timing_again "$clr" CLASSSTALL "$csp2" 7 NET-js-class-stall JS-class-stall.html)
+bcr=$(timing_again "$bcr" BLOCKCLASS "$bcp" 7 NET-js-block-class-stall JS-block-class-stall.html)
+lnr=$(timing_again "$lnr" LISTNEST "$lnp" 7 NET-js-list-nested-stall JS-list-nested-stall.html)
 # The longest local relayout is host wall-clock too. Under
 # GATE_TIMING_SOFT=1 a run over the 16 ms bound is measured once more --
 # the reflow page alone, in a fresh simulator -- and the bound applies to
