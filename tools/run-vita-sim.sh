@@ -302,6 +302,16 @@ bg_forms() {
 	# a wrapped textarea; then one set by script on an idle page
 	# (CSS-700-placeholder.html)
 	printf 'nav %s/CSS-700-placeholder.html\nsettle 3000\ntype ab\ntap 100 45\nsettle 1000\nshot ph700-typed\ntype \b\b\ntap 100 45\nsettle 1500\nshot ph700-emptied\ntype ab\ntap 100 300\nsettle 1000\nshot ph700-atyped\ntype \b\b\ntap 100 300\nsettle 1000\nshot ph700-aemptied\n' "$FB" >> "$FS/script.txt"
+	# Unit 703: :focus / :focus-visible / :focus-within follow
+	# element.focus() / blur() and taps, only on the element itself;
+	# form.reset() restores defaults and fires reset; a script-set value
+	# fires input, a typed key fires input and change on blur. Scripts
+	# are the ones the agent verified page by page (notes/f-*)
+	printf 'nav %s/FORM-703-focus.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
+	printf 'nav %s/FORM-703-focus-tap.html\nsettle 1500\ntap 100 60\nsettle 900\nshot t1\ntype q\ntap 340 60\nsettle 900\ntap 580 60\nsettle 900\ntap 800 300\nsettle 900\ntype xy\ntap 100 140\nsettle 900\ntap 340 140\nsettle 900\ntap 100 220\nsettle 900\nshot t7\ntap 100 60\nsettle 900\nshot t8\n' "$FB" >> "$FS/script.txt"
+	printf 'nav %s/FORM-703-value.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
+	printf 'nav %s/FORM-703-type.html\nsettle 1500\ntype ab\ntap 100 60\nsettle 900\ntap 800 300\nsettle 900\ntype cd\ntap 340 60\nsettle 900\ntap 800 300\nsettle 900\ntap 595 60\nsettle 900\ntype ef\ntap 100 160\nsettle 900\ntap 800 300\nsettle 900\ntap 340 160\nsettle 900\n' "$FB" >> "$FS/script.txt"
+	printf 'nav %s/FORM-703-reset.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -309,7 +319,7 @@ bg_forms() {
 	sleep 1
 	( cd "$FS" && VITA_SIM_UPLOAD="$FU" VITA_SIM_SCRIPT="$FS/script.txt" \
 		VITA_SIM_OUT="$FS" VITA_SIM_REMOTE_PORT=$FORMS_REMOTE \
-		exec timeout 300 "$NS/nsvita-sim" \
+		exec timeout 360 "$NS/nsvita-sim" \
 		"$FB/HTML-multipart-form.html" > "$FS/stdout.log" 2>&1 ) &
 	echo $! >> "$OUT/forms.pids"
 	f_rc=0; wait $! || f_rc=$?
@@ -5941,6 +5951,13 @@ fph7k=$(grep -o '\[js\] PH700T \(def\|area\) \[[^]]*\]' "$FS/ux0:data/VitaBrowse
 echo "  placeholder while typing: ${fph7:-no result}(255 117 117 255 255 117 117) keys: ${fph7k:-none}"
 [ "$fph7" = "255 117 117 255 255 117 117 " ] || fbad="$fbad placeholder-typing"
 [ "$fph7k" = "def [a]def [ab]def [a]def []area [a]area [ab]area [a]area []" ] || fbad="$fbad placeholder-keys"
+# Unit 703: focus state, value events and reset (Chromium's counts)
+f703ok=1
+for want in "FO703: 26/26 passed" "FT703: 9/9 passed" "VA703: 14/14 passed" "TY703: 6/6 passed" "RE703: 20/20 passed"; do
+	grep -qF "$want" "$FS/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null || { echo "  FORM-703: missing $want"; f703ok=0; }
+done
+echo "  FORM-703 focus/value/type/reset: ${f703ok:-0} (FO703 26/26, FT703 9/9, VA703 14/14, TY703 6/6, RE703 20/20)"
+[ "$f703ok" = 1 ] || fbad="$fbad form-703"
 # Unit 643: init during load gets 30 s; a settled page keeps 8 s
 # (Chromium has no deadline: early=done late=done)
 flb=$(sed -n 's/.*gw title: \(LOADBUDGET early=.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)

@@ -1,0 +1,2130 @@
+# netsurf: :focus rules apply; form.reset() restores the markup; scripted values fire no input (patch 703)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 707)
+#
+# No :focus rule ever applied: nothing told the cascade which element has
+# focus. reset() wrote back what a script or the user had set, and a value set
+# by script fired `input`.
+#
+# - vita_polyfill.js, macsurf_qjs.c: the focus model tells the engine
+#   (__vbFocusNode). activeElement is <body> while blur and focusout run.
+# - html.c, macos9_reconvert.c: a focus move marks only elements a :focus rule
+#   can match; the local restyles answer the mark, not a full rebuild.
+# - css_rewrite.c, select.c: :focus-visible and :focus-within become classes
+#   given to the elements in that state (both were rewritten to :focus).
+# - form.c, macsurf_qjs.c: libdom's defaults are pinned before a write, and
+#   .value, .checked and .selected no longer change them.
+# - box_textarea.c, interaction.c: `input` is for key presses. A checkbox or
+#   radio changes before its click, then fires input and change.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -6264,16 +6264,21 @@
+ 	static const char REPEAT_RAD_TO[]   = "          radial-gradient(";
+ 	static const size_t REPEAT_LEN = 26;
+ 	static const char FV[] = ":focus-visible";
+-	static const char FV_REP[] = ":focus        ";
++	/* unit 703: classes, given to the elements in that state by the
++	 * selection callbacks (select.c focus_state). They were ":focus" and
++	 * spaces: every focused element was :focus-visible, an element with
++	 * focus inside it was not :focus-within, and the spaces made a
++	 * descendant selector of ":focus-visible::after". */
++	static const char FV_REP[] = ".-vb-focus-vis";
+ 	static const size_t FV_LEN = 14;
+ 	static const char FW[] = ":focus-within";
+-	static const char FW_REP[] = ":focus       ";
++	static const char FW_REP[] = ".-vb-focus-in";
+ 	static const size_t FW_LEN = 13;
+ 	const char *out = data;	/* unit 555: read here */
+ 	size_t i, k;
+ 	int changed = 0;
+ 
+-	/* Pass A - :focus-visible -> :focus + spaces */
++	/* Pass A - :focus-visible -> .-vb-focus-vis (unit 703) */
+ 	/* unit 554: a pass whose whole text (ASCII case folded, as its
+ 	 * compare does) is absent finds nothing: skipped */
+ 	i = macsurf__has_ascii_ci(out, in_size, FV) ? 0 : in_size;
+@@ -6298,7 +6303,8 @@
+ 		}
+ 		if (!match) { i++; continue; }
+ 		next = (i + FV_LEN < in_size) ? out[i + FV_LEN] : '\0';
+-		if ((next >= 'a' && next <= 'z') ||
++		/* unit 703: not an escaped ':' (.md\:focus-visible\:ring) */
++		if ((i > 0 && out[i - 1] == '\\') || (next >= 'a' && next <= 'z') ||
+ 				(next >= 'A' && next <= 'Z') ||
+ 				(next >= '0' && next <= '9') ||
+ 				next == '-' || next == '_') {
+@@ -6312,7 +6318,7 @@
+ 		i += FV_LEN;
+ 	}
+ 
+-	/* Pass B - :focus-within -> :focus + spaces */
++	/* Pass B - :focus-within -> .-vb-focus-in (unit 703) */
+ 	i = macsurf__has_ascii_ci(out, in_size, FW) ? 0 : in_size;	/* unit 554 */
+ 	while (i + FW_LEN <= in_size) {
+ 		size_t m;
+@@ -6335,7 +6341,8 @@
+ 		}
+ 		if (!match) { i++; continue; }
+ 		next = (i + FW_LEN < in_size) ? out[i + FW_LEN] : '\0';
+-		if ((next >= 'a' && next <= 'z') ||
++		/* unit 703: not an escaped ':' (.md\:focus-visible\:ring) */
++		if ((i > 0 && out[i - 1] == '\\') || (next >= 'a' && next <= 'z') ||
+ 				(next >= 'A' && next <= 'Z') ||
+ 				(next >= '0' && next <= '9') ||
+ 				next == '-' || next == '_') {
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -99,6 +99,56 @@
+ static css_error get_libcss_node_data(void *pw, void *node,
+ 		void **libcss_node_data);
+ 
++/* Unit 703: libcss knows :focus, not :focus-visible or :focus-within.
++ * css_rewrite.c writes those two as classes of the same length and
++ * specificity (they were both :focus, matching the wrong elements), and the
++ * callbacks below give the classes to the elements in that state: a class
++ * goes through libcss's rule hash and style sharing, and costs a page that
++ * has neither nothing. */
++#define FOCUS_VISIBLE 1u
++#define FOCUS_WITHIN 2u
++static lwc_string *focus_vis_lwc, *focus_in_lwc;
++
++static bool focus_names(void)
++{
++	if (focus_vis_lwc == NULL &&
++	    lwc_intern_string("-vb-focus-vis", 13, &focus_vis_lwc) !=
++			lwc_error_ok)
++		focus_vis_lwc = NULL;
++	if (focus_in_lwc == NULL &&
++	    lwc_intern_string("-vb-focus-in", 12, &focus_in_lwc) !=
++			lwc_error_ok)
++		focus_in_lwc = NULL;
++	return focus_vis_lwc != NULL && focus_in_lwc != NULL;
++}
++
++/* Which of FOCUS_* hold for node: the focused element itself is within, too */
++static unsigned int focus_state(void *pw, void *node)
++{
++	nscss_select_ctx *ctx = (nscss_select_ctx *)pw;
++	dom_node *n, *p;
++
++	if (ctx == NULL || ctx->dyn_focus_node == NULL || node == NULL ||
++	    !focus_names())
++		return 0;
++	if (node == ctx->dyn_focus_node)
++		return FOCUS_WITHIN |
++			(ctx->dyn_focus_visible ? FOCUS_VISIBLE : 0);
++	/* is node an ancestor of it? */
++	n = dom_node_ref((dom_node *)ctx->dyn_focus_node);
++	while (n != NULL && n != (dom_node *)node) {
++		p = NULL;
++		if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR)
++			p = NULL;
++		dom_node_unref(n);
++		n = p;
++	}
++	if (n == NULL)
++		return 0;
++	dom_node_unref(n);
++	return FOCUS_WITHIN;
++}
++
+ /**
+  * Selection callback table for libcss
+  */
+@@ -491,8 +541,14 @@
+ css_error node_classes(void *pw, void *node,
+ 		lwc_string ***classes, uint32_t *n_classes)
+ {
++	/* libcss reads the array during the selection that asked for it, and
++	 * holds no more than its own and one share candidate's at a time */
++	static struct { lwc_string **v; uint32_t cap; } ring[8];
++	static unsigned int next;
+ 	dom_node *n = node;
+ 	dom_exception err;
++	unsigned int f;
++	uint32_t i, had;
+ 
+ 	*classes = NULL;
+ 	*n_classes = 0;
+@@ -501,6 +557,30 @@
+ 	if (err != DOM_NO_ERR)
+ 		return CSS_NOMEM;
+ 
++	/* Unit 703: and the classes :focus-visible and :focus-within were
++	 * rewritten to, on the elements in that state */
++	f = focus_state(pw, node);
++	if (f != 0) {
++		had = *n_classes;
++		next = (next + 1) % 8;
++		if (ring[next].cap < had + 2) {
++			lwc_string **v = realloc(ring[next].v,
++					(had + 2) * sizeof(*v));
++			if (v == NULL)
++				return CSS_OK;	/* as if not in focus */
++			ring[next].v = v;
++			ring[next].cap = had + 2;
++		}
++		for (i = 0; i < had; i++)
++			ring[next].v[i] = (*classes)[i];
++		if (f & FOCUS_VISIBLE)
++			ring[next].v[had++] = lwc_string_ref(focus_vis_lwc);
++		if (f & FOCUS_WITHIN)
++			ring[next].v[had++] = lwc_string_ref(focus_in_lwc);
++		*classes = ring[next].v;
++		*n_classes = had;
++	}
++
+ 	return CSS_OK;
+ }
+ 
+@@ -837,6 +917,13 @@
+ 	dom_node *n = node;
+ 	dom_exception err;
+ 
++	/* unit 703 */
++	if (name == focus_vis_lwc || name == focus_in_lwc) {
++		*match = (focus_state(pw, node) & (name == focus_vis_lwc ?
++				FOCUS_VISIBLE : FOCUS_WITHIN)) != 0;
++		return CSS_OK;
++	}
++
+ 	/** \todo: Ensure that libdom performs case-insensitive
+ 	 * matching in quirks mode */
+ 	err = dom_element_has_class(n, name, match);
+@@ -1738,13 +1825,12 @@
+  */
+ css_error node_is_focus(void *pw, void *node, bool *match)
+ {
+-	/* fixes130: mirror of node_is_hover for :focus. */
++	/* Unit 703: the focused element alone (fixes130 mirrored
++	 * node_is_hover, which matches what the element holds; nothing set
++	 * dyn_focus_node then) */
+ 	nscss_select_ctx *ctx = (nscss_select_ctx *)pw;
+-	*match = false;
+-	if (ctx == NULL || ctx->dyn_focus_node == NULL || node == NULL)
+-		return CSS_OK;
+-	*match = dyn_node_matches((dom_node *)node,
+-			(dom_node *)ctx->dyn_focus_node);
++
++	*match = ctx != NULL && node != NULL && ctx->dyn_focus_node == node;
+ 	return CSS_OK;
+ }
+ 
+diff --git a/content/handlers/css/select.h b/content/handlers/css/select.h
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -60,6 +60,7 @@
+ 	void *dyn_hover_node;
+ 	void *dyn_active_node;
+ 	void *dyn_focus_node;
++	bool dyn_focus_visible;	/* unit 703: it matches :focus-visible */
+ } nscss_select_ctx;
+ 
+ css_stylesheet *nscss_create_inline_style(const uint8_t *data, size_t len,
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -543,6 +543,7 @@
+ 	ctx.dyn_hover_node = c->dyn_hover_node;
+ 	ctx.dyn_active_node = c->dyn_active_node;
+ 	ctx.dyn_focus_node = c->dyn_focus_node;
++	ctx.dyn_focus_visible = c->dyn_focus_visible;	/* unit 703 */
+ 
+ 	/* Select style for element. VitaBrowser: rem is relative to the
+ 	 * root element's font size, but the cascade ran with the unit
+diff --git a/content/handlers/html/box_textarea.c b/content/handlers/html/box_textarea.c
+--- a/content/handlers/html/box_textarea.c
++++ b/content/handlers/html/box_textarea.c
+@@ -339,12 +339,13 @@
+ 			/* unit 642: after the key (box_textarea_keypress) */
+ 			if (vb_pending_input == NULL)
+ 				vb_pending_input = dom_node_ref(box->node);
+-		} else if (box != NULL && box->node != NULL) {
+-			if (macsurf_qjs_event_type_live("input")) {
+-				(void) fire_generic_dom_event(corestring_dom_input,
+-						box->node, true, false);
+-			}
+ 		}
++		/* Unit 703: outside a key press the text was set by the page's
++		 * script (element.value, form.reset()) and synced into the
++		 * widget; that fired `input` too. A browser fires it for the
++		 * user's edits only: a page setting the value from its own
++		 * input handler, or a framework rendering it, was told of an
++		 * edit nobody made. */
+ 		break;
+ 	}
+ }
+diff --git a/content/handlers/html/form.c b/content/handlers/html/form.c
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -776,6 +776,38 @@
+ }
+ 
+ /* exported interface documented in html/form_internal.h */
++void form_input_pin_defaults(dom_node *input)
++{
++	dom_html_input_element *in = (dom_html_input_element *)input;
++	dom_string *value = NULL;
++	bool checked = false;
++
++	if (input == NULL)
++		return;
++	if (dom_html_input_element_get_default_value(in, &value) ==
++			DOM_NO_ERR) {
++		dom_html_input_element_set_default_value(in, value);
++		if (value != NULL)
++			dom_string_unref(value);
++	}
++	if (dom_html_input_element_get_default_checked(in, &checked) ==
++			DOM_NO_ERR)
++		dom_html_input_element_set_default_checked(in, checked);
++}
++
++/* exported interface documented in html/form_internal.h */
++void form_option_pin_default(dom_node *option)
++{
++	dom_html_option_element *op = (dom_html_option_element *)option;
++	bool selected = false;
++
++	if (option != NULL &&
++	    dom_html_option_element_get_default_selected(op, &selected) ==
++			DOM_NO_ERR)
++		dom_html_option_element_set_default_selected(op, selected);
++}
++
++/* exported interface documented in html/form_internal.h */
+ void form_select_set_none(dom_node *select, bool none)
+ {
+ 	void *old = NULL;
+@@ -1910,6 +1942,7 @@
+ 	for (count = 0, o = control->data.select.items;
+ 			o != NULL;
+ 			count++, o = o->next) {
++		form_option_pin_default((dom_node *)o->node);	/* unit 703 */
+ 		/* VitaBrowser patch 287: in a drop-down every other option is
+ 		 * unmarked in the DOM, not only the one shown selected (two
+ 		 * marked options left one behind, which then won) */
+@@ -2659,6 +2692,7 @@
+ 			radio->name[0] != '\0' &&
+ 			strcmp(b->gadget->name, radio->name) == 0) {
+ 		b->gadget->selected = false;
++		form_input_pin_defaults(b->gadget->node);	/* unit 703 */
+ 		dom_html_input_element_set_checked(b->gadget->node, false);
+ 		html__redraw_a_box(html, b->gadget->box);
+ 	}
+@@ -2679,6 +2713,8 @@
+ 	if (radio->selected)
+ 		return;
+ 
++	form_input_pin_defaults(radio->node);	/* unit 703 */
++
+ 	/* fixes1054 (#80) - a radio with NO form owner used to return here and
+ 	 * do nothing at all: it never became selected and never repainted, so
+ 	 * clicking one appeared completely dead while checkboxes beside it
+@@ -2724,6 +2760,7 @@
+ 		 * selected state */
+ 		if (control->selected) {
+ 			control->selected = false;
++			form_input_pin_defaults(control->node);	/* unit 703 */
+ 			dom_html_input_element_set_checked(control->node, false);
+ 			html__redraw_a_box(radio->html, control->box);
+ 		}
+@@ -3413,10 +3450,14 @@
+ 					err = dom_html_text_area_element_set_value(
+ 						(dom_html_text_area_element *)(control->node),
+ 						str);
+-				else
++				else {
++					/* unit 703: the first typed text is
++					 * not the markup's value */
++					form_input_pin_defaults(control->node);
+ 					err = dom_html_input_element_set_value(
+ 						(dom_html_input_element *)(control->node),
+ 						str);
++				}
+ 				dom_string_unref(str);
+ 			}
+ 		}
+@@ -3480,6 +3521,7 @@
+ 		if (control->type == GADGET_TEXTAREA) {
+ 			exc = dom_html_text_area_element_set_value(control->node, control->node_value);
+ 		} else {
++			form_input_pin_defaults(control->node);	/* unit 703 */
+ 			exc = dom_html_input_element_set_value(control->node, control->node_value);
+ 		}
+ 		if (exc != DOM_NO_ERR) {
+diff --git a/content/handlers/html/form_internal.h b/content/handlers/html/form_internal.h
+--- a/content/handlers/html/form_internal.h
++++ b/content/handlers/html/form_internal.h
+@@ -365,6 +365,19 @@
+  */
+ void form_select_set_none(struct dom_node *select, bool none);
+ 
++/**
++ * Unit 703: an input's value and checkedness ARE its attributes here, so
++ * the markup's own -- the defaults form.reset() goes back to -- are kept in
++ * libdom's default_value / default_checked. libdom takes them from the first
++ * attribute set; an input that had none would take the user's (or a
++ * script's) first value. Called before such a write: the defaults stay what
++ * they are now.
++ */
++void form_input_pin_defaults(struct dom_node *input);
++
++/** Unit 703: the same for an option's selectedness */
++void form_option_pin_default(struct dom_node *option);
++
+ /** Release what form_select_selectedness returned. */
+ void form_select_selectedness_free(struct dom_node **opts, bool *sel,
+ 		uint32_t n);
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -7599,6 +7599,9 @@
+ 	 * match than the rule's). */
+ 	int ctxkind;
+ 	struct html_rl_struct_cp *ctx;
++	/* unit 703: the token's index in the scan's table, and its place */
++	uint8_t tok;
++	size_t at;
+ };
+ static void html_rl_struct_ctx(const uint8_t *s, size_t a,
+ 		struct html_rl_struct_cp *cp);	/* patch 506 */
+@@ -7888,18 +7891,25 @@
+  * scanner of patch 192's html_rl_css_has_list_style_risk, which this
+  * replaces: comments and strings skipped, tokens at identifier
+  * boundaries, case-insensitive; escapes in a token not recognised) */
++static const char *const html_rl_struct_toks[] = {
++	":first-child", ":last-child",
++	":nth-child", ":nth-last-child",
++	":first-of-type", ":last-of-type",
++	":nth-of-type", ":nth-last-of-type",
++	":only-child", ":only-of-type",
++	"counter-increment", "counter-reset", "counter-set",
++	NULL
++};
++/* unit 703: the same scan for the :focus family, in its own cache */
++#define HTML_RL_FOCUS 0
++#define HTML_RL_FOCUS_VISIBLE 1
++#define HTML_RL_FOCUS_WITHIN 2
++static const char *const html_rl_focus_toks[] = {
++	":focus", ":focus-visible", ":focus-within", NULL
++};
+ static void html_rl_struct_scan(const uint8_t *s, size_t len,
+-		struct html_rl_struct_sheet *e)
++		struct html_rl_struct_sheet *e, const char *const *toks)
+ {
+-	static const char *const toks[] = {
+-		":first-child", ":last-child",
+-		":nth-child", ":nth-last-child",
+-		":first-of-type", ":last-of-type",
+-		":nth-of-type", ":nth-last-of-type",
+-		":only-child", ":only-of-type",
+-		"counter-increment", "counter-reset", "counter-set",
+-		NULL
+-	};
+ 	size_t i, k;
+ 	bool instr = false, incomment = false;
+ 	uint8_t quote = 0;
+@@ -7955,6 +7965,10 @@
+ 				continue;
+ 			if (i + tl < len && html_rl_struct_ident_ch(s[i + tl]))
+ 				continue;
++			/* unit 703: .focus\:ring is a class name */
++			if (toks == html_rl_focus_toks && i > 0 &&
++			    s[i - 1] == '\\')
++				continue;
+ 			if (toks[k][0] != ':') {
+ 				e->counters = true;
+ 				break;
+@@ -7987,6 +8001,8 @@
+ 				} else {
+ 					e->cps = n;
+ 					memset(&n[e->ncps], 0, sizeof(*n));
++					n[e->ncps].tok = (uint8_t)k;
++					n[e->ncps].at = i;
+ 					n[e->ncps].of_type =
+ 						strstr(toks[k], "of-type") != NULL;
+ 					n[e->ncps].dir =
+@@ -8069,9 +8085,20 @@
+ 	}
+ }
+ 
++static struct html_rl_struct_sheet *html_rl_struct_sheet_in(
++		struct html_rl_struct_sheet *cache, unsigned int *cache_next,
++		const char *const *toks, struct hlcache_handle *sheet);
+ static struct html_rl_struct_sheet *html_rl_struct_sheet_for(
+ 		struct hlcache_handle *sheet)
+ {
++	return html_rl_struct_sheet_in(html_rl_struct_cache,
++			&html_rl_struct_cache_next, html_rl_struct_toks, sheet);
++}
++
++static struct html_rl_struct_sheet *html_rl_struct_sheet_in(
++		struct html_rl_struct_sheet *cache, unsigned int *cache_next,
++		const char *const *toks, struct hlcache_handle *sheet)
++{
+ 	const uint8_t *data;
+ 	size_t size = 0;
+ 	uint32_t hash;
+@@ -8083,14 +8110,13 @@
+ 		return NULL;
+ 	hash = html_rl_sample_hash(data, size);	/* patch 463 */
+ 	for (k = 0; k < HTML_RL_STRUCT_CACHE_N; k++)
+-		if (html_rl_struct_cache[k].sheet == sheet) {
+-			e = &html_rl_struct_cache[k];
++		if (cache[k].sheet == sheet) {
++			e = &cache[k];
+ 			break;
+ 		}
+ 	if (e == NULL) {
+-		e = &html_rl_struct_cache[html_rl_struct_cache_next];
+-		html_rl_struct_cache_next = (html_rl_struct_cache_next + 1) %
+-			HTML_RL_STRUCT_CACHE_N;
++		e = &cache[*cache_next];
++		*cache_next = (*cache_next + 1) % HTML_RL_STRUCT_CACHE_N;
+ 	} else if (e->data == data && e->size == size && e->hash == hash) {
+ 		return e;
+ 	}
+@@ -8103,7 +8129,7 @@
+ 		extern double macos9_micros(void);
+ 		extern double html_rl_fill_us;	/* patch 463 */
+ 		double t = macos9_micros();
+-		html_rl_struct_scan(data, size, e);
++		html_rl_struct_scan(data, size, e, toks);
+ 		html_rl_fill_us += macos9_micros() - t;
+ 	}
+ 	return e;
+@@ -9904,6 +9930,8 @@
+ 	return 0;
+ }
+ 
++static bool html_rl_focus_attr(html_content *c, dom_node *el,
++		const char *name);	/* unit 703 */
+ /* Patch 310 - may a SETATTRIBUTE / REMOVEATTRIBUTE mark for `attr_name`
+  * on `vnode` be answered by html_reconvert_local? 1 yes, 0 decline (the
+  * caller takes the full reconvert, exactly as before this patch). See
+@@ -9919,6 +9947,8 @@
+ 	/* `#` selectors are textually ambiguous with hex colours. */
+ 	if (strcasecmp(attr_name, "id") == 0)
+ 		return 0;
++	if (attr_name[0] == ':')	/* unit 703: macos9_js_mark_focus */
++		return 0;
+ 	/* The element's own box is the rebuilt block: its own style is
+ 	 * not re-selected, so a hinted attribute -- or href, which feeds
+ 	 * the hover cursor via box->href -- would go stale. */
+@@ -9927,6 +9957,10 @@
+ 	    (html_rl_attr_is_hinted(attr_name) ||
+ 	     strcasecmp(attr_name, "href") == 0))
+ 		return 0;
++	/* unit 703: 510's [attr]:focus is inert but on the focused element
++	 * (and, for :focus-within, what holds it) */
++	if (html_rl_focus_attr(c, (dom_node *)vnode, attr_name))
++		return 0;
+ 	return !html_rl_sheet_refs_attr(c, attr_name);
+ }
+ 
+@@ -18765,7 +18799,12 @@
+ 	return 0;
+ }
+ 
+-static int html_rl_style_in_place(html_content *c, dom_node *el)
++/* Unit 703: also for a :focus state (focus), when html_rl_focus_reach found
++ * the state to reach the element alone. A form control is then allowed: its
++ * box, and so its text widget, caret and keyboard, stay -- and what a control
++ * with no element inside inherits to is its own text. A change of colours
++ * only is painted, not laid out. */
++static int html_rl_style_in_place(html_content *c, dom_node *el, bool focus)
+ {
+ 	struct box *b = box_for_node(el), *pb;
+ 	dom_node *pn = NULL, *ch = NULL, *next;
+@@ -18778,17 +18817,22 @@
+ 	uint8_t ka, kb;
+ 	double t0 = macos9_micros();
+ 	int k, nch = 0;
++	bool paint_only;
+ 
++	if (b == NULL && focus)
++		return -1;
+ 	if (b == NULL && c->select_ctx != NULL && c->layout != NULL)
+ 		return html_rl_style_boxless(c, el);	/* patch 513 */
+ 	if (b == NULL || b == c->layout || b->styles == NULL ||
+ 	    b->style == NULL || c->select_ctx == NULL || c->layout == NULL ||
+ 	    (b->type != BOX_BLOCK && b->type != BOX_FLEX &&
+ 	     b->type != BOX_GRID && b->type != BOX_INLINE_BLOCK) ||
+-	    (b->flags & IS_REPLACED) || b->object != NULL ||
+-	    b->gadget != NULL)
++	    ((b->flags & IS_REPLACED) && !(focus && b->gadget != NULL)) ||
++	    b->object != NULL || (b->gadget != NULL && !focus))
+ 		return -1;
+-	if (html_rl_sheet_refs_attr_others(c, "style")) {
++	if (focus)
++		nscss_reset_node_data(el);
++	else if (html_rl_sheet_refs_attr_others(c, "style")) {
+ 		macsurf_debug_log_writef("LIFE rebuild local: style in place: "
+ 			"declined (a sheet selects on [style] other than in a "
+ 			"selector's subject)");
+@@ -18814,9 +18858,9 @@
+ 	}
+ 	diff = html_rl_noop_diff(b, b->styles, ns);
+ 	if (diff == NULL) {
+-		macsurf_debug_log_writef("LIFE rebuild local: style attribute "
++		macsurf_debug_log_writef("LIFE rebuild local: %s "
+ 			"change restyles nothing (the element's style is the "
+-			"same)");
++			"same)", focus ? "focus" : "style attribute");
+ 		goto done_same;
+ 	}
+ 	if (strcmp(diff, "an element's style changes") != 0) {
+@@ -18857,7 +18901,7 @@
+ 			goto out;
+ 		}
+ 	}
+-	if (!html_rl_blank_same(c, os, nst)) {
++	if (b->gadget == NULL && !html_rl_blank_same(c, os, nst)) {
+ 		why = "an inherited property changes";
+ 		goto out;
+ 	}
+@@ -18906,6 +18950,7 @@
+ 		goto out;
+ 	/* in place: the box and the boxes sharing its styles take the new */
+ 	html_rl_repoint_styles(b->children, b->styles, ns);
++	paint_only = focus && css_computed_style_is_paint_only_diff(os, nst);
+ 	{
+ 		css_select_results *old = b->styles;
+ 		b->styles = ns;
+@@ -18916,9 +18961,27 @@
+ 			css_custom_env_unref(env);
+ 		env = NULL;
+ 	}
++	if (paint_only) {
++		/* the colours layout keeps on the box */
++		css_color bc;
++		css_computed_border_top_color(nst, &bc);
++		b->border[TOP].c = bc;
++		css_computed_border_right_color(nst, &bc);
++		b->border[RIGHT].c = bc;
++		css_computed_border_bottom_color(nst, &bc);
++		b->border[BOTTOM].c = bc;
++		css_computed_border_left_color(nst, &bc);
++		b->border[LEFT].c = bc;
++		html__redraw_a_box(c, b);
++		macsurf_debug_log_writef("LIFE rebuild local: focus: the box "
++			"repainted in place in %ld us",
++			(long)(macos9_micros() - t0));
++		return 0;
++	}
+ 	html_rl_invalidate(b);
+-	macsurf_debug_log_writef("LIFE rebuild local: style attribute change, "
++	macsurf_debug_log_writef("LIFE rebuild local: %s, "
+ 		"the box restyled in place (%d children unchanged) in %ld us",
++		focus ? "focus" : "style attribute change",
+ 		nch, (long)(macos9_micros() - t0));
+ 	html_rl_reformat(c);	/* patch 515 */
+ 	return 0;
+@@ -18966,7 +19029,7 @@
+ 	if (cs == NULL)
+ 		return -1;
+ 	/* patch 511: in place, when nothing below can change */
+-	if (html_rl_style_in_place(c, (dom_node *)vnode) == 0) {
++	if (html_rl_style_in_place(c, (dom_node *)vnode, false) == 0) {
+ 		free(cs);
+ 		return 0;
+ 	}
+@@ -19152,6 +19215,294 @@
+ 	return in;
+ }
+ 
++/* ---- unit 703: the :focus family ----------------------------------------
++ * Nothing told the cascade which element has focus (dyn_focus_node was never
++ * set), so no :focus rule applied. The script side's focus model does now
++ * (html_set_focus_node). Selection reads the state wherever a style is
++ * selected; what is left is to select again the elements whose match moved:
++ * the one that lost focus, the one that took it, and for :focus-within the
++ * ancestors of one of them only -- and of those the ones a used sheet's
++ * compound beside the pseudo-class can match (tag, id, classes, parent
++ * context: patch 380's scan). Each is one mark, answered in the batch by the
++ * local restyles below. A page with no such rule for the element does
++ * nothing at a tap. */
++static struct html_rl_struct_sheet html_rl_focus_cache[HTML_RL_STRUCT_CACHE_N];
++static unsigned int html_rl_focus_cache_next;
++
++static struct html_rl_struct_sheet *html_rl_focus_sheet(html_content *c,
++		unsigned int i)
++{
++	if (c->stylesheets[i].sheet == NULL || c->stylesheets[i].unused)
++		return NULL;
++	return html_rl_struct_sheet_in(html_rl_focus_cache,
++			&html_rl_focus_cache_next, html_rl_focus_toks,
++			c->stylesheets[i].sheet);
++}
++
++/* Does the block after the selector holding st[at] hold a nested rule? */
++static bool html_rl_focus_nested(const uint8_t *st, size_t len, size_t at)
++{
++	size_t i = at;
++
++	while (i < len && st[i] != '{')
++		i++;
++	for (i++; i < len; i++) {
++		if (st[i] == '{')
++			return true;
++		if (st[i] == '}')
++			return false;
++	}
++	return false;
++}
++
++/* What the used sheets' compounds with one of the pseudo-classes in kinds
++ * (bits 1 << HTML_RL_FOCUS...) that can match el reach: 0 nothing, else
++ * SELF, with BELOW when a descendant's match may move and SIBLING a later
++ * sibling's */
++#define HTML_RL_REACH_SELF 1u
++#define HTML_RL_REACH_BELOW 2u
++#define HTML_RL_REACH_SIBLING 4u
++#define HTML_RL_FOCUS_ALL 7u
++static unsigned int html_rl_focus_reach(html_content *c, dom_node *el,
++		unsigned int kinds)
++{
++	struct html_rl_struct_el e;
++	unsigned int i, r = 0;
++	bool read = false;
++	dom_node *par = NULL;
++	int k;
++
++	memset(&e, 0, sizeof(e));
++	for (i = 0; i < c->stylesheet_count; i++) {
++		struct html_rl_struct_sheet *sh = html_rl_focus_sheet(c, i);
++		if (sh == NULL)
++			continue;
++		if (sh->overflow)
++			r |= HTML_RL_REACH_SELF | HTML_RL_REACH_BELOW |
++				HTML_RL_REACH_SIBLING;
++		for (k = 0; k < sh->ncps; k++) {
++			const struct html_rl_struct_cp *cp = &sh->cps[k];
++			if (!(kinds & (1u << cp->tok)))
++				continue;
++			if (!read) {
++				read = true;
++				e.tag = html_rl_struct_tag(el);
++				e.id = html_rl_struct_attr(el,
++						corestring_dom_id);
++				e.cls = html_rl_struct_attr(el,
++						corestring_dom_class);
++				e.node = el;
++				if (dom_node_get_parent_node(el, &par) !=
++						DOM_NO_ERR)
++					par = NULL;
++			}
++			if (!html_rl_struct_cp_matches(cp, &e) ||
++			    (cp->ctx != NULL && (par == NULL ||
++			     !html_rl_struct_ctx_ok(par, cp))))
++				continue;
++			r |= HTML_RL_REACH_SELF;
++			if (cp->sib_after)
++				r |= HTML_RL_REACH_SIBLING;
++			if (html_rl_focus_nested(sh->data, sh->size, cp->at))
++				r |= HTML_RL_REACH_BELOW |
++					HTML_RL_REACH_SIBLING;
++			else if (!html_rl_attr_compound_subject(sh->data,
++					sh->size, cp->at))
++				r |= HTML_RL_REACH_BELOW;
++		}
++	}
++	free(e.tag);
++	free(e.id);
++	free(e.cls);
++	if (par != NULL)
++		dom_node_unref(par);
++	return r;
++}
++
++/* Is el the focused element, or an ancestor of it, and does a used sheet
++ * have [name...] in a compound with a :focus pseudo-class? */
++static bool html_rl_focus_attr(html_content *c, dom_node *el,
++		const char *name)
++{
++	extern int html_rl_is_within(void *anc, void *node);
++	size_t nl = strlen(name);
++	unsigned int i;
++	int k;
++
++	if (c->dyn_focus_node == NULL ||
++	    !html_rl_is_within(el, c->dyn_focus_node))
++		return false;
++	for (i = 0; i < c->stylesheet_count; i++) {
++		struct html_rl_struct_sheet *sh = html_rl_focus_sheet(c, i);
++		for (k = 0; sh != NULL && k < sh->ncps; k++) {
++			const uint8_t *s = sh->data;
++			size_t a = html_rl_struct_back(s, sh->cps[k].at);
++			for (; a < sh->size && !html_rl_struct_boundary(s[a]);
++			     a++) {
++				size_t j = a + 1;
++				if (s[a] != '[')
++					continue;
++				while (j < sh->size && html_rl310_is_ws(s[j]))
++					j++;
++				if (j + nl < sh->size &&
++				    html_rl310_cieq(s + j, name, nl) &&
++				    !html_rl310_is_namech(s[j + nl]))
++					return true;
++			}
++		}
++	}
++	return false;
++}
++
++static void html_focus_chain_free(html_content *c)
++{
++	unsigned int i;
++
++	for (i = 0; i < c->dyn_focus_chain_n; i++)
++		dom_node_unref(c->dyn_focus_chain[i]);
++	free(c->dyn_focus_chain);
++	c->dyn_focus_chain = NULL;
++	c->dyn_focus_chain_n = 0;
++}
++
++/* The focused element is another one (NULL: none), or :focus-visible of it
++ * changed: called by the page's focus model, before the focus events. */
++void html_set_focus_node(struct content *base_c, void *vnode, int visible);
++void html_set_focus_node(struct content *base_c, void *vnode, int visible)
++{
++	extern void macos9_js_mark_focus(struct content *c, void *node);
++	extern int html_rl_is_within(void *anc, void *node);
++	html_content *c = (html_content *)base_c;
++	dom_node *old, *now = vnode, *n, *p;
++	dom_node **chain = NULL;
++	unsigned int i, n_chain = 0, cap = 0;
++	bool old_vis;
++
++	if (c == NULL || base_c->handler == NULL ||
++	    base_c->handler->type() != CONTENT_HTML)
++		return;
++	old = c->dyn_focus_node;
++	old_vis = c->dyn_focus_visible;
++	if (old == now && (now == NULL || old_vis == (visible != 0)))
++		return;
++	c->dyn_focus_node = now != NULL ? dom_node_ref(now) : NULL;
++	c->dyn_focus_visible = now != NULL && visible != 0;
++
++	/* the two elements themselves */
++	if (old != NULL && old != now &&
++	    html_rl_focus_reach(c, old, 1u << HTML_RL_FOCUS |
++			(old_vis ? 1u << HTML_RL_FOCUS_VISIBLE : 0)) != 0)
++		macos9_js_mark_focus(base_c, old);
++	if (now != NULL && html_rl_focus_reach(c, now, (old != now ?
++			1u << HTML_RL_FOCUS : 0) | (old == now || visible ?
++			1u << HTML_RL_FOCUS_VISIBLE : 0)) != 0)
++		macos9_js_mark_focus(base_c, now);
++	if (old == now) {
++		dom_node_unref(old);
++		return;
++	}
++	/* :focus-within: what holds one of them and not the other */
++	for (i = 0; i < c->dyn_focus_chain_n; i++) {
++		n = c->dyn_focus_chain[i];
++		if ((now == NULL || !html_rl_is_within(n, now)) &&
++		    html_rl_focus_reach(c, n, 1u << HTML_RL_FOCUS_WITHIN) != 0)
++			macos9_js_mark_focus(base_c, n);
++	}
++	n = now != NULL ? dom_node_ref(now) : NULL;
++	while (n != NULL) {
++		dom_node_type type;
++		if (dom_node_get_node_type(n, &type) != DOM_NO_ERR ||
++		    type != DOM_ELEMENT_NODE)
++			break;
++		for (i = 0; i < c->dyn_focus_chain_n; i++)
++			if (c->dyn_focus_chain[i] == n)
++				break;
++		if (i == c->dyn_focus_chain_n &&
++		    html_rl_focus_reach(c, n, 1u << HTML_RL_FOCUS_WITHIN) != 0)
++			macos9_js_mark_focus(base_c, n);
++		if (n_chain == cap) {
++			dom_node **nc = realloc(chain, (cap + 32) *
++					sizeof(*chain));
++			if (nc == NULL)
++				break;
++			chain = nc;
++			cap += 32;
++		}
++		p = NULL;
++		if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR)
++			p = NULL;
++		chain[n_chain++] = n;	/* and its reference */
++		n = p;
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	html_focus_chain_free(c);
++	c->dyn_focus_chain = chain;
++	c->dyn_focus_chain_n = n_chain;
++	if (old != NULL)
++		dom_node_unref(old);
++}
++
++/* Before a batch of marks: a focused element that left the document has
++ * lost focus (document.activeElement is <body>, with no event, as in
++ * Chromium), and what held it is no longer :focus-within. */
++static bool html_rl_in_document(dom_node *node);
++void html_focus_removed(struct content *base_c);
++void html_focus_removed(struct content *base_c)
++{
++	html_content *c = (html_content *)base_c;
++
++	if (c != NULL && c->dyn_focus_node != NULL &&
++	    !html_rl_in_document(c->dyn_focus_node))
++		html_set_focus_node(base_c, NULL, 0);
++}
++
++/* The batch's answer to one macos9_js_mark_focus: 0, or -1 for the full
++ * rebuild. The state is read by the selection itself; where it reaches the
++ * element alone the box is restyled in place, else as 417 answers an
++ * attribute a sheet selects on: the element with its subtree, or the parent
++ * where a sibling rule sees it. */
++int html_reconvert_local_focus(struct content *base_c, void *vnode);
++int html_reconvert_local_focus(struct content *base_c, void *vnode)
++{
++	html_content *c = (html_content *)base_c;
++	dom_node *el = vnode, *hover, *active;
++	unsigned int reach;
++	int r;
++
++	if (c == NULL || vnode == NULL || c->layout == NULL)
++		return -1;
++	if (c->reflowing || c->box_conversion_context != NULL ||
++	    macsurf_reconvert_in_progress != 0 || macos9_paint_gw != NULL ||
++	    base_c->locked || (base_c->status != CONTENT_STATUS_READY &&
++			       base_c->status != CONTENT_STATUS_DONE))
++		return -1;
++	if (!html_rl_in_document(el))
++		return 0;
++	reach = html_rl_focus_reach(c, el, HTML_RL_FOCUS_ALL);
++	if (reach == 0)
++		return 0;	/* its class or id changed since: that mark's */
++	/* the tap left the pointer on the element: no :hover here, which
++	 * nothing would take away again */
++	hover = c->dyn_hover_node;
++	active = c->dyn_active_node;
++	c->dyn_hover_node = c->dyn_active_node = NULL;
++	if ((reach & HTML_RL_REACH_SIBLING) &&
++	    !html_rl_sib_risk_reaches_nothing(el, ":focus")) {
++		r = html_rl_sib_parent_rebuild(c, el, ":focus");
++	} else if (!(reach & HTML_RL_REACH_BELOW) &&
++		   html_rl_style_in_place(c, el, true) == 0) {
++		r = 0;
++	} else {
++		macsurf_debug_log_writef("LIFE rebuild local: focus, as a "
++			"class change");
++		r = html_rl_sheet_hit_restyle(c, el);
++	}
++	c->dyn_hover_node = hover;
++	c->dyn_active_node = active;
++	return r;
++}
++
+ /* Patch 464: the lowest common ancestor of two nodes (either may be NULL:
+  * the other is returned), a new reference; NULL when none */
+ static int html_rl_depth(dom_node *n)
+@@ -20212,6 +20563,12 @@
+ 	 * rather than walking a freed select_ctx. */
+ 	html->aborted = true;
+ 
++	html_focus_chain_free(html);	/* unit 703 */
++	if (html->dyn_focus_node != NULL) {
++		dom_node_unref(html->dyn_focus_node);
++		html->dyn_focus_node = NULL;
++	}
++
+ 	/* fixes518: cancel EVERY scheduled callback keyed on this html_content
+ 	 * (deferred_parser_unpause, html_css_process_modified_styles, ...) before
+ 	 * the parser/document/objects below are freed.  Without this, a queued
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -1478,6 +1478,25 @@
+ 	return NULL;
+ }
+ 
++/**
++ * Unit 703: a clicked checkbox or radio with no page script to ask
++ * (macsurf_qjs_tap_activate): toggled here, as gadget_mouse_action did.
++ */
++static void vb_toggle_control(html_content *html, struct form_control *control,
++		struct box *box)
++{
++	if (control->type == GADGET_RADIO) {
++		form_radio_set(control);
++		return;
++	}
++	control->selected = !control->selected;
++	form_input_pin_defaults(control->node);
++	dom_html_input_element_set_checked(
++			(dom_html_input_element *)control->node,
++			control->selected);
++	html__redraw_a_box(html, box);
++}
++
+ static nserror
+ gadget_mouse_action(html_content *html,
+ 		    browser_mouse_state mouse,
+@@ -1520,20 +1539,13 @@
+ 
+ 	case GADGET_CHECKBOX:
+ 		mas->result.status = messages_get("FormCheckbox");
+-		if (mouse & BROWSER_MOUSE_CLICK_1) {
+-			mas->gadget.control->selected = !mas->gadget.control->selected;
+-			dom_html_input_element_set_checked(
+-				(dom_html_input_element *)(mas->gadget.control->node),
+-				mas->gadget.control->selected);
+-			html__redraw_a_box(html, mas->gadget.box);
+-		}
++		/* unit 703: a click toggles it in html_mouse_action, just
++		 * before its click event (vb_toggle_control) */
+ 		break;
+ 
+ 	case GADGET_RADIO:
+ 		mas->result.status = messages_get("FormRadio");
+-		if (mouse & BROWSER_MOUSE_CLICK_1) {
+-			form_radio_set(mas->gadget.control);
+-		}
++		/* unit 703: a click sets it in html_mouse_action */
+ 		break;
+ 
+ 	case GADGET_IMAGE:
+@@ -2297,6 +2309,16 @@
+ 			mas.gadget.control->node != NULL) ?
+ 			dom_node_ref(mas.gadget.control->node) : NULL;
+ 
++	/* Unit 703: a control whose click has an activation of its own */
++	enum { ACT_NONE, ACT_TOGGLE, ACT_RESET } click_act = ACT_NONE;
++	if (click_ctl != NULL) {
++		if (mas.gadget.control->type == GADGET_CHECKBOX ||
++		    mas.gadget.control->type == GADGET_RADIO)
++			click_act = ACT_TOGGLE;
++		else if (mas.gadget.control->type == GADGET_RESET)
++			click_act = ACT_RESET;
++	}
++
+ 	/* fire dom click event */
+ 	if (mouse & BROWSER_MOUSE_CLICK_1) {
+ 		int js_default_prevented = 0;
+@@ -2455,8 +2477,37 @@
+ 					dom_string_unref(ds);
+ 				}
+ 			}
++			/* Unit 703: a checkbox or radio changes before its
++			 * click event, as in browsers (React reads .checked
++			 * in it) -- it changed before mousedown; and `input`
++			 * and `change`, which a tap never fired, follow unless
++			 * the click was cancelled, which puts the old state
++			 * back. A reset button resets its form then: it did
++			 * nothing at all. */
++			if (click_act != ACT_NONE &&
++			    macsurf_qjs_tap_activate(click_ctl, 0, 0) < 0) {
++				if (click_act == ACT_TOGGLE &&
++				    macsurf_reconvert_seq == click_seq &&
++				    (void *)html->layout == click_layout)
++					vb_toggle_control(html,
++							mas.gadget.control,
++							mas.gadget.box);
++				click_act = ACT_NONE;
++			}
+ 			js_default_prevented = fire_generic_dom_event(
+ 				corestring_dom_click, mas.node, true, true) ? 0 : 1;
++			if (click_act != ACT_NONE &&
++			    macsurf_qjs_tap_activate(click_ctl, 1,
++					js_default_prevented) > 0) {
++				if (macsurf_qjs_event_type_live("input"))
++					(void) fire_generic_dom_event(
++						corestring_dom_input,
++						click_ctl, true, false);
++				if (macsurf_qjs_event_type_live("change"))
++					(void) fire_generic_dom_event(
++						corestring_dom_change,
++						click_ctl, true, false);
++			}
+ 			macsurf_debug_log_writef(
+ 				"LIFE CLICK tag=%s live=%d prevented=%d xfclick=%s href=%s",
+ 				tag[0] ? tag : "(none)", live_click,
+diff --git a/content/handlers/html/macsurf_frontend_stubs.c b/content/handlers/html/macsurf_frontend_stubs.c
+--- a/content/handlers/html/macsurf_frontend_stubs.c
++++ b/content/handlers/html/macsurf_frontend_stubs.c
+@@ -383,6 +383,11 @@
+ {
+ }
+ 
++__attribute__((weak)) void macos9_js_mark_focus(struct content *c, void *node)
++{ (void)c; (void)node; }
++__attribute__((weak)) int macsurf_qjs_tap_activate(struct dom_node *node,
++		int phase, int cancelled)
++{ (void)node; (void)phase; (void)cancelled; return -1; }
+ __attribute__((weak)) void macsurf_qjs_tap_focus(struct dom_node *node)
+ {
+ 	(void) node;
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -300,7 +300,14 @@
+ 	 * paths; nullable. */
+ 	dom_node *dyn_hover_node;
+ 	dom_node *dyn_active_node;
++	/* Unit 703: the focused element, as the page's script sees it
++	 * (vita_polyfill.js's focus model, through html_set_focus_node);
++	 * referenced, unlike the two above. chain: it and its ancestors when
++	 * it took focus (referenced), for when it is removed. */
+ 	dom_node *dyn_focus_node;
++	bool dyn_focus_visible;
++	dom_node **dyn_focus_chain;
++	unsigned int dyn_focus_chain_n;
+ 
+ 	/** HTML content's own text selection object */
+ 	struct selection *sel;
+@@ -561,6 +568,8 @@
+ /* VitaBrowser: move focus as a tap on node would (vita_polyfill.js). */
+ struct dom_node;
+ void macsurf_qjs_tap_focus(struct dom_node *node);
++int macsurf_qjs_tap_activate(struct dom_node *node, int phase,
++		int cancelled);	/* unit 703 */
+ 
+ bool fire_generic_dom_event(dom_string *type, dom_node *target,
+ 		    bool bubbles, bool cancelable);
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1517,6 +1517,12 @@
+ 	 * sibling check. Patch 308 - reset the decline classifier; the
+ 	 * sites below set it before returning 0. */
+ 	g_one_fail_kind = 0;
++	/* Unit 703: a :focus state that came or went (macos9_js_mark_focus) */
++	if (attr_name != NULL && attr_name[0] == ':') {
++		extern int html_reconvert_local_focus(struct content *c,
++				void *node);
++		return html_reconvert_local_focus(c, node) == 0;
++	}
+ 	if (kind == MACOS9_DOMMUT_SETATTR_CLASS)
+ 		return html_reconvert_local_class(c, node, old_class) == 0;
+ 	/* Patch 370: a style attribute change (el.style.x = ..., a style
+@@ -1637,8 +1643,10 @@
+ {
+ 	extern void html_rl_batch_begin(void);
+ 	extern void html_rl_batch_end(struct content *base_c);
++	extern void html_focus_removed(struct content *base_c);	/* 703 */
+ 	int r;
+ 
++	html_focus_removed(c);	/* its marks join this batch */
+ 	html_rl_batch_begin();
+ 	r = macos9_reconvert_try_local_batch(i, c);
+ 	html_rl_batch_end(c);
+@@ -2625,6 +2633,17 @@
+ 	macos9_js_mark_dom_dirty_node3(c, node, kind, NULL, attr_name);
+ }
+ 
++/* Unit 703 - node gained or lost a :focus / :focus-visible / :focus-within
++ * state some used sheet selects on: an attribute mark under a name no
++ * attribute has (html.c's html_set_focus_node). */
++void macos9_js_mark_focus(struct content *c, void *node);
++void
++macos9_js_mark_focus(struct content *c, void *node)
++{
++	macos9_js_mark_dom_dirty_node3(c, node, MACOS9_DOMMUT_SETATTRIBUTE,
++			NULL, ":focus");
++}
++
+ /* Patch 186 - legacy entry point without the old class value. */
+ void
+ macos9_js_mark_dom_dirty_node(struct content *c, void *node, int kind)
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -6570,6 +6570,55 @@
+ 		memcmp(dom_string_data(old_ds), val, l) == 0;
+ }
+ 
++/* Unit 703: an input's .value / .checked and an option's .selected are
++ * their attributes in this engine. Set while __vitaFormCtl writes one as the
++ * PROPERTY: the default is then left alone and no attribute mutation is
++ * reported -- to the page no attribute changed. */
++static int qjs_ctl_property;
++
++/* The element is an <input> (1), an <option> (2), neither (0) */
++static int qjs_ctl_kind(dom_node *n)
++{
++	dom_string *nm = NULL;
++	int kind = 0;
++
++	if (n == NULL || dom_node_get_node_name(n, &nm) != DOM_NO_ERR ||
++	    nm == NULL)
++		return 0;
++	if (dom_string_byte_length(nm) == 5 &&
++	    strncasecmp(dom_string_data(nm), "input", 5) == 0)
++		kind = 1;
++	else if (dom_string_byte_length(nm) == 6 &&
++	    strncasecmp(dom_string_data(nm), "option", 6) == 0)
++		kind = 2;
++	dom_string_unref(nm);
++	return kind;
++}
++
++/* Unit 703: a script wrote the ATTRIBUTE (val NULL: removed it): that is the
++ * default form.reset() goes back to. libdom noted only the first one. */
++static void qjs_ctl_attr_default(dom_element *el, const char *name,
++		dom_string *val)
++{
++	int which = strcasecmp(name, "value") == 0 ? 1 :
++		strcasecmp(name, "checked") == 0 ? 2 :
++		strcasecmp(name, "selected") == 0 ? 3 : 0;
++	int kind;
++
++	if (which == 0 || qjs_ctl_property)
++		return;
++	kind = qjs_ctl_kind((dom_node *)el);
++	if (kind == 1 && which == 1)
++		dom_html_input_element_set_default_value(
++				(dom_html_input_element *)el, val);
++	else if (kind == 1 && which == 2)
++		dom_html_input_element_set_default_checked(
++				(dom_html_input_element *)el, val != NULL);
++	else if (kind == 2 && which == 3)
++		dom_html_option_element_set_default_selected(
++				(dom_html_option_element *)el, val != NULL);
++}
++
+ static JSValue qjs_el_setAttribute_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+@@ -6607,7 +6656,9 @@
+ 		dom_exception gerr = macsurf_dom_element_get_attribute(el,
+ 				name_ds, &old_ds);
+ 		macsurf_dom_element_set_attribute(el, name_ds, val_ds);
+-		qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
++		qjs_ctl_attr_default(el, name_cstr, val_ds);	/* unit 703 */
++		if (!qjs_ctl_property)
++			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 				old_ds ? dom_string_data(old_ds) : NULL);
+ 		if (gerr == DOM_NO_ERR && qjs_attr_same(old_ds, val_cstr))
+ 			attr_kind = -1;	/* patch 426: no change, no mark */
+@@ -9265,7 +9316,8 @@
+ 		dom_exception gerr = macsurf_dom_element_get_attribute(el,
+ 				name_ds, &old_ds);
+ 		macsurf_dom_element_remove_attribute(el, name_ds);
+-		if (old_ds != NULL) {
++		qjs_ctl_attr_default(el, name_cstr, NULL);	/* unit 703 */
++		if (old_ds != NULL && !qjs_ctl_property) {
+ 			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 					dom_string_data(old_ds));
+ 		}
+@@ -10966,6 +11018,59 @@
+ 	JS_FreeValue(ctx, global);
+ }
+ 
++/* Unit 703 - __vbFocusNode(element | null, visible): the focus model's
++ * element, for the :focus rules (html.c html_set_focus_node). */
++static JSValue qjs_focus_node(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	extern void html_set_focus_node(struct content *base_c, void *vnode,
++			int visible);
++	struct content *content = qjs_get_content_for_ctx(ctx);
++
++	(void)this_val;
++	if (content != NULL && argc > 1)
++		html_set_focus_node(content, JS_IsObject(argv[0]) ?
++				(void *)qjs_get_node(argv[0]) : NULL,
++				JS_ToBool(ctx, argv[1]) > 0);
++	return JS_UNDEFINED;
++}
++
++/* Unit 703: a tapped checkbox, radio or reset button (vita_polyfill.js
++ * __vbTapActivate). phase 0, before the click event: a box or radio changes;
++ * phase 1, after it: the change is undone if the event was cancelled, and a
++ * reset button resets its form. -1: no page script to ask; else whether
++ * `input` and `change` are due. */
++int macsurf_qjs_tap_activate(dom_node *node, int phase, int cancelled);
++int macsurf_qjs_tap_activate(dom_node *node, int phase, int cancelled)
++{
++	JSContext *ctx;
++	JSValue global, fnv, args[3], ret;
++	int r = -1;
++
++	if (node == NULL || (ctx = qjs_ctx_for_dom_node(node)) == NULL)
++		return -1;
++	global = JS_GetGlobalObject(ctx);
++	fnv = JS_GetPropertyStr(ctx, global, "__vbTapActivate");
++	if (JS_IsFunction(ctx, fnv)) {
++		qjs_geom_settle_begin();
++		macsurf_dom_node_ref(node);   /* qjs_wrap_any_node consumes one */
++		args[0] = qjs_wrap_any_node(ctx, node);
++		args[1] = JS_NewInt32(ctx, phase);
++		args[2] = JS_NewBool(ctx, cancelled);
++		ret = JS_Call(ctx, fnv, global, 3, (JSValueConst *)args);
++		r = 0;
++		if (JS_IsException(ret))
++			JS_FreeValue(ctx, JS_GetException(ctx));
++		else if (JS_ToBool(ctx, ret))
++			r = 1;
++		JS_FreeValue(ctx, ret);
++		JS_FreeValue(ctx, args[0]);
++	}
++	JS_FreeValue(ctx, fnv);
++	JS_FreeValue(ctx, global);
++	return r;
++}
++
+ void macsurf_qjs_clear_event_detail(void)
+ {
+ 	g_qjs_ev_x = g_qjs_ev_y = g_qjs_ev_button = 0;
+@@ -16552,6 +16657,10 @@
+  *   __vitaFormCtl(textarea, "set", s)       set it; the field shows it
+  *   __vitaFormCtl(select, "sel")            [bool...], which options are
+  *                                           selected (form.c, as HTML)
++ *   (unit 703) __vitaFormCtl(input, "value", s | undefined) and
++ *   (input | option, "state", bool): .value, .checked, .selected written
++ *   as the property, the default kept; "default" and "defstate" read the
++ *   defaults (undefined: none); (select, "reset"): its options' defaults.
+  *   __vitaFormCtl(select, "pick", i, mode)  mode 0: option i alone (-1:
+  *                                           none); 1 / 2: option i on /
+  *                                           off; the gadget shows it
+@@ -16570,6 +16679,33 @@
+ 	return html_forms_get_control_for_node(html->forms, n);
+ }
+ 
++/* Unit 703: write an input's or option's state attribute as the property
++ * does: its default is pinned first, then the bridge's own setAttribute /
++ * removeAttribute does the rest (marks, the control's sync). val
++ * JS_UNDEFINED: no attribute. */
++static void qjs_ctl_write(JSContext *ctx, JSValueConst el, dom_node *n,
++		int kind, const char *attr, JSValueConst val)
++{
++	JSValue name = JS_NewString(ctx, attr);
++	JSValueConst av[2];
++
++	av[0] = name;
++	av[1] = val;
++	if (kind == 1)
++		form_input_pin_defaults(n);
++	else
++		form_option_pin_default(n);
++	qjs_ctl_property++;
++	if (JS_IsUndefined(val))
++		JS_FreeValue(ctx, qjs_el_remove_attribute_data(ctx, el, 1, av,
++				0, NULL));
++	else
++		JS_FreeValue(ctx, qjs_el_setAttribute_data(ctx, el, 2, av,
++				0, NULL));
++	qjs_ctl_property--;
++	JS_FreeValue(ctx, name);
++}
++
+ static JSValue qjs_form_ctl(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv)
+ {
+@@ -16583,7 +16719,42 @@
+ 	op = JS_ToCString(ctx, argv[1]);
+ 	if (op == NULL)
+ 		return JS_EXCEPTION;
+-	if (strcmp(op, "get") == 0) {
++	if (strcmp(op, "value") == 0 || strcmp(op, "state") == 0 ||
++	    strcmp(op, "default") == 0 || strcmp(op, "defstate") == 0) {
++		/* unit 703 */
++		int kind = qjs_ctl_kind(n);
++		bool b = false;
++		if (kind == 0) {
++			;
++		} else if (strcmp(op, "value") == 0) {
++			if (kind == 1 && argc > 2)
++				qjs_ctl_write(ctx, argv[0], n, kind, "value",
++						argv[2]);
++		} else if (strcmp(op, "state") == 0) {
++			JSValue s = argc > 2 && JS_ToBool(ctx, argv[2]) > 0 ?
++				JS_NewString(ctx, "") : JS_UNDEFINED;
++			qjs_ctl_write(ctx, argv[0], n, kind, kind == 1 ?
++					"checked" : "selected", s);
++			JS_FreeValue(ctx, s);
++		} else if (strcmp(op, "defstate") == 0) {
++			if (kind == 1)
++				dom_html_input_element_get_default_checked(
++					(dom_html_input_element *)n, &b);
++			else
++				dom_html_option_element_get_default_selected(
++					(dom_html_option_element *)n, &b);
++			ret = JS_NewBool(ctx, b);
++		} else if (kind == 1) {
++			dom_string *v = NULL;
++			dom_html_input_element_get_default_value(
++					(dom_html_input_element *)n, &v);
++			if (v != NULL) {
++				ret = JS_NewStringLen(ctx, dom_string_data(v),
++						dom_string_byte_length(v));
++				dom_string_unref(v);
++			}
++		}
++	} else if (strcmp(op, "get") == 0) {
+ 		dom_string *v = NULL;
+ 		if (dom_html_text_area_element_get_value(
+ 				(dom_html_text_area_element *)n, &v) ==
+@@ -16613,13 +16784,33 @@
+ 				form_gadget_sync_with_dom(c);
+ 		}
+ 		JS_FreeCString(ctx, str);
+-	} else if (strcmp(op, "sel") == 0 || strcmp(op, "pick") == 0) {
++	} else if (strcmp(op, "sel") == 0 || strcmp(op, "pick") == 0 ||
++		   strcmp(op, "reset") == 0) {
+ 		dom_node **opts = NULL;
+ 		bool *sel = NULL;
+ 		uint32_t cnt = 0, i;
+ 		if (form_select_selectedness(n, &opts, &sel, &cnt) ==
+ 				NSERROR_OK) {
+-			if (op[0] == 's') {
++			if (op[0] == 'r') {
++				/* unit 703: each option's own default */
++				struct form_control *c;
++				form_select_set_none(n, false);
++				for (i = 0; i < cnt; i++) {
++					bool d = false;
++					if (opts[i] == NULL)
++						continue;
++					dom_html_option_element_get_default_selected(
++						(dom_html_option_element *)opts[i],
++						&d);
++					form_option_pin_default(opts[i]);
++					dom_html_option_element_set_selected(
++						(dom_html_option_element *)opts[i],
++						d);
++				}
++				c = qjs_form_ctl_for(ctx, n);
++				if (c != NULL)
++					form_select_apply_dom(c, true);
++			} else if (op[0] == 's') {
+ 				ret = JS_NewArray(ctx);
+ 				for (i = 0; i < cnt; i++)
+ 					JS_SetPropertyUint32(ctx, ret, i,
+@@ -16636,6 +16827,7 @@
+ 				for (i = 0; i < cnt; i++) {
+ 					if (opts[i] == NULL)
+ 						continue;
++					form_option_pin_default(opts[i]); /* 703 */
+ 					if (mode == 0)
+ 						dom_html_option_element_set_selected(
+ 							(dom_html_option_element *)opts[i],
+@@ -17903,6 +18095,7 @@
+ 	qjs_set_func(ctx, global, "__vitaFollowLink", qjs_follow_link, 1); /* 292 */
+ 	qjs_set_func(ctx, global, "__vitaFrameDocument", qjs_frame_document, 1); /* 304 */
+ 	qjs_set_func(ctx, global, "__vitaFormCtl", qjs_form_ctl, 2); /* 287 */
++	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+ 			qjs_canvas_measure_text_width, 2); /* fixes1245 */
+ 
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4947,7 +4947,8 @@
+ "\t\tcase 'read-only': return !((textInput(n) && !n.hasAttribute('readonly') && !disabled(n)) || n.isContentEditable === true);\n"
+ "\t\tcase 'placeholder-shown': return textInput(n) && n.hasAttribute('placeholder') && String(n.value || '') === '';\n"
+ "\t\tcase 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.hasAttribute('href');\n"
+-"\t\tcase 'focus': case 'focus-visible': return d.activeElement === n && n !== d.body;\n"
++"\t\tcase 'focus-visible': if (!PRIV.focusVisible) return false;\t/* unit 703; and: */ // falls through\n"
++"\t\tcase 'focus': return d.activeElement === n && n !== d.body;\n"
+ "\t\tcase 'focus-within': {\n"
+ "\t\t\tvar ae = d.activeElement;\n"
+ "\t\t\tif (!ae || ae === d.body) return false;\n"
+@@ -5511,8 +5512,6 @@
+ "\tvar I = Object.getPrototypeOf(d.createElement('input'));\n"
+ "\tvar TA = Object.getPrototypeOf(d.createElement('textarea'));\n"
+ "\t[I, TA].forEach(function (P) {\n"
+-"\t\tacc(P, 'defaultValue', function () { return this.getAttribute('value') || ''; },\n"
+-"\t\t\tfunction (v) { this.setAttribute('value', String(v)); });\n"
+ "\t\tacc(P, 'form', function () {\n"
+ "\t\t\tvar f = this.getAttribute('form');\n"
+ "\t\t\tif (f) return d.getElementById(f);\n"
+@@ -5622,8 +5621,18 @@
+ "\t\t\tvar ev, f;\n"
+ "\t\t\ttry { ev = new g.MouseEvent('click', { bubbles: true, cancelable: true, view: g }); }\n"
+ "\t\t\tcatch (e) { ev = new Event('click', { bubbles: true, cancelable: true }); }\n"
++"\t\t\t/* unit 703: a checkbox or radio changes before the event,\n"
++"\t\t\t * and input and change follow it; a reset button resets\n"
++"\t\t\t * its form. A disabled control does nothing. */\n"
++"\t\t\tvar act = PRIV.activation && PRIV.activation(this);\n"
++"\t\t\tif (act && act.disabled) return;\n"
+ "\t\t\tvar go = this.dispatchEvent ? this.dispatchEvent(ev) : true;\n"
+-"\t\t\tif (go === false || ev.defaultPrevented) return;\n"
++"\t\t\tgo = !(go === false || ev.defaultPrevented);\n"
++"\t\t\tif (act && act.end(!go)) {\n"
++"\t\t\t\tthis.dispatchEvent(new Event('input', { bubbles: true }));\n"
++"\t\t\t\tthis.dispatchEvent(new Event('change', { bubbles: true }));\n"
++"\t\t\t}\n"
++"\t\t\tif (!go) return;\n"
+ "\t\t\tif (isSubmitter(this)) {\n"
+ "\t\t\t\tf = formOf(this);\n"
+ "\t\t\t\tif (f && isFn(f.requestSubmit)) f.requestSubmit(this);\n"
+@@ -5659,35 +5668,23 @@
+ "\tacc(F, 'encoding', function () { return this.enctype; },\n"
+ "\t\tfunction (v) { this.enctype = v; });\n"
+ "\t/* form.reset(): fire the cancelable reset event; unless it is\n"
+-"\t * cancelled, restore every listed control from its default --\n"
+-"\t * value from defaultValue, checkedness from the checked\n"
+-"\t * attribute (the bridge has no defaultChecked; the attribute\n"
+-"\t * is the established test, as in :default), and each option's\n"
+-"\t * selectedness from defaultSelected. In this engine's model\n"
+-"\t * (patch 287, Doc 10) an input's value, a box's checkedness\n"
+-"\t * and an option's selectedness ARE their attributes, so those\n"
+-"\t * restores write back the model's own defaults; a textarea is\n"
+-"\t * where default and current genuinely diverge (patch 286),\n"
+-"\t * and there the restore is the real thing. */\n"
++"\t * cancelled, every listed control goes back to its default, with\n"
++"\t * no input or change event. In this engine's model (patch 287,\n"
++"\t * Doc 10) an input's value, a box's checkedness and an option's\n"
++"\t * selectedness ARE their attributes, so this wrote back what a\n"
++"\t * script or the user had just set. Unit 703: libdom keeps the\n"
++"\t * markup's own (default_value ...), PRIV.resetControl restores\n"
++"\t * them. A reset inside the reset event does nothing. */\n"
+ "\tfn(F, 'reset', function () {\n"
+-"\t\tvar ev = new Event('reset', { bubbles: true, cancelable: true });\n"
+-"\t\tif (this.dispatchEvent(ev) === false || ev.defaultPrevented) return;\n"
+-"\t\tvar els = this.elements;\n"
+-"\t\tfor (var i = 0; i < els.length; i++) {\n"
+-"\t\t\tvar el = els[i], tag = String(el.tagName || '').toUpperCase();\n"
+-"\t\t\tif (tag === 'INPUT' || tag === 'TEXTAREA') {\n"
+-"\t\t\t\tel.value = el.defaultValue;\n"
+-"\t\t\t\tif (tag === 'INPUT') {\n"
+-"\t\t\t\t\tvar t = String(el.type || '').toLowerCase();\n"
+-"\t\t\t\t\tif (t === 'checkbox' || t === 'radio')\n"
+-"\t\t\t\t\t\tel.checked = el.hasAttribute('checked');\n"
+-"\t\t\t\t}\n"
+-"\t\t\t} else if (tag === 'SELECT') {\n"
+-"\t\t\t\tvar opts = el.querySelectorAll('option');\n"
+-"\t\t\t\tfor (var j = 0; j < opts.length; j++)\n"
+-"\t\t\t\t\topts[j].selected = opts[j].defaultSelected;\n"
+-"\t\t\t}\n"
+-"\t\t}\n"
++"\t\tvar pv = PV(this);\n"
++"\t\tif (pv.resetting) return;\n"
++"\t\tpv.resetting = true;\n"
++"\t\ttry {\n"
++"\t\t\tvar ev = new Event('reset', { bubbles: true, cancelable: true });\n"
++"\t\t\tif (this.dispatchEvent(ev) === false || ev.defaultPrevented) return;\n"
++"\t\t\tvar els = PRIV.controls ? PRIV.controls(this) : this.querySelectorAll('input,select,textarea');\n"
++"\t\t\tfor (var i = 0; i < els.length; i++) PRIV.resetControl(els[i]);\n"
++"\t\t} finally { pv.resetting = false; }\n"
+ "\t});\n"
+ "\t/* text nodes */\n"
+ "\tacc(T, 'length', function () { return String(this.data || this.nodeValue || '').length; });\n"
+@@ -9006,23 +9003,45 @@
+ "\tfunction fireSimple(el, type) {\n"
+ "\t\ttry { el.dispatchEvent(new g.Event(type, { bubbles: true })); } catch (x) { /* */ }\n"
+ "\t}\n"
+-"\tvar cur = null, depth = 0;\n"
+-"\tfunction setFocus(el) {\n"
++"\tvar cur = null, depth = 0, seq = 0, pointer = false;\n"
++"\t/* unit 703: is el, taking focus now, :focus-visible? A field for text\n"
++"\t * or a choice always is; any other element when a script focuses it\n"
++"\t * and the user's last act was not a tap (Chromium's rule) */\n"
++"\tfunction visibleFor(el, tap) {\n"
++"\t\tvar t = tagOf(el);\n"
++"\t\tif (t === 'SELECT' || (isTextField(el) && !/^(range|color)$/.test(inputType(el)))) return true;\n"
++"\t\tif (el.hasAttribute('contenteditable') && el.getAttribute('contenteditable').toLowerCase() !== 'false') return true;\n"
++"\t\treturn !tap && !pointer;\n"
++"\t}\n"
++"\t/* the engine's half: the :focus rules */\n"
++"\tfunction tell(el, vis) {\n"
++"\t\tPRIV.focusVisible = !!(el && vis);\n"
++"\t\tif (typeof g.__vbFocusNode === 'function') g.__vbFocusNode(el, !!vis);\n"
++"\t}\n"
++"\tfunction setFocus(el, tap) {\n"
+ "\t\tif (el === cur || depth > 4) return;\n"
+ "\t\tdepth++;\n"
+-"\t\tvar prev = cur;\n"
+-"\t\tcur = el;\n"
+-"\t\td.__vitaFocus = el;\n"
+-"\t\tif (prev && connected(prev)) {\n"
++"\t\tvar prev = cur, my = ++seq;\n"
++"\t\tif (prev && !connected(prev)) prev = null;\t/* removed: it lost focus then */\n"
++"\t\t/* while the old element's events run, nothing has focus:\n"
++"\t\t * activeElement is <body>, :focus matches nothing */\n"
++"\t\tcur = null;\n"
++"\t\td.__vitaFocus = null;\n"
++"\t\tif (prev) {\n"
++"\t\t\ttell(null, false);\n"
+ "\t\t\tif (isTextField(prev) && PV(prev).__vbFocusValue !== undefined &&\n"
+ "\t\t\t\t\tString(prev.value == null ? '' : prev.value) !== PV(prev).__vbFocusValue)\n"
+ "\t\t\t\tfireSimple(prev, 'change');\n"
+ "\t\t\tPV(prev).__vbFocusValue = undefined;\n"
++"\t\t\tPV(prev).__vbEdited = false;\n"
+ "\t\t\tfire(prev, 'blur', false, el);\n"
+ "\t\t\tfire(prev, 'focusout', true, el);\n"
+ "\t\t}\n"
+ "\t\t/* a blur handler may have moved focus elsewhere already */\n"
+-"\t\tif (el && cur === el) {\n"
++"\t\tif (el && my === seq && connected(el)) {\n"
++"\t\t\tcur = el;\n"
++"\t\t\td.__vitaFocus = el;\n"
++"\t\t\ttell(el, visibleFor(el, tap));\n"
+ "\t\t\tPV(el).__vbFocusValue = isTextField(el) ? String(el.value == null ? '' : el.value) : undefined;\n"
+ "\t\t\tfire(el, 'focus', false, prev);\n"
+ "\t\t\tif (cur === el) fire(el, 'focusin', true, prev);\n"
+@@ -9031,6 +9050,7 @@
+ "\t}\n"
+ "\tfunction focusFn() { if (focusable(this) && connected(this)) setFocus(this); }\n"
+ "\tfunction blurFn() { if (cur === this) setFocus(null); }\n"
++"\tif (!cur) tell(null, false);\n"
+ "\tvar seen = [], hit = false;\n"
+ "\t['section', 'div', 'span', 'input', 'textarea', 'select', 'button', 'a', 'iframe'].forEach(function (t) {\n"
+ "\t\tvar o;\n"
+@@ -9060,22 +9080,22 @@
+ "\t * else clears focus. */\n"
+ "\tdefine(g, '__vbTapFocus', function (n) {\n"
+ "\t\tvar el, label = null;\n"
++"\t\tpointer = true;\t/* unit 703 */\n"
+ "\t\tfor (el = n; el && el.nodeType === 1; el = el.parentNode) {\n"
+-"\t\t\tif (focusable(el)) { setFocus(el); return; }\n"
++"\t\t\tif (focusable(el)) { setFocus(el, true); return; }\n"
+ "\t\t\tif (!label && tagOf(el) === 'LABEL') label = el;\n"
+ "\t\t}\n"
+ "\t\tvar c = label && labelControl(label);\n"
+ "\t\tif (c && focusable(c)) {\n"
+ "\t\t\tvar t = inputType(c);\n"
+ "\t\t\tif (tagOf(c) === 'INPUT' && (t === 'checkbox' || t === 'radio')) {\n"
+-"\t\t\t\tsetFocus(c);\n"
+-"\t\t\t\tif (t === 'checkbox') c.checked = !c.checked; else c.checked = true;\n"
+-"\t\t\t\ttry { c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true })); } catch (x) { /* */ }\n"
+-"\t\t\t\ttry { c.dispatchEvent(new g.InputEvent('input', { bubbles: true })); } catch (x) { /* */ }\n"
+-"\t\t\t\tfireSimple(c, 'change');\n"
++"\t\t\t\tsetFocus(c, true);\n"
++"\t\t\t\tvar a = PRIV.activation && PRIV.activation(c), go = true;\t/* unit 703 */\n"
++"\t\t\t\ttry { go = c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true })) !== false; } catch (x) { /* */ }\n"
++"\t\t\t\tif (a && a.end(!go)) { fireSimple(c, 'input'); fireSimple(c, 'change'); }\n"
+ "\t\t\t\treturn;\n"
+ "\t\t\t}\n"
+-"\t\t\tsetFocus(c);\n"
++"\t\t\tsetFocus(c, true);\n"
+ "\t\t\treturn;\n"
+ "\t\t}\n"
+ "\t\tsetFocus(null);\n"
+@@ -9086,6 +9106,10 @@
+ "\tif (d.addEventListener) d.addEventListener('input', function (e) {\n"
+ "\t\tvar t = e && e.target;\n"
+ "\t\tif (e.isTrusted && t && t !== cur && focusable(t)) setFocus(t);\n"
++"\t\tif (e.isTrusted && t) {\t/* unit 703: an edit of the user's, with keys */\n"
++"\t\t\tPV(t).__vbEdited = true;\n"
++"\t\t\tif (isTextField(t)) pointer = false;\n"
++"\t\t}\n"
+ "\t}, true);\n"
+ "})();\n"
+ "\n"
+@@ -11327,7 +11351,7 @@
+ "\tvar TA = proto('HTMLTextAreaElement');\n"
+ "\tfunction taValue(t) { return String(CTL(t, 'get') || '').replace(/\\r\\n?/g, '\\n'); }\n"
+ "\tacc(TA, 'value', function () { return taValue(this); },\n"
+-"\t\tfunction (v) { CTL(this, 'set', str(v).replace(/\\r\\n?/g, '\\n')); });\n"
++"\t\tfunction (v) { CTL(this, 'set', str(v).replace(/\\r\\n?/g, '\\n')); PRIV.scriptValue(this); });\n"
+ "\tacc(TA, 'defaultValue', function () { return String(this.textContent || ''); },\n"
+ "\t\tfunction (v) { this.textContent = str(v); });\n"
+ "\tacc(TA, 'textLength', function () { return taValue(this).length; });\n"
+@@ -11353,7 +11377,7 @@
+ "\t\tfunction (v) { this.setAttribute('value', str(v)); });\n"
+ "\tacc(OP, 'label', function () { return this.hasAttribute('label') ? this.getAttribute('label') : text(this); },\n"
+ "\t\tfunction (v) { this.setAttribute('label', str(v)); });\n"
+-"\tacc(OP, 'defaultSelected', function () { return this.hasAttribute('selected'); },\n"
++"\tacc(OP, 'defaultSelected', function () { return !!CTL(this, 'defstate'); },\t/* unit 703 */\n"
+ "\t\tfunction (v) { if (v) this.setAttribute('selected', ''); else this.removeAttribute('selected'); });\n"
+ "\tacc(OP, 'disabled', function () { return this.hasAttribute('disabled'); },\n"
+ "\t\tfunction (v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); });\n"
+@@ -11365,7 +11389,7 @@
+ "\t\treturn !!sel(s)[opts(s).indexOf(this)];\n"
+ "\t}, function (v) {\n"
+ "\t\tvar s = owner(this), i;\n"
+-"\t\tif (!s) { if (v) this.setAttribute('selected', ''); else this.removeAttribute('selected'); return; }\n"
++"\t\tif (!s) { CTL(this, 'state', !!v); return; }\t/* unit 703: not its default */\n"
+ "\t\ti = opts(s).indexOf(this);\n"
+ "\t\tpick(s, i, v ? (multiple(s) ? 1 : 0) : 2);\n"
+ "\t});\n"
+@@ -11493,9 +11517,52 @@
+ "\t\t\treturn dsc.get.call(this);\n"
+ "\t\t} }, 'value').get;\n"
+ "\t\tPRIV.valueOnGet = vget;\n"
++"\t\t/* unit 703: a text field's value is written as a property: its\n"
++"\t\t * default (the value attribute) stays for form.reset(), null is\n"
++"\t\t * the empty string, and no input event follows (box_textarea.c).\n"
++"\t\t * The other types' value is the attribute itself. */\n"
+ "\t\tD(IP, 'value', { configurable: true, enumerable: true, get: vget,\n"
+-"\t\t\tset: dsc.set ? GOPD({ set value(v) { dsc.set.call(this, v); } }, 'value').set : undefined });\n"
+-"\t}\n"
++"\t\t\tset: GOPD({ set value(v) {\n"
++"\t\t\t\tv = str(v);\n"
++"\t\t\t\tif (ATTRVAL.test(typeOf(this))) this.setAttribute('value', v);\n"
++"\t\t\t\telse { CTL(this, 'value', v); PRIV.scriptValue(this); }\n"
++"\t\t\t} }, 'value').set });\n"
++"\t}\n"
++"\t/* unit 703: the defaults, which form.reset() goes back to. A field\n"
++"\t * still at its default shows a new one at once; one the user or a\n"
++"\t * script filled keeps its value. */\n"
++"\tfunction typeOf(el) { return String(el.getAttribute('type') || '').toLowerCase(); }\n"
++"\tvar ATTRVAL = /^(hidden|submit|button|reset|image|checkbox|radio)$/;\n"
++"\t/* a script's value is no edit: the change event a field owes on blur\n"
++"\t * is for what the user typed since (the focus model below) */\n"
++"\tPRIV.scriptValue = function (el) {\n"
++"\t\tvar pv = PV(el);\n"
++"\t\tif (pv.__vbFocusValue !== undefined && !pv.__vbEdited) pv.__vbFocusValue = String(el.value);\n"
++"\t};\n"
++"\tacc(IP, 'defaultValue', function () { var v = CTL(this, 'default'); return v === undefined ? '' : v; },\n"
++"\t\tfunction (v) {\n"
++"\t\t\tvar has = this.hasAttribute('value'), cur = has ? this.getAttribute('value') : undefined;\n"
++"\t\t\tvar dirty = !ATTRVAL.test(typeOf(this)) && cur !== CTL(this, 'default');\n"
++"\t\t\tthis.setAttribute('value', str(v));\n"
++"\t\t\tif (dirty) CTL(this, 'value', cur);\n"
++"\t\t});\n"
++"\tacc(IP, 'defaultChecked', function () { return !!CTL(this, 'defstate'); },\n"
++"\t\tfunction (v) {\n"
++"\t\t\tvar cur = this.hasAttribute('checked'), dirty = cur !== !!CTL(this, 'defstate');\n"
++"\t\t\tif (v) this.setAttribute('checked', ''); else this.removeAttribute('checked');\n"
++"\t\t\tif (dirty) CTL(this, 'state', cur);\n"
++"\t\t});\n"
++"\t/* form.reset() of one control: its default back, no event */\n"
++"\tPRIV.resetControl = function (el) {\n"
++"\t\tvar n = el.nodeName, t;\n"
++"\t\tif (n === 'INPUT') {\n"
++"\t\t\tt = typeOf(el);\n"
++"\t\t\tif (t === 'checkbox' || t === 'radio') CTL(el, 'state', CTL(el, 'defstate'));\n"
++"\t\t\telse if (!ATTRVAL.test(t)) { CTL(el, 'value', CTL(el, 'default')); PRIV.scriptValue(el); }\n"
++"\t\t} else if (n === 'TEXTAREA') {\n"
++"\t\t\tCTL(el, 'set', String(el.textContent || '').replace(/\\r\\n?/g, '\\n')); PRIV.scriptValue(el);\n"
++"\t\t} else if (n === 'SELECT') CTL(el, 'reset');\n"
++"\t};\n"
+ "\n"
+ "\t/* the other elements with a value */\n"
+ "\tfunction reflect(n, num) {\n"
+@@ -11709,19 +11776,62 @@
+ "\t * could hold two (RadioNodeList.value= below relies on it) */\n"
+ "\tvar IP = proto('HTMLInputElement'), cdsc = null, cp = IP;\n"
+ "\twhile (cp && !(cdsc = GOPD(cp, 'checked'))) cp = Object.getPrototypeOf(cp);\n"
++"\tfunction typeOf(el) { return el.nodeName === 'INPUT' ? String(el.getAttribute('type') || '').toLowerCase() : ''; }\n"
++"\tfunction isOn(el) { return el.hasAttribute('checked'); }\n"
++"\t/* the checked radio buttons of el's group, el not among them */\n"
++"\tfunction groupOn(el) {\n"
++"\t\tvar n = el.getAttribute('name'), f = owner(el);\n"
++"\t\tif (!n) return [];\n"
++"\t\tvar scope = f ? controls(f) : Array.prototype.slice.call((el.getRootNode ? el.getRootNode() : el.ownerDocument).querySelectorAll('input'));\n"
++"\t\treturn scope.filter(function (o) {\n"
++"\t\t\treturn o !== el && typeOf(o) === 'radio' && o.getAttribute('name') === n && isOn(o) && owner(o) === f;\n"
++"\t\t});\n"
++"\t}\n"
++"\t/* unit 703: written as the property (CTL \"state\"): the checked\n"
++"\t * attribute the markup had stays the default form.reset() restores */\n"
++"\tvar CTL = g.__vitaFormCtl;\n"
++"\tfunction setOn(el, v) {\n"
++"\t\tif (typeof CTL === 'function') CTL(el, 'state', !!v); else cdsc.set.call(el, v);\n"
++"\t\tif (v && typeOf(el) === 'radio') groupOn(el).forEach(function (o) { setOn(o, false); });\n"
++"\t}\n"
++"\tPRIV.controls = controls;\n"
++"\t/* unit 703: what a click does to a checkbox, a radio or a reset button\n"
++"\t * -- one of these before its click event, end() after it (cancelled:\n"
++"\t * put back). end() answers whether input and change are due. The state\n"
++"\t * is written past an own \"checked\" accessor on the element: React's\n"
++"\t * value tracker is one, and took the tap for its own render. */\n"
++"\tPRIV.activation = function (el) {\n"
++"\t\tvar t = typeOf(el), was, others;\n"
++"\t\tif (el.nodeName === 'BUTTON') t = String(el.getAttribute('type') || '').toLowerCase() === 'reset' ? 'reset' : '';\n"
++"\t\tif ((el.nodeName === 'INPUT' || el.nodeName === 'BUTTON') &&\n"
++"\t\t    (el.hasAttribute('disabled') || (el.closest && el.closest('fieldset[disabled]'))))\n"
++"\t\t\treturn { disabled: true, end: function () { return false; } };\n"
++"\t\tif (t === 'reset') return { end: function (cancelled) {\n"
++"\t\t\tvar f = cancelled ? null : owner(el);\n"
++"\t\t\tif (f) g.HTMLFormElement.prototype.reset.call(f);\n"
++"\t\t\treturn false;\n"
++"\t\t} };\n"
++"\t\tif (t !== 'checkbox' && t !== 'radio') return null;\n"
++"\t\twas = isOn(el);\n"
++"\t\tothers = t === 'radio' ? groupOn(el) : [];\n"
++"\t\tif (t === 'checkbox' || !was) setOn(el, !was);\n"
++"\t\treturn { end: function (cancelled) {\n"
++"\t\t\tif (t === 'radio' && was) return false;\n"
++"\t\t\tif (cancelled) { setOn(el, was); others.forEach(function (o) { setOn(o, true); }); return false; }\n"
++"\t\t\treturn el.isConnected !== false;\n"
++"\t\t} };\n"
++"\t};\n"
++"\t/* the same for a tap (macsurf_qjs_tap_activate, around the click event\n"
++"\t * the engine dispatches; it sends input and change itself) */\n"
++"\tvar tapped = null;\n"
++"\tD(g, '__vbTapActivate', { configurable: true, writable: true, value: function (el, phase, cancelled) {\n"
++"\t\tif (phase === 0) { tapped = PRIV.activation(el); return false; }\n"
++"\t\tvar a = tapped;\n"
++"\t\ttapped = null;\n"
++"\t\treturn !!a && a.end(cancelled);\n"
++"\t} });\n"
+ "\tif (IP && cdsc && cdsc.set && cdsc.set !== PRIV.radioSet) {\n"
+-"\t\tvar rset = GOPD({ set checked(v) {\n"
+-"\t\t\tcdsc.set.call(this, v);\n"
+-"\t\t\tif (!v || String(this.getAttribute('type') || '').toLowerCase() !== 'radio') return;\n"
+-"\t\t\tvar n = this.getAttribute('name'), f = owner(this), self = this;\n"
+-"\t\t\tif (!n) return;\n"
+-"\t\t\tvar scope = f ? controls(f) : Array.prototype.slice.call((this.getRootNode ? this.getRootNode() : this.ownerDocument).querySelectorAll('input'));\n"
+-"\t\t\tscope.forEach(function (o) {\n"
+-"\t\t\t\tif (o !== self && o.nodeName === 'INPUT' && o.getAttribute('name') === n &&\n"
+-"\t\t\t\t    String(o.getAttribute('type') || '').toLowerCase() === 'radio' && owner(o) === f && o.checked)\n"
+-"\t\t\t\t\tcdsc.set.call(o, false);\n"
+-"\t\t\t});\n"
+-"\t\t} }, 'checked').set;\n"
++"\t\tvar rset = GOPD({ set checked(v) { setOn(this, !!v); } }, 'checked').set;\n"
+ "\t\tPRIV.radioSet = rset;\n"
+ "\t\tD(IP, 'checked', { configurable: true, enumerable: true, get: cdsc.get, set: rset });\n"
+ "\t}\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4946,7 +4946,8 @@
+ 		case 'read-only': return !((textInput(n) && !n.hasAttribute('readonly') && !disabled(n)) || n.isContentEditable === true);
+ 		case 'placeholder-shown': return textInput(n) && n.hasAttribute('placeholder') && String(n.value || '') === '';
+ 		case 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.hasAttribute('href');
+-		case 'focus': case 'focus-visible': return d.activeElement === n && n !== d.body;
++		case 'focus-visible': if (!PRIV.focusVisible) return false;	/* unit 703; and: */ // falls through
++		case 'focus': return d.activeElement === n && n !== d.body;
+ 		case 'focus-within': {
+ 			var ae = d.activeElement;
+ 			if (!ae || ae === d.body) return false;
+@@ -5510,8 +5511,6 @@
+ 	var I = Object.getPrototypeOf(d.createElement('input'));
+ 	var TA = Object.getPrototypeOf(d.createElement('textarea'));
+ 	[I, TA].forEach(function (P) {
+-		acc(P, 'defaultValue', function () { return this.getAttribute('value') || ''; },
+-			function (v) { this.setAttribute('value', String(v)); });
+ 		acc(P, 'form', function () {
+ 			var f = this.getAttribute('form');
+ 			if (f) return d.getElementById(f);
+@@ -5621,8 +5620,18 @@
+ 			var ev, f;
+ 			try { ev = new g.MouseEvent('click', { bubbles: true, cancelable: true, view: g }); }
+ 			catch (e) { ev = new Event('click', { bubbles: true, cancelable: true }); }
++			/* unit 703: a checkbox or radio changes before the event,
++			 * and input and change follow it; a reset button resets
++			 * its form. A disabled control does nothing. */
++			var act = PRIV.activation && PRIV.activation(this);
++			if (act && act.disabled) return;
+ 			var go = this.dispatchEvent ? this.dispatchEvent(ev) : true;
+-			if (go === false || ev.defaultPrevented) return;
++			go = !(go === false || ev.defaultPrevented);
++			if (act && act.end(!go)) {
++				this.dispatchEvent(new Event('input', { bubbles: true }));
++				this.dispatchEvent(new Event('change', { bubbles: true }));
++			}
++			if (!go) return;
+ 			if (isSubmitter(this)) {
+ 				f = formOf(this);
+ 				if (f && isFn(f.requestSubmit)) f.requestSubmit(this);
+@@ -5658,35 +5667,23 @@
+ 	acc(F, 'encoding', function () { return this.enctype; },
+ 		function (v) { this.enctype = v; });
+ 	/* form.reset(): fire the cancelable reset event; unless it is
+-	 * cancelled, restore every listed control from its default --
+-	 * value from defaultValue, checkedness from the checked
+-	 * attribute (the bridge has no defaultChecked; the attribute
+-	 * is the established test, as in :default), and each option's
+-	 * selectedness from defaultSelected. In this engine's model
+-	 * (patch 287, Doc 10) an input's value, a box's checkedness
+-	 * and an option's selectedness ARE their attributes, so those
+-	 * restores write back the model's own defaults; a textarea is
+-	 * where default and current genuinely diverge (patch 286),
+-	 * and there the restore is the real thing. */
++	 * cancelled, every listed control goes back to its default, with
++	 * no input or change event. In this engine's model (patch 287,
++	 * Doc 10) an input's value, a box's checkedness and an option's
++	 * selectedness ARE their attributes, so this wrote back what a
++	 * script or the user had just set. Unit 703: libdom keeps the
++	 * markup's own (default_value ...), PRIV.resetControl restores
++	 * them. A reset inside the reset event does nothing. */
+ 	fn(F, 'reset', function () {
+-		var ev = new Event('reset', { bubbles: true, cancelable: true });
+-		if (this.dispatchEvent(ev) === false || ev.defaultPrevented) return;
+-		var els = this.elements;
+-		for (var i = 0; i < els.length; i++) {
+-			var el = els[i], tag = String(el.tagName || '').toUpperCase();
+-			if (tag === 'INPUT' || tag === 'TEXTAREA') {
+-				el.value = el.defaultValue;
+-				if (tag === 'INPUT') {
+-					var t = String(el.type || '').toLowerCase();
+-					if (t === 'checkbox' || t === 'radio')
+-						el.checked = el.hasAttribute('checked');
+-				}
+-			} else if (tag === 'SELECT') {
+-				var opts = el.querySelectorAll('option');
+-				for (var j = 0; j < opts.length; j++)
+-					opts[j].selected = opts[j].defaultSelected;
+-			}
+-		}
++		var pv = PV(this);
++		if (pv.resetting) return;
++		pv.resetting = true;
++		try {
++			var ev = new Event('reset', { bubbles: true, cancelable: true });
++			if (this.dispatchEvent(ev) === false || ev.defaultPrevented) return;
++			var els = PRIV.controls ? PRIV.controls(this) : this.querySelectorAll('input,select,textarea');
++			for (var i = 0; i < els.length; i++) PRIV.resetControl(els[i]);
++		} finally { pv.resetting = false; }
+ 	});
+ 	/* text nodes */
+ 	acc(T, 'length', function () { return String(this.data || this.nodeValue || '').length; });
+@@ -9005,23 +9002,45 @@
+ 	function fireSimple(el, type) {
+ 		try { el.dispatchEvent(new g.Event(type, { bubbles: true })); } catch (x) { /* */ }
+ 	}
+-	var cur = null, depth = 0;
+-	function setFocus(el) {
++	var cur = null, depth = 0, seq = 0, pointer = false;
++	/* unit 703: is el, taking focus now, :focus-visible? A field for text
++	 * or a choice always is; any other element when a script focuses it
++	 * and the user's last act was not a tap (Chromium's rule) */
++	function visibleFor(el, tap) {
++		var t = tagOf(el);
++		if (t === 'SELECT' || (isTextField(el) && !/^(range|color)$/.test(inputType(el)))) return true;
++		if (el.hasAttribute('contenteditable') && el.getAttribute('contenteditable').toLowerCase() !== 'false') return true;
++		return !tap && !pointer;
++	}
++	/* the engine's half: the :focus rules */
++	function tell(el, vis) {
++		PRIV.focusVisible = !!(el && vis);
++		if (typeof g.__vbFocusNode === 'function') g.__vbFocusNode(el, !!vis);
++	}
++	function setFocus(el, tap) {
+ 		if (el === cur || depth > 4) return;
+ 		depth++;
+-		var prev = cur;
+-		cur = el;
+-		d.__vitaFocus = el;
+-		if (prev && connected(prev)) {
++		var prev = cur, my = ++seq;
++		if (prev && !connected(prev)) prev = null;	/* removed: it lost focus then */
++		/* while the old element's events run, nothing has focus:
++		 * activeElement is <body>, :focus matches nothing */
++		cur = null;
++		d.__vitaFocus = null;
++		if (prev) {
++			tell(null, false);
+ 			if (isTextField(prev) && PV(prev).__vbFocusValue !== undefined &&
+ 					String(prev.value == null ? '' : prev.value) !== PV(prev).__vbFocusValue)
+ 				fireSimple(prev, 'change');
+ 			PV(prev).__vbFocusValue = undefined;
++			PV(prev).__vbEdited = false;
+ 			fire(prev, 'blur', false, el);
+ 			fire(prev, 'focusout', true, el);
+ 		}
+ 		/* a blur handler may have moved focus elsewhere already */
+-		if (el && cur === el) {
++		if (el && my === seq && connected(el)) {
++			cur = el;
++			d.__vitaFocus = el;
++			tell(el, visibleFor(el, tap));
+ 			PV(el).__vbFocusValue = isTextField(el) ? String(el.value == null ? '' : el.value) : undefined;
+ 			fire(el, 'focus', false, prev);
+ 			if (cur === el) fire(el, 'focusin', true, prev);
+@@ -9030,6 +9049,7 @@
+ 	}
+ 	function focusFn() { if (focusable(this) && connected(this)) setFocus(this); }
+ 	function blurFn() { if (cur === this) setFocus(null); }
++	if (!cur) tell(null, false);
+ 	var seen = [], hit = false;
+ 	['section', 'div', 'span', 'input', 'textarea', 'select', 'button', 'a', 'iframe'].forEach(function (t) {
+ 		var o;
+@@ -9059,22 +9079,22 @@
+ 	 * else clears focus. */
+ 	define(g, '__vbTapFocus', function (n) {
+ 		var el, label = null;
++		pointer = true;	/* unit 703 */
+ 		for (el = n; el && el.nodeType === 1; el = el.parentNode) {
+-			if (focusable(el)) { setFocus(el); return; }
++			if (focusable(el)) { setFocus(el, true); return; }
+ 			if (!label && tagOf(el) === 'LABEL') label = el;
+ 		}
+ 		var c = label && labelControl(label);
+ 		if (c && focusable(c)) {
+ 			var t = inputType(c);
+ 			if (tagOf(c) === 'INPUT' && (t === 'checkbox' || t === 'radio')) {
+-				setFocus(c);
+-				if (t === 'checkbox') c.checked = !c.checked; else c.checked = true;
+-				try { c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true })); } catch (x) { /* */ }
+-				try { c.dispatchEvent(new g.InputEvent('input', { bubbles: true })); } catch (x) { /* */ }
+-				fireSimple(c, 'change');
++				setFocus(c, true);
++				var a = PRIV.activation && PRIV.activation(c), go = true;	/* unit 703 */
++				try { go = c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true })) !== false; } catch (x) { /* */ }
++				if (a && a.end(!go)) { fireSimple(c, 'input'); fireSimple(c, 'change'); }
+ 				return;
+ 			}
+-			setFocus(c);
++			setFocus(c, true);
+ 			return;
+ 		}
+ 		setFocus(null);
+@@ -9085,6 +9105,10 @@
+ 	if (d.addEventListener) d.addEventListener('input', function (e) {
+ 		var t = e && e.target;
+ 		if (e.isTrusted && t && t !== cur && focusable(t)) setFocus(t);
++		if (e.isTrusted && t) {	/* unit 703: an edit of the user's, with keys */
++			PV(t).__vbEdited = true;
++			if (isTextField(t)) pointer = false;
++		}
+ 	}, true);
+ })();
+ 
+@@ -11326,7 +11350,7 @@
+ 	var TA = proto('HTMLTextAreaElement');
+ 	function taValue(t) { return String(CTL(t, 'get') || '').replace(/\r\n?/g, '\n'); }
+ 	acc(TA, 'value', function () { return taValue(this); },
+-		function (v) { CTL(this, 'set', str(v).replace(/\r\n?/g, '\n')); });
++		function (v) { CTL(this, 'set', str(v).replace(/\r\n?/g, '\n')); PRIV.scriptValue(this); });
+ 	acc(TA, 'defaultValue', function () { return String(this.textContent || ''); },
+ 		function (v) { this.textContent = str(v); });
+ 	acc(TA, 'textLength', function () { return taValue(this).length; });
+@@ -11352,7 +11376,7 @@
+ 		function (v) { this.setAttribute('value', str(v)); });
+ 	acc(OP, 'label', function () { return this.hasAttribute('label') ? this.getAttribute('label') : text(this); },
+ 		function (v) { this.setAttribute('label', str(v)); });
+-	acc(OP, 'defaultSelected', function () { return this.hasAttribute('selected'); },
++	acc(OP, 'defaultSelected', function () { return !!CTL(this, 'defstate'); },	/* unit 703 */
+ 		function (v) { if (v) this.setAttribute('selected', ''); else this.removeAttribute('selected'); });
+ 	acc(OP, 'disabled', function () { return this.hasAttribute('disabled'); },
+ 		function (v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); });
+@@ -11364,7 +11388,7 @@
+ 		return !!sel(s)[opts(s).indexOf(this)];
+ 	}, function (v) {
+ 		var s = owner(this), i;
+-		if (!s) { if (v) this.setAttribute('selected', ''); else this.removeAttribute('selected'); return; }
++		if (!s) { CTL(this, 'state', !!v); return; }	/* unit 703: not its default */
+ 		i = opts(s).indexOf(this);
+ 		pick(s, i, v ? (multiple(s) ? 1 : 0) : 2);
+ 	});
+@@ -11492,9 +11516,52 @@
+ 			return dsc.get.call(this);
+ 		} }, 'value').get;
+ 		PRIV.valueOnGet = vget;
++		/* unit 703: a text field's value is written as a property: its
++		 * default (the value attribute) stays for form.reset(), null is
++		 * the empty string, and no input event follows (box_textarea.c).
++		 * The other types' value is the attribute itself. */
+ 		D(IP, 'value', { configurable: true, enumerable: true, get: vget,
+-			set: dsc.set ? GOPD({ set value(v) { dsc.set.call(this, v); } }, 'value').set : undefined });
+-	}
++			set: GOPD({ set value(v) {
++				v = str(v);
++				if (ATTRVAL.test(typeOf(this))) this.setAttribute('value', v);
++				else { CTL(this, 'value', v); PRIV.scriptValue(this); }
++			} }, 'value').set });
++	}
++	/* unit 703: the defaults, which form.reset() goes back to. A field
++	 * still at its default shows a new one at once; one the user or a
++	 * script filled keeps its value. */
++	function typeOf(el) { return String(el.getAttribute('type') || '').toLowerCase(); }
++	var ATTRVAL = /^(hidden|submit|button|reset|image|checkbox|radio)$/;
++	/* a script's value is no edit: the change event a field owes on blur
++	 * is for what the user typed since (the focus model below) */
++	PRIV.scriptValue = function (el) {
++		var pv = PV(el);
++		if (pv.__vbFocusValue !== undefined && !pv.__vbEdited) pv.__vbFocusValue = String(el.value);
++	};
++	acc(IP, 'defaultValue', function () { var v = CTL(this, 'default'); return v === undefined ? '' : v; },
++		function (v) {
++			var has = this.hasAttribute('value'), cur = has ? this.getAttribute('value') : undefined;
++			var dirty = !ATTRVAL.test(typeOf(this)) && cur !== CTL(this, 'default');
++			this.setAttribute('value', str(v));
++			if (dirty) CTL(this, 'value', cur);
++		});
++	acc(IP, 'defaultChecked', function () { return !!CTL(this, 'defstate'); },
++		function (v) {
++			var cur = this.hasAttribute('checked'), dirty = cur !== !!CTL(this, 'defstate');
++			if (v) this.setAttribute('checked', ''); else this.removeAttribute('checked');
++			if (dirty) CTL(this, 'state', cur);
++		});
++	/* form.reset() of one control: its default back, no event */
++	PRIV.resetControl = function (el) {
++		var n = el.nodeName, t;
++		if (n === 'INPUT') {
++			t = typeOf(el);
++			if (t === 'checkbox' || t === 'radio') CTL(el, 'state', CTL(el, 'defstate'));
++			else if (!ATTRVAL.test(t)) { CTL(el, 'value', CTL(el, 'default')); PRIV.scriptValue(el); }
++		} else if (n === 'TEXTAREA') {
++			CTL(el, 'set', String(el.textContent || '').replace(/\r\n?/g, '\n')); PRIV.scriptValue(el);
++		} else if (n === 'SELECT') CTL(el, 'reset');
++	};
+ 
+ 	/* the other elements with a value */
+ 	function reflect(n, num) {
+@@ -11708,19 +11775,62 @@
+ 	 * could hold two (RadioNodeList.value= below relies on it) */
+ 	var IP = proto('HTMLInputElement'), cdsc = null, cp = IP;
+ 	while (cp && !(cdsc = GOPD(cp, 'checked'))) cp = Object.getPrototypeOf(cp);
++	function typeOf(el) { return el.nodeName === 'INPUT' ? String(el.getAttribute('type') || '').toLowerCase() : ''; }
++	function isOn(el) { return el.hasAttribute('checked'); }
++	/* the checked radio buttons of el's group, el not among them */
++	function groupOn(el) {
++		var n = el.getAttribute('name'), f = owner(el);
++		if (!n) return [];
++		var scope = f ? controls(f) : Array.prototype.slice.call((el.getRootNode ? el.getRootNode() : el.ownerDocument).querySelectorAll('input'));
++		return scope.filter(function (o) {
++			return o !== el && typeOf(o) === 'radio' && o.getAttribute('name') === n && isOn(o) && owner(o) === f;
++		});
++	}
++	/* unit 703: written as the property (CTL "state"): the checked
++	 * attribute the markup had stays the default form.reset() restores */
++	var CTL = g.__vitaFormCtl;
++	function setOn(el, v) {
++		if (typeof CTL === 'function') CTL(el, 'state', !!v); else cdsc.set.call(el, v);
++		if (v && typeOf(el) === 'radio') groupOn(el).forEach(function (o) { setOn(o, false); });
++	}
++	PRIV.controls = controls;
++	/* unit 703: what a click does to a checkbox, a radio or a reset button
++	 * -- one of these before its click event, end() after it (cancelled:
++	 * put back). end() answers whether input and change are due. The state
++	 * is written past an own "checked" accessor on the element: React's
++	 * value tracker is one, and took the tap for its own render. */
++	PRIV.activation = function (el) {
++		var t = typeOf(el), was, others;
++		if (el.nodeName === 'BUTTON') t = String(el.getAttribute('type') || '').toLowerCase() === 'reset' ? 'reset' : '';
++		if ((el.nodeName === 'INPUT' || el.nodeName === 'BUTTON') &&
++		    (el.hasAttribute('disabled') || (el.closest && el.closest('fieldset[disabled]'))))
++			return { disabled: true, end: function () { return false; } };
++		if (t === 'reset') return { end: function (cancelled) {
++			var f = cancelled ? null : owner(el);
++			if (f) g.HTMLFormElement.prototype.reset.call(f);
++			return false;
++		} };
++		if (t !== 'checkbox' && t !== 'radio') return null;
++		was = isOn(el);
++		others = t === 'radio' ? groupOn(el) : [];
++		if (t === 'checkbox' || !was) setOn(el, !was);
++		return { end: function (cancelled) {
++			if (t === 'radio' && was) return false;
++			if (cancelled) { setOn(el, was); others.forEach(function (o) { setOn(o, true); }); return false; }
++			return el.isConnected !== false;
++		} };
++	};
++	/* the same for a tap (macsurf_qjs_tap_activate, around the click event
++	 * the engine dispatches; it sends input and change itself) */
++	var tapped = null;
++	D(g, '__vbTapActivate', { configurable: true, writable: true, value: function (el, phase, cancelled) {
++		if (phase === 0) { tapped = PRIV.activation(el); return false; }
++		var a = tapped;
++		tapped = null;
++		return !!a && a.end(cancelled);
++	} });
+ 	if (IP && cdsc && cdsc.set && cdsc.set !== PRIV.radioSet) {
+-		var rset = GOPD({ set checked(v) {
+-			cdsc.set.call(this, v);
+-			if (!v || String(this.getAttribute('type') || '').toLowerCase() !== 'radio') return;
+-			var n = this.getAttribute('name'), f = owner(this), self = this;
+-			if (!n) return;
+-			var scope = f ? controls(f) : Array.prototype.slice.call((this.getRootNode ? this.getRootNode() : this.ownerDocument).querySelectorAll('input'));
+-			scope.forEach(function (o) {
+-				if (o !== self && o.nodeName === 'INPUT' && o.getAttribute('name') === n &&
+-				    String(o.getAttribute('type') || '').toLowerCase() === 'radio' && owner(o) === f && o.checked)
+-					cdsc.set.call(o, false);
+-			});
+-		} }, 'checked').set;
++		var rset = GOPD({ set checked(v) { setOn(this, !!v); } }, 'checked').set;
+ 		PRIV.radioSet = rset;
+ 		D(IP, 'checked', { configurable: true, enumerable: true, get: cdsc.get, set: rset });
+ 	}
+Binary files /home/seleron/vitabrowser-work/restage-full/upstream/netsurf/frontends/vita/res/de/Messages and /home/seleron/vitabrowser-work/applytest/upstream/netsurf/frontends/vita/res/de/Messages differ
+Binary files /home/seleron/vitabrowser-work/restage-full/upstream/netsurf/frontends/vita/res/en/Messages and /home/seleron/vitabrowser-work/applytest/upstream/netsurf/frontends/vita/res/en/Messages differ
+Binary files /home/seleron/vitabrowser-work/restage-full/upstream/netsurf/frontends/vita/res/fr/Messages and /home/seleron/vitabrowser-work/applytest/upstream/netsurf/frontends/vita/res/fr/Messages differ
+Binary files /home/seleron/vitabrowser-work/restage-full/upstream/netsurf/frontends/vita/res/it/Messages and /home/seleron/vitabrowser-work/applytest/upstream/netsurf/frontends/vita/res/it/Messages differ
+Binary files /home/seleron/vitabrowser-work/restage-full/upstream/netsurf/frontends/vita/res/nl/Messages and /home/seleron/vitabrowser-work/applytest/upstream/netsurf/frontends/vita/res/nl/Messages differ
+Binary files /home/seleron/vitabrowser-work/restage-full/upstream/netsurf/frontends/vita/res/zh_CN/Messages and /home/seleron/vitabrowser-work/applytest/upstream/netsurf/frontends/vita/res/zh_CN/Messages differ

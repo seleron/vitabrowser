@@ -35182,3 +35182,69 @@ literals, which gained three zeros.
 patches alone, gate707-patched.log exit 0. Restage before landing:
 applied: 779 failed: 2; after landing: applied: 781 failed: 2 (the
 known libhubbub/04 and libcss/08 warts).
+
+## 2026-12-22 -- unit 703: :focus rules apply, form.reset() restores the markup, scripted values fire no input
+
+**Problem.** Three form bugs left open by unit 700. A tapped field never got
+its `:focus` style. `form.reset()` kept a value set by script or typed by the
+user, and a tapped reset button did nothing. Setting `.value` from script
+fired `input`, so a page heard of edits nobody made.
+
+**Cause.** `dyn_focus_node`, which selection reads for `:focus`, was never
+set; `:focus-visible` and `:focus-within` were rewritten to `:focus`. An
+input's value and checkedness are its attributes in this engine, so reset
+wrote the current state back. `box_textarea.c` fired `input` for every text
+change, not only for a key press.
+
+**Fix (patch 703).** The polyfill's focus model calls `__vbFocusNode`;
+`html_set_focus_node()` keeps the element and its ancestors, and marks those
+a used sheet's `:focus` compound can match. `html_reconvert_local_focus()`
+answers a mark by restyling the box in place, or by the local rebuilds of a
+class change. `:focus-visible` and `:focus-within` are rewritten to classes
+of the same length, which `select.c` gives to the elements in that state.
+`form_input_pin_defaults()` and `form_option_pin_default()` fix libdom's
+defaults before the first write; property writes leave them alone and report
+no attribute mutation. `macsurf_qjs_tap_activate()` changes a checkbox or
+radio before its click event, sends `input` and `change` after it, and puts
+the state back if the click was cancelled.
+
+**Tests.** Chromium passes every row of all six pages. Before and after, on
+the tree with patches 698-702, 705 and 707: `FORM-703-focus` 8 and 26 of 26,
+`-focus-tap` 1 and 9 of 9, `-value` 7 and 14 of 14, `-type` 3 and 6 of 6,
+`-reset` 4 and 20 of 20, `-more` 3 and 15 of 15. `-more` was written after
+the gate run and is not in it.
+
+**Sanitizers.** ASan and UBSan builds with and without 703, with libcss,
+libdom and libwapcaplet instrumented. No ASan report in either on the six
+pages, the gate's form taps (without its load-budget, hash, media and font
+steps) and the first 168 of 361 pages that use forms, focus or class and
+attribute changes; the rest were still running when this was written. UBSan
+reports the same five places in both, none of them in this patch: shifts in
+`main.c:1746`, `bitmap.h:58`, `hints.c:485` and libcss
+`p_background_size.c:207`, and a negation in `layout.c:7376`. Verdicts of the
+168 pages are the same with and without 703. Leak checking was off.
+
+**Disarms.** 25 of 35 planned were done when this was written. 21 turned a
+row red, among them: engine not told of the focus 10/26, no classes 20/26,
+removed element not noticed 25/26, reset restoring nothing 7/20, input
+defaults not pinned 13/20, `input` for scripted values 9/14. Four did not:
+- D6, no local answer to a focus mark: all rows pass, but the tap page then
+  takes 5 full rebuilds instead of 0. Only that count shows it.
+- D19 (sibling reach), D20 (descendant reach) and D21 (nested rules) in
+  `html_rl_focus_reach()`: all rows pass. No test shows these are needed.
+D14 (a property write changes the default) turned rows red, but its edit left
+a counter unbalanced; it has to be repeated.
+
+**Numbers.** Full rebuilds on the tap page: 0 before, 0 after; local ones 18
+before, 41 after. On the host, moving focus on a page with 24 sheets and 40
+ancestors takes under 1 ms of script time (2.9 ms the first time). Not
+measured on a Vita.
+
+**Still open.** The in-place restyle lays the page out even when only colours
+change, unless `outline-color` is set: `css_computed_style_is_paint_only_diff()`
+in libcss compares an uninitialised colour (proposal in the unit's notes).
+`outline` is not painted. `getComputedStyle(el, '::after')` does not answer
+for the pseudo-element. Enter in a text field fires no `change`.
+`getAttribute('value')` gives the current value, not the markup's.
+
+**Gate.** gate703.log exit 0: FO703 26/26, FT703 9/9, VA703 14/14, TY703 6/6, RE703 20/20.
