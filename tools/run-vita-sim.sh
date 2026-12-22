@@ -1275,14 +1275,17 @@ case "$wkstats" in *live=0) ;; *) fail "worker leak probe: engine WORKER stats d
 # (closure-capturing handlers, a running setInterval, a pending http
 # postMessage) and the next navigation must drop them all, freeing the
 # dup'd main-side Worker objects. drop_owner runs in js_newthread, so
-# its stats lines may land in this page's segment or the next page's:
-# scan both. A disarmed drop_owner reports leaked_main_obj>0 (and
+# the page navigates itself to JS-worker-teardown-after.html (gate685),
+# so the stats lines land in this page's own segment in any shard. A disarmed drop_owner reports leaked_main_obj>0 (and
 # aborts at JS_FreeRuntime), even when live=0.
 tseg=$(pgseg NET-js-worker-teardown)
 tdarm=$(printf '%s\n' "$tseg" | sed -n 's/.*\[js\] \(WORKERTEARDOWN: armed.*\)/\1/p' | head -1)
 echo "  JS-worker-teardown: ${tdarm:-no result} (WORKERTEARDOWN: armed)"
 [ -n "${tdarm}" ] || fail "worker teardown probe: page did not arm its workers"
-tdstats=$(printf '%s\n%s\n' "$tseg" "$(pgseg NET-js-module-tls)" | grep -o 'WORKER stats: created=[0-9]* terminated=[0-9]* leaked_main_obj=[0-9]* live=[0-9]*' | tail -1)
+tdafter=$(printf '%s\n' "$tseg" | grep -c 'WORKERTEARDOWN: after page loaded' || true)
+echo "  JS-worker-teardown: navigated away itself ${tdafter} (1 or more)"
+[ "${tdafter:-0}" -ge 1 ] || fail "worker teardown probe: page did not navigate away (stats would not be in its segment)"
+tdstats=$(printf '%s\n' "$tseg" | grep -o 'WORKER stats: created=[0-9]* terminated=[0-9]* leaked_main_obj=[0-9]* live=[0-9]*' | tail -1)
 echo "  JS-worker-teardown engine stats: ${tdstats:-no stats line}"
 case "$tdstats" in *leaked_main_obj=0*live=0) ;; *) fail "worker teardown: drop_owner did not free all main-side Worker objects (live=0, leaked_main_obj=0 required)";; esac
 # Unit 682 Review 1: a worker allocating until the 16 MiB cap throws
