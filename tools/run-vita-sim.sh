@@ -375,6 +375,11 @@ NET-dns-hang http://dead.sim-hang:$HP/L1-layout-basics.html
 # so the URL format check sees a real http origin. After the dns pages:
 # their gate check hardcodes the plot file's page number (24).
 NET-js-blob-url http://127.0.0.1:$HP/JS-blob-url.html
+# Unit 682: dedicated Workers (blob:/http: scripts, postMessage both
+# ways, importScripts, timers, onerror, terminate/close, cap) and the
+# 50-cycle create/terminate leak probe, over http.
+NET-js-worker http://127.0.0.1:$HP/JS-worker.html
+NET-js-worker-leak http://127.0.0.1:$HP/JS-worker-leak.html
 NET-js-module-tls https://127.0.0.1:$((HP + 1))/JS-module-tls.html
 CSS-ovf file:///app0:/testpages/CSS-overflow-viewport.html
 CSS-space file:///app0:/testpages/CSS-inline-space.html
@@ -1245,6 +1250,20 @@ blobseg=$(pgseg NET-js-blob-url)
 blobr=$(printf '%s\n' "$blobseg" | sed -n 's/.*\[js\] \(BLOBURL: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-blob-url: ${blobr:-no result} (BLOBURL: 10/10 passed)"
 [ "$blobr" = "BLOBURL: 10/10 passed" ] || fail "blob: URLs (createObjectURL / blob fetcher / revokeObjectURL)"
+
+# dedicated Workers (unit 682): JS-worker.html (14 checks) and the
+# 50-cycle leak probe; the engine WORKER stats must end live=0.
+workerseg=$(pgseg NET-js-worker)
+workerr=$(printf '%s\n' "$workerseg" | sed -n 's/.*\[js\] \(WORKER: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-worker: ${workerr:-no result} (WORKER: 14/14 passed)"
+[ "$workerr" = "WORKER: 14/14 passed" ] || fail "dedicated Workers (new Worker(url) / postMessage / importScripts / timers / onerror / terminate / close)"
+leakseg=$(pgseg NET-js-worker-leak)
+leakr=$(printf '%s\n' "$leakseg" | sed -n 's/.*\[js\] \(WORKERLEAK: [0-9]*\/[0-9]* cycles passed.*\)/\1/p' | head -1)
+echo "  JS-worker-leak: ${leakr:-no result} (WORKERLEAK: 50/50 cycles passed)"
+[ "$leakr" = "WORKERLEAK: 50/50 cycles passed" ] || fail "worker create/terminate leak probe (50 cycles)"
+wkstats=$(printf '%s\n' "$leakseg" | grep -o 'WORKER stats: created=[0-9]* terminated=[0-9]* live=[0-9]*' | tail -1)
+echo "  JS-worker-leak engine stats: ${wkstats:-no stats line}"
+case "$wkstats" in *live=0) ;; *) fail "worker leak probe: engine WORKER stats do not end at live=0";; esac
 
 # Streaming transport (Patch 131, S5/B1): XHR progress (readyState 2/3,
 # onprogress) and a real EventSource over the local server's /sse and
