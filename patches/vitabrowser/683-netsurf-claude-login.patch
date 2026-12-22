@@ -23,9 +23,16 @@
 #   child-combinator scoped; every drop is logged as
 #   "CSS683 not-has dropped <selector>".
 # - content/handlers/html/vb_inline_svg.c: fill="url(...)" is kept
-#   verbatim; fill="var(...)" resolves --name from the element's
-#   css_custom_env first (threaded through ser_node via
-#   html_svg_get_style), literal fallback only if undefined.
+#   verbatim; fill="var(...)" paints the literal fallback (libcss
+#   ignores var() in presentation attributes), logged once per name
+#   as "SVG683 var fill fallback --name". Review 2: the Review 1
+#   css_custom_env lookup mirrored libcss internal structs with
+#   64-bit _Static_assert sizes and called css__cp_env_find --
+#   unbuildable on the 32-bit Vita and not acceptable in this tree;
+#   removed with the env threading. A DEFINED --name is therefore
+#   not honoured yet (no public libcss accessor); the proper fix
+#   is proposed in notes/libcss-accessor.md and the SVG-683 gate
+#   pixel check asserts the current fallback behaviour.
 #
 # Test pages (all Chromium-verified, registered in
 # tools/run-vita-sim.sh): CSS-683-varcalc (DV683 5/5),
@@ -1026,177 +1033,42 @@ diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewri
 diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_inline_svg.c
 --- a/content/handlers/html/vb_inline_svg.c
 +++ b/content/handlers/html/vb_inline_svg.c
-@@ -127,6 +127,7 @@
- 	/* patch 357: the page cascade for the children */
- 	const html_content *html;
- 	const css_computed_style *style;	/* the current parent's */
-+	css_custom_env *env;		/* unit 683: custom-property env in force for the current node (owned ref) */
- 	char *refs[16];		/* ids that <use> elements point at */
- 	float vb_w, vb_h;	/* the root's viewBox size, 0 if none */
- 	int nrefs;
-@@ -446,6 +447,276 @@
+@@ -59,6 +59,7 @@
+ #include "html/box_construct.h"	/* patch 357: html_svg_get_style */
+ 
+ extern unsigned long macsurf_reconvert_seq;
++extern void macsurf_debug_log_writef(const char *fmt, ...);
+ 
+ /* ---- a growable string ------------------------------------------------ */
+ 
+@@ -446,6 +447,145 @@
  	}
  }
  
-+/* unit 683 (claude.ai/login): resolve a `var(--name, ...)` paint
-+ * attribute from the element's custom-property environment first,
-+ * literal fallback only when the property is undefined (or its
-+ * computed value is not a hex / rgb() / named colour we can
-+ * parse). The public headers leave css_custom_env opaque, but
-+ * css__cp_env_find -- the lookup the cascade itself uses -- is
-+ * exported from libcss.a; mirror the internal entry/token layouts
-+ * (libcss src/parse/custom_properties.h) with static asserts so a
-+ * layout change breaks the build instead of misreading memory. */
-+struct vb683_cp_token {
-+	uint16_t type;
-+	uint16_t pad;
-+	lwc_string *idata;
-+	uint32_t col;
-+	uint32_t line;
-+};
-+struct vb683_cp_entry {
-+	lwc_string *name;
-+	struct vb683_cp_token *tokens;
-+	uint32_t n_tokens;
-+	struct vb683_cp_entry *next;
-+};
-+struct vb683_cp_binding {
-+	struct vb683_cp_entry entry;
-+	uint32_t specificity;
-+	uint8_t origin, important, owns_tokens, invalid;
-+};
-+struct vb683_cp_env {
-+	struct vb683_cp_binding *items;
-+	uint32_t used, allocated;
-+	uint32_t *hidx;
-+	uint32_t hcap;
-+	struct vb683_cp_env *inherited;
-+	uint32_t refcount;
-+	uint8_t finalised, pad2[3];
-+};
-+_Static_assert(sizeof(struct vb683_cp_token) == 24,
-+		"vb683_cp_token layout drifted from libcss");
-+_Static_assert(sizeof(struct vb683_cp_entry) == 32,
-+		"vb683_cp_entry layout drifted from libcss");
-+_Static_assert(sizeof(struct vb683_cp_binding) == 40,
-+		"vb683_cp_binding layout drifted from libcss");
-+_Static_assert(sizeof(struct vb683_cp_env) == 48,
-+		"vb683_cp_env layout drifted from libcss");
-+/* libcss src/parse/custom_properties.h (internal, exported symbol) */
-+extern const struct vb683_cp_entry *css__cp_env_find(
-+		const struct vb683_cp_env *env, lwc_string *name);
-+/* css_token_type values (libcss src/lex/lex.h) */
-+#define VB683_TOK_IDENT 0
-+#define VB683_TOK_HASH 2
-+#define VB683_TOK_FUNCTION 3
-+#define VB683_TOK_NUMBER 9
++/* Unit 683 Review 2: a var() fill paints its literal fallback
++ * and nothing else. The previous delivery resolved --name from
++ * the element's css_custom_env by mirroring libcss's internal
++ * entry/token structs and calling the internal css__cp_env_find;
++ * those layouts are 64-bit host sizes (the Vita is 32-bit ARM)
++ * and mirroring a shared library's private layout is not
++ * acceptable in this tree. There is no public libcss accessor
++ * for a custom-property value, so a defined property (e.g. a
++ * dark theme setting --cds-clay) is NOT honoured here -- the
++ * fallback is painted whether or not the property is defined.
++ * Log that once per name so the gap stays visible.
++ * Proposed public accessor: notes/libcss-accessor.md. */
++static char vb683_fallback_logged[32][129];
++static int vb683_n_fallback_logged;
 +
-+static bool
-+vb683_hex_colour(const char *s, size_t n, char out[8])
++static void
++vb683_log_var_fallback(const char *v, size_t n)
 +{
-+	unsigned r, g, bl;
-+	size_t i;
-+	if (n != 3 && n != 6)
-+		return false;
-+	for (i = 0; i < n; i++)
-+		if (!isxdigit((unsigned char)s[i]))
-+			return false;
-+	if (n == 3) {
-+		static const char *hex = "0123456789abcdef";
-+		const char *p = strchr(hex, tolower((unsigned char)s[0]));
-+		const char *q = strchr(hex, tolower((unsigned char)s[1]));
-+		const char *t = strchr(hex, tolower((unsigned char)s[2]));
-+		if (p == NULL || q == NULL || t == NULL)
-+			return false;
-+		r = (unsigned int)(p - hex) * 17;
-+		g = (unsigned int)(q - hex) * 17;
-+		bl = (unsigned int)(t - hex) * 17;
-+	} else {
-+		char pair[3] = { s[0], s[1], '\0' };
-+		r = strtoul(pair, NULL, 16);
-+		pair[0] = s[2]; pair[1] = s[3];
-+		g = strtoul(pair, NULL, 16);
-+		pair[0] = s[4]; pair[1] = s[5];
-+		bl = strtoul(pair, NULL, 16);
-+	}
-+	snprintf(out, 8, "#%02x%02x%02x", r, g, bl);
-+	return true;
-+}
-+
-+/* Parse a computed custom-property value (finalised env tokens:
-+ * a single HASH, an rgb()/rgba() FUNCTION + NUMBERs, or an IDENT
-+ * named colour). False for anything else. */
-+static bool
-+vb683_colour_from_tokens(const struct vb683_cp_entry *e, char out[8])
-+{
-+	uint32_t i = 0;
-+	while (i < e->n_tokens && e->tokens[i].idata == NULL)
-+		i++;
-+	if (i >= e->n_tokens)
-+		return false;
-+	if (e->tokens[i].type == VB683_TOK_HASH &&
-+			e->tokens[i].idata != NULL)
-+		return vb683_hex_colour(lwc_string_data(e->tokens[i].idata),
-+				lwc_string_length(e->tokens[i].idata), out);
-+	if (e->tokens[i].type == VB683_TOK_FUNCTION &&
-+			e->tokens[i].idata != NULL) {
-+		const char *fn = lwc_string_data(e->tokens[i].idata);
-+		size_t fl = lwc_string_length(e->tokens[i].idata);
-+		long vals[3];
-+		int got = 0;
-+		if (!((fl == 3 && strncasecmp(fn, "rgb", 3) == 0) ||
-+				(fl == 4 && strncasecmp(fn, "rgba", 4) == 0)))
-+			return false;
-+		for (i++; i < e->n_tokens && got < 3; i++) {
-+			if (e->tokens[i].type == VB683_TOK_NUMBER &&
-+					e->tokens[i].idata != NULL) {
-+				vals[got++] = strtol(
-+					lwc_string_data(e->tokens[i].idata), NULL, 10);
-+			}
-+		}
-+		if (got != 3 || vals[0] < 0 || vals[0] > 255 ||
-+				vals[1] < 0 || vals[1] > 255 ||
-+				vals[2] < 0 || vals[2] > 255)
-+			return false;
-+		snprintf(out, 8, "#%02lx%02lx%02lx", vals[0], vals[1], vals[2]);
-+		return true;
-+	}
-+	if (e->tokens[i].type == VB683_TOK_IDENT &&
-+			e->tokens[i].idata != NULL) {
-+		static const struct { const char *name; const char *hex; } named[] = {
-+			{ "black", "#000000" }, { "white", "#ffffff" },
-+			{ "red", "#ff0000" }, { "green", "#008000" },
-+			{ "blue", "#0000ff" }, { "yellow", "#ffff00" },
-+			{ "orange", "#ffa500" }, { "purple", "#800080" },
-+			{ "gray", "#808080" }, { "grey", "#808080" },
-+			{ "pink", "#ffc0cb" }, { "brown", "#a52a2a" },
-+			{ "cyan", "#00ffff" }, { "magenta", "#ff00ff" },
-+		};
-+		const char *nm = lwc_string_data(e->tokens[i].idata);
-+		size_t nl = lwc_string_length(e->tokens[i].idata);
-+		size_t j;
-+		for (j = 0; j < sizeof(named) / sizeof(named[0]); j++)
-+			if (strlen(named[j].name) == nl &&
-+					strncasecmp(nm, named[j].name, nl) == 0) {
-+				strcpy(out, named[j].hex);
-+				return true;
-+			}
-+	}
-+	return false;
-+}
-+
-+/* Colour of `var(--name, ...)` from `env`, if --name is defined
-+ * there (own or inherited bindings) with a parseable colour. */
-+static bool
-+vb683_var_env_colour(const char *v, size_t n, css_custom_env *env,
-+		char out[8])
-+{
++	char name[129];
 +	size_t a, b, depth = 0;
-+	lwc_string *lname = NULL;
-+	const struct vb683_cp_entry *e;
++	int i;
 +
-+	if (env == NULL || n < 5 || strncasecmp(v, "var(", 4) != 0)
-+		return false;
++	if (n < 5 || strncasecmp(v, "var(", 4) != 0)
++		return;
 +	a = 4;
 +	while (a < n && isspace((unsigned char)v[a]))
 +		a++;
@@ -1213,16 +1085,20 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
 +	}
 +	while (b > a && isspace((unsigned char)v[b - 1]))
 +		b--;
-+	if (b - a < 3 || v[a] != '-' || v[a + 1] != '-')
-+		return false;
-+	if (lwc_intern_string(v + a, b - a, &lname) != lwc_error_ok ||
-+			lname == NULL)
-+		return false;
-+	e = css__cp_env_find((const struct vb683_cp_env *)env, lname);
-+	lwc_string_unref(lname);
-+	if (e == NULL)
-+		return false;
-+	return vb683_colour_from_tokens(e, out);
++	if (b - a < 3 || b - a >= sizeof(name))
++		return;
++	for (i = 0; i < vb683_n_fallback_logged; i++)
++		if (strlen(vb683_fallback_logged[i]) == b - a &&
++				strncmp(vb683_fallback_logged[i], v + a, b - a) == 0)
++			return;
++	if (vb683_n_fallback_logged < 32) {
++		memcpy(vb683_fallback_logged[vb683_n_fallback_logged], v + a, b - a);
++		vb683_fallback_logged[vb683_n_fallback_logged][b - a] = '\0';
++		vb683_n_fallback_logged++;
++	}
++	memcpy(name, v + a, b - a);
++	name[b - a] = '\0';
++	macsurf_debug_log_writef("SVG683 var fill fallback %s", name);
 +}
 +
 +/* unit 683 (claude.ai/login): the literal fallback colour of a
@@ -1231,8 +1107,8 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
 + * rgb() / rgba()). libcss cannot resolve var() in a presentation
 + * attribute, so the computed fill stays the initial black and the
 + * logo star drew black; the fallback is what browsers paint when
-+ * the custom property is unset, and the value the site defines
-+ * when it is set. */
++ * the custom property is unset (and, until a public libcss
++ * accessor lands, what we paint even when it is defined). */
 +static bool
 +vb_var_fallback_colour(const char *v, size_t n, char out[8])
 +{
@@ -1311,7 +1187,7 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
  static void ser_node(struct ser *z, dom_node *n, int depth, bool root)
  {
  	dom_node_type type;
-@@ -457,6 +728,9 @@
+@@ -457,6 +597,9 @@
  	const css_computed_style *saved = z->style, *own = NULL;
  	char css_fill[8];
  	bool css_fill_set = false;
@@ -1321,25 +1197,7 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
  	char css_stroke[8];			/* patch 358 */
  	bool attr_fill = false, attr_stroke = false, attr_sw = false;
  	bool css_stroke_set = false, css_sw_set = false, has_stroke = false;
-@@ -491,12 +765,16 @@
- 	 * child's style against its parent's: a fill the page sets (one that
- 	 * differs from the parent's) becomes a fill attribute, unless the
- 	 * element has its own, and display: none drops the element. */
-+	css_custom_env *own_env = NULL;	/* unit 683 */
-+	css_custom_env *saved_env = z->env; /* unit 683: parent's env */
- 	if (!root && z->html != NULL && z->style != NULL) {
--		sel = html_svg_get_style(z->html, n, z->style, NULL, NULL);
-+		sel = html_svg_get_style(z->html, n, z->style, saved_env,
-+				&own_env);
- 		if (sel != NULL && sel->styles[CSS_PSEUDO_ELEMENT_NONE] != NULL) {
- 			own = sel->styles[CSS_PSEUDO_ELEMENT_NONE];
- 			if (css_computed_display(own, false) ==
- 					CSS_DISPLAY_NONE) {
-+				css_custom_env_unref(own_env);
- 				css_select_results_destroy(sel);
- 				dom_string_unref(name);
- 				return;
-@@ -547,6 +825,9 @@
+@@ -547,6 +690,9 @@
  			if (fb == CSS_FILL_CURRENT_COLOR)
  				css_computed_color(saved, &cb);
  		}
@@ -1349,7 +1207,7 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
  		css_fill_set = (attr_fill || fa != fb || a != b || ca != cb) &&
  				css_fill_str(own, css_fill);	/* 358: attr_fill */
  	}
-@@ -595,7 +876,36 @@
+@@ -595,7 +741,34 @@
  
  			if (dstr_eq(an, "fill")) {
  				has_fill = true;
@@ -1363,16 +1221,14 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
 +					/* unit 683: libcss ignores var() in a
 +					 * presentation attribute, so the computed
 +					 * fill is an inherited guess, not the
-+					 * attribute's value. Resolve --name from
-+					 * this element's custom-property
-+					 * environment first; only if it is
-+					 * undefined there paint the literal
-+					 * fallback. */
++					 * attribute's value. Paint the literal
++					 * fallback (Review 2: a defined --name
++					 * is not resolved -- no public libcss
++					 * accessor; see notes/libcss-accessor.md).
++					 * Logged once per name. */
 +					char fb[8];
-+					if (vb683_var_env_colour(vp, vn,
-+							own_env != NULL ? own_env : saved_env,
-+							fb) ||
-+							vb_var_fallback_colour(vp, vn, fb)) {
++					if (vb_var_fallback_colour(vp, vn, fb)) {
++						vb683_log_var_fallback(vp, vn);
 +						sb_str(&z->out, " fill=\"");
 +						sb_str(&z->out, fb);
 +						sb_str(&z->out, "\"");
@@ -1387,7 +1243,7 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
  					dom_string_unref(an);
  					if (av != NULL)
  						dom_string_unref(av);
-@@ -611,7 +921,8 @@
+@@ -611,7 +784,8 @@
  				else
  					has_stroke = true;
  				if ((sw && css_sw_set && own != NULL) ||
@@ -1397,7 +1253,7 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
  					dom_string_unref(an);
  					if (av != NULL)
  						dom_string_unref(av);
-@@ -660,7 +971,7 @@
+@@ -660,7 +834,7 @@
  	}
  	if (attrs != NULL)
  		dom_namednodemap_unref(attrs);
@@ -1406,34 +1262,3 @@ diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_in
  		sb_str(&z->out, " fill=\"");
  		sb_str(&z->out, css_fill);
  		sb_str(&z->out, "\"");
-@@ -693,9 +1004,14 @@
- 		}
- 	}
- 	sb_str(&z->out, ">");
--	if (own != NULL)
-+	if (own != NULL) {
- 		z->style = own;		/* patch 357 */
-+		if (own_env != NULL)
-+			z->env = own_env;	/* unit 683: children inherit it */
-+	}
- 	ser_children(z, n, depth);
-+	z->env = saved_env;		/* unit 683 */
-+	css_custom_env_unref(own_env);
- 	if (root && z->nrefs > 0) {
- 		/* the <use> targets, which may live anywhere in the page */
- 		dom_document *doc = NULL;
-@@ -802,7 +1118,14 @@
- 	}
- 	z.html = html;				/* patch 357 */
- 	z.style = box->style;
-+	/* unit 683: the root's custom-property environment (box->custom_env)
-+	 * is the parent env for the first ser_node() children; released
-+	 * below after ser_node() returns. */
-+	if (box->custom_env != NULL)
-+		z.env = css_custom_env_ref(box->custom_env);
- 	ser_node(&z, box->node, 0, true);
-+	css_custom_env_unref(z.env);
-+	z.env = NULL;
- 	for (i = 0; i < z.nrefs; i++)
- 		free(z.refs[i]);
- 

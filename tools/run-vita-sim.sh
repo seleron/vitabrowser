@@ -2915,7 +2915,9 @@ echo "  SVG-683-varfill: ${sg683r:-no result} (SG683: 4/4 passed)"
 [ "$sg683r" = "SG683: 4/4 passed" ] || fail "inline SVG var()/url() fill geometry"
 # Painted pixels: logo1 --cds-clay defined on :root (= fallback colour),
 # logo2 undefined (fallback), logo3 defined as #00ff00 in a wrapper
-# (env must win over the fallback), app icon url(#gradient) flat second
+# (GAP, unit 683 Review 2: no public libcss custom-property accessor,
+# so the literal fallback paints, not green -- see
+# notes/libcss-accessor.md), app icon url(#gradient) flat second
 # stop, centre white rect.
 sg683s=$(ls "$OUT"/snaps/N-*-SVG-683-varfill.png 2>/dev/null | head -1)
 sg683px=
@@ -2923,8 +2925,8 @@ if [ -n "$sg683s" ]; then
 	sg683px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sg683s" \
 		24,24 24,72 24,120 8,152 16,160 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 0,255,0 219,104,67 250,249,245)"
-[ "$sg683px" = "217,119,87 217,119,87 0,255,0 219,104,67 250,249,245 " ] || fail "inline SVG var() fill resolves from custom-property env, url() gradient paints"
+echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 217,119,87 219,104,67 250,249,245)"
+[ "$sg683px" = "217,119,87 217,119,87 217,119,87 219,104,67 250,249,245 " ] || fail "inline SVG var() fill paints literal fallback (defined-property gap: notes/libcss-accessor.md), url() gradient paints"
 # Unit 674 Review 2: a childless inline-block that itself sets the
 # line height (rte.ie's lead <img> in an overflow:hidden container)
 # must stay at the line top -- the unguarded 0.75*used_height
