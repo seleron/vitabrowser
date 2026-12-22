@@ -35029,3 +35029,77 @@ Range context ignored: 18. Restored source identical, both pages complete.
 `<use>` copy is missing (unit 707).
 
 **Gate.** gate702.log exit 0, DOM-702-adjacent 30/30, DOM-702-context 26/26
+
+## 2026-12-22 -- unit 698: line heights and block margins as browsers have them; timed messages leave
+
+### Problem
+
+Stack Overflow's question list drifted upwards against Chromium, a pixel or more per row, until most of it
+missed. On claude.ai/login the panel "WebAssembly took 0.6 s" stayed over the page for good.
+
+### Cause
+
+- `line_height()` in `layout.c` cut a line height to whole pixels. Stack Overflow's 13px x 1.30769 is 16.999 px,
+  drawn as 16 where Chromium has 17. A real fraction was lost on every line: three lines of 22.4 px took 66, not 67.
+- `line-height: normal` was 1.164 em, cut. Browsers round the font's ascent and its descent, then add them.
+- The user-agent sheet had older block margins (h2 to h6, p, lists, `pre`, `blockquote`, `dl`, `dd`).
+- The Vita front end removes a timed message when it next draws, and an idle page never draws.
+
+### Fix
+
+- `line_height_fixed()` returns the unrounded value. `line_height()` rounds it. The inline container carries the
+  fraction from line to line, so a paragraph's height is right to the pixel. Only lines of exactly that height carry
+  it: a line made taller by an image or larger text does not.
+- `normal` is rounded ascent (0.928 em) plus rounded descent (0.236 em), DejaVu's own.
+- `getComputedStyle().lineHeight` rounds instead of cutting.
+- `resources/default.css` has the HTML standard's margins.
+- `frontends/vita/main.c` asks for one repaint when a message's time is up.
+
+### Tests and disarms
+
+`testpages/pages/CSS-698-line-height.html`, 19 checks.
+
+| | result |
+|---|---|
+| Chromium | 19/19 |
+| base | 4/19 |
+| this unit | 19/19 |
+
+| Disarm | fails |
+|---|---|
+| rounding off | 1, 2, 4, 5, 7 |
+| carry off | 3, 4, 5, 7 |
+| `normal` back to 1.164 em | 17, 18, 19 |
+| old user-agent margins | 10 to 15 |
+| computed value cut again | 9 |
+| message repaint off | the pixel under the panel stays 32,32,32 (255,255,255 with the fix) |
+
+### Numbers
+
+Visual score, both arms at once against one Chromium reference, two runs with the same result:
+
+| site | base | fix |
+|---|---|---|
+| claude | 0.771 | 0.847 |
+| stackoverflow (saved copy) | 0.807 | 0.851 |
+| rte | 0.840 | 0.898 |
+| cnnlite | 0.898 | 0.923 |
+| example | 0.742 | 0.751 |
+| mdn | 0.864 | 0.862 |
+| python | 0.838 | 0.836 |
+| guardian | 0.863 | 0.849 |
+
+Other sites, one run: archwiki 0.849 -> 0.917, wpnews 0.892 -> 0.917, jquery 0.919 -> 0.932, wpblog 0.923 -> 0.934;
+down: wikipedia 0.922 -> 0.900, hackernews 0.859 -> 0.839, textfiles 0.860 -> 0.803.
+
+### Still open
+
+- Hacker News' rows are now 37 px a pair (36 before, 35 in Chromium): text under 11.33 px is enlarged to that
+  (`font_min_size`), and its larger line now rounds up.
+- textfiles.com's line pitch is now Chromium's 19 px, but a trailing `<br>` inside an inline element adds an empty
+  line above it, so its text misses by more.
+- Text sits 1 to 2 px too high in its line (`font_plot_style_baseline()`).
+- Web fonts use DejaVu's ascent and descent for `normal`.
+- The other levers are in the unit's `notes/698-levers.md`.
+
+**Gate.** gate698.log exit 0, XX698 19/19, timed message 32,32,32 255,255,255

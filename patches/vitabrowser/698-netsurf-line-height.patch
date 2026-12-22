@@ -1,0 +1,270 @@
+# netsurf: line heights and block margins as browsers have them; timed messages leave (patch 698)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 702)
+#
+# Stack Overflow's question list drifted upwards against Chromium, a pixel or
+# more per row, until most of it missed. On claude.ai/login the panel "WebAssembly
+# took 0.6 s" stayed over the page for good.
+#
+# - layout.c: line_height() cut a line height to whole pixels. 13px x 1.30769
+#   is 16.999 px, drawn as 16 where Chromium has 17. line_height_fixed()
+#   returns the unrounded value, line_height() rounds it, and the inline
+#   container carries the fraction from line to line. `normal` is the font's
+#   ascent (0.928 em) and descent (0.236 em), each rounded, then added.
+# - macsurf_qjs.c: getComputedStyle().lineHeight rounds instead of cutting.
+# - resources/default.css: the HTML standard's block margins (h2 to h6, p,
+#   lists, pre, blockquote, dl, dd, dir, menu).
+# - frontends/vita/main.c: ask for one repaint when a timed message's time
+#   is up, so it leaves an idle page.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -4955,9 +4955,12 @@
+ 
+ 
+ /**
+- * Calculate line height from a style.
++ * Calculate line height from a style, in device px as 22.10 fixed point.
++ *
++ * Patch 698: split out of line_height(), so layout_inline_container() can
++ * carry the fraction a whole-px line cannot hold.
+  */
+-static int line_height(
++static css_fixed line_height_fixed(
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const css_computed_style *style)
+ {
+@@ -4970,13 +4973,18 @@
+ 
+ 	lhtype = css_computed_line_height(style, &lhvalue, &lhunit);
+ 	if (lhtype == CSS_LINE_HEIGHT_NORMAL) {
+-		/* Normal => a constant times font-size. VitaBrowser patch
+-		 * 214: 1.164, DejaVu's own normal line height ((ascent +
+-		 * descent) / em, the fonts every page renders with here) and
+-		 * what a browser computes for them; NetSurf's 1.3 made every
+-		 * page ~12% taller than in browsers. */
+-		lhvalue = FLTTOFIX(1.164);
+-		lhtype = CSS_LINE_HEIGHT_NUMBER;
++		/* Normal => the font's ascent + descent. VitaBrowser patch
++		 * 214: DejaVu's own, 1.164 em (the fonts every page renders
++		 * with here); NetSurf's 1.3 made every page ~12% taller than
++		 * in browsers. Patch 698: ascent (0.928 em) and descent
++		 * (0.236 em) are rounded to whole px one by one, as browsers
++		 * do: 13.33px text is 12 + 3 = 15px a line and 20px text
++		 * 19 + 5 = 24, where 1.164 em says 15.5 and 23.3. */
++		css_fixed em = css_unit_len2device_px(style, unit_len_ctx,
++				INTTOFIX(1), CSS_UNIT_EM);
++
++		return INTTOFIX(FIXTOINT(FMUL(em, FLTTOFIX(0.928)) + F_0_5) +
++				FIXTOINT(FMUL(em, FLTTOFIX(0.236)) + F_0_5));
+ 	}
+ 
+ 	if (lhtype == CSS_LINE_HEIGHT_NUMBER ||
+@@ -5020,14 +5028,30 @@
+ 				font_px = FIXTOINT(fpx);
+ 				if (font_px < 8) font_px = 8;
+ 			}
+-			lh_px = font_px;
++			return INTTOFIX(font_px);
+ 		}
+-		return lh_px;
++		return line_height;
+ 	}
+ }
+ 
+ 
+ /**
++ * Calculate line height from a style, in whole device px.
++ *
++ * Patch 698: rounded to the nearest px, not truncated. 13px x 1.30769
++ * (Stack Overflow's --lh-md) is 16.999 in 22.10 fixed point: truncated,
++ * every 17px line was 16px, and 14px x 1.4 = 19.6 was 19. The error
++ * always pointed the same way, so it added up down the page.
++ */
++static int line_height(
++		const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style)
++{
++	return FIXTOINT(line_height_fixed(unit_len_ctx, style) + F_0_5);
++}
++
++
++/**
+  * VitaBrowser patch 479: a textarea's natural content height -- its rows
+  * (the attribute, as a browser parses it: a positive integer, else 2)
+  * times its line height. Browsers size an auto-height textarea this way,
+@@ -6578,6 +6602,9 @@
+ 	struct box *c, *next;
+ 	int y = 0;
+ 	int curwidth,maxwidth = width;
++	css_fixed lh_exact = 0;	/* patch 698: the block's line height */
++	css_fixed lh_carry = 0;	/* ...and the fraction not yet laid out */
++	int lh_px = 0;
+ 
+ 	NSLOG(layout, DEBUG,
+ 	      "inline_container %p, width %i, cont %p, cx %i, cy %i",
+@@ -6608,11 +6635,19 @@
+ 			has_text_children = true;
+ 	}
+ 
++	if (has_text_children && inline_container->parent != NULL &&
++			inline_container->parent->style != NULL) {
++		lh_exact = line_height_fixed(&content->unit_len_ctx,
++				inline_container->parent->style);
++		lh_px = FIXTOINT(lh_exact + F_0_5);
++	}
++
+ 	/** \todo fix wrapping so that a box with horizontal scrollbar will
+ 	 * shrink back to 'width' if no word is wider than 'width' (Or just set
+ 	 * curwidth = width and have the multiword lines wrap to the min width)
+ 	 */
+ 	for (c = inline_container->children; c; ) {
++		int line_y = y;
+ 
+ 		NSLOG(layout, DEBUG, "c %p", c);
+ 
+@@ -6623,6 +6658,22 @@
+ 		maxwidth = max(maxwidth,curwidth);
+ 		c = next;
+ 		first_line = false;
++
++		/* Patch 698: a plain line of text (as tall as the block's
++		 * line height) advances by that height's fraction too, as
++		 * browsers' sub-pixel lines do: three lines of 22.4px end at
++		 * 67, not 66, and ten of 19.6px at 196, not 200. Lines made
++		 * taller by their content keep their whole-px height. */
++		if (lh_px > 0 && y - line_y == lh_px) {
++			lh_carry += lh_exact - INTTOFIX(lh_px);
++			if (lh_carry >= F_0_5) {
++				lh_carry -= F_1;
++				y++;
++			} else if (lh_carry < -F_0_5) {
++				lh_carry += F_1;
++				y--;
++			}
++		}
+ 	}
+ 
+ 	inline_container->width = maxwidth;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -12191,18 +12191,21 @@
+ 			css_fixed lh = 0, fs = 0;
+ 			css_unit lhu = CSS_UNIT_PX, fsu = CSS_UNIT_PX;
+ 			uint8_t lt = css_computed_line_height(s, &lh, &lhu);
++			/* Patch 698: rounded, as layout.c's line_height() does:
++			 * 13px x 1.30769 answered 16px where lines are 17px. */
+ 			if (lt == CSS_LINE_HEIGHT_NUMBER) {
+ 				if (css_computed_font_size(s, &fs, &fsu) == CSS_FONT_SIZE_DIMENSION)
+-					qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(FMUL(lh, fs)));
++					qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(FMUL(lh, fs) + F_0_5));
+ 			} else if (lt == CSS_LINE_HEIGHT_DIMENSION && lhu == CSS_UNIT_PX) {
+-				qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(lh));
++				qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(lh + F_0_5));
+ 			} else if (lt == CSS_LINE_HEIGHT_DIMENSION) {
+ 				struct content *lc = qjs_get_content_for_ctx(ctx);
+ 				struct html_content *hc = lc != NULL ? (struct html_content *)lc : NULL;
+ 				if (hc != NULL)
+ 					qjs_cs_px(ctx, out, "lineHeight",
+ 						FIXTOINT(css_unit_len2device_px(s,
+-							&hc->unit_len_ctx, lh, lhu)));
++							&hc->unit_len_ctx, lh, lhu) +
++							F_0_5));
+ 			}
+ 			/* NORMAL (and INHERIT): leave unanswered, the polyfill's
+ 			 * initial 'normal' is the correct answer. */
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1624,6 +1624,14 @@
+ 			interact_dumped = true;
+ 		}
+ 
++		/* Patch 698: a timed message has run out: paint the frame
++		 * that takes it off. draw_overlay() drops it, but only when
++		 * something else painted, so on an idle page "WebAssembly
++		 * took 0.6 s" stayed over the text until the next scroll. */
++		if (vita_message[0] != '\0' && vita_message_until != 0 &&
++		    vita_diag_ms() > vita_message_until)
++			vita_overlay_dirty = true;
++
+ 		if (vita_window_needs_redraw(gw) || kind != FRAME_NONE ||
+ 		    vita_overlay_dirty || dump_now) {
+ 			char snap[96];
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -12,12 +12,15 @@
+ 
+ div { display: block; }
+ 
++/* Patch 698: the block margins of HTML's rendering section (what browsers
++ * use). These were CSS 2.1's sample sheet: p, ul, ol and h4 at 1.12em, h2
++ * .69em, h3 .83em, h5 1.5em, h6 1.67em; no top margin on pre; dl indented. */
+ h1 { display: block; font-size: 2em; font-weight: bold; margin: .67em 0; }
+-h2 { display: block; font-size: 1.5em; font-weight: bold; margin: .69em 0; }
+-h3 { display: block; font-size: 1.17em; font-weight: bold; margin: .83em 0; }
+-h4 { display: block; font-weight: bold; margin: 1.12em 0; }
+-h5 { display: block; font-size: .83em; font-weight: bold; margin: 1.5em 0; }
+-h6 { display: block; font-size: .75em; font-weight: bold; margin: 1.67em 0; }
++h2 { display: block; font-size: 1.5em; font-weight: bold; margin: .83em 0; }
++h3 { display: block; font-size: 1.17em; font-weight: bold; margin: 1em 0; }
++h4 { display: block; font-weight: bold; margin: 1.33em 0; }
++h5 { display: block; font-size: .83em; font-weight: bold; margin: 1.67em 0; }
++h6 { display: block; font-size: .67em; font-weight: bold; margin: 2.33em 0; }
+ 
+ address { display: block; font-style: italic; }
+ 
+@@ -32,14 +35,14 @@
+ abbr { font-variant: small-caps; }
+ acronym { font-variant: small-caps; }
+ 
+-blockquote { display: block; margin: 1.12em 40px;}
++blockquote { display: block; margin: 1em 40px;}
+ 
+ q { font-style: italic; }
+ 
+ sub { vertical-align: sub; font-size: .83em; }
+ sup { vertical-align: super; font-size: .83em; }
+ 
+-p { display: block; margin: 1.12em 0; }
++p { display: block; margin: 1em 0; }
+ 
+ br[clear=left] { clear: left; }
+ br[clear=right] { clear: right; }
+@@ -49,14 +52,14 @@
+ [dir=rtl], [dir=RTL], [dir=Rtl] { direction: rtl; }
+ [dir=ltr], [dir=LTR], [dir=Ltr] { direction: ltr; }
+ 
+-pre { display: block; font-family: monospace; white-space: pre; margin-bottom: 1em; }
++pre { display: block; font-family: monospace; white-space: pre; margin: 1em 0; }
+ 
+ ins { color: green; text-decoration: underline; }
+ del { color: red; text-decoration: line-through; }
+ 
+-ul { display: block; padding-left: 40px; margin: 1.12em 0;
++ul { display: block; padding-left: 40px; margin: 1em 0;
+ 	list-style-type: disc; }
+-ol { display: block; padding-left: 40px; margin: 1.12em 0;
++ol { display: block; padding-left: 40px; margin: 1em 0;
+ 	list-style-type: decimal; }
+ li { display: list-item; }
+ 
+@@ -65,12 +68,12 @@
+ 
+ ol ul, ul ol, ul ul, ol ol { margin-top: 0; margin-bottom: 0; }
+ 
+-dl { display: block; padding-left: 1.5em; margin: 1em; }
++dl { display: block; margin: 1em 0; }
+ dt { display: block; font-weight: bold; }
+-dd { display: block; padding-left: 1em; margin-bottom: 0.3em; }
++dd { display: block; margin-left: 40px; }
+ 
+-dir { display: block; padding-left: 1.5em; margin: 1.12em 0; }
+-menu { display: block; padding-left: 1.5em; margin: 1.12em 0; }
++dir { display: block; padding-left: 40px; margin: 1em 0; }
++menu { display: block; padding-left: 40px; margin: 1em 0; }
+ 
+ table { display: table; border-spacing: 2px; }
+ 

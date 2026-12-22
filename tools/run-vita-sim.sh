@@ -812,6 +812,7 @@ CSS-701-text-alpha file:///app0:/testpages/CSS-701-text-alpha.html
 CSS-701-shadow-corners file:///app0:/testpages/CSS-701-shadow-corners.html
 DOM-702-adjacent file:///app0:/testpages/DOM-702-adjacent.html
 DOM-702-context file:///app0:/testpages/DOM-702-context.html
+CSS-698-line-height file:///app0:/testpages/CSS-698-line-height.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3205,6 +3206,25 @@ for dp702 in "DOM-702-adjacent DA702 30" "DOM-702-context FC702 26"; do
 	[ -n "$dp702seg" ] && printf '%s\n' "$dp702seg" | grep -o "\[js\] $2 [0-9]* FAIL.*" | sed 's/^/  /'
 	[ "$dp702r" = "$2: $3/$3 passed" ] || fail "$1: nodes or markup a script inserts"
 done
+# Unit 698: fractional line heights (13px x 1.30769 is a 17px line, three
+# 22.4px lines are 67px), `normal` from rounded ascent + descent, and the
+# HTML standard's user-agent block margins. Check numbers are in the page.
+xx698seg=$(pgseg CSS-698-line-height)
+xx698r=$(printf '%s\n' "$xx698seg" | sed -n 's/.*\[js\] \(XX698: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-698-line-height: ${xx698r:-no result} (XX698: 19/19 passed)"
+[ -n "$xx698seg" ] && printf '%s\n' "$xx698seg" | grep -o '\[js\] XX698 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$xx698r" = "XX698: 19/19 passed" ] || fail "fractional line heights and user-agent block margins"
+# Unit 698: a timed message (SELECT+CROSS: 1.5 s) leaves an idle page. Its
+# panel covers 190,245 while it shows; before, it stayed until something
+# else repainted.
+TM="$OUT/toast698"; rm -rf "$TM"; mkdir -p "$TM/ux0:data/VitaBrowser"
+cp -r "$OUT/run/app0:" "$TM/"; echo off > "$TM/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 2000\npress SELECT CROSS\nwait 700\nshot during\nwait 4000\nshot after\nquit\n' > "$TM/script.txt"
+( cd "$TM" && VITA_SIM_SCRIPT="$TM/script.txt" VITA_SIM_OUT="$TM" VITA_SIM_REMOTE_PORT="${TOAST_REMOTE_PORT:-31186}" \
+	timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/CSS-698-line-height.html > "$TM/stdout.log" 2>&1 ) || true
+tm698=$(for s in during after; do python3 "$ROOT/tools/vita-sim/png-pixel.py" "$TM/$s.png" 190,245 2>/dev/null | awk '{printf "%s,%s,%s ", $2, $3, $4}'; done)
+echo "  timed message on an idle page: ${tm698:-none} (32,32,32 255,255,255 )"
+[ "$tm698" = "32,32,32 255,255,255 " ] || fail "a timed message leaves an idle page"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
