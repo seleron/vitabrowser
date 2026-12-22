@@ -516,6 +516,7 @@ JS-bg-objects file:///app0:/testpages/JS-bg-objects.html
 CSS-bg-objects-ref file:///app0:/testpages/CSS-bg-objects-ref.html
 JS-objects-relink file:///app0:/testpages/JS-objects-relink.html
 CSS-objects-relink-ref file:///app0:/testpages/CSS-objects-relink-ref.html
+JS-attr-noop file:///app0:/testpages/JS-attr-noop.html
 JS-block-subtree file:///app0:/testpages/JS-block-subtree.html
 CSS-block-subtree-ref file:///app0:/testpages/CSS-block-subtree-ref.html
 JS-mixed-siblings file:///app0:/testpages/JS-mixed-siblings.html
@@ -3557,6 +3558,20 @@ k376d=$(grep -c "LIFE rebuild local: declined (restyled block holds floats or li
 echo "  JS-block-subtree: rows differing from the parse-time build $k376r (0); ${k376l} block subtrees restyled on the page (7 or more); floats/markers declines ${k376d} (0)"
 [ "$k376r" = 0 ] && [ "${k376l:-0}" -ge 7 ] && [ "${k376d:-1}" -eq 0 ] ||
 	fail "non-plain blocks restyled alone"
+# Patch 684: an inert attribute change that no selector uses outside a
+# subject compound and that leaves the element's style as it is answers
+# as a no-op, not a sibling-risk parent rebuild (GitHub: 441-781
+# re-selections saved per change). The page's title is Chromium-verified
+# (PASS with all three computed colours); the no-op line is the counter
+# that bites: without patch 684 the value-only data-probe change still
+# renders right but takes the parent rebuild, and the count is 0.
+k684t=$(sed -n 's/.*gw title: \(684 PASS.*\)/\1/p' "$R/log.txt" | tail -1)
+k684n=$(pgseg JS-attr-noop |
+	grep -c "names no selector and leaves the style as it is" || true)
+k684r=$(pgseg JS-attr-noop | grep -c "block subtree restyled" || true)
+echo "  JS-attr-noop: title '${k684t:-MISSING}'; attr no-ops ${k684n} (1 or more); parent rebuilds for the two controls ${k684r} (2 or more)"
+[ -n "$k684t" ] && [ "${k684n:-0}" -ge 1 ] && [ "${k684r:-0}" -ge 2 ] ||
+	fail "inert attribute change not answered as a no-op"
 # Patch 377: blocks inserted into or removed from a parent that also
 # holds flex/grid/table boxes, inline content or a <script> are placed
 # locally and the page laid out whole (before: "parent holds more than

@@ -1,0 +1,192 @@
+# netsurf: no-op an inert attribute change the sibling scan cannot clear
+# (patch 684)
+# Generated 2026-12-21
+# Base: seleron/vitabrowser (patch stack through 683)
+#
+# Unit 684 attribution (notes/attribution.md): post-load css on live
+# github.com/netsurf-browser/netsurf is 92% libcss css_select_style,
+# ~100 us per element, and ~6,800 elements are re-selected for ~16
+# DOM changes. The changed element is in every case a sole element
+# child of the rebuilt parent, so the sibling-risk parent rebuild
+# (html_rl_parent_whole) re-selects the changed element's whole
+# subtree -- 441 selections for a data-catalyst change on the
+# header, 781 for <main>, 1270 for <body>.
+#
+# html_rl_sib_parent_rebuild now probes first, for inert attributes
+# (data-*, aria-*, ...): if no used sheet selects on the attribute
+# outside a selector's subject compound (310's cached scan,
+# html_rl_sheet_refs_attr_others) and a fresh selection of the
+# element -- own style, ::before / ::after, custom properties -- is
+# the style its box holds, no element's match can have moved and
+# the change restyles nothing. The attribute name of an attribute
+# change answered as a class change is carried in
+# html_rl_attr_change_name (saved/restored with the other mark
+# globals), because the class-change sibling gates see only
+# "class".
+#
+# Live, 3 runs, 30 s window, post-load css median: github 776 ms
+# (773-924) -> 550 ms (545-684); youtube and bbc css ~0-14 ms on
+# both sides, unchanged. Scorecard (reuse-ref sc-final): github
+# 87.4, youtube 97.2, bbc 78.1, identical base vs fix. Test page
+# JS-attr-noop, Chromium-verified PASS, gated on the no-op line.
+#
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10250,6 +10250,11 @@
+  * SETATTRIBUTE / REMOVEATTRIBUTE that patch 310's gate let through), else
+  * NULL */
+ static dom_node *html_rl_attr_mark_node;
++/* Patch 684: the attribute name (lowercased) of an attribute change
++ * answered as a class change, empty when the change is a class or a
++ * style change: the class-change sibling gates see only "class", and
++ * patch 684's no-op probe needs the attribute it really was. */
++static char html_rl_attr_change_name[64];
+ /* Patch 408: html_rl_block_change entered for a flex or grid box's child
+  * list: only 378's box-less no-op may answer; a boxed change declines
+  * (flex items need box_normalise_flex, which the block placement does
+@@ -10803,8 +10808,11 @@
+ 	bool s_as_class = html_rl_style_as_class;
+ 	bool s_style = html_rl_style_change;
+ 	bool s_oc = html_rl_tags_oc;
++	char s_attr_name[64];
+ 	int k, r = 0;
+ 
++	strncpy(s_attr_name, html_rl_attr_change_name, sizeof(s_attr_name));
++	s_attr_name[sizeof(s_attr_name) - 1] = '\0';
+ 	html_rl_childlist_parent = NULL;
+ 	html_rl_attr_mark_node = NULL;
+ 	html_rl_childlist_rm_next = NULL;
+@@ -10815,6 +10823,7 @@
+ 	html_rl_style_as_class = false;
+ 	html_rl_style_change = false;
+ 	html_rl_tags_oc = false;
++	html_rl_attr_change_name[0] = '\0';
+ 	for (k = 0; k < nhits; k++)
+ 		if (r == 0 && html_rl_sheet_hit_restyle(c, hits[k]) != 0)
+ 			r = -1;
+@@ -10828,6 +10837,9 @@
+ 	html_rl_style_as_class = s_as_class;
+ 	html_rl_style_change = s_style;
+ 	html_rl_tags_oc = s_oc;
++	strncpy(html_rl_attr_change_name, s_attr_name,
++		sizeof(html_rl_attr_change_name));
++	html_rl_attr_change_name[sizeof(html_rl_attr_change_name) - 1] = '\0';
+ 	return r;
+ }
+ 
+@@ -10864,8 +10876,11 @@
+ 	bool s_as_class = html_rl_style_as_class;
+ 	bool s_style = html_rl_style_change;
+ 	bool s_oc = html_rl_tags_oc;
++	char s_attr_name[64];
+ 	int r;
+ 
++	strncpy(s_attr_name, html_rl_attr_change_name, sizeof(s_attr_name));
++	s_attr_name[sizeof(s_attr_name) - 1] = '\0';
+ 	html_rl_childlist_parent = NULL;
+ 	html_rl_attr_mark_node = NULL;
+ 	html_rl_childlist_rm_next = NULL;
+@@ -10876,6 +10891,7 @@
+ 	html_rl_style_as_class = false;
+ 	html_rl_style_change = false;
+ 	html_rl_tags_oc = false;
++	html_rl_attr_change_name[0] = '\0';
+ 	r = html_reconvert_local_childlist(&c->base, parent, 0, 0, NULL, 0);
+ 	html_rl_childlist_parent = s_parent;
+ 	html_rl_attr_mark_node = s_attr;
+@@ -10887,6 +10903,9 @@
+ 	html_rl_style_as_class = s_as_class;
+ 	html_rl_style_change = s_style;
+ 	html_rl_tags_oc = s_oc;
++	strncpy(html_rl_attr_change_name, s_attr_name,
++		sizeof(html_rl_attr_change_name));
++	html_rl_attr_change_name[sizeof(html_rl_attr_change_name) - 1] = '\0';
+ 	return r;
+ }
+ 
+@@ -18475,11 +18494,71 @@
+ 	return true;
+ }
+ 
++/* Patch 684: an inert attribute (data-*, aria-*, ...) that no used
++ * sheet references in a selector at all, on an element whose fresh
++ * selection -- own style, ::before / ::after, custom properties --
++ * is the style its box holds, renders nothing. A selector sees an
++ * attribute only through a compound naming it (310's scan, cached:
++ * html_rl_sheet_refs_attr); with none naming it, no element's match
++ * can move -- not the element's, not a descendant's, not a later
++ * sibling's -- so the sibling-risk parent rebuild (441-1270
++ * re-selections on live GitHub) is wasted. The fresh selection is
++ * the belt and braces: a sheet whose source cannot be read declines
++ * in the scan, and a hinted or builder-read attribute is kept out by
++ * html_rl_attr_inert. */
++static bool html_rl_attr_change_noop(html_content *c, dom_node *el,
++		const char *name)
++{
++	struct box *b, *pb;
++	css_select_results *ns;
++	css_custom_env *env = NULL;
++	dom_node *par = NULL;
++	bool same = false;
++
++	if (name == NULL || !html_rl_attr_inert(name) ||
++	    html_rl_sheet_refs_attr_others(c, name))
++		return false;
++	b = box_for_node(el);
++	if (b == NULL || b->styles == NULL || c->select_ctx == NULL ||
++	    c->layout == NULL)
++		return false;
++	if (dom_node_get_parent_node(el, &par) != DOM_NO_ERR || par == NULL)
++		return false;
++	pb = box_for_node(par);
++	dom_node_unref(par);
++	if (pb == NULL || pb->style == NULL)
++		return false;
++	nscss_reset_node_data(el);
++	ns = box_get_style(c, pb == c->layout ? NULL : pb->style,
++			c->layout->style, el,
++			pb == c->layout ? NULL : pb->custom_env, &env);
++	if (ns != NULL && html_rl_noop_diff(b, b->styles, ns) == NULL &&
++	    css_custom_env_equal(env, b->custom_env))
++		same = true;
++	if (ns != NULL)
++		css_select_results_destroy(ns);
++	if (env != NULL)
++		css_custom_env_unref(env);
++	if (same) {
++		macsurf_debug_log_writef("LIFE rebuild local: %s attribute "
++			"change names no selector and leaves the style as "
++			"it is, nothing restyled", name);
++	}
++	return same;
++}
++
+ static int html_rl_sib_parent_rebuild(html_content *c, dom_node *el,
+ 		const char *name)
+ {
+ 	char what[160];
+ 
++	if (strcmp(name, "class") == 0 && html_rl_style_as_class &&
++	    html_rl_attr_change_name[0] != '\0' &&
++	    html_rl_attr_change_noop(c, el, html_rl_attr_change_name))
++		return 0;
++	if (html_rl_attr_change_noop(c, el, name))
++		return 0;
++
+ 	snprintf(what, sizeof what, "a sibling selector can match on the %s "
+ 		"attribute: the parent", name);
+ 	return html_rl_parent_whole(c, el, what);
+@@ -18924,8 +19003,12 @@
+ 	macsurf_debug_log_writef("LIFE rebuild local: %s attribute change, "
+ 		"as a class change", name);
+ 	html_rl_style_as_class = true;	/* not a class change (414) */
++	strncpy(html_rl_attr_change_name, name,
++		sizeof(html_rl_attr_change_name));
++	html_rl_attr_change_name[sizeof(html_rl_attr_change_name) - 1] = '\0';
+ 	r = html_reconvert_local_change(base_c, vnode, true, cs);
+ 	html_rl_style_as_class = false;
++	html_rl_attr_change_name[0] = '\0';
+ 	free(cs);
+ 	return r;
+ }
