@@ -1,0 +1,986 @@
+# netsurf: lines end without a space -- after a hyphen, between ideographs (patch 705)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 702, 698, 701)
+#
+# NetSurf found break opportunities only at spaces. A Chinese paragraph
+# was one unbreakable word: it overflowed both sides of example.com's
+# column, and a hyphenated word or a long address could not be split
+# either. The fixes993 CJK special case only knew ideographs.
+#
+# - utils/vb_linebreak.{c,h} + vb_linebreak_table.inc: a UAX #14 pair
+#   table in the manner of measured break strengths (0 never, 1 only
+#   beside an always-breakable character, 2 always), generated from
+#   Chromium by tools/gen-linebreak-table.py. vb_linebreak_before()
+#   answers for the pair at an offset, with marks and emoji kept with
+#   their base character and quotation marks holding to wide text.
+# - frontends/vita/layout.c (vita_text_split): a place where a line
+#   may end counts like a space for the last break, without a space to
+#   drop. content/handlers/html/layout.c: the shrink-to-fit minimum is
+#   the widest piece between breaks, and a break that comes too late
+#   (a space or '?' past the edge) falls back to character breaking
+#   with position() corrected to the nearest edge. desktop/textarea.c:
+#   a soft wrap at a break without a space stands.
+# - font.c / include/netsurf/plot_style.h: FONTF_KEEP_ALL carries
+#   word-break: keep-all to the splitter, where ideographs and Hangul
+#   count as letters.
+#
+# CSS-705-linebreak: 55/55 (Chromium), base 13/49 on the first version.
+# 664 pages: same verdicts, layout changes match Chromium.
+diff --git a/content/handlers/html/font.c b/content/handlers/html/font.c
+--- a/content/handlers/html/font.c
++++ b/content/handlers/html/font.c
+@@ -193,6 +193,10 @@
+ 	 * on == auto. This file, not html_font.c (not in the build),
+ 	 * is the live font_plot_style_from_css. */
+ 	fstyle->hyphens = (int)css_computed_hyphens(css);
++	/* patch 705: so are the breaks between ideographs */
++	if (css_computed_word_break(css) == CSS_WORD_BREAK_KEEP_ALL)
++		fstyle->flags = (plot_font_flags_t)(fstyle->flags |
++				FONTF_KEEP_ALL);
+ 	/* patch 311: no group opacity here -- the redraw composes it
+ 	 * into the style at paint time. 0 = opaque, never stack garbage.
+ 	 * Patch 701: the colour's own alpha travels here, as
+
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -77,6 +77,7 @@
+ #include "html/layout_safe.h"
+ #include "html/macsurf_dom_compat.h"
+ #include "html/table.h"
++#include "utils/vb_linebreak.h" /* patch 705 */
+ #include "html/hyphens.h" /* Patch 686 */
+ 
+ /* fixes161e - per-redraw call counter generation. Bumped at the top of
+@@ -720,81 +721,6 @@
+ 			vb_unit_is_calc(unit)));
+ }
+ 
+-/* fixes993 - CJK line-break opportunities.
+- *
+- * NetSurf finds break opportunities by scanning for ' '. Japanese, Chinese and
+- * Korean text has no spaces, so an entire CJK paragraph is ONE unbreakable
+- * word: the minimum width below becomes the width of the whole paragraph, the
+- * containing block cannot shrink to fit, the content overflows, and the canvas
+- * grows to hold it -- a narrow column of content beside a huge empty area with
+- * a horizontal scrollbar. That is the "split viewport" reported on a 68kmla
+- * thread carrying a Japanese reply, and it reproduces in STOCK NetSurf 3.11 on
+- * Linux, so it is upstream rather than a MacSurf regression.
+- *
+- * UAX #14 gives CJK ideographs and kana break class ID: a break is permitted
+- * between any two of them. That is what every other browser does, and just
+- * that much turns the paragraph from one enormous word into one word per
+- * character, which is all the minimum-width calculation needs.
+- *
+- * Deliberately NOT full UAX #14. The refinement that matters visually is
+- * kinsoku shori -- not starting a line with closing punctuation, nor ending
+- * one with an opening bracket -- which affects WHERE the break lands, not
+- * whether the page is usable. Layout correctness first.
+- */
+-static bool ms_is_cjk_cp(unsigned long cp)
+-{
+-	if (cp >= 0x2E80UL && cp <= 0x303EUL) return true;  /* radicals, punct */
+-	if (cp >= 0x3041UL && cp <= 0x33FFUL) return true;  /* kana, compat    */
+-	if (cp >= 0x3400UL && cp <= 0x4DBFUL) return true;  /* ext A           */
+-	if (cp >= 0x4E00UL && cp <= 0x9FFFUL) return true;  /* unified         */
+-	if (cp >= 0xA000UL && cp <= 0xA4CFUL) return true;  /* Yi              */
+-	if (cp >= 0xAC00UL && cp <= 0xD7AFUL) return true;  /* Hangul          */
+-	if (cp >= 0xF900UL && cp <= 0xFAFFUL) return true;  /* compat ideo     */
+-	if (cp >= 0xFF00UL && cp <= 0xFF60UL) return true;  /* fullwidth       */
+-	if (cp >= 0xFFE0UL && cp <= 0xFFE6UL) return true;  /* fullwidth signs */
+-	return false;
+-}
+-
+-/* Decode one UTF-8 codepoint at s[i]; returns its byte length (>=1). A
+- * malformed or truncated sequence reports length 1 and a non-CJK codepoint, so
+- * a bad string degrades to today's behaviour rather than running off the end. */
+-static size_t ms_utf8_decode(const char *s, size_t len, size_t i,
+-		unsigned long *cp)
+-{
+-	unsigned char c0 = (unsigned char)s[i];
+-	if (c0 < 0x80) { *cp = c0; return 1; }
+-	if ((c0 & 0xE0) == 0xC0 && i + 1 < len) {
+-		*cp = ((unsigned long)(c0 & 0x1F) << 6) |
+-		      (unsigned long)((unsigned char)s[i+1] & 0x3F);
+-		return 2;
+-	}
+-	if ((c0 & 0xF0) == 0xE0 && i + 2 < len) {
+-		*cp = ((unsigned long)(c0 & 0x0F) << 12) |
+-		      ((unsigned long)((unsigned char)s[i+1] & 0x3F) << 6) |
+-		      (unsigned long)((unsigned char)s[i+2] & 0x3F);
+-		return 3;
+-	}
+-	if ((c0 & 0xF8) == 0xF0 && i + 3 < len) {
+-		*cp = ((unsigned long)(c0 & 0x07) << 18) |
+-		      ((unsigned long)((unsigned char)s[i+1] & 0x3F) << 12) |
+-		      ((unsigned long)((unsigned char)s[i+2] & 0x3F) << 6) |
+-		      (unsigned long)((unsigned char)s[i+3] & 0x3F);
+-		return 4;
+-	}
+-	*cp = 0;
+-	return 1;
+-}
+-
+-/* True if a CJK codepoint begins at s[i]. */
+-static bool ms_cjk_at(const char *s, size_t len, size_t i)
+-{
+-	unsigned long cp = 0;
+-	if (i >= len) return false;
+-	if ((unsigned char)s[i] < 0x80) return false;   /* fast path: ASCII */
+-	(void)ms_utf8_decode(s, len, i, &cp);
+-	return ms_is_cjk_cp(cp);
+-}
+-
+ /**
+  * patch 221: the width of the collapsed space after an atomic inline (an
+  * inline-block, inline-flex / -grid, or a replaced box such as an image or
+@@ -1197,25 +1123,21 @@
+ 				 * calculate it.  (It's only needed if we're
+ 				 * shrinking-to-fit.) */
+ 				/* min = widest single word */
+-				/* fixes993 - min = widest single word, where a
+-				 * CJK character is a word of its own. Without
+-				 * that a space-free Japanese paragraph counts
+-				 * as ONE word and min becomes its whole width,
+-				 * which is the split-viewport bug. */
++				/* fixes993, patch 705 - a word ends at a space or
++				 * wherever else a line may: after a hyphen,
++				 * between two ideographs. */
+ 				i = 0;
+ 				while (i < b->length) {
+ 					if (b->text[i] == ' ') { i++; continue; }
+-					if (ms_cjk_at(b->text, b->length, i)) {
+-						unsigned long cp = 0;
+-						j = i + ms_utf8_decode(b->text,
+-							b->length, i, &cp);
+-					} else {
+-						for (j = i; j != b->length &&
+-							b->text[j] != ' ' &&
+-							!ms_cjk_at(b->text,
+-								b->length, j);
+-							j++)
+-							;
++					for (j = i + 1; j != b->length &&
++							b->text[j] != ' '; j++) {
++						if (((unsigned char)b->text[j] &
++								0xc0) != 0x80 &&
++						    vb_linebreak_before(b->text,
++								b->length, j,
++								(fstyle.flags &
++									FONTF_KEEP_ALL) != 0))
++							break;
+ 					}
+ 					font_func->width(&fstyle, b->text + i,
+ 							 j - i, &width);
+@@ -5953,8 +5875,9 @@
+ 			 * then this never fired, so an unbreakable URL in
+ 			 * overflow-wrap: break-word text (Wikipedia's
+ 			 * references) ran 51 px past the screen. */
+-			if ((split == 0 || (split >= split_box->length &&
+-					w > x1 - x0 - x - space_before)) &&
++			/* patch 705: ... or a break that comes too late, a
++			 * space or a '?' past the edge. */
++			if ((split == 0 || w > x1 - x0 - x - space_before) &&
+ 					split_box->length > 1) {
+ 				enum css_word_break_e wb =
+ 					css_computed_word_break(split_box->style);
+@@ -5976,6 +5899,25 @@
+ 							 avail,
+ 							 &char_off,
+ 							 &char_x);
++					/* patch 705: position() is a caret's, the
++					 * nearest edge, which may be past the
++					 * end; and a line takes one character
++					 * however narrow it is. */
++					while (char_off > 0 && char_x > avail) {
++						char_off = utf8_prev(
++							split_box->text, char_off);
++						font_func->width(&fstyle,
++							split_box->text,
++							char_off, &char_x);
++					}
++					if (char_off == 0 && inline_count == 1) {
++						char_off = utf8_next(
++							split_box->text,
++							split_box->length, 0);
++						font_func->width(&fstyle,
++							split_box->text,
++							char_off, &char_x);
++					}
+ 					/* #234: for the overflow-wrap family (break-word /
+ 					 * anywhere) only char-break when this token is the FIRST
+ 					 * box on the line (genuinely too long for a full line); on
+
+diff --git a/desktop/textarea.c b/desktop/textarea.c
+--- a/desktop/textarea.c
++++ b/desktop/textarea.c
+@@ -1109,12 +1109,16 @@
+ 				continue;
+ 
+ 			} else if (b_off < len) {
+-				/* soft wrapped, find last space (if any) */
+-				for (space = text + b_off; space > text;
+-						space--) {
++				/* soft wrapped, find last space (if any).
++				 * Patch 705: a break without a space (after a
++				 * hyphen, between ideographs) stands. */
++				for (space = text + b_off; space > text &&
++						text[b_off] == ' '; space--) {
+ 					if (*space == ' ')
+ 						break;
+ 				}
++				if (text[b_off] != ' ')
++					space = text;
+ 
+ 				if (space != text)
+ 					b_off = space + 1 - text;
+
+diff --git a/frontends/vita/layout.c b/frontends/vita/layout.c
+--- a/frontends/vita/layout.c
++++ b/frontends/vita/layout.c
+@@ -33,6 +33,7 @@
+ 
+ #include "utils/errors.h"
+ #include "utils/utf8.h"
++#include "utils/vb_linebreak.h"
+ #include "netsurf/plot_style.h"
+ #include "netsurf/layout.h"
+ 
+@@ -102,9 +103,14 @@
+ 	 * The later of last space / last shy wins, as in Chrome. The
+ 	 * caller (layout_text_box_split) paints a '-' for a shy break
+ 	 * and consumes the shy; a shy at offset 0 is never a break
+-	 * (it would leave an empty first fragment). */
++	 * (it would leave an empty first fragment).
++	 * Patch 705: so are the places between two characters where a line
++	 * may end (after a hyphen, between ideographs); the text there has
++	 * no space to drop. */
+ 	while (idx < length) {
+-		if (string[idx] == ' ') {
++		if (string[idx] == ' ' ||
++		    vb_linebreak_before(string, length, idx,
++					(fstyle->flags & FONTF_KEEP_ALL) != 0)) {
+ 			last_space_x = vita_text_px(pos);
+ 			last_space_idx = idx;
+ 		} else if (fstyle->hyphens != 1 &&
+
+diff --git a/include/netsurf/plot_style.h b/include/netsurf/plot_style.h
+--- a/include/netsurf/plot_style.h
++++ b/include/netsurf/plot_style.h
+@@ -154,6 +154,7 @@
+ 	FONTF_ITALIC = 1,
+ 	FONTF_OBLIQUE = 2,
+ 	FONTF_SMALLCAPS = 4,
++	FONTF_KEEP_ALL = 8,	/* patch 705: word-break: keep-all */
+ } plot_font_flags_t;
+ 
+ /** Units of plot_font_style_t letter_spacing / word_spacing per pixel. */
+
+diff --git a/utils/Makefile b/utils/Makefile
+--- a/utils/Makefile
++++ b/utils/Makefile
+@@ -20,6 +20,7 @@
+ 	url.c \
+ 	useragent.c \
+ 	utf8.c \
+-	utils.c
++	utils.c \
++	vb_linebreak.c
+ 
+ S_UTILS := $(addprefix utils/,$(S_UTILS))
+
+diff --git a/utils/vb_linebreak.c b/utils/vb_linebreak.c
+new file mode 100644
+index 000000000..027c4472709d67692f344daa5f418c67f1501a15
+--- /dev/null
++++ b/utils/vb_linebreak.c
+@@ -0,0 +1,147 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ */
++
++/** \file
++ * Patch 705: line-break opportunities (see the header). A pair table in the
++ * manner of UAX #14, measured from Chromium by tools/gen-linebreak-table.py.
++ */
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "utils/utf8.h"
++#include "utils/vb_linebreak.h"
++#include "utils/vb_linebreak_table.inc"
++
++/** Break strengths of a character: before << 2 | after. */
++static unsigned int lb_class(uint32_t c, bool keep_all)
++{
++	size_t lo = 0, hi = sizeof(vb_lb_ranges) / sizeof(vb_lb_ranges[0]);
++
++	if (c < 0x80)
++		return (c > 0x20 && c < 0x7f) ? vb_lb_ascii[c - 0x21] : 0;
++	while (lo < hi) {
++		size_t mid = (lo + hi) / 2;
++
++		if (c > vb_lb_ranges[mid].hi) {
++			lo = mid + 1;
++		} else if (c < vb_lb_ranges[mid].lo) {
++			hi = mid;
++		} else {
++			unsigned int ba = vb_lb_ranges[mid].ba;
++
++			/* the letters among them: from the radicals on,
++			 * below the emoji, and the later ideographs */
++			if (keep_all && ba == BA(2, 2) && c >= 0x2e80 &&
++			    (c < 0x1f000 || c >= 0x20000))
++				return BA(1, 1);
++			return ba;
++		}
++	}
++	return BA(1, 1);
++}
++
++/** An East Asian wide character, for the quotation marks beside it. */
++static bool lb_wide(uint32_t c)
++{
++	return (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) ||
++		(c >= 0xf900 && c <= 0xfaff) || (c >= 0xff01 && c <= 0xff60) ||
++		(c >= 0x20000 && c <= 0x3fffd);
++}
++
++/** Offset of the character before text[idx] (idx > 0). */
++static size_t lb_prev(const char *text, size_t idx)
++{
++	do {
++		idx--;
++	} while (idx > 0 && ((unsigned char)text[idx] & 0xc0) == 0x80);
++	return idx;
++}
++
++static bool lb_alnum(char c)
++{
++	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
++		(c >= 'A' && c <= 'Z');
++}
++
++/* exported interface documented in utils/vb_linebreak.h */
++bool vb_linebreak_before(const char *text, size_t len, size_t idx,
++		bool keep_all)
++{
++	unsigned char p, c;
++	uint32_t pc, cc;
++	unsigned int a, b;
++	size_t i;
++
++	if (idx == 0 || idx >= len)
++		return false;
++	p = (unsigned char)text[idx - 1];
++	c = (unsigned char)text[idx];
++	if (p <= 0x20 || c <= 0x20)
++		return false;
++
++	if (p < 0x7f && c < 0x7f) {
++		/* "a-1" may break after its hyphen, "-1" is a number */
++		if (p == '-' && c >= '0' && c <= '9')
++			return idx >= 2 && lb_alnum(text[idx - 2]);
++		p -= 0x21;
++		c -= 0x21;
++		return (vb_lb_pair[p][c >> 5] >> (c & 31)) & 1;
++	}
++
++	i = lb_prev(text, idx);
++	pc = utf8_to_ucs4(text + i, len - i);
++	cc = utf8_to_ucs4(text + idx, len - idx);
++	if (pc == 0xad || cc == 0xad)
++		return false;
++
++	/* a mark belongs to the character it stands on */
++	while (i > 0 && ((pc >= 0x300 && pc < 0x370) ||
++			 (pc >= 0xfe00 && pc < 0xfe10) ||
++			 pc == 0x3099 || pc == 0x309a)) {
++		i = lb_prev(text, i);
++		pc = utf8_to_ucs4(text + i, len - i);
++	}
++	/* an emoji and its skin tone; a flag's two letters */
++	if (cc >= 0x1f3fb && cc <= 0x1f3ff)
++		return false;
++	if (cc >= 0x1f1e6 && cc <= 0x1f1ff && pc >= 0x1f1e6 && pc <= 0x1f1ff) {
++		unsigned int n = 1;
++
++		while (i > 0) {
++			uint32_t q;
++
++			i = lb_prev(text, i);
++			q = utf8_to_ucs4(text + i, len - i);
++			if (q < 0x1f1e6 || q > 0x1f1ff)
++				break;
++			n++;
++		}
++		return (n & 1) == 0;
++	}
++
++	/* a quotation mark holds on to both sides, except in East Asian
++	 * text: before an opening one, after a closing one */
++	if ((cc == 0x201c || cc == 0x2018) && lb_wide(pc)) {
++		size_t n = utf8_next(text, len, idx);
++
++		return (lb_class(pc, keep_all) & 3) == 2 && n < len &&
++			lb_wide(utf8_to_ucs4(text + n, len - n));
++	}
++	if ((pc == 0x201d || pc == 0x2019) && lb_wide(cc))
++		return (lb_class(cc, keep_all) >> 2) == 2 && i > 0 &&
++			lb_wide(utf8_to_ucs4(text + lb_prev(text, i),
++					len - lb_prev(text, i)));
++
++	a = lb_class(pc, keep_all) & 3;
++	b = lb_class(cc, keep_all) >> 2;
++	return a != 0 && b != 0 && (a == 2 || b == 2);
++}
+
+diff --git a/utils/vb_linebreak.h b/utils/vb_linebreak.h
+new file mode 100644
+index 000000000..7508f82ed5b989ef5a954a7cd0193064ebe97de3
+--- /dev/null
++++ b/utils/vb_linebreak.h
+@@ -0,0 +1,37 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ */
++
++/** \file
++ * Patch 705: line-break opportunities between two characters that are not
++ * spaces (after a hyphen, between ideographs, not before closing
++ * punctuation), as Chromium has them.
++ */
++
++#ifndef NETSURF_UTILS_VB_LINEBREAK_H
++#define NETSURF_UTILS_VB_LINEBREAK_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++/**
++ * May a line end before the character at text[idx]?
++ *
++ * Spaces and soft hyphens are the caller's: this is false beside a space
++ * and beside a soft hyphen.
++ *
++ * \param text      UTF-8 text
++ * \param len       its length in bytes
++ * \param idx       byte offset of a character's first byte
++ * \param keep_all  word-break: keep-all (ideographs and Hangul are letters)
++ */
++bool vb_linebreak_before(const char *text, size_t len, size_t idx,
++		bool keep_all);
++
++#endif
+
+diff --git a/utils/vb_linebreak_table.inc b/utils/vb_linebreak_table.inc
+new file mode 100644
+index 000000000..8419ea9dd2fe03ab6fe05ed07ab54486d4a0314a
+--- /dev/null
++++ b/utils/vb_linebreak_table.inc
+@@ -0,0 +1,491 @@
++/* Generated by tools/gen-linebreak-table.py from Chromium 151.0.7922.34; do not edit.
++ * Strengths of a line break before (b) and after (a) a character: 0 never,
++ * 1 only beside a character that always allows one, 2 always. */
++
++#define BA(b, a) (((b) << 2) | (a))
++static const struct { uint32_t lo, hi; uint8_t ba; } vb_lb_ranges[] = {
++	{ 0x00a0, 0x00a0, BA(0, 0) },
++	{ 0x00a1, 0x00a1, BA(1, 0) },
++	{ 0x00a2, 0x00a2, BA(0, 1) },
++	{ 0x00a3, 0x00a5, BA(1, 0) },
++	{ 0x00ab, 0x00ab, BA(0, 0) },
++	{ 0x00b0, 0x00b0, BA(0, 1) },
++	{ 0x00b1, 0x00b1, BA(1, 0) },
++	{ 0x00b4, 0x00b4, BA(2, 0) },
++	{ 0x00bb, 0x00bb, BA(0, 0) },
++	{ 0x00bf, 0x00bf, BA(1, 0) },
++	{ 0x0300, 0x035b, BA(0, 1) },
++	{ 0x035c, 0x0362, BA(0, 0) },
++	{ 0x0363, 0x036f, BA(0, 1) },
++	{ 0x2000, 0x2006, BA(0, 2) },
++	{ 0x2007, 0x2007, BA(0, 0) },
++	{ 0x2008, 0x200b, BA(0, 2) },
++	{ 0x200c, 0x200c, BA(0, 1) },
++	{ 0x200d, 0x200d, BA(0, 0) },
++	{ 0x200e, 0x200f, BA(0, 1) },
++	{ 0x2010, 0x2010, BA(0, 2) },
++	{ 0x2011, 0x2011, BA(0, 0) },
++	{ 0x2012, 0x2013, BA(0, 2) },
++	{ 0x2014, 0x2014, BA(2, 2) },
++	{ 0x2018, 0x2019, BA(0, 0) },
++	{ 0x201a, 0x201a, BA(1, 0) },
++	{ 0x201b, 0x201d, BA(0, 0) },
++	{ 0x201e, 0x201e, BA(1, 0) },
++	{ 0x201f, 0x201f, BA(0, 0) },
++	{ 0x2024, 0x2029, BA(0, 2) },
++	{ 0x202a, 0x202e, BA(0, 1) },
++	{ 0x202f, 0x202f, BA(0, 0) },
++	{ 0x2030, 0x2037, BA(0, 1) },
++	{ 0x2039, 0x203a, BA(0, 0) },
++	{ 0x203c, 0x203d, BA(0, 2) },
++	{ 0x2044, 0x2044, BA(0, 1) },
++	{ 0x2045, 0x2045, BA(1, 0) },
++	{ 0x2046, 0x2049, BA(0, 2) },
++	{ 0x2056, 0x2056, BA(0, 2) },
++	{ 0x2057, 0x2057, BA(0, 1) },
++	{ 0x2058, 0x205b, BA(0, 2) },
++	{ 0x205d, 0x205f, BA(0, 2) },
++	{ 0x2060, 0x2060, BA(0, 0) },
++	{ 0x2066, 0x206f, BA(0, 1) },
++	{ 0x207d, 0x207d, BA(1, 0) },
++	{ 0x207e, 0x207e, BA(0, 2) },
++	{ 0x208d, 0x208d, BA(1, 0) },
++	{ 0x208e, 0x208e, BA(0, 2) },
++	{ 0x20a0, 0x20a6, BA(1, 0) },
++	{ 0x20a7, 0x20a7, BA(0, 1) },
++	{ 0x20a8, 0x20b5, BA(1, 0) },
++	{ 0x20b6, 0x20b6, BA(0, 1) },
++	{ 0x20b7, 0x20ba, BA(1, 0) },
++	{ 0x20bb, 0x20bb, BA(0, 1) },
++	{ 0x20bc, 0x20bd, BA(1, 0) },
++	{ 0x20be, 0x20be, BA(0, 1) },
++	{ 0x20bf, 0x20bf, BA(1, 0) },
++	{ 0x20c0, 0x20c0, BA(0, 1) },
++	{ 0x20c1, 0x20cf, BA(1, 0) },
++	{ 0x20d0, 0x20f0, BA(0, 1) },
++	{ 0x2103, 0x2103, BA(0, 1) },
++	{ 0x2109, 0x2109, BA(0, 1) },
++	{ 0x2116, 0x2116, BA(1, 0) },
++	{ 0x2212, 0x2213, BA(1, 0) },
++	{ 0x22ef, 0x22ef, BA(0, 2) },
++	{ 0x2308, 0x2308, BA(1, 0) },
++	{ 0x2309, 0x2309, BA(0, 2) },
++	{ 0x230a, 0x230a, BA(1, 0) },
++	{ 0x230b, 0x230b, BA(0, 2) },
++	{ 0x231a, 0x231b, BA(2, 2) },
++	{ 0x2329, 0x2329, BA(2, 0) },
++	{ 0x232a, 0x232a, BA(0, 2) },
++	{ 0x23f0, 0x23f3, BA(2, 2) },
++	{ 0x2600, 0x2603, BA(2, 2) },
++	{ 0x2614, 0x2615, BA(2, 2) },
++	{ 0x2618, 0x2618, BA(2, 2) },
++	{ 0x261a, 0x261f, BA(2, 2) },
++	{ 0x2639, 0x263b, BA(2, 2) },
++	{ 0x2668, 0x2668, BA(2, 2) },
++	{ 0x267f, 0x267f, BA(2, 2) },
++	{ 0x26bd, 0x26c8, BA(2, 2) },
++	{ 0x26cd, 0x26cd, BA(2, 2) },
++	{ 0x26cf, 0x26d1, BA(2, 2) },
++	{ 0x26d3, 0x26d4, BA(2, 2) },
++	{ 0x26d8, 0x26d9, BA(2, 2) },
++	{ 0x26dc, 0x26dc, BA(2, 2) },
++	{ 0x26df, 0x26e1, BA(2, 2) },
++	{ 0x26ea, 0x26ea, BA(2, 2) },
++	{ 0x26f1, 0x26f5, BA(2, 2) },
++	{ 0x26f7, 0x26fa, BA(2, 2) },
++	{ 0x26fd, 0x2704, BA(2, 2) },
++	{ 0x2708, 0x270d, BA(2, 2) },
++	{ 0x275b, 0x2760, BA(0, 0) },
++	{ 0x2762, 0x2763, BA(0, 2) },
++	{ 0x2764, 0x2764, BA(2, 2) },
++	{ 0x2768, 0x2768, BA(1, 0) },
++	{ 0x2769, 0x2769, BA(0, 2) },
++	{ 0x276a, 0x276a, BA(1, 0) },
++	{ 0x276b, 0x276b, BA(0, 2) },
++	{ 0x276c, 0x276c, BA(1, 0) },
++	{ 0x276d, 0x276d, BA(0, 2) },
++	{ 0x276e, 0x276e, BA(1, 0) },
++	{ 0x276f, 0x276f, BA(0, 2) },
++	{ 0x2770, 0x2770, BA(1, 0) },
++	{ 0x2771, 0x2771, BA(0, 2) },
++	{ 0x2772, 0x2772, BA(1, 0) },
++	{ 0x2773, 0x2773, BA(0, 2) },
++	{ 0x2774, 0x2774, BA(1, 0) },
++	{ 0x2775, 0x2775, BA(0, 2) },
++	{ 0x27c5, 0x27c5, BA(1, 0) },
++	{ 0x27c6, 0x27c6, BA(0, 2) },
++	{ 0x27e6, 0x27e6, BA(1, 0) },
++	{ 0x27e7, 0x27e7, BA(0, 2) },
++	{ 0x27e8, 0x27e8, BA(1, 0) },
++	{ 0x27e9, 0x27e9, BA(0, 2) },
++	{ 0x27ea, 0x27ea, BA(1, 0) },
++	{ 0x27eb, 0x27eb, BA(0, 2) },
++	{ 0x27ec, 0x27ec, BA(1, 0) },
++	{ 0x27ed, 0x27ed, BA(0, 2) },
++	{ 0x27ee, 0x27ee, BA(1, 0) },
++	{ 0x27ef, 0x27ef, BA(0, 2) },
++	{ 0x2800, 0x2800, BA(0, 2) },
++	{ 0x2983, 0x2983, BA(1, 0) },
++	{ 0x2984, 0x2984, BA(0, 2) },
++	{ 0x2985, 0x2985, BA(1, 0) },
++	{ 0x2986, 0x2986, BA(0, 2) },
++	{ 0x2987, 0x2987, BA(1, 0) },
++	{ 0x2988, 0x2988, BA(0, 2) },
++	{ 0x2989, 0x2989, BA(1, 0) },
++	{ 0x298a, 0x298a, BA(0, 2) },
++	{ 0x298b, 0x298b, BA(1, 0) },
++	{ 0x298c, 0x298c, BA(0, 2) },
++	{ 0x298d, 0x298d, BA(1, 0) },
++	{ 0x298e, 0x298e, BA(0, 2) },
++	{ 0x298f, 0x298f, BA(1, 0) },
++	{ 0x2990, 0x2990, BA(0, 2) },
++	{ 0x2991, 0x2991, BA(1, 0) },
++	{ 0x2992, 0x2992, BA(0, 2) },
++	{ 0x2993, 0x2993, BA(1, 0) },
++	{ 0x2994, 0x2994, BA(0, 2) },
++	{ 0x2995, 0x2995, BA(1, 0) },
++	{ 0x2996, 0x2996, BA(0, 2) },
++	{ 0x2997, 0x2997, BA(1, 0) },
++	{ 0x2998, 0x2998, BA(0, 2) },
++	{ 0x29d8, 0x29d8, BA(1, 0) },
++	{ 0x29d9, 0x29d9, BA(0, 2) },
++	{ 0x29da, 0x29da, BA(1, 0) },
++	{ 0x29db, 0x29db, BA(0, 2) },
++	{ 0x29fc, 0x29fc, BA(1, 0) },
++	{ 0x29fd, 0x29fd, BA(0, 2) },
++	{ 0x2cef, 0x2cf1, BA(0, 1) },
++	{ 0x2cf9, 0x2cfc, BA(0, 2) },
++	{ 0x2cfe, 0x2cff, BA(0, 2) },
++	{ 0x2d70, 0x2d70, BA(0, 2) },
++	{ 0x2d7f, 0x2d7f, BA(0, 1) },
++	{ 0x2de0, 0x2dff, BA(0, 1) },
++	{ 0x2e00, 0x2e0d, BA(0, 0) },
++	{ 0x2e0e, 0x2e15, BA(0, 2) },
++	{ 0x2e17, 0x2e17, BA(0, 2) },
++	{ 0x2e18, 0x2e18, BA(1, 0) },
++	{ 0x2e19, 0x2e19, BA(0, 2) },
++	{ 0x2e1c, 0x2e1d, BA(0, 0) },
++	{ 0x2e20, 0x2e21, BA(0, 0) },
++	{ 0x2e22, 0x2e22, BA(1, 0) },
++	{ 0x2e23, 0x2e23, BA(0, 2) },
++	{ 0x2e24, 0x2e24, BA(1, 0) },
++	{ 0x2e25, 0x2e25, BA(0, 2) },
++	{ 0x2e26, 0x2e26, BA(1, 0) },
++	{ 0x2e27, 0x2e27, BA(0, 2) },
++	{ 0x2e28, 0x2e28, BA(1, 0) },
++	{ 0x2e29, 0x2e2e, BA(0, 2) },
++	{ 0x2e30, 0x2e31, BA(0, 2) },
++	{ 0x2e33, 0x2e34, BA(0, 2) },
++	{ 0x2e3a, 0x2e3b, BA(2, 2) },
++	{ 0x2e3c, 0x2e3e, BA(0, 2) },
++	{ 0x2e40, 0x2e41, BA(0, 2) },
++	{ 0x2e42, 0x2e42, BA(1, 0) },
++	{ 0x2e43, 0x2e4a, BA(0, 2) },
++	{ 0x2e4c, 0x2e4c, BA(0, 2) },
++	{ 0x2e4e, 0x2e4f, BA(0, 2) },
++	{ 0x2e53, 0x2e54, BA(0, 2) },
++	{ 0x2e55, 0x2e55, BA(1, 0) },
++	{ 0x2e56, 0x2e56, BA(0, 1) },
++	{ 0x2e57, 0x2e57, BA(1, 0) },
++	{ 0x2e58, 0x2e58, BA(0, 1) },
++	{ 0x2e59, 0x2e59, BA(1, 0) },
++	{ 0x2e5a, 0x2e5a, BA(0, 1) },
++	{ 0x2e5b, 0x2e5b, BA(1, 0) },
++	{ 0x2e5c, 0x2e5c, BA(0, 1) },
++	{ 0x2e5d, 0x2e5d, BA(0, 2) },
++	{ 0x2e80, 0x2e99, BA(2, 2) },
++	{ 0x2e9b, 0x2ef3, BA(2, 2) },
++	{ 0x2f00, 0x2fd5, BA(2, 2) },
++	{ 0x2ff0, 0x2fff, BA(2, 2) },
++	{ 0x3000, 0x3002, BA(0, 2) },
++	{ 0x3003, 0x3004, BA(2, 2) },
++	{ 0x3005, 0x3005, BA(0, 2) },
++	{ 0x3006, 0x3007, BA(2, 2) },
++	{ 0x3008, 0x3008, BA(2, 0) },
++	{ 0x3009, 0x3009, BA(0, 2) },
++	{ 0x300a, 0x300a, BA(2, 0) },
++	{ 0x300b, 0x300b, BA(0, 2) },
++	{ 0x300c, 0x300c, BA(2, 0) },
++	{ 0x300d, 0x300d, BA(0, 2) },
++	{ 0x300e, 0x300e, BA(2, 0) },
++	{ 0x300f, 0x300f, BA(0, 2) },
++	{ 0x3010, 0x3010, BA(2, 0) },
++	{ 0x3011, 0x3011, BA(0, 2) },
++	{ 0x3012, 0x3013, BA(2, 2) },
++	{ 0x3014, 0x3014, BA(2, 0) },
++	{ 0x3015, 0x3015, BA(0, 2) },
++	{ 0x3016, 0x3016, BA(2, 0) },
++	{ 0x3017, 0x3017, BA(0, 2) },
++	{ 0x3018, 0x3018, BA(2, 0) },
++	{ 0x3019, 0x3019, BA(0, 2) },
++	{ 0x301a, 0x301a, BA(2, 0) },
++	{ 0x301b, 0x301c, BA(0, 2) },
++	{ 0x301d, 0x301d, BA(2, 0) },
++	{ 0x301e, 0x301f, BA(0, 2) },
++	{ 0x3020, 0x3029, BA(2, 2) },
++	{ 0x302a, 0x302f, BA(0, 1) },
++	{ 0x3030, 0x3034, BA(2, 2) },
++	{ 0x3035, 0x3035, BA(0, 1) },
++	{ 0x3036, 0x303a, BA(2, 2) },
++	{ 0x303b, 0x303c, BA(0, 2) },
++	{ 0x303d, 0x303f, BA(2, 2) },
++	{ 0x3041, 0x3096, BA(2, 2) },
++	{ 0x3099, 0x309a, BA(0, 1) },
++	{ 0x309b, 0x309e, BA(0, 2) },
++	{ 0x309f, 0x309f, BA(2, 2) },
++	{ 0x30a0, 0x30a0, BA(0, 2) },
++	{ 0x30a1, 0x30fa, BA(2, 2) },
++	{ 0x30fb, 0x30fb, BA(0, 2) },
++	{ 0x30fc, 0x30fc, BA(2, 2) },
++	{ 0x30fd, 0x30fe, BA(0, 2) },
++	{ 0x30ff, 0x30ff, BA(2, 2) },
++	{ 0x3105, 0x312f, BA(2, 2) },
++	{ 0x3131, 0x318e, BA(2, 2) },
++	{ 0x3190, 0x31e5, BA(2, 2) },
++	{ 0x31ef, 0x321e, BA(2, 2) },
++	{ 0x3220, 0x3247, BA(2, 2) },
++	{ 0x3250, 0x33ff, BA(2, 2) },
++	{ 0x3400, 0x4dbf, BA(2, 2) },
++	{ 0x4e00, 0xa4cf, BA(2, 2) },
++	{ 0xac00, 0xd7a3, BA(2, 2) },
++	{ 0xf900, 0xfaff, BA(2, 2) },
++	{ 0xfe00, 0xfe0f, BA(0, 1) },
++	{ 0xfe10, 0xfe16, BA(0, 2) },
++	{ 0xfe17, 0xfe17, BA(2, 0) },
++	{ 0xfe18, 0xfe19, BA(0, 2) },
++	{ 0xfe20, 0xfe20, BA(0, 0) },
++	{ 0xfe21, 0xfe21, BA(0, 1) },
++	{ 0xfe22, 0xfe22, BA(0, 0) },
++	{ 0xfe23, 0xfe23, BA(0, 1) },
++	{ 0xfe24, 0xfe24, BA(0, 0) },
++	{ 0xfe25, 0xfe25, BA(0, 1) },
++	{ 0xfe26, 0xfe27, BA(0, 0) },
++	{ 0xfe28, 0xfe28, BA(0, 1) },
++	{ 0xfe29, 0xfe29, BA(0, 0) },
++	{ 0xfe2a, 0xfe2a, BA(0, 1) },
++	{ 0xfe2b, 0xfe2b, BA(0, 0) },
++	{ 0xfe2c, 0xfe2c, BA(0, 1) },
++	{ 0xfe2d, 0xfe2e, BA(0, 0) },
++	{ 0xfe2f, 0xfe2f, BA(0, 1) },
++	{ 0xfe30, 0xfe34, BA(2, 2) },
++	{ 0xfe35, 0xfe35, BA(2, 0) },
++	{ 0xfe36, 0xfe36, BA(0, 2) },
++	{ 0xfe37, 0xfe37, BA(2, 0) },
++	{ 0xfe38, 0xfe38, BA(0, 2) },
++	{ 0xfe39, 0xfe39, BA(2, 0) },
++	{ 0xfe3a, 0xfe3a, BA(0, 2) },
++	{ 0xfe3b, 0xfe3b, BA(2, 0) },
++	{ 0xfe3c, 0xfe3c, BA(0, 2) },
++	{ 0xfe3d, 0xfe3d, BA(2, 0) },
++	{ 0xfe3e, 0xfe3e, BA(0, 2) },
++	{ 0xfe3f, 0xfe3f, BA(2, 0) },
++	{ 0xfe40, 0xfe40, BA(0, 2) },
++	{ 0xfe41, 0xfe41, BA(2, 0) },
++	{ 0xfe42, 0xfe42, BA(0, 2) },
++	{ 0xfe43, 0xfe43, BA(2, 0) },
++	{ 0xfe44, 0xfe44, BA(0, 2) },
++	{ 0xfe45, 0xfe46, BA(2, 2) },
++	{ 0xfe47, 0xfe47, BA(2, 0) },
++	{ 0xfe48, 0xfe48, BA(0, 2) },
++	{ 0xfe49, 0xfe4f, BA(2, 2) },
++	{ 0xfe50, 0xfe50, BA(0, 2) },
++	{ 0xfe51, 0xfe51, BA(2, 2) },
++	{ 0xfe52, 0xfe52, BA(0, 2) },
++	{ 0xfe54, 0xfe57, BA(0, 2) },
++	{ 0xfe58, 0xfe58, BA(2, 2) },
++	{ 0xfe59, 0xfe59, BA(2, 0) },
++	{ 0xfe5a, 0xfe5a, BA(0, 2) },
++	{ 0xfe5b, 0xfe5b, BA(2, 0) },
++	{ 0xfe5c, 0xfe5c, BA(0, 2) },
++	{ 0xfe5d, 0xfe5d, BA(2, 0) },
++	{ 0xfe5e, 0xfe5e, BA(0, 2) },
++	{ 0xfe5f, 0xfe66, BA(2, 2) },
++	{ 0xfe68, 0xfe68, BA(2, 2) },
++	{ 0xfe69, 0xfe69, BA(1, 0) },
++	{ 0xfe6a, 0xfe6a, BA(0, 1) },
++	{ 0xfe6b, 0xfe6b, BA(2, 2) },
++	{ 0xfeff, 0xfeff, BA(0, 0) },
++	{ 0xff01, 0xff01, BA(0, 2) },
++	{ 0xff02, 0xff03, BA(2, 2) },
++	{ 0xff04, 0xff04, BA(1, 0) },
++	{ 0xff05, 0xff05, BA(0, 1) },
++	{ 0xff06, 0xff07, BA(2, 2) },
++	{ 0xff08, 0xff08, BA(2, 0) },
++	{ 0xff09, 0xff09, BA(0, 2) },
++	{ 0xff0a, 0xff0b, BA(2, 2) },
++	{ 0xff0c, 0xff0c, BA(0, 2) },
++	{ 0xff0d, 0xff0d, BA(2, 2) },
++	{ 0xff0e, 0xff0e, BA(0, 2) },
++	{ 0xff0f, 0xff19, BA(2, 2) },
++	{ 0xff1a, 0xff1b, BA(0, 2) },
++	{ 0xff1c, 0xff1e, BA(2, 2) },
++	{ 0xff1f, 0xff1f, BA(0, 2) },
++	{ 0xff20, 0xff3a, BA(2, 2) },
++	{ 0xff3b, 0xff3b, BA(2, 0) },
++	{ 0xff3c, 0xff3c, BA(2, 2) },
++	{ 0xff3d, 0xff3d, BA(0, 2) },
++	{ 0xff3e, 0xff5a, BA(2, 2) },
++	{ 0xff5b, 0xff5b, BA(2, 0) },
++	{ 0xff5c, 0xff5c, BA(2, 2) },
++	{ 0xff5d, 0xff5d, BA(0, 2) },
++	{ 0xff5e, 0xff5e, BA(2, 2) },
++	{ 0xff5f, 0xff5f, BA(2, 0) },
++	{ 0xff60, 0xff61, BA(0, 2) },
++	{ 0xff62, 0xff62, BA(2, 0) },
++	{ 0xff63, 0xff65, BA(0, 2) },
++	{ 0xff66, 0xff9d, BA(2, 2) },
++	{ 0xff9e, 0xff9f, BA(0, 2) },
++	{ 0xffa0, 0xffbe, BA(2, 2) },
++	{ 0xffc2, 0xffc7, BA(2, 2) },
++	{ 0xffca, 0xffcf, BA(2, 2) },
++	{ 0xffd2, 0xffd7, BA(2, 2) },
++	{ 0xffda, 0xffdc, BA(2, 2) },
++	{ 0xffe0, 0xffe0, BA(0, 1) },
++	{ 0xffe1, 0xffe1, BA(1, 0) },
++	{ 0xffe2, 0xffe4, BA(2, 2) },
++	{ 0xffe5, 0xffe6, BA(1, 0) },
++	{ 0xfff9, 0xfffb, BA(0, 1) },
++	{ 0xfffc, 0xfffc, BA(2, 2) },
++	{ 0x1f000, 0x1f0ff, BA(2, 2) },
++	{ 0x1f1ae, 0x1f39b, BA(2, 2) },
++	{ 0x1f39e, 0x1f3b4, BA(2, 2) },
++	{ 0x1f3b7, 0x1f3bb, BA(2, 2) },
++	{ 0x1f3bd, 0x1f49f, BA(2, 2) },
++	{ 0x1f4a1, 0x1f4a1, BA(2, 2) },
++	{ 0x1f4a3, 0x1f4a3, BA(2, 2) },
++	{ 0x1f4a5, 0x1f4ae, BA(2, 2) },
++	{ 0x1f4b0, 0x1f4b0, BA(2, 2) },
++	{ 0x1f4b3, 0x1f4ff, BA(2, 2) },
++	{ 0x1f507, 0x1f516, BA(2, 2) },
++	{ 0x1f525, 0x1f531, BA(2, 2) },
++	{ 0x1f54a, 0x1f5d3, BA(2, 2) },
++	{ 0x1f5dc, 0x1f5f3, BA(2, 2) },
++	{ 0x1f5fa, 0x1f64f, BA(2, 2) },
++	{ 0x1f676, 0x1f678, BA(0, 0) },
++	{ 0x1f679, 0x1f67b, BA(0, 2) },
++	{ 0x1f680, 0x1f6ff, BA(2, 2) },
++	{ 0x1f774, 0x1f776, BA(2, 2) },
++	{ 0x1f77b, 0x1f77f, BA(2, 2) },
++	{ 0x1f7d5, 0x1f7ff, BA(2, 2) },
++	{ 0x1f90c, 0x1f9ff, BA(2, 2) },
++	{ 0x1fa58, 0x1faff, BA(2, 2) },
++	{ 0x20000, 0x3fffd, BA(2, 2) },
++};
++
++/* U+0021 - U+007E beside a character above U+007F */
++static const uint8_t vb_lb_ascii[94] = {
++	BA(0, 1), BA(0, 0), BA(1, 1), BA(1, 0), BA(0, 1), BA(1, 1),
++	BA(0, 0), BA(1, 0), BA(0, 1), BA(1, 1), BA(1, 0), BA(0, 1),
++	BA(0, 2), BA(0, 1), BA(0, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(0, 1), BA(0, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(0, 2), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 0), BA(1, 0),
++	BA(0, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1), BA(1, 1),
++	BA(1, 0), BA(0, 1), BA(0, 1), BA(1, 1),
++};
++
++/* Two ASCII characters: bit c - 0x21 of row p - 0x21 */
++static const uint32_t vb_lb_pair[94][3] = {
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* ! */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* " */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* # */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* $ */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* % */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* & */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* ' */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* ( */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* ) */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* U+002A */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* + */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* , */
++	{ 0xb80016f6, 0xefffffff, 0x2fffffff },	/* - */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* . */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* U+002F */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 0 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 1 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 2 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 3 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 4 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 5 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 6 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 7 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 8 */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* 9 */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* : */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* ; */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* < */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* = */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* > */
++	{ 0xb9ff96bc, 0xefffffff, 0x2fffffff },	/* ? */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* @ */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* A */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* B */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* C */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* D */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* E */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* F */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* G */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* H */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* I */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* J */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* K */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* L */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* M */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* N */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* O */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* P */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* Q */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* R */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* S */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* T */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* U */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* V */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* W */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* X */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* Y */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* Z */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* [ */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* U+005C */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* ] */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* ^ */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* _ */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* ` */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* a */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* b */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* c */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* d */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* e */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* f */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* g */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* h */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* i */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* j */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* k */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* l */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* m */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* n */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* o */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* p */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* q */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* r */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* s */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* t */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* u */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* v */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* w */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* x */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* y */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* z */
++	{ 0x00000000, 0x00000000, 0x00000000 },	/* { */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* | */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* } */
++	{ 0x08000080, 0x04000000, 0x04000000 },	/* ~ */
++};

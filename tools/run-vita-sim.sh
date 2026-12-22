@@ -813,6 +813,7 @@ CSS-701-shadow-corners file:///app0:/testpages/CSS-701-shadow-corners.html
 DOM-702-adjacent file:///app0:/testpages/DOM-702-adjacent.html
 DOM-702-context file:///app0:/testpages/DOM-702-context.html
 CSS-698-line-height file:///app0:/testpages/CSS-698-line-height.html
+CSS-705-linebreak file:///app0:/testpages/CSS-705-linebreak.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3225,6 +3226,16 @@ printf 'settle 2000\npress SELECT CROSS\nwait 700\nshot during\nwait 4000\nshot 
 tm698=$(for s in during after; do python3 "$ROOT/tools/vita-sim/png-pixel.py" "$TM/$s.png" 190,245 2>/dev/null | awk '{printf "%s,%s,%s ", $2, $3, $4}'; done)
 echo "  timed message on an idle page: ${tm698:-none} (32,32,32 255,255,255 )"
 [ "$tm698" = "32,32,32 255,255,255 " ] || fail "a timed message leaves an idle page"
+# Unit 705: a line may end without a space -- after a hyphen, between
+# ideographs, and not before closing punctuation (UAX #14, measured from
+# Chromium by tools/gen-linebreak-table.py). CSS-705-linebreak puts every
+# case in a box 0 px wide, so each piece is a line of 10 px: 55/55, base
+# 13/49 on the first version. Then line widths and shrink-to-fit.
+lb705seg=$(pgseg CSS-705-linebreak)
+lb705r=$(printf '%s\n' "$lb705seg" | sed -n 's/.*\[js\] \(LB705: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-705-linebreak: ${lb705r:-no result} (LB705: 55/55 passed)"
+[ -n "$lb705seg" ] && printf '%s\n' "$lb705seg" | grep -o '\[js\] LB705 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$lb705r" = "LB705: 55/55 passed" ] || fail "line breaks without a space"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

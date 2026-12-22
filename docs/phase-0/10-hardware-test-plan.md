@@ -35103,3 +35103,39 @@ down: wikipedia 0.922 -> 0.900, hackernews 0.859 -> 0.839, textfiles 0.860 -> 0.
 - The other levers are in the unit's `notes/698-levers.md`.
 
 **Gate.** gate698.log exit 0, XX698 19/19, timed message 32,32,32 255,255,255
+
+## 2026-12-22 -- unit 705: lines end without a space (hyphen, CJK)
+
+**Problem.** NetSurf found break opportunities only at spaces. On
+example.com the Chinese paragraph was one unbreakable word and overflowed
+both sides of its column; hyphenated words and long addresses could not be
+split either. The fixes993 CJK special case only knew ideographs.
+
+**Cause.** `vita_text_split()` and the shrink-to-fit minimum in `layout.c`
+scanned for `' '`; a space-free paragraph counted as one word, so its
+minimum width was its whole width.
+
+**Fix (patch 705).** `utils/vb_linebreak.{c,h}` +
+`vb_linebreak_table.inc`: a UAX #14 pair table of measured break strengths
+(0 never, 1 only beside an always-breakable character, 2 always), generated
+from Chromium by `tools/gen-linebreak-table.py`. `vb_linebreak_before()`
+answers for the pair at an offset, keeping marks and emoji with their base
+character and quotation marks holding to wide text. The vita splitter
+counts a place where a line may end like a space for the last break,
+without a space to drop; the shrink-to-fit minimum is the widest piece
+between breaks; a break that comes too late (a space or `?` past the edge)
+falls back to character breaking with `position()` corrected to the
+nearest edge; `desktop/textarea.c` keeps a soft wrap at such a break.
+`FONTF_KEEP_ALL` carries `word-break: keep-all` to the splitter, where
+ideographs and Hangul count as letters.
+
+**Tests.** `CSS-705-linebreak`: every case in a box 0 px wide, so each
+piece is a line of 10 px, then line widths and shrink-to-fit. Chromium
+55/55, this unit 55/55, base 13/49 on the first version. 664 pages: same
+verdicts, layout changes match Chromium.
+
+**Disarms.** Splitter call removed: 24/55. Break strengths flattened to
+(1,1): 32/55. `keep-all` never carried: 44/55.
+
+**Gate.** gate705.log exit 0, LB705 55/55. Restage before landing:
+applied: 778 failed: 2 (the known libhubbub/04 and libcss/08 warts).
