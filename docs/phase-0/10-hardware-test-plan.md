@@ -34498,3 +34498,62 @@ the banner is taller in ours because host Chrome draws OneTrust's (and
 docs.python.org's) font lists with the host's Ubuntu font, 12-18% narrower than
 DejaVu Sans, the only family the Vita ships. The scorecard reference is being
 changed to Vita-only fonts (unit 695).
+
+## 2026-12-22 -- unit 695: scorecard references now use only the fonts the Vita ships
+
+The scorecard compared the Vita against a Chromium that could use
+any font installed on the host. Pages whose font lists name families
+the Vita does not ship -- OneTrust banners and docs.python.org name
+"Ubuntu" -- were rendered by Chromium in the host's Ubuntu-R.ttf,
+12-18% narrower than the DejaVu Sans the Vita falls back to, so
+those sites scored the host font, not the layout (unit 693). The
+fix is in the measurement, not the engine: no engine code changed.
+
+`tools/scorecard/scorecard.py` `run_chrome()` now launches the
+reference Chromium with `FONTCONFIG_FILE` set to a rendering of
+`tools/scorecard/fonts.conf`. That config's only `<dir>` is a
+private staging directory of symlinks to exactly the 14 faces in
+`frontends/vita/text.c` `face_files[]` (found by
+`scorecard.find_face_files()`: `$WORK/fonts` first, then
+`/usr/share/fonts` -- DroidSansFallbackFull and NanumGothic-Regular
+are not in the system font directories at all), with generics
+aliased to DejaVu Sans/Serif/Sans Mono and a catch-all append of
+"DejaVu Sans" for every other family. Web fonts are untouched:
+Chromium downloads `@font-face` faces directly and fontconfig only
+sees system fonts. `--host-fonts` restores the host font set for
+comparison; each reference run writes `ref/fonts.json` recording
+which mode produced it. The generated config is validated with
+`fc-match` before use, because a malformed `fonts.conf` makes
+fontconfig silently fall back to the system config -- an illegal
+`--` inside an XML comment in the first draft did exactly that.
+
+`tools/scorecard/font_probe.py` proves the behaviour: canvas text
+widths under the Vita config put "Ubuntu, sans-serif" equal to
+"DejaVu Sans" (463 px, host mode 415.58 px vs DejaVu 466.75 px),
+generics map to their DejaVu families, and a local `@font-face`
+webfont still loads and measures as its own face in both modes.
+Disarming with `--config /etc/fonts/fonts.conf` makes the probe
+fail on the Ubuntu widths, as it should.
+
+Re-capturing cnnlite, python, wikipedia and github with the new
+config against the same master binary (`score/fonts-new` vs
+`sc686` old refs): cnnlite 94.0 -> 97.4 (visual 0.850 -> 0.935),
+python 88.3 -> 91.5 (visual 0.758 -> 0.838), wikipedia 95.4 ->
+95.6, github 87.4 unchanged (it uses webfonts, so the font set
+does not matter). The four new reference frames were inspected:
+normal pages, no tofu, no missing text. Scores from runs before
+this unit are not directly comparable to scores after it: the
+reference itself changed, so any score step at the boundary is a
+measurement change, not a browser change. Still open: the Vita
+config's text measures ~0.8% narrower than host-config DejaVu
+(hinting settings not reproduced), and Droid/Nanum coverage has
+not been exercised by a CJK/Hangul site under the new config.
+
+**Reviewer note (controller, 2026-12-22):** accepted on first delivery. Controller
+checks: re-ran tools/scorecard/font_probe.py -> FONT PROBE PASS ("Ubuntu,
+sans-serif" = DejaVu Sans width under the Vita config; @font-face web fonts still
+load); read run_chrome: host fonts only with --host-fonts, Vita faces otherwise,
+and make_vita_fonts_conf() fails loudly if fontconfig rejects the generated file
+(the junior's own first config was silently ignored because an XML comment held
+"--"). Scores step once with this change; the next scorecard-log entry records
+both modes on the same binary.
