@@ -35344,3 +35344,35 @@ match Chromium (one edge pixel is 255,1,1 for 255,0,0). Before, five shapes were
 **Still open.** `fill-rule` set from a stylesheet, `clip-rule`, and gradients (always nonzero).
 
 **Gate.** gate711.log exit 0: twelve pixels of CSS-711-fill-rule as in Chromium but for one edge pixel; CSS-707-strokes unchanged.
+
+## 2026-12-22 -- unit 712: no polyfill in the realm a window starts with
+
+**Problem.** Every window and frame logged `vita_polyfill: TypeError: no setter for property`,
+33 times over the 21 scorecard sites.
+
+**Cause.** `js_newheap()` builds a realm with no document; the window's first document replaces
+it (`js_newthread`). The polyfill ran in it, found no document and threw part-way, so what it did
+finish was thrown away with the realm. No page script runs there.
+
+**Fix (patch 712).** The polyfill runs once per document, when the thread wires it (unit 544).
+
+**Numbers.** `JS-block-frame` (three windows, four realms) on the host, realm and polyfill time
+of one load: 85.0 ms before, 66.1 ms after; polyfill runs 4 and 1, errors 3 and 0. Each saved
+run is about 6 ms on the host. Not measured on a Vita.
+
+Unit 544's check, which allowed for the wasted run (runs = realms + 1), now requires one run a
+document.
+
+**Neighbours.** Units 712, 713, 714 and the first part of 716 together against 711 on 689 pages:
+besides the new pages, `JS-module` now shows its final title (713), and 11 pages differ only in
+times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four quiet runs.
+
+**Tests.** The gate counts the error over all its pages: 0 now, on 35 of 640 pages in the run before.
+
+**Still open.** The first run compiles the polyfill (about 28 ms of the 49 on the host).
+
+**Gate.** `js-mo-delivery` read 5/6 in one of this unit's gates and 6/6 in the next, on the same
+build. It did not happen again in 72 loads of that page on this build and 72 on the one before, a
+third of them quiet and the rest with 48 pages at once. The failing row (6) waits for messages from a frame; the cause is not known.
+
+**Gate.** gate712.log exit 0: no polyfill error over 640 pages; js-polyfill-once 2 runs for 2 documents.

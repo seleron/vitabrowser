@@ -2251,14 +2251,14 @@ echo "  js-form-submit: ${fsr:-no echoed body (the form was not submitted)}"
 # Unit 544: a navigation's realm runs vita_polyfill once (it ran in the
 # reset build and again when js_newthread wired the document). The page
 # and its frame check the polyfill's surfaces (POLYONCE above); the engine
-# log shows one run per document realm plus the frame's document-less
-# heap: 2 document realms -> 3 runs (old: 2 a document realm + 1 = 5).
+# log shows one run per document realm: 2 (before 544, 5; up to unit 712,
+# 3, one for the frame's document-less heap).
 poseg=$(pgseg NET-js-polyfill-once)
 pon=$(printf '%s\n' "$poseg" | grep -c "LIFE vita_polyfill: [0-9]* us" || true)
 pod=$(printf '%s\n' "$poseg" | grep -c "qjs: thread document wired" || true)
 pof=$(printf '%s\n' "$poseg" | grep -c "LIFE vita_polyfill: deferred to the thread's document wiring" || true)
-echo "  js-polyfill-once: polyfill runs ${pon} for ${pod} document realm(s) (2; runs = realms + 1), ${pof} deferred from the build (2)"
-[ "${pod:-0}" -eq 2 ] && [ "${pon:-0}" -eq 3 ] && [ "${pof:-0}" -eq 2 ] || o2_bad="$o2_bad js-polyfill-once-count"
+echo "  js-polyfill-once: polyfill runs ${pon} for ${pod} document realm(s) (2; runs = realms), ${pof} deferred from the build (2)"
+[ "${pod:-0}" -eq 2 ] && [ "${pon:-0}" -eq 2 ] && [ "${pof:-0}" -eq 2 ] || o2_bad="$o2_bad js-polyfill-once-count"
 # Patch 251: the page's own canvas reaches the screen -- its bitmap is
 # plotted at the canvas's size, and the autotest's snapshot shows the
 # drawing there (the disc's blue at its centre, the yellow ground near a
@@ -3296,6 +3296,11 @@ s711px=
 s711w="255,255,255 255,0,0 255,0,0 255,255,255 255,0,0 255,255,255 255,0,0 255,255,255 255,255,255 255,1,1 255,255,255 0,0,255 "
 echo "  CSS-711-fill-rule: ${s711px:-none} ($s711w)"
 [ "$s711px" = "$s711w" ] || fail "SVG fill-rule"
+# Unit 712: the polyfill does not run, and fail, in a realm with no document.
+pf712n=$(ls "$OUT/pageseg" 2>/dev/null | wc -l)
+pf712e=$(cat "$OUT"/pageseg/* 2>/dev/null | grep -ac 'no setter for property' || true)
+echo "  polyfill errors over $pf712n pages: $pf712e (0)"
+[ "$pf712n" -gt 100 ] && [ "$pf712e" = 0 ] || fail "polyfill in a realm with no document"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
