@@ -35506,3 +35506,44 @@ a page lives. No test covers the "declined, ask no more" path.
 
 **Gate.** gate708.log exit 0: RM708 185/185, TH708 7/7; restage
 applied: 792 failed: 2 (known warts libhubbub/04 + libcss/08 only).
+
+## 2026-12-22 -- unit 704: structural rules reach only what they name; outer batch changes first
+
+Landed solo by Hermes (Claude at the 5-hour limit, resets 2026-12-23T02:20:00
+Europe/London) from the finished `pi/a699script` sandbox, re-based onto
+HEAD c0cba94. Both halves (`notes/704a.diff`, then `notes/704b.diff`) applied
+with offsets only.
+
+**Problem.** Five of GitHub's structural selectors were read as "any child of
+any parent", so each element inserted into `<body>` rebuilt all of it. In a
+batch, a change inside an element was answered before the change on the
+element itself, so a subtree built whole for the outer change was then
+rebuilt again for the inner ones.
+
+**Fix (patch 704).**
+- 704a, `html_rl_struct_scan` and helpers (html.c): keep the element or
+  parent a selector names. `:has()` reaches nothing (libcss never matches
+  it); `:is(.a .b):last-child` reaches children that are `.b`; a `>`
+  keeps its parent. Where the compound that flips is another element's, or
+  a sibling follows the group, the wide answer is taken instead.
+- 704b, `macos9_reconvert_try_local_batch` / `html_rl_mark_covered`
+  (html.c, macos9_reconvert.c): a batch tries outer changes first,
+  outermost first; a class, style, child-list or text change strictly
+  inside a subtree already built whole in this batch needs nothing more
+  (scripts do not run inside a batch). Excluded: the rebuilt element's
+  own changes, `<style>` and `<link>`, and all attribute changes. An
+  outer change that declines is tried again in its recorded place.
+
+**Tests.** `JS-704-struct-bound` (XB704 6/6, parents built whole 1, one
+sibling alone 3), `JS-704-struct-wide` (XW704 6/6, parents built whole
+4), `JS-704-nested-marks` (XN704 6/6, 7 changes answered by their
+ancestor's rebuild), each row-for-row against its parse-time build.
+Sandbox: fuzz 1440 cases with 704a's failures all among master's 10,
+batch fuzz 2160 with identical geometry, disarms bite on both halves.
+
+**Still open.** Not run on the Vita. The sibling-scan lever for
+`.prc-FormControl-...>:not(label)+*` (about 350 ms a GitHub load) was
+found on the way and is not touched.
+
+**Gate.** gate704.log exit 0: XB704 6/6, XW704 6/6, XN704 6/6; restage
+applied: 793 failed: 2 (known warts libhubbub/04 + libcss/08 only).

@@ -831,6 +831,12 @@ CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
 JS-713-title file:///app0:/testpages/JS-713-title.html
 JS-714-srcset file:///app0:/testpages/JS-714-srcset.html
+JS-704-struct-bound file:///app0:/testpages/JS-704-struct-bound.html
+CSS-704-struct-bound-ref file:///app0:/testpages/CSS-704-struct-bound-ref.html
+JS-704-struct-wide file:///app0:/testpages/JS-704-struct-wide.html
+CSS-704-struct-wide-ref file:///app0:/testpages/CSS-704-struct-wide-ref.html
+JS-704-nested-marks file:///app0:/testpages/JS-704-nested-marks.html
+CSS-704-nested-marks-ref file:///app0:/testpages/CSS-704-nested-marks-ref.html
 JS-708-remeasure file:///app0:/testpages/JS-708-remeasure.html
 JS-708-thrash file:///app0:/testpages/JS-708-thrash.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
@@ -3319,6 +3325,41 @@ ss714r=$(printf '%s\n' "$ss714seg" | sed -n 's/.*\[js\] \(SS714: [0-9]*\/[0-9]* 
 echo "  JS-714-srcset: ${ss714r:-no result} (SS714: 13/13 passed)"
 [ -n "$ss714seg" ] && printf '%s\n' "$ss714seg" | grep -o '\[js\] SS714 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ss714r" = "SS714: 13/13 passed" ] || fail "state of a srcset image"
+# Unit 704a: which children a structural rule can reach. A rule in :has() never
+# matches here; ":is(.a .b):last-child", ":is(.a .b)>:not(:last-child)" and
+# ".l>:not([x],:last-child)" name their element or its parent. Each was read as
+# "any child of any parent" (github: one element inserted in <body> built the
+# page again). Boxes: every one ends as its copy built at parse time; the counts
+# say how: the old last child alone (3), the parent whole only for the rule that
+# reaches more than eight (1).
+sb704seg=$(pgseg JS-704-struct-bound)
+sb704r=$(printf '%s\n' "$sb704seg" | sed -n 's/.*\[js\] \(XB704: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+sb704p=$(printf '%s\n' "$sb704seg" | grep -c "structural change: the parent's subtree rebuilt" || true)
+sb704a=$(printf '%s\n' "$sb704seg" | grep -c "structural change: 1 matching sibling restyled alone" || true)
+sb704d=$(fl_rows JS-704-struct-bound CSS-704-struct-bound-ref)
+echo "  JS-704-struct-bound: ${sb704r:-no result} (XB704: 6/6 passed); parents built whole ${sb704p} (1), siblings restyled alone ${sb704a} (3); rows differing from the parse-time build ${sb704d} (0)"
+[ -n "$sb704seg" ] && printf '%s\n' "$sb704seg" | grep -o '\[js\] XB704 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$sb704r" = "XB704: 6/6 passed" ] && [ "${sb704p:-0}" -eq 1 ] && [ "${sb704a:-0}" -eq 3 ] && [ "$sb704d" = 0 ] || fail "what a structural rule reaches (:has(), nested :is(), a later branch of :not())"
+# ...and where the wide answer, or another element, is the right one: the
+# compound that flips is not the outer one's, a sibling follows the group (past
+# a comment, a list's comma), a list names two compounds.
+sw704seg=$(pgseg JS-704-struct-wide)
+sw704r=$(printf '%s\n' "$sw704seg" | sed -n 's/.*\[js\] \(XW704: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+sw704p=$(printf '%s\n' "$sw704seg" | grep -c "structural change: the parent's subtree rebuilt" || true)
+sw704d=$(fl_rows JS-704-struct-wide CSS-704-struct-wide-ref)
+echo "  JS-704-struct-wide: ${sw704r:-no result} (XW704: 6/6 passed); parents built whole ${sw704p} (4); rows differing from the parse-time build ${sw704d} (0)"
+[ -n "$sw704seg" ] && printf '%s\n' "$sw704seg" | grep -o '\[js\] XW704 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$sw704r" = "XW704: 6/6 passed" ] && [ "${sw704p:-0}" -eq 4 ] && [ "$sw704d" = 0 ] || fail "structural rules whose flip reaches further than their outer compound"
+# Unit 704b: a batch answers a change on an element before the changes inside
+# it, and those are then in its rebuild: 7 of them on this page. Not the
+# element's own (3, 4), nor one outside (1).
+nm704seg=$(pgseg JS-704-nested-marks)
+nm704r=$(printf '%s\n' "$nm704seg" | sed -n 's/.*\[js\] \(XN704: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+nm704c=$(printf '%s\n' "$nm704seg" | sed -n 's/.*LIFE rebuild local: \([0-9]*\) changes* inside a subtree built whole earlier in the batch.*/\1/p' | awk '{s+=$1} END {print s+0}')
+nm704d=$(fl_rows JS-704-nested-marks CSS-704-nested-marks-ref)
+echo "  JS-704-nested-marks: ${nm704r:-no result} (XN704: 6/6 passed); changes answered by their ancestor's rebuild ${nm704c} (7); rows differing from the parse-time build ${nm704d} (0)"
+[ -n "$nm704seg" ] && printf '%s\n' "$nm704seg" | grep -o '\[js\] XN704 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$nm704r" = "XN704: 6/6 passed" ] && [ "${nm704c:-0}" -eq 7 ] && [ "$nm704d" = 0 ] || fail "nested changes in one batch: the outer one first, the inner ones in it"
 # Unit 708: a script that changes the page and measures it again and again in
 # one run gets the answers of the page as it is then, not of its first
 # measurement; and one that never stops doing so is held to a time limit.

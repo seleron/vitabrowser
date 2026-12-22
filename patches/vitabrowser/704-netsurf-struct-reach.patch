@@ -1,0 +1,636 @@
+# netsurf: structural rules reach only what they name; outer batch changes first (patch 704)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 722, applied: 792 failed: 2)
+#
+# 704a, html_rl_struct_scan: five GitHub structural selectors were read as
+# "any child of any parent", so one element inserted in <body> rebuilt the
+# page. They now keep the element or parent they name (:has() reaches
+# nothing -- libcss never matches it; nested :is() and a later :not()
+# branch keep their compound). Where the flip is on another element the
+# scan takes the wide answer instead.
+# 704b, macos9_reconvert_try_local_batch / html_rl_mark_covered: a batch
+# tries outer changes first, outermost first; a change strictly inside a
+# subtree already built whole in the batch needs nothing more (scripts do
+# not run inside a batch). Excluded: the rebuilt element itself, <style>
+# and <link>, and attribute changes.
+
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -7607,6 +7607,8 @@
+ };
+ static void html_rl_struct_ctx(const uint8_t *s, size_t a,
+ 		struct html_rl_struct_cp *cp);	/* patch 506 */
++static void html_rl_struct_ctx_fn(const uint8_t *s, size_t a, size_t b,
++		struct html_rl_struct_cp *c, int depth);	/* patch 704 */
+ /* Patch 463: 32 -> 256 -- youtube's components inject more <style>s than
+  * 32, and round-robin eviction then rescanned every sheet at every check
+  * (a sampling profile: 77% of the local path's time in the scans) */
+@@ -7835,6 +7837,57 @@
+ 	return a;
+ }
+ 
++/* Patch 704: the tag, id and classes of arg, a compound the same element
++ * must match too, added to c's (moved: arg keeps what is left) */
++static void html_rl_struct_cp_add(struct html_rl_struct_cp *c,
++		struct html_rl_struct_cp *arg)
++{
++	int m;
++
++	if (c->tag == NULL && arg->tag != NULL) {
++		c->tag = arg->tag;
++		arg->tag = NULL;
++	}
++	if (c->id == NULL && arg->id != NULL) {
++		c->id = arg->id;
++		arg->id = NULL;
++	}
++	for (m = 0; m < arg->ncl; m++) {
++		char **nc = realloc(c->classes, (c->ncl + 1) * sizeof(char *));
++		if (nc == NULL)
++			break;
++		c->classes = nc;
++		c->classes[c->ncl++] = arg->classes[m];
++		arg->classes[m] = NULL;
++	}
++}
++
++/* Patch 704: the first byte at or after q that is neither white space nor
++ * in a comment (a comment between a compound and the '+' after it hid
++ * the combinator) */
++static size_t html_rl_struct_skip(const uint8_t *s, size_t q, size_t len)
++{
++	for (;;) {
++		while (q < len && (s[q] == ' ' || s[q] == '\t' ||
++				   s[q] == '\n' || s[q] == '\r' ||
++				   s[q] == '\f'))
++			q++;
++		if (q + 1 >= len || s[q] != '/' || s[q + 1] != '*')
++			return q;
++		for (q += 2; q + 1 < len && !(s[q] == '*' &&
++					      s[q + 1] == '/'); q++)
++			;
++		q = q + 2 < len ? q + 2 : len;
++	}
++}
++
++/* Patch 704: is s[open], a '(', the one of ":has("? */
++static bool html_rl_struct_is_has(const uint8_t *s, size_t open)
++{
++	return open >= 4 && s[open - 4] == ':' &&
++		strncasecmp((const char *)s + open - 3, "has", 3) == 0;
++}
++
+ /* Patch 380: a structural pseudo-class as the argument of a functional
+  * one -- open is the '(' -- bounded by the OUTER compound when the
+  * function keeps its element (:not, :is, :where, :matches, :-webkit-any);
+@@ -7880,6 +7933,8 @@
+ 	while (b < len && !html_rl_struct_boundary(s[b]))
+ 		b++;
+ 	html_rl_struct_parse_cp(s, a, b, cp);
++	if (!cp->unbounded)	/* patch 704: ":is(.a .b):not(:last-child)" */
++		html_rl_struct_ctx_fn(s, a, b, cp, 0);
+ 	/* Patch 519: and its parent / ancestor context, as 506 keeps it for
+ 	 * a plain compound. stackoverflow's ".s-table.s-table__bx
+ 	 * tr>*:not(:last-child)" bounded only by its outer "*" matched every
+@@ -7915,6 +7970,11 @@
+ 	size_t i, k;
+ 	bool instr = false, incomment = false;
+ 	uint8_t quote = 0;
++	/* Patch 704: the '('s open at s[i] in this prelude, outermost first
++	 * (nopen may pass the array: the ones beyond are not kept), and how
++	 * many of them, counted from outside, are up to the first ":has(" */
++	size_t opens[16];
++	unsigned int nopen = 0, hasat = 0;
+ 
+ 	for (i = 0; i < len; i++) {
+ 		uint8_t ch = s[i];
+@@ -7944,6 +8004,30 @@
+ 			quote = ch;
+ 			continue;
+ 		}
++		if (ch == '(' || ch == ')') {	/* patch 704 */
++			size_t e0 = i;
++			while (e0 > 0 && s[e0 - 1] == '\\')
++				e0--;
++			if (((i - e0) & 1) != 0)
++				continue;	/* escaped: part of a name */
++			if (ch == '(') {
++				if (nopen < 16)
++					opens[nopen] = i;
++				nopen++;
++				if (hasat == 0 && html_rl_struct_is_has(s, i))
++					hasat = nopen;
++			} else if (nopen > 0) {
++				if (hasat == nopen)
++					hasat = 0;
++				nopen--;
++			}
++			continue;
++		}
++		if (ch == '{' || ch == '}' || ch == ';') {	/* patch 704 */
++			nopen = 0;
++			hasat = 0;
++			continue;
++		}
+ 		/* Patch 537: every token starts with ':' or 'c' -- the others
+ 		 * were compared one by one, a strlen() each, at every byte of
+ 		 * the sheet (stackoverflow's 830 KB sheet: 32 ms a scan) */
+@@ -7993,6 +8077,36 @@
+ 			}
+ 			while (b < len && !html_rl_struct_boundary(s[b]))
+ 				b++;
++			/* Patch 704: libcss parses :has() but never matches it
++			 * and does not even read its argument (patch 328): no
++			 * element's match can hang on a structural pseudo-class
++			 * in there. github's ".x:has(div:last-child:empty) a"
++			 * was kept unbounded, hit every child of <body>, and
++			 * each element its scripts insert there built the whole
++			 * page again. */
++			if (hasat != 0) {
++				i = b > i ? b - 1 : i;
++				break;
++			}
++			/* Patch 704: inside a functional pseudo-class, is the
++			 * compound the last of its branch (what follows is ','
++			 * or ')')? Then the element is the outer compound's
++			 * too; if not (":is(.a:first-child .b)"), it is another
++			 * one, and the outer compound says nothing about it. */
++			bool ingroup = nopen > 0, subject = false, first;
++			{
++				size_t z = html_rl_struct_skip(s, b, len);
++				size_t y = a;
++				subject = ingroup && z < len &&
++					(s[z] == ',' || s[z] == ')');
++				while (y > 0 && (s[y - 1] == ' ' ||
++				    s[y - 1] == '\t' || s[y - 1] == '\n' ||
++				    s[y - 1] == '\r' || s[y - 1] == '\f'))
++					y--;
++				/* its branch is this one compound */
++				first = y > 0 && (s[y - 1] == '(' ||
++						s[y - 1] == ',');
++			}
+ 			if (e->ncps >= HTML_RL_STRUCT_CP_MAX) {
+ 				e->overflow = true;
+ 			} else {
+@@ -8017,20 +8131,43 @@
+ 					 * compound's element, so its tag, id and
+ 					 * classes still bound it; :has() and others
+ 					 * stay unbounded */
+-					if (a > 0 && s[a - 1] == '(')
+-						html_rl_struct_outer_cp(s, len, a - 1,
++					/* Patch 704: in a list's later branch too
++					 * (github's ".x>:not([y],:last-child)" kept
++					 * neither a compound nor a context); and the
++					 * branch's own compound bounds it as well */
++					if (nopen > 16) {
++						n[e->ncps].unbounded = true;
++					} else if (subject && first) {
++						struct html_rl_struct_cp in;
++						html_rl_struct_outer_cp(s, len,
++							opens[nopen - 1],
+ 							&n[e->ncps]);
+-					else {
++						memset(&in, 0, sizeof(in));
++						html_rl_struct_parse_cp(s, a, b, &in);
++						if (!in.unbounded)
++							html_rl_struct_cp_add(
++								&n[e->ncps], &in);
++						html_rl_struct_cp_free(&in);
++					} else {
+ 						html_rl_struct_parse_cp(s, a, b,
+ 							&n[e->ncps]);
++						/* patch 704: github's ":is(.a .b)
++						 * :last-child" is one of .b */
++						if (!n[e->ncps].unbounded)
++							html_rl_struct_ctx_fn(s, a, b,
++								&n[e->ncps], 0);
+ 						html_rl_struct_ctx(s, a,
+ 							&n[e->ncps]);	/* 506 */
+ 					}
+ 					{	/* patch 405 */
+ 						size_t q = b;
+ 						bool unknown = false;
+-						if (a > 0 && s[a - 1] == '(') {
+-							/* inside a functional pseudo
++						if (nopen > 16) {
++							unknown = true;	/* patch 704 */
++						} else if (subject) {
++							/* (patch 704: in any branch, with
++							 * a combinator before it or not)
++							 * inside a functional pseudo
+ 							 * (youtube: .tab:not(.x):not(
+ 							 * :last-of-type)): what follows
+ 							 * the OUTER compound -- past the
+@@ -8039,7 +8176,8 @@
+ 							 * ')' first: nested deeper, not
+ 							 * seen here. */
+ 							int depth = 0;
+-							for (q = a - 1; q < len; q++) {
++							for (q = opens[nopen - 1]; q < len;
++							     q++) {
+ 								if (s[q] == '(')
+ 									depth++;
+ 								else if (s[q] == ')' &&
+@@ -8067,13 +8205,16 @@
+ 									break;
+ 								q++;
+ 							}
+-							if (q >= len || s[q] == ')')
++							/* patch 704: in an outer list
++							 * a ',' hides what follows it as
++							 * a ')' does */
++							q = html_rl_struct_skip(s, q,
++									len);
++							if (q >= len || s[q] == ')' ||
++							    (nopen > 1 && s[q] == ','))
+ 								unknown = true;
+ 						}
+-						while (q < len && (s[q] == ' ' ||
+-						    s[q] == '\t' || s[q] == '\n' ||
+-						    s[q] == '\r' || s[q] == '\f'))
+-							q++;
++						q = html_rl_struct_skip(s, q, len);
+ 						n[e->ncps].sib_after = unknown ||
+ 							(q < len && (s[q] == '+' ||
+ 							 s[q] == '~'));
+@@ -8181,7 +8322,12 @@
+  * every child of <body> -- wpblog's <body> built again whole for each of
+  * its 5 inserted <div>s, 150 ms a load. A comma list or a combinator in
+  * the argument adds nothing (as before); :not() never does. The context
+- * stays a broader match than the rule's, which is all 506 needs. */
++ * stays a broader match than the rule's, which is all 506 needs.
++ * Patch 704: an argument with combinators and no comma adds its LAST
++ * compound, the one the element itself must match -- what flattened CSS
++ * nesting writes: github's ":is(.button--small .button-content)>
++ * :not(:last-child)" kept no context and reached the children of <body>.
++ * Used for the structural compound itself too. */
+ static void html_rl_struct_ctx_fn(const uint8_t *s, size_t a, size_t b,
+ 		struct html_rl_struct_cp *c, int depth)
+ {
+@@ -8193,7 +8339,7 @@
+ 	if (depth > 4)
+ 		return;
+ 	while (i < b) {
+-		size_t n0, n1, open, close, j;
++		size_t n0, n1, open, close, j, last;
+ 		int d = 0, k;
+ 		bool one = true;
+ 
+@@ -8255,6 +8401,7 @@
+ 		if (a >= j)
+ 			continue;
+ 		d = 0;
++		last = a;
+ 		{
+ 			uint8_t q = 0;
+ 			size_t t;
+@@ -8271,42 +8418,27 @@
+ 					d++;
+ 				else if (ch == ')' || ch == ']')
+ 					d--;
+-				else if (d == 0 && (ch == ',' || ch == ' ' ||
++				else if (d == 0 && ch == ',')
++					one = false;
++				else if (d == 0 && (ch == ' ' ||
+ 					 ch == '\t' || ch == '\n' ||
+ 					 ch == '\r' || ch == '\f' ||
+ 					 ch == '>' || ch == '+' || ch == '~'))
+-					one = false;
++					last = t + 1;	/* patch 704 */
+ 			}
+ 		}
+-		if (!one)
++		if (!one || last >= j)
+ 			continue;
++		a = last;	/* patch 704 */
+ 		{
+ 			struct html_rl_struct_cp arg;
+-			int m;
+ 			memset(&arg, 0, sizeof(arg));
+ 			html_rl_struct_parse_cp(s, a, j, &arg);
+ 			if (!arg.unbounded)
+ 				html_rl_struct_ctx_fn(s, a, j, &arg,
+ 						depth + 1);
+-			if (!arg.unbounded) {
+-				if (c->tag == NULL && arg.tag != NULL) {
+-					c->tag = arg.tag;
+-					arg.tag = NULL;
+-				}
+-				if (c->id == NULL && arg.id != NULL) {
+-					c->id = arg.id;
+-					arg.id = NULL;
+-				}
+-				for (m = 0; m < arg.ncl; m++) {
+-					char **nc = realloc(c->classes,
+-						(c->ncl + 1) * sizeof(char *));
+-					if (nc == NULL)
+-						break;
+-					c->classes = nc;
+-					c->classes[c->ncl++] = arg.classes[m];
+-					arg.classes[m] = NULL;
+-				}
+-			}
++			if (!arg.unbounded)
++				html_rl_struct_cp_add(c, &arg);
+ 			html_rl_struct_cp_free(&arg);
+ 		}
+ 	}
+@@ -10775,6 +10907,59 @@
+ 	return NULL;
+ }
+ 
++/* Patch 704: is a class, style, child-list or text mark on vnode answered
++ * by a whole rebuild made earlier in the open batch (html_rl_flex_restyle:
++ * the element's subtree cascaded and built again from the DOM)? JS does not
++ * run inside a batch, so that rebuild read the DOM this mark is about. Such
++ * a change reaches vnode's own subtree, its siblings (+ / ~, structural
++ * rules) and theirs -- :has() never matches here (patch 328) -- so all of
++ * it lies in the rebuilt subtree when vnode is STRICTLY inside it. Not for
++ * the rebuilt element itself: its class or :empty can reach its own
++ * siblings. A text node's change is its parent's (the parent's :empty), so
++ * the parent must be strictly inside. The caller leaves attribute marks
++ * out: a rebuild carries frames over by their element (428), so a new src
++ * is not in it. A <style> or <link> is left out too: it is more than its
++ * boxes. */
++static unsigned int html_rl_marks_covered;
++int html_rl_mark_covered(void *vnode);
++int html_rl_mark_covered(void *vnode)
++{
++	extern void *html_rl_parent_of(void *node);
++	dom_node *n, *p;
++	dom_node_type type;
++	unsigned int k;
++	bool hit = false;
++	char *tag;
++
++	if (html_rl_batch_open <= 0 || html_rl_whole_n == 0 || vnode == NULL ||
++	    dom_node_get_node_type((dom_node *) vnode, &type) != DOM_NO_ERR)
++		return 0;
++	n = type == DOM_ELEMENT_NODE ? dom_node_ref((dom_node *) vnode) :
++			html_rl_parent_of(vnode);
++	if (n == NULL)
++		return 0;
++	tag = html_rl_struct_tag(n);
++	if (tag == NULL || strcmp(tag, "style") == 0 ||
++	    strcmp(tag, "link") == 0) {
++		free(tag);
++		dom_node_unref(n);
++		return 0;
++	}
++	free(tag);
++	while (n != NULL && !hit) {
++		p = html_rl_parent_of(n);
++		dom_node_unref(n);
++		n = p;
++		for (k = 0; k < html_rl_whole_n && n != NULL && !hit; k++)
++			hit = html_rl_whole_root[k] == n;
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	if (hit)
++		html_rl_marks_covered++;
++	return hit ? 1 : 0;
++}
++
+ static void html_rl_reformat(html_content *c)
+ {
+ 	if (html_rl_batch_open > 0) {
+@@ -10793,6 +10978,7 @@
+ 	if (html_rl_batch_open++ == 0) {
+ 		html_rl_layout_pending = false;
+ 		html_rl_layouts_folded = 0;
++		html_rl_marks_covered = 0;	/* patch 704 */
+ 		html_rl_whole_release();	/* unit 556 */
+ 	}
+ }
+@@ -10803,6 +10989,11 @@
+ 	if (html_rl_batch_open <= 0 || --html_rl_batch_open > 0)
+ 		return;
+ 	html_rl_whole_release();	/* unit 556 */
++	if (html_rl_marks_covered > 0)	/* patch 704: one line a batch */
++		macsurf_debug_log_writef("LIFE rebuild local: %u change%s "
++			"inside a subtree built whole earlier in the batch, "
++			"nothing more to rebuild", html_rl_marks_covered,
++			html_rl_marks_covered == 1 ? "" : "s");
+ 	if (!html_rl_layout_pending)
+ 		return;
+ 	html_rl_layout_pending = false;
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -23,6 +23,7 @@
+  * This is part of MacSurf, built on the NetSurf engine. Licensed under GPL v2.
+  */
+ 
++#include <stdint.h>
+ #include <string.h>
+ 
+ #include "macos9.h"
+@@ -1517,6 +1518,9 @@
+ 	 * own text edit: no box can change, and the sheet marks for itself
+ 	 * (html.c has the argument). */
+ 	extern int html_rl_style_text_absorb(struct content *c, void *node);
++	/* Patch 704 - 1 when a rebuild of this batch already built the
++	 * subtree this mark's change is in (html.c has the argument) */
++	extern int html_rl_mark_covered(void *node);
+ 
+ 	/* a class change on an inline-level element: its block (patch 173).
+ 	 * Patch 186 passes the pre-mutation class value for the precise
+@@ -1529,6 +1533,10 @@
+ 				void *node);
+ 		return html_reconvert_local_focus(c, node) == 0;
+ 	}
++	if ((kind == MACOS9_DOMMUT_SETATTR_CLASS ||
++	     kind == MACOS9_DOMMUT_SETATTR_STYLE) &&
++	    html_rl_mark_covered(node))		/* patch 704 */
++		return 1;
+ 	if (kind == MACOS9_DOMMUT_SETATTR_CLASS)
+ 		return html_reconvert_local_class(c, node, old_class) == 0;
+ 	/* Patch 370: a style attribute change (el.style.x = ..., a style
+@@ -1551,6 +1559,8 @@
+ 				"LIFE STYLETEXT absorbed kind=%d", kind);
+ 			return 1;
+ 		}
++		if (html_rl_mark_covered(node))		/* patch 704 */
++			return 1;
+ 		break;
+ 	case MACOS9_DOMMUT_SETATTRIBUTE:
+ 	case MACOS9_DOMMUT_REMOVEATTRIBUTE:
+@@ -1643,6 +1653,73 @@
+ 	return 0;
+ }
+ 
++/* Patch 704 - the marks of slot i whose element holds another mark's, the
++ * outermost first, into ord[] (-1 the primary, else an index into
++ * extra[]); 0 when every one of them was recorded before all it holds: the
++ * recorded order is then as good. Such a change often ends in its
++ * element's subtree built whole, and the marks inside are answered by it
++ * (html_rl_mark_covered); answered before it, their rebuilds were thrown
++ * away -- github: <header> 104 ms, <main> 260 ms, then <body> 359 ms with
++ * both in it. */
++static int macos9_reconvert_holders(int i, short *ord)
++{
++	extern void *html_rl_parent_of(void *node);
++	static short depth[RECONVERT_MAX_EXTRA + 1];
++	static short byptr[RECONVERT_MAX_EXTRA + 1];	/* sorted by node */
++	static unsigned char holds[RECONVERT_MAX_EXTRA + 1];
++	int n = g_pending[i].extra_n + 1;
++	int a, k, nh = 0, late = 0;
++
++#define HOLD_NODE(q) ((q) == 0 ? g_pending[i].node : \
++		g_pending[i].extra[(q) - 1].node)
++	if (n < 2)
++		return 0;
++	for (a = 0; a < n; a++) {
++		holds[a] = 0;
++		for (k = a; k > 0 && (uintptr_t) HOLD_NODE(byptr[k - 1]) >
++				(uintptr_t) HOLD_NODE(a); k--)
++			byptr[k] = byptr[k - 1];
++		byptr[k] = (short) a;
++	}
++	for (a = 0; a < n; a++) {
++		void *p = html_rl_parent_of(HOLD_NODE(a));
++		depth[a] = 0;
++		while (p != NULL) {
++			void *up;
++			int lo = 0, hi = n;
++			depth[a]++;
++			while (lo < hi) {	/* the first mark on p */
++				int mid = (lo + hi) / 2;
++				if ((uintptr_t) HOLD_NODE(byptr[mid]) <
++						(uintptr_t) p)
++					lo = mid + 1;
++				else
++					hi = mid;
++			}
++			for (; lo < n && HOLD_NODE(byptr[lo]) == p; lo++) {
++				holds[byptr[lo]] = 1;
++				if (byptr[lo] > a)
++					late = 1;	/* recorded after it */
++			}
++			up = html_rl_parent_of(p);
++			macsurf_reconvert_node_unref(p);
++			p = up;
++		}
++	}
++	if (!late)
++		return 0;
++	for (a = 0; a < n; a++) {	/* recorded order among equals */
++		if (!holds[a])
++			continue;
++		for (k = nh; k > 0 && depth[ord[k - 1] + 1] > depth[a]; k--)
++			ord[k] = ord[k - 1];
++		ord[k] = (short) (a - 1);
++		nh++;
++	}
++#undef HOLD_NODE
++	return nh;
++}
++
+ /* Patch 515: the batch, laid out once at its end (html.c) */
+ static int macos9_reconvert_try_local_batch(int i, struct content *c);
+ static int macos9_reconvert_try_local(int i, struct content *c)
+@@ -1664,6 +1741,10 @@
+ 	int j;
+ 	int deferred = -1;
+ 	int late = 0;		/* unit 556 */
++	/* patch 704: marks answered ahead of their recorded place, [0] the
++	 * primary; how many; how many marks were tried in all */
++	static unsigned char early[RECONVERT_MAX_EXTRA + 1];
++	int nearly = 0, tried;
+ 	/* Patch 309 - cost guard (doc 20 stage 1): the budget is this
+ 	 * content's initial conversion cost in microseconds. Marks are
+ 	 * answered in recorded order while the cumulative local cost
+@@ -1736,6 +1817,52 @@
+ 				"marks answered after their ancestor's class or "
+ 				"style change");
+ 	}
++	/* Patch 704 - the marks that hold others first, when one was recorded
++	 * after a mark it holds. Any order gives the same boxes: JS does not
++	 * run inside a batch, every answer reads the same DOM (556's
++	 * argument), and the recorded order was only the script's. One that
++	 * declines here touched nothing and is tried again in its recorded
++	 * place, where a decline means what it always did. */
++	memset(early, 0, sizeof(early));
++	if (!g_pending[i].coalesced) {
++		static short ord[RECONVERT_MAX_EXTRA + 1];
++		int nh = macos9_reconvert_holders(i, ord), k;
++		for (k = 0; k < nh; k++) {
++			int r;
++			j = ord[k];
++			if (k > 0 && macos9_reconvert_guard_trips(
++					macos9_micros() - t0 - html_rl_fill_us,
++					budget, k, g_pending[i].extra_n + 1 -
++					nearly)) {
++				g_fc_reason = 4;
++				return 0;
++			}
++			r = j < 0 ? macos9_reconvert_try_local_one(c,
++					g_pending[i].node, g_pending[i].kind,
++					g_pending[i].old_class,
++					g_pending[i].attr_name,
++					g_pending[i].rm_state,
++					g_pending[i].rm_next) :
++				macos9_reconvert_try_local_one(c,
++					g_pending[i].extra[j].node,
++					g_pending[i].extra[j].kind,
++					g_pending[i].extra[j].old_class,
++					g_pending[i].extra[j].attr_name,
++					g_pending[i].extra[j].rm_state,
++					g_pending[i].extra[j].rm_next);
++			if (r) {
++				early[j + 1] = 1;
++				nearly++;
++			}
++		}
++		(void) html_rl_take_unsettled();	/* the retry's to say */
++		if (nh > 0)
++			macsurf_debug_log_writef("LIFE rebuild local: %d of %d "
++				"marks hold others, answered first (%d "
++				"answered)", nh, g_pending[i].extra_n + 1,
++				nearly);
++	}
++	tried = nearly + (early[0] ? 0 : 1);
+ 	if (g_pending[i].coalesced && !late) {	/* patch 464 */
+ 		extern int html_rl_subtree_rebuild(struct content *, void *);
+ 		g_one_fail_kind = 0;
+@@ -1745,15 +1872,16 @@
+ 			return 0;
+ 		}
+ 	} else
+-	if (!late &&
++	if (!late && !early[0] &&
+ 	    !macos9_reconvert_try_local_one(c, g_pending[i].node,
+ 			g_pending[i].kind, g_pending[i].old_class,
+ 			g_pending[i].attr_name, g_pending[i].rm_state,
+ 			g_pending[i].rm_next)) {
+ 		g_fc_reason = g_one_fail_kind ? 1 : 2;
+ 		/* patch 442: the first mark declined, the tree untouched
+-		 * (declines are non-destructive) -- may wait */
+-		g_defer_unsettled = html_rl_take_unsettled();
++		 * (declines are non-destructive) -- may wait (704: unless
++		 * another was answered before it) */
++		g_defer_unsettled = html_rl_take_unsettled() && nearly == 0;
+ 		return 0;
+ 	}
+ 	/* Patch 301 - answer the extra precise marks in the order they
+@@ -1771,16 +1899,19 @@
+ 	 * declines are the structural cases (patches 192/198) whose
+ 	 * answer is the rebuild, not a retry. */
+ 	for (j = 0; j < g_pending[i].extra_n; j++) {
++		if (early[j + 1])	/* patch 704 */
++			continue;
+ 		/* Patch 309 - the guard is checked before each further mark;
+ 		 * the primary's cost is already in the cumulative t0 above.
+ 		 * Patch 452: on the marks left, not the cost already spent */
+ 		if (macos9_reconvert_guard_trips(macos9_micros() - t0 -
+ 				html_rl_fill_us, budget,
+-				1 + j, g_pending[i].extra_n - j +
++				tried, g_pending[i].extra_n + 1 - tried +
+ 				(deferred >= 0 ? 1 : 0))) {
+ 			g_fc_reason = 4;
+ 			return 0;
+ 		}
++		tried++;
+ 		if (macos9_reconvert_try_local_one(c, g_pending[i].extra[j].node,
+ 				g_pending[i].extra[j].kind,
+ 				g_pending[i].extra[j].old_class,
