@@ -33827,3 +33827,153 @@ Main-tree gate (8 shards, HTTPD_PORT=45460): exit 0, 247 s, WORKER 14/14,
 WORKERLEAK 50/50, teardown leaked_main_obj=0, OOMPROBE 2/2, BLOB 17/19. Open:
 navigator self-contradictions (vendor "Anthropic/MPLS", hardwareConcurrency
 1, product "MacSurf") left as they are; Stack Overflow's layout is unit 688.
+
+## 2026-12-22 -- unit 683 (Review 1): claude.ai/login -- app card, buttons and logo
+
+**The problem as a user sees it.** On `claude.ai/login` (960x544) the
+"Download" button was a ~21px black bar with its text drawn over/under
+it instead of a 40px rounded black button with centred white text,
+"Continue with Google" wrapped to two lines in a tall box, the Claude
+logo and the "Get the app" icon drew black instead of orange, and the
+cookie dialog's buttons ran past the bottom. The "Get the app" card's
+icon and heading were present in ours all along -- the "thin black bar"
+in the baseline frame was the WebAssembly HUD toast, which the SPEC
+says to ignore.
+
+**Cause and fix.** Four libcss / serializer gaps, each a new pass in
+`css_rewrite.c` / `vb_inline_svg.c` (away from unit 681's `@layer`
+code; functions: `macsurf__rewrite_var_calc_custom`,
+`macsurf__rewrite_px_calc`, `macsurf__rewrite_not_has_drop`,
+`vb683_var_env_colour` + `ser_node` env threading). (1) A custom
+property defined as `var(--name, calc(...))` resolved wrong (42px) or
+dropped -- the calc fallback is the one shape libcss's var()
+substitution mangles; substitute the definition or the fallback once.
+(2) `line-height: calc(...rem...)` and `border-radius: calc(...)`
+were dropped by libcss's parsers; fold px/rem calc() to plain px
+(rem = 16px). (3) The cds-button host rule setting
+`--_button-served-*` was `cds-button:not([hydrated],[icononly]:not(...),:has(>...,>...))`;
+with no `:has()` in libcss the whole rule dropped, leaving inner
+buttons content-sized with 0 padding/margin. (4) The inline-SVG
+serializer replaced every `fill` attribute with the computed style,
+but libcss ignores `var()` in presentation attributes and has no
+`url()` paints, so the logo star (`fill="var(--cds-clay, #d97757)"`)
+and the gradient app icon drew black.
+
+**Review 1 hardening.** The `:has()` drop is an over-approximation:
+`:not(A, :has(B))` means "not A AND no B", so dropping the argument
+also matches elements that do have B. It is now narrowed to a
+custom-element subject with every dropped `:has()` argument
+child-combinator scoped (`>`), and every drop is logged as
+`CSS683 not-has dropped <selector>` so the wide check can audit it.
+The SVG `var()` fill now resolves `--name` from the element's
+`css_custom_env` first (threaded parent->child through
+`html_svg_get_style`; the produced env is finalised, so its tokens
+are computed values), and only uses the literal fallback when the
+property is undefined or not a parseable hex/rgb()/named colour.
+
+**Test pages and gate checks.** All in `tools/run-vita-sim.sh`,
+`./gate.sh 1` -> `GATE_EXIT:0`: `CSS-683-varcalc.html` DV683 5/5,
+`CSS-683-pxcalc.html` PC683 5/5 (pure px/rem calc, no var()),
+`CSS-683-cds-host.html` CH683 6/6, `CSS-683-cds-served.html` CS683
+5/5, `CSS-683-served-has.html` SV683 2/2, `CSS-683-consent-media.html`
+CM683 4/4 (consent asserts the coarse-pointer profile: Chrome 2/4 by
+design, `(pointer: fine)` is device-correctly false on the Vita),
+`SVG-683-varfill.html` SG683 4/4 plus a painted-pixel check
+(logo1/2 `#d97757`, logo3 in a wrapper defining `--cds-clay: #00ff00`
+painting green -- env wins over the fallback -- app-icon gradient
+flat second stop `#DB6843`, centre white). Every mechanism was
+disarmed once (break asserted landed, then restored): var-calc
+substitution 5/5 -> 2/5 (42px); px/rem folding 5/5 -> 0/5;
+`:has()` drop 2/2 -> 0/2 (log silent); SVG var()/url() fills: pixels
+217,119,87 / 0,255,0 / 219,104,67 -> all black (geometry title
+unchanged, as designed).
+
+**Numbers.** Scorecard, one run per arm, all 21 sites,
+`--reuse-ref /home/seleron/vitabrowser-work/score/sc-final`,
+base = the unpatched build: all 84.4 -> 84.6; claude 88.0 -> 89.4,
+visual 0.736 -> 0.771, text 0.969 both; hackernews 63.3 -> 64.9,
+visual 0.785 -> 0.812; the other 19 sites identical (no visual drop
+over 0.01, none at all). The `:has()` drop fired exactly once, on
+claude (`cds-button`) -- the intended rule; zero drops on all other
+sites. Frames inspected: logo orange, Download 40px black bar,
+"Continue with Google" one line, cookie buttons inside the dialog.
+
+**Still open.** `(pointer: fine)` / `(hover: hover)` media queries
+answer false on the Vita profile (shared libcss patch 213), so the
+consent buttons stay 32px rather than Chrome's 28px; `border-radius:
+calc(...)` with `%` or two values is left for libcss; libsvgtiny
+paints linear gradients flat (the app icon's stops are both orange,
+so it still reads orange); a `var()` fill whose defined value is a
+colour form other than hex/rgb()/named still falls back to the
+literal fallback.
+
+## 2026-12-22 -- unit 683 (Review 2): SVG var() fills no longer mirror libcss internals
+
+**The problem as a user sees it.** None new on the live site: the
+Review 1 engine behaviour stands. The blocker was a build/portability
+one — the Review 1 code that resolved a `var(--cds-clay, #d97757)`
+fill from the element's custom-property environment mirrored
+libcss's private entry/token struct layouts with 64-bit host-size
+`_Static_assert`s and called the internal `css__cp_env_find`, so it
+could not compile on the 32-bit ARM Vita and broke the shared-library
+patch boundary.
+
+**Cause and fix.** `vb_inline_svg.c` had no public way to ask libcss
+what a custom property holds: the public headers leave
+`css_custom_env` opaque and only offer env plumbing
+(`css_custom_env_ref`/`_unref`, `css_select_ctx_take_custom_env`).
+All mirroring was removed — the four structs, the four asserts, the
+`extern css__cp_env_find`, the token constants and the token
+parsing — together with the `css_custom_env` threading through
+`ser_node` (nothing else used it). A `var()` fill now paints its
+literal fallback only and logs `SVG683 var fill fallback --name`
+once per name, so the gap stays visible. On claude itself this
+changes nothing: `:root` defines `--cds-clay` to the same
+`#d97757` as the fallback.
+
+**Test pages and gate checks.** `SVG-683-varfill.html` and its
+`tools/run-vita-sim.sh` pixel check now assert the current
+behaviour: a wrapper defining `--cds-clay: #00ff00` still paints
+the fallback `217,119,87` (not green), with the gap named in both
+files. `./gate.sh 2` -> `GATE_EXIT:0` (all seven 683 checks pass;
+SVG pixels `217,119,87 217,119,87 217,119,87 219,104,67
+250,249,245`). Disarm: disabling the fallback branch paints the
+three var() rects black (`0,0,0`) while geometry still reads 4/4;
+restored, the fallback pixels and the two once-per-name log lines
+return. Patch: `PATCH OK (2 files byte-identical)`; commit
+`d893936` on `pi/claudelogin`.
+
+**Still open (gap, stated plainly).** A `var()` fill whose custom
+property is defined to a *different* colour paints the literal
+fallback, not the defined value. The proper fix is proposed in
+`notes/libcss-accessor.md`: a public libcss
+`css_error css_custom_env_get(const css_custom_env *env,
+lwc_string *name, char **value_text)` in `include/libcss/select.h`
+(implemented in `src/select/select.c` or as a wrapper in
+`src/parse/custom_properties.c` over `css__cp_env_find`), after
+which `vb_inline_svg.c` re-threads the environment and the
+`SVG-683` check flips logo3 to `0,255,0`. Until then the only
+other open items are the ones from Review 1: `(pointer: fine)` on
+the Vita profile, `%`/two-value `border-radius: calc(...)`, and
+flat libsvgtiny gradients.
+
+**Reviewer note (controller, 2026-12-22):** returned twice. Review 1: the first
+delivery was uncommitted, registered no gate pages, had no disarm evidence and
+no wide check; its `:has()`-inside-`:not()` drop changed selector meaning for
+every element, and its SVG `var()` fill always used the fallback colour. Review 2:
+the fix for the fill mirrored libcss's PRIVATE custom-property structs, guarded by
+64-bit `_Static_assert` sizes (24/32/40/48), and called the internal
+`css__cp_env_find`. The Vita is 32-bit ARM, so the device build would not
+compile; the mirror was removed. The fill uses the literal fallback, logs
+`SVG683 var fill fallback`, and the proper public accessor is proposed in the
+unit's notes/libcss-accessor.md for the controller. A rule against host-size
+asserts and private library internals is now in RULES.md. Controller checks:
+own disarm of `macsurf__rewrite_px_calc` (PC683 0/5, restored 5/5); the `:has()`
+drop is narrowed to custom-element subjects with child-combinator arguments and
+logged (fires once, on claude only, across the 21 sites); frame shows the orange
+logo, the rounded 40 px Download bar and one-line "Continue with Google". On
+master against the sc685 references: claude 88.0 -> 89.4 (visual 0.736 ->
+0.771). hackernews 91.2 -> 90.2 was checked with the pre-683 binary in the same
+minute: identical (90.2 / 0.835), so content drift. Main-tree gate exit 0,
+262 s, all seven 683 checks. Not fixed: the Download label is grey on the black
+button (Chrome: white).
