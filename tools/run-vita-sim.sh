@@ -789,6 +789,7 @@ SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
 CSS-689-underline-split file:///app0:/testpages/CSS-689-underline-split.html
+CSS-693-onetrust-font file:///app0:/testpages/CSS-693-onetrust-font.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -3023,6 +3024,18 @@ wl689r=$(printf '%s\n' "$wl689seg" | sed -n 's/.*\[js\] \(WL689: [0-9]*\/[0-9]* 
 echo "  CSS-689-welcome: ${wl689r:-no result} (WL689: 4/4 passed)"
 [ -n "$wl689seg" ] && printf '%s\n' "$wl689seg" | grep -o '\[js\] WL689 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$wl689r" = "WL689: 4/4 passed" ] || fail "welcome toggle chevron stays on the button's line (overflow:auto shrink-to-fit)"
+# Unit 693 (lite.cnn.com OneTrust banner): computed font-sizes are
+# correct -- title 1.2em/1.3, text+buttons 0.813em (the later rule
+# beating 0.88em/1.4) against the 16px #onetrust-banner-sdk. The
+# live wrap difference is font-family resolution (host Chrome:
+# Ubuntu; Vita: DejaVu Sans), not font-size; this page pins the
+# cascade so a future em regression is caught. Chromium-verified
+# 8/8; ours 8/8 (JS bridge reports integer px).
+ot693seg=$(pgseg CSS-693-onetrust-font)
+ot693r=$(printf '%s\n' "$ot693seg" | sed -n 's/.*\[js\] \(OT693: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-693-onetrust-font: ${ot693r:-no result} (OT693: 8/8 passed)"
+[ -n "$ot693seg" ] && printf '%s\n' "$ot693seg" | grep -o '\[js\] OT693 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$ot693r" = "OT693: 8/8 passed" ] || fail "OneTrust em font-sizes (title 1.2em, text/buttons 0.813em over 16px)"
 # Unit 689: text-decoration underline anchored on the glyph baseline
 # (not 0.9 x line height), full decoration colour (no 50% background
 # blend), one run across word spaces. Snapshot: 16px/30px link at
