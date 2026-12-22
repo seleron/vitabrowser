@@ -766,6 +766,13 @@ CSS-674-tallest-ib file:///app0:/testpages/CSS-674-tallest-ib.html
 CSS-674-heading file:///app0:/testpages/CSS-674-heading.html
 CSS-674-themevar file:///app0:/testpages/CSS-674-themevar.html
 SVG-674-currentcolor file:///app0:/testpages/SVG-674-currentcolor.html
+CSS-683-varcalc file:///app0:/testpages/CSS-683-varcalc.html
+CSS-683-pxcalc file:///app0:/testpages/CSS-683-pxcalc.html
+CSS-683-cds-host file:///app0:/testpages/CSS-683-cds-host.html
+CSS-683-cds-served file:///app0:/testpages/CSS-683-cds-served.html
+CSS-683-served-has file:///app0:/testpages/CSS-683-served-has.html
+CSS-683-consent-media file:///app0:/testpages/CSS-683-consent-media.html
+SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2867,6 +2874,57 @@ tv674r=$(printf '%s\n' "$tv674seg" | sed -n 's/.*\[js\] \(TV674: [0-9]*\/[0-9]* 
 echo "  CSS-674-themevar: ${tv674r:-no result} (TV674: 5/5 passed)"
 [ -n "$tv674seg" ] && printf '%s\n' "$tv674seg" | grep -o '\[js\] TV674 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$tv674r" = "TV674: 5/5 passed" ] || fail "double-attribute theme var selectors"
+# Unit 683 (claude.ai/login): var(--name, calc()) custom definitions,
+# px/rem calc() folding in line-height/border-radius, the :not() :has()
+# drop, and var()/url() SVG fills. Chromium-verified; consent-media
+# asserts the Vita coarse-pointer profile (Chrome: 2/4 by design).
+dv683seg=$(pgseg CSS-683-varcalc)
+dv683r=$(printf '%s\n' "$dv683seg" | sed -n 's/.*\[js\] \(DV683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-683-varcalc: ${dv683r:-no result} (DV683: 5/5 passed)"
+[ -n "$dv683seg" ] && printf '%s\n' "$dv683seg" | grep -o '\[js\] DV683 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$dv683r" = "DV683: 5/5 passed" ] || fail "var(--name, calc()) custom definition substitution"
+pc683seg=$(pgseg CSS-683-pxcalc)
+pc683r=$(printf '%s\n' "$pc683seg" | sed -n 's/.*\[js\] \(PC683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-683-pxcalc: ${pc683r:-no result} (PC683: 5/5 passed)"
+[ -n "$pc683seg" ] && printf '%s\n' "$pc683seg" | grep -o '\[js\] PC683 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$pc683r" = "PC683: 5/5 passed" ] || fail "px/rem calc() folding in line-height/border-radius"
+ch683seg=$(pgseg CSS-683-cds-host)
+ch683r=$(printf '%s\n' "$ch683seg" | sed -n 's/.*\[js\] \(CH683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-683-cds-host: ${ch683r:-no result} (CH683: 6/6 passed)"
+[ -n "$ch683seg" ] && printf '%s\n' "$ch683seg" | grep -o '\[js\] CH683 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$ch683r" = "CH683: 6/6 passed" ] || fail "cds-button host size via var(--name, calc()) and calc() line-height/radius"
+cs683seg=$(pgseg CSS-683-cds-served)
+cs683r=$(printf '%s\n' "$cs683seg" | sed -n 's/.*\[js\] \(CS683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-683-cds-served: ${cs683r:-no result} (CS683: 5/5 passed)"
+[ -n "$cs683seg" ] && printf '%s\n' "$cs683seg" | grep -o '\[js\] CS683 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$cs683r" = "CS683: 5/5 passed" ] || fail "cds-button served button stretch (custom props, negative margins)"
+sv683seg=$(pgseg CSS-683-served-has)
+sv683r=$(printf '%s\n' "$sv683seg" | sed -n 's/.*\[js\] \(SV683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-683-served-has: ${sv683r:-no result} (SV683: 2/2 passed)"
+[ -n "$sv683seg" ] && printf '%s\n' "$sv683seg" | grep -o '\[js\] SV683 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$sv683r" = "SV683: 2/2 passed" ] || fail ":has() dropped from multi-argument :not() on a custom element"
+cm683seg=$(pgseg CSS-683-consent-media)
+cm683r=$(printf '%s\n' "$cm683seg" | sed -n 's/.*\[js\] \(CM683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-683-consent-media: ${cm683r:-no result} (CM683: 4/4 passed, coarse-pointer profile)"
+[ -n "$cm683seg" ] && printf '%s\n' "$cm683seg" | grep -o '\[js\] CM683 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$cm683r" = "CM683: 4/4 passed" ] || fail "consent flex-basis rows at 640px (coarse-pointer profile)"
+sg683seg=$(pgseg SVG-683-varfill)
+sg683r=$(printf '%s\n' "$sg683seg" | sed -n 's/.*\[js\] \(SG683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  SVG-683-varfill: ${sg683r:-no result} (SG683: 4/4 passed)"
+[ -n "$sg683seg" ] && printf '%s\n' "$sg683seg" | grep -o '\[js\] SG683 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$sg683r" = "SG683: 4/4 passed" ] || fail "inline SVG var()/url() fill geometry"
+# Painted pixels: logo1 --cds-clay defined on :root (= fallback colour),
+# logo2 undefined (fallback), logo3 defined as #00ff00 in a wrapper
+# (env must win over the fallback), app icon url(#gradient) flat second
+# stop, centre white rect.
+sg683s=$(ls "$OUT"/snaps/N-*-SVG-683-varfill.png 2>/dev/null | head -1)
+sg683px=
+if [ -n "$sg683s" ]; then
+	sg683px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sg683s" \
+		24,24 24,72 24,120 8,152 16,160 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 0,255,0 219,104,67 250,249,245)"
+[ "$sg683px" = "217,119,87 217,119,87 0,255,0 219,104,67 250,249,245 " ] || fail "inline SVG var() fill resolves from custom-property env, url() gradient paints"
 # Unit 674 Review 2: a childless inline-block that itself sets the
 # line height (rte.ie's lead <img> in an overflow:hidden container)
 # must stay at the line top -- the unguarded 0.75*used_height

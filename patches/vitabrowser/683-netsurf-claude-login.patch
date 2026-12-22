@@ -1,0 +1,1439 @@
+# netsurf: claude.ai/login layout -- app card, buttons and logo (patch 683)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 682)
+#
+# Unit 683: the Download host rendered 21px instead of 40px with
+# radius 0, the inner button stayed content-sized, "Continue with
+# Google" wrapped to two lines, and the Claude logo / app icon
+# drew black. Four libcss / serializer gaps, each fixed in its own
+# new pass, no claude.ai special-casing:
+#
+# - content/handlers/css/css_rewrite.c: macsurf__rewrite_var_calc_custom
+#   substitutes a definition or fallback once for a custom property
+#   defined as var(--name, calc(...)) (libcss mangled the calc
+#   fallback: 42px instead of 40px); macsurf__rewrite_px_calc folds
+#   px/rem calc() in line-height and border-radius(-longhands) to
+#   plain px (libcss dropped those declarations); both wired into
+#   macsurf_css_rewrite() after the @layer/@supports unwrapping.
+# - css_rewrite.c: macsurf__rewrite_not_has_drop drops a :has()
+#   argument from a multi-argument :not() (the cds-button host rule
+#   setting --_button-served-* dropped whole, so inner buttons
+#   kept 0 padding/margin). Review 1 safety: only when the subject
+#   is a custom-element tag and every dropped :has() argument is
+#   child-combinator scoped; every drop is logged as
+#   "CSS683 not-has dropped <selector>".
+# - content/handlers/html/vb_inline_svg.c: fill="url(...)" is kept
+#   verbatim; fill="var(...)" resolves --name from the element's
+#   css_custom_env first (threaded through ser_node via
+#   html_svg_get_style), literal fallback only if undefined.
+#
+# Test pages (all Chromium-verified, registered in
+# tools/run-vita-sim.sh): CSS-683-varcalc (DV683 5/5),
+# CSS-683-pxcalc (PC683 5/5), CSS-683-cds-host (CH683 6/6),
+# CSS-683-cds-served (CS683 5/5), CSS-683-served-has (SV683 2/2),
+# CSS-683-consent-media (CM683 4/4, coarse-pointer profile),
+# SVG-683-varfill (SG683 4/4 + painted-pixel gate check).
+#
+# Wide check (one run per arm, all 21 sites, --reuse-ref sc-final):
+# all 84.4 -> 84.6; claude 88.0 -> 89.4, visual 0.736 -> 0.771;
+# hackernews 63.3 -> 64.9; the other 19 sites identical. The
+# :has() drop fired exactly once, on claude (cds-button).
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -7546,6 +7546,949 @@
+ 	return macsurf__rewrite_word_break_alias_impl(data, in_size, out_size_p);
+ }
+ 
++/* unit 683 (claude.ai/login): two libcss gaps in the cds-button size
++ * rules, both in the values libcss is handed before cascade time.
++ *
++ * 1. A custom property defined as `var(--name, calc(...))` resolves
++ *    wrong (or the declaration drops) in libcss: the calc fallback is
++ *    the one shape its var() substitution mangles (a plain fallback
++ *    and a direct calc() both work). The size rules define
++ *    --h-control / --radius / --font-size-body / --leading-body that
++ *    way, so every size=lg host kept the base size. Substitute the
++ *    definition when the sheet (or a previous sheet, patch 340) has
++ *    one, else the fallback, once -- the same one-level policy the
++ *    grid var() expansion uses. The result may still hold var();
++ *    that shape libcss handles.
++ *
++ * 2. `line-height: calc(...)` with a rem term, and `border-radius:
++ *    calc(...)` of any form, are dropped by libcss's parsers, so the
++ *    lg button lost its 22px leading and its 10px radius. Fold a
++ *    calc() built only from px/rem/unitless numbers to a plain px
++ *    value (rem = 16px, the root font the rewrite assumes elsewhere).
++ *    var()s inside are first expanded from the sheet, as in patch
++ *    336. Anything else (%, em, vw, min/max/clamp, unresolvable
++ *    var()) is left for libcss as before. */
++
++/* Evaluate a calc() body made only of numbers with px/rem or no unit,
++ * joined by + - * / and parentheses. rem counts as 16px. *kind gets
++ * 1 for a length result (px), 0 for a unitless one. False for
++ * anything else. */
++typedef struct {
++	const char *s;
++	size_t end;
++	size_t p;
++} macsurf__calc_eval;
++
++static bool
++macsurf__calc_eval_expr(macsurf__calc_eval *e, double *out, int *kind);
++
++static bool
++macsurf__calc_eval_factor(macsurf__calc_eval *e, double *out, int *kind)
++{
++	double v = 0.0;
++	int k;
++
++	while (e->p < e->end && (e->s[e->p] == ' ' || e->s[e->p] == '\t' ||
++			e->s[e->p] == '\n' || e->s[e->p] == '\r'))
++		e->p++;
++	if (e->p < e->end && (e->s[e->p] == '-' || e->s[e->p] == '+')) {
++		int neg = e->s[e->p] == '-';
++		e->p++;
++		if (!macsurf__calc_eval_factor(e, &v, &k))
++			return false;
++		*out = neg ? -v : v;
++		*kind = k;
++		return true;
++	}
++	if (e->p < e->end && e->s[e->p] == '(') {
++		e->p++;
++		if (!macsurf__calc_eval_expr(e, &v, &k))
++			return false;
++		while (e->p < e->end && (e->s[e->p] == ' ' ||
++				e->s[e->p] == '\t' || e->s[e->p] == '\n' ||
++				e->s[e->p] == '\r'))
++			e->p++;
++		if (e->p >= e->end || e->s[e->p] != ')')
++			return false;
++		e->p++;
++		*out = v;
++		*kind = k;
++		return true;
++	}
++	{
++		int ip = (int)e->p;
++		if (!macsurf__cc_read_number(e->s, (int)e->end, &ip, &v))
++			return false;
++		e->p = (size_t)ip;
++	}
++	if (e->p + 2 < e->end && strncasecmp(e->s + e->p, "rem", 3) == 0) {
++		*out = v * 16.0;
++		*kind = 1;
++		e->p += 3;
++		return true;
++	}
++	if (e->p + 1 < e->end && strncasecmp(e->s + e->p, "px", 2) == 0) {
++		*out = v;
++		*kind = 1;
++		e->p += 2;
++		return true;
++	}
++	*out = v;
++	*kind = 0;
++	return true;
++}
++
++static bool
++macsurf__calc_eval_term(macsurf__calc_eval *e, double *out, int *kind)
++{
++	double a, b;
++	int ka, kb;
++
++	if (!macsurf__calc_eval_factor(e, &a, &ka))
++		return false;
++	for (;;) {
++		size_t save = e->p;
++		char op;
++		while (e->p < e->end && (e->s[e->p] == ' ' ||
++				e->s[e->p] == '\t' || e->s[e->p] == '\n' ||
++				e->s[e->p] == '\r'))
++			e->p++;
++		if (e->p >= e->end || (e->s[e->p] != '*' && e->s[e->p] != '/')) {
++			e->p = save;
++			break;
++		}
++		op = e->s[e->p++];
++		if (!macsurf__calc_eval_factor(e, &b, &kb))
++			return false;
++		if (op == '*') {
++			if (ka && kb)
++				return false;
++			a *= b;
++			ka = ka || kb;
++		} else {
++			if (b == 0.0 || kb)
++				return false;
++			a /= b;
++		}
++	}
++	*out = a;
++	*kind = ka;
++	return true;
++}
++
++static bool
++macsurf__calc_eval_expr(macsurf__calc_eval *e, double *out, int *kind)
++{
++	double a, b;
++	int ka, kb;
++
++	if (!macsurf__calc_eval_term(e, &a, &ka))
++		return false;
++	for (;;) {
++		size_t save = e->p;
++		char op;
++		while (e->p < e->end && (e->s[e->p] == ' ' ||
++				e->s[e->p] == '\t' || e->s[e->p] == '\n' ||
++				e->s[e->p] == '\r'))
++			e->p++;
++		if (e->p >= e->end || (e->s[e->p] != '+' && e->s[e->p] != '-')) {
++			e->p = save;
++			break;
++		}
++		op = e->s[e->p++];
++		if (!macsurf__calc_eval_term(e, &b, &kb))
++			return false;
++		if (ka != kb)
++			return false;
++		a = op == '+' ? a + b : a - b;
++	}
++	*out = a;
++	*kind = ka;
++	return true;
++}
++
++/* Is [a, b) exactly one `calc(...)` spanning the whole range? */
++static bool
++macsurf__whole_calc(const char *data, size_t a, size_t b,
++		size_t *inner_a, size_t *inner_b)
++{
++	size_t i;
++	int depth = 0;
++
++	if (b - a < 6 || strncasecmp(data + a, "calc(", 5) != 0)
++		return false;
++	for (i = a; i < b; i++) {
++		if (data[i] == '(') depth++;
++		else if (data[i] == ')') {
++			depth--;
++			if (depth == 0 && i != b - 1)
++				return false;
++			if (depth < 0)
++				return false;
++		}
++	}
++	if (depth != 0)
++		return false;
++	*inner_a = a + 5;
++	*inner_b = b - 1;
++	return true;
++}
++
++static char *
++macsurf__rewrite_var_calc_custom_impl(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	struct macsurf_gtc_memo memo;
++	char *out;
++	size_t cap, out_pos = 0, i = 0;
++	int changed = 0;
++
++	if (data == NULL || in_size == 0)
++		return NULL;
++	memset(&memo, 0, sizeof(memo));
++	cap = in_size * 2 + 256;
++	out = (char *)malloc(cap);
++	if (out == NULL)
++		return NULL;
++	while (i < in_size) {
++		size_t ne, j, vstart, vend;
++		const char *repl = NULL;
++		size_t repl_len = 0;
++
++		if (data[i] != '-' || i + 1 >= in_size || data[i + 1] != '-' ||
++			(i > 0 && data[i - 1] != ';' && data[i - 1] != '{' &&
++				!isspace((unsigned char)data[i - 1])) ||
++			i + 4 > in_size || strncasecmp(data + i, "var(", 4) == 0) {
++			if (out_pos + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		ne = i + 2;
++		while (ne < in_size && (isalnum((unsigned char)data[ne]) ||
++				data[ne] == '-' || data[ne] == '_'))
++			ne++;
++		j = ne;
++		while (j < in_size && isspace((unsigned char)data[j]))
++			j++;
++		if (j >= in_size || data[j] != ':') {
++			if (out_pos + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		vstart = j + 1;
++		while (vstart < in_size && isspace((unsigned char)data[vstart]))
++			vstart++;
++		vend = vstart;
++		{
++			int depth = 0;
++			while (vend < in_size) {
++				if (data[vend] == '(') depth++;
++				else if (data[vend] == ')') depth--;
++				else if (depth <= 0 && (data[vend] == ';' ||
++						data[vend] == '}')) break;
++				vend++;
++			}
++		}
++		while (vend > vstart && isspace((unsigned char)data[vend - 1]))
++			vend--;
++		if (vend - vstart >= 6 && strncasecmp(data + vstart, "var(", 4) == 0) {
++			size_t q = vstart + 4, ns, nend, fb = SIZE_MAX, close;
++			int depth = 1;
++			while (q < vend && isspace((unsigned char)data[q])) q++;
++			ns = q;
++			while (q < vend && (isalnum((unsigned char)data[q]) ||
++					data[q] == '-' || data[q] == '_'))
++				q++;
++			nend = q;
++			for (close = q; close < vend; close++) {
++				if (data[close] == '(') depth++;
++				else if (data[close] == ')') {
++					if (--depth == 0) break;
++				} else if (data[close] == ',' && depth == 1 &&
++						fb == SIZE_MAX)
++					fb = close + 1;
++			}
++			if (close < vend && depth == 0 && close == vend - 1 &&
++				fb != SIZE_MAX && nend - ns >= 3 &&
++				data[ns] == '-' && data[ns + 1] == '-') {
++				size_t fa = fb, fe = close;
++				while (fa < fe && isspace((unsigned char)data[fa])) fa++;
++				while (fe > fa && isspace((unsigned char)data[fe - 1])) fe--;
++				if (fe - fa >= 6 && strncasecmp(data + fa, "calc(", 5) == 0) {
++					const char *ds, *de;
++					if (macsurf__gtc_find_custom_memo(&memo, data,
++							in_size, data + ns, nend - ns,
++							&ds, &de) ||
++						macsurf__gtc_reg_find(data + ns, nend - ns,
++							&ds, &de)) {
++						/* ds/de point into the sheet or the
++						 * registry, not necessarily data */
++						while (ds < de && isspace((unsigned char)*ds)) ds++;
++						while (de > ds && isspace((unsigned char)de[-1])) de--;
++						if (de > ds && (size_t)(de - ds) < 4096) {
++							repl = ds;
++							repl_len = (size_t)(de - ds);
++						}
++					} else {
++						repl = data + fa;
++						repl_len = fe - fa;
++					}
++				}
++			}
++		}
++		if (repl != NULL) {
++			while (out_pos + repl_len + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			/* copy the prefix up to the value, then the replacement */
++			{
++				size_t pre = vstart - i;
++				if (out_pos + pre >= cap) {
++					char *bigger;
++					cap *= 2;
++					bigger = (char *)realloc(out, cap);
++					if (bigger == NULL) { free(out); return NULL; }
++					out = bigger;
++				}
++				memcpy(out + out_pos, data + i, pre);
++				out_pos += pre;
++				memcpy(out + out_pos, repl, repl_len);
++				out_pos += repl_len;
++				i = vend;
++				changed = 1;
++				continue;
++			}
++		}
++		if (out_pos + 1 >= cap) {
++			char *bigger;
++			cap *= 2;
++			bigger = (char *)realloc(out, cap);
++			if (bigger == NULL) { free(out); return NULL; }
++			out = bigger;
++		}
++		out[out_pos++] = data[i++];
++	}
++	if (changed == 0) {
++		free(out);
++		return NULL;
++	}
++	*out_size_p = out_pos;
++	return out;
++}
++
++static char *
++macsurf__rewrite_var_calc_custom(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	static const char *const keys[] = { "var(", "calc(", NULL };
++	if (!macsurf__has_any_ci(data, in_size, keys))
++		return NULL;
++	return macsurf__rewrite_var_calc_custom_impl(data, in_size,
++			out_size_p);
++}
++
++/* unit 683: like macsurf__gtc_find_custom, but keeps the LAST
++ * definition in the sheet. A var() in line-height / border-radius
++ * is usually the component's own redefinition (Claude's size=lg
++ * --radius after :root's) -- the first-definition lookup the grid
++ * expansion uses would paint the base value. Print-media
++ * definitions are skipped, as there. */
++static bool
++macsurf__683_find_custom_last(const char *data, size_t size,
++		const char *name, size_t nlen, const char **vs,
++		const char **ve)
++{
++	size_t i, found_a = 0, found_b = 0;
++	bool found = false;
++
++	for (i = 0; i + nlen < size; i++) {
++		size_t j, e;
++		int depth = 0;
++
++		if (data[i] != '-' || memcmp(data + i, name, nlen) != 0)
++			continue;
++		if (i > 0 && (isalnum((unsigned char)data[i - 1]) ||
++				data[i - 1] == '-' || data[i - 1] == '_' ||
++				data[i - 1] == '('))
++			continue;
++		j = i + nlen;
++		while (j < size && isspace((unsigned char)data[j]))
++			j++;
++		if (j >= size || data[j] != ':')
++			continue;
++		if (macsurf__gtc_in_print(data, i))
++			continue;
++		j++;
++		for (e = j; e < size; e++) {
++			if (data[e] == '(') depth++;
++			else if (data[e] == ')') depth--;
++			else if (depth <= 0 && (data[e] == ';' || data[e] == '}'))
++				break;
++		}
++		found_a = j;
++		found_b = e;
++		found = true;
++	}
++	if (!found)
++		return false;
++	*vs = data + found_a;
++	*ve = data + found_b;
++	return true;
++}
++
++/* unit 683: macsurf__gtc_expand with last-definition lookup in
++ * this sheet, falling back to the cross-sheet registry, then the
++ * var() fallback. Returns length, or -1. */
++static int
++macsurf__683_expand(const char *data, size_t size, const char *p,
++		const char *end, char *buf, size_t cap, int level)
++{
++	size_t n = 0;
++
++	if (level > 4)
++		return -1;
++	while (p < end) {
++		if (end - p > 6 && strncmp(p, "var(", 4) == 0) {
++			const char *q = p + 4, *ns, *ne, *fb = NULL, *close;
++			const char *vs, *ve;
++			int depth = 1, r;
++
++			while (q < end && isspace((unsigned char)*q)) q++;
++			ns = q;
++			while (q < end && (isalnum((unsigned char)*q) ||
++					*q == '-' || *q == '_'))
++				q++;
++			ne = q;
++			for (close = q; close < end; close++) {
++				if (*close == '(') depth++;
++				else if (*close == ')') {
++					if (--depth == 0) break;
++				} else if (*close == ',' && depth == 1 &&
++						fb == NULL) {
++					fb = close + 1;
++				}
++			}
++			if (close >= end || ne - ns < 3)
++				return -1;
++			if (macsurf__683_find_custom_last(data, size, ns,
++						(size_t)(ne - ns), &vs, &ve) ||
++				macsurf__gtc_reg_find(ns, (size_t)(ne - ns),
++						&vs, &ve))
++				r = macsurf__683_expand(data, size, vs, ve,
++						buf + n, cap - n, level + 1);
++			else if (fb != NULL)
++				r = macsurf__683_expand(data, size, fb, close,
++						buf + n, cap - n, level + 1);
++			else
++				return -1;
++			if (r < 0)
++				return -1;
++			n += (size_t)r;
++			p = close + 1;
++			continue;
++		}
++		if (n + 1 >= cap)
++			return -1;
++		buf[n++] = *p++;
++	}
++	return (int)n;
++}
++
++static char *
++macsurf__rewrite_px_calc_impl(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	static const char *const PROPS[] = {
++		"line-height", "border-radius", "border-top-left-radius",
++		"border-top-right-radius", "border-bottom-left-radius",
++		"border-bottom-right-radius", NULL
++	};
++	struct macsurf_gtc_memo memo;
++	char *out;
++	size_t cap, out_pos = 0, i = 0;
++	int changed = 0;
++
++	if (data == NULL || in_size == 0)
++		return NULL;
++	memset(&memo, 0, sizeof(memo));
++	cap = in_size * 2 + 256;
++	out = (char *)malloc(cap);
++	if (out == NULL)
++		return NULL;
++	while (i < in_size) {
++		size_t pi, plen, j, vstart, vend;
++		const char *prop = NULL;
++
++		for (pi = 0; PROPS[pi] != NULL; pi++) {
++			plen = strlen(PROPS[pi]);
++			if (i + plen < in_size &&
++					(i == 0 || data[i - 1] == ';' || data[i - 1] == '{' ||
++						(!isalnum((unsigned char)data[i - 1]) &&
++							data[i - 1] != '-' && data[i - 1] != '_')) &&
++				macsurf__ci_eq(data + i, PROPS[pi], plen)) {
++				prop = PROPS[pi];
++				break;
++			}
++		}
++		if (prop == NULL) {
++			if (out_pos + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		plen = strlen(prop);
++		j = i + plen;
++		while (j < in_size && isspace((unsigned char)data[j]))
++			j++;
++		if (j >= in_size || data[j] != ':') {
++			if (out_pos + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		vstart = j + 1;
++		while (vstart < in_size && isspace((unsigned char)data[vstart]))
++			vstart++;
++		vend = vstart;
++		{
++			int depth = 0;
++			while (vend < in_size) {
++				if (data[vend] == '(') depth++;
++				else if (data[vend] == ')') depth--;
++				else if (depth <= 0 && (data[vend] == ';' ||
++						data[vend] == '}')) break;
++				vend++;
++			}
++		}
++		while (vend > vstart && isspace((unsigned char)data[vend - 1]))
++			vend--;
++		{
++			const char *val = data + vstart;
++			size_t vlen = vend - vstart;
++			char xbuf[2048];
++			bool have_val = true;
++			size_t ia, ib;
++			double result;
++			int kind;
++			char rep[48];
++			int rn;
++
++			if (vlen >= 4 && macsurf__has_ascii_ci(val, vlen, "var(")) {
++				/* unit 683: last-definition lookup first (the
++				 * component's own redefinition), then the
++				 * grid expansion (first definition + registry) */
++				int xl = macsurf__683_expand(data, in_size, val,
++						val + vlen, xbuf, sizeof(xbuf), 0);
++				if (xl <= 0)
++					xl = macsurf__gtc_expand(data, in_size, val,
++						val + vlen, xbuf, sizeof(xbuf), 0, &memo);
++				if (xl > 0) {
++					val = xbuf;
++					vlen = (size_t)xl;
++					/* the definition range keeps the space
++					 * after the colon */
++					while (vlen > 0 && isspace((unsigned char)*val)) {
++						val++;
++						vlen--;
++					}
++					while (vlen > 0 &&
++						isspace((unsigned char)val[vlen - 1]))
++						vlen--;
++					have_val = true;
++				} else {
++					have_val = false;
++				}
++			}
++			if (!have_val || !macsurf__whole_calc(val, 0, vlen, &ia, &ib)) {
++				goto copy_one;
++			}
++			{
++				macsurf__calc_eval e;
++				e.s = val;
++				e.end = ib;
++				e.p = ia;
++				if (!macsurf__calc_eval_expr(&e, &result, &kind))
++					goto copy_one;
++				while (e.p < e.end && isspace((unsigned char)e.s[e.p]))
++					e.p++;
++				if (e.p != e.end)
++					goto copy_one;
++			}
++			if (result == (double)(long)result &&
++					result > -1e9 && result < 1e9) {
++				rn = kind ? snprintf(rep, sizeof(rep), "%ldpx",
++								(long)result) :
++					snprintf(rep, sizeof(rep), "%ld", (long)result);
++			} else {
++				rn = kind ? snprintf(rep, sizeof(rep), "%.2fpx", result) :
++					snprintf(rep, sizeof(rep), "%.2f", result);
++				if (rn > 0 && rep[rn - 1] == 'x') {
++					/* trim a trailing .00 / .x0 before px */
++					char *dot = strchr(rep, '.');
++					if (dot != NULL && dot[1] != '\0' &&
++							strchr(dot, 'x') != NULL) {
++							size_t rn2 = (size_t)(rn - 2); /* last digit, before "px" */
++							while (rn2 > 0 && rep[rn2 - 1] == '0') rn2--;
++							if (rn2 > 0 && rep[rn2 - 1] == '.') rn2--;
++							memmove(rep + rn2, "px", 3);
++							rn = (int)rn2 + 2;
++					}
++				}
++			}
++			if (rn <= 0 || (size_t)rn >= sizeof(rep))
++				goto copy_one;
++			while (out_pos + (vstart - i) + (size_t)rn + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			memcpy(out + out_pos, data + i, vstart - i);
++			out_pos += vstart - i;
++			memcpy(out + out_pos, rep, (size_t)rn);
++			out_pos += (size_t)rn;
++			i = vend;
++			changed = 1;
++			continue;
++		}
++	copy_one:
++		if (out_pos + 1 >= cap) {
++			char *bigger;
++			cap *= 2;
++			bigger = (char *)realloc(out, cap);
++			if (bigger == NULL) { free(out); return NULL; }
++			out = bigger;
++		}
++		out[out_pos++] = data[i++];
++	}
++	if (changed == 0) {
++		free(out);
++		return NULL;
++	}
++	*out_size_p = out_pos;
++	return out;
++}
++
++/* unit 683 (claude.ai/login): libcss has no :has(), so a rule whose
++ * selector uses it is dropped whole. The cds-button host rule that
++ * sets --_button-served-* is
++ *   cds-button:not([hydrated],[icononly]:not(...),:has(>...,>...))
++ * Drop a :has(...) argument from a multi-argument :not() and keep the
++ * rule with its remaining arguments; a lone :has() argument is left
++ * alone (the rule drops, as before).
++ *
++ * Review 1 safety: dropping the :has() argument is an over-
++ * approximation -- :not(A, :has(B)) means "not A AND no B", so the
++ * rewritten rule also matches elements that DO have B. The rewrite
++ * is therefore narrowed to the shape the live sheet uses and the
++ * wide check could audit: (1) the compound selector immediately
++ * before :not() is a custom-element tag (contains '-', e.g.
++ * cds-button), not a class / plain element / descendant compound;
++ * (2) every dropped :has() argument is child-combinator scoped
++ * (starts with '>'), so only direct children are involved. A
++ * descendant or sibling :has() test, or a non-custom-element
++ * subject, is left alone and the rule still drops. Every drop is
++ * logged as `CSS683 not-has dropped <selector>` (truncated) so the
++ * wide check can count and inspect each firing site. */
++/* Is the :not( at `i` immediately preceded (no whitespace) by a
++ * custom-element tag name, e.g. `cds-button:not(`? */
++static bool
++macsurf__683_not_has_custom_subject(const char *data, size_t i)
++{
++	size_t e, s;
++	bool hyphen = false;
++
++	if (i == 0)
++		return false;
++	e = i;
++	while (e > 0 && (isalnum((unsigned char)data[e - 1]) ||
++			data[e - 1] == '-' || data[e - 1] == '_')) {
++		if (data[e - 1] == '-')
++			hyphen = true;
++		e--;
++	}
++	if (e == i || !hyphen)
++		return false;
++	s = e;
++	if (s > 0 && (isalnum((unsigned char)data[s - 1]) ||
++			data[s - 1] == '-' || data[s - 1] == '_' ||
++			data[s - 1] == '.' || data[s - 1] == '#' ||
++			data[s - 1] == ':' || data[s - 1] == '[' ||
++			data[s - 1] == '('))
++		return false;
++	return true;
++}
++
++/* Do all :has() arguments of the :not( at `i` (closing paren at
++ * `close`) start, after whitespace, with the child combinator '>'? */
++static bool
++macsurf__683_not_has_all_child(const char *data, size_t i, size_t close)
++{
++	size_t a = i + 5;
++	int depth = 0;
++	bool any = false;
++
++	for (;;) {
++		size_t b;
++		while (a < close && isspace((unsigned char)data[a]))
++			a++;
++		b = a;
++		while (b < close) {
++			if (data[b] == '(') depth++;
++			else if (data[b] == ')') depth--;
++			else if (data[b] == ',' && depth == 0) break;
++			b++;
++		}
++		if (b > a && strncasecmp(data + a, ":has(", 5) == 0) {
++			size_t q = a + 5;
++			any = true;
++			while (q < b && isspace((unsigned char)data[q]))
++				q++;
++			if (q >= b || data[q] != '>')
++				return false;
++		}
++		if (b >= close)
++			break;
++		a = b + 1;
++	}
++	return any;
++}
++
++/* Log a drop: `CSS683 not-has dropped <selector>`, selector = the
++ * text back to the previous '{', '}' or start, truncated to 200. */
++static void
++macsurf__683_not_has_log(const char *data, size_t i)
++{
++	size_t s = i;
++	char buf[201];
++	size_t n;
++
++	while (s > 0 && data[s - 1] != '{' && data[s - 1] != '}' &&
++			data[s - 1] != ';')
++		s--;
++	while (s < i && isspace((unsigned char)data[s]))
++		s++;
++	n = i > s ? i - s : 0;
++	if (n > 200)
++		n = 200;
++	{
++		size_t q = 0, r;
++		bool sp = false;
++		for (r = 0; r < n; r++) {
++			if (isspace((unsigned char)data[s + r])) {
++				if (!sp && q > 0)
++					buf[q++] = ' ';
++				sp = true;
++			} else {
++				buf[q++] = data[s + r];
++				sp = false;
++			}
++		}
++		buf[q] = '\0';
++	}
++	macsurf_debug_log_writef("CSS683 not-has dropped %s", buf);
++}
++
++static char *
++macsurf__rewrite_not_has_drop_impl(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	char *out;
++	size_t cap, out_pos = 0, i = 0;
++	int changed = 0;
++
++	if (data == NULL || in_size == 0)
++		return NULL;
++	cap = in_size + 256;
++	out = (char *)malloc(cap);
++	if (out == NULL)
++		return NULL;
++	while (i < in_size) {
++		size_t j, close, a, b;
++		int depth;
++
++		if (i + 5 > in_size || strncasecmp(data + i, ":not(", 5) != 0) {
++			if (out_pos + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		/* find the matching close of this :not( */
++		depth = 1;
++		for (close = i + 5; close < in_size; close++) {
++			if (data[close] == '(') depth++;
++			else if (data[close] == ')') {
++				if (--depth == 0) break;
++			}
++		}
++		if (close >= in_size) {
++			if (out_pos + 1 >= cap) {
++				char *bigger;
++				cap *= 2;
++				bigger = (char *)realloc(out, cap);
++				if (bigger == NULL) { free(out); return NULL; }
++				out = bigger;
++			}
++			out[out_pos++] = data[i++];
++			continue;
++		}
++		/* split the argument list at top-level commas */
++		{
++			bool drop_has = false, keep_one = false;
++			a = i + 5;
++			depth = 0;
++			for (;;) {
++				while (a < close &&
++						isspace((unsigned char)data[a])) a++;
++				b = a;
++				while (b < close) {
++					if (data[b] == '(') depth++;
++					else if (data[b] == ')') depth--;
++					else if (data[b] == ',' && depth == 0) break;
++					b++;
++				}
++				if (b > a && strncasecmp(data + a, ":has(", 5) == 0)
++					drop_has = true;
++				else if (b > a)
++					keep_one = true;
++				if (b >= close)
++					break;
++				a = b + 1;
++			}
++			if (drop_has && keep_one &&
++				macsurf__683_not_has_custom_subject(data, i) &&
++				macsurf__683_not_has_all_child(data, i, close)) {
++				macsurf__683_not_has_log(data, i);
++				size_t k = i;
++				bool first = true;
++				while (out_pos + (close - i) + 2 >= cap) {
++					char *bigger;
++					cap *= 2;
++					bigger = (char *)realloc(out, cap);
++					if (bigger == NULL) { free(out); return NULL; }
++					out = bigger;
++				}
++				while (out_pos + (k - i) >= cap) {
++					char *bigger;
++					cap *= 2;
++					bigger = (char *)realloc(out, cap);
++					if (bigger == NULL) { free(out); return NULL; }
++					out = bigger;
++				}
++				memcpy(out + out_pos, data + i, 5); /* ":not(" */
++				out_pos += 5;
++				k = i + 5;
++				depth = 0;
++				for (;;) {
++					size_t sa = k, ea;
++					while (k < close &&
++							isspace((unsigned char)data[k])) k++;
++					sa = k;
++					ea = k;
++					while (ea < close) {
++						if (data[ea] == '(') depth++;
++						else if (data[ea] == ')') depth--;
++						else if (data[ea] == ',' && depth == 0) break;
++						ea++;
++					}
++					if (!(ea > sa && strncasecmp(data + sa, ":has(", 5) == 0)) {
++						size_t trim = ea;
++						while (trim > sa &&
++							isspace((unsigned char)data[trim - 1])) trim--;
++						if (!first) {
++							out[out_pos++] = ',';
++						}
++						while (out_pos + (trim - sa) + 1 >= cap) {
++							char *bigger;
++							cap *= 2;
++							bigger = (char *)realloc(out, cap);
++							if (bigger == NULL) { free(out); return NULL; }
++							out = bigger;
++						}
++						memcpy(out + out_pos, data + sa, trim - sa);
++						out_pos += trim - sa;
++						first = false;
++					}
++					if (ea >= close)
++						break;
++					k = ea + 1;
++				}
++				out[out_pos++] = ')';
++				i = close + 1;
++				changed = 1;
++				continue;
++			}
++		}
++		/* no rewrite: copy one byte and rescan inside */
++		if (out_pos + 1 >= cap) {
++			char *bigger;
++			cap *= 2;
++			bigger = (char *)realloc(out, cap);
++			if (bigger == NULL) { free(out); return NULL; }
++			out = bigger;
++		}
++		out[out_pos++] = data[i++];
++	}
++	if (changed == 0) {
++		free(out);
++		return NULL;
++	}
++	*out_size_p = out_pos;
++	return out;
++}
++
++static char *
++macsurf__rewrite_not_has_drop(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	static const char *const keys[] = { ":not(", ":has(", NULL };
++	if (!macsurf__has_any_ci(data, in_size, keys))
++		return NULL;
++	return macsurf__rewrite_not_has_drop_impl(data, in_size, out_size_p);
++}
++
++static char *
++macsurf__rewrite_px_calc(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	static const char *const keys[] = { "calc(", NULL };
++	if (!macsurf__has_any_ci(data, in_size, keys))
++		return NULL;
++	return macsurf__rewrite_px_calc_impl(data, in_size, out_size_p);
++}
++
+ static char *
+ macsurf__rewrite_grid_alignment_impl(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+@@ -9830,6 +10773,31 @@
+ 		macsurf__rw_take(&t, p, wb_size);
+ 	}
+ 
++	/* unit 683 (claude.ai/login) - var(--name, calc(...)) custom
++	 * property definitions resolve wrong in libcss; substitute the
++	 * definition or the fallback once. Then fold px/rem calc() in
++	 * line-height and border-radius, which libcss's parsers drop.
++	 * Both run after @layer/@supports unwrapping, so definitions
++	 * inside layers are already visible to the lookup. */
++	{
++		size_t vc_size = 0;
++		char *p = macsurf__rewrite_var_calc_custom(t.d, t.n, &vc_size);
++		macsurf__rw_take(&t, p, vc_size);
++	}
++	{
++		size_t px_size = 0;
++		char *p = macsurf__rewrite_px_calc(t.d, t.n, &px_size);
++		macsurf__rw_take(&t, p, px_size);
++	}
++	/* unit 683 (claude.ai/login) - drop a :has() argument from a
++	 * multi-argument :not() so the cds-button served-host rule
++	 * survives libcss's lack of :has(). */
++	{
++		size_t nh_size = 0;
++		char *p = macsurf__rewrite_not_has_drop(t.d, t.n, &nh_size);
++		macsurf__rw_take(&t, p, nh_size);
++	}
++
+ 	{
+ 		size_t ga_size = 0;
+ 		char *p = macsurf__rewrite_grid_alignment(t.d, t.n, &ga_size);
+diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_inline_svg.c
+--- a/content/handlers/html/vb_inline_svg.c
++++ b/content/handlers/html/vb_inline_svg.c
+@@ -127,6 +127,7 @@
+ 	/* patch 357: the page cascade for the children */
+ 	const html_content *html;
+ 	const css_computed_style *style;	/* the current parent's */
++	css_custom_env *env;		/* unit 683: custom-property env in force for the current node (owned ref) */
+ 	char *refs[16];		/* ids that <use> elements point at */
+ 	float vb_w, vb_h;	/* the root's viewBox size, 0 if none */
+ 	int nrefs;
+@@ -446,6 +447,276 @@
+ 	}
+ }
+ 
++/* unit 683 (claude.ai/login): resolve a `var(--name, ...)` paint
++ * attribute from the element's custom-property environment first,
++ * literal fallback only when the property is undefined (or its
++ * computed value is not a hex / rgb() / named colour we can
++ * parse). The public headers leave css_custom_env opaque, but
++ * css__cp_env_find -- the lookup the cascade itself uses -- is
++ * exported from libcss.a; mirror the internal entry/token layouts
++ * (libcss src/parse/custom_properties.h) with static asserts so a
++ * layout change breaks the build instead of misreading memory. */
++struct vb683_cp_token {
++	uint16_t type;
++	uint16_t pad;
++	lwc_string *idata;
++	uint32_t col;
++	uint32_t line;
++};
++struct vb683_cp_entry {
++	lwc_string *name;
++	struct vb683_cp_token *tokens;
++	uint32_t n_tokens;
++	struct vb683_cp_entry *next;
++};
++struct vb683_cp_binding {
++	struct vb683_cp_entry entry;
++	uint32_t specificity;
++	uint8_t origin, important, owns_tokens, invalid;
++};
++struct vb683_cp_env {
++	struct vb683_cp_binding *items;
++	uint32_t used, allocated;
++	uint32_t *hidx;
++	uint32_t hcap;
++	struct vb683_cp_env *inherited;
++	uint32_t refcount;
++	uint8_t finalised, pad2[3];
++};
++_Static_assert(sizeof(struct vb683_cp_token) == 24,
++		"vb683_cp_token layout drifted from libcss");
++_Static_assert(sizeof(struct vb683_cp_entry) == 32,
++		"vb683_cp_entry layout drifted from libcss");
++_Static_assert(sizeof(struct vb683_cp_binding) == 40,
++		"vb683_cp_binding layout drifted from libcss");
++_Static_assert(sizeof(struct vb683_cp_env) == 48,
++		"vb683_cp_env layout drifted from libcss");
++/* libcss src/parse/custom_properties.h (internal, exported symbol) */
++extern const struct vb683_cp_entry *css__cp_env_find(
++		const struct vb683_cp_env *env, lwc_string *name);
++/* css_token_type values (libcss src/lex/lex.h) */
++#define VB683_TOK_IDENT 0
++#define VB683_TOK_HASH 2
++#define VB683_TOK_FUNCTION 3
++#define VB683_TOK_NUMBER 9
++
++static bool
++vb683_hex_colour(const char *s, size_t n, char out[8])
++{
++	unsigned r, g, bl;
++	size_t i;
++	if (n != 3 && n != 6)
++		return false;
++	for (i = 0; i < n; i++)
++		if (!isxdigit((unsigned char)s[i]))
++			return false;
++	if (n == 3) {
++		static const char *hex = "0123456789abcdef";
++		const char *p = strchr(hex, tolower((unsigned char)s[0]));
++		const char *q = strchr(hex, tolower((unsigned char)s[1]));
++		const char *t = strchr(hex, tolower((unsigned char)s[2]));
++		if (p == NULL || q == NULL || t == NULL)
++			return false;
++		r = (unsigned int)(p - hex) * 17;
++		g = (unsigned int)(q - hex) * 17;
++		bl = (unsigned int)(t - hex) * 17;
++	} else {
++		char pair[3] = { s[0], s[1], '\0' };
++		r = strtoul(pair, NULL, 16);
++		pair[0] = s[2]; pair[1] = s[3];
++		g = strtoul(pair, NULL, 16);
++		pair[0] = s[4]; pair[1] = s[5];
++		bl = strtoul(pair, NULL, 16);
++	}
++	snprintf(out, 8, "#%02x%02x%02x", r, g, bl);
++	return true;
++}
++
++/* Parse a computed custom-property value (finalised env tokens:
++ * a single HASH, an rgb()/rgba() FUNCTION + NUMBERs, or an IDENT
++ * named colour). False for anything else. */
++static bool
++vb683_colour_from_tokens(const struct vb683_cp_entry *e, char out[8])
++{
++	uint32_t i = 0;
++	while (i < e->n_tokens && e->tokens[i].idata == NULL)
++		i++;
++	if (i >= e->n_tokens)
++		return false;
++	if (e->tokens[i].type == VB683_TOK_HASH &&
++			e->tokens[i].idata != NULL)
++		return vb683_hex_colour(lwc_string_data(e->tokens[i].idata),
++				lwc_string_length(e->tokens[i].idata), out);
++	if (e->tokens[i].type == VB683_TOK_FUNCTION &&
++			e->tokens[i].idata != NULL) {
++		const char *fn = lwc_string_data(e->tokens[i].idata);
++		size_t fl = lwc_string_length(e->tokens[i].idata);
++		long vals[3];
++		int got = 0;
++		if (!((fl == 3 && strncasecmp(fn, "rgb", 3) == 0) ||
++				(fl == 4 && strncasecmp(fn, "rgba", 4) == 0)))
++			return false;
++		for (i++; i < e->n_tokens && got < 3; i++) {
++			if (e->tokens[i].type == VB683_TOK_NUMBER &&
++					e->tokens[i].idata != NULL) {
++				vals[got++] = strtol(
++					lwc_string_data(e->tokens[i].idata), NULL, 10);
++			}
++		}
++		if (got != 3 || vals[0] < 0 || vals[0] > 255 ||
++				vals[1] < 0 || vals[1] > 255 ||
++				vals[2] < 0 || vals[2] > 255)
++			return false;
++		snprintf(out, 8, "#%02lx%02lx%02lx", vals[0], vals[1], vals[2]);
++		return true;
++	}
++	if (e->tokens[i].type == VB683_TOK_IDENT &&
++			e->tokens[i].idata != NULL) {
++		static const struct { const char *name; const char *hex; } named[] = {
++			{ "black", "#000000" }, { "white", "#ffffff" },
++			{ "red", "#ff0000" }, { "green", "#008000" },
++			{ "blue", "#0000ff" }, { "yellow", "#ffff00" },
++			{ "orange", "#ffa500" }, { "purple", "#800080" },
++			{ "gray", "#808080" }, { "grey", "#808080" },
++			{ "pink", "#ffc0cb" }, { "brown", "#a52a2a" },
++			{ "cyan", "#00ffff" }, { "magenta", "#ff00ff" },
++		};
++		const char *nm = lwc_string_data(e->tokens[i].idata);
++		size_t nl = lwc_string_length(e->tokens[i].idata);
++		size_t j;
++		for (j = 0; j < sizeof(named) / sizeof(named[0]); j++)
++			if (strlen(named[j].name) == nl &&
++					strncasecmp(nm, named[j].name, nl) == 0) {
++				strcpy(out, named[j].hex);
++				return true;
++			}
++	}
++	return false;
++}
++
++/* Colour of `var(--name, ...)` from `env`, if --name is defined
++ * there (own or inherited bindings) with a parseable colour. */
++static bool
++vb683_var_env_colour(const char *v, size_t n, css_custom_env *env,
++		char out[8])
++{
++	size_t a, b, depth = 0;
++	lwc_string *lname = NULL;
++	const struct vb683_cp_entry *e;
++
++	if (env == NULL || n < 5 || strncasecmp(v, "var(", 4) != 0)
++		return false;
++	a = 4;
++	while (a < n && isspace((unsigned char)v[a]))
++		a++;
++	b = a;
++	while (b < n) {
++		if (v[b] == '(') depth++;
++		else if (v[b] == ')') {
++			if (depth == 0)
++				break;
++			depth--;
++		} else if (v[b] == ',' && depth == 0)
++			break;
++		b++;
++	}
++	while (b > a && isspace((unsigned char)v[b - 1]))
++		b--;
++	if (b - a < 3 || v[a] != '-' || v[a + 1] != '-')
++		return false;
++	if (lwc_intern_string(v + a, b - a, &lname) != lwc_error_ok ||
++			lname == NULL)
++		return false;
++	e = css__cp_env_find((const struct vb683_cp_env *)env, lname);
++	lwc_string_unref(lname);
++	if (e == NULL)
++		return false;
++	return vb683_colour_from_tokens(e, out);
++}
++
++/* unit 683 (claude.ai/login): the literal fallback colour of a
++ * `fill="var(--name, #d97757)"` attribute, if the segment after
++ * the last top-level comma is a colour literal (#rgb / #rrggbb /
++ * rgb() / rgba()). libcss cannot resolve var() in a presentation
++ * attribute, so the computed fill stays the initial black and the
++ * logo star drew black; the fallback is what browsers paint when
++ * the custom property is unset, and the value the site defines
++ * when it is set. */
++static bool
++vb_var_fallback_colour(const char *v, size_t n, char out[8])
++{
++	size_t i, depth = 0, last_comma = SIZE_MAX;
++	size_t a, b;
++
++	if (n < 5 || strncasecmp(v, "var(", 4) != 0)
++		return false;
++	for (i = 4; i < n; i++) {
++		if (v[i] == '(') depth++;
++		else if (v[i] == ')') {
++			if (depth == 0)
++				break;
++			depth--;
++		} else if (v[i] == ',' && depth == 0)
++			last_comma = i;
++	}
++	if (last_comma == SIZE_MAX || i >= n)
++		return false;
++	a = last_comma + 1;
++	b = i;
++	while (a < b && isspace((unsigned char)v[a])) a++;
++	while (b > a && isspace((unsigned char)v[b - 1])) b--;
++	if (b - a >= 4 && v[a] == '#') {
++		unsigned r, g, bl;
++		if (b - a == 4) {
++			if (!isxdigit((unsigned char)v[a + 1]) ||
++					!isxdigit((unsigned char)v[a + 2]) ||
++					!isxdigit((unsigned char)v[a + 3]))
++				return false;
++			r = strtoul(v + a + 1, NULL, 16) * 17;
++			g = strtoul(v + a + 2, NULL, 16) * 17;
++			bl = strtoul(v + a + 3, NULL, 16) * 17;
++		} else if (b - a == 7) {
++			if (!isxdigit((unsigned char)v[a + 1]) ||
++					!isxdigit((unsigned char)v[a + 2]) ||
++					!isxdigit((unsigned char)v[a + 3]) ||
++					!isxdigit((unsigned char)v[a + 4]) ||
++					!isxdigit((unsigned char)v[a + 5]) ||
++					!isxdigit((unsigned char)v[a + 6]))
++				return false;
++			r = strtoul(v + a + 1, NULL, 16);
++			g = strtoul(v + a + 3, NULL, 16);
++			bl = strtoul(v + a + 5, NULL, 16);
++		} else
++			return false;
++		snprintf(out, 8, "#%02x%02x%02x", r, g, bl);
++		return true;
++	}
++	if (b - a >= 4 && strncasecmp(v + a, "rgb", 3) == 0) {
++		const char *p = v + a + 3;
++		long r, g, bl;
++		char *end = NULL;
++		if (*p == 'a') p++;
++		if (*p != '(') return false;
++		p++;
++		while (isspace((unsigned char)*p)) p++;
++		r = strtol(p, &end, 10);
++		if (end == p) return false;
++		p = end;
++		while (*p == ',' || isspace((unsigned char)*p)) p++;
++		g = strtol(p, &end, 10);
++		if (end == p) return false;
++		p = end;
++		while (*p == ',' || isspace((unsigned char)*p)) p++;
++		bl = strtol(p, &end, 10);
++		if (end == p) return false;
++		if (r < 0 || r > 255 || g < 0 || g > 255 || bl < 0 || bl > 255)
++			return false;
++		snprintf(out, 8, "#%02lx%02lx%02lx", r, g, bl);
++		return true;
++	}
++	return false;
++}
++
+ static void ser_node(struct ser *z, dom_node *n, int depth, bool root)
+ {
+ 	dom_node_type type;
+@@ -457,6 +728,9 @@
+ 	const css_computed_style *saved = z->style, *own = NULL;
+ 	char css_fill[8];
+ 	bool css_fill_set = false;
++	bool fill_computed_ok = false; /* unit 683: computed fill is not the
++					   initial black (var()/url() unresolved) */
++	bool fill_written = false; /* unit 683 */
+ 	char css_stroke[8];			/* patch 358 */
+ 	bool attr_fill = false, attr_stroke = false, attr_sw = false;
+ 	bool css_stroke_set = false, css_sw_set = false, has_stroke = false;
+@@ -491,12 +765,16 @@
+ 	 * child's style against its parent's: a fill the page sets (one that
+ 	 * differs from the parent's) becomes a fill attribute, unless the
+ 	 * element has its own, and display: none drops the element. */
++	css_custom_env *own_env = NULL;	/* unit 683 */
++	css_custom_env *saved_env = z->env; /* unit 683: parent's env */
+ 	if (!root && z->html != NULL && z->style != NULL) {
+-		sel = html_svg_get_style(z->html, n, z->style, NULL, NULL);
++		sel = html_svg_get_style(z->html, n, z->style, saved_env,
++				&own_env);
+ 		if (sel != NULL && sel->styles[CSS_PSEUDO_ELEMENT_NONE] != NULL) {
+ 			own = sel->styles[CSS_PSEUDO_ELEMENT_NONE];
+ 			if (css_computed_display(own, false) ==
+ 					CSS_DISPLAY_NONE) {
++				css_custom_env_unref(own_env);
+ 				css_select_results_destroy(sel);
+ 				dom_string_unref(name);
+ 				return;
+@@ -547,6 +825,9 @@
+ 			if (fb == CSS_FILL_CURRENT_COLOR)
+ 				css_computed_color(saved, &cb);
+ 		}
++		fill_computed_ok = fa == CSS_FILL_NONE ||
++				fa == CSS_FILL_CURRENT_COLOR ||
++				(fa == CSS_FILL_COLOR && a != 0xff000000);
+ 		css_fill_set = (attr_fill || fa != fb || a != b || ca != cb) &&
+ 				css_fill_str(own, css_fill);	/* 358: attr_fill */
+ 	}
+@@ -595,7 +876,36 @@
+ 
+ 			if (dstr_eq(an, "fill")) {
+ 				has_fill = true;
+-				if (css_fill_set) {	/* patch 357 */
++				if (vn >= 4 && strncasecmp(vp, "url(", 4) == 0) {
++					/* unit 683: a gradient reference -- keep it
++					 * verbatim; the computed fill (libcss has no
++					 * url() paints) would paint black over it. */
++				} else if (vn >= 4 &&
++						strncasecmp(vp, "var(", 4) == 0) {
++					/* unit 683: libcss ignores var() in a
++					 * presentation attribute, so the computed
++					 * fill is an inherited guess, not the
++					 * attribute's value. Resolve --name from
++					 * this element's custom-property
++					 * environment first; only if it is
++					 * undefined there paint the literal
++					 * fallback. */
++					char fb[8];
++					if (vb683_var_env_colour(vp, vn,
++							own_env != NULL ? own_env : saved_env,
++							fb) ||
++							vb_var_fallback_colour(vp, vn, fb)) {
++						sb_str(&z->out, " fill=\"");
++						sb_str(&z->out, fb);
++						sb_str(&z->out, "\"");
++						fill_written = true;
++						dom_string_unref(an);
++						if (av != NULL)
++							dom_string_unref(av);
++						dom_node_unref(a);
++						continue;
++					}
++				} else if (css_fill_set && fill_computed_ok) {	/* patch 357 */
+ 					dom_string_unref(an);
+ 					if (av != NULL)
+ 						dom_string_unref(av);
+@@ -611,7 +921,8 @@
+ 				else
+ 					has_stroke = true;
+ 				if ((sw && css_sw_set && own != NULL) ||
+-				    (!sw && css_stroke_set && own != NULL)) {
++				    (!sw && css_stroke_set && own != NULL &&
++				     !(vn >= 4 && strncasecmp(vp, "url(", 4) == 0))) {
+ 					dom_string_unref(an);
+ 					if (av != NULL)
+ 						dom_string_unref(av);
+@@ -660,7 +971,7 @@
+ 	}
+ 	if (attrs != NULL)
+ 		dom_namednodemap_unref(attrs);
+-	if (css_fill_set) {	/* patch 357 */
++	if (css_fill_set && fill_computed_ok && !fill_written) {	/* patch 357 */
+ 		sb_str(&z->out, " fill=\"");
+ 		sb_str(&z->out, css_fill);
+ 		sb_str(&z->out, "\"");
+@@ -693,9 +1004,14 @@
+ 		}
+ 	}
+ 	sb_str(&z->out, ">");
+-	if (own != NULL)
++	if (own != NULL) {
+ 		z->style = own;		/* patch 357 */
++		if (own_env != NULL)
++			z->env = own_env;	/* unit 683: children inherit it */
++	}
+ 	ser_children(z, n, depth);
++	z->env = saved_env;		/* unit 683 */
++	css_custom_env_unref(own_env);
+ 	if (root && z->nrefs > 0) {
+ 		/* the <use> targets, which may live anywhere in the page */
+ 		dom_document *doc = NULL;
+@@ -802,7 +1118,14 @@
+ 	}
+ 	z.html = html;				/* patch 357 */
+ 	z.style = box->style;
++	/* unit 683: the root's custom-property environment (box->custom_env)
++	 * is the parent env for the first ser_node() children; released
++	 * below after ser_node() returns. */
++	if (box->custom_env != NULL)
++		z.env = css_custom_env_ref(box->custom_env);
+ 	ser_node(&z, box->node, 0, true);
++	css_custom_env_unref(z.env);
++	z.env = NULL;
+ 	for (i = 0; i < z.nrefs; i++)
+ 		free(z.refs[i]);
+ 
