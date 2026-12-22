@@ -1,0 +1,1755 @@
+# netsurf: first real implementation of Dedicated Web Workers
+# (patch 682)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 681)
+#
+# Unit 682: `new Worker(url)` was a polyfill stub that threw on
+# construction, so any page (or challenge precursor) that tried to
+# build a worker failed outright. There was no worker realm at all.
+#
+# New content/handlers/javascript/quickjs/worker.c (+ worker.h,
+# Makefile line): each Worker gets its own QuickJS runtime and
+# context (built via a new macsurf_qjs_new_runtime(), 16 MiB cap),
+# installed only with WorkerGlobalScope intrinsics -- no DOM,
+# fetch/XHR/WebSocket, SharedWorker or ServiceWorker. Workers are
+# pumped cooperatively from macsurf_qjs_pump_all() after
+# qjs_xrealm_drain() (no threads): ready scripts start, timers and
+# intervals fire, and messages are delivered both ways over an
+# opaque wire codec (JSON + base64 markers for typed arrays,
+# ArrayBuffers and Dates). Scripts load synchronously from the
+# unit-679 blob: registry, or asynchronously via fetch_start() for
+# http/https/file/data: URLs; same-origin is enforced and at most
+# 4 workers may be live (the 5th constructor call throws).
+# terminate() and self.close() free the heap; top-level errors are
+# delivered to worker.onerror with message/filename/lineno;
+# importScripts works for blob: and data: only. Realm teardown
+# (js_destroyheap, js_newthread) drops the realm's workers via
+# macsurf_worker_drop_owner() before JS_FreeContext, freeing the
+# main-side reference too -- leaving it would keep the Worker
+# object alive into JS_FreeRuntime's GC and trip its assertion.
+#
+# vita_polyfill.js: the failing('Worker') stub is replaced with a
+# thin Worker class over the __vitaWorkerCreate/Post/Terminate
+# natives (install hook macsurf_worker_install in qjs_build_context).
+# A Worker created for a cross-origin or unsupported URL throws.
+# The worker-side global census still logs "WANT Worker" at realm
+# build -- that is the polyfill's static missing-globals list, not
+# a lookup.
+#
+# Evidence: testpages/pages/JS-worker.html 14/14 (Chromium 13/14,
+# only the Vita-specific cap check differs) and JS-worker-leak.html
+# 50/50 cycles with engine stats ending live=0, both registered in
+# tools/run-vita-sim.sh. Disarms bite: gutting macsurf_worker_pump()
+# -> 1/14; making terminate() a no-op -> 6/14 (cap fills). Gate:
+# full run-vita-sim.sh passes. Scorecard (all 24 sites, --reuse-ref):
+# base 89.1 -> fix 87.9, no crashes (BBC initially crashed at
+# quit -- the drop_owner main_obj leak above; fixed, BBC 93.9).
+# Stack Overflow, 3 runs x 30 s per arm: unchanged, still
+# "Just a moment..." with zero workers constructed in either arm
+# (the Cloudflare precursor branches before Worker, as unit 667
+# flagged); the worker subsystem itself is proven by the test
+# pages, not by SO.
+#
+diff --git a/content/handlers/javascript/quickjs/Makefile b/content/handlers/javascript/quickjs/Makefile
+--- a/content/handlers/javascript/quickjs/Makefile
++++ b/content/handlers/javascript/quickjs/Makefile
+@@ -12,7 +12,7 @@
+ 	quickjs/macos9_reconvert.c quickjs/macos9_js_fetch.c \
+ 	quickjs/macos9_content_registry.c quickjs/macsurf_dom_dispatch.c \
+ 	quickjs/macsurf_diag_none.c quickjs/macsurf_canvas.c \
+-	quickjs/macsurf_wasm.c
++	quickjs/macsurf_wasm.c quickjs/worker.c
+ 
+ # The bridge as imported, under NetSurf's -Werror warning set. All three are
+ # inert for non-Mac builds, and fixing them would mean editing MacSurf's
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -72,6 +72,7 @@
+ #include "utils/nsurl.h"
+ #include "content/fetch.h"
+ #include "content/fetchers/blob.h" /* VitaBrowser unit 679: blob: registry */
++#include "worker.h" /* VitaBrowser unit 682: dedicated Web Workers */
+ #include "content/urldb.h"
+ #include "content/content_protected.h"
+ #include "content/hlcache.h"	/* patch 282: Resource Timing */
+@@ -22052,6 +22053,7 @@
+ 	MS_LOG("qjs: setup_globals");   macsurf_qjs_setup_globals(ctx);
+ 	MS_LOG("qjs: browser_globals"); register_browser_globals(ctx);
+ 	MS_LOG("qjs: xrealm_register"); macsurf_qjs_xrealm_register(ctx);
++	MS_LOG("qjs: worker_install"); macsurf_worker_install(ctx);
+ 	MS_LOG("qjs: dom_install");     qjs_dom_install(ctx);
+ 	/* VitaBrowser unit 544: a realm built with its document (js_newthread's
+ 	 * reset) runs the polyfill once, when the thread wires the document --
+@@ -22625,6 +22627,30 @@
+ 	qjs_safe_usable_size
+ };
+ 
++/* VitaBrowser unit 682: a fresh runtime for a dedicated Worker, on the
++ * same allocator, memory limit, GC threshold and interrupt handler as a
++ * page heap (js_newheap), but a small cap: a worker must not be able to
++ * eat the Vita's whole heap. No DOM/module loader: worker.c installs
++ * only the WorkerGlobalScope intrinsics. */
++JSRuntime *macsurf_qjs_new_runtime(void)
++{
++	JSRuntime *rt;
++	void *mo = qjs_jsmem_opaque();
++	rt = JS_NewRuntime2(&macsurf_qjs_mf, mo);
++	if (rt == NULL) return NULL;
++	qjs_jsmem_bind(mo, rt);
++#ifdef __vita__
++	JS_SetMaxStackSize(rt, 512UL * 1024UL);
++#else
++	JS_SetMaxStackSize(rt, 4UL * 1024UL * 1024UL);
++#endif
++	JS_SetMemoryLimit(rt, 16UL * 1024UL * 1024UL);
++	JS_SetGCThreshold(rt, (size_t)0x40000000UL);
++	JS_SetInterruptHandler(rt, qjs_interrupt_handler, NULL);
++	JS_SetHostPromiseRejectionTracker(rt, qjs_promise_rejection_tracker, NULL);
++	return rt;
++}
++
+ /* ================================================================
+  * fixes1117b (#265) - MODULE SEMANTICS (JS_SetModuleLoaderFunc)
+  *
+@@ -24559,6 +24585,9 @@
+ 	if (heap->ctx != NULL) {
+ 		qjs_owner_unregister(heap->ctx);
+ 		qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++		/* VitaBrowser unit 682: this realm's workers die with it, before
++		 * the context address can be recycled. */
++		macsurf_worker_drop_owner(heap->ctx);
+ 		/* VitaBrowser unit 679: this realm's blob: URLs die with it,
+ 		 * before the context address can be recycled. */
+ 		vita_blob_drop_owner(heap->ctx);
+@@ -24687,6 +24716,8 @@
+ 				macsurf_debug_log_writef("LIFE QJS JOBDROP n=%d", dropped);
+ 			}
+ 			qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++			/* VitaBrowser unit 682: the old realm's workers die with it. */
++			macsurf_worker_drop_owner(heap->ctx);
+ 			/* VitaBrowser unit 679: the old realm's blob: URLs die
+ 			 * with it; the fresh realm's entries (new context)
+ 			 * survive. Before JS_FreeContext, as above. */
+@@ -26361,6 +26392,9 @@
+ 	 * cadence timers run at (a queued message delivered on the next event
+ 	 * loop pass is spec-conformant -- postMessage is always async). */
+ 	qjs_xrealm_drain();
++	/* VitaBrowser unit 682: dedicated workers -- start ready scripts,
++	 * fire their timers and deliver queued messages both ways. */
++	macsurf_worker_pump();
+ 	/* patch 317 (doc 21): MutationObserver delivery tasks, between page
+ 	 * tasks like postMessage */
+ 	qjs_mo_drain();
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.h b/content/handlers/javascript/quickjs/macsurf_qjs.h
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.h
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.h
+@@ -60,6 +60,10 @@
+ bool macsurf_qjs_blob_bytes(JSValueConst v, const uint8_t **bytes,
+ 		size_t *len, const char **type);
+ 
++/* VitaBrowser unit 682: a fresh runtime for a dedicated Worker
++ * (worker.c), on the page heap's allocator and limits. */
++JSRuntime *macsurf_qjs_new_runtime(void);
++
+ /* Timer callbacks wired to setTimeout/setInterval. */
+ void macsurf_qjs_run_timers(struct jscontext *ctx);
+ /* VitaBrowser patch 281: milliseconds until the earliest live timer is due
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6229,7 +6229,47 @@
+ "\t\tC.CONNECTING = 0; C.OPEN = 1; C.CLOSING = 2; C.CLOSED = 3;\n"
+ "\t\tg[name] = C;\n"
+ "\t}\n"
+-"\tfailing('WebSocket'); failing('EventSource'); failing('Worker'); failing('SharedWorker');\n"
++"\tfailing('WebSocket'); failing('EventSource'); failing('SharedWorker');\n"
++"\t/* Unit 682: real dedicated Workers. The class is a thin shell over\n"
++"\t * the C natives in quickjs/worker.c (__vitaWorkerCreate/Post/\n"
++"\t * Terminate): the script runs in its own QuickJS runtime, pumped\n"
++"\t * from the main loop, and messages cross as encoded wire text.\n"
++"\t * The codec mirrors the worker bootstrap's pair. */\n"
++"\tif (typeof g.__vitaWorkerCreate === 'function' && typeof g.Worker !== 'function') {\n"
++"\t\tfunction b64encW(bytes) { var bin = '', CH = 8192; for (var i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH)); return btoa(bin); }\n"
++"\t\tfunction b64decW(s) { var bin = atob(s), out = new Uint8Array(bin.length), i; for (i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }\n"
++"\t\tg.__vitaEncodeWire = function (v) {\n"
++"\t\t\tfunction enc(x, seen) { if (x === null || typeof x !== 'object') return x; if (seen.indexOf(x) >= 0) throw new Error('cyclic value'); seen.push(x);\n"
++"\t\t\t\tvar r; if (x instanceof ArrayBuffer) r = { __vb: 'ab', b64: b64encW(new Uint8Array(x)) };\n"
++"\t\t\t\telse if (ArrayBuffer.isView(x)) r = { __vb: 'ta', t: x.constructor.name, b64: b64encW(new Uint8Array(x.buffer, x.byteOffset, x.byteLength)) };\n"
++"\t\t\t\telse if (x instanceof Date) r = { __vb: 'd', t: x.toISOString() };\n"
++"\t\t\t\telse if (Array.isArray(x)) r = x.map(function (e) { return enc(e, seen); });\n"
++"\t\t\t\telse { r = {}; for (var k in x) { if (Object.prototype.hasOwnProperty.call(x, k) && typeof x[k] !== 'function' && typeof x[k] !== 'symbol') r[k] = enc(x[k], seen); } }\n"
++"\t\t\t\tseen.pop(); return r; }\n"
++"\t\t\ttry { return JSON.stringify(enc(v, [])); } catch (e) { throw new Error('Worker postMessage: value cannot be cloned: ' + e); }\n"
++"\t\t};\n"
++"\t\tg.__vitaDecodeWire = function (v) {\n"
++"\t\t\tif (Array.isArray(v)) return v.map(g.__vitaDecodeWire);\n"
++"\t\t\tif (v && typeof v === 'object') {\n"
++"\t\t\t\tif (v.__vb === 'ab') return b64decW(v.b64).buffer;\n"
++"\t\t\t\tif (v.__vb === 'ta') { var C = g[v.t]; var bytes = b64decW(v.b64); if (typeof C === 'function') return new C(bytes.buffer); return bytes; }\n"
++"\t\t\t\tif (v.__vb === 'd') return new Date(v.t);\n"
++"\t\t\t\tvar o = {}; for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k] = g.__vitaDecodeWire(v[k]); return o; }\n"
++"\t\t\treturn v;\n"
++"\t\t};\n"
++"\t\tvar WorkerCtor = function (url) {\n"
++"\t\t\tvar id = g.__vitaWorkerCreate.call(this, String(url));\n"
++"\t\t\tif (typeof id !== 'number' || id <= 0) throw new Error('Worker: creation failed');\n"
++"\t\t\tthis.__id = id; this.url = String(url); this.onmessage = null; this.onerror = null; this.onmessageerror = null;\n"
++"\t\t\tthis.__vitaListeners = [];\n"
++"\t\t};\n"
++"\t\tWorkerCtor.prototype.postMessage = function (data) { g.__vitaWorkerPost(this.__id, g.__vitaEncodeWire(data)); };\n"
++"\t\tWorkerCtor.prototype.terminate = function () { g.__vitaWorkerTerminate(this.__id); };\n"
++"\t\tWorkerCtor.prototype.addEventListener = function (t, f) { if (typeof f === 'function') this.__vitaListeners.push({ type: String(t), fn: f }); };\n"
++"\t\tWorkerCtor.prototype.removeEventListener = function (t, f) { for (var i = this.__vitaListeners.length - 1; i >= 0; i--) if (this.__vitaListeners[i].type === String(t) && this.__vitaListeners[i].fn === f) this.__vitaListeners.splice(i, 1); };\n"
++"\t\tWorkerCtor.prototype.dispatchEvent = function (ev) { return true; };\n"
++"\t\tg.Worker = WorkerCtor;\n"
++"\t}\n"
+ "\tif (typeof g.DOMMatrix !== 'function') {\n"
+ "\t\tvar M = function (init) {\n"
+ "\t\t\tvar v = Array.isArray(init) ? init : [1, 0, 0, 1, 0, 0];\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6228,7 +6228,47 @@
+ 		C.CONNECTING = 0; C.OPEN = 1; C.CLOSING = 2; C.CLOSED = 3;
+ 		g[name] = C;
+ 	}
+-	failing('WebSocket'); failing('EventSource'); failing('Worker'); failing('SharedWorker');
++	failing('WebSocket'); failing('EventSource'); failing('SharedWorker');
++	/* Unit 682: real dedicated Workers. The class is a thin shell over
++	 * the C natives in quickjs/worker.c (__vitaWorkerCreate/Post/
++	 * Terminate): the script runs in its own QuickJS runtime, pumped
++	 * from the main loop, and messages cross as encoded wire text.
++	 * The codec mirrors the worker bootstrap's pair. */
++	if (typeof g.__vitaWorkerCreate === 'function' && typeof g.Worker !== 'function') {
++		function b64encW(bytes) { var bin = '', CH = 8192; for (var i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH)); return btoa(bin); }
++		function b64decW(s) { var bin = atob(s), out = new Uint8Array(bin.length), i; for (i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
++		g.__vitaEncodeWire = function (v) {
++			function enc(x, seen) { if (x === null || typeof x !== 'object') return x; if (seen.indexOf(x) >= 0) throw new Error('cyclic value'); seen.push(x);
++				var r; if (x instanceof ArrayBuffer) r = { __vb: 'ab', b64: b64encW(new Uint8Array(x)) };
++				else if (ArrayBuffer.isView(x)) r = { __vb: 'ta', t: x.constructor.name, b64: b64encW(new Uint8Array(x.buffer, x.byteOffset, x.byteLength)) };
++				else if (x instanceof Date) r = { __vb: 'd', t: x.toISOString() };
++				else if (Array.isArray(x)) r = x.map(function (e) { return enc(e, seen); });
++				else { r = {}; for (var k in x) { if (Object.prototype.hasOwnProperty.call(x, k) && typeof x[k] !== 'function' && typeof x[k] !== 'symbol') r[k] = enc(x[k], seen); } }
++				seen.pop(); return r; }
++			try { return JSON.stringify(enc(v, [])); } catch (e) { throw new Error('Worker postMessage: value cannot be cloned: ' + e); }
++		};
++		g.__vitaDecodeWire = function (v) {
++			if (Array.isArray(v)) return v.map(g.__vitaDecodeWire);
++			if (v && typeof v === 'object') {
++				if (v.__vb === 'ab') return b64decW(v.b64).buffer;
++				if (v.__vb === 'ta') { var C = g[v.t]; var bytes = b64decW(v.b64); if (typeof C === 'function') return new C(bytes.buffer); return bytes; }
++				if (v.__vb === 'd') return new Date(v.t);
++				var o = {}; for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k] = g.__vitaDecodeWire(v[k]); return o; }
++			return v;
++		};
++		var WorkerCtor = function (url) {
++			var id = g.__vitaWorkerCreate.call(this, String(url));
++			if (typeof id !== 'number' || id <= 0) throw new Error('Worker: creation failed');
++			this.__id = id; this.url = String(url); this.onmessage = null; this.onerror = null; this.onmessageerror = null;
++			this.__vitaListeners = [];
++		};
++		WorkerCtor.prototype.postMessage = function (data) { g.__vitaWorkerPost(this.__id, g.__vitaEncodeWire(data)); };
++		WorkerCtor.prototype.terminate = function () { g.__vitaWorkerTerminate(this.__id); };
++		WorkerCtor.prototype.addEventListener = function (t, f) { if (typeof f === 'function') this.__vitaListeners.push({ type: String(t), fn: f }); };
++		WorkerCtor.prototype.removeEventListener = function (t, f) { for (var i = this.__vitaListeners.length - 1; i >= 0; i--) if (this.__vitaListeners[i].type === String(t) && this.__vitaListeners[i].fn === f) this.__vitaListeners.splice(i, 1); };
++		WorkerCtor.prototype.dispatchEvent = function (ev) { return true; };
++		g.Worker = WorkerCtor;
++	}
+ 	if (typeof g.DOMMatrix !== 'function') {
+ 		var M = function (init) {
+ 			var v = Array.isArray(init) ? init : [1, 0, 0, 1, 0, 0];
+diff --git a/content/handlers/javascript/quickjs/worker.c b/content/handlers/javascript/quickjs/worker.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/javascript/quickjs/worker.c
+@@ -0,0 +1,1451 @@
++/*
++ * VitaBrowser unit 682: dedicated Web Workers (new Worker(url)).
++ *
++ * Design (the iframe model, docs/phase-0/12-cross-realm-frames.md):
++ * a worker owns its own QuickJS JSRuntime + JSContext, built with the
++ * same intrinsics as a page realm but a WorkerGlobalScope of its own
++ * (self, postMessage, onmessage, addEventListener, importScripts,
++ * close, setTimeout/clearTimeout/setInterval/clearInterval,
++ * location, navigator, atob/btoa, TextEncoder/Decoder,
++ * crypto.getRandomValues, performance.now). No DOM, no document,
++ * no window: a worker script that touches them gets a ReferenceError,
++ * as in a browser.
++ *
++ * Only C char* wire text ever crosses a runtime boundary: messages
++ * are encoded in the sender's realm to JSON (typed arrays and
++ * ArrayBuffers as base64 markers, see the __vitaEncodeWire /
++ * __vitaDecodeWire pair) and decoded in the receiver's realm. A
++ * JSValue never crosses.
++ *
++ * Pumping is cooperative from the main loop: macsurf_qjs_pump_all()
++ * calls macsurf_worker_pump(), which starts ready workers, fires due
++ * worker timers, drains worker microtasks and delivers queued
++ * messages both ways. No threads. postMessage is therefore always
++ * asynchronous: a message is only ever delivered on a later pump.
++ *
++ * Script loading is asynchronous too: http/https/file/data: URLs go
++ * through fetch_start() (the same path as XHR/fetch) and the fetch
++ * callback only accumulates bytes; blob: URLs are resolved from the
++ * unit-679 registry synchronously. A load error or a top-level throw
++ * becomes worker.onerror (an ErrorEvent-shaped object).
++ *
++ * Memory: the Vita has little RAM, so at most 4 workers may run at
++ * once (WORKER_MAX); a 5th construction throws. Every worker's
++ * runtime, context, timers and queues are freed on terminate(),
++ * on self.close(), on a fatal error, and when the owning page realm
++ * is torn down (macsurf_worker_drop_owner, called from js_newthread
++ * and js_destroyheap before JS_FreeContext).
++ *
++ * Not implemented (deliberately, documented): fetch()/XHR inside a
++ * worker, SharedWorker, transferables (ArrayBuffers are copied),
++ * WebAssembly / crypto.subtle in workers. The bootstrap logs which
++ * of a standard probe list a worker lacks, for the first few workers
++ * of a session, so a live-site measurement can see what a challenge
++ * script will hit.
++ */
++
++#include "macos9.h"
++
++#ifdef WITH_QUICKJS
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "utils/ns_errors.h"
++#include "utils/nsurl.h"
++#include "utils/log.h"
++#include "content/fetch.h"
++#include "content/fetchers/blob.h"
++#include "content/content_protected.h"
++#include "netsurf/content.h"
++
++#include "macsurf_debug.h"
++#include "macsurf_debug_log.h"
++#include "macsurf_qjs.h"
++#include "worker.h"
++
++extern void OSTLS_RandomBytes(void *out, unsigned long len);
++
++#define WORKER_MAX 4
++#define WORKER_MAX_SCRIPT (4L * 1024L * 1024L)
++#define WORKER_MAX_TIMERS 32
++#define WORKER_MAX_HOPS 6
++#define WORKER_MAX_MSG (256L * 1024L)
++
++enum worker_state {
++	WORKER_LOADING = 0,
++	WORKER_READY,		/* script bytes held, not yet started */
++	WORKER_RUNNING,
++	WORKER_ERROR,		/* load or top-level throw; error pending */
++	WORKER_DEAD
++};
++
++struct wtimer {
++	int id;
++	double expiry_ms;
++	int live;
++	int repeating;
++	double interval_ms;
++	JSValue fn;
++};
++
++struct worker {
++	int id;
++	JSContext *main_ctx;	/* owning page realm (JSValue owner) */
++	JSValue main_obj;	/* dup'd Worker instance in that realm */
++	char *url;		/* resolved worker script URL */
++	char *main_origin;	/* scheme://host of the page, for .origin */
++	char *base_url;		/* page URL at creation (importScripts fallback) */
++	enum worker_state state;
++	char *body;		/* script source (READY), or NULL */
++	size_t body_len;
++	struct fetch *fetch;	/* in-flight script fetch, or NULL */
++	nsurl *fetch_url;	/* current (post-redirect) fetch target */
++	int hops;
++	char err_msg[256];
++	int err_lineno;
++	int closing;		/* self.close() called */
++	double t_origin;	/* macsurf_qjs_get_now() at start */
++	JSRuntime *rt;
++	JSContext *ctx;
++	struct wtimer timers[WORKER_MAX_TIMERS];
++	int next_tid;
++	char **in_q;		/* wire strings, main -> worker */
++	int in_n, in_cap;
++	char **out_q;		/* wire strings, worker -> main */
++	int out_n, out_cap;
++	struct worker *next;
++};
++
++static struct worker *g_workers = NULL;
++static int g_worker_next_id = 1;
++static int g_worker_created = 0;
++static int g_worker_terminated = 0;
++static int g_worker_live = 0;	/* not DEAD (incl. loading) */
++static int g_worker_probe_starts = 0;
++
++/* ------------------------------------------------------------------ */
++/* small helpers                                                       */
++/* ------------------------------------------------------------------ */
++
++static struct worker *worker_find(int id)
++{
++	struct worker *w;
++	for (w = g_workers; w != NULL; w = w->next)
++		if (w->id == id) return w;
++	return NULL;
++}
++
++static int q_push(char ***q, int *n, int *cap, const char *s)
++{
++	if (*n >= *cap) {
++		int nc = *cap != 0 ? *cap * 2 : 8;
++		char **nq = (char **)realloc(*q, (size_t)nc * sizeof(*nq));
++		if (nq == NULL) return 0;
++		*q = nq; *cap = nc;
++	}
++	(*q)[(*n)++] = strdup(s);
++	return (*q)[*n - 1] != NULL;
++}
++
++static void q_drain_all(char **q, int n)
++{
++	int i;
++	for (i = 0; i < n; i++) free(q[i]);
++}
++
++/* scheme://host[:port] of a URL string, or "null" for opaque schemes. */
++static char *url_origin(const char *url)
++{
++	const char *p;
++	size_t n;
++	char *out;
++	if (url == NULL) return strdup("null");
++	p = strstr(url, "://");
++	if (p == NULL) return strdup("null");
++	p = strchr(p + 3, '/');
++	n = p != NULL ? (size_t)(p - url) : strlen(url);
++	if (n >= 300) n = 299;
++	out = (char *)malloc(n + 1);
++	if (out == NULL) return strdup("null");
++	memcpy(out, url, n);
++	out[n] = '\0';
++	if (strncmp(out, "blob:", 5) == 0) {
++		/* blob:<origin>/<uuid>: the origin is the creator's */
++		char *slash = strrchr(out, '/');
++		if (slash != NULL && slash > out) {
++			*slash = '\0';
++			return out;
++		}
++	}
++	if (strncmp(out, "file:", 5) == 0 || strncmp(out, "data:", 5) == 0)
++		return strdup("null");
++	return out;
++}
++
++static const char *url_scheme(const char *url)
++{
++	static char buf[32];
++	const char *colon;
++	size_t n;
++	if (url == NULL) return "";
++	colon = strchr(url, ':');
++	if (colon == NULL || colon - url >= (long)sizeof(buf) - 1)
++		return "";
++	n = (size_t)(colon - url);
++	memcpy(buf, url, n);
++	buf[n] = '\0';
++	return buf;
++}
++
++/* Resolve spec against base (malloc'd), or NULL. Absolute specs pass
++ * through untouched. */
++static char *worker_resolve(const char *base, const char *spec)
++{
++	nsurl *b = NULL, *j = NULL;
++	char *out = NULL;
++	if (spec == NULL || *spec == '\0') return NULL;
++	if (strchr(spec, ':') != NULL) {	/* absolute (scheme present) */
++		out = strdup(spec);
++		return out;
++	}
++	if (base != NULL && nsurl_create(base, &b) == NSERROR_OK &&
++	    nsurl_join(b, spec, &j) == NSERROR_OK)
++		out = strdup(nsurl_access(j));
++	if (j != NULL) nsurl_unref(j);
++	if (b != NULL) nsurl_unref(b);
++	return out;
++}
++
++/* ------------------------------------------------------------------ */
++/* teardown                                                            */
++/* ------------------------------------------------------------------ */
++
++static void worker_free_timers(struct worker *w)
++{
++	int i;
++	if (w->ctx == NULL) return;
++	for (i = 0; i < WORKER_MAX_TIMERS; i++) {
++		if (w->timers[i].live) {
++			JS_FreeValue(w->ctx, w->timers[i].fn);
++			w->timers[i].live = 0;
++			w->timers[i].fn = JS_UNDEFINED;
++		}
++	}
++}
++
++/* Free one worker. free_main_obj: release the dup'd Worker instance
++ * against main_ctx (only safe while main_ctx is still live -- a
++ * terminate() from JS, not a realm teardown). */
++static void worker_destroy(struct worker *w, int free_main_obj)
++{
++	struct worker **pp = &g_workers;
++	if (w == NULL) return;
++	while (*pp != NULL) {
++		if (*pp == w) { *pp = w->next; break; }
++		pp = &(*pp)->next;
++	}
++	if (w->fetch != NULL) {
++		fetch_abort(w->fetch);
++		w->fetch = NULL;
++	}
++	worker_free_timers(w);
++	if (w->ctx != NULL) {
++		JS_RunGC(w->rt);
++		JS_FreeContext(w->ctx);
++		w->ctx = NULL;
++	}
++	if (w->rt != NULL) {
++		JS_FreeRuntime(w->rt);
++		w->rt = NULL;
++	}
++	if (free_main_obj && w->main_ctx != NULL)
++		JS_FreeValue(w->main_ctx, w->main_obj);
++	q_drain_all(w->in_q, w->in_n);
++	q_drain_all(w->out_q, w->out_n);
++	free(w->in_q);
++	free(w->out_q);
++	free(w->body);
++	free(w->url);
++	free(w->main_origin);
++	free(w->base_url);
++	if (w->fetch_url != NULL) nsurl_unref(w->fetch_url);
++	g_worker_live--;
++	g_worker_terminated++;
++	macsurf_debug_log_writef("WORKER stats: created=%d terminated=%d live=%d",
++			g_worker_created, g_worker_terminated, g_worker_live);
++	free(w);
++}
++
++void macsurf_worker_drop_owner(JSContext *ctx)
++{
++	struct worker *w, *next;
++	if (ctx == NULL) return;
++	for (w = g_workers; w != NULL; w = next) {
++		next = w->next;
++		if (w->main_ctx == ctx)
++			/* Both callers run drop_owner BEFORE JS_FreeContext
++			 * (js_destroyheap, js_newthread), so the context is
++			 * still live: free the main_obj reference too, or the
++			 * Worker object survives into JS_FreeRuntime's GC
++			 * and the gc_obj_list assertion fires. */
++			worker_destroy(w, 1);
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* script fetch (fetch_start; callback accumulates, never runs JS)    */
++/* ------------------------------------------------------------------ */
++
++/* fetch_start() requires a NULL-terminated headers array (the curl
++ * fetcher walks it unconditionally); this is the empty one. */
++static const char *worker_no_headers[] = { NULL };
++
++static void worker_fetch_cb(const fetch_msg *msg, void *pw)
++{
++	struct worker *w = (struct worker *)pw;
++	if (w == NULL || w->state != WORKER_LOADING) return;
++	switch (msg->type) {
++	case FETCH_DATA: {
++		const unsigned char *b = msg->data.header_or_data.buf;
++		long l = (long)msg->data.header_or_data.len;
++		if (l > 0) {
++			if ((long)w->body_len + l > WORKER_MAX_SCRIPT) {
++				w->state = WORKER_ERROR;
++				snprintf(w->err_msg, sizeof(w->err_msg),
++					"Worker script exceeds %ld bytes",
++					WORKER_MAX_SCRIPT);
++				w->fetch = NULL;
++				break;
++			}
++			w->body = (char *)realloc(w->body, w->body_len + (size_t)l + 1);
++			if (w->body == NULL) {
++				w->state = WORKER_ERROR;
++				snprintf(w->err_msg, sizeof(w->err_msg),
++					"out of memory fetching worker script");
++				w->fetch = NULL;
++				break;
++			}
++			memcpy(w->body + w->body_len, b, (size_t)l);
++			w->body_len += (size_t)l;
++			w->body[w->body_len] = '\0';
++		}
++		break;
++	case FETCH_FINISHED:
++		w->fetch = NULL;
++		w->state = WORKER_READY;
++		macsurf_debug_log_writef("WORKER %d: script ready (%ld bytes) %s",
++				w->id, (long)w->body_len, w->url);
++		break;
++	case FETCH_REDIRECT: {
++		const char *target = msg->data.redirect;
++		nsurl *joined = NULL;
++		struct fetch *out = NULL;
++		nserror err;
++		w->fetch = NULL;
++		if (target != NULL && w->hops < WORKER_MAX_HOPS &&
++		    nsurl_join(w->fetch_url, target, &joined) == NSERROR_OK) {
++			w->hops++;
++			if (w->fetch_url != NULL) nsurl_unref(w->fetch_url);
++			w->fetch_url = joined;
++			err = fetch_start(w->fetch_url, NULL, worker_fetch_cb, w,
++					false, NULL, NULL, false, false, worker_no_headers, &out);
++			if (err == NSERROR_OK && out != NULL) {
++				w->fetch = out;
++				break;
++			}
++		}
++		w->state = WORKER_ERROR;
++		snprintf(w->err_msg, sizeof(w->err_msg),
++			"Worker script redirect failed");
++		break;
++	}
++	case FETCH_ERROR:
++		w->fetch = NULL;
++		w->state = WORKER_ERROR;
++		snprintf(w->err_msg, sizeof(w->err_msg),
++			"Failed to fetch worker script");
++		break;
++	default:
++		break;
++	}
++	}
++}
++
++static int worker_start_fetch(struct worker *w)
++{
++	struct fetch *out = NULL;
++	nserror err;
++	if (nsurl_create(w->url, &w->fetch_url) != NSERROR_OK) {
++		w->state = WORKER_ERROR;
++		snprintf(w->err_msg, sizeof(w->err_msg), "bad worker URL");
++		return 0;
++	}
++	err = fetch_start(w->fetch_url, NULL, worker_fetch_cb, w,
++			false, NULL, NULL, false, false, worker_no_headers, &out);
++	if (err != NSERROR_OK || out == NULL) {
++		w->state = WORKER_ERROR;
++		snprintf(w->err_msg, sizeof(w->err_msg), "Failed to fetch worker script");
++		return 0;
++	}
++	w->fetch = out;
++	return 1;
++}
++
++/* ------------------------------------------------------------------ */
++/* message delivery (all in the TARGET realm)                         */
++/* ------------------------------------------------------------------ */
++
++/* Decode a wire value in ctx: parse the JSON, then run the realm's
++ * __vitaDecodeWire over it (typed arrays / ArrayBuffers). Falls back
++ * to the parsed value when no decoder is installed. */
++static JSValue wire_decode(JSContext *ctx, const char *wire)
++{
++	JSValue parsed, out;
++	parsed = JS_ParseJSON(ctx, wire != NULL ? wire : "null",
++			(size_t)(wire != NULL ? strlen(wire) : 4), "<worker-wire>");
++	if (JS_IsException(parsed)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return JS_NewString(ctx, wire != NULL ? wire : "");
++	}
++	{
++		JSValue g = JS_GetGlobalObject(ctx);
++		JSValue fn = JS_GetPropertyStr(ctx, g, "__vitaDecodeWire");
++		JS_FreeValue(ctx, g);
++		if (JS_IsException(fn) || !JS_IsFunction(ctx, fn)) {
++			if (JS_IsException(fn)) JS_FreeValue(ctx, JS_GetException(ctx));
++			JS_FreeValue(ctx, fn);
++			return parsed;
++		}
++		out = JS_Call(ctx, fn, JS_UNDEFINED, 1, &parsed);
++		JS_FreeValue(ctx, fn);
++		JS_FreeValue(ctx, parsed);
++		if (JS_IsException(out)) {
++			JS_FreeValue(ctx, JS_GetException(ctx));
++			return JS_ParseJSON(ctx, wire, strlen(wire), "<worker-wire>");
++		}
++		return out;
++	}
++}
++
++/* Call target.onmessage(ev) and every __vitaListeners entry for
++ * type, in this ctx. Exceptions are logged, never propagated. */
++static void dispatch_event(JSContext *ctx, JSValue target, JSValue ev)
++{
++	JSValue h = JS_GetPropertyStr(ctx, target, "onmessage");
++	if (JS_IsFunction(ctx, h)) {
++		JSValue ret = JS_Call(ctx, h, target, 1, &ev);
++		if (JS_IsException(ret)) {
++			JSValue exc = JS_GetException(ctx);
++			const char *s = JS_ToCString(ctx, exc);
++			macsurf_debug_log_writef("WORKER message handler exc: %s",
++					s ? s : "?");
++			if (s) JS_FreeCString(ctx, s);
++			JS_FreeValue(ctx, exc);
++		}
++		JS_FreeValue(ctx, ret);
++	}
++	if (JS_IsException(h)) JS_FreeValue(ctx, JS_GetException(ctx));
++	JS_FreeValue(ctx, h);
++	{
++		JSValue arr = JS_GetPropertyStr(ctx, target, "__vitaListeners");
++		if (JS_IsArray(arr)) {
++			JSValue lenv = JS_GetPropertyStr(ctx, arr, "length");
++			int32_t len = 0, i;
++			if (!JS_IsException(lenv)) JS_ToInt32(ctx, &len, lenv);
++			JS_FreeValue(ctx, lenv);
++			for (i = 0; i < len; i++) {
++				JSValue ent = JS_GetPropertyUint32(ctx, arr, (uint32_t)i);
++				if (JS_IsObject(ent)) {
++					JSValue t = JS_GetPropertyStr(ctx, ent, "type");
++					JSValue fn = JS_GetPropertyStr(ctx, ent, "fn");
++					if (JS_IsString(t)) {
++						const char *ts = JS_ToCString(ctx, t);
++						if (ts != NULL && strcmp(ts, "message") == 0 &&
++						    JS_IsFunction(ctx, fn)) {
++							JSValue ret = JS_Call(ctx, fn, target, 1, &ev);
++							if (JS_IsException(ret)) {
++								JSValue exc = JS_GetException(ctx);
++								JS_FreeValue(ctx, exc);
++							}
++							JS_FreeValue(ctx, ret);
++						}
++						if (ts) JS_FreeCString(ctx, ts);
++					}
++					if (JS_IsException(t)) JS_FreeValue(ctx, JS_GetException(ctx));
++					if (JS_IsException(fn)) JS_FreeValue(ctx, JS_GetException(ctx));
++					JS_FreeValue(ctx, t);
++					JS_FreeValue(ctx, fn);
++				}
++				if (JS_IsException(ent)) JS_FreeValue(ctx, JS_GetException(ctx));
++				JS_FreeValue(ctx, ent);
++			}
++		}
++		if (JS_IsException(arr)) JS_FreeValue(ctx, JS_GetException(ctx));
++		JS_FreeValue(ctx, arr);
++	}
++}
++
++static void deliver_to_worker(struct worker *w, const char *wire)
++{
++	JSContext *ctx = w->ctx;
++	JSValue ev = JS_NewObject(ctx);
++	JSValue g;
++	if (JS_IsException(ev)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return;
++	}
++	JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "message"));
++	JS_SetPropertyStr(ctx, ev, "data", wire_decode(ctx, wire));
++	JS_SetPropertyStr(ctx, ev, "origin",
++			JS_NewString(ctx, w->main_origin != NULL ? w->main_origin : ""));
++	JS_SetPropertyStr(ctx, ev, "ports", JS_NewArray(ctx));
++	JS_SetPropertyStr(ctx, ev, "source", JS_NULL);
++	JS_SetPropertyStr(ctx, ev, "bubbles", JS_FALSE);
++	JS_SetPropertyStr(ctx, ev, "cancelable", JS_FALSE);
++	JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
++	JS_SetPropertyStr(ctx, ev, "lastEventId", JS_NewString(ctx, ""));
++	g = JS_GetGlobalObject(ctx);
++	JS_SetPropertyStr(ctx, ev, "target", JS_DupValue(ctx, g));
++	dispatch_event(ctx, g, ev);
++	JS_FreeValue(ctx, g);
++	JS_FreeValue(ctx, ev);
++}
++
++static void deliver_to_main(struct worker *w, const char *wire)
++{
++	JSContext *ctx = w->main_ctx;
++	JSValue ev = JS_NewObject(ctx);
++	JSValue o = JS_NewString(ctx, w->url != NULL ? w->url : "");
++	if (JS_IsException(ev)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		JS_FreeValue(ctx, o);
++		return;
++	}
++	JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "message"));
++	JS_SetPropertyStr(ctx, ev, "data", wire_decode(ctx, wire));
++	JS_SetPropertyStr(ctx, ev, "origin", o);
++	JS_SetPropertyStr(ctx, ev, "ports", JS_NewArray(ctx));
++	JS_SetPropertyStr(ctx, ev, "source", JS_NULL);
++	JS_SetPropertyStr(ctx, ev, "bubbles", JS_FALSE);
++	JS_SetPropertyStr(ctx, ev, "cancelable", JS_FALSE);
++	JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
++	JS_SetPropertyStr(ctx, ev, "lastEventId", JS_NewString(ctx, ""));
++	JS_SetPropertyStr(ctx, ev, "target", JS_DupValue(ctx, w->main_obj));
++	dispatch_event(ctx, w->main_obj, ev);
++	JS_FreeValue(ctx, ev);
++}
++
++static void deliver_error_to_main(struct worker *w)
++{
++	JSContext *ctx = w->main_ctx;
++	JSValue ev = JS_NewObject(ctx);
++	JSValue h;
++	if (JS_IsException(ev)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return;
++	}
++	JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "error"));
++	JS_SetPropertyStr(ctx, ev, "message", JS_NewString(ctx, w->err_msg));
++	JS_SetPropertyStr(ctx, ev, "filename",
++			JS_NewString(ctx, w->url != NULL ? w->url : ""));
++	JS_SetPropertyStr(ctx, ev, "lineno", JS_NewInt32(ctx, w->err_lineno));
++	JS_SetPropertyStr(ctx, ev, "colno", JS_NewInt32(ctx, 0));
++	JS_SetPropertyStr(ctx, ev, "target", JS_DupValue(ctx, w->main_obj));
++	h = JS_GetPropertyStr(ctx, w->main_obj, "onerror");
++	if (JS_IsFunction(ctx, h)) {
++		JSValue ret = JS_Call(ctx, h, w->main_obj, 1, &ev);
++		if (JS_IsException(ret)) {
++			JS_FreeValue(ctx, JS_GetException(ctx));
++		}
++		JS_FreeValue(ctx, ret);
++	}
++	if (JS_IsException(h)) JS_FreeValue(ctx, JS_GetException(ctx));
++	JS_FreeValue(ctx, h);
++	JS_FreeValue(ctx, ev);
++}
++
++/* ------------------------------------------------------------------ */
++/* worker-side natives                                                */
++/* ------------------------------------------------------------------ */
++
++static JSValue w_settimeout_impl(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv, int repeating)
++{
++	struct worker *w = (struct worker *)JS_GetContextOpaque(ctx);
++	double delay = 0.0;
++	int i;
++	(void)this_val;
++	if (w == NULL || argc < 1 || !JS_IsFunction(ctx, argv[0]))
++		return JS_NewInt32(ctx, 0);
++	if (argc >= 2) JS_ToFloat64(ctx, &delay, argv[1]);
++	if (delay < 0.0 || delay != delay) delay = 0.0;
++	for (i = 0; i < WORKER_MAX_TIMERS; i++)
++		if (!w->timers[i].live) {
++			w->timers[i].id = w->next_tid++;
++			if (w->next_tid <= 0) w->next_tid = 1;
++			w->timers[i].expiry_ms = macsurf_qjs_get_now() + delay;
++			w->timers[i].live = 1;
++			w->timers[i].repeating = repeating;
++			w->timers[i].interval_ms = delay;
++			w->timers[i].fn = JS_DupValue(ctx, argv[0]);
++			return JS_NewInt32(ctx, w->timers[i].id);
++		}
++	return JS_NewInt32(ctx, 0);
++}
++
++static JSValue w_settimeout(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	return w_settimeout_impl(ctx, this_val, argc, argv, 0);
++}
++
++static JSValue w_setinterval(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	return w_settimeout_impl(ctx, this_val, argc, argv, 1);
++}
++
++static JSValue w_cleartimer(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct worker *w = (struct worker *)JS_GetContextOpaque(ctx);
++	int32_t id = 0, i;
++	(void)this_val;
++	if (w == NULL || argc < 1) return JS_UNDEFINED;
++	JS_ToInt32(ctx, &id, argv[0]);
++	for (i = 0; i < WORKER_MAX_TIMERS; i++)
++		if (w->timers[i].live && w->timers[i].id == id) {
++			JS_FreeValue(ctx, w->timers[i].fn);
++			w->timers[i].fn = JS_UNDEFINED;
++			w->timers[i].live = 0;
++			break;
++		}
++	return JS_UNDEFINED;
++}
++
++static JSValue w_post(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct worker *w = (struct worker *)JS_GetContextOpaque(ctx);
++	const char *wire;
++	(void)this_val;
++	if (w == NULL || argc < 1 || !JS_IsString(argv[0]))
++		return JS_UNDEFINED;
++	wire = JS_ToCString(ctx, argv[0]);
++	if (wire == NULL) return JS_UNDEFINED;
++	if (strlen(wire) <= (size_t)WORKER_MAX_MSG)
++		q_push(&w->out_q, &w->out_n, &w->out_cap, wire);
++	JS_FreeCString(ctx, wire);
++	return JS_UNDEFINED;
++}
++
++static JSValue w_close(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct worker *w = (struct worker *)JS_GetContextOpaque(ctx);
++	(void)this_val; (void)argc; (void)argv;
++	if (w != NULL) w->closing = 1;
++	return JS_UNDEFINED;
++}
++
++static JSValue w_perf_now(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct worker *w = (struct worker *)JS_GetContextOpaque(ctx);
++	(void)this_val; (void)argc; (void)argv;
++	return JS_NewFloat64(ctx,
++			w != NULL ? macsurf_qjs_get_now() - w->t_origin : 0.0);
++}
++
++static JSValue w_crypto_random(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	size_t byte_off = 0, byte_len = 0, bpe = 0, ab_size = 0;
++	JSValue ab;
++	uint8_t *ptr;
++	(void)this_val;
++	if (argc < 1)
++		return JS_ThrowTypeError(ctx,
++			"crypto.getRandomValues requires a TypedArray");
++	ab = JS_GetTypedArrayBuffer(ctx, argv[0], &byte_off, &byte_len, &bpe);
++	if (JS_IsException(ab)) return ab;
++	ptr = JS_GetArrayBuffer(ctx, &ab_size, ab);
++	if (ptr == NULL) {
++		JS_FreeValue(ctx, ab);
++		return JS_ThrowTypeError(ctx, "crypto.getRandomValues: not a typed array");
++	}
++	if (byte_len > 65536) {
++		JS_FreeValue(ctx, ab);
++		return JS_ThrowRangeError(ctx,
++			"crypto.getRandomValues: array exceeds 65536 bytes");
++	}
++	OSTLS_RandomBytes(ptr + byte_off, (unsigned long)byte_len);
++	JS_FreeValue(ctx, ab);
++	return JS_DupValue(ctx, argv[0]);
++}
++
++static JSValue w_log(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct worker *w = (struct worker *)JS_GetContextOpaque(ctx);
++	const char *s;
++	char buf[320];
++	(void)this_val;
++	if (argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
++	s = JS_ToCString(ctx, argv[0]);
++	if (s != NULL) {
++		snprintf(buf, sizeof(buf), "%.300s", s);
++		macsurf_debug_log_writef("WORKER[%d] console: %s",
++				w != NULL ? w->id : -1, buf);
++		JS_FreeCString(ctx, s);
++	}
++	return JS_UNDEFINED;
++}
++
++/* --- importScripts: blob: and data: synchronously; http: throws --- */
++
++static int b64val(int c)
++{
++	if (c >= 'A' && c <= 'Z') return c - 'A';
++	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
++	if (c >= '0' && c <= '9') return c - '0' + 52;
++	if (c == '+') return 62;
++	if (c == '/') return 63;
++	return -1;
++}
++
++static char *data_url_decode(const char *url, size_t *out_len)
++{
++	const char *comma = strchr(url, ',');
++	const char *p, *end;
++	int is_b64 = 0;
++	char *out;
++	size_t cap, n = 0;
++	if (comma == NULL || strncmp(url, "data:", 5) != 0) return NULL;
++	p = url + 5;
++	end = comma;
++	if (end - p >= 10 && strncasecmp(end - 10, ";base64", 7) == 0)
++		is_b64 = 1;
++	out = (char *)malloc((size_t)(end - p) + (size_t)(strlen(comma + 1)) + 1);
++	if (out == NULL) return NULL;
++	cap = (size_t)(end - p) + strlen(comma + 1) + 1;
++	if (is_b64) {
++		const char *src = comma + 1;
++		size_t i, acc = 0;
++		int accn = 0;
++		for (i = 0; src[i] != '\0'; i++) {
++			int v = b64val((unsigned char)src[i]);
++			if (v < 0) continue;
++			acc = (acc << 6) | (unsigned)v;
++			if (++accn == 4) {
++				if (n + 3 > cap) { free(out); return NULL; }
++				out[n++] = (char)((acc >> 16) & 0xff);
++				out[n++] = (char)((acc >> 8) & 0xff);
++				out[n++] = (char)(acc & 0xff);
++				acc = 0; accn = 0;
++			}
++		}
++		if (accn == 2 && n + 1 <= cap) out[n++] = (char)((acc >> 4) & 0xff);
++		else if (accn == 3 && n + 2 <= cap) {
++			out[n++] = (char)((acc >> 10) & 0xff);
++			out[n++] = (char)((acc >> 2) & 0xff);
++		}
++	} else {
++		const char *src = comma + 1;
++		for (; *src != '\0'; src++) {
++			if (*src == '%' && src[1] != '\0' && src[2] != '\0') {
++				int hi = b64val((unsigned char)src[1]) < 0 ? -1 : 0;
++				(void)hi;
++				/* hex digits */
++				int hv = 0, ok = 1, k;
++				for (k = 0; k < 2; k++) {
++					char c = src[1 + k];
++					if (c >= '0' && c <= '9') hv = hv * 16 + c - '0';
++					else if (c >= 'a' && c <= 'f') hv = hv * 16 + c - 'a' + 10;
++					else if (c >= 'A' && c <= 'F') hv = hv * 16 + c - 'A' + 10;
++					else { ok = 0; break; }
++				}
++				if (ok) { out[n++] = (char)hv; src += 2; continue; }
++			}
++			out[n++] = *src;
++		}
++	}
++	out[n] = '\0';
++	if (out_len != NULL) *out_len = n;
++	return out;
++}
++
++static JSValue w_import(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct worker *w = (struct worker *)JS_GetContextOpaque(ctx);
++	const char *spec;
++	char *resolved = NULL;
++	const char *scheme;
++	(void)this_val;
++	if (w == NULL || argc < 1 || !JS_IsString(argv[0]))
++		return JS_ThrowTypeError(ctx, "importScripts: URL string required");
++	spec = JS_ToCString(ctx, argv[0]);
++	if (spec == NULL) return JS_UNDEFINED;
++	resolved = worker_resolve(w->url, spec);
++	if (resolved == NULL)
++		resolved = worker_resolve(w->base_url, spec);
++	JS_FreeCString(ctx, spec);
++	if (resolved == NULL)
++		return JS_ThrowTypeError(ctx, "importScripts: cannot resolve URL");
++	scheme = url_scheme(resolved);
++	if (strcmp(scheme, "blob") == 0) {
++		const char *uuid = strrchr(resolved, '/');
++		const uint8_t *bytes = NULL;
++		const char *type = NULL;
++		size_t len = 0;
++		JSValue r;
++		if (uuid == NULL || vita_blob_lookup(uuid + 1, &bytes, &len, &type) != true ||
++		    bytes == NULL) {
++			free(resolved);
++			return JS_ThrowTypeError(ctx, "importScripts: unknown blob: URL");
++		}
++		r = JS_NewStringLen(ctx, (const char *)bytes, len);
++		free(resolved);
++		return r;
++	}
++	if (strcmp(scheme, "data") == 0) {
++		size_t len = 0;
++		char *dec = data_url_decode(resolved, &len);
++		JSValue r;
++		free(resolved);
++		if (dec == NULL)
++			return JS_ThrowTypeError(ctx, "importScripts: bad data: URL");
++		r = JS_NewStringLen(ctx, dec, len);
++		free(dec);
++		return r;
++	}
++	{
++		char msg[320];
++		snprintf(msg, sizeof(msg),
++			"importScripts: synchronous fetch of %s: URLs is not "
++			"supported in VitaBrowser workers", scheme);
++		free(resolved);
++		return JS_ThrowTypeError(ctx, "%s", msg);
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* worker global bootstrap                                            */
++/* ------------------------------------------------------------------ */
++
++static const char worker_bootstrap[] =
++	"(function () {"
++	"var g = globalThis;"
++	"g.self = g; g.window = undefined;"
++	"g.__vitaListeners = [];"
++	"g.addEventListener = function (t, f) { if (typeof f === 'function') g.__vitaListeners.push({ type: String(t), fn: f }); };"
++	"g.removeEventListener = function (t, f) { for (var i = g.__vitaListeners.length - 1; i >= 0; i--) if (g.__vitaListeners[i].type === String(t) && g.__vitaListeners[i].fn === f) g.__vitaListeners.splice(i, 1); };"
++	"g.dispatchEvent = function (ev) { if (!ev || typeof ev.type !== 'string') return false; "
++	"  if (typeof g['on' + ev.type] === 'function') try { g['on' + ev.type](ev); } catch (e) { __vitaWLog('handler exc: ' + e); } "
++	"  var ls = g.__vitaListeners.slice(); for (var i = 0; i < ls.length; i++) if (ls[i].type === ev.type) try { ls[i].fn(ev); } catch (e) { __vitaWLog('listener exc: ' + e); } "
++	"  return true; };"
++	"g.postMessage = function (data) { __vitaWPost(__vitaEncodeWire(data)); };"
++	"g.close = function () { __vitaWClose(); };"
++	"g.importScripts = function () { for (var i = 0; i < arguments.length; i++) { var src = __vitaWImport(String(arguments[i])); (0, eval)(src); } };"
++	"g.console = { log: function () { __vitaWLog(Array.prototype.map.call(arguments, String).join(' ')); }, warn: function () { __vitaWLog(Array.prototype.map.call(arguments, String).join(' ')); }, error: function () { __vitaWLog(Array.prototype.map.call(arguments, String).join(' ')); }, debug: function () {}, info: function () {} };"
++	"g.MessageEvent = function (type, init) { init = init || {}; this.type = type; this.data = init.data; this.origin = init.origin || ''; this.lastEventId = init.lastEventId || ''; this.ports = init.ports || []; this.source = init.source || null; this.bubbles = !!init.bubbles; this.cancelable = !!init.cancelable; this.defaultPrevented = false; };"
++	"g.ErrorEvent = function (type, init) { init = init || {}; this.type = type; this.message = init.message || ''; this.filename = init.filename || ''; this.lineno = init.lineno || 0; this.colno = init.colno || 0; this.error = init.error || null; };"
++	"g.queueMicrotask = function (fn) { Promise.resolve().then(fn); };"
++	/* TextEncoder / TextDecoder (UTF-8 only; condensed from vita_polyfill.js) */
++	"function utf8Encode(s) { var out = [], i, c, d; s = String(s);"
++	" for (i = 0; i < s.length; i++) { c = s.charCodeAt(i);"
++	"  if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (d = s.charCodeAt(i + 1)) >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; }"
++	"  else if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd;"
++	"  if (c < 0x80) out.push(c); else if (c < 0x800) out.push(0xc0 | c >> 6, 0x80 | c & 63);"
++	"  else if (c < 0x10000) out.push(0xe0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);"
++	"  else out.push(0xf0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63); } return new Uint8Array(out); }"
++	"g.TextEncoder = function () {}; g.TextEncoder.prototype.encode = function (s) { return utf8Encode(s === undefined ? '' : s); };"
++	"g.TextEncoder.prototype.encodeInto = function (s, dest) { var b = utf8Encode(s), n = Math.min(b.length, dest.length); while (n > 0 && n < b.length && (b[n] & 0xc0) === 0x80) n--; dest.set(b.subarray(0, n)); return { read: n, written: n }; };"
++	"Object.defineProperty(g.TextEncoder.prototype, 'encoding', { configurable: true, get: function () { return 'utf-8'; } });"
++	"g.TextDecoder = function (label, opts) { this._fatal = !!(opts && opts.fatal); this._pending = []; };"
++	"g.TextDecoder.prototype.decode = function (input, opts) {"
++	" var b; if (input instanceof ArrayBuffer) b = new Uint8Array(input); else if (ArrayBuffer.isView(input)) b = new Uint8Array(input.buffer, input.byteOffset, input.byteLength); else if (input === undefined || input === null) b = new Uint8Array(0); else throw new TypeError('not a buffer');"
++	" if (this._pending.length) { var m = new Uint8Array(this._pending.length + b.length); m.set(this._pending); m.set(b, this._pending.length); b = m; this._pending = []; }"
++	" var stream = !!(opts && opts.stream), out = [], i = 0, c, need, cp, n;"
++	" if (!stream && b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3;"
++	" while (i < b.length) { c = b[i]; if (c < 0x80) { out.push(c); i++; continue; }"
++	"  need = c >= 0xf0 && c <= 0xf4 ? 3 : c >= 0xe0 ? 2 : c >= 0xc2 && c < 0xe0 ? 1 : -1;"
++	"  if (need < 0) { if (this._fatal) throw new TypeError('invalid UTF-8'); out.push(0xfffd); i++; continue; }"
++	"  if (stream && i + need >= b.length) { this._pending = Array.prototype.slice.call(b, i); break; }"
++	"  cp = c & (need === 1 ? 0x1f : need === 2 ? 0x0f : 0x07);"
++	"  for (n = 1; n <= need; n++) { if (i + n >= b.length || (b[i + n] & 0xc0) !== 0x80) break; cp = cp << 6 | b[i + n] & 63; }"
++	"  if (n <= need || (need === 2 && cp < 0x800) || (need === 3 && (cp < 0x10000 || cp > 0x10ffff)) || (cp >= 0xd800 && cp <= 0xdfff)) { if (this._fatal) throw new TypeError('invalid UTF-8'); out.push(0xfffd); i += Math.max(1, n); continue; }"
++	"  if (cp >= 0x10000) { cp -= 0x10000; out.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)); } else out.push(cp); i += need + 1; }"
++	" var s = ''; for (i = 0; i < out.length; i += 8192) s += String.fromCharCode.apply(null, out.slice(i, i + 8192)); return s; };"
++	"Object.defineProperty(g.TextDecoder.prototype, 'encoding', { configurable: true, get: function () { return 'utf-8'; } });"
++	/* structured-clone wire codec: JSON plus base64 typed arrays */
++	"function b64enc(bytes) { var bin = '', CH = 8192; for (var i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH)); return btoa(bin); }"
++	"function b64dec(s) { var bin = atob(s), out = new Uint8Array(bin.length), i; for (i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }"
++	"g.__vitaEncodeWire = function (v) {"
++	" function enc(x, seen) { if (x === null || typeof x !== 'object') return x; if (seen.indexOf(x) >= 0) throw new DataCloneError('cyclic value'); seen.push(x);"
++	"  var r; if (x instanceof ArrayBuffer) r = { __vb: 'ab', b64: b64enc(new Uint8Array(x)) };"
++	"  else if (ArrayBuffer.isView(x)) r = { __vb: 'ta', t: x.constructor.name, b64: b64enc(new Uint8Array(x.buffer, x.byteOffset, x.byteLength)) };"
++	"  else if (x instanceof Date) r = { __vb: 'd', t: x.toISOString() };"
++	"  else if (Array.isArray(x)) r = x.map(function (e) { return enc(e, seen); });"
++	"  else { r = {}; for (var k in x) { if (Object.prototype.hasOwnProperty.call(x, k) && typeof x[k] !== 'function' && typeof x[k] !== 'symbol') r[k] = enc(x[k], seen); } }"
++	"  seen.pop(); return r; }"
++	" try { return JSON.stringify(enc(v, [])); } catch (e) { throw new Error('Worker postMessage: value cannot be cloned: ' + e); } };"
++	"g.__vitaDecodeWire = function (v) {"
++	" if (Array.isArray(v)) return v.map(g.__vitaDecodeWire);"
++	" if (v && typeof v === 'object') {"
++	"  if (v.__vb === 'ab') return b64dec(v.b64).buffer;"
++	"  if (v.__vb === 'ta') { var C = g[v.t]; var bytes = b64dec(v.b64); if (typeof C === 'function') return new C(bytes.buffer); return bytes; }"
++	"  if (v.__vb === 'd') return new Date(v.t);"
++	"  var o = {}; for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k] = g.__vitaDecodeWire(v[k]); return o; }"
++	" return v; };"
++	/* missing-global probe: first few workers only, so a live-site
++	 * measurement shows what a challenge script will hit. */
++	"var probe = ['fetch','XMLHttpRequest','WebSocket','indexedDB','localStorage','document','window','Blob','URL','FileReader','WebAssembly','crypto','performance','navigator','location','TextEncoder','TextDecoder','atob','btoa','setTimeout','clearTimeout','setInterval','clearInterval','importScripts','close','postMessage','addEventListener','MessageEvent','ErrorEvent','Worker','SharedWorker','ServiceWorker','DecompressionStream','CompressionStream','BroadcastChannel','MessageChannel','structuredClone','queueMicrotask','requestAnimationFrame','AbortController','FormData','Headers','Request','Response','URLSearchParams','Event','EventTarget','CustomEvent','Promise','Map','Set','Symbol','BigInt','JSON','Math','Date','RegExp','Array','Object','String','Number','Boolean','Error','eval','console','self','globalThis'];"
++	"var miss = []; for (var pi = 0; pi < probe.length; pi++) if (typeof g[probe[pi]] === 'undefined') miss.push(probe[pi]);"
++	"if (miss.length) __vitaWLog('probe missing globals: ' + miss.join(','));"
++	"if (typeof g.DataCloneError === 'undefined') g.DataCloneError = function (m) { this.message = m; };"
++	"})();";
++
++/* ------------------------------------------------------------------ */
++/* starting a worker                                                  */
++/* ------------------------------------------------------------------ */
++
++static JSValue w_loc_tostring(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	(void)argc; (void)argv;
++	return JS_GetPropertyStr(ctx, this_val, "href");
++}
++
++static void set_global_str(JSContext *ctx, JSValue global, const char *name,
++		const char *value)
++{
++	JS_SetPropertyStr(ctx, global, name, JS_NewString(ctx, value));
++}
++
++static void worker_build_globals(struct worker *w)
++{
++	JSContext *ctx = w->ctx;
++	JSValue g = JS_GetGlobalObject(ctx);
++	JSValue loc = JS_NewObject(ctx);
++	const char *url = w->url != NULL ? w->url : "";
++	const char *colon = strchr(url, ':');
++	const char *host = NULL, *path = url, *slash;
++	size_t proto_len = colon != NULL ? (size_t)(colon - url) : 0;
++	char proto[32];
++	if (proto_len >= sizeof(proto)) proto_len = sizeof(proto) - 1;
++	memcpy(proto, url, proto_len);
++	proto[proto_len] = '\0';
++	if (colon != NULL && strncmp(colon + 1, "//", 2) == 0) {
++		host = colon + 3;
++		slash = strchr(host, '/');
++		path = slash != NULL ? slash : "";
++	}
++	{
++		char buf[320];
++		snprintf(buf, sizeof(buf), "%s://%s", proto, host != NULL ? host : "");
++		set_global_str(ctx, loc, "href", url);
++		set_global_str(ctx, loc, "origin",
++			w->main_origin != NULL ? w->main_origin : "");
++		snprintf(buf, sizeof(buf), "%s:", proto);
++		set_global_str(ctx, loc, "protocol", buf);
++		if (host != NULL) {
++			size_t hn = slash != NULL ? (size_t)(slash - host) : strlen(host);
++			char hb[320];
++			if (hn >= sizeof(hb)) hn = sizeof(hb) - 1;
++			memcpy(hb, host, hn);
++			hb[hn] = '\0';
++			set_global_str(ctx, loc, "host", hb);
++			set_global_str(ctx, loc, "hostname",
++					strchr(hb, ':') != NULL ? hb : hb);
++			/* hostname without port */
++			{
++				JSValue hv = JS_GetPropertyStr(ctx, loc, "hostname");
++				if (JS_IsString(hv)) {
++					const char *hs = JS_ToCString(ctx, hv);
++					char tmp[320];
++					if (hs != NULL) {
++						size_t m = strchr(hs, ':') != NULL ?
++							(size_t)(strchr(hs, ':') - hs) : strlen(hs);
++						if (m >= sizeof(tmp)) m = sizeof(tmp) - 1;
++						memcpy(tmp, hs, m);
++						tmp[m] = '\0';
++						set_global_str(ctx, loc, "hostname", tmp);
++						JS_FreeCString(ctx, hs);
++					}
++				}
++				if (JS_IsException(hv)) JS_FreeValue(ctx, JS_GetException(ctx));
++				JS_FreeValue(ctx, hv);
++			}
++			set_global_str(ctx, loc, "port", "");
++		} else {
++			set_global_str(ctx, loc, "host", "");
++			set_global_str(ctx, loc, "hostname", "");
++			set_global_str(ctx, loc, "port", "");
++		}
++		set_global_str(ctx, loc, "pathname", path);
++		set_global_str(ctx, loc, "search", "");
++		set_global_str(ctx, loc, "hash", "");
++	}
++	JS_SetPropertyStr(ctx, loc, "toString",
++		JS_NewCFunction(ctx, w_loc_tostring, "toString", 0));
++	JS_SetPropertyStr(ctx, g, "location", loc); /* takes ownership */
++
++	{
++		JSValue nav = JS_NewObject(ctx);
++#ifdef MACSURF_WINDOW_SERVICES
++		{
++			extern const char *user_agent_string(void);
++			set_global_str(ctx, nav, "userAgent", user_agent_string());
++			set_global_str(ctx, nav, "appName", "Netscape");
++			set_global_str(ctx, nav, "appVersion", user_agent_string());
++			set_global_str(ctx, nav, "language", "en-US");
++			set_global_str(ctx, nav, "platform", "Linux armv8l");
++			set_global_str(ctx, nav, "vendor", "");
++			{
++					JS_SetPropertyStr(ctx, nav, "hardwareConcurrency",
++					JS_NewInt32(ctx, 1));
++			}
++			set_global_str(ctx, nav, "onLine", "");
++			JS_SetPropertyStr(ctx, nav, "onLine", JS_TRUE);
++		}
++#else
++		set_global_str(ctx, nav, "userAgent", "VitaBrowser/1.0");
++		set_global_str(ctx, nav, "appName", "Netscape");
++		set_global_str(ctx, nav, "appVersion", "1.0");
++		set_global_str(ctx, nav, "language", "en-US");
++		set_global_str(ctx, nav, "platform", "Linux armv8l");
++#endif
++		JS_SetPropertyStr(ctx, g, "navigator", nav);
++	}
++	{
++		JSValue perf = JS_NewObject(ctx);
++		JS_SetPropertyStr(ctx, perf, "now",
++				JS_NewCFunction(ctx, w_perf_now, "now", 0));
++		JS_SetPropertyStr(ctx, g, "performance", perf);
++	}
++	{
++		JSValue crypto = JS_NewObject(ctx);
++		JS_SetPropertyStr(ctx, crypto, "getRandomValues",
++				JS_NewCFunction(ctx, w_crypto_random, "getRandomValues", 1));
++		JS_SetPropertyStr(ctx, g, "crypto", crypto);
++	}
++	JS_SetPropertyStr(ctx, g, "setTimeout",
++			JS_NewCFunction(ctx, w_settimeout, "setTimeout", 2));
++	JS_SetPropertyStr(ctx, g, "clearTimeout",
++			JS_NewCFunction(ctx, w_cleartimer, "clearTimeout", 1));
++	JS_SetPropertyStr(ctx, g, "setInterval",
++			JS_NewCFunction(ctx, w_setinterval, "setInterval", 2));
++	JS_SetPropertyStr(ctx, g, "clearInterval",
++			JS_NewCFunction(ctx, w_cleartimer, "clearInterval", 1));
++	JS_SetPropertyStr(ctx, g, "__vitaWPost",
++			JS_NewCFunction(ctx, w_post, "__vitaWPost", 1));
++	JS_SetPropertyStr(ctx, g, "__vitaWClose",
++			JS_NewCFunction(ctx, w_close, "__vitaWClose", 0));
++	JS_SetPropertyStr(ctx, g, "__vitaWImport",
++			JS_NewCFunction(ctx, w_import, "__vitaWImport", 1));
++	JS_SetPropertyStr(ctx, g, "__vitaWLog",
++			JS_NewCFunction(ctx, w_log, "__vitaWLog", 1));
++	JS_FreeValue(ctx, g);
++}
++
++static int worker_exc_lineno(JSContext *ctx, JSValue exc)
++{
++	JSValue st = JS_GetPropertyStr(ctx, exc, "stack");
++	const char *s;
++	int lineno = 0;
++	if (JS_IsString(st)) {
++		s = JS_ToCString(ctx, st);
++		if (s != NULL) {
++			/* first ":digits:" after the first "at " */
++			const char *p = strstr(s, "at ");
++			if (p != NULL) {
++				p += 3;
++				while (*p != '\0') {
++					if (*p == ':' && p[1] >= '0' && p[1] <= '9') {
++						const char *q = p + 1;
++						long v = 0;
++						while (*q >= '0' && *q <= '9') {
++							v = v * 10 + (*q - '0');
++							q++;
++						}
++						if (*q == ':') { lineno = (int)v; break; }
++					}
++					p++;
++				}
++			}
++			JS_FreeCString(ctx, s);
++		}
++	}
++	if (JS_IsException(st)) JS_FreeValue(ctx, JS_GetException(ctx));
++	JS_FreeValue(ctx, st);
++	return lineno;
++}
++
++static void worker_start(struct worker *w)
++{
++	JSValue v;
++	w->rt = macsurf_qjs_new_runtime();
++	if (w->rt == NULL) {
++		w->state = WORKER_ERROR;
++		snprintf(w->err_msg, sizeof(w->err_msg), "out of memory");
++		return;
++	}
++	w->ctx = JS_NewContextRaw(w->rt);
++	if (w->ctx == NULL) {
++		JS_FreeRuntime(w->rt);
++		w->rt = NULL;
++		w->state = WORKER_ERROR;
++		snprintf(w->err_msg, sizeof(w->err_msg), "out of memory");
++		return;
++	}
++	JS_SetContextOpaque(w->ctx, w);
++	JS_AddIntrinsicBaseObjects(w->ctx);
++	JS_AddIntrinsicDate(w->ctx);
++	JS_AddIntrinsicEval(w->ctx);
++	JS_AddIntrinsicRegExp(w->ctx);
++	JS_AddIntrinsicJSON(w->ctx);
++	JS_AddIntrinsicProxy(w->ctx);
++	JS_AddIntrinsicMapSet(w->ctx);
++	JS_AddIntrinsicTypedArrays(w->ctx);
++	JS_AddIntrinsicPromise(w->ctx);
++	JS_AddIntrinsicWeakRef(w->ctx);
++	JS_AddIntrinsicAToB(w->ctx);
++	JS_AddPerformance(w->ctx);
++	worker_build_globals(w);
++	w->t_origin = macsurf_qjs_get_now();
++	v = JS_Eval(w->ctx, worker_bootstrap, sizeof(worker_bootstrap) - 1,
++			"<worker-bootstrap>", JS_EVAL_TYPE_GLOBAL);
++	if (JS_IsException(v)) {
++		JSValue exc = JS_GetException(w->ctx);
++		const char *s = JS_ToCString(w->ctx, exc);
++		macsurf_debug_log_writef("WORKER %d: bootstrap exc: %s",
++				w->id, s ? s : "?");
++		if (s) JS_FreeCString(w->ctx, s);
++		JS_FreeValue(w->ctx, exc);
++	}
++	JS_FreeValue(w->ctx, v);
++	if (g_worker_probe_starts < 5)
++		g_worker_probe_starts++;
++	w->state = WORKER_RUNNING;
++	v = JS_Eval(w->ctx, w->body, w->body_len, w->url, JS_EVAL_TYPE_GLOBAL);
++	if (JS_IsException(v)) {
++		JSValue exc = JS_GetException(w->ctx);
++		JSValue m = JS_GetPropertyStr(w->ctx, exc, "message");
++		const char *msg = NULL;
++		if (JS_IsString(m)) msg = JS_ToCString(w->ctx, m);
++		w->err_lineno = worker_exc_lineno(w->ctx, exc);
++		snprintf(w->err_msg, sizeof(w->err_msg), "%s",
++			msg != NULL ? msg : "worker script error");
++		if (msg) JS_FreeCString(w->ctx, msg);
++		if (JS_IsException(m)) JS_FreeValue(w->ctx, JS_GetException(w->ctx));
++		JS_FreeValue(w->ctx, m);
++		JS_FreeValue(w->ctx, exc);
++		JS_FreeValue(w->ctx, v);
++		w->state = WORKER_ERROR;
++		macsurf_debug_log_writef("WORKER %d: top-level error %s (line %d)",
++				w->id, w->err_msg, w->err_lineno);
++		return;
++	}
++	JS_FreeValue(w->ctx, v);
++	macsurf_debug_log_writef("WORKER %d: started %s", w->id, w->url);
++}
++
++/* ------------------------------------------------------------------ */
++/* pump                                                               */
++/* ------------------------------------------------------------------ */
++
++static void worker_fire_timers(struct worker *w)
++{
++	double now = macsurf_qjs_get_now();
++	int i, fired = 0;
++	for (i = 0; i < WORKER_MAX_TIMERS && fired < 32; i++) {
++		struct wtimer *t = &w->timers[i];
++		JSValue fn, ret, this_obj;
++		if (!t->live || t->expiry_ms > now) continue;
++		if (t->repeating) {
++			t->expiry_ms = now + (t->interval_ms > 0.0 ? t->interval_ms : 0.0);
++		} else {
++			t->live = 0;
++			fn = t->fn;
++			t->fn = JS_UNDEFINED;
++			this_obj = JS_GetGlobalObject(w->ctx);
++			ret = JS_Call(w->ctx, fn, this_obj, 0, NULL);
++			JS_FreeValue(w->ctx, this_obj);
++			JS_FreeValue(w->ctx, fn);
++			if (JS_IsException(ret)) {
++				JSValue exc = JS_GetException(w->ctx);
++				const char *s = JS_ToCString(w->ctx, exc);
++				macsurf_debug_log_writef("WORKER %d timer exc: %s",
++						w->id, s ? s : "?");
++				if (s) JS_FreeCString(w->ctx, s);
++				JS_FreeValue(w->ctx, exc);
++			}
++			JS_FreeValue(w->ctx, ret);
++			fired++;
++			continue;
++		}
++		{
++			fn = JS_DupValue(w->ctx, t->fn);
++			this_obj = JS_GetGlobalObject(w->ctx);
++			ret = JS_Call(w->ctx, fn, this_obj, 0, NULL);
++			JS_FreeValue(w->ctx, this_obj);
++			if (JS_IsException(ret)) {
++				JSValue exc = JS_GetException(w->ctx);
++				JS_FreeValue(w->ctx, exc);
++			}
++			JS_FreeValue(w->ctx, ret);
++			JS_FreeValue(w->ctx, fn);
++			fired++;
++		}
++	}
++}
++
++static void worker_drain_jobs(struct worker *w)
++{
++	int jobs = 0;
++	while (w->rt != NULL && JS_IsJobPending(w->rt) && jobs < 64) {
++		JSContext *jctx = NULL;
++		int r = JS_ExecutePendingJob(w->rt, &jctx);
++		if (r < 0) {
++			if (jctx != NULL) {
++				JSValue exc = JS_GetException(jctx);
++				const char *s = JS_ToCString(jctx, exc);
++				macsurf_debug_log_writef("WORKER %d job exc: %s",
++						w->id, s ? s : "?");
++				if (s) JS_FreeCString(jctx, s);
++				JS_FreeValue(jctx, exc);
++			}
++		} else if (r == 0) {
++			break;
++		}
++		jobs++;
++	}
++}
++
++void macsurf_worker_pump(void)
++{
++	struct worker *w, *next;
++	for (w = g_workers; w != NULL; w = next) {
++		next = w->next;
++		if (w->state == WORKER_READY)
++			worker_start(w);
++		if (w->state == WORKER_ERROR) {
++			/* Deliver once, then free the heap -- by id, not by
++			 * pointer: the error handler may have terminated this
++			 * worker and a new one may already sit at the freed
++			 * address (the ABA case worker_in_list cannot tell
++			 * apart). Ids are never reused. */
++			int eid = w->id;
++			struct worker *ew;
++			deliver_error_to_main(w);
++			ew = worker_find(eid);
++			if (ew != NULL && ew->state == WORKER_ERROR)
++				worker_destroy(ew, 1);
++			continue;
++		}
++		if (w->state != WORKER_RUNNING)
++			continue;
++		{
++			int cid = w->id; /* deliveries below may free w */
++			worker_fire_timers(w);
++			worker_drain_jobs(w);
++		while (w != NULL && w->in_n > 0 && w->ctx != NULL) {
++			char *wire = w->in_q[0];
++			int i;
++			for (i = 1; i < w->in_n; i++) w->in_q[i - 1] = w->in_q[i];
++			w->in_n--;
++			deliver_to_worker(w, wire);
++			free(wire);
++			/* a handler may have terminated this worker */
++			w = worker_find(cid);
++			if (w != NULL && w->state != WORKER_RUNNING) w = NULL;
++		}
++		while (w != NULL && w->out_n > 0) {
++			char *wire = w->out_q[0];
++			int i;
++			for (i = 1; i < w->out_n; i++) w->out_q[i - 1] = w->out_q[i];
++			w->out_n--;
++			deliver_to_main(w, wire);
++			free(wire);
++			w = worker_find(cid);
++			if (w != NULL && w->state != WORKER_RUNNING) w = NULL;
++		}
++			{
++				struct worker *cw = worker_find(cid);
++				if (cw != NULL && cw->closing &&
++				    cw->state == WORKER_RUNNING)
++					worker_destroy(cw, 1);
++			}
++		}
++	}
++}
++
++/* ------------------------------------------------------------------ */
++/* main-realm natives                                                 */
++/* ------------------------------------------------------------------ */
++
++static JSValue worker_create(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *content;
++	struct nsurl *doc_url = NULL;
++	const char *spec;
++	char *resolved = NULL, *base = NULL, *origin = NULL;
++	struct worker *w;
++	const uint8_t *bytes = NULL;
++	const char *type = NULL;
++	size_t len = 0;
++	const char *scheme;
++
++	if (argc < 1 || !JS_IsString(argv[0]))
++		return JS_ThrowTypeError(ctx, "Worker: URL string required");
++	if (!JS_IsObject(this_val))
++		return JS_ThrowTypeError(ctx, "Worker: invalid this value");
++	if (g_worker_live >= WORKER_MAX)
++		return JS_ThrowTypeError(ctx,
++			"Worker: VitaBrowser cap of 4 concurrent workers reached");
++	spec = JS_ToCString(ctx, argv[0]);
++	if (spec == NULL) return JS_UNDEFINED;
++	content = qjs_get_content_for_ctx(ctx);
++	if (content != NULL) {
++		doc_url = content_get_url(content);
++		if (doc_url != NULL) {
++			base = strdup(nsurl_access(doc_url));
++			origin = url_origin(base);
++		}
++	}
++	resolved = worker_resolve(base, spec);
++	JS_FreeCString(ctx, spec);
++	free(base);
++	if (resolved == NULL) {
++		free(origin);
++		return JS_ThrowTypeError(ctx, "Worker: cannot resolve URL");
++	}
++	scheme = url_scheme(resolved);
++	if ((strcmp(scheme, "http") == 0 || strcmp(scheme, "https") == 0) &&
++	    origin != NULL && strcmp(origin, "null") != 0) {
++		char *ru = url_origin(resolved);
++		int ok = ru != NULL && strcmp(ru, origin) == 0;
++		free(ru);
++		if (!ok) {
++			free(resolved);
++			free(origin);
++			return JS_ThrowTypeError(ctx,
++				"Worker: cross-origin worker scripts are not allowed");
++		}
++	}
++	w = (struct worker *)calloc(1, sizeof(*w));
++	if (w == NULL) {
++		free(resolved);
++		free(origin);
++		return JS_ThrowTypeError(ctx, "Worker: out of memory");
++	}
++	w->id = g_worker_next_id++;
++	w->main_ctx = ctx;
++	w->main_obj = JS_DupValue(ctx, this_val);
++	w->url = resolved;
++	w->main_origin = origin != NULL ? origin : strdup("null");
++	w->base_url = NULL;
++	{
++		/* keep a base for importScripts fallback: reuse main_origin's
++		 * source -- store the document URL again (cheap, one-time) */
++		if (content != NULL && doc_url != NULL)
++			w->base_url = strdup(nsurl_access(doc_url));
++	}
++	w->state = WORKER_LOADING;
++	w->fetch_url = NULL;
++	w->fetch = NULL;
++	w->next_tid = 1;
++	w->next = g_workers;
++	g_workers = w;
++	g_worker_live++;
++	g_worker_created++;
++	macsurf_debug_log_writef("WORKER %d: create %s (live=%d)",
++			w->id, w->url, g_worker_live);
++	/* blob: scripts load from the registry synchronously (still only
++	 * started on the next pump, so postMessage stays async). */
++	if (strcmp(scheme, "blob") == 0) {
++		const char *uuid = strrchr(w->url, '/');
++		if (uuid != NULL &&
++		    vita_blob_lookup(uuid + 1, &bytes, &len, &type) == true &&
++		    bytes != NULL) {
++			w->body = (char *)malloc(len + 1);
++			if (w->body != NULL) {
++				memcpy(w->body, bytes, len);
++				w->body[len] = '\0';
++				w->body_len = len;
++				w->state = WORKER_READY;
++			} else {
++				w->state = WORKER_ERROR;
++				snprintf(w->err_msg, sizeof(w->err_msg),
++					"out of memory");
++			}
++		} else {
++			w->state = WORKER_ERROR;
++			snprintf(w->err_msg, sizeof(w->err_msg),
++				"Failed to fetch worker script");
++		}
++	} else if (!worker_start_fetch(w)) {
++		/* state set by worker_start_fetch */
++	}
++	return JS_NewInt32(ctx, w->id);
++}
++
++static JSValue worker_post(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	int32_t id = 0;
++	const char *wire;
++	struct worker *w;
++	(void)this_val;
++	if (argc < 2 || !JS_IsString(argv[1]))
++		return JS_FALSE;
++	JS_ToInt32(ctx, &id, argv[0]);
++	w = worker_find(id);
++	if (w == NULL || w->main_ctx != ctx || w->state == WORKER_DEAD)
++		return JS_FALSE;
++	wire = JS_ToCString(ctx, argv[1]);
++	if (wire == NULL) return JS_FALSE;
++	if (strlen(wire) > (size_t)WORKER_MAX_MSG) {
++		JS_FreeCString(ctx, wire);
++		return JS_FALSE;
++	}
++	if (!q_push(&w->in_q, &w->in_n, &w->in_cap, wire)) {
++		JS_FreeCString(ctx, wire);
++		return JS_FALSE;
++	}
++	JS_FreeCString(ctx, wire);
++	return JS_TRUE;
++}
++
++static JSValue worker_terminate(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	int32_t id = 0;
++	struct worker *w;
++	(void)this_val;
++	if (argc < 1) return JS_UNDEFINED;
++	JS_ToInt32(ctx, &id, argv[0]);
++	w = worker_find(id);
++	if (w != NULL && w->main_ctx == ctx)
++		worker_destroy(w, 1);
++	return JS_UNDEFINED;
++}
++
++void macsurf_worker_install(JSContext *qctx)
++{
++	JSValue g = JS_GetGlobalObject(qctx);
++	JS_SetPropertyStr(qctx, g, "__vitaWorkerCreate",
++			JS_NewCFunction(qctx, worker_create, "__vitaWorkerCreate", 1));
++	JS_SetPropertyStr(qctx, g, "__vitaWorkerPost",
++			JS_NewCFunction(qctx, worker_post, "__vitaWorkerPost", 2));
++	JS_SetPropertyStr(qctx, g, "__vitaWorkerTerminate",
++			JS_NewCFunction(qctx, worker_terminate, "__vitaWorkerTerminate", 1));
++	JS_FreeValue(qctx, g);
++}
++
++#endif /* WITH_QUICKJS */
+diff --git a/content/handlers/javascript/quickjs/worker.h b/content/handlers/javascript/quickjs/worker.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/javascript/quickjs/worker.h
+@@ -0,0 +1,33 @@
++/*
++ * VitaBrowser unit 682: dedicated Web Workers (new Worker(url)).
++ *
++ * A worker is its own QuickJS JSRuntime/JSContext (the iframe model:
++ * only C char* wire text ever crosses between runtimes), pumped
++ * cooperatively from macsurf_qjs_pump_all() -- no threads. See
++ * worker.c for the design.
++ */
++
++#ifndef MACSURF_WORKER_H
++#define MACSURF_WORKER_H
++
++#ifdef WITH_QUICKJS
++
++#include "quickjs.h"
++
++/* Install the __vitaWorker* natives on a fresh main-realm context.
++ * Called from qjs_build_context, beside macsurf_qjs_xrealm_register. */
++void macsurf_worker_install(JSContext *qctx);
++
++/* Start ready workers, fire due worker timers, drain worker jobs and
++ * deliver queued messages both ways. Called from macsurf_qjs_pump_all. */
++void macsurf_worker_pump(void);
++
++/* A main realm is being torn down (navigation / heap destroy): free
++ * every worker it owns. Call BEFORE JS_FreeContext(ctx), so the
++ * stored Worker-instance JSValue can be dropped against a live ctx
++ * (or abandoned, when the ctx is already going away). */
++void macsurf_worker_drop_owner(JSContext *ctx);
++
++#endif /* WITH_QUICKJS */
++
++#endif /* MACSURF_WORKER_H */
