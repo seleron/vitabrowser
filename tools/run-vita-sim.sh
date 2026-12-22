@@ -387,6 +387,12 @@ NET-js-worker-oom http://127.0.0.1:$HP/JS-worker-oom-probe.html
 # Unit 685: Blob parts is a WebIDL sequence (Proxy-wrapped array,
 # arguments object, array-like), not only a true Array. Same http origin.
 NET-js-blob-parts http://127.0.0.1:$HP/JS-blob-parts.html
+# Unit 690: navigator fields must agree with the UA in use (product
+# Gecko, productSub/vendor per UA family, doNotTrack null,
+# hardwareConcurrency 3, same value in a Dedicated Worker). The page
+# derives expectations from navigator.userAgent, so it passes under
+# any UA preset. Same http origin.
+NET-js-navigator-consistency http://127.0.0.1:$HP/JS-navigator-consistency.html
 NET-js-module-tls https://127.0.0.1:$((HP + 1))/JS-module-tls.html
 CSS-ovf file:///app0:/testpages/CSS-overflow-viewport.html
 CSS-space file:///app0:/testpages/CSS-inline-space.html
@@ -1309,6 +1315,13 @@ echo "  JS-worker-oom-probe: ${omr:-no result} (OOMPROBE: 2/2 passed)"
 # built its Worker. The page logs its result; 17/19 (bare array-like
 # without @@iterator is accepted here, Chromium rejects it -- a
 # superset, not the guarded behaviour).
+# Navigator consistency (unit 690): one source of truth in C
+# (macsurf_qjs.c / worker.c), matching the UA in use.
+navseg=$(pgseg NET-js-navigator-consistency)
+navr=$(printf '%s\n' "$navseg" | sed -n 's/.*\[js\] \(NAVCONS: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-navigator-consistency: ${navr:-no result} (NAVCONS: 8/8 passed)"
+[ "$navr" = "NAVCONS: 8/8 passed" ] || fail "navigator consistency (product/productSub/vendor per UA, doNotTrack null, hardwareConcurrency 3 main+worker)"
+
 blobpseg=$(pgseg NET-js-blob-parts)
 blobpr=$(printf '%s\n' "$blobpseg" | sed -n 's/.*\[js\] \(BLOB: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-blob-parts: ${blobpr:-no result} (BLOB: 17/19 passed)"

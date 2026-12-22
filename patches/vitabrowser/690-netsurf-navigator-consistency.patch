@@ -1,0 +1,183 @@
+# netsurf: navigator fields consistent with the user agent in use
+# (patch 690)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 689)
+#
+# Unit 690: navigator contradicted itself. The C block in
+# macsurf_qjs.c set vendor from the user agent correctly, then the
+# "navigator extended shims" eval overwrote vendor='Anthropic/MPLS',
+# product='MacSurf', productSub='20260531', hardwareConcurrency=1 and
+# doNotTrack='1'; vita_polyfill.js's hardwareConcurrency 4 /
+# doNotTrack null only filled in when undefined, so the shim won.
+# Worker realms (worker.c) hard-coded platform "Linux armv8l",
+# vendor "", hardwareConcurrency 1, appVersion as the full UA, and
+# omitted product/productSub/doNotTrack.
+#
+# Fix: one source of truth. The MACSURF_WINDOW_SERVICES block in
+# macsurf_qjs.c now sets product ("Gecko", always), productSub
+# ("20100101" for a Firefox UA, else "20030107"), doNotTrack (null)
+# and hardwareConcurrency (3) from the same user_agent_string() as
+# userAgent/vendor; the shim's five assignments are now
+# undefined-guarded (they only fire on non-Vita builds, preserving
+# MacSurf's behaviour there), and vita_polyfill.js reports
+# hardwareConcurrency 3 (was 4) as its fallback. worker.c derives
+# the same fields from the same UA (platform/vendor/product/
+# productSub/doNotTrack/hardwareConcurrency, appVersion without the
+# "Mozilla/" prefix). hardwareConcurrency is 3, not 4: the Vita has
+# 4 ARM cores but the system firmware reserves one, so 3 are
+# usable by apps -- report what apps can use. The non-Vita #else
+# branches are untouched.
+#
+# Evidence: testpages/pages/JS-navigator-consistency.html (8/8 in
+# ours under chrome, safari, firefox, vita and a custom Windows UA;
+# 8/8 in Chromium under genuine Chrome UAs; base 2/8). Gate check
+# in tools/run-vita-sim.sh (NAVCONS: 8/8). Disarms bite: C product
+# "Gecko"->"MacSurf" => 7/8 (check 1); worker hardwareConcurrency
+# 3->1 => 7/8 (check 6); both restored, 8/8. Scorecard, one run per
+# arm, --reuse-ref sc685: stackoverflow 87.8->88.3 (re-run 87.7),
+# google 84.1->63.5 on the first fix run (trending-search fetch
+# timing miss; re-run 83.9, text identical 0.805), youtube 97.2,
+# github 87.4, bbc 94.2->93.4 (visual identical 0.899; text diff is
+# headline rotation), guardian 93.6, claude 89.4 -- no navigator-
+# caused change.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -19956,6 +19956,28 @@
+ 			strstr(ua, "Safari/") != NULL &&
+ 			strstr(ua, "Version/") != NULL ? "Apple Computer, Inc." :
+ 			""));
++		/* Patch 690: product / productSub / doNotTrack /
++		 * hardwareConcurrency are set here, once, from the same UA
++		 * as userAgent above -- the one source of truth. The
++		 * "navigator extended shims" eval below no longer assigns
++		 * them (its MacSurf-only fallback is undefined-guarded), and
++		 * vita_polyfill.js only fills them in when still undefined.
++		 * product is "Gecko" in every browser (HTML spec); productSub
++		 * is the Firefox value for a Firefox UA and the
++		 * Chrome/Safari value otherwise. doNotTrack is null: the
++		 * user has not turned DNT on. hardwareConcurrency is 3: the
++		 * Vita has 4 ARM cores but the system firmware reserves one,
++		 * so 3 are usable by apps -- report what apps can use, not
++		 * the silicon count. Worker realms (worker.c) use the same
++		 * value and derivations. */
++		JS_SetPropertyStr(ctx, nav_obj, "product",
++			JS_NewString(ctx, "Gecko"));
++		JS_SetPropertyStr(ctx, nav_obj, "productSub",
++			JS_NewString(ctx, strstr(ua, "Firefox/") != NULL ?
++				"20100101" : "20030107"));
++		JS_SetPropertyStr(ctx, nav_obj, "doNotTrack", JS_NULL);
++		JS_SetPropertyStr(ctx, nav_obj, "hardwareConcurrency",
++			JS_NewInt32(ctx, 3));
+ 	}
+ #else
+ 	JS_SetPropertyStr(ctx, nav_obj, "userAgent",
+@@ -19988,13 +20010,19 @@
+ 			"navigator.cookieEnabled=true;"
+ 			"navigator.onLine=true;"
+ 			"navigator.languages=navigator.languages||[navigator.language||'en-US'];"
+-			"navigator.doNotTrack='1';"
++			/* Patch 690: these five only fill in on builds without
++			 * MACSURF_WINDOW_SERVICES (MacSurf), where the C block
++			 * above never ran. On Vita the C block is the one source,
++			 * so the old unconditional overwrites (vendor
++			 * 'Anthropic/MPLS', product 'MacSurf', doNotTrack '1',
++			 * hardwareConcurrency 1) are gone. */
++			"if(navigator.doNotTrack===undefined)navigator.doNotTrack='1';"
+ 			"navigator.connection={effectiveType:'3g',downlink:1.5,rtt:300};"
+-			"navigator.hardwareConcurrency=1;"
++			"if(navigator.hardwareConcurrency===undefined)navigator.hardwareConcurrency=1;"
+ 			"navigator.deviceMemory=0.5;"
+-			"navigator.vendor='Anthropic/MPLS';"
+-			"navigator.product='MacSurf';"
+-			"navigator.productSub='20260531';"
++			"if(navigator.vendor===undefined)navigator.vendor='Anthropic/MPLS';"
++			"if(navigator.product===undefined)navigator.product='MacSurf';"
++			"if(navigator.productSub===undefined)navigator.productSub='20260531';"
+ 			"navigator.javaEnabled=function(){return false;};"
+ 			"navigator.sendBeacon=function(url,data){"
+ 				"if(typeof url==='undefined'||url===null)return false;"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -8298,7 +8298,11 @@
+ "\tprop(n, 'languages', Object.freeze(['en-US', 'en']));\n"
+ "\tprop(n, 'onLine', true);\n"
+ "\tprop(n, 'cookieEnabled', true);\n"
+-"\tprop(n, 'hardwareConcurrency', 4);\n"
++"\t/* Patch 690: 3, not 4 -- the Vita has 4 ARM cores but the system\n"
++"\t * firmware reserves one; 3 are usable by apps. The C navigator\n"
++"\t * block (macsurf_qjs.c) sets this first, so this only fills in\n"
++"\t * when it is still undefined; keep the value identical there. */\n"
++"\tprop(n, 'hardwareConcurrency', 3);\n"
+ "\tprop(n, 'deviceMemory', 0.5);\n"
+ "\tprop(n, 'maxTouchPoints', 5);\n"
+ "\tprop(n, 'pdfViewerEnabled', false);\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -8297,7 +8297,11 @@
+ 	prop(n, 'languages', Object.freeze(['en-US', 'en']));
+ 	prop(n, 'onLine', true);
+ 	prop(n, 'cookieEnabled', true);
+-	prop(n, 'hardwareConcurrency', 4);
++	/* Patch 690: 3, not 4 -- the Vita has 4 ARM cores but the system
++	 * firmware reserves one; 3 are usable by apps. The C navigator
++	 * block (macsurf_qjs.c) sets this first, so this only fills in
++	 * when it is still undefined; keep the value identical there. */
++	prop(n, 'hardwareConcurrency', 3);
+ 	prop(n, 'deviceMemory', 0.5);
+ 	prop(n, 'maxTouchPoints', 5);
+ 	prop(n, 'pdfViewerEnabled', false);
+diff --git a/content/handlers/javascript/quickjs/worker.c b/content/handlers/javascript/quickjs/worker.c
+--- a/content/handlers/javascript/quickjs/worker.c
++++ b/content/handlers/javascript/quickjs/worker.c
+@@ -1025,17 +1025,39 @@
+ #ifdef MACSURF_WINDOW_SERVICES
+ 		{
+ 			extern const char *user_agent_string(void);
+-			set_global_str(ctx, nav, "userAgent", user_agent_string());
++			const char *ua = user_agent_string();
++			const char *av = strncmp(ua, "Mozilla/", 8) == 0 ? ua + 8 : ua;
++			/* Patch 690: derive the worker's navigator from the
++			 * same user agent as the main realm (macsurf_qjs.c),
++			 * so a worker sees the same device. Previously this
++			 * hard-coded platform "Linux armv8l" (wrong for the
++			 * iPhone and Windows presets), vendor "" (wrong for
++			 * Chrome/Safari), hardwareConcurrency 1, appVersion as
++			 * the full UA, and omitted product / productSub /
++			 * doNotTrack entirely. hardwareConcurrency is 3: the
++			 * Vita has 4 ARM cores, one reserved by the system
++			 * firmware -- 3 usable by apps. */
++			set_global_str(ctx, nav, "userAgent", ua);
+ 			set_global_str(ctx, nav, "appName", "Netscape");
+-			set_global_str(ctx, nav, "appVersion", user_agent_string());
++			set_global_str(ctx, nav, "appVersion", av);
+ 			set_global_str(ctx, nav, "language", "en-US");
+-			set_global_str(ctx, nav, "platform", "Linux armv8l");
+-			set_global_str(ctx, nav, "vendor", "");
+-			{
+-					JS_SetPropertyStr(ctx, nav, "hardwareConcurrency",
+-					JS_NewInt32(ctx, 1));
+-			}
+-			set_global_str(ctx, nav, "onLine", "");
++			set_global_str(ctx, nav, "platform",
++				strstr(ua, "Android") != NULL ? "Linux armv8l" :
++				strstr(ua, "iPhone") != NULL ? "iPhone" :
++				strstr(ua, "Windows") != NULL ? "Win32" :
++				"PlayStation Vita");
++			set_global_str(ctx, nav, "vendor",
++				strstr(ua, "Chrome/") != NULL ? "Google Inc." :
++				strstr(ua, "Safari/") != NULL &&
++				strstr(ua, "Version/") != NULL ?
++					"Apple Computer, Inc." : "");
++			set_global_str(ctx, nav, "product", "Gecko");
++			set_global_str(ctx, nav, "productSub",
++				strstr(ua, "Firefox/") != NULL ? "20100101" :
++				"20030107");
++			JS_SetPropertyStr(ctx, nav, "doNotTrack", JS_NULL);
++			JS_SetPropertyStr(ctx, nav, "hardwareConcurrency",
++				JS_NewInt32(ctx, 3));
+ 			JS_SetPropertyStr(ctx, nav, "onLine", JS_TRUE);
+ 		}
+ #else
