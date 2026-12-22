@@ -240,6 +240,22 @@ def retain_latest(out_root, keep=10):
         shutil.rmtree(os.path.join(out_root, entry), ignore_errors=True)
 
 
+def remote_port_base():
+    """Base of the simulator's remote-control ports, one per job slot.
+
+    The old fixed 45300 + slot collided with pi sandbox 1's httpd (45300)
+    and with every other sandbox running a scorecard at the same time
+    (2026-12-22: a sandbox gate failed on "cannot listen"). A sandbox's
+    env.sh exports REMOTE_PORT; the gate uses REMOTE_PORT+1..+8 and
+    run-page.sh +9, so a sandbox takes +10..+19 (jobs <= 10). Outside a
+    sandbox (main tree) 46100 + slot, a range nothing else uses.
+    """
+    rp = os.environ.get("REMOTE_PORT")
+    if rp and rp.isdigit():
+        return int(rp) + 10
+    return 46100
+
+
 def run_sim(outdir, name, url, slot, settle, timeout, sim=None,
             env_extra=None):
     """Load one site in the simulator (sim: the nsvita-sim binary, default
@@ -270,7 +286,7 @@ def run_sim(outdir, name, url, slot, settle, timeout, sim=None,
                 % (settle, ready, evaljs))
     env = dict(os.environ, VITA_SIM_SCRIPT=script, VITA_CSSGAP="1",
                VITA_SIM_OUT=os.path.join(d, "shots"),
-               VITA_SIM_REMOTE_PORT=str(45300 + slot))
+               VITA_SIM_REMOTE_PORT=str(remote_port_base() + slot))
     if env_extra:           # profile.py: LD_PRELOAD=sprof.so, SPROF_OUT
         env.update(env_extra)
     t0 = time.time()
