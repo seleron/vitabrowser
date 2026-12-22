@@ -788,6 +788,9 @@ CSS-683-cds-host file:///app0:/testpages/CSS-683-cds-host.html
 CSS-683-cds-served file:///app0:/testpages/CSS-683-cds-served.html
 CSS-683-served-has file:///app0:/testpages/CSS-683-served-has.html
 CSS-683-consent-media file:///app0:/testpages/CSS-683-consent-media.html
+CSS-cascade-layers file:///app0:/testpages/CSS-cascade-layers.html
+CSS-694-layer-primary file:///app0:/testpages/CSS-694-layer-primary.html
+CSS-696-layer-edges file:///app0:/testpages/CSS-696-layer-edges.html
 # Unit 691 (jquery.com home): pull/push float pair, header sprite
 # duplication, rgba nav panel, typesense-minibar search icon, and the
 # download-button icon. See notes/691 in the unit working copy.
@@ -2842,12 +2845,10 @@ echo "  CSS-inline-wrap-rect: ${iwr678r:-no result} (IWR678: 11/11 passed)"
 # breadcrumb separator), a border takes the box transform (separator
 # slants), and a childless inline-block hangs on the line baseline.
 # Chromium: FS674 6/6 (incl. the two-level column tab), FC674 6/6,
-# PL674 4/4, CR674 3/5, HD674 4/4, TV674 5/5. CR674's checks 1-2
-# (crumb colour) are the known @layer gap (DOC.md): the unlayered
-# dark rule must beat the layered link rule, and our cascade
-# flattens @layer -- so 3/5 is the expected result until cascade
-# layers land; update this check then. Checks 3-5 (bold via var,
-# ::after advance, :last-child content:none) do guard fixes here.
+# PL674 4/4, CR674 5/5, HD674 4/4, TV674 5/5. CR674's checks 1-2
+# (crumb colour) need cascade layers (patch 696): the unlayered dark
+# rule must beat the layered link rule. Checks 3-5 (bold via var,
+# ::after advance, :last-child content:none) guard fixes here.
 fs674seg=$(pgseg CSS-674-flexstretch)
 fs674r=$(printf '%s\n' "$fs674seg" | sed -n 's/.*\[js\] \(FS674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  CSS-674-flexstretch: ${fs674r:-no result} (FS674: 6/6 passed)"
@@ -2865,13 +2866,9 @@ echo "  CSS-674-pseudo-last: ${pl674r:-no result} (PL674: 4/4 passed)"
 [ "$pl674r" = "PL674: 4/4 passed" ] || fail "content: none suppresses a pseudo-element"
 cr674seg=$(pgseg CSS-674-crumb)
 cr674r=$(printf '%s\n' "$cr674seg" | sed -n 's/.*\[js\] \(CR674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-echo "  CSS-674-crumb: ${cr674r:-no result} (CR674: 3/5 passed -- checks 1-2 are the @layer gap)"
+echo "  CSS-674-crumb: ${cr674r:-no result} (CR674: 5/5 passed)"
 [ -n "$cr674seg" ] && printf '%s\n' "$cr674seg" | grep -o '\[js\] CR674 [0-9] FAIL.*' | sed 's/^/  /'
-[ "$cr674r" = "CR674: 3/5 passed" ] || fail "breadcrumb crumb: bold via var, ::after advance, last-child content:none (checks 3-5)"
-# Patch 681: count alone masks a checks 3-5 regression if 1-2 start
-# passing; the failing checks must be exactly 1 and 2.
-cr674fails=$(printf '%s\n' "$cr674seg" | grep -o '\[js\] CR674 [0-9] FAIL' | sort -u | tr '\n' ' ')
-[ "$cr674fails" = "[js] CR674 1 FAIL [js] CR674 2 FAIL " ] || fail "breadcrumb crumb: failing checks are not exactly 1 and 2 (${cr674fails:-none})"
+[ "$cr674r" = "CR674: 5/5 passed" ] || fail "breadcrumb crumb: layered link colour, bold via var, ::after advance, last-child content:none"
 # Unit 686: hyphens:auto for English (Liang en-US patterns),
 # the -webkit-hyphens alias, and &shy; with hyphens:manual. No
 # hyphenation without a language (lang="" / none), for lang=fr
@@ -3015,7 +3012,7 @@ echo "  SVG-674-currentcolor: [${svg674v}] ([255,255,255 255,255,255 255,255,255
 [ "$svg674v" = "255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,136,0 " ] || fail "inline SVG fill=currentColor"
 hd674seg=$(pgseg CSS-674-heading)
 hd674r=$(printf '%s\n' "$hd674seg" | sed -n 's/.*\[js\] \(HD674: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-echo "  CSS-674-heading: ${hd674r:-no result} (HD674: 4/4 passed, in isolation -- live size is the @layer gap)"
+echo "  CSS-674-heading: ${hd674r:-no result} (HD674: 4/4 passed, in isolation)"
 [ -n "$hd674seg" ] && printf '%s\n' "$hd674seg" | grep -o '\[js\] HD674 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$hd674r" = "HD674: 4/4 passed" ] || fail "heading font shorthand via nested var()"
 tv674seg=$(pgseg CSS-674-themevar)
@@ -3073,6 +3070,21 @@ cm683r=$(printf '%s\n' "$cm683seg" | sed -n 's/.*\[js\] \(CM683: [0-9]*\/[0-9]* 
 echo "  CSS-683-consent-media: ${cm683r:-no result} (CM683: 4/4 passed, coarse-pointer profile)"
 [ -n "$cm683seg" ] && printf '%s\n' "$cm683seg" | grep -o '\[js\] CM683 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$cm683r" = "CM683: 4/4 passed" ] || fail "consent flex-basis rows at 640px (coarse-pointer profile)"
+# Patch 696: cascade layers in libcss. CL681: order of layers beats
+# specificity, unlayered beats layered, sublayers, two sheets,
+# !important in reverse. DV694: claude.ai's button label. LE696:
+# specificity inside a layer, style attribute, hints, @media-dependent
+# order, custom properties, anonymous layers, @import layer(), a sheet
+# added by script. Chromium 16/16, 8/8, 27/27; before 696: 4, 5, 12.
+for lyr in CSS-cascade-layers:CL681:16 CSS-694-layer-primary:DV694:8 \
+		CSS-696-layer-edges:LE696:27; do
+	lyrp=${lyr%%:*}; lyrn=${lyr##*:}; lyrt=${lyr#*:}; lyrt=${lyrt%%:*}
+	lyrseg=$(pgseg "$lyrp")
+	lyrr=$(printf '%s\n' "$lyrseg" | sed -n "s/.*\[js\] \($lyrt: [0-9]*\/[0-9]* passed\).*/\1/p" | head -1)
+	echo "  $lyrp: ${lyrr:-no result} ($lyrt: $lyrn/$lyrn passed)"
+	[ -n "$lyrseg" ] && printf '%s\n' "$lyrseg" | grep -o "\[js\] $lyrt [0-9]* FAIL.*" | sed 's/^/  /'
+	[ "$lyrr" = "$lyrt: $lyrn/$lyrn passed" ] || fail "cascade layers ($lyrp)"
+done
 sg683seg=$(pgseg SVG-683-varfill)
 sg683r=$(printf '%s\n' "$sg683seg" | sed -n 's/.*\[js\] \(SG683: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 echo "  SVG-683-varfill: ${sg683r:-no result} (SG683: 4/4 passed)"

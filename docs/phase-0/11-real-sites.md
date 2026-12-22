@@ -455,7 +455,8 @@ after**, 10/10 behaviour checks.
 
 MacSurf does most of its modern-CSS support before libcss sees a sheet,
 in a fork of `css.c` (`cssh_css.c`). About 25 text passes cover:
-- `@supports` and `@layer` (unwrapped or dropped);
+- `@supports` and `@layer` (unwrapped or dropped; since patch 696 `@layer` leaves
+  markers and libcss orders the layers);
 - grid templates, placement and areas, rewritten to its `-macsurf-grid`
   dialect;
 - logical properties, `inset`, `transform`, `text-shadow`, gradients,

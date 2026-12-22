@@ -34662,3 +34662,82 @@ dropped. Controller checks: own disarm of the engine-wide knockout opacity guard
 691 pages pass without the object.c hunk. Main-tree gate exit 0, 234 s (five 691
 checks plus their pixel checks, mask-image tint intact). Not fixed: the "Search"
 placeholder (no ::placeholder in libcss), filter: invert() on the magnifier.
+
+## 2026-12-22 -- unit 696: native cascade layers (@layer) in libcss; unit 694 dropped
+
+**What a user sees.** GitHub's breadcrumb, headings, tab row and buttons had
+the wrong colours and sizes: a rule inside `@layer` beat one outside it, or a
+later layer, whenever it was more specific. On claude.ai/login the label of the
+black Download button and of "Accept all cookies" could not be read; both can now.
+
+**Unit 694 reviewed and NOT landed.** `pi/claudelabel` (c02cba6) moved `@layer`
+contents to the front of the sheet and wrapped their selectors in `:where()`.
+That gives every layered rule specificity zero *inside* its layer too, so the
+layer's own order breaks: `.btn-primary.btn` loses to a later `.btn`, an id to a
+later class. Six reduced cases: 694's binary 0/6, master 5/6, Chromium 6/6. On
+unit 681's 16-check page it reaches 8/16. Its CR674 3/5 -> 5/5 claim was true
+for that page, but not a reason to land it. Kept from it: the DV694 page. With it the
+live claude.ai label stayed dark (it moved the rules of unit 697 below next to each
+other); with native layers it is white, 697 or not.
+
+**Fix (patches 696-libcss-cascade-layers, 696-netsurf-layer-markers).**
+- The source rewrite still unwraps `@layer` (libcss cannot parse nested
+  at-rules), but leaves a marker at each edge: `@vb-layer a.b{}` ...
+  `@vb-layer{}`, and `@vb-layer-order a,b{}` for a statement.
+- `parse/language.c` turns the markers into a layer index on each style rule
+  (spare bits of `css_rule`, no growth), and reads `@import ... layer(name)`.
+- `select/layers.c` (new) orders the layers over all of a context's author
+  sheets: first mention, sublayers before their parent, anonymous layers per
+  block and sheet, a mention in an `@media` that does not apply does not count.
+- `select/select.c`: the rank sits in the top byte of the specificity, which no
+  selector uses, so `css__outranks_existing` still compares one integer;
+  `!important` has a second key with the order reversed; the style attribute is
+  above both. Custom properties use the same keys.
+- Also fixed: `@layer{...}` without a space was dropped whole. (The leak the
+  rewrite comparison showed under LeakSanitizer, the `@media` index of
+  `macsurf_gtc_memo`, is freed by the QC patch below.)
+
+**Checks.** `CSS-cascade-layers` 16/16 (master 4), `CSS-694-layer-primary` 8/8
+(5), `CSS-696-layer-edges` 27/27 (12), `CSS-674-crumb` 5/5 (3, the old gate
+expected 3); Chromium passes all. `CSS-modern-color` block 107 hid itself with
+an *unlayered* rule, which now rightly wins; the hiding rule moved into an
+earlier layer so the block must still be drawn.
+
+| broken on purpose (each asserted landed) | fails |
+|---|---|
+| ranks ignored | CL681 4/16, DV694 5/8, LE696 12/27, CR674 3/5 |
+| `!important` not reversed | CL681 10 14, LE696 6 |
+| `@media` ignored in the order | LE696 12 |
+| anonymous layers not per sheet | LE696 22 |
+| `@import layer()` ignored | LE696 24 |
+| custom properties without layers | LE696 15 16 |
+| style attribute `!important` below layers | LE696 10 |
+
+Row 22 did not bite at first (the layer it competed with came first either way)
+and was rewritten.
+
+**The rewrite moves nothing else.** 562 real and test sheets through the old and
+new rewriter: with the 149 markers taken out the text is byte for byte the same.
+
+**Numbers.** Same references, one run per arm: github 87.4 -> 94.6 (visual 0.686
+-> 0.864), claude 89.4 -> 89.8; mdn 95.7, youtube 92.8, guardian 94.5 and example
+89.7 unchanged. Cost: five side-by-side pairs of an offline page with GitHub's
+three sheets and 12 forced rebuilds, css phase median 1874 ms before, 1852 ms
+after. (On live GitHub, 4 interleaved runs a side with other work on the
+machine: load 808 -> 694 ms, after load 1104 -> 1275 ms, ranges overlapping,
+1324-1523 selections a run; the offline pairs, 971 selections each, decide.) Unit 681's emulation
+cost +53% / +79%.
+
+**Still open.** A sheet inserted *before* others that changes the order of layers
+they already use only restyles what its own rules reach. `revert-layer` is not
+supported. More than 253 layers share the last rank.
+
+**Gate.** `gate696.log` exit 0. A first run failed only the timing check of
+`JS-list-nested-stall` (median 119 ms, bound 100) with three agents and a scorecard on
+the machine; five interleaved runs of that page per binary cost the same before and
+after, and the second full gate passed with the strict bounds.
+
+**Two patches are numbered 696.** `696-netsurf-qc-682-695-followups` (the daily QC of
+units 682-695: worker, hyphens, calc and Blob memory fixes) was pushed first; the
+layer patches keep their number and apply before it. The combined tree passed its
+own full gate before the push (`gate697.log`, with unit 697 on top).

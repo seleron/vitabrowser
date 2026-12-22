@@ -1,4 +1,10 @@
-<!-- Saved by the controller, 2026-12-22, from unit 681 (pi/layers, commit 9bb5688).
+<!-- IMPLEMENTED by patch 696 (2026-12-22), with a smaller design than the one
+below: the rank lives in the unused top byte of the specificity, so prop_state
+does not grow and css__outranks_existing still compares one integer; the source
+rewrite leaves layer markers instead of the parser reading nested @layer blocks.
+See "unit 696" in docs/phase-0/10-hardware-test-plan.md. Kept as the record.
+
+Saved by the controller, 2026-12-22, from unit 681 (pi/layers, commit 9bb5688).
 Unit 681 was NOT landed: its netsurf-side polyfill (selectors rewritten with
 :not(#a#b...) boosts encoding the layer rank) gets GitHub's @layer cascade right
 (CL681 16/16, GitHub visual 0.684 -> 0.830) but makes GitHub's css phase +53% at

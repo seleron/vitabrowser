@@ -1,0 +1,253 @@
+# netsurf: the CSS source rewrite keeps cascade layers for libcss (patch 696)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 692)
+#
+# The netsurf half of 696-libcss-cascade-layers.patch, which describes the
+# whole. macsurf__rewrite_at_rules still unwraps "@layer a { ... }", but now
+# leaves markers with empty blocks at its edges, with the layer's full dotted
+# name ("@vb-layer a.b{}" ... "@vb-layer{}"), and turns "@layer a, b;" into
+# "@vb-layer-order a,b{}" instead of dropping it. A block, not a ';', so a
+# later pass that takes what follows the last '}' for a selector still sees
+# only the selector. Blocks unwrapped by a later round (nested ones) find the
+# enclosing layer from the markers of the earlier round. Also new:
+# "@layer{...}" (no space) was not recognised and libcss dropped it whole.
+#
+# Checked over 562 real and test sheets (149 markers in 20 of them): the
+# rewritten text with the markers taken out is byte for byte what it was.
+#
+# That harness also found the @media index of macsurf_gtc_memo leaking per sheet
+# under LeakSanitizer; 696-netsurf-qc-682-695-followups.patch, written the same
+# day, frees it.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -7187,15 +7187,90 @@
+  *   @supports ( A ) and ( B ) { INNER } / @supports ( A ) or ( B ) { ... }
+  *     -> INNER (conservative include for complex queries)
+  *
+- *   @layer NAME { INNER }     -> INNER (flatten cascade priority)
+- *   @layer NAME, NAME, ... ;  -> (strip declaration-only form)
++ *   @layer NAME { INNER }     -> INNER between two layer markers
++ *   @layer NAME, NAME, ... ;  -> a layer order marker
++ *
++ * Patch 696: libcss orders cascade layers itself, but cannot parse nested
++ * at-rules, so the wrapper still goes and markers with empty blocks take
++ * its place, each with the layer's full dotted name:
++ *   @vb-layer a.b{}         rules from here on are in layer a.b
++ *   @vb-layer{}             ... in no layer
++ *   @vb-layer-order a,b{}   @layer a, b;
++ * An empty block, not a ';', so that a pass that takes everything after
++ * the last '}' for the next rule's selector still sees just the selector.
+  *
+  * Brace-counting scan to find matching '}'. String / comment / paren
+  * contents are tracked to avoid counting braces inside them. Output
+  * grows when blocks are kept, shrinks when blocks are dropped. */
++#define LAYER_NAME_MAX 480	/* libcss reads up to 511 */
++#define LAYER_MARKER "@vb-layer"
++#define LAYER_MARKER_LEN 9
++
++/* Append n bytes at *pos, growing the buffer. */
++static bool layer_put(char **out, size_t *cap, size_t *pos, const char *s,
++		size_t n)
++{
++	if (!macsurf__rw_room(out, cap, *pos, n))
++		return false;
++	memcpy(*out + *pos, s, n);
++	*pos += n;
++	return true;
++}
++
++/* "@vb-layer NAME{}"; no name: back to no layer. */
++static bool layer_put_marker(char **out, size_t *cap, size_t *pos,
++		const char *name)
++{
++	return layer_put(out, cap, pos, LAYER_MARKER, LAYER_MARKER_LEN) &&
++			(name[0] == '\0' ||
++			 (layer_put(out, cap, pos, " ", 1) &&
++			  layer_put(out, cap, pos, name, strlen(name)))) &&
++			layer_put(out, cap, pos, "{}", 2);
++}
++
++/* The next name of an @layer prelude s[*i, e): comments and white space
++ * dropped, the enclosing layer's name put in front. Stops after the ','
++ * that ends it. False when it is empty, no name or does not fit. */
++static bool layer_next_name(const char *s, size_t *i, size_t e,
++		const char *outer, char name[LAYER_NAME_MAX])
++{
++	size_t n = strlen(outer), own = 0;
++
++	memcpy(name, outer, n);
++	if (n > 0)
++		name[n++] = '.';
++	while (*i < e && s[*i] != ',') {
++		unsigned char c = (unsigned char)s[*i];
++
++		if (c == '/' && *i + 1 < e && s[*i + 1] == '*') {
++			*i += 2;
++			while (*i + 1 < e && !(s[*i] == '*' &&
++					s[*i + 1] == '/'))
++				(*i)++;
++			*i = (*i + 1 < e) ? *i + 2 : e;
++			continue;
++		}
++		if (c != ' ' && c != '\t' && c != '\n' && c != '\r' &&
++				c != '\f') {
++			if (n + 2 > LAYER_NAME_MAX || (!isalnum(c) &&
++					c != '-' && c != '_' && c != '.' &&
++					c != '\\' && c < 0x80))
++				own = LAYER_NAME_MAX;	/* too long; no name */
++			else
++				name[n++] = (char)c;
++			own++;
++		}
++		(*i)++;
++	}
++	if (*i < e)
++		(*i)++;
++	name[n] = '\0';
++	return own > 0 && own < LAYER_NAME_MAX;
++}
++
+ static char *
+ macsurf__rewrite_at_rules_impl(const char *data, size_t in_size,
+-		size_t *out_size_p)
++		size_t *out_size_p, int pass)
+ {
+ 	char *out;
+ 	size_t cap;
+@@ -7203,6 +7278,10 @@
+ 	size_t i = 0;
+ 	unsigned char cand[256];	/* unit 554 */
+ 	int changed = 0;
++	/* patch 696: the layer the text at i is in, from the markers an
++	 * earlier pass left, and a count for naming anonymous layers */
++	char layer_cur[LAYER_NAME_MAX] = "";
++	unsigned int layer_anon = 0;
+ 
+ 	cap = in_size + 256;
+ 	out = (char *)malloc(cap);
+@@ -7289,6 +7368,28 @@
+ 			continue;
+ 		}
+ 
++		/* patch 696: a marker of an earlier pass: copy, remember */
++		if (data[i] == '@' && in_size - i > LAYER_MARKER_LEN &&
++				memcmp(data + i, LAYER_MARKER,
++					LAYER_MARKER_LEN) == 0 &&
++				(data[i + LAYER_MARKER_LEN] == ' ' ||
++				 data[i + LAYER_MARKER_LEN] == '{')) {
++			size_t a = i + LAYER_MARKER_LEN, b;
++
++			if (data[a] == ' ')
++				a++;
++			for (b = a; b < in_size && data[b] != '{'; b++)
++				;
++			if (b - a < sizeof(layer_cur)) {
++				memcpy(layer_cur, data + a, b - a);
++				layer_cur[b - a] = '\0';
++			}
++			if (!layer_put(&out, &cap, &out_pos, data + i, b - i))
++				{ free(out); return NULL; }
++			i = b;
++			continue;
++		}
++
+ 		/* Detect @supports / @layer at this position. Must be at
+ 		 * statement start (preceded by whitespace, ';', '{', '}',
+ 		 * or start-of-input). */
+@@ -7306,7 +7407,9 @@
+ 				} else if (i + 6 <= in_size &&
+ 					   memcmp(data + i, "@layer", 6) == 0 &&
+ 					   (data[i + 6] == ' ' || data[i + 6] == '\t' ||
+-					    data[i + 6] == ';' || data[i + 6] == '\n')) {
++					    data[i + 6] == ';' || data[i + 6] == '\n' ||
++					    data[i + 6] == '\r' || data[i + 6] == '{' ||
++					    data[i + 6] == '/')) {
+ 					is_layer = true;
+ 					name_len = 6;
+ 				}
+@@ -7361,7 +7464,30 @@
+ 				while (scan < in_size && data[scan] != '{' &&
+ 						data[scan] != ';') scan++;
+ 				if (scan < in_size && data[scan] == ';') {
++					char name[LAYER_NAME_MAX];
++					bool any = false;
++
+ 					semi = scan;
++					/* patch 696: keep the order it sets */
++					while (j < semi) {
++						if (!layer_next_name(data, &j,
++								semi, layer_cur,
++								name))
++							continue;
++						if (!layer_put(&out, &cap,
++								&out_pos, any ? "," :
++								LAYER_MARKER
++								"-order ", any ? 1 :
++								LAYER_MARKER_LEN + 7) ||
++						    !layer_put(&out, &cap,
++								&out_pos, name,
++								strlen(name)))
++							{ free(out); return NULL; }
++						any = true;
++					}
++					if (any && !layer_put(&out, &cap,
++							&out_pos, "{}", 2))
++						{ free(out); return NULL; }
+ 					i = semi + 1;
+ 					continue;
+ 				}
+@@ -7446,6 +7572,25 @@
+ 				keep_inner = true;   /* @layer always flattens */
+ 			}
+ 
++			if (is_layer) {		/* patch 696 */
++				char name[LAYER_NAME_MAX];
++				size_t k = j;
++
++				if (!layer_next_name(data, &k, brace_open,
++						layer_cur, name)) {
++					size_t n = strlen(layer_cur);
++					if (n + 32 <= sizeof(name))
++						snprintf(name, sizeof(name),
++							"%s%s-vba-%d-%u",
++							layer_cur,
++							n > 0 ? "." : "", pass,
++							layer_anon++);
++				}
++				if (!layer_put_marker(&out, &cap, &out_pos,
++						name))
++					{ free(out); return NULL; }
++			}
++
+ 			if (keep_inner) {
+ 				size_t copy_len = inner_end - inner_start;
+ 				while (out_pos + copy_len + 1 >= cap) {
+@@ -7459,6 +7604,9 @@
+ 						copy_len);
+ 				out_pos += copy_len;
+ 			}
++			if (is_layer && !layer_put_marker(&out, &cap,
++					&out_pos, layer_cur))
++				{ free(out); return NULL; }
+ 
+ 			i = brace_close + 1;
+ 		}
+@@ -7486,7 +7634,7 @@
+ 
+ 	if (!macsurf__has_any_ci(data, in_size, keys))
+ 		return NULL;
+-	out = macsurf__rewrite_at_rules_impl(data, in_size, &out_size);
++	out = macsurf__rewrite_at_rules_impl(data, in_size, &out_size, 0);
+ 	if (out == NULL)
+ 		return NULL;
+ 
+@@ -7499,7 +7647,7 @@
+ 	for (pass = 0; pass < 4 &&
+ 			macsurf__has_any_ci(out, out_size, keys); pass++) {
+ 		next = macsurf__rewrite_at_rules_impl(out, out_size,
+-				&next_size);
++				&next_size, pass + 1);
+ 		if (next == NULL)
+ 			break;
+ 		free(out);

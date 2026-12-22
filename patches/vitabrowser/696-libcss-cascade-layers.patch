@@ -1,0 +1,1357 @@
+# libcss: cascade layers, @layer (patch 696)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 692)
+#
+# libcss had no cascade layers and the source rewrite unwrapped @layer in
+# place, so a layered rule beat an unlayered one on specificity or source
+# order (GitHub: crumb and heading; claude.ai: the button label). Unit 681
+# emulated the order with :not(#a#b...) boosts (github css +53%); unit 694
+# with :where() (zero specificity inside a layer too, which breaks the order
+# of a layer's own rules: ".btn.primary" lost to a later ".btn"). Neither
+# landed. This does it in the cascade:
+#
+# - parse/language.c: the client's rewrite leaves a marker at each edge of a
+#   layer, "@vb-layer a.b{}" / "@vb-layer{}", and "@vb-layer-order a,b{}" for
+#   a statement (this parser has no nested at-rules to parse @layer blocks
+#   with). They set the layer index the next style rules get, at the top
+#   level and inside @media. "@import url layer(name)" / "layer" is read too.
+# - stylesheet.h: css_rule.type and .ptype were a byte each; the bits they do
+#   not need hold the layer index, so a rule costs no more memory. The sheet
+#   lists its layers and where it mentions them.
+# - select/layers.c (new): the order of layers over all of a context's author
+#   sheets: first mention places a layer, sublayers come before their
+#   parent's own rules, anonymous layers are one per block and sheet, a
+#   mention inside an @media that does not apply does not count, an imported
+#   sheet's rules go into the import's layer. Built by the first selection
+#   after the sheets change (or the media, when the order depends on it);
+#   nothing is built when no sheet uses layers.
+# - select/select.c: a selector's specificity only uses its low 24 bits
+#   (the top byte held the inline style's one bit), so for author rules the
+#   top byte now carries the layer: css__outranks_existing still compares one
+#   integer. !important declarations use a second key with the layers in
+#   reverse; the style attribute is above both. prop_state does not grow.
+# - parse/custom_properties.c: --x definitions cascade by the same keys.
+#
+# At most 253 layers have a rank of their own (later ones share the last),
+# 2047 names per sheet.
+diff --git a/src/parse/custom_properties.c b/src/parse/custom_properties.c
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -651,8 +651,11 @@
+ }
+ #endif
+ 
++/* patch 696: specificity carries the rule's cascade layer; its !important
++ * definitions take specificity_important (css__layer_key_important). */
+ css_error css__cp_env_add_style(css_cp_env **env, const css_style *style,
+-		uint32_t specificity, uint8_t origin)
++		uint32_t specificity, uint32_t specificity_important,
++		uint8_t origin)
+ {
+ 	const css_deferred_decl *dd;
+ 
+@@ -680,7 +683,8 @@
+ 					dd->important) ? 1 : 0;
+ 			error = cp_env_add_hashed(env, dd->property,
+ 					dd->def_hash, dd->tokens, dd->def_n,
+-					specificity, origin, important,
++					important ? specificity_important :
++						specificity, origin, important,
+ 					(dd->def_flags & CP_DD_INITIAL) ? 1 : 0);
+ 			if (error != CSS_OK)
+ 				return error;
+@@ -704,7 +708,8 @@
+ 			important = 1;
+ 
+ 		error = css__cp_env_add(env, dd->property, dd->tokens, n,
+-				specificity, origin, important);
++				important ? specificity_important :
++					specificity, origin, important);
+ 		if (error != CSS_OK)
+ 			return error;
+ 	}
+diff --git a/src/parse/custom_properties.h b/src/parse/custom_properties.h
+--- a/src/parse/custom_properties.h
++++ b/src/parse/custom_properties.h
+@@ -347,7 +347,8 @@
+  */
+ css_error css__cp_env_add_style(css_cp_env **env,
+ 		const struct css_style *style,
+-		uint32_t specificity, uint8_t origin);
++		uint32_t specificity, uint32_t specificity_important,
++		uint8_t origin);
+ 
+ /* --- Deferred declaration list (per css_style) --- */
+ 
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -7,7 +7,9 @@
+ 
+ #include <assert.h>
+ #include <stdlib.h>
++#include <stdio.h>
+ #include <string.h>
++#include <strings.h>
+ 
+ #include <parserutils/utils/stack.h>
+ 
+@@ -285,6 +287,145 @@
+ 	return CSS_OK;
+ }
+ 
++/* VitaBrowser patch 696: cascade layers.
++ *
++ * The client's source rewrite unwraps "@layer a { ... }" blocks (it has to:
++ * this parser has no nested at-rules) and leaves a marker with an empty
++ * block at each edge, with the full dotted name:
++ *
++ *   @vb-layer a.b{}	the rules from here on are in layer a.b
++ *   @vb-layer{}	... in no layer
++ *   @vb-layer-order a,b{}	"@layer a, b;"
++ *
++ * At the top level a marker is an at-rule; inside @media it arrives as
++ * block content. */
++enum layer_marker {
++	LAYER_MARKER_NONE,
++	LAYER_MARKER_ENTER,
++	LAYER_MARKER_ORDER
++};
++
++static enum layer_marker layer_marker_type(const css_token *token)
++{
++	const char *s;
++	size_t len;
++
++	if (token == NULL || token->type != CSS_TOKEN_ATKEYWORD ||
++			token->idata == NULL)
++		return LAYER_MARKER_NONE;
++	s = lwc_string_data(token->idata);
++	len = lwc_string_length(token->idata);
++
++	if (len == 8 && memcmp(s, "vb-layer", 8) == 0)
++		return LAYER_MARKER_ENTER;
++	if (len == 14 && memcmp(s, "vb-layer-order", 14) == 0)
++		return LAYER_MARKER_ORDER;
++	return LAYER_MARKER_NONE;
++}
++
++#define LAYER_NAME_MAX 512
++
++/* Read one dotted layer name; the token after it stays unread. False when
++ * there is none, or it is no name. */
++static bool layer_marker_name(const parserutils_vector *vector, int32_t *ctx,
++		char *name, size_t *len)
++{
++	bool want_ident = true;
++	const css_token *token;
++
++	*len = 0;
++	consumeWhitespace(vector, ctx);
++	while ((token = parserutils_vector_peek(vector, *ctx)) != NULL) {
++		if (want_ident && token->type == CSS_TOKEN_IDENT) {
++			size_t n = lwc_string_length(token->idata);
++			if (*len + n + 1 > LAYER_NAME_MAX)
++				return false;
++			memcpy(name + *len, lwc_string_data(token->idata), n);
++			*len += n;
++		} else if (!want_ident && tokenIsChar(token, '.')) {
++			if (*len + 2 > LAYER_NAME_MAX)
++				return false;
++			name[(*len)++] = '.';
++		} else {
++			break;
++		}
++		want_ident = !want_ident;
++		(void) parserutils_vector_iterate(vector, ctx);
++	}
++	consumeWhitespace(vector, ctx);
++
++	return *len > 0 && !want_ident;
++}
++
++static css_error handleLayerMarker(css_language *c,
++		const parserutils_vector *vector, int32_t ctx,
++		enum layer_marker type, const css_rule *media)
++{
++	char name[LAYER_NAME_MAX];
++	size_t len;
++	uint16_t layer;
++	css_error error;
++
++	if (type == LAYER_MARKER_ENTER) {
++		c->layer = 0;
++		if (!layer_marker_name(vector, &ctx, name, &len))
++			return CSS_OK;
++		return css__stylesheet_mention_layer(c->sheet, name, len,
++				media, &c->layer);
++	}
++
++	while (layer_marker_name(vector, &ctx, name, &len)) {
++		const css_token *token;
++
++		error = css__stylesheet_mention_layer(c->sheet, name, len,
++				media, &layer);
++		if (error != CSS_OK)
++			return error;
++		token = parserutils_vector_iterate(vector, &ctx);
++		if (token == NULL || !tokenIsChar(token, ','))
++			break;
++	}
++
++	return CSS_OK;
++}
++
++/* "layer" / "layer(name)" after the URL of an @import; *layer stays NULL
++ * when there is neither. The rest of the prelude is left unread. */
++static css_error parseImportLayer(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		lwc_string **layer)
++{
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	char name[LAYER_NAME_MAX];
++	int32_t start = *ctx;
++	size_t len;
++
++	if (token == NULL || token->idata == NULL ||
++			(token->type != CSS_TOKEN_IDENT &&
++			 token->type != CSS_TOKEN_FUNCTION) ||
++			lwc_string_length(token->idata) != 5 ||
++			strncasecmp(lwc_string_data(token->idata),
++				"layer", 5) != 0)
++		return CSS_OK;
++
++	(void) parserutils_vector_iterate(vector, ctx);
++	if (token->type == CSS_TOKEN_IDENT) {
++		/* an anonymous layer, one for each such import */
++		len = (size_t) snprintf(name, sizeof(name), "-vba-i%lu",
++				(unsigned long) c->sheet->rule_count);
++	} else if (!layer_marker_name(vector, ctx, name, &len) ||
++			(token = parserutils_vector_iterate(vector, ctx)) ==
++				NULL || !tokenIsChar(token, ')')) {
++		*ctx = start;
++		return CSS_OK;
++	}
++	consumeWhitespace(vector, ctx);
++
++	if (lwc_intern_string(name, len, layer) != lwc_error_ok)
++		return CSS_NOMEM;
++	return CSS_OK;
++}
++
+ css_error handleStartRuleset(css_language *c, const parserutils_vector *vector)
+ {
+ 	parserutils_error perror;
+@@ -314,6 +455,8 @@
+ 		}
+ 	}
+ 
++	rule->layer = c->layer;		/* patch 696 */
++
+ 	entry.data = rule;
+ 
+ 	perror = parserutils_stack_push(c->context, (void *) &entry);
+@@ -382,6 +525,17 @@
+ 	 * there is one */
+ 	assert(atkeyword != NULL && atkeyword->type == CSS_TOKEN_ATKEYWORD);
+ 
++	/* patch 696: a cascade layer marker makes no rule */
++	if (layer_marker_type(atkeyword) != LAYER_MARKER_NONE) {
++		error = handleLayerMarker(c, vector, ctx,
++				layer_marker_type(atkeyword), NULL);
++		if (error != CSS_OK)
++			return error;
++
++		perror = parserutils_stack_push(c->context, (void *) &entry);
++		return css_error_from_parserutils_error(perror);
++	}
++
+ 	if (lwc_string_caseless_isequal(atkeyword->idata, c->strings[CHARSET],
+ 			&match) == lwc_error_ok && match) {
+ 		if (c->state == CHARSET_PERMITTED) {
+@@ -430,6 +584,7 @@
+ 			match) {
+ 		if (c->state <= IMPORT_PERMITTED) {
+ 			lwc_string *url;
++			lwc_string *layer = NULL;
+ 			css_mq_query *media = NULL;
+ 
+ 			/* any0 = (STRING | URI) ws (media query)? */
+@@ -441,15 +596,23 @@
+ 
+ 			consumeWhitespace(vector, &ctx);
+ 
++			error = parseImportLayer(c, vector, &ctx, &layer);
++			if (error != CSS_OK)
++				return error;
++
+ 			/* Parse media list */
+ 			error = css__mq_parse_media_list(
+ 					c->strings, vector, &ctx, &media);
+ 			if (error == CSS_NOMEM) {
++				if (layer != NULL)
++					lwc_string_unref(layer);
+ 				return error;
+ 			} else if (media == NULL) {
+ 				/* Fall back to default media: "all". */
+ 				media = calloc(1, sizeof(*media));
+ 				if (media == NULL) {
++					if (layer != NULL)
++						lwc_string_unref(layer);
+ 					return CSS_NOMEM;
+ 				}
+ 				media->type = CSS_MEDIA_ALL;
+@@ -460,8 +623,11 @@
+ 					CSS_RULE_IMPORT, &rule);
+ 			if (error != CSS_OK) {
+ 				css__mq_query_destroy(media);
++				if (layer != NULL)
++					lwc_string_unref(layer);
+ 				return error;
+ 			}
++			((css_rule_import *) rule)->layer = layer;
+ 
+ 			/* Resolve import URI */
+ 			error = c->sheet->resolve(c->sheet->resolve_pw,
+@@ -754,6 +920,18 @@
+ 		return CSS_INVALID;
+ 
+ 	if (rule->type == CSS_RULE_MEDIA) {
++		/* patch 696: or a cascade layer marker */
++		if (vector != NULL) {
++			int32_t ctx = 0;
++			enum layer_marker type;
++
++			consumeWhitespace(vector, &ctx);
++			type = layer_marker_type(parserutils_vector_iterate(
++					vector, &ctx));
++			if (type != LAYER_MARKER_NONE)
++				return handleLayerMarker(c, vector, ctx, type,
++						rule);
++		}
+ 		/* Expect rulesets */
+ 		return handleStartRuleset(c, vector);
+ 	} else {
+diff --git a/src/parse/language.h b/src/parse/language.h
+--- a/src/parse/language.h
++++ b/src/parse/language.h
+@@ -53,6 +53,9 @@
+ 	lwc_string *default_namespace;	/**< Default namespace URI */
+ 	css_namespace *namespaces;	/**< Array of namespace mappings */
+ 	uint32_t num_namespaces;	/**< Number of namespace mappings */
++
++	uint16_t layer;			/**< patch 696: layer of the rules
++					 * being parsed (css_rule.layer) */
+ } css_language;
+ 
+ css_error css__language_create(css_stylesheet *sheet, css_parser *parser,
+diff --git a/src/select/Makefile b/src/select/Makefile
+--- a/src/select/Makefile
++++ b/src/select/Makefile
+@@ -3,6 +3,6 @@
+ select_generator:
+ 	python3 src/select/select_generator.py
+ 
+-DIR_SOURCES := arena.c calc.c computed.c dispatch.c hash.c select.c strings.c font_face.c format_list_style.c unit.c
++DIR_SOURCES := arena.c calc.c computed.c dispatch.c hash.c layers.c select.c strings.c font_face.c format_list_style.c unit.c
+ 
+ include $(NSBUILD)/Makefile.subdir
+diff --git a/src/select/layers.c b/src/select/layers.c
+new file mode 100644
+--- /dev/null
++++ b/src/select/layers.c
+@@ -0,0 +1,424 @@
++/*
++ * This file is part of LibCSS.
++ * Licensed under the MIT License,
++ *                http://www.opensource.org/licenses/mit-license.php
++ *
++ * VitaBrowser patch 696: cascade layers (CSS Cascade 5, @layer).
++ *
++ * The parser gives every style rule the index of its layer in its sheet
++ * (css_rule.layer, 0: none) and records where the sheet names a layer
++ * (css_stylesheet.layer_events). The ORDER of layers is a property of the
++ * whole context -- the first mention in any sheet places a layer, and a
++ * layer's sublayers come before its own rules -- so it is worked out here,
++ * over all of a context's sheets, when the context first selects.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "select/layers.h"
++#include "select/mq.h"
++
++#define LAYER_IMPORT_DEPTH_MAX 32
++
++typedef struct layer_node {
++	const char *name;		/* one component, not terminated */
++	size_t len;
++	uint32_t owner;			/* anonymous: 1 + its instance; else 0 */
++	int32_t parent;			/* 0: the root node */
++	int32_t first;			/* children, in order of appearance */
++	int32_t last;
++	int32_t next;
++	uint8_t rank;
++} layer_node;
++
++typedef struct layer_build {
++	css_layer_table *t;
++	uint32_t inst_alloc;
++	layer_node *node;		/* [0] is the root (unlayered) */
++	uint32_t n_node;
++	uint32_t node_alloc;
++	int32_t **map;			/* per instance: node per layer index */
++	int32_t *prefix;		/* per instance: its enclosing node */
++	const css_unit_ctx *unit_ctx;
++	const css_media *media;
++	const css_select_strings *str;
++} layer_build;
++
++/* An anonymous layer (css__stylesheet_layer_anonymous) is a layer of its
++ * own: the same generated name in another sheet is another layer. */
++static bool layer_name_is_anonymous(const char *s, size_t len)
++{
++	return len >= 5 && memcmp(s, "-vba-", 5) == 0;
++}
++
++/* The node for one name component under parent, made on first mention. */
++static css_error layer_child(layer_build *b, int32_t parent, const char *s,
++		size_t len, uint32_t inst, int32_t *result)
++{
++	uint32_t owner = layer_name_is_anonymous(s, len) ? inst + 1 : 0;
++	layer_node *n;
++	int32_t k;
++
++	for (k = b->node[parent].first; k != -1; k = b->node[k].next) {
++		n = &b->node[k];
++		if (n->len == len && n->owner == owner &&
++				memcmp(n->name, s, len) == 0) {
++			*result = k;
++			return CSS_OK;
++		}
++	}
++
++	if (b->n_node == b->node_alloc) {
++		uint32_t cap = b->node_alloc * 2;
++		n = realloc(b->node, cap * sizeof(*n));
++		if (n == NULL)
++			return CSS_NOMEM;
++		b->node = n;
++		b->node_alloc = cap;
++	}
++
++	k = (int32_t) b->n_node++;
++	n = &b->node[k];
++	n->name = s;
++	n->len = len;
++	n->owner = owner;
++	n->parent = parent;
++	n->first = n->last = n->next = -1;
++	n->rank = 0;
++
++	if (b->node[parent].last == -1)
++		b->node[parent].first = k;
++	else
++		b->node[b->node[parent].last].next = k;
++	b->node[parent].last = k;
++
++	*result = k;
++	return CSS_OK;
++}
++
++/* The node of a dotted layer name under parent. */
++static css_error layer_path(layer_build *b, int32_t parent,
++		const lwc_string *name, uint32_t inst, int32_t *result)
++{
++	const char *s = lwc_string_data(name);
++	const char *end = s + lwc_string_length(name);
++
++	while (s < end) {
++		const char *dot = memchr(s, '.', (size_t) (end - s));
++		const char *e = (dot != NULL) ? dot : end;
++
++		if (e > s) {
++			css_error error = layer_child(b, parent, s,
++					(size_t) (e - s), inst, &parent);
++			if (error != CSS_OK)
++				return error;
++		}
++		s = (dot != NULL) ? dot + 1 : end;
++	}
++
++	*result = parent;
++	return CSS_OK;
++}
++
++static css_error layer_add_instance(layer_build *b,
++		const css_stylesheet *sheet, const css_rule *import,
++		int32_t parent, uint32_t *result)
++{
++	css_layer_table *t = b->t;
++	uint32_t i;
++
++	if (t->n_inst == b->inst_alloc) {
++		uint32_t cap = b->inst_alloc * 2;
++		css_layer_instance *ni;
++		int32_t **nm;
++		int32_t *np;
++
++		ni = realloc(t->inst, cap * sizeof(*ni));
++		if (ni == NULL)
++			return CSS_NOMEM;
++		t->inst = ni;
++		nm = realloc(b->map, cap * sizeof(*nm));
++		if (nm == NULL)
++			return CSS_NOMEM;
++		b->map = nm;
++		np = realloc(b->prefix, cap * sizeof(*np));
++		if (np == NULL)
++			return CSS_NOMEM;
++		b->prefix = np;
++		b->inst_alloc = cap;
++	}
++
++	i = t->n_inst;
++	b->map[i] = calloc((size_t) sheet->n_layers + 1, sizeof(**b->map));
++	if (b->map[i] == NULL)
++		return CSS_NOMEM;
++	b->prefix[i] = 0;
++
++	t->inst[i].sheet = sheet;
++	t->inst[i].import = import;
++	t->inst[i].parent = parent;
++	t->inst[i].ranks = NULL;
++	t->n_inst++;
++
++	*result = i;
++	return CSS_OK;
++}
++
++static css_error layer_mention(layer_build *b, uint32_t inst, uint16_t layer)
++{
++	const css_stylesheet *sheet = b->t->inst[inst].sheet;
++
++	if (layer == 0 || layer > sheet->n_layers || b->map[inst][layer] != 0)
++		return CSS_OK;
++
++	return layer_path(b, b->prefix[inst], sheet->layers[layer - 1], inst,
++			&b->map[inst][layer]);
++}
++
++/* Walk what one sheet says about layers, in sheet order: its imports come
++ * before its rules, and only @layer statements may come before those. */
++static css_error layer_walk(layer_build *b, uint32_t inst, uint32_t depth)
++{
++	const css_stylesheet *sheet = b->t->inst[inst].sheet;
++	const css_rule *rule = sheet->rule_list;
++	uint32_t e = 0;
++	css_error error;
++
++	for (;;) {
++		const css_rule_import *import;
++
++		while (rule != NULL && rule->type == CSS_RULE_CHARSET)
++			rule = rule->next;
++		if (rule != NULL && rule->type != CSS_RULE_IMPORT)
++			rule = NULL;
++
++		for (; e < sheet->n_layer_events && (rule == NULL ||
++				sheet->layer_events[e].index <= rule->index);
++				e++) {
++			const css_layer_event *ev = &sheet->layer_events[e];
++
++			/* A layer named only inside an @media that does not
++			 * apply has no place in the order yet. */
++			if (ev->media != NULL) {
++				b->t->media_dependent = true;
++				if (!mq__list_match(((const css_rule_media *)
++						ev->media)->media, b->unit_ctx,
++						b->media, b->str))
++					continue;
++			}
++			error = layer_mention(b, inst, ev->layer);
++			if (error != CSS_OK)
++				return error;
++		}
++
++		if (rule == NULL)
++			return CSS_OK;
++
++		import = (const css_rule_import *) rule;
++		if (mq__list_match(import->media, b->unit_ctx, b->media,
++				b->str)) {
++			int32_t node = b->prefix[inst];
++			uint32_t child;
++
++			if (import->layer != NULL) {
++				error = layer_path(b, node, import->layer,
++						inst, &node);
++				if (error != CSS_OK)
++					return error;
++			}
++			if (import->sheet != NULL &&
++					depth < LAYER_IMPORT_DEPTH_MAX) {
++				error = layer_add_instance(b, import->sheet,
++						rule, (int32_t) inst, &child);
++				if (error != CSS_OK)
++					return error;
++				b->prefix[child] = node;
++				error = layer_walk(b, child, depth + 1);
++				if (error != CSS_OK)
++					return error;
++			}
++		} else {
++			b->t->media_dependent = true;
++		}
++		rule = rule->next;
++	}
++}
++
++/* Does the sheet, or one it imports, have anything to do with layers? */
++static bool layer_sheet_uses(const css_stylesheet *sheet, uint32_t depth)
++{
++	const css_rule *rule;
++
++	if (sheet->n_layers != 0)
++		return true;
++
++	for (rule = sheet->rule_list; rule != NULL &&
++			(rule->type == CSS_RULE_CHARSET ||
++			 rule->type == CSS_RULE_IMPORT); rule = rule->next) {
++		const css_rule_import *import = (const css_rule_import *) rule;
++
++		if (rule->type != CSS_RULE_IMPORT)
++			continue;
++		if (import->layer != NULL || (import->sheet != NULL &&
++				depth < LAYER_IMPORT_DEPTH_MAX &&
++				layer_sheet_uses(import->sheet, depth + 1)))
++			return true;
++	}
++
++	return false;
++}
++
++/* Number the layers: siblings in order of appearance, each one after its
++ * own sublayers (its rules beat theirs). */
++static void layer_rank_all(layer_build *b)
++{
++	uint32_t rank = 1;
++	int32_t k = 0;
++
++	for (;;) {
++		while (b->node[k].first != -1)
++			k = b->node[k].first;
++		/* k has no sublayers, or they are all numbered */
++		for (;;) {
++			if (k == 0)
++				return;
++			b->node[k].rank = (uint8_t) rank;
++			if (rank < CSS_LAYER_RANK_MAX)
++				rank++;
++			if (b->node[k].next != -1)
++				break;
++			k = b->node[k].parent;
++		}
++		k = b->node[k].next;
++	}
++}
++
++css_error css__layer_table_create(const css_layer_source *sources,
++		uint32_t n_sources, const css_unit_ctx *unit_ctx,
++		const css_media *media, const css_select_strings *str,
++		css_layer_table **result)
++{
++	layer_build b;
++	css_error error = CSS_NOMEM;
++	bool uses = false;
++	uint32_t i, l, ignored;
++
++	*result = NULL;
++
++	for (i = 0; i < n_sources && !uses; i++)
++		uses = sources[i].author &&
++				layer_sheet_uses(sources[i].sheet, 0);
++	if (!uses)
++		return CSS_OK;
++
++	memset(&b, 0, sizeof(b));
++	b.unit_ctx = unit_ctx;
++	b.media = media;
++	b.str = str;
++	b.inst_alloc = n_sources + 8;
++	b.node_alloc = 32;
++	b.t = calloc(1, sizeof(*b.t));
++	b.node = malloc(b.node_alloc * sizeof(*b.node));
++	b.map = malloc(b.inst_alloc * sizeof(*b.map));
++	b.prefix = malloc(b.inst_alloc * sizeof(*b.prefix));
++	if (b.t != NULL)
++		b.t->inst = malloc(b.inst_alloc * sizeof(*b.t->inst));
++	if (b.t == NULL || b.t->inst == NULL || b.node == NULL ||
++			b.map == NULL || b.prefix == NULL)
++		goto cleanup;
++
++	memset(&b.node[0], 0, sizeof(b.node[0]));
++	b.node[0].parent = b.node[0].next = -1;
++	b.node[0].first = b.node[0].last = -1;
++	b.n_node = 1;
++	b.t->media = *media;
++
++	for (i = 0; i < n_sources; i++) {
++		error = layer_add_instance(&b, sources[i].sheet, NULL, -1,
++				&ignored);
++		if (error != CSS_OK)
++			goto cleanup;
++	}
++	b.t->n_top = n_sources;
++
++	for (i = 0; i < n_sources; i++) {
++		if (!sources[i].author || sources[i].sheet->disabled)
++			continue;
++		if (!mq__list_match(sources[i].media, unit_ctx, media, str)) {
++			b.t->media_dependent = true;
++			continue;
++		}
++		error = layer_walk(&b, i, 0);
++		if (error != CSS_OK)
++			goto cleanup;
++	}
++
++	/* Layers seen only where the media does not apply: none of their
++	 * rules can match for this media, but every index needs a node. */
++	for (i = 0; i < b.t->n_inst; i++) {
++		for (l = 1; l <= b.t->inst[i].sheet->n_layers; l++) {
++			error = layer_mention(&b, i, (uint16_t) l);
++			if (error != CSS_OK)
++				goto cleanup;
++		}
++	}
++
++	layer_rank_all(&b);
++
++	for (i = 0; i < b.t->n_inst; i++) {
++		css_layer_instance *in = &b.t->inst[i];
++
++		in->ranks = malloc((size_t) in->sheet->n_layers + 1);
++		if (in->ranks == NULL) {
++			error = CSS_NOMEM;
++			goto cleanup;
++		}
++		in->ranks[0] = b.node[b.prefix[i]].rank;
++		for (l = 1; l <= in->sheet->n_layers; l++)
++			in->ranks[l] = b.node[b.map[i][l]].rank;
++	}
++
++	*result = b.t;
++	error = CSS_OK;
++
++cleanup:
++	if (b.t != NULL && b.map != NULL) {
++		for (i = 0; i < b.t->n_inst; i++)
++			free(b.map[i]);
++	}
++	free(b.map);
++	free(b.prefix);
++	free(b.node);
++	if (error != CSS_OK)
++		css__layer_table_destroy(b.t);
++
++	return error;
++}
++
++void css__layer_table_destroy(css_layer_table *table)
++{
++	uint32_t i;
++
++	if (table == NULL)
++		return;
++
++	for (i = 0; i < table->n_inst; i++)
++		free(table->inst[i].ranks);
++	free(table->inst);
++	free(table);
++}
++
++int32_t css__layer_table_find_import(const css_layer_table *table,
++		int32_t parent, const css_rule *import)
++{
++	uint32_t i;
++
++	for (i = table->n_top; i < table->n_inst; i++) {
++		if (table->inst[i].parent == parent &&
++				table->inst[i].import == import)
++			return (int32_t) i;
++	}
++
++	return -1;
++}
+diff --git a/src/select/layers.h b/src/select/layers.h
+new file mode 100644
+--- /dev/null
++++ b/src/select/layers.h
+@@ -0,0 +1,86 @@
++/*
++ * This file is part of LibCSS.
++ * Licensed under the MIT License,
++ *                http://www.opensource.org/licenses/mit-license.php
++ *
++ * VitaBrowser patch 696: cascade layers (CSS Cascade 5, @layer).
++ */
++
++#ifndef css_select_layers_h_
++#define css_select_layers_h_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include <libcss/select.h>
++
++#include "stylesheet.h"
++#include "select/strings.h"
++
++/* A selector's specificity uses the low 24 bits (ids, classes, elements);
++ * the top byte only ever held the inline style's CSS_SPECIFICITY_A. For
++ * author rules it now carries the cascade layer, which the cascade
++ * compares BEFORE specificity, so one integer comparison decides both.
++ * Two keys, because !important reverses the order of the layers:
++ *
++ *   normal:     layered (by rank, 1..) < unlayered < inline style
++ *   !important: unlayered < layered (reversed rank) < inline style
++ *
++ * Only declarations of equal importance are ever compared by key. */
++#define CSS_LAYER_RANK_MAX 253		/* later layers share the last rank */
++#define CSS_LAYER_KEY_UNLAYERED 254u
++#define CSS_LAYER_KEY_INLINE 255u
++
++static inline uint32_t css__layer_key(uint32_t specificity, uint8_t rank)
++{
++	return (specificity & 0x00ffffffu) | ((rank == 0 ?
++			CSS_LAYER_KEY_UNLAYERED : (uint32_t) rank) << 24);
++}
++
++static inline uint32_t css__layer_key_important(uint32_t specificity,
++		uint8_t rank)
++{
++	return (specificity & 0x00ffffffu) | ((rank == 0 ?
++			0u : 254u - (uint32_t) rank) << 24);
++}
++
++/** One sheet as it takes part in a context: a top-level sheet, or an
++ * imported one reached through a particular import rule. */
++typedef struct css_layer_instance {
++	const css_stylesheet *sheet;
++	const css_rule *import;		/**< Import rule, NULL: top level */
++	int32_t parent;			/**< Importing instance, -1: none */
++	uint8_t *ranks;			/**< Rank per sheet layer index
++					 * (0: unlayered); [0] is the rank of
++					 * the sheet's own unlayered rules */
++} css_layer_instance;
++
++typedef struct css_layer_table {
++	css_layer_instance *inst;
++	uint32_t n_inst;
++	uint32_t n_top;			/**< The first n_top instances are the
++					 * context's sheets, in order */
++	bool media_dependent;		/**< A layer's place depends on media */
++	css_media media;		/**< The media it was built for */
++} css_layer_table;
++
++/** A top-level sheet, as the builder needs it. */
++typedef struct css_layer_source {
++	const css_stylesheet *sheet;
++	bool author;
++	const css_mq_query *media;
++} css_layer_source;
++
++css_error css__layer_table_create(const css_layer_source *sources,
++		uint32_t n_sources, const css_unit_ctx *unit_ctx,
++		const css_media *media, const css_select_strings *str,
++		css_layer_table **result);
++
++void css__layer_table_destroy(css_layer_table *table);
++
++/** The instance of the sheet an import rule of instance \a parent brings
++ * in; -1 when there is none. */
++int32_t css__layer_table_find_import(const css_layer_table *table,
++		int32_t parent, const css_rule *import);
++
++#endif
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -22,6 +22,7 @@
+ #include "select/computed.h"
+ #include "select/dispatch.h"
+ #include "select/hash.h"
++#include "select/layers.h"
+ #include "select/mq.h"
+ #include "select/propset.h"
+ 
+@@ -103,6 +104,12 @@
+ 	 * computed style nor libcss_node_data can carry this. */
+ 	css_cp_env *parent_custom_env;
+ 	css_cp_env *produced_custom_env;
++
++	/* VitaBrowser patch 696: the order of the sheets' cascade layers,
++	 * worked out by the first selection after the sheets change; NULL
++	 * when no author sheet uses layers. */
++	css_layer_table *layers;
++	bool layers_valid;
+ };
+ 
+ /**
+@@ -145,9 +152,11 @@
+ 		uint32_t prop, css_pseudo_element pseudo,
+ 		void *parent);
+ 
++static css_error css_select__order_layers(css_select_ctx *ctx,
++		const css_unit_ctx *unit_ctx, const css_media *media);
+ static css_error select_from_sheet(css_select_ctx *ctx,
+ 		const css_stylesheet *sheet, css_origin origin,
+-		css_select_state *state);
++		int32_t layer_inst, css_select_state *state);
+ static css_error match_selectors_in_sheet(css_select_ctx *ctx,
+ 		const css_stylesheet *sheet, css_select_state *state);
+ static css_error match_selector_chain(css_select_ctx *ctx,
+@@ -455,6 +464,8 @@
+ 
+ 	css_calculator_unref(ctx->calc);
+ 
++	css__layer_table_destroy(ctx->layers);	/* patch 696 */
++
+ 	free(ctx);
+ 
+ 	return CSS_OK;
+@@ -543,6 +554,7 @@
+ 	ctx->uses_revert |= sheet->uses_revert;
+ 
+ 	ctx->n_sheets++;
++	ctx->layers_valid = false;	/* patch 696 */
+ 
+ 	return CSS_OK;
+ }
+@@ -573,6 +585,7 @@
+ 	css__mq_query_destroy(ctx->sheets[index].media);
+ 
+ 	ctx->n_sheets--;
++	ctx->layers_valid = false;	/* patch 696 */
+ 
+ 	memmove(&ctx->sheets[index], &ctx->sheets[index + 1],
+ 			(ctx->n_sheets - index) * sizeof(css_select_sheet));
+@@ -1530,6 +1543,16 @@
+ 	if (error != CSS_OK)
+ 		return error;
+ 
++	/* patch 696 */
++	if (!ctx->layers_valid || (ctx->layers != NULL &&
++			ctx->layers->media_dependent &&
++			memcmp(&ctx->layers->media, media,
++					sizeof(*media)) != 0)) {
++		error = css_select__order_layers(ctx, unit_ctx, media);
++		if (error != CSS_OK)
++			return error;
++	}
++
+ 	css__select_calls++;	/* patch 558 census */
+ 
+ select_again:
+@@ -1694,8 +1717,10 @@
+ 
+ 		if (mq__list_match(s.media, unit_ctx, media, &ctx->str) &&
+ 				s.sheet->disabled == false) {
+-			error = select_from_sheet(ctx, s.sheet,
+-					s.origin, &state);
++			error = select_from_sheet(ctx, s.sheet, s.origin,
++					(ctx->layers != NULL && s.origin ==
++						CSS_ORIGIN_AUTHOR) ?
++						(int32_t) i : -1, &state);
+ 			if (error != CSS_OK)
+ 				goto cleanup;
+ 		}
+@@ -1730,7 +1755,12 @@
+ 			 * jQuery .show() never showed the app), and a UA or
+ 			 * user sheet last in the list made inline style lose
+ 			 * to every author rule. */
+-			state.current_specificity = CSS_SPECIFICITY_A;
++			/* patch 696: above every layer, and above every
++			 * unlayered rule, important or not. */
++			state.current_specificity =
++					CSS_LAYER_KEY_INLINE << 24;
++			state.current_specificity_important =
++					CSS_LAYER_KEY_INLINE << 24;
+ 			state.current_origin = CSS_ORIGIN_AUTHOR;
+ 
+ 			error = cascade_style(sel->style, &state);
+@@ -2136,9 +2166,44 @@
+ 
+ #define IMPORT_STACK_SIZE 256
+ 
++/**
++ * VitaBrowser patch 696: (re)build the order of the context's layers.
++ */
++static css_error css_select__order_layers(css_select_ctx *ctx,
++		const css_unit_ctx *unit_ctx, const css_media *media)
++{
++	css_layer_source *src = NULL;
++	css_error error;
++	uint32_t i;
++
++	css__layer_table_destroy(ctx->layers);
++	ctx->layers = NULL;
++
++	if (ctx->n_sheets > 0) {
++		src = malloc(ctx->n_sheets * sizeof(*src));
++		if (src == NULL)
++			return CSS_NOMEM;
++	}
++	for (i = 0; i < ctx->n_sheets; i++) {
++		src[i].sheet = ctx->sheets[i].sheet;
++		src[i].author = ctx->sheets[i].origin == CSS_ORIGIN_AUTHOR;
++		src[i].media = ctx->sheets[i].media;
++	}
++
++	error = css__layer_table_create(src, ctx->n_sheets, unit_ctx, media,
++			&ctx->str, &ctx->layers);
++	free(src);
++	if (error == CSS_OK)
++		ctx->layers_valid = true;
++
++	return error;
++}
++
+ css_error select_from_sheet(css_select_ctx *ctx, const css_stylesheet *sheet,
+-		css_origin origin, css_select_state *state)
++		css_origin origin, int32_t layer_inst, css_select_state *state)
+ {
++	/* patch 696: the layer instance of s, and of each importing sheet */
++	int32_t inst_stack[IMPORT_STACK_SIZE];
+ 	const css_stylesheet *s = sheet;
+ 	const css_rule *rule = s->rule_list;
+ 	uint32_t sp = 0;
+@@ -2165,7 +2230,11 @@
+ 				if (sp >= IMPORT_STACK_SIZE)
+ 					return CSS_NOMEM;
+ 
++				inst_stack[sp] = layer_inst;
+ 				import_stack[sp++] = rule;
++				if (layer_inst != -1)
++					layer_inst = css__layer_table_find_import(
++						ctx->layers, layer_inst, rule);
+ 
+ 				s = import->sheet;
+ 				rule = s->rule_list;
+@@ -2180,6 +2249,8 @@
+ 			/* Process this sheet */
+ 			state->sheet = s;
+ 			state->current_origin = origin;
++			state->layer_ranks = (layer_inst != -1) ?
++				ctx->layers->inst[layer_inst].ranks : NULL;
+ 
+ 			error = match_selectors_in_sheet(ctx, s, state);
+ 			if (error != CSS_OK)
+@@ -2188,6 +2259,7 @@
+ 			/* Find next sheet to process */
+ 			if (sp > 0) {
+ 				sp--;
++				layer_inst = inst_stack[sp];
+ 				rule = import_stack[sp]->next;
+ 				s = import_stack[sp]->parent;
+ 			} else {
+@@ -2660,7 +2732,20 @@
+ 	} while (s != NULL);
+ 
+ 	/* If we got here, then the entire selector chain matched, so cascade */
+-	state->current_specificity = selector->specificity;
++	if (state->current_origin == CSS_ORIGIN_AUTHOR) {
++		/* patch 696: the layer decides before the specificity */
++		uint8_t rank = (state->layer_ranks != NULL) ?
++				state->layer_ranks[selector->rule->layer] : 0;
++
++		state->current_specificity = css__layer_key(
++				selector->specificity, rank);
++		state->current_specificity_important =
++				css__layer_key_important(
++						selector->specificity, rank);
++	} else {
++		state->current_specificity = selector->specificity;
++		state->current_specificity_important = selector->specificity;
++	}
+ 
+ 	/* Ensure that the appropriate computed style exists */
+ 	if (state->results->styles[pseudo] == NULL) {
+@@ -3300,6 +3385,7 @@
+ 	 * per-sheet store this replaces had neither fact available. */
+ 	cperr = css__cp_env_add_style(&state->custom_env, style,
+ 			state->current_specificity,
++			state->current_specificity_important,
+ 			(uint8_t) state->current_origin);
+ 	if (cperr != CSS_OK)
+ 		return cperr;
+@@ -3354,6 +3440,8 @@
+ 		slot->sheet = style->sheet;
+ 		slot->computed = state->computed;
+ 		slot->specificity = state->current_specificity;
++		slot->specificity_important =
++				state->current_specificity_important;
+ 		slot->origin = (uint8_t) state->current_origin;
+ 		slot->pseudo = (uint8_t) state->current_pseudo;
+ 		slot->seq = base + 2 * (uint32_t) dd->pos;
+@@ -3382,6 +3470,8 @@
+ 		css_error error;
+ 
+ 		state->current_specificity = p->specificity;
++		state->current_specificity_important =
++				p->specificity_important;
+ 		state->current_origin = (css_origin) p->origin;
+ 		state->current_pseudo = (css_pseudo_element) p->pseudo;
+ 		state->computed = p->computed;
+@@ -3549,13 +3639,18 @@
+  * with its own position restored, and loses a tie to anything after it.
+  */
+ static inline bool css__later_or_more_specific(const css_select_state *state,
+-		const prop_state *existing)
++		bool important, const prop_state *existing)
+ {
++	/* patch 696: author keys carry the cascade layer on top; both sides
++	 * have the same importance whenever this decides for that origin. */
++	uint32_t specificity = important ?
++			state->current_specificity_important :
++			state->current_specificity;
+ 	uint32_t seq = (state->current_seq > 0xffffff) ?
+ 			0xffffff : state->current_seq;
+ 
+-	if (state->current_specificity != existing->specificity)
+-		return state->current_specificity > existing->specificity;
++	if (specificity != existing->specificity)
++		return specificity > existing->specificity;
+ 	return seq >= existing->seq;
+ }
+ 
+@@ -3622,7 +3717,7 @@
+ 			 * considered (as importance is meaningless) */
+ 			if (existing->origin == CSS_ORIGIN_UA) {
+ 				if (css__later_or_more_specific(state,
+-						existing)) {
++						important, existing)) {
+ 					outranks = true;
+ 				}
+ 			} else if (existing->important == 0 && important) {
+@@ -3633,7 +3728,7 @@
+ 			} else {
+ 				/* Same importance, consider specificity */
+ 				if (css__later_or_more_specific(state,
+-						existing)) {
++						important, existing)) {
+ 					outranks = true;
+ 				}
+ 			}
+@@ -3652,7 +3747,9 @@
+ 		/* The new property is about to replace the old one.
+ 		 * Update our state to reflect this. */
+ 		existing->set = 1;
+-		existing->specificity = state->current_specificity;
++		existing->specificity = important ?
++				state->current_specificity_important :
++				state->current_specificity;
+ 		existing->origin = state->current_origin;
+ 		existing->important = important;
+ 		existing->explicit_default = explicit_default;
+diff --git a/src/select/select.h b/src/select/select.h
+--- a/src/select/select.h
++++ b/src/select/select.h
+@@ -40,6 +40,7 @@
+ 	uint8_t pseudo;				/* Pseudo element targeted */
+ 	uint8_t pad[2];
+ 	uint32_t seq;				/* patch 329: cascade position */
++	uint32_t specificity_important;		/* patch 696, see below */
+ } css_pending_var;
+ 
+ typedef struct prop_state {
+@@ -172,6 +173,13 @@
+ 	 * after it, which plain ">=" on specificity cannot tell. */
+ 	uint32_t current_seq;
+ 	uint32_t next_seq;
++
++	/* VitaBrowser patch 696: for author rules current_specificity holds
++	 * the cascade layer above the specificity (css__layer_key), and this
++	 * the same for the rule's !important declarations, whose layers
++	 * count in reverse. Other origins: both the plain specificity. */
++	uint32_t current_specificity_important;
++	const uint8_t *layer_ranks;	/* current sheet's ranks, or NULL */
+ } css_select_state;
+ 
+ static inline void advance_bytecode(css_style *style, uint32_t n_bytes)
+diff --git a/src/stylesheet.c b/src/stylesheet.c
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -298,6 +298,12 @@
+ 		sheet->custom_properties = NULL;
+ 	}
+ 
++	/* patch 696 */
++	for (index = 0; index < sheet->n_layers; index++)
++		lwc_string_unref(sheet->layers[index]);
++	free(sheet->layers);
++	free(sheet->layer_events);
++
+ 	/* destroy string vector */
+ 	for (index = 0; index < sheet->string_vector_c; index++) {
+ 		lwc_string_unref(sheet->string_vector[index]);
+@@ -1125,6 +1131,80 @@
+ }
+ 
+ /**
++ * VitaBrowser patch 696: note that the sheet names a cascade layer here
++ *
++ * \param sheet  The sheet being parsed
++ * \param name   Full dotted name of the layer
++ * \param len    Length of name
++ * \param media  @media rule the mention is inside, or NULL
++ * \param layer  Pointer to location to receive the layer's index (1..)
++ * \return CSS_OK on success, appropriate error otherwise
++ */
++css_error css__stylesheet_mention_layer(css_stylesheet *sheet,
++		const char *name, size_t len, const css_rule *media,
++		uint16_t *layer)
++{
++	css_layer_event *ne;
++	lwc_string *str;
++	uint32_t i;
++
++	if (sheet == NULL || name == NULL || layer == NULL)
++		return CSS_BADPARM;
++
++	if (lwc_intern_string(name, len, &str) != lwc_error_ok)
++		return CSS_NOMEM;
++
++	for (i = 0; i < sheet->n_layers; i++) {
++		if (sheet->layers[i] == str)
++			break;
++	}
++
++	if (i < sheet->n_layers) {
++		lwc_string_unref(str);
++	} else if (i == CSS_LAYER_INDEX_MAX) {
++		/* No more indices: this layer's rules join the last one */
++		lwc_string_unref(str);
++		i--;
++	} else {
++		if ((i & 15) == 0) {
++			lwc_string **nl = realloc(sheet->layers,
++					(i + 16) * sizeof(*nl));
++			if (nl == NULL) {
++				lwc_string_unref(str);
++				return CSS_NOMEM;
++			}
++			sheet->layers = nl;
++		}
++		sheet->layers[i] = str;
++		sheet->n_layers++;
++	}
++	*layer = (uint16_t) (i + 1);
++
++	/* Only a first mention can place a layer; inside an @media it
++	 * depends on the media, so an earlier such mention proves nothing. */
++	for (i = 0; i < sheet->n_layer_events; i++) {
++		if (sheet->layer_events[i].layer == *layer &&
++				(sheet->layer_events[i].media == NULL ||
++				 sheet->layer_events[i].media == media))
++			return CSS_OK;
++	}
++
++	if ((sheet->n_layer_events & 15) == 0) {
++		ne = realloc(sheet->layer_events,
++				(sheet->n_layer_events + 16) * sizeof(*ne));
++		if (ne == NULL)
++			return CSS_NOMEM;
++		sheet->layer_events = ne;
++	}
++	ne = &sheet->layer_events[sheet->n_layer_events++];
++	ne->index = sheet->rule_count;
++	ne->media = media;
++	ne->layer = *layer;
++
++	return CSS_OK;
++}
++
++/**
+  * Create a CSS rule
+  *
+  * \param sheet	 The stylesheet context
+@@ -1237,6 +1317,9 @@
+ 			css__mq_query_destroy(import->media);
+ 		}
+ 
++		if (import->layer != NULL)	/* patch 696 */
++			lwc_string_unref(import->layer);
++
+ 		/* Do not destroy imported sheet: it is owned by the client */
+ 	}
+ 		break;
+diff --git a/src/stylesheet.h b/src/stylesheet.h
+--- a/src/stylesheet.h
++++ b/src/stylesheet.h
+@@ -172,8 +172,12 @@
+ 
+ 	uint32_t index; /**< index in sheet */
+ 	uint16_t items; /**< number of items (selectors) in rule */
+-	uint8_t type;   /**< css_rule_type */
+-	uint8_t ptype;  /**< css_rule_parent_type */
++	/* VitaBrowser patch 696: type and ptype were a byte each; the bits
++	 * they do not need hold the rule's cascade layer. */
++	uint16_t type  : 4,  /**< css_rule_type */
++		 ptype : 1,  /**< css_rule_parent_type */
++		 layer : 11; /**< style rule: 1 + index in the sheet's
++			      * layers[], 0 when in no @layer */
+ };
+ 
+ typedef struct css_rule_selector {
+@@ -212,6 +216,9 @@
+ 	css_mq_query *media;
+ 
+ 	css_stylesheet *sheet;
++
++	lwc_string *layer;	/**< patch 696: "layer" / "layer(name)" of
++				 * the import, NULL when it has none */
+ } css_rule_import;
+ 
+ typedef struct css_rule_charset {
+@@ -220,6 +227,18 @@
+ 	lwc_string *encoding;	/** \todo use MIB enum? */
+ } css_rule_charset;
+ 
++/**
++ * VitaBrowser patch 696: the sheet mentions a layer here, which gives the
++ * layer its place in the order if nothing did before.
++ */
++typedef struct css_layer_event {
++	uint32_t index;		/**< Index the next rule of the sheet gets */
++	const css_rule *media;	/**< Enclosing @media rule, or NULL */
++	uint16_t layer;		/**< 1 + index in layers[] */
++} css_layer_event;
++
++#define CSS_LAYER_INDEX_MAX 2047	/* css_rule.layer */
++
+ struct css_stylesheet {
+ 	css_selector_hash *selectors;		/**< Hashtable of selectors */
+ 
+@@ -272,8 +291,19 @@
+ 						 * --name:value-tokens list;
+ 						 * NULL when the sheet defines
+ 						 * no custom properties. */
++
++	/* VitaBrowser patch 696: the cascade layers this sheet names (full
++	 * dotted names), and where it names them. See select/layers.c. */
++	lwc_string **layers;
++	uint32_t n_layers;
++	css_layer_event *layer_events;
++	uint32_t n_layer_events;
+ };
+ 
++css_error css__stylesheet_mention_layer(css_stylesheet *sheet,
++		const char *name, size_t len, const css_rule *media,
++		uint16_t *layer);
++
+ css_error css__stylesheet_style_create(css_stylesheet *sheet,
+ 		css_style **style);
+ css_error css__stylesheet_style_append(css_style *style, css_code_t code);
