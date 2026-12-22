@@ -1,0 +1,59 @@
+# netsurf: accept any sequence as Blob parts, not only true Arrays
+# (patch 685)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 682, applied)
+#
+# Unit 685 (Stack Overflow / Cloudflare "Just a moment..."): the
+# challenge's second stage never ran because the precursor's
+# `new Blob(parts, {type:"text/javascript"})` -- 17 string parts,
+# wrapped in a Proxy -- threw `TypeError: Blob parts must be an
+# array` in the fo/ response handler, so no Worker was ever built
+# and the 550 ms poller waited forever. Chromium accepts the call.
+# The 679 blob: registry and 682 Workers then carry the rest
+# unmodified: Blob -> createObjectURL -> Worker -> second fo/
+# POST -> real page. Measured 3/3 plain live runs, title
+# "Newest Questions - Stack Overflow" (was "Just a moment...",
+# 1 fo/ POST, no Worker).
+#
+# Cause: qjs_blob_ctor gated parts on JS_IsArray(). QuickJS's
+# JS_IsArray compares the class id directly and does not punch
+# through Proxies (quickjs.h:960); Array.isArray does. Blob's
+# `parts` is a WebIDL sequence, converted by length + indexed
+# property access, not by Array-ness. The fix requires an object
+# with a `length` and uses the existing length/indexed loop, so
+# proxy traps fire as sequence conversion does. Non-objects and
+# length-less objects still throw. No Cloudflare-specific code,
+# no fake values.
+#
+# Check: testpages/pages/JS-blob-parts.html (BLOB: 17/19 passed;
+# Chromium 16/19 -- a bare array-like without @@iterator is
+# accepted here, a superset), gate NET-js-blob-parts in
+# tools/run-vita-sim.sh. Disarm (JS_IsArray guard restored):
+# 14/19, proxy-array throws, live run back to "Just a moment...".
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -5689,10 +5689,22 @@
+ 	(void)new_target;
+ 	memset(&work, 0, sizeof(work));
+ 	if (argc > 0 && !JS_IsUndefined(argv[0])) {
+-		if (!JS_IsArray(argv[0]))
++		/* Patch 685: Blob parts is a WebIDL sequence, not necessarily an
++		 * Array.  JS_IsArray() does not punch through Proxies (see the
++		 * quickjs.h note), so a Proxy over an array -- which
++		 * Array.isArray() accepts -- was rejected, and so were
++		 * `arguments`.  Read length + indexed parts through property
++		 * access instead, which fires any proxy traps as the spec's
++		 * sequence conversion does.  Non-objects and objects without a
++		 * length still throw, as before. */
++		if (!JS_IsObject(argv[0]))
+ 			return JS_ThrowTypeError(ctx, "Blob parts must be an array");
+ 		length_value = JS_GetPropertyStr(ctx, argv[0], "length");
+ 		if (JS_IsException(length_value)) return JS_EXCEPTION;
++		if (JS_IsUndefined(length_value)) {
++			JS_FreeValue(ctx, length_value);
++			return JS_ThrowTypeError(ctx, "Blob parts must be an array");
++		}
+ 		if (JS_ToUint32(ctx, &count, length_value) != 0) {
+ 			JS_FreeValue(ctx, length_value);
+ 			return JS_EXCEPTION;

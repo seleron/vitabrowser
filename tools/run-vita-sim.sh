@@ -384,6 +384,9 @@ NET-js-worker-leak http://127.0.0.1:$HP/JS-worker-leak.html
 # a worker that allocates until the 16 MiB cap fails.
 NET-js-worker-teardown http://127.0.0.1:$HP/JS-worker-teardown.html
 NET-js-worker-oom http://127.0.0.1:$HP/JS-worker-oom-probe.html
+# Unit 685: Blob parts is a WebIDL sequence (Proxy-wrapped array,
+# arguments object, array-like), not only a true Array. Same http origin.
+NET-js-blob-parts http://127.0.0.1:$HP/JS-blob-parts.html
 NET-js-module-tls https://127.0.0.1:$((HP + 1))/JS-module-tls.html
 CSS-ovf file:///app0:/testpages/CSS-overflow-viewport.html
 CSS-space file:///app0:/testpages/CSS-inline-space.html
@@ -1289,6 +1292,17 @@ omseg=$(pgseg NET-js-worker-oom)
 omr=$(printf '%s\n' "$omseg" | sed -n 's/.*\[js\] \(OOMPROBE: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
 echo "  JS-worker-oom-probe: ${omr:-no result} (OOMPROBE: 2/2 passed)"
 [ "$omr" = "OOMPROBE: 2/2 passed" ] || fail "worker OOM: allocation failure inside a worker must surface as onerror and not take the page down"
+
+# Blob parts sequences (unit 685): qjs_blob_ctor used JS_IsArray(), which
+# does not punch through Proxies, so the Proxy-wrapped array the
+# Cloudflare precursor passes as parts threw and the challenge never
+# built its Worker. The page logs its result; 17/19 (bare array-like
+# without @@iterator is accepted here, Chromium rejects it -- a
+# superset, not the guarded behaviour).
+blobpseg=$(pgseg NET-js-blob-parts)
+blobpr=$(printf '%s\n' "$blobpseg" | sed -n 's/.*\[js\] \(BLOB: [0-9]*\/[0-9]* passed.*\)/\1/p' | head -1)
+echo "  JS-blob-parts: ${blobpr:-no result} (BLOB: 17/19 passed)"
+[ "$blobpr" = "BLOB: 17/19 passed" ] || fail "Blob parts sequences (Proxy / arguments / array-like)"
 
 # Streaming transport (Patch 131, S5/B1): XHR progress (readyState 2/3,
 # onprogress) and a real EventSource over the local server's /sse and
