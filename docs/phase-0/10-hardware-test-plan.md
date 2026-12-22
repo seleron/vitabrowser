@@ -34741,3 +34741,38 @@ after, and the second full gate passed with the strict bounds.
 units 682-695: worker, hyphens, calc and Blob memory fixes) was pushed first; the
 layer patches keep their number and apply before it. The combined tree passed its
 own full gate before the push (`gate697.log`, with unit 697 on top).
+
+## 2026-12-22 -- unit 697: a class or id named like a property is not a declaration
+
+**Problem.** A rule whose class, id or escaped class has the name of a property
+the source rewrites know, followed by a pseudo-class (`.font-display:not(...)` on
+claude.ai, `.transition:hover`, `.md\:animation:hover`), was lost, and often the
+rule after it as well. Found through unit 694: its rule order put claude.ai's
+`:root{--gray-0:#ffffff}` behind such a rule.
+
+**Cause.** `content/handlers/css/css_rewrite.c`: `macsurf__match_prop_name_fast()`
+and `macsurf__cc_prop_at()` refused only an identifier character before the name,
+so `.font-display:` read as a declaration and `macsurf__rewrite_modern_compat_run()`
+Pass C blanked everything up to the next `;`, the rule's `{` included. The `}` left
+over joined the next rule's selector. The saved claude.ai sheet went from 1372/1372
+braces to 1312/1314; 97 names were affected. libcss recovers as Chromium does (13
+cases); the libcss change proposed in the unit 694 notes is not needed.
+
+**Fix (patch 697-netsurf-selector-not-property).** `macsurf__in_selector_name()`: a
+word after `.`, `#` or an escaped character is selector text. Used by the shared
+matchers and the -webkit-hyphens pass of unit 686.
+
+**Checks.** `CSS-697-blank-selector.html`, 26 rows, one pair per matcher plus real
+declarations that must still be rewritten: Chromium 26/26, before 11, after 26.
+Broken on purpose (target text counted before and after): helper off 11, escape test
+off 24, `#` test off 24, hyphens call off 25, `macsurf__cc_prop_at` call off 25.
+
+**Numbers.** With patch 696 in place the six sites checked (claude, github, mdn,
+youtube, guardian, example) score the same with and without 697: no visible change
+there today, the rules it brings back are hover and state rules. Rewriting the 204 KB
+claude.ai sheet takes 44.7 ms (46.0 before, ranges overlap).
+
+**Still open.** A property name inside an attribute string
+(`[style*="transition: x"]`) is still read as a declaration.
+
+**Gate.** `gate697.log` exit 0, with the layers and the QC patch (both 696) in the tree.

@@ -804,6 +804,7 @@ CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
 CSS-689-underline-split file:///app0:/testpages/CSS-689-underline-split.html
 CSS-693-onetrust-font file:///app0:/testpages/CSS-693-onetrust-font.html
+CSS-697-blank-selector file:///app0:/testpages/CSS-697-blank-selector.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -3070,6 +3071,14 @@ cm683r=$(printf '%s\n' "$cm683seg" | sed -n 's/.*\[js\] \(CM683: [0-9]*\/[0-9]* 
 echo "  CSS-683-consent-media: ${cm683r:-no result} (CM683: 4/4 passed, coarse-pointer profile)"
 [ -n "$cm683seg" ] && printf '%s\n' "$cm683seg" | grep -o '\[js\] CM683 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$cm683r" = "CM683: 4/4 passed" ] || fail "consent flex-basis rows at 640px (coarse-pointer profile)"
+# Unit 697 (claude.ai): a class, id or escaped class named like a property
+# (.font-display:not(...), .transition:not(...)) is not a declaration; read as
+# one, the rule lost its '{' and the sheet's next rule went with it.
+bs697seg=$(pgseg CSS-697-blank-selector)
+bs697r=$(printf '%s\n' "$bs697seg" | sed -n 's/.*\[js\] \(BS697: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-697-blank-selector: ${bs697r:-no result} (BS697: 26/26 passed)"
+[ -n "$bs697seg" ] && printf '%s\n' "$bs697seg" | grep -o '\[js\] BS697 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$bs697r" = "BS697: 26/26 passed" ] || fail "a class/id named like a property is rewritten as a declaration (rule and the next one lost)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
