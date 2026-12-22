@@ -35428,3 +35428,19 @@ times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four 
 `naturalWidth` ignores a candidate's density (`2x`).
 
 **Gate.** gate714.log exit 0.
+
+## 2026-12-22 -- unit 722: a title written after load, in the plain case too
+
+**Problem.** Unit 713 did not do what its record says. On a page with a `<title>`,
+`document.title = 'x'` after load still left the old title in the window and the history. Only a
+title in a new `<title>` element got through.
+
+**Cause.** The handler for changes inside the page's own `<title>` stores the new text as the
+content's title at once. Unit 713 then compared the two, found them equal and told no one. Its gate
+check looked for two of the test page's seven titles, and those two were the ones that worked.
+
+**Fix (patch 722).** The handler notes that it changed the title, and the window is told then too.
+
+**Tests.** The check of `JS-713-title` now wants all seven titles, in order: before 2, now 7.
+
+**Gate.** gate722.log exit 0.
