@@ -1,0 +1,356 @@
+# netsurf: underline on the glyph baseline, full colour, no word-split
+# gaps; no scrollbar reserve for auto-sized shrink-to-fit boxes
+# (patch 689)
+# Generated 2026-12-22
+# Base: seleron/vitabrowser (patch stack through 688)
+#
+# Unit 689 (make.wordpress.org/core, 960x544): two visible defects.
+#
+# 1. Link underlines sat 3 px low, washed out, and gapped at word
+#    splits. Chrome (measured, notes/chrome-wpblog.json): plain
+#    text-decoration underline, colour rgb(56,88,233), row y=383 for
+#    "Create a ticket", from :root a { text-underline-offset: .15em }
+#    + .wp-block-post-content a { text-decoration-line: underline }
+#    (parent2021.css). Ours: row y=386 in (151,167,239) -- a 50%
+#    blend with the background -- and a 4 px gap in "patches needing
+#    testing". html_redraw_text_decoration drew at 0.9 x text-box
+#    height, blended the colour (blend_colour), and drew one run per
+#    BOX_TEXT sibling. Now: html_redraw_decoration_y anchors on the
+#    glyph baseline (font_plot_style_baseline, the same call
+#    text_redraw makes) plus a generic ~1/6em default offset (the
+#    size is in points, so it is converted to px first); one run
+#    per line spanning first to last text box; no blend. Live: three
+#    probed links 2 px above Chrome (its .15em offset is the missing
+#    libcss property), continuous, full colour. (A first build with
+#    a ~1/3em offset was caught by the gate's CSS-inline-content-area
+#    pixel check: it sat on a 19px content-area background's bottom
+#    row.)
+#    The word-split gap is a layout_text_box_split() fragment pair
+#    (single live text node; split at a soft-wrap opportunity in a
+#    narrow first layout, both fragments on one line after a wider
+#    relayout), reproduced by CSS-689-underline-split (180px -> JS
+#    600px): disarming both run loops leaves its split space
+#    x 133..136 background; restored, all rgb(56,88,233).
+#    text-underline-offset itself needs a libcss property (shared
+#    symlink, not edited here) -- proposal in notes/libcss-proposal.md.
+#
+# 2. "Hide welcome box" chevron wrapped below the text (button
+#    154 x 66 vs Chrome 139 x 26). Bisect: overflow:auto on the
+#    ::after alone caused it. The generated ::after is a shrink-to-fit
+#    inline-block (box_construct unit 628) laid out via
+#    layout_float_find_dimensions, which reserved 16 px of scrollbar
+#    padding even when width and height are auto. The reserve now
+#    applies only for overflow:auto where the scrolling dimension is
+#    definite (width/height != AUTO); overflow:scroll always shows
+#    its scrollbar, so its reserve stays. Button: 154 x 25,
+#    span flush with the left edge.
+#
+# Tests: CSS-689-welcome (WL689: 4/4, button height/span geometry),
+# CSS-689-underline (snapshot pixels: row y=62 in full
+# rgb(56,88,233), rows 61/63 background) and
+# CSS-689-underline-split (split space x 133..136 blue), all
+# registered in tools/run-vita-sim.sh. Disarmed (base files
+# restored, mkdiff 0): WL689 1/4, underline row y=67 in blended
+# (155,171,244); split page gap as above.
+# Wide check (Review 1, final build): scorecard, all 21 sites,
+# base vs fix on the shared sc685 Chrome reference, one run per
+# arm -- overall 91.0 vs 90.9; wpblog/wpnews visual identical
+# (0.922 / 0.891); every visual delta within +/-0.007 except
+# stackoverflow (-0.031) and hackernews (-0.015), both live-feed
+# variance (different question lists / HN rankings between the
+# arms and the reference, inspected frame by frame), not the
+# decoration change.
+#
+# Functions touched: layout_float_find_dimensions (layout.c);
+# html_redraw_text_decoration, html_redraw_text_decoration_inline,
+# html_redraw_text_decoration_block, new html_redraw_decoration_y
+# (redraw.c). No libcss/libdom/other library changes.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -4696,6 +4696,23 @@
+ 			&width, &height, &max_width, &min_width,
+ 			&max_height, &min_height, margin, padding, border);
+ 
++	/* Patch 689: an auto-sized float / inline-block grows to fit its
++	 * content, so no scrollbar can appear in an auto dimension and
++	 * there is nothing to reserve room for. Reserving SCROLLBAR_WIDTH
++	 * of padding unconditionally shrank the content area of every
++	 * shrink-to-fit overflow:auto box: the welcome-box chevron
++	 * (::after, a generated inline-block in an inline-block button)
++	 * wrapped inside its own 17px box and pushed the button to two
++	 * lines. Only reserve where the dimension that scrolls is definite
++	 * -- the same guard layout_block_add_scrollbar() applies. Width and
++	 * height arrive as AUTO from layout_find_dimensions() above. */
++	/* overflow: scroll always shows its scrollbar (Chrome too):
++	 * only an overflow: auto reserve depends on the size. */
++	if (width == AUTO && overflow_x == CSS_OVERFLOW_AUTO)
++		scrollbar_width_x = 0;
++	if (height == AUTO && overflow_y == CSS_OVERFLOW_AUTO)
++		scrollbar_width_y = 0;
++
+ 	if (margin[LEFT] == AUTO)
+ 		margin[LEFT] = 0;
+ 	if (margin[RIGHT] == AUTO)
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -3653,6 +3653,57 @@
+ }
+ 
+ 
++/* Patch 689: device-px y of a decoration line for a text box, anchored
++ * on the glyph baseline the painter actually uses
++ * (font_plot_style_baseline, the same call text_redraw makes) instead
++ * of a ratio of the text box height. The old 0.9 x height put the
++ * underline ~0.15 x line-height below the baseline -- 4-5 px at
++ * 16px/30px line-height, whatever the font -- so on
++ * make.wordpress.org the line sat 3 px lower than Chrome's and the
++ * blend below made it look lighter too. kind: 0 underline, 1 overline,
++ * 2 line-through. The underline offset is a generic ~1/6em below the
++ * baseline (a font's own underline sits just below the descenders, as
++ * in Chrome's from-font position: 3 px at 16px): libcss has no
++ * text-underline-offset yet (see notes/libcss-proposal.md), so an
++ * explicit offset cannot be honoured and this default stands in for
++ * offset:auto. Using the painter's baseline for the same text box
++ * matters: patch 680 shrinks some text boxes to the content area,
++ * so a fixed fraction of the box height would misplace the line. */
++static int
++html_redraw_decoration_y(const html_content *html, struct box *text_box,
++			 int y_parent, float scale, unsigned int kind)
++{
++	plot_font_style_t fstyle, plot_fstyle;
++	int size, baseline, offset;
++
++	font_plot_style_from_css(&html->unit_len_ctx, text_box->style,
++				 &fstyle);
++	size = (int)(fstyle.size >> PLOT_STYLE_RADIX);
++	if (size <= 0)
++		size = 12;
++	plot_fstyle = fstyle;
++	plot_fstyle.size *= scale;
++	baseline = font_plot_style_baseline(&plot_fstyle,
++					(int)(text_box->height * scale));
++	/* fstyle->size is in points (16px = 12pt); the offset is in
++	 * device px, so convert before dividing. */
++	offset = (int)((size * 4 / 3) * scale / 6.0 + 0.5);
++	if (offset < 1)
++		offset = 1;
++
++	switch (kind) {
++	case 1: /* overline: above the cap height */
++		return (y_parent + text_box->y) * scale +
++			(baseline - (int)(size * scale * 0.7) > 1 ?
++			 baseline - (int)(size * scale * 0.7) : 1);
++	case 2: /* line-through: through the x-height */
++		return (y_parent + text_box->y) * scale +
++			(baseline - (int)(size * scale / 4.0));
++	default: /* underline */
++		return (y_parent + text_box->y) * scale + baseline + offset;
++	}
++}
++
+ /**
+  * Plot text decoration for an inline box.
+  *
+@@ -3661,18 +3712,20 @@
+  * \param  y       y coordinate of parent of box
+  * \param  scale   scale for redraw
+  * \param  colour  colour for decorations
+- * \param  ratio   position of line as a ratio of line height
++ * \param  kind    0 underline, 1 overline, 2 line-through (Patch 689)
+  * \param  dstyle  text-decoration-style (#249)
++ * \param  html    html content (Patch 689: unit context for baselines)
+  * \param  ctx	   current redraw context
+  * \return true if successful, false otherwise
+  */
+ 
+ static bool
+-html_redraw_text_decoration_inline(struct box *box,
++html_redraw_text_decoration_inline(const html_content *html,
++				   struct box *box,
+ 				   int x, int y,
+ 				   float scale,
+ 				   colour colour,
+-				   float ratio,
++				   unsigned int kind,
+ 				   uint8_t dstyle,
+ 				   int dthick,
+ 				   const struct redraw_context *ctx)
+@@ -3704,19 +3757,33 @@
+ 	};
+ 	plot_style_box.stroke_colour = colour;
+ 
+-	for (c = box->next;
+-	     c && c != box->inline_end;
+-	     c = c->next) {
++	/* Patch 689: one run per line, spanning first text box to last.
++	 * Drawing per BOX_TEXT sibling left a gap at every word split
++	 * ("patches needing testing" lost the space between "needing"
++	 * and "testing"). Text boxes on the same y are one line; a
++	 * change of y starts a new run. */
++	for (c = box->next; c && c != box->inline_end; ) {
++		struct box *first, *n;
++		int run_y;
+ 		if (c->type != BOX_TEXT) {
++			c = c->next;
+ 			continue;
+ 		}
++		first = c;
++		run_y = c->y;
+ 		rect.x0 = (x + c->x) * scale;
+-		rect.y0 = (y + c->y + c->height * ratio) * scale;
+ 		rect.x1 = (x + c->x + c->width) * scale;
++		for (n = c->next; n && n != box->inline_end &&
++		     n->type == BOX_TEXT && n->y == run_y; n = n->next) {
++			rect.x1 = (x + n->x + n->width) * scale;
++		}
++		rect.y0 = html_redraw_decoration_y(html, first, y, scale,
++						   kind);
+ 		if (!html_redraw_decoration_run(ctx, &plot_style_box,
+ 				rect.x0, rect.y0, rect.x1, dstyle, dthick)) {
+ 			return false;
+ 		}
++		c = n; /* first box not in the run (may be the next line) */
+ 	}
+ 	return true;
+ }
+@@ -3730,17 +3797,19 @@
+  * \param  y       y coordinate of box
+  * \param  scale   scale for redraw
+  * \param  colour  colour for decorations
+- * \param  ratio   position of line as a ratio of line height
++ * \param  kind    0 underline, 1 overline, 2 line-through (Patch 689)
++ * \param  html    html content (Patch 689: unit context for baselines)
+  * \param  ctx	   current redraw context
+  * \return true if successful, false otherwise
+  */
+ 
+ static bool
+-html_redraw_text_decoration_block(struct box *box,
++html_redraw_text_decoration_block(const html_content *html,
++				  struct box *box,
+ 				  int x, int y,
+ 				  float scale,
+ 				  colour colour,
+-				  float ratio,
++				  unsigned int kind,
+ 				  uint8_t dstyle,
+ 				  int dthick,
+ 				  const struct redraw_context *ctx)
+@@ -3772,23 +3841,38 @@
+ 	};
+ 	plot_style_box.stroke_colour = colour;
+ 
+-	/* draw through text descendants */
+-	for (c = box->children; c; c = c->next) {
++	/* Draw through text descendants. Patch 689: as in the inline
++	 * case, consecutive text children on one line form a single run
++	 * (first x to last x+width), so word splits do not gap; nested
++	 * containers recurse and flush their own runs. */
++	for (c = box->children; c; ) {
+ 		if (c->type == BOX_TEXT) {
++			struct box *first = c, *n;
++			int run_y = c->y;
+ 			rect.x0 = (x + c->x) * scale;
+-			rect.y0 = (y + c->y + c->height * ratio) * scale;
+ 			rect.x1 = (x + c->x + c->width) * scale;
++			for (n = c->next; n && n->type == BOX_TEXT &&
++			     n->y == run_y; n = n->next) {
++				rect.x1 = (x + n->x + n->width) * scale;
++			}
++			rect.y0 = html_redraw_decoration_y(html, first, y,
++							   scale, kind);
+ 			if (!html_redraw_decoration_run(ctx, &plot_style_box,
+ 					rect.x0, rect.y0, rect.x1, dstyle,
+ 					dthick)) {
+ 				return false;
+ 			}
+-		} else if ((c->type == BOX_INLINE_CONTAINER) || (c->type == BOX_BLOCK)) {
+-			if (!html_redraw_text_decoration_block(c,
++			c = n;
++		} else if ((c->type == BOX_INLINE_CONTAINER) ||
++			   (c->type == BOX_BLOCK)) {
++			if (!html_redraw_text_decoration_block(html, c,
+ 					x + c->x, y + c->y,
+-					scale, colour, ratio, dstyle,
++					scale, colour, kind, dstyle,
+ 					dthick, ctx))
+ 				return false;
++			c = c->next;
++		} else {
++			c = c->next;
+ 		}
+ 	}
+ 	return true;
+@@ -3807,14 +3891,14 @@
+  * \return true if successful, false otherwise
+  */
+ 
+-static bool html_redraw_text_decoration(struct box *box,
++static bool html_redraw_text_decoration(const html_content *html,
++		struct box *box,
+ 		int x_parent, int y_parent, float scale,
+ 		colour background_colour, const struct redraw_context *ctx)
+ {
+ 	static const enum css_text_decoration_e decoration[] = {
+ 		CSS_TEXT_DECORATION_UNDERLINE, CSS_TEXT_DECORATION_OVERLINE,
+ 		CSS_TEXT_DECORATION_LINE_THROUGH };
+-	static const float line_ratio[] = { 0.9, 0.1, 0.5 };
+ 	colour fgcol;
+ 	unsigned int i;
+ 	css_color col;
+@@ -3844,9 +3928,13 @@
+ 	else if (dthick > 4)
+ 		dthick = 4;
+ 
+-	/* antialias colour for under/overline */
+-	if (html_redraw_printing == false)
+-		fgcol = blend_colour(background_colour, fgcol);
++	/* Patch 689: draw in the decoration colour itself. The old 50%
++	 * blend_colour() with the background (an antialiasing guess) made
++	 * every 1px line look washed out -- (151,167,239) instead of the
++	 * link's (56,88,233) on make.wordpress.org. A 1px plot->line is
++	 * opaque; Chrome draws the line in text-decoration-color.
++	 * background_colour is now unused. */
++	(void)background_colour;
+ 
+ 	if (box->type == BOX_INLINE) {
+ 		if (!box->inline_end)
+@@ -3854,22 +3942,22 @@
+ 		for (i = 0; i != NOF_ELEMENTS(decoration); i++)
+ 			if (css_computed_text_decoration(box->style) &
+ 					decoration[i])
+-				if (!html_redraw_text_decoration_inline(box,
++				if (!html_redraw_text_decoration_inline(html, box,
+ 						x_parent, y_parent, scale,
+-						fgcol, line_ratio[i], dstyle,
++						fgcol, i, dstyle,
+ 						dthick, ctx))
+ 					return false;
+ 	} else {
+ 		for (i = 0; i != NOF_ELEMENTS(decoration); i++)
+ 			if (css_computed_text_decoration(box->style) &
+ 					decoration[i])
+-				if (!html_redraw_text_decoration_block(box,
++				if (!html_redraw_text_decoration_block(html, box,
+ 						x_parent + box->x,
+ 						y_parent + box->y,
+ 						scale,
+-						fgcol, line_ratio[i], dstyle,
++						fgcol, i, dstyle,
+ 						dthick, ctx))
+-					return false;
++				return false;
+ 	}
+ 
+ 	return true;
+@@ -6495,7 +6583,7 @@
+ 	if ((box->type != BOX_TEXT) &&
+ 	    box->style &&
+ 	    css_computed_text_decoration(box->style) !=	CSS_TEXT_DECORATION_NONE) {
+-		if (!html_redraw_text_decoration(box, x_parent, y_parent,
++		if (!html_redraw_text_decoration(html, box, x_parent, y_parent,
+ 				scale, current_background_color, ctx))
+ 			return false;
+ 	}

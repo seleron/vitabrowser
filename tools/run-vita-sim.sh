@@ -780,6 +780,9 @@ CSS-683-cds-served file:///app0:/testpages/CSS-683-cds-served.html
 CSS-683-served-has file:///app0:/testpages/CSS-683-served-has.html
 CSS-683-consent-media file:///app0:/testpages/CSS-683-consent-media.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
+CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
+CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
+CSS-689-underline-split file:///app0:/testpages/CSS-689-underline-split.html
 NET-js-streaming http://127.0.0.1:$HP/JS-streaming.html
 NET-js-streaming-https https://127.0.0.1:$((HP + 1))/JS-streaming.html
 NET-js-fetch-stream http://127.0.0.1:$HP/JS-fetch-stream.html
@@ -2990,6 +2993,45 @@ if [ -n "$sg683s" ]; then
 fi
 echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 217,119,87 219,104,67 250,249,245)"
 [ "$sg683px" = "217,119,87 217,119,87 217,119,87 219,104,67 250,249,245 " ] || fail "inline SVG var() fill paints literal fallback (defined-property gap: notes/libcss-accessor.md), url() gradient paints"
+# Unit 689 (make.wordpress.org): the "Hide welcome box" chevron is a
+# ::after with overflow:auto on a shrink-to-fit inline-block; the
+# scrollbar reserve must not shrink its content area (one line, h 25).
+wl689seg=$(pgseg CSS-689-welcome)
+wl689r=$(printf '%s\n' "$wl689seg" | sed -n 's/.*\[js\] \(WL689: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-689-welcome: ${wl689r:-no result} (WL689: 4/4 passed)"
+[ -n "$wl689seg" ] && printf '%s\n' "$wl689seg" | grep -o '\[js\] WL689 [0-9] FAIL.*' | sed 's/^/  /'
+[ "$wl689r" = "WL689: 4/4 passed" ] || fail "welcome toggle chevron stays on the button's line (overflow:auto shrink-to-fit)"
+# Unit 689: text-decoration underline anchored on the glyph baseline
+# (not 0.9 x line height), full decoration colour (no 50% background
+# blend), one run across word spaces. Snapshot: 16px/30px link at
+# padding-top 40; underline row y=62 in full rgb(56,88,233), rows
+# 61/63 background. Calibrated on the fixed build; the offset is the
+# generic from-font default (~1/8em), text-underline-offset is a
+# libcss gap -- notes/libcss-proposal.md.
+wl689us=$(ls "$OUT"/snaps/N-*-CSS-689-underline.png 2>/dev/null | head -1)
+wl689uv=
+if [ -n "$wl689us" ]; then
+	wl689uv=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$wl689us" \
+		10,62 30,62 60,62 80,62 100,62 130,62 160,62 190,62 60,61 60,63 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-689-underline: [${wl689uv}] ([56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 255,255,255 255,255,255 ])"
+[ "$wl689uv" = "56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 255,255,255 255,255,255 " ] || fail "underline baseline-anchored, full colour, continuous"
+# Unit 689 (Review 1): one run across a soft-wrap split. The live
+# "patches needing testing" is a single text node; layout split it
+# at a word boundary during a narrow first layout and a relayout
+# at full width put both fragments on one line, so per-BOX_TEXT
+# runs left the split space un-underlined. The page starts at
+# 180px and JS widens it to 600px; the split space is x 133..136
+# at y=62 (4px, as live x 757..760). With both run loops disarmed
+# those four samples are background; restored, all blue.
+wl689ss=$(ls "$OUT"/snaps/N-*-CSS-689-underline-split.png 2>/dev/null | head -1)
+wl689sv=
+if [ -n "$wl689ss" ]; then
+	wl689sv=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$wl689ss" \
+		10,62 30,62 60,62 80,62 100,62 130,62 132,62 133,62 134,62 135,62 136,62 137,62 160,62 190,62 134,61 134,63 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+fi
+echo "  CSS-689-underline-split: [${wl689sv}] ([56,88,233 x14, 255,255,255 x2 ])"
+[ "$wl689sv" = "56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 255,255,255 255,255,255 " ] || fail "underline continuous across a soft-wrap split (split space x 133..136)"
 # Unit 674 Review 2: a childless inline-block that itself sets the
 # line height (rte.ie's lead <img> in an overflow:hidden container)
 # must stay at the line top -- the unguarded 0.75*used_height
