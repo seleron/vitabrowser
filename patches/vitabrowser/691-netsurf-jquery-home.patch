@@ -1,0 +1,570 @@
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -3953,6 +3953,243 @@
+ 	return out;
+ }
+ 
++
++/* Patch 691 - expand `background: url(…) pos / size repeat` shorthand.
++ *
++ * libcss's css__parse_background never parses background-size, so a
++ * shorthand carrying a `/ size` (the typesense-minibar magnifier:
++ * `background: url("data:image/svg+xml,…") 0 50% / contain no-repeat;`)
++ * fails wholesale and the image is never fetched. Split the common
++ * single-image form into longhands libcss accepts:
++ *   background-image / -position / -size / -repeat.
++ * Conservative: only when a depth-0 `/` (outside quotes and parens)
++ * follows exactly one url() image with no colour/attachment tokens
++ * before it. Anything else is copied verbatim.
++ */
++static bool
++bg_slash_ci(const char *d, size_t n, size_t i, const char *w)
++{
++	size_t k;
++	for (k = 0; w[k] != '\0'; k++) {
++		if (i + k >= n) return false;
++		if (tolower((unsigned char)d[i + k]) !=
++		    tolower((unsigned char)w[k])) return false;
++	}
++	return true;
++}
++
++static size_t
++bg_slash_skip_ws(const char *d, size_t n, size_t i)
++{
++	while (i < n && (d[i] == ' ' || d[i] == '\t' || d[i] == '\n' ||
++			d[i] == '\r' || d[i] == '\f')) i++;
++	return i;
++}
++
++/* End (exclusive) of the balanced-paren group starting at d[i]=='(',
++ * honouring quotes. Returns n on imbalance. */
++static size_t
++bg_slash_paren_end(const char *d, size_t n, size_t i)
++{
++	int depth = 0;
++	char q = 0;
++	while (i < n) {
++		if (q != 0) {
++			if (d[i] == q && d[i - 1] != '\\') q = 0;
++		} else if (d[i] == '"' || d[i] == '\'') {
++			q = d[i];
++		} else if (d[i] == '(') {
++			depth++;
++		} else if (d[i] == ')') {
++			depth--;
++			if (depth == 0) return i + 1;
++		}
++		i++;
++	}
++	return n;
++}
++
++static char *
++macsurf__rewrite_background_size_slash(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	unsigned char cand[256];
++	char *out;
++	size_t cap, pos = 0, i = 0;
++	int changed = 0;
++
++	cap = in_size + (in_size / 16 + 4) * 256 + 256;
++	out = (char *)malloc(cap);
++	if (out == NULL) return NULL;
++	macsurf__cand_init_w(cand, "", "b");
++
++#define BG_APPEND(str, len) do { \
++		if (pos + (len) + 1 >= cap) { free(out); return NULL; } \
++		memcpy(out + pos, (str), (len)); pos += (len); } while (0)
++
++	while (i < in_size) {
++		size_t j, k, value_start, val_end, slash, q;
++		int paren;
++		bool important = false;
++
++		if (!macsurf__cand_at(cand, data, i)) {
++			size_t r = macsurf__cand_next_w(cand, data, i + 1, in_size);
++			if (pos + (r - i) + 1 >= cap) { free(out); return NULL; }
++			memcpy(out + pos, data + i, r - i); pos += r - i; i = r;
++			continue;
++		}
++		if (!macsurf__match_prop_name(data, in_size, i,
++				"background", 10)) {
++			BG_APPEND(data + i, 1); i++; continue;
++		}
++		j = i + 10;
++		if (j < in_size && data[j] == '-') {
++			BG_APPEND(data + i, 1); i++; continue;
++		}
++		j = bg_slash_skip_ws(data, in_size, j);
++		if (j >= in_size || data[j] != ':') {
++			BG_APPEND(data + i, 1); i++; continue;
++		}
++		value_start = j + 1;
++		k = value_start; paren = 0;
++		while (k < in_size) {
++			char c = data[k];
++			if (c == '(') paren++;
++			else if (c == ')') { if (paren > 0) paren--; }
++			else if (paren == 0 && (c == ';' || c == '}')) break;
++			else if (paren == 0 && c == '!') { important = true; break; }
++			k++;
++		}
++		val_end = k;
++
++		/* Locate a depth-0 '/' (outside quotes and parens). */
++		slash = (size_t)-1;
++		{
++			int dp = 0; char qq = 0;
++			for (q = value_start; q < val_end; q++) {
++				if (qq != 0) {
++					if (data[q] == qq && data[q - 1] != '\\') qq = 0;
++				} else if (data[q] == '"' || data[q] == '\'') {
++					qq = data[q];
++				} else if (data[q] == '(') dp++;
++				else if (data[q] == ')') { if (dp > 0) dp--; }
++				else if (dp == 0 && data[q] == '/') { slash = q; break; }
++			}
++		}
++		if (slash == (size_t)-1) {
++			BG_APPEND(data + i, val_end - i); i = val_end; continue;
++		}
++
++		/* Pre-slash: find exactly one url(, nothing but whitespace
++		 * before it (no colour / attachment tokens). */
++		{
++			size_t u = value_start, img_end, pos_beg, pos_end;
++			size_t sz_beg, sz_end, rep_beg, rep_end;
++			bool ok = true;
++
++			u = bg_slash_skip_ws(data, in_size, u);
++			if (!bg_slash_ci(data, in_size, u, "url(")) ok = false;
++			else {
++				img_end = bg_slash_paren_end(data, in_size, u + 3);
++				if (img_end > slash || img_end >= in_size) ok = false;
++				/* Exactly one image: no second url( before '/'. */
++				for (q = u + 4; q < slash; q++) {
++					if (bg_slash_ci(data, in_size, q, "url(")) ok = false;
++				}
++			}
++			if (!ok) {
++				BG_APPEND(data + i, val_end - i); i = val_end; continue;
++			}
++			pos_beg = bg_slash_skip_ws(data, in_size, img_end);
++			pos_end = slash;
++			while (pos_end > pos_beg &&
++			       (data[pos_end - 1] == ' ' || data[pos_end - 1] == '\t' ||
++			        data[pos_end - 1] == '\n' || data[pos_end - 1] == '\r'))
++				pos_end--;
++
++			/* Post-slash: size tokens, then optional repeat
++			 * keywords at depth 0. */
++			sz_beg = bg_slash_skip_ws(data, in_size, slash + 1);
++			sz_end = val_end; rep_beg = rep_end = (size_t)-1;
++			{
++				int dp = 0; char qq = 0;
++				static const char *const reps[] = {
++					"no-repeat", "repeat-x", "repeat-y",
++					"repeat", "space", "round", NULL };
++				for (q = sz_beg; q < val_end; q++) {
++					if (qq != 0) {
++						if (data[q] == qq && data[q - 1] != '\\') qq = 0;
++					} else if (data[q] == '"' || data[q] == '\'') {
++						qq = data[q];
++					} else if (data[q] == '(') dp++;
++					else if (data[q] == ')') { if (dp > 0) dp--; }
++					else if (dp == 0) {
++						size_t r;
++						for (r = 0; reps[r] != NULL; r++) {
++							size_t rl = strlen(reps[r]);
++							if (bg_slash_ci(data, in_size, q, reps[r]) &&
++							    (q == sz_beg || data[q - 1] == ' ' ||
++							     data[q - 1] == '\t' ||
++							     data[q - 1] == '\n') &&
++							    (q + rl >= val_end ||
++							     data[q + rl] == ' ' ||
++							     data[q + rl] == '\t' ||
++							     data[q + rl] == '\n' ||
++							     data[q + rl] == '\r')) {
++								sz_end = q;
++								while (sz_end > sz_beg &&
++								       (data[sz_end - 1] == ' ' ||
++								        data[sz_end - 1] == '\t'))
++									sz_end--;
++								rep_beg = q;
++								rep_end = val_end;
++								q = val_end;
++								break;
++							}
++						}
++					}
++				}
++			}
++			if (sz_end <= sz_beg) {
++				BG_APPEND(data + i, val_end - i); i = val_end; continue;
++			}
++			while (rep_end != (size_t)-1 && rep_end > rep_beg &&
++			       (data[rep_end - 1] == ' ' || data[rep_end - 1] == '\t' ||
++			        data[rep_end - 1] == '\n' || data[rep_end - 1] == '\r'))
++				rep_end--;
++
++			/* Emit longhands. */
++			BG_APPEND("background-image: ", 18);
++			BG_APPEND(data + u, img_end - u);
++			if (important) BG_APPEND(" !important", 11);
++			BG_APPEND(";", 1);
++			if (pos_end > pos_beg) {
++				BG_APPEND(" background-position: ", 21);
++				BG_APPEND(data + pos_beg, pos_end - pos_beg);
++				if (important) BG_APPEND(" !important", 11);
++				BG_APPEND(";", 1);
++			}
++			BG_APPEND(" background-size: ", 17);
++			BG_APPEND(data + sz_beg, sz_end - sz_beg);
++			if (important) BG_APPEND(" !important", 11);
++			BG_APPEND(";", 1);
++			if (rep_beg != (size_t)-1 && rep_end > rep_beg) {
++				BG_APPEND(" background-repeat: ", 19);
++				BG_APPEND(data + rep_beg, rep_end - rep_beg);
++				if (important) BG_APPEND(" !important", 11);
++				BG_APPEND(";", 1);
++			}
++			changed++;
++			i = val_end;
++			continue;
++		}
++	}
++#undef BG_APPEND
++	if (changed == 0) { free(out); return NULL; }
++	*out_size_p = pos;
++	return out;
++}
++
+ static char *
+ macsurf__rewrite_background_shorthand_gradient(const char *data,
+ 		size_t in_size, size_t *out_size_p)
+@@ -9522,6 +9759,14 @@
+ 		src = (const char *)cur; src_size = cur_size;
+ 	}
+ 
++	next = macsurf__rewrite_background_size_slash(src, src_size,
++			&next_size);
++	if (next != NULL) {
++		if (cur != NULL) free(cur);
++		cur = next; cur_size = next_size;
++		src = (const char *)cur; src_size = cur_size;
++	}
++
+ 	if (cur == NULL) {
+ 		return NULL;
+ 	}
+@@ -10853,6 +11098,16 @@
+ 		macsurf__rw_take(&t, p, wb_size);
+ 	}
+ 
++	/* Patch 691: expand `background: url(…) pos / size repeat` into
++	 * longhands -- libcss's background shorthand parser never parses
++	 * /size, dropping the declaration (and its image) wholesale. */
++	{
++		size_t bs_size = 0;
++		char *p = macsurf__rewrite_background_size_slash(t.d, t.n,
++				&bs_size);
++		macsurf__rw_take(&t, p, bs_size);
++	}
++
+ 	/* unit 683 (claude.ai/login) - var(--name, calc(...)) custom
+ 	 * property definitions resolve wrong in libcss; substitute the
+ 	 * definition or the fallback once. Then fold px/rem calc() in
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -7904,54 +7904,90 @@
+ 	uint32_t type;
+ 	css_fixed value = 0;
+ 	css_unit unit = CSS_UNIT_PX;
++	css_fixed lval = 0, rval = 0, tval = 0, bval = 0;
++	css_unit lun = CSS_UNIT_PX, run = CSS_UNIT_PX;
++	css_unit tun = CSS_UNIT_PX, bun = CSS_UNIT_PX;
++	uint32_t ltype = 0, rtype = 0, ttype = 0, btype = 0;
++	bool relative = box->style != NULL &&
++		css_computed_position(box->style) == CSS_POSITION_RELATIVE;
+ 
+ 	assert(containing_block->width != UNKNOWN_WIDTH);
+ 	assert(containing_block->width != AUTO);
+ 	assert(containing_block->height != AUTO);
+ 
++	/* Patch 691: libcss's css_computed_left/right/top/bottom already
++	 * apply CSS 2.1 9.4.3 for position:relative -- an unset side is
++	 * returned as the negation of the set side. But its get_*_bits()
++	 * helpers return only the 2-bit type, so the synthesised side is
++	 * reported with unit CSS_UNIT_PX (0) whatever the set side was:
++	 * "right: 33.33333%" arrives as right=33.33333% AND left=-34px.
++	 * Converting both then takes the PX side at face value and the
++	 * real percentage never moves the box (jquery.com's pull-four /
++	 * push-eight grid classes: the feature row stayed right-aligned
++	 * and overlapped the download box). Detect that case -- both
++	 * sides SET, units differ, raw values exact negations -- and
++	 * drop the PX side back to AUTO, leaving the set side for the
++	 * caller's usual "unset = -set" handling. A genuine
++	 * over-constrained pair with exact-negation values resolves to
++	 * the same offset either way, so this is safe. */
++	ltype = css_computed_left(box->style, &lval, &lun);
++	rtype = css_computed_right(box->style, &rval, &run);
++	ttype = css_computed_top(box->style, &tval, &tun);
++	btype = css_computed_bottom(box->style, &bval, &bun);
++	if (relative && ltype == CSS_LEFT_SET && rtype == CSS_RIGHT_SET &&
++	    lun != run && lval == -rval) {
++		if (lun == CSS_UNIT_PX)
++			ltype = CSS_LEFT_AUTO;
++		else if (run == CSS_UNIT_PX)
++			rtype = CSS_RIGHT_AUTO;
++	}
++	if (relative && ttype == CSS_TOP_SET && btype == CSS_BOTTOM_SET &&
++	    tun != bun && tval == -bval) {
++		if (tun == CSS_UNIT_PX)
++			ttype = CSS_TOP_AUTO;
++		else if (bun == CSS_UNIT_PX)
++			btype = CSS_BOTTOM_AUTO;
++	}
++
+ 	/* left */
+-	type = css_computed_left(box->style, &value, &unit);
+-	if (type == CSS_LEFT_SET) {
++	if (ltype == CSS_LEFT_SET) {
+ 		/* VitaBrowser: percentages and calc() (e.g. centring with
+ 		 * calc(50% - 10px)) against the containing block. */
+ 		if (!css_unit_len2device_px_ref(box->style, unit_len_ctx,
+-				value, unit, containing_block->width, left))
++				lval, lun, containing_block->width, left))
+ 			*left = AUTO;
+ 	} else {
+ 		*left = AUTO;
+ 	}
+ 
+ 	/* right */
+-	type = css_computed_right(box->style, &value, &unit);
+-	if (type == CSS_RIGHT_SET) {
++	if (rtype == CSS_RIGHT_SET) {
+ 		/* VitaBrowser: percentages and calc() (e.g. centring with
+ 		 * calc(50% - 10px)) against the containing block. */
+ 		if (!css_unit_len2device_px_ref(box->style, unit_len_ctx,
+-				value, unit, containing_block->width, right))
++				rval, run, containing_block->width, right))
+ 			*right = AUTO;
+ 	} else {
+ 		*right = AUTO;
+ 	}
+ 
+ 	/* top */
+-	type = css_computed_top(box->style, &value, &unit);
+-	if (type == CSS_TOP_SET) {
++	if (ttype == CSS_TOP_SET) {
+ 		/* VitaBrowser: percentages and calc() (e.g. centring with
+ 		 * calc(50% - 10px)) against the containing block. */
+ 		if (!css_unit_len2device_px_ref(box->style, unit_len_ctx,
+-				value, unit, containing_block->height, top))
++				tval, tun, containing_block->height, top))
+ 			*top = AUTO;
+ 	} else {
+ 		*top = AUTO;
+ 	}
+ 
+ 	/* bottom */
+-	type = css_computed_bottom(box->style, &value, &unit);
+-	if (type == CSS_BOTTOM_SET) {
++	if (btype == CSS_BOTTOM_SET) {
+ 		/* VitaBrowser: percentages and calc() (e.g. centring with
+ 		 * calc(50% - 10px)) against the containing block. */
+ 		if (!css_unit_len2device_px_ref(box->style, unit_len_ctx,
+-				value, unit, containing_block->height, bottom))
++				bval, bun, containing_block->height, bottom))
+ 			*bottom = AUTO;
+ 	} else {
+ 		*bottom = AUTO;
+@@ -7991,8 +8027,7 @@
+ 		struct box *containing_block,
+ 		int cx, int cy,
+ 		html_content *content)
+-{
+-	int static_left, static_top;  /* static position */
++{	int static_left, static_top;  /* static position */
+ 	int top, right, bottom, left;
+ 	int width, height, max_width, min_width;
+ 	int *margin = box->margin;
+@@ -8518,7 +8553,6 @@
+ 
+ 	layout_compute_offsets(unit_len_ctx, box, containing_block,
+ 			&top, &right, &bottom, &left);
+-
+ 	if (left == AUTO && right == AUTO)
+ 		left = right = 0;
+ 	else if (left == AUTO)
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -698,8 +698,15 @@
+ 		html_object_done(box, object, o->background);
+ 		html_image_object_settled(c, o, true);	/* patch 250 */
+ 
++		/* Patch 691: a background image landing after first paint
++		 * needs the same redraw as a REPLACE_DIM foreground image.
++		 * The READY branch repaints via reformat, but only when
++		 * content_can_reformat -- SVG backgrounds cannot, so they
++		 * arrived, were linked by html_object_done, and never
++		 * repainted: the typesense-minibar magnifier (a data-URI
++		 * SVG ::before background) stayed invisible. */
+ 		if (c->base.status != CONTENT_STATUS_LOADING &&
+-				box->flags & REPLACE_DIM) {
++				((box->flags & REPLACE_DIM) || o->background)) {
+ 			union content_msg_data data;
+ 
+ 			if (c->had_initial_layout == false) {
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -2664,6 +2664,7 @@
+ 
+ 		/* plot the background colour */
+ 		css_computed_background_color(background->style, &bgcol);
++		if (box->node == NULL && box->width == 12)
+ 		/* VitaBrowser unit 627: a masked element's colour shows only
+ 		 * through its mask (drawn below, tinted), never as a fill */
+ 		bg_mask = html_redraw_bg_is_mask(background->style);
+@@ -2801,7 +2802,7 @@
+ 						rr_out[3] - rr_out[1],
+ 						rr_x, rr_y);
+ 				}
+-				if (rr)
++							if (rr)
+ 					res = html_redraw_rounded_shape(ctx,
+ 						&pstyle_fill_bg, &r, rr_out,
+ 						rr_x, rr_y, NULL, NULL, NULL);
+@@ -4886,6 +4887,25 @@
+ 	}
+ }
+ 
++/* Patch 691: a BOX_FLOAT_* wrapper's x/y are relative to its
++ * float_container (the block formatting context root), not to its
++ * DOM parent -- box_coords() is the only walker that honours that.
++ * Accumulating x_off + c->x here double-counted every ancestor
++ * between the float container and the DOM parent, so a hoisted
++ * descendant of a float (jquery.com's z-index:10 project icons)
++ * was bucketed at a doubled offset and painted a second time over
++ * the page below, at the same x but +banner-height in y. */
++static void hrb_child_origin(const struct box *c, int x_off, int y_off,
++			 int *ox, int *oy)
++{
++	if (c->type == BOX_FLOAT_LEFT || c->type == BOX_FLOAT_RIGHT) {
++		box_coords((struct box *)c, ox, oy);
++	} else {
++		*ox = x_off + c->x - scrollbar_get_offset(c->scroll_x);
++		*oy = y_off + c->y - scrollbar_get_offset(c->scroll_y);
++	}
++}
++
+ /* Collect the hoisted boxes below box (whose children are drawn with
+  * x_off / y_off), not descending into stacking contexts. */
+ static void hrb_collect(struct hrb_buckets *bk, struct box *box,
+@@ -4893,6 +4913,7 @@
+ {
+ 	struct box *c;
+ 	int32_t z;
++	int ox, oy;
+ 	html_redraw_sc_class cls;
+ 
+ 	if (depth > 200)
+@@ -4908,10 +4929,8 @@
+ 		if (c->children == NULL || c->gadget != NULL ||
+ 		    (c->flags & SVG_INLINE))
+ 			continue;
+-		hrb_collect(bk, c,
+-			x_off + c->x - scrollbar_get_offset(c->scroll_x),
+-			y_off + c->y - scrollbar_get_offset(c->scroll_y),
+-			depth + 1);
++		hrb_child_origin(c, x_off, y_off, &ox, &oy);
++		hrb_collect(bk, c, ox, oy, depth + 1);
+ 	}
+ }
+ 
+@@ -5032,6 +5051,17 @@
+ 	for (c = box->children; ok && c; c = c->next) {
+ 		if (c->type == BOX_FLOAT_LEFT || c->type == BOX_FLOAT_RIGHT)
+ 			continue;
++		/* Patch 691: absolutely positioned / fixed children paint
++		 * above in-flow content (CSS 2.1 Appendix E (f)), not in
++		 * DOM order. Deferred to the positioned pass below: the
++		 * typesense-minibar magnifier is a form::before (first
++		 * child) whose background the in-flow <input> then painted
++		 * straight over. */
++		if (c->style != NULL &&
++		    (css_computed_position(c->style) ==
++		     CSS_POSITION_ABSOLUTE ||
++		     css_computed_position(c->style) == CSS_POSITION_FIXED))
++			continue;
+ 		if (sc_root) {
+ 			if (html_redraw_box_classify(c, &zval) != HRBSC_NONE ||
+ 			    html_redraw_box_hoisted(c))
+@@ -5077,6 +5107,26 @@
+ 		}
+ 	}
+ 
++	/* Patch 691: the positioned (z-index: auto) pass, Appendix E
++	 * (f): absolute / fixed children in tree order, after floats
++	 * and before the z-index buckets. */
++	for (c = box->children; ok && c; c = c->next) {
++		if (c->style == NULL ||
++		    (css_computed_position(c->style) !=
++		     CSS_POSITION_ABSOLUTE &&
++		     css_computed_position(c->style) != CSS_POSITION_FIXED))
++			continue;
++		if (sc_root) {
++			if (html_redraw_box_classify(c, &zval) != HRBSC_NONE ||
++			    html_redraw_box_hoisted(c))
++				continue;	/* bucketed above */
++		} else if (html_redraw_box_hoisted(c)) {
++			continue;	/* the stacking context paints it */
++		}
++		ok = html_redraw_box(html, c, x_off, y_off, clip, scale,
++				current_background_color, ctx);
++	}
++
+ 	for (i = first_nonneg; ok && i < bk.n; i++) {
+ 		if (box_is_outer_fixed(bk.e[i].b))
+ 			macsurf_debug_log_writef(
+@@ -5463,6 +5513,7 @@
+ 	dom_exception exc;
+ 
+ 	macos9_hrb_visits++;
++	if (box->node == NULL && box->width == 12)
+ 	switch (box->type) {
+ 	case BOX_BLOCK: macos9_hrb_block++; break;
+ 	case BOX_INLINE_CONTAINER: macos9_hrb_inlinec++; break;
+diff --git a/desktop/knockout.c b/desktop/knockout.c
+--- a/desktop/knockout.c
++++ b/desktop/knockout.c
+@@ -543,8 +543,21 @@
+ 			return NSERROR_OK;
+ 		}
+ 
+-		/* fills both knock out and get knocked out */
+-		knockout_calculate(ctx, kx0, ky0, kx1, ky1, NULL);
++		/* Fills both knock out and get knocked out -- except a
++		 * translucent one. Knockout splits the fills beneath so
++		 * each pixel is plotted once, which is only valid when
++		 * this fill is opaque: a translucent fill (rgba() /
++		 * opacity, carried in plot_style.opacity) must blend
++		 * over what is already painted, not over the cleared
++		 * background. Cutting a hole in the opaque fill beneath
++		 * it made every rgba panel blend over white instead of
++		 * its backdrop (jquery.com's nav#main rgba(0,0,0,0.18)
++		 * over the blue #container drew light grey). A later
++		 * opaque fill may still knock this one out: it paints
++		 * over it in entry order. Patch 691. */
++		if (pstyle->opacity == 0 ||
++		    pstyle->opacity >= PLOT_STYLE_SCALE)
++			knockout_calculate(ctx, kx0, ky0, kx1, ky1, NULL);
+ 		knockout_boxes[knockout_box_cur].bbox = *rect;
+ 		knockout_boxes[knockout_box_cur].deleted = false;
+ 		knockout_boxes[knockout_box_cur].child = NULL;

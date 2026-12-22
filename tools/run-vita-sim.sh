@@ -785,6 +785,14 @@ CSS-683-cds-host file:///app0:/testpages/CSS-683-cds-host.html
 CSS-683-cds-served file:///app0:/testpages/CSS-683-cds-served.html
 CSS-683-served-has file:///app0:/testpages/CSS-683-served-has.html
 CSS-683-consent-media file:///app0:/testpages/CSS-683-consent-media.html
+# Unit 691 (jquery.com home): pull/push float pair, header sprite
+# duplication, rgba nav panel, typesense-minibar search icon, and the
+# download-button icon. See notes/691 in the unit working copy.
+CSS-691-features file:///app0:/testpages/CSS-691-features.html
+CSS-691-gnav file:///app0:/testpages/CSS-691-gnav.html
+CSS-691-nav file:///app0:/testpages/CSS-691-nav.html
+CSS-691-search file:///app0:/testpages/CSS-691-search.html
+CSS-691-download file:///app0:/testpages/CSS-691-download.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2905,6 +2913,67 @@ sys.exit(0 if not bad and not extra and not dups else 1)
 PY
 sed 's/^/  /' "$OUT/hy686-words.txt"
 [ "$hy686w_rc" = 0 ] || fail "hyphens word-list: engine breaks vs pyphen reference (log: $OUT/hy686-words.txt)"
+# Unit 691 (jquery.com home): five defects, one test page each.
+# features: pull-four / push-eight float pair keeps its row (layout.c
+# relative-offset unit fix). gnav: header sprite floats paint once, at
+# their DOM-parent origin (redraw.c hrb_child_origin). nav: rgba panel
+# composites over the blue body (knockout.c opacity guard). search:
+# typesense-minibar input metrics + ::before magnifier (positioned
+# paint pass + background /size shorthand rewrite + SVG background
+# DONE redraw). download: flex icon span paints its / 100% 100%
+# background. Chromium-verified JS expectations (notes/probe_chrome.py).
+f691seg=$(pgseg CSS-691-features)
+f691r=$(printf '%s\n' "$f691seg" | sed -n 's/.*\[js\] \(JQ691F: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-691-features: ${f691r:-no result} (JQ691F: 8/8 passed)"
+[ -n "$f691seg" ] && printf '%s\n' "$f691seg" | grep -o '\[js\] JQ691F [0-9] FAIL.*' | sed 's/^/  /'
+[ "$f691r" = "JQ691F: 8/8 passed" ] || fail "pull-four/push-eight float pair keeps its row"
+g691seg=$(pgseg CSS-691-gnav)
+g691r=$(printf '%s\n' "$g691seg" | sed -n 's/.*\[js\] \(JQ691G: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-691-gnav: ${g691r:-no result} (JQ691G: 5/5 passed)"
+[ -n "$g691seg" ] && printf '%s\n' "$g691seg" | grep -o '\[js\] JQ691G [0-9] FAIL.*' | sed 's/^/  /'
+[ "$g691r" = "JQ691G: 5/5 passed" ] || fail "header sprite floats paint once at their origin"
+n691seg=$(pgseg CSS-691-nav)
+n691r=$(printf '%s\n' "$n691seg" | sed -n 's/.*\[js\] \(JQ691N: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-691-nav: ${n691r:-no result} (JQ691N: 4/4 passed)"
+[ -n "$n691seg" ] && printf '%s\n' "$n691seg" | grep -o '\[js\] JQ691N [0-9] FAIL.*' | sed 's/^/  /'
+[ "$n691r" = "JQ691N: 4/4 passed" ] || fail "rgba nav panel computes over the blue body"
+s691seg=$(pgseg CSS-691-search)
+s691r=$(printf '%s\n' "$s691seg" | sed -n 's/.*\[js\] \(JQ691S: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-691-search: ${s691r:-no result} (JQ691S: 4/4 passed)"
+[ -n "$s691seg" ] && printf '%s\n' "$s691seg" | grep -o '\[js\] JQ691S [0-9] FAIL.*' | sed 's/^/  /'
+[ "$s691r" = "JQ691S: 4/4 passed" ] || fail "typesense-minibar search input metrics"
+d691seg=$(pgseg CSS-691-download)
+d691r=$(printf '%s\n' "$d691seg" | sed -n 's/.*\[js\] \(JQ691D: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+echo "  CSS-691-download: ${d691r:-no result} (JQ691D: 3/3 passed)"
+[ -n "$d691seg" ] && printf '%s\n' "$d691seg" | grep -o '\[js\] JQ691D [0-9] FAIL.*' | sed 's/^/  /'
+[ "$d691r" = "JQ691D: 3/3 passed" ] || fail "download-button icon span paints its background"
+# Unit 691 pixel checks: sprite only at its true y (not duplicated one
+# banner-height lower), nav panel dark-blue not light grey, search
+# magnifier dark glyph, download icon black.
+g691s=$(ls "$OUT"/snaps/N-*-CSS-691-gnav.png 2>/dev/null | head -1)
+if [ -n "$g691s" ]; then
+	g691px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$g691s" 110,70 110,123 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	echo "  css-691-gnav: ${g691px:-none} (255,255,0 255,255,255)"
+	[ "$g691px" = "255,255,0 255,255,255 " ] || fail "header sprite paints once, not duplicated"
+fi
+n691s=$(ls "$OUT"/snaps/N-*-CSS-691-nav.png 2>/dev/null | head -1)
+if [ -n "$n691s" ]; then
+	n691px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$n691s" 60,21 | awk '{printf "%s,%s,%s", $2, $3, $4}')
+	echo "  css-691-nav: ${n691px:-none} (5,86,141)"
+	[ "$n691px" = "5,86,141" ] || fail "rgba nav panel composites over the blue body"
+fi
+s691s=$(ls "$OUT"/snaps/N-*-CSS-691-search.png 2>/dev/null | head -1)
+if [ -n "$s691s" ]; then
+	s691px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s691s" 17,74 | awk '{printf "%s,%s,%s", $2, $3, $4}')
+	echo "  css-691-search: magnifier ${s691px:-none} (dark glyph, not 7,105,173)"
+	[ "$s691px" != "7,105,173" ] || fail "search magnifier icon paints"
+fi
+d691s=$(ls "$OUT"/snaps/N-*-CSS-691-download.png 2>/dev/null | head -1)
+if [ -n "$d691s" ]; then
+	d691px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$d691s" 17,80 | awk '{printf "%s,%s,%s", $2, $3, $4}')
+	echo "  css-691-download: icon ${d691px:-none} (0,0,0)"
+	[ "$d691px" = "0,0,0" ] || fail "download-button icon paints"
+fi
 # Unit 674 pixel checks: the separator ::after (rotated border) and a
 # real inline-block bar, both in text lines -- slanted, 11px tall,
 # hanging on the baseline, not straight and not top-aligned
