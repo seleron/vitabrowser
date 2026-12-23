@@ -36096,3 +36096,63 @@ Scorecard of 726, 730, 733 and 734 together, build 716 against them, same hour: 
 hyphen right before a tag does not break. The space before a padded end tag counts.
 
 **Gate.** gate734.log exit 0.
+
+## 2026-12-23 -- unit 741: em in a calculated font size crashed the browser
+
+**Problem.** A page with `font-size: calc(1em + 2px)`, or with em in `min()`, `max()` or `clamp()`, ended the browser:
+the stack ran out. Every build back to 716 at least does it. Found with a page of monospace sizes.
+
+**Cause.** `css__compute_absolute_values()` resolved the expression against the style whose font size it
+was computing. em asked that style for its size, which is the expression. Percentages gave the default size.
+
+**Fix (patch 741, libcss).** The parent is the reference, for em, ex, ch and %. The root has none: em is the
+default size there. The client's smallest font size is not applied in between. A result below 0 is 0.
+`css_unit__font_size_px()` had the same loop, for a style whose size is not computed yet.
+
+**Tests.** `CSS-741-calc-font-size`: 16 expressions in four parents, on the element and a child with
+`.5em`, on the root, and nested: 66 rows, as Chromium has them (in whole pixels, and at least 11 px, as
+this engine shows text). Before: the page crashed the browser.
+
+**Disarms.** Without the parent as reference, without percentages, with the smallest size in between: rows
+red each. With both loops back: crash. The one in `unit.c` alone changes no row here; it stays as a guard.
+
+## 2026-12-23 -- unit 738: a thickness of 0, and the checks unit 727 landed without
+
+**Problem.** Unit 727 landed before its disarms and sanitizer runs were done. Doing them now
+found one fault and one gap.
+- `text-decoration-thickness: 0` was dropped, and `text-decoration: underline 0` with it. The build
+  before 727 took the first. No style sheet of the 48 census sites writes either.
+- Five parts of 727 change no row of `CSS-727-drops`, only what it paints, and the gate read only
+  the rows. `rem` thicknesses were tested by nothing.
+
+**Cause.** The landed 727 refuses every number without a unit as a thickness (libcss
+`p_text_decoration_thickness.c`), for `overline 3`. 0 is the one length that needs no unit.
+
+**Fix (patch 738, libcss).** 0 is taken, and kept as `0px` is: the automatic thickness.
+
+**Tests.** `CSS-738-thickness`, 9 rows (0, 0.0, 0 in the shorthand and from a `var()`, three other bare
+numbers, rem twice): Chromium 9/9, before 5/9, now 9/9. The gate also reads six pixels of
+`CSS-727-drops`; the check was run on the snapshot of a real gate (passes), on the frame of the build
+before 727 and with no snapshot (both fail).
+
+**Disarms.** 0 refused: rows 1-4 red. Every bare number taken: 5-7. rem read as px: 8, 9.
+
+**Wide check.** Last frame of 728 test pages, landed build against this one: 11 differ. One is this
+unit's page. Seven print times. `JS-struct-scoped`, `JS-sib-tail` and `JS-style-noop` differ as
+much between two runs of the landed build, and were equal in two of three further pairs.
+(These frames were taken with an extra guard in the fix, since removed: it refused numbers such as
+.0004, which now count as 0.)
+
+**Sanitizer.** ASan: no report on this page, `CSS-727-drops`, or a page of 6,000 malformed
+declarations. Leak checking was off.
+
+**Still open.** 0 is kept as the automatic thickness, so `getComputedStyle` does not answer Chromium's
+`0px`: from a style attribute it gives the written `0`. Not run on
+the Vita.
+
+**Corrections to the unit 727 entry above.** Its libcss part refused `text-decoration-thickness: 0` (fixed here). The census counts 143,421 different declarations, 721,543 with repeats; 11,622 are still dropped, not 11,678. "The worst was text-decoration" is not supported: its 139 declarations lost parts, they were not dropped, and colour functions and grid lists changed more pixels. The `-webkit-mask` icon is drawn, but in its own colours; Chromium uses the element's. All 37 disarms were run after landing: every part turns a row red but `rem` thicknesses (a row of 738 now) and five that only show in paint (six pixels are read now).
+
+**Gate.** The first run failed on CSS-734-words, a page of unit 734: 28 rows of rebuilds in one run of script used
+508 ms, and a page gets 500 ms of repeated layouts in one run (unit 708). Each row has a timer of its own now.
+
+**Gate.** gate741.log exit 0 on the second run (741 and 738 in one gate).

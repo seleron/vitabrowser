@@ -865,6 +865,8 @@ FORM-730-look file:///app0:/testpages/FORM-730-look.html
 CSS-733-overfull-line file:///app0:/testpages/CSS-733-overfull-line.html
 CSS-734-words file:///app0:/testpages/CSS-734-words.html
 CSS-736-spaces file:///app0:/testpages/CSS-736-spaces.html
+CSS-738-thickness file:///app0:/testpages/CSS-738-thickness.html
+CSS-741-calc-font-size file:///app0:/testpages/CSS-741-calc-font-size.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3603,6 +3605,26 @@ echo "  CSS-734-words: ${s734b:-no result} (WT734: 44/44 passed)"
 echo "  CSS-736-spaces: ${s734c:-no result} (SP736: 49/49 passed)"
 { pgseg CSS-733-overfull-line; pgseg CSS-734-words; pgseg CSS-736-spaces; } | grep -o '\[js\] \(OL733\|WT734\|SP736\) .*FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s734a$s734b$s734c" = "OL733: 43/43 passedWT734: 44/44 passedSP736: 49/49 passed" ] || fail "lines, words and spaces across tags"
+# Unit 738: 0 is a thickness, any other number without a unit is not, and rem
+# is 16px (727 left these without a row).
+td738=$(pgseg CSS-738-thickness | sed -n 's/.*\[js\] \(TD738: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-738-thickness: ${td738:-no result} (TD738: 9/9 passed)"
+pgseg CSS-738-thickness | grep -o '\[js\] TD738 .*FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$td738" = "TD738: 9/9 passed" ] || fail "text-decoration-thickness: 0, rem"
+# Five parts of unit 727 show in no row of CSS-727-drops, only in what it
+# paints: outline: auto (520,49), a background-size in em (662,70), the
+# -webkit- name of it (720,70), -webkit-focus-ring-color (920,49) and
+# fill: transparent (770,70; 750,70 is the red half beside it).
+s738=$(ls "$OUT"/snaps/N-*-CSS-727-drops.png 2>/dev/null | head -1)
+s738px=
+[ -n "$s738" ] && s738px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s738" 520,49 662,70 720,70 920,49 750,70 770,70 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+echo "  CSS-727-drops painted: ${s738px:-none} (255,0,0 0,255,0 255,255,255 16,16,16 255,0,0 255,255,255)"
+[ "$s738px" = "255,0,0 0,255,0 255,255,255 16,16,16 255,0,0 255,255,255 " ] || fail "dropped declarations: what CSS-727-drops paints"
+# Unit 741: em and % in a calculated font size are of the parent's (they were
+# of the element's own: endless recursion, the browser crashed).
+s741=$(pgseg CSS-741-calc-font-size | sed -n 's/.*\[js\] \(CF741: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-741-calc-font-size: ${s741:-no result} (CF741: 66/66 passed)"
+[ "$s741" = "CF741: 66/66 passed" ] || fail "em in a calculated font size"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
