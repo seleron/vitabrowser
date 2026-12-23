@@ -867,6 +867,8 @@ CSS-734-words file:///app0:/testpages/CSS-734-words.html
 CSS-736-spaces file:///app0:/testpages/CSS-736-spaces.html
 CSS-738-thickness file:///app0:/testpages/CSS-738-thickness.html
 CSS-741-calc-font-size file:///app0:/testpages/CSS-741-calc-font-size.html
+CSS-740-monospace file:///app0:/testpages/CSS-740-monospace.html
+CSS-744-layer-first file:///app0:/testpages/CSS-744-layer-first.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3625,6 +3627,18 @@ echo "  CSS-727-drops painted: ${s738px:-none} (255,0,0 0,255,0 255,255,255 16,1
 s741=$(pgseg CSS-741-calc-font-size | sed -n 's/.*\[js\] \(CF741: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-741-calc-font-size: ${s741:-no result} (CF741: 66/66 passed)"
 [ "$s741" = "CF741: 66/66 passed" ] || fail "em in a calculated font size"
+# Unit 740: text whose only family is monospace has browsers' smaller size
+# (13px for 16px), unless the size comes from a length; <font face>.
+s740=$(pgseg CSS-740-monospace | sed -n 's/.*\[js\] \(MS740: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-740-monospace: ${s740:-no result} (MS740: 98/98 passed)"
+pgseg CSS-740-monospace | grep -o '\[js\] MS740 .*FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s740" = "MS740: 98/98 passed" ] || fail "the size of monospace text"
+# Unit 744: rules ahead of a sheet's first @layer, and sheets without one. (The
+# parser's layer was uninitialised: 34/40 with MALLOC_PERTURB_=254, which a run
+# without it does not show.)
+s744=$(pgseg CSS-744-layer-first | sed -n 's/.*\[js\] \(LF744: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-744-layer-first: ${s744:-no result} (LF744: 40/40 passed)"
+[ "$s744" = "LF744: 40/40 passed" ] || fail "rules ahead of the first cascade layer"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

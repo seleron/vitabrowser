@@ -36156,3 +36156,53 @@ the Vita.
 508 ms, and a page gets 500 ms of repeated layouts in one run (unit 708). Each row has a timer of its own now.
 
 **Gate.** gate741.log exit 0 on the second run (741 and 738 in one gate).
+
+## 2026-12-23 -- unit 740: the size of monospace text
+
+**Problem.** `<pre>`, `<code>`, `<tt>`, `<kbd>` and `<samp>` were 16 px on a page that sets no sizes; every
+browser shows 13 px. Lines of code were a quarter too long and too high, and what followed stood too low.
+`<font face>` did nothing.
+
+**Cause.** Browsers have a second default size for `font-family: monospace`. libcss knows one.
+
+**Fix (patch 740).** *libcss:* a computed style remembers whether its only family is `monospace`
+(`monospace, monospace`, as in normalize.css, and `Courier, monospace` are not), and whether its size comes
+from a keyword, from em or % of one, or from a length. Where the family differs from the parent's, the
+size is Chromium's for that keyword (large: 18 and 16, xx-large: 32 and 26), or 13/16 of it, or 16/13 on the
+way back; one that comes from a length stays. *netsurf:* `<font face>` is a hint for font-family.
+
+**Tests.** `CSS-740-monospace`: 49 rows, each in a box without a size and in one of 16 px, 98 in all as
+Chromium has them. Before 58, now 98.
+
+**Disarms** (of 98): any list with monospace in it 92; lengths scaled too 64; no table of keywords 48; no
+way back 96; em of a length scaled 84; styles not told apart when shared 76; family not inherited 58;
+`face` 97; `face` with two families 96.
+
+**Wide check.** 713 pages: mean distance 1.499 -> 1.263, the largest step of a single unit so far; 35 closer,
+4 farther by 0.2 or less (two of those are frames that show times).
+
+**Left.** `<font size=7>` is a length here, a keyword in browsers.
+
+**A page of the gate changed.** Row 7 of `JS-list-nested-stall` (median gap below 100 ms) failed two gates of this unit,
+alone too: 142-181 ms. The machine was busy with another program; build 716 of the morning had 135 and all since then
+the same. The page now also measures what building the whole page costs, and accepts a change that costs less than
+half of that in the same run (0.28-0.30 on two builds). With local rebuilds switched off the row still fails (6/7).
+
+## 2026-12-23 -- unit 744: rules ahead of the first cascade layer
+
+**Problem.** On a page that uses `@layer` anywhere, rules ahead of a sheet's first layer, and sheets without
+layers, could lose against layered rules, or win when they should not, differently from run to run.
+
+**Found by** building libcss with AddressSanitizer too, for unit 740: a read 1.5 KB past the end of a table in
+`css_select_style()`, on three test pages. Earlier memory checks instrumented NetSurf only.
+
+**Cause.** Unit 696's `css_language.layer` was not set when a parser is made. Its 11 bits are an index into the
+sheet's table of ranks.
+
+**Fix (patch 744).** It starts at 0, "in no layer".
+
+**Tests.** `CSS-744-layer-first`: 40 rules, half ahead of a layer, half in a sheet of their own; Chromium 40/40.
+An ordinary run passes with and without the fix (malloc mostly returns zeroes). With glibc filling new memory
+(`MALLOC_PERTURB_`, ten patterns) the old build gets 34/40 on one of them, the new one 40/40 on all.
+
+**Gate.** gate740.log exit 0 (740 and 744 in one gate; two runs before failed on the timing row named above only).
