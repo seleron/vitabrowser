@@ -35899,3 +35899,43 @@ on the baseline now, in a default font that is larger than Chromium's (13.33 px 
 Cells of a table row are not aligned by baseline. No box is smaller than the smallest font size, 11.3 px.
 
 **Gate.** gate726.log exit 0 (second run; the first stopped at the pixel rows of `CSS-inline-content-area`, which lies 6 px lower now, as in Chromium: the check has the new rows).
+
+## 2026-12-23 -- unit 730: form controls as in Chromium
+
+**Problem.** Form controls were sized from 1em hints, painted as bare boxes, and
+answered the wrong state. A text field's width did not follow its `size`
+attribute, a drop-down its widest option; a label or a field's text did not
+stand in the middle of a tall control; `:enabled` and `:disabled` did not know
+`<fieldset disabled>`, `<optgroup>`, `<select>` or the first `<legend>`; the
+`type` property of inputs, buttons and textareas could be empty, and
+`getComputedStyle` always answered `box-sizing: content-box`.
+
+**Fix (patch 730).** Sizes follow Chromium: a text field is as wide as the
+font's widest glyph box and an average character for each further one of its
+`size` attribute; a textarea its `cols` and a scrollbar; a drop-down its
+widest option and the arrow. default.css carries Chromium's 13.333px text,
+borders, paddings, `box-sizing` and colours, disabled ones included. A
+control the page left alone gets a grey 1 px frame with round corners, boxes
+and radio buttons are blue when ticked, a drop-down has its arrow, a file
+input its button; a control with the page's own border or background is
+painted as any box. `inset`, `outset`, `ridge` and `groove` take Chromium's
+shades. `:enabled` and `:disabled` (and `matches()`) follow the fieldset,
+optgroup, select and first-legend rules and match nothing that cannot be
+disabled; `type` is never empty.
+
+**Tests.** `FORM-730-size`: 49 rows of controls in lines, flex rows, grids and
+tables -- places and sizes; `FORM-730-state`: 35 rows of `:enabled`,
+`:disabled`, `type` and computed style; `FORM-730-look`: pixels of a ticked
+box, radio button, green box, disabled tick, colour well, disabled field,
+file button, drop-down and the border-shades of a yellow field and button.
+The CSS-opacity check's radio/checkbox counts move to PATH (6/12 in the
+half-transparent group), with no RECT, LINE, DISC or ARC left.
+
+**Neighbours.** The CSS-opacity expectations changed with the painting; no
+other check's rows were touched.
+
+**Gate.** gate730-solo.log exit 0 (restage: applied 805, failed 2 -- the two
+known warts only). Landed solo 2026-12-23 12:05Z after Claude hit its
+5-hour limit at 11:34Z (resets 15:00 Europe/London); the unit was already
+staged and gated by Claude, and was re-staged from pristine and re-gated
+before commit.
