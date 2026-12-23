@@ -35575,3 +35575,40 @@ handling, as in the sandbox. Not run on the Vita.
 
 **Gate.** gate715.log exit 0 (ST715 13/13, full suite); restage
 applied: 794 failed: 2 (known warts libhubbub/04 + libcss/08 only).
+
+## 2026-12-23 -- unit 691b (scoped): filter: invert() on SVG backgrounds
+
+Landed solo by Hermes (Claude at the 5-hour limit, resets 2026-12-23T02:20:00
+Europe/London) from the design in `pi/a700placeholder/notes/filter-invert.md`,
+scoped to its first step (note §4): SVG background images only. Bitmaps,
+box colours, borders and text are not inverted yet.
+
+**Problem.** libcss has no `filter` property, so `filter: invert()` (jquery.com's
+magnifier) was dropped and the icon stayed black.
+
+**Fix (patches 691b-libcss / 691b-netsurf).**
+- `css_rewrite.c` rewrites a declaration that is exactly
+  `filter: invert(<number> | <percentage>)` to `-macsurf-invert: <arg>`,
+  in both the sheet chain and `macsurf__rewrite_inline_style`; a list
+  (`invert() blur()`, ...) or another function stays as it is.
+- libcss: `CSS_PROP_MACSURF_INVERT` (0x0b4), `p_macsurf_invert.c` parses
+  one number or percentage into hundredths of a percent (0..10000,
+  clamped above 100%, negative drops), `s_macsurf_invert.c` stores it
+  appended in the computed style; not inherited.
+- `html_redraw_background()` sets `svg_set_invert()` around the background
+  `content_redraw()` from the background box's `-macsurf-invert`;
+  `svg_redraw_internal()` blends each shape/text channel toward its
+  inverse (c -> 255 - c at 100%); a unit-627 tint wins over the invert.
+  `filter` stays in `@supports`' absent list: only this one form paints.
+
+**Tests.** `CSS-691b-invert` (10 pixels): none, `invert(1)`, `invert(0)`,
+`invert(.5)`, `invert(50%)`, `invert(1)` on red and on a white fill /
+black stroke, `invert(2)` clamping, and an `invert() blur()` list left
+unfiltered.
+
+**Still open.** Not run on the Vita. Bitmap (PNG) backgrounds, box
+colours/borders/text and descendants, `:not(:focus-within)` on the
+jquery rule, and filter lists are not done (design notes §5-8).
+
+**Gate.** gate691b.log exit 0 (10/10 pixels, full suite); restage
+applied: 796 failed: 2 (known warts libhubbub/04 + libcss/08 only).
