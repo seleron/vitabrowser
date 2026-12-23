@@ -1,0 +1,579 @@
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -14004,6 +14004,13 @@
+ 	int nanyg;
+ 	int anyg_start[4];
+ 	int anyg_n[4];
++	/* Patch 723: on a left compound, what the rule asks above it -- 1:
++	 * its parent must match ctx (".x > A + B"), 2: an ancestor must
++	 * (".x A + B"); 0: nothing known. As 506 keeps it for the structural
++	 * rules: ctx's tag, id and classes only, a broader match than the
++	 * rule's. */
++	int ctxkind;
++	struct html_rl_struct_cp *ctx;
+ };
+ /* Patch 198: a sibling-combinator rule: kind is '+' or '~', l is the left
+  * compound, r is the right compound. */
+@@ -14021,6 +14028,10 @@
+ 	free(cp->subs);
+ 	cp->subs = NULL;
+ 	cp->nsubs = 0;
++	if (cp->ctx != NULL) {	/* patch 723 */
++		html_rl_struct_cp_free(cp->ctx);
++		free(cp->ctx);
++	}
+ 	free(cp->tag);
+ 	free(cp->id);
+ 	for (i = 0; i < cp->nclasses; i++)
+@@ -14034,6 +14045,73 @@
+ 	memset(cp, 0, sizeof(*cp));
+ }
+ 
++/* Patch 723: a copy of a context compound, or NULL (no memory) */
++static struct html_rl_struct_cp *html_rl_sib_ctx_dup(
++		const struct html_rl_struct_cp *src)
++{
++	struct html_rl_struct_cp *d = calloc(1, sizeof(*d));
++	int i;
++
++	if (d == NULL)
++		return NULL;
++	d->tag = src->tag != NULL ? strdup(src->tag) : NULL;
++	d->id = src->id != NULL ? strdup(src->id) : NULL;
++	if (src->ncl > 0)
++		d->classes = calloc((size_t)src->ncl, sizeof(char *));
++	for (i = 0; i < src->ncl && d->classes != NULL; i++) {
++		d->classes[i] = strdup(src->classes[i]);
++		if (d->classes[i] == NULL)
++			break;
++		d->ncl++;
++	}
++	if ((src->tag != NULL && d->tag == NULL) ||
++	    (src->id != NULL && d->id == NULL) || d->ncl != src->ncl) {
++		html_rl_struct_cp_free(d);
++		free(d);
++		return NULL;
++	}
++	return d;
++}
++
++/* Patch 723: the tag, id and classes of a parsed compound, lowercased (an
++ * element of a quirks mode page matches either case), added to c's; with
++ * them those of a one-compound :is() / :where() on it, which the same
++ * element must match (536). false: no memory, c may hold less. */
++static bool html_rl_sib_ctx_names(struct html_rl_struct_cp *c,
++		const struct html_rl_sib_compound *cp)
++{
++	struct html_rl_struct_cp one;
++	bool ok = true;
++	int i;
++
++#define RL_CTX_DUP(v) html_rl_struct_dup_lower((const uint8_t *)(v), strlen(v))
++	memset(&one, 0, sizeof(one));
++	if (cp->tag != NULL && (one.tag = RL_CTX_DUP(cp->tag)) == NULL)
++		ok = false;
++	if (cp->id != NULL && (one.id = RL_CTX_DUP(cp->id)) == NULL)
++		ok = false;
++	if (ok && cp->nclasses > 0) {
++		one.classes = calloc((size_t)cp->nclasses, sizeof(char *));
++		for (i = 0; i < cp->nclasses && one.classes != NULL; i++) {
++			one.classes[i] = RL_CTX_DUP(cp->classes[i]);
++			if (one.classes[i] == NULL)
++				break;
++			one.ncl++;
++		}
++		if (one.ncl != cp->nclasses)
++			ok = false;
++	}
++#undef RL_CTX_DUP
++	if (ok)
++		html_rl_struct_cp_add(c, &one);
++	html_rl_struct_cp_free(&one);
++	for (i = 0; i < cp->nanyg && ok; i++)
++		if (cp->anyg_n[i] == 1 && cp->anyg_start[i] < cp->nsubs)
++			ok = html_rl_sib_ctx_names(c,
++					&cp->subs[cp->anyg_start[i]]);
++	return ok;
++}
++
+ /* Patch 198: deep-copy a compound. On failure, dst is zeroed and false is
+  * returned; src is untouched. */
+ static bool html_rl_sib_compound_dup(struct html_rl_sib_compound *dst,
+@@ -14048,6 +14126,10 @@
+ 	dst->nanyg = src->nanyg;	/* patch 536 */
+ 	memcpy(dst->anyg_start, src->anyg_start, sizeof(dst->anyg_start));
+ 	memcpy(dst->anyg_n, src->anyg_n, sizeof(dst->anyg_n));
++	if (src->ctx != NULL) {	/* patch 723 (no memory: none, wider) */
++		dst->ctx = html_rl_sib_ctx_dup(src->ctx);
++		dst->ctxkind = dst->ctx != NULL ? src->ctxkind : 0;
++	}
+ 	if (src->nsubs > 0) {	/* patch 427 */
+ 		dst->subs = calloc((size_t)src->nsubs, sizeof(*dst->subs));
+ 		if (dst->subs == NULL)
+@@ -14131,15 +14213,26 @@
+ }
+ 
+ /* Patch 427: each compound of a :not() / :is() / :where() argument in a
+- * left compound is a left compound of its own (nested ones too). */
++ * left compound is a left compound of its own (nested ones too).
++ * Patch 723: they are matched by the left compound's own element, so its
++ * context (from) is theirs. */
+ static bool html_rl_sib_lefts_add(struct html_rl_sib_compound **arr,
+-		int *narr, const struct html_rl_sib_compound *cp)
++		int *narr, const struct html_rl_sib_compound *cp,
++		const struct html_rl_sib_compound *from)
+ {
+ 	int i;
+-	for (i = 0; i < cp->nsubs; i++)
+-		if (!html_rl_sib_compound_append(arr, narr, &cp->subs[i]) ||
+-		    !html_rl_sib_lefts_add(arr, narr, &cp->subs[i]))
++	for (i = 0; i < cp->nsubs; i++) {
++		struct html_rl_sib_compound *a;
++		if (!html_rl_sib_compound_append(arr, narr, &cp->subs[i]))
++			return false;
++		a = &(*arr)[*narr - 1];
++		if (from->ctx != NULL && a->ctx == NULL) {
++			a->ctx = html_rl_sib_ctx_dup(from->ctx);
++			a->ctxkind = a->ctx != NULL ? from->ctxkind : 0;
++		}
++		if (!html_rl_sib_lefts_add(arr, narr, &cp->subs[i], from))
+ 			return false;
++	}
+ 	return true;
+ }
+ 
+@@ -14848,6 +14941,35 @@
+ 	return 0;
+ }
+ 
++/* Patch 723: the context of the left compound cp: the compound at `at`,
++ * read again (only for the few selectors with a sibling combinator). One
++ * that does not read, a pseudo-element, or one with no name leaves none:
++ * the rule then reaches any parent's children, as before. */
++static void html_rl_sib_ctx_set(struct html_rl_sib_compound *cp,
++		const struct html_rl_sel_parser *p, size_t at, int kind)
++{
++	struct html_rl_inner_sink *saved = html_rl_inner;
++	struct html_rl_sel_parser sub = *p;
++	struct html_rl_sib_compound up;
++	struct html_rl_struct_cp *c;
++
++	if (kind == 0 || (c = calloc(1, sizeof(*c))) == NULL)
++		return;
++	sub.i = at;
++	html_rl_inner = NULL;	/* its inner rules are read already */
++	if (html_rl_parse_compound(&sub, &up) == 0 && !up.has_pel &&
++	    html_rl_sib_ctx_names(c, &up) &&
++	    (c->tag != NULL || c->id != NULL || c->ncl > 0)) {
++		cp->ctx = c;
++		cp->ctxkind = kind;
++	} else {
++		html_rl_struct_cp_free(c);
++		free(c);
++	}
++	html_rl_inner = saved;
++	html_rl_sib_compound_free(&up);
++}
++
+ /* Parse a selector prelude [p->i, end). 0 = no sibling combinator,
+  * 1 = found (lefts filled), 2 = conservative decline. */
+ /* Patch 198: the prelude parse now also records the sibling rules
+@@ -14866,6 +14988,11 @@
+ 	int found = 0, r = 0, k;
+ 	char pend_kind = 0;
+ 	struct html_rl_sib_compound pend_l;
++	/* patch 723: the nearest named compound above the one being read, and
++	 * whether it is its parent (1) or some ancestor (2); a + or ~ keeps
++	 * it: siblings share them */
++	size_t ctx_at = 0;
++	int ctx_kind = 0;
+ 	*lefts = NULL;
+ 	*nlefts = 0;
+ 	if (rules != NULL) {
+@@ -14884,6 +15011,8 @@
+ 	for (;;) {
+ 		struct html_rl_sib_compound cp;
+ 		uint8_t c;
++		size_t cp_at;
++		bool named;
+ 		html_rl_skip_ws(p);
+ 		if (p->i >= end)
+ 			break;
+@@ -14902,6 +15031,7 @@
+ 			goto decline;
+ 		}
+ 		memset(&cp, 0, sizeof(cp));
++		cp_at = p->i;
+ 		r = html_rl_parse_compound(p, &cp);
+ 		if (r != 0) {
+ 			html_rl_sib_compound_free(&cp);
+@@ -14960,8 +15090,9 @@
+ 			/* A pseudo-element never matches an element, so it
+ 			 * cannot make a sibling's style depend on this class
+ 			 * change; keep it (the matcher returns false). */
++			html_rl_sib_ctx_set(&cp, p, ctx_at, ctx_kind);	/* 723 */
+ 			if (!html_rl_sib_compound_append(lefts, nlefts, &cp) ||
+-			    !html_rl_sib_lefts_add(lefts, nlefts, &cp)) {
++			    !html_rl_sib_lefts_add(lefts, nlefts, &cp, &cp)) {
+ 				html_rl_sib_compound_free(&cp);
+ 				if (pend_kind)
+ 					goto decline_free_pend;
+@@ -14997,6 +15128,19 @@
+ 		} else {
+ 			/* '>', ',' or a descendant combinator: cp closes a
+ 			 * pending rule, or is not our risk. */
++			/* patch 723: and is above the next one. A compound
++			 * with no name (.x > * > A) leaves the one above it,
++			 * now an ancestor. */
++			named = cp.tag != NULL || cp.id != NULL ||
++				cp.nclasses > 0 || cp.nanyg > 0;
++			if (c == ',') {
++				ctx_kind = 0;
++			} else if (named) {
++				ctx_at = cp_at;
++				ctx_kind = c == '>' ? 1 : 2;
++			} else if (ctx_kind != 0) {
++				ctx_kind = 2;
++			}
+ 			if (pend_kind) {
+ 				if (!html_rl_sib_rule_append(rules, nrules,
+ 						pend_kind, &pend_l, &cp)) {
+@@ -15975,6 +16119,27 @@
+ 	return true;
+ }
+ 
++/* Patch 723: can a rule with this left compound match among the children
++ * of pnode -- does pnode (or, for an ancestor context, one above it) match
++ * what the rule asks there? github's one ".prc-FormControl-...>:not(label)
++ * +*" was kept as "* + *": every element inserted between two others built
++ * all its parent's children again, the page's outer <div>s among them.
++ * The parent is matched as it is now: a change to its own tag, id or
++ * classes has a mark of its own, which re-selects what is below it. NULL
++ * (not known): yes. */
++static bool html_rl_sib_ctx_ok(dom_node *pnode,
++		const struct html_rl_sib_compound *l)
++{
++	struct html_rl_struct_cp q;
++
++	if (l->ctx == NULL || pnode == NULL)
++		return true;
++	memset(&q, 0, sizeof(q));
++	q.ctx = l->ctx;
++	q.ctxkind = l->ctxkind;
++	return html_rl_struct_ctx_ok(pnode, &q);
++}
++
+ /* ---- per-sheet cache ----
+  * Keyed by the sheet handle with the source data pointer, size and an
+  * FNV-1a hash validating the entry: the patch-174 cache keyed by (source
+@@ -16497,6 +16662,7 @@
+ 	int k;
+ 	char *new_class;
+ 	bool risk = false;
++	dom_node *par = NULL;	/* patch 723 */
+ 	if (old_class == NULL) {
+ 		macsurf_debug_log_writef("LIFE rebuild local: declined "
+ 			"(class change without old value)");
+@@ -16508,6 +16674,8 @@
+ 		free(new_class);
+ 		return false;
+ 	}
++	if (dom_node_get_parent_node(el, &par) != DOM_NO_ERR)
++		par = NULL;
+ 	for (i = STYLESHEET_START; i < c->stylesheet_count; i++) {
+ 		struct html_rl_sib_sheet *e;
+ 		if (c->stylesheets[i].sheet == NULL || c->stylesheets[i].unused)
+@@ -16530,7 +16698,8 @@
+ 					&e->lefts[k], old_class);
+ 			bool m_new = html_rl_sib_compound_matches(el,
+ 					&e->lefts[k], new_class);
+-			if (m_old != m_new) {
++			if (m_old != m_new &&
++			    html_rl_sib_ctx_ok(par, &e->lefts[k])) {
+ 				macsurf_debug_log_writef("LIFE rebuild local: "
+ 					"sibling risk (class change moves a "
+ 					"sibling selector)");
+@@ -16541,6 +16710,8 @@
+ 		if (risk)
+ 			break;
+ 	}
++	if (par != NULL)
++		dom_node_unref(par);
+ 	free(new_class);
+ 	return risk;
+ }
+@@ -16626,8 +16797,8 @@
+ 
+ /* One sheet's sibling rules against one inserted element (between its
+  * element siblings prev and next, either of which may be NULL). */
+-static bool html_rl_sib_insert_risky(dom_node *e, dom_node *prev,
+-		dom_node *next, struct html_rl_sib_sheet *sh)
++static bool html_rl_sib_insert_risky(dom_node *pnode, dom_node *e,
++		dom_node *prev, dom_node *next, struct html_rl_sib_sheet *sh)
+ {
+ 	int k;
+ 	for (k = 0; k < sh->nrules; k++) {
+@@ -16644,14 +16815,16 @@
+ 				/* patch 413: with a pseudo-class in L the two
+ 				 * broad matches cannot be compared (.a:first-
+ 				 * child: prev may match, e not) */
+-				if (m_prev != m_e ||
+-				    (rule->l.has_pseudo && (m_prev || m_e)))
++				if ((m_prev != m_e ||
++				     (rule->l.has_pseudo && (m_prev || m_e))) &&
++				    html_rl_sib_ctx_ok(pnode, &rule->l))
+ 					return true;
+ 			}
+ 		} else {
+ 			/* '~': e is a new preceding sibling for everything
+ 			 * after it. */
+-			if (html_rl_sib_match_live(e, &rule->l)) {
++			if (html_rl_sib_match_live(e, &rule->l) &&
++			    html_rl_sib_ctx_ok(pnode, &rule->l)) {
+ 				dom_node *s = next;
+ 				/* next is the caller's reference; take our
+ 				 * own before walking (each step unrefs). */
+@@ -16675,9 +16848,10 @@
+ }
+ 
+ /* One sheet's sibling rules against one removed element: before removal
+- * it sat between element nodes prev and next (from the box chain). */
+-static bool html_rl_sib_remove_risky(dom_node *e, dom_node *prev,
+-		dom_node *next, struct html_rl_sib_sheet *sh)
++ * it sat between element nodes prev and next (from the box chain), below
++ * pnode (its own parent now is another, or none). */
++static bool html_rl_sib_remove_risky(dom_node *pnode, dom_node *e,
++		dom_node *prev, dom_node *next, struct html_rl_sib_sheet *sh)
+ {
+ 	int k;
+ 	for (k = 0; k < sh->nrules; k++) {
+@@ -16691,12 +16865,14 @@
+ 					html_rl_sib_match_live(prev,
+ 							&rule->l);
+ 				/* patch 413: as on insert */
+-				if (m_e != m_prev ||
+-				    (rule->l.has_pseudo && (m_e || m_prev)))
++				if ((m_e != m_prev ||
++				     (rule->l.has_pseudo && (m_e || m_prev))) &&
++				    html_rl_sib_ctx_ok(pnode, &rule->l))
+ 					return true;
+ 			}
+ 		} else {
+-			if (html_rl_sib_match_live(e, &rule->l)) {
++			if (html_rl_sib_match_live(e, &rule->l) &&
++			    html_rl_sib_ctx_ok(pnode, &rule->l)) {
+ 				dom_node *s = next;
+ 				/* next is borrowed (box chain); take a
+ 				 * reference for the walk. */
+@@ -16793,8 +16969,8 @@
+ 		for (i = 0; i < nadd && !risk; i++) {
+ 			dom_node *prev = html_rl_prev_el_sibling(added[i]);
+ 			dom_node *next = html_rl_next_el_sibling(added[i]);
+-			risk = html_rl_sib_insert_risky(added[i], prev, next,
+-					sh);
++			risk = html_rl_sib_insert_risky(pnode, added[i], prev,
++					next, sh);
+ 			if (prev != NULL)
+ 				dom_node_unref(prev);
+ 			if (next != NULL)
+@@ -16807,7 +16983,8 @@
+ 			html_rl_removed_nodes(removed[i], &e, &prev, &next);
+ 			if (e == NULL)
+ 				return true;
+-			risk = html_rl_sib_remove_risky(e, prev, next, sh);
++			risk = html_rl_sib_remove_risky(pnode, e, prev, next,
++					sh);
+ 		}
+ 		if (risk)
+ 			break;
+@@ -18858,6 +19035,115 @@
+ 	return r;
+ }
+ 
++/* Patch 723: does the change on node lie below an element that is
++ * display: none, and still is? A change reaches the element's own subtree,
++ * its siblings and theirs (a text node's is its parent's: :empty) -- all
++ * below that element too when the changed one is STRICTLY inside it, and
++ * nothing there has a box: nothing renders differently, now or before. The
++ * changes used to be taken to the nearest box above, whose block was built
++ * again whole: github's hovercard text rebuilt the page's outer <div>, mdn's
++ * closed menus their whole header. Whether the element is still hidden is
++ * selected afresh from the DOM as it is; when it is shown later its subtree
++ * is built from the DOM. No for what is more than its boxes, on the way up
++ * or in the changed element: a sheet, <head> and what a build reads there,
++ * an <svg> (a <use> elsewhere can draw from it), an image map, a <select>'s
++ * options, an <object>. */
++static bool html_rl_hidden_reads(dom_node *n)
++{
++	static const char *const kept[] = {
++		"style", "link", "head", "title", "meta", "base", "svg",
++		"map", "area", "select", "option", "optgroup", "object",
++		"embed", "param", NULL
++	};
++	char *tag = html_rl_struct_tag(n);
++	bool r = tag == NULL;
++	int k;
++
++	for (k = 0; kept[k] != NULL && !r; k++)
++		r = strcmp(tag, kept[k]) == 0;
++	free(tag);
++	return r;
++}
++
++/* the same for anything below n, or when it is too deep to tell; with box
++ * set: does anything below n still have a box? */
++static bool html_rl_hidden_reads_below(dom_node *n, bool box, int depth)
++{
++	dom_node *ch = NULL, *nx;
++	bool r = depth > 200;
++
++	if (r || dom_node_get_first_child(n, &ch) != DOM_NO_ERR)
++		return true;
++	while (ch != NULL) {
++		dom_node_type type;
++		if (!r && dom_node_get_node_type(ch, &type) == DOM_NO_ERR &&
++		    type == DOM_ELEMENT_NODE)
++			r = (box ? box_for_node(ch) != NULL :
++					html_rl_hidden_reads(ch)) ||
++				html_rl_hidden_reads_below(ch, box,
++					depth + 1);
++		nx = NULL;
++		if (dom_node_get_next_sibling(ch, &nx) != DOM_NO_ERR)
++			nx = NULL;
++		dom_node_unref(ch);
++		ch = nx;
++	}
++	return r;
++}
++
++/* moved: asked instead whether node is hidden or below what is, with a box
++ * still under it. An element moved in from where it showed is only marked
++ * at its new parent; its box would stay on the page, whatever the parent's
++ * own answer. */
++static bool html_rl_below_hidden(html_content *c, dom_node *node, bool moved)
++{
++	dom_node *n, *p = NULL;
++	dom_node_type type;
++	bool strict = moved, hidden = false;
++
++	if (c->layout == NULL || node == NULL ||
++	    dom_node_get_node_type(node, &type) != DOM_NO_ERR)
++		return false;
++	n = node;
++	if (type == DOM_ELEMENT_NODE)
++		dom_node_ref(n);
++	else if (dom_node_get_parent_node(node, &n) != DOM_NO_ERR || n == NULL)
++		return false;
++	if (moved && (box_for_node(n) != NULL ||
++		      !html_rl_hidden_reads_below(n, true, 0))) {
++		dom_node_unref(n);
++		return false;
++	}
++	node = n;	/* the changed element; held by n until the walk moves */
++	dom_node_ref(node);
++	while (n != NULL && box_for_node(n) == NULL &&
++	       dom_node_get_node_type(n, &type) == DOM_NO_ERR &&
++	       type == DOM_ELEMENT_NODE &&
++	       (moved || !html_rl_hidden_reads(n))) {
++		struct box *pb;
++		p = NULL;
++		if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR || p == NULL)
++			break;
++		pb = box_for_node(p);
++		if (pb != NULL) {	/* n: the topmost one with no box */
++			hidden = strict && pb->style != NULL &&
++				html_rl_node_stays_none(c, n, pb);
++			dom_node_unref(p);
++			break;
++		}
++		dom_node_unref(n);
++		n = p;
++		strict = true;
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	if (hidden && !moved && (html_rl_hidden_reads_below(node, false, 0) ||
++				 html_rl_hidden_reads_below(node, true, 0)))
++		hidden = false;
++	dom_node_unref(node);
++	return hidden;
++}
++
+ /* Patch 465: a sibling rule (X[attr] + Y, X[attr] ~ Y Z) reaches only
+  * the element's LATER siblings and their descendants. With nothing with a
+  * box after the element (381's tail test: only elements that never have a
+@@ -18865,8 +19151,11 @@
+  * all (github's data-turbo-loaded on <html>: the document holds no later
+  * element), and the last child of any parent. The attribute is then
+  * answered as one no sibling rule can see. */
+-static bool html_rl_sib_risk_reaches_nothing(dom_node *el, const char *name)
++static bool html_rl_sib_risk_reaches_nothing(html_content *c, dom_node *el,
++		const char *name)
+ {
++	if (html_rl_below_hidden(c, el, false))	/* patch 723: no box follows */
++		return true;
+ 	if (!html_rl_at_tail(el))
+ 		return false;
+ 	macsurf_debug_log_writef("LIFE rebuild local: a sibling selector can "
+@@ -19275,7 +19564,7 @@
+ 	if (c == NULL || vnode == NULL)
+ 		return -1;
+ 	if (html_rl_style_sibling_risk(c) &&
+-	    !html_rl_sib_risk_reaches_nothing((dom_node *)vnode, "style")) {
++	    !html_rl_sib_risk_reaches_nothing(c, (dom_node *)vnode, "style")) {
+ 		if (html_rl_sib_parent_rebuild(c, (dom_node *)vnode,
+ 				"style") == 0)
+ 			return 0;	/* patch 445 */
+@@ -19359,6 +19648,13 @@
+ 					"nothing to rebuild");
+ 				return 0;
+ 			}
++			if (html_rl_below_hidden(c, (dom_node *)vnode, false)) {
++				/* patch 723 */
++				macsurf_debug_log_writef("LIFE rebuild local: id "
++					"change below a hidden element, nothing "
++					"to rebuild");
++				return 0;
++			}
+ 			macsurf_debug_log_writef("LIFE rebuild local: id "
+ 				"change on an element with no box, the document "
+ 				"re-cascaded");
+@@ -19387,7 +19683,7 @@
+ 		name[k] = (char)tolower((unsigned char)attr_name[k]);
+ 	name[k] = '\0';
+ 	if (html_rl_attr_sibling_risk(c, name) &&
+-	    !html_rl_sib_risk_reaches_nothing((dom_node *)vnode, name)) {
++	    !html_rl_sib_risk_reaches_nothing(c, (dom_node *)vnode, name)) {
+ 		if (html_rl_sib_parent_rebuild(c, (dom_node *)vnode,
+ 				name) == 0)
+ 			return 0;	/* patch 445 */
+@@ -19752,7 +20048,7 @@
+ 	active = c->dyn_active_node;
+ 	c->dyn_hover_node = c->dyn_active_node = NULL;
+ 	if ((reach & HTML_RL_REACH_SIBLING) &&
+-	    !html_rl_sib_risk_reaches_nothing(el, ":focus")) {
++	    !html_rl_sib_risk_reaches_nothing(c, el, ":focus")) {
+ 		r = html_rl_sib_parent_rebuild(c, el, ":focus");
+ 	} else if (!(reach & HTML_RL_REACH_BELOW) &&
+ 		   html_rl_style_in_place(c, el, true) == 0) {
+@@ -20217,6 +20513,19 @@
+ 		return 0;
+ 	}
+ 
++	/* Patch 723: a change below a hidden element */
++	if (html_rl_below_hidden(c, (dom_node *)vnode, false)) {
++		macsurf_debug_log_writef("LIFE rebuild local: a change below a "
++			"hidden element, nothing to rebuild");
++		return 0;
++	}
++	if (html_rl_below_hidden(c, (dom_node *)vnode, true)) {
++		macsurf_debug_log_writef("LIFE rebuild local: declined (an "
++			"element moved from where it showed into a hidden "
++			"one)");
++		return -1;
++	}
++
+ 	/* the nearest element with a block box: the one to rebuild */
+ 	n = vnode;
+ 	dom_node_ref(n);

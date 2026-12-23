@@ -847,6 +847,10 @@ FORM-716-unowned file:///app0:/testpages/FORM-716-unowned.html
 CSS-718-baseline file:///app0:/testpages/CSS-718-baseline.html
 CSS-718-decoration file:///app0:/testpages/CSS-718-decoration.html
 CSS-729-line-through-glyph file:///app0:/testpages/CSS-729-line-through-glyph.html
+JS-723-sib-parent file:///app0:/testpages/JS-723-sib-parent.html
+CSS-723-sib-parent-ref file:///app0:/testpages/CSS-723-sib-parent-ref.html
+JS-723-hidden file:///app0:/testpages/JS-723-hidden.html
+CSS-723-hidden-ref file:///app0:/testpages/CSS-723-hidden-ref.html
 CSS-719-trailing-br file:///app0:/testpages/CSS-719-trailing-br.html
 JS-720-element-scroll file:///app0:/testpages/JS-720-element-scroll.html
 CSS-721-sticky file:///app0:/testpages/CSS-721-sticky.html
@@ -3455,6 +3459,30 @@ if [ -n "$s729d" ]; then
 fi
 echo "  CSS-729-line-through-glyph: $s729on of 8 stem-crossing pixels red"
 [ "$s729on" = "8" ] || fail "line-through over the glyphs"
+# Unit 723: a sibling rule keeps the parent or ancestor it names (github's
+# ".prc-FormControl>:not(label)+*" was read as "any element + any element").
+# Every box ends as its copy built at parse time; the parent is built whole
+# where a rule reaches it, not in the three boxes no rule names: 11 child-list
+# changes (13 before) and 2 class changes (3 before).
+sp723seg=$(pgseg JS-723-sib-parent)
+sp723r=$(printf '%s\n' "$sp723seg" | sed -n 's/.*\[js\] \(XP723: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+sp723p=$(printf '%s\n' "$sp723seg" | grep -c 'child-list change: the parent, built again whole' || true)
+sp723c=$(printf '%s\n' "$sp723seg" | grep -c 'can match on the class attribute: the parent, built again whole' || true)
+sp723d=$(fl_rows JS-723-sib-parent CSS-723-sib-parent-ref)
+echo "  JS-723-sib-parent: ${sp723r:-no result} (XP723: 17/17 passed); parents built whole for a child-list change ${sp723p} (11), for a class ${sp723c} (2); rows differing from the parse-time build ${sp723d} (0)"
+[ -n "$sp723seg" ] && printf '%s\n' "$sp723seg" | grep -o '\[js\] XP723 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$sp723r" = "XP723: 17/17 passed" ] && [ "${sp723p:-0}" -eq 11 ] && [ "${sp723c:-0}" -eq 2 ] && [ "$sp723d" = 0 ] || fail "the parent a sibling rule names"
+# Unit 723b: a change inside an element that is and stays display: none
+# rebuilds nothing (9 changes here), and shows once the element does; one
+# moved in from where it showed leaves the page (2).
+hd723seg=$(pgseg JS-723-hidden)
+hd723r=$(printf '%s\n' "$hd723seg" | sed -n 's/.*\[js\] \(XH723: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+hd723n=$(printf '%s\n' "$hd723seg" | grep -c 'below a hidden element, nothing to rebuild' || true)
+hd723m=$(printf '%s\n' "$hd723seg" | grep -c 'an element moved from where it showed into a hidden one' || true)
+hd723d=$(fl_rows JS-723-hidden CSS-723-hidden-ref)
+echo "  JS-723-hidden: ${hd723r:-no result} (XH723: 21/21 passed); changes answered with nothing ${hd723n} (9), elements moved in ${hd723m} (2); rows differing from the parse-time build ${hd723d} (0)"
+[ -n "$hd723seg" ] && printf '%s\n' "$hd723seg" | grep -o '\[js\] XH723 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$hd723r" = "XH723: 21/21 passed" ] && [ "${hd723n:-0}" -eq 9 ] && [ "${hd723m:-0}" -eq 2 ] && [ "$hd723d" = 0 ] || fail "changes inside a hidden element"
 # Unit 719: heights of 37 blocks, and where the line after starts, with a <br> at the end of an inline element.
 s719r=$(pgseg CSS-719-trailing-br | sed -n 's/.*\[js\] \(BR719: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-719-trailing-br: ${s719r:-no result} (BR719: 39/39 passed)"
