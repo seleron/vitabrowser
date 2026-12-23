@@ -35969,3 +35969,24 @@ now draws the `-webkit-mask` icon too).
 two known warts only). Landed solo 2026-12-23 during Claude's 5-hour
 limit (11:34Z, resets 15:00 Europe/London); the sandbox diffs were
 re-based onto the 730 stack and re-gated from pristine before commit.
+
+## 2026-12-23 -- unit 729: line-through paints over the glyphs
+
+**Problem.** Text decoration was drawn before the text and children in
+`html_redraw_box`, so a line-through sat under the letters; browsers paint
+it over them. Underline and overline are not visible in the order (they
+sit above and below the glyphs), so only line-through mattered.
+
+**Fix (patch 729-netsurf-line-through-over-text).**
+`html_redraw_text_decoration` takes a kind mask. The early call draws
+underline and overline only; line-through is drawn after the text and
+children pass, still under the box clip.
+
+**Tests.** New gate page `CSS-729-line-through-glyph`: black HHHHHH struck
+through in red at 20px. The gate reads 8 pixels where H stems cross the
+line: 8 of 8 red with the fix, 0 of 8 without (stems black, e.g. 12,44
+(0,0,0)), while the blank-text `CSS-718-decoration` check stays 93/93.
+
+**Gate.** gate729b.log exit 0; gate729-disarm.log exit 1 with only the new
+729 check failing (0 of 8). Landed solo 2026-12-23 during Claude's 5-hour
+limit (11:34Z, resets 15:00 Europe/London), commit 6ef34ea.
