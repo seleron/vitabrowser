@@ -313,6 +313,7 @@ bg_forms() {
 	printf 'nav %s/FORM-703-type.html\nsettle 1500\ntype ab\ntap 100 60\nsettle 900\ntap 800 300\nsettle 900\ntype cd\ntap 340 60\nsettle 900\ntap 800 300\nsettle 900\ntap 595 60\nsettle 900\ntype ef\ntap 100 160\nsettle 900\ntap 800 300\nsettle 900\ntap 340 160\nsettle 900\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-reset.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-more.html\nsettle 3000\ntap 100 420\nsettle 900\ntap 340 420\nsettle 900\n' "$FB" >> "$FS/script.txt"
+	printf 'nav %s/FORM-703-reach.html\nsettle 3500\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -842,6 +843,7 @@ JS-704-nested-marks file:///app0:/testpages/JS-704-nested-marks.html
 CSS-704-nested-marks-ref file:///app0:/testpages/CSS-704-nested-marks-ref.html
 JS-708-remeasure file:///app0:/testpages/JS-708-remeasure.html
 JS-708-thrash file:///app0:/testpages/JS-708-thrash.html
+FORM-716-unowned file:///app0:/testpages/FORM-716-unowned.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3400,6 +3402,12 @@ echo "  JS-708-thrash: ${th708r:-no result} (TH708: 7/7 passed)"
 [ -n "$th708seg" ] && printf '%s\n' "$th708seg" | grep -o '\[js\] TH708 \([0-9]* FAIL\|time\).*' | head -20 | sed 's/^/  /'
 [ "$th708r" = "TH708: 7/7 passed" ] || fail "the time limit on layouts forced by measuring"
 
+# Unit 716: values written to controls outside a form, and to one without a box.
+un716seg=$(pgseg FORM-716-unowned)
+un716r=$(printf '%s\n' "$un716seg" | sed -n 's/.*\[js\] \(UN716: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  FORM-716-unowned: ${un716r:-no result} (UN716: 6/6 passed)"
+[ -n "$un716seg" ] && printf '%s\n' "$un716seg" | grep -o '\[js\] UN716 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$un716r" = "UN716: 6/6 passed" ] || fail "values of controls outside a form"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -6098,6 +6106,9 @@ echo "  FORM-703 focus/value/type/reset: ${f703ok:-0} (FO703 26/26, FT703 9/9, V
 f703m=$(sed -n 's/.*gw title: \(MO703: [0-9]*\/[0-9]* passed\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  FORM-703-more: ${f703m:-no result} (Chromium: MO703: 15/15 passed)"
 [ "$f703m" = "MO703: 15/15 passed" ] || fbad="$fbad form-703-more"
+f703r=$(sed -n 's/.*gw title: \(RC703: [0-9]*\/[0-9]* passed\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  FORM-703-reach: ${f703r:-no result} (Chromium: RC703: 6/6 passed)"
+[ "$f703r" = "RC703: 6/6 passed" ] || fbad="$fbad form-703-reach"
 # Unit 643: init during load gets 30 s; a settled page keeps 8 s
 # (Chromium has no deadline: early=done late=done)
 flb=$(sed -n 's/.*gw title: \(LOADBUDGET early=.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)

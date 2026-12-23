@@ -35208,32 +35208,41 @@ no attribute mutation. `macsurf_qjs_tap_activate()` changes a checkbox or
 radio before its click event, sends `input` and `change` after it, and puts
 the state back if the click was cancelled.
 
-**Tests.** Chromium passes every row of all six pages. Before and after, on
+**Tests.** Chromium passes every row of all seven pages. Before and after, on
 the tree with patches 698-702, 705 and 707: `FORM-703-focus` 8 and 26 of 26,
 `-focus-tap` 1 and 9 of 9, `-value` 7 and 14 of 14, `-type` 3 and 6 of 6,
-`-reset` 4 and 20 of 20, `-more` 3 and 15 of 15. `-more` was written after
-the gate run and is not in it.
+`-reset` 4 and 20 of 20, `-more` 3 and 15 of 15, `-reach` 0 and 6 of 6.
+`-reach` was written after the patch landed; it is in the gate from unit 716 on.
 
 **Sanitizers.** ASan and UBSan builds with and without 703, with libcss,
-libdom and libwapcaplet instrumented. No ASan report in either on the six
+libdom and libwapcaplet instrumented: no ASan report in either on the seven
 pages, the gate's form taps (without its load-budget, hash, media and font
-steps) and the first 168 of 361 pages that use forms, focus or class and
-attribute changes; the rest were still running when this was written. UBSan
-reports the same five places in both, none of them in this patch: shifts in
+steps) and 361 pages that use forms, focus or class and attribute changes.
+UBSan reports the same five places in both, none in this patch: shifts in
 `main.c:1746`, `bitmap.h:58`, `hints.c:485` and libcss
-`p_background_size.c:207`, and a negation in `layout.c:7376`. Verdicts of the
-168 pages are the same with and without 703. Leak checking was off.
+`p_background_size.c:207`, and a negation in `layout.c:7376`. With the
+reference on the focused node left out on purpose, ASan reports a
+use-after-free. The 361 pages have the same verdicts with and without 703.
 
-**Disarms.** 25 of 35 planned were done when this was written. 21 turned a
-row red, among them: engine not told of the focus 10/26, no classes 20/26,
-removed element not noticed 25/26, reset restoring nothing 7/20, input
-defaults not pinned 13/20, `input` for scripted values 9/14. Four did not:
-- D6, no local answer to a focus mark: all rows pass, but the tap page then
-  takes 5 full rebuilds instead of 0. Only that count shows it.
-- D19 (sibling reach), D20 (descendant reach) and D21 (nested rules) in
-  `html_rl_focus_reach()`: all rows pass. No test shows these are needed.
-D14 (a property write changes the default) turned rows red, but its edit left
-a counter unbalanced; it has to be repeated.
+**Leaks.** On four of the pages the only leaks are old ones. The main one is
+in `form_gadget_sync_with_dom()`: when a script changed the value it
+overwrites `control->node_value` without releasing it. 100 writes to `.value`
+leak 200 allocations (3588 bytes on the host) with and without 703.
+
+**Disarms.** 35 parts broken one at a time, the source identical (hash) after
+the last restore. 31 turn a row red. The other four:
+- D6, no local answer to a focus mark: only the count shows it, 5 full
+  rebuilds on the tap page instead of 0.
+- D26, a control not restyled in place: only the count shows it, 59 local
+  rebuilds instead of 41.
+- D35, the repaint without a layout: an optimisation; no row reads it.
+- D19, the sibling bit of `html_rl_focus_reach()`: not needed alone, as a
+  sibling rule also counts as reaching below. With both off, the target of
+  `#e:focus ~ p b` keeps its old colour.
+The descendant and nested-rule bits (D20, D21) needed `FORM-703-reach`, a new
+page with targets three levels down: 4/6 and 3/6 without them. The rows of
+the other pages were too shallow. The C fallback for a page with no script
+context toggles a checkbox and a radio exactly as the script path does.
 
 **Numbers.** Full rebuilds on the tap page: 0 before, 0 after; local ones 18
 before, 41 after. On the host, moving focus on a page with 24 sheets and 40
@@ -35245,9 +35254,10 @@ change, unless `outline-color` is set: `css_computed_style_is_paint_only_diff()`
 in libcss compares an uninitialised colour (proposal in the unit's notes).
 `outline` is not painted. `getComputedStyle(el, '::after')` does not answer
 for the pseudo-element. Enter in a text field fires no `change`.
-`getAttribute('value')` gives the current value, not the markup's.
+`getAttribute('value')` gives the current value, not the markup's. The
+`node_value` leak above.
 
-**Gate.** gate703.log exit 0: FO703 26/26, FT703 9/9, VA703 14/14, TY703 6/6, RE703 20/20.
+**Gate.** gate703.log, GATE_EXIT:0.
 
 ## 2026-12-22 -- unit 709: values browsers accept no longer drop the declaration
 
@@ -35655,3 +35665,32 @@ code points, so a very long RTL line can split a pixel or two off.
 
 **Gate.** gate706.log exit 0 (106/106 plotter, 44/44 text engine,
 BI706 4/4, full suite).
+
+## 2026-12-22 -- unit 716: values written by scripts no longer leak
+
+**Problem.** Found by unit 703's sanitizer runs: 100 writes to `.value` leaked 200 allocations.
+
+**Cause.** Two leaks. `form_gadget_sync_with_dom()` overwrote the control's `node_value` without
+releasing it. And a script's write to a `<textarea>`, or pick in a `<select>`, outside a `<form>`
+asked for the element's control with a function that finds only controls of forms and otherwise
+makes one: a new control each time, which nothing owned.
+
+**Fix (patch 716).** The old string is released. A script's write uses the control of the
+element's box, or its form's, and makes none; an element with no box yet has its value in the DOM,
+where the box finds it.
+
+**Numbers (LeakSanitizer, host).** 100 writes to an input and 100 to a textarea, neither in a form:
+696 allocations (29,867 bytes) lost before, 500 with the first fix alone, none with both.
+
+**Tests.** `FORM-716-unowned`, 6 rows, Chromium 6/6. It guards against a regression: the build
+before also passes it, and draws the same. No gate check watches the leak itself.
+`FORM-703-reach` (unit 703's, 6 rows, for the two parts its first pages did not reach) joins the gate.
+
+**Neighbours.** Units 712, 713, 714 and the first part of 716 together against 711 on 689 pages:
+besides the new pages, `JS-module` now shows its final title (713), and 11 pages differ only in
+times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four quiet runs.
+
+**Still open.** `form.submit()` with a submit button outside the form still makes a control that is
+not freed, one per submit. `FORM-703-more` ends with 3 small lost allocations (23 bytes).
+
+**Gate.** gate716.log exit 0.
