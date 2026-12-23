@@ -35612,3 +35612,46 @@ jquery rule, and filter lists are not done (design notes §5-8).
 
 **Gate.** gate691b.log exit 0 (10/10 pixels, full suite); restage
 applied: 796 failed: 2 (known warts libhubbub/04 + libcss/08 only).
+
+## 2026-12-23 -- unit 706 (scoped): RTL order, Arabic joining, text-align-last start/end
+
+Landed solo by Hermes (Claude at the 5-hour limit, resets 2026-12-23T02:20:00
+Europe/London). Restage pre applied: 796 failed: 2; restage-verified
+after: applied: 797 failed: 2 (known warts libhubbub/04 + libcss/08 only).
+
+**Problem.** Arabic and Hebrew text was drawn left to right and unshaped,
+and `text-align-last: start` / `end` always meant left / right, whatever
+the block's direction.
+
+**Fix (patch 706).**
+- `utils/vb_bidi.{c,h}`: a simplified UAX #9 for one line -- first-strong
+  base level, EN after AL becomes AN, ET between two numbers, neutrals
+  between two runs of the same level take that level, marks take the
+  previous character's level; then runs of equal level, the run sequence
+  reversed in RTL paragraphs and a run reversed when its level is odd.
+  Arabic joining is done in logical order: joining classes for
+  U+0621..U+064A mapped to presentation forms B (FE80-FEF4), lam-alef
+  ligatures (FEF5-FEFC), ZWJ forces a join and ZWNJ breaks one.
+- `frontends/vita/text.c`: `vita_text_width`, `vita_text_draw` and
+  `vita_text_glyphs` measure and draw the visual-order, joined form
+  when a run contains R/AL text, so layout widths and pixels cannot
+  disagree. Ordinary text takes the fast path.
+- `content/handlers/html/layout.c`: `text-align-last: start` / `end`
+  (and justify on the last line) resolve against the block's
+  direction -- in rtl, start is the right, end is the left.
+
+**Tests.** `tools/test_vita_text.c`: 13 `vb_bidi_visual` cases (Hebrew
+reversal, R run at the end of an LTR line, Latin in an RTL paragraph,
+beh/teh/alef initial-medial-final, meem+alef, lam-alef, beh beh,
+ZWJ/ZWNJ, digit after alef) plus an RTL width check. `CSS-706-bidi`
+(BI706 4/4): start/end on the last line in rtl and ltr blocks.
+
+**Still open.** Not run on the Vita. Extension Arabic letters
+(U+0671 on) reorder but are not joined -- DejaVu has no presentation
+forms for them; isolates and explicit bidi controls are not mapped;
+line splitting in `frontends/vita/layout.c` still measures logical
+code points, so a very long RTL line can split a pixel or two off.
+`unicode-bidi: isolate` and `dir=auto` remain open (unit 592 note).
+
+**Gate.** gate706.log exit 0 (106/106 plotter, 44/44 text engine,
+BI706 4/4, full suite).
