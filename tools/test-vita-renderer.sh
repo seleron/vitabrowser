@@ -53,6 +53,7 @@ FT_PC="$WORK/host-freetype/lib/pkgconfig:$WORK/host-brotli/lib/pkgconfig"
 gcc -std=c99 -D_DEFAULT_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter \
 	-Werror $INC $(PKG_CONFIG_PATH="$FT_PC" pkg-config --cflags freetype2) -o "$OUT-text" \
 	"$ROOT/tools/test_vita_text.c" \
-	"$NS/frontends/vita/text.c" $(PKG_CONFIG_PATH="$FT_PC" pkg-config --libs --static freetype2) \
+	"$NS/frontends/vita/text.c" \
+	"$NS/utils/vb_bidi.c" $(PKG_CONFIG_PATH="$FT_PC" pkg-config --libs --static freetype2) \
 	"$WORK/applytest/prefix/lib/libwapcaplet.a" -lz
 "$OUT-text" "$FONTS"

@@ -830,6 +830,7 @@ CSS-709-values file:///app0:/testpages/CSS-709-values.html
 CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
 CSS-691b-invert file:///app0:/testpages/CSS-691b-invert.html
+CSS-706-bidi file:///app0:/testpages/CSS-706-bidi.html
 JS-713-title file:///app0:/testpages/JS-713-title.html
 JS-714-srcset file:///app0:/testpages/JS-714-srcset.html
 JS-715-source-track file:///app0:/testpages/JS-715-source-track.html
@@ -3342,6 +3343,14 @@ s691bpx=
 s691bw="0,0,0 255,255,255 0,0,0 128,128,128 128,128,128 0,255,255 0,0,0 255,255,255 255,255,255 0,0,0 "
 echo "  CSS-691b-invert: ${s691bpx:-none} ($s691bw)"
 [ "$s691bpx" = "$s691bw" ] || fail "filter: invert() on an SVG background"
+# Unit 706 (scoped): text-align-last start/end are direction-relative
+# (rtl start = right, rtl end = left). The transform itself (UAX #9
+# order, Arabic joining) is checked by the host text-engine test.
+bi706seg=$(pgseg CSS-706-bidi)
+bi706r=$(printf '%s\n' "$bi706seg" | sed -n 's/.*\[js\] \(BI706: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-706-bidi: ${bi706r:-no result} (BI706: 4/4 passed)"
+[ -n "$bi706seg" ] && printf '%s\n' "$bi706seg" | grep -o '\[js\] BI706 [0-9]* FAIL.*' | head -10
+[ "$bi706r" = "BI706: 4/4 passed" ] || fail "text-align-last start/end in rtl"
 # Unit 704a: which children a structural rule can reach. A rule in :has() never
 # matches here; ":is(.a .b):last-child", ":is(.a .b)>:not(:last-child)" and
 # ".l>:not([x],:last-child)" name their element or its parent. Each was read as

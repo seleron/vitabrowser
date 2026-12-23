@@ -24,6 +24,7 @@
 #include <vita2d.h>
 
 #include "utils/utf8.h"
+#include "utils/vb_bidi.h" /* patch 706 */
 #include "utils/log.h"
 #include "vita/text.h"
 #include "content/handlers/html/vb_webfont.h"
@@ -419,6 +420,36 @@ int main(int argc, char **argv)
 		vita_text_draw(&s, 0, 20, "Hg", 2, 0xff000000);
 		CHECK(vita_text_stats.rasterised == r0 + 2 && ndraws == 2 &&
 		      atlas_clean(), "after the reset glyphs render again, cleanly");
+	}
+
+	/* Patch 706: vb_bidi_visual -- UAX #9 order, Arabic joining. */
+	{
+		static const struct { const char *in, *want; } bidi[] = {
+			{ "\xd7\x90\xd7\x91\xd7\x92", "\xd7\x92\xd7\x91\xd7\x90" },
+			{ "\x41\x42\x43\xd7\x90", "\x41\x42\x43\xd7\x90" },
+			{ "\x41\x42\xd7\x90\xd7\x91", "\x41\x42\xd7\x91\xd7\x90" },
+			{ "\xd7\x90\xd7\x91\x61\x62\x63", "\x61\x62\x63\xd7\x91\xd7\x90" },
+			{ "\xd8\xa8\xd8\xaa\xd8\xa7", "\xef\xba\x8e\xef\xba\x98\xef\xba\x91" },
+			{ "\xd9\x85\xd8\xa7", "\xef\xba\x8e\xef\xbb\xa3" },
+			{ "\xd8\xa7", "\xef\xba\x8d" },
+			{ "\xd8\xa8\xd8\xa8", "\xef\xba\x90\xef\xba\x91" },
+			{ "\x68\x65\x6c\x6c\x6f", "\x68\x65\x6c\x6c\x6f" },
+			{ "\xd8\xa8\x20\xd8\xaf", "\xef\xba\xa9\x20\xef\xba\x8f" },
+			{ "\xd8\xa8\xe2\x80\x8d\xd8\xaf", "\xef\xba\xaa\xe2\x80\x8d\xef\xba\x91" },
+			{ "\xd8\xa8\xe2\x80\x8c\xd8\xaf", "\xef\xba\xa9\xe2\x80\x8c\xef\xba\x8f" },
+			{ "\xd8\xa7\xd9\xa1", "\xd9\xa1\xef\xba\x8d" },
+		};
+		size_t bi;
+		for (bi = 0; bi < sizeof(bidi) / sizeof(bidi[0]); bi++) {
+			size_t ol;
+			char *got = vb_bidi_visual(bidi[bi].in, strlen(bidi[bi].in), &ol);
+			CHECK(got != NULL && strcmp(got, bidi[bi].want) == 0,
+			      "706 bidi %s -> %s", bidi[bi].in, got ? got : "(null)");
+			free(got);
+		}
+		CHECK(vita_text_width(&s, "hello", 5) > 0 &&
+		      vita_text_width(&s, "\xd7\x90\xd7\x91\xd7\x92", 6) > 0,
+		      "706: RTL runs still measure");
 	}
 
 	printf("atlas: %u pages, %u rasterised, %u hits, %u flushes, %u dropped\n",
