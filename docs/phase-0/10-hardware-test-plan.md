@@ -36206,3 +36206,34 @@ An ordinary run passes with and without the fix (malloc mostly returns zeroes). 
 (`MALLOC_PERTURB_`, ten patterns) the old build gets 34/40 on one of them, the new one 40/40 on all.
 
 **Gate.** gate740.log exit 0 (740 and 744 in one gate; two runs before failed on the timing row named above only).
+
+## 2026-12-23 -- units 745 and 746: loads stop waiting for frames; var() lookups by index
+
+**Problem (745).** A page's load waited three frames (16 ms each) for nothing:
+the style fetcher answered one entry a pass (33 ms per `<style>`), a freed fetch
+place waited a pass to be given away, and the main loop slept a frame unless a
+JavaScript timer was due, even with the browser's own scheduled steps pending.
+
+**Fix (patch 745).** `fetcher_poll()` goes round while places come free (up to
+16 rounds); the main loop sleeps until the next scheduled step is due, at
+least 1 ms; the local-rebuild cost guard (309) now takes twice the first
+build's wall time plus a frame, since the sample leaves out layout and paint.
+
+**Problem (746).** The px-calc pass (683) for line-height and border-radius
+searched the whole sheet for the last definition of each `var()` it met, and
+scanned back to the start for an `@media print` around each: about 60% of the
+time github.com's sheets took here.
+
+**Fix (patch 746).** Definitions are indexed once per pass (by name hash,
+`@media` blocks by the index of patch 496); a lookup takes the last
+definition outside `@media print`. The pass's input text does not change
+while the index lives.
+
+**Gate.** gate745.log exit 0 on the third run; `run-vita-sim.sh` now checks
+that loading the 60 `<style>` elements of CSS-744-layer-first waits at most
+1000 ms idle. Restage: applied: 817 failed: 2 (known warts only).
+
+**Landing.** Built by Claude, gated, then left staged when the 5-hour limit
+hit at 17:14Z (reset 20:00 Europe/London). Committed solo by the watchdog as
+6a06660; push blocked by the cron remote-write guard, push-pending. Not run
+on the Vita.
