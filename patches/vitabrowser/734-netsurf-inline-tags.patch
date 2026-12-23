@@ -1,0 +1,835 @@
+# netsurf: lines, words and spaces across tags (patch 734)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 730)
+#
+#
+# A word or picture wider than its line was followed by an empty line when a
+# closing tag, white space or a <br> came after it. They stay on its line now
+# (layout_line_after_overfull()). A line below a float was 1 px too low.
+#
+# A line could end wherever a tag starts or ends, in the middle of a word:
+# "foo<b>bar</b>", a comma after a link, "x<sup>2</sup>". layout_break_back()
+# looks back for a place where a line may end, also inside an earlier text; the
+# smallest width counts such words whole. <nobr> does not wrap.
+#
+# White space that goes on through tags is one space, the first, in the font it
+# stands in, and none at the ends of a line: "<b>aa </b> bb" had two. An
+# absolutely placed box no longer widens a shrink-to-fit parent.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -427,6 +427,10 @@
+ 	 */
+ 	int space;
+ 
++	/** VitaBrowser unit 736: a space is there, but white space before it
++	 * or the end of the line took it: space is 0 */
++	bool space_collapsed;
++
+ 	/**
+ 	 * #251: extra px to add to each internal space when rendering this
+ 	 * text box, for text-align:justify. Set per justified line in
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -253,6 +253,7 @@
+ 	box->text = NULL;
+ 	box->length = 0;
+ 	box->space = 0;
++	box->space_collapsed = false;	/* unit 736 */
+ 	box->href = (href == NULL) ? NULL : nsurl_ref(href);
+ 	box->target = target;
+ 	box->title = title;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -87,6 +87,17 @@
+ static int line_height(const css_unit_ctx *unit_len_ctx,
+ 		const css_computed_style *style);
+ 
++/* unit 734: may a line end before a box of text? */
++enum layout_before {
++	LAYOUT_BREAK,		/* a line may end before the box */
++	LAYOUT_NO_BREAK,	/* it goes on a word, or a mark follows one */
++	LAYOUT_LINE_START	/* nothing is before it on the line */
++};
++static enum layout_before layout_break_before(const struct box *first,
++		struct box *b, struct box **to);
++static int layout_edges_before(const html_content *content,
++		const struct box *b);
++
+ /* Unit 730: an <input> or <select> clips what is in it but does not scroll,
+  * so it keeps its smallest width: flex rows squeezed them to their borders. */
+ static bool layout_only_clips(const struct box *b)
+@@ -848,7 +859,8 @@
+ static const css_computed_style *vb_space_style(struct box *b)
+ {
+ 	struct box *p;
+-	int depth = 0;
++	/* the space after an end tag is outside its element (unit 736) */
++	int depth = b->type == BOX_INLINE_END ? 1 : 0;
+ 
+ 	for (p = b->prev; p != NULL; p = p->prev) {
+ 		if (p->type == BOX_INLINE_END) {
+@@ -973,6 +985,9 @@
+ 	return ch == AUTO ? AUTO : FPCT_OF_INT_TOINT(value, ch);
+ }
+ 
++static bool layout_is_away(const struct box *b);
++static bool layout_no_text(const struct box *b);
++
+ /**
+  * Calculate minimum and maximum width of a line.
+  *
+@@ -1001,6 +1016,8 @@
+ 	struct box *block;
+ 	plot_font_style_t fstyle;
+ 	bool no_wrap;
++	int word = 0;		/* unit 734: of the word that goes on */
++	struct box *end;
+ 
+ 	assert(first->parent);
+ 	assert(first->parent->parent);
+@@ -1068,9 +1085,11 @@
+ 			}
+ #endif
+ 			layout_minmax_block(b, font_func, content);
+-			if (min < b->min_width)
+-				min = b->min_width;
+-			max += b->max_width;
++			if (!layout_is_away(b)) {	/* unit 736 */
++				if (min < b->min_width)
++					min = b->min_width;
++				max += b->max_width;
++			}
+ 			if (b->next)
+ 				max += vb_atomic_space(b, font_func,
+ 						content);
+@@ -1107,15 +1126,20 @@
+ 				max += b->space;
+ 			}
+ 			*line_has_height = true;
+-			/* \todo  update min width, consider fractional extra */
++			if (0 < fixed)
++				word += fixed;	/* unit 734 */
+ 		} else if (b->type == BOX_INLINE_END) {
+ 			fixed = frac = 0;
+ 			calculate_mbp_width(&content->unit_len_ctx,
+ 					b->inline_end->style, RIGHT,
+ 					true, true, true,
+ 					&fixed, &frac);
+-			if (0 < fixed)
++			if (0 < fixed) {
+ 				max += fixed;
++				word += fixed;	/* unit 734 */
++				if (min < word && !no_wrap)
++					min = word;
++			}
+ 
+ 			if (b->next) {
+ 				if (b->space == UNKNOWN_WIDTH) {
+@@ -1191,8 +1215,17 @@
+ 			} else if (no_wrap_box) {
+ 				/* This inline box can't be wrapped,
+ 				 * for min, consider box's width */
+-				if (min < b->width)
+-					min = b->width;
++				struct box *to;
++
++				if (layout_break_before(NULL, b, &to) !=
++						LAYOUT_NO_BREAK)
++					word = layout_edges_before(content, b);
++				else	/* spaces that do not wrap */
++					for (; to != b; to = to->next)
++						word += max(to->space, 0);
++				word += b->width;
++				if (min < word)
++					min = word;
+ 
+ 			} else if (b->parent->flags & NEED_MIN) {
+ 				/* If we care what the minimum width is,
+@@ -1202,6 +1235,16 @@
+ 				/* fixes993, patch 705 - a word ends at a space or
+ 				 * wherever else a line may: after a hyphen,
+ 				 * between two ideographs. */
++				/* unit 734: the first may go on the last of
++				 * the box before */
++				struct box *to;
++
++				if (layout_break_before(NULL, b, &to) !=
++						LAYOUT_NO_BREAK)
++					word = layout_edges_before(content, b);
++				else	/* spaces that do not wrap */
++					for (; to != b; to = to->next)
++						word += max(to->space, 0);
+ 				i = 0;
+ 				while (i < b->length) {
+ 					if (b->text[i] == ' ') { i++; continue; }
+@@ -1217,8 +1260,9 @@
+ 					}
+ 					font_func->width(&fstyle, b->text + i,
+ 							 j - i, &width);
+-					if (min < width)
+-						min = width;
++					word = i == 0 ? word + width : width;
++					if (min < word)
++						min = word;
+ 					i = j;
+ 				}
+ 			}
+@@ -1368,6 +1412,22 @@
+ 		*line_has_height = true;
+ 	}
+ 
++	/* unit 736: the space at the end of a line takes no room */
++	for (end = b != NULL ? b->prev : first->parent->last; end != NULL;
++			end = end->prev) {
++		if (end->type != BOX_BR && end->next != NULL &&
++				end->space > 0 && end->space != UNKNOWN_WIDTH) {
++			max -= end->space;
++			if (no_wrap)
++				min -= end->space;
++		}
++		if (end == first || (end->type != BOX_BR &&
++				!layout_no_text(end)))
++			break;
++	}
++	if (max < min)
++		max = min;
++
+ 	if (first_line) {
+ 		/* todo: handle percentage values properly */
+ 		/* todo: handle text-indent interaction with floats */
+@@ -1407,6 +1467,72 @@
+ }
+ 
+ 
++static bool layout_is_tag(const struct box *b);
++
++/** An inline element with nothing in it. Not an <img>, a <canvas> and so on,
++ * whose picture may not be there yet. */
++static bool layout_is_empty_inline(const struct box *b)
++{
++	static const char *const names[] = { "a", "abbr", "b", "big", "cite",
++		"code", "em", "font", "i", "label", "s", "small", "span",
++		"strong", "sub", "sup", "time", "u" };
++	dom_string *name = NULL;
++	bool known = false;
++	size_t i;
++
++	if (b->type != BOX_INLINE || b->object != NULL || b->text != NULL ||
++	    b->gadget != NULL || b->node == NULL ||
++	    (b->flags & (REPLACE_DIM | IFRAME | IS_REPLACED)) ||
++	    dom_element_get_tag_name((dom_element *)b->node, &name) !=
++			DOM_NO_ERR || name == NULL)
++		return false;
++	for (i = 0; !known && i != sizeof(names) / sizeof(names[0]); i++)
++		known = strcasecmp(dom_string_data(name), names[i]) == 0;
++	dom_string_unref(name);
++	return known;
++}
++
++/** A box that is not a letter or a picture on the line. */
++static bool layout_no_text(const struct box *b)
++{
++	return layout_is_tag(b) || layout_is_away(b) ||
++			b->type == BOX_FLOAT_LEFT || b->type == BOX_FLOAT_RIGHT ||
++			layout_is_empty_inline(b);
++}
++
++/**
++ * Unit 736: white space that goes on through tags is one space, the first of
++ * them, and none at the start of a line: CSS 2.1, 16.6.1.  A box carries the
++ * space after it, a start tag the one its element starts with.
++ */
++static void layout_collapse_spaces(struct box *inline_container,
++		const struct gui_layout_table *font_func,
++		const html_content *content)
++{
++	struct box *b;
++	bool had = true;
++
++	for (b = inline_container->children; b != NULL; b = b->next) {
++		if (!layout_no_text(b))
++			had = b->type == BOX_BR;
++		if (b->space_collapsed) {
++			/* what was before it may have changed */
++			b->space = UNKNOWN_WIDTH;
++			b->space_collapsed = false;
++		}
++		if (b->space == 0)
++			continue;
++		if (had) {
++			b->space = 0;
++			b->space_collapsed = true;
++			continue;
++		}
++		had = true;
++		if (b->type == BOX_INLINE_END)
++			vb_atomic_space(b, font_func, content);
++	}
++}
++
+ /**
+  * Calculate minimum and maximum width of an inline container.
+  *
+@@ -1436,6 +1562,8 @@
+ 
+ 	*has_height = false;
+ 
++	layout_collapse_spaces(inline_container, font_func, content);
++
+ 	for (child = inline_container->children; child; ) {
+ 		child = layout_minmax_line(child, &line_min, &line_max,
+ 				first_line, &line_has_height, font_func,
+@@ -5232,6 +5360,386 @@
+ 	return NULL;
+ }
+ 
++/* ---- VitaBrowser unit 734: words that run through several elements ---------
++ *
++ * "foo<b>bar</b>," is one word: no line ends where a tag starts or ends in it.
++ * Every text box was taken for a word of its own, so lines broke there. */
++
++static bool layout_text_wraps(const struct box *b)
++{
++	enum css_white_space_e ws = css_computed_white_space(b->style);
++
++	return ws != CSS_WHITE_SPACE_NOWRAP && ws != CSS_WHITE_SPACE_PRE;
++}
++
++/** The start or the end of an inline element. */
++static bool layout_is_tag(const struct box *b)
++{
++	return b->type == BOX_INLINE_END || (b->type == BOX_INLINE &&
++			b->inline_end != NULL && b->object == NULL &&
++			b->text == NULL && !(b->flags & (REPLACE_DIM | IFRAME)));
++}
++
++/** A box that takes no part in the line. */
++static bool layout_is_away(const struct box *b)
++{
++	return b->style != NULL && (css_computed_position(b->style) ==
++			CSS_POSITION_ABSOLUTE || css_computed_position(b->style) ==
++			CSS_POSITION_FIXED);
++}
++
++/** Whether a line may end between any two letters of a text. */
++static bool layout_text_shatters(const struct box *b, bool all)
++{
++	enum css_overflow_wrap_e ow;
++
++	if (css_computed_word_break(b->style) == CSS_WORD_BREAK_BREAK_ALL)
++		return true;
++	ow = css_computed_overflow_wrap(b->style);
++	return !all && (ow == CSS_OVERFLOW_WRAP_BREAK_WORD ||
++			ow == CSS_OVERFLOW_WRAP_ANYWHERE);
++}
++
++/** Whether a line may end between two pieces of text beside each other. */
++static bool layout_break_between(const struct box *a, const struct box *b)
++{
++	char buf[40];
++	size_t from = a->length, n, m;
++	bool keep_all = css_computed_word_break(b->style) ==
++			CSS_WORD_BREAK_KEEP_ALL;
++
++	if (a->text[a->length - 1] == ' ' || b->text[0] == ' ' ||
++	    layout_text_shatters(b, true))
++		return true;
++	/* a soft hyphen */
++	if (a->length >= 2 && memcmp(a->text + a->length - 2, "\xC2\xAD", 2) == 0)
++		return true;
++	/* the rules look at a few characters on both sides */
++	while (from > 0 && a->length - from < 16)
++		from = utf8_prev(a->text, from);
++	n = a->length - from;
++	memcpy(buf, a->text + from, n);
++	for (m = 0; m < b->length && m < 16; )
++		m = utf8_next(b->text, b->length, m);
++	memcpy(buf + n, b->text, m);
++	return vb_linebreak_before(buf, n + m, n, keep_all);
++}
++
++/**
++ * Whether a line may end before a box.
++ *
++ * \param  first  first box of the line; NULL: look back to the last <br>
++ * \param  b      a box after it, or it
++ * \param  to     set to the text box that b goes on, with LAYOUT_NO_BREAK
++ */
++static enum layout_before layout_break_before(const struct box *first,
++		struct box *b, struct box **to)
++{
++	struct box *p = b;
++	bool held = false;	/* by a space that does not wrap */
++
++	*to = NULL;
++	if (b->type != BOX_TEXT || b->object != NULL || b->text == NULL ||
++	    b->length == 0)
++		return LAYOUT_BREAK;
++	while (p != first && p->prev != NULL) {
++		p = p->prev;
++		if (p->type == BOX_FLOAT_LEFT || p->type == BOX_FLOAT_RIGHT)
++			continue;
++		if (p->type == BOX_INLINE_BLOCK && layout_is_away(p))
++			continue;
++		if (layout_is_tag(p)) {
++			/* the space after an end is its parent's */
++			if (p->space != 0) {
++				if (layout_text_wraps(p->type == BOX_INLINE ?
++						p : b))
++					return LAYOUT_BREAK;
++				held = true;
++			}
++			continue;
++		}
++		if (p->type != BOX_TEXT || p->object != NULL || p->text == NULL)
++			return LAYOUT_BREAK;
++		if (p->space != 0) {
++			if (layout_text_wraps(p))
++				return LAYOUT_BREAK;
++			held = true;
++		}
++		if (p->length == 0)
++			continue;
++		if (!held && layout_break_between(p, b))
++			return LAYOUT_BREAK;
++		*to = p;
++		return LAYOUT_NO_BREAK;
++	}
++	return LAYOUT_LINE_START;
++}
++
++static bool layout_soft_hyphen(const struct box *b, size_t i)
++{
++	return i + 2 < b->length && memcmp(b->text + i, "\xC2\xAD", 2) == 0;
++}
++
++/** Cut a text where layout_break_inside() said. */
++static bool layout_break_at(html_content *content, struct box *b, size_t off)
++{
++	plot_font_style_t fstyle;
++	bool shy = layout_soft_hyphen(b, off);
++	int w = 0, h = 0;
++
++	font_plot_style_from_css(&content->unit_len_ctx, b->style, &fstyle);
++	content->font_func->width(&fstyle, b->text, off, &w);
++	if (shy)
++		content->font_func->width(&fstyle, "-", 1, &h);
++	if (b->width == UNKNOWN_WIDTH)
++		content->font_func->width(&fstyle, b->text, b->length,
++				&b->width);
++	return layout_text_box_split(content, &fstyle, b, off, w + h, shy);
++}
++
++/** The last (or first) place in a text where a line may end, 0 for none. */
++static size_t layout_break_inside(const struct box *b, bool last)
++{
++	bool keep_all = css_computed_word_break(b->style) ==
++			CSS_WORD_BREAK_KEEP_ALL;
++	size_t i, found = 0;
++
++	if (!layout_text_wraps(b))
++		return 0;
++	for (i = 1; i < b->length; i++) {
++		if (((unsigned char)b->text[i] & 0xc0) == 0x80)
++			continue;
++		if (b->text[i] == ' ' || layout_soft_hyphen(b, i) ||
++		    vb_linebreak_before(b->text, b->length, i, keep_all)) {
++			found = i;
++			if (!last)
++				break;
++		}
++	}
++	return found;
++}
++
++/**
++ * Find where a line ends when a text does not fit and may not start the next
++ * one, because it goes on a word.
++ *
++ * \param  first  the line's first box
++ * \param  orig   the text, or the start or end of an inline element, that
++ *                does not fit
++ * \param  at     set to the box to break before, or in
++ * \param  off    set to the place in it, 0 for before it
++ * \return LAYOUT_BREAK: right before over, nothing is special;
++ *         LAYOUT_NO_BREAK: at \a at; LAYOUT_LINE_START: the word starts the
++ *         line, there is no such place
++ */
++static enum layout_before layout_break_back(struct box *first,
++		struct box *orig, struct box **at, size_t *off)
++{
++	struct box *over = orig, *b = over, *to, *q;
++	enum layout_before how;
++
++	*off = 0;
++	if (over->type == BOX_INLINE) {
++		/* the start of an element goes with what is in it */
++		for (b = over->next; b != NULL && layout_is_tag(b); )
++			b = b->next;
++		if (b == NULL || b->type != BOX_TEXT)
++			return LAYOUT_BREAK;
++	} else if (over->type == BOX_INLINE_END) {
++		/* an end with what is before it */
++		for (b = over; b != first && layout_is_tag(b); )
++			b = b->prev;
++		if (b->type != BOX_TEXT || b->object != NULL ||
++		    b->text == NULL || b->length == 0)
++			return LAYOUT_BREAK;
++		/* unit 736: only the space is too much */
++		if (b->space != 0 && layout_text_wraps(b) && over->padding[RIGHT] +
++				over->border[RIGHT].width +
++				over->margin[RIGHT] <= 0)
++			return LAYOUT_BREAK;
++		*off = layout_break_inside(b, true);
++	}
++	over = b;
++	how = *off != 0 ? LAYOUT_NO_BREAK : LAYOUT_BREAK;
++	while (*off == 0 && (how = layout_break_before(first, b, &to)) ==
++			LAYOUT_NO_BREAK) {
++		*off = layout_break_inside(to, true);
++		b = to;
++	}
++	if (b == over && *off == 0 && (how == LAYOUT_LINE_START ||
++			orig->type != BOX_INLINE_END))
++		return how;
++	/* a float on the way has its place already */
++	for (q = b; q != over; q = q->next)
++		if (q->type == BOX_FLOAT_LEFT || q->type == BOX_FLOAT_RIGHT)
++			return LAYOUT_BREAK;
++	*at = b;
++	return how == LAYOUT_LINE_START ? how : LAYOUT_NO_BREAK;
++}
++
++/** The width of the left edges of the inline elements a text starts. */
++static int layout_edges_before(const html_content *content,
++		const struct box *b)
++{
++	int fixed = 0;
++	float frac = 0;
++
++	for (b = b->prev; b != NULL && b->type == BOX_INLINE &&
++			layout_is_tag(b); b = b->prev)
++		calculate_mbp_width(&content->unit_len_ctx, b->style, LEFT,
++				true, true, true, &fixed, &frac);
++	return max(fixed, 0);
++}
++
++/** Where what is before a box on its line ends. */
++static int layout_line_end(const struct box *first, const struct box *b)
++{
++	const struct box *p;
++	int x = 0;
++
++	for (p = first; p != NULL && p != b; p = p->next) {
++		if (p->type == BOX_FLOAT_LEFT || p->type == BOX_FLOAT_RIGHT)
++			continue;
++		if (p->type == BOX_TEXT)
++			x = p->x + p->width;
++		else if (p->type == BOX_INLINE_END)
++			x = p->x + p->padding[RIGHT] + p->border[RIGHT].width +
++					p->margin[RIGHT];
++		else if (p->type == BOX_INLINE && p->inline_end != NULL)
++			x = p->x + p->padding[LEFT] + p->width;
++		else
++			x = p->x + p->padding[LEFT] + p->width +
++					p->padding[RIGHT] +
++					p->border[RIGHT].width +
++					p->margin[RIGHT];
++	}
++	return x;
++}
++
++/** Unit 733: nothing but starts of inline elements (and floats) is before b. */
++static bool layout_only_starts(const struct box *first, const struct box *b)
++{
++	for (; first != NULL && first != b; first = first->next)
++		if (first->type != BOX_FLOAT_LEFT &&
++		    first->type != BOX_FLOAT_RIGHT &&
++		    (first->type != BOX_INLINE || first->inline_end == NULL ||
++		     first->object != NULL || first->text != NULL))
++			return false;
++	return first == b;
++}
++
++/**
++ * Unit 733: what follows something wider than its line. The ends of the inline
++ * elements it is in, white space and the <br> that ends it are no place to
++ * break the line: they made one of their own, empty.
++ *
++ * \param  over  the box that is too wide
++ * \param  b     the box the next line would start with
++ * \param  x     the line's width, updated
++ * \param  br    set to the <br>, if there is one
++ * \return the first box of the next line, or NULL
++ */
++static struct box *layout_line_after_overfull(struct box *over, struct box *b,
++		int width, int *x, struct box **br, html_content *content)
++{
++	struct box *end;
++
++	/* unit 736: an end or an empty element did not fit; if that was for
++	 * the space before it, it is still on this line */
++	if (over == b && b != NULL && b->prev != NULL &&
++			(b->type == BOX_INLINE_END || layout_no_text(b)) &&
++			b->prev->space != 0)
++		over = b->prev;
++	end = over->next;
++	while (end != NULL && end != b && end->type == BOX_INLINE_END)
++		end = end->next;
++	if (b == NULL || end != b)
++		return b;
++
++	/* unit 734: the rest of the word */
++	while (over->type == BOX_TEXT || layout_is_tag(over)) {
++		struct box *n = b, *to;
++		size_t off;
++
++		while (n != NULL && (layout_is_tag(n) ||
++				(n->type == BOX_INLINE_BLOCK && layout_is_away(n))))
++			n = n->next;
++		if (n == NULL || n->type != BOX_TEXT || n->text == NULL ||
++		    n->object != NULL || layout_text_shatters(n, false) ||
++		    layout_break_before(NULL, n, &to) != LAYOUT_NO_BREAK)
++			break;
++		for (; b != n; b = b->next) {
++			b->x = *x;
++			if (b->type == BOX_INLINE_BLOCK)
++				continue;
++			*x += b->space > 0 ? b->space : 0;
++			b->x = *x;
++			if (b->type == BOX_INLINE) {
++				b->x += b->margin[LEFT] + b->border[LEFT].width;
++				*x = b->x + b->padding[LEFT];
++			} else {
++				b->height = b->inline_end->height;
++				*x += b->padding[RIGHT] +
++						b->border[RIGHT].width +
++						b->margin[RIGHT];
++			}
++			b->width = 0;
++		}
++		off = layout_break_inside(n, false);
++		if (off != 0) {
++			if (!layout_break_at(content, n, off))
++				return n;
++		} else if (n->width == UNKNOWN_WIDTH) {
++			plot_font_style_t fstyle;
++
++			font_plot_style_from_css(&content->unit_len_ctx,
++					n->style, &fstyle);
++			content->font_func->width(&fstyle, n->text, n->length,
++					&n->width);
++			n->flags |= MEASURED;
++		}
++		n->x = *x;
++		*x += n->width;
++		over = n;
++		b = end = n->next;
++		if (off != 0)
++			return b;
++	}
++	/* an end is on the line of what it ends */
++	for (; b != NULL && b->type == BOX_INLINE_END; b = b->next) {
++		b->x = *x;
++		b->width = 0;
++		b->height = b->inline_end->height;
++		*x += b->padding[RIGHT] + b->border[RIGHT].width +
++				b->margin[RIGHT];
++	}
++	end = b;
++	while (end != NULL && (end->type == BOX_INLINE_END ||
++			layout_inline_shows_nothing(end, width, content)))
++		end = end->next;
++	if (end != NULL && end->type != BOX_BR)
++		return b;
++	for (; b != end; b = b->next) {
++		b->x = *x;
++		b->width = 0;
++		if (b->space == UNKNOWN_WIDTH)
++			b->space = 0;
++		if (b->type == BOX_INLINE_END) {
++			b->height = b->inline_end->height;
++			*x += b->padding[RIGHT] + b->border[RIGHT].width +
++					b->margin[RIGHT];
++		} else {
++			b->height = 0;
++		}
++	}
++	if (end == NULL)
++		return NULL;
++	end->x = *x;
++	end->width = 0;
++	*br = end;
++	return layout_line_after_br(end->next, width, x, content);
++}
++
+ /* ---- VitaBrowser unit 726: the height of a line, and where on it things go --
+  *
+  * CSS 2.1, 10.8. Every box of a line has a baseline; vertical-align says how
+@@ -6437,6 +6945,9 @@
+ 		size_t split = 0;
+ 		bool hyphen_break = false;
+ 		int w;
++		enum layout_before back = LAYOUT_BREAK;	/* unit 734 */
++		struct box *back_box = NULL;
++		size_t back_off = 0;
+ 		bool no_wrap = css_computed_white_space(
+ 				split_box->style) == CSS_WHITE_SPACE_NOWRAP ||
+ 				css_computed_white_space(
+@@ -6538,7 +7049,16 @@
+ 			 * references) ran 51 px past the screen. */
+ 			/* patch 705: ... or a break that comes too late, a
+ 			 * space or a '?' past the edge. */
+-			if ((split == 0 || w > x1 - x0 - x - space_before) &&
++			/* unit 734: a word that began before this box goes to
++			 * the next line whole */
++			if (split == 0 || w > x1 - x0 - x - space_before)
++				back = layout_text_shatters(split_box, true) ?
++						LAYOUT_BREAK :
++						layout_break_back(first,
++							split_box, &back_box,
++							&back_off);
++			if (back != LAYOUT_NO_BREAK &&
++			    (split == 0 || w > x1 - x0 - x - space_before) &&
+ 					split_box->length > 1) {
+ 				enum css_word_break_e wb =
+ 					css_computed_word_break(split_box->style);
+@@ -6594,6 +7114,7 @@
+ 					if (char_off > 0 &&
+ 					    char_off < split_box->length &&
+ 					    (inline_count == 1 ||
++					     back == LAYOUT_LINE_START ||
+ 					     wb == CSS_WORD_BREAK_BREAK_ALL)) {
+ 						split = char_off;
+ 						w = char_x;
+@@ -6606,6 +7127,10 @@
+ 
+ 		if (split == 0)
+ 			w = split_box->width;
++		if (split_box != first && (layout_is_tag(split_box) ||
++				(no_wrap && split_box->type == BOX_TEXT)))
++			back = layout_break_back(first, split_box, &back_box,
++					&back_off);
+ 
+ 
+ 		NSLOG(layout, DEBUG,
+@@ -6620,9 +7145,45 @@
+ 		      right,
+ 		      inline_count);
+ 
+-		if ((split == 0 || x1 - x0 <= x + space_before + w) &&
++		if (back == LAYOUT_NO_BREAK &&
++		    (split == 0 || x1 - x0 < x + space_before + w)) {
++			/* unit 734 */
++			if (back_off != 0) {
++				if (!layout_break_at(content, back_box, back_off))
++					return false;
++				b = back_box->next;
++			} else {
++				b = layout_678_rewind_inline_starts(first,
++						back_box);
++			}
++			x = layout_line_end(first, b);
++
++		} else if (back == LAYOUT_LINE_START && !left && !right &&
++				layout_is_tag(split_box)) {
++			/* the word goes on in this element, or ends with it */
++			b = split_box;
++			split_box = split_box->prev;
++
++		} else if (back == LAYOUT_LINE_START && (left || right) &&
++				!layout_only_starts(first, split_box) &&
++				!layout_text_shatters(split_box, false) &&
++				(split == 0 || x1 - x0 < x + space_before + w)) {
++			/* unit 734: all of the word goes below the float */
++			used_height = 1;
++			if (left)
++				used_height = max(used_height,
++						left->y + left->height - cy);
++			if (right)
++				used_height = max(used_height,
++						right->y + right->height - cy);
++			b = first;
++
++		} else if ((split == 0 || x1 - x0 < x + space_before + w) &&
+ 				!left && !right &&
+-				(inline_count == 1 || (no_wrap && x == 0))) {
++				(inline_count == 1 || (no_wrap && x == 0) ||
++				 (back == LAYOUT_LINE_START &&
++				  !layout_text_shatters(split_box, false)) ||
++				 layout_only_starts(first, split_box))) {
+ 			/* first word of box doesn't fit, but no floats and
+ 			 * first box on line so force in. Patch 670: a
+ 			 * white-space:nowrap box too -- but only when
+@@ -6684,8 +7245,9 @@
+ 
+ 			NSLOG(layout, DEBUG,  "forcing");
+ 
+-		} else if ((split == 0 || x1 - x0 <= x + space_before + w) &&
+-				inline_count == 1) {
++		} else if ((split == 0 || x1 - x0 < x + space_before + w) &&
++				(inline_count == 1 ||
++				 layout_only_starts(first, split_box))) {
+ 			/* first word of first box doesn't fit, but a float is
+ 			 * taking some of the width so move below it */
+ 			assert(left || right);
+@@ -6698,18 +7260,20 @@
+ 				      left->y,
+ 				      left->height);
+ 
+-				used_height = left->y + left->height - cy + 1;
++				used_height = left->y + left->height - cy;
+ 
+ 				NSLOG(layout, DEBUG,  "used_height %i",
+ 				      used_height);
+ 
+ 			}
+ 			if (right && used_height <
+-					right->y + right->height - cy + 1)
+-				used_height = right->y + right->height - cy + 1;
++					right->y + right->height - cy)
++				used_height = right->y + right->height - cy;
+ 
+-			if (used_height < 0)
+-				used_height = 0;
++			/* unit 733: right below it, not 1 px further; but
++			 * always on */
++			if (used_height < 1)
++				used_height = 1;
+ 
+ 			/* Patch 678: take any trailing zero-width
+ 			 * inline-start boxes with the box below the float. */
+@@ -6717,7 +7281,7 @@
+ 
+ 			NSLOG(layout, DEBUG,  "moving below float");
+ 
+-		} else if (split == 0 || x1 - x0 <= x + space_before + w) {
++		} else if (split == 0 || x1 - x0 < x + space_before + w) {
+ 			/* first word of box doesn't fit so leave box for next
+ 			 * line. Patch 678: take any trailing zero-width
+ 			 * inline-start boxes with it, so the inline's first
+@@ -6747,6 +7311,8 @@
+ 			NSLOG(layout, DEBUG,  "fitting words");
+ 
+ 		}
++		b = layout_line_after_overfull(split_box, b, *width, &x,
++				&br_box, content);
+ 		move_y = true;
+ 	}
+ 
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -178,6 +178,9 @@
+ textarea:disabled { background-color: rgba(239, 239, 239, 0.3);
+ 	color: #545454; border-color: rgba(118, 118, 118, 0.3); cursor: default; }
+ 
++/* unit 734 */
++nobr { white-space: nowrap; }
++
+ /* patch 222: browsers' fieldset box; the rendered legend is a
+  * shrink-to-fit block lifted onto the top border (layout.c,
+  * vb_legend_margins, patch 228), and redraw runs the top border through

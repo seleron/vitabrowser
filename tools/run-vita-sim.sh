@@ -862,6 +862,9 @@ CSS-727-drops file:///app0:/testpages/CSS-727-drops.html
 FORM-730-size file:///app0:/testpages/FORM-730-size.html
 FORM-730-state file:///app0:/testpages/FORM-730-state.html
 FORM-730-look file:///app0:/testpages/FORM-730-look.html
+CSS-733-overfull-line file:///app0:/testpages/CSS-733-overfull-line.html
+CSS-734-words file:///app0:/testpages/CSS-734-words.html
+CSS-736-spaces file:///app0:/testpages/CSS-736-spaces.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3589,6 +3592,17 @@ echo "  FORM-730-look: [$s730c]"
 { pgseg FORM-730-size; pgseg FORM-730-state; } | grep -o '\[js\] \(FS730\|FD730\) .*FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s730a$s730b" = "FS730: 49/49 passedFD730: 35/35 passed" ] || fail "form controls: size, place or state"
 [ "$s730c" = "0,117,255 0,117,255 0,128,0 208,208,208 255,0,0 250,250,250 239,239,239 255,255,255 255,204,0 255,204,0" ] || fail "form controls: look"
+# Unit 734: lines and tags, measured against Chromium: no empty line after
+# something wider than its line, no line end inside a word because a tag starts
+# or ends there, one space however many tags it goes through.
+s734a=$(pgseg CSS-733-overfull-line | sed -n 's/.*\[js\] \(OL733: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s734b=$(pgseg CSS-734-words | sed -n 's/.*\[js\] \(WT734: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s734c=$(pgseg CSS-736-spaces | sed -n 's/.*\[js\] \(SP736: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-733-overfull-line: ${s734a:-no result} (OL733: 43/43 passed)"
+echo "  CSS-734-words: ${s734b:-no result} (WT734: 44/44 passed)"
+echo "  CSS-736-spaces: ${s734c:-no result} (SP736: 49/49 passed)"
+{ pgseg CSS-733-overfull-line; pgseg CSS-734-words; pgseg CSS-736-spaces; } | grep -o '\[js\] \(OL733\|WT734\|SP736\) .*FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s734a$s734b$s734c" = "OL733: 43/43 passedWT734: 44/44 passedSP736: 49/49 passed" ] || fail "lines, words and spaces across tags"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

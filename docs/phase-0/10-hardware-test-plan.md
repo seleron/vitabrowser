@@ -36052,3 +36052,47 @@ for structural rules), 461 (a change outside the document), 704b (nested changes
   parent holding a `<select>` and a class on a `<tr>` rebuild the page. No live load did this.
 - Hidden `<svg>` sprites and `<select>`s keep the old path.
 - Not run on the Vita.
+
+## 2026-12-23 -- unit 734 (with 733 and 736): lines, words and spaces across tags
+
+**Problem.** Three faults of lines with inline elements in them.
+- *733.* After something wider than its line, a closing tag, white space or `<br>` made an empty line
+  more. The line that moves below a float stood 1 px too low.
+- *734.* A line could end wherever a tag starts or ends, also inside a word: `foo<b>bar</b>`, the comma
+  after a link, the 2 of `x<sup>2</sup>`.
+- *736.* `<b>aa </b> bb` had two spaces (Hacker News: "ago  | 45 comments"), and the space after
+  `</big>` had the size of the big text. Spaces at the ends of a line widened shrink-to-fit boxes, and so
+  did absolutely placed boxes.
+
+**Cause.** `layout_line()` takes a line's boxes one by one, and where one does not fit, it broke before
+it. A box carries the space after it; nothing looked at two of them together.
+
+**Fix (patch 734, `layout.c`).**
+- `layout_line_after_overfull()`: what cannot start a line stays on the one before.
+- `layout_break_back()`: from the box that does not fit back to a place where a line may end (UAX 14 over
+  the seam, `white-space` and `word-break` of each side), also inside an earlier text. With a float
+  beside it a whole word moves below. The smallest width adds up the pieces of a word. `<nobr>` works.
+- `layout_collapse_spaces()`: the first of several spaces stays. The others are marked, not lost, for a
+  script may fill or empty what is before them. An empty element is looked through, but only the
+  known text elements: an `<img>` whose picture is not there yet looks as empty.
+
+**Tests**, against Chromium: `CSS-733-overfull-line` 43 rows, before 6; `CSS-734-words` 44, before 4;
+`CSS-736-spaces` 49, before 14. All pass now.
+
+**Disarms** (rows left of 43 / 44 / 49; the third page had 42 rows then):
+what ends a too wide line 6 / 24 / 39; 1 px below a float 40; words as before 734 5 of 44; the rest of
+a too wide word 24 of 44; ends with what they end 43 of 44; `nobr` 41 of 44; smallest width 40 of 44;
+one space 20 of 42; font of the space 39 of 42; absolute boxes 40 of 42; last space 35 of 42; a space
+before an end tag 38 and 39 of 42. Without the test for start tags, or without breaks inside an earlier
+text, the first two pages do not finish.
+
+**Wide check.** 713 pages: distance 1.537 -> 1.499, 13 closer. The first version of 736 moved images
+together that had not loaded yet; this run showed it on two pages, and it is a row of the test now. ASan: 131 pages, no memory errors.
+Scorecard of 726, 730, 733 and 734 together, build 716 against them, same hour: archwiki 96.7 -> 99.6, wpnews
+95.1 -> 98.1, wpblog 93.0 -> 95.2, example +1.6, textfiles +1.3, github +1.2, mdn +0.8. Hacker News
+-1.1 and google -10.8 are other headlines and trending searches than in the reference.
+
+**Left.** An empty element inside a word (`word<a></a>word`) is a place to break, as `<wbr>` is. A soft
+hyphen right before a tag does not break. The space before a padded end tag counts.
+
+**Gate.** gate734.log exit 0.
