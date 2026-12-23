@@ -846,6 +846,7 @@ JS-708-thrash file:///app0:/testpages/JS-708-thrash.html
 FORM-716-unowned file:///app0:/testpages/FORM-716-unowned.html
 CSS-718-baseline file:///app0:/testpages/CSS-718-baseline.html
 CSS-718-decoration file:///app0:/testpages/CSS-718-decoration.html
+CSS-719-trailing-br file:///app0:/testpages/CSS-719-trailing-br.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3431,6 +3432,11 @@ if [ -n "$s718d" ]; then
 fi
 echo "  CSS-718-decoration: $s718on of 93 line rows red, $s718off of 72 rows beside them blank"
 [ "$s718on/$s718off" = "93/72" ] || fail "text decoration lines"
+# Unit 719: heights of 37 blocks, and where the line after starts, with a <br> at the end of an inline element.
+s719r=$(pgseg CSS-719-trailing-br | sed -n 's/.*\[js\] \(BR719: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-719-trailing-br: ${s719r:-no result} (BR719: 39/39 passed)"
+pgseg CSS-719-trailing-br | grep -o '\[js\] BR719 FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$s719r" = "BR719: 39/39 passed" ] || fail "a <br> at the end of an inline element"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

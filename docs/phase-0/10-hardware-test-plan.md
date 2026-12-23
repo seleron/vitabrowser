@@ -35738,3 +35738,23 @@ those print times. Of the rest the four largest were looked at: their boxes stan
 Chromium's for older reasons, which text drawn too high had hidden.
 
 **Gate.** gate718.log exit 0.
+
+## 2026-12-23 -- unit 719: no empty line after a `<br>` that ends an inline element
+
+**Problem.** `<b>text<br></b>` took two lines; in browsers it takes one. Editors and mail
+templates write this often.
+
+**Cause.** The `<br>` ended the first line, and the box that closes the `<b>` began a second one,
+with nothing to show on it.
+
+**Fix (patch 719).** The ends of inline elements stay on the line that the `<br>` closed. If all that
+remains of the block's text is empty inline elements and white space that collapses, it stays there too.
+
+**Tests.** `CSS-719-trailing-br`, 39 rows: Chromium 39/39, before 19/39, now 39/39. Broken on purpose,
+one part at a time, each of the four parts turns 1 to 5 rows red.
+
+**Still open.** An `<img>` with a size and no `src` does not take its height on the line.
+
+**Neighbours.** Compared with 718, 720 and 721 together, see unit 718.
+
+**Gate.** gate719.log exit 0.
