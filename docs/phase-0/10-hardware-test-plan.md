@@ -35793,3 +35793,42 @@ taken out of the patch.
 `scrollend` is not sent. In a frame, `window.scrollY` is still the outer page's.
 
 **Gate.** gate720.log exit 0.
+
+## 2026-12-23 -- unit 721: `position: sticky` as in browsers
+
+**Problem.** Four faults, found by measuring one page in Chromium and here:
+- A sticky box stuck to the window, also inside a box that scrolls, and never let go at the end of
+  its container.
+- In a flex row it had no place of its own: what came after a sticky sidebar lay on top of it.
+- Without a `z-index`, the content that followed covered a sticky header.
+- Positioned children of a sticky box were laid out against, and painted at, the wrong place.
+
+Two more turned up while fixing those. A box with a `z-index` was not clipped by the
+`overflow: hidden` box it is in, which showed the hidden slides of carousels. And
+`elementFromPoint()` answered with the last element whose rectangle holds the point, covered or not.
+
+**Fix (patch 721).** One function says how far a sticky box is from its place: held inside its
+nearest scroller and inside its container. Painting, tapping and scripts all use it, and the two
+older copies are gone. A sticky box is a stacking context and a containing block. The overflow boxes
+between a raised box and its stacking context now clip it, for painting and for taps.
+`elementFromPoint()` is the browser's own hit test.
+
+**Tests.** `CSS-721-sticky`: 12 boxes in 6 scroll states, 108 values, Chromium 108/108, before
+24/108, now 108/108. `CSS-721-clip`: 11 hits as in Chromium, before 5 of 11, and 12 pixels.
+Four pixels show what is painted in a sticky box.
+
+**Disarms.** Nine parts taken out one at a time, each turns something red. Of the 108 sticky values:
+not held in its container 91, always the window 82, no place in a flex row 102, rectangles without
+the shift 56, `offsetTop` without it 102. By pixels or hits: not a stacking context 2 pixels, not a
+containing block 2, raised boxes not clipped 4, taps not clipped several hits.
+
+**Older check.** `JS-event-coords` asked `elementFromPoint()` about its first tap, which the gate makes
+below the window, and expected the element there. Browsers answer null outside the window; so does the
+page's expectation now.
+
+**Neighbours.** Compared with 718 to 720 together, see unit 718.
+
+**Still open.** A sticky grid item is held inside the grid, not its own cell. A percent translate on
+a parent is not counted.
+
+**Gate.** gate721.log exit 0.

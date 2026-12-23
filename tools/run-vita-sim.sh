@@ -848,6 +848,8 @@ CSS-718-baseline file:///app0:/testpages/CSS-718-baseline.html
 CSS-718-decoration file:///app0:/testpages/CSS-718-decoration.html
 CSS-719-trailing-br file:///app0:/testpages/CSS-719-trailing-br.html
 JS-720-element-scroll file:///app0:/testpages/JS-720-element-scroll.html
+CSS-721-sticky file:///app0:/testpages/CSS-721-sticky.html
+CSS-721-clip file:///app0:/testpages/CSS-721-clip.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3447,6 +3449,22 @@ echo "  JS-720-element-scroll: ${s720r:-no result} (ES720: 41/41 passed); [$s720
 pgseg JS-720-element-scroll | grep -o '\[js\] ES720 [0-9]* FAIL.*' | head -8 | sed 's/^/  /' || true
 [ "$s720r" = "ES720: 41/41 passed" ] || fail "scrolling elements from scripts"
 [ "$s720p" = "238,238,238 0,170,0 0,170,0 238,238,238" ] || fail "a scroller's painted place when its content grows"
+# Unit 721: where 12 sticky boxes are in 6 scroll states, their offsetTop, their
+# neighbours in flex and grid rows; what is painted in and over them; the clip
+# of boxes with a z-index, painted and hit.
+s721r=$(pgseg CSS-721-sticky | sed -n 's/.*\[js\] \(ST721: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s721h=$(pgseg CSS-721-clip | sed -n 's/.*\[js\] \(CL721 hits passed\).*/\1/p' | tail -1)
+s721px() { python3 "$ROOT/tools/vita-sim/png-pixel.py" "$1" $2 | awk '{printf "%s%s,%s,%s", s, $2, $3, $4; s=" "}'; }
+s721a=$(ls "$OUT"/snaps/N-*-CSS-721-sticky.png 2>/dev/null | head -1)
+s721b=$(ls "$OUT"/snaps/N-*-CSS-721-clip.png 2>/dev/null | head -1)
+[ -n "$s721a" ] && s721a=$(s721px "$s721a" "12,59 32,59 52,59 90,59")
+[ -n "$s721b" ] && s721b=$(s721px "$s721b" "30,30 80,30 320,30 400,70 440,70 640,30 690,30 750,30 800,30 20,195 860,135 860,160")
+echo "  CSS-721-sticky: ${s721r:-no result} (ST721: 108/108 passed); in it [$s721a]"
+echo "  CSS-721-clip: ${s721h:-no result} (CL721 hits passed); [$s721b]"
+{ pgseg CSS-721-sticky; pgseg CSS-721-clip; } | grep -o '\[js\] \(ST721\|CL721\) FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$s721r$s721h" = "ST721: 108/108 passedCL721 hits passed" ] || fail "position: sticky"
+[ "$s721a" = "255,0,0 0,0,255 255,0,255 0,170,0" ] || fail "what is painted in a sticky box"
+[ "$s721b" = "255,0,0 255,255,255 255,0,0 255,0,0 255,255,255 255,0,0 255,255,255 255,0,0 255,255,255 0,0,255 0,0,255 238,238,0" ] || fail "clipping of boxes with a z-index"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

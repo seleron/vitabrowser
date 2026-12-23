@@ -1,0 +1,1428 @@
+# netsurf: position: sticky inside its scroller and its container, above the page (patch 721)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 722)
+#
+# A sticky box was held at the window's edge for good, whatever scrolled it and
+# however far its container had gone. In a flex row it had no place of its own,
+# and later content with a background covered it.
+#
+# - interaction.c: html_sticky_shift(), one function for painting, hit testing
+#   and scripts: the nearest scroller's port, percentages of it, borders and
+#   margins, held inside the containing block. compute_sticky_shift(),
+#   sticky_pinned_at_point() and sticky_nearest_link() are gone.
+# - redraw.c: a sticky box is a stacking context and hoisted, as a fixed one is.
+#   hrb_draw(): the overflow boxes between a hoisted box and its stacking
+#   context clip it (a z-index in a carousel was not clipped at all).
+# - box_inspect.c: box_hoist_search() counts the shift, applies that clip and
+#   finds what hangs out of a hoisted box; box_hoist_clip().
+# - layout.c: a sticky box is a containing block. layout_internal.h: in a flex
+#   row it takes its place.
+# - macsurf_qjs.c, vita_polyfill.js: rects and offsetTop count it;
+#   elementFromPoint() is the engine's own hit test.
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -604,11 +604,11 @@
+ static struct box *box_walk_first;
+ 
+ /* exported interface documented in html/box_inspect.h */
+-struct box *box_walk_begin(struct box *root, int root_x, int root_y,
+-		int x, int y, int *box_x, int *box_y)
++struct box *box_walk_begin(struct html_content *html, struct box *root,
++		int root_x, int root_y, int x, int y, int *box_x, int *box_y)
+ {
+ 	int hx, hy;
+-	struct box *h = box_hoisted_at_point(root, root_x, root_y, x, y,
++	struct box *h = box_hoisted_at_point(html, root, root_x, root_y, x, y,
+ 			&hx, &hy);
+ 
+ 	if (h != NULL) {
+@@ -657,19 +657,9 @@
+ 	 * overwrite the event target while the gadget stayed on the
+ 	 * earlier positioned box. box_hoist_search's highest-z, later-in-
+ 	 * tree-order-wins rule then orders them as painted.
+-	 * Two exceptions stay in the document-order walk: a positioned
+-	 * box with a negative z-index (phase b paints below in-flow
+-	 * blocks, so a later overlapping in-flow sibling must win), and
+-	 * position:sticky with no explicit z-index (unit 640 hit-tests
+-	 * pinned sticky boxes at their painted position separately). */
+-	if (pos == CSS_POSITION_STICKY)
+-		/* Patch 681: sticky with a negative z-index paints in
+-		 * phase b like any positioned box; 664 returned on
+-		 * "z-index set" alone and hoisted it above in-flow
+-		 * blocks. Only sticky z-index >= 0 hoists here;
+-		 * sticky auto stays with unit 640's path. */
+-		return css_computed_z_index(b->style, &z) ==
+-				CSS_Z_INDEX_SET && z >= 0;
++	 * One exception stays in the document-order walk: a positioned box
++	 * with a negative z-index (phase b paints below in-flow blocks, so a
++	 * later overlapping in-flow sibling must win). */
+ 	if (css_computed_z_index(b->style, &z) == CSS_Z_INDEX_SET && z < 0)
+ 		return false;
+ 	return true;
+@@ -690,6 +680,49 @@
+ 	return true;
+ }
+ 
++/* exported interface documented in html/box_inspect.h */
++void box_hoist_clip(struct box *b, const struct box *sc, struct rect *r)
++{
++	uint8_t pos = css_computed_position(b->style);
++	bool skip = pos == CSS_POSITION_ABSOLUTE;
++	struct box *p;
++
++	r->x0 = r->y0 = -(1 << 28);
++	r->x1 = r->y1 = 1 << 28;
++	if (pos == CSS_POSITION_FIXED)
++		return;
++	for (p = b->parent; p != NULL && p != sc && p->parent != NULL;
++			p = p->parent) {
++		bool cx, cy;
++		int x, y;
++
++		if (p->style == NULL || p->type == BOX_INLINE)
++			continue;
++		pos = css_computed_position(p->style);
++		if (pos != CSS_POSITION_STATIC)
++			skip = false;	/* the containing block */
++		cx = !skip && box_overflow_x(p) != CSS_OVERFLOW_VISIBLE;
++		cy = !skip && box_overflow_y(p) != CSS_OVERFLOW_VISIBLE;
++		if (cx || cy) {
++			box_coords(p, &x, &y);
++			if (cx && r->x0 < x)
++				r->x0 = x;
++			if (cy && r->y0 < y)
++				r->y0 = y;
++			x += p->padding[LEFT] + p->width + p->padding[RIGHT];
++			y += p->padding[TOP] + p->height + p->padding[BOTTOM];
++			if (cx && r->x1 > x)
++				r->x1 = x;
++			if (cy && r->y1 > y)
++				r->y1 = y;
++		}
++		if (pos == CSS_POSITION_ABSOLUTE)
++			skip = true;
++		else if (pos == CSS_POSITION_FIXED)
++			break;
++	}
++}
++
+ static int32_t box_hoist_z(const struct box *b)
+ {
+ 	int32_t z = 0;
+@@ -723,7 +756,8 @@
+  * at x_off / y_off: painted last = highest z, then last in tree order.
+  * Stacking contexts that are not hoisted (opacity, transform) are walked
+  * through; close enough for hit testing. */
+-static struct box *box_hoist_search(struct box *box, int x_off, int y_off,
++static struct box *box_hoist_search(struct html_content *html, struct box *box,
++		const struct box *sc, int dx, int dy, int x_off, int y_off,
+ 		int x, int y, int depth, int32_t *best_z, int *hx, int *hy)
+ {
+ 	struct box *c, *best = NULL;
+@@ -732,21 +766,49 @@
+ 		return NULL;
+ 	for (c = box->children; c; c = c->next) {
+ 		int cx = x_off + c->x, cy = y_off + c->y;
++		struct rect hc;
+ 
+ 		if (box_is_hoisted(c)) {
+ 			int32_t z = box_hoist_z(c);
++			int bx, by;
++			bool hit;
+ 			if (box_is_outer_fixed(c)) {
+ 				cx += vb_fixed_scroll_x;
+ 				cy += vb_fixed_scroll_y;
+ 			}
++			/* unit 721: where it is painted, if there */
++			if (css_computed_position(c->style) ==
++					CSS_POSITION_STICKY) {
++				int sx, sy;
++				html_sticky_shift(html, c, &sx, &sy);
++				cx += sx;
++				cy += sy;
++			}
++			box_hoist_clip(c, sc, &hc);
++			if (x - dx < hc.x0 || x - dx >= hc.x1 ||
++			    y - dy < hc.y0 || y - dy >= hc.y1)
++				continue;
++			box_coords(c, &bx, &by);
++			bx = cx - bx;	/* what box_coords() does not count */
++			by = cy - by;
++			hit = box_hoist_hit(c, x - cx, y - cy);
++			if (!hit && (box_overflow_x(c) !=
++					CSS_OVERFLOW_VISIBLE ||
++				     box_overflow_y(c) !=
++					CSS_OVERFLOW_VISIBLE))
++				continue;	/* it clips what is in it */
+ 			/* pointer-events: none lets the click through (a
+ 			 * floating form label over its input, Google's
+-			 * sign-in); what is inside may still take it */
++			 * sign-in); what is inside may still take it, as it
++			 * may when it is outside the box */
+ 			if (css_computed_pointer_events(c->style) ==
+-					CSS_POINTER_EVENTS_NONE) {
++					CSS_POINTER_EVENTS_NONE ||
++			    css_computed_visibility(c->style) ==
++					CSS_VISIBILITY_HIDDEN ||
++			    !hit) {
+ 				int32_t nz = INT32_MIN;
+ 				int nx, ny;
+-				struct box *n = box_hoist_search(c,
++				struct box *n = box_hoist_search(html, c, c, bx, by,
+ 					cx - scrollbar_get_offset(c->scroll_x),
+ 					cy - scrollbar_get_offset(c->scroll_y),
+ 					x, y, depth + 1, &nz, &nx, &ny);
+@@ -758,10 +820,7 @@
+ 				}
+ 				continue;
+ 			}
+-			if (css_computed_visibility(c->style) !=
+-					CSS_VISIBILITY_HIDDEN &&
+-			    (best == NULL || z >= *best_z) &&
+-			    box_hoist_hit(c, x - cx, y - cy)) {
++			if (best == NULL || z >= *best_z) {
+ 				int32_t nz = INT32_MIN;
+ 				int nx, ny;
+ 				struct box *n;
+@@ -771,7 +830,7 @@
+ 				*hx = cx;
+ 				*hy = cy;
+ 				/* something hoisted inside it paints above */
+-				n = box_hoist_search(c,
++				n = box_hoist_search(html, c, c, bx, by,
+ 					cx - scrollbar_get_offset(c->scroll_x),
+ 					cy - scrollbar_get_offset(c->scroll_y),
+ 					x, y, depth + 1, &nz, &nx, &ny);
+@@ -786,7 +845,7 @@
+ 		if (c->children != NULL && c->gadget == NULL) {
+ 			int32_t nz = INT32_MIN;
+ 			int nx, ny;
+-			struct box *n = box_hoist_search(c,
++			struct box *n = box_hoist_search(html, c, sc, dx, dy,
+ 				cx - scrollbar_get_offset(c->scroll_x),
+ 				cy - scrollbar_get_offset(c->scroll_y),
+ 				x, y, depth + 1, &nz, &nx, &ny);
+@@ -802,14 +861,17 @@
+ }
+ 
+ /* exported interface documented in html/box_inspect.h */
+-struct box *box_hoisted_at_point(struct box *root, int root_x, int root_y,
++struct box *box_hoisted_at_point(struct html_content *html, struct box *root,
++		int root_x, int root_y,
+ 		int x, int y, int *hx, int *hy)
+ {
+ 	int32_t z = INT32_MIN;
++	int dx, dy;
+ 
+ 	if (root == NULL)
+ 		return NULL;
+-	return box_hoist_search(root,
++	box_coords(root, &dx, &dy);
++	return box_hoist_search(html, root, NULL, root_x - dx, root_y - dy,
+ 			root_x - scrollbar_get_offset(root->scroll_x),
+ 			root_y - scrollbar_get_offset(root->scroll_y),
+ 			x, y, 0, &z, hx, hy);
+diff --git a/content/handlers/html/box_inspect.h b/content/handlers/html/box_inspect.h
+--- a/content/handlers/html/box_inspect.h
++++ b/content/handlers/html/box_inspect.h
+@@ -75,8 +75,7 @@
+  * contexts across levels").
+  *
+  * A "hoisted" box -- any positioned box with z-index: auto or >= 0
+- * (position: sticky with no explicit z-index and negative z-index are
+- * not: see box_is_hoisted) -- is painted by its nearest stacking
++ * (see box_is_hoisted) -- is painted by its nearest stacking
+  * context above the flow,
+  * and fixed boxes are painted vb_fixed_scroll_x/y further on, so they stay
+  * put while the page scrolls. box_at_point() walks in tree order, so page
+@@ -97,16 +96,23 @@
+  * yields itself), else from root with hoisted subtrees skipped.
+  * box_walk_end() when the walk is done.
+  */
+-struct box *box_walk_begin(struct box *root, int root_x, int root_y,
+-		int x, int y, int *box_x, int *box_y);
++struct box *box_walk_begin(struct html_content *html, struct box *root,
++		int root_x, int root_y, int x, int y, int *box_x, int *box_y);
+ void box_walk_end(void);
+ 
+ bool box_is_hoisted(const struct box *b);
+ /** position: fixed with no fixed ancestor: the one that takes the scroll
+  * offset (a fixed box inside a fixed <body> moves with it) */
+ bool box_is_outer_fixed(const struct box *b);
+-struct box *box_hoisted_at_point(struct box *root, int root_x, int root_y,
+-		int x, int y, int *hx, int *hy);
++struct box *box_hoisted_at_point(struct html_content *html, struct box *root,
++		int root_x, int root_y, int x, int y, int *hx, int *hy);
++/**
++ * Unit 721: what the overflow of the boxes a hoisted box is in, below the
++ * stacking context sc (or all, NULL), leaves of it, in document coordinates.
++ * An absolutely positioned one is not clipped by what is inside its
++ * containing block.
++ */
++void box_hoist_clip(struct box *b, const struct box *sc, struct rect *r);
+ 
+ 
+ /**
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -21198,7 +21198,7 @@
+ 	int box_x = 0, box_y = 0;
+ 
+ 	/* VitaBrowser: what is painted on top first (box_inspect.h) */
+-	box = box_walk_begin(box, box_x, box_y, x, y, &box_x, &box_y);
++	box = box_walk_begin(html, box, box_x, box_y, x, y, &box_x, &box_y);
+ 	while ((next = box_at_point(&html->unit_len_ctx, box, x, y,
+ 			&box_x, &box_y)) != NULL) {
+ 		box = next;
+@@ -21284,7 +21284,7 @@
+ 	/* TODO: invert order; visit deepest box first */
+ 
+ 	/* VitaBrowser: what is painted on top first (box_inspect.h) */
+-	box = box_walk_begin(box, box_x, box_y, x, y, &box_x, &box_y);
++	box = box_walk_begin(html, box, box_x, box_y, x, y, &box_x, &box_y);
+ 	while ((next = box_at_point(&html->unit_len_ctx, box, x, y,
+ 			&box_x, &box_y)) != NULL) {
+ 		box = next;
+@@ -21440,7 +21440,7 @@
+ 
+ 	/* Scan box tree for boxes that can handle drop */
+ 	/* VitaBrowser: what is painted on top first (box_inspect.h) */
+-	box = box_walk_begin(box, box_x, box_y, x, y, &box_x, &box_y);
++	box = box_walk_begin(html, box, box_x, box_y, x, y, &box_x, &box_y);
+ 	while ((next = box_at_point(&html->unit_len_ctx, box, x, y,
+ 			&box_x, &box_y)) != NULL) {
+ 		box = next;
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -637,8 +637,6 @@
+ 	/** title */
+ 	const char *title;
+ 
+-	/** VitaBrowser unit 640: the pinned sticky box that took the point */
+-	struct box *sticky;
+ 
+ 	/** candidate box for drag operation */
+ 	struct box *drag_candidate;
+@@ -733,247 +731,185 @@
+ 	return found;
+ }
+ 
+-/* fixes656 - sticky-overlay hit-test precedence.
+- *
+- * The renderer paints position:sticky boxes PINNED to a viewport edge
+- * (redraw.c "position: sticky clamp", fixes191c/201): it lays them out like
+- * position:relative, then at PAINT time shifts the box + its whole subtree by
+- * adjusting x_parent/y_parent so the painted position respects top/bottom/
+- * left/right. The DOM-order hit-test (box_at_point) does NOT apply that shift -
+- * it uses the un-pinned layout position - so a click on a pinned cookie bar /
+- * sticky header lands ~N px away in empty space and either misses or hits the
+- * page content painted BEHIND the bar. Cookie-consent bars (68kmla) are the
+- * canonical case: the Accept button is unreachable except when scrolled so far
+- * that pinned≈laid-out.
+- *
+- * These two helpers mirror the redraw pin math to recover the PAINTED position
+- * of sticky boxes for hit-testing, and - because sticky paints on top - let a
+- * link found inside a *displaced* sticky subtree take precedence over whatever
+- * the normal walk found behind it. Scroll offset comes from the frontend
+- * (set just before browser_window_mouse_click).
+- *
+- * VitaBrowser unit 640: that scroll offset was macos9_hittest_scroll_x/y,
+- * a stub nothing on the Vita sets (always 0), so no sticky box ever
+- * counted as pinned here. The Vita frontend publishes its scroll as
+- * vb_fixed_scroll_x/y (box_inspect.h; document px, set before every
+- * redraw and click) -- the same offset the renderer pins against. */
+-#define macos9_hittest_scroll_x vb_fixed_scroll_x
+-#define macos9_hittest_scroll_y vb_fixed_scroll_y
+-
+-static void
+-compute_sticky_shift(html_content *html, struct box *box, int bx, int by,
+-		int *out_sx, int *out_sy)
+-{
+-	css_fixed off_v = 0;
+-	css_unit off_u = CSS_UNIT_PX;
+-	uint8_t off_type;
+-	int viewport_w, viewport_h;
+-	int normal_x, normal_y, box_w, box_h;
+-	int sx = 0, sy = 0;
+-
+-	*out_sx = 0;
+-	*out_sy = 0;
+-	if (box->style == NULL) {
+-		return;
++/* VitaBrowser unit 721: how far a position: sticky box is from its laid-out
++ * place is one function for painting (redraw.c), hit testing (box_inspect.c)
++ * and scripts: html_sticky_shift(). */
++
++/* one axis of it: [s, s + size) is the border box, m0 and m1 its margins,
++ * [p0, p1) the scroller's port and [c0, c1) the containing block */
++static int sticky_axis(int s, int size, int m0, int m1, int p0, int p1,
++		int c0, int c1, bool set0, int off0, bool set1, int off1)
++{
++	int shift = 0, d, room;
++
++	if (set1 && (d = s + size - (p1 - off1)) > 0) {
++		room = s - m0 - c0;
++		shift = room <= 0 ? 0 : -(d < room ? d : room);
++	}
++	/* the start wins when both are too tight */
++	if (set0 && (d = p0 + off0 - (s + shift)) > 0) {
++		room = c1 - (s + shift + size + m1);
++		shift += room <= 0 ? 0 : d < room ? d : room;
+ 	}
++	return shift;
++}
+ 
+-	viewport_w = FIXTOINT(html->unit_len_ctx.viewport_width);
+-	viewport_h = FIXTOINT(html->unit_len_ctx.viewport_height);
+-
+-	/* normal_{x,y}: painted position BEFORE pin, in viewport coords
+-	 * (layout doc coord minus scroll) - matches redraw's normal_x/y. */
+-	normal_x = bx - macos9_hittest_scroll_x;
+-	normal_y = by - macos9_hittest_scroll_y;
+-	box_w = box->width + box->padding[LEFT] + box->padding[RIGHT];
+-	box_h = box->height + box->padding[TOP] + box->padding[BOTTOM];
+-
+-	off_type = css_computed_top(box->style, &off_v, &off_u);
+-	if (off_type == CSS_TOP_SET) {
+-		int top_px = (off_u == CSS_UNIT_PCT) ? 0 :
+-			FIXTOINT(css_unit_len2device_px(box->style,
+-				&html->unit_len_ctx, off_v, off_u));
+-		if (normal_y < top_px) {
+-			sy += (top_px - normal_y);
+-			normal_y = top_px;
+-		}
+-	}
+-	off_type = css_computed_bottom(box->style, &off_v, &off_u);
+-	if (off_type == CSS_BOTTOM_SET && viewport_h > 0) {
+-		int bot_px = (off_u == CSS_UNIT_PCT) ? 0 :
+-			FIXTOINT(css_unit_len2device_px(box->style,
+-				&html->unit_len_ctx, off_v, off_u));
+-		int max_y = viewport_h - bot_px - box_h;
+-		if (normal_y > max_y) {
+-			sy -= (normal_y - max_y);
+-		}
+-	}
+-	off_type = css_computed_left(box->style, &off_v, &off_u);
+-	if (off_type == CSS_LEFT_SET) {
+-		int left_px = (off_u == CSS_UNIT_PCT) ? 0 :
+-			FIXTOINT(css_unit_len2device_px(box->style,
+-				&html->unit_len_ctx, off_v, off_u));
+-		if (normal_x < left_px) {
+-			sx += (left_px - normal_x);
+-			normal_x = left_px;
+-		}
+-	}
+-	off_type = css_computed_right(box->style, &off_v, &off_u);
+-	if (off_type == CSS_RIGHT_SET && viewport_w > 0) {
+-		int right_px = (off_u == CSS_UNIT_PCT) ? 0 :
+-			FIXTOINT(css_unit_len2device_px(box->style,
+-				&html->unit_len_ctx, off_v, off_u));
+-		int max_x = viewport_w - right_px - box_w;
+-		if (normal_x > max_x) {
+-			sx -= (normal_x - max_x);
+-		}
+-	}
+-	*out_sx = sx;
+-	*out_sy = sy;
+-}
+-
+-/* Walk the tree accumulating the sticky pin shift (sx,sy). For any <a href>
+- * box inside a DISPLACED sticky subtree (shift != 0), measure the click's
+- * distance to the box's PAINTED rect and keep the nearest within *best_d2.
+- * Restricting to displaced subtrees means this only claims clicks that land on
+- * a pinned overlay - normal in-flow links are untouched. The nearest-within-
+- * radius test also absorbs the split-anchor case (icon box sibling of the
+- * href-carrying text box), via nearest-within-radius in painted coords. */
+-static void
+-sticky_nearest_link(html_content *html, struct box *box, int bx, int by,
+-		int sx, int sy, int x, int y, int depth,
+-		struct box **best, long *best_d2)
+-{
+-	struct box *child;
+-	int shift_x = sx, shift_y = sy;
+-	int px, py;
+-
+-	if (box == NULL || depth > 100) {
+-		return;
+-	}
+-	if (box->style != NULL &&
+-	    css_computed_position(box->style) == CSS_POSITION_STICKY) {
+-		int addx = 0, addy = 0;
+-		/* pass the ancestor-shifted position so a nested sticky pins
+-		 * against its already-shifted parent, matching the renderer. */
+-		compute_sticky_shift(html, box, bx + shift_x, by + shift_y,
+-			&addx, &addy);
+-		shift_x += addx;
+-		shift_y += addy;
+-	}
+-	px = bx + shift_x;
+-	py = by + shift_y;
+-
+-	if (box->href != NULL && (shift_x != 0 || shift_y != 0)) {
+-		int x0 = px - box->border[LEFT].width;
+-		int x1 = px + box->padding[LEFT] + box->width +
+-			box->padding[RIGHT] + box->border[RIGHT].width;
+-		int y0 = py - box->border[TOP].width;
+-		int y1 = py + box->padding[TOP] + box->height +
+-			box->padding[BOTTOM] + box->border[BOTTOM].width;
+-		int dx = (x < x0) ? (x0 - x) : ((x > x1) ? (x - x1) : 0);
+-		int dy = (y < y0) ? (y0 - y) : ((y > y1) ? (y - y1) : 0);
+-		long d2 = (long)dx * (long)dx + (long)dy * (long)dy;
+-		if (d2 < *best_d2) {
+-			*best_d2 = d2;
+-			*best = box;
+-		}
+-	}
+-	for (child = box->children; child != NULL; child = child->next) {
+-		sticky_nearest_link(html, child, bx + child->x, by + child->y,
+-			shift_x, shift_y, x, y, depth + 1, best, best_d2);
+-	}
++static int sticky_len(html_content *html, struct box *b, bool set, css_fixed v,
++		css_unit u, int port)
++{
++	if (!set)
++		return 0;
++	if (u == CSS_UNIT_PCT)
++		return FPCT_OF_INT_TOINT(v, port);
++	return FIXTOINT(css_unit_len2device_px(b->style, &html->unit_len_ctx,
++			v, u));
+ }
+ 
+-/* VitaBrowser unit 640: a tap on a pinned sticky box goes to what is
+- * painted there.
+- *
+- * fixes656 above only re-targets LINKS inside a pinned sticky subtree.
+- * A sticky header's menu <button>, its search field and its click-handler
+- * <div>s were still hit-tested at their laid-out position: scrolled down,
+- * a tap on BBC's pinned menu icon went to the page content painted under
+- * it (run 46: 9 taps, nothing happened). This finds the topmost sticky
+- * box that is displaced (pinned away from its laid-out position) and
+- * whose painted border box holds the point -- the last in tree order, so
+- * a nested sticky beats its sticky ancestor, as painted. *best_bx/by is
+- * its laid-out position (as box_at_point counts it) and *best_sx/sy its
+- * whole pin shift (its own plus its sticky ancestors'). */
+-static void
+-sticky_pinned_at_point(html_content *html, struct box *box, int bx, int by,
+-		int sx, int sy, int x, int y, int depth,
+-		struct box **best, int *best_bx, int *best_by,
+-		int *best_sx, int *best_sy)
++static struct box *sticky_up(struct box *b)
+ {
+-	struct box *child;
+-	int shift_x = sx, shift_y = sy;
++	if ((b->type == BOX_FLOAT_LEFT || b->type == BOX_FLOAT_RIGHT) &&
++	    b->float_container != NULL)
++		return b->float_container;
++	return b->parent;
++}
+ 
+-	if (box == NULL || depth > 100) {
+-		return;
+-	}
+-	if (box->style != NULL &&
+-	    css_computed_position(box->style) == CSS_POSITION_STICKY) {
+-		int addx = 0, addy = 0;
+-		compute_sticky_shift(html, box, bx + shift_x, by + shift_y,
+-			&addx, &addy);
+-		shift_x += addx;
+-		shift_y += addy;
+-		if ((shift_x != 0 || shift_y != 0) &&
+-		    css_computed_visibility(box->style) !=
+-				CSS_VISIBILITY_HIDDEN &&
+-		    css_computed_pointer_events(box->style) !=
+-				CSS_POINTER_EVENTS_NONE) {
+-			int px = bx + shift_x, py = by + shift_y;
+-			int x0 = px - box->border[LEFT].width;
+-			int x1 = px + box->padding[LEFT] + box->width +
+-				box->padding[RIGHT] + box->border[RIGHT].width;
+-			int y0 = py - box->border[TOP].width;
+-			int y1 = py + box->padding[TOP] + box->height +
+-				box->padding[BOTTOM] +
+-				box->border[BOTTOM].width;
+-			if (x >= x0 && x < x1 && y >= y0 && y < y1) {
+-				*best = box;
+-				*best_bx = bx;
+-				*best_by = by;
+-				*best_sx = shift_x;
+-				*best_sy = shift_y;
+-			}
+-		}
+-	}
+-	/* children sit at the box's position less its own scroll, as
+-	 * box_at_point counts them */
+-	bx -= scrollbar_get_offset(box->scroll_x);
+-	by -= scrollbar_get_offset(box->scroll_y);
+-	for (child = box->children; child != NULL; child = child->next) {
+-		sticky_pinned_at_point(html, child, bx + child->x,
+-			by + child->y, shift_x, shift_y, x, y, depth + 1,
+-			best, best_bx, best_by, best_sx, best_sy);
+-	}
++/* the margin, which layout leaves AUTO (INT_MIN) on some boxes */
++static int sticky_margin(const struct box *b, int side)
++{
++	return b->margin[side] == INT_MIN ? 0 : b->margin[side];
+ }
+ 
+-/* is b inside a's subtree (or a itself)? */
+-static bool
+-vb_box_within(const struct box *b, const struct box *a)
++/* exported interface documented in html/private.h */
++void html_sticky_shift(html_content *html, struct box *box, int *sx, int *sy)
+ {
+-	int depth = 0;
++	struct box *p, *cb = NULL, *scroller = NULL;
++	css_fixed v[4] = { 0, 0, 0, 0 };
++	css_unit u[4] = { CSS_UNIT_PX, CSS_UNIT_PX, CSS_UNIT_PX, CSS_UNIT_PX };
++	bool set[4], fixed = false, ax, ay;
++	int x, y, cx = 0, cy = 0, px, py, pw, ph, cw, ch, depth = 0;
++
++	*sx = *sy = 0;
++	if (box->style == NULL || box->parent == NULL ||
++	    css_computed_position(box->style) != CSS_POSITION_STICKY)
++		return;
++	set[TOP] = css_computed_top(box->style, &v[TOP], &u[TOP]) ==
++			CSS_TOP_SET;
++	set[RIGHT] = css_computed_right(box->style, &v[RIGHT], &u[RIGHT]) ==
++			CSS_RIGHT_SET;
++	set[BOTTOM] = css_computed_bottom(box->style, &v[BOTTOM],
++			&u[BOTTOM]) == CSS_BOTTOM_SET;
++	set[LEFT] = css_computed_left(box->style, &v[LEFT], &u[LEFT]) ==
++			CSS_LEFT_SET;
++	if (!set[TOP] && !set[RIGHT] && !set[BOTTOM] && !set[LEFT])
++		return;
+ 
+-	for (; b != NULL && depth < 512; b = b->parent, depth++) {
+-		if (b == a) {
+-			return true;
++	/* x, y: where it is in what its scroller scrolls, or in the document;
++	 * cx, cy: the same of its containing block */
++	x = box->x;
++	y = box->y;
++	for (p = sticky_up(box); p != NULL && depth < 512;
++			p = sticky_up(p), depth++) {
++		if (cb == NULL && p->style != NULL &&
++		    p->type != BOX_INLINE_CONTAINER && p->type != BOX_INLINE &&
++		    p->type != BOX_TABLE_ROW && p->type != BOX_TABLE_ROW_GROUP) {
++			cb = p;
++			cx = cy = 0;
++		}
++		if (html_box_scrolls(p, &ax, &ay)) {
++			scroller = p;
++			break;
++		}
++		x += p->x;
++		y += p->y;
++		if (cb != NULL) {
++			cx += p->x;
++			cy += p->y;
++		}
++		if (p->style != NULL) {
++			int pos = css_computed_position(p->style);
++			if (pos == CSS_POSITION_FIXED)
++				fixed = true;
++			if (pos == CSS_POSITION_STICKY) {
++				int ax1, ay1;
++				html_sticky_shift(html, p, &ax1, &ay1);
++				x += ax1;
++				y += ay1;
++				if (cb != NULL) {
++					cx += ax1;
++					cy += ay1;
++				}
++			}
+ 		}
+ 	}
+-	return false;
++	if (cb == NULL)
++		return;
++
++	if (scroller != NULL) {
++		px = scrollbar_get_offset(scroller->scroll_x) +
++				scroller->padding[LEFT];
++		py = scrollbar_get_offset(scroller->scroll_y) +
++				scroller->padding[TOP];
++		pw = scroller->width;
++		ph = scroller->height;
++	} else {
++		pw = FIXTOINT(html->unit_len_ctx.viewport_width);
++		ph = FIXTOINT(html->unit_len_ctx.viewport_height);
++		if (fixed) {
++			px = py = 0;
++		} else if (html->bw == NULL ||
++			   !browser_window_frame_scroll(html->bw, &px, &py)) {
++			px = vb_fixed_scroll_x;
++			py = vb_fixed_scroll_y;
++		}
++	}
++	cx += cb->padding[LEFT];
++	cy += cb->padding[TOP];
++	cw = cb->width;
++	ch = cb->height;
++	if (cb == scroller) {	/* then it is all that scrolls */
++		int vw, vh;
++		box_scroll_extents(cb, &vw, &vh, &cw, &ch);
++		cw -= cb->padding[LEFT] + cb->padding[RIGHT];
++		ch -= cb->padding[TOP] + cb->padding[BOTTOM];
++	}
++
++	*sx = sticky_axis(x - box->border[LEFT].width,
++			box->border[LEFT].width + box->padding[LEFT] +
++			box->width + box->padding[RIGHT] +
++			box->border[RIGHT].width,
++			sticky_margin(box, LEFT), sticky_margin(box, RIGHT),
++			px, px + pw, cx, cx + cw,
++			set[LEFT], sticky_len(html, box, set[LEFT], v[LEFT],
++				u[LEFT], pw),
++			set[RIGHT], sticky_len(html, box, set[RIGHT], v[RIGHT],
++				u[RIGHT], pw));
++	*sy = sticky_axis(y - box->border[TOP].width,
++			box->border[TOP].width + box->padding[TOP] +
++			box->height + box->padding[BOTTOM] +
++			box->border[BOTTOM].width,
++			sticky_margin(box, TOP), sticky_margin(box, BOTTOM),
++			py, py + ph, cy, cy + ch,
++			set[TOP], sticky_len(html, box, set[TOP], v[TOP],
++				u[TOP], ph),
++			set[BOTTOM], sticky_len(html, box, set[BOTTOM],
++				v[BOTTOM], u[BOTTOM], ph));
+ }
+ 
+-/* z-index for a hit-test precedence check: auto counts as 0 */
+-static int32_t
+-vb_box_z(const struct box *b)
++/* exported interface documented in html/private.h */
++void html_sticky_total(html_content *html, struct box *box, int *sx, int *sy)
+ {
+-	int32_t z = 0;
++	int depth = 0;
+ 
+-	if (b->style == NULL ||
+-	    css_computed_z_index(b->style, &z) != CSS_Z_INDEX_SET) {
+-		z = 0;
++	*sx = *sy = 0;
++	for (; box != NULL && depth < 512; box = sticky_up(box), depth++) {
++		int x, y;
++		if (box->style == NULL || box->type == BOX_TEXT ||
++		    css_computed_position(box->style) != CSS_POSITION_STICKY)
++			continue;
++		html_sticky_shift(html, box, &x, &y);
++		*sx += x;
++		*sy += y;
+ 	}
+-	return z;
+ }
+ 
+ static nserror
+@@ -984,8 +920,6 @@
+ 	struct box *box;
+ 	int box_x = 0;
+ 	int box_y = 0;
+-	struct box *sticky_hit = NULL;	/* unit 640 */
+-	int sticky_dx = 0, sticky_dy = 0;
+ 
+ 	/* initialise the mouse action state data */
+ 	memset(man, 0, sizeof(struct mouse_action_state));
+@@ -1047,36 +981,10 @@
+ 	 * every hoisted subtree, which is not where it was painted. */
+ 	{
+ 		int hx, hy;
+-		struct box *h = box_hoisted_at_point(box, box_x, box_y,
++		struct box *h = box_hoisted_at_point(html, box, box_x, box_y,
+ 				x, y, &hx, &hy);
+-		int sbx = 0, sby = 0;
+ 
+-		/* unit 640: a pinned sticky box painted under the point
+-		 * takes the tap unless a hoisted box paints above it (a
+-		 * modal with a higher z-index; a hoisted box inside the
+-		 * sticky one, or the sticky one itself at its laid-out
+-		 * place, does not count) */
+-		sticky_pinned_at_point(html, box, box_x, box_y, 0, 0, x, y, 0,
+-				&sticky_hit, &sbx, &sby,
+-				&sticky_dx, &sticky_dy);
+-		if (sticky_hit != NULL && h != NULL &&
+-		    !vb_box_within(h, sticky_hit) &&
+-		    (vb_box_within(sticky_hit, h) ||
+-		     vb_box_z(h) > vb_box_z(sticky_hit))) {
+-			sticky_hit = NULL;
+-		}
+-		if (sticky_hit != NULL) {
+-			/* walk its subtree where layout put it, with the
+-			 * point moved back by the pin shift; the positions
+-			 * the walk records are moved forward again below */
+-			box = sticky_hit;
+-			box_x = sbx - scrollbar_get_offset(box->scroll_x);
+-			box_y = sby - scrollbar_get_offset(box->scroll_y);
+-			box_walk_limit = box;
+-			x -= sticky_dx;
+-			y -= sticky_dy;
+-			man->sticky = sticky_hit;
+-		} else if (h != NULL) {
++		if (h != NULL) {
+ 			box = h;
+ 			/* as box_at_point leaves it: minus its own scroll */
+ 			box_x = hx - scrollbar_get_offset(h->scroll_x);
+@@ -1213,57 +1121,9 @@
+ 	} while (box != NULL);
+ 	box_walk_end();
+ 
+-	/* unit 640: the walk ran in the pinned sticky box's laid-out place;
+-	 * the point and the positions it recorded go back to where it is
+-	 * painted (the gadget's caret / range position, an object's or a
+-	 * text box's offsets are taken against the painted point later) */
+-	if (sticky_hit != NULL) {
+-		x += sticky_dx;
+-		y += sticky_dy;
+-		man->gadget.box_x += sticky_dx;
+-		man->gadget.box_y += sticky_dy;
+-		man->html_object.pos_x += sticky_dx;
+-		man->html_object.pos_y += sticky_dy;
+-		man->text.box_x += sticky_dx;
+-	}
+-
+ 	/* use of box_x, box_y, or content below this point is probably a
+ 	 * mistake; they will refer to the last box returned by box_at_point */
+ 
+-	/* fixes656 (sticky-overlay precedence): a click on a pinned position:sticky
+-	 * bar (cookie-consent notice, sticky header) is painted on top, so it must
+-	 * win over any page content link the DOM-order walk found painted BEHIND
+-	 * it. Search displaced sticky subtrees in PAINTED coords for the nearest
+-	 * <a href> within ~48px; if found, override whatever the normal walk chose.
+-	 * Runs unconditionally (NOT gated on 'no link') - that's the whole point:
+-	 * it takes precedence. Only claims clicks on actually-displaced overlays,
+-	 * so ordinary pages are unaffected.
+-	 *
+-	 * Unit 640: dormant on the Vita until now (its scroll offset was a
+-	 * stub, 0). With the real scroll, the exact walk above already finds
+-	 * what is painted under the point inside a pinned sticky box, so this
+-	 * nearest-link guess runs only for a tap on a pinned box where that
+-	 * walk found nothing to act on (no link, no form control) -- it must
+-	 * not move a tap on a pinned header's button to a link 40 px away, or
+-	 * a tap on the page beside the header to the header. */
+-	if (sticky_hit != NULL && man->link.url == NULL &&
+-	    man->gadget.control == NULL) {
+-		struct box *sbest = NULL;
+-		long sbest_d2 = 48L * 48L;
+-		sticky_nearest_link(html, html->layout,
+-			html->layout->margin[LEFT], html->layout->margin[TOP],
+-			0, 0, x, y, 0, &sbest, &sbest_d2);
+-		if (sbest != NULL) {
+-			man->link.url = sbest->href;
+-			man->link.target = sbest->target;
+-			man->link.box = sbest;
+-			man->link.is_imagemap = false;
+-			if (sbest->node != NULL) {
+-				man->node = sbest->node;
+-			}
+-		}
+-	}
+-
+ 	/* fixes654 (split-anchor click): if the DOM-order box walk found no link,
+ 	 * the clicked box may be part of an <a> whose inline box got split (e.g.
+ 	 * an icon inside a flex button that didn't inherit the anchor's href).
+@@ -1289,16 +1149,23 @@
+ 	/* fixes657: the fixes655 GLOBAL nearest-<a>-within-48px fallback was
+ 	 * removed here - it grabbed the closest link to ANY click, so clicking
+ 	 * empty whitespace near a link navigated to it ("clicks links when not
+-	 * even over them"). The cookie-bar / overlay case it was meant to solve is
+-	 * now handled correctly and in-scope by the sticky-precedence pass above
+-	 * (fixes656), which only searches actually-displaced sticky subtrees.
+-	 * Non-sticky split anchors are covered by the fixes654 DOM-ancestry walk. */
++	 * even over them"). Split anchors are covered by the fixes654 DOM-ancestry walk. */
+ 
+ 	assert(man->node != NULL);
+ 
+ 	return NSERROR_OK;
+ }
+ 
++/* exported interface documented in html/private.h */
++struct dom_node *html_node_at_point(html_content *html, int x, int y)
++{
++	struct mouse_action_state man;
++
++	if (get_mouse_action_node(html, x, y, &man) != NSERROR_OK)
++		return NULL;
++	return man.node;
++}
++
+ 
+ /**
+  * patch 229: a tap on an <input type=range> (drawn by patch 223) sets its
+@@ -2220,12 +2087,11 @@
+ 	if (mouse & (BROWSER_MOUSE_CLICK_1 | BROWSER_MOUSE_CLICK_2)) {
+ 		macsurf_debug_log_writef(
+ 			"LIFE CLICKNODE link=%s node=%p box=%p boxtype=%d "
+-			"gadget=%p iframe=%p sticky=%p",
++			"gadget=%p iframe=%p",
+ 			mas.link.url ? "YES" : "no", (void *) mas.node,
+ 			(void *) mas.link.box,
+ 			mas.link.box ? (int) mas.link.box->type : -1,
+-			(void *) mas.gadget.control, (void *) mas.iframe,
+-			(void *) mas.sticky);
++			(void *) mas.gadget.control, (void *) mas.iframe);
+ 	}
+ 
+ 	if (mouse & BROWSER_MOUSE_CLICK_4) {
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -8671,8 +8671,11 @@
+ 				return false;
+ 			if (!layout_position_absolute(c, c, 0, 0, content))
+ 				return false;
+-		} else if (c->style && css_computed_position(c->style) ==
+-				CSS_POSITION_RELATIVE) {
++		} else if (c->style && (css_computed_position(c->style) ==
++				CSS_POSITION_RELATIVE ||
++				/* unit 721 */
++				css_computed_position(c->style) ==
++				CSS_POSITION_STICKY)) {
+ 			if (!layout_position_absolute(c, c, 0, 0, content))
+ 				return false;
+ 		} else {
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -46,13 +46,8 @@
+  * code uses the layout_dim_* shared API. */
+ #include "html/layout_safe.h"
+ 
+-/* fixes471/fixes565 - all six flex main-axis space/position sites use
+- * lh__box_is_flex_out_of_flow() instead of lh__box_is_absolute(). sticky is
+- * out-of-flow on a ROW main axis (fixes471: a sticky item must not consume a
+- * column slot -> preserves 68kmla/mactrove multi-column) but IN flow on a
+- * COLUMN main axis (fixes565: a sticky nav reserves its height so following
+- * siblings like .p-sectionLinks don't slide up under it). See
+- * layout_internal.h. */
++/* all six flex main-axis space/position sites use
++ * lh__box_is_flex_out_of_flow(), see layout_internal.h */
+ 
+ /* fixes161d - diagnostic-only macsurf_debug_log_writef for the
+  * LAYOUTPHASE flex marker. Compiles to a no-op in release builds. */
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -290,26 +290,13 @@
+ 	}
+ }
+ 
+-/* fixes565 - flex out-of-flow test that treats position:sticky correctly.
+- * abs/fixed are always out of flow. sticky is IN flow (reserves main-axis
+- * space, like relative) on a COLUMN main axis, so a sticky nav in a
+- * flex-direction:column wrapper reserves its height and following siblings
+- * (e.g. .p-sectionLinks on 68kmla) don't slide up underneath it. sticky
+- * stays EXCLUDED on a ROW main axis, preserving the fixes471 multi-column
+- * behaviour (a sticky item in a horizontal flex row must not consume a
+- * column slot). Axis is derived from the box's flex parent, so this works
+- * even where the flex ctx isn't in scope (e.g. item_freeze). */
++/* Whether an item is out of the flex container's flow. A sticky one is not:
++ * it has its place like any other (unit 721; it had none in a row, so what
++ * came after a sticky sidebar lay on top of it). */
+ static inline bool lh__box_is_flex_out_of_flow(const struct box *b)
+ {
+-	if (css_computed_position(b->style) == CSS_POSITION_ABSOLUTE ||
+-	    css_computed_position(b->style) == CSS_POSITION_FIXED) {
+-		return true;
+-	}
+-	if (css_computed_position(b->style) == CSS_POSITION_STICKY) {
+-		return (b->parent != NULL) &&
+-		       lh__flex_main_is_horizontal(b->parent);
+-	}
+-	return false;
++	return css_computed_position(b->style) == CSS_POSITION_ABSOLUTE ||
++	       css_computed_position(b->style) == CSS_POSITION_FIXED;
+ }
+ 
+ static inline bool lh__flex_direction_reversed(const struct box *flex)
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -591,6 +591,25 @@
+ /** Give boxes made since the elements' own positions back. */
+ void html_scroll_pos_apply(struct html_content *html);
+ 
++/**
++ * VitaBrowser unit 721: how far from its laid-out place a position: sticky
++ * box is now: held inside its nearest scroller's port (the window's, when no
++ * box scrolls it) and inside its containing block.
++ */
++void html_sticky_shift(struct html_content *html, struct box *box, int *sx,
++		int *sy);
++
++/** The same of a box and all it is in: what box_coords() does not count. */
++void html_sticky_total(struct html_content *html, struct box *box, int *sx,
++		int *sy);
++
++/**
++ * VitaBrowser unit 721: the node a tap at a point of the document goes to.
++ *
++ * \return the node, no reference added, or NULL
++ */
++struct dom_node *html_node_at_point(struct html_content *html, int x, int y);
++
+ /** Forget all positions: the content goes. */
+ void html_scroll_pos_free(struct html_content *html);
+ 
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -4936,8 +4936,10 @@
+ 	has_explicit_z =
+ 		(css_computed_z_index(c->style, &z) == CSS_Z_INDEX_SET);
+ 
+-	/* position: fixed creates a stacking context regardless of z. */
+-	if (pos == CSS_POSITION_FIXED) {
++	/* position: fixed and sticky create a stacking context regardless of
++	 * z (unit 721: sticky; the page covered a sticky header, and what
++	 * was positioned in it was painted where layout had it). */
++	if (pos == CSS_POSITION_FIXED || pos == CSS_POSITION_STICKY) {
+ 		*zout = has_explicit_z ? z : 0;
+ 		if (has_explicit_z && z < 0) return HRBSC_NEG;
+ 		if (has_explicit_z && z > 0) return HRBSC_POS;
+@@ -4995,10 +4997,9 @@
+  * "hoisted": painted by its nearest ancestor stacking context (the root, or
+  * a box html_redraw_box_classify() calls a stacking context) in that
+  * context's z phases, with the coordinates its own parent would have given
+- * it. Its parent, not being a stacking context, skips it. Clipping by
+- * intermediate overflow boxes is not applied to hoisted boxes (a real
+- * browser clips them only when the overflow box is also their containing
+- * block). Opacity and transform stacking contexts stay in flow.
++ * it. Its parent, not being a stacking context, skips it. The overflow
++ * boxes in between clip it, those inside its containing block excepted
++ * (hrb_draw, unit 721). Opacity and transform stacking contexts stay in flow.
+  */
+ struct hrb_entry {
+ 	struct box *b;
+@@ -5017,7 +5018,7 @@
+ 	pos = css_computed_position(c->style);
+ 	if (pos == CSS_POSITION_STATIC)
+ 		return false;
+-	return pos == CSS_POSITION_FIXED ||
++	return pos == CSS_POSITION_FIXED || pos == CSS_POSITION_STICKY ||
+ 		css_computed_z_index(c->style, &z) == CSS_Z_INDEX_SET;
+ }
+ 
+@@ -5159,6 +5160,31 @@
+ 	}
+ }
+ 
++/* Unit 721: draw a hoisted box for its stacking context sc, which is painted
++ * (dx, dy) from its place in the document, clipped by what is in between. */
++static bool hrb_draw(const html_content *html, const struct hrb_entry *e,
++		const struct box *sc, int dx, int dy, const struct rect *clip,
++		float scale, colour current_background_color,
++		const struct redraw_context *ctx)
++{
++	struct rect r, c = *clip;
++
++	box_hoist_clip(e->b, sc, &r);
++	if (r.x0 > -(1 << 28) && c.x0 < (r.x0 + dx) * scale)
++		c.x0 = (r.x0 + dx) * scale;
++	if (r.y0 > -(1 << 28) && c.y0 < (r.y0 + dy) * scale)
++		c.y0 = (r.y0 + dy) * scale;
++	if (r.x1 < 1 << 28 && c.x1 > (r.x1 + dx) * scale)
++		c.x1 = (r.x1 + dx) * scale;
++	if (r.y1 < 1 << 28 && c.y1 > (r.y1 + dy) * scale)
++		c.y1 = (r.y1 + dy) * scale;
++	if (c.x0 >= c.x1 || c.y0 >= c.y1)
++		return true;
++	return html_redraw_box(html, e->b, e->x + hrb_fixed_dx(e->b),
++			e->y + hrb_fixed_dy(e->b), &c, scale,
++			current_background_color, ctx);
++}
++
+ static bool html_redraw_box_children(const html_content *html, struct box *box,
+ 		int x_parent, int y_parent,
+ 		const struct rect *clip, float scale,
+@@ -5170,7 +5196,7 @@
+ 	bool sc_root = html_redraw_box_is_sc_root(box);
+ 	int32_t zval = 0;
+ 	int i, first_nonneg;
+-	int x_off, y_off;
++	int x_off, y_off, sc_dx = 0, sc_dy = 0;
+ 	bool ok = true;
+ 
+ 	x_off = x_parent + box->x - scrollbar_get_offset(box->scroll_x);
+@@ -5212,6 +5238,11 @@
+ 		}
+ 		hrb_sort(bk.e, bk.n);
+ 	}
++	if (bk.n != 0) {	/* what box_coords() does not count */
++		box_coords(box, &sc_dx, &sc_dy);
++		sc_dx = x_parent + box->x - sc_dx;
++		sc_dy = y_parent + box->y - sc_dy;
++	}
+ 	for (first_nonneg = 0; first_nonneg < bk.n &&
+ 			bk.e[first_nonneg].z < 0; first_nonneg++)
+ 		;
+@@ -5223,10 +5254,8 @@
+ 	 *   (g) positive-z stacking contexts (least positive first)
+ 	 */
+ 	for (i = 0; ok && i < first_nonneg; i++)
+-		ok = html_redraw_box(html, bk.e[i].b,
+-				bk.e[i].x + hrb_fixed_dx(bk.e[i].b),
+-				bk.e[i].y + hrb_fixed_dy(bk.e[i].b),
+-				clip, scale, current_background_color, ctx);
++		ok = hrb_draw(html, &bk.e[i], box, sc_dx, sc_dy, clip, scale,
++				current_background_color, ctx);
+ 
+ 	for (c = box->children; ok && c; c = c->next) {
+ 		if (c->type == BOX_FLOAT_LEFT || c->type == BOX_FLOAT_RIGHT)
+@@ -5315,10 +5344,8 @@
+ 				hrb_fixed_dx(bk.e[i].b), hrb_fixed_dy(bk.e[i].b),
+ 				bk.e[i].x + hrb_fixed_dx(bk.e[i].b),
+ 				bk.e[i].y + hrb_fixed_dy(bk.e[i].b));
+-		ok = html_redraw_box(html, bk.e[i].b,
+-					bk.e[i].x + hrb_fixed_dx(bk.e[i].b),
+-					bk.e[i].y + hrb_fixed_dy(bk.e[i].b),
+-					clip, scale, current_background_color, ctx);
++		ok = hrb_draw(html, &bk.e[i], box, sc_dx, sc_dy, clip, scale,
++				current_background_color, ctx);
+ 	}
+ 
+ 	free(bk.e);
+@@ -5851,130 +5878,15 @@
+ 			box->descendant_y1 = box->descendant_y0 + 200000;
+ 	}
+ 
+-	/* fixes191c + fixes201 - position: sticky clamp (V2).
+-	 *
+-	 * Sticky lays out exactly like position: relative, then at paint
+-	 * time we shift the box (and all descendants, by adjusting
+-	 * x_parent / y_parent BEFORE the x/y computation below) so the
+-	 * painted position respects the `top` / `bottom` / `left` / `right`
+-	 * offset that names a viewport edge to pin against.
+-	 *
+-	 * NetSurf calls browser_window_redraw with x_offset/y_offset =
+-	 * -scroll_x/-scroll_y; by the time we reach this function,
+-	 * (x_parent + box->x, y_parent + box->y) is already in VIEWPORT
+-	 * coordinates (0,0 = first painted pixel of the content area).
+-	 * top:32px wants y = max(normal_y, 32). bottom:8px wants
+-	 * (y + box->height) <= (viewport_h - 8). left/right are
+-	 * symmetric on x.
+-	 *
+-	 * V2 limits remaining:
+-	 *   - no containing-block-bottom clamp (sticky never "lets go" at
+-	 *     its parent's bottom edge - it pins to the viewport for the
+-	 *     full document height). For sidebars/headers in modern themes
+-	 *     the parent is usually tall enough that this is invisible.
+-	 *   - no nested-scroll-container support (sticky always pins to
+-	 *     the page viewport, not the closest scrolling ancestor).
+-	 *   - hit-testing uses the shifted painted position because the
+-	 *     downstream walker takes x_parent/y_parent into account.
+-	 */
+-	if (box->style != NULL &&
+-			css_computed_position(box->style) ==
+-				CSS_POSITION_STICKY) {
+-		css_fixed off_v = 0;
+-		css_unit off_u = CSS_UNIT_PX;
+-		uint8_t off_type;
+-		int viewport_w = 0, viewport_h = 0;
+-		int normal_x, normal_y;
+-		int box_w, box_h;
+-
+-		/* Resolve viewport dimensions for bottom/right anchors.
+-		 * unit_len_ctx stores viewport_w/h as css_fixed (value <<
+-		 * 10); convert to integer pixels for comparison with the
+-		 * normal_x/y already in pixel coords. */
+-		viewport_w = FIXTOINT(html->unit_len_ctx.viewport_width);
+-		viewport_h = FIXTOINT(html->unit_len_ctx.viewport_height);
+-
+-		normal_x = x_parent + box->x;
+-		normal_y = y_parent + box->y;
+-		box_w = box->width + box->padding[LEFT] + box->padding[RIGHT];
+-		box_h = box->height + box->padding[TOP] + box->padding[BOTTOM];
+-
+-		/* top: */
+-		off_type = css_computed_top(box->style, &off_v, &off_u);
+-		if (off_type == CSS_TOP_SET) {
+-			int top_px;
+-			if (off_u == CSS_UNIT_PCT) {
+-				top_px = 0;
+-			} else {
+-				top_px = FIXTOINT(css_unit_len2device_px(
+-						box->style,
+-						&html->unit_len_ctx,
+-						off_v, off_u));
+-			}
+-			if (normal_y < top_px) {
+-				y_parent += (top_px - normal_y);
+-				normal_y = y_parent + box->y;
+-			}
+-		}
+-
+-		/* bottom: pin so (normal_y + box_h) <= viewport_h - bottom_px.
+-		 * If the natural position is already inside that bound, no
+-		 * shift; if it has scrolled past, pull upward. */
+-		off_type = css_computed_bottom(box->style, &off_v, &off_u);
+-		if (off_type == CSS_BOTTOM_SET && viewport_h > 0) {
+-			int bot_px;
+-			int max_y;
+-			if (off_u == CSS_UNIT_PCT) {
+-				bot_px = 0;
+-			} else {
+-				bot_px = FIXTOINT(css_unit_len2device_px(
+-						box->style,
+-						&html->unit_len_ctx,
+-						off_v, off_u));
+-			}
+-			max_y = viewport_h - bot_px - box_h;
+-			if (normal_y > max_y) {
+-				y_parent -= (normal_y - max_y);
+-				normal_y = y_parent + box->y;
+-			}
+-		}
+-
+-		/* left: */
+-		off_type = css_computed_left(box->style, &off_v, &off_u);
+-		if (off_type == CSS_LEFT_SET) {
+-			int left_px;
+-			if (off_u == CSS_UNIT_PCT) {
+-				left_px = 0;
+-			} else {
+-				left_px = FIXTOINT(css_unit_len2device_px(
+-						box->style,
+-						&html->unit_len_ctx,
+-						off_v, off_u));
+-			}
+-			if (normal_x < left_px) {
+-				x_parent += (left_px - normal_x);
+-				normal_x = x_parent + box->x;
+-			}
+-		}
+-
+-		/* right: */
+-		off_type = css_computed_right(box->style, &off_v, &off_u);
+-		if (off_type == CSS_RIGHT_SET && viewport_w > 0) {
+-			int right_px;
+-			int max_x;
+-			if (off_u == CSS_UNIT_PCT) {
+-				right_px = 0;
+-			} else {
+-				right_px = FIXTOINT(css_unit_len2device_px(
+-						box->style,
+-						&html->unit_len_ctx,
+-						off_v, off_u));
+-			}
+-			max_x = viewport_w - right_px - box_w;
+-			if (normal_x > max_x) {
+-				x_parent -= (normal_x - max_x);
+-			}
+-		}
++	/* position: sticky: laid out as if it were static, then painted, with
++	 * all in it, as far on as its scroller asks (unit 721: the function is
++	 * shared with hit testing and scripts) */
++	if (box->style != NULL && css_computed_position(box->style) ==
++			CSS_POSITION_STICKY) {
++		int sx, sy;
++		html_sticky_shift((html_content *) html, box, &sx, &sy);
++		x_parent += sx;
++		y_parent += sy;
+ 	}
+ 
+ 	/* fixes610 - box-level percent translate (e.g. the off-canvas
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -11860,6 +11860,44 @@
+ 	return (html_content *) c;
+ }
+ 
++/* __vbElAt(x, y): the element a tap at a point of the window goes to
++ * (elementFromPoint: vita_polyfill.js), or null */
++static JSValue qjs_el_at(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	html_content *html;
++	dom_node *n, *p = NULL;
++	dom_node_type type;
++	double x, y;
++	JSValue r = JS_NULL;
++
++	(void) this_val;
++	if (argc < 2 || JS_ToFloat64(ctx, &x, argv[0]) != 0 ||
++	    JS_ToFloat64(ctx, &y, argv[1]) != 0)
++		return JS_NULL;
++	qjs_geometry_flush(ctx, NULL);
++	html = qjs_scroll_sync(ctx);
++	if (html == NULL || !(x > -1e6 && x < 1e6 && y > -1e6 && y < 1e6))
++		return JS_NULL;
++	n = html_node_at_point(html, (int) x + macsurf_qjs_scroll_x(),
++			(int) y + macsurf_qjs_scroll_y());
++	if (n == NULL)
++		return JS_NULL;
++	n = dom_node_ref(n);
++	while (n != NULL && (dom_node_get_node_type(n, &type) != DOM_NO_ERR ||
++			type != DOM_ELEMENT_NODE)) {
++		if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR)
++			p = NULL;
++		dom_node_unref(n);
++		n = p;
++	}
++	if (n != NULL) {
++		r = qjs_wrap_element_full(ctx, (dom_element *) n);
++		dom_node_unref(n);
++	}
++	return r;
++}
++
+ /* __vbElScroll(element): [x, y] when the element scrolls its content, else
+  * undefined; __vbElScroll(element, x, y) scrolls it (scrollTop, scrollTo,
+  * scrollIntoView: vita_polyfill.js) */
+@@ -11999,6 +12037,16 @@
+ 		/* Viewport coordinates: document position minus scroll. */
+ 		x -= macsurf_qjs_scroll_x();
+ 		y -= macsurf_qjs_scroll_y();
++		{	/* unit 721: where position: sticky has it */
++			struct content *c = qjs_get_content_for_ctx(ctx);
++			int sx, sy;
++			if (c != NULL) {
++				html_sticky_total((html_content *) c, b,
++						&sx, &sy);
++				x += sx;
++				y += sy;
++			}
++		}
+ 	}
+ 	/* fixes1014 - no box (hidden element, or geometry not settled yet):
+ 	 * the LITERAL all-zero rect, exactly what a real browser answers for
+@@ -12197,6 +12245,16 @@
+ 				x += scrollbar_get_offset(u->scroll_x);
+ 				y += scrollbar_get_offset(u->scroll_y);
+ 			}
++			/* unit 721: position: sticky does count */
++			if (qjs_get_content_for_ctx(ctx) != NULL) {
++				html_content *h = (html_content *)
++						qjs_get_content_for_ctx(ctx);
++				int s0, s1, t0, t1;
++				html_sticky_total(h, b, &s0, &s1);
++				html_sticky_total(h, opb, &t0, &t1);
++				x += s0 - t0;
++				y += s1 - t1;
++			}
+ 		}
+ 		v = magic == QJS_M_OFFT ? y - b->border[TOP].width - pyo :
+ 			x - b->border[LEFT].width - pxo;
+@@ -18434,6 +18492,7 @@
+ 	qjs_set_func(ctx, global, "__vitaFrameDocument", qjs_frame_document, 1); /* 304 */
+ 	qjs_set_func(ctx, global, "__vitaFormCtl", qjs_form_ctl, 2); /* 287 */
+ 	qjs_set_func(ctx, global, "__vbElScroll", qjs_el_scroll, 3); /* 720 */
++	qjs_set_func(ctx, global, "__vbElAt", qjs_el_at, 2); /* 721 */
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+ 			qjs_canvas_measure_text_width, 2); /* fixes1245 */
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5955,19 +5955,28 @@
+ "\t});\n"
+ "\tfn(d, 'importNode', function (n, deep) { return n.cloneNode(!!deep); });\n"
+ "\tfn(d, 'adoptNode', function (n) { if (n.parentNode) n.parentNode.removeChild(n); return n; });\n"
++"\t/* Unit 721: the engine's own hit test, what a tap there would go to\n"
++"\t * (it was the last element whose rect holds the point). The ones below\n"
++"\t * it: what it is in, then every other element that holds the point,\n"
++"\t * last in the document first. */\n"
++"\tfn(d, 'elementFromPoint', function (x, y) {\n"
++"\t\treturn x < 0 || y < 0 || x >= g.innerWidth || y >= g.innerHeight ? null : g.__vbElAt(x, y);\n"
++"\t});\n"
+ "\tfn(d, 'elementsFromPoint', function (x, y) {\n"
+-"\t\t/* geometry walk: every element whose box holds the point, deepest\n"
+-"\t\t * last-painted first (tree order approximates paint order) */\n"
+-"\t\tvar out = [], all = d.body ? d.body.getElementsByTagName('*') : [];\n"
+-"\t\tfor (var i = all.length - 1; i >= 0; i--) {\n"
+-"\t\t\tvar r = all[i].getBoundingClientRect();\n"
+-"\t\t\tif (r && r.width > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom) out.push(all[i]);\n"
++"\t\tvar out = [], top = d.elementFromPoint(x, y), all, i, e;\n"
++"\t\tfunction add(e) {\n"
++"\t\t\tvar r = e.getBoundingClientRect();\n"
++"\t\t\tif (e !== d.documentElement && e !== d.body && out.indexOf(e) < 0 && r.width > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom) out.push(e);\n"
+ "\t\t}\n"
++"\t\tif (!top) return out;\n"
++"\t\tif (top !== d.documentElement && top !== d.body) out.push(top);\n"
++"\t\tfor (e = top.parentElement; e; e = e.parentElement) add(e);\n"
++"\t\tall = d.body ? d.body.getElementsByTagName('*') : [];\n"
++"\t\tfor (i = all.length - 1; i >= 0; i--) add(all[i]);\n"
+ "\t\tif (d.body) out.push(d.body);\n"
+ "\t\tif (d.documentElement) out.push(d.documentElement);\n"
+ "\t\treturn out;\n"
+ "\t});\n"
+-"\tfn(d, 'elementFromPoint', function (x, y) { var a = d.elementsFromPoint(x, y); return a.length ? a[0] : null; });\n"
+ "\t/* window */\n"
+ "\tif (g.isSecureContext === undefined) g.isSecureContext = true;\n"
+ "\tif (g.origin === undefined) try { g.origin = g.location.origin; } catch (e) { /* */ }\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5954,19 +5954,28 @@
+ 	});
+ 	fn(d, 'importNode', function (n, deep) { return n.cloneNode(!!deep); });
+ 	fn(d, 'adoptNode', function (n) { if (n.parentNode) n.parentNode.removeChild(n); return n; });
++	/* Unit 721: the engine's own hit test, what a tap there would go to
++	 * (it was the last element whose rect holds the point). The ones below
++	 * it: what it is in, then every other element that holds the point,
++	 * last in the document first. */
++	fn(d, 'elementFromPoint', function (x, y) {
++		return x < 0 || y < 0 || x >= g.innerWidth || y >= g.innerHeight ? null : g.__vbElAt(x, y);
++	});
+ 	fn(d, 'elementsFromPoint', function (x, y) {
+-		/* geometry walk: every element whose box holds the point, deepest
+-		 * last-painted first (tree order approximates paint order) */
+-		var out = [], all = d.body ? d.body.getElementsByTagName('*') : [];
+-		for (var i = all.length - 1; i >= 0; i--) {
+-			var r = all[i].getBoundingClientRect();
+-			if (r && r.width > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom) out.push(all[i]);
++		var out = [], top = d.elementFromPoint(x, y), all, i, e;
++		function add(e) {
++			var r = e.getBoundingClientRect();
++			if (e !== d.documentElement && e !== d.body && out.indexOf(e) < 0 && r.width > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom) out.push(e);
+ 		}
++		if (!top) return out;
++		if (top !== d.documentElement && top !== d.body) out.push(top);
++		for (e = top.parentElement; e; e = e.parentElement) add(e);
++		all = d.body ? d.body.getElementsByTagName('*') : [];
++		for (i = all.length - 1; i >= 0; i--) add(all[i]);
+ 		if (d.body) out.push(d.body);
+ 		if (d.documentElement) out.push(d.documentElement);
+ 		return out;
+ 	});
+-	fn(d, 'elementFromPoint', function (x, y) { var a = d.elementsFromPoint(x, y); return a.length ? a[0] : null; });
+ 	/* window */
+ 	if (g.isSecureContext === undefined) g.isSecureContext = true;
+ 	if (g.origin === undefined) try { g.origin = g.location.origin; } catch (e) { /* */ }
+diff --git a/desktop/browser_window.c b/desktop/browser_window.c
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -5162,3 +5162,14 @@
+ 
+ 	return res;
+ }
++
++
++/* Exported interface, documented in netsurf/browser_window.h */
++bool browser_window_frame_scroll(struct browser_window *bw, int *x, int *y)
++{
++	if (bw->parent == NULL)
++		return false;
++	*x = scrollbar_get_offset(bw->scroll_x);
++	*y = scrollbar_get_offset(bw->scroll_y);
++	return true;
++}
+diff --git a/include/netsurf/browser_window.h b/include/netsurf/browser_window.h
+--- a/include/netsurf/browser_window.h
++++ b/include/netsurf/browser_window.h
+@@ -685,6 +685,13 @@
+ bool browser_window_is_frameset(struct browser_window *bw);
+ 
+ /**
++ * VitaBrowser unit 721: how far a frame is scrolled.
++ *
++ * \return false when bw is no frame; its frontend window scrolls it then
++ */
++bool browser_window_frame_scroll(struct browser_window *bw, int *x, int *y);
++
++/**
+  * Get the browser window's scrollbar details.
+  *
+  * Vertical and horizontal scrollbars may be {YES|NO|AUTO}, although
