@@ -35990,3 +35990,65 @@ line: 8 of 8 red with the fix, 0 of 8 without (stems black, e.g. 12,44
 **Gate.** gate729b.log exit 0; gate729-disarm.log exit 1 with only the new
 729 check failing (0 of 8). Landed solo 2026-12-23 during Claude's 5-hour
 limit (11:34Z, resets 15:00 Europe/London), commit 6ef34ea.
+
+## 2026-12-23 -- unit 723: what a script change under a sibling rule or in a hidden element rebuilds
+
+**Problem.** A script change can reach later siblings through `A + B` or `A ~ B`; the parent is
+then built again whole, and the page when that declines or the parent is `<body>`. The census
+(21 live sites, 3 loads each) found no load where this ended in a page rebuild, and no *class*
+change that took it. Two costs were real: on github one rule built an outer `<div>` again for an
+inserted element (up to 129 ms of the simulator's time), and changes inside elements that are
+`display: none` rebuilt the block around them (github 219 ms a load, mdn 95, wpblog 22, archwiki
+19, rte 16).
+
+**Cause** (`html.c`).
+- `html_rl_parse_prelude1()` stored a sibling rule's two compounds and dropped what stands above
+  them. `.prc-FormControl-...>:not(label)+*` became "any element + any element". Patch 506 keeps
+  the parent for structural rules only.
+- A change on an element with no box climbs to the nearest box above. For a hidden element that is
+  the block around it, which was built again whole although nothing in it had changed.
+
+**Fix.**
+- 723a: a rule's left compound keeps the parent (`.x > A + B`) or ancestor (`.x A + B`) it asks
+  for: tag, id and classes, also of a single-name `:is()` / `:where()`. `html_rl_sib_ctx_ok()`
+  asks it for inserted and removed elements and for class changes. A list (`:is(.a, .b) > A + B`),
+  an attribute or anything that does not read keeps the wide answer.
+- 723b: `html_rl_below_hidden()`: a change strictly inside an element that has no box and is
+  selected afresh as `display: none` rebuilds nothing; when the element is shown, it is built from
+  the document as it is then. Not for the hidden element itself, and not in or around `style`,
+  `link`, `head`, `title`, `meta`, `base`, `svg`, `map`, `area`, `select`, `option`, `optgroup`,
+  `object`, `embed`, `param`.
+- An element moved from where it showed into a hidden one stayed on the page: only its new parent is
+  marked. The wide sibling answer sometimes hid this, so 723a would have shown it more often. It
+  now takes the page rebuild.
+
+**Numbers.** Parent built whole for a child-list change 11 (13 before), for a class 2 (3); 9
+changes answered with nothing on the test pages. Census costs (simulator time per load): github
+outer-`<div>` rebuild up to 129 ms for an inserted element; hidden-element changes github 219 ms,
+mdn 95, wpblog 22, archwiki 19, rte 16.
+
+**Tests.** `JS-723-sib-parent` (XP723 17/17) and `JS-723-hidden` (XH723 21/21; 19/21 before, the two
+moved elements): each box is changed by script and compared, geometry and background, with a copy
+written as it ends up; both pass in Chromium. The log counts 11 parents built whole for child-list
+changes (13 before) and 2 for classes (3), and 9 changes answered with nothing. Each part taken out
+turns a row or a count red, but for one: that the hidden element is selected afresh. No page here
+and none of six fuzz seeds depends on that check; it stays as the proof.
+Fuzz (12 seeds x 300 random sheets, trees and batches, against a fresh build): 0 failures in all
+12 seeds.
+
+**Gate.** gate723.log exit 0 (restage from pristine: applied 809, failed 2 -- the two known warts
+only). Landed solo 2026-12-23 during Claude's 5-hour limit (11:34Z, resets 15:00 Europe/London);
+the sandbox diff re-based onto the current stack and re-gated from pristine before commit. Also
+fixed patch 729's header (stray `netsurf/` prefix made every restage fail it; 09e24ef).
+
+**Neighbours.** 186/198 (sibling rules), 413/427/505 (their pseudo-classes), 506/536/704a (the same
+for structural rules), 461 (a change outside the document), 704b (nested changes in a batch).
+
+**Still open.**
+- An element moved in the same batch as a class change that builds its new parent whole leaves its
+  old line on the page. Older than this unit: base does it with nothing hidden and no rule of the
+  shapes above.
+- `<body>` as the parent is built whole (39-54 ms on the probe page, a page rebuild is 37-42); a
+  parent holding a `<select>` and a class on a `<tr>` rebuild the page. No live load did this.
+- Hidden `<svg>` sprites and `<select>`s keep the old path.
+- Not run on the Vita.
