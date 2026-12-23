@@ -881,6 +881,10 @@ CSS-740-monospace file:///app0:/testpages/CSS-740-monospace.html
 CSS-744-layer-first file:///app0:/testpages/CSS-744-layer-first.html
 CSS-742-calc file:///app0:/testpages/CSS-742-calc.html
 CSS-742-divide file:///app0:/testpages/CSS-742-divide.html
+JS-737-float-restyle file:///app0:/testpages/JS-737-float-restyle.html
+CSS-737-float-restyle-ref file:///app0:/testpages/CSS-737-float-restyle-ref.html
+NET-js-737-moves http://127.0.0.1:$HP/JS-737-moves.html
+NET-css-737-moves-ref http://127.0.0.1:$HP/CSS-737-moves-ref.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3492,16 +3496,18 @@ echo "  JS-723-sib-parent: ${sp723r:-no result} (XP723: 17/17 passed); parents b
 [ -n "$sp723seg" ] && printf '%s\n' "$sp723seg" | grep -o '\[js\] XP723 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$sp723r" = "XP723: 17/17 passed" ] && [ "${sp723p:-0}" -eq 11 ] && [ "${sp723c:-0}" -eq 2 ] && [ "$sp723d" = 0 ] || fail "the parent a sibling rule names"
 # Unit 723b: a change inside an element that is and stays display: none
-# rebuilds nothing (9 changes here), and shows once the element does; one
-# moved in from where it showed leaves the page (2).
+# rebuilds nothing (10 changes here), and shows once the element does; one
+# moved in from where it showed leaves the page. Unit 737 marks the parent
+# such an element leaves, so its box goes in place: before, both moves were
+# declined and the whole page was built again (9 changes, 2 declines).
 hd723seg=$(pgseg JS-723-hidden)
 hd723r=$(printf '%s\n' "$hd723seg" | sed -n 's/.*\[js\] \(XH723: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 hd723n=$(printf '%s\n' "$hd723seg" | grep -c 'below a hidden element, nothing to rebuild' || true)
 hd723m=$(printf '%s\n' "$hd723seg" | grep -c 'an element moved from where it showed into a hidden one' || true)
 hd723d=$(fl_rows JS-723-hidden CSS-723-hidden-ref)
-echo "  JS-723-hidden: ${hd723r:-no result} (XH723: 21/21 passed); changes answered with nothing ${hd723n} (9), elements moved in ${hd723m} (2); rows differing from the parse-time build ${hd723d} (0)"
+echo "  JS-723-hidden: ${hd723r:-no result} (XH723: 21/21 passed); changes answered with nothing ${hd723n} (10), moves in that were declined ${hd723m} (0); rows differing from the parse-time build ${hd723d} (0)"
 [ -n "$hd723seg" ] && printf '%s\n' "$hd723seg" | grep -o '\[js\] XH723 [0-9]* FAIL.*' | sed 's/^/  /'
-[ "$hd723r" = "XH723: 21/21 passed" ] && [ "${hd723n:-0}" -eq 9 ] && [ "${hd723m:-0}" -eq 2 ] && [ "$hd723d" = 0 ] || fail "changes inside a hidden element"
+[ "$hd723r" = "XH723: 21/21 passed" ] && [ "${hd723n:-0}" -eq 10 ] && [ "${hd723m:-1}" -eq 0 ] && [ "$hd723d" = 0 ] || fail "changes inside a hidden element"
 # Unit 719: heights of 37 blocks, and where the line after starts, with a <br> at the end of an inline element.
 s719r=$(pgseg CSS-719-trailing-br | sed -n 's/.*\[js\] \(BR719: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-719-trailing-br: ${s719r:-no result} (BR719: 39/39 passed)"
@@ -3675,6 +3681,28 @@ echo "  CSS-742-calc painted: ${s742px:-none}"
 d742=$(pgseg CSS-742-divide | sed -n 's/.*\[js\] \(D742: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-742-divide: ${d742:-no result} (D742: 8/8 passed)"
 [ "$d742" = "D742: 8/8 passed" ] || fail "calc() with a division by zero"
+# Unit 737a: a block turned into a float (or inline) in one batch with an
+# earlier change that asks for a layout: the float's empty box stayed in the
+# tree and the layout aborted the browser (rte.ie). No page may leave such a
+# box to the layout's safe path (its line in the log).
+fr737seg=$(pgseg JS-737-float-restyle)
+fr737r=$(printf '%s\n' "$fr737seg" | sed -n 's/.*\[js\] \(XF737: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+fr737g=$(printf '%s\n' "$fr737seg" | grep -c 'is no longer a block-level box here, full reconvert' || true)
+fr737e=$(printf '%s\n' "$fr737seg" | grep -c 'a float box with no content' || true)
+fr737d=$(fl_rows JS-737-float-restyle CSS-737-float-restyle-ref)
+echo "  JS-737-float-restyle: ${fr737r:-no result} (XF737: 9/9 passed); restyles given up on ${fr737g} (at least 1), empty floats laid out ${fr737e} (0); rows differing from the parse-time build ${fr737d} (0)"
+[ -n "$fr737seg" ] && printf '%s\n' "$fr737seg" | grep -o '\[js\] XF737 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$fr737r" = "XF737: 9/9 passed" ] && [ "${fr737g:-0}" -ge 1 ] && [ "${fr737e:-1}" -eq 0 ] && [ "$fr737d" = 0 ] || fail "a block restyled into a float"
+# Unit 737b: appendChild() and insertBefore() of a node that is on the page
+# mark the parent it leaves: it showed in both places (12 of 22 before). The
+# first rows of the page are a frame whose move is made from the page.
+# Over http: a file: page cannot reach its frame's document.
+mv737seg=$(pgseg NET-js-737-moves)
+mv737r=$(printf '%s\n' "$mv737seg" | sed -n 's/.*\[js\] \(XM737: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
+mv737d=$(fl_rows NET-js-737-moves NET-css-737-moves-ref)
+echo "  JS-737-moves: ${mv737r:-no result} (XM737: 22/22 passed); rows differing from the parse-time build ${mv737d} (0)"
+[ -n "$mv737seg" ] && printf '%s\n' "$mv737seg" | grep -o '\[js\] XM737 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$mv737r" = "XM737: 22/22 passed" ] && [ "$mv737d" = 0 ] || fail "an element moved on the page"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

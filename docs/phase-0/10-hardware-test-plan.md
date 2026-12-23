@@ -36333,3 +36333,86 @@ The main run's ports are below Linux's range for outgoing connections (31700, 31
 taken by such a connection in two gates.
 
 **Gate.** gate742.log exit 0 (third run; the first two failed on the three things named above: two recorded positions, and the test listener without its port).
+
+## 2026-12-23 -- unit 737: a float without content aborted the browser; a moved element stayed where it was
+
+**Problem.** rte.ie aborted the browser in some loads: ``Assertion `b->children' failed``
+(`layout.c`, `layout_minmax_line()`). Older than unit 723. And, found by 723's fuzz: an element moved
+on the page could show in its old place as well.
+
+**Cause.**
+- The box of a float is a wrapper round the element's own box, in a line of its own. The consent
+  banner's sheet turns `<p id="onetrust-policy-text">` from a block into a float. The local rebuild
+  built the float, saw that the element is no longer a plain block, and gave up;
+  `html_rl_drop_new()` then freed the element's box only. The empty float and its line stayed. A full
+  reconvert was to follow, but the one layout owed to the batch's earlier changes (patch 515) runs
+  first, and it asserted. The same box in all 14 aborts looked at.
+- `appendChild()` and `insertBefore()` on a node that is in the page marked only the new parent as
+  changed. The old boxes went only if something else rebuilt the old place.
+- `html_rl_flex_reason_seen()` (patch 660) kept the pointer to a text its callers may build on their
+  stack, and compared with it later. It decides only whether a log line is written again.
+
+**Fix.**
+- `html_rl_drop_new()` also frees the float's wrapper and the line, when they are left empty.
+- `layout.c`: `layout_float_is_empty()`: a float with no content gets no room, is not placed, and is
+  logged once a run. It was an assert in the width pass and a NULL read in the line pass.
+- `macsurf_qjs.c`: a move marks the old parent as `removeChild()` does, with the place the node had;
+  also for a move inside a frame made from the page above it. Not marked: a move within one parent,
+  and one that nothing outside can see (`html_rl_move_unseen()`: neither the old parent nor its own
+  parent has a box; not in an `<svg>`, a `<select>` or the like).
+- The seen texts are copied (16 of 96 bytes in the content).
+
+**Numbers.**
+Simulator only. The replay is a recorded copy of rte.ie, served with random delays of up to 400 ms.
+
+| | before | after |
+|---|---|---|
+| rte replay, loads aborted: tree of 723 | 11 of 30 | 0 of 30 |
+| the same, tree of 734 | 16 of 30 | 0 of 30 |
+| the same, tree of 745/746 | 29 of 30 | 0 of 30 |
+| rte live, loads aborted (three runs of 5) | 7 of 15 | 0 of 15 |
+| fuzz, wrong cases of 12 x 300 (tree of 723) | 9 | 1 |
+| fuzz, page rebuilds in the same runs | 72 | 44 |
+
+- The layout's safe path was not taken in any of the patched replays.
+- A patched rte load does the page rebuild where it aborted before (live, tree of 745/746: median 2
+  page rebuilds a load; base 0 to 2 in the loads that lived).
+- The marks for moves can cost a page rebuild of their own: "no inserted or removed block found" 15
+  times in 30 replays (tree of 745/746; base cannot be compared, 29 of its 30 aborted). Before
+  `html_rl_move_unseen()` it was 16 in 30 on the tree of 723, with it 6.
+- guardian gets 11 such marks a load. Style, rebuild and layout time, 8 alternating loads each: 1855
+  ms (735-2706) before, 2098 (817-2838) after; the ranges overlap too much to tell a difference. A
+  first run of 5 loads read 1834 and 2529. The main gate ran during part of both.
+
+**Tests.** `JS-737-float-restyle` (XF737 9/9; aborts before) and `JS-737-moves` (XM737 22/22; 12/22
+before, and 30 rows of a frame's move): each row is changed by script and compared, geometry and
+background, with a copy written as it ends up; both pass in Chromium. Taken out one at a time: the
+freed wrapper (the layout's log line comes), that and each half of the layout's part (abort, crash),
+`appendChild` (9 rows red), `insertBefore` (1), the frame (30 rows of pixels), the recorded place
+(1), the mark for a hidden parent (1). No test turns red without the freed line, without the skip
+for a move within one parent (it only saves a mark), or without the `<svg>` / `<select>` exception.
+The last frames of 739 test pages (tree of 734 and 740): 10 differ. `JS-737-moves` is meant to; three
+(`JS-mixed-siblings`, `JS-attr-noop`, `JS-sheet-scope`) were equal in three repeats with more time;
+`JS-frame-local` and `JS-wasm` differ between runs of one binary too; `JS-fetch-stream`,
+`JS-fetch-headers`, `JS-module-static-async` and `JS-timer-nesting` are known to vary and were not
+repeated. ASan: before, all six fuzz seeds stop on the stale text pointer and the float page aborts;
+after, six seeds, both pages and 6 replays end without an error (tree of 723; the two pages again on
+745/746). `JS-737-moves` is loaded over http: from a `file:` page its frame's document is out of reach.
+
+**Neighbours.** 515 (one layout for the batch), 380 (a removal's place), 422 (the inline branch of
+`html_rl_drop_new()`), 467 (parents that hold more than blocks), 660, 723.
+
+**Still open.**
+- The layout owed to a batch still runs when a full reconvert is about to follow: wasted work, on a
+  tree half taken down.
+- Moves now cost what a removal costs. More than 128 changed places in one batch, or more than
+  16 blocks out of one parent (the local path's limits), rebuild the page.
+- One fuzz case (seed 5, case 20: an insert and an `innerHTML` in one batch, no move) is wrong by one
+  line, before and after.
+- Not built or run together with patch 742 (the diff applies to that tree). Not run on the Vita.
+
+**A check of unit 723 changed.** `JS-723-hidden` moves two elements into a hidden one. Both moves used to be
+declined and built the whole page again; the old parent is marked now, so the box goes in place. The page's result
+is the same (21/21, no row of pixels differs); the check expected the two declines and has the new counts.
+
+**Gate.** gate737.log exit 0 (second run; the first failed only on the counts of JS-723-hidden named above).

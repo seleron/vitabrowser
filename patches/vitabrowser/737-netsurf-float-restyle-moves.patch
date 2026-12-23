@@ -1,0 +1,336 @@
+# netsurf: a block turned into a float no longer aborts the browser; a moved element leaves its old place (patch 737)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 746)
+#
+# rte.ie aborted the browser in about one load in five (Assertion `b->children',
+# layout_minmax_line). Its consent banner turns a block into a float: the local
+# rebuild made the float, gave up on it and freed only the block inside, and the
+# layout owed to the batch's earlier changes met the empty float before the full
+# reconvert came.
+# - html_rl_drop_new() frees the float's box and the line around it, too.
+# - layout.c: a float box with no content gets no room and is not placed (logged
+#   once); it was an assert.
+# - appendChild() and insertBefore() of a node that is in the page mark the
+#   parent it leaves, as removeChild() does. Only the new parent was marked, so
+#   the node could show in both places. html_rl_move_unseen(): no mark when
+#   neither that parent nor its own has a box (carousels wrap their slides so).
+# - html_rl_flex_reason_seen() (patch 660) keeps copies of its texts; it kept
+#   pointers to callers' stack buffers and read them later.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -17555,8 +17555,25 @@
+ 		}
+ 		return;
+ 	}
+-	html_rl_unlink(nb);
+-	box_free(nb);
++	/* Unit 737: what the build made only to hold it goes with it -- a
++	 * float's box and the line that is in. rte.ie's consent banner turns
++	 * a block into a float: the restyle gave up on it here and left the
++	 * empty float in the tree, and the layout owed to the batch's earlier
++	 * changes ran before the full reconvert and aborted on it. */
++	{
++		struct box *up = nb->parent;
++		html_rl_unlink(nb);
++		box_free(nb);
++		while (up != NULL && up->children == NULL && up->node == NULL &&
++		       (up->type == BOX_FLOAT_LEFT ||
++			up->type == BOX_FLOAT_RIGHT ||
++			up->type == BOX_INLINE_CONTAINER)) {
++			nb = up;
++			up = nb->parent;
++			html_rl_unlink(nb);
++			box_free(nb);
++		}
++	}
+ }
+ 
+ static int html_rl_table_restyle(html_content *c, struct box *cell,
+@@ -17717,7 +17734,9 @@
+ }
+ 
+ /* Patch 660 (review Item 3): a reason logs once per page load.
+- * Returns true if reason was already logged for this document. */
++ * Returns true if reason was already logged for this document.
++ * Unit 737: kept as a copy -- some callers build it on their stack, and the
++ * next call read that memory after they had returned. */
+ static bool html_rl_flex_reason_seen(html_content *c,
+ 					 const char *reason)
+ {
+@@ -17725,12 +17744,13 @@
+ 	if (reason == NULL)
+ 		return false;
+ 	for (i = 0; i < c->flex_reason_seen_n; i++) {
+-		if (c->flex_reason_seen[i] == reason ||
+-		    strcmp(c->flex_reason_seen[i], reason) == 0)
++		if (strncmp(c->flex_reason_seen[i], reason,
++				sizeof(c->flex_reason_seen[i]) - 1) == 0)
+ 			return true;
+ 	}
+ 	if (c->flex_reason_seen_n < 16)
+-		c->flex_reason_seen[c->flex_reason_seen_n++] = reason;
++		snprintf(c->flex_reason_seen[c->flex_reason_seen_n++],
++				sizeof(c->flex_reason_seen[0]), "%s", reason);
+ 	return false;
+ }
+ 
+@@ -19144,6 +19164,36 @@
+ 	return hidden;
+ }
+ 
++/* Unit 737: can nothing outside see a child of n leave it? So when neither n
++ * nor its parent has a box: they are hidden, or came in with a change that is
++ * marked itself (a carousel wraps its slides so), and :empty on n reaches no
++ * further than its siblings. Not where a box above draws more than its boxes
++ * (html_rl_hidden_reads: an <svg>, a <select>), nor when no box is found. */
++bool html_rl_move_unseen(dom_node *n)
++{
++	dom_node *p;
++	int above = 0;
++	bool boxed = false, stop = false;
++
++	dom_node_ref(n);
++	while (n != NULL && !boxed && !stop) {
++		dom_node_type type;
++
++		stop = dom_node_get_node_type(n, &type) != DOM_NO_ERR ||
++			type != DOM_ELEMENT_NODE || html_rl_hidden_reads(n);
++		boxed = !stop && box_for_node(n) != NULL;
++		above += boxed || stop ? 0 : 1;
++		p = NULL;
++		if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR)
++			p = NULL;
++		dom_node_unref(n);
++		n = p;
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	return boxed && above >= 2;
++}
++
+ /* Patch 465: a sibling rule (X[attr] + Y, X[attr] ~ Y Z) reaches only
+  * the element's LATER siblings and their descendants. With nothing with a
+  * box after the element (381's tail test: only elements that never have a
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -995,6 +995,24 @@
+ static bool layout_is_away(const struct box *b);
+ static bool layout_no_text(const struct box *b);
+ 
++/* Unit 737: a float whose content is gone (a rebuild that left its box
++ * behind) takes no room and floats nowhere. It is a fault in the box tree,
++ * logged once a run, and no reason to abort the browser. */
++static bool layout_float_is_empty(struct box *b)
++{
++	static bool logged = false;
++
++	if (b->children != NULL)
++		return false;
++	b->x = b->y = b->width = b->height = 0;
++	b->min_width = b->max_width = 0;
++	if (!logged)
++		macsurf_debug_log_writef("LIFE layout: a float box with no "
++			"content, given no room");
++	logged = true;
++	return true;
++}
++
+ /**
+  * Calculate minimum and maximum width of a line.
+  *
+@@ -1056,7 +1074,8 @@
+ 		}
+ 
+ 		if (lh__box_is_float_box(b)) {
+-			assert(b->children);
++			if (layout_float_is_empty(b))	/* unit 737 */
++				continue;
+ 			if (b->children->type == BOX_TABLE)
+ 				layout_minmax_table(b->children, font_func,
+ 						content);
+@@ -6842,6 +6861,8 @@
+ 			/* float */
+ 			NSLOG(layout, DEBUG,  "float %p", b);
+ 
++			if (layout_float_is_empty(b))	/* unit 737 */
++				continue;
+ 			d = b->children;
+ 			d->float_children = 0;
+ 			d->cached_place_below_level = 0;
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -376,9 +376,9 @@
+ 	/** Patch 660 (review Item 3): reason strings already logged for
+ 	 * html_rl_flex_restyle entries on this document; each reason
+ 	 * logs once per page load. Reset in html_create_html_data.
+-	 * All reason strings are string literals, so pointers stay valid
+-	 * for the life of the process. */
+-	const char *flex_reason_seen[16];
++	 * Unit 737: copies, cut to fit -- a caller may build the reason on
++	 * its stack. */
++	char flex_reason_seen[16][96];
+ 	unsigned int flex_reason_seen_n;
+ 	unsigned long ms_diag_doc_id;
+ 	unsigned long ms_diag_frame_id;
+@@ -426,6 +426,9 @@
+  */
+ bool html_can_begin_conversion(html_content *htmlc);
+ 
++/* Unit 737: a move out of n that nothing outside can see (html.c) */
++bool html_rl_move_unseen(dom_node *n);
++
+ /* VitaBrowser: re-lay out only what a late object's box changes (html.c);
+  * false when the page needs a full reflow instead. */
+ bool html_relayout_object_local(html_content *htmlc, struct box *box);
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -8768,6 +8768,63 @@
+ 	return JS_ThrowTypeError(ctx, "%s failed: DOM exception %d", op, (int)exc);
+ }
+ 
++/* Patch 380 - the next element sibling of n, referenced, or NULL */
++static dom_node *qjs_next_element(dom_node *n)
++{
++	dom_node *sib = NULL, *t;
++	dom_node_type st;
++
++	if (dom_node_get_next_sibling(n, &sib) != DOM_NO_ERR)
++		sib = NULL;
++	while (sib != NULL && (dom_node_get_node_type(sib, &st) !=
++			DOM_NO_ERR || st != DOM_ELEMENT_NODE)) {
++		t = NULL;
++		if (dom_node_get_next_sibling(sib, &t) != DOM_NO_ERR)
++			t = NULL;
++		dom_node_unref(sib);
++		sib = t;
++	}
++	return sib;
++}
++
++/* Unit 737 - appendChild and insertBefore MOVE a node that is in a tree
++ * already, and only its new parent was marked: "p2.appendChild(span)" left
++ * the span's old boxes in p1 too. A move is a removal and an insertion, and
++ * is marked as removeChild() before it would. Called before the DOM changes:
++ * the element child is about to leave for parent, with its next element
++ * sibling there (both referenced); NULL when it has no element for a parent,
++ * stays with the one it has, or nothing can see it go. */
++static dom_node *qjs_move_from(dom_node *child, dom_node *parent,
++		dom_node **next)
++{
++	dom_node *old = NULL;
++	dom_node_type type;
++
++	*next = NULL;
++	if (dom_node_get_parent_node(child, &old) != DOM_NO_ERR || old == NULL)
++		return NULL;
++	if (old == parent || dom_node_get_node_type(old, &type) !=
++			DOM_NO_ERR || type != DOM_ELEMENT_NODE ||
++	    html_rl_move_unseen(old)) {
++		dom_node_unref(old);
++		return NULL;
++	}
++	*next = qjs_next_element(child);
++	return old;
++}
++
++/* and after it: the mark, when the move was made */
++static void qjs_move_mark(JSContext *ctx, dom_node *old, dom_node *next,
++		bool moved)
++{
++	if (old != NULL && moved)
++		qjs_mark_dom_dirty_removal(ctx, (void *) old, (void *) next);
++	if (old != NULL)
++		dom_node_unref(old);
++	if (next != NULL)
++		dom_node_unref(next);
++}
++
+ /* ---- appendChild ---- */
+ static JSValue qjs_el_append_child_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+@@ -8776,6 +8833,7 @@
+ 	dom_element *el;
+ 	dom_element *child_el;
+ 	dom_node *result = NULL;
++	dom_node *from, *from_next;	/* unit 737 */
+ 	dom_exception exc;
+ 	JSValue err;
+ 	JSValue observed_added;
+@@ -8791,9 +8849,11 @@
+ 	qjs_dom_mut_trace("append", ctx, this_val, argv[0], JS_NULL,
+ 			(dom_node *)el, (dom_node *)child_el, NULL);
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
++	from = qjs_move_from((dom_node *)child_el, (dom_node *)el, &from_next);
+ 	exc = macsurf_dom_node_append_child((dom_node *)el, (dom_node *)child_el,
+ 			&result);
+ 	if (result) macsurf_dom_node_unref(result);
++	qjs_move_mark(ctx, from, from_next, exc == DOM_NO_ERR);	/* unit 737 */
+ 	err = qjs_dom_mut_check(ctx, "appendChild", exc, (dom_node *)el,
+ 			(dom_node *)child_el);
+ 	if (JS_IsException(err)) {
+@@ -8836,22 +8896,7 @@
+ 			(dom_node *)el, (dom_node *)child_el, NULL);
+ 	/* Patch 380 - where the child is: its next element sibling (the
+ 	 * structural check needs the position; NULL = the last) */
+-	{
+-		dom_node *sib = NULL, *t;
+-		dom_node_type st;
+-		if (dom_node_get_next_sibling((dom_node *)child_el, &sib) !=
+-				DOM_NO_ERR)
+-			sib = NULL;
+-		while (sib != NULL && (dom_node_get_node_type(sib, &st) !=
+-				DOM_NO_ERR || st != DOM_ELEMENT_NODE)) {
+-			t = NULL;
+-			if (dom_node_get_next_sibling(sib, &t) != DOM_NO_ERR)
+-				t = NULL;
+-			dom_node_unref(sib);
+-			sib = t;
+-		}
+-		rm_next_el = sib;
+-	}
++	rm_next_el = qjs_next_element((dom_node *)child_el);
+ 	exc = macsurf_dom_node_remove_child((dom_node *)el, (dom_node *)child_el,
+ 			&result);
+ 	if (result) macsurf_dom_node_unref(result);
+@@ -9227,13 +9272,17 @@
+ 	struct qjs_fnode_state *st = qjs_fnode_valid(this_val);
+ 	struct qjs_fnode_state *arg;
+ 	dom_node *result = NULL;
++	dom_node *from, *from_next;	/* unit 737 */
+ 	dom_exception exc;
+ 	if (st == NULL || argc < 1) return JS_UNDEFINED; /* dropped */
+ 	arg = qjs_fnode_arg_same_doc(argv[0], st);
+ 	if (arg == NULL) return JS_UNDEFINED; /* not a handle of this
+ 					       * document: dropped */
++	from = qjs_move_from(arg->node, st->node, &from_next);	/* unit 737 */
+ 	exc = macsurf_dom_node_append_child(st->node, arg->node, &result);
+ 	if (result) macsurf_dom_node_unref(result);
++	qjs_move_mark(st->bind->child->ctx, from, from_next,
++			exc == DOM_NO_ERR);
+ 	if (exc != DOM_NO_ERR) return JS_UNDEFINED; /* fail closed:
+ 					       * no throw across */
+ 	qjs_mo_queue_for_heap(st->bind->child, QJS_MO_CHILD, st->node,
+@@ -9273,6 +9322,7 @@
+ 	dom_element *new_el;
+ 	dom_element *ref_el;
+ 	dom_node *result = NULL;
++	dom_node *from, *from_next;	/* unit 737 */
+ 	dom_exception exc;
+ 	JSValue err;
+ 	JSValue observed_added;
+@@ -9292,9 +9342,11 @@
+ 			argc >= 2 ? argv[1] : JS_NULL, (dom_node *)el,
+ 			(dom_node *)new_el, (dom_node *)ref_el);
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
++	from = qjs_move_from((dom_node *)new_el, (dom_node *)el, &from_next);
+ 	exc = macsurf_dom_node_insert_before((dom_node *)el, (dom_node *)new_el,
+ 		(dom_node *)ref_el, &result);
+ 	if (result) macsurf_dom_node_unref(result);
++	qjs_move_mark(ctx, from, from_next, exc == DOM_NO_ERR);	/* unit 737 */
+ 	/* fixes867 (#293) - same blindfold as appendChild, and this one matters
+ 	 * most for modern pages: insertBefore(node, null) is Preact's ONLY
+ 	 * insertion primitive (it never calls appendChild), so a silent rejection
