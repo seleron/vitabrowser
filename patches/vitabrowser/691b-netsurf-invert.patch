@@ -1,0 +1,338 @@
+# netsurf: paint filter: invert() on SVG backgrounds (unit 691b)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 715, applied: 794 failed: 2)
+#
+# css_rewrite.c rewrites a declaration that is exactly
+# `filter: invert(<number> | <percentage>)` to `-macsurf-invert: <arg>`
+# in both the sheet chain and macsurf__rewrite_inline_style; lists and
+# other functions are left as they are. html_redraw_background sets
+# svg_set_invert() around the background content_redraw from the
+# background box's -macsurf-invert; svg_redraw_internal blends each
+# shape/text channel toward its inverse (c -> 255 - c at 100%), a tint
+# winning over the invert. Bitmap backgrounds, box colours, borders
+# and text are NOT inverted yet (see doc 10 tail).
+
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -3484,6 +3484,182 @@
+ }
+ 
+ 
++/* VitaBrowser unit 691b: a declaration that is exactly
++ * `filter: invert(<number> | <percentage>)` becomes
++ * `-macsurf-invert: <arg>` (the argument text kept), for libcss's
++ * p_macsurf_invert.c. Only the single-function form: a list
++ * (`invert() blur(2px)`, `invert() invert()`) and any other function
++ * stay as they are and libcss drops them, as before. The SVG
++ * background painter inverts by the amount; other paint is not
++ * filtered yet (unit 691b scope note). NULL when nothing changed. */
++static char *
++macsurf__rewrite_filter_invert(const char *data, size_t in_size,
++		size_t *out_size_p)
++{
++	static const char *const keys[] = { "filter", NULL };
++	static const char PROP[] = "filter";
++	size_t i, pos = 0, src_pos = 0, last_end = 0;
++	char *out = NULL;
++	size_t cap = 0;
++
++	if (!macsurf__has_any_ci(data, in_size, keys))
++		return NULL;
++
++	for (i = 0; i + sizeof(PROP) - 1 <= in_size; i++) {
++		size_t j, k, arg_s, arg_e, end;
++		bool ok;
++
++		if ((data[i] | 0x20) != 'f' ||
++				!macsurf__match_prop_name(data, in_size, i,
++					PROP, sizeof(PROP) - 1))
++			continue;
++		j = i + sizeof(PROP) - 1;
++		while (j < in_size && (data[j] == ' ' || data[j] == '\t' ||
++				data[j] == '\n' || data[j] == '\r'))
++			j++;
++		if (j >= in_size || data[j] != ':')
++			continue;
++		j++;
++		while (j < in_size && (data[j] == ' ' || data[j] == '\t' ||
++				data[j] == '\n' || data[j] == '\r'))
++			j++;
++		if (j + 6 > in_size || strncasecmp(data + j, "invert", 6) != 0 ||
++				data[j + 6] != '(')
++			continue;
++		k = j + 7;
++		while (k < in_size && data[k] != ')')
++			k++;
++		if (k >= in_size)
++			continue;
++		arg_s = j + 7;
++		arg_e = k;
++		while (arg_s < arg_e && (data[arg_s] == ' ' ||
++				data[arg_s] == '\t' || data[arg_s] == '\n' ||
++				data[arg_s] == '\r'))
++			arg_s++;
++		while (arg_e > arg_s && (data[arg_e - 1] == ' ' ||
++				data[arg_e - 1] == '\t' ||
++				data[arg_e - 1] == '\n' ||
++				data[arg_e - 1] == '\r'))
++			arg_e--;
++		/* one number or percentage, nothing else */
++		ok = arg_e > arg_s;
++		if (ok && (data[arg_s] == '-' || data[arg_s] == '+'))
++			arg_s++;
++		{
++			size_t p = arg_s;
++			bool digits = false;
++			while (p < arg_e && data[p] >= '0' && data[p] <= '9') {
++				p++;
++				digits = true;
++			}
++			if (p < arg_e && data[p] == '.') {
++				p++;
++				while (p < arg_e && data[p] >= '0' &&
++						data[p] <= '9') {
++					p++;
++					digits = true;
++				}
++			}
++			if (!digits || p > arg_e)
++				ok = false;
++			else if (p < arg_e &&
++					(data[p] != '%' || p + 1 != arg_e))
++				ok = false;
++		}
++		if (!ok)
++			continue;
++		end = k + 1;
++		while (end < in_size && (data[end] == ' ' ||
++				data[end] == '\t' || data[end] == '\n' ||
++				data[end] == '\r'))
++			end++;
++		if (end < in_size && data[end] != ';' && data[end] != '}' &&
++				data[end] != '!')
++			continue;
++
++		if (out == NULL) {
++			cap = in_size + 32;
++			out = (char *)malloc(cap);
++			if (out == NULL)
++				return NULL;
++			memcpy(out, data, i);
++			pos = i;
++			src_pos = i;
++		} else if (pos + (i - src_pos) + 32 >= cap) {
++			/* room guard for the copy below */
++			char *neu;
++			cap = cap * 2 + 64;
++			neu = (char *)realloc(out, cap);
++			if (neu == NULL) {
++				free(out);
++				return NULL;
++			}
++			out = neu;
++		}
++		/* copy the gap since the last replacement */
++		if (src_pos < i) {
++			if (pos + (i - src_pos) + 32 >= cap) {
++				char *neu;
++				cap = cap * 2 + 64;
++				neu = (char *)realloc(out, cap);
++				if (neu == NULL) {
++					free(out);
++					return NULL;
++				}
++				out = neu;
++			}
++			memcpy(out + pos, data + src_pos, i - src_pos);
++			pos += i - src_pos;
++			src_pos = i;
++		}
++		{
++			size_t need = sizeof("-macsurf-invert: ") - 1 +
++				(arg_e - arg_s);
++			if (pos + need + 1 >= cap) {
++				char *neu;
++				cap = cap * 2 + 64;
++				neu = (char *)realloc(out, cap);
++				if (neu == NULL) {
++					free(out);
++					return NULL;
++				}
++				out = neu;
++			}
++			memcpy(out + pos, "-macsurf-invert: ",
++					sizeof("-macsurf-invert: ") - 1);
++			pos += sizeof("-macsurf-invert: ") - 1;
++			memcpy(out + pos, data + arg_s, arg_e - arg_s);
++			pos += arg_e - arg_s;
++		}
++		i = k; /* the closing paren; the loop's i++ steps past it */
++		last_end = k + 1;
++		src_pos = k + 1;
++	}
++	if (out == NULL)
++		return NULL;
++	{
++		size_t need = in_size - last_end;
++		if (pos + need + 1 >= cap) {
++			char *neu;
++			cap = cap * 2 + 64;
++			neu = (char *)realloc(out, cap);
++			if (neu == NULL) {
++				free(out);
++				return NULL;
++			}
++			out = neu;
++		}
++		memcpy(out + pos, data + last_end, need);
++		pos += need;
++		out[pos] = '\0';
++	}
++	if (out_size_p != NULL)
++		*out_size_p = pos;
++	return out;
++}
++
++
+ /* fixes266 - rewrite `background-image: linear-gradient(...)` to
+  * `-macsurf-gradient: linear-gradient(...)` so author CSS that uses the
+  * standard CSS3 syntax reaches the existing -macsurf-gradient paint path
+@@ -9982,6 +10158,16 @@
+ 		src_size = cur_size;
+ 	}
+ 
++	/* unit 691b: filter: invert(N) alone -> -macsurf-invert: N */
++	next = macsurf__rewrite_filter_invert(src, src_size, &next_size);
++	if (next != NULL) {
++		if (cur != NULL) free(cur);
++		cur = next;
++		cur_size = next_size;
++		src = (const char *)cur;
++		src_size = cur_size;
++	}
++
+ 	/* patch 352: multiple backgrounds -> the top layer (same size) */
+ 	next = macsurf__strip_background_layers(src, src_size);
+ 	if (next != NULL) {
+@@ -12065,6 +12251,14 @@
+ 		macsurf__rw_take(&t, p, torigin_size);
+ 	}
+ 
++	/* unit 691b: filter: invert(N) alone -> -macsurf-invert: N */
++	{
++		size_t invert_size = 0;
++		char *p = macsurf__rewrite_filter_invert(t.d, t.n,
++				&invert_size);
++		macsurf__rw_take(&t, p, invert_size);
++	}
++
+ 	/* fixes185 - seventh pass: modern-CSS compatibility. Rewrites
+ 	 * `:focus-visible` / `:focus-within` to `:focus`, drops unsupported
+ 	 * declarations (line-clamp, image-rendering, font-variant-numeric,
+--- a/content/handlers/image/svg.h
++++ b/content/handlers/image/svg.h
+@@ -39,4 +39,13 @@
+  */
+ void svg_set_tint(bool on, unsigned int tint);
+ 
++/**
++ * VitaBrowser unit 691b: while amount > 0, every SVG shape and text
++ * draws with each channel blended toward its inverse by amount
++ * hundredths of a percent (0..10000; 10000 = full inversion, i.e.
++ * c -> 255 - c). Set around one content_redraw, like svg_set_tint.
++ * A tint on wins over the invert.
++ */
++void svg_set_invert(unsigned int amount);
++
+ #endif
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -338,6 +338,39 @@
+ 	svg_tint_colour = (colour)tint;
+ }
+ 
++/* unit 691b */
++static unsigned int svg_invert_amount = 0; /* hundredths of a percent */
++
++/* exported interface documented in image/svg.h */
++void svg_set_invert(unsigned int amount)
++{
++	svg_invert_amount = amount > 10000 ? 10000 : amount;
++}
++
++/* Blend one channel toward its inverse by amount (hundredths of a
++ * percent): out = c*(10000-a) + (255-c)*a, rounded. */
++static unsigned int
++svg_invert_channel(unsigned int c, unsigned int amount)
++{
++	return (c * (10000u - amount) + (255u - c) * amount + 5000u) / 10000u;
++}
++
++/* Invert a BGR colour (the BGR() macro's layout) by the current
++ * amount; the colour unchanged when the invert is off. */
++static colour
++svg_invert_colour(colour c)
++{
++	unsigned int amount = svg_invert_amount;
++	unsigned int r, g, b;
++
++	if (amount == 0)
++		return c;
++	r = svg_invert_channel(c & 0xffu, amount);
++	g = svg_invert_channel((c >> 8) & 0xffu, amount);
++	b = svg_invert_channel((c >> 16) & 0xffu, amount);
++	return (colour)(r | (g << 8) | (b << 16));
++}
++
+ static bool
+ svg_redraw_internal(svg_content *svg,
+ 		    int x,
+@@ -390,7 +423,7 @@
+ 				pstyle.stroke_type = PLOT_OP_TYPE_SOLID;
+ 				pstyle.stroke_colour = svg_tint_on ?
+ 					svg_tint_colour :
+-					BGR(diagram->shape[i].stroke);
++					svg_invert_colour(BGR(diagram->shape[i].stroke));
+ 			}
+ 			/* unit 707: the shape's width is already in
+ 			 * diagram px (scaled by the transform); keep
+@@ -415,7 +448,7 @@
+ 					PLOT_OP_TYPE_SOLID;
+ 				pstyle.fill_colour = svg_tint_on ?
+ 					svg_tint_colour :
+-					BGR(diagram->shape[i].fill);
++					svg_invert_colour(BGR(diagram->shape[i].fill));
+ 			}
+ 
+ 			/* draw the path */
+@@ -438,7 +471,8 @@
+ 
+ 			fstyle.background = 0xffffff;
+ 			fstyle.foreground = svg_tint_on ?
+-				svg_tint_colour : 0x000000;	/* unit 627 */
++				svg_tint_colour :
++				svg_invert_colour(0x000000);	/* unit 627, 691b */
+ 			fstyle.size = (8 * PLOT_STYLE_SCALE) * scale;
+ 
+ 			res = ctx->plot->text(ctx,
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -3002,8 +3002,18 @@
+ 				if (!bg_mask || bg_mask_tint != NS_TRANSPARENT) {
+ 					if (bg_mask)
+ 						svg_set_tint(true, bg_mask_tint);
++					/* unit 691b: an SVG background under
++					 * filter: invert() -- the amount is the
++					 * background box's -macsurf-invert;
++					 * bitmaps ignore it (not inverted yet) */
++					if (background != NULL &&
++							background->style != NULL)
++						svg_set_invert((unsigned int)
++								css_computed_macsurf_invert(
++										background->style));
+ 					content_redraw(background->background,
+ 							&bg_data, &r, ctx);
++					svg_set_invert(0);
+ 					if (bg_mask)
+ 						svg_set_tint(false, 0);
+ 				}

@@ -829,6 +829,7 @@ CSS-707-strokes file:///app0:/testpages/CSS-707-strokes.html
 CSS-709-values file:///app0:/testpages/CSS-709-values.html
 CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
+CSS-691b-invert file:///app0:/testpages/CSS-691b-invert.html
 JS-713-title file:///app0:/testpages/JS-713-title.html
 JS-714-srcset file:///app0:/testpages/JS-714-srcset.html
 JS-715-source-track file:///app0:/testpages/JS-715-source-track.html
@@ -3332,6 +3333,15 @@ st715r=$(printf '%s\n' "$st715seg" | sed -n 's/.*\[js\] \(ST715: [0-9]*\/[0-9]* 
 echo "  JS-715-source-track: ${st715r:-no result} (ST715: 13/13 passed)"
 [ -n "$st715seg" ] && printf '%s\n' "$st715seg" | grep -o '\[js\] ST715 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$st715r" = "ST715: 13/13 passed" ] || fail "<source>/<track> void in in-body"
+# Unit 691b (scoped): filter: invert() on an SVG background image.
+# Middle pixel of each 40px box (x = 20 + 60k, y = 60), plus the
+# stroke pixel of the white-fill/black-stroke box (380, 42).
+s691b=$(ls "$OUT"/snaps/N-*-CSS-691b-invert.png 2>/dev/null | head -1)
+s691bpx=
+[ -n "$s691b" ] && s691bpx=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s691b" 20,60 80,60 140,60 200,60 260,60 320,60 380,60 380,42 440,60 500,60 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+s691bw="0,0,0 255,255,255 0,0,0 128,128,128 128,128,128 0,255,255 0,0,0 255,255,255 255,255,255 0,0,0 "
+echo "  CSS-691b-invert: ${s691bpx:-none} ($s691bw)"
+[ "$s691bpx" = "$s691bw" ] || fail "filter: invert() on an SVG background"
 # Unit 704a: which children a structural rule can reach. A rule in :has() never
 # matches here; ":is(.a .b):last-child", ":is(.a .b)>:not(:last-child)" and
 # ".l>:not([x],:last-child)" name their element or its parent. Each was read as
