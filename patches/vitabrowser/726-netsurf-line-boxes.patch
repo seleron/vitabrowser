@@ -1,0 +1,1081 @@
+# netsurf: the height of a line, and the place of what is on it (patch 726)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 728)
+#
+#
+# A line was as high as its highest box, and a picture, an inline-block or a
+# control stood at the line's top. It is now as high as the most that stands
+# above its baseline plus the most that hangs below (CSS 2.1, 10.8). Every
+# value of vertical-align is taken from the inline element around the box.
+# An inline-block's baseline is that of its last line. An <img> with a size
+# but no source keeps its place. An inline element's rectangle is as high as
+# its own text, not as a picture in it.
+diff --git a/content/handlers/html/box_special.c b/content/handlers/html/box_special.c
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -2122,6 +2122,48 @@
+ 	}
+ }
+ 
++/** unit 726: a whole number from an attribute, 0 if there is none */
++static int box_image_attr_px(dom_node *n, dom_string *name)
++{
++	dom_string *s = NULL;
++	int v = 0;
++
++	if (dom_element_get_attribute(n, name, &s) == DOM_NO_ERR && s != NULL) {
++		v = atoi(dom_string_data(s));
++		dom_string_unref(s);
++	}
++	return v > 0 && v <= 16384 ? v : 0;
++}
++
++/**
++ * Unit 726: an <img> with no source and no alt text is an image all the same,
++ * 0 x 0 or of the size it is given (a script often gives the source later).
++ */
++static void box_image_no_source(dom_node *n, struct box *box)
++{
++	css_fixed v = 0;
++	css_unit u = CSS_UNIT_PX;
++	bool w, h;
++
++	box->flags |= IS_REPLACED;
++	if (box->style == NULL)
++		return;
++	w = css_computed_width(box->style, &v, &u) == CSS_WIDTH_SET;
++	h = css_computed_height(box->style, &v, &u) == CSS_HEIGHT_SET;
++	if (w && h) {
++		box->flags |= REPLACE_DIM;
++	} else if (w || h) {
++		/* the other from the ratio of its attributes */
++		int aw = box_image_attr_px(n, corestring_dom_width);
++		int ah = box_image_attr_px(n, corestring_dom_height);
++
++		if (aw > 0 && ah > 0) {
++			box->obj_w = aw;
++			box->obj_h = ah;
++		}
++	}
++}
++
+ /**
+  * Embedded image [13.2].
+  */
+@@ -2175,8 +2217,11 @@
+ 	if (box_image_resolve_url(n, content, &url) == false)
+ 		return false;
+ 
+-	if (url == NULL)
++	if (url == NULL) {
++		if (box->length == 0)
++			box_image_no_source(n, box);	/* unit 726 */
+ 		return true;
++	}
+ 
+ 	/* start fetch */
+ 	box->flags |= IS_REPLACED;
+diff --git a/content/handlers/html/font.c b/content/handlers/html/font.c
+--- a/content/handlers/html/font.c
++++ b/content/handlers/html/font.c
+@@ -229,6 +229,24 @@
+ 	*gap = (int)((px * g + 1024 * 1024) >> 21);
+ }
+ 
++/* exported function documented in html/font.h */
++int font_plot_style_xheight(const struct plot_font_style *fstyle)
++{
++	int x = 1120;	/* the DejaVu faces', the serif ones less */
++	long long px = 12 * 1024;
++
++	if (fstyle != NULL) {
++		int wx = vb_webfont_xheight(fstyle);
++		if (fstyle->size > 0)
++			px = ((long long)fstyle->size * 4 + 1) / 3;
++		if (wx > 0)
++			x = wx;
++		else if (fstyle->family == PLOT_FONT_FAMILY_SERIF)
++			x = 1063;
++	}
++	return (int)((px * x) >> 11);
++}
++
+ /* exported function documented in html/font.h. The weak stub in
+  * macsurf_frontend_stubs.c (0.75 * line_height) is overridden by this
+  * strong definition, which is the one the vita build links (html_font.c
+diff --git a/content/handlers/html/font.h b/content/handlers/html/font.h
+--- a/content/handlers/html/font.h
++++ b/content/handlers/html/font.h
+@@ -47,6 +47,9 @@
+ void font_plot_style_extents(const struct plot_font_style *fstyle,
+ 			     int *ascent, int *descent, int *gap);
+ 
++/** Unit 726: the font's x-height, in 1/1024 px. */
++int font_plot_style_xheight(const struct plot_font_style *fstyle);
++
+ /** The baseline's distance from the top of a line of this height. */
+ int font_plot_style_baseline(const struct plot_font_style *fstyle,
+ 			     int line_height);
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5126,6 +5126,457 @@
+ 	return NULL;
+ }
+ 
++/* ---- VitaBrowser unit 726: the height of a line, and where on it things go --
++ *
++ * CSS 2.1, 10.8. Every box of a line has a baseline; vertical-align says how
++ * far it is from the baseline of the inline element around it. The line is as
++ * high as the most that stands above the block's baseline plus the most that
++ * hangs below. It was as high as its highest box, and a picture, an
++ * inline-block or a control stood at its top: a line with a picture came out
++ * the space for descenders too short (5 px at 16px/20px). */
++
++/* The baselines of an inline container's first and last line, from its top, or
++ * -1: kept in two fields that only blocks holding floats use */
++#define LINE_FIRST_BASELINE(ic) ((ic)->clear_level)
++#define LINE_LAST_BASELINE(ic) ((ic)->cached_place_below_level)
++
++#define LA_DEPTH 16	/* inline elements in one another that are followed */
++#define LA_GROUPS 8	/* top or bottom aligned ones in one line */
++#define LA_ONE 64	/* heights and shifts in here are in 1/64 px, */
++#define LA_PX(v) (((v) + LA_ONE / 2) >> 6)	/* rounded at the end */
++
++/** The inline elements open at the start of a line, outermost first. */
++struct layout_open_inlines {
++	struct box *b[LA_DEPTH];
++	int n;
++	int more;	/**< open ones beyond LA_DEPTH */
++};
++
++struct la_level {
++	const css_computed_style *style;
++	int shift;		/* its baseline, below its group's */
++	int ascent, descent;	/* of its font */
++	int above, below;	/* of its line-height, around its baseline */
++	int group;
++};
++
++/* What hangs together on one baseline: the block's own (0), or an
++ * inline element that stands at the top or the bottom of the line; in 1/64 px */
++struct la_group {
++	int above, below;
++	bool used;
++	bool bottom;
++};
++
++static int layout_block_baseline(const struct box *b, bool last);
++
++/* The baseline of what is in a box, from the top of its padding box; -1: none.
++ * items: the first one decides, with its bottom edge if it has no line. */
++static int layout_children_baseline(const struct box *b, bool last, bool items)
++{
++	const struct box *c;
++	int y;
++
++	for (c = last ? b->last : b->children; c != NULL;
++			c = last ? c->prev : c->next) {
++		if (c->type == BOX_FLOAT_LEFT || c->type == BOX_FLOAT_RIGHT ||
++		    c->type == BOX_NONE)
++			continue;
++		if (c->style != NULL &&
++		    (css_computed_position(c->style) == CSS_POSITION_ABSOLUTE ||
++		     css_computed_position(c->style) == CSS_POSITION_FIXED))
++			continue;
++		y = layout_block_baseline(c, last);
++		if (y < 0 && items)
++			y = c->padding[TOP] + c->height + c->padding[BOTTOM] +
++					c->border[BOTTOM].width;
++		if (y >= 0)
++			return c->y + y;
++	}
++	return -1;
++}
++
++static int layout_block_baseline(const struct box *b, bool last)
++{
++	switch (b->type) {
++	case BOX_INLINE_CONTAINER:
++		return last ? LINE_LAST_BASELINE(b) : LINE_FIRST_BASELINE(b);
++	case BOX_TABLE:
++	case BOX_TABLE_ROW_GROUP:
++		/* an inline-block's search passes over a table, as browsers' */
++		return last ? -1 : layout_children_baseline(b, false, false);
++	case BOX_TABLE_ROW:
++		return layout_children_baseline(b, false, false);
++	case BOX_FLEX:
++	case BOX_INLINE_FLEX:
++	case BOX_GRID:
++	case BOX_INLINE_GRID:
++		return layout_children_baseline(b, false, true);
++	case BOX_BLOCK:
++	case BOX_INLINE_BLOCK:
++	case BOX_TABLE_CELL:
++		if (b->object != NULL || (b->flags & (IFRAME | REPLACE_DIM)))
++			return -1;
++		return layout_children_baseline(b, last, false);
++	default:
++		return -1;
++	}
++}
++
++/* what stands above (and hangs below) the baseline of an atomic box, margins
++ * included */
++static void la_atomic_extents(const struct box *d, int *above, int *below)
++{
++	int top = d->margin[TOP] + d->border[TOP].width;
++	int full = top + d->padding[TOP] + d->height + d->padding[BOTTOM] +
++			d->border[BOTTOM].width + d->margin[BOTTOM];
++	int bl = -1;
++
++	if (d->type != BOX_INLINE && !lh__box_is_object(d) &&
++	    !(d->type == BOX_INLINE_BLOCK && d->gadget == NULL &&
++	      d->style != NULL &&
++	      (box_overflow_x(d) != CSS_OVERFLOW_VISIBLE ||
++	       box_overflow_y(d) != CSS_OVERFLOW_VISIBLE)) &&
++	    !(d->gadget != NULL && d->gadget->type == GADGET_TEXTAREA))
++		bl = layout_block_baseline(d, true);
++	/* with no line in it, its bottom margin edge; a tick box stands on the
++	 * baseline, its margin below */
++	*above = bl >= 0 ? top + bl : full;
++	if (d->gadget != NULL && (d->gadget->type == GADGET_CHECKBOX ||
++			d->gadget->type == GADGET_RADIO))
++		*above = full - d->margin[BOTTOM];
++	*below = (full - *above) * LA_ONE;
++	*above *= LA_ONE;
++}
++
++static void la_extents(html_content *content, const css_computed_style *style,
++		int height, struct la_level *l)
++{
++	plot_font_style_t fs;
++	int gap;
++
++	font_plot_style_from_css(&content->unit_len_ctx, style, &fs);
++	font_plot_style_extents(&fs, &l->ascent, &l->descent, &gap);
++	l->ascent *= LA_ONE;
++	l->descent *= LA_ONE;
++	l->above = font_plot_style_baseline(&fs, height) * LA_ONE;
++	l->below = height * LA_ONE - l->above;
++}
++
++/* Where the baseline of a box stands: below that of the element around it.
++ * True for one that stands at the line's top or bottom instead. */
++static bool la_shift(html_content *content, const css_computed_style *style,
++		const struct la_level *up, int above, int below, int *shift,
++		bool *bottom)
++{
++	css_fixed v = 0;
++	css_unit u = CSS_UNIT_PX;
++	plot_font_style_t fs;
++	int px;
++
++	*shift = 0;
++	switch (css_computed_vertical_align(style, &v, &u)) {
++	case CSS_VERTICAL_ALIGN_TOP:
++		*bottom = false;
++		return true;
++	case CSS_VERTICAL_ALIGN_BOTTOM:
++		*bottom = true;
++		return true;
++	case CSS_VERTICAL_ALIGN_TEXT_TOP:
++		*shift = above - up->ascent;
++		break;
++	case CSS_VERTICAL_ALIGN_TEXT_BOTTOM:
++		*shift = up->descent - below;
++		break;
++	case CSS_VERTICAL_ALIGN_SUB:
++	case CSS_VERTICAL_ALIGN_SUPER:
++		/* a fifth of the font's size down, a third up, and 1 px */
++		font_plot_style_from_css(&content->unit_len_ctx, up->style, &fs);
++		px = (fs.size * 4 + 1) / 3 / (1024 / LA_ONE);
++		*shift = css_computed_vertical_align(style, &v, &u) ==
++				CSS_VERTICAL_ALIGN_SUB ?
++			px / 5 + LA_ONE : -(px / 3 + LA_ONE);
++		break;
++	case CSS_VERTICAL_ALIGN_MIDDLE:
++		/* its middle on half an x (a whole px) above the baseline */
++		font_plot_style_from_css(&content->unit_len_ctx, up->style, &fs);
++		px = (font_plot_style_xheight(&fs) + 512) >> 10;
++		*shift = (above - below - px * LA_ONE) / 2;
++		break;
++	case CSS_VERTICAL_ALIGN_SET:
++		if (u == CSS_UNIT_PCT)
++			v = FDIV(FMUL(v, INTTOFIX(line_height(
++				&content->unit_len_ctx, style))), F_100);
++		else
++			v = css_unit_len2device_px(style,
++				&content->unit_len_ctx, v, u);
++		*shift = -(int)(v / (1024 / LA_ONE));
++		break;
++	default:
++		break;
++	}
++	return false;
++}
++
++static void la_add(struct la_group *g, int above, int below)
++{
++	if (!g->used || g->above < above)
++		g->above = above;
++	if (!g->used || g->below < below)
++		g->below = below;
++	g->used = true;
++}
++
++/* does an inline element's own box show without content? */
++static bool la_inline_shows(const struct box *b)
++{
++	return b->margin[LEFT] != 0 || b->margin[RIGHT] != 0 ||
++		b->padding[LEFT] != 0 || b->padding[RIGHT] != 0 ||
++		b->border[LEFT].width != 0 || b->border[RIGHT].width != 0;
++}
++
++/**
++ * Give the boxes of a line their y, and say how high it is.
++ *
++ * \param first     the line's first box
++ * \param end       the next line's, or NULL
++ * \param y         top of the line
++ * \param strut     the block's own line height is part of the line
++ * \param open      the inline elements open at its start; at its end on return
++ * \param baseline  updated to the line's baseline, from its top; -1: empty line
++ * \return the line's height
++ */
++static int layout_line_align(struct box *first, struct box *end, int y,
++		bool strut, struct layout_open_inlines *open,
++		html_content *content, int *baseline)
++{
++	struct la_group g[LA_GROUPS];
++	struct la_level lv[LA_DEPTH + 1], own;
++	const struct layout_open_inlines start = *open;
++	const css_computed_style *root = first->parent->parent->style;
++	bool std = content->quirks != DOM_DOCUMENT_QUIRKS_MODE_FULL;
++	bool shows = strut && first->parent->parent->gadget != NULL;
++	int top = 0, bottom = 0;	/* highest at the line's top, bottom */
++	int pass, n, ng, more, height = 0, i;
++	/* the marker of a list item is on its first line */
++	bool marker = first->parent->parent->list_marker != NULL &&
++			first->parent->prev == NULL;
++	struct box *d;
++
++	for (d = first; d != end && !shows; d = d->next) {
++		if (d->type == BOX_BR || (d->type == BOX_TEXT &&
++				d->text != NULL && (d->length > 0 || strut)))
++			shows = true;
++		else if (d->type == BOX_INLINE && !lh__box_is_replace(d))
++			shows = la_inline_shows(d);
++		else if ((d->type == BOX_INLINE || d->type == BOX_INLINE_FLEX ||
++			  d->type == BOX_INLINE_GRID ||
++			  d->type == BOX_INLINE_BLOCK) &&
++			 css_computed_position(d->style) !=
++					CSS_POSITION_ABSOLUTE &&
++			 css_computed_position(d->style) !=
++					CSS_POSITION_FIXED)
++			shows = true;
++	}
++
++	memset(g, 0, sizeof(g));
++	for (pass = 0; pass < 2; pass++) {
++		int line_bl = g[0].above;
++
++		ng = 1;
++		n = 0;
++		more = start.more;
++		lv[0].style = root;
++		lv[0].shift = 0;
++		lv[0].group = 0;
++		la_extents(content, root, line_height(&content->unit_len_ctx,
++				root), &lv[0]);
++		if (pass == 0 && shows &&
++		    (std || first->parent->parent->gadget != NULL ||
++		     (first->prev == NULL && marker)))
++			la_add(&g[0], lv[0].above, lv[0].below);
++
++		/* the elements open from the line before, then the line */
++		for (i = 0, d = start.n > 0 ? start.b[0] : first;
++				d != NULL && (i < start.n || d != end);
++				i++, d = i < start.n ? start.b[i] :
++					i == start.n ? first : d->next) {
++			struct la_level *up = &lv[n];
++			bool reopened = i < start.n;
++			int shift, above, below, by;
++			bool low = false;
++
++			if (d->type == BOX_INLINE && !lh__box_is_replace(d)) {
++				struct la_level *l = n < LA_DEPTH ?
++						&lv[n + 1] : &own;
++
++				l->style = d->style;
++				la_extents(content, d->style, line_height(
++					&content->unit_len_ctx, d->style), l);
++				l->group = up->group;
++				if (la_shift(content, d->style, up, l->above,
++						l->below, &shift, &low)) {
++					if (ng < LA_GROUPS) {
++						l->group = ng++;
++						g[l->group].bottom = low;
++						l->shift = 0;
++					} else {
++						l->shift = up->shift;
++					}
++				} else {
++					l->shift = up->shift + shift;
++				}
++				if (pass == 0 && shows &&
++				    (std || (!reopened && la_inline_shows(d))))
++					la_add(&g[l->group],
++						l->above - l->shift,
++						l->below + l->shift);
++				if (pass == 1 && !reopened) {
++					by = l->group == 0 ? line_bl :
++						g[l->group].bottom ?
++						height - g[l->group].below :
++						g[l->group].above;
++					d->y = y + LA_PX(by + l->shift -
++							l->ascent) -
++							d->padding[TOP];
++					if (!shows) {	/* no line: no box */
++						d->y = y;
++						d->height = 0;
++					}
++				}
++				if (d->inline_end != NULL) {
++					if (n < LA_DEPTH)
++						n++;
++					else
++						more++;
++				}
++				continue;
++			}
++			if (d->type == BOX_INLINE_END) {
++				if (pass == 1) {
++					by = up->group == 0 ? line_bl :
++						g[up->group].bottom ?
++						height - g[up->group].below :
++						g[up->group].above;
++					d->y = !shows ? y : y + LA_PX(by +
++							up->shift - up->ascent) -
++							d->padding[TOP];
++				}
++				if (more > 0)
++					more--;
++				else if (n > 0)
++					n--;
++				continue;
++			}
++			if (d->type == BOX_TEXT || d->type == BOX_BR) {
++				/* on the baseline of the element it is in */
++				int h = line_height(&content->unit_len_ctx,
++						d->style != NULL ? d->style :
++						root);
++
++				if (d->type == BOX_TEXT)
++					h = d->height;
++				la_extents(content, d->style != NULL ?
++						d->style : root, h, &own);
++				if (pass == 0) {
++					/* in quirks mode a <br> counts when
++					 * nothing else is on the line */
++					if (shows && (std || d->type != BOX_BR ||
++							!g[0].used))
++						la_add(&g[up->group],
++							own.above - up->shift,
++							own.below + up->shift);
++					continue;
++				}
++				by = up->group == 0 ? line_bl :
++					g[up->group].bottom ?
++					height - g[up->group].below :
++					g[up->group].above;
++				d->y = y + LA_PX(by + up->shift - own.above);
++				if (!shows) {
++					d->y = y;
++					d->height = 0;
++				}
++				continue;
++			}
++			if (d->type != BOX_INLINE && d->type != BOX_INLINE_FLEX &&
++			    d->type != BOX_INLINE_GRID &&
++			    d->type != BOX_INLINE_BLOCK)
++				continue;	/* a float */
++			if (css_computed_position(d->style) ==
++					CSS_POSITION_ABSOLUTE ||
++			    css_computed_position(d->style) ==
++					CSS_POSITION_FIXED) {
++				d->y = y;	/* its static position */
++				continue;
++			}
++
++			la_atomic_extents(d, &above, &below);
++			if (la_shift(content, d->style, up, above, below,
++					&shift, &low)) {
++				if (pass == 0) {
++					int *m = low ? &bottom : &top;
++					if (*m < above + below)
++						*m = above + below;
++					continue;
++				}
++				by = low ? height - below : above;
++			} else {
++				shift += up->shift;
++				if (pass == 0) {
++					la_add(&g[up->group], above - shift,
++							below + shift);
++					continue;
++				}
++				by = (up->group == 0 ? line_bl :
++					g[up->group].bottom ?
++					height - g[up->group].below :
++					g[up->group].above) + shift;
++			}
++			d->y = y + LA_PX(by - above) + d->margin[TOP] +
++					d->border[TOP].width;
++		}
++
++		if (pass == 0) {
++			/* what stands at the top makes room below, what
++			 * stands at the bottom above */
++			for (i = 1; i < ng; i++) {
++				int h = g[i].above + g[i].below;
++				int *m = g[i].bottom ? &bottom : &top;
++				if (*m < h)
++					*m = h;
++			}
++			if (g[0].above + g[0].below < top)
++				g[0].below = top - g[0].above;
++			if (g[0].above + g[0].below < bottom)
++				g[0].above = bottom - g[0].below;
++			height = LA_PX(g[0].above + g[0].below) * LA_ONE;
++			if (height < 0)
++				height = 0;
++		}
++	}
++
++	/* the open ones, from what was open and what this line opened */
++	*open = start;
++	for (d = first; d != end; d = d->next) {
++		if (d->type == BOX_INLINE && d->inline_end != NULL &&
++		    !lh__box_is_replace(d)) {
++			if (open->n < LA_DEPTH)
++				open->b[open->n++] = d;
++			else
++				open->more++;
++		} else if (d->type == BOX_INLINE_END) {
++			if (open->more > 0)
++				open->more--;
++			else if (open->n > 0)
++				open->n--;
++		}
++	}
++	*baseline = shows ? LA_PX(g[0].above) : -1;
++	return height / LA_ONE;
++}
++
++
+ /**
+  * Position a line of boxes in inline formatting context.
+  *
+@@ -5138,6 +5589,8 @@
+  * \param  cont	   ancestor box which defines horizontal space, for floats
+  * \param  indent  apply any first-line indent
+  * \param  has_text_children  at least one TEXT in the inline_container
++ * \param  open	   inline elements open at its start, updated to its end's
++ * \param  baseline  updated to the line's baseline from y, or -1
+  * \param  next_box  updated to first box for next line, or 0 at end
+  * \param  content  memory pool for any new boxes
+  * \return  true on success, false on memory exhaustion
+@@ -5252,6 +5705,8 @@
+ 	    bool indent,
+ 	    bool has_text_children,
+ 	    html_content *content,
++	    struct layout_open_inlines *open,
++	    int *baseline,
+ 	    struct box **next_box)
+ {
+ 	int height, used_height;
+@@ -6311,267 +6766,26 @@
+ 				d->type == BOX_BR ||
+ 				d->type == BOX_TEXT ||
+ 				d->type == BOX_INLINE_END) {
+-			/* regular (non-replaced) inlines */
+ 			d->x += x0;
+-			d->y = *y - d->padding[TOP];
+-
+-			if (d->type == BOX_TEXT && d->height > used_height) {
+-				/* text */
+-				used_height = d->height;
+-			}
+ 		} else if ((d->type == BOX_INLINE) ||
+ 				d->type == BOX_INLINE_BLOCK ||
+ 				d->type == BOX_INLINE_FLEX ||
+ 				d->type == BOX_INLINE_GRID) {
+-			/* replaced inlines, inline-blocks, inline-flex and
+-			 * inline-grid: their margin boxes participate in the
+-			 * line box height, exactly like an inline-block
+-			 * (CSS 2.1 s10.8; CSS Inline Layout). fixes1169 --
+-			 * BOX_INLINE_FLEX/BOX_INLINE_GRID were missing here,
+-			 * so an inline-flex avatar contributed zero height to
+-			 * its line: the flex row cross-sized to the text line
+-			 * (19-21px) while the avatar (24-48px) hung below and
+-			 * overlapped the next row (#226, 68kmla thread
+-			 * list). */
+ 			d->x += x0;
+-			d->y = *y + d->border[TOP].width + d->margin[TOP];
+-			h = d->margin[TOP] + d->border[TOP].width +
+-					d->padding[TOP] + d->height +
+-					d->padding[BOTTOM] +
+-					d->border[BOTTOM].width +
+-					d->margin[BOTTOM];
+-			if (used_height < h)
+-				used_height = h;
+ 		}
+ 	}
+ 
++	/* unit 726; with nothing placed the line moves below a float */
++	*baseline = -1;
++	if (b != first)
++		used_height = layout_line_align(first, b, *y, has_text_children ||
++				first->parent->parent->gadget != NULL, open,
++				content, baseline);
++
+ 	first->flags |= NEW_LINE;
+ 
+ 	assert(b != first || (move_y && 0 < used_height && (left || right)));
+ 
+-	/* Patch 669 (Review 1): the line's baseline is the largest
+-	 * baseline offset among the line's text boxes, each computed
+-	 * with the SAME function the painter uses --
+-	 * font_plot_style_baseline(style, height) -- so every box can
+-	 * be shifted onto it in the vertical-align pass below. The
+-	 * previous half-leading shift, (used_height - d->height) / 2,
+-	 * put a box's baseline at used_height/2 + 0.25 * its own
+-	 * natural height, so text of different sizes in one line
+-	 * shared no baseline at all. (With a single font the largest
+-	 * offset is that box's own, so its shift is zero, as before.) */
+-	{
+-		int line_baseline = -1;
+-		for (d = first; d != b; d = d->next) {
+-			css_fixed va_value = 0;
+-			css_unit va_unit = CSS_UNIT_PX;
+-			plot_font_style_t va_fstyle;
+-			int bl;
+-			if (d->height <= 0 || d->style == NULL)
+-				continue;
+-			if (css_computed_vertical_align(d->style, &va_value,
+-							&va_unit) !=
+-				    CSS_VERTICAL_ALIGN_BASELINE)
+-				continue;
+-			font_plot_style_from_css(&content->unit_len_ctx,
+-						 d->style, &va_fstyle);
+-			if (d->type == BOX_TEXT) {
+-				bl = font_plot_style_baseline(&va_fstyle, d->height);
+-			} else if ((d->type == BOX_INLINE_BLOCK ||
+-				    d->type == BOX_INLINE_FLEX ||
+-				    d->type == BOX_INLINE_GRID) &&
+-				   d->children != NULL) {
+-				/* Patch 688: a line whose text sits inside an
+-				 * inline-block / inline-flex (Stack Overflow's
+-				 * .s-btn--text) has no direct BOX_TEXT: use the
+-				 * box's own font baseline, offset by the
+-				 * margin/border/padding already above its
+-				 * content, so baseline-aligned siblings (the
+-				 * .s-btn--badge) have a line baseline to hang
+-				 * on instead of -1. */
+-				bl = d->margin[TOP] + d->border[TOP].width +
+-				     d->padding[TOP] +
+-				     font_plot_style_baseline(&va_fstyle,
+-								      d->height);
+-			} else {
+-				continue;
+-			}
+-			if (bl > line_baseline)
+-				line_baseline = bl;
+-		}
+-		/* handle vertical-align by adjusting box y values */
+-		/** \todo  proper vertical alignment handling */
+-	for (d = first; d != b; d = d->next) {
+-		if ((d->type == BOX_INLINE && d->inline_end) ||
+-				d->type == BOX_BR ||
+-				d->type == BOX_TEXT ||
+-				d->type == BOX_INLINE_END ||
+-				/* Patch 674 (re-ported into Patch 669's
+-				 * line_baseline pass): inline-blocks /
+-				 * inline-flex / inline-grid were top-aligned
+-				 * and never baseline-adjusted, so a
+-				 * border-only inline-block (GitHub's
+-				 * breadcrumb li::after) painted at the
+-				 * line-box top instead of hanging from the
+-				 * baseline. Only a childless inline-block
+-				 * takes its baseline from its bottom margin
+-				 * edge (see empty_baseline below); containers
+-				 * with children keep the pre-674 top
+-				 * alignment -- their baseline comes from
+-				 * their content, which this pass does not
+-				 * model. */
+-				d->type == BOX_INLINE_BLOCK ||
+-				d->type == BOX_INLINE_FLEX ||
+-				d->type == BOX_INLINE_GRID) {
+-			/* Patch 674: childless inline-block only. */
+-			bool empty_baseline =
+-				d->type == BOX_INLINE_BLOCK &&
+-				d->children == NULL;
+-			if ((d->type == BOX_INLINE_BLOCK ||
+-			     d->type == BOX_INLINE_FLEX ||
+-			     d->type == BOX_INLINE_GRID) &&
+-			    !empty_baseline) {
+-				/* Patch 688: an inline-block WITH content has
+-				 * a baseline (its last line box), and
+-				 * vertical-align: baseline must align it with
+-				 * the line's -- the old top alignment placed
+-				 * Stack Overflow's .s-btn--badge (margins
+-				 * -100% of the button width) 78px above its
+-				 * tab. d->y is the padding-box top (*y +
+-				 * border + margin), so shift by the line
+-				 * baseline minus this box's baseline offset
+-				 * from its content top, minus the
+-				 * padding/border/margin already in d->y.
+-				 * Other vertical-align values keep the
+-				 * pre-674 top alignment. */
+-				css_fixed va_v = 0;
+-				css_unit va_u = CSS_UNIT_PX;
+-
+-				if (d->type == BOX_INLINE_BLOCK &&
+-				    line_baseline >= 0 && d->height > 0 &&
+-				    d->style != NULL &&
+-				    css_computed_vertical_align(d->style,
+-								&va_v, &va_u) ==
+-					    CSS_VERTICAL_ALIGN_BASELINE) {
+-					plot_font_style_t bl_fstyle;
+-					font_plot_style_from_css(
+-						&content->unit_len_ctx, d->style,
+-						&bl_fstyle);
+-					d->y += line_baseline -
+-						font_plot_style_baseline(
+-							&bl_fstyle, d->height) -
+-						d->padding[TOP] -
+-						d->border[TOP].width -
+-						d->margin[TOP];
+-				}
+-				continue;
+-			}
+-			css_fixed value = 0;
+-			css_unit unit = CSS_UNIT_PX;
+-			switch (css_computed_vertical_align(d->style, &value,
+-					&unit)) {
+-			case CSS_VERTICAL_ALIGN_TOP:
+-			case CSS_VERTICAL_ALIGN_TEXT_TOP:
+-				/* already at top */
+-				break;
+-			case CSS_VERTICAL_ALIGN_BOTTOM:
+-			case CSS_VERTICAL_ALIGN_TEXT_BOTTOM:
+-				if (empty_baseline) {
+-					int mb = d->margin[TOP] + d->border[TOP].width +
+-						d->padding[TOP] + d->height +
+-						d->padding[BOTTOM] + d->border[BOTTOM].width +
+-						d->margin[BOTTOM];
+-					/* Patch 681: d->y already
+-					 * includes margin[TOP] +
+-					 * border[TOP] (pass 2); adding
+-					 * them again put a margined /
+-					 * bordered childless inline-block
+-					 * that much too low. */
+-					d->y += used_height - mb;
+-				} else {
+-					d->y += used_height - d->height;
+-				}
+-				break;
+-			case CSS_VERTICAL_ALIGN_SUPER:
+-				/* fixes276 (#59): shift baseline up by ~30%
+-				 * of own font-size. Use parent's font-size
+-				 * if the sup itself has no distinct size. */
+-				d->y += (int)(0.75 * (used_height -
+-						d->height)) -
+-						d->height / 3;
+-				break;
+-			case CSS_VERTICAL_ALIGN_SUB:
+-				/* fixes276 (#59): shift baseline down by ~30%. */
+-				d->y += (int)(0.75 * (used_height -
+-						d->height)) +
+-						d->height / 3;
+-				break;
+-			default:
+-			case CSS_VERTICAL_ALIGN_BASELINE:
+-				/* Patch 674 (re-ported into Patch 669's
+-				 * line_baseline pass): a childless
+-				 * inline-block's baseline is its bottom
+-				 * margin edge. Hang that edge on the line's
+-				 * baseline (line_baseline, computed above
+-				 * with font_plot_style_baseline -- the
+-				 * same function the painter uses), not on
+-				 * the old 0.75*used_height approximation.
+-				 * When there is no text baseline in the
+-				 * line (line_baseline < 0), or the item's
+-				 * margin box fills the line (mb >=
+-				 * used_height -- rte.ie's lead <img>,
+-				 * Review 2), the baseline is the line
+-				 * bottom, so the offset is
+-				 * used_height - mb (0 when mb ==
+-				 * used_height) instead of a hang that
+-				 * would move a tallest item up.
+-				 * Patch 681: no +margin[TOP] +
+-				 * border[TOP] term -- d->y already
+-				 * includes both (pass 2), so the term
+-				 * double-counted them for a margined /
+-				 * bordered item (every 674 test box had
+-				 * margin-top and border-top 0). */
+-				if (empty_baseline) {
+-					int mb = d->margin[TOP] + d->border[TOP].width +
+-						d->padding[TOP] + d->height +
+-						d->padding[BOTTOM] + d->border[BOTTOM].width +
+-						d->margin[BOTTOM];
+-					int target = (line_baseline >= 0 &&
+-						      mb < used_height) ?
+-						line_baseline : used_height;
+-					d->y += target - mb;
+-				} else if (line_baseline >= 0 && d->height > 0 &&
+-				    d->style != NULL) {
+-					plot_font_style_t bl_fstyle;
+-					font_plot_style_from_css(
+-						&content->unit_len_ctx, d->style,
+-						&bl_fstyle);
+-					/* d->y was set to *y - padding[TOP],
+-					 * so add the padding back. Patch 680:
+-					 * not for INLINE / INLINE_END -- their
+-					 * y is the padding-box top and, with
+-					 * height now the content area,
+-					 * font_plot_style_baseline(style,
+-					 * d->height) is the ascent, so the
+-					 * padding-box top must be
+-					 * baseline - ascent - padding[TOP],
+-					 * i.e. the shift adds no padding back.
+-					 * TEXT boxes carry no padding, so the
+-					 * old term is a no-op for them. */
+-					d->y += line_baseline -
+-						font_plot_style_baseline(
+-							&bl_fstyle, d->height) +
+-						((d->type == BOX_INLINE ||
+-						  d->type == BOX_INLINE_END) ?
+-						 0 : d->padding[TOP]);
+-				} else {
+-					d->y += (used_height - d->height) / 2;
+-				}
+-				break;
+-			}
+-		}
+-	}	/* end of the vertical-align loop */
+-	}	/* Patch 669 (Review 1) line_baseline block */
+-
+ 	/* handle clearance for br */
+ 	if (br_box && css_computed_clear(br_box->style) != CSS_CLEAR_NONE) {
+ 		int clear_y = layout_clear(cont->float_children,
+@@ -6644,6 +6858,13 @@
+ 	css_fixed lh_exact = 0;	/* patch 698: the block's line height */
+ 	css_fixed lh_carry = 0;	/* ...and the fraction not yet laid out */
+ 	int lh_px = 0;
++	struct layout_open_inlines open;	/* unit 726 */
++	int baseline;
++
++	open.n = 0;
++	open.more = 0;
++	LINE_FIRST_BASELINE(inline_container) = -1;
++	LINE_LAST_BASELINE(inline_container) = -1;
+ 
+ 	NSLOG(layout, DEBUG,
+ 	      "inline_container %p, width %i, cont %p, cx %i, cy %i",
+@@ -6692,8 +6913,16 @@
+ 
+ 		curwidth = inline_container->width;
+ 		if (!layout_line(c, &curwidth, &y, cx, cy + y, cont, first_line,
+-				has_text_children, content, &next))
++				has_text_children, content, &open, &baseline,
++				&next))
+ 			return false;
++		if (baseline >= 0) {
++			if (LINE_FIRST_BASELINE(inline_container) < 0)
++				LINE_FIRST_BASELINE(inline_container) =
++						line_y + baseline;
++			LINE_LAST_BASELINE(inline_container) =
++					line_y + baseline;
++		}
+ 		maxwidth = max(maxwidth,curwidth);
+ 		c = next;
+ 		first_line = false;
+@@ -8947,7 +9176,12 @@
+ 		if (*desc_y0 < -10000) *desc_y0 = 0;
+ 		if (*desc_x1 > 10000) *desc_x1 = (bw > 0) ? bw : 10000;
+ 		if (*desc_y1 > 10000) *desc_y1 = (bh > 0) ? bh : 10000;
+-		if (*desc_x1 <= *desc_x0) *desc_x1 = *desc_x0 + ((bw > 0) ? bw : 1);
++		/* unit 726: nothing for the end of an inline element, whose
++		 * width came out 1 px too much */
++		if (*desc_x1 < *desc_x0 ||
++		    (*desc_x1 == *desc_x0 && box->type != BOX_INLINE_END &&
++		     box->type != BOX_INLINE))
++			*desc_x1 = *desc_x0 + ((bw > 0) ? bw : 1);
+ 		if (*desc_y1 <= *desc_y0) *desc_y1 = *desc_y0 + ((bh > 0) ? bh : 1);
+ 	}
+ 
+diff --git a/content/handlers/html/macsurf_frontend_stubs.c b/content/handlers/html/macsurf_frontend_stubs.c
+--- a/content/handlers/html/macsurf_frontend_stubs.c
++++ b/content/handlers/html/macsurf_frontend_stubs.c
+@@ -480,3 +480,10 @@
+ 	(void) fstyle; (void) ascent; (void) descent; (void) gap;
+ 	return false;
+ }
++
++__attribute__((weak)) int vb_webfont_xheight(
++		const struct plot_font_style *fstyle)
++{
++	(void) fstyle;
++	return 0;
++}
+diff --git a/content/handlers/html/vb_webfont.h b/content/handlers/html/vb_webfont.h
+--- a/content/handlers/html/vb_webfont.h
++++ b/content/handlers/html/vb_webfont.h
+@@ -81,4 +81,7 @@
+ bool vb_webfont_extents(const struct plot_font_style *fstyle, int *ascent,
+ 		int *descent, int *gap);
+ 
++/** Unit 726: its x-height, in 1/2048 em; 0 when there is none to ask. */
++int vb_webfont_xheight(const struct plot_font_style *fstyle);
++
+ #endif
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -11724,9 +11724,31 @@
+ 	*y0 = b->descendant_y0;
+ 	*x1 = b->descendant_x1;
+ 	*y1 = b->descendant_y1;
++	{
++		/* unit 726: it is as high as its own text, on its first line
++		 * and on its last, not as a picture or a raised element in it */
++		int last = b->inline_end->y + b->inline_end->padding[TOP] -
++				b->y - b->padding[TOP];
++		int h = b->padding[TOP] + b->height + b->padding[BOTTOM];
++
++		*y0 = (last < 0 ? last : 0) - b->border[TOP].width;
++		*y1 = (last > 0 ? last : 0) + h + b->border[BOTTOM].width;
++	}
+ 	return true;
+ }
+ 
++/* Unit 726: has the box a height of its own? fixes1132's answer, the content's
++ * height for a box set to 0, is not for one that is 0 high by itself: a block
++ * with nothing but absolutely placed boxes in it. */
++static bool qjs_height_is_set(const struct box *b)
++{
++	css_fixed v = 0;
++	css_unit u = CSS_UNIT_PX;
++
++	return b->style != NULL &&
++		css_computed_height(b->style, &v, &u) == CSS_HEIGHT_SET;
++}
++
+ /* Document coordinates of a box's border edge. */
+ static void qjs_box_origin(struct box *b, int *ox, int *oy)
+ {
+@@ -12028,8 +12050,8 @@
+ 		/* fixes1132 - same sentinel-height→descendant-extent
+ 		 * fallback as qjs_el_metric's QJS_M_OFFH above. */
+ 		if (h <= 1 && qjs_sane(b->overflow_y1) > h + 10 &&
+-		    (b->style == NULL ||
+-		     box_overflow_y(b) == CSS_OVERFLOW_VISIBLE))
++		    qjs_height_is_set(b) &&
++		    box_overflow_y(b) == CSS_OVERFLOW_VISIBLE)
+ 			h = qjs_sane(b->overflow_y1)
+ 				+ b->padding[TOP] + b->padding[BOTTOM]
+ 				+ b->border[TOP].width
+@@ -12203,8 +12225,8 @@
+ 		 * (250+). When the explicit height is a clear sentinel (≤1)
+ 		 * and content is meaningfully taller, answer content. */
+ 		if (v <= 1 && qjs_sane(b->overflow_y1) > v + 10 &&
+-		    (b->style == NULL ||
+-		     box_overflow_y(b) == CSS_OVERFLOW_VISIBLE))
++		    qjs_height_is_set(b) &&
++		    box_overflow_y(b) == CSS_OVERFLOW_VISIBLE)
+ 			v = qjs_sane(b->overflow_y1) + py + by;
+ 		break;
+ 	/* clientWidth/Height EXCLUDE the border and include padding. */
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -44,6 +44,7 @@
+ 
+ #include <ft2build.h>
+ #include FT_FREETYPE_H
++#include FT_TRUETYPE_TABLES_H
+ #include FT_MULTIPLE_MASTERS_H	/* unit 649: variable fonts' weight axis */
+ #include <vita2d.h>
+ 
+@@ -1052,33 +1053,57 @@
+ 	style->web = web_pick(fstyle, style->italic, fstyle->weight);
+ }
+ 
+-/* exported interface documented in html/vb_webfont.h */
+-bool vb_webfont_extents(const struct plot_font_style *fstyle, int *ascent,
+-		int *descent, int *gap)
++/* the loaded web face a style is drawn with, NULL if none */
++static FT_Face web_style_face(const struct plot_font_style *fstyle)
+ {
+ 	int r, j;
+ 
+ 	for (j = 0; j < WEB_MAX && web[j].state != WEB_LOADED; j++)
+ 		;
+ 	if (j == WEB_MAX)
+-		return false;	/* most pages: none here */
++		return NULL;	/* most pages: none here */
+ 	r = web_pick(fstyle, (fstyle->flags & (FONTF_ITALIC | FONTF_OBLIQUE))
+ 			!= 0, fstyle->weight) - 1;
+ 	for (j = 0; r >= 0 && j < WEB_MAX; j++) {
+ 		FT_Face f = faces[FACE_WEB + j].ft;
+-		long em, g;
+ 
+ 		if (web[j].state != WEB_LOADED || f == NULL ||
+ 		    f->units_per_EM == 0 || !web_same_group(r, j))
+ 			continue;
+-		em = f->units_per_EM;
+-		g = (long) f->height - f->ascender + f->descender;
+-		*ascent = (int)(f->ascender * 2048L / em);
+-		*descent = (int)(-f->descender * 2048L / em);
+-		*gap = g > 0 ? (int)(g * 2048L / em) : 0;
+-		return true;
++		return f;
+ 	}
+-	return false;
++	return NULL;
++}
++
++/* exported interface documented in html/vb_webfont.h */
++bool vb_webfont_extents(const struct plot_font_style *fstyle, int *ascent,
++		int *descent, int *gap)
++{
++	FT_Face f = web_style_face(fstyle);
++	long em, g;
++
++	if (f == NULL)
++		return false;
++	em = f->units_per_EM;
++	g = (long) f->height - f->ascender + f->descender;
++	*ascent = (int)(f->ascender * 2048L / em);
++	*descent = (int)(-f->descender * 2048L / em);
++	*gap = g > 0 ? (int)(g * 2048L / em) : 0;
++	return true;
++}
++
++/* exported interface documented in html/vb_webfont.h */
++int vb_webfont_xheight(const struct plot_font_style *fstyle)
++{
++	FT_Face f = web_style_face(fstyle);
++	TT_OS2 *os2;
++
++	if (f == NULL)
++		return 0;
++	os2 = (TT_OS2 *) FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
++	if (os2 != NULL && os2->version >= 2 && os2->sxHeight > 0)
++		return (int)(os2->sxHeight * 2048L / f->units_per_EM);
++	return (int)(f->ascender * 2048L * 56 / 100 / f->units_per_EM);
+ }
+ 
+ /* unit 648: what was measured or drawn with the old set of faces */

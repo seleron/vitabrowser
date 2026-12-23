@@ -35854,3 +35854,48 @@ picture and a script open, none may be left with a fetcher. That fails on the ol
 **Neighbours.** No drawing or layout code is touched.
 
 **Gate.** gate728.log exit 0.
+
+## 2026-12-23 -- unit 726: the height of a line, and the place of what is on it
+
+**Problem.** A line with a picture, an inline-block, a canvas, an SVG or a control came out too short,
+by the space below the baseline: 40 px where browsers have 45 for a 40 px picture in 16px/20px text.
+Small ones stood at the top of the line, not on the baseline. `vertical-align` did little: `super` and
+`sub` were guesses, lengths and percentages did nothing. An `<img>` with a size but no `src` took no
+place. An absolutely placed image without `top` was drawn its own height above its box.
+
+**Cause.** `layout_line()` took the height of the highest box as the line's, and then moved boxes by a
+list of special cases, one per site they were found on.
+
+**Fix (patch 726).** `layout_line_align()` does what CSS 2.1, 10.8 says. Every box has a baseline, placed
+relative to the inline element around it. The line reaches from the highest point above the block's
+baseline to the lowest below it. The inline elements open at the start of a line count too, and quirks
+mode has its own rules for lines without text. Containers remember the baselines of their first and last
+lines, so an inline-block stands on its last line, a flex or grid box on its first item. The special
+cases of patches 669, 674, 680, 681 and 688 are gone.
+- `<img>` with no source and no alt text is an image, 0 x 0 or of the size it is given.
+- An inline element's rectangle is as high as its own text, not as a picture in it, and no longer 1 px
+  too wide.
+- A block with only absolutely placed boxes in it is 0 high to scripts. The older answer, the height
+  of its content, stays for boxes whose height is set (fixes1132).
+
+**Tests.** `CSS-726-line-box`, 156 rows against Chromium, before 45, now 156/156;
+`CSS-726-line-box-quirks`, the same rows without a doctype, before 55, now 156/156; `CSS-726-img-no-src`,
+40 rows, before 9, now 40/40. One row of `CSS-674-tallest-ib` expected what this engine did (1);
+Chromium answers 5, and so do we now.
+
+**Disarms.** Sixteen parts taken out one at a time (rows left of 156 and 156, or of 40): the block's own
+strut 143, struts of inline elements 153, `vertical-align` 98, room for `top` and `bottom` 153, an
+inline-block's text baseline 119, its last line rather than its first 155, elements open from the line
+before 154, a flex item without text 152, the tick box on its margin 155; in quirks mode the `<br>` rule
+154 and the list marker 155; an inline element's own height 149, 0 high blocks 154 and 33 of 40, pictures
+without a source 22 of 40, their ratio from the attributes 39, the 1 px at an inline end 37. A
+seventeenth, in the image loader, turned nothing red and was removed.
+
+**Neighbours.** The first screens of 714 test pages against Chromium's: mean distance 1.824 before, 1.594
+after; 89 pages closer, 8 farther. The only large one of those, `JS-form-enctype-reset`, has its controls
+on the baseline now, in a default font that is larger than Chromium's (13.33 px there).
+
+**Still open.** `display: inline-table` breaks the line. An empty `inline-flex` box takes the whole width.
+Cells of a table row are not aligned by baseline. No box is smaller than the smallest font size, 11.3 px.
+
+**Gate.** gate726.log exit 0 (second run; the first stopped at the pixel rows of `CSS-inline-content-area`, which lies 6 px lower now, as in Chromium: the check has the new rows).

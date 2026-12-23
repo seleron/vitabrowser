@@ -850,6 +850,9 @@ CSS-719-trailing-br file:///app0:/testpages/CSS-719-trailing-br.html
 JS-720-element-scroll file:///app0:/testpages/JS-720-element-scroll.html
 CSS-721-sticky file:///app0:/testpages/CSS-721-sticky.html
 CSS-721-clip file:///app0:/testpages/CSS-721-clip.html
+CSS-726-line-box file:///app0:/testpages/CSS-726-line-box.html
+CSS-726-line-box-quirks file:///app0:/testpages/CSS-726-line-box-quirks.html
+CSS-726-img-no-src file:///app0:/testpages/CSS-726-img-no-src.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3506,6 +3509,19 @@ q728s=$(grep -c 'GET /slow' "$q728/server.log" || true)
 q728a=$(grep -ach 'active users at quit' "$q728/ux0:data/VitaBrowser/netsurf.log" || true)
 echo "  quit while downloading: exit $q728rc, $q728s downloads open, ${q728a:-?} fetchers left with one (0, 2, 0)"
 [ "$q728rc/$q728s/$q728a" = 0/2/0 ] || fail "downloads not ended when the program closes"
+# Unit 726: the height of 156 lines and the place of every box on them, as in Chromium; the same without a doctype; pictures without a source.
+s726b=$(pgseg CSS-726-line-box | sed -n 's/.*\[js\] \(LB726: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-726-line-box: ${s726b:-no result} (LB726: 156/156 passed)"
+pgseg CSS-726-line-box | grep -o '\[js\] LB726 .*FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$s726b" = "LB726: 156/156 passed" ] || fail "line boxes: CSS-726-line-box"
+s726q=$(pgseg CSS-726-line-box-quirks | sed -n 's/.*\[js\] \(LQ726: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-726-line-box-quirks: ${s726q:-no result} (LQ726: 156/156 passed)"
+pgseg CSS-726-line-box-quirks | grep -o '\[js\] LQ726 .*FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$s726q" = "LQ726: 156/156 passed" ] || fail "line boxes: CSS-726-line-box-quirks"
+s726s=$(pgseg CSS-726-img-no-src | sed -n 's/.*\[js\] \(IS726: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-726-img-no-src: ${s726s:-no result} (IS726: 40/40 passed)"
+pgseg CSS-726-img-no-src | grep -o '\[js\] IS726 .*FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$s726s" = "IS726: 40/40 passed" ] || fail "line boxes: CSS-726-img-no-src"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -5604,15 +5620,16 @@ done
 # line box heights are unchanged. 8 getBoundingClientRect checks
 # (abbr, span background, padding+border, larger font, 16px/10px,
 # <a> background, nested inlines, div heights) plus a pixel check:
-# the #p5 link's yellow background spans snapshot rows 105..123
-# (content top 100 + half-leading 5, height 19), not 100..129.
+# the #p5 link's yellow background spans snapshot rows 111..129, as
+# in Chromium (105..123 before unit 726, which makes the line with the
+# 32px text above it 6 px higher), not 106..135.
 ic680p=$(ls "$R"/*NET-css-inline-content-area*.plot 2>/dev/null | head -1)
 ic680r=$(sed -n 's/.*STR \(INLCA: [0-9]*\/[0-9]* passed\).*/\1/p' "$ic680p" 2>/dev/null | head -1)
 echo "  CSS-inline-content-area: ${ic680r:-no summary}"
 [ -n "$ic680p" ] && grep -aho 'STR [0-9] [^"]* FAIL' "$ic680p" | sort -u | sed 's/^STR /  /'
 [ "$ic680r" = "INLCA: 8/8 passed" ] || fail "inline content-area rects ${ic680r:-none}"
 ic680s=$(ls "$OUT"/snaps/N-*-NET-css-inline-content-area.png 2>/dev/null | head -1)
-ic680px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$ic680s" 26,104 26,106 26,123 26,124 2>/dev/null | awk '{printf "%s ", $3}')
+ic680px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$ic680s" 26,110 26,112 26,129 26,130 2>/dev/null | awk '{printf "%s ", $3}')
 echo "  CSS-inline-content-area link pixels: ${ic680px:-none} (want 255 204 204 255)"
 [ "${ic680px:-none}" = "255 204 204 255 " ] || fail "inline content-area link pixels ${ic680px:-none}"
 # Account bar (Patch 182): a script innerHTML on a standards-mode page
