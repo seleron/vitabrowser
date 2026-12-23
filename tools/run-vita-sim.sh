@@ -853,6 +853,9 @@ CSS-721-clip file:///app0:/testpages/CSS-721-clip.html
 CSS-726-line-box file:///app0:/testpages/CSS-726-line-box.html
 CSS-726-line-box-quirks file:///app0:/testpages/CSS-726-line-box-quirks.html
 CSS-726-img-no-src file:///app0:/testpages/CSS-726-img-no-src.html
+FORM-730-size file:///app0:/testpages/FORM-730-size.html
+FORM-730-state file:///app0:/testpages/FORM-730-state.html
+FORM-730-look file:///app0:/testpages/FORM-730-look.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -1601,6 +1604,8 @@ op_arc_op2=$(grep -c 'PLOT ARC .* OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/nul
 op_arc_all=$(grep -c 'PLOT ARC' "$op" 2>/dev/null || true)
 op_path_op2=$(grep -c 'PLOT PATH .* OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
 op_path_all=$(grep -c 'PLOT PATH' "$op" 2>/dev/null || true)
+# Unit 730: the tick box and the radio button are paths now, 5 a group, and
+# all of the half-transparent group carry OPAQUE 2; no RECT, LINE, DISC or ARC.
 op_px=
 op_snap=$(ls "$OUT"/snaps/N-*-CSS-opacity.png 2>/dev/null | head -1)
 op_b20=$(grep -a -m1 -o 'PLOT BITMAP X [0-9]* Y [0-9]* WIDTH 20 HEIGHT 20 OPAQUE 2' "$op" 2>/dev/null || true)
@@ -1615,7 +1620,7 @@ if [ -n "$op_snap" ] && [ -n "$op_b20" ] && [ -n "$op_b16" ] && [ -n "$op_b16c" 
 		$((op_x16 + 60)),$((op_y16 + 28)) $((op_xc + 8)),$((op_yc + 8)) | \
 		awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  CSS-opacity: shown ${op_shown:-0} (1), half ${op_half:-0} (1), hidden ${op_hidden:-?} (0), light-dark box fills ${op_ldbox:-0} (>=1), half-text OPAQUE 2 ${op_half_op2:-?} (1), outer-text OPAQUE 3 ${op_outer_op3:-?} (1), nested-text OPAQUE 1 ${op_nested_op1:-?} (1), shown-text solid ${op_shown_opaque:-?} (0), half-border RECT ${op_brect_h:-?}/${op_brect_s:-?} (2/2), solid-border RECT ${op_brect_ctl:-?} (2), double-border POLYGON ${op_bdbl_op2:-?}/${op_bdbl_all:-?} (8/16), dashed-border LINE ${op_bdash_op2:-?}/${op_bdash_all:-?} (4/8), alpha-border OPAQUE 2/1 ${op_balpha_op2:-?}/${op_balpha_op1:-?} (2/2), bg-tile OPAQUE 2 ${op_bg1:-?} (1), bg-repeat OPAQUE 2/solid ${op_bgrep_op2:-?}/${op_bgrep_ctl:-?} (1/1), radio DISC ${op_disc_op2:-?}/${op_disc_all:-?} (2/4), radio ARC ${op_arc_op2:-?}/${op_arc_all:-?} (2/4), checkbox RECT OPAQUE 2/solid ${op_cbrect_op2:-?}/${op_cbrect_ctl:-?} (1/1), checkbox LINE ${op_cbline_op2:-?}/${op_cbline_all:-?} (6/12), svg PATH ${op_path_op2:-?}/${op_path_all:-?} (1/2), image pixels ${op_px:-none} (127,127,255 255,127,127 255,127,127 255,0,0)"
+echo "  CSS-opacity: shown ${op_shown:-0} (1), half ${op_half:-0} (1), hidden ${op_hidden:-?} (0), light-dark box fills ${op_ldbox:-0} (>=1), half-text OPAQUE 2 ${op_half_op2:-?} (1), outer-text OPAQUE 3 ${op_outer_op3:-?} (1), nested-text OPAQUE 1 ${op_nested_op1:-?} (1), shown-text solid ${op_shown_opaque:-?} (0), half-border RECT ${op_brect_h:-?}/${op_brect_s:-?} (2/2), solid-border RECT ${op_brect_ctl:-?} (2), double-border POLYGON ${op_bdbl_op2:-?}/${op_bdbl_all:-?} (8/16), dashed-border LINE ${op_bdash_op2:-?}/${op_bdash_all:-?} (4/8), alpha-border OPAQUE 2/1 ${op_balpha_op2:-?}/${op_balpha_op1:-?} (2/2), bg-tile OPAQUE 2 ${op_bg1:-?} (1), bg-repeat OPAQUE 2/solid ${op_bgrep_op2:-?}/${op_bgrep_ctl:-?} (1/1), radio DISC ${op_disc_op2:-?}/${op_disc_all:-?} (0/0), radio ARC ${op_arc_op2:-?}/${op_arc_all:-?} (0/0), checkbox RECT OPAQUE 2/solid ${op_cbrect_op2:-?}/${op_cbrect_ctl:-?} (0/0), checkbox LINE ${op_cbline_op2:-?}/${op_cbline_all:-?} (0/0), svg, box and radio PATH ${op_path_op2:-?}/${op_path_all:-?} (6/12), image pixels ${op_px:-none} (127,127,255 255,127,127 255,127,127 255,0,0)"
 # Patch 319 (doc 24 stage 2): <img> fades with its opacity group, per
 # image format the build decodes. CSS-opacity-image gives each blue
 # fixture its own intrinsic size (png 20, gif 22, svg 24, bmp 26, ico 28,
@@ -3522,6 +3527,21 @@ s726s=$(pgseg CSS-726-img-no-src | sed -n 's/.*\[js\] \(IS726: [0-9]*\/[0-9]* pa
 echo "  CSS-726-img-no-src: ${s726s:-no result} (IS726: 40/40 passed)"
 pgseg CSS-726-img-no-src | grep -o '\[js\] IS726 .*FAIL.*' | head -8 | sed 's/^/  /' || true
 [ "$s726s" = "IS726: 40/40 passed" ] || fail "line boxes: CSS-726-img-no-src"
+# Unit 730: form controls as Chromium has them: 49 rows of controls in lines,
+# flex rows, grids and tables, their places and sizes; :enabled and :disabled,
+# the type property, colours and box-sizing; pixels of how they are painted
+# (ticked box, radio button, green box, disabled tick, colour well, disabled
+# field, file button, drop-down, border-shades of a yellow field and button).
+s730a=$(pgseg FORM-730-size | sed -n 's/.*\[js\] \(FS730: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s730b=$(pgseg FORM-730-state | sed -n 's/.*\[js\] \(FD730: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s730c=$(ls "$OUT"/snaps/N-*-FORM-730-look.png 2>/dev/null | head -1)
+[ -n "$s730c" ] && s730c=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s730c" 40,144 69,147 393,131 340,144 15,265 296,144 428,144 320,72 183,32 144,32 | awk '{printf "%s%s,%s,%s", s, $2, $3, $4; s=" "}')
+echo "  FORM-730-size: ${s730a:-no result} (FS730: 49/49 passed)"
+echo "  FORM-730-state: ${s730b:-no result} (FD730: 35/35 passed)"
+echo "  FORM-730-look: [$s730c]"
+{ pgseg FORM-730-size; pgseg FORM-730-state; } | grep -o '\[js\] \(FS730\|FD730\) .*FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s730a$s730b" = "FS730: 49/49 passedFD730: 35/35 passed" ] || fail "form controls: size, place or state"
+[ "$s730c" = "0,117,255 0,117,255 0,128,0 208,208,208 255,0,0 250,250,250 239,239,239 255,255,255 255,204,0 255,204,0" ] || fail "form controls: look"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -6075,11 +6095,11 @@ soft_pass "$lnr" "LISTNEST: 7/7 passed" "$lnp" 7 && [ "${lnl:-0}" -ge 6 ] && \
 	[ "${op_bdash_op2:-0}" -eq 4 ] && [ "${op_bdash_all:-0}" -eq 8 ] && \
 	[ "${op_balpha_op2:-0}" -eq 2 ] && [ "${op_balpha_op1:-0}" -eq 2 ] && \
 	[ "${op_bg1:-0}" -eq 1 ] && [ "${op_bgrep_op2:-0}" -eq 1 ] && [ "${op_bgrep_ctl:-0}" -eq 1 ] && \
-	[ "${op_disc_op2:-0}" -eq 2 ] && [ "${op_disc_all:-0}" -eq 4 ] && \
-	[ "${op_arc_op2:-0}" -eq 2 ] && [ "${op_arc_all:-0}" -eq 4 ] && \
-	[ "${op_cbrect_op2:-0}" -eq 1 ] && [ "${op_cbrect_ctl:-0}" -eq 1 ] && \
-	[ "${op_cbline_op2:-0}" -eq 6 ] && [ "${op_cbline_all:-0}" -eq 12 ] && \
-	[ "${op_path_op2:-0}" -eq 1 ] && [ "${op_path_all:-0}" -eq 2 ] && \
+	[ "${op_disc_op2:-1}" -eq 0 ] && [ "${op_disc_all:-1}" -eq 0 ] && \
+	[ "${op_arc_op2:-1}" -eq 0 ] && [ "${op_arc_all:-1}" -eq 0 ] && \
+	[ "${op_cbrect_op2:-1}" -eq 0 ] && [ "${op_cbrect_ctl:-1}" -eq 0 ] && \
+	[ "${op_cbline_op2:-1}" -eq 0 ] && [ "${op_cbline_all:-1}" -eq 0 ] && \
+	[ "${op_path_op2:-0}" -eq 6 ] && [ "${op_path_all:-0}" -eq 12 ] && \
 	[ "$op_px" = "127,127,255 255,127,127 255,127,127 255,0,0 " ] || fail "event order / inline-grid / group opacity"
 
 # Script-made frames (Patch 143) and timer chains (Patch 141): a same-
