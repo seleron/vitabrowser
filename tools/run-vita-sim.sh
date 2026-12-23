@@ -831,6 +831,7 @@ CSS-710-justify-items file:///app0:/testpages/CSS-710-justify-items.html
 CSS-711-fill-rule file:///app0:/testpages/CSS-711-fill-rule.html
 JS-713-title file:///app0:/testpages/JS-713-title.html
 JS-714-srcset file:///app0:/testpages/JS-714-srcset.html
+JS-715-source-track file:///app0:/testpages/JS-715-source-track.html
 JS-704-struct-bound file:///app0:/testpages/JS-704-struct-bound.html
 CSS-704-struct-bound-ref file:///app0:/testpages/CSS-704-struct-bound-ref.html
 JS-704-struct-wide file:///app0:/testpages/JS-704-struct-wide.html
@@ -3325,6 +3326,12 @@ ss714r=$(printf '%s\n' "$ss714seg" | sed -n 's/.*\[js\] \(SS714: [0-9]*\/[0-9]* 
 echo "  JS-714-srcset: ${ss714r:-no result} (SS714: 13/13 passed)"
 [ -n "$ss714seg" ] && printf '%s\n' "$ss714seg" | grep -o '\[js\] SS714 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$ss714r" = "SS714: 13/13 passed" ] || fail "state of a srcset image"
+# Unit 715 (scoped): <source> and <track> are void in "in body".
+st715seg=$(pgseg JS-715-source-track)
+st715r=$(printf '%s\n' "$st715seg" | sed -n 's/.*\[js\] \(ST715: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-715-source-track: ${st715r:-no result} (ST715: 13/13 passed)"
+[ -n "$st715seg" ] && printf '%s\n' "$st715seg" | grep -o '\[js\] ST715 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$st715r" = "ST715: 13/13 passed" ] || fail "<source>/<track> void in in-body"
 # Unit 704a: which children a structural rule can reach. A rule in :has() never
 # matches here; ":is(.a .b):last-child", ":is(.a .b)>:not(:last-child)" and
 # ".l>:not([x],:last-child)" name their element or its parent. Each was read as
