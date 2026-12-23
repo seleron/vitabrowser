@@ -36416,3 +36416,15 @@ declined and built the whole page again; the old parent is marked now, so the bo
 is the same (21/21, no row of pixels differs); the check expected the two declines and has the new counts.
 
 **Gate.** gate737.log exit 0 (second run; the first failed only on the counts of JS-723-hidden named above).
+
+## 2026-12-23 -- device test run 49 staged
+
+Claude finalized the in-flight units (742 gated, 737 gated on top of 742,
+commits 05c4065 + 05e997c, pushed; tree clean). The Vita cross-build then
+failed on GCC 15's -Wformat-truncation in vb_inline_svg.c; patch 751
+(%02x, identical output) fixed it -- gate751 exit 0, commit c903fa6.
+VPKs built from the clean stack and staged in
+hwtest-2026-12-23-run49/ plus both hand-off folders (run 49 doc:
+docs/phase-0/30-device-test-run49-2026-12-23.md). Ungated sandboxes
+(731/732/724/725/747/749) and unfinished 743/750 stay queued; Claude set
+loop_stopped.
