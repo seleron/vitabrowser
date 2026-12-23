@@ -1,0 +1,1067 @@
+# netsurf: an element's scroll position is its own; scroll events (patch 720)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 722)
+#
+# element.scrollTop, scrollTo(), scrollIntoView() and the like moved the whole
+# page. No scroll event was ever sent, for an element or the page.
+#
+# - interaction.c: html_box_scroll_to() and the range it keeps to; the position
+#   is kept by element (html_content.scroll_pos) and html_scroll_pos_apply()
+#   gives it to the boxes a rebuild makes. overflow: hidden scrolls too, with
+#   scroll bar objects that are not drawn or hit.
+# - box_manipulate.c: content that grows leaves the offset where it is (the bar
+#   scaled it); setting up a bar is no scrolling.
+# - layout.c: overflow_x1/y1 of an overflow: hidden box are its content's, for
+#   scrollHeight. They go no further up.
+# - macsurf_qjs.c: __vbElScroll(); vb_js_scrolled() sends the events, one for
+#   all the moves since the last, at most a fifth of the time spent in them.
+# - vita_polyfill.js: scrollTop/Left, scroll(), scrollTo(), scrollBy(),
+#   scrollIntoView() with block and inline, scrollIntoViewIfNeeded().
+# - textarea.c: textarea_get_scroll(). window.c: the page's scroll event.
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -416,6 +416,27 @@
+ }
+ 
+ 
++/* exported interface documented in html/box_manipulate.h */
++bool html_scroll_quiet;
++
++/* exported interface documented in html/box_manipulate.h */
++void box_scroll_extents(const struct box *box, int *visible_width,
++		int *visible_height, int *full_width, int *full_height)
++{
++	*visible_width = box->width + box->padding[RIGHT] + box->padding[LEFT];
++	*visible_height = box->height + box->padding[TOP] +
++			box->padding[BOTTOM];
++	*full_width = ((box->overflow_x1 - box->border[RIGHT].width) >
++			*visible_width) ?
++			box->overflow_x1 + box->padding[RIGHT] :
++			*visible_width;
++	*full_height = ((box->overflow_y1 - box->border[BOTTOM].width) >
++			*visible_height) ?
++			box->overflow_y1 + box->padding[BOTTOM] :
++			*visible_height;
++}
++
++
+ /* exported interface documented in html/box.h */
+ nserror
+ box_handle_scrollbars(struct content *c,
+@@ -426,6 +447,7 @@
+ 	struct html_scrollbar_data *data;
+ 	int visible_width, visible_height;
+ 	int full_width, full_height;
++	bool quiet;
+ 	nserror res;
+ 
+ 	if (!bottom && box->scroll_x != NULL) {
+@@ -446,22 +468,16 @@
+ 		return NSERROR_OK;
+ 	}
+ 
+-	visible_width = box->width + box->padding[RIGHT] + box->padding[LEFT];
+-	visible_height = box->height + box->padding[TOP] + box->padding[BOTTOM];
+-
+-	full_width = ((box->overflow_x1 - box->border[RIGHT].width) >
+-			visible_width) ?
+-			box->overflow_x1 + box->padding[RIGHT] :
+-			visible_width;
+-	full_height = ((box->overflow_y1 - box->border[BOTTOM].width) >
+-			visible_height) ?
+-			box->overflow_y1 + box->padding[BOTTOM] :
+-			visible_height;
++	box_scroll_extents(box, &visible_width, &visible_height,
++			&full_width, &full_height);
++	quiet = html_scroll_quiet;
++	html_scroll_quiet = true;	/* unit 720: this scrolls nothing */
+ 
+ 	if (right) {
+ 		if (box->scroll_y == NULL) {
+ 			data = malloc(sizeof(struct html_scrollbar_data));
+ 			if (data == NULL) {
++				html_scroll_quiet = quiet;
+ 				return NSERROR_NOMEM;
+ 			}
+ 			data->c = c;
+@@ -474,6 +490,7 @@
+ 					       html_overflow_scroll_callback,
+ 					       &(box->scroll_y));
+ 			if (res != NSERROR_OK) {
++				html_scroll_quiet = quiet;
+ 				return res;
+ 			}
+ 		} else  {
+@@ -517,6 +534,7 @@
+ 		if (box->scroll_x == NULL) {
+ 			data = malloc(sizeof(struct html_scrollbar_data));
+ 			if (data == NULL) {
++				html_scroll_quiet = quiet;
+ 				return NSERROR_OK;
+ 			}
+ 			data->c = c;
+@@ -529,6 +547,7 @@
+ 					       html_overflow_scroll_callback,
+ 					       &box->scroll_x);
+ 			if (res != NSERROR_OK) {
++				html_scroll_quiet = quiet;
+ 				return res;
+ 			}
+ 		} else {
+@@ -543,6 +562,7 @@
+ 		scrollbar_make_pair(box->scroll_x, box->scroll_y);
+ 	}
+ 
++	html_scroll_quiet = quiet;
+ 	return NSERROR_OK;
+ }
+ 
+diff --git a/content/handlers/html/box_manipulate.h b/content/handlers/html/box_manipulate.h
+--- a/content/handlers/html/box_manipulate.h
++++ b/content/handlers/html/box_manipulate.h
+@@ -90,6 +90,16 @@
+ 
+ 
+ /**
++ * VitaBrowser unit 720: the size of a box's scrollport (its padding box) and
++ * of the content it scrolls.
++ */
++void box_scroll_extents(const struct box *box, int *visible_width,
++		int *visible_height, int *full_width, int *full_height);
++
++/** Unit 720: a box's bars are being made or set, not scrolled. */
++extern bool html_scroll_quiet;
++
++/**
+  * Applies the given scroll setup to a box. This includes scroll
+  * creation/deletion as well as scroll dimension updates.
+  *
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -20794,6 +20794,7 @@
+ 			html->vb_geom.total_us, html->vb_geom.refused);
+ 
+ 	vb_webfont_html_gone(html);	/* unit 648: its faces withdrawn */
++	html_scroll_pos_free(html);	/* unit 720 */
+ 
+ 	/* patch 483: off the live list; free the inline-extras tables no
+ 	 * live document predates (their environments are gone with them) */
+@@ -21318,10 +21319,15 @@
+ 			{ box_walk_end(); return true; }
+ 
+ 		/* Handle box scrollbars */
+-		if (box->scroll_y && scrollbar_scroll(box->scroll_y, scry))
++		/* (unit 720: overflow: hidden is not the user's to scroll) */
++		if (box->scroll_y &&
++		    box_overflow_y(box) != CSS_OVERFLOW_HIDDEN &&
++		    scrollbar_scroll(box->scroll_y, scry))
+ 			handled_scroll = true;
+ 
+-		if (box->scroll_x && scrollbar_scroll(box->scroll_x, scrx))
++		if (box->scroll_x &&
++		    box_overflow_x(box) != CSS_OVERFLOW_HIDDEN &&
++		    scrollbar_scroll(box->scroll_x, scrx))
+ 			handled_scroll = true;
+ 
+ 		if (handled_scroll == true)
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -66,6 +66,7 @@
+ #include "html/box_construct.h"
+ #include "html/box_textarea.h"
+ #include "html/box_inspect.h"
++#include "html/box_manipulate.h"
+ #include "html/font.h"
+ #include "html/form_internal.h"
+ #include "html/private.h"
+@@ -1146,8 +1147,11 @@
+ 
+ 		man->result.pointer = get_pointer_shape(box, false);
+ 
+-		if ((box->scroll_x != NULL) ||
+-		    (box->scroll_y != NULL)) {
++		/* (unit 720: overflow: hidden has no bar to hit or drag) */
++		if ((box->scroll_x != NULL &&
++		     box_overflow_x(box) != CSS_OVERFLOW_HIDDEN) ||
++		    (box->scroll_y != NULL &&
++		     box_overflow_y(box) != CSS_OVERFLOW_HIDDEN)) {
+ 			int padding_left;
+ 			int padding_right;
+ 			int padding_top;
+@@ -1173,6 +1177,8 @@
+ 				/* mouse inside padding box */
+ 
+ 				if ((box->scroll_y != NULL) &&
++				    box_overflow_y(box) !=
++						CSS_OVERFLOW_HIDDEN &&
+ 				    (x > (padding_right - SCROLLBAR_WIDTH))) {
+ 					/* mouse above vertical box scroll */
+ 
+@@ -1182,6 +1188,8 @@
+ 					break;
+ 
+ 				} else if ((box->scroll_x != NULL) &&
++					   box_overflow_x(box) !=
++						CSS_OVERFLOW_HIDDEN &&
+ 					   (y > (padding_bottom -
+ 							SCROLLBAR_WIDTH))) {
+ 					/* mouse above horizontal box scroll */
+@@ -3063,6 +3071,156 @@
+ }
+ 
+ 
++/* VitaBrowser unit 720: the scroll position of an element.
++ *
++ * The position lives in the scroll bar objects of the element's box, which a
++ * rebuild makes anew, so it is also kept here by element, and given to the
++ * new box before it is read or painted (html_scroll_pos_apply). A box of
++ * overflow: hidden has the objects too once a script scrolls it, not drawn. */
++
++__attribute__((weak)) void vb_js_scrolled(struct content *c, dom_node *node)
++{
++	(void) c; (void) node;
++}
++
++/* exported interface documented in html/private.h */
++bool html_box_scrolls(const struct box *b, bool *sx, bool *sy)
++{
++	enum css_overflow_e ox, oy;
++
++	*sx = *sy = false;
++	if (b == NULL || b->style == NULL || b->parent == NULL ||
++	    b->object != NULL || b->gadget != NULL ||
++	    b->type == BOX_INLINE || b->type == BOX_INLINE_END ||
++	    b->type == BOX_TEXT || b->type == BOX_BR || b->type == BOX_TABLE ||
++	    b->type == BOX_CONTENTS)
++		return false;
++	ox = box_overflow_x(b);
++	oy = box_overflow_y(b);
++	*sx = ox == CSS_OVERFLOW_HIDDEN || ox == CSS_OVERFLOW_SCROLL ||
++			ox == CSS_OVERFLOW_AUTO;
++	*sy = oy == CSS_OVERFLOW_HIDDEN || oy == CSS_OVERFLOW_SCROLL ||
++			oy == CSS_OVERFLOW_AUTO;
++	return *sx || *sy;
++}
++
++/* exported interface documented in html/private.h */
++void html_box_scroll_range(const struct box *b, int *mx, int *my, int *full_w,
++		int *full_h)
++{
++	int w, h;
++	bool sx, sy;
++
++	box_scroll_extents(b, &w, &h, full_w, full_h);
++	(void) html_box_scrolls(b, &sx, &sy);
++	*mx = sx && *full_w > w ? *full_w - w : 0;
++	*my = sy && *full_h > h ? *full_h - h : 0;
++	/* no bar, so nothing to scroll by: see box_vscrollbar_present() */
++	if (box_overflow_x(b) == CSS_OVERFLOW_AUTO && !box_hscrollbar_present(b))
++		*mx = 0;
++	if (box_overflow_y(b) == CSS_OVERFLOW_AUTO && !box_vscrollbar_present(b))
++		*my = 0;
++}
++
++static void html_scroll_pos_note(html_content *html, dom_node *node, int x,
++		int y)
++{
++	struct html_scroll_pos *p;
++
++	if (node == NULL)
++		return;
++	for (p = html->scroll_pos; p != NULL && p->node != node; p = p->next)
++		;
++	if (p == NULL) {
++		p = calloc(1, sizeof(*p));
++		if (p == NULL)
++			return;
++		p->node = dom_node_ref(node);
++		p->next = html->scroll_pos;
++		html->scroll_pos = p;
++	}
++	p->x = x;
++	p->y = y;
++}
++
++/* move the box's bars, making them if there are none */
++static void html_box_scroll_bars(html_content *html, struct box *b, int x,
++		int y)
++{
++	html_scroll_quiet = true;	/* the caller does the rest */
++	(void) box_handle_scrollbars((struct content *) html, b,
++			x != 0 || b->scroll_x != NULL,
++			y != 0 || b->scroll_y != NULL);
++	if (b->scroll_x != NULL)
++		scrollbar_set(b->scroll_x, x, false);
++	if (b->scroll_y != NULL)
++		scrollbar_set(b->scroll_y, y, false);
++	html_scroll_quiet = false;
++}
++
++/* exported interface documented in html/private.h */
++bool html_box_scroll_to(html_content *html, struct box *b, int x, int y)
++{
++	int mx, my, fw, fh, ox, oy;
++
++	html_box_scroll_range(b, &mx, &my, &fw, &fh);
++	x = x < 0 ? 0 : x > mx ? mx : x;
++	y = y < 0 ? 0 : y > my ? my : y;
++	ox = scrollbar_get_offset(b->scroll_x);
++	oy = scrollbar_get_offset(b->scroll_y);
++	if (x == ox && y == oy)
++		return false;
++	html_box_scroll_bars(html, b, x, y);
++	x = scrollbar_get_offset(b->scroll_x);
++	y = scrollbar_get_offset(b->scroll_y);
++	html_scroll_pos_note(html, b->node, x, y);
++	html__redraw_a_box(html, b);
++	return x != ox || y != oy;
++}
++
++/* exported interface documented in html/private.h */
++void html_scroll_pos_apply(html_content *html)
++{
++	struct html_scroll_pos *p;
++
++	if (html->scroll_pos == NULL || html->layout == NULL ||
++	    html->reflowing || html->box_conversion_context != NULL)
++		return;
++	for (p = html->scroll_pos; p != NULL; p = p->next) {
++		struct box *b;
++		int mx, my, fw, fh, x, y;
++		bool sx, sy;
++
++		if (p->x == 0 && p->y == 0)
++			continue;
++		b = box_for_node(p->node);
++		if (b == NULL || b->width == UNKNOWN_WIDTH ||
++		    !html_box_scrolls(b, &sx, &sy))
++			continue;
++		html_box_scroll_range(b, &mx, &my, &fw, &fh);
++		x = p->x > mx ? mx : p->x;
++		y = p->y > my ? my : p->y;
++		if (x != scrollbar_get_offset(b->scroll_x) ||
++		    y != scrollbar_get_offset(b->scroll_y))
++			html_box_scroll_bars(html, b, x, y);
++		p->x = x;
++		p->y = y;
++	}
++}
++
++/* exported interface documented in html/private.h */
++void html_scroll_pos_free(html_content *html)
++{
++	struct html_scroll_pos *p;
++
++	while ((p = html->scroll_pos) != NULL) {
++		html->scroll_pos = p->next;
++		dom_node_unref(p->node);
++		free(p);
++	}
++}
++
++
+ /**
+  * Callback for in-page scrollbars.
+  */
+@@ -3079,6 +3237,14 @@
+ 	switch(scrollbar_data->msg) {
+ 	case SCROLLBAR_MSG_MOVED:
+ 
++		if (html_scroll_quiet)
++			break;	/* unit 720: not the user's doing */
++		if (box->node != NULL && box->object == NULL) {
++			html_scroll_pos_note(html, box->node,
++					scrollbar_get_offset(box->scroll_x),
++					scrollbar_get_offset(box->scroll_y));
++			vb_js_scrolled(data->c, box->node);
++		}
+ 		if (html->reflowing == true) {
+ 			/* Can't redraw during layout, and it will
+ 			 * be redrawn after layout anyway. */
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -9223,24 +9223,20 @@
+ 			int save_x1 = box->descendant_x1;
+ 			int save_y0 = box->descendant_y0;
+ 			int save_y1 = box->descendant_y1;
+-			int save_ox1 = box->overflow_x1;
+-			int save_oy1 = box->overflow_y1;
+-
+-			if (ox_hidden && oy_hidden)
+-				continue;
+ 
++			/* (unit 720: overflow_x1/y1 keep it, for
++			 * scrollHeight and scripts' scrolling; they go no
++			 * further up than this box) */
+ 			layout_update_descendant_bbox(unit_len_ctx, box,
+ 					child, 0, 0);
+ 
+ 			if (ox_hidden) {
+ 				box->descendant_x0 = save_x0;
+ 				box->descendant_x1 = save_x1;
+-				box->overflow_x1 = save_ox1;
+ 			}
+ 			if (oy_hidden) {
+ 				box->descendant_y0 = save_y0;
+ 				box->descendant_y1 = save_y1;
+-				box->overflow_y1 = save_oy1;
+ 			}
+ 		}
+ 	}
+@@ -9588,7 +9584,7 @@
+ 			&box->overflow_x1, &box->overflow_y1);
+ 	for (child = box->children; child; child = child->next) {
+ 		bool ox_hidden, oy_hidden;
+-		int sx0, sx1, sy0, sy1, so_x1, so_y1;
++		int sx0, sx1, sy0, sy1;
+ 		if (child->type == BOX_FLOAT_LEFT ||
+ 				child->type == BOX_FLOAT_RIGHT)
+ 			continue;
+@@ -9598,21 +9594,16 @@
+ 		oy_hidden = box->style != NULL &&
+ 				(box_overflow_y(box) == CSS_OVERFLOW_HIDDEN ||
+ 				 box_overflow_y(box) == CSS_OVERFLOW_CLIP);
+-		if (ox_hidden && oy_hidden)
+-			continue;
+ 		sx0 = box->descendant_x0; sx1 = box->descendant_x1;
+ 		sy0 = box->descendant_y0; sy1 = box->descendant_y1;
+-		so_x1 = box->overflow_x1; so_y1 = box->overflow_y1;
+ 		layout_update_descendant_bbox(unit_len_ctx, box, child, 0, 0);
+ 		if (ox_hidden) {
+ 			box->descendant_x0 = sx0;
+ 			box->descendant_x1 = sx1;
+-			box->overflow_x1 = so_x1;
+ 		}
+ 		if (oy_hidden) {
+ 			box->descendant_y0 = sy0;
+ 			box->descendant_y1 = sy1;
+-			box->overflow_y1 = so_y1;
+ 		}
+ 	}
+ }
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -107,9 +107,22 @@
+ /**
+  * Data specific to CONTENT_HTML.
+  */
++/**
++ * VitaBrowser unit 720: an element's scroll position, kept by element, since
++ * its box is made again by every rebuild.
++ */
++struct html_scroll_pos {
++	struct html_scroll_pos *next;
++	struct dom_node *node;	/**< a reference is held */
++	int x, y;
++};
++
+ typedef struct html_content {
+ 	struct content base;
+ 
++	/** Unit 720: positions of the elements that have been scrolled */
++	struct html_scroll_pos *scroll_pos;
++
+ 	struct html_geom_budget vb_geom;	/**< unit 708 */
+ 
+ 	/** VitaBrowser patch 483: the inline-extras generation this document
+@@ -559,6 +572,28 @@
+ struct form_control *html_forms_find_control_for_node(struct form *forms,
+ 		struct dom_node *node);
+ 
++/* VitaBrowser unit 720: the scroll position of an element (interaction.c) */
++
++/**
++ * Whether a box scrolls its content, in either direction, by the user or
++ * (overflow: hidden) by scripts only. The page's own scroller is not one.
++ */
++bool html_box_scrolls(const struct box *b, bool *sx, bool *sy);
++
++/** What a box can be scrolled by, and the size of what it scrolls. */
++void html_box_scroll_range(const struct box *b, int *mx, int *my, int *full_w,
++		int *full_h);
++
++/** Scroll a box, within its range; true if that moved it. */
++bool html_box_scroll_to(struct html_content *html, struct box *b, int x,
++		int y);
++
++/** Give boxes made since the elements' own positions back. */
++void html_scroll_pos_apply(struct html_content *html);
++
++/** Forget all positions: the content goes. */
++void html_scroll_pos_free(struct html_content *html);
++
+ 
+ /* in html/css_fetcher.c */
+ /**
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -7116,7 +7116,8 @@
+ 	      (overflow_x == CSS_OVERFLOW_SCROLL ||
+ 	       overflow_x == CSS_OVERFLOW_AUTO ||
+ 	       overflow_y == CSS_OVERFLOW_SCROLL ||
+-	       overflow_y == CSS_OVERFLOW_AUTO)) ||
++	       overflow_y == CSS_OVERFLOW_AUTO ||
++	       box->scroll_x != NULL || box->scroll_y != NULL)) ||
+ 	     (box->object && content_get_type(box->object) ==
+ 	      CONTENT_HTML)) && box->parent != NULL) {
+ 		nserror res;
+@@ -7127,6 +7128,12 @@
+ 				box_hscrollbar_present(box);
+ 		has_y_scroll |= (overflow_y == CSS_OVERFLOW_AUTO) &&
+ 				box_vscrollbar_present(box);
++		/* unit 720: overflow: hidden scrolled by a script keeps
++		 * its position, with no bar to see */
++		has_x_scroll |= (overflow_x == CSS_OVERFLOW_HIDDEN) &&
++				box->scroll_x != NULL;
++		has_y_scroll |= (overflow_y == CSS_OVERFLOW_HIDDEN) &&
++				box->scroll_y != NULL;
+ 
+ 		res = box_handle_scrollbars((struct content *)html,
+ 					    box, has_x_scroll, has_y_scroll);
+@@ -7135,13 +7142,13 @@
+ 			return false;
+ 		}
+ 
+-		if (box->scroll_x != NULL)
++		if (box->scroll_x != NULL && overflow_x != CSS_OVERFLOW_HIDDEN)
+ 			scrollbar_redraw(box->scroll_x,
+ 					x_parent + box->x,
+ 					y_parent + box->y + box->padding[TOP] +
+ 					box->height + box->padding[BOTTOM] -
+ 					SCROLLBAR_WIDTH, clip, scale, ctx);
+-		if (box->scroll_y != NULL)
++		if (box->scroll_y != NULL && overflow_y != CSS_OVERFLOW_HIDDEN)
+ 			scrollbar_redraw(box->scroll_y,
+ 					x_parent + box->x + box->padding[LEFT] +
+ 					box->width + box->padding[RIGHT] -
+@@ -7206,6 +7213,7 @@
+ 	};
+ 	pstyle_fill_bg.fill_colour = data->background_colour;
+ 
++	html_scroll_pos_apply(html);	/* unit 720 */
+ 	box = html->layout;
+ 	assert(box);
+ 
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -10601,8 +10601,6 @@
+ 		"P.getBoundingClientRect=function(){"
+ 		"return{top:0,left:0,right:0,bottom:0,width:0,height:0,x:0,y:0};};"
+ 		"P.getClientRects=function(){return[this.getBoundingClientRect()];};"
+-		"P.scrollIntoView=function(){};"
+-		"P.scrollIntoViewIfNeeded=function(){};"
+ 		"P.focus=function(){};"
+ 		"P.blur=function(){};"
+ 		/* fixes997 - el.click() synthesises a real dispatch instead of
+@@ -10948,6 +10946,88 @@
+ }
+ 
+ void macsurf_qjs_clear_event_detail(void);
++/* VitaBrowser unit 720: something scrolled -- an element, or the page (node
++ * NULL) -- by the user or a script. Its 'scroll' event is sent from the event
++ * loop, one for all the moves since the last. Nothing sent any here: the
++ * function below, for the page's, had no caller. On this CPU a slow handler
++ * must not eat the scrolling, so the next event waits four times as long as
++ * the last took. The page's event goes to the document and bubbles. */
++#define QJS_SCROLLED_MAX 16
++static struct {
++	dom_node *node;		/* a reference is held */
++	bool page;
++} qjs_scrolled[QJS_SCROLLED_MAX];
++static int qjs_scrolled_n;
++static bool qjs_scrolled_due;
++static double qjs_scrolled_next;
++
++/* whether the document is still open (its scripts are there) */
++static bool qjs_scrolled_live(dom_node *node, bool page)
++{
++	struct qjs_realm_owner *owner;
++
++	if (!page)
++		return qjs_ctx_for_dom_node(node) != NULL;
++	for (owner = g_qjs_realm_owners; owner != NULL; owner = owner->next)
++		if ((dom_node *) owner->document == node)
++			return true;
++	return false;
++}
++
++static void qjs_scrolled_cb(void *p)
++{
++	extern double macos9_micros(void);
++	double t0 = macos9_micros(), took;
++	dom_node *node[QJS_SCROLLED_MAX];
++	bool page[QJS_SCROLLED_MAX];
++	int i, n = qjs_scrolled_n;
++
++	(void) p;
++	for (i = 0; i < n; i++) {
++		node[i] = qjs_scrolled[i].node;
++		page[i] = qjs_scrolled[i].page;
++	}
++	qjs_scrolled_n = 0;
++	qjs_scrolled_due = false;
++	for (i = 0; i < n; i++) {
++		if (qjs_scrolled_live(node[i], page[i]))
++			(void) fire_generic_dom_event(corestring_dom_scroll,
++					node[i], page[i], false);
++		dom_node_unref(node[i]);
++	}
++	took = macos9_micros() - t0;
++	qjs_scrolled_next = t0 + took + (took > 4000.0 ? 4.0 * took : 16000.0);
++}
++
++void vb_js_scrolled(struct content *c, dom_node *node);
++void vb_js_scrolled(struct content *c, dom_node *node)
++{
++	extern double macos9_micros(void);
++	bool page = node == NULL;
++	double wait;
++	int i;
++
++	if (c == NULL || c->handler == NULL || c->handler->type() != CONTENT_HTML)
++		return;
++	if (page)
++		node = (dom_node *) ((html_content *) c)->document;
++	if (node == NULL || !macsurf_qjs_event_type_live("scroll"))
++		return;
++	for (i = 0; i < qjs_scrolled_n; i++)
++		if (qjs_scrolled[i].node == node)
++			return;
++	if (qjs_scrolled_n == QJS_SCROLLED_MAX)
++		return;
++	qjs_scrolled[qjs_scrolled_n].node = dom_node_ref(node);
++	qjs_scrolled[qjs_scrolled_n++].page = page;
++	if (qjs_scrolled_due)
++		return;
++	wait = qjs_scrolled_next - macos9_micros();
++	qjs_scrolled_due = macos9_schedule(wait > 1000.0 && wait < 2e6 ?
++			(int)(wait / 1000.0) : 1, qjs_scrolled_cb, NULL) ==
++			NSERROR_OK;
++}
++
+ /* fixes1013 - SCROLL AND RESIZE, dispatched at last.
+  *
+  * These were the one part of the 1f fan-out with no libdom path: they do not
+@@ -11767,6 +11847,69 @@
+ static void qjs_geom_audit(const char *what, JSValueConst wrapper,
+ 		const char *result);
+ 
++/* Unit 720: boxes a rebuild has made since get their elements' scroll
++ * positions back before anything is read off them. */
++static html_content *qjs_scroll_sync(JSContext *ctx)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++
++	if (c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML)
++		return NULL;
++	html_scroll_pos_apply((html_content *) c);
++	return (html_content *) c;
++}
++
++/* __vbElScroll(element): [x, y] when the element scrolls its content, else
++ * undefined; __vbElScroll(element, x, y) scrolls it (scrollTop, scrollTo,
++ * scrollIntoView: vita_polyfill.js) */
++static JSValue qjs_el_scroll(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	html_content *html;
++	struct box *b;
++	struct textarea *ta = NULL;
++	int32_t x = 0, y = 0;
++	bool sx, sy;
++	JSValue r;
++
++	(void) this_val;
++	if (argc < 1)
++		return JS_UNDEFINED;
++	qjs_geometry_flush(ctx, qjs_get_node(argv[0]));
++	html = qjs_scroll_sync(ctx);
++	b = html != NULL ? qjs_box_for(ctx, argv[0]) : NULL;
++	if (b == NULL)
++		return JS_UNDEFINED;
++	if (b->gadget != NULL && b->gadget->type == GADGET_TEXTAREA)
++		ta = b->gadget->data.text.ta;
++	if (ta == NULL && !html_box_scrolls(b, &sx, &sy))
++		return JS_UNDEFINED;
++	if (argc > 2 && JS_ToInt32(ctx, &x, argv[1]) == 0 &&
++	    JS_ToInt32(ctx, &y, argv[2]) == 0) {
++		if (ta != NULL) {
++			int ox, oy;
++			textarea_get_scroll(ta, &ox, &oy);
++			(void) textarea_scroll(ta, x - ox, y - oy);
++		} else if (html_box_scroll_to(html, b, x, y)) {
++			vb_js_scrolled((struct content *) html, b->node);
++		}
++	}
++	if (ta != NULL) {
++		int ox, oy;
++		textarea_get_scroll(ta, &ox, &oy);
++		x = ox;
++		y = oy;
++	} else {
++		x = scrollbar_get_offset(b->scroll_x);
++		y = scrollbar_get_offset(b->scroll_y);
++	}
++	r = JS_NewArray(ctx);
++	JS_SetPropertyUint32(ctx, r, 0, JS_NewInt32(ctx, x));
++	JS_SetPropertyUint32(ctx, r, 1, JS_NewInt32(ctx, y));
++	return r;
++}
++
+ static JSValue qjs_el_get_rect(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv, int magic, JSValueConst *func_data)
+ {
+@@ -11777,6 +11920,7 @@
+ 	(void)this_val; (void)argc; (void)argv; (void)magic;
+ 
+ 	qjs_geometry_flush(ctx, qjs_get_node(this_val));	/* fixes1073 (#265) */
++	(void) qjs_scroll_sync(ctx);	/* unit 720 */
+ 	b = qjs_box_for(ctx, this_val);
+ 	if (b == NULL) {
+ 		/* Patch 673: a declined read during LOADING (see the latch
+@@ -11845,7 +11989,9 @@
+ 			b->border[TOP].width + b->border[BOTTOM].width;
+ 		/* fixes1132 - same sentinel-height→descendant-extent
+ 		 * fallback as qjs_el_metric's QJS_M_OFFH above. */
+-		if (h <= 1 && qjs_sane(b->overflow_y1) > h + 10)
++		if (h <= 1 && qjs_sane(b->overflow_y1) > h + 10 &&
++		    (b->style == NULL ||
++		     box_overflow_y(b) == CSS_OVERFLOW_VISIBLE))
+ 			h = qjs_sane(b->overflow_y1)
+ 				+ b->padding[TOP] + b->padding[BOTTOM]
+ 				+ b->border[TOP].width
+@@ -12008,7 +12154,9 @@
+ 		 * clamped), but descendant_y1 is the real content extent
+ 		 * (250+). When the explicit height is a clear sentinel (≤1)
+ 		 * and content is meaningfully taller, answer content. */
+-		if (v <= 1 && qjs_sane(b->overflow_y1) > v + 10)
++		if (v <= 1 && qjs_sane(b->overflow_y1) > v + 10 &&
++		    (b->style == NULL ||
++		     box_overflow_y(b) == CSS_OVERFLOW_VISIBLE))
+ 			v = qjs_sane(b->overflow_y1) + py + by;
+ 		break;
+ 	/* clientWidth/Height EXCLUDE the border and include padding. */
+@@ -12038,6 +12186,18 @@
+ 			qjs_box_origin(opb, &pxo, &pyo);
+ 		if (op != NULL)
+ 			macsurf_dom_node_unref(op);
++		{	/* unit 720: offsets are where layout put it, however
++			 * far the scrollers between are scrolled */
++			struct box *u = b;
++			while (u != opb && u->parent != NULL) {
++				u = u->type == BOX_FLOAT_LEFT ||
++				    u->type == BOX_FLOAT_RIGHT ?
++						u->float_container :
++						u->parent;
++				x += scrollbar_get_offset(u->scroll_x);
++				y += scrollbar_get_offset(u->scroll_y);
++			}
++		}
+ 		v = magic == QJS_M_OFFT ? y - b->border[TOP].width - pyo :
+ 			x - b->border[LEFT].width - pxo;
+ 		break;
+@@ -12047,24 +12207,41 @@
+ 	 * is, not how big the box is. That distinction is the entire point of
+ 	 * the property: overflow checks compare it against clientWidth. */
+ 	case QJS_M_SCRW:
+-		v = qjs_sane(b->overflow_x1) > 0 ? qjs_sane(b->overflow_x1)
+-			: (qjs_sane(b->width) + px);
+-		break;
+-	case QJS_M_SCRH:
+-		v = qjs_sane(b->overflow_y1) > 0 ? qjs_sane(b->overflow_y1)
+-			: (qjs_sane(b->height) + py);
++	case QJS_M_SCRH: {
++		/* unit 720: a scroller's, its end padding too: what
++		 * scrollTop can reach is this less clientHeight */
++		int mx, my, fw, fh;
++		bool sx, sy;
++		if (html_box_scrolls(b, &sx, &sy)) {
++			html_box_scroll_range(b, &mx, &my, &fw, &fh);
++			if ((magic == QJS_M_SCRW ? mx : my) > 0) {
++				v = magic == QJS_M_SCRW ? fw : fh;
++				break;
++			}
++		}
+ 		/* unit 708: a textarea's text is its widget's, not boxes: the
+ 		 * box alone answered its own height, so a script that sets
+ 		 * height 0 and then scrollHeight closed the field */
+-		if (b->gadget != NULL && b->gadget->type == GADGET_TEXTAREA &&
++		if (magic == QJS_M_SCRH && b->gadget != NULL &&
++		    b->gadget->type == GADGET_TEXTAREA &&
+ 		    b->gadget->data.text.ta != NULL) {
+ 			int th = textarea_get_content_height(
+ 					b->gadget->data.text.ta);
+ 			v = qjs_sane(b->height) + py;
+ 			if (th > v)
+ 				v = th;
++			break;
++		}
++		if (magic == QJS_M_SCRH) {
++			v = qjs_sane(b->overflow_y1) > 0 ?
++				qjs_sane(b->overflow_y1) :
++				(qjs_sane(b->height) + py);
++			break;
+ 		}
++		v = qjs_sane(b->overflow_x1) > 0 ? qjs_sane(b->overflow_x1)
++			: (qjs_sane(b->width) + px);
+ 		break;
++	}
+ 	default: v = 0; break;
+ 	}
+ metric_done:
+@@ -16514,29 +16691,12 @@
+ 		JS_FreeAtom(ctx, a);
+ 	}
+ 	{
+-		/* getClientRects wraps the single rect; scrollTop/Left are the
+-		 * window's scroll for now (per-element scrollers are not modelled),
+-		 * and the SETTER really moves the view rather than recording a
+-		 * number, which is what a "scroll to top" button needs. */
++		/* getClientRects wraps the single rect (scrollTop and the rest:
++		 * vita_polyfill.js, unit 720) */
+ 		static const char *lay_src =
+ 			"(function(){var P=this;"
+ 			"P.getClientRects=function(){"
+ 				"return [this.getBoundingClientRect()];};"
+-			"Object.defineProperty(P,'scrollTop',{configurable:true,"
+-				"get:function(){return (typeof window!=='undefined')?"
+-					"(window.scrollY||0):0;},"
+-				"set:function(v){if(typeof window!=='undefined'&&"
+-					"window.scrollTo)window.scrollTo(window.scrollX||0,v|0);}});"
+-			"Object.defineProperty(P,'scrollLeft',{configurable:true,"
+-				"get:function(){return (typeof window!=='undefined')?"
+-					"(window.scrollX||0):0;},"
+-				"set:function(v){if(typeof window!=='undefined'&&"
+-					"window.scrollTo)window.scrollTo(v|0,window.scrollY||0);}});"
+-			"P.scrollIntoView=function(){"
+-				"var r=this.getBoundingClientRect();"
+-				"if(typeof window!=='undefined'&&window.scrollTo)"
+-					"window.scrollTo(window.scrollX||0,"
+-						"(window.scrollY||0)+r.top);};"
+ 			"})";
+ 		fn2 = qjs_helper_fn(ctx, "__ms_h_lay", lay_src, "<el-layout>");
+ 		if (!JS_IsException(fn2)) {
+@@ -18273,6 +18433,7 @@
+ 	qjs_set_func(ctx, global, "__vitaFollowLink", qjs_follow_link, 1); /* 292 */
+ 	qjs_set_func(ctx, global, "__vitaFrameDocument", qjs_frame_document, 1); /* 304 */
+ 	qjs_set_func(ctx, global, "__vitaFormCtl", qjs_form_ctl, 2); /* 287 */
++	qjs_set_func(ctx, global, "__vbElScroll", qjs_el_scroll, 3); /* 720 */
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+ 			qjs_canvas_measure_text_width, 2); /* fixes1245 */
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5452,8 +5452,6 @@
+ "\tacc(E, 'innerText', function () { return renderedText(this); },\n"
+ "\t\tfunction (v) { this.textContent = v; });\n"
+ "\tacc(E, 'outerText', function () { return renderedText(this); });\n"
+-"\tacc(E, 'clientTop', function () { return 0; });\n"
+-"\tacc(E, 'clientLeft', function () { return 0; });\n"
+ "\tacc(E, 'shadowRoot', function () { return null; });\n"
+ "\tacc(E, 'assignedSlot', function () { return null; });\n"
+ "\tfn(E, 'getAttributeNS', function (ns, n) { return this.getAttribute(n); });\n"
+@@ -5467,15 +5465,56 @@
+ "\t\tfn(E, 'webkitMatchesSelector', E.matches);\n"
+ "\t\tfn(E, 'msMatchesSelector', E.matches);\n"
+ "\t}\n"
+-"\tfunction elScroll(x, y) {\n"
+-"\t\tif (x && typeof x === 'object') { y = x.top; x = x.left; }\n"
+-"\t\tif (typeof x === 'number' && !isNaN(x)) this.scrollLeft = x;\n"
+-"\t\tif (typeof y === 'number' && !isNaN(y)) this.scrollTop = y;\n"
+-"\t}\n"
+-"\tfn(E, 'scrollTo', elScroll); fn(E, 'scroll', elScroll);\n"
+-"\tfn(E, 'scrollBy', function (x, y) {\n"
+-"\t\tif (x && typeof x === 'object') { y = x.top; x = x.left; }\n"
+-"\t\telScroll.call(this, (this.scrollLeft || 0) + (x || 0), (this.scrollTop || 0) + (y || 0));\n"
++"\t/* Unit 720: an element's own scroll position. <html> (in quirks mode\n"
++"\t * <body>) stands for the page; one that scrolls nothing is at 0. All of\n"
++"\t * them scrolled the page before. */\n"
++"\tfunction pageEl(e) {\n"
++"\t\tvar d = e.ownerDocument;\n"
++"\t\treturn !!d && (e === d.documentElement ? d.compatMode !== 'BackCompat' : e === d.body && d.compatMode === 'BackCompat');\n"
++"\t}\n"
++"\tfunction scrollOf(e) {\n"
++"\t\treturn pageEl(e) ? [g.scrollX || 0, g.scrollY || 0] : g.__vbElScroll(e) || [0, 0];\n"
++"\t}\n"
++"\tfunction scrollEl(e, x, y) {\n"
++"\t\tif (pageEl(e)) g.scrollTo(x, y); else g.__vbElScroll(e, x, y);\n"
++"\t}\n"
++"\tfunction num(v) { v = +v; return isFinite(v) ? Math.trunc(v) : 0; }\n"
++"\t[['scrollLeft', 0], ['scrollTop', 1]].forEach(function (p) {\n"
++"\t\tObject.defineProperty(E, p[0], { configurable: true, enumerable: true,\n"
++"\t\t\tget: function () { return scrollOf(this)[p[1]]; },\n"
++"\t\t\tset: function (v) { var s = scrollOf(this); s[p[1]] = num(v); scrollEl(this, s[0], s[1]); } });\n"
++"\t});\n"
++"\tfunction scrollArgs(e, a, by) {\n"
++"\t\tvar s = scrollOf(e), o = a[0], x, y;\n"
++"\t\tif (a.length > 1) { x = a[0]; y = a[1]; } else if (o && typeof o === 'object') { x = o.left; y = o.top; } else return;\n"
++"\t\tif (by) { x = s[0] + num(x); y = s[1] + num(y); }\n"
++"\t\tscrollEl(e, x === undefined ? s[0] : num(x), y === undefined ? s[1] : num(y));\n"
++"\t}\n"
++"\tfn(E, 'scrollTo', function () { scrollArgs(this, arguments, false); }); fn(E, 'scroll', function () { scrollArgs(this, arguments, false); });\n"
++"\tfn(E, 'scrollBy', function () { scrollArgs(this, arguments, true); });\n"
++"\t/* how far to scroll a port [p0, p1) so that [e0, e1) is as asked in it */\n"
++"\tfunction intoPort(how, e0, e1, p0, p1) {\n"
++"\t\tif (how === 'start') return e0 - p0;\n"
++"\t\tif (how === 'end') return e1 - p1;\n"
++"\t\tif (how === 'center') return Math.round((e0 + e1 - p0 - p1) / 2);\n"
++"\t\tif ((e0 >= p0 && e1 <= p1) || (e0 <= p0 && e1 >= p1)) return 0;\n"
++"\t\tif (how === 'needed') return Math.round((e0 + e1 - p0 - p1) / 2);\n"
++"\t\treturn (e0 < p0) === (e1 - e0 <= p1 - p0) ? e0 - p0 : e1 - p1;\n"
++"\t}\n"
++"\tfn(E, 'scrollIntoViewIfNeeded', function (c) { var h = c === false ? 'nearest' : 'needed'; this.scrollIntoView({ block: h, inline: h }); });\n"
++"\tfn(E, 'scrollIntoView', function (o) {\n"
++"\t\tvar v = 'start', h = 'nearest', p, r, q, s;\n"
++"\t\tif (!this.getClientRects().length) return;\n"
++"\t\tif (o === false) v = 'end';\n"
++"\t\telse if (o && typeof o === 'object') { v = o.block || v; h = o.inline || h; }\n"
++"\t\tfor (p = this.parentElement; p; p = p.parentElement) {\n"
++"\t\t\tif (pageEl(p) || !(s = g.__vbElScroll(p))) continue;\n"
++"\t\t\tr = this.getBoundingClientRect(); q = p.getBoundingClientRect();\n"
++"\t\t\tvar t = q.top + p.clientTop, l = q.left + p.clientLeft;\n"
++"\t\t\tg.__vbElScroll(p, s[0] + intoPort(h, r.left, r.right, l, l + p.clientWidth), s[1] + intoPort(v, r.top, r.bottom, t, t + p.clientHeight));\n"
++"\t\t}\n"
++"\t\tr = this.getBoundingClientRect();\n"
++"\t\tg.scrollTo((g.scrollX || 0) + intoPort(h, r.left, r.right, 0, g.innerWidth), (g.scrollY || 0) + intoPort(v, r.top, r.bottom, 0, g.innerHeight));\n"
+ "\t});\n"
+ "\tfn(E, 'requestFullscreen', function () { return Promise.reject(new TypeError('fullscreen is not available')); });\n"
+ "\tfn(E, 'setPointerCapture', function () {});\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5451,8 +5451,6 @@
+ 	acc(E, 'innerText', function () { return renderedText(this); },
+ 		function (v) { this.textContent = v; });
+ 	acc(E, 'outerText', function () { return renderedText(this); });
+-	acc(E, 'clientTop', function () { return 0; });
+-	acc(E, 'clientLeft', function () { return 0; });
+ 	acc(E, 'shadowRoot', function () { return null; });
+ 	acc(E, 'assignedSlot', function () { return null; });
+ 	fn(E, 'getAttributeNS', function (ns, n) { return this.getAttribute(n); });
+@@ -5466,15 +5464,56 @@
+ 		fn(E, 'webkitMatchesSelector', E.matches);
+ 		fn(E, 'msMatchesSelector', E.matches);
+ 	}
+-	function elScroll(x, y) {
+-		if (x && typeof x === 'object') { y = x.top; x = x.left; }
+-		if (typeof x === 'number' && !isNaN(x)) this.scrollLeft = x;
+-		if (typeof y === 'number' && !isNaN(y)) this.scrollTop = y;
+-	}
+-	fn(E, 'scrollTo', elScroll); fn(E, 'scroll', elScroll);
+-	fn(E, 'scrollBy', function (x, y) {
+-		if (x && typeof x === 'object') { y = x.top; x = x.left; }
+-		elScroll.call(this, (this.scrollLeft || 0) + (x || 0), (this.scrollTop || 0) + (y || 0));
++	/* Unit 720: an element's own scroll position. <html> (in quirks mode
++	 * <body>) stands for the page; one that scrolls nothing is at 0. All of
++	 * them scrolled the page before. */
++	function pageEl(e) {
++		var d = e.ownerDocument;
++		return !!d && (e === d.documentElement ? d.compatMode !== 'BackCompat' : e === d.body && d.compatMode === 'BackCompat');
++	}
++	function scrollOf(e) {
++		return pageEl(e) ? [g.scrollX || 0, g.scrollY || 0] : g.__vbElScroll(e) || [0, 0];
++	}
++	function scrollEl(e, x, y) {
++		if (pageEl(e)) g.scrollTo(x, y); else g.__vbElScroll(e, x, y);
++	}
++	function num(v) { v = +v; return isFinite(v) ? Math.trunc(v) : 0; }
++	[['scrollLeft', 0], ['scrollTop', 1]].forEach(function (p) {
++		Object.defineProperty(E, p[0], { configurable: true, enumerable: true,
++			get: function () { return scrollOf(this)[p[1]]; },
++			set: function (v) { var s = scrollOf(this); s[p[1]] = num(v); scrollEl(this, s[0], s[1]); } });
++	});
++	function scrollArgs(e, a, by) {
++		var s = scrollOf(e), o = a[0], x, y;
++		if (a.length > 1) { x = a[0]; y = a[1]; } else if (o && typeof o === 'object') { x = o.left; y = o.top; } else return;
++		if (by) { x = s[0] + num(x); y = s[1] + num(y); }
++		scrollEl(e, x === undefined ? s[0] : num(x), y === undefined ? s[1] : num(y));
++	}
++	fn(E, 'scrollTo', function () { scrollArgs(this, arguments, false); }); fn(E, 'scroll', function () { scrollArgs(this, arguments, false); });
++	fn(E, 'scrollBy', function () { scrollArgs(this, arguments, true); });
++	/* how far to scroll a port [p0, p1) so that [e0, e1) is as asked in it */
++	function intoPort(how, e0, e1, p0, p1) {
++		if (how === 'start') return e0 - p0;
++		if (how === 'end') return e1 - p1;
++		if (how === 'center') return Math.round((e0 + e1 - p0 - p1) / 2);
++		if ((e0 >= p0 && e1 <= p1) || (e0 <= p0 && e1 >= p1)) return 0;
++		if (how === 'needed') return Math.round((e0 + e1 - p0 - p1) / 2);
++		return (e0 < p0) === (e1 - e0 <= p1 - p0) ? e0 - p0 : e1 - p1;
++	}
++	fn(E, 'scrollIntoViewIfNeeded', function (c) { var h = c === false ? 'nearest' : 'needed'; this.scrollIntoView({ block: h, inline: h }); });
++	fn(E, 'scrollIntoView', function (o) {
++		var v = 'start', h = 'nearest', p, r, q, s;
++		if (!this.getClientRects().length) return;
++		if (o === false) v = 'end';
++		else if (o && typeof o === 'object') { v = o.block || v; h = o.inline || h; }
++		for (p = this.parentElement; p; p = p.parentElement) {
++			if (pageEl(p) || !(s = g.__vbElScroll(p))) continue;
++			r = this.getBoundingClientRect(); q = p.getBoundingClientRect();
++			var t = q.top + p.clientTop, l = q.left + p.clientLeft;
++			g.__vbElScroll(p, s[0] + intoPort(h, r.left, r.right, l, l + p.clientWidth), s[1] + intoPort(v, r.top, r.bottom, t, t + p.clientHeight));
++		}
++		r = this.getBoundingClientRect();
++		g.scrollTo((g.scrollX || 0) + intoPort(h, r.left, r.right, 0, g.innerWidth), (g.scrollY || 0) + intoPort(v, r.top, r.bottom, 0, g.innerHeight));
+ 	});
+ 	fn(E, 'requestFullscreen', function () { return Promise.reject(new TypeError('fullscreen is not available')); });
+ 	fn(E, 'setPointerCapture', function () {});
+diff --git a/desktop/textarea.c b/desktop/textarea.c
+--- a/desktop/textarea.c
++++ b/desktop/textarea.c
+@@ -3501,6 +3501,14 @@
+ 
+ 
+ /* exported interface, documented in textarea.h */
++void textarea_get_scroll(const struct textarea *ta, int *x, int *y)
++{
++	*x = ta->scroll_x;
++	*y = ta->scroll_y;
++}
++
++
++/* exported interface, documented in textarea.h */
+ bool textarea_scroll(struct textarea *ta, int scrx, int scry)
+ {
+ 	bool handled_scroll = false;
+diff --git a/desktop/textarea.h b/desktop/textarea.h
+--- a/desktop/textarea.h
++++ b/desktop/textarea.h
+@@ -384,4 +384,7 @@
+  */
+ bool textarea_scroll(struct textarea *ta, int scrx, int scry);
+ 
++/** VitaBrowser unit 720: how far a textarea is scrolled. */
++void textarea_get_scroll(const struct textarea *ta, int *x, int *y);
++
+ #endif
+diff --git a/frontends/vita/window.c b/frontends/vita/window.c
+--- a/frontends/vita/window.c
++++ b/frontends/vita/window.c
+@@ -309,6 +309,8 @@
+ }
+ 
+ static void sync_fixed(struct gui_window *gw);
++struct dom_node;
++extern void vb_js_scrolled(struct content *c, struct dom_node *node);
+ 
+ /* exported interface documented in vita/window.h */
+ void vita_window_redraw(struct gui_window *gw)
+@@ -389,6 +391,10 @@
+ 		gw->scrollx = dx;
+ 		gw->scrolly = dy;
+ 		{ gw->dirty = true; gw->dirty_anim_only = false; }
++		/* unit 720: the page's scroll event */
++		if (browser_window_get_content(gw->bw) != NULL)
++			vb_js_scrolled(hlcache_handle_get_content(
++				browser_window_get_content(gw->bw)), NULL);
+ 	}
+ 	sync_fixed(gw);
+ }

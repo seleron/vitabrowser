@@ -131,7 +131,7 @@ export LDFLAGS="-L$OV/lib${LDFLAGS:+ $LDFLAGS}"
 	VITA_SIM_INCLUDE="$ROOT/tools/vita-stub" VITA_SIM_LIB="$OUT/libvitasim.a" \
 	VITA_SIM_QUICKJS="$WORK/host-quickjs" \
 	-j4 > "$OUT/build.log" 2>&1 ) \
-  || { echo "  build FAILED"; grep -m8 -E 'error|undefined' "$OUT/build.log"; exit 1; }
+  || { echo "  build FAILED"; grep -m8 -E ' error: |Werror=|undefined reference|\*\*\*' "$OUT/build.log"; exit 1; }
 echo "  nsvita-sim ok"
 
 echo "== app0: bundle =="
@@ -847,6 +847,7 @@ FORM-716-unowned file:///app0:/testpages/FORM-716-unowned.html
 CSS-718-baseline file:///app0:/testpages/CSS-718-baseline.html
 CSS-718-decoration file:///app0:/testpages/CSS-718-decoration.html
 CSS-719-trailing-br file:///app0:/testpages/CSS-719-trailing-br.html
+JS-720-element-scroll file:///app0:/testpages/JS-720-element-scroll.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3437,6 +3438,15 @@ s719r=$(pgseg CSS-719-trailing-br | sed -n 's/.*\[js\] \(BR719: [0-9]*\/[0-9]* p
 echo "  CSS-719-trailing-br: ${s719r:-no result} (BR719: 39/39 passed)"
 pgseg CSS-719-trailing-br | grep -o '\[js\] BR719 FAIL.*' | head -8 | sed 's/^/  /' || true
 [ "$s719r" = "BR719: 39/39 passed" ] || fail "a <br> at the end of an inline element"
+# Unit 720: an element's own scroll position, its events, scrollIntoView(); then
+# the painted place of a block in a scroller whose content has grown.
+s720r=$(pgseg JS-720-element-scroll | sed -n 's/.*\[js\] \(ES720: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s720p=$(ls "$OUT"/snaps/N-*-JS-720-element-scroll.png 2>/dev/null | head -1)
+[ -n "$s720p" ] && s720p=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s720p" 20,110 20,125 20,135 20,145 | awk '{printf "%s%s,%s,%s", s, $2, $3, $4; s=" "}')
+echo "  JS-720-element-scroll: ${s720r:-no result} (ES720: 41/41 passed); [$s720p] (238,238,238 0,170,0 0,170,0 238,238,238)"
+pgseg JS-720-element-scroll | grep -o '\[js\] ES720 [0-9]* FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$s720r" = "ES720: 41/41 passed" ] || fail "scrolling elements from scripts"
+[ "$s720p" = "238,238,238 0,170,0 0,170,0 238,238,238" ] || fail "a scroller's painted place when its content grows"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

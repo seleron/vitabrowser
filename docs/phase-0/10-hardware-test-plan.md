@@ -35758,3 +35758,38 @@ one part at a time, each of the four parts turns 1 to 5 rows red.
 **Neighbours.** Compared with 718, 720 and 721 together, see unit 718.
 
 **Gate.** gate719.log exit 0.
+
+## 2026-12-23 -- unit 720: scrolling elements from scripts, and scroll events
+
+**Problem.** `element.scrollTop = 120` scrolled the whole page, and reading `scrollTop` gave the
+page's position. The same went for `scrollLeft`, `scrollTo()`, `scrollBy()` and `scrollIntoView()`, so chat
+logs, carousels and code panes moved the page away. No `scroll` event was ever sent, for an
+element or for the page: the function that sends it had no caller.
+
+**Cause.** Scroll positions of elements were not modelled for scripts. The offset lived only in the
+scroll bar, which is made when the box is painted and lost when the box is built again.
+
+**Fix (patch 720).** The position is kept by element and given to every new box of it. Scripts read
+and set it, held to the range between 0 and `scrollHeight - clientHeight`. `overflow: hidden` scrolls
+too, without a bar. `scrollIntoView()` knows `block` and `inline`, and scrolls every scroller on the
+way out, then the page. `scroll` events come from the event loop, one for all the moves since the
+last, and a slow handler gets at most a fifth of the time.
+
+Two things came with it. `scrollHeight` of an `overflow: hidden` box was its own height; it is now its
+content's, which "show more" buttons test. And content that grows leaves the scroll offset where it
+is; the bar scaled it.
+
+**Tests.** `JS-720-element-scroll`, 41 rows, Chromium 41/41, before 15/41, now 41/41. Seven rows read
+sizes changed in the same run of script and need unit 708.
+
+**Disarms.** Position not kept over a new box: 3 rows fail. Hidden boxes with no content size: 3. No
+scroll event for the page: 1. Element offsets that follow the scroll: 1. A fifth, a reset of the
+offset when the bar is resized, changed nothing: the position is given back at every repaint. It was
+taken out of the patch.
+
+**Neighbours.** Compared with 718, 719 and 721 together, see unit 718.
+
+**Still open.** `behavior: 'smooth'` jumps. `scroll-margin` and `scroll-padding` are not counted.
+`scrollend` is not sent. In a frame, `window.scrollY` is still the outer page's.
+
+**Gate.** gate720.log exit 0.
