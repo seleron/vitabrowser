@@ -853,6 +853,7 @@ CSS-721-clip file:///app0:/testpages/CSS-721-clip.html
 CSS-726-line-box file:///app0:/testpages/CSS-726-line-box.html
 CSS-726-line-box-quirks file:///app0:/testpages/CSS-726-line-box-quirks.html
 CSS-726-img-no-src file:///app0:/testpages/CSS-726-img-no-src.html
+CSS-727-drops file:///app0:/testpages/CSS-727-drops.html
 FORM-730-size file:///app0:/testpages/FORM-730-size.html
 FORM-730-state file:///app0:/testpages/FORM-730-state.html
 FORM-730-look file:///app0:/testpages/FORM-730-look.html
@@ -3527,6 +3528,13 @@ s726s=$(pgseg CSS-726-img-no-src | sed -n 's/.*\[js\] \(IS726: [0-9]*\/[0-9]* pa
 echo "  CSS-726-img-no-src: ${s726s:-no result} (IS726: 40/40 passed)"
 pgseg CSS-726-img-no-src | grep -o '\[js\] IS726 .*FAIL.*' | head -8 | sed 's/^/  /' || true
 [ "$s726s" = "IS726: 40/40 passed" ] || fail "line boxes: CSS-726-img-no-src"
+# Unit 727: declarations browsers apply and this engine dropped whole --
+# text-decoration shorthands and line, colour functions, grid, aspect-ratio,
+# background, box-shadow, borders and friends, read back through the style.
+s727=$(pgseg CSS-727-drops | sed -n 's/.*\[js\] \(DR727: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-727-drops: ${s727:-no result} (DR727: 88/88 passed)"
+pgseg CSS-727-drops | grep -o '\[js\] DR727 .*FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$s727" = "DR727: 88/88 passed" ] || fail "dropped declarations: CSS-727-drops"
 # Unit 730: form controls as Chromium has them: 49 rows of controls in lines,
 # flex rows, grids and tables, their places and sizes; :enabled and :disabled,
 # the type property, colours and box-sizing; pixels of how they are painted
@@ -6335,15 +6343,16 @@ npath=$(grep -c '^PLOT PATH' "$sv" 2>/dev/null || true)
 # OPAQUE 0 (not drawn) while the count above still read 5 (fixed in 319).
 npath_op=$(grep -c '^PLOT PATH .* OPAQUE' "$sv" 2>/dev/null || true)
 echo "  IMG-svg: ${npath:-0} paths drawn, ${npath_op:-?} with an OPAQUE token (0)$(grep -q LOGO-NOT-DRAWN "$sv" 2>/dev/null && echo ', ALT TEXT SHOWN')"
-# mask-image icons (patch 60): the two masked spans draw their SVG icon,
-# not a 24x24 block; only the two unmasked ones (-webkit-mask with a size,
-# which the background shorthand cannot take, and mask-image: none) do.
+# mask-image icons (patch 60): the four masked spans draw their SVG icon,
+# not a 24x24 block; only the unmasked one (mask-image: none) does. Unit 727
+# added `/ size` to the background shorthand, so the -webkit-mask shorthand
+# span draws its icon too (2 blocks before 727).
 mk=$(ls "$R"/*-CSS-mask.plot 2>/dev/null | head -1)
 # PLOT RECT X0 x0 Y0 y0 X1 x1 Y1 y1
 nblk=$(awk '/^PLOT RECT/ { if ($8 - $4 == 24 && $10 - $6 == 24) n++ } END { print n + 0 }' "$mk" 2>/dev/null)
 mpath_op=$(grep -c '^PLOT PATH .* OPAQUE' "$mk" 2>/dev/null || true)
-echo "  CSS-mask: $nblk solid 24x24 blocks (2 expected: the unmasked spans), ${mpath_op:-?} icon paths with an OPAQUE token (0)"
-[ "$nblk" = 2 ] && [ "${mpath_op:-1}" = 0 ] || fail "mask-image icons"
+echo "  CSS-mask: $nblk solid 24x24 blocks (1 expected: the unmasked span), ${mpath_op:-?} icon paths with an OPAQUE token (0)"
+[ "$nblk" = 1 ] && [ "${mpath_op:-1}" = 0 ] || fail "mask-image icons"
 # background-size percentages (patches 89, 90): each of the five 300x200 boxes
 # with the 100x50 image draws its background at the sized tile; the
 # no-repeat boxes each emit one PLOT BITMAP of exactly that size.
