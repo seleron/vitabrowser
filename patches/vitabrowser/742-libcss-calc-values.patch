@@ -1,0 +1,2145 @@
+# libcss: Values made with calc(), min(), max(), clamp() and round() (patch 742)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 746)
+#
+# Many properties took a calculated value and then lost it: the parser dropped
+# it, the cascade had no place to keep it, or layout asked for the pixels without
+# saying what a percentage is a percentage of. margin and padding with a
+# percentage came out as 0, line-height kept its old value, flex-basis fell back
+# to the content's width, and calc() columns to equal ones.
+# Now the expression is kept with the style and worked out where the reference
+# size is known: margins, padding, line-height, vertical-align, flex-basis, gaps,
+# grid tracks, text-indent, min-height, max-height, table cells, background-position and
+# translate(). Plain numbers (order, z-index, flex-grow, flex-shrink,
+# column-count) are worked out in the cascade. round(), mod(), rem(), abs() and
+# sign() work with any unit, the other functions of CSS math with constants.
+# A division by zero in calc() ended the browser; it is infinity now.
+# Wrong for plain values too, and fixed on the way: percentage gaps, a `%, px`
+# translate, rem in translate, turn and rad, three and four part background
+# positions, and line-height in em or %, which children inherited as a factor.
+diff --git a/include/libcss/computed.h b/include/libcss/computed.h
+--- a/include/libcss/computed.h
++++ b/include/libcss/computed.h
+@@ -332,6 +332,11 @@
+ int32_t css_computed_macsurf_transform_b(
+ 		const css_computed_style *style);
+ 
++/* VitaBrowser unit 742: the px that go with a percent translate (bit 31 of
++ * the transform): x in bits 31..16, y in bits 15..0, int16 each. */
++int32_t css_computed_macsurf_transform_c(
++		const css_computed_style *style);
++
+ /* fixes75: -macsurf-grid: <cols> [<rows>]. packed = (cols << 16) | rows.
+  * cols = number of columns in the grid (1..255 reasonable).
+  * rows = 0 means auto-rows (size to content). */
+diff --git a/src/bytecode/bytecode.h b/src/bytecode/bytecode.h
+--- a/src/bytecode/bytecode.h
++++ b/src/bytecode/bytecode.h
+@@ -51,6 +51,16 @@
+ 	CALC_MIN         = 'm',
+ 	CALC_MAX         = 'x',
+ 	CALC_CLAMP       = 'c',
++	/* VitaBrowser unit 742: round() by its strategy, mod(), rem(), abs()
++	 * and sign() */
++	CALC_ROUND       = 'r',
++	CALC_ROUND_UP    = 'u',
++	CALC_ROUND_DOWN  = 'd',
++	CALC_ROUND_ZERO  = 'z',
++	CALC_MOD         = '%',
++	CALC_REM         = 'e',
++	CALC_ABS         = 'a',
++	CALC_SIGN        = 's',
+ 	CALC_FINISH      = '='
+ };
+ 
+diff --git a/src/parse/important.c b/src/parse/important.c
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -547,8 +547,10 @@
+ 				break;
+ 
+ 			case CSS_PROP_MACSURF_TRANSFORM:
+-				if (value == 0x0080 || value == 0x0081)
++				if (value == 0x0080)
+ 					offset += 5; /* rotation, tx, ty, sx, sy */
++				else if (value == 0x0081)
++					offset += 7; /* and px, py (742) */
+ 				break;
+ 
+ 			case CSS_PROP_MACSURF_GRID_ROWS:
+diff --git a/src/parse/properties/background_position.c b/src/parse/properties/background_position.c
+--- a/src/parse/properties/background_position.c
++++ b/src/parse/properties/background_position.c
+@@ -12,6 +12,225 @@
+ #include "bytecode/opcodes.h"
+ #include "parse/properties/properties.h"
+ #include "parse/properties/utils.h"
++#include "utils/parserutilserror.h"	/* unit 742 */
++
++/* VitaBrowser unit 742: `right 9px center`, `calc(100% - 9px) 50%`.
++ *
++ * A side with an offset is 100% less the offset, so both come down to a calc
++ * expression per axis. In the bytecode such an axis is a SET one with the
++ * unit UNIT_CALC_ANY and the expression's string number for its length. */
++
++enum pos_kind { POS_LEFT, POS_RIGHT, POS_TOP, POS_BOTTOM, POS_CENTER, POS_LEN,
++		POS_CALC };
++
++struct pos_part {
++	enum pos_kind kind;
++	css_fixed length;
++	uint32_t unit;
++};
++
++/** The string number of a calc() at ctx. */
++static css_error pos_calc(css_language *c, const parserutils_vector *vector,
++		int32_t *ctx, css_fixed *snum)
++{
++	enum css_calc_func_e func = css__calc_function(c,
++			parserutils_vector_iterate(vector, ctx));
++	css_style *tmp;
++	css_error error = css__stylesheet_style_create(c->sheet, &tmp);
++
++	if (error != CSS_OK)
++		return error;
++	error = css__parse_calc(c, vector, ctx, tmp, buildOPV(
++			CSS_PROP_BACKGROUND_POSITION, 0, 0), UNIT_PX, func);
++	if (error == CSS_OK)	/* [OPV][unit][string number] */
++		*snum = (css_fixed) tmp->bytecode[2];
++	css__stylesheet_style_destroy(tmp);
++	return error;
++}
++
++/** Make the offset in p one from the other side: 100% - p. */
++static css_error pos_from_end(css_language *c, struct pos_part *p)
++{
++	parserutils_buffer *buf;
++	const css_code_t whole[] = { CALC_PUSH_VALUE,
++			(css_code_t) INTTOFIX(100), UNIT_PCT };
++	const css_code_t end[] = { CALC_SUBTRACT, CALC_FINISH };
++	css_error error;
++	lwc_string *expr;
++	uint32_t snum;
++
++	if (p->kind == POS_LEN && p->unit == UNIT_PCT) {
++		p->length = css_subtract_fixed(INTTOFIX(100), p->length);
++		return CSS_OK;
++	}
++	if (parserutils_buffer_create(&buf) != PARSERUTILS_OK)
++		return CSS_NOMEM;
++	error = css_error_from_parserutils_error(parserutils_buffer_append(buf,
++			(const uint8_t *) whole, sizeof(whole)));
++	if (error == CSS_OK && p->kind == POS_CALC) {
++		error = css__stylesheet_string_get(c->sheet,
++				(uint32_t) p->length, &expr);
++		if (error == CSS_OK)	/* all but its CALC_FINISH */
++			error = css_error_from_parserutils_error(
++				parserutils_buffer_append(buf,
++					(const uint8_t *) lwc_string_data(expr),
++					lwc_string_length(expr) -
++						sizeof(css_code_t)));
++	} else if (error == CSS_OK) {
++		const css_code_t off[] = { CALC_PUSH_VALUE,
++				(css_code_t) p->length, p->unit };
++
++		error = css_error_from_parserutils_error(
++			parserutils_buffer_append(buf, (const uint8_t *) off,
++				sizeof(off)));
++	}
++	if (error == CSS_OK)
++		error = css_error_from_parserutils_error(
++			parserutils_buffer_append(buf, (const uint8_t *) end,
++				sizeof(end)));
++	if (error == CSS_OK)
++		error = css_error_from_lwc_error(lwc_intern_string(
++				(const char *) buf->data, buf->length, &expr));
++	parserutils_buffer_destroy(buf);
++	if (error != CSS_OK)
++		return error;
++	/* takes the string over */
++	error = css__stylesheet_string_add(c->sheet, expr, &snum);
++	p->kind = POS_CALC;
++	p->length = (css_fixed) snum;
++	return error;
++}
++
++/**
++ * The forms with a calc(), or of three or four parts.
++ *
++ * \param mine  Whether the value is such a one: *ctx is then past it, and it
++ *              is in the style. If not, neither has changed.
++ */
++static css_error parse_calc_position(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result, bool *mine)
++{
++	static const struct { int string; enum pos_kind kind; } sides[] = {
++		{ LEFT, POS_LEFT }, { RIGHT, POS_RIGHT }, { TOP, POS_TOP },
++		{ BOTTOM, POS_BOTTOM }, { CENTER, POS_CENTER }
++	};
++	struct pos_part part[4], axis[2];
++	int32_t at = *ctx;
++	bool calc = false, seen[2] = { false, false };
++	css_error error;
++	int n = 0, i, k;
++
++	*mine = false;
++	while (n < 4) {
++		const css_token *t = parserutils_vector_peek(vector, at);
++
++		part[n].length = 0;
++		part[n].unit = 0;
++		if (t == NULL)
++			break;
++		if (t->type == CSS_TOKEN_IDENT) {
++			for (k = 0; k < 5; k++) {
++				bool match = false;
++
++				if (lwc_string_caseless_isequal(t->idata,
++						c->strings[sides[k].string],
++						&match) == lwc_error_ok &&
++						match)
++					break;
++			}
++			if (k == 5)
++				break;
++			part[n].kind = sides[k].kind;
++			at++;
++		} else if (css__calc_function(c, t) != CSS_CALC_FUNC_NONE) {
++			part[n].kind = POS_CALC;
++			part[n].unit = UNIT_CALC_ANY;
++			error = pos_calc(c, vector, &at, &part[n].length);
++			if (error == CSS_INVALID)
++				return CSS_OK;	/* the caller refuses it */
++			if (error != CSS_OK)
++				return error;
++			calc = true;
++		} else if (t->type == CSS_TOKEN_DIMENSION ||
++				t->type == CSS_TOKEN_NUMBER ||
++				t->type == CSS_TOKEN_PERCENTAGE) {
++			part[n].kind = POS_LEN;
++			if (css__parse_unit_specifier(c, vector, &at, UNIT_PX,
++					&part[n].length, &part[n].unit) !=
++						CSS_OK ||
++					!(part[n].unit & (UNIT_LENGTH |
++						UNIT_PCT)))
++				return CSS_OK;
++		} else {
++			break;
++		}
++		n++;
++		consumeWhitespace(vector, &at);
++	}
++	if (!calc && n < 3)
++		return CSS_OK;
++
++	for (k = 0; k < 2; k++) {
++		axis[k].kind = POS_LEN;
++		axis[k].length = INTTOFIX(50);
++		axis[k].unit = UNIT_PCT;
++	}
++	for (i = 0, k = 0; i < n; i++, k++) {
++		struct pos_part p = part[i];
++		bool vertical = k == 1;
++
++		if (k == 2)
++			return CSS_OK;
++		if (p.kind == POS_TOP || p.kind == POS_BOTTOM)
++			vertical = true;
++		else if (p.kind == POS_LEFT || p.kind == POS_RIGHT)
++			vertical = false;
++		else if (k == 1 && seen[1]) {	/* `top calc()`: not valid */
++			if (p.kind != POS_CENTER)
++				return CSS_OK;
++			vertical = false;
++		} else if (p.kind == POS_CENTER && k == 0 && i + 1 < n &&
++				(part[i + 1].kind == POS_LEFT ||
++				 part[i + 1].kind == POS_RIGHT)) {
++			vertical = true;	/* `center right 9px` */
++		} else if (p.kind >= POS_LEN && n > 2) {
++			return CSS_OK;	/* an offset needs its side */
++		}
++		if (seen[vertical])
++			return CSS_OK;
++		seen[vertical] = true;
++		if (p.kind >= POS_LEN) {
++			axis[vertical] = p;
++		} else if (p.kind != POS_CENTER) {
++			bool end = p.kind == POS_RIGHT || p.kind == POS_BOTTOM;
++
++			axis[vertical].length = end ? INTTOFIX(100) : 0;
++			if (n > 2 && i + 1 < n && part[i + 1].kind >= POS_LEN) {
++				axis[vertical] = part[++i];
++				if (end) {
++					error = pos_from_end(c,
++							&axis[vertical]);
++					if (error != CSS_OK)
++						return error;
++				}
++			}
++		}
++	}
++
++	*mine = true;
++	*ctx = at;
++	error = css__stylesheet_style_appendOPV(result,
++			CSS_PROP_BACKGROUND_POSITION, 0,
++			BACKGROUND_POSITION_HORZ_SET |
++			BACKGROUND_POSITION_VERT_SET);
++	for (k = 0; k < 2 && error == CSS_OK; k++)
++		error = css__stylesheet_style_vappend(result, 2,
++				axis[k].length, axis[k].kind == POS_CALC ?
++				(css_fixed) UNIT_CALC_ANY :
++				(css_fixed) axis[k].unit);
++	return error;
++}
+ 
+ /**
+  * Parse background-position
+@@ -40,6 +259,11 @@
+ 	uint32_t unit[2] = { 0 };
+ 	bool match;
+ 
++	/* VitaBrowser unit 742 */
++	error = parse_calc_position(c, vector, ctx, result, &match);
++	if (match || error != CSS_OK)
++		return error;
++
+ 	/* [length | percentage | IDENT(left, right, top, bottom, center)]{1,2}
+ 	 * | IDENT(inherit) */
+ 	token = parserutils_vector_peek(vector, *ctx);
+diff --git a/src/parse/properties/margin.c b/src/parse/properties/margin.c
+--- a/src/parse/properties/margin.c
++++ b/src/parse/properties/margin.c
+@@ -89,8 +89,9 @@
+ 		flag_value = get_css_flag_value(c, token);
+ 
+ 		if ((token != NULL) && flag_value != FLAG_VALUE__NONE) {
+-			*ctx = orig_ctx;
+-			return CSS_INVALID;
++			/* unit 742: not a return, calc_side[] is freed below */
++			side_count = 0;
++			break;
+ 		}
+ 
+ 		if ((token->type == CSS_TOKEN_IDENT) && (lwc_string_caseless_isequal(token->idata, c->strings[AUTO], &match) == lwc_error_ok && match)) {
+@@ -124,8 +125,8 @@
+ 				if (side_unit[side_count] & UNIT_ANGLE||
+ 				    side_unit[side_count] & UNIT_TIME||
+ 				    side_unit[side_count] & UNIT_FREQ) {
+-					*ctx = orig_ctx;
+-					return CSS_INVALID;
++					side_count = 0;	/* unit 742: as above */
++					break;
+ 				}
+ 			}
+ 		}
+diff --git a/src/parse/properties/p_grid_template_columns.c b/src/parse/properties/p_grid_template_columns.c
+--- a/src/parse/properties/p_grid_template_columns.c
++++ b/src/parse/properties/p_grid_template_columns.c
+@@ -74,6 +74,7 @@
+ /* VitaBrowser patch 340: the -macsurf-grid kinds this parser now emits */
+ #define MACSURF_GRID_TRACK_UNIT_MINMAX_FR      5
+ #define MACSURF_GRID_TRACK_UNIT_MINMAX_ZERO_PX 9
++#define MACSURF_GRID_TRACK_UNIT_PCT_PX 14	/* VitaBrowser unit 742 */
+ #define MACSURF_GRID_TRACK_MAX          8
+ 
+ #define AUTO_FILL_FALLBACK_COLUMNS      3
+@@ -239,6 +240,34 @@
+ 	}
+ }
+ 
++/** VitaBrowser unit 742: the track of the math function at ctx, or 0 when it
++ * cannot be told without the layout; ctx is past the function either way. A
++ * percentage with a length is kind 14: the percentage in 1/64 (14 bits) and
++ * the length in 1/4 px (14 bits), both signed. */
++static int32_t math_track(const parserutils_vector *vector, int32_t *ctx)
++{
++	double pct = 0.0, px = 0.0;
++	int32_t p, l;
++
++	if (!css__math_linear(vector, ctx, &pct, &px)) {
++		parserutils_vector_iterate(vector, ctx);
++		skip_function_body(vector, ctx);
++		return 0;
++	}
++	if (px > 2000.0) px = 2000.0;
++	if (px < -2000.0) px = -2000.0;
++	if (pct > 127.0) pct = 127.0;
++	if (pct < -127.0) pct = -127.0;
++	if (pct == 0.0)
++		return pack_track(MACSURF_GRID_TRACK_UNIT_PX,
++				px > 0.0 ? (int32_t) (px + 0.5) : 0);
++	p = (int32_t) (pct * 64.0 + (pct < 0.0 ? -0.5 : 0.5));
++	l = (int32_t) (px * 4.0 + (px < 0.0 ? -0.5 : 0.5));
++	return pack_track(MACSURF_GRID_TRACK_UNIT_PCT_PX,
++			(int32_t) ((((uint32_t) p & 0x3fff) << 14) |
++				((uint32_t) l & 0x3fff)));
++}
++
+ /* Returns true if the token signals end-of-declaration at top level. */
+ static bool token_is_decl_terminator(const css_token *t)
+ {
+@@ -314,6 +343,7 @@
+ 	const css_token *max_tok = NULL;
+ 	const css_token *t;
+ 	int phase = 0; /* 0 = before min, 1 = before max, 2 = after */
++	int32_t min_math = 0, max_math = 0;	/* unit 742 */
+ 	(void)c;
+ 
+ 	while ((t = parserutils_vector_peek(vector, *ctx)) != NULL) {
+@@ -335,6 +365,16 @@
+ 			}
+ 		}
+ 		if (t->type == CSS_TOKEN_EOF) break;
++		if (t->type == CSS_TOKEN_FUNCTION) {
++			/* unit 742: its ')' ended the minmax() */
++			int32_t m = math_track(vector, ctx);
++
++			if (phase == 0)
++				min_math = m;
++			else if (phase == 1)
++				max_math = m;
++			continue;
++		}
+ 		if (phase == 0 && min_tok == NULL) {
+ 			min_tok = t;
+ 		} else if (phase == 1 && max_tok == NULL) {
+@@ -343,6 +383,21 @@
+ 		parserutils_vector_iterate(vector, ctx);
+ 	}
+ 
++	/* unit 742: `minmax(0, calc(100% - 300px))` is as wide as its limit,
++	 * `minmax(calc(1em + 4px), 1fr)` has that floor */
++	if (max_math != 0) {
++		emit_track(tracks, n_tracks,
++				(uint8_t) (((uint32_t) max_math >> 28) & 0xf),
++				max_math);
++		return;
++	}
++	if ((((uint32_t) min_math >> 28) & 0xf) == MACSURF_GRID_TRACK_UNIT_PX &&
++			max_tok != NULL && token_is_fr_track(max_tok)) {
++		emit_track(tracks, n_tracks, MACSURF_GRID_TRACK_UNIT_MINMAX_FR,
++				min_math);
++		return;
++	}
++
+ 	/* patch 340: the -macsurf-grid minmax kinds. minmax(<length>, fr) is
+ 	 * a floor plus 1fr (fixes1214, sized max(floor, share) since 337);
+ 	 * minmax(0, <length>) grows toward the length (337). */
+@@ -552,6 +607,16 @@
+ 		}
+ 
+ 		if (t->type == CSS_TOKEN_FUNCTION && t->idata != NULL) {
++			int32_t at = *ctx;
++			int32_t m = math_track(vector, &at);
++
++			if (m != 0) {	/* unit 742 */
++				emit_track(tracks, n_tracks, (uint8_t)
++						(((uint32_t) m >> 28) & 0xf),
++						m);
++				*ctx = at;
++				continue;
++			}
+ 			match = false;
+ 			parserutils_vector_iterate(vector, ctx);
+ 			if (lwc_string_caseless_isequal(t->idata,
+diff --git a/src/parse/properties/p_macsurf_transform.c b/src/parse/properties/p_macsurf_transform.c
+--- a/src/parse/properties/p_macsurf_transform.c
++++ b/src/parse/properties/p_macsurf_transform.c
+@@ -34,6 +34,7 @@
+  */
+ 
+ #include <assert.h>
++#include <math.h>
+ #include <string.h>
+ 
+ #include "bytecode/bytecode.h"
+@@ -62,6 +63,78 @@
+ 	}
+ }
+ 
++/** VitaBrowser unit 742: an angle in degrees, within one turn. */
++static bool angle_deg(struct css_math_value *v)
++{
++	if (strcmp(v->unit, "turn") == 0)
++		v->v *= 360.0;
++	else if (strcmp(v->unit, "grad") == 0)
++		v->v *= 0.9;
++	else if (strcmp(v->unit, "rad") == 0)
++		v->v *= 180.0 / 3.14159265358979;
++	else if (strcmp(v->unit, "deg") != 0)
++		return false;
++	v->v = fmod(v->v, 360.0);
++	return true;
++}
++
++/** VitaBrowser unit 742: has the value math that comes to a number or an
++ * angle, which only a token can be read from? */
++static bool constant_angle_or_number(const parserutils_vector *vector,
++		int32_t ctx)
++{
++	const css_token *t;
++
++	for (; (t = parserutils_vector_peek(vector, ctx)) != NULL; ctx++) {
++		struct css_math_value v;
++		int32_t at = ctx;
++
++		if (t->type == CSS_TOKEN_FUNCTION &&
++				css__math_value(vector, &at, NULL, 0, 0, &v) &&
++				(v.unit[0] == '\0' ||
++				 strcmp(v.unit, "deg") == 0 ||
++				 strcmp(v.unit, "turn") == 0 ||
++				 strcmp(v.unit, "rad") == 0 ||
++				 strcmp(v.unit, "grad") == 0))
++			return true;
++	}
++	return false;
++}
++
++/** VitaBrowser unit 742: one length or percentage of a translate function,
++ * added to the two sums. A calc() may be both. */
++static bool translate_part(css_language *c, const parserutils_vector *vector,
++		int32_t *ctx, css_fixed *px, css_fixed *pct)
++{
++	const css_token *t = parserutils_vector_peek(vector, *ctx);
++	css_fixed v = 0;
++	uint32_t unit = 0;
++
++	if (t != NULL && t->type == CSS_TOKEN_FUNCTION) {
++		double dpct = 0.0, dpx = 0.0;
++
++		if (!css__math_linear(vector, ctx, &dpct, &dpx) ||
++				dpct > 30000.0 || dpct < -30000.0 ||
++				dpx > 30000.0 || dpx < -30000.0)
++			return false;
++		*pct = css_add_fixed(*pct, FLTTOFIX(dpct));
++		*px = css_add_fixed(*px, FLTTOFIX(dpx));
++		return true;
++	}
++	if (css__parse_unit_specifier(c, vector, ctx, UNIT_PX, &v, &unit) !=
++			CSS_OK)
++		return false;
++	if (unit & UNIT_PCT)
++		*pct = css_add_fixed(*pct, v);
++	else if (unit == UNIT_REM || unit == UNIT_EM)
++		/* the size the rewriter assumes; it was 1px */
++		*px = css_add_fixed(*px, css_multiply_fixed(v,
++				INTTOFIX(16)));
++	else
++		*px = css_add_fixed(*px, v);
++	return true;
++}
++
+ css_error css__parse_macsurf_transform(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result)
+@@ -73,19 +146,13 @@
+ 	css_fixed rotation = 0;     /* Q22.10 deg */
+ 	css_fixed tx = 0;           /* Q22.10 px  */
+ 	css_fixed ty = 0;           /* Q22.10 px  */
++	css_fixed tx_pct = 0, ty_pct = 0;	/* unit 742: Q22.10 % */
+ 	/* fixes73: scale defaults to 1.0 (identity). Stored in Q22.10
+ 	 * for consistency with the other css_fixed values; cascade
+ 	 * packs both into the macsurf_transform_b storage slot. */
+ 	css_fixed scale_x = (css_fixed)(1 << 10);  /* 1.0 in Q22.10 */
+ 	css_fixed scale_y = (css_fixed)(1 << 10);
+-	uint32_t unit = 0;
+ 	int got_any = 0;
+-	/* fixes610: track whether a translate component used percentage units.
+-	 * A % translate resolves against the box's OWN size, which is only
+-	 * known at layout/redraw time, so we can't bake it to px here - we flag
+-	 * it (via a distinct SET opcode value) and store the raw percent number
+-	 * in the int8 translate slots for redraw to resolve. */
+-	int translate_is_pct = 0;
+ 
+ 	token = parserutils_vector_peek(vector, *ctx);
+ 	if (token == NULL) return CSS_INVALID;
+@@ -114,6 +181,13 @@
+ 		}
+ 	}
+ 
++	/* unit 742: `rotate(calc(45deg * 2))` comes back worked out
++	 * (css__parse_value); a calc() of lengths is read below. */
++	if (constant_angle_or_number(vector, *ctx)) {
++		*ctx = orig_ctx;
++		return CSS_INVALID;
++	}
++
+ 	/* One or more transform functions. Walk them; recognise rotate,
+ 	 * translate, scale, plus the X/Y variants. skew/matrix are V4+. */
+ 	while (1) {
+@@ -151,6 +225,11 @@
+ 		} else if (strncasecmp(fname, "translate", 9) == 0 &&
+ 				(fname[9] == '(' || fname[9] == '\0')) {
+ 			is_translate = true;
++		} else if (strncasecmp(fname, "translate3d", 11) == 0 &&
++				(fname[11] == '(' || fname[11] == '\0')) {
++			/* unit 742: the rewriter turns most into
++			 * translate(); the third length is not drawn */
++			is_translate = true;
+ 		} else if (strncasecmp(fname, "scaleX", 6) == 0 &&
+ 				(fname[6] == '(' || fname[6] == '\0')) {
+ 			is_scale = true; scale_axis_x = true;
+@@ -167,11 +246,16 @@
+ 		parserutils_vector_iterate(vector, ctx);  /* eat function token */
+ 
+ 		if (is_rotate) {
+-			css_fixed angle;
++			css_fixed angle = 0;
++			struct css_math_value v;
+ 			consumeWhitespace(vector, ctx);
+-			error = css__parse_unit_specifier(c, vector, ctx,
+-					UNIT_DEG, &angle, &unit);
+-			if (error == CSS_OK) {
++			/* unit 742: every unit; `.25turn` and rad were
++			 * read as degrees or dropped */
++			if (css__math_token(parserutils_vector_peek(vector,
++					*ctx), &v) && (v.unit[0] == '\0' ?
++						v.v == 0.0 : angle_deg(&v))) {
++				angle = FLTTOFIX(v.v);
++				parserutils_vector_iterate(vector, ctx);
+ 				/* fixes201: compose multiple rotate() calls
+ 				 * by summing the angles. Two rotate(30deg)
+ 				 * in one declaration now total 60deg
+@@ -192,45 +276,37 @@
+ 				token = parserutils_vector_iterate(vector, ctx);
+ 			}
+ 		} else if (is_translate) {
+-			css_fixed v1 = 0, v2 = 0;
++			int32_t arg_ctx = *ctx;
++			bool got = true;
++
++			/* fixes201/610: compose by accumulating; respect the
++			 * axis. translateY(v) sets Y; translate() and
++			 * translateX() set X (translate() also takes a 2nd Y
++			 * arg after a comma). Unit 742: px and percent apart,
++			 * `translate(8px, -50%)` moved by 8% of the width. */
+ 			consumeWhitespace(vector, ctx);
+-			error = css__parse_unit_specifier(c, vector, ctx,
+-					UNIT_PX, &v1, &unit);
+-			if (error == CSS_OK) {
+-				/* fixes610: any % axis flags percent-translate
+-				 * (resolved against the box at redraw). */
+-				if (unit & UNIT_PCT) translate_is_pct = 1;
+-				/* fixes201/610: compose by accumulating; respect
+-				 * the axis. translateY(v) sets Y; translate() and
+-				 * translateX() set X (translate() also takes a 2nd
+-				 * Y arg after a comma). */
+-				if (translate_axis_y) {
+-					ty += v1;
+-				} else {
+-					tx += v1;
+-					if (!translate_axis_x) {
+-						consumeWhitespace(vector, ctx);
+-						token = parserutils_vector_peek(vector, *ctx);
+-						if (token != NULL &&
+-								token->type == CSS_TOKEN_CHAR &&
+-								token->idata != NULL) {
+-							const char *s = lwc_string_data(token->idata);
+-							if (s != NULL && s[0] == ',') {
+-								parserutils_vector_iterate(vector, ctx);
+-								consumeWhitespace(vector, ctx);
+-								error = css__parse_unit_specifier(
+-										c, vector, ctx,
+-										UNIT_PX, &v2, &unit);
+-								if (error == CSS_OK) {
+-									if (unit & UNIT_PCT)
+-										translate_is_pct = 1;
+-									ty += v2;
+-								}
+-							}
+-						}
+-					}
++			if (translate_axis_y) {
++				got = translate_part(c, vector, ctx,
++						&ty, &ty_pct);
++			} else {
++				got = translate_part(c, vector, ctx,
++						&tx, &tx_pct);
++				consumeWhitespace(vector, ctx);
++				if (got && !translate_axis_x && tokenIsChar(
++						parserutils_vector_peek(vector,
++							*ctx), ',')) {
++					parserutils_vector_iterate(vector, ctx);
++					consumeWhitespace(vector, ctx);
++					got = translate_part(c, vector, ctx,
++							&ty, &ty_pct);
+ 				}
+-				got_any = 1;
++			}
++			got_any = 1;
++			if (!got) {
++				/* as an unknown function: past its own ')' */
++				*ctx = arg_ctx;
++				skip_function_args(vector, ctx);
++				continue;
+ 			}
+ 			/* skip until ')' */
+ 			consumeWhitespace(vector, ctx);
+@@ -338,15 +414,25 @@
+ 		return CSS_INVALID;
+ 	}
+ 
+-	/* fixes610: 0x0081 == SET with percent translate; 0x0080 == SET (px). */
++	/* fixes610: 0x0081 == SET with percent translate; 0x0080 == SET (px).
++	 * fixes73: append scale_x and scale_y in addition to the
++	 * rotation/translate triple. Unit 742: 0x0081 has the px that go with
++	 * the percentages after those. */
++	if (tx_pct == 0 && ty_pct == 0) {
++		error = css__stylesheet_style_appendOPV(result,
++				CSS_PROP_MACSURF_TRANSFORM, 0, 0x0080);
++		if (error != CSS_OK)
++			return error;
++		return css__stylesheet_style_vappend(result, 5,
++				(css_fixed)rotation, (css_fixed)tx, (css_fixed)ty,
++				(css_fixed)scale_x, (css_fixed)scale_y);
++	}
+ 	error = css__stylesheet_style_appendOPV(result,
+-			CSS_PROP_MACSURF_TRANSFORM, 0,
+-			translate_is_pct ? 0x0081 : 0x0080);
+-	if (error != CSS_OK) return error;
+-
+-	/* fixes73: append scale_x and scale_y in addition to the
+-	 * rotation/translate triple. Cascade reads all five. */
+-	return css__stylesheet_style_vappend(result, 5,
+-			(css_fixed)rotation, (css_fixed)tx, (css_fixed)ty,
+-			(css_fixed)scale_x, (css_fixed)scale_y);
++			CSS_PROP_MACSURF_TRANSFORM, 0, 0x0081);
++	if (error != CSS_OK)
++		return error;
++	return css__stylesheet_style_vappend(result, 7,
++			(css_fixed)rotation, (css_fixed)tx_pct, (css_fixed)ty_pct,
++			(css_fixed)scale_x, (css_fixed)scale_y,
++			(css_fixed)tx, (css_fixed)ty);
+ }
+diff --git a/src/parse/properties/padding.c b/src/parse/properties/padding.c
+--- a/src/parse/properties/padding.c
++++ b/src/parse/properties/padding.c
+@@ -86,8 +86,9 @@
+ 		prev_ctx = *ctx;
+ 
+ 		if ((token != NULL) && is_css_inherit(c, token)) {
+-			*ctx = orig_ctx;
+-			return CSS_INVALID;
++			/* unit 742: not a return, calc_side[] is freed below */
++			side_count = 0;
++			break;
+ 		}
+ 
+ 		if ((token->type == CSS_TOKEN_FUNCTION) && (css__calc_function(c, token) != CSS_CALC_FUNC_NONE)) {
+@@ -126,13 +127,13 @@
+ 			if (side_unit[side_count] & UNIT_ANGLE ||
+ 			    side_unit[side_count] & UNIT_TIME ||
+ 			    side_unit[side_count] & UNIT_FREQ) {
+-				*ctx = orig_ctx;
+-				return CSS_INVALID;
++				side_count = 0;	/* unit 742: as above */
++				break;
+ 			}
+ 
+ 			if (side_length[side_count] < 0) {
+-				*ctx = orig_ctx;
+-				return CSS_INVALID;
++				side_count = 0;	/* unit 742: as above */
++				break;
+ 			}
+ 
+ 			side_count++;
+diff --git a/src/parse/properties/properties.h b/src/parse/properties/properties.h
+--- a/src/parse/properties/properties.h
++++ b/src/parse/properties/properties.h
+@@ -796,7 +796,7 @@
+ #define UNIT_MASK_BREAK_INSIDE          (0)
+ #define UNIT_MASK_COLUMN_COUNT          (0)
+ #define UNIT_MASK_COLUMN_FILL           (0)
+-#define UNIT_MASK_COLUMN_GAP            (UNIT_LENGTH)
++#define UNIT_MASK_COLUMN_GAP            (UNIT_LENGTH | UNIT_PCT) /* 742 */
+ #define UNIT_MASK_COLUMN_RULE_COLOR     (0)
+ #define UNIT_MASK_COLUMN_RULE_STYLE     (0)
+ #define UNIT_MASK_COLUMN_RULE_WIDTH     (UNIT_LENGTH)
+diff --git a/src/parse/properties/utils.c b/src/parse/properties/utils.c
+--- a/src/parse/properties/utils.c
++++ b/src/parse/properties/utils.c
+@@ -2769,6 +2769,48 @@
+ 	return error;
+ }
+ 
++/** VitaBrowser unit 742: what the code from an offset on comes to: 1 a
++ * number, 2 a length or the like, 0 neither (`5px + 3`, `2px * 2px`). */
++static int calc_type(const parserutils_buffer *code, size_t from)
++{
++	uint8_t type[32];
++	int n = 0;
++
++	while (from + sizeof(css_code_t) <= code->length) {
++		css_code_t op;
++
++		memcpy(&op, code->data + from, sizeof(op));
++		from += sizeof(op);
++		if (op == CALC_PUSH_NUMBER || op == CALC_PUSH_VALUE) {
++			if (n == 32)
++				return 0;
++			type[n++] = op == CALC_PUSH_NUMBER ? 1 : 2;
++			from += op == CALC_PUSH_NUMBER ? sizeof(css_fixed) :
++					sizeof(css_fixed) + sizeof(uint32_t);
++		} else if (op == CALC_ABS) {
++			continue;
++		} else if (op == CALC_SIGN) {
++			type[n - 1] = 1;
++		} else if (op == CALC_CLAMP) {
++			if (type[n - 1] != type[n - 2] ||
++					type[n - 1] != type[n - 3])
++				return 0;
++			n -= 2;
++		} else {
++			uint8_t right = type[--n];
++
++			if (op == CALC_DIVIDE ? right != 1 :
++					op == CALC_MULTIPLY ? right == 2 &&
++						type[n - 1] == 2 :
++					right != type[n - 1])
++				return 0;
++			if (right == 2)
++				type[n - 1] = 2;
++		}
++	}
++	return n == 1 ? type[0] : 0;
++}
++
+ /* Both this, and css_parse_calc_sum must stop when it encounters a close-paren.
+  * If it hasn't had any useful tokens before that, it's an error.  It does not
+  * need to restore ctx before returning an error but it does need to ensure that
+@@ -2820,12 +2862,14 @@
+ 			error = css__parse_calc_value(c, property, vector,
+ 					ctx, result);
+ 		} else {
+-			error = css__parse_calc_number(vector, ctx, result);
+-			/* patch 326: the divisor's trailing whitespace, as
+-			 * css__parse_calc_value consumes it for every other
+-			 * operand -- calc( 100vw / 18 ) failed on the space. */
+-			if (error == CSS_OK)
+-				consumeWhitespace(vector, ctx);
++			/* VitaBrowser unit 742: `/ (2 + 1)` and `/ calc(..)`
++			 * too, when it has no length in it */
++			size_t from = result->length;
++
++			error = css__parse_calc_value(c, property, vector,
++					ctx, result);
++			if (error == CSS_OK && calc_type(result, from) != 1)
++				error = CSS_INVALID;
+ 		}
+ 		if (error != CSS_OK)
+ 			break;
+@@ -2923,6 +2967,28 @@
+ 		return CSS_CALC_FUNC_CLAMP;
+ 	}
+ 
++	/* VitaBrowser unit 742 */
++	{
++		static const struct {
++			const char *name;
++			enum css_calc_func_e func;
++		} more[] = {
++			{ "round", CSS_CALC_FUNC_ROUND },
++			{ "mod", CSS_CALC_FUNC_MOD },
++			{ "rem", CSS_CALC_FUNC_REM },
++			{ "abs", CSS_CALC_FUNC_ABS },
++			{ "sign", CSS_CALC_FUNC_SIGN }
++		};
++		size_t len = lwc_string_length(token->idata), k;
++
++		for (k = 0; k < sizeof(more) / sizeof(more[0]); k++)
++			if (strlen(more[k].name) == len && strncasecmp(
++					more[k].name,
++					lwc_string_data(token->idata),
++					len) == 0)
++				return more[k].func;
++	}
++
+ 	return CSS_CALC_FUNC_NONE;
+ }
+ 
+@@ -3047,6 +3113,81 @@
+ 		break;
+ 	}
+ 
++	case CSS_CALC_FUNC_ROUND:
++	case CSS_CALC_FUNC_MOD:
++	case CSS_CALC_FUNC_REM:
++	case CSS_CALC_FUNC_ABS:
++	case CSS_CALC_FUNC_SIGN:
++	{
++		/* VitaBrowser unit 742: round(<strategy>?, A, B?), mod(A, B),
++		 * rem(A, B), abs(A), sign(A) */
++		css_code_t func_op = func == CSS_CALC_FUNC_MOD ? CALC_MOD :
++				func == CSS_CALC_FUNC_REM ? CALC_REM :
++				func == CSS_CALC_FUNC_ABS ? CALC_ABS :
++				func == CSS_CALC_FUNC_SIGN ? CALC_SIGN :
++				CALC_ROUND;
++
++		token = parserutils_vector_peek(vector, *ctx);
++		if (func == CSS_CALC_FUNC_ROUND && token != NULL &&
++				token->type == CSS_TOKEN_IDENT) {
++			static const struct {
++				const char *name;
++				css_code_t op;
++			} how[] = {
++				{ "nearest", CALC_ROUND },
++				{ "up", CALC_ROUND_UP },
++				{ "down", CALC_ROUND_DOWN },
++				{ "to-zero", CALC_ROUND_ZERO }
++			};
++			size_t len = lwc_string_length(token->idata), k;
++
++			for (k = 0; k < 4; k++)
++				if (strlen(how[k].name) == len && strncasecmp(
++						how[k].name, lwc_string_data(
++							token->idata),
++						len) == 0)
++					break;
++			if (k == 4)
++				return CSS_INVALID;
++			func_op = how[k].op;
++			parserutils_vector_iterate(vector, ctx);
++			consumeWhitespace(vector, ctx);
++			if (!tokenIsChar(parserutils_vector_peek(vector, *ctx),
++					','))
++				return CSS_INVALID;
++			parserutils_vector_iterate(vector, ctx);
++			consumeWhitespace(vector, ctx);
++		}
++		error = css__parse_calc_sum(c, property, vector, ctx, result);
++		if (error != CSS_OK)
++			return error;
++		if (func != CSS_CALC_FUNC_ABS && func != CSS_CALC_FUNC_SIGN) {
++			consumeWhitespace(vector, ctx);
++			if (func == CSS_CALC_FUNC_ROUND && tokenIsChar(
++					parserutils_vector_peek(vector, *ctx),
++					')')) {
++				css_code_t one[2] = { CALC_PUSH_NUMBER,
++						(css_code_t) INTTOFIX(1) };
++
++				error = css_error_from_parserutils_error(
++					parserutils_buffer_append(result,
++						(const uint8_t *) one,
++						sizeof(one)));
++			} else {
++				error = css__parse_calc_comma_arg(c, property,
++						vector, ctx, result);
++			}
++			if (error != CSS_OK)
++				return error;
++		}
++		error = css_error_from_parserutils_error(
++			parserutils_buffer_append(result,
++				(const uint8_t *)&func_op, sizeof(func_op)));
++		if (error != CSS_OK)
++			return error;
++		break;
++	}
++
+ 	default:
+ 		return CSS_INVALID;
+ 	}
+@@ -3117,6 +3258,11 @@
+ 	}
+ 
+ 	/* Append the indicator that the calc is finished */
++	if (calc_type(calc_buffer, 0) == 0) {	/* unit 742 */
++		error = CSS_INVALID;
++		goto cleanup;
++	}
++
+ 	error = css_error_from_parserutils_error(
+ 		parserutils_buffer_append(calc_buffer, (const uint8_t *)&finish, sizeof(finish))
+ 	);
+diff --git a/src/parse/properties/utils.h b/src/parse/properties/utils.h
+--- a/src/parse/properties/utils.h
++++ b/src/parse/properties/utils.h
+@@ -57,7 +57,8 @@
+ 	return FLAG_VALUE__NONE;
+ }
+ 
+-/** A name with a value in a math expression: a relative colour's channel. */
++/** A name with a value in a math expression: a relative colour's channel, or
++ * (unit 742) a unit or "%" with its size in px. */
+ struct css_math_name {
+ 	const char *name;
+ 	double value;
+@@ -86,6 +87,17 @@
+ 		const struct css_math_name *names, int n_names, int depth,
+ 		struct css_math_value *out);
+ 
++/**
++ * VitaBrowser unit 742: a math function that comes to a percentage plus a
++ * length, whatever the percentage is of.
++ *
++ * \param ctx  At the function; moved past it on success only
++ * \param pct  The percentage
++ * \param px   The length; em and rem at 16px
++ */
++bool css__math_linear(const parserutils_vector *vector, int32_t *ctx,
++		double *pct, double *px);
++
+ /** The same for a number, percentage or dimension token. */
+ bool css__math_token(const css_token *token, struct css_math_value *out);
+ 
+@@ -281,7 +293,13 @@
+ 	CSS_CALC_FUNC_CALC,     /**< calc() */
+ 	CSS_CALC_FUNC_MIN,      /**< min() */
+ 	CSS_CALC_FUNC_MAX,      /**< max() */
+-	CSS_CALC_FUNC_CLAMP     /**< clamp() */
++	CSS_CALC_FUNC_CLAMP,    /**< clamp() */
++	/* VitaBrowser unit 742 */
++	CSS_CALC_FUNC_ROUND,    /**< round() */
++	CSS_CALC_FUNC_MOD,      /**< mod() */
++	CSS_CALC_FUNC_REM,      /**< rem() */
++	CSS_CALC_FUNC_ABS,      /**< abs() */
++	CSS_CALC_FUNC_SIGN      /**< sign() */
+ };
+ 
+ /**
+diff --git a/src/parse/properties/vb_math.c b/src/parse/properties/vb_math.c
+--- a/src/parse/properties/vb_math.c
++++ b/src/parse/properties/vb_math.c
+@@ -12,6 +12,7 @@
+  * on the layout replaced by that result.
+  */
+ 
++#include <math.h>
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -33,7 +34,8 @@
+ 		strncasecmp(lwc_string_data(t->idata), name, n) == 0;
+ }
+ 
+-/** Which math function a token opens: c, m(in), M(ax), l (clamp) or 0. */
++/** Which math function a token opens: c, m(in), M(ax), l (clamp), one of the
++ * letters below, or 0. */
+ static char vb_math_func(const css_token *t)
+ {
+ 	if (vb_is_func(t, "calc") || vb_is_func(t, "-webkit-calc"))
+@@ -44,6 +46,21 @@
+ 		return 'M';
+ 	if (vb_is_func(t, "clamp"))
+ 		return 'l';
++	/* unit 742 */
++	{
++		static const struct { const char *name; char fn; } more[] = {
++			{ "round", 'r' }, { "mod", '%' }, { "rem", 'e' },
++			{ "abs", 'a' }, { "sign", 's' }, { "sqrt", 'q' },
++			{ "pow", 'p' }, { "hypot", 'h' }, { "exp", 'E' },
++			{ "log", 'L' }, { "sin", 'S' }, { "cos", 'C' },
++			{ "tan", 'T' }
++		};
++		size_t k;
++
++		for (k = 0; k < sizeof(more) / sizeof(more[0]); k++)
++			if (vb_is_func(t, more[k].name))
++				return more[k].fn;
++	}
+ 	return 0;
+ }
+ 
+@@ -220,7 +237,18 @@
+ 		}
+ 		return false;
+ 	}
+-	return vb_token_value(t, out, &has_exp);
++	if (!vb_token_value(t, out, &has_exp))
++		return false;
++	/* unit 742: a unit the caller has a size for */
++	for (k = 0; k < n_names; k++) {
++		if (out->unit[0] != '\0' &&
++				strcmp(out->unit, names[k].name) == 0) {
++			out->v *= names[k].value;
++			strcpy(out->unit, "px");
++			break;
++		}
++	}
++	return true;
+ }
+ 
+ static bool vb_product(const parserutils_vector *vector, int32_t *ctx,
+@@ -284,6 +312,93 @@
+ 	}
+ }
+ 
++/** Unit 742: the functions of one or two values; r[ound] with how it rounds:
++ * n(earest), u(p), d(own), z(ero). */
++static bool vb_math_apply(char fn, char how, struct css_math_value *a, int n)
++{
++	double x = a[0].v, y;
++
++	switch (fn) {
++	case 'r':
++		if (n == 1) {	/* to whole numbers */
++			if (a[0].unit[0] != '\0')
++				return false;
++			a[1] = a[0];
++			a[1].v = 1.0;
++			n = 2;
++		}
++		/* fall through */
++	case '%':
++	case 'e':
++		if (n != 2 || !vb_same_unit(&a[0], &a[1]) || a[1].v == 0.0)
++			return false;
++		x = a[0].v;
++		y = fn == '%' ? a[1].v : fabs(a[1].v);
++		if (fn == '%')
++			x -= y * floor(x / y);
++		else if (fn == 'e')
++			x = fmod(x, y);
++		else if (how == 'u')
++			x = y * ceil(x / y);
++		else if (how == 'd')
++			x = y * floor(x / y);
++		else if (how == 'z')
++			x -= fmod(x, y);
++		else
++			x = y * floor(x / y + 0.5);
++		break;
++	case 'a':
++		if (n != 1)
++			return false;
++		x = fabs(x);
++		break;
++	case 's':
++		if (n != 1 || a[0].unit[0] == '%')	/* of a sign unknown */
++			return false;
++		x = x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : 0.0;
++		a[0].unit[0] = '\0';
++		break;
++	case 'h':	/* css__math_value has squared and added them up */
++		x = sqrt(x);
++		break;
++	case 'S':
++	case 'C':
++	case 'T':
++		if (n != 1)
++			return false;
++		if (strcmp(a[0].unit, "deg") == 0)
++			x *= 3.14159265358979 / 180.0;
++		else if (strcmp(a[0].unit, "turn") == 0)
++			x *= 2.0 * 3.14159265358979;
++		else if (strcmp(a[0].unit, "grad") == 0)
++			x *= 3.14159265358979 / 200.0;
++		else if (a[0].unit[0] != '\0' &&
++				strcmp(a[0].unit, "rad") != 0)
++			return false;
++		a[0].unit[0] = '\0';
++		x = fn == 'S' ? sin(x) : fn == 'C' ? cos(x) : tan(x);
++		break;
++	default:	/* of plain numbers */
++		if (a[0].unit[0] != '\0' || (n == 2 && a[1].unit[0] != '\0') ||
++				(n == 2 && fn != 'p' && fn != 'L') ||
++				(n == 1 && fn == 'p'))
++			return false;
++		if (fn == 'q')
++			x = sqrt(x);
++		else if (fn == 'p')
++			x = pow(x, a[1].v);
++		else if (fn == 'E')
++			x = exp(x);
++		else
++			x = n == 2 ? log(x) / log(a[1].v) : log(x);
++		break;
++	}
++	if (!(x >= -1e30 && x <= 1e30))	/* sqrt(-1), pow(9, 999) */
++		return false;
++	a[0].v = x;
++	return true;
++}
++
+ /* exported interface documented in utils.h */
+ bool css__math_value(const parserutils_vector *vector, int32_t *ctx,
+ 		const struct css_math_name *names, int n_names, int depth,
+@@ -293,15 +408,52 @@
+ 	char fn = vb_math_func(t);
+ 	struct css_math_value a[3];
+ 	int n = 0;
++	char how = 'n';
+ 
+ 	if (fn == 0 || depth > VB_MATH_DEPTH)
+ 		return false;
++	if (fn == 'r') {
++		consumeWhitespace(vector, ctx);
++		t = parserutils_vector_peek(vector, *ctx);
++		if (t != NULL && t->type == CSS_TOKEN_IDENT &&
++				t->idata != NULL) {
++			static const char *const names4[] = {
++				"nearest", "up", "down", "to-zero"
++			};
++			size_t len = lwc_string_length(t->idata);
++			int k;
++
++			for (k = 0; k < 4; k++) {
++				if (strlen(names4[k]) == len && strncasecmp(
++						names4[k],
++						lwc_string_data(t->idata),
++						len) == 0)
++					break;
++			}
++			if (k < 4) {
++				how = "nudz"[k];
++				parserutils_vector_iterate(vector, ctx);
++				consumeWhitespace(vector, ctx);
++				t = parserutils_vector_iterate(vector, ctx);
++				if (t == NULL || !tokenIsChar(t, ','))
++					return false;
++			}
++		}
++	}
+ 	for (;;) {
+ 		struct css_math_value v;
+ 
+ 		if (!vb_sum(vector, ctx, names, n_names, depth, &v))
+ 			return false;
+-		if (n == 0 || fn == 'l') {
++		if (fn == 'h') {	/* unit 742: the sum of the squares */
++			v.v *= v.v;
++			if (n++ == 0)
++				a[0] = v;
++			else if (!vb_same_unit(&a[0], &v) || v.v > 1e60)
++				return false;
++			else
++				a[0].v += v.v;
++		} else if (n == 0 || (fn != 'm' && fn != 'M')) {
+ 			if (n == 3)
+ 				return false;
+ 			a[n++] = v;
+@@ -331,11 +483,61 @@
+ 			a[1].v = a[2].v;
+ 		if (a[1].v > a[0].v)
+ 			a[0].v = a[1].v;
++	} else if (fn != 'c' && fn != 'm' && fn != 'M' &&
++			(n > (fn == 'h' ? 1000 : 2) ||
++			 !vb_math_apply(fn, how, a, n))) {
++		return false;
+ 	}
+ 	*out = a[0];
+ 	return true;
+ }
+ 
++/** The math function at ctx in px, with 100% as long as given; em and rem at
++ * the 16px the declaration rewriter assumes. */
++static bool vb_math_px(const parserutils_vector *vector, int32_t *ctx,
++		double pct100, double *px)
++{
++	struct css_math_name units[2];
++	struct css_math_value v;
++
++	units[0].name = "%";
++	units[0].value = pct100 / 100.0;
++	units[1].name = "em";
++	units[1].value = 16.0;
++	if (!css__math_value(vector, ctx, units, 2, 0, &v))
++		return false;
++	if (strcmp(v.unit, "rem") == 0)
++		v.v *= 16.0;
++	else if (strcmp(v.unit, "px") != 0)
++		return false;
++	*px = v.v;
++	return v.v > -VB_MATH_LIMIT * 100.0 && v.v < VB_MATH_LIMIT * 100.0;
++}
++
++/* exported interface documented in utils.h */
++bool css__math_linear(const parserutils_vector *vector, int32_t *ctx,
++		double *pct, double *px)
++{
++	int32_t at = *ctx, end = *ctx;
++	double none, some, lots, off;
++
++	/* Two sizes give the line, a third says that it is one: min(), max()
++	 * and clamp() of both have a corner. */
++	if (!vb_math_px(vector, &end, 0.0, &none) ||
++			!vb_math_px(vector, &at, 100.0, &some))
++		return false;
++	at = *ctx;
++	if (!vb_math_px(vector, &at, 100000.0, &lots))
++		return false;
++	off = lots - (none + (some - none) * 1000.0);
++	if (off > 0.01 || off < -0.01)
++		return false;
++	*pct = some - none;
++	*px = none;
++	*ctx = end;
++	return true;
++}
++
+ /** Put a value in a token, as text; the token then owns its string. */
+ static bool vb_value_token(const struct css_math_value *v, css_token *t)
+ {
+@@ -384,9 +586,10 @@
+ }
+ 
+ /** The value from ctx on with its constant math worked out, or NULL when
+- * there is none (or no memory). Strings not made here are borrowed. */
++ * there is none (or no memory). Strings not made here are borrowed.
++ * units: lengths to take as so many px. */
+ static parserutils_vector *vb_fold(const parserutils_vector *vector,
+-		int32_t ctx)
++		int32_t ctx, const struct css_math_name *units, int n_units)
+ {
+ 	parserutils_vector *v;
+ 	const css_token *t;
+@@ -405,7 +608,8 @@
+ 		if (out.col == VB_MATH_OWN)
+ 			out.col = 0;
+ 		if (vb_math_func(t) != 0) {
+-			fold = css__math_value(vector, &end, NULL, 0, 0, &val);
++			fold = css__math_value(vector, &end, units, n_units,
++					0, &val);
+ 		} else if (t->type == CSS_TOKEN_NUMBER ||
+ 				t->type == CSS_TOKEN_DIMENSION) {
+ 			/* 3.40282e38px, which minifiers write for infinity */
+@@ -454,30 +658,42 @@
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style **style)
+ {
+-	int32_t start = *ctx, at = 0;
+-	parserutils_vector *folded;
+-	css_style *again;
++	static const struct css_math_name em = { "em", 16.0 };
++	int32_t start = *ctx;
+ 	css_error error;
++	int round;
+ 
+ 	error = handler(c, vector, ctx, *style);
+ 	if (error != CSS_INVALID &&
+ 			(error != CSS_OK || vb_at_end(vector, *ctx)))
+ 		return error;
+ 
+-	folded = vb_fold(vector, start);
+-	if (folded == NULL)
+-		return error;
+-	if (css__stylesheet_style_create(c->sheet, &again) == CSS_OK) {
+-		if (handler(c, folded, &at, again) == CSS_OK &&
+-				vb_at_end(folded, at)) {
+-			css__stylesheet_style_destroy(*style);
+-			*style = again;
+-			*ctx = vb_value_end(vector, start);
+-			error = CSS_OK;
+-		} else {
+-			css__stylesheet_style_destroy(again);
++	/* unit 742: the second round takes an em for 16px, as the declaration
++	 * rewriter does: `border-radius: calc(.5em + 2px)` is better a little
++	 * off than dropped. A property that has the real size reads calc()
++	 * itself and does not come here. */
++	for (round = 0; round < 2; round++) {
++		int32_t at = 0;
++		css_style *again;
++		parserutils_vector *folded = vb_fold(vector, start, &em, round);
++		bool taken = false;
++
++		if (folded == NULL)
++			continue;
++		if (css__stylesheet_style_create(c->sheet, &again) == CSS_OK) {
++			if (handler(c, folded, &at, again) == CSS_OK &&
++					vb_at_end(folded, at)) {
++				css__stylesheet_style_destroy(*style);
++				*style = again;
++				*ctx = vb_value_end(vector, start);
++				taken = true;
++			} else {
++				css__stylesheet_style_destroy(again);
++			}
+ 		}
++		vb_fold_free(folded);
++		if (taken)
++			return CSS_OK;
+ 	}
+-	vb_fold_free(folded);
+ 	return error;
+ }
+diff --git a/src/select/autogenerated_computed.h b/src/select/autogenerated_computed.h
+--- a/src/select/autogenerated_computed.h
++++ b/src/select/autogenerated_computed.h
+@@ -20,7 +20,7 @@
+  * fixes1161b: +1 for row-gap (its own property since fixes1161).
+  * fixes1166c: +1 for font-size (calc()/min()/max()/clamp() -- was a
+  * stub that silently dropped the declaration entirely). */
+-#define MACSURF_CALC_SLOT_COUNT 30
++#define MACSURF_CALC_SLOT_COUNT 35	/* unit 742: 30 to 34 */
+ 
+ 
+ struct css_computed_style_i {
+@@ -284,6 +284,9 @@
+ 	 * and scale_y_q88 (bits 15..0). Identity = 0x01000100 (1.0, 1.0).
+ 	 * Zero = author wrote scale(0). */
+ 	int32_t macsurf_transform_b;
++	/* VitaBrowser unit 742: the px that go with a percent translate:
++	 * x (bits 31..16) and y (bits 15..0), int16 each. */
++	int32_t macsurf_transform_c;
+ 	/* fixes75: -macsurf-grid: cols (bits 31..16) and rows (bits 15..0).
+ 	 * rows == 0 means auto-rows. */
+ 	int32_t macsurf_grid;
+diff --git a/src/select/calc.c b/src/select/calc.c
+--- a/src/select/calc.c
++++ b/src/select/calc.c
+@@ -268,6 +268,10 @@
+ 
+ 			if (op == CALC_MULTIPLY) {
+ 				v_left = css_multiply_fixed(v_left, v_right);
++			} else if (v_right == 0) {
++				/* unit 742: infinity; it was a division by 0 */
++				v_left = v_left < 0 ? -INT_MAX :
++						v_left > 0 ? INT_MAX : 0;
+ 			} else {
+ 				v_left = css_divide_fixed(v_left, v_right);
+ 			}
+@@ -321,6 +325,71 @@
+ 			CALC_PUSH(u_val, v_val);
+ 			break;
+ 		}
++		case CALC_ROUND: /* VitaBrowser unit 742 */
++		case CALC_ROUND_UP:
++		case CALC_ROUND_DOWN:
++		case CALC_ROUND_ZERO:
++		case CALC_MOD:
++		case CALC_REM: {
++			unit u_left, u_right;
++			css_fixed v_left, v_right;
++			int64_t a, b, down;
++
++			CALC_POP(u_right, v_right);
++			CALC_POP(u_left, v_left);
++			if (u_left != u_right || v_right == 0)
++				return CSS_INVALID;
++			a = v_left;
++			b = v_right < 0 ? -(int64_t) v_right : v_right;
++			down = a / b;	/* to zero; then to the one below */
++			if (a % b < 0)
++				down--;
++			down *= b;
++			switch (op) {
++			case CALC_ROUND:
++				a = (a - down) * 2 >= b ? down + b : down;
++				break;
++			case CALC_ROUND_UP:
++				a = a == down ? down : down + b;
++				break;
++			case CALC_ROUND_DOWN:
++				a = down;
++				break;
++			case CALC_ROUND_ZERO:
++				a -= a % b;
++				break;
++			case CALC_MOD:	/* the sign of the divisor */
++				a -= down;
++				if (v_right < 0 && a != 0)
++					a -= b;
++				break;
++			default:
++				a %= b;
++				break;
++			}
++			if (a > INT_MAX)
++				a = INT_MAX;
++			if (a < -INT_MAX)
++				a = -INT_MAX;
++			CALC_PUSH(u_left, (css_fixed) a);
++			break;
++		}
++		case CALC_ABS: /* fallthrough */
++		case CALC_SIGN: {
++			unit u;
++			css_fixed v;
++
++			CALC_POP(u, v);
++			if (op == CALC_SIGN) {
++				v = v > 0 ? INTTOFIX(1) :
++						v < 0 ? INTTOFIX(-1) : 0;
++				u = UNIT_CALC_NUMBER;
++			} else if (v < 0) {
++				v = v == INT_MIN ? INT_MAX : -v;
++			}
++			CALC_PUSH(u, v);
++			break;
++		}
+ 		case CALC_FINISH: /* Should not happen */
+ 		default:
+ 			return CSS_INVALID;
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -40,13 +40,13 @@
+ static css_error compute_absolute_clip(css_computed_style *style,
+ 		const css_hint_length *ex_size);
+ static css_error compute_absolute_line_height(css_computed_style *style,
+-		const css_hint_length *ex_size);
++		const css_hint_length *ex_size, const css_unit_ctx *unit_ctx);
+ static css_error compute_absolute_margins(css_computed_style *style,
+ 		const css_hint_length *ex_size);
+ static css_error compute_absolute_padding(css_computed_style *style,
+ 		const css_hint_length *ex_size);
+ static css_error compute_absolute_vertical_align(css_computed_style *style,
+-		const css_hint_length *ex_size);
++		const css_hint_length *ex_size, const css_unit_ctx *unit_ctx);
+ static css_error compute_absolute_length(css_computed_style *style,
+ 		const css_hint_length *ex_size,
+ 		uint8_t (*get)(const css_computed_style *style,
+@@ -667,6 +667,11 @@
+ 	return get_macsurf_transform_b_raw(style);
+ }
+ 
++int32_t css_computed_macsurf_transform_c(const css_computed_style *style)
++{
++	return style->i.macsurf_transform_c;
++}
++
+ uint8_t css_computed_macsurf_grid(const css_computed_style *style,
+ 		int32_t *packed)
+ {
+@@ -2035,7 +2040,8 @@
+ 		return error;
+ 
+ 	/* Fix up line-height (must be before vertical-align) */
+-	error = compute_absolute_line_height(style, &ex_size.data.length);
++	error = compute_absolute_line_height(style, &ex_size.data.length,
++			unit_ctx);
+ 	if (error != CSS_OK)
+ 		return error;
+ 
+@@ -2080,7 +2086,8 @@
+ 		return error;
+ 
+ 	/* Fix up vertical-align */
+-	error = compute_absolute_vertical_align(style, &ex_size.data.length);
++	error = compute_absolute_vertical_align(style, &ex_size.data.length,
++			unit_ctx);
+ 	if (error != CSS_OK)
+ 		return error;
+ 
+@@ -2380,6 +2387,37 @@
+ 	return CSS_OK;
+ }
+ 
++static bool css__unit_is_calc(css_unit unit)
++{
++	return unit == CSS_UNIT_CALC || unit == CSS_UNIT_MIN ||
++			unit == CSS_UNIT_MAX || unit == CSS_UNIT_CLAMP;
++}
++
++/**
++ * VitaBrowser unit 742: work out the calc-family value in a slot of a style
++ * whose font size is absolute already.
++ *
++ * \param available  what percentages are of, as css_calculator_calculate()
++ * \param value      the slot; the result, in px or a number
++ */
++static bool css__compute_calc(css_computed_style *style,
++		const css_unit_ctx *unit_ctx, int32_t available,
++		css_fixed *value, bool *is_number)
++{
++	uint32_t slot = (uint32_t) *value;
++	css_unit unit;
++
++	if (style->calc == NULL || slot >= MACSURF_CALC_SLOT_COUNT ||
++			style->macsurf_calc_expr[slot] == NULL)
++		return false;
++	if (css_calculator_calculate(style->calc, unit_ctx, available,
++			style->macsurf_calc_expr[slot], style,
++			&unit, value) != CSS_OK)
++		return false;
++	*is_number = style->calc->stack[0].unit == UNIT_CALC_NUMBER;
++	return true;
++}
++
+ /**
+  * Compute absolute line-height
+  *
+@@ -2388,7 +2426,7 @@
+  * \return CSS_OK on success
+  */
+ css_error compute_absolute_line_height(css_computed_style *style,
+-		const css_hint_length *ex_size)
++		const css_hint_length *ex_size, const css_unit_ctx *unit_ctx)
+ {
+ 	css_fixed length = 0;
+ 	css_unit unit = CSS_UNIT_PX;
+@@ -2398,7 +2436,35 @@
+ 	type = get_line_height(style, &length, &unit);
+ 
+ 	if (type == CSS_LINE_HEIGHT_DIMENSION) {
+-		if (unit == CSS_UNIT_EX) {
++		if (css__unit_is_calc(unit)) {
++			/* VitaBrowser unit 742: px, which is what children
++			 * inherit, or a number. em and % are of this style's
++			 * own font size, made absolute before this. */
++			bool number = false;
++
++			if (!css__compute_calc(style, unit_ctx,
++					CSS_CALC_OF_FONT_SIZE,
++					&length, &number)) {
++				type = CSS_LINE_HEIGHT_NORMAL;
++				length = 0;
++			} else if (number) {
++				type = CSS_LINE_HEIGHT_NUMBER;
++			}
++			if (length < 0)
++				length = 0;
++			unit = CSS_UNIT_PX;
++		} else if (unit == CSS_UNIT_EM || unit == CSS_UNIT_PCT) {
++			/* unit 742: the same for `1.5em` and `150%`. A heading
++			 * in a body with one took it of its own font size. */
++			css_fixed em = css_unit_len2css_px(style, unit_ctx,
++					INTTOFIX(1), CSS_UNIT_EM);
++
++			length = css_multiply_fixed(length, em);
++			if (unit == CSS_UNIT_PCT)
++				length = css_divide_fixed(length,
++						INTTOFIX(100));
++			unit = CSS_UNIT_PX;
++		} else if (unit == CSS_UNIT_EX) {
+ 			length = FMUL(length, ex_size->value);
+ 			unit = ex_size->unit;
+ 		}
+@@ -2525,7 +2591,7 @@
+  * \return CSS_OK on success
+  */
+ css_error compute_absolute_vertical_align(css_computed_style *style,
+-		const css_hint_length *ex_size)
++		const css_hint_length *ex_size, const css_unit_ctx *unit_ctx)
+ {
+ 	css_fixed length = 0;
+ 	css_unit unit = CSS_UNIT_PX;
+@@ -2535,7 +2601,18 @@
+ 	type = get_vertical_align(style, &length, &unit);
+ 
+ 	if (type == CSS_VERTICAL_ALIGN_SET) {
+-		if (unit == CSS_UNIT_EX) {
++		if (css__unit_is_calc(unit)) {
++			/* VitaBrowser unit 742: % is of the line height, which
++			 * compute_absolute_line_height has just settled */
++			bool number = false;
++			int32_t lh = FIXTOINT(css_unit_len2css_px(style,
++					unit_ctx, INTTOFIX(1), CSS_UNIT_LH));
++
++			if (!css__compute_calc(style, unit_ctx, lh,
++					&length, &number))
++				length = 0;
++			unit = CSS_UNIT_PX;
++		} else if (unit == CSS_UNIT_EX) {
+ 			length = FMUL(length, ex_size->value);
+ 			unit = ex_size->unit;
+ 		}
+diff --git a/src/select/properties/background_position.c b/src/select/properties/background_position.c
+--- a/src/select/properties/background_position.c
++++ b/src/select/properties/background_position.c
+@@ -22,6 +22,7 @@
+ 	css_fixed vlength = 0;
+ 	uint32_t hunit = UNIT_PX;
+ 	uint32_t vunit = UNIT_PX;
++	lwc_string *hexpr = NULL, *vexpr = NULL;	/* unit 742 */
+ 
+ 	if (hasFlagValue(opv) == false) {
+ 		value = CSS_BACKGROUND_POSITION_SET;
+@@ -32,6 +33,11 @@
+ 			advance_bytecode(style, sizeof(hlength));
+ 			hunit = *((uint32_t *) style->bytecode);
+ 			advance_bytecode(style, sizeof(hunit));
++			if (hunit == UNIT_CALC_ANY &&
++					css__stylesheet_string_get(style->sheet,
++						(uint32_t) hlength,
++						&hexpr) != CSS_OK)
++				hexpr = NULL;
+ 			break;
+ 		case BACKGROUND_POSITION_HORZ_CENTER:
+ 			hlength = INTTOFIX(50);
+@@ -53,6 +59,11 @@
+ 			advance_bytecode(style, sizeof(vlength));
+ 			vunit = *((uint32_t *) style->bytecode);
+ 			advance_bytecode(style, sizeof(vunit));
++			if (vunit == UNIT_CALC_ANY &&
++					css__stylesheet_string_get(style->sheet,
++						(uint32_t) vlength,
++						&vexpr) != CSS_OK)
++				vexpr = NULL;
+ 			break;
+ 		case BACKGROUND_POSITION_VERT_CENTER:
+ 			vlength = INTTOFIX(50);
+@@ -69,11 +80,21 @@
+ 		}
+ 	}
+ 
+-	hunit = css__to_css_unit(hunit);
+-	vunit = css__to_css_unit(vunit);
++	hunit = hexpr != NULL ? css__calc_expr_unit(hexpr) :
++			css__to_css_unit(hunit);
++	vunit = vexpr != NULL ? css__calc_expr_unit(vexpr) :
++			css__to_css_unit(vunit);
+ 
+ 	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
+ 			getFlagValue(opv))) {
++		if (hexpr != NULL) {
++			hlength = css__calc_slot_for_prop(getOpcode(opv));
++			css__calc_slot_set(state->computed, hlength, hexpr);
++		}
++		if (vexpr != NULL) {
++			vlength = css__calc_slot_for_prop(getOpcode(opv)) + 1;
++			css__calc_slot_set(state->computed, vlength, vexpr);
++		}
+ 		return set_background_position(state->computed, value,
+ 				hlength, hunit, vlength, vunit);
+ 	}
+diff --git a/src/select/properties/column_count.c b/src/select/properties/column_count.c
+--- a/src/select/properties/column_count.c
++++ b/src/select/properties/column_count.c
+@@ -30,10 +30,14 @@
+ 		case COLUMN_COUNT_AUTO:
+ 			value = CSS_COLUMN_COUNT_AUTO;
+ 			break;
+-		case COLUMN_COUNT_CALC:
+-			advance_bytecode(style, sizeof(unit));
+-			advance_bytecode(style, sizeof(unit)); /* TODO */
+-			return CSS_OK;
++		case COLUMN_COUNT_CALC:	/* VitaBrowser unit 742 */
++			value = CSS_COLUMN_COUNT_SET;
++			if (!css__read_calc_number(opv, style, state, &count))
++				return CSS_OK;
++			count = INTTOFIX(FIXTOINT(css_add_fixed(count, F_0_5)));
++			if (count < INTTOFIX(1))
++				count = INTTOFIX(1);
++			break;
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;
+diff --git a/src/select/properties/flex_basis.c b/src/select/properties/flex_basis.c
+--- a/src/select/properties/flex_basis.c
++++ b/src/select/properties/flex_basis.c
+@@ -20,6 +20,8 @@
+ 	uint16_t value = CSS_FLEX_BASIS_INHERIT;
+ 	css_fixed length = 0;
+ 	uint32_t unit = UNIT_PX;
++	css_unit calc_unit = CSS_UNIT_PX;
++	lwc_string *expr = NULL;
+ 
+ 	if (hasFlagValue(opv) == false) {
+ 		switch (getValue(opv)) {
+@@ -36,20 +38,24 @@
+ 			unit = *((uint32_t *) style->bytecode);
+ 			advance_bytecode(style, sizeof(unit));
+ 			break;
+-		case FLEX_BASIS_CALC:
+-			advance_bytecode(style, sizeof(unit));
+-			advance_bytecode(style, sizeof(unit)); /* TODO */
+-			return CSS_OK;
++		case FLEX_BASIS_CALC:	/* VitaBrowser unit 742 */
++			value = CSS_FLEX_BASIS_SET;
++			expr = css__read_calc(opv, style, &length, &calc_unit);
++			if (expr == NULL)
++				return CSS_OK;
++			break;
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;
+ 		}
+ 	}
+ 
+-	unit = css__to_css_unit(unit);
++	unit = expr != NULL ? calc_unit : css__to_css_unit(unit);
+ 
+ 	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
+ 			getFlagValue(opv))) {
++		if (expr != NULL)
++			css__calc_slot_set(state->computed, length, expr);
+ 		return set_flex_basis(state->computed, value, length, unit);
+ 	}
+ 
+diff --git a/src/select/properties/flex_grow.c b/src/select/properties/flex_grow.c
+--- a/src/select/properties/flex_grow.c
++++ b/src/select/properties/flex_grow.c
+@@ -28,10 +28,13 @@
+ 			flex_grow = *((css_fixed *) style->bytecode);
+ 			advance_bytecode(style, sizeof(flex_grow));
+ 			break;
+-		case FLEX_GROW_CALC:
+-			advance_bytecode(style, sizeof(unit));
+-			advance_bytecode(style, sizeof(unit)); /* TODO */
+-			return CSS_OK;
++		case FLEX_GROW_CALC:	/* VitaBrowser unit 742 */
++			value = CSS_FLEX_GROW_SET;
++			if (!css__read_calc_number(opv, style, state, &flex_grow))
++				return CSS_OK;
++			if (flex_grow < 0)
++				flex_grow = 0;
++			break;
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;
+diff --git a/src/select/properties/flex_shrink.c b/src/select/properties/flex_shrink.c
+--- a/src/select/properties/flex_shrink.c
++++ b/src/select/properties/flex_shrink.c
+@@ -28,10 +28,13 @@
+ 			flex_shrink = *((css_fixed *) style->bytecode);
+ 			advance_bytecode(style, sizeof(flex_shrink));
+ 			break;
+-		case FLEX_SHRINK_CALC:
+-			advance_bytecode(style, sizeof(unit));
+-			advance_bytecode(style, sizeof(unit)); /* TODO */
+-			return CSS_OK;
++		case FLEX_SHRINK_CALC:	/* VitaBrowser unit 742 */
++			value = CSS_FLEX_SHRINK_SET;
++			if (!css__read_calc_number(opv, style, state, &flex_shrink))
++				return CSS_OK;
++			if (flex_shrink < 0)
++				flex_shrink = 0;
++			break;
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;
+diff --git a/src/select/properties/helpers.c b/src/select/properties/helpers.c
+--- a/src/select/properties/helpers.c
++++ b/src/select/properties/helpers.c
+@@ -121,6 +121,11 @@
+ 	case CSS_PROP_TEXT_INDENT:		return 27;
+ 	case CSS_PROP_ROW_GAP:			return 28;
+ 	case CSS_PROP_FONT_SIZE:		return 29;
++	/* VitaBrowser unit 742 */
++	case CSS_PROP_LINE_HEIGHT:		return 30;
++	case CSS_PROP_FLEX_BASIS:		return 31;
++	case CSS_PROP_VERTICAL_ALIGN:		return 32;
++	case CSS_PROP_BACKGROUND_POSITION:	return 33;	/* and 34 */
+ 	default:				return 0xFF;
+ 	}
+ }
+@@ -160,6 +165,47 @@
+ 	}
+ }
+ 
++/* exported function documented in helpers.h */
++lwc_string *css__read_calc(uint32_t opv, css_style *style,
++		css_fixed *length, css_unit *unit)
++{
++	lwc_string *expr = NULL;
++	uint32_t snum;
++
++	advance_bytecode(style, sizeof(uint32_t));	/* the unit */
++	snum = *((uint32_t *) style->bytecode);
++	advance_bytecode(style, sizeof(snum));
++	if (css__stylesheet_string_get(style->sheet, snum, &expr) != CSS_OK ||
++			expr == NULL)
++		return NULL;
++	*length = (css_fixed) css__calc_slot_for_prop(getOpcode(opv));
++	*unit = css__calc_expr_unit(expr);
++	return expr;
++}
++
++/* exported function documented in helpers.h */
++bool css__read_calc_number(uint32_t opv, css_style *style,
++		css_select_state *state, css_fixed *number)
++{
++	css_fixed length = 0;
++	css_unit unit = CSS_UNIT_PX;
++	lwc_string *expr = css__read_calc(opv, style, &length, &unit);
++	const css_code_t *code;
++
++	if (expr == NULL || state->computed->calc == NULL)
++		return false;
++	/* a length would need the style that is being made */
++	for (code = (const css_code_t *) (const void *) lwc_string_data(expr);
++			*code != CALC_FINISH; code++) {
++		if (*code == CALC_PUSH_VALUE)
++			return false;
++		if (*code == CALC_PUSH_NUMBER)
++			code++;
++	}
++	return css_calculator_calculate(state->computed->calc, state->unit_ctx,
++			-1, expr, state->computed, &unit, number) == CSS_OK;
++}
++
+ css_error css__cascade_bg_border_color(uint32_t opv, css_style *style,
+ 		css_select_state *state,
+ 		css_error (*fun)(css_computed_style *, uint8_t, css_color))
+diff --git a/src/select/properties/helpers.h b/src/select/properties/helpers.h
+--- a/src/select/properties/helpers.h
++++ b/src/select/properties/helpers.h
+@@ -228,4 +228,23 @@
+ uint8_t css__calc_slot_for_prop(uint32_t prop);
+ css_unit css__calc_expr_unit(lwc_string *expr);
+ 
++/**
++ * VitaBrowser unit 742: read a declaration's calc-family value: [unit][string].
++ *
++ * \param[out] length  the property's calc slot
++ * \param[out] unit    which function it is
++ * \return the expression, for css__calc_slot_set() once the declaration is
++ *         known to win, or NULL (length and unit are left alone)
++ */
++lwc_string *css__read_calc(uint32_t opv, css_style *style,
++		css_fixed *length, css_unit *unit);
++
++/**
++ * VitaBrowser unit 742: the same for a property that takes a number.
++ *
++ * \return false when it is none, or cannot be worked out
++ */
++bool css__read_calc_number(uint32_t opv, css_style *style,
++		css_select_state *state, css_fixed *number);
++
+ #endif
+diff --git a/src/select/properties/line_height.c b/src/select/properties/line_height.c
+--- a/src/select/properties/line_height.c
++++ b/src/select/properties/line_height.c
+@@ -15,75 +15,14 @@
+ #include "select/properties/properties.h"
+ #include "select/properties/helpers.h"
+ 
+-/* VitaBrowser: fold a calc() of px lengths and plain numbers (+ - * /) to
+- * a length or a number. line-height has no calc slot, so its calc() was
+- * dropped ("TODO"); google's tab links set line-height: calc(48px -
+- * 0*12px) to centre their text in the 48px header. Anything else (%,
+- * font-relative units, min/max/clamp) is still ignored, as before. */
+-static bool lh_fold_calc(lwc_string *expr, uint16_t *type, css_fixed *out)
+-{
+-	css_code_t *code = (css_code_t *)(void *)lwc_string_data(expr);
+-	css_fixed v[8];
+-	bool num[8];
+-	int sp = 0;
+-
+-	while (*code != CALC_FINISH) {
+-		css_code_t op = *code++;
+-		switch (op) {
+-		case CALC_PUSH_VALUE: {
+-			css_fixed x = (css_fixed)*code++;
+-			uint32_t u = (uint32_t)*code++;
+-			if (u != UNIT_PX || sp >= 8)
+-				return false;
+-			v[sp] = x;
+-			num[sp++] = false;
+-			break;
+-		}
+-		case CALC_PUSH_NUMBER:
+-			if (sp >= 8)
+-				return false;
+-			v[sp] = (css_fixed)*code++;
+-			num[sp++] = true;
+-			break;
+-		case CALC_ADD:
+-		case CALC_SUBTRACT:
+-			if (sp < 2 || num[sp - 1] != num[sp - 2])
+-				return false;
+-			v[sp - 2] = op == CALC_ADD ?
+-				css_add_fixed(v[sp - 2], v[sp - 1]) :
+-				css_subtract_fixed(v[sp - 2], v[sp - 1]);
+-			sp--;
+-			break;
+-		case CALC_MULTIPLY:
+-			if (sp < 2 || (!num[sp - 1] && !num[sp - 2]))
+-				return false;
+-			v[sp - 2] = css_multiply_fixed(v[sp - 2], v[sp - 1]);
+-			num[sp - 2] = num[sp - 2] && num[sp - 1];
+-			sp--;
+-			break;
+-		case CALC_DIVIDE:
+-			if (sp < 2 || !num[sp - 1] || v[sp - 1] == 0)
+-				return false;
+-			v[sp - 2] = css_divide_fixed(v[sp - 2], v[sp - 1]);
+-			sp--;
+-			break;
+-		default:
+-			return false;
+-		}
+-	}
+-	if (sp != 1 || v[0] < 0)
+-		return false;
+-	*out = v[0];
+-	*type = num[0] ? CSS_LINE_HEIGHT_NUMBER : CSS_LINE_HEIGHT_DIMENSION;
+-	return true;
+-}
+-
+ css_error css__cascade_line_height(uint32_t opv, css_style *style,
+ 		css_select_state *state)
+ {
+ 	uint16_t value = CSS_LINE_HEIGHT_INHERIT;
+ 	css_fixed val = 0;
+ 	uint32_t unit = UNIT_PX;
++	css_unit calc_unit = CSS_UNIT_PX;
++	lwc_string *expr = NULL;
+ 
+ 	if (hasFlagValue(opv) == false) {
+ 		switch (getValue(opv)) {
+@@ -102,29 +41,26 @@
+ 		case LINE_HEIGHT_NORMAL:
+ 			value = CSS_LINE_HEIGHT_NORMAL;
+ 			break;
+-		case LINE_HEIGHT_CALC: {
+-			uint32_t snum;
+-			lwc_string *expr = NULL;
+-			advance_bytecode(style, sizeof(unit));
+-			snum = *((uint32_t *) style->bytecode);
+-			advance_bytecode(style, sizeof(snum));
+-			if (css__stylesheet_string_get(style->sheet, snum,
+-					&expr) != CSS_OK || expr == NULL ||
+-			    !lh_fold_calc(expr, &value, &val))
+-				return CSS_OK;	/* not foldable: ignored */
+-			unit = UNIT_PX;
++		case LINE_HEIGHT_CALC:
++			/* VitaBrowser unit 742: compute_absolute_line_height
++			 * makes it px or a number */
++			value = CSS_LINE_HEIGHT_DIMENSION;
++			expr = css__read_calc(opv, style, &val, &calc_unit);
++			if (expr == NULL)
++				return CSS_OK;
+ 			break;
+-		}
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;
+ 		}
+ 	}
+ 
+-	unit = css__to_css_unit(unit);
++	unit = expr != NULL ? calc_unit : css__to_css_unit(unit);
+ 
+ 	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
+ 			getFlagValue(opv))) {
++		if (expr != NULL)
++			css__calc_slot_set(state->computed, val, expr);
+ 		return set_line_height(state->computed, value, val, unit);
+ 	}
+ 
+diff --git a/src/select/properties/order.c b/src/select/properties/order.c
+--- a/src/select/properties/order.c
++++ b/src/select/properties/order.c
+@@ -28,10 +28,13 @@
+ 			order = FIXTOINT(*((css_fixed *) style->bytecode));
+ 			advance_bytecode(style, sizeof(order));
+ 			break;
+-		case ORDER_CALC:
+-			advance_bytecode(style, sizeof(unit));
+-			advance_bytecode(style, sizeof(unit)); /* TODO */
+-			return CSS_OK;
++		case ORDER_CALC:	/* VitaBrowser unit 742 */
++			value = CSS_ORDER_SET;
++			if (!css__read_calc_number(opv, style, state, &order))
++				return CSS_OK;
++			/* a whole number, the nearest */
++			order = FIXTOINT(css_add_fixed(order, F_0_5));
++			break;
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;
+diff --git a/src/select/properties/s_macsurf_transform.c b/src/select/properties/s_macsurf_transform.c
+--- a/src/select/properties/s_macsurf_transform.c
++++ b/src/select/properties/s_macsurf_transform.c
+@@ -93,6 +93,7 @@
+ 	css_fixed scale_y = (css_fixed)(1 << 10);
+ 	int32_t packed = 0;
+ 	int32_t packed_b = (int32_t)0x01000100;    /* identity sentinel */
++	int32_t packed_c = 0;	/* VitaBrowser unit 742 */
+ 	css_error err;
+ 
+ 	if (hasFlagValue(opv) == false) {
+@@ -116,6 +117,20 @@
+ 			packed = macsurf_transform_pack(rotation, tx, ty,
+ 					getValue(opv) == 0x0081 ? 1 : 0);
+ 			packed_b = macsurf_transform_b_pack(scale_x, scale_y);
++			if (getValue(opv) == 0x0081) {
++				int32_t px, py;
++
++				px = FIXTOINT(*((css_fixed *) style->bytecode));
++				advance_bytecode(style, sizeof(css_fixed));
++				py = FIXTOINT(*((css_fixed *) style->bytecode));
++				advance_bytecode(style, sizeof(css_fixed));
++				if (px > 32767) px = 32767;
++				if (px < -32767) px = -32767;
++				if (py > 32767) py = 32767;
++				if (py < -32767) py = -32767;
++				packed_c = (int32_t) (((uint32_t) px << 16) |
++						((uint32_t) py & 0xffff));
++			}
+ 			break;
+ 		}
+ 	}
+@@ -125,6 +140,7 @@
+ 		err = set_macsurf_transform(state->computed, value, packed);
+ 		if (err != CSS_OK) return err;
+ 		set_macsurf_transform_b_raw(state->computed, packed_b);
++		state->computed->i.macsurf_transform_c = packed_c;
+ 		return CSS_OK;
+ 	}
+ 
+@@ -147,6 +163,7 @@
+ 	 * coerces back to identity - so scale-only rules looked like they
+ 	 * never took effect. */
+ 	set_macsurf_transform_b_raw(state->computed, (int32_t)0x01000100);
++	state->computed->i.macsurf_transform_c = 0;
+ 	return set_macsurf_transform(state->computed,
+ 			CSS_MACSURF_TRANSFORM_NONE, 0);
+ }
+@@ -168,6 +185,7 @@
+ 	 * dropped the scale field and the plotter saw 0/identity. */
+ 	integer_b = get_macsurf_transform_b_raw(from);
+ 	set_macsurf_transform_b_raw(to, integer_b);
++	to->i.macsurf_transform_c = from->i.macsurf_transform_c;
+ 
+ 	return set_macsurf_transform(to, type, integer);
+ }
+diff --git a/src/select/properties/vertical_align.c b/src/select/properties/vertical_align.c
+--- a/src/select/properties/vertical_align.c
++++ b/src/select/properties/vertical_align.c
+@@ -20,6 +20,8 @@
+ 	uint16_t value = CSS_VERTICAL_ALIGN_INHERIT;
+ 	css_fixed length = 0;
+ 	uint32_t unit = UNIT_PX;
++	css_unit calc_unit = CSS_UNIT_PX;
++	lwc_string *expr = NULL;
+ 
+ 	if (hasFlagValue(opv) == false) {
+ 		switch (getValue(opv)) {
+@@ -55,20 +57,24 @@
+ 		case VERTICAL_ALIGN_TEXT_BOTTOM:
+ 			value = CSS_VERTICAL_ALIGN_TEXT_BOTTOM;
+ 			break;
+-		case VERTICAL_ALIGN_CALC:
+-			advance_bytecode(style, sizeof(unit));
+-			advance_bytecode(style, sizeof(unit)); /* TODO */
+-			return CSS_OK;
++		case VERTICAL_ALIGN_CALC:	/* VitaBrowser unit 742 */
++			value = CSS_VERTICAL_ALIGN_SET;
++			expr = css__read_calc(opv, style, &length, &calc_unit);
++			if (expr == NULL)
++				return CSS_OK;
++			break;
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;
+ 		}
+ 	}
+ 
+-	unit = css__to_css_unit(unit);
++	unit = expr != NULL ? calc_unit : css__to_css_unit(unit);
+ 
+ 	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
+ 			getFlagValue(opv))) {
++		if (expr != NULL)
++			css__calc_slot_set(state->computed, length, expr);
+ 		return set_vertical_align(state->computed, value, length, unit);
+ 	}
+ 
+diff --git a/src/select/properties/z_index.c b/src/select/properties/z_index.c
+--- a/src/select/properties/z_index.c
++++ b/src/select/properties/z_index.c
+@@ -31,10 +31,13 @@
+ 		case Z_INDEX_AUTO:
+ 			value = CSS_Z_INDEX_AUTO;
+ 			break;
+-		case Z_INDEX_CALC:
+-			advance_bytecode(style, sizeof(unit));
+-			advance_bytecode(style, sizeof(unit)); /* TODO */
+-			return CSS_OK;
++		case Z_INDEX_CALC:	/* VitaBrowser unit 742 */
++			value = CSS_Z_INDEX_SET;
++			if (!css__read_calc_number(opv, style, state, &index))
++				return CSS_OK;
++			/* a whole number, the nearest */
++			index = INTTOFIX(FIXTOINT(css_add_fixed(index, F_0_5)));
++			break;
+ 		default:
+ 			assert(0 && "Invalid value");
+ 			break;

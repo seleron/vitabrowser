@@ -36237,3 +36237,99 @@ that loading the 60 `<style>` elements of CSS-744-layer-first waits at most
 hit at 17:14Z (reset 20:00 Europe/London). Committed solo by the watchdog as
 6a06660; push blocked by the cron remote-write guard, push-pending. Not run
 on the Vita.
+
+## 2026-12-23 -- unit 742: calculated values that were dropped or came to nothing
+
+**Problem.** A page of 195 declarations with `calc()`, `min()`, `max()`, `clamp()`, `round()` and a few
+plain neighbours was laid out here and in Chromium. The first 166 were measured before the fix: 97 were
+off by more than 1.5 px. A second page looked at paint. What was wrong:
+- `margin` and `padding` with a percentage in the expression: 0.
+- `line-height` with a length or a function: ignored. `vertical-align`, `flex-basis`, `order`, `z-index`,
+  `flex-grow`, `flex-shrink`, `column-count`: ignored.
+- `gap`, `text-indent`, `min-height`, `max-height`, table cell widths, grid tracks: no reference for the
+  percentage, or dropped.
+- `translate()` and `background-position`: dropped.
+- **A division by zero in `calc()` ended the browser** (`width: calc(10px / 0)`; an integer division
+  trap on the PC, not tried on the Vita). Found because the longer page never finished on the old build.
+- Wrong for plain values as well: `gap: 2%` was dropped; `translate(10px, -50%)` moved by 10% of the width;
+  `translateX(1rem)` moved 1 px; `rotate(.25turn)` and `rad`; `background-position: right 9px center`, and
+  a `background` shorthand holding it, were dropped (13 sites of the census write three or four values);
+  `line-height: 1.5em` and `150%` reached children as a factor instead of a length.
+
+**How common.** In the style sheets of the 48 census sites (sites that write it / sites where it matches a
+visible element): width 42/24, margin 41/21, max-width 38/16, padding 38/21, max-height 38/10, gap 16/10,
+line-height 15/10, border-radius 15/6, grid-template-columns 15/3, flex-basis 13/1, transform 22/2,
+z-index 9/4. With a percentage in it: max-height 19 sites, transform 16, padding 12, margin 11.
+
+**Cause.** libcss keeps an expression beside the style only for the properties that have a place for it.
+The others lost it in the parser or in the cascade. Layout asked for pixels without a reference size, and
+an expression with a percentage then gives nothing.
+
+**Fix (patch 742, libcss and netsurf).**
+- libcss: places for line-height, flex-basis, vertical-align and background-position. A line-height is
+  worked out while the style is computed, from the element's own font size, which is known by then. Numbers
+  are worked out in the cascade. The pixels and the percentage of a translate are kept apart. `round()`,
+  `mod()`, `rem()`, `abs()`, `sign()` with any unit; `pow()`, `sqrt()`, `hypot()`, `sin()` and the like
+  with constants. Expressions of the wrong type (`5px + 3`, `5px * 2px`) are refused, as in Chromium.
+  Division by zero is infinity. `padding` / `margin` with a calc() side followed by `inherit` leaked.
+- netsurf: layout passes the reference size for each property; a percentage padding or margin no longer
+  counts twice, or not at all, in the content's width of flex items and absolute boxes. The rewriter
+  leaves track lists with calc() to libcss.
+
+**Tests.** `CSS-742-calc`: 80 rows of rectangles (1.5 px allowed), wanted values recorded from Chromium.
+Chromium 80/80, before 9/80, now 80/80. The gate also reads ten painted points; all but 867,66 were
+background before, and that one was the blue of a square corner. `CSS-742-divide`: 8 rows, Chromium 8/8,
+before: the browser ended, now 8/8. The probe of 195: 23 still off (see Still open). Census: 11,622
+dropped declarations before, 11,519 after; none that was taken is dropped now. Most of what this unit
+changes was not counted there: it was parsed, and lost later.
+
+**Disarms.** 37 parts taken out one at a time, each rebuilt. Rows red:
+reference for margins and padding 1-8, 11-16, 40, 42, 44, 52; box-sizing 16; content width of flex items
+and absolute boxes 13, 15; line-height expression 19-23, 25, 28, as a number 21, 28, em and % 26, 27;
+vertical-align 29, 30; flex-basis 31-34, its percentage 31, 34; flex-grow 35; flex-shrink 37; order 38;
+column-count 39; gap parsed 40-44, resolved 40-44; grid lists left to libcss 45-49, mixed tracks 45-48,
+minmax 47, 50, rows 51; text-indent 52; min-height 53; table cell 57; max-height 58; definite height 59;
+divisor in brackets 60; round, mod, rem 23, 61-68; abs, sign 69, 70; constant functions 71-75; types 77, 80.
+Painted points red: pixels of a translate 85,46 and 119,68; turn 357,69; translate3d 387,128;
+background-position, parsing and room, 605,58 and 703,78; em as a second try 867,66 and 227,110; z-index
+35,128. Without the division guard `CSS-742-divide` ends the browser again. No disarm turns 752,35 alone.
+
+**Wide check.** Last frame of 735 test pages, before and after: 22 differ.
+- This unit's page.
+- `CSS-flex-gap-intrinsic`: a gap in percent is there now, as in Chromium.
+- `CSS-offcanvas-calc`: closer to Chromium (25,296 pixels differ, 30,105 before).
+- `CSS-674-crumb`, `-separator`, `-separator-ib`: 3 to 14 pixels; `translateY(0.0625em)` is 1 px now, it
+  was 0. In Chromium .0625em of a 14 px text is .9 px. The bars now cover rows 25 to 35 as Chromium's do
+  (24 to 34 before); the two gate checks and page comments that had the old rows were corrected.
+- The gate check of `CSS-offcanvas-calc` had row g without the px of `calc(-100% + 20px)`; it has Chromium's
+  answer now.
+- `JS-late-append`, `JS-attr-noop`, `JS-xorigin-frame-early`, `JS-sheet-scope`, `JS-sheet-scope-unb`,
+  `JS-sib-tail`: differ between two runs of the same build too.
+- Ten pages that print times or port numbers.
+
+**Sanitizer.** ASan and UBSan with leak checking on 1,026,259 declarations (census, damaged ones, and
+generated expression trees): no memory error and no leak. The browser built the same way: no memory error
+on the two pages, nor on a page of 5,000 generated styles. The integer overflows it named are in older code
+(huge numbers in `css_rewrite.c`, gradients, grid tracks, background-size).
+
+**Neighbours.** Applied on top of the tree with unit 744 in it: both pages pass, `CSS-744-layer-first`
+40/40, `CSS-727-drops` 88/88.
+
+**Still open.**
+- em is taken as 16 px in translate, in grid tracks, and in the properties that keep no expression.
+- `clamp()` / `min()` with a percentage in translate, in a radius, and as a grid track; calc() with a
+  percentage in background-size and border-radius.
+- A percentage translate is of the padding box, not the border box. A translate in px stops at 127.
+- A moved box leaves a hole at its old place (before this unit too).
+- Percentage padding on table cells, and `aspect-ratio` on a block of automatic width with content: wrong
+  for plain values too.
+- Dropped whatever the value: `translate` (calc() on 4 sites), `outline-offset` (5), `clip-path` (8). Also
+  dropped: `cqw` / `cqi` / `cqh` in expressions, and the `cap` unit.
+- `getComputedStyle` may print the number of the kept expression for flex-basis, vertical-align and gap.
+- Not run on the Vita. No cost was measured.
+
+**Gate script.** `GATE_KEEP_GOING=1` goes on after a failed check, lists them all and still ends with status 1.
+The main run's ports are below Linux's range for outgoing connections (31700, 31790): 45280 and 45180 had been
+taken by such a connection in two gates.
+
+**Gate.** gate742.log exit 0 (third run; the first two failed on the three things named above: two recorded positions, and the test listener without its port).

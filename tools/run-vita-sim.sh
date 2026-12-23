@@ -23,7 +23,16 @@ set -e
 # Under set -e a failing `a && b` list only stops the script when its LAST
 # command fails, so a multi-part check that fails early would pass silently:
 # every such check ends in `|| fail`.
-fail() { echo "  FAILED: $*"; exit 1; }
+# Unit 742: with GATE_KEEP_GOING=1 a failed check does not end the run: the
+# checks after it still run, so one gate shows every failure. The run ends
+# with exit status 1 all the same (at the very end of this script).
+# FAILS is set once the main autotest run is over; before that, stop.
+FAILS=
+fail() {
+	echo "  FAILED: $*"
+	[ -n "${GATE_KEEP_GOING:-}" ] && [ -n "$FAILS" ] || exit 1
+	echo "$*" >> "$FAILS"
+}
 # The local servers and the netlog receiver run in the background; a run
 # that stops early (a crash, a failed check) must not leave them behind, or
 # the next run's frontend finds a stale receiver on its port and mirrors
@@ -35,7 +44,7 @@ HTTPD=; RX=; BG_JOBS=
 trap 'kill $HTTPD $RX $BG_JOBS $(cat "$OUT"/*.pids 2>/dev/null) 2>/dev/null || true' EXIT
 # The Vita's LAN listener (vita/remote.c) takes 8080 on the device; here
 # that port may be taken, so the simulator's listener moves.
-export VITA_SIM_REMOTE_PORT="${REMOTE_PORT:-45180}"
+export VITA_SIM_REMOTE_PORT="${REMOTE_PORT:-31790}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK="${WORK:-$HOME/vitabrowser-work}"
 NS="$WORK/applytest/upstream/netsurf"
@@ -217,14 +226,15 @@ echo "  JS-history-first: exit $hrc, title ${hft:-none} (Chromium: HISTFIRST 1)"
 # main run's dumps only after both finish), so they start here and are
 # waited for at their own sections. GATE_SERIAL=1 runs them in place, one
 # after another, as before. HP is the main run's httpd port (set below).
-HP="${HTTPD_PORT:-45280}"
+HP="${HTTPD_PORT:-31700}"
 # The background runs' TCP ports sit BELOW Linux's ephemeral range
 # (32768-60999 here): a listener inside it can lose its port to any
 # outgoing connection that happens to be using it as a local port at that
 # moment (the frontend's listener has SO_REUSEADDR, which covers TIME_WAIT,
 # not live sockets). Seen: "remote: cannot listen on :45182, errno 98" and
-# the slow run's interaction 45/52. The main run's 45180/45280-45282 carry
-# the same small, pre-existing exposure.
+# the slow run's interaction 45/52. The main run's own ports (31700-31702,
+# 31790-31799) moved down as well in unit 742: 45280 and 45180 were lost
+# that way in two gates of one day.
 SLOW_HP="${SLOW_HTTPD_PORT:-31290}"; SLOW_REMOTE="${SLOW_REMOTE_PORT:-31182}"
 FORMS_HP="${FORMS_HTTPD_PORT:-31300}"; FORMS_REMOTE="${FORMS_REMOTE_PORT:-31183}"
 # bind_note DIR: say so when a run's LAN listener could not bind (its
@@ -379,7 +389,7 @@ NETLOG_PORT="${NETLOG_PORT:-45199}"
 echo "127.0.0.1:$NETLOG_PORT" > "$OUT/run/ux0:data/VitaBrowser/netlog.cfg"
 # Pass N's network pages: the same page as 01 over http, over https with a
 # trusted certificate, and over https with a rogue one.
-HP="${HTTPD_PORT:-45280}"
+HP="${HTTPD_PORT:-31700}"
 cat > "$OUT/run/ux0:data/VitaBrowser/nettest.txt" <<NET
 NET-http-local http://127.0.0.1:$HP/L1-layout-basics.html
 NET-https-local https://127.0.0.1:$((HP + 1))/L1-layout-basics.html
@@ -869,6 +879,8 @@ CSS-738-thickness file:///app0:/testpages/CSS-738-thickness.html
 CSS-741-calc-font-size file:///app0:/testpages/CSS-741-calc-font-size.html
 CSS-740-monospace file:///app0:/testpages/CSS-740-monospace.html
 CSS-744-layer-first file:///app0:/testpages/CSS-744-layer-first.html
+CSS-742-calc file:///app0:/testpages/CSS-742-calc.html
+CSS-742-divide file:///app0:/testpages/CSS-742-divide.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -1142,7 +1154,9 @@ else
 	# /fetch-count is per server process: JS-lazyimg counts its own image
 	# GETs there, and later pages fetching the same images at the same
 	# time would be counted too.
-	SHB="${SHARD_HTTPD_BASE:-$((30000 + (HP - 45280) * 5))}"
+	# a sandbox's httpd port (45300 and up) moves its shards' ports along
+	SHB=30000; [ "$HP" -lt 45280 ] || SHB=$((30000 + (HP - 45280) * 5))
+	SHB="${SHARD_HTTPD_BASE:-$SHB}"
 	[ "$SHB" -ge 1024 ] 2>/dev/null || SHB=30000
 	GS="${GATE_SHARDS:-8}"; MSH=; WDIRS=; WPIDS=; WHTTPD=
 	if [ "$GS" -gt 0 ]; then
@@ -1304,6 +1318,7 @@ rm -rf "$OUT/pageseg"
 python3 "$ROOT/tools/vita-sim/split-pages.py" "$R/netsurf.log" "$OUT/pageseg" \
 	|| fail "splitting the engine log by page"
 pgseg() { cat "$OUT/pageseg/$1" 2>/dev/null || true; }
+FAILS="$OUT/failed-checks.txt"; : > "$FAILS"	# see fail()
 body() { tail -n +2 "$1"; }	# line 1 names the dump
 body "$R/01-L1-layout-basics.plot" > "$OUT/l1.body"
 nbad=0
@@ -3054,22 +3069,19 @@ fi
 # Unit 674 pixel checks: the separator ::after (rotated border) and a
 # real inline-block bar, both in text lines -- slanted, 11px tall,
 # hanging on the baseline, not straight and not top-aligned
-# (y 20..30). Review 3 re-port: the hang now uses 669's
-# line_baseline (font_plot_style_baseline = 14 here), not the old
-# 0.75*used_height approximation (15), so the bar sits at y 23..33
-# (Chromium 24..34), 1px above the pre-rebase 24..34. Grey is
-# rgb(89,99,110).
+# (y 20..30): y 25..35 as in Chromium, .9 px of it from the translateY
+# (.0625em was no move before unit 742). Grey is rgb(89,99,110).
 sep674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator.png 2>/dev/null | head -1)
 sep674v=
 if [ -n "$sep674s" ]; then
-	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,24 77,34 80,34 77,24 279,24 279,34 280,29 279,22 279,36 80,22 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,25 77,35 80,34 77,25 279,24 279,34 280,29 279,22 279,36 80,22 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-674-separator: [${sep674v}] ([89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 ])"
 [ "$sep674v" = "89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "breadcrumb separator: rotated border, baseline-aligned, 11px tall"
 sepib674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator-ib.png 2>/dev/null | head -1)
 sepib674v=
 if [ -n "$sepib674s" ]; then
-	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,24 77,34 280,24 277,34 278,24 280,34 279,22 279,36 80,22 77,24 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,25 77,35 280,25 277,35 278,25 280,34 279,22 279,36 80,22 77,24 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-674-separator-ib: [${sepib674v}] ([89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 ])"
 [ "$sepib674v" = "89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "inline-block separator: rotated border, baseline-aligned, 11px tall"
@@ -3645,6 +3657,24 @@ s745=$(pgseg CSS-744-layer-first | sed -n 's/.*phases load: .* idle \([0-9]*\), 
 echo "  CSS-744-layer-first: waited ${s745:-no result} ms while loading 60 style elements (1000 or less)"
 [ -n "$s745" ] && [ "$s745" -le 1000 ] || fail "waiting between the steps of a load"
 
+# Unit 742: values made with calc() / min() / max() / clamp() / round() that
+# were dropped or resolved to nothing. Rows are rectangles; what only shows
+# in paint is read from the frame: transforms (85,46 119,68 357,69 387,128),
+# background-position (605,58 703,78 752,35), a radius in em (867,66),
+# z-index (35,128) and a background-size in em (227,110).
+c742=$(pgseg CSS-742-calc | sed -n 's/.*\[js\] \(C742: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-742-calc: ${c742:-no result} (C742: 80/80 passed)"
+pgseg CSS-742-calc | grep -o '\[js\] C742 .*FAIL.*' | head -8 | sed 's/^/  /' || true
+[ "$c742" = "C742: 80/80 passed" ] || fail "calculated values in layout"
+s742=$(ls "$OUT"/snaps/N-*-CSS-742-calc.png 2>/dev/null | head -1)
+s742px=
+[ -n "$s742" ] && s742px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s742" 85,46 119,68 357,69 605,58 703,78 752,35 867,66 35,128 227,110 387,128 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+echo "  CSS-742-calc painted: ${s742px:-none}"
+[ "$s742px" = "0,0,255 0,0,255 0,0,255 255,0,0 255,0,0 255,0,0 238,238,238 0,0,255 255,0,0 0,0,255 " ] || fail "calculated values: what CSS-742-calc paints"
+# A division by zero in calc() ended the browser (unit 742): it is infinity.
+d742=$(pgseg CSS-742-divide | sed -n 's/.*\[js\] \(D742: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-742-divide: ${d742:-no result} (D742: 8/8 passed)"
+[ "$d742" = "D742: 8/8 passed" ] || fail "calc() with a division by zero"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -4057,7 +4087,7 @@ echo "  CSS-transform-scale-zero: [${tsz619v}] ([w w w R w R R w R w ])"
 # painted over the page. css_rewrite folds calc() in translate args to
 # the single dimension/percentage the parser accepts. Rows a-i: hidden
 # / shifted / mixed / Y / two-arg (see the page header); row g is the
-# mixed pct+px case, percent component only. Row j: same calc in an
+# mixed pct+px case (its px were dropped before unit 742). Row j: same calc in an
 # inline style= (inline call site). Row k: 40-deep nesting, over the
 # fold's depth limit of 16, so left unchanged and unshifted (R).
 occ668s=$(ls "$OUT"/snaps/N-*-CSS-offcanvas-calc.png 2>/dev/null | head -1)
@@ -4065,8 +4095,8 @@ occ668v=
 if [ -n "$occ668s" ]; then
 	occ668v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$occ668s" 30,50 100,50 30,90 100,90 30,130 130,130 30,170 195,170 30,210 50,210 30,250 130,250 100,290 30,305 30,330 30,380 30,365 150,380 30,410 100,410 30,450 100,450 | awk '{printf "%s ", ($4 == 0 ? "R" : ($4 == 255 ? "w" : "?"))}')
 fi
-echo "  CSS-offcanvas-calc: [${occ668v}] ([w w w w R w R w w R R w w R w R w w w w R R ])"
-[ "$occ668v" = "w w w w R w R w w R R w w R w R w w w w R R " ] || fail "calc() in translate*()"
+echo "  CSS-offcanvas-calc: [${occ668v}] ([w w w w R w R w w R R w R R w R w w w w R R ])"
+[ "$occ668v" = "w w w w R w R w w R R w R R w R w w w w R R " ] || fail "calc() in translate*()"
 # Unit 620: getComputedStyle answers logical properties (padding / margin
 # / inset / border inline & block sides, shorthands, rtl, inline / block
 # sizes) and the offsets, min / max sizes and border widths under them.
@@ -6662,6 +6692,12 @@ isum_slow=$(sed -n 's/.*interact: \([0-9]*\/[0-9]*\) passed.*/\1/p' "$S2/ux0:dat
 echo "  interaction pass at the Vita's pace: ${isum_slow:-no summary} passed"
 [ "$bad" -eq 0 ] && [ "$same" -gt 0 ] && [ "$jsw_slow" -ge 4 ] && \
 	[ -n "$isum_slow" ] && [ "${isum_slow%/*}" = "${isum_slow#*/}" ] || fail "at the Vita's pace"
+
+if [ -n "$FAILS" ] && [ -s "$FAILS" ]; then
+	echo "== $(wc -l < "$FAILS") failed checks (GATE_KEEP_GOING) =="
+	sed 's/^/  FAILED: /' "$FAILS"
+	exit 1
+fi
 
 # Unit 403: every check passed. A fresh main autotest run made under
 # GATE_REUSE_AUTOTEST=1 becomes the one cached run (the latest only).

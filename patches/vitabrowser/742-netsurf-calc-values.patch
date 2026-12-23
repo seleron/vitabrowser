@@ -1,0 +1,880 @@
+# netsurf: Values made with calc(), min(), max(), clamp() and round() (patch 742)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 746)
+#
+# Many properties took a calculated value and then lost it: the parser dropped
+# it, the cascade had no place to keep it, or layout asked for the pixels without
+# saying what a percentage is a percentage of. margin and padding with a
+# percentage came out as 0, line-height kept its old value, flex-basis fell back
+# to the content's width, and calc() columns to equal ones.
+# Now the expression is kept with the style and worked out where the reference
+# size is known: margins, padding, line-height, vertical-align, flex-basis, gaps,
+# grid tracks, text-indent, min-height, max-height, table cells, background-position and
+# translate(). Plain numbers (order, z-index, flex-grow, flex-shrink,
+# column-count) are worked out in the cascade. round(), mod(), rem(), abs() and
+# sign() work with any unit, the other functions of CSS math with constants.
+# A division by zero in calc() ended the browser; it is infinity now.
+# Wrong for plain values too, and fixed on the way: percentage gaps, a `%, px`
+# translate, rem in translate, turn and rad, three and four part background
+# positions, and line-height in em or %, which children inherited as a factor.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -1208,6 +1208,14 @@
+ 					}
+ 				} else n = -1;
+ 			}
++			if (n < 0 && !columns && !is_minmax &&
++					(*fn_start | 0x20) == 'c' &&
++					(size_t)(p - fn_start) + 1 < cap - pos) {
++				/* unit 742: a calc() row, for libcss */
++				n = (int)(p - fn_start);
++				memcpy(out + pos, fn_start, (size_t)n);
++				out[pos + n++] = ' ';
++			}
+ 			if (n < 0)
+ 				n = macsurf__emit_one_track(out + pos, cap - pos,
+ 						"1fr", 3);
+@@ -1782,6 +1790,25 @@
+ 	return (int)n;
+ }
+ 
++/** VitaBrowser unit 742: has a track list a calc(), which only libcss can
++ * make a track of? Not for what its parser of raw lists cannot hold: the
++ * auto-fill and auto-fit counts, or more than eight columns. */
++static bool
++macsurf__grid_needs_libcss(const char *p, const char *end)
++{
++	const char *q;
++	bool calc = false;
++
++	for (q = p; q + 5 < end; q++) {
++		if ((q[0] == 'c' || q[0] == 'C') &&
++				strncasecmp(q, "calc(", 5) == 0)
++			calc = true;
++		else if (strncasecmp(q, "auto-f", 6) == 0)
++			return false;
++	}
++	return calc && macsurf__count_grid_columns_text(p, end) <= 8;
++}
++
+ /* fixes115/117 - rewrite every `grid-template-columns: VALUE` declaration
+  * inside the buffer to `-macsurf-grid: <tracks>` followed by enough
+  * spaces to preserve the original byte count. The replacement is shorter
+@@ -1915,6 +1942,20 @@
+ 					}
+ 				}
+ 			}
++			if (macsurf__grid_needs_libcss(vp, vend) &&
++					(size_t)(vend - vp) <= tracks_room) {
++				/* unit 742: -macsurf-grid reads the raw list */
++				tracks_written = (size_t)(vend - vp);
++				memcpy(buf + prefix_len, vp, tracks_written);
++				memcpy(out + i, buf,
++						prefix_len + tracks_written);
++				memset(out + i + prefix_len + tracks_written,
++						' ', total_replace -
++						prefix_len - tracks_written);
++				free(xbuf);
++				i = val_end;
++				continue;
++			}
+ 			tracks_written = macsurf__emit_grid_tracks(vp, vend,
+ 					buf + prefix_len, tracks_room, true);
+ 			{
+@@ -5020,10 +5061,8 @@
+  *   pure percent -> -100%      (exact)
+  *   pure px      -> -310px     (exact, within the int8 range the
+  *                               plain-px parser already clamps to)
+- *   mixed        -> percent component only (the px term is dropped:
+- *                   calc(-100% - 10px) -> -100%, still fully
+- *                   off-screen; the exact form needs a libcss
+- *                   storage change, see notes/libcss-proposal.md)
++ *   mixed        -> left as it is; libcss stores both parts since
++ *                   unit 742
+  * Only %, px, unitless numbers and + - * / in parentheses are
+  * evaluated; anything else (em/rem/vw, var(), % * px) is left
+  * byte-for-byte unchanged. Same-size, copy-on-write; runs before
+@@ -5289,8 +5328,8 @@
+ 		rlen = macsurf__tcalc_format(rep, rep_size, v.pct, "%");
+ 	else if (v.pct == 0.0 && v.px != 0.0)
+ 		rlen = macsurf__tcalc_format(rep, rep_size, v.px, "px");
+-	else if (v.pct != 0.0)  /* mixed: percent component only */
+-		rlen = macsurf__tcalc_format(rep, rep_size, v.pct, "%");
++	else if (v.pct != 0.0)  /* mixed: libcss reads it (unit 742) */
++		return false;
+ 	else
+ 		return snprintf(rep, rep_size, "0") >= 0;
+ 	return rlen > 0 && (size_t)rlen < rep_size;
+diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -274,4 +274,31 @@
+ 	*b = box_ink__clamp(fb);
+ }
+ 
++/**
++ * VitaBrowser unit 742: a background-position that is no plain percentage, in
++ * device px. The percentage in a calc() (`right 9px` is 100% - 9px) is of
++ * room, what the image leaves of the box, which may be negative.
++ */
++static inline css_fixed box_bgpos(const css_computed_style *style,
++		const css_unit_ctx *unit_len_ctx,
++		css_fixed length, css_unit unit, int room)
++{
++	int px = 0, none = 0, some = 0;
++
++	if (unit != CSS_UNIT_CALC && unit != CSS_UNIT_MIN &&
++			unit != CSS_UNIT_MAX && unit != CSS_UNIT_CLAMP)
++		return css_unit_len2device_px(style, unit_len_ctx, length,
++				unit);
++	if (room >= 0) {
++		css_unit_len2device_px_ref(style, unit_len_ctx, length, unit,
++				room, &px);
++	} else if (css_unit_len2device_px_ref(style, unit_len_ctx, length,
++				unit, 0, &none) &&
++			css_unit_len2device_px_ref(style, unit_len_ctx, length,
++				unit, -room, &some)) {
++		px = 2 * none - some;	/* the same line, backwards */
++	}
++	return INTTOFIX(px);
++}
++
+ #endif
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -555,8 +555,8 @@
+ 	if (unit == CSS_UNIT_PCT) {
+ 		return FPCT_OF_INT_TOINT(value, width);
+ 	} else {
+-		return FIXTOINT(css_unit_len2device_px(style, unit_len_ctx,
+-				value, unit));
++		/* unit 742: a calc() with a percentage too */
++		return lh__side_px(unit_len_ctx, style, value, unit, width);
+ 	}
+ }
+ 
+@@ -940,9 +940,16 @@
+ 		if (ch == AUTO)
+ 			return AUTO;
+ 		h = FPCT_OF_INT_TOINT(value, ch);
+-	} else {
+-		h = FIXTOINT(css_unit_len2device_px(b->style,
+-				&content->unit_len_ctx, value, unit));
++	} else if (!css_unit_len2device_px_ref(b->style, &content->unit_len_ctx,
++			value, unit, -1, &h)) {
++		/* unit 742: a calc() with a percentage. It was 0 here. */
++		const struct box *cb = layout_pct_cb(b);
++		int ch = cb != NULL ?
++			layout_definite_content_height(content, cb, depth + 1) :
++			content->base.available_height;
++		if (ch == AUTO || !css_unit_len2device_px_ref(b->style,
++				&content->unit_len_ctx, value, unit, ch, &h))
++			return AUTO;
+ 	}
+ 	if (css_computed_box_sizing(b->style) == CSS_BOX_SIZING_BORDER_BOX) {
+ 		for (side = TOP; side == TOP || side == BOTTOM;
+@@ -1956,8 +1963,8 @@
+ 		css_unit gu = CSS_UNIT_PX;
+ 		if (css_computed_column_gap(block->style, &gl, &gu) ==
+ 				CSS_COLUMN_GAP_SET && gu != CSS_UNIT_PCT) {
+-			int gap = FIXTOINT(css_unit_len2device_px(block->style,
+-					&content->unit_len_ctx, gl, gu));
++			int gap = lh__gap_px(&content->unit_len_ctx,
++					block->style, gl, gu, 0);
+ 			if (gap > 0) {
+ 				max += gap * (flex_n - 1);
+ 				if (css_computed_flex_wrap(block->style) ==
+@@ -2026,9 +2033,10 @@
+ 			}
+ 			if (n > 1 && css_computed_column_gap(block->style,
+ 					&gl, &gu) == CSS_COLUMN_GAP_SET) {
+-				gap = FIXTOINT(css_unit_len2device_px(
+-						block->style,
+-						&content->unit_len_ctx, gl, gu));
++				/* unit 742: a percentage of the width being
++				 * found counts as 0 */
++				gap = lh__gap_px(&content->unit_len_ctx,
++						block->style, gl, gu, 0);
+ 				if (gap < 0)
+ 					gap = 0;
+ 				rmin += gap * (n - 1);
+@@ -2073,10 +2081,9 @@
+ 				if (css_computed_column_gap(block->style,
+ 						&gl, &gu) ==
+ 						CSS_COLUMN_GAP_SET) {
+-					cgap = FIXTOINT(css_unit_len2device_px(
+-						block->style,
++					cgap = lh__gap_px(
+ 						&content->unit_len_ctx,
+-						gl, gu));
++						block->style, gl, gu, 0);
+ 					if (cgap < 0)
+ 						cgap = 0;
+ 				}
+@@ -3166,8 +3173,8 @@
+ 	if (gap_type == CSS_COLUMN_GAP_NORMAL) {
+ 		gap = layout_multicol_default_gap(block, unit_len_ctx);
+ 	} else if (gap_type == CSS_COLUMN_GAP_SET) {
+-		gap = FIXTOINT(css_unit_len2device_px(block->style,
+-				unit_len_ctx, gap_len, gap_unit));
++		gap = lh__gap_px(unit_len_ctx, block->style, gap_len,
++				gap_unit, available_width);
+ 	} else {
+ 		gap = 0;
+ 	}
+@@ -4623,8 +4630,12 @@
+ 		/* min-height */
+ 		if (ns_computed_min_height(box->style, &value, &unit) ==
+ 				CSS_MIN_HEIGHT_SET &&
+-		    css_unit_len2device_px_ref(box->style, unit_len_ctx,
+-				value, unit, ref, &h)) {
++		    (css_unit_len2device_px_ref(box->style, unit_len_ctx,
++				value, unit, ref, &h) ||
++		     /* unit 742: with no height to be a part of, the
++		      * percentage counts as 0 */
++		     css_unit_len2device_px_ref(box->style, unit_len_ctx,
++				value, unit, 0, &h))) {
+ 			h = h > mbp ? h - mbp : 0;
+ 			if (h > box->height) {
+ 				box->height = h;
+@@ -9168,9 +9179,11 @@
+ 
+ 		width = min(max(box->min_width, available_width),
+ 			box->max_width);
+-		width -= box->margin[LEFT] + box->border[LEFT].width +
++		width -= lh__shrink_mbp(&content->unit_len_ctx, box, width,
++			box->margin[LEFT] + box->border[LEFT].width +
+ 			box->padding[LEFT] + box->padding[RIGHT] +
+-			box->border[RIGHT].width + box->margin[RIGHT];
++			box->border[RIGHT].width + box->margin[RIGHT],
++			available_width);
+ 
+ 		/* Adjust for {min|max}-width */
+ 		if (max_width >= 0 && width > max_width) width = max_width;
+@@ -9228,9 +9241,11 @@
+ 
+ 			width = min(max(box->min_width, available_width),
+ 				box->max_width);
+-			width -= box->margin[LEFT] + box->border[LEFT].width +
++			width -= lh__shrink_mbp(&content->unit_len_ctx, box, width,
++				box->margin[LEFT] + box->border[LEFT].width +
+ 				box->padding[LEFT] + box->padding[RIGHT] +
+-				box->border[RIGHT].width + box->margin[RIGHT];
++				box->border[RIGHT].width + box->margin[RIGHT],
++				available_width);
+ 
+ 			/* Adjust for {min|max}-width */
+ 			if (max_width >= 0 && width > max_width)
+@@ -9262,9 +9277,11 @@
+ 
+ 			width = min(max(box->min_width, available_width),
+ 				box->max_width);
+-			width -= box->margin[LEFT] + box->border[LEFT].width +
++			width -= lh__shrink_mbp(&content->unit_len_ctx, box, width,
++				box->margin[LEFT] + box->border[LEFT].width +
+ 				box->padding[LEFT] + box->padding[RIGHT] +
+-				box->border[RIGHT].width + box->margin[RIGHT];
++				box->border[RIGHT].width + box->margin[RIGHT],
++				available_width);
+ 
+ 			/* Adjust for {min|max}-width */
+ 			if (max_width >= 0 && width > max_width)
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -313,6 +313,17 @@
+ 	ctx->horizontal = lh__flex_main_is_horizontal(flex);
+ 	ctx->main_reversed = lh__flex_direction_reversed(flex);
+ 
++	return ctx;
++}
++
++/**
++ * VitaBrowser unit 742: the container's gaps. A percentage is of its content
++ * box, so this waits for the width; ctx was made with it before.
++ */
++static void layout_flex__set_gaps(struct flex_ctx *ctx, int available_width)
++{
++	const struct box *flex = ctx->flex;
++
+ 	/* Resolve the gaps to device pixels once per container.
+ 	 * CSS_COLUMN_GAP_NORMAL => 0 for flex (per spec).
+ 	 * The gap properties belong to the axis they separate, not to
+@@ -332,9 +343,9 @@
+ 		uint8_t gap_type = css_computed_column_gap(flex->style,
+ 				&gap_len, &gap_unit);
+ 		if (gap_type == CSS_COLUMN_GAP_SET) {
+-			col_gap_px = FIXTOINT(css_unit_len2device_px(
+-					flex->style, ctx->unit_len_ctx,
+-					gap_len, gap_unit));
++			col_gap_px = lh__gap_px(ctx->unit_len_ctx,
++					flex->style, gap_len, gap_unit,
++					available_width);
+ 			if (col_gap_px < 0) {
+ 				col_gap_px = 0;
+ 			}
+@@ -345,9 +356,9 @@
+ 		gap_type = css_computed_row_gap(flex->style,
+ 				&gap_len, &gap_unit);
+ 		if (gap_type == CSS_COLUMN_GAP_SET) {
+-			row_gap_px = FIXTOINT(css_unit_len2device_px(
+-					flex->style, ctx->unit_len_ctx,
+-					gap_len, gap_unit));
++			row_gap_px = lh__gap_px(ctx->unit_len_ctx,
++					flex->style, gap_len, gap_unit,
++					flex->height);
+ 			if (row_gap_px < 0) {
+ 				row_gap_px = 0;
+ 			}
+@@ -361,8 +372,6 @@
+ 			ctx->cross_gap = col_gap_px;
+ 		}
+ 	}
+-
+-	return ctx;
+ }
+ 
+ /**
+@@ -651,11 +660,16 @@
+ 			item->base_size = FPCT_OF_INT_TOINT(
+ 					item->basis_length,
+ 					available_width);
+-		} else {
+-			item->base_size = FIXTOINT(css_unit_len2device_px(
+-					b->style, ctx->unit_len_ctx,
+-					item->basis_length,
+-					item->basis_unit));
++		} else if (!css_unit_len2device_px_ref(b->style,
++				ctx->unit_len_ctx, item->basis_length,
++				item->basis_unit, ctx->horizontal ?
++					available_width : ctx->available_main,
++				&item->base_size)) {
++			/* unit 742: a calc() with a percentage of a size that
++			 * is not known: as the percentage above */
++			item->base_size = AUTO;
++		} else if (item->base_size < 0) {
++			item->base_size = 0;
+ 		}
+ 
+ 	} else if (item->basis == CSS_FLEX_BASIS_AUTO) {
+@@ -726,7 +740,10 @@
+ 		if (ctx->horizontal == false) {
+ 			item->base_size = b->height;
+ 		} else {
+-			item->base_size = content_max_width - delta_outer_main;
++			item->base_size = content_max_width -
++					lh__shrink_mbp(ctx->unit_len_ctx, b,
++						content_max_width,
++						delta_outer_main, -1);
+ 		}
+ 	}
+ 
+@@ -2698,6 +2715,8 @@
+ 		}
+ 	}
+ 
++	layout_flex__set_gaps(ctx, available_width);
++
+ 	if (ctx->horizontal) {
+ 		ctx->available_main = available_width;
+ 		ctx->available_cross = ctx->flex->height;
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -468,6 +468,9 @@
+  * a floor; an fr row whose minimum is a floor, not its content */
+ #define MACSURF_GRID_TRACK_UNIT_ROW_AUTO_FLOOR 10
+ #define MACSURF_GRID_TRACK_UNIT_ROW_FR_FLOOR   11
++/* VitaBrowser unit 742: calc() of a percentage (1/64, bits 27..14) and a
++ * length (1/4 px, bits 13..0), both signed */
++#define MACSURF_GRID_TRACK_UNIT_PCT_PX 14
+ /* unit 604: an fr row's minimum when the free height is shared */
+ #define ROW_FR_MIN(r) (row_fr_floor[r] ? row_floor[r] : row_max_h[r])
+ 
+@@ -890,8 +893,8 @@
+ 	/* column-gap applies between adjacent columns. */
+ 	if (css_computed_column_gap(grid->style, &gap_len, &gap_unit) ==
+ 			CSS_COLUMN_GAP_SET) {
+-		col_gap = (int)FIXTOINT(css_unit_len2device_px(grid->style,
+-				unit_len_ctx, gap_len, gap_unit));
++		col_gap = lh__gap_px(unit_len_ctx, grid->style, gap_len,
++				gap_unit, container_width);
+ 		if (col_gap < 0) col_gap = 0;
+ 	}
+ 	/* row-gap applies between adjacent rows; its own property. */
+@@ -899,8 +902,8 @@
+ 	gap_unit = CSS_UNIT_PX;
+ 	if (css_computed_row_gap(grid->style, &gap_len, &gap_unit) ==
+ 			CSS_COLUMN_GAP_SET) {
+-		row_gap = (int)FIXTOINT(css_unit_len2device_px(grid->style,
+-				unit_len_ctx, gap_len, gap_unit));
++		row_gap = lh__gap_px(unit_len_ctx, grid->style, gap_len,
++				gap_unit, grid->height);
+ 		if (row_gap < 0) row_gap = 0;
+ 	}
+ 
+@@ -1029,6 +1032,18 @@
+ 				if (px < 0) px = 0;
+ 				track_widths[i] = px;
+ 				fixed_total += px;
++			} else if (unit == MACSURF_GRID_TRACK_UNIT_PCT_PX) {
++				int l = (int) ((uint32_t) pk & 0x3fff);
++				float w;
++
++				if (l & 0x2000)
++					l -= 0x4000;
++				/* value is sign-extended, so is value / 2^14 */
++				w = (float) ((value - l) / 0x4000) *
++						(float) container_width /
++						6400.0f + (float) l / 4.0f;
++				track_widths[i] = w > 0.0f ? (int) (w + 0.01f) : 0;
++				fixed_total += track_widths[i];
+ 			} else if (unit == MACSURF_GRID_TRACK_UNIT_FR) {
+ 				fr_track[i] = true;	/* unit 623 */
+ 				/* Marker: negative means "fr placeholder";
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -427,6 +427,44 @@
+ 	return align_self;
+ }
+ 
++/** VitaBrowser: is this a calc-family unit (calc/min/max/clamp)? */
++static inline bool vb_unit_is_calc(css_unit unit)
++{
++	return unit == CSS_UNIT_CALC || unit == CSS_UNIT_MIN ||
++		unit == CSS_UNIT_MAX || unit == CSS_UNIT_CLAMP;
++}
++
++/**
++ * VitaBrowser unit 742: a margin or padding that is no plain percentage, in
++ * device px. A percentage inside a calc() is of ref, the containing block's
++ * width; css_unit_len2device_px() knows none and made the whole value 0.
++ */
++static inline int lh__side_px(const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style,
++		css_fixed value, css_unit unit, int ref)
++{
++	int px = 0;
++
++	if (!vb_unit_is_calc(unit))
++		return FIXTOINT(css_unit_len2device_px(style, unit_len_ctx,
++				value, unit));
++	return css_unit_len2device_px_ref(style, unit_len_ctx, value, unit,
++			ref > 0 ? ref : 0, &px) ? px : 0;
++}
++
++/**
++ * VitaBrowser unit 742: a gap in device px. A percentage is of the
++ * container's content box, and of nothing (AUTO) counts as 0.
++ */
++static inline int lh__gap_px(const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style,
++		css_fixed value, css_unit unit, int ref)
++{
++	if (unit == CSS_UNIT_PCT)
++		return ref > 0 ? FPCT_OF_INT_TOINT(value, ref) : 0;
++	return lh__side_px(unit_len_ctx, style, value, unit, ref);
++}
++
+ /**
+  * Determine width of margin, borders, and padding on one side of a box.
+  *
+@@ -436,23 +474,18 @@
+  * \param margin   whether margin width is required
+  * \param border   whether border width is required
+  * \param padding  whether padding width is required
++ * \param ref      containing block's width, for a calc() with a percentage
+  * \param fixed    increased by sum of fixed margin, border, and padding
+  * \param frac     increased by sum of fractional margin and padding
+  */
+-/** VitaBrowser: is this a calc-family unit (calc/min/max/clamp)? */
+-static inline bool vb_unit_is_calc(css_unit unit)
+-{
+-	return unit == CSS_UNIT_CALC || unit == CSS_UNIT_MIN ||
+-		unit == CSS_UNIT_MAX || unit == CSS_UNIT_CLAMP;
+-}
+-
+-static inline void calculate_mbp_width(
++static inline void lh__mbp_width(
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const css_computed_style *style,
+ 		unsigned int side,
+ 		bool margin,
+ 		bool border,
+ 		bool padding,
++		int ref,
+ 		int *fixed,
+ 		float *frac)
+ {
+@@ -470,9 +503,8 @@
+ 			if (unit == CSS_UNIT_PCT) {
+ 				*frac += FIXTOFLT(FDIV(value, F_100));
+ 			} else {
+-				*fixed += FIXTOINT(css_unit_len2device_px(
+-						style, unit_len_ctx,
+-						value, unit));
++				*fixed += lh__side_px(unit_len_ctx, style,
++						value, unit, ref);
+ 			}
+ 		}
+ 	}
+@@ -497,15 +529,31 @@
+ 			/* VitaBrowser patch 338: padding is never negative
+ 			 * (a calc() result is clamped at computed-value
+ 			 * time) */
+-			int pad = FIXTOINT(css_unit_len2device_px(
+-					style, unit_len_ctx,
+-					value, unit));
++			int pad = lh__side_px(unit_len_ctx, style,
++					value, unit, ref);
+ 			if (pad > 0)
+ 				*fixed += pad;
+ 		}
+ 	}
+ }
+ 
++/** lh__mbp_width() where the containing block's width is not known, or the
++ * box's intrinsic width is asked for: a percentage in a calc() counts as 0,
++ * as in browsers. */
++static inline void calculate_mbp_width(
++		const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style,
++		unsigned int side,
++		bool margin,
++		bool border,
++		bool padding,
++		int *fixed,
++		float *frac)
++{
++	lh__mbp_width(unit_len_ctx, style, side, margin, border, padding, 0,
++			fixed, frac);
++}
++
+ /** Unit 730: the room a drop-down has around its text for its own parts:
+  * 4 px before it, 16 after it for the arrow, 1 above and below. */
+ #define SELECT_LEFT 4
+@@ -521,6 +569,41 @@
+ }
+ 
+ /**
++ * VitaBrowser unit 742: what the margins, borders and padding take of a box's
++ * width in the shrink-to-fit case: of an intrinsic width (min_width,
++ * max_width) only what layout_minmax_block() put there, where a percentage
++ * was not yet known. Taking the real ones off left the content too narrow.
++ *
++ * \param width  the width chosen from the two and the available one
++ * \param used   the real ones
++ * \param avail  what the box and the real ones have to fit in, or -1
++ */
++static inline int lh__shrink_mbp(const css_unit_ctx *unit_len_ctx,
++		const struct box *box, int width, int used, int avail)
++{
++	int fixed = 0, other = 0, content, least;
++	float frac = 0, unused = 0;
++
++	if (width != box->max_width && width != box->min_width)
++		return used;
++	calculate_mbp_width(unit_len_ctx, box->style, LEFT,
++			true, true, true, &fixed, &frac);
++	calculate_mbp_width(unit_len_ctx, box->style, RIGHT,
++			true, true, true, &fixed, &frac);
++	lh__mbp_width(unit_len_ctx, box->style, LEFT,
++			true, true, true, 1000, &other, &unused);
++	lh__mbp_width(unit_len_ctx, box->style, RIGHT,
++			true, true, true, 1000, &other, &unused);
++	if (frac == 0 && fixed == other)
++		return used;	/* no percentage */
++	content = width - fixed - (int)(frac * width + 0.5f);
++	least = box->min_width - fixed - (int)(frac * box->min_width + 0.5f);
++	if (avail >= 0 && content > avail - used)
++		content = max(least, avail - used);
++	return width - content;
++}
++
++/**
+  * Adjust a specified width or height for the box-sizing property.
+  *
+  * This turns the specified dimension into a content-box dimension.
+@@ -552,12 +635,14 @@
+ 		int fixed = 0;
+ 		float frac = 0;
+ 
+-		calculate_mbp_width(unit_len_ctx, box->style,
++		lh__mbp_width(unit_len_ctx, box->style,
+ 				setwidth ? LEFT : TOP,
+-				false, true, true, &fixed, &frac);
+-		calculate_mbp_width(unit_len_ctx, box->style,
++				false, true, true, available_width,
++				&fixed, &frac);
++		lh__mbp_width(unit_len_ctx, box->style,
+ 				setwidth ? RIGHT : BOTTOM,
+-				false, true, true, &fixed, &frac);
++				false, true, true, available_width,
++				&fixed, &frac);
+ 		orig -= frac * available_width + fixed;
+ 		*dimension = orig > 0 ? orig : 0;
+ 	}
+@@ -995,11 +1080,18 @@
+ 				*max_height = ref >= 0 ?
+ 					FPCT_OF_INT_TOINT(value, ref) : -1;
+ 			} else {
+-				*max_height = FIXTOINT(css_unit_len2device_px(
+-						style, unit_len_ctx,
+-						value, unit));
+ 				/* VitaBrowser: box-sizing applies to max-height
+ 				 * as to height and the widths */
++				/* unit 742: with a percentage of a height that
++				 * is not known there is no maximum */
++				if (!css_unit_len2device_px_ref(style,
++						unit_len_ctx, value, unit,
++						vb_unit_is_calc(unit) ?
++						lh__pct_height_ref(box,
++							viewport_height) : -1,
++						max_height))
++					*max_height = -1;
++				else
+ 				layout_handle_box_sizing(unit_len_ctx, box,
+ 						available_width, false,
+ 						max_height);
+@@ -1029,9 +1121,15 @@
+ 				*min_height = ref >= 0 ?
+ 					FPCT_OF_INT_TOINT(value, ref) : 0;
+ 			} else {
+-				*min_height = FIXTOINT(css_unit_len2device_px(
+-						style, unit_len_ctx,
+-						value, unit));
++				/* unit 742: a percentage of a height that is
++				 * not known counts as 0 */
++				*min_height = lh__side_px(unit_len_ctx, style,
++						value, unit,
++						vb_unit_is_calc(unit) ?
++						lh__pct_height_ref(box,
++							viewport_height) : -1);
++				if (*min_height < 0)
++					*min_height = 0;
+ 				/* VitaBrowser: and to min-height -- google's
+ 				 * Sign-in (border-box, min-height 40px, 10px
+ 				 * padding) came out 60px tall */
+@@ -1058,9 +1156,9 @@
+ 					margin[i] = FPCT_OF_INT_TOINT(value,
+ 							available_width);
+ 				} else {
+-					margin[i] = FIXTOINT(css_unit_len2device_px(
+-							style, unit_len_ctx,
+-							value, unit));
++					margin[i] = lh__side_px(unit_len_ctx,
++							style, value, unit,
++							available_width);
+ 				}
+ 			} else {
+ 				margin[i] = AUTO;
+@@ -1077,9 +1175,8 @@
+ 				padding[i] = FPCT_OF_INT_TOINT(value,
+ 						available_width);
+ 			} else {
+-				padding[i] = FIXTOINT(css_unit_len2device_px(
+-						style, unit_len_ctx,
+-						value, unit));
++				padding[i] = lh__side_px(unit_len_ctx, style,
++						value, unit, available_width);
+ 			}
+ 			/* VitaBrowser patch 338: padding is never negative.
+ 			 * MDN pads its page grid with max(1rem, calc(50vw -
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -53,6 +53,7 @@
+ #include "html/box.h"
+ #include "html/box_construct.h"	/* unit 557: box_extract_link */
+ #include "html/box_inspect.h"
++#include "html/box_ink.h"	/* unit 742: box_bgpos */
+ #include "html/object.h"
+ #include "javascript/js.h"	/* patch 250: js_fire_script_load */
+ #include "macos9_deathrow.h"
+@@ -780,20 +781,20 @@
+ 				if (hunit == CSS_UNIT_PCT) {
+ 					l = (width - w) * hpos / INTTOFIX(100);
+ 				} else {
+-					l = FIXTOINT(css_unit_len2device_px(
++					l = FIXTOINT(box_bgpos(
+ 							box->style,
+ 							&c->unit_len_ctx,
+-							hpos, hunit));
++							hpos, hunit, width - w));
+ 				}
+ 
+ 				h = content_get_height(box->background);
+ 				if (vunit == CSS_UNIT_PCT) {
+ 					t = (height - h) * vpos / INTTOFIX(100);
+ 				} else {
+-					t = FIXTOINT(css_unit_len2device_px(
++					t = FIXTOINT(box_bgpos(
+ 							box->style,
+ 							&c->unit_len_ctx,
+-							vpos, vunit));
++							vpos, vunit, height - h));
+ 				}
+ 
+ 				/* Redraw area depends on background-repeat */
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -2658,18 +2658,20 @@
+ 			x += ((int)ceilf(width * scale) - bg_tile_w) *
+ 				FIXTOFLT(hpos) / 100.;
+ 		} else {
+-			x += (int) (FIXTOFLT(css_unit_len2device_px(
++			x += (int) (FIXTOFLT(box_bgpos(
+ 					background->style, unit_len_ctx,
+-					hpos, hunit)) * scale);
++					hpos, hunit, (int) (width - bg_tile_w /
++						scale))) * scale);
+ 		}
+ 
+ 		if (vunit == CSS_UNIT_PCT) {
+ 			y += ((int)ceilf(height * scale) - bg_tile_h) *
+ 				FIXTOFLT(vpos) / 100.;
+ 		} else {
+-			y += (int) (FIXTOFLT(css_unit_len2device_px(
++			y += (int) (FIXTOFLT(box_bgpos(
+ 					background->style, unit_len_ctx,
+-					vpos, vunit)) * scale);
++					vpos, vunit, (int) (height - bg_tile_h /
++						scale))) * scale);
+ 		}
+ 	}
+ 
+@@ -3342,9 +3344,11 @@
+ 				plot_content = false;
+ 			}
+ 		} else {
+-			x += (int) (FIXTOFLT(css_unit_len2device_px(
++			x += (int) (FIXTOFLT(box_bgpos(
+ 					box->style, unit_len_ctx,
+-					hpos, hunit)) * scale);
++					hpos, hunit, (int) ((b.x1 - b.x0) / scale) -
++					content_get_width(
++						box->background))) * scale);
+ 		}
+ 
+ 		if (vunit == CSS_UNIT_PCT) {
+@@ -3352,9 +3356,11 @@
+ 					content_get_height(box->background) *
+ 					scale) * FIXTOFLT(vpos) / 100.;
+ 		} else {
+-			y += (int) (FIXTOFLT(css_unit_len2device_px(
++			y += (int) (FIXTOFLT(box_bgpos(
+ 					box->style, unit_len_ctx,
+-					vpos, vunit)) * scale);
++					vpos, vunit, (int) ((b.y1 - b.y0) / scale) -
++					content_get_height(
++						box->background))) * scale);
+ 		}
+ 	}
+ 
+@@ -4358,15 +4364,19 @@
+ 				x += ((int)ceilf(width * scale) - tile_w) *
+ 					FIXTOFLT(hpos) / 100.;
+ 			} else {
+-				x += (int)(FIXTOFLT(css_unit_len2device_px(
+-						owner->style, unit_len_ctx, hpos, hunit)) * scale);
++				x += (int)(FIXTOFLT(box_bgpos(
++						owner->style, unit_len_ctx,
++						hpos, hunit, (int)(width - tile_w /
++							scale))) * scale);
+ 			}
+ 			if (vunit == CSS_UNIT_PCT) {
+ 				y += ((int)ceilf(height * scale) - tile_h) *
+ 					FIXTOFLT(vpos) / 100.;
+ 			} else {
+-				y += (int)(FIXTOFLT(css_unit_len2device_px(
+-						owner->style, unit_len_ctx, vpos, vunit)) * scale);
++				y += (int)(FIXTOFLT(box_bgpos(
++						owner->style, unit_len_ctx,
++						vpos, vunit, (int)(height - tile_h /
++							scale))) * scale);
+ 			}
+ 
+ 			switch (css_computed_background_repeat(owner->style)) {
+@@ -4630,8 +4640,10 @@
+ 	if (gap_type == CSS_COLUMN_GAP_NORMAL) {
+ 		gap = html_redraw_multicol_default_gap(box, unit_len_ctx);
+ 	} else if (gap_type == CSS_COLUMN_GAP_SET) {
+-		gap = FIXTOINT(css_unit_len2device_px(box->style,
+-				unit_len_ctx, gap_len, gap_unit));
++		/* unit 742: as layout_multicol, a percentage of the width */
++		if (!css_unit_len2device_px_ref(box->style, unit_len_ctx,
++				gap_len, gap_unit, available_width, &gap))
++			gap = 0;
+ 	} else {
+ 		gap = 0;
+ 	}
+@@ -5917,8 +5929,12 @@
+ 					box->padding[RIGHT];
+ 			int box_h = box->height + box->padding[TOP] +
+ 					box->padding[BOTTOM];
+-			x_parent += (tx_pct * box_w) / 100;
+-			y_parent += (ty_pct * box_h) / 100;
++			int32_t px = css_computed_macsurf_transform_c(
++					box->style);	/* unit 742 */
++			x_parent += (tx_pct * box_w) / 100 +
++					(int16_t) ((uint32_t) px >> 16);
++			y_parent += (ty_pct * box_h) / 100 +
++					(int16_t) ((uint32_t) px & 0xffff);
+ 		}
+ 	}
+ 
+diff --git a/content/handlers/html/table.c b/content/handlers/html/table.c
+--- a/content/handlers/html/table.c
++++ b/content/handlers/html/table.c
+@@ -814,6 +814,27 @@
+ }
+ 
+ 
++/**
++ * VitaBrowser unit 742: a cell's width. css_computed_width() calls a calc()
++ * auto; here it is its px, and with a percentage auto, as in browsers.
++ */
++static enum css_width_e
++table_cell_width(const css_computed_style *style,
++		const css_unit_ctx *unit_len_ctx,
++		css_fixed *value, css_unit *unit)
++{
++	enum css_width_e type = css_computed_width(style, value, unit);
++	int px = 0;
++
++	if (type == CSS_WIDTH_AUTO && css_computed_width_px(style,
++			unit_len_ctx, -1, &px) == CSS_WIDTH_SET) {
++		type = CSS_WIDTH_SET;
++		*value = INTTOFIX(px);
++		*unit = CSS_UNIT_PX;
++	}
++	return type;
++}
++
+ /* exported interface documented in html/table.h */
+ bool
+ table_calculate_column_types(const css_unit_ctx *unit_len_ctx, struct box *table)
+@@ -866,7 +887,8 @@
+ 					col[i].positioned = false;
+ 				}
+ 
+-				type = css_computed_width(cell->style, &value, &unit);
++				type = table_cell_width(cell->style,
++						unit_len_ctx, &value, &unit);
+ 
+ 				/* fixed width takes priority over any other width type */
+ 				if (col[i].type != COLUMN_WIDTH_FIXED &&
+@@ -956,7 +978,8 @@
+ 				if (!unknown_columns)
+ 					continue;
+ 
+-				type = css_computed_width(cell->style, &value, &unit);
++				type = table_cell_width(cell->style,
++						unit_len_ctx, &value, &unit);
+ 
+ 				/* if cell is fixed width, and all spanned columns are fixed
+ 				 * or unknown width, split extra width among unknown columns */
