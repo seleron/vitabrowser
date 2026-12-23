@@ -1,0 +1,209 @@
+# netsurf: a page's load does not wait for frames (patch 745)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 744)
+#
+#
+# Three waits of a frame (16ms) for nothing.
+# The fetcher for style elements answered one a pass: its loop went on until it
+# met the head of its ring again, and removing the head makes the next entry the
+# head. With the frame the parse then waited, 33ms for each <style>.
+# Fetches queue for one of 5 places per host. A place that came free in a pass
+# was given away in the next one; fetcher_poll() goes round now while places
+# come free.
+# The main loop slept a frame unless a JavaScript timer was due, also with work
+# of the browser's own scheduled: each step of a load is that. It sleeps until
+# the next one is due, at least 1ms.
+# The cost guard of local rebuilds (309) took its budget from the first build's
+# wall time, those waits included. It is twice the build and a frame now, for
+# the layout and painting the sample leaves out.
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -264,11 +264,23 @@
+ 	return (all_active > 0);
+ }
+ 
++/* Patch 745: how often one poll may go round for fetches that waited for a
++ * place. Those the browser answers itself (style elements, data:, resources)
++ * are done as soon as they are polled, max_fetchers_per_host of them a time;
++ * the next ones waited a frame. */
++#define POLL_ROUNDS 16
++
+ static void fetcher_poll(void *unused)
+ {
+-	int fetcherd;
++	int fetcherd, round, queued, before;
+ 
+-	if (fetch_dispatch_jobs()) {
++	for (round = 0; round < POLL_ROUNDS; round++) {
++		RING_GETSIZE(struct fetch, queue_ring, before);
++		if (!fetch_dispatch_jobs())
++			return;
++		RING_GETSIZE(struct fetch, queue_ring, queued);
++		if (round > 0 && queued == before)
++			break;		/* no place came free */
+ 		NSLOG(fetch, DEBUG, "Polling fetchers");
+ 		for (fetcherd = 0; fetcherd < MAX_FETCHERS; fetcherd++) {
+ 			if (fetchers[fetcherd].refcount > 0) {
+@@ -276,10 +288,12 @@
+ 				fetchers[fetcherd].ops.poll(fetchers[fetcherd].scheme);
+ 			}
+ 		}
+-
+-		/* schedule active fetchers to run again in 10ms */
+-		guit->misc->schedule(SCHEDULE_TIME, fetcher_poll, NULL);
++		if (queue_ring == NULL)
++			break;
+ 	}
++
++	/* schedule active fetchers to run again in 10ms */
++	guit->misc->schedule(SCHEDULE_TIME, fetcher_poll, NULL);
+ }
+ 
+ /******************************************************************************
+diff --git a/content/handlers/html/css_fetcher.c b/content/handlers/html/css_fetcher.c
+--- a/content/handlers/html/css_fetcher.c
++++ b/content/handlers/html/css_fetcher.c
+@@ -157,7 +157,7 @@
+ 		RING_REMOVE(items, c->item);
+ 		free(c->item);
+ 	}
+-	RING_REMOVE(ring, c);
++	/* the poll loop has taken it out of the ring (patch 745) */
+ 	free(ctx);
+ }
+ 
+@@ -183,13 +183,16 @@
+ static void html_css_fetcher_poll(lwc_string *scheme)
+ {
+ 	fetch_msg msg;
+-	html_css_fetcher_context *c, *next;
++	html_css_fetcher_context *c, *save_ring = NULL;
+ 
+-	if (ring == NULL) return;
++	/* Patch 745: as the other built-in fetchers do it. The old loop went on
++	 * to r_next until it met the ring's head again; removing the head makes
++	 * the next entry the head, so it always stopped after one. */
++	while (ring != NULL) {
++		/* Take the first entry from the ring */
++		c = ring;
++		RING_REMOVE(ring, c);
+ 
+-	/* Iterate over ring, processing each pending fetch */
+-	c = ring;
+-	do {
+ 		/* Ignore fetches that have been flagged as locked.
+ 		 * This allows safe re-entrant calls to this function.
+ 		 * Re-entrancy can occur if, as a result of a callback,
+@@ -197,7 +200,7 @@
+ 		 * again.
+ 		 */
+ 		if (c->locked == true) {
+-			next = c->r_next;
++			RING_INSERT(save_ring, c);
+ 			continue;
+ 		}
+ 
+@@ -268,18 +271,12 @@
+ 			assert(c->locked == false);
+ 		}
+ 
+-		/* Compute next fetch item at the last possible moment as
+-		 * processing this item may have added to the ring.
+-		 */
+-		next = c->r_next;
+-
+ 		fetch_remove_from_queues(c->parent_fetch);
+ 		fetch_free(c->parent_fetch);
++	}
+ 
+-		/* Advance to next ring entry, exiting if we've reached
+-		 * the start of the ring or the ring has become empty
+-		 */
+-	} while ( (c = next) != ring && ring != NULL);
++	/* Fetches that were locked: back into the ring for next time */
++	ring = save_ring;
+ }
+ 
+ /* exported interface documented in html_internal.h */
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1789,6 +1789,11 @@
+ 				    * content seeds its real sample at
+ 				    * initial conversion): the round-3
+ 				    * 5000-paragraph full reconvert. */
++	else
++		/* Patch 745: the sample is the first build alone. It used to
++		 * hold a frame's wait or more besides, which stood in for what
++		 * a full rebuild does after building: lay out, and paint. */
++		budget = 2.0 * budget + 16000.0;
+ 	t0 = macos9_micros();
+ 	html_rl_fill_us = 0.0;	/* patch 463: cache fills are not this batch's cost */
+ 	/* Unit 556: a coalesced root under an element whose own class or
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1376,11 +1376,16 @@
+  * page -- the script is still inside the call. The simulator reads no pad:
+  * its pad drives the scripted autotest. */
+ /* VitaBrowser patch 281: how long the main loop may idle -- a frame, or
+- * less when a JavaScript timer is due sooner (at least 1 ms) */
++ * less when a JavaScript timer or (patch 745) a callback of the browser's
++ * own is due sooner (at least 1 ms): each step of a page's load is one, and
++ * each waited for the next frame */
+ static unsigned int vita_idle_us(void)
+ {
+ 	double ms = macsurf_qjs_next_timer_ms();
++	double own = vita_schedule_next_ms();
+ 
++	if (own >= 0.0 && (ms < 0.0 || own < ms))
++		ms = own;
+ 	if (ms < 0.0 || ms >= 16.0) return 16 * 1000;
+ 	if (ms < 1.0) return 1000;
+ 	return (unsigned int)(ms * 1000.0);
+diff --git a/frontends/vita/schedule.c b/frontends/vita/schedule.c
+--- a/frontends/vita/schedule.c
++++ b/frontends/vita/schedule.c
+@@ -159,6 +159,27 @@
+ }
+ 
+ /* exported function documented in vita/schedule.h */
++double vita_schedule_next_ms(void)
++{
++	struct nscallback *cur;
++	struct timeval now;
++	double ms, next = -1.0;
++
++	if (schedule_list == NULL)
++		return -1.0;
++	mono_tv(&now);
++	for (cur = schedule_list; cur != NULL; cur = cur->next) {
++		ms = (double)(cur->tv.tv_sec - now.tv_sec) * 1000.0 +
++			(double)(cur->tv.tv_usec - now.tv_usec) / 1000.0;
++		if (ms < 0.0)
++			ms = 0.0;
++		if (next < 0.0 || ms < next)
++			next = ms;
++	}
++	return next;
++}
++
++/* exported function documented in vita/schedule.h */
+ int vita_schedule_run(void)
+ {
+ 	struct timeval tv;
+diff --git a/frontends/vita/schedule.h b/frontends/vita/schedule.h
+--- a/frontends/vita/schedule.h
++++ b/frontends/vita/schedule.h
+@@ -56,6 +56,10 @@
+  */
+ void vita_schedule_remove_owner(void *p);
+ 
++/** Milliseconds until the next callback is due, 0 when one is, -1 for none
++ * (patch 745). */
++double vita_schedule_next_ms(void);
++
+ /** Is callback(p) scheduled and not yet run? */
+ bool vita_schedule_is_queued(void (*callback)(void *p), void *p);
+ 

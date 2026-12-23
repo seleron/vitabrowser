@@ -3639,6 +3639,12 @@ pgseg CSS-740-monospace | grep -o '\[js\] MS740 .*FAIL.*' | head -8 | cut -c1-30
 s744=$(pgseg CSS-744-layer-first | sed -n 's/.*\[js\] \(LF744: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-744-layer-first: ${s744:-no result} (LF744: 40/40 passed)"
 [ "$s744" = "LF744: 40/40 passed" ] || fail "rules ahead of the first cascade layer"
+# Unit 745: 60 <style> elements are loaded without a frame's wait for each
+# (2 s before); 1 s leaves room for a busy machine.
+s745=$(pgseg CSS-744-layer-first | sed -n 's/.*phases load: .* idle \([0-9]*\), .*CSS-744-layer-first.*/\1/p' | tail -1)
+echo "  CSS-744-layer-first: waited ${s745:-no result} ms while loading 60 style elements (1000 or less)"
+[ -n "$s745" ] && [ "$s745" -le 1000 ] || fail "waiting between the steps of a load"
+
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

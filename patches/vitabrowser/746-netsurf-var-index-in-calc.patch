@@ -1,0 +1,271 @@
+# netsurf: var() in the px-calc pass: look definitions up in an index (patch 746)
+# Generated 2026-12-23
+# Base: seleron/vitabrowser (patch stack through 745)
+#
+#
+# The pass (683) that computes calc() in line-height and border-radius searched
+# the whole sheet for the last definition of each var() it met, and back to the
+# start for an @media print around each: 60% of the time that github.com's
+# sheets took here. Definitions are indexed once per pass, @media blocks by the
+# index of patch 496. Bytes that cannot start one of the six properties are not
+# compared with their names.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -8628,12 +8628,144 @@
+ 	return true;
+ }
+ 
++/* Patch 746: the same answers from an index of the sheet's definitions.
++ * Each var() in a line-height or border-radius searched the whole sheet, and
++ * the scan back in macsurf__gtc_in_print per definition: 60% of the time
++ * github.com's sheets take here. One pass notes where every name is defined;
++ * a lookup takes the last one outside `@media print`. The text (the pass's
++ * input) does not change while the index lives. */
++struct macsurf_683_def {
++	size_t name;		/* "--name" */
++	size_t value;		/* after its ':' */
++	unsigned int nlen;
++	unsigned int next;	/* 1 + the definition before it in the bucket */
++};
++struct macsurf_683_index {
++	bool built;
++	struct macsurf_683_def *def;
++	struct macsurf_gtc_media *media;	/* NULL: scan for it */
++	size_t nmedia;
++	unsigned int *head;	/* 1 + the last definition, by hash */
++	unsigned int mask;
++};
++
++static unsigned int
++macsurf__683_hash(const char *s, size_t n)
++{
++	unsigned int h = 2166136261u;
++
++	while (n-- > 0)
++		h = (h ^ (unsigned char)*s++) * 16777619u;
++	return h;
++}
++
++static bool
++macsurf__683_name_char(char c)
++{
++	return isalnum((unsigned char)c) || c == '-' || c == '_';
++}
++
++/* On failure def stays NULL and lookups scan the sheet. */
++static void
++macsurf__683_index_build(struct macsurf_683_index *ix, const char *data,
++		size_t size)
++{
++	unsigned int n = 0, cap = 0, k;
++	size_t i, j, e;
++
++	ix->built = true;
++	for (i = 0; i + 1 < size; i = j) {
++		const char *m = (const char *)memchr(data + i, '-', size - i);
++
++		if (m == NULL)
++			break;
++		i = (size_t)(m - data);
++		for (j = i; j < size && macsurf__683_name_char(data[j]); j++)
++			;
++		if (j - i < 3 || data[i + 1] != '-' ||
++		    (i > 0 && (macsurf__683_name_char(data[i - 1]) ||
++				data[i - 1] == '(')))
++			continue;
++		for (e = j; e < size && isspace((unsigned char)data[e]); e++)
++			;
++		if (e >= size || data[e] != ':')
++			continue;
++		if (n == cap) {
++			struct macsurf_683_def *nd;
++
++			cap = cap ? cap * 2 : 256;
++			nd = realloc(ix->def, cap * sizeof(*nd));
++			if (nd == NULL)
++				goto fail;
++			ix->def = nd;
++		}
++		ix->def[n].name = i;
++		ix->def[n].nlen = (unsigned int)(j - i);
++		ix->def[n].value = e + 1;
++		n++;
++	}
++	for (cap = 64; cap < n; cap *= 2)
++		;
++	ix->head = calloc(cap, sizeof(*ix->head));
++	if (ix->head == NULL)
++		goto fail;
++	ix->mask = cap - 1;
++	ix->media = macsurf__gtc_media_index(data, size, &ix->nmedia);
++	for (k = 0; k < n; k++) {
++		unsigned int h = macsurf__683_hash(data + ix->def[k].name,
++				ix->def[k].nlen) & ix->mask;
++		ix->def[k].next = ix->head[h];
++		ix->head[h] = k + 1;
++	}
++	return;
++fail:
++	free(ix->def);
++	ix->def = NULL;
++}
++
++static bool
++macsurf__683_find_last(struct macsurf_683_index *ix, const char *data,
++		size_t size, const char *name, size_t nlen,
++		const char **vs, const char **ve)
++{
++	unsigned int k;
++	size_t e;
++	int depth = 0;
++
++	if (!ix->built)
++		macsurf__683_index_build(ix, data, size);
++	if (ix->head == NULL || nlen < 3 || name[0] != '-' || name[1] != '-')
++		return macsurf__683_find_custom_last(data, size, name, nlen,
++				vs, ve);
++	for (k = ix->head[macsurf__683_hash(name, nlen) & ix->mask]; k != 0;
++			k = ix->def[k - 1].next) {
++		const struct macsurf_683_def *d = &ix->def[k - 1];
++
++		if (d->nlen != nlen || memcmp(data + d->name, name, nlen) != 0 ||
++		    (ix->media != NULL ? macsurf__gtc_in_print_ix(ix->media,
++				ix->nmedia, d->name) :
++				macsurf__gtc_in_print(data, d->name)))
++			continue;
++		for (e = d->value; e < size; e++) {
++			if (data[e] == '(') depth++;
++			else if (data[e] == ')') depth--;
++			else if (depth <= 0 && (data[e] == ';' || data[e] == '}'))
++				break;
++		}
++		*vs = data + d->value;
++		*ve = data + e;
++		return true;
++	}
++	return false;
++}
++
+ /* unit 683: macsurf__gtc_expand with last-definition lookup in
+  * this sheet, falling back to the cross-sheet registry, then the
+  * var() fallback. Returns length, or -1. */
+ static int
+-macsurf__683_expand(const char *data, size_t size, const char *p,
+-		const char *end, char *buf, size_t cap, int level)
++macsurf__683_expand(struct macsurf_683_index *ix, const char *data,
++		size_t size, const char *p, const char *end, char *buf,
++		size_t cap, int level)
+ {
+ 	size_t n = 0;
+ 
+@@ -8662,14 +8794,14 @@
+ 			}
+ 			if (close >= end || ne - ns < 3)
+ 				return -1;
+-			if (macsurf__683_find_custom_last(data, size, ns,
++			if (macsurf__683_find_last(ix, data, size, ns,
+ 						(size_t)(ne - ns), &vs, &ve) ||
+ 				macsurf__gtc_reg_find(ns, (size_t)(ne - ns),
+ 						&vs, &ve))
+-				r = macsurf__683_expand(data, size, vs, ve,
++				r = macsurf__683_expand(ix, data, size, vs, ve,
+ 						buf + n, cap - n, level + 1);
+ 			else if (fb != NULL)
+-				r = macsurf__683_expand(data, size, fb, close,
++				r = macsurf__683_expand(ix, data, size, fb, close,
+ 						buf + n, cap - n, level + 1);
+ 			else
+ 				return -1;
+@@ -8809,6 +8941,7 @@
+ 		"border-bottom-right-radius", NULL
+ 	};
+ 	struct macsurf_gtc_memo memo;
++	struct macsurf_683_index defs;	/* patch 746 */
+ 	char *out;
+ 	size_t cap, out_pos = 0, i = 0;
+ 	int changed = 0;
+@@ -8816,6 +8949,7 @@
+ 	if (data == NULL || in_size == 0)
+ 		return NULL;
+ 	memset(&memo, 0, sizeof(memo));
++	memset(&defs, 0, sizeof(defs));
+ 	cap = in_size * 2 + 256;
+ 	out = (char *)malloc(cap);
+ 	if (out == NULL)
+@@ -8824,7 +8958,9 @@
+ 		size_t pi, plen, j, vstart, vend;
+ 		const char *prop = NULL;
+ 
+-		for (pi = 0; PROPS[pi] != NULL; pi++) {
++		/* patch 746: every name starts with l or b */
++		for (pi = strchr("lLbB", data[i]) != NULL && data[i] != '\0' ?
++				0 : 6; PROPS[pi] != NULL; pi++) {
+ 			plen = strlen(PROPS[pi]);
+ 			if (i + plen < in_size &&
+ 					(i == 0 || data[i - 1] == ';' || data[i - 1] == '{' ||
+@@ -8840,7 +8976,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); free(defs.def); free(defs.head); free(defs.media); return NULL; }
+ 				out = bigger;
+ 			}
+ 			out[out_pos++] = data[i++];
+@@ -8855,7 +8991,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); free(defs.def); free(defs.head); free(defs.media); return NULL; }
+ 				out = bigger;
+ 			}
+ 			out[out_pos++] = data[i++];
+@@ -8892,7 +9028,7 @@
+ 				/* unit 683: last-definition lookup first (the
+ 				 * component's own redefinition), then the
+ 				 * grid expansion (first definition + registry) */
+-				int xl = macsurf__683_expand(data, in_size, val,
++				int xl = macsurf__683_expand(&defs, data, in_size, val,
+ 						val + vlen, xbuf, sizeof(xbuf), 0);
+ 				if (xl <= 0)
+ 					xl = macsurf__gtc_expand(data, in_size, val,
+@@ -8936,7 +9072,7 @@
+ 						char *bigger;
+ 						cap *= 2;
+ 						bigger = (char *)realloc(out, cap);
+-						if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
++						if (bigger == NULL) { free(out); free(memo.ix); free(defs.def); free(defs.head); free(defs.media); return NULL; }
+ 						out = bigger;
+ 					}
+ 					memcpy(out + out_pos, data + i, vstart - i);
+@@ -8969,7 +9105,7 @@
+ 				char *bigger;
+ 				cap *= 2;
+ 				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
++				if (bigger == NULL) { free(out); free(memo.ix); free(defs.def); free(defs.head); free(defs.media); return NULL; }
+ 				out = bigger;
+ 			}
+ 			memcpy(out + out_pos, data + i, vstart - i);
+@@ -8985,16 +9121,16 @@
+ 			char *bigger;
+ 			cap *= 2;
+ 			bigger = (char *)realloc(out, cap);
+-			if (bigger == NULL) { free(out); free(memo.ix); return NULL; }
++			if (bigger == NULL) { free(out); free(memo.ix); free(defs.def); free(defs.head); free(defs.media); return NULL; }
+ 			out = bigger;
+ 		}
+ 		out[out_pos++] = data[i++];
+ 	}
+ 	if (changed == 0) {
+-		free(out); free(memo.ix); /* Patch 696: memo index was leaked per sheet */
++		free(out); free(memo.ix); free(defs.def); free(defs.head); free(defs.media); /* Patch 696: memo index was leaked per sheet */
+ 		return NULL;
+ 	}
+-	free(memo.ix); /* Patch 696 */
++	free(memo.ix); free(defs.def); free(defs.head); free(defs.media); /* Patch 696 */
+ 	*out_size_p = out_pos;
+ 	return out;
+ }
