@@ -844,6 +844,8 @@ CSS-704-nested-marks-ref file:///app0:/testpages/CSS-704-nested-marks-ref.html
 JS-708-remeasure file:///app0:/testpages/JS-708-remeasure.html
 JS-708-thrash file:///app0:/testpages/JS-708-thrash.html
 FORM-716-unowned file:///app0:/testpages/FORM-716-unowned.html
+CSS-718-baseline file:///app0:/testpages/CSS-718-baseline.html
+CSS-718-decoration file:///app0:/testpages/CSS-718-decoration.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3035,14 +3037,14 @@ fi
 sep674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator.png 2>/dev/null | head -1)
 sep674v=
 if [ -n "$sep674s" ]; then
-	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,23 77,33 80,33 77,23 279,23 279,33 280,28 279,21 279,35 80,21 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,24 77,34 80,34 77,24 279,24 279,34 280,29 279,22 279,36 80,22 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-674-separator: [${sep674v}] ([89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 ])"
 [ "$sep674v" = "89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "breadcrumb separator: rotated border, baseline-aligned, 11px tall"
 sepib674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator-ib.png 2>/dev/null | head -1)
 sepib674v=
 if [ -n "$sepib674s" ]; then
-	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,23 77,33 280,23 277,33 278,23 280,33 279,21 279,35 80,21 77,23 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,24 77,34 280,24 277,34 278,24 280,34 279,22 279,36 80,22 77,24 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-674-separator-ib: [${sepib674v}] ([89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 ])"
 [ "$sepib674v" = "89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "inline-block separator: rotated border, baseline-aligned, 11px tall"
@@ -3408,6 +3410,27 @@ un716r=$(printf '%s\n' "$un716seg" | sed -n 's/.*\[js\] \(UN716: [0-9]*\/[0-9]* 
 echo "  FORM-716-unowned: ${un716r:-no result} (UN716: 6/6 passed)"
 [ -n "$un716seg" ] && printf '%s\n' "$un716seg" | grep -o '\[js\] UN716 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$un716r" = "UN716: 6/6 passed" ] || fail "values of controls outside a form"
+# Unit 718: baselines and content heights of four fonts at 20 sizes in 8 line
+# heights; then the ink of a bold and a web font H, first and last row and out.
+s718r=$(pgseg CSS-718-baseline | sed -n 's/.*\[js\] \(BL718: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s718=$(ls "$OUT"/snaps/N-*-CSS-718-baseline.png 2>/dev/null | head -1)
+s718px=
+[ -n "$s718" ] && s718px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s718" 18,54 18,55 18,83 18,84 16,114 16,115 16,143 16,144 | awk '{printf "%s ", ($3 < 200) ? "ink" : "-"}')
+echo "  CSS-718-baseline: ${s718r:-no result}, ink ${s718px:-none} (BL718: 80/80 passed, ink - ink ink - - ink ink - )"
+pgseg CSS-718-baseline | grep -o '\[js\] BL718 .* FAIL.*' | head -5 | sed 's/^/  /' || true
+[ "$s718r$s718px" = "BL718: 80/80 passed- ink ink - - ink ink - " ] || fail "text baselines"
+# Its decoration lines: underline, line-through, overline and a 3 px underline
+# at 9 font sizes; the red rows are Chromium's, the rows above and below blank.
+s718d=$(ls "$OUT"/snaps/N-*-CSS-718-decoration.png 2>/dev/null | head -1)
+s718on=0; s718off=0
+if [ -n "$s718d" ]; then
+	s718on=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s718d" \
+		25,45 25,76 25,110 25,146 25,147 25,186 25,187 25,231 25,232 25,233 25,286 25,287 25,288 25,289 25,347 25,348 25,349 25,350 25,411 25,412 25,413 25,414 255,40 255,69 255,102 255,138 255,139 255,175 255,176 255,218 255,219 255,220 255,270 255,271 255,272 255,273 255,328 255,329 255,330 255,331 255,391 255,392 255,393 255,394 485,32 485,59 485,91 485,124 485,125 485,160 485,161 485,198 485,199 485,200 485,243 485,244 485,245 485,246 485,298 485,299 485,300 485,301 485,359 485,360 485,361 485,362 715,46 715,47 715,48 715,77 715,78 715,79 715,111 715,112 715,113 715,147 715,148 715,149 715,186 715,187 715,188 715,231 715,232 715,233 715,286 715,287 715,288 715,346 715,347 715,348 715,410 715,411 715,412 | awk '$2 == 255 && $3 == 0 && $4 == 0 { n++ } END { print n + 0 }')
+	s718off=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s718d" \
+		25,44 25,46 25,75 25,77 25,109 25,111 25,145 25,148 25,185 25,188 25,230 25,234 25,285 25,290 25,346 25,351 25,410 25,415 255,39 255,41 255,68 255,70 255,101 255,103 255,137 255,140 255,174 255,177 255,217 255,221 255,269 255,274 255,327 255,332 255,390 255,395 485,31 485,33 485,58 485,60 485,90 485,92 485,123 485,126 485,159 485,162 485,197 485,201 485,242 485,247 485,297 485,302 485,358 485,363 715,45 715,49 715,76 715,80 715,110 715,114 715,146 715,150 715,185 715,189 715,230 715,234 715,285 715,289 715,345 715,349 715,409 715,413 | awk '$2 == 255 && $3 == 255 && $4 == 255 { n++ } END { print n + 0 }')
+fi
+echo "  CSS-718-decoration: $s718on of 93 line rows red, $s718off of 72 rows beside them blank"
+[ "$s718on/$s718off" = "93/72" ] || fail "text decoration lines"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -3465,15 +3488,15 @@ echo "  CSS-693-onetrust-font: ${ot693r:-no result} (OT693: 8/8 passed)"
 # Unit 689: text-decoration underline anchored on the glyph baseline
 # (not 0.9 x line height), full decoration colour (no 50% background
 # blend), one run across word spaces. Snapshot: 16px/30px link at
-# padding-top 40; underline row y=62 in full rgb(56,88,233), rows
-# 61/63 background. Calibrated on the fixed build; the offset is the
+# padding-top 40; underline row y=61 in full rgb(56,88,233), rows
+# 60/62 background, as in Chromium (62 until unit 718); the offset is the
 # generic from-font default (~1/8em), text-underline-offset is a
 # libcss gap -- notes/libcss-proposal.md.
 wl689us=$(ls "$OUT"/snaps/N-*-CSS-689-underline.png 2>/dev/null | head -1)
 wl689uv=
 if [ -n "$wl689us" ]; then
 	wl689uv=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$wl689us" \
-		10,62 30,62 60,62 80,62 100,62 130,62 160,62 190,62 60,61 60,63 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+		10,61 30,61 60,61 80,61 100,61 130,61 160,61 190,61 60,60 60,62 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-689-underline: [${wl689uv}] ([56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 255,255,255 255,255,255 ])"
 [ "$wl689uv" = "56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 255,255,255 255,255,255 " ] || fail "underline baseline-anchored, full colour, continuous"
@@ -3489,7 +3512,7 @@ wl689ss=$(ls "$OUT"/snaps/N-*-CSS-689-underline-split.png 2>/dev/null | head -1)
 wl689sv=
 if [ -n "$wl689ss" ]; then
 	wl689sv=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$wl689ss" \
-		10,62 30,62 60,62 80,62 100,62 130,62 132,62 133,62 134,62 135,62 136,62 137,62 160,62 190,62 134,61 134,63 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+		10,61 30,61 60,61 80,61 100,61 130,61 132,61 133,61 134,61 135,61 136,61 137,61 160,61 190,61 134,60 134,62 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
 echo "  CSS-689-underline-split: [${wl689sv}] ([56,88,233 x14, 255,255,255 x2 ])"
 [ "$wl689sv" = "56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 56,88,233 255,255,255 255,255,255 " ] || fail "underline continuous across a soft-wrap split (split space x 133..136)"

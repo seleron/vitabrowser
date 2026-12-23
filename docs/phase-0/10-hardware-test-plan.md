@@ -35694,3 +35694,47 @@ times they print. `JS-sheet-scope-unb` read 4/5 once under load and 5/5 in four 
 not freed, one per submit. `FORM-703-more` ends with 3 small lost allocations (23 bytes).
 
 **Gate.** gate716.log exit 0.
+
+## 2026-12-23 -- unit 718: text baselines where browsers put them
+
+**Problem.** All text sat 1 to 3 px too high in its line, more in larger sizes: 3 px at 40 px.
+Text in a web font was also placed, and its normal line height taken, as if it were DejaVu.
+
+**Cause.** The baseline was 3/4 of 1.164 em, 0.873 em, below the half-leading. DejaVu's ascent is
+0.928 em. Web fonts have their own ascent, descent and line gap, which were not read.
+
+**Fix (patch 718).** Chromium's rule: ascent and descent are each rounded to a whole pixel, the two
+are centred in the line, and an odd pixel goes below. In a line shorter than the two together the
+text now overflows on both sides; before, it was held at the top. `line-height: normal`, the height
+of an inline box and a web font's own metrics come from the same functions.
+
+Lines drawn on text follow the same metrics now: an underline starts half its thickness below the
+baseline, a line-through has its middle a third of the ascent above it, an overline stands on the
+ascent, and all are a tenth of the font size thick. They were 1 px, and the underline a sixth of an em
+down, which had made up for the high baseline.
+
+**Numbers.** 880 baselines (4 fonts, 20 sizes, 11 line heights) against Chromium: 641 differed
+before, 115 now, of which none of the 366 DejaVu ones in a line of whole pixels. The rest are
+fractional line heights, which this engine rounds first.
+
+**Tests.** `CSS-718-baseline`, 80 rows and the first and last ink row of two letters: Chromium 80/80,
+before 3/80, now 80/80. Broken on purpose, one part at a time: web-font metrics 63/80, rounding
+in a tight line 15/80, the inline box's height one pixel off 0/80.
+
+`CSS-718-decoration`: three kinds of line and a 3 px underline at 9 sizes, 93 red rows, all where
+Chromium has them; before, only 1 px lines and most of them on other rows. Broken on purpose: thickness
+fixed at 1 (three of four columns differ), underline 1 px lower (both underline columns), line-through
+and overline by the old em rule (their own column each).
+
+**Older checks.** Units 674 and 689 read pixels at rows that held the old, too high text. Both now read
+Chromium's rows: the breadcrumb bar at y 24 to 34, the underline at y 61.
+
+**Still open.** `line-through` is painted under the letters; browsers paint it over them. The
+`text-decoration-line` property and a colour in the `text-decoration` shorthand are dropped (unit 727).
+
+**Neighbours.** Units 718 to 721 were compared together: the first screens of 713 test pages, by their
+mean distance from Chromium's. Before 2.075, after 1.824; 469 pages closer, 29 farther. The two worst of
+those print times. Of the rest the four largest were looked at: their boxes stand 1 to 2 px lower than
+Chromium's for older reasons, which text drawn too high had hidden.
+
+**Gate.** gate718.log exit 0.
