@@ -35939,3 +35939,33 @@ known warts only). Landed solo 2026-12-23 12:05Z after Claude hit its
 5-hour limit at 11:34Z (resets 15:00 Europe/London); the unit was already
 staged and gated by Claude, and was re-staged from pristine and re-gated
 before commit.
+
+## 2026-12-23 -- unit 727: declarations browsers apply and this engine dropped whole
+
+**Problem.** On 48 live sites, 13,248 declarations Chromium applied were
+dropped whole by this engine (721,543 declarations scanned). The worst was
+the `text-decoration` rewriter: it kept the line keyword of
+`text-decoration: underline dotted` but turned `text-decoration-line` into
+the shorthand, losing colour, style and thickness in sheets and dropping
+the whole declaration in style attributes (139 declarations on 35 sites).
+
+**Fix (patches 727-libcss-drops, 727-netsurf-drops).** libcss parses the
+declarations it dropped: text-decoration shorthands and line, thicknesses
+in px, rem and calc (a bare number is not a length -- `overline 3` is
+dropped whole, as Chromium drops it), colour functions and relative
+colour, grid names, gaps and track lists, aspect-ratio, background size
+and boxes, box-shadow `inset`, borders, logical properties, and friends;
+the css_rewrite keeps text-decoration as written and hands the rest to
+the parser; computed style answers text-decoration and the new style
+accessors. Census after: 11,678 dropped (from 13,248).
+
+**Tests.** `CSS-727-drops`: 88 rows read back through the style. Two
+neighbour expectations moved with the feature, as in unit 730: the
+JS-style-shared for-in count 149 -> 158 (nine new accessors), and the
+CSS-mask count 2 -> 1 solid blocks (the `/ size` background shorthand
+now draws the `-webkit-mask` icon too).
+
+**Gate.** gate727-solo.log exit 0 (restage: applied 807, failed 2 -- the
+two known warts only). Landed solo 2026-12-23 during Claude's 5-hour
+limit (11:34Z, resets 15:00 Europe/London); the sandbox diffs were
+re-based onto the 730 stack and re-gated from pristine before commit.
