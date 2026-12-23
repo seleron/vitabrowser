@@ -846,6 +846,7 @@ JS-708-thrash file:///app0:/testpages/JS-708-thrash.html
 FORM-716-unowned file:///app0:/testpages/FORM-716-unowned.html
 CSS-718-baseline file:///app0:/testpages/CSS-718-baseline.html
 CSS-718-decoration file:///app0:/testpages/CSS-718-decoration.html
+CSS-729-line-through-glyph file:///app0:/testpages/CSS-729-line-through-glyph.html
 CSS-719-trailing-br file:///app0:/testpages/CSS-719-trailing-br.html
 JS-720-element-scroll file:///app0:/testpages/JS-720-element-scroll.html
 CSS-721-sticky file:///app0:/testpages/CSS-721-sticky.html
@@ -3444,6 +3445,16 @@ if [ -n "$s718d" ]; then
 fi
 echo "  CSS-718-decoration: $s718on of 93 line rows red, $s718off of 72 rows beside them blank"
 [ "$s718on/$s718off" = "93/72" ] || fail "text decoration lines"
+# Unit 729: line-through paints over the glyphs (patch 729). The 718 page
+# is blank text, so this reads pixels where H stems cross the line.
+s729d=$(ls "$OUT"/snaps/N-*-CSS-729-line-through-glyph.png 2>/dev/null | head -1)
+s729on=0
+if [ -n "$s729d" ]; then
+	s729on=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s729d" \
+		12,44 13,44 12,45 13,45 27,44 42,45 51,44 52,45 | awk '$2 == 255 && $3 == 0 && $4 == 0 { n++ } END { print n + 0 }')
+fi
+echo "  CSS-729-line-through-glyph: $s729on of 8 stem-crossing pixels red"
+[ "$s729on" = "8" ] || fail "line-through over the glyphs"
 # Unit 719: heights of 37 blocks, and where the line after starts, with a <br> at the end of an inline element.
 s719r=$(pgseg CSS-719-trailing-br | sed -n 's/.*\[js\] \(BR719: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-719-trailing-br: ${s719r:-no result} (BR719: 39/39 passed)"
