@@ -3465,6 +3465,47 @@ echo "  CSS-721-clip: ${s721h:-no result} (CL721 hits passed); [$s721b]"
 [ "$s721r$s721h" = "ST721: 108/108 passedCL721 hits passed" ] || fail "position: sticky"
 [ "$s721a" = "255,0,0 0,0,255 255,0,255 0,170,0" ] || fail "what is painted in a sticky box"
 [ "$s721b" = "255,0,0 255,255,255 255,0,0 255,0,0 255,255,255 255,0,0 255,255,255 255,0,0 255,255,255 0,0,255 0,0,255 238,238,0" ] || fail "clipping of boxes with a z-index"
+# Unit 728: quit while a picture and a script hang half way through. Both
+# downloads are ended before the fetchers close (before: the script was not, and
+# about 1 quit in 17 ended in an assertion).
+q728="$OUT/quit-728"; rm -rf "$q728"; mkdir -p "$q728/ux0:data/VitaBrowser"
+cp -r "$OUT/run/app0:" "$q728/"
+echo off > "$q728/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 1200\nquit\n' > "$q728/script.txt"
+cat > "$q728/stall.py" <<'PY'
+import http.server, socketserver, sys, time
+T = {'p': 'image/png', 'j': 'text/javascript'}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s):
+        slow = s.path.startswith('/slow')
+        b = b' ' * 20000 if slow else b'<!DOCTYPE html><title>stall</title><img src="/slow1.p" width=10 height=10><script async src="/slow2.j"></script>'
+        s.send_response(200)
+        s.send_header('Content-Type', T[s.path[-1]] if slow else 'text/html')
+        s.send_header('Content-Length', '200000' if slow else str(len(b)))
+        s.end_headers()
+        try:
+            s.wfile.write(b)
+            s.wfile.flush()
+            if slow:
+                time.sleep(15)
+        except OSError:
+            pass
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+PY
+python3 "$q728/stall.py" "$HP" > "$q728/server.log" 2>&1 &
+q728h=$!
+sleep 1
+q728rc=0
+( cd "$q728" && VITA_SIM_SCRIPT="$q728/script.txt" VITA_SIM_OUT="$q728" \
+	timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$HP/" > "$q728/stdout.log" 2>&1 ) || q728rc=$?
+kill $q728h 2>/dev/null || true
+q728s=$(grep -c 'GET /slow' "$q728/server.log" || true)
+q728a=$(grep -ach 'active users at quit' "$q728/ux0:data/VitaBrowser/netsurf.log" || true)
+echo "  quit while downloading: exit $q728rc, $q728s downloads open, ${q728a:-?} fetchers left with one (0, 2, 0)"
+[ "$q728rc/$q728s/$q728a" = 0/2/0 ] || fail "downloads not ended when the program closes"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

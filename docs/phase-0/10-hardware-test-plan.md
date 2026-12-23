@@ -35832,3 +35832,25 @@ page's expectation now.
 a parent is not counted.
 
 **Gate.** gate721.log exit 0.
+
+## 2026-12-23 -- unit 728: closing the browser during a download no longer crashes
+
+**Problem.** Closing the browser while something was still downloading stopped it with an assertion, about
+1 time in 17. Found because a test page with a YouTube frame aborted in two comparison runs of unit 726.
+
+**Cause.** At exit the cache forgot its downloads instead of ending them; a comment said the fetchers were
+already closed, but they are closed after it. When curl then let go of a connection it reported progress
+once more, to a cache that was gone. The report is limited to two a second, so it only got through when
+half a second had just run out.
+
+**Fix (patch 728).** The cache ends each object's download when the program closes. A download that is
+aborted, then or at any other time, reports nothing more. Without that second part the same last report
+arrived while the object was being taken apart, and 19 of 300 exits crashed there instead.
+
+**Tests.** Exits at 150 moments, 7 ms apart, with a picture, a frame and a script hanging: unit 716's
+build crashed in 9 of 150, the build of unit 726 in 7 of 150, now 0 of 450. In the gate: one exit with a
+picture and a script open, none may be left with a fetcher. That fails on the old build every time.
+
+**Neighbours.** No drawing or layout code is touched.
+
+**Gate.** gate728.log exit 0.
