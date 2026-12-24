@@ -1,0 +1,1343 @@
+# netsurf: <link> and <style> as scripts use them (patch 768)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 767)
+#
+#
+# No <link> ever got a load or error event: webpack and Vite wait for it before they show a
+# part of a page that has its own CSS. Later changes of rel, href, media and disabled were
+# not seen, so media="print" onload="this.media='all'" and rel="preload"
+# onload="this.rel='stylesheet'" were never applied. media meant "has the word screen or
+# all in it": (min-width: 768px) was left out, only screen and (max-width: 600px) applied.
+# - html/css.c: html_css_process_link() looks at the element as it is now and makes, keeps
+#   or drops its entry; load and error events, before the window's; media queries by
+#   libcss, asked again when the size changes.
+# - preload, modulepreload and prefetch are told loaded; scripts and sheets are fetched.
+# - vita_polyfill.js: disabled of links, styles and sheets; link.sheet.
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -59,6 +59,14 @@
+ 		unsigned int counter);
+ #endif
+ 
++/* VitaBrowser unit 768, below */
++static bool html_css_sheet_wanted(html_content *c, dom_node *node);
++static void html_css_sheet_ended(html_content *c, struct html_stylesheet *s,
++		bool ok);
++static void html_css_drop_sheet(html_content *c,
++		struct html_stylesheet *hsheet);
++static void html_css_link_free(html_content *c);
++
+ /* VitaBrowser patch 316 (doc 23 stage 1): the sheet census. Every
+  * nodeless mark css.c emits for a sheet change is attributed to the
+  * stylesheet entry that caused it (census_marks). When the reconvert
+@@ -359,6 +367,7 @@
+ 		      nsurl_access(hlcache_handle_get_url(css)));
+ 		parent->base.active--;
+ 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
++		html_css_sheet_ended(parent, s, true);	/* unit 768 */
+ 		break;
+ 
+ 	case CONTENT_MSG_ERROR:
+@@ -366,6 +375,7 @@
+ 		      nsurl_access(hlcache_handle_get_url(css)),
+ 		      event->data.errordata.errormsg);
+ 
++		html_css_sheet_ended(parent, s, false);	/* unit 768 */
+ 		hlcache_handle_release(css);
+ 		s->sheet = NULL;
+ 		parent->base.active--;
+@@ -514,17 +524,9 @@
+ 		dom_string_unref(val);
+ 	}
+ 
+-	/* media contains 'screen' or 'all' or not present */
+-	exc = dom_element_get_attribute(style, corestring_dom_media, &val);
+-	if (exc == DOM_NO_ERR && val != NULL) {
+-		if (strcasestr(dom_string_data(val), "screen") == NULL &&
+-				strcasestr(dom_string_data(val),
+-						"all") == NULL) {
+-			dom_string_unref(val);
+-			return NULL;
+-		}
+-		dom_string_unref(val);
+-	}
++	/* not disabled, and its media are ours (unit 768) */
++	if (!html_css_sheet_wanted(c, style))
++		return NULL;
+ 
+ 	/* Extend array */
+ 	stylesheets = realloc(c->stylesheets,
+@@ -548,6 +550,7 @@
+ 	c->stylesheets[c->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	c->stylesheets[c->stylesheet_count].mark_pending = false;
+ 	c->stylesheets[c->stylesheet_count].adopted = 0;	/* unit 767 */
++	c->stylesheets[c->stylesheet_count].link = NULL;	/* unit 768 */
+ 	c->stylesheets[c->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	c->stylesheets[c->stylesheet_count].reach_cur = NULL;
+ 	c->stylesheet_count++;
+@@ -808,8 +811,6 @@
+ bool html_css_process_style(html_content *c, dom_node *node)
+ {
+ 	unsigned int i;
+-	dom_string *val;
+-	dom_exception exc;
+ 	struct html_stylesheet *s;
+ 
+ 	/* Find sheet */
+@@ -823,88 +824,26 @@
+ 		return false;
+ 	}
+ 
+-	exc = dom_element_get_attribute(node, corestring_dom_media, &val);
+-	if (exc == DOM_NO_ERR && val != NULL) {
+-		if (strcasestr(dom_string_data(val), "screen") == NULL &&
+-				strcasestr(dom_string_data(val),
+-						"all") == NULL) {
+-			s->unused = true;
+-		}
+-		dom_string_unref(val);
+-	}
++	if (!html_css_sheet_wanted(c, node))	/* unit 768 */
++		s->unused = true;
+ 
+ 	return true;
+ }
+ 
+ 
+-/* exported function documented in html/css.h */
+-bool html_css_process_link(html_content *htmlc, dom_node *node)
++/* a <link>'s sheet is fetched; html_css_sheet_sync() has found it wanted */
++static bool html_css_fetch_link(html_content *htmlc, dom_node *node,
++		nsurl *joined)
+ {
+-	dom_string *rel, *type_attr, *media, *href;
+ 	struct html_stylesheet *stylesheets;
+-	nsurl *joined;
+ 	dom_node *nref;
+-	dom_exception exc;
+ 	nserror ns_error;
+ 	hlcache_child_context child;
+ 
+-	/* rel=<space separated list, including 'stylesheet'> */
+-	exc = dom_element_get_attribute(node, corestring_dom_rel, &rel);
+-	if (exc != DOM_NO_ERR || rel == NULL)
+-		return true;
+-
+-	if (strcasestr(dom_string_data(rel), "stylesheet") == NULL) {
+-		dom_string_unref(rel);
+-		return true;
+-	} else if (strcasestr(dom_string_data(rel), "alternate") != NULL) {
+-		/* Ignore alternate stylesheets */
+-		dom_string_unref(rel);
+-		return true;
+-	}
+-	dom_string_unref(rel);
+-
+-	if (nsoption_bool(author_level_css) == false) {
+-		return true;
+-	}
+-
+-	/* type='text/css' or not present */
+-	exc = dom_element_get_attribute(node, corestring_dom_type, &type_attr);
+-	if (exc == DOM_NO_ERR && type_attr != NULL) {
+-		if (!dom_string_caseless_lwc_isequal(type_attr,
+-				corestring_lwc_text_css)) {
+-			dom_string_unref(type_attr);
+-			return true;
+-		}
+-		dom_string_unref(type_attr);
+-	}
+-
+-	/* media contains 'screen' or 'all' or not present */
+-	exc = dom_element_get_attribute(node, corestring_dom_media, &media);
+-	if (exc == DOM_NO_ERR && media != NULL) {
+-		if (strcasestr(dom_string_data(media), "screen") == NULL &&
+-		    strcasestr(dom_string_data(media), "all") == NULL) {
+-			dom_string_unref(media);
+-			return true;
+-		}
+-		dom_string_unref(media);
+-	}
+-
+-	/* href='...' */
+-	exc = dom_element_get_attribute(node, corestring_dom_href, &href);
+-	if (exc != DOM_NO_ERR || href == NULL)
+-		return true;
+-
+ 	/* TODO: only the first preferred stylesheets (ie.
+ 	 * those with a title attribute) should be loaded
+ 	 * (see HTML4 14.3) */
+ 
+-	ns_error = nsurl_join(htmlc->base_url, dom_string_data(href), &joined);
+-	if (ns_error != NSERROR_OK) {
+-		dom_string_unref(href);
+-		goto no_memory;
+-	}
+-	dom_string_unref(href);
+-
+ 	NSLOG(netsurf, INFO, "linked stylesheet %i '%s'",
+ 	      htmlc->stylesheet_count, nsurl_access(joined));
+ 
+@@ -913,7 +852,6 @@
+ 			      sizeof(struct html_stylesheet) *
+ 			      (htmlc->stylesheet_count + 1));
+ 	if (stylesheets == NULL) {
+-		nsurl_unref(joined);
+ 		ns_error = NSERROR_NOMEM;
+ 		goto no_memory;
+ 	}
+@@ -934,6 +872,7 @@
+ 	htmlc->stylesheets[htmlc->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].mark_pending = false;
+ 	htmlc->stylesheets[htmlc->stylesheet_count].adopted = 0;	/* unit 767 */
++	htmlc->stylesheets[htmlc->stylesheet_count].link = NULL;	/* unit 768 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_cur = NULL;
+ 
+@@ -947,8 +886,6 @@
+ 			htmlc, &child, CONTENT_CSS,
+ 			&htmlc->stylesheets[htmlc->stylesheet_count].sheet);
+ 
+-	nsurl_unref(joined);
+-
+ 	if (ns_error != NSERROR_OK) {
+ 		/* The slot was never committed (the count below did not
+ 		 * move): take back the node reference stored in it. */
+@@ -957,6 +894,9 @@
+ 		goto no_memory;
+ 	}
+ 
++	/* (a redirect changes the handle's) */
++	htmlc->stylesheets[htmlc->stylesheet_count].link = nsurl_ref(joined);
++
+ 	macsurf_rt_begin(&htmlc->base,	/* patch 282 */
+ 			htmlc->stylesheets[htmlc->stylesheet_count].sheet, "link");
+ 
+@@ -973,6 +913,609 @@
+ }
+ 
+ 
++/* ---- VitaBrowser unit 768: <link> and <style> as scripts use them -------
++ *
++ * A <link> had its sheet fetched when it was inserted, or never: a script's
++ * later change of rel, href, media or disabled was not seen, media was read as
++ * "has the word screen or all in it", and no <link> ever got a load or error
++ * event -- webpack and Vite wait for that one before they show a part of the
++ * page that has its own CSS, and media="print" onload="this.media='all'" and
++ * rel="preload" onload="this.rel='stylesheet'" were never applied.
++ *
++ * html_css_sheet_sync() looks at the element as it is now and makes or drops
++ * its entry in the list of sheets. What the element does not say is kept in
++ * html_link_state. */
++struct html_link_state {
++	struct html_link_state *next;
++	dom_node *node;		/* referenced */
++	nsurl *told;		/* its load event has been given for this one, though it
++				 * was not fetched as a sheet */
++	bool off;		/* disabled by a script, with no attribute saying so */
++	uint32_t off_text;	/* a <style>'s text then: a new one is a new sheet */
++	bool on;		/* an alternate sheet that a script has enabled */
++	bool media;		/* has a media query */
++	bool matched;		/* its answer when last asked */
++};
++
++struct html_link_event {
++	struct html_link_event *next;
++	dom_node *node;		/* referenced */
++	bool ok;
++};
++
++struct html_link_load {
++	struct html_link_load *next;
++	html_content *c;
++	dom_node *node;		/* referenced */
++	llcache_handle *handle;
++};
++
++/* 1: in the document; 2: in a shadow tree there; 0: neither */
++static int html_css_connected(html_content *c, dom_node *node)
++{
++	extern dom_node *vb_shadow_host_of_root(dom_node *n);
++	dom_node *walk = node;	/* borrowed: a parent lives with its child */
++	int in = 1;
++
++	while (walk != NULL) {
++		dom_node *up = NULL;
++
++		if (walk == (dom_node *) c->document)
++			return in;
++		if (dom_node_get_parent_node(walk, &up) != DOM_NO_ERR)
++			return 0;
++		if (up != NULL) {
++			dom_node_unref(up);
++		} else {
++			up = vb_shadow_host_of_root(walk);
++			in = 2;
++		}
++		walk = up;
++	}
++	return 0;
++}
++
++static void html_link_state_free(struct html_link_state *st)
++{
++	dom_node_unref(st->node);
++	if (st->told != NULL)
++		nsurl_unref(st->told);
++	free(st);
++}
++
++/* what is kept about an element; made if wanted */
++static struct html_link_state *
++html_css_link_state(html_content *c, dom_node *node, bool make)
++{
++	struct html_link_state *st, **at;
++
++	for (st = c->link_states; st != NULL; st = st->next)
++		if (st->node == node)
++			return st;
++	if (!make)
++		return NULL;
++	/* those that have left the document have nothing to keep */
++	for (at = &c->link_states; *at != NULL; ) {
++		st = *at;
++		if (html_css_connected(c, st->node) != 0) {
++			at = &st->next;
++			continue;
++		}
++		*at = st->next;
++		html_link_state_free(st);
++	}
++	st = calloc(1, sizeof(*st));
++	if (st == NULL)
++		return NULL;
++	st->node = dom_node_ref(node);
++	st->next = c->link_states;
++	c->link_states = st;
++	return st;
++}
++
++static dom_string *html_css_attr(dom_node *node, dom_string *name)
++{
++	dom_string *val = NULL;
++
++	if (dom_element_get_attribute(node, name, &val) != DOM_NO_ERR)
++		return NULL;
++	return val;
++}
++
++/* is the word in a list of words with spaces between them? */
++static bool html_css_has_word(const char *list, const char *word)
++{
++	size_t n = strlen(word);
++
++	while (*list != '\0') {
++		size_t len;
++
++		list += strspn(list, " \t\n\f\r");
++		len = strcspn(list, " \t\n\f\r");
++		if (len == n && strncasecmp(list, word, n) == 0)
++			return true;
++		list += len;
++	}
++	return false;
++}
++
++static bool html_css_media_matches(html_content *c, const char *q)
++{
++	int r = -1;
++
++	if (q[strspn(q, " \t\n\f\r")] == '\0' || strcasecmp(q, "all") == 0 ||
++	    strcasecmp(q, "screen") == 0)
++		return true;
++	if (strcasecmp(q, "print") == 0)
++		return false;
++#ifdef WITH_QUICKJS
++	r = macsurf_qjs_media_matches(&c->base, q);
++#endif
++	if (r < 0)	/* not understood */
++		r = strcasestr(q, "screen") != NULL ||
++		    strcasestr(q, "all") != NULL;
++	return r != 0;
++}
++
++/* Its media are ours, and no script has disabled it */
++static bool html_css_sheet_wanted(html_content *c, dom_node *node)
++{
++	struct html_link_state *st = html_css_link_state(c, node, false);
++	dom_string *media = html_css_attr(node, corestring_dom_media);
++	bool want = true;
++
++	if (media != NULL && dom_string_byte_length(media) > 0) {
++		want = html_css_media_matches(c, dom_string_data(media));
++		if (st == NULL && html_css_connected(c, node) != 0)
++			st = html_css_link_state(c, node, true);
++		if (st != NULL) {
++			st->media = true;
++			st->matched = want;
++		}
++	} else if (st != NULL) {
++		st->media = false;
++	}
++	if (media != NULL)
++		dom_string_unref(media);
++	return want && (st == NULL || !st->off);
++}
++
++/* the scheduler's side of html_css_link_events_run() */
++static void html_css_link_events_cb(void *pw)
++{
++	html_css_link_events_run(pw);
++}
++
++/* a load (or error) event for a <link> or a <style>, in the next round */
++static void html_css_link_event(html_content *c, dom_node *node, bool ok)
++{
++	struct html_link_event *ev, **at;
++
++	if (c->js_thread == NULL || c->aborted)
++		return;
++	ev = calloc(1, sizeof(*ev));
++	if (ev == NULL)
++		return;
++	ev->node = dom_node_ref(node);
++	ev->ok = ok;
++	for (at = &c->link_events; *at != NULL; at = &(*at)->next)
++		;
++	*at = ev;
++	guit->misc->schedule(0, html_css_link_events_cb, c);
++}
++
++/* exported function documented in html/css.h */
++void html_css_link_events_run(html_content *c)
++{
++	struct html_link_event *ev;
++
++	guit->misc->schedule(-1, html_css_link_events_cb, c);
++	/* a handler may add to them */
++	while ((ev = c->link_events) != NULL && !c->aborted) {
++		c->link_events = ev->next;
++#ifdef WITH_QUICKJS
++		if (c->js_thread != NULL)
++			js_fire_script_load(c->js_thread, ev->node,
++					ev->ok ? 1 : 0);
++#endif
++		dom_node_unref(ev->node);
++		free(ev);
++	}
++}
++
++static nserror html_css_preload_cb(llcache_handle *handle,
++		const llcache_event *event, void *pw)
++{
++	struct html_link_load *ld = pw, **at;
++
++	if (event->type != LLCACHE_EVENT_DONE &&
++	    event->type != LLCACHE_EVENT_ERROR)
++		return NSERROR_OK;
++	for (at = &ld->c->link_loads; *at != NULL; at = &(*at)->next)
++		if (*at == ld) {
++			*at = ld->next;
++			break;
++		}
++	html_css_link_event(ld->c, ld->node,
++			event->type == LLCACHE_EVENT_DONE);
++	dom_node_unref(ld->node);
++	free(ld);
++	llcache_handle_release(handle);
++	return NSERROR_OK;
++}
++
++/* rel=preload, modulepreload and prefetch: scripts and sheets are fetched
++ * into the cache, as the preload scanner does with those of the page's text.
++ * The rest -- pictures, fonts, data -- is fetched when it is used: there is
++ * not the memory to fetch it twice. It is told loaded without that. */
++static void html_css_preload(html_content *c, dom_node *node, const char *rel,
++		nsurl *url)
++{
++	static const char *const as_known[] = { "fetch", "font", "image",
++		"script", "style", "track", NULL };
++	struct html_link_state *st;
++	struct html_link_load *ld;
++	bool fetch = false;
++	const char *s = nsurl_access(url);
++
++	if (html_css_has_word(rel, "modulepreload")) {
++		fetch = true;
++	} else if (html_css_has_word(rel, "preload")) {
++		dom_string *as = html_css_attr(node, corestring_dom_as);
++		int i;
++
++		if (as == NULL)
++			return;
++		for (i = 0; as_known[i] != NULL; i++)
++			if (strcasecmp(dom_string_data(as), as_known[i]) == 0)
++				break;
++		if (as_known[i] != NULL)
++			fetch = as_known[i][0] == 's';
++		dom_string_unref(as);
++		if (as_known[i] == NULL)
++			return;
++	} else if (!html_css_has_word(rel, "prefetch")) {
++		return;
++	}
++	st = html_css_link_state(c, node, true);
++	if (st == NULL || (st->told != NULL &&
++			nsurl_compare(st->told, url, NSURL_COMPLETE)))
++		return;
++	if (st->told != NULL)
++		nsurl_unref(st->told);
++	st->told = nsurl_ref(url);
++	if (c->js_thread == NULL)
++		return;		/* nobody listens */
++	if (!fetch || (strncmp(s, "http://", 7) != 0 &&
++			strncmp(s, "https://", 8) != 0)) {
++		html_css_link_event(c, node, true);
++		return;
++	}
++	ld = calloc(1, sizeof(*ld));
++	if (ld == NULL)
++		return;
++	ld->c = c;
++	ld->node = dom_node_ref(node);
++	ld->next = c->link_loads;
++	c->link_loads = ld;
++	if (llcache_handle_retrieve(url, 0, content_get_url(&c->base), NULL,
++			html_css_preload_cb, ld, &ld->handle) != NSERROR_OK) {
++		c->link_loads = ld->next;
++		html_css_link_event(c, node, false);
++		dom_node_unref(ld->node);
++		free(ld);
++	}
++}
++
++/* the sheets have changed other than by one coming */
++static void html_css_sheets_moved(html_content *c)
++{
++	if (!c->conversion_begun || c->aborted)
++		return;
++	html_css_refresh_selection_context(c);
++#ifdef WITH_QUICKJS
++	macos9_js_mark_dom_dirty_sheets(&c->base);
++#endif
++}
++
++/* exported function documented in html/css.h */
++bool html_css_process_link(html_content *c, dom_node *node)
++{
++	dom_string *rel, *val;
++	struct html_stylesheet *s = NULL;
++	struct html_link_state *st;
++	nsurl *url = NULL;
++	bool sheet = false, tell = false, dropped = false, ok = true;
++	unsigned int i;
++	int in;
++
++	in = html_css_connected(c, node);
++	rel = html_css_attr(node, corestring_dom_rel);
++	val = html_css_attr(node, corestring_dom_href);
++	if (val != NULL) {
++		if (in != 0 && rel != NULL && dom_string_byte_length(val) > 0 &&
++		    nsurl_join(c->base_url, dom_string_data(val), &url) !=
++				NSERROR_OK)
++			url = NULL;
++		dom_string_unref(val);
++	}
++	if (url != NULL && html_css_has_word(dom_string_data(rel),
++			"stylesheet")) {
++		bool has;
++
++		sheet = nsoption_bool(author_level_css);
++		val = html_css_attr(node, corestring_dom_type);
++		if (val != NULL) {
++			if (dom_string_byte_length(val) > 0 &&
++			    !dom_string_caseless_lwc_isequal(val,
++					corestring_lwc_text_css))
++				sheet = false;
++			dom_string_unref(val);
++		}
++		if (dom_element_has_attribute(node, corestring_dom_disabled,
++				&has) == DOM_NO_ERR && has)
++			sheet = false;
++		if (sheet) {
++			/* A sheet that does not apply is told loaded and not
++			 * fetched: it is when it does */
++			tell = true;
++			st = html_css_link_state(c, node, false);
++			if (!html_css_sheet_wanted(c, node) || in == 2 ||
++			    (html_css_has_word(dom_string_data(rel),
++					"alternate") &&
++			     (st == NULL || !st->on)))
++				sheet = false;
++		}
++	} else if (url != NULL) {
++		html_css_preload(c, node, dom_string_data(rel), url);
++	}
++
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
++		if (c->stylesheets[i].node == node && !c->stylesheets[i].unused)
++			s = &c->stylesheets[i];
++	if (s != NULL && (!sheet || s->link == NULL ||
++			!nsurl_compare(s->link, url, NSURL_COMPLETE))) {
++		html_css_drop_sheet(c, s);
++		dropped = true;
++		s = NULL;
++	}
++	if (sheet && s == NULL) {
++		ok = html_css_fetch_link(c, node, url);
++	} else if (tell && !sheet) {
++		st = html_css_link_state(c, node, true);
++		if (st != NULL && (st->told == NULL ||
++				!nsurl_compare(st->told, url, NSURL_COMPLETE))) {
++			if (st->told != NULL)
++				nsurl_unref(st->told);
++			st->told = nsurl_ref(url);
++			if (!dropped)	/* else it has had it */
++				html_css_link_event(c, node, true);
++		}
++	}
++	if (dropped)
++		html_css_sheets_moved(c);
++	if (rel != NULL)
++		dom_string_unref(rel);
++	if (url != NULL)
++		nsurl_unref(url);
++	return ok;
++}
++
++/* the entry's sheet has come, or will not: its element is told */
++static void html_css_sheet_ended(html_content *c, struct html_stylesheet *s,
++		bool ok)
++{
++	struct html_link_state *st;
++
++	if (s->unused || s->node == NULL || s->adopted != 0 ||
++	    s->mod_count > 1)	/* a <style>'s first text only */
++		return;
++	if (s->mod_count == 0) {
++		st = html_css_link_state(c, s->node, false);
++		if (st != NULL && st->told != NULL && s->link != NULL &&
++		    nsurl_compare(st->told, s->link, NSURL_COMPLETE)) {
++			/* told already, when it did not apply yet; not a
++			 * second time -- but a preload that became a sheet is */
++			dom_string *media = html_css_attr(s->node,
++					corestring_dom_media);
++			if (media != NULL) {
++				dom_string_unref(media);
++				return;
++			}
++		}
++	}
++	html_css_link_event(c, s->node, ok);
++}
++
++static uint32_t html_css_text_hash(dom_node *node)
++{
++	dom_string *text = NULL;
++	uint32_t h = 0;
++
++	if (dom_node_get_text_content(node, &text) == DOM_NO_ERR &&
++	    text != NULL) {
++		h = dom_string_hash(text) ^
++				(uint32_t) dom_string_byte_length(text);
++		dom_string_unref(text);
++	}
++	return h;
++}
++
++/* exported function documented in html/css.h */
++int html_css_sheet_state(struct content *cc, dom_node *node, int set)
++{
++	html_content *c = (html_content *) cc;
++	dom_html_element_type tag;
++	struct html_link_state *st;
++	unsigned int i;
++	bool link;
++
++	if (macsurf_html_element_get_tag_type(node, &tag) != DOM_NO_ERR)
++		return 0;
++	link = tag == DOM_HTML_ELEMENT_TYPE_LINK;
++	if (set == 2) {
++		st = html_css_link_state(c, node, false);
++		return st != NULL && st->off;
++	}
++	if (set != 0) {
++		st = html_css_link_state(c, node, true);
++		if (st == NULL)
++			return 0;
++		st->off = set < 0;
++		st->on = set > 0;
++		if (st->off && !link)
++			st->off_text = html_css_text_hash(node);
++		if (link)
++			html_css_process_link(c, node);
++		else
++			html_css_style_changed(c, node, false);
++	}
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
++		if (c->stylesheets[i].node == node && !c->stylesheets[i].unused)
++			return c->stylesheets[i].sheet != NULL &&
++				(!link || content_get_status(
++					c->stylesheets[i].sheet) ==
++					CONTENT_STATUS_DONE) ? 2 : 1;
++	/* one that does not apply has been told loaded, though */
++	st = html_css_link_state(c, node, false);
++	return st != NULL && (link ? st->told != NULL : st->off || st->media) ?
++			2 : 0;
++}
++
++/* exported function documented in html/css.h */
++void html_css_style_changed(html_content *c, dom_node *node, bool text)
++{
++	struct html_stylesheet *s = NULL;
++	unsigned int i;
++	bool want;
++
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
++		if (c->stylesheets[i].node == node && !c->stylesheets[i].unused)
++			s = &c->stylesheets[i];
++	if (text) {
++		struct html_link_state *st = html_css_link_state(c, node,
++				false);
++
++		if (st != NULL && st->off &&
++		    st->off_text != html_css_text_hash(node))
++			st->off = false;
++	}
++	want = html_css_sheet_wanted(c, node);
++	if (s != NULL && !want) {
++		html_css_drop_sheet(c, s);
++		html_css_sheets_moved(c);
++	} else if (want && (text || (s == NULL &&
++			html_css_connected(c, node) == 1))) {
++		html_css_update_style(c, node);
++	}
++}
++
++/* exported function documented in html/css.h */
++void html_css_sheet_inserted(html_content *c, dom_node *node)
++{
++	struct html_link_state *st = html_css_link_state(c, node, false);
++
++	if (st != NULL) {	/* a new sheet knows nothing of the old one */
++		st->off = st->on = false;
++		if (st->told != NULL)
++			nsurl_unref(st->told);
++		st->told = NULL;
++	}
++}
++
++/* exported function documented in html/css.h */
++bool html_css_media_changed(html_content *c)
++{
++	struct html_link_state *st;
++	bool any = false;
++
++	for (st = c->link_states; st != NULL; st = st->next) {
++		dom_string *media;
++
++		if (!st->media)
++			continue;
++		media = html_css_attr(st->node, corestring_dom_media);
++		if (media == NULL)
++			continue;
++		if (html_css_media_matches(c, dom_string_data(media)) !=
++				st->matched)
++			any = true;
++		dom_string_unref(media);
++	}
++	return any;
++}
++
++static void html_css_media_cb(void *pw)
++{
++	html_content *c = pw;
++	struct html_link_state *st;
++	dom_node **nodes;
++	unsigned int n = 0, i;
++
++	if (c->aborted || !html_css_media_changed(c))
++		return;
++	for (st = c->link_states; st != NULL; st = st->next)
++		n += st->media;
++	nodes = malloc(n * sizeof(*nodes) + 1);
++	if (nodes == NULL)
++		return;
++	n = 0;
++	for (st = c->link_states; st != NULL; st = st->next)
++		if (st->media)
++			nodes[n++] = dom_node_ref(st->node);
++	for (i = 0; i < n; i++) {
++		dom_html_element_type tag;
++
++		if (macsurf_html_element_get_tag_type(nodes[i], &tag) ==
++				DOM_NO_ERR) {
++			if (tag == DOM_HTML_ELEMENT_TYPE_LINK)
++				html_css_process_link(c, nodes[i]);
++			else
++				html_css_style_changed(c, nodes[i], false);
++		}
++		dom_node_unref(nodes[i]);
++	}
++	free(nodes);
++}
++
++/* exported function documented in html/css.h */
++void html_css_media_recheck(html_content *c)
++{
++	struct html_link_state *st;
++
++	for (st = c->link_states; st != NULL; st = st->next)
++		if (st->media) {
++			guit->misc->schedule(0, html_css_media_cb, c);
++			return;
++		}
++}
++
++static void html_css_link_free(html_content *c)
++{
++	struct html_link_state *st;
++	struct html_link_event *ev;
++	struct html_link_load *ld;
++
++	guit->misc->schedule(-1, html_css_link_events_cb, c);
++	guit->misc->schedule(-1, html_css_media_cb, c);
++	while ((ld = c->link_loads) != NULL) {
++		c->link_loads = ld->next;
++		llcache_handle_release(ld->handle);
++		dom_node_unref(ld->node);
++		free(ld);
++	}
++	while ((ev = c->link_events) != NULL) {
++		c->link_events = ev->next;
++		dom_node_unref(ev->node);
++		free(ev);
++	}
++	while ((st = c->link_states) != NULL) {
++		c->link_states = st->next;
++		html_link_state_free(st);
++	}
++}
++
++
+ /* exported interface documented in html/html.h */
+ struct html_stylesheet *html_get_stylesheets(hlcache_handle *h, unsigned int *n)
+ {
+@@ -1018,6 +1561,7 @@
+ 	guit->misc->schedule(-1, html_css_process_modified_styles, html);
+ 	guit->misc->schedule(-1, html_css_deferred_refresh, html);	/* 266 */
+ 	guit->misc->schedule(-1, html_css_flushed_done, html);	/* 767 */
++	html_css_link_free(html);	/* 768 */
+ 
+ 	for (i = 0; i != html->stylesheet_count; i++) {
+ 		html_css_reach_table_free(html->stylesheets[i].reach_prev);
+@@ -1028,12 +1572,67 @@
+ 		if (html->stylesheets[i].node != NULL) {
+ 			dom_node_unref(html->stylesheets[i].node);
+ 		}
++		if (html->stylesheets[i].link != NULL)
++			nsurl_unref(html->stylesheets[i].link);
+ 	}
+ 	free(html->stylesheets);
+ 
+ 	return NSERROR_OK;
+ }
+ 
++/* The end of one entry: units 387 to 389 and 425, for more callers since
++ * unit 768. The caller refreshes the selection context. */
++static void html_css_drop_sheet(html_content *c, struct html_stylesheet *hsheet)
++{
++	/* The element that brought this sheet into the document
++	 * has left it: drop the sheet from the cascade, mirroring
++	 * html_css_free_stylesheets() for the one entry. Unit 389:
++	 * the content object's status decides the release -- a
++	 * finished sheet is released now; a sheet still in flight
++	 * keeps its handle in the slot (the fetch's own reference
++	 * keeps the content alive to the html_convert_css_callback,
++	 * whose lookup-by-handle would miss a NULLed slot and trip
++	 * its assert). The unused flag already dropped it from the
++	 * cascade; the callback's DONE/ERROR path finishes the
++	 * teardown, releasing on error. */
++	hsheet->unused = true;
++	if (hsheet->sheet != NULL) {
++		if (content_get_status(hsheet->sheet) == CONTENT_STATUS_DONE) {
++			/* VitaBrowser patch 425: out of the live
++			 * selection context first, as the update path
++			 * above does -- the refresh below is skipped
++			 * while another sheet is still loading, and the
++			 * context kept a sheet the release freed (ASan:
++			 * SEGV in css__selector_hash_find at the next
++			 * rebuild; NET-js-link-detach, its settled sheet
++			 * removed while its slow one was in flight) */
++			if (c->select_ctx != NULL) {
++				css_stylesheet *old =
++					nscss_get_stylesheet(hsheet->sheet);
++				if (old != NULL)
++					(void)css_select_ctx_remove_sheet(
++						c->select_ctx, old);
++				html_css_ctx_changed(c); /* 443 */
++			}
++			/* unit 767: not below its own message; the
++			 * page's end frees it then */
++			if (!html_css_sheet_busy(hsheet)) {
++				hlcache_handle_release(hsheet->sheet);
++				hsheet->sheet = NULL;
++			}
++		}
++	}
++	html_css_reach_table_free(hsheet->reach_prev);
++	html_css_reach_table_free(hsheet->reach_cur);
++	hsheet->reach_prev = NULL;
++	hsheet->reach_cur = NULL;
++	dom_node_unref(hsheet->node);
++	hsheet->node = NULL;
++	/* patch 396: a pending text-change update has nothing
++	 * left to read (html_css_process_modified_styles) */
++	hsheet->modified = false;
++}
++
+ /* VitaBrowser unit 387: the stylesheet list is append-only --
+  * html_css_process_style/_link add entries on insertion and NOTHING
+  * removes them when the element leaves the DOM, so a deleted
+@@ -1097,53 +1696,7 @@
+ 		if (attached)
+ 			continue;
+ 
+-		/* The element that brought this sheet into the document
+-		 * has left it: drop the sheet from the cascade, mirroring
+-		 * html_css_free_stylesheets() for the one entry. Unit 389:
+-		 * the content object's status decides the release -- a
+-		 * finished sheet is released now; a sheet still in flight
+-		 * keeps its handle in the slot (the fetch's own reference
+-		 * keeps the content alive to the html_convert_css_callback,
+-		 * whose lookup-by-handle would miss a NULLed slot and trip
+-		 * its assert). The unused flag already dropped it from the
+-		 * cascade; the callback's DONE/ERROR path finishes the
+-		 * teardown, releasing on error. */
+-		hsheet->unused = true;
+-		if (hsheet->sheet != NULL) {
+-			if (content_get_status(hsheet->sheet) == CONTENT_STATUS_DONE) {
+-				/* VitaBrowser patch 425: out of the live
+-				 * selection context first, as the update path
+-				 * above does -- the refresh below is skipped
+-				 * while another sheet is still loading, and the
+-				 * context kept a sheet the release freed (ASan:
+-				 * SEGV in css__selector_hash_find at the next
+-				 * rebuild; NET-js-link-detach, its settled sheet
+-				 * removed while its slow one was in flight) */
+-				if (c->select_ctx != NULL) {
+-					css_stylesheet *old =
+-						nscss_get_stylesheet(hsheet->sheet);
+-					if (old != NULL)
+-						(void)css_select_ctx_remove_sheet(
+-							c->select_ctx, old);
+-					html_css_ctx_changed(c); /* 443 */
+-				}
+-				/* unit 767: not below its own message; the
+-				 * page's end frees it then */
+-				if (!html_css_sheet_busy(hsheet)) {
+-					hlcache_handle_release(hsheet->sheet);
+-					hsheet->sheet = NULL;
+-				}
+-			}
+-		}
+-		html_css_reach_table_free(hsheet->reach_prev);
+-		html_css_reach_table_free(hsheet->reach_cur);
+-		hsheet->reach_prev = NULL;
+-		hsheet->reach_cur = NULL;
+-		dom_node_unref(hsheet->node);
+-		hsheet->node = NULL;
+-		/* patch 396: a pending text-change update has nothing
+-		 * left to read (html_css_process_modified_styles) */
+-		hsheet->modified = false;
++		html_css_drop_sheet(c, hsheet);
+ 		n++;
+ 	}
+ 
+diff --git a/content/handlers/html/css.h b/content/handlers/html/css.h
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -145,6 +145,38 @@
+ void html_css_adopt(struct content *c, struct dom_node **nodes, unsigned int n);
+ 
+ /**
++ * VitaBrowser unit 768: the load and error events that wait for <link> and
++ * <style> elements are given now (else in the next round of the main loop).
++ */
++void html_css_link_events_run(struct html_content *c);
++
++/**
++ * Unit 768: a <style> element has changed: its text, or an attribute that may
++ * say whether its sheet applies.
++ */
++void html_css_style_changed(struct html_content *c, struct dom_node *node,
++		bool text);
++
++/** Unit 768: a <link> or <style> is put into the document (again). */
++void html_css_sheet_inserted(struct html_content *c, struct dom_node *node);
++
++/**
++ * Unit 768: the sheet of a <link> or <style>, enabled (set 1) or disabled (-1)
++ * by a script, or only asked about (0).
++ *
++ * \return 2 when it is there, 1 when it is on its way, else 0; with set 2: is
++ *         it disabled by a script?
++ */
++int html_css_sheet_state(struct content *c, struct dom_node *node, int set);
++
++/**
++ * Unit 768: does a media attribute say something else at the size of now?
++ * _recheck: see to it in the next round.
++ */
++bool html_css_media_changed(struct html_content *c);
++void html_css_media_recheck(struct html_content *c);
++
++/**
+  * Walk the parsed DOM tree and discover every <style> and
+  * <link rel="stylesheet"> element. For each, start its CSS fetch
+  * synchronously so c->base.active is bumped before
+diff --git a/content/handlers/html/dom_event.c b/content/handlers/html/dom_event.c
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -182,6 +182,7 @@
+ 	nserror error;
+ 
+ 	/* Handle stylesheet loading */
++	html_css_sheet_inserted(c, node);	/* unit 768 */
+ 	html_css_process_link(c, (dom_node *)node);
+ 
+ 	/* try Generic link handling */
+@@ -766,6 +767,7 @@
+ 			break;
+ 
+ 		case DOM_HTML_ELEMENT_TYPE_STYLE:
++			html_css_sheet_inserted(htmlc, (dom_node *)node);
+ 			if (nsoption_bool(author_level_css)) {
+ 				html_css_process_style(htmlc, (dom_node *)node);
+ 			}
+@@ -861,7 +863,16 @@
+ 			switch (tag_type) {
+ 			case DOM_HTML_ELEMENT_TYPE_SCRIPT:
+ 				dom_SCRIPT_showed_up(htmlc, (dom_html_script_element *) node);
+-				fallthrough;
++				break;
++			/* unit 768: in something that was put in, too */
++			case DOM_HTML_ELEMENT_TYPE_LINK:
++				html_css_process_link(htmlc, (dom_node *)node);
++				break;
++			case DOM_HTML_ELEMENT_TYPE_STYLE:
++				if (nsoption_bool(author_level_css))
++					html_css_style_changed(htmlc,
++							(dom_node *)node, false);
++				break;
+ 			default:
+ 				break;
+ 			}
+@@ -904,10 +915,13 @@
+ 			switch (tag_type) {
+ 			case DOM_HTML_ELEMENT_TYPE_STYLE:
+ 				if (nsoption_bool(author_level_css)) {
+-					html_css_update_style(htmlc,
+-							(dom_node *)node);
++					html_css_style_changed(htmlc,
++							(dom_node *)node, true);
+ 				}
+ 				break;
++			case DOM_HTML_ELEMENT_TYPE_LINK:	/* unit 768 */
++				html_css_process_link(htmlc, (dom_node *)node);
++				break;
+ 			case DOM_HTML_ELEMENT_TYPE_TEXTAREA:
+ 			case DOM_HTML_ELEMENT_TYPE_INPUT:
+ 				html_texty_element_update(htmlc, (dom_node *)node);
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -1472,6 +1472,11 @@
+ 			/* patch 250: the images' load / error first --
+ 			 * window load waits for them in browsers */
+ 			html_image_flush_events(html);
++			/* unit 768: and the sheets'; what they start is
++			 * waited for */
++			html_css_link_events_run(html);
++			if (html->base.active != 0)
++				return NSERROR_OK;
+ 			if (html->js_thread != NULL) {
+ 				js_fire_window_load(html->js_thread,
+ 						html->document);
+@@ -1686,6 +1691,7 @@
+ 	htmlc->media.orientation = (w > h) ?
+ 			CSS_MEDIA_ORIENTATION_LANDSCAPE :
+ 			CSS_MEDIA_ORIENTATION_PORTRAIT;
++	html_css_media_recheck(htmlc);	/* unit 768 */
+ #ifdef __MACOS9__
+ 	/* fixes1151: the unit_len_ctx viewport must be the real frontend
+ 	 * viewport, not the GETDIMS-derived w/h.  Mirrors the html_reformat
+@@ -5587,6 +5593,21 @@
+  * Re-convert: it re-reads the viewport and re-cascades. Scheduled,
+  * never called from inside html_reformat_inner (reflowing), and
+  * retried while the reconvert's own preconditions refuse it. */
++/* unit 768: as html_media676_breakpoint_crossed(), for the media attributes */
++static bool html_media768_crossed(html_content *htmlc, css_fixed w, css_fixed h)
++{
++	css_media was = htmlc->media;
++	bool any;
++
++	htmlc->media.width = w;
++	htmlc->media.height = h;
++	htmlc->media.orientation = (w > h) ? CSS_MEDIA_ORIENTATION_LANDSCAPE :
++			CSS_MEDIA_ORIENTATION_PORTRAIT;
++	any = html_css_media_changed(htmlc);
++	htmlc->media = was;
++	return any;
++}
++
+ static void html_media_restyle_cb(void *p)
+ {
+ 	html_content *htmlc = p;
+@@ -5886,9 +5907,10 @@
+ 			     CONTENT_STATUS_READY ||
+ 			    content__get_status(&htmlc->base) ==
+ 			     CONTENT_STATUS_DONE) &&
+-			   html_media676_breakpoint_crossed(
++			   (html_media676_breakpoint_crossed(
+ 					htmlc, htmlc->rl_cascade_w,
+-					htmlc->rl_cascade_h, new_w, new_h)) {
++					htmlc->rl_cascade_h, new_w, new_h) ||
++			    html_media768_crossed(htmlc, new_w, new_h))) {
+ 			htmlc->rl_pending_w = new_w;
+ 			htmlc->rl_pending_h = new_h;
+ 			htmlc->rl_media_restyle_pending = true;
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -76,6 +76,8 @@
+ 	/* VitaBrowser unit 767: its place in document.adoptedStyleSheets,
+ 	 * from 1 (0: not there). Its node is in no document then. */
+ 	unsigned int adopted;
++	/* VitaBrowser unit 768: the URL its <link> asked for; NULL: a <style> */
++	struct nsurl *link;
+ 	/* VitaBrowser patch 541: this version's identity, unique in the
+ 	 * process (0: a base entry, which never changes) -- new at each
+ 	 * entry and each (re)process; with the index it names exactly the
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -187,6 +187,9 @@
+ 	bool css_inline_new;	/**< unit 767: a <style> changed; its sheet may not be in */
+ 	bool css_flushing;	/**< unit 767: html_css_flush_styles() runs */
+ 	bool css_rules_new;	/**< unit 767: CSSOM edits not yet written into their <style> */
++	struct html_link_state *link_states;	/**< unit 768, html/css.c */
++	struct html_link_event *link_events;
++	struct html_link_load *link_loads;
+ 
+ 	/** VitaBrowser unit 760: DOMContentLoaded's listeners are running:
+ 	 * the boxes exist, their first layout comes after them unless a
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -18937,23 +18937,15 @@
+  * -- m.youtube.com took its single-column branch on that. Before the
+  * document has been laid out its media width is 0; the live viewport
+  * stands in then. */
+-static JSValue qjs_vb_match_media(JSContext *ctx,
+-	JSValueConst this_val, int argc, JSValueConst *argv)
++int macsurf_qjs_media_matches(struct content *c, const char *q);
++int macsurf_qjs_media_matches(struct content *c, const char *q)
+ {
+-	struct content *c = qjs_get_content_for_ctx(ctx);
+ 	struct css_media_query *mq = NULL;
+ 	css_media media;
+ 	css_unit_ctx unit;
+-	const char *q;
+ 	bool matches = false;
+ 	int r = -1;
+ 
+-	(void)this_val;
+-	if (argc < 1)
+-		return JS_NewInt32(ctx, -1);
+-	q = JS_ToCString(ctx, argv[0]);
+-	if (q == NULL)
+-		return JS_NewInt32(ctx, -1);
+ 	memset(&media, 0, sizeof(media));
+ 	memset(&unit, 0, sizeof(unit));
+ 	if (c != NULL && c->handler != NULL &&
+@@ -18983,10 +18975,45 @@
+ 			r = matches ? 1 : 0;
+ 		css_media_query_destroy(mq);
+ 	}
++	return r;
++}
++
++static JSValue qjs_vb_match_media(JSContext *ctx,
++	JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	const char *q;
++	int r;
++
++	(void)this_val;
++	if (argc < 1)
++		return JS_NewInt32(ctx, -1);
++	q = JS_ToCString(ctx, argv[0]);
++	if (q == NULL)
++		return JS_NewInt32(ctx, -1);
++	r = macsurf_qjs_media_matches(qjs_get_content_for_ctx(ctx), q);
+ 	JS_FreeCString(ctx, q);
+ 	return JS_NewInt32(ctx, r);
+ }
+ 
++/* Unit 768: __vitaSheet(element, set) -- html_css_sheet_state() */
++static JSValue qjs_sheet_state(JSContext *ctx,
++	JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	extern int html_css_sheet_state(struct content *c, dom_node *node,
++			int set);
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	dom_node *n = argc > 0 && JS_IsObject(argv[0]) ?
++			qjs_get_node(argv[0]) : NULL;
++	int set = 0;
++
++	(void)this_val;
++	if (n == NULL || c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML ||
++	    (argc > 1 && JS_ToInt32(ctx, &set, argv[1]) != 0))
++		return JS_NewInt32(ctx, 0);
++	return JS_NewInt32(ctx, html_css_sheet_state(c, n, set));
++}
++
+ /* fixes1015 - __msLife: a LIFE-prefixed log line callable from the JS shims.
+  * console.error's WORK routing is compiled out of shipping builds, which is
+  * exactly how earlier shim diagnostics went dark. This one survives the
+@@ -19561,7 +19588,8 @@
+ 	qjs_set_func(ctx, global, "__scrollTo",  qjs_js_scroll_to, 2);
+ 	qjs_set_func(ctx, global, "__attrNamesNative", qjs_attr_names_native, 1);
+ 	qjs_set_func(ctx, global, "__msLife",    qjs_ms_life, 1); /* fixes1015 */
+-	qjs_set_func(ctx, global, "__vbMatchMedia", qjs_vb_match_media, 1); /* unit 578 */
++	qjs_set_func(ctx, global, "__vbMatchMedia", qjs_vb_match_media, 1);
++	qjs_set_func(ctx, global, "__vitaSheet", qjs_sheet_state, 2);	/* 768 */ /* unit 578 */
+ 	/* patch 317 (doc 21): the C MutationObserver record queue */
+ 	qjs_set_func(ctx, global, "__msQueueMutation", qjs_ms_queue_mutation, 6);
+ 	qjs_set_func(ctx, global, "__msMutWatch", qjs_ms_mut_watch, 0);
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -2704,8 +2704,12 @@
+ "\tgetter(StyleSheet.prototype, 'media', function () {\n"
+ "\t\treturn mediaList(this._owner ? this._owner.getAttribute('media') : this._media);\n"
+ "\t});\n"
+-"\tgetter(StyleSheet.prototype, 'disabled', function () { return this._disabled; },\n"
+-"\t\tfunction (v) { this._disabled = !!v; if (this._made) schedule(this); });\n"
++"\tgetter(StyleSheet.prototype, 'disabled', function () { return this._owner ? sheetState(this._owner, 2) === 1 : this._disabled; },\n"
++"\t\tfunction (v) {\n"
++"\t\t\tif (this._owner) { sheetState(this._owner, v ? -1 : 1); return; }\t/* unit 768 */\n"
++"\t\t\tthis._disabled = !!v;\n"
++"\t\t\tif (this._made) schedule(this);\n"
++"\t\t});\n"
+ "\tgetter(StyleSheet.prototype, 'parentStyleSheet', function () { return null; });\n"
+ "\tgetter(CSSStyleSheet.prototype, 'ownerRule', function () { return null; });\n"
+ "\tgetter(CSSStyleSheet.prototype, 'cssRules', function () { sync(this); return roRules(this); });\n"
+@@ -2737,6 +2741,11 @@
+ "\t\treturn new Promise(function (ok) { replaceIn(sh, t); ok(sh); });\n"
+ "\t});\n"
+ "\n"
++"\t/* unit 768: the engine's side of a <link>'s or <style>'s sheet\n"
++"\t * (html/css.c): 0 none, 1 on its way, 2 there; set: 1 on, -1 off */\n"
++"\tfunction sheetState(n, set) {\n"
++"\t\treturn typeof g.__vitaSheet === 'function' ? g.__vitaSheet(n, set || 0) : 2;\n"
++"\t}\n"
+ "\t/* one sheet per owner, kept on the element (it points back at it) */\n"
+ "\tfunction sheetOf(n) {\n"
+ "\t\tvar sh = PV(n).__vbSheet;\n"
+@@ -2750,11 +2759,23 @@
+ "\tfunction isSheetOwner(n) {\n"
+ "\t\tvar t = String(n && (n.localName || n.tagName) || '').toLowerCase();\n"
+ "\t\tif (t === 'style') return true;\n"
+-"\t\treturn t === 'link' && /(^|\\s)stylesheet(\\s|$)/i.test(n.getAttribute('rel') || '');\n"
++"\t\treturn t === 'link' && /(^|\\s)stylesheet(\\s|$)/i.test(n.getAttribute('rel') || '') &&\n"
++"\t\t\t!n.hasAttribute('disabled') && sheetState(n) === 2;\n"
+ "\t}\n"
++"\t/* disabled: a <link>'s is its attribute, a <style>'s its sheet's */\n"
++"\tvar LP = g.HTMLLinkElement && g.HTMLLinkElement.prototype, YP = g.HTMLStyleElement && g.HTMLStyleElement.prototype;\n"
++"\tif (LP) getter(LP, 'disabled', function () { return this.hasAttribute('disabled'); }, function (v) {\n"
++"\t\tif (v) this.setAttribute('disabled', '');\n"
++"\t\telse {\n"
++"\t\t\tthis.removeAttribute('disabled');\n"
++"\t\t\tsheetState(this, 1);\t/* an alternate one too, from now on */\n"
++"\t\t}\n"
++"\t});\n"
++"\tif (YP) getter(YP, 'disabled', function () { var s = this.sheet; return !!s && s.disabled; },\n"
++"\t\tfunction (v) { var s = this.sheet; if (s) s.disabled = !!v; });\n"
+ "\tObject.defineProperty(d, 'styleSheets', { configurable: true, enumerable: true, get: function () {\n"
+ "\t\tvar out = [], ls = d.querySelectorAll('link[rel~=stylesheet],style');\n"
+-"\t\tfor (var i = 0; i < ls.length; i++) out.push(sheetOf(ls[i]));\n"
++"\t\tfor (var i = 0; i < ls.length; i++) if (isSheetOwner(ls[i])) out.push(sheetOf(ls[i]));\n"
+ "\t\treturn listOf(out);\n"
+ "\t} });\n"
+ "\t/* a sheet exists while its element is in a document -- any document:\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -2703,8 +2703,12 @@
+ 	getter(StyleSheet.prototype, 'media', function () {
+ 		return mediaList(this._owner ? this._owner.getAttribute('media') : this._media);
+ 	});
+-	getter(StyleSheet.prototype, 'disabled', function () { return this._disabled; },
+-		function (v) { this._disabled = !!v; if (this._made) schedule(this); });
++	getter(StyleSheet.prototype, 'disabled', function () { return this._owner ? sheetState(this._owner, 2) === 1 : this._disabled; },
++		function (v) {
++			if (this._owner) { sheetState(this._owner, v ? -1 : 1); return; }	/* unit 768 */
++			this._disabled = !!v;
++			if (this._made) schedule(this);
++		});
+ 	getter(StyleSheet.prototype, 'parentStyleSheet', function () { return null; });
+ 	getter(CSSStyleSheet.prototype, 'ownerRule', function () { return null; });
+ 	getter(CSSStyleSheet.prototype, 'cssRules', function () { sync(this); return roRules(this); });
+@@ -2736,6 +2740,11 @@
+ 		return new Promise(function (ok) { replaceIn(sh, t); ok(sh); });
+ 	});
+ 
++	/* unit 768: the engine's side of a <link>'s or <style>'s sheet
++	 * (html/css.c): 0 none, 1 on its way, 2 there; set: 1 on, -1 off */
++	function sheetState(n, set) {
++		return typeof g.__vitaSheet === 'function' ? g.__vitaSheet(n, set || 0) : 2;
++	}
+ 	/* one sheet per owner, kept on the element (it points back at it) */
+ 	function sheetOf(n) {
+ 		var sh = PV(n).__vbSheet;
+@@ -2749,11 +2758,23 @@
+ 	function isSheetOwner(n) {
+ 		var t = String(n && (n.localName || n.tagName) || '').toLowerCase();
+ 		if (t === 'style') return true;
+-		return t === 'link' && /(^|\s)stylesheet(\s|$)/i.test(n.getAttribute('rel') || '');
++		return t === 'link' && /(^|\s)stylesheet(\s|$)/i.test(n.getAttribute('rel') || '') &&
++			!n.hasAttribute('disabled') && sheetState(n) === 2;
+ 	}
++	/* disabled: a <link>'s is its attribute, a <style>'s its sheet's */
++	var LP = g.HTMLLinkElement && g.HTMLLinkElement.prototype, YP = g.HTMLStyleElement && g.HTMLStyleElement.prototype;
++	if (LP) getter(LP, 'disabled', function () { return this.hasAttribute('disabled'); }, function (v) {
++		if (v) this.setAttribute('disabled', '');
++		else {
++			this.removeAttribute('disabled');
++			sheetState(this, 1);	/* an alternate one too, from now on */
++		}
++	});
++	if (YP) getter(YP, 'disabled', function () { var s = this.sheet; return !!s && s.disabled; },
++		function (v) { var s = this.sheet; if (s) s.disabled = !!v; });
+ 	Object.defineProperty(d, 'styleSheets', { configurable: true, enumerable: true, get: function () {
+ 		var out = [], ls = d.querySelectorAll('link[rel~=stylesheet],style');
+-		for (var i = 0; i < ls.length; i++) out.push(sheetOf(ls[i]));
++		for (var i = 0; i < ls.length; i++) if (isSheetOwner(ls[i])) out.push(sheetOf(ls[i]));
+ 		return listOf(out);
+ 	} });
+ 	/* a sheet exists while its element is in a document -- any document:
+diff --git a/utils/corestringlist.h b/utils/corestringlist.h
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -199,6 +199,7 @@
+ 
+ 
+ /* DOM strings */
++CORESTRING_DOM_STRING(as);	/* unit 768 */
+ CORESTRING_DOM_STRING(disabled);
+ CORESTRING_DOM_STRING(a);
+ CORESTRING_DOM_STRING(abort);

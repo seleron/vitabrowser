@@ -912,6 +912,7 @@ NET-made-frames http://127.0.0.1:$HP/JS-764-made-frames.html
 JS-765-made-documents file:///app0:/testpages/JS-765-made-documents.html
 JS-766-xml file:///app0:/testpages/JS-766-xml.html
 JS-767-sheets-now file:///app0:/testpages/JS-767-sheets-now.html
+JS-768-links file:///app0:/testpages/JS-768-links.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2615,9 +2616,9 @@ echo "  JS-attr-scan: rows differing from the parse-time build $asr (0); inert b
 # answered from it (was: the whole text again for each new name). The
 # decisions are 510's / 511's, unchanged (544 arm: the same 6 restyles, 2
 # inert lines, nothing for the unreferenced names). Indexes: one per sheet
-# version with text -- the UA default sheet, the 300 KB <link> under both
-# of its handles (the parse lists it twice: slots 4 and 6, as 537 saw on
-# stackoverflow; the index is keyed per handle), the cases' <style>, and
+# version with text -- the UA default sheet, the 300 KB <link> (until patch
+# 768 the parse listed it twice, slots 4 and 6, as 537 saw on
+# stackoverflow, and the index is keyed per handle: 5), the cases' <style>, and
 # the late wildcard sheet D (an escape beyond ASCII); the empty <style> is
 # skipped. lang is not restyled: 310's ':lang(' token needs a non-name
 # character after the '(' and p:lang(fr) has 'f' (node_is_lang is a stub,
@@ -2629,8 +2630,8 @@ aif=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: attribute index of s
 air2=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-live\|data-esc\|title\|checked\|data-ns\|data-late\) attribute change, as a class change" || true)
 aiq=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-c\|data-s\|data-v\|lang\|data-other[1-6]\) attribute change" || true)
 aii=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \[\(data-quiet\|style\)\] in a sheet only beside :hover" || true)
-echo "  JS-attr-index: rows $air (0); indexes built ${aix} (5), full ${aif} (0); restyled ${air2} (6); unreferenced restyled ${aiq} (0); inert ${aii} (2)"
-[ "$air" = 0 ] && [ "${aix:-0}" -eq 5 ] && [ "${aif:-1}" -eq 0 ] && [ "${air2:-0}" -eq 6 ] && [ "${aiq:-1}" -eq 0 ] && [ "${aii:-0}" -eq 2 ] || fail "attribute index: one scan per sheet version, same answers"
+echo "  JS-attr-index: rows $air (0); indexes built ${aix} (4), full ${aif} (0); restyled ${air2} (6); unreferenced restyled ${aiq} (0); inert ${aii} (2)"
+[ "$air" = 0 ] && [ "${aix:-0}" -eq 4 ] && [ "${aif:-1}" -eq 0 ] && [ "${air2:-0}" -eq 6 ] && [ "${aiq:-1}" -eq 0 ] && [ "${aii:-0}" -eq 2 ] || fail "attribute index: one scan per sheet version, same answers"
 # Unit 546: jsQuery's native candidates carry the subject's plain attribute
 # names as presence tests ([name]): a subject of attribute tests alone
 # seeded "*", every element tested in JS each call. Every answer agrees
@@ -3940,6 +3941,12 @@ r767=$(pgseg JS-767-sheets-now | sed -n 's/.*\(SH767: [0-9]*\/[0-9]* passed\).*/
 echo "  JS-767-sheets-now: ${r767:-no result} (SH767: 41/41 passed)"
 pgseg JS-767-sheets-now | grep -o '\[js\] SH767 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r767" = "SH767: 41/41 passed" ] || fail "sheets a script puts in (JS-767-sheets-now)"
+# Unit 768: <link> and <style> as scripts use them: load and error events, media,
+# disabled, rel and href changed later, preload that becomes a sheet (Chromium 42/42).
+r768=$(pgseg JS-768-links | sed -n 's/.*\(LK768: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-768-links: ${r768:-no result} (LK768: 42/42 passed)"
+pgseg JS-768-links | grep -o '\[js\] LK768 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r768" = "LK768: 42/42 passed" ] || fail "links and sheets as scripts use them (JS-768-links)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

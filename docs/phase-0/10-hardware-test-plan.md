@@ -37212,3 +37212,43 @@ of order, so the page does not ask).
 `cssText` of a rule is as it was written, not Chromium's form. Not run on the Vita (the files compile for it).
 
 **Gate.** gate767.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 768: `<link>` and `<style>` as scripts use them
+
+**Problem.** No `<link>` ever got a `load` or `error` event. webpack and Vite put in the CSS of a part of the page by a `<link>` and wait for that event
+before they show the part, so it never came. The two usual ways to load CSS without blocking, `media="print" onload="this.media='all'"` and
+`rel="preload" onload="this.rel='stylesheet'"`, were never applied: no event, and later changes of `rel`, `href`, `media` and `disabled` were not
+seen. `media` meant "has the word screen or all in it": `(min-width: 768px)` was left out, `only screen and (max-width: 600px)` applied on a
+screen 960 wide.
+
+**Fix (patch 768).**
+- `html_css_process_link()` looks at the element as it is now, when it is put in (also deep in something) and at each change of an attribute, and
+  makes, keeps or drops its sheet. The same for a `<style>`'s `media`.
+- `load` and `error` events for links and for the first text of a `<style>`, before the window's `load`, which waits for what they start.
+- Media queries in `media` are answered by libcss (as `matchMedia`, unit 578) and asked again when the size changes.
+- `disabled` of links (the attribute), styles and sheets; alternate sheets that a script switches on; `link.sheet` is null until it is there.
+- `preload`, `modulepreload`, `prefetch`: events.
+- A `<link>` in the markup was listed twice, parsed twice and searched twice at each style; now once (the gate's count of attribute indexes on
+  `JS-attr-index` goes from 5 to 4).
+
+**On purpose different from Chromium.** A sheet that does not apply (print, alternate) is told loaded without being fetched; it is fetched when it applies.
+Of preloads only scripts and sheets are fetched; pictures, fonts and data are told loaded and fetched when they are used: the Vita has
+not the memory and the network for both. So a preload of a picture that is not there says `load`.
+
+**Tests.** `JS-768-links` (LK768 42/42; Chromium 42/42), also as a file.
+
+**Taken out one by one** (rows left of 42): no events: the page does not finish; a changed attribute not heard 32; a link in a
+subtree 41, a style in one 41; `media` by the word 40; told twice 40; preload not told 37, without `as` 41; a sheet that does not apply not
+told: does not finish, or fetched all the same 38; alternate always 41, never 41; the `disabled` attribute 21; another `href` not fetched 40;
+`disabled` kept with a new text 41; a style dropped for good 20; `style.disabled` a word only 39; `link.sheet` always 41; a style not told 41.
+Two stay green (42): the events after the window's `load`, and `load` not waiting for what they start. No row holds these two.
+
+**ASan.** 628 test pages, all with exit code 0 and no report.
+
+**Wide check.** 726 test pages against Chromium, 767 -> 768: mean distance 1.268 -> 1.284; 2 closer, 1 farther (`JS-block-class-stall`, photographed
+before it had finished in the old run and after it, 7/7, in the new one; without it nothing moved by more than 0.2 but `JS-fetch-headers`, closer).
+
+**Left.** A link that is taken out and put back in the same script gets no second event. `cssRules` of a linked sheet is empty. No sheets in shadow trees.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate768.log exit 0, on the stack through the unit before it.
