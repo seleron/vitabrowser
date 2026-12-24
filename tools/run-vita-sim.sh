@@ -950,6 +950,8 @@ CSS-792-comments file:///app0:/testpages/CSS-792-comments.html
 JS-793-nowrap file:///app0:/testpages/JS-793-nowrap.html
 JS-794-margins file:///app0:/testpages/JS-794-margins.html
 JS-794-sizes file:///app0:/testpages/JS-794-sizes.html
+JS-795-generated file:///app0:/testpages/JS-795-generated.html
+CSS-795-painted file:///app0:/testpages/CSS-795-painted.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4206,6 +4208,20 @@ s794=$(pgseg JS-794-sizes | sed -n 's/.*\(SZ794: [0-9]*\/[0-9]* passed\).*/\1/p'
 echo "  JS-794-margins: ${r794:-no result} (MB794: 767/767 passed); JS-794-sizes: ${s794:-no result} (SZ794: 668/668 passed)"
 { pgseg JS-794-margins; pgseg JS-794-sizes; } | grep -oE '\[js\] (MB|SZ)794 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r794" = "MB794: 767/767 passed" ] && [ "$s794" = "SZ794: 668/668 passed" ] || fail "sizes of boxes (JS-794-margins, JS-794-sizes)"
+# Unit 795: generated content: sizes and places as Chromium's, as built and after changes by a script; and
+# points of the picture (tools/vita-sim/samples-795.txt, within 10 of Chromium's).
+r795=$(pgseg JS-795-generated | sed -n 's/.*\(GC795: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s795=$(ls "$OUT"/snaps/N-*-CSS-795-painted.png 2>/dev/null | head -1)
+p795=
+if [ -n "$s795" ]; then
+	p795=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s795" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-795.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-795.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 10 || d < -10) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+echo "  JS-795-generated: ${r795:-no result} (GC795: 1027/1027 passed); points ${p795##*|}${p795%%|*} (2874 of 2874)"
+pgseg JS-795-generated | grep -o '\[js\] GC795 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r795" = "GC795: 1027/1027 passed" ] && [ "$p795" = "|2874 of 2874" ] || fail "generated content (JS-795-generated, CSS-795-painted)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

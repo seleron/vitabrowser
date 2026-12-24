@@ -37808,3 +37808,21 @@ All 726 pages with a Chromium picture, units 791 to 795 together: the mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate794.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 795: generated content: blocks, floats, `attr()`, pictures, counters
+
+**Problem.** Only the simplest `::before` and `::after` were right: a string, inline, in an element with children. Others were laid out as inline text or not at all: blocks, floats, absolutely placed ones, those in tables' cells, `attr()`, `url()`. Padding, border and background of inline ones were missing. An empty inline element (`<i class="icon"></i>`) had no `::after`. `counter()` ignored its style or took the next one, `counters()` gave one number, and hidden elements counted.
+
+**Fix (patch 795, libcss and netsurf).** `box_construct_generate()` is written anew: the box is made by the `display`, `float` and `position` of the pseudo-element, and its content of all its parts, with new lines as `white-space` says. Counters end with the parent of the element that made them. An empty inline element is painted with its padding, border and background. Found on the way: the picture of a box without an element was lost after a full rebuild; the top padding of a table did not count for the height of the box round it; an empty flex item had its padding twice.
+
+**Tests.** `JS-795-generated`: 1027 of 1027 sizes and places from Chromium, as built and after changes by a script (`attr()`, classes, items added and removed). `CSS-795-painted`: 2874 points of Chromium's picture.
+Taking out twelve parts one by one, each made one of the two pages fail.
+
+ASan and UBSan: 809 of 809 test pages without a report, with units 791 to 795 together; after the fix for empty flex items 149 pages with flex boxes or margins again, without a report.
+All 726 pages with a Chromium picture, units 791 to 795 together: the mean distance goes from 1.199 to 1.015; 34 pages are closer. The three that are farther are timing pages whose earlier picture was taken before their script had run. With that last fix the pictures of 161 pages with flex boxes or generated content are at the same distance as before it.
+
+**Left.** `::first-letter` and `::first-line`. A block in an inline element does not part its line in two. The cells of a table ignore the table's padding.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate795.log exit 0, on the stack through the unit before it.
