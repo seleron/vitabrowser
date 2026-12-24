@@ -37657,3 +37657,21 @@ Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean di
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate786.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 787: equal flex columns are equal, pictures grow and stretch in flex rows
+
+**Problem.** The space of a flex row was shared from sizes into which each item's longest word and the container's width had been worked, so columns of `flex: 1` were unequal. Pictures did not grow or stretch in a row, and a picture with `width: 100%` or `max-width: 100%` held its column as wide as the file.
+
+**Fix (patch 787, netsurf: `layout_flex.c`, `layout.c`).** Shares start from the flex base sizes; the automatic minimum is a limit, used in the rounds where the standard has it. The shares are differences of rounded running totals, so no pixel is lost. A picture that grows gets that width; one without a height is stretched to its row or its column; in a row of a set height its width follows from the height. A picture whose width or `max-width` is a percentage has a min-content width of 0.
+
+**Tests.** `JS-787-flex`: 100 of 100 (48 of the first 98 before), sizes and places from Chromium. On 184 pages with flex or grid no other title changed.
+Parts taken out, all noticed. Of the 98 rows there were then: minimum only a limit 70, in the main size 96, when sharing 88, no pixel lost 76, set width caps the minimum 96, picture stretched in a row 94, in a row of a set height 96, in a column 94, picture that grows 91, compressible block 91, compressible inline 96. Of 100: violations of each round 99, `calc()` with per cent 99, picture minimum 98.
+
+Memory checks (ASan, UBSan) over 804 pages, together with units 786 to 790: no finding.
+Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean distance 1.215 before, 1.199 after. The pages that were farther are ones that change from run to run (streams, modules), but for `HTML-embed-placeholders` (+0.29): an iframe without a `src` let margins through; 786 was changed for it, and the page is as close as before.
+
+**Left.** Columns of 33.33% are cut to whole pixels (66 + 66 + 66 of 200).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate787.log exit 0, on the stack through the unit before it.

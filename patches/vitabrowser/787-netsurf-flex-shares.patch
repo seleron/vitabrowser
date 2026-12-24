@@ -1,0 +1,473 @@
+# netsurf: equal flex columns are equal, pictures grow and stretch in flex rows (patch 787)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 786)
+#
+#
+# - layout_flex.c: the space of a row is shared from the items' flex base sizes; the automatic minimum
+#   and the container's width had been worked into those, so columns of `flex: 1` were as unequal as
+#   their longest words. The minimum now counts where the standard has it, as a limit (item->auto_min).
+#   The shares are differences of rounded running totals: no pixel is lost.
+# - layout_flex.c, layout.c: a picture that grows gets that width; one without a height is stretched to
+#   its row, or to its column's width; in a row of a set height its width follows from that height.
+# - layout.c: a picture whose width or max-width is a percentage, or a calc() with one, has a min-content
+#   width of 0: it no longer holds a grid or flex column wide.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -821,6 +821,29 @@
+ 			vb_unit_is_calc(unit)));
+ }
+ 
++/* Unit 787: a picture (or an iframe, ...) as wide as a part of its container
++ * does not hold that wide: its min-content contribution is 0 (CSS Sizing 3,
++ * 5.2.2). */
++static bool box_is_compressible(struct box *b, const html_content *content)
++{
++	css_unit unit = CSS_UNIT_PX;
++	css_fixed value = 0;
++	uint8_t type;
++	int px;
++
++	if (b->style == NULL || !lh__ratio_replaced(b))
++		return false;
++	if (box_has_percentage_max_width(b))
++		return true;
++	/* a calc() is said to be auto, with its unit */
++	type = css_computed_width(b->style, &value, &unit);
++	return (type == CSS_WIDTH_SET && unit == CSS_UNIT_PCT) ||
++			(type == CSS_WIDTH_AUTO && vb_unit_is_calc(unit) &&
++			 css_computed_width_px(b->style,
++				&content->unit_len_ctx, -1, &px) !=
++					CSS_WIDTH_SET);
++}
++
+ /**
+  * patch 221: the width of the collapsed space after an atomic inline (an
+  * inline-block, inline-flex / -grid, or a replaced box such as an image or
+@@ -1448,7 +1471,8 @@
+ 						INTTOFIX(1), CSS_UNIT_EM));
+ 		}
+ 
+-		if (min < width && !box_has_percentage_max_width(b))
++		if (min < width && !box_has_percentage_max_width(b) &&
++				!box_is_compressible(b, content))
+ 			min = width;
+ 		if (width > 0)
+ 			max += width;
+@@ -1989,6 +2013,11 @@
+ 			}
+ 			if (min < 0) min = 0;
+ 			if (max < 0) max = 0;
++			/* unit 787; a flex item's minimum is the flex
++			 * layout's to find */
++			if (!lh__box_is_flex_item(block) &&
++					box_is_compressible(block, content))
++				min = 0;
+ 		}
+ 
+ 		block->flags |= HAS_HEIGHT;
+@@ -7854,9 +7883,8 @@
+ 		 * minimum. With width: auto the natural size used to replace
+ 		 * it: an <img style="max-width:100%"> in a 24 px flex button
+ 		 * stayed 80 x 80 (www.rte.ie's search and menu icons) where
+-		 * browsers draw it 24 x 24. A smaller flex width is kept, the
+-		 * height following the aspect ratio; a larger one is not (a
+-		 * stretched image keeps its natural size, as before). */
++		 * browsers draw it 24 x 24. Unit 787: a larger one is kept
++		 * too: a picture that grows, or is stretched in a column. */
+ 		int vb_flex_w = (block->parent != NULL &&
+ 				(block->parent->type == BOX_FLEX ||
+ 				 block->parent->type == BOX_INLINE_FLEX) &&
+@@ -7870,7 +7898,7 @@
+ 		if (restore_width) {
+ 			block->width = temp_width;
+ 		}
+-		if (vb_flex_w > 0 && vb_flex_w < block->width) {
++		if (vb_flex_w > 0 && vb_flex_w != block->width) {
+ 			int nw = lh__box_intrinsic_w(block);
+ 			int nh = lh__box_intrinsic_h(block);
+ 			block->width = vb_flex_w;
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -31,6 +31,7 @@
+  * layout_minmax_X() and layout_X().
+  */
+ 
++#include <math.h>
+ #include <string.h>
+ 
+ #include "utils/log.h"
+@@ -178,6 +179,8 @@
+ 	int main_size;
+ 	/* VitaBrowser: a column item's laid-out content height (outer), or
+ 	 * -1: its automatic minimum size when min-height is auto */
++	int auto_min;		/* unit 787: a row item's automatic minimum,
++				 * 0 without one; outer, as main_size */
+ 	int content_main;
+ 	size_t line;
+ 
+@@ -667,16 +670,17 @@
+ 	 * included - css_computed_width_px resolves it), clamp the min floor
+ 	 * down to it so the item can honour its specified width. Auto-width
+ 	 * items (px_st != SET) keep the min-content floor unchanged. */
+-	if (ctx->horizontal && b->style != NULL && content_min_width > 0) {
+-		int spec_main_px = -1;
+-		if (css_computed_width_px(b->style, ctx->unit_len_ctx,
+-				available_width, &spec_main_px) ==
+-					CSS_WIDTH_SET &&
+-				spec_main_px >= 0 &&
+-				content_min_width > spec_main_px) {
+-			content_min_width = spec_main_px;
+-		}
+-	}
++	/* unit 787: a picture's is the width that its height gives it */
++	if (ctx->horizontal && b->object != NULL && b->width != AUTO &&
++			content_get_type(b->object) != CONTENT_HTML &&
++			content_min_width < b->width + delta_outer_main &&
++			content_min_width > 0 &&
++			lh__box_size_cross_is_auto(false, b))
++		content_min_width = b->width + delta_outer_main;
++	/* unit 787: b->width is that width, in px; both are outer sizes */
++	if (ctx->horizontal && b->width != AUTO && b->width >= 0 &&
++			content_min_width > b->width + delta_outer_main)
++		content_min_width = b->width + delta_outer_main;
+ 	/* VitaBrowser patch 345: the automatic minimum exists only for
+ 	 * min-width: auto. An explicit min-width -- even 0, the usual way
+ 	 * to let a flex item shrink below its content (GitHub's
+@@ -755,8 +759,11 @@
+ 			 * to b->max_width crushed .p-body to 566px instead of 973px,
+ 			 * inflating measured height to 10,000+ px and leaving a giant
+ 			 * 8,000px empty space before the footer. */
++			/* unit 787: and pictures too, as in browsers */
+ 			if (lh__box_align_self(ctx->flex, b) == CSS_ALIGN_SELF_STRETCH &&
+-					b->object == NULL && available_width > 0) {
++					b->margin[LEFT] != AUTO &&
++					b->margin[RIGHT] != AUTO &&
++					available_width > 0) {
+ 				target_width = available_width - lh__delta_outer_width(b);
+ 			} else {
+ 				target_width = min(max(content_min_width, available_width),
+@@ -823,18 +830,11 @@
+ 
+ 	item->base_size += delta_outer_main;
+ 
+-	if (ctx->horizontal) {
+-		/* fixes176 - only clamp to available_width when there
+-		 * actually is one. With available_width <= 0 the legacy
+-		 * min() would just zero the intrinsic fallback again,
+-		 * defeating the whole point. content_min_width is still
+-		 * honoured below. */
+-		if (available_width > 0) {
+-			item->base_size = min(item->base_size,
+-					available_width);
+-		}
+-		item->base_size = max(item->base_size, content_min_width);
+-	}
++	/* Unit 787: neither the container's width nor the item's automatic
++	 * minimum is part of the flex base size (Flexbox 9.2, 9.7): the space
++	 * left over or missing is shared from the size without them. Columns
++	 * of `flex: 1` were as unequal as their longest words. */
++	item->auto_min = ctx->horizontal ? content_min_width : 0;
+ 
+ 	item->target_main_size = item->base_size;
+ 	item->main_size = item->base_size;
+@@ -847,6 +847,8 @@
+ 	if (item->main_size < item->min_main + delta_outer_main) {
+ 		item->main_size = item->min_main + delta_outer_main;
+ 	}
++	if (item->main_size < item->auto_min)
++		item->main_size = item->auto_min;
+ 
+ 	/* VitaBrowser patch 360: the hypothetical main size is clamped by
+ 	 * the AUTOMATIC minimum too (Flexbox 9.2 step 3E, 4.5): a column
+@@ -962,6 +964,34 @@
+ 		if (b->object != NULL) {
+ 			int intrinsic_w = content_get_width(b->object);
+ 			int intrinsic_h = content_get_height(b->object);
++			int spec;
++
++			/* Unit 787: stretched in the only line of a row of a
++			 * set height, a picture is that tall, and its width
++			 * follows (Flexbox 9.8) */
++			if (horizontal && intrinsic_h > 0 &&
++					css_computed_width_px(b->style,
++						ctx->unit_len_ctx, safe_avail,
++						&spec) != CSS_WIDTH_SET &&
++					ctx->wrap == CSS_FLEX_WRAP_NOWRAP &&
++					ctx->available_cross != AUTO &&
++					ctx->available_cross > 0 &&
++					b->margin[TOP] != AUTO &&
++					b->margin[BOTTOM] != AUTO &&
++					lh__box_align_self(flex, b) ==
++						CSS_ALIGN_SELF_STRETCH &&
++					lh__box_size_cross_is_auto(true, b)) {
++				b->height = ctx->available_cross -
++						lh__delta_outer_cross(flex, b);
++				if (item->max_cross >= 0 &&
++						b->height > item->max_cross)
++					b->height = item->max_cross;
++				if (b->height < item->min_cross)
++					b->height = item->min_cross;
++				if (b->height < 0)
++					b->height = 0;
++				b->width = AUTO;
++			}
+ 			if (intrinsic_w > 0 && intrinsic_h > 0) {
+ 				if (b->width == AUTO && b->height != AUTO) {
+ 					b->width = (b->height * intrinsic_w) /
+@@ -1285,6 +1315,7 @@
+ 		if (item->freeze) {
+ 			continue;
+ 		}
++		item->min_violation = item->max_violation = false;
+ 
+ #ifdef __MACOS9__
+ 		/* fixes614 DIAG: per-item main-size clamp inputs on wide flex
+@@ -1317,56 +1348,13 @@
+ 					item->min_main);
+ 		}
+ 
+-		if (ctx->horizontal &&
+-			target_main_size < item->box->min_width &&
+-			!(item->box->style != NULL &&
+-			  !css_computed_min_width_is_auto(
+-					item->box->style))) {	/* 345 */
+-			/* fixes614 -- CSS Flexbox 4.5 automatic minimum size.
+-			 * The content-based minimum (box->min_width, the item's
+-			 * min-content width) must be capped by the item's
+-			 * specified size suggestion (its flex base size) when
+-			 * that base size is definite. Without the cap a flex
+-			 * item with a definite width (e.g.
+-			 * width:calc(100% - 270px) -> ~700) but a wide
+-			 * min-content is forced up to its full min-content,
+-			 * inflating it to the container width and wrapping the
+-			 * in-flow sidebar onto the next line. Only applied on
+-			 * the main (row) axis, where box->min_width is the
+-			 * main-axis measure, and only when a positive base size
+-			 * exists. Auto-width items are unaffected: their base
+-			 * size is the max-content size (>= min-content), so the
+-			 * cap is a no-op and they still clamp to min-content.
+-			 *
+-			 * Unit 588 -- the row-only gate had been lost: the old
+-			 * condition fired in a COLUMN too, where box->min_width
+-			 * is the CROSS size (an 80 px-wide image's min-content
+-			 * width) and it floored the item's HEIGHT at 80 -- the
+-			 * 24 x 24 max-width:100% column-flex image of
+-			 * CSS-flex-replaced-max measured 24 x 80. Columns keep
+-			 * their content-main floor via the content_main block
+-			 * below. */
+-			int auto_min = item->box->min_width;
+-			if (ctx->horizontal && item->base_size > 0 &&
+-					auto_min > item->base_size) {
+-				auto_min = item->base_size;
+-			}
+-			/* VitaBrowser patch 331: Flexbox 4.5 -- the content
+-			 * size suggestion is further clamped by a definite
+-			 * max main size. Uncapped, a nowrap item's min-content
+-			 * (a title line) overrode its own max-width:75vw and
+-			 * squeezed its siblings (wordpress.org/news). */
+-			if (ctx->horizontal && item->max_main > 0 &&
+-					auto_min > item->max_main + delta) {
+-				auto_min = item->max_main + delta;
+-			}
+-			if (target_main_size < auto_min) {
+-				target_main_size = auto_min;
+-				item->min_violation = true;
+-				NSLOG(flex, DEEPDEBUG,
+-						"Violation: box min_width: %i",
+-						item->box->min_width);
+-			}
++		/* the automatic minimum, with its limits (fixes614, patches
++		 * 331 and 345, unit 588: see layout_flex__base_and_main_sizes) */
++		if (target_main_size < item->auto_min) {
++			target_main_size = item->auto_min;
++			item->min_violation = true;
++			NSLOG(flex, DEEPDEBUG, "Violation: auto_min: %i",
++					item->auto_min);
+ 		}
+ 
+ 		/* VitaBrowser: CSS Flexbox 4.5 in a column. With min-height
+@@ -1423,70 +1411,41 @@
+ {
+ 	size_t item_count = line->first + line->count;
+ 	size_t i;
++	int64_t sum = 0, upto = 0;
++	int shared = 0;
+ 
+-	if (grow) {
+-		css_fixed remainder = 0;
+-		for (i = line->first; i < item_count; i++) {
+-			struct flex_item_data *item = &ctx->item.data[i];
+-			css_fixed result;
+-			css_fixed ratio;
+-
+-			if (item->freeze) {
+-				continue;
+-			}
+-
+-			ratio = FDIV(item->grow, unfrozen_factor_sum);
+-			result = FMUL(INTTOFIX(remaining_free_main), ratio) +
+-					remainder;
+-
+-			item->target_main_size = item->base_size +
+-					FIXTOINT(result);
+-			remainder = FIXFRAC(result);
+-		}
+-	} else {
+-		css_fixed scaled_shrink_factor_sum = 0;
+-		css_fixed remainder = 0;
+-
+-		for (i = line->first; i < item_count; i++) {
+-			struct flex_item_data *item = &ctx->item.data[i];
+-			css_fixed scaled_shrink_factor;
+-
+-			if (item->freeze) {
+-				continue;
+-			}
++	(void) ctx;
++	(void) unfrozen_factor_sum;
+ 
+-			scaled_shrink_factor = FMUL(
+-					item->shrink,
+-					INTTOFIX(item->base_size));
+-			scaled_shrink_factor_sum += scaled_shrink_factor;
+-		}
++	/* Unit 787: the shares are the differences of running totals, each
++	 * rounded, so that they add up to the space: three columns of 120px
++	 * were 39, 40 and 40. */
++	for (i = line->first; i < item_count; i++) {
++		struct flex_item_data *item = &ctx->item.data[i];
+ 
+-		for (i = line->first; i < item_count; i++) {
+-			struct flex_item_data *item = &ctx->item.data[i];
+-			css_fixed scaled_shrink_factor;
+-			css_fixed result;
+-			css_fixed ratio;
++		if (!item->freeze)
++			sum += grow ? (int64_t) item->grow :
++				(int64_t) item->shrink * item->base_size;
++	}
++	for (i = line->first; i < item_count; i++) {
++		struct flex_item_data *item = &ctx->item.data[i];
++		int so_far;
+ 
+-			if (item->freeze) {
+-				continue;
+-			} else if (scaled_shrink_factor_sum == 0) {
++		if (item->freeze)
++			continue;
++		if (sum <= 0) {
++			if (!grow) {
+ 				item->target_main_size = item->main_size;
+ 				layout_flex__item_freeze(line, item);
+-				continue;
+ 			}
+-
+-			scaled_shrink_factor = FMUL(
+-					item->shrink,
+-					INTTOFIX(item->base_size));
+-			ratio = FDIV(scaled_shrink_factor,
+-			             scaled_shrink_factor_sum);
+-			result = FMUL(INTTOFIX(abs(remaining_free_main)),
+-			              ratio) + remainder;
+-
+-			item->target_main_size = item->base_size -
+-					FIXTOINT(result);
+-			remainder = FIXFRAC(result);
++			continue;
+ 		}
++		upto += grow ? (int64_t) item->grow :
++				(int64_t) item->shrink * item->base_size;
++		so_far = (int) lround((double) remaining_free_main *
++				(double) upto / (double) sum);
++		item->target_main_size = item->base_size + so_far - shared;
++		shared = so_far;
+ 	}
+ }
+ 
+@@ -1569,7 +1528,8 @@
+ 	if (available_main == AUTO) {
+ 		for (i = line->first; i < item_count; i++) {
+ 			struct flex_item_data *item = &ctx->item.data[i];
+-			item->target_main_size = item->base_size;
++			item->target_main_size = ctx->horizontal ?
++					item->main_size : item->base_size;
+ 			layout_flex__item_freeze(line, item);
+ 		}
+ 		return true;
+@@ -1856,49 +1816,12 @@
+ 				}
+ 			}
+ 			b->width = tgt - delta;
+-			if (b->min_width != AUTO && b->min_width > 0 &&
+-					b->min_width != UNKNOWN_WIDTH &&
+-					!(ctx->horizontal && b->style != NULL &&
+-					  !css_computed_min_width_is_auto(
+-						b->style))) {	/* 345 */
+-				floor_w = b->min_width - delta;
+-				/* VitaBrowser patch 331: the automatic minimum
+-				 * is capped by a definite max-width (Flexbox
+-				 * 4.5), as the base size and violation steps
+-				 * now cap it. */
+-				if (ctx->horizontal && item->max_main > 0 &&
+-						floor_w > item->max_main) {
+-					floor_w = item->max_main;
+-				}
+-				/* VitaBrowser unit 618: ... and by a definite
+-				 * specified width (4.5's specified size
+-				 * suggestion), as fixes614 caps it in the base
+-				 * size and violation steps. This floor did not,
+-				 * so a `width: 24px` item holding an 80px
+-				 * `max-width: 100%` image resolved to 24 and was
+-				 * laid out 80 wide (rte's search button, whose
+-				 * `all: unset` drops the UA button styling that
+-				 * spared the menu button beside it). */
+-				if (ctx->horizontal && b->style != NULL &&
+-						ctx->available_main != AUTO &&
+-						ctx->available_main > 0) {
+-					int spec = -1;
+-					if (css_computed_width_px(b->style,
+-							ctx->unit_len_ctx,
+-							ctx->available_main,
+-							&spec) == CSS_WIDTH_SET &&
+-							spec >= 0) {
+-						layout_handle_box_sizing(
+-							ctx->unit_len_ctx, b,
+-							ctx->available_main,
+-							true, &spec);
+-						if (spec >= 0 && floor_w > spec)
+-							floor_w = spec;
+-					}
+-				}
+-				if (b->width < floor_w) {
++			/* unit 787: with the limits of patches 331 and 345 and
++			 * unit 618, see layout_flex__base_and_main_sizes */
++			if (item->auto_min > 0) {
++				floor_w = item->auto_min - delta;
++				if (b->width < floor_w)
+ 					b->width = floor_w;
+-				}
+ 			}
+ 			if (b->width < 0) {
+ 				b->width = 0;
+@@ -2264,6 +2187,19 @@
+ 		switch (align) {
+ 		default:
+ 		case CSS_ALIGN_SELF_STRETCH:
++			/* Unit 787: a picture in a row becomes as tall as the
++			 * line, as in browsers; never less tall (fixes119,
++			 * below: that is a line of a set height, which would
++			 * have to give the picture its width as well). */
++			if (ctx->horizontal && b->object != NULL &&
++					cross_free_space > 0 &&
++					lh__box_size_cross_is_auto(true, b)) {
++				int most = item->max_cross;
++
++				*box_size_cross += cross_free_space;
++				if (most >= 0 && *box_size_cross > most)
++					*box_size_cross = most;
++			}
+ 			if (lh__box_size_cross_is_auto(ctx->horizontal, b) &&
+ 					b->object == NULL) {
+ 				/* fixes119 - CSS Sizing Level 3: replaced
