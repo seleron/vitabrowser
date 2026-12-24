@@ -37130,3 +37130,42 @@ shows it, a node that came out of a tree has no mark by then.
 **Left.** No XPath. Not run on the Vita (the files compile for it).
 
 **Gate.** gate765.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 766: XML is parsed and written as XML
+
+**Problem.** `DOMParser` gave XML to the HTML parser. In a feed `<link>http://...</link>` was empty, `<enclosure/>` stayed open, CDATA was
+lost, `pubDate` had become `PUBDATE`, prefixes and namespaces were unknown, and wrong XML gave no error. `responseXML` did not
+exist. `XMLSerializer` gave an `<svg>` the XHTML namespace: a picture made from it (charts, exports) could not be shown.
+
+**Fix (patch 766, netsurf and libdom).**
+- An XML parser (polyfill): namespaces, CDATA, the document's own entities (with a limit on depth and size), `<parsererror>` with
+  Chromium's messages.
+- Names of such elements stay as written (libdom made them upper case), and selectors, `getElementsByTagName(NS)`, `matches` compare them
+  exactly. `createElementNS(null, ...)` is in no namespace.
+- `XMLSerializer`, and `innerHTML` / `outerHTML` in XML documents, write by the namespaces.
+- `XMLHttpRequest`: `responseXML`, `responseType = 'document'`, `overrideMimeType`.
+- An SVG or XML element is no `HTMLElement`; an SVG element is an `SVGElement`.
+
+**A crash on the way.** The first version made these elements plain ones in libdom. Code that sees the name `input` treats the element as an
+input, and wrote past its end: a feed with an `<input>` crashed the simulator. The type goes by the name again, and a row reads the
+properties of ten such elements. ASan had not seen it, because only netsurf was built with it. libdom is now too.
+
+**Tests.** `JS-766-xml` (XM766 47/47; Chromium 47/47), also as a file.
+
+**Taken out one by one** (rows left of 46, before the row above): selectors in any case 45 (C) and 44 (JS); the prefix counts in selectors 45; no
+namespace is HTML 28; names by the SVG path 28; CDATA as text 41; namespaces do not end 45; `xmlns` not first 41; no own
+entities 45; no error element 38; declaration forgotten 45; XHTML's namespace for all 40; own prefix kept 45; `xlink` not declared 45;
+markup of XML as HTML 45; all are HTMLElements 44; no SVGElement 44; `createElement` of XML is HTML 45; wrong XML has a
+`responseXML` 45; `responseXML` made anew each time 43; `overrideMimeType` not heard 45; `response` not the document 44; `body` only in HTML documents 45. Without declared namespaces, a limit on entities or `getElementsByTagName` by case the script does not finish.
+A prototype by the element's name 46: no row shows it, `instanceof` looks at the namespace as well.
+
+**Time.** A feed of 500 items, 158 KB, on the PC: parsed in 51 ms, written in 27 ms (Chromium 4 and 1.5).
+
+**ASan.** All 626 test pages with scripts (`notes/js766.txt`), with libdom and netsurf built with the address sanitizer: all ended normally, no report.
+
+**Wide check.** First screens of all 726 test pages, unit 765 against 766 (SETTLE=2500): mean distance to Chromium 1.231 and 1.232, none closer, 2 farther. In one (`JS-module-static-async`) only the times it prints differ; in the other (`JS-xorigin-frame-early`) a bar that a timer recolours was caught in its other colour.
+
+**Left.** Processing instructions are left out. Elements of XML still have some properties of HTML's (`link.href`). An XHTML element's
+`tagName` is upper case. An error's column can differ from Chromium's. No XPath. Not run on the Vita (the files compile for it).
+
+**Gate.** gate766.log exit 0, on the stack through the unit before it.

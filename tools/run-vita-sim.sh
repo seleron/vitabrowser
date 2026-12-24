@@ -910,6 +910,7 @@ JS-762-srcdoc file:///app0:/testpages/JS-762-srcdoc.html
 NET-frame-go http://127.0.0.1:$HP/JS-763-frame-go.html
 NET-made-frames http://127.0.0.1:$HP/JS-764-made-frames.html
 JS-765-made-documents file:///app0:/testpages/JS-765-made-documents.html
+JS-766-xml file:///app0:/testpages/JS-766-xml.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3926,6 +3927,12 @@ r765=$(pgseg JS-765-made-documents | sed -n 's/.*\(MD765: [0-9]*\/[0-9]* passed\
 echo "  JS-765-made-documents: ${r765:-no result} (MD765: 40/40 passed)"
 pgseg JS-765-made-documents | grep -o '\[js\] MD765 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r765" = "MD765: 40/40 passed" ] || fail "documents made by scripts (JS-765-made-documents)"
+# Unit 766: XML documents: DOMParser, XMLHttpRequest.responseXML, XMLSerializer,
+# selectors and names (Chromium 47/47).
+r766=$(pgseg JS-766-xml | sed -n 's/.*\(XM766: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-766-xml: ${r766:-no result} (XM766: 47/47 passed)"
+pgseg JS-766-xml | grep -o '\[js\] XM766 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r766" = "XM766: 47/47 passed" ] || fail "XML documents (JS-766-xml)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
