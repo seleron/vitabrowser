@@ -37003,3 +37003,37 @@ A plain `<span>` with other inlines in it has their rects in Chromium, here its 
 compile for it).
 
 **Gate.** gate761.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 762: iframe srcdoc
+
+**Problem.** `<iframe srcdoc="...">` loaded nothing: the attribute was not looked at. Previews, embedded widgets, mail bodies
+and ad slots come that way. One made by a script got a blank window that had nothing to do with its markup.
+
+**Fix (patch 762, netsurf).** The frame loads the markup from a `data:` URL that also holds the page's base URL and what the
+`sandbox` attribute allows. The document made from it has that base and, unless the sandbox withholds it, the page's URL,
+and so its origin, cookies and storage. Without `allow-scripts` its scripts do not run. It needs no doctype for standards
+mode. `iframe.srcdoc` reads and sets the attribute; hidden frames that a script makes load too.
+
+**Safety.** A page that could make up such a URL would get any origin it likes. The URL is therefore signed over flags, base and
+markup (SipHash-2-4, a new random key at every start); one that is made up or changed is a plain `data:` document. The first
+version had one secret in all URLs, which a sandboxed frame could have read from its own `location`: a review before the
+gate found it. Scripts are not told the URL now either; a sandboxed document says `about:srcdoc`.
+
+**Tests.** `JS-762-srcdoc` (SD762 19/19, the same page passes 19/19 in Chromium), over http and as a file. The 30 pages with frames
+give the same results as before.
+
+**Taken out one by one** (rows left of 19): not signed 18; the sandbox does not stop scripts 18, or keeps the origin 18; the address
+is told 18; its own URL is the base 17; quirks without a doctype 18; hidden ones not loaded 18; the base of a sandboxed one not
+known to scripts 18; a made one has a blank window, sandboxed ones open to the page's scripts, or no property: the page's
+script does not finish.
+
+**ASan.** 621 pages with scripts: no report, all exit 0.
+
+**Wide check.** 726 pages against Chromium's first screens, before and after: mean distance 1.231 and 1.234; closer 2, farther 1
+(`JS-fetch-stream`, which is caught in the middle of its stream in both).
+
+**Left.** `sandbox` is still not looked at for frames with `src`. `location.href` of a frame with the page's origin is the page's
+address, not `about:srcdoc`. Setting `srcdoc` or `src` again on a frame that has loaded does not load it anew (unchanged). A
+parsed frame that is not displayed is not loaded (unchanged, for memory). Not run on the Vita (the files compile for it).
+
+**Gate.** gate762.log exit 0, on the stack through the unit before it.

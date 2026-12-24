@@ -1,0 +1,592 @@
+# netsurf: <iframe srcdoc> (patch 762)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 761)
+#
+#
+# It loaded nothing: the attribute was not looked at. Previews, embeds, mail
+# bodies and ad slots come that way.
+# - box_special.c: html_srcdoc_url(): the frame loads the markup from a data:
+#   URL that also holds the page's base URL and what the sandbox attribute allows.
+#   html_srcdoc_take(): the document made from it has that base and, unless the
+#   sandbox withholds it, the page's own URL and so its origin and cookies. The
+#   URL is signed (SipHash-2-4, a new random key at every start): a page that
+#   makes one up, or changes one, gets a plain data: document. Scripts are never
+#   told it; a sandboxed document's address is about:srcdoc.
+# - sandbox without allow-scripts: no scripts in it.
+# - content.c: a content can have another URL than the one it was fetched from.
+# - html.c, macsurf_qjs.c: such a document needs no doctype for standards mode.
+# - frames.c: also the hidden ones that a script makes.
+# - vita_polyfill.js: iframe.srcdoc; a frame made with it is no blank window.
+diff --git a/content/content.c b/content/content.c
+--- a/content/content.c
++++ b/content/content.c
+@@ -283,6 +283,7 @@
+ 	c->available_height = 0;
+ 	c->quirks = quirks;
+ 	c->refresh = 0;
++	c->page_url = NULL;	/* unit 762 */
+ 	nsu_getmonotonic_ms(&c->time);
+ 	c->size = 0;
+ 	c->title = NULL;
+@@ -631,6 +632,10 @@
+ 	c->llcache = NULL;
+ 
+ 	lwc_string_unref(c->mime_type);
++	if (c->page_url != NULL) {	/* unit 762 */
++		nsurl_unref(c->page_url);
++		c->page_url = NULL;
++	}
+ 
+ 	/* release metadata links */
+ 	link = c->links;
+@@ -1868,6 +1873,9 @@
+ 	if (c->llcache == NULL)
+ 		return NULL;
+ 
++	if (c->page_url != NULL)	/* unit 762 */
++		return c->page_url;
++
+ 	return llcache_handle_get_url(c->llcache);
+ }
+ 
+@@ -2232,6 +2240,9 @@
+ 		}
+ 	}
+ 
++	if (c->page_url != NULL)
++		nc->page_url = nsurl_ref(c->page_url);
++
+ 	nc->time = c->time;
+ 	nc->reformat_time = c->reformat_time;
+ 	nc->size = c->size;
+diff --git a/content/content_protected.h b/content/content_protected.h
+--- a/content/content_protected.h
++++ b/content/content_protected.h
+@@ -248,6 +248,12 @@
+ 	struct nsurl *refresh;
+ 
+ 	/**
++	 * VitaBrowser unit 762: the page's URL where that is not the one it was
++	 * fetched from, or NULL: an iframe srcdoc document has its parent's
++	 */
++	struct nsurl *page_url;
++
++	/**
+ 	 * list of metadata links
+ 	 */
+ 	struct content_rfc5988_link *links;
+diff --git a/content/fetchers/data.c b/content/fetchers/data.c
+--- a/content/fetchers/data.c
++++ b/content/fetchers/data.c
+@@ -202,6 +202,13 @@
+ 		/* make a copy of everything between data: and the comma */
+ 		c->mimetype = strndup(params, comma - params);
+ 	}
++	/* unit 762: what box_iframe notes for html_srcdoc_take() */
++	if (c->mimetype != NULL) {
++		char *note = strstr(c->mimetype, ";vb-srcdoc=");
++
++		if (note != NULL)
++			*note = '\0';
++	}
+ 	
+ 	if (c->mimetype == NULL) {
+ 		msg.type = FETCH_ERROR;
+diff --git a/content/handlers/html/box_special.c b/content/handlers/html/box_special.c
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -38,6 +38,7 @@
+ #include "utils/string.h"
+ #include "utils/ascii.h"
+ #include "utils/nsurl.h"
++#include "utils/url.h"
+ #include "netsurf/plot_style.h"
+ #include "css/hints.h"
+ #include "desktop/frame_types.h"
+@@ -1128,6 +1129,197 @@
+ /**
+  * Inline subwindow [16.5].
+  */
++/* VitaBrowser unit 762: <iframe srcdoc>. The frame loads the markup from a
++ * data: URL. Its document takes the page's own URL for its base, and with it
++ * the page's origin unless the sandbox attribute withholds that. So no page
++ * may make up such a URL: it is signed, flags, base and markup, with a key
++ * made anew every time the browser starts. */
++#define SRCDOC_NOTE ";vb-srcdoc="
++#define SRCDOC_HEAD "data:text/html;charset=utf-8" SRCDOC_NOTE
++#define SRCDOC_SIGN 16
++
++#define SRCDOC_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
++#define SRCDOC_ROUND(v) do { \
++	v[0] += v[1]; v[1] = SRCDOC_ROTL(v[1], 13); v[1] ^= v[0]; \
++	v[0] = SRCDOC_ROTL(v[0], 32); \
++	v[2] += v[3]; v[3] = SRCDOC_ROTL(v[3], 16); v[3] ^= v[2]; \
++	v[0] += v[3]; v[3] = SRCDOC_ROTL(v[3], 21); v[3] ^= v[0]; \
++	v[2] += v[1]; v[1] = SRCDOC_ROTL(v[1], 17); v[1] ^= v[2]; \
++	v[2] = SRCDOC_ROTL(v[2], 32); } while (0)
++
++/* The signature of text (SipHash-2-4) as hex digits; false without a key */
++static bool srcdoc_sign(const char *text, char out[SRCDOC_SIGN + 1])
++{
++	extern void OSTLS_RandomBytes(void *out, unsigned long len);
++	static uint64_t key[2];
++	uint64_t v[4], m;
++	size_t len = strlen(text), i;
++	int k;
++
++	if (key[0] == 0 && key[1] == 0) {
++		OSTLS_RandomBytes(key, sizeof(key));
++		if (key[0] == 0 && key[1] == 0)
++			return false;	/* no random numbers: no srcdoc */
++	}
++	v[0] = key[0] ^ 0x736f6d6570736575ULL;
++	v[1] = key[1] ^ 0x646f72616e646f6dULL;
++	v[2] = key[0] ^ 0x6c7967656e657261ULL;
++	v[3] = key[1] ^ 0x7465646279746573ULL;
++	for (i = 0; ; i += 8) {
++		bool last = len - i < 8;
++		size_t n = last ? len - i : 8;
++
++		m = last ? (uint64_t) (len & 255) << 56 : 0;
++		while (n-- > 0)
++			m |= (uint64_t) (unsigned char) text[i + n] << (8 * n);
++		v[3] ^= m;
++		for (k = 0; k < 2; k++)
++			SRCDOC_ROUND(v);
++		v[0] ^= m;
++		if (last)
++			break;
++	}
++	v[2] ^= 255;
++	for (k = 0; k < 4; k++)
++		SRCDOC_ROUND(v);
++	m = v[0] ^ v[1] ^ v[2] ^ v[3];
++	snprintf(out, SRCDOC_SIGN + 1, "%08lx%08lx",
++			(unsigned long) (m >> 32),
++			(unsigned long) (m & 0xffffffffUL));
++	return true;
++}
++
++/* does the list of words hold this one? */
++static bool srcdoc_token(const char *list, const char *word)
++{
++	size_t len = strlen(word);
++
++	while (*list != '\0') {
++		size_t n = strcspn(list, " \t\n\f\r");
++
++		if (n == len && strncasecmp(list, word, len) == 0)
++			return true;
++		list += n;
++		list += strspn(list, " \t\n\f\r");
++	}
++	return false;
++}
++
++/* exported interface documented in html/private.h */
++nsurl *html_srcdoc_url(html_content *content, dom_node *n)
++{
++	static const char hex[] = "0123456789ABCDEF";
++	static dom_string *name, *sandbox;
++	dom_string *text = NULL, *box = NULL;
++	const char *in[2];
++	size_t len[2], i, k;
++	char *buf, *p, *sign, flags[3] = "sj";
++	char hexsign[SRCDOC_SIGN + 1];
++	nsurl *url = NULL;
++
++	if ((name == NULL && dom_string_create((const uint8_t *) "srcdoc", 6,
++			&name) != DOM_NO_ERR) ||
++	    (sandbox == NULL && dom_string_create((const uint8_t *) "sandbox",
++			7, &sandbox) != DOM_NO_ERR) ||
++	    dom_element_get_attribute((dom_element *) n, name, &text) !=
++			DOM_NO_ERR || text == NULL)
++		return NULL;
++	if (content->base_url == NULL) {
++		dom_string_unref(text);
++		return NULL;
++	}
++	if (dom_element_get_attribute((dom_element *) n, sandbox, &box) ==
++			DOM_NO_ERR && box != NULL) {
++		if (!srcdoc_token(dom_string_data(box), "allow-same-origin"))
++			flags[0] = '-';
++		if (!srcdoc_token(dom_string_data(box), "allow-scripts"))
++			flags[1] = '-';
++		dom_string_unref(box);
++	}
++	in[0] = nsurl_access(content->base_url);
++	len[0] = strlen(in[0]);
++	in[1] = dom_string_data(text);
++	len[1] = dom_string_byte_length(text);
++	buf = malloc(sizeof(SRCDOC_HEAD) + SRCDOC_SIGN + 3 +
++			3 * (len[0] + len[1]));
++	if (buf != NULL) {
++		sign = buf + sizeof(SRCDOC_HEAD) - 1;
++		p = sign + SRCDOC_SIGN;
++		memcpy(buf, SRCDOC_HEAD, sizeof(SRCDOC_HEAD) - 1);
++		p += sprintf(p, "%s", flags);
++		for (k = 0; k < 2; k++) {
++			if (k == 1)
++				*p++ = ',';
++			for (i = 0; i < len[k]; i++) {
++				unsigned char ch = (unsigned char) in[k][i];
++
++				if ((ch >= '0' && ch <= '9') ||
++				    (ch >= 'A' && ch <= 'Z') ||
++				    (ch >= 'a' && ch <= 'z') ||
++				    (ch != 0 && strchr("-._~", ch) != NULL)) {
++					/* those stay as they are: nsurl would
++					 * undo their escapes, under the sign */
++					*p++ = (char) ch;
++				} else {
++					*p++ = '%';
++					*p++ = hex[ch >> 4];
++					*p++ = hex[ch & 15];
++				}
++			}
++		}
++		*p = '\0';
++		if (srcdoc_sign(sign + SRCDOC_SIGN, hexsign)) {
++			memcpy(sign, hexsign, SRCDOC_SIGN);
++			if (nsurl_create(buf, &url) != NSERROR_OK)
++				url = NULL;
++		}
++		free(buf);
++	}
++	dom_string_unref(text);
++	return url;
++}
++
++/* exported interface documented in html/private.h */
++void html_srcdoc_take(html_content *c)
++{
++	nsurl *own = content_get_url(&c->base), *page = NULL;
++	const char *u, *note, *end;
++	char *base = NULL, hexsign[SRCDOC_SIGN + 1];
++	size_t len;
++
++	c->srcdoc = false;
++	if (own == NULL)
++		return;
++	u = nsurl_access(own);
++	if (strncmp(u, SRCDOC_HEAD, sizeof(SRCDOC_HEAD) - 1) != 0)
++		return;
++	note = u + sizeof(SRCDOC_HEAD) - 1;
++	end = strchr(note, ',');
++	if (end == NULL || end - note <= SRCDOC_SIGN + 2 ||
++	    !srcdoc_sign(note + SRCDOC_SIGN, hexsign) ||
++	    strncmp(note, hexsign, SRCDOC_SIGN) != 0)
++		return;
++	note += SRCDOC_SIGN;
++	if (url_unescape(note + 2, end - note - 2, &len, &base) != NSERROR_OK)
++		return;
++	if (nsurl_create(base, &page) == NSERROR_OK) {
++		c->srcdoc = true;
++		if (c->base_url != NULL)
++			nsurl_unref(c->base_url);
++		c->base_url = nsurl_ref(page);
++		/* what scripts are told is never the data: URL */
++		if (note[0] == 's')
++			c->base.page_url = nsurl_ref(page);
++		else if (nsurl_create("about:srcdoc", &c->base.page_url) !=
++				NSERROR_OK)
++			c->base.page_url = NULL;
++		if (note[1] != 'j')
++			c->enable_scripting = false;
++		nsurl_unref(page);
++	}
++	free(base);
++}
++
+ /**
+  * patch 219: an iframe this engine does not load (no src, or a video
+  * embed fixes451 skips) still takes its place in the page, as in a
+@@ -1176,6 +1368,9 @@
+ 	}
+ 
+ 	/* get frame URL */
++	url = html_srcdoc_url(content, n);	/* unit 762 */
++	if (url != NULL)
++		goto have_url;
+ 	err = dom_element_get_attribute(n, corestring_dom_src, &s);
+ 	if (err != DOM_NO_ERR || s == NULL || dom_string_byte_length(s) == 0) {
+ 		/* VitaBrowser patch 289: an iframe with no src is still a
+@@ -1236,6 +1431,7 @@
+ 		}
+ 	}
+ 
++have_url:
+ 	/* create a new iframe */
+ 	iframe = talloc(content->bctx, struct content_html_iframe);
+ 	if (iframe == NULL) {
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -1974,6 +1974,7 @@
+ 	c->js_thread = NULL;
+ 
+ 	c->enable_scripting = nsoption_bool(enable_javascript);
++	html_srcdoc_take(c);	/* unit 762 */
+ #ifdef __MACOS9__
+ 	/* fixes852 (#167) - m.facebook.com is FB's no-JS feature-phone
+ 	 * surface (KaiOS UA - the reliable login + new-device-checkpoint
+@@ -2662,6 +2663,9 @@
+ 	 * render for want of a quirks stylesheet.
+ 	 */
+ 	MS_LOG("html convert");
++	if (htmlc->srcdoc)	/* unit 762: needs no doctype */
++		dom_document_set_quirks_mode(htmlc->document,
++				DOM_DOCUMENT_QUIRKS_MODE_NONE);
+ 	exc = dom_document_get_quirks_mode(htmlc->document, &htmlc->quirks);
+ 	if (exc == DOM_NO_ERR) {
+ 		html_css_quirks_stylesheets(htmlc);
+@@ -6649,6 +6653,16 @@
+ 	guit->misc->schedule(0, html_relayout_notify, htmlc);
+ }
+ 
++/* exported interface documented in html/html.h (unit 762) */
++nsurl *html_iframe_srcdoc(struct hlcache_handle *h, struct dom_node *n)
++{
++	struct content *c = hlcache_handle_get_content(h);
++
++	if (c == NULL || content_get_type(h) != CONTENT_HTML)
++		return NULL;
++	return html_srcdoc_url((html_content *) c, n);
++}
++
+ /* exported interface documented in html/html.h (patch 244) */
+ bool html_iframe_sync_wanted(struct hlcache_handle *h)
+ {
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -332,6 +332,12 @@
+ bool html_iframe_sync_wanted(struct hlcache_handle *h);
+ 
+ /**
++ * VitaBrowser unit 762: the address the document of an iframe element's srcdoc
++ * attribute loads from, or NULL when it has none
++ */
++struct nsurl *html_iframe_srcdoc(struct hlcache_handle *h, struct dom_node *n);
++
++/**
+  * obtain html base target from handle
+  *
+  * used by core browser
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -183,6 +183,8 @@
+ 	/** Whether an initial layout has been done */
+ 	bool had_initial_layout;
+ 
++	bool srcdoc;	/**< unit 762: the document of an iframe's srcdoc */
++
+ 	/** VitaBrowser unit 760: DOMContentLoaded's listeners are running:
+ 	 * the boxes exist, their first layout comes after them unless a
+ 	 * script measures (html_first_layout, which sets the second) */
+@@ -495,6 +497,11 @@
+  * ready (a script inserted it): notify the window (html.c). */
+ void html_iframe_added_late(html_content *htmlc);
+ 
++/** VitaBrowser unit 762 (box_special.c): the address an iframe element with
++ * srcdoc loads, NULL without; and what a document made from one is told */
++struct nsurl *html_srcdoc_url(html_content *content, struct dom_node *n);
++void html_srcdoc_take(html_content *c);
++
+ 
+ /* in html/redraw.c */
+ bool html_redraw(struct content *c, struct content_redraw_data *data,
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4737,13 +4737,30 @@
+ 		(struct html_content *)qjs_get_content_for_ctx(ctx);
+ 	dom_document_quirks_mode q = DOM_DOCUMENT_QUIRKS_MODE_NONE;
+ 	(void)this_val; (void)argc; (void)argv;
+-	if (h != NULL && h->document != NULL &&
++	if (h != NULL && h->document != NULL && !h->srcdoc &&
+ 	    dom_document_get_quirks_mode(h->document, &q) == DOM_NO_ERR &&
+ 	    q == DOM_DOCUMENT_QUIRKS_MODE_FULL)
+ 		return JS_NewString(ctx, "BackCompat");
+ 	return JS_NewString(ctx, "CSS1Compat");
+ }
+ 
++/* Unit 762: __vitaSrcdocBase() -> the base URL of an iframe srcdoc document,
++ * null for any other */
++static JSValue
++qjs_srcdoc_base(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct html_content *h =
++		(struct html_content *)qjs_get_content_for_ctx(ctx);
++
++	(void)this_val; (void)argc; (void)argv;
++	if (h == NULL || h->base.handler == NULL ||
++	    h->base.handler->type() != CONTENT_HTML || !h->srcdoc ||
++	    h->base_url == NULL)
++		return JS_NULL;
++	return JS_NewString(ctx, nsurl_access(h->base_url));
++}
++
+ /* __vitaFrameRealmName() -> the frame key of THIS realm, or null if it is
+  * the top-level browsing context.  The polyfill uses it to decide that it
+  * is inside an iframe and to build window.parent / window.top / frames
+@@ -4941,6 +4958,9 @@
+ 	f = JS_NewCFunction(ctx, qjs_xrealm_frame_realm_name,
+ 			"__vitaFrameRealmName", 0);
+ 	JS_SetPropertyStr(ctx, global, "__vitaFrameRealmName", f);
++	JS_SetPropertyStr(ctx, global, "__vitaSrcdocBase",	/* unit 762 */
++			JS_NewCFunction(ctx, qjs_srcdoc_base,
++				"__vitaSrcdocBase", 0));
+ 	f = JS_NewCFunction(ctx, qjs_compat_mode, "__vitaCompatMode", 0);
+ 	JS_SetPropertyStr(ctx, global, "__vitaCompatMode", f);	/* unit 591 */
+ #ifdef MACSURF_WINDOW_SERVICES
+@@ -12191,7 +12211,8 @@
+ 		return false;
+ 	if (!qjs_node_is_tag(n, "html") && !qjs_node_is_tag(n, "body"))
+ 		return false;
+-	quirks = dom_document_get_quirks_mode(h->document, &q) == DOM_NO_ERR &&
++	quirks = !h->srcdoc && dom_document_get_quirks_mode(h->document, &q) ==
++			DOM_NO_ERR &&
+ 			q == DOM_DOCUMENT_QUIRKS_MODE_FULL;
+ 	if (dom_document_get_document_element(h->document, &root) !=
+ 			DOM_NO_ERR || root == NULL)
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5769,6 +5769,13 @@
+ "\t\t\t\telse o.set.call(this, v);\n"
+ "\t\t\t} });\n"
+ "\t})();\n"
++"\t/* unit 762 */\n"
++"\tObject.defineProperty(E, 'srcdoc', { configurable: true, enumerable: true,\n"
++"\t\tget: function () { return String(this.tagName).toUpperCase() === 'IFRAME' ? this.getAttribute('srcdoc') || '' : undefined; },\n"
++"\t\tset: function (v) {\n"
++"\t\t\tif (String(this.tagName).toUpperCase() === 'IFRAME') this.setAttribute('srcdoc', String(v));\n"
++"\t\t\telse Object.defineProperty(this, 'srcdoc', { value: v, writable: true, enumerable: true, configurable: true });\n"
++"\t\t} });\n"
+ "\t/* form controls */\n"
+ "\tvar I = Object.getPrototypeOf(d.createElement('input'));\n"
+ "\tvar TA = Object.getPrototypeOf(d.createElement('textarea'));\n"
+@@ -8313,8 +8320,15 @@
+ "\t\t\t\tfunction scriptMade(el) {\n"
+ "\t\t\t\t\treturn !!(el && el.__vitaMadeFrame);\n"
+ "\t\t\t\t}\n"
++"\t\t\t\tfunction hasSrcdoc(el) {\n"
++"\t\t\t\t\treturn !!(el.hasAttribute && el.hasAttribute('srcdoc'));\n"
++"\t\t\t\t}\n"
+ "\t\t\t\tfunction sameOrigin(el) {\n"
+ "\t\t\t\t\tvar src = el.getAttribute ? el.getAttribute('src') : null;\n"
++"\t\t\t\t\t/* unit 762: srcdoc has the page's origin,\n"
++"\t\t\t\t\t * unless the sandbox withholds it */\n"
++"\t\t\t\t\tif (hasSrcdoc(el)) return !el.hasAttribute('sandbox') ||\n"
++"\t\t\t\t\t\t/(^|[ \\t\\n\\f\\r])allow-same-origin([ \\t\\n\\f\\r]|$)/i.test(el.getAttribute('sandbox'));\n"
+ "\t\t\t\t\tif (!src || src === 'about:blank') return true;\n"
+ "\t\t\t\t\ttry {\n"
+ "\t\t\t\t\t\tvar u = new URL(src, String(g.location.href));\n"
+@@ -8322,7 +8336,7 @@
+ "\t\t\t\t\t} catch (e) { return false; }\n"
+ "\t\t\t\t}\n"
+ "\t\t\t\tfunction localFrame(el) {\n"
+-"\t\t\t\t\treturn scriptMade(el) && sameOrigin(el);\n"
++"\t\t\t\t\treturn scriptMade(el) && !hasSrcdoc(el) && sameOrigin(el);\n"
+ "\t\t\t\t}\n"
+ "\t\t\t\t/* patch 260: a frame out of the document has no window\n"
+ "\t\t\t\t * (contentWindow / contentDocument null, as in browsers) */\n"
+@@ -9378,10 +9392,14 @@
+ "\t\t\t\t\tconfigurable: true, writable: true, enumerable: false });\n"
+ "\t\t} catch (e) { /* */ }\n"
+ "\t});\n"
++"\tvar own;\n"
+ "\tfunction baseURI() {\n"
+ "\t\tvar b = null;\n"
+ "\t\ttry { b = d.querySelector && d.querySelector('base[href]'); } catch (e) { /* */ }\n"
+-"\t\tvar h = hrefOf(g.location);\n"
++"\t\t/* unit 762: a sandboxed srcdoc document has the page's base\n"
++"\t\t * without its address */\n"
++"\t\tif (own === undefined) own = g.__vitaSrcdocBase() || null;\n"
++"\t\tvar h = own || hrefOf(g.location);\n"
+ "\t\tif (b) {\n"
+ "\t\t\ttry { return new g.URL(b.getAttribute('href'), h).href; } catch (e) { /* */ }\n"
+ "\t\t}\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5768,6 +5768,13 @@
+ 				else o.set.call(this, v);
+ 			} });
+ 	})();
++	/* unit 762 */
++	Object.defineProperty(E, 'srcdoc', { configurable: true, enumerable: true,
++		get: function () { return String(this.tagName).toUpperCase() === 'IFRAME' ? this.getAttribute('srcdoc') || '' : undefined; },
++		set: function (v) {
++			if (String(this.tagName).toUpperCase() === 'IFRAME') this.setAttribute('srcdoc', String(v));
++			else Object.defineProperty(this, 'srcdoc', { value: v, writable: true, enumerable: true, configurable: true });
++		} });
+ 	/* form controls */
+ 	var I = Object.getPrototypeOf(d.createElement('input'));
+ 	var TA = Object.getPrototypeOf(d.createElement('textarea'));
+@@ -8312,8 +8319,15 @@
+ 				function scriptMade(el) {
+ 					return !!(el && el.__vitaMadeFrame);
+ 				}
++				function hasSrcdoc(el) {
++					return !!(el.hasAttribute && el.hasAttribute('srcdoc'));
++				}
+ 				function sameOrigin(el) {
+ 					var src = el.getAttribute ? el.getAttribute('src') : null;
++					/* unit 762: srcdoc has the page's origin,
++					 * unless the sandbox withholds it */
++					if (hasSrcdoc(el)) return !el.hasAttribute('sandbox') ||
++						/(^|[ \t\n\f\r])allow-same-origin([ \t\n\f\r]|$)/i.test(el.getAttribute('sandbox'));
+ 					if (!src || src === 'about:blank') return true;
+ 					try {
+ 						var u = new URL(src, String(g.location.href));
+@@ -8321,7 +8335,7 @@
+ 					} catch (e) { return false; }
+ 				}
+ 				function localFrame(el) {
+-					return scriptMade(el) && sameOrigin(el);
++					return scriptMade(el) && !hasSrcdoc(el) && sameOrigin(el);
+ 				}
+ 				/* patch 260: a frame out of the document has no window
+ 				 * (contentWindow / contentDocument null, as in browsers) */
+@@ -9377,10 +9391,14 @@
+ 					configurable: true, writable: true, enumerable: false });
+ 		} catch (e) { /* */ }
+ 	});
++	var own;
+ 	function baseURI() {
+ 		var b = null;
+ 		try { b = d.querySelector && d.querySelector('base[href]'); } catch (e) { /* */ }
+-		var h = hrefOf(g.location);
++		/* unit 762: a sandboxed srcdoc document has the page's base
++		 * without its address */
++		if (own === undefined) own = g.__vitaSrcdocBase() || null;
++		var h = own || hrefOf(g.location);
+ 		if (b) {
+ 			try { return new g.URL(b.getAttribute('href'), h).href; } catch (e) { /* */ }
+ 		}
+diff --git a/desktop/frames.c b/desktop/frames.c
+--- a/desktop/frames.c
++++ b/desktop/frames.c
+@@ -580,6 +580,10 @@
+ 					break;
+ 			if (cur != NULL)
+ 				goto next;	/* has a record: handled above */
++			url = html_iframe_srcdoc(bw->current_content,
++					node);		/* unit 762 */
++			if (url != NULL)
++				goto load;
+ 			if (dom_element_get_attribute((dom_element *)node,
+ 					srcname, &src) != DOM_NO_ERR ||
+ 			    src == NULL || dom_string_length(src) == 0 ||
+@@ -603,6 +607,7 @@
+ 				if (!http)
+ 					goto next;
+ 			}
++		load:
+ 			window = calloc(1, sizeof(*window));
+ 			if (window == NULL)
+ 				goto next;

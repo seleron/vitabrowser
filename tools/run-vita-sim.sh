@@ -906,6 +906,7 @@ JS-759-token-list file:///app0:/testpages/JS-759-token-list.html
 JS-760-first-measure file:///app0:/testpages/JS-760-first-measure.html
 JS-760-quirks file:///app0:/testpages/JS-760-quirks.html
 JS-761-client-rects file:///app0:/testpages/JS-761-client-rects.html
+JS-762-srcdoc file:///app0:/testpages/JS-762-srcdoc.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3897,6 +3898,12 @@ r761=$(pgseg JS-761-client-rects | sed -n 's/.*\(CR761: [0-9]*\/[0-9]* passed\).
 echo "  JS-761-client-rects: ${r761:-no result} (CR761: 36/36 passed)"
 pgseg JS-761-client-rects | grep -o '\[js\] CR761 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r761" = "CR761: 36/36 passed" ] || fail "client rects (JS-761-client-rects)"
+# Unit 762: <iframe srcdoc>, parsed and made by a script: base URL, origin, sandbox,
+# and no page can make up the address such a frame loads (Chromium 19/19).
+r762=$(pgseg JS-762-srcdoc | sed -n 's/.*\(SD762: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-762-srcdoc: ${r762:-no result} (SD762: 19/19 passed)"
+pgseg JS-762-srcdoc | grep -o '\[js\] SD762 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r762" = "SD762: 19/19 passed" ] || fail "iframe srcdoc (JS-762-srcdoc)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
