@@ -37488,3 +37488,24 @@ Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate778.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 779: grid tracks of every kind, `grid-template` and `grid`
+
+**Problem.** A grid's columns were packed into eight numbers of a few forms when the sheet was read. What did not fit became `1fr` or a guess: `repeat(auto-fill, minmax(15rem, 1fr))` was three columns at any width, `fit-content()` and `clamp()` were `1fr`, the ninth track was dropped, 1em was always 16 px.
+`grid-auto-columns` and the shorthands `grid-template` and `grid` did nothing.
+
+**Fix (patches 779, libcss and netsurf).** Such a list is kept as text: libcss puts in the `var()`s and checks it, so that a wrong one leaves the declaration before it standing, and the layout reads it, with the font size and the width of the grid at hand. Lists of plain `px`, `fr`, `%` and `auto`, the most common, go the old way.
+The shorthands are written as their longhands when the sheet is read. The names of lines (unit 778) are now read from the list itself.
+
+**Tests.** `JS-779-grid-tracks` (GT779 49/49; 12 before): 41 grids, the numbers wanted are Chromium's own; lists set by scripts and computed ones. `JS-778-grid-names` still 21/21. All 51 other test pages with a grid: the same picture as before.
+
+Parts taken out: `fit-content()` without its limit 47 of 49; auto-fill taking the room of the tracks beside it 48; plain lists that leave an earlier text in place 48; no automatic columns 46; shorthands not read 45; `!important` lost 48; names in the lists not used 47 (and 14 of 21 of GN778).
+
+The memory and leak run over all 789 test pages (address and undefined-behaviour checks, leak check at exit) is clean.
+
+Wide run against the build of 778: 726 pictures against Chromium, mean distance 1.236 -> 1.231; none farther but `JS-style-shared`, whose row 7 counts the names of a style object: two more (`gridAutoColumns`, `gridAutoRows`), so the page expects 175.
+
+**Left.** `subgrid` and `masonry` count as one track. A shorthand that is one `var()` is not read. Of `repeat(auto-fit)` empty tracks are left out by the number of items, not by where they lie. Any value set by a script is taken, a wrong one too (`style.width = 'x'` as well).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate779.log exit 0, on the stack through the unit before it.

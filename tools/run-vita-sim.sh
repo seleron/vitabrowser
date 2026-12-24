@@ -928,6 +928,7 @@ JS-776-cell-height file:///app0:/testpages/JS-776-cell-height.html
 NET-sheet-wait http://127.0.0.1:$HP/parts/JS-777-sheet-wait.html
 NET-late-charset-parts http://127.0.0.1:$HP/parts/JS-777-late-charset-parts.html
 JS-778-grid-names file:///app0:/testpages/JS-778-grid-names.html
+JS-779-grid-tracks file:///app0:/testpages/JS-779-grid-tracks.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4038,6 +4039,11 @@ r778=$(pgseg JS-778-grid-names | sed -n 's/.*\(GN778: [0-9]*\/[0-9]* passed\).*/
 echo "  JS-778-grid-names: ${r778:-no result} (GN778: 21/21 passed)"
 pgseg JS-778-grid-names | grep -o '\[js\] GN778 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r778" = "GN778: 21/21 passed" ] || fail "grid areas and lines by name (JS-778-grid-names)"
+# Unit 779: lists of tracks of every kind, grid-template and grid (Chromium 49/49).
+r779=$(pgseg JS-779-grid-tracks | sed -n 's/.*\(GT779: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-779-grid-tracks: ${r779:-no result} (GT779: 49/49 passed)"
+pgseg JS-779-grid-tracks | grep -o '\[js\] GT779 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r779" = "GT779: 49/49 passed" ] || fail "lists of grid tracks (JS-779-grid-tracks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
