@@ -1,0 +1,192 @@
+# netsurf: who takes a click: boxes that let it through, or are hidden, and inline elements (patch 790)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 789)
+#
+#
+# - box_inspect.c, box_at_point(): pointer-events: none counts for its box only; the boxes in it, which
+#   inherit it, can have it back (it skipped them all).
+# - box_hoist_search(): a positioned box that is hidden or lets clicks through still takes them where a
+#   plain box in it does (the wrapper of a pop-up), box_hoist_inside_takes(). Outside its own border
+#   only where something in it is, not in all of the rectangle around its contents.
+# - interaction.c: the element under a point in text is the inline element the text is in; it was the
+#   block, so a listener on a <span> or <b> never ran for a tap on its words.
+# Needs 790-libcss.
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -922,17 +922,19 @@
+ }
+ 
+ /* Does the point (relative to b's border-box origin) hit b's area? */
+-static bool box_hoist_hit(const struct box *b, int x, int y)
++static bool box_hoist_hit(const struct box *b, int x, int y, bool *own)
+ {
+ 	int w = b->padding[LEFT] + b->width + b->padding[RIGHT] +
+ 			b->border[RIGHT].width;
+ 	int h = b->padding[TOP] + b->height + b->padding[BOTTOM] +
+ 			b->border[BOTTOM].width;
+ 
+-	if (x >= -b->border[LEFT].width && x < w &&
+-	    y >= -b->border[TOP].width && y < h)
++	*own = x >= -b->border[LEFT].width && x < w &&
++			y >= -b->border[TOP].width && y < h;
++	if (*own)
+ 		return true;
+-	/* overflow visible: descendants poking out count too */
++	/* overflow visible: descendants poking out count too (unit 790: where
++	 * they are, not all of the rectangle around them) */
+ 	if ((b->children != NULL || b->float_children != NULL) &&
+ 	    box_overflow_x(b) == CSS_OVERFLOW_VISIBLE &&
+ 	    box_overflow_y(b) == CSS_OVERFLOW_VISIBLE &&
+@@ -942,6 +944,46 @@
+ 	return false;
+ }
+ 
++/* Unit 790: does the box let clicks through? One without a style is part of its
++ * parent. */
++static bool box_no_pointer(const struct box *b)
++{
++	while (b != NULL && b->style == NULL)
++		b = b->parent;
++	return b != NULL && css_computed_pointer_events(b->style) ==
++			CSS_POINTER_EVENTS_NONE;
++}
++
++/* Unit 790: is there something at a point in a hoisted box that is hidden or
++ * lets clicks through (the wrapper of a pop-up), not hoisted itself, that does
++ * take them? */
++static bool box_hoist_inside_takes(struct html_content *html, struct box *b,
++		int cx, int cy, int x, int y)
++{
++	struct box *limit = box_walk_limit, *first = box_walk_first, *c = b;
++	bool skip = box_walk_skip_hoisted, found = false;
++	int bx = cx - scrollbar_get_offset(b->scroll_x);
++	int by = cy - scrollbar_get_offset(b->scroll_y);
++
++	box_walk_limit = b;
++	box_walk_first = NULL;
++	box_walk_skip_hoisted = true;
++	while (!found && (c = box_at_point(&html->unit_len_ctx, c, x, y,
++			&bx, &by)) != NULL) {
++		const struct box *s = c;
++
++		while (s != NULL && s->style == NULL)
++			s = s->parent;
++		found = s != b && s != NULL &&
++				css_computed_visibility(s->style) !=
++					CSS_VISIBILITY_HIDDEN;
++	}
++	box_walk_limit = limit;
++	box_walk_first = first;
++	box_walk_skip_hoisted = skip;
++	return found;
++}
++
+ /* The topmost hit among the hoisted boxes below box, whose children sit
+  * at x_off / y_off: painted last = highest z, then last in tree order.
+  * Stacking contexts that are not hoisted (opacity, transform) are walked
+@@ -965,7 +1007,7 @@
+ 		if (box_is_hoisted(c)) {
+ 			int32_t z = box_hoist_z(c);
+ 			int bx, by;
+-			bool hit;
++			bool hit, own;
+ 			if (box_is_outer_fixed(c)) {
+ 				cx += vb_fixed_scroll_x;
+ 				cy += vb_fixed_scroll_y;
+@@ -987,7 +1029,7 @@
+ 			box_coords(c, &bx, &by);
+ 			bx = cx - bx;	/* what box_coords() does not count */
+ 			by = cy - by;
+-			hit = box_hoist_hit(c, x - cx, y - cy);
++			hit = box_hoist_hit(c, x - cx, y - cy, &own);
+ 			if (!hit && (box_overflow_x(c) !=
+ 					CSS_OVERFLOW_VISIBLE ||
+ 				     box_overflow_y(c) !=
+@@ -1001,14 +1043,22 @@
+ 					CSS_POINTER_EVENTS_NONE ||
+ 			    css_computed_visibility(c->style) ==
+ 					CSS_VISIBILITY_HIDDEN ||
+-			    !hit) {
++			    !own) {
+ 				int32_t nz = INT32_MIN;
+ 				int nx, ny;
+ 				struct box *n = box_hoist_search(html, c, c, bx, by,
+ 					cx - scrollbar_get_offset(c->scroll_x),
+ 					cy - scrollbar_get_offset(c->scroll_y),
+ 					x, y, depth + 1, &nz, &nx, &ny);
+-				if (n != NULL && (best == NULL || z >= *best_z)) {
++				if (best != NULL && z < *best_z)
++					continue;
++				if (n == NULL && hit && box_hoist_inside_takes(
++						html, c, cx, cy, x, y)) {
++					n = c;	/* unit 790 */
++					nx = cx;
++					ny = cy;
++				}
++				if (n != NULL) {
+ 					best = n;
+ 					*best_z = z;
+ 					*hx = nx;
+@@ -1118,13 +1168,11 @@
+ 			*box_y -= scrollbar_get_offset(box->scroll_y);
+ 
+ 			if (physically) {
+-				/* fixes200: respect pointer-events: none. Skip
+-				 * the box and its children if pointer-events
+-				 * is none. */
+-				if (box->style != NULL &&
+-						css_computed_pointer_events(box->style) ==
+-						CSS_POINTER_EVENTS_NONE) {
+-					skip_children = true;
++				/* fixes200: respect pointer-events: none.
++				 * Unit 790: of this box only; it is inherited,
++				 * and what is in it may have it back. */
++				if (box_no_pointer(box)) {
++					skip_children = false;
+ 					continue;
+ 				}
+ 				return box;
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -657,6 +657,27 @@
+ 
+ 
+ /**
++ * Unit 790: the inline element a text box is in, or NULL when it is straight in
++ * its block. The boxes of a line are siblings: an inline element is its box, what
++ * is in it, and its BOX_INLINE_END; a text box has no node of its own.
++ */
++static struct dom_node *text_box_element(const struct box *box)
++{
++	const struct box *b = box->prev;
++
++	while (b != NULL) {
++		if (b->type == BOX_INLINE_END && b->inline_end != NULL) {
++			b = b->inline_end;	/* closed before the text */
++		} else if (b->type == BOX_INLINE && b->inline_end != NULL &&
++				b->node != NULL) {
++			return b->node;
++		}
++		b = b->prev;
++	}
++	return NULL;
++}
++
++/**
+  * iterate the box tree for deepest node at coordinates
+  *
+  * extracts mouse action node information by descending through
+@@ -1092,6 +1113,11 @@
+ 
+ 		if (box->node != NULL) {
+ 			man->node = box->node;
++		} else if (box->type == BOX_TEXT) {
++			struct dom_node *n = text_box_element(box);
++
++			if (n != NULL)
++				man->node = n;
+ 		}
+ 
+ 		if (box->object) {

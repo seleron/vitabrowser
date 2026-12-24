@@ -943,6 +943,7 @@ JS-786-ratio file:///app0:/testpages/JS-786-ratio.html
 JS-787-flex file:///app0:/testpages/JS-787-flex.html
 JS-788-margins file:///app0:/testpages/JS-788-margins.html
 CSS-789-parts file:///app0:/testpages/CSS-789-parts.html
+JS-790-pointer file:///app0:/testpages/JS-790-pointer.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4167,6 +4168,12 @@ fi
 echo "  CSS-789-parts: ${r789:-no result} (TP789: 71/71 passed); points ${p789##*|}${p789%%|*} (3108 of 3108)"
 pgseg CSS-789-parts | grep -o '\[js\] TP789 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r789" = "TP789: 71/71 passed" ] && [ "$p789" = "|3108 of 3108" ] || fail "translate, rotate and scale (CSS-789-parts)"
+# Unit 790: who takes a click (document.elementFromPoint()): pointer-events inherited and given back,
+# hidden wrappers, inline elements, as Chromium.
+r790=$(pgseg JS-790-pointer | sed -n 's/.*\(PE790: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-790-pointer: ${r790:-no result} (PE790: 36/36 passed)"
+pgseg JS-790-pointer | grep -o '\[js\] PE790 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r790" = "PE790: 36/36 passed" ] || fail "pointer events (JS-790-pointer)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

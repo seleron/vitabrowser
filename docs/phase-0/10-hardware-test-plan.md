@@ -37711,3 +37711,21 @@ Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean di
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate789.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 790: taps reach the right element
+
+**Problem.** `pointer-events: none` was not inherited, and where it was set nothing inside could take a click again: pop-ups in a full-screen wrapper (the usual way) could not be tapped, while the wrapper's children blocked what is under it. The same for wrappers with `visibility: hidden`. A tap on the words of an inline element had the block around as its target, so a listener on a `<span>` or `<b>` did not run.
+
+**Fix (patch 790, libcss and netsurf).** `pointer-events` is inherited. A positioned box that lets clicks through or is hidden takes them where a plain box in it does. Outside its own border a box takes them only where its contents are. The target in text is the inline element around it.
+
+**Tests.** `JS-790-pointer`: 36 of 36 (30 of the cells were run on the old build: 7), from Chromium.
+Parts taken out, all noticed (of 36): inherited 28, what is inside takes 21, hidden inside 35, poking out 21, of this box only 31, no style means its parent's 31, element of a text 30, closed before the text 34, pictures are not around it 35. A real tap in the simulator: on a `<span>` and a `<b>` in it, and a dialog in a wrapper that lets taps through, each got its listener; before, the paragraph and the page did.
+
+Memory checks (ASan, UBSan) over 804 pages, together with units 786 to 790: no finding.
+Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean distance 1.215 before, 1.199 after. The pages that were farther are ones that change from run to run (streams, modules), but for `HTML-embed-placeholders` (+0.29): an iframe without a `src` let margins through; 786 was changed for it, and the page is as close as before.
+
+**Left.** The gap between two text boxes of one line (a space before a `<b>`) belongs to the block.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate790.log exit 0, on the stack through the unit before it.
