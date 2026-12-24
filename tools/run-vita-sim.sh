@@ -901,6 +901,7 @@ CSS-750-grid file:///app0:/testpages/CSS-750-grid.html
 JS-743-write file:///app0:/testpages/JS-743-write.html
 JS-743-late file:///app0:/testpages/JS-743-late.html
 JS-757-inserted-script file:///app0:/testpages/JS-757-inserted-script.html
+JS-758-microtasks file:///app0:/testpages/JS-758-microtasks.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3866,6 +3867,12 @@ r757=$(pgseg JS-757-inserted-script | sed -n 's/.*\(IS757: [0-9]*\/[0-9]* passed
 echo "  JS-757-inserted-script: ${r757:-no result} (IS757: 145/145 passed)"
 pgseg JS-757-inserted-script | grep -o '\[js\] IS757 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r757" = "IS757: 145/145 passed" ] || fail "inserted scripts (JS-757-inserted-script)"
+# Unit 758: microtasks run when a script, timer or listener ends, what nobody
+# catches reaches window.onerror, setTimeout takes text (Chromium 28/28).
+r758=$(pgseg JS-758-microtasks | sed -n 's/.*\(MT758: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-758-microtasks: ${r758:-no result} (MT758: 28/28 passed)"
+pgseg JS-758-microtasks | grep -o '\[js\] MT758 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r758" = "MT758: 28/28 passed" ] || fail "microtasks and uncaught errors (JS-758-microtasks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

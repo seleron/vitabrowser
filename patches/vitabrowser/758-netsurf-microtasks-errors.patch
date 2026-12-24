@@ -1,0 +1,687 @@
+# netsurf: microtasks when a script ends, uncaught errors at the window (patch 758)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 757)
+#
+#
+# - macsurf_qjs.c: qjs_checkpoint(): when the last script on the stack has
+#   returned (script, module, timer callback, listener), promise callbacks,
+#   queueMicrotask() and mutation observers run at once. They waited for the
+#   event loop: the next <script> ran before them, and so did all timers that
+#   were due. Mutation records are delivered by a job queued with the first of
+#   them, so observers take their turn among the promises. Not while libdom
+#   reports a change, nor during a reconvert.
+# - macsurf_qjs.c: js_module_known(): a module script leaves its file to an
+#   import() only when that has begun to fetch; the preload may have it already.
+# - macsurf_qjs.c, vita_polyfill.js: what a script, listener, timer, microtask or
+#   observer throws and nobody catches is an "error" event at the window, and
+#   window.onerror gets (message, file, line, column, error). It was only
+#   logged. A script from another origin without crossorigin says "Script
+#   error." and nothing else. onerror returning true and other handlers
+#   returning false prevent the default.
+# - setTimeout and setInterval take text. It was dropped.
+# - ErrorEvent and its like are instances of their constructor.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -993,6 +993,11 @@
+  * both precede it. See the definition for the full rationale. */
+ static void qjs_geom_settle_begin(void);
+ 
++/* Unit 758: the end of a script, listener or timer callback, defined with the
++ * event loop's pump */
++static void qjs_checkpoint(JSContext *ctx);
++static void qjs_report_exc(JSContext *ctx, JSValueConst exc, const char *name);
++
+ /* VitaBrowser: bytecode for the scripts every realm evaluates. A realm
+  * is built for each page (fixes532), and building one parses the same
+  * setup scripts -- the bridge's ~40 and vita_polyfill.js -- every time:
+@@ -1121,6 +1126,7 @@
+ 	qjs_task_push(kind);
+ 	macsurf_qjs__safe_eval(thread->ctx, src);
+ 	qjs_task_pop();
++	qjs_checkpoint(thread->ctx);	/* unit 758 */
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -2314,25 +2320,61 @@
+  * Chromium. Animation frames are not timer tasks (qjs_raf_timeout). */
+ static int s_timer_nesting = 0;
+ 
++/* Unit 758: setTimeout("text"): the text is a script of its own each time.
++ * It was dropped without a word. */
++static JSValue qjs_timer_text(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv, int magic, JSValueConst *func_data)
++{
++	size_t len = 0;
++	const char *src = JS_ToCStringLen(ctx, &len, func_data[0]);
++	JSValue v;
++
++	(void)this_val; (void)argc; (void)argv; (void)magic;
++	if (src == NULL)
++		return JS_EXCEPTION;
++	v = JS_Eval(ctx, src, len, "?timer?", JS_EVAL_TYPE_GLOBAL);
++	JS_FreeCString(ctx, src);
++	return v;
++}
++
+ static JSValue qjs_settimeout_impl(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int repeating)
+ {
+ 	struct qjs_timer *t;
++	JSValue fn;
+ 	double delay_ms = 0.0;
+ 	int id;
+ 	int extra;
+ 	int i;
+ 
+ 	(void)this_val;
+-	if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_NewInt32(ctx, 0);
++	if (argc < 1 || (repeating == 2 && !JS_IsFunction(ctx, argv[0])))
++		return JS_NewInt32(ctx, 0);
+ 	if (argc >= 2) JS_ToFloat64(ctx, &delay_ms, argv[1]);
+ 	if (delay_ms < 0.0 || delay_ms != delay_ms) delay_ms = 0.0;
+ 	if (repeating != 2 && s_timer_nesting > 5 && delay_ms < 4.0)
+ 		delay_ms = 4.0;
+ 
++	if (JS_IsFunction(ctx, argv[0])) {
++		fn = JS_DupValue(ctx, argv[0]);
++	} else {
++		JSValue text = JS_ToString(ctx, argv[0]);
++
++		if (JS_IsException(text))
++			return text;
++		fn = JS_NewCFunctionData(ctx, qjs_timer_text, 0, 0, 1,
++				(JSValueConst *) &text);
++		JS_FreeValue(ctx, text);
++		if (JS_IsException(fn))
++			return fn;
++	}
++
+ 	t = timer_alloc();
+-	if (t == NULL) return JS_NewInt32(ctx, 0);
++	if (t == NULL) {
++		JS_FreeValue(ctx, fn);
++		return JS_NewInt32(ctx, 0);
++	}
+ 
+ 	id = s_timer_next_id++;
+ 	if (s_timer_next_id <= 0) s_timer_next_id = 1;
+@@ -2367,7 +2409,7 @@
+ 	/* fixes888 (#304) - capture the owning runtime alongside the dup. Safe to
+ 	 * dereference here: we are executing IN this context, so it is live. */
+ 	t->rt = JS_GetRuntime(ctx);
+-	t->fn = JS_DupValue(ctx, argv[0]);
++	t->fn = fn;
+ 	/* Dup against the SAME ctx as `fn`, for the same reason. */
+ 	for (i = 0; i < extra; i++)
+ 		t->args[i] = JS_DupValue(ctx, argv[2 + i]);
+@@ -2745,6 +2787,7 @@
+ 		if (JS_IsException(ret)) {
+ 			JSValue exc = JS_GetException(qctx);
+ 			qjs_log_exc(qctx, exc, "timer exc", "setTimeout");
++			qjs_report_exc(qctx, exc, NULL);	/* unit 758 */
+ 			JS_FreeValue(qctx, exc);
+ 			/* Deadline-abort of a still-live (repeating) timer: kill
+ 			 * it so the rogue interval can never re-freeze the UI. */
+@@ -2766,6 +2809,7 @@
+ 		JS_FreeValue(qctx, fn);
+ 		for (a = 0; a < call_nargs; a++)
+ 			JS_FreeValue(qctx, call_args[a]);
++		qjs_checkpoint(qctx);	/* unit 758: before the next timer */
+ 	}
+ }
+ 
+@@ -7983,6 +8027,22 @@
+ 
+ /* Append one record for the realm `ctx` (no JS runs). Takes ownership
+  * of the node lists (their references) on success and on failure. */
++static void qjs_mo_drain(void);
++
++/* Unit 758: the job that delivers the queue is queued with its first record,
++ * so observers run in turn with the promise callbacks around it, before the
++ * next script or timer. The pump's own drain stays for what is left over (the
++ * realm the job was queued in went away). */
++static int g_qjs_mo_job = 0;
++
++static JSValue qjs_mo_job(JSContext *ctx, int argc, JSValueConst *argv)
++{
++	(void)ctx; (void)argc; (void)argv;
++	g_qjs_mo_job = 0;
++	qjs_mo_drain();
++	return JS_UNDEFINED;
++}
++
+ static void qjs_mo_push(JSContext *ctx, int type, dom_node *target,
+ 		dom_node **added, unsigned int nadded,
+ 		dom_node **removed, unsigned int nremoved,
+@@ -8016,6 +8076,8 @@
+ 	*g_qjs_mo_tail = r;
+ 	g_qjs_mo_tail = &r->next;
+ 	g_qjs_mo_count++;
++	if (!g_qjs_mo_job && JS_EnqueueJob(ctx, qjs_mo_job, 0, NULL) == 0)
++		g_qjs_mo_job = 1;
+ }
+ 
+ /* A realm is going away: drop its records (they name its context and
+@@ -8141,6 +8203,7 @@
+ 	struct qjs_mo_rec *list = g_qjs_mo_head, *r, *next;
+ 
+ 	if (list == NULL || g_qjs_mo_draining != NULL) return;
++	g_qjs_mo_job = 0;	/* unit 758 */
+ 	/* detach: records queued by a callback below form a fresh queue,
+ 	 * delivered on a later pump */
+ 	g_qjs_mo_head = NULL;
+@@ -10361,13 +10424,15 @@
+ 		"}"
+ 		"try{a[i].call(this,ev);}"
+ 		"catch(e){try{console.error('LIFE jsevent listener threw ['+t+']: '+"
+-		"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}}}}"
++		"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}"
++		"try{if(typeof __vitaReport==='function')__vitaReport(e);}catch(_){}}}}"
+ 		"if(ev&&ev.__msStopNow)return true;"
+ 		/* on* handlers are non-capture by definition, so they must never
+ 		 * run in the capturing phase. */
+ 		"if(ph!==1&&__vitaP(this)._H&&__vitaP(this)._H[t]){try{__vitaP(this)._H[t].call(this,ev);}"
+ 		"catch(e){try{console.error('LIFE jsevent on'+t+' threw: '+"
+-		"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}}}"
++		"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}"
++		"try{if(typeof __vitaReport==='function')__vitaReport(e);}catch(_){}}}"
+ 		"return true;};"
+ 		/* fixes1008 (2b) - THE MISSING DOM SURFACE.
+ 		 *
+@@ -12943,9 +13008,11 @@
+ 		if (JS_IsException(ret)) {
+ 			JSValue ex = JS_GetException(ctx);
+ 			qjs_log_exc(ctx, ex, "event handler threw", what);
++			qjs_report_exc(ctx, ex, NULL);	/* unit 758 */
+ 			JS_FreeValue(ctx, ex);
+ 		}
+ 		JS_FreeValue(ctx, ret);
++		qjs_checkpoint(ctx);	/* unit 758 */
+ 	}
+ 	JS_FreeValue(ctx, fn);
+ }
+@@ -19434,6 +19501,7 @@
+ 							"try{if(typeof __msLife==='function')"
+ 								"__msLife('docevt THREW type='+t+': '+"
+ 									"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}"
++							"try{if(typeof __vitaReport==='function')__vitaReport(e);}catch(_){}"
+ 						"}});}"
+ 					"var phIn=ev.eventPhase|0;"
+ 					/* VitaBrowser patch 298 - three ways in, kept apart
+@@ -19828,6 +19896,7 @@
+ 				"try{if(typeof __msLife==='function')"
+ 					"__msLife('winevt THREW type='+t+': '+"
+ 						"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}"
++				"try{if(typeof __vitaReport==='function')__vitaReport(e);}catch(_){}"
+ 			"}});"
+ 			"if(origin){try{ev.eventPhase=0;ev.currentTarget=null;}catch(_){}}"
+ 			"return true;};"
+@@ -21459,6 +21528,7 @@
+ 		"try{if(typeof __msLife==='function')"
+ 			"__msLife('queueMicrotask threw: '+"
+ 				"((e&&e.message)||e));}catch(_){}"
++		"try{if(typeof __vitaReport==='function')__vitaReport(e);}catch(_){}"
+ 		"}"
+ 		"});"
+ 		"};}"
+@@ -25177,7 +25247,11 @@
+ 	for (m = g_modloads; m != NULL; m = m->next) {
+ 		if (m->reg != reg)
+ 			continue;
+-		if (strcmp(m->root, url) == 0)
++		/* unit 758: an import() still to start its fetch waits for
++		 * the page's (qjs_modload_in_flight), which the preload
++		 * scanner may have on its way already */
++		if (strcmp(m->root, url) == 0 && (m->set != NULL ||
++				m->phase != 0 || m->levels != 0))
+ 			return true;
+ 		if (m->set != NULL)
+ 			for (i = 0; i < m->nw; i++)
+@@ -26656,11 +26730,13 @@
+ 
+ 		macsurf_debug_log_writef("qjs: post-stack [%s]", name ? name : "?");
+ 
++		qjs_report_exc(thread->ctx, exc, name);	/* unit 758 */
+ 		JS_FreeValue(thread->ctx, exc);
+ 		JS_FreeValue(thread->ctx, val);
+ 		macsurf_debug_log_writef("qjs: exec-return0 [%s]", name ? name : "?");
+ 		ms_diag_script_leave(&diag_script_scope, diag_script_state);
+ 		qjs_task_pop();
++		qjs_checkpoint(thread->ctx);
+ 		return 0;
+ 	}
+ 	JS_FreeValue(thread->ctx, val);
+@@ -26679,6 +26755,7 @@
+ #endif
+ 	ms_diag_script_leave(&diag_script_scope, diag_script_state);
+ 	qjs_task_pop();
++	qjs_checkpoint(thread->ctx);	/* unit 758 */
+ 	return 1;
+ }
+ 
+@@ -26833,6 +26910,7 @@
+ 				sts ? sts : "?");
+ 			if (sts) JS_FreeCString(ctx, sts);
+ 			JS_FreeValue(ctx, st);
++			qjs_report_exc(ctx, why, name);	/* unit 758 */
+ 			JS_FreeValue(ctx, why);
+ 			diag_script_state = MS_SCR_RUN_FAIL;
+ 			ok = 0;
+@@ -26840,6 +26918,7 @@
+ 			JSValue exc = JS_GetException(ctx);
+ 			qjs_log_exc(ctx, exc, "exec module err",
+ 				name ? name : "<module>");
++			qjs_report_exc(ctx, exc, name);	/* unit 758 */
+ 			JS_FreeValue(ctx, exc);
+ 			diag_script_state = MS_SCR_RUN_FAIL;
+ 		}
+@@ -26873,6 +26952,7 @@
+ 			(int)ok, mus, name ? name : "<module>");
+ 		ms_diag_script_leave(&diag_script_scope, diag_script_state);
+ 		qjs_task_pop();
++		qjs_checkpoint(ctx);	/* unit 758 */
+ 	}
+ 
+ 	/* Update page stats (same as js_exec) */
+@@ -27456,6 +27536,133 @@
+ 	}
+ }
+ 
++/* Is this heap still there? A job can tear one down. */
++static int qjs_heap_listed(const struct jsheap *h)
++{
++	const struct jsheap *c;
++
++	for (c = g_heap_list; c != NULL; c = c->next)
++		if (c == h)
++			return 1;
++	return 0;
++}
++
++/* Run a heap's pending jobs, a batch at most. */
++static void qjs_run_jobs(struct jsheap *h)
++{
++	if (h->rt != NULL) {
++		int jobs = 0;
++		while (qjs_heap_listed(h) && JS_IsJobPending(h->rt) &&
++				jobs < QJS_MAX_JOBS_PER_PUMP) {
++			JSContext *jctx = NULL;
++			int r;
++			double jprev;
++			qjs_task_push(MACSURF_JS_TASK_MICROTASK);
++			/* VitaBrowser patch 426: a job is bounded as a
++			 * timer callback is (fixes586's rule, every JS entry
++			 * point): a microtask that loops forever ran
++			 * unbounded and froze the browser (claude's sign-in
++			 * walk, before first layout); now it throws
++			 * InternalError and the queue goes on */
++			jprev = qjs_deadline_push(qjs_budget_ms(
++					h->ctx,
++					(double)QJS_TIMER_TIMEOUT_MS));
++			r = JS_ExecutePendingJob(h->rt, &jctx);
++			qjs_deadline_pop(jprev);
++			qjs_task_pop();
++			if (r < 0) {
++				/* Uncaught rejection / job threw: surface it, keep
++				 * draining -- one bad job must not stall the queue. */
++				if (jctx != NULL) {
++					JSValue exc = JS_GetException(jctx);
++					const char *s = JS_ToCString(jctx, exc);
++					macsurf_debug_log_writef("LIFE job exc: %s",
++							s ? s : "?");
++					if (s) JS_FreeCString(jctx, s);
++					qjs_report_exc(jctx, exc, NULL);	/* unit 758 */
++					JS_FreeValue(jctx, exc);
++				}
++			} else if (r == 0) {
++				break;		/* queue empty */
++			}
++			jobs++;
++		}
++		if (jobs >= QJS_MAX_JOBS_PER_PUMP) {
++			/* fixes1236 (#167) - was WORK-gated (invisible in
++			 * release) with no counter, so a page whose microtask
++			 * queue is merely deep and one whose Promise chains
++			 * never advance at all looked identical in every prior
++			 * hardware log. First occurrence per navigation gets an
++			 * immediate LIFE line; the running total is reported
++			 * and reset in macsurf_qjs_emit_js_profile so a page
++			 * that hits the cap every tick does not flood the log. */
++			if (g_job_pump_cap_hits == 0) {
++				macsurf_debug_log_writef(
++					"LIFE job pump: hit cap %d, deferring rest",
++					(int)QJS_MAX_JOBS_PER_PUMP);
++			}
++			g_job_pump_cap_hits++;
++		}
++	}
++}
++
++/* Unit 758: HTML's microtask checkpoint. When the last script on the stack
++ * has returned, promise callbacks, queueMicrotask() and mutation observers
++ * run before anything else does: the next <script>, the next timer, the next
++ * listener. They waited for the event loop, so a script could not use what
++ * the one before it had left in a promise. */
++static void qjs_checkpoint(JSContext *ctx)
++{
++	extern int macsurf_reconvert_in_progress;
++	JSRuntime *rt = JS_GetRuntime(ctx);
++	struct jsheap *h;
++
++	if (g_qjs_task_depth != 0 || macsurf_reconvert_in_progress ||
++	    !JS_IsJobPending(rt))
++		return;
++	for (h = g_heap_list; h != NULL && h->rt != rt; h = h->next)
++		;
++	if (h == NULL)
++		return;
++	/* a listener of a mutation event: the document takes no changes yet */
++	{
++		struct content *c = qjs_get_content_for_ctx(ctx);
++
++		if (c != NULL && ((html_content *) c)->document != NULL &&
++		    _dom_document_dispatching_mutation(
++				((html_content *) c)->document) != 0)
++			return;
++	}
++	qjs_run_jobs(h);
++}
++
++/* Unit 758: an exception nobody caught goes to the window (its error event,
++ * window.onerror); vita_polyfill.js has the rest. name: the script's, or
++ * NULL. */
++static void qjs_report_exc(JSContext *ctx, JSValueConst exc, const char *name)
++{
++	JSValue g = JS_GetGlobalObject(ctx);
++	JSValue f = JS_GetPropertyStr(ctx, g, "__vitaReport");
++
++	if (JS_IsFunction(ctx, f)) {
++		JSValue a[2], ret;
++
++		a[0] = JS_DupValue(ctx, exc);
++		a[1] = name != NULL && name[0] != '?' ?
++				JS_NewString(ctx, name) : JS_UNDEFINED;
++		qjs_task_push(MACSURF_JS_TASK_EVENT);
++		ret = JS_Call(ctx, f, g, 2, (JSValueConst *) a);
++		qjs_task_pop();
++		if (JS_IsException(ret))
++			JS_FreeValue(ctx, JS_GetException(ctx));
++		JS_FreeValue(ctx, ret);
++		JS_FreeValue(ctx, a[0]);
++		JS_FreeValue(ctx, a[1]);
++	}
++	JS_FreeValue(ctx, f);
++	JS_FreeValue(ctx, g);
++}
++
+ /* One round for one heap: fire its due timers, then drain its microtasks. */
+ static void qjs_pump_heap_once(struct jsheap *h)
+ {
+@@ -27499,58 +27706,7 @@
+ 		 * event loop -- the same class of hang as the fixes608 timer cycle.
+ 		 * QJS_MAX_JOBS_PER_PUMP caps one pass; leftovers run on the next poll,
+ 		 * which is what a real browser's task/microtask split does anyway. */
+-		if (h->rt != NULL) {
+-			int jobs = 0;
+-			while (JS_IsJobPending(h->rt) && jobs < QJS_MAX_JOBS_PER_PUMP) {
+-				JSContext *jctx = NULL;
+-				int r;
+-				double jprev;
+-				qjs_task_push(MACSURF_JS_TASK_MICROTASK);
+-				/* VitaBrowser patch 426: a job is bounded as a
+-				 * timer callback is (fixes586's rule, every JS entry
+-				 * point): a microtask that loops forever ran
+-				 * unbounded and froze the browser (claude's sign-in
+-				 * walk, before first layout); now it throws
+-				 * InternalError and the queue goes on */
+-				jprev = qjs_deadline_push(qjs_budget_ms(
+-						h->ctx,
+-						(double)QJS_TIMER_TIMEOUT_MS));
+-				r = JS_ExecutePendingJob(h->rt, &jctx);
+-				qjs_deadline_pop(jprev);
+-				qjs_task_pop();
+-				if (r < 0) {
+-					/* Uncaught rejection / job threw: surface it, keep
+-					 * draining -- one bad job must not stall the queue. */
+-					if (jctx != NULL) {
+-						JSValue exc = JS_GetException(jctx);
+-						const char *s = JS_ToCString(jctx, exc);
+-						macsurf_debug_log_writef("LIFE job exc: %s",
+-								s ? s : "?");
+-						if (s) JS_FreeCString(jctx, s);
+-						JS_FreeValue(jctx, exc);
+-					}
+-				} else if (r == 0) {
+-					break;		/* queue empty */
+-				}
+-				jobs++;
+-			}
+-			if (jobs >= QJS_MAX_JOBS_PER_PUMP) {
+-				/* fixes1236 (#167) - was WORK-gated (invisible in
+-				 * release) with no counter, so a page whose microtask
+-				 * queue is merely deep and one whose Promise chains
+-				 * never advance at all looked identical in every prior
+-				 * hardware log. First occurrence per navigation gets an
+-				 * immediate LIFE line; the running total is reported
+-				 * and reset in macsurf_qjs_emit_js_profile so a page
+-				 * that hits the cap every tick does not flood the log. */
+-				if (g_job_pump_cap_hits == 0) {
+-					macsurf_debug_log_writef(
+-						"LIFE job pump: hit cap %d, deferring rest",
+-						(int)QJS_MAX_JOBS_PER_PUMP);
+-				}
+-				g_job_pump_cap_hits++;
+-			}
+-		}
++		qjs_run_jobs(h);
+ 	}
+ }
+ 
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5931,6 +5931,7 @@
+ "\t\t\t\tob = list[i];\n"
+ "\t\t\t\tif (!recs[i] || !recs[i].length || !ob._targets || !ob._targets.length) continue;\n"
+ "\t\t\t\ttry { ob._cb(recs[i], ob); } catch (x) {\n"
++"\t\t\t\t\tif (g.__vitaReport) g.__vitaReport(x);\t/* unit 758 */\n"
+ "\t\t\t\t\ttry { g.__msLife('MUTOBS callback THREW ' + ((x && x.message) || x)); } catch (y) { /* */ }\n"
+ "\t\t\t\t}\n"
+ "\t\t\t}\n"
+@@ -6032,6 +6033,8 @@
+ "\t\t\tvar e = new Event(type, init);\n"
+ "\t\t\tinit = init || {};\n"
+ "\t\t\t(extra || []).forEach(function (k) { if (k in init) try { e[k] = init[k]; } catch (x) { /* */ } });\n"
++"\t\t\t/* unit 758: instanceof ErrorEvent */\n"
++"\t\t\tObject.setPrototypeOf(e, new.target ? new.target.prototype : C.prototype);\n"
+ "\t\t\treturn e;\n"
+ "\t\t};\n"
+ "\t\tC.prototype = Object.create(Event.prototype);\n"
+@@ -7364,13 +7367,26 @@
+ "\t\tlist.forEach(function (t) {\n"
+ "\t\t\tvar k = 'on' + t, h = null;\n"
+ "\t\t\tif (k in o) return;\n"
++"\t\t\t/* unit 758: what a handler returns counts, and the\n"
++"\t\t\t * window's onerror gets the parts of the event, true\n"
++"\t\t\t * meaning \"handled\" (HTML 8.1.8.1) */\n"
++"\t\t\tfunction run(e) {\n"
++"\t\t\t\tvar r;\n"
++"\t\t\t\tif (o === g && t === 'error' && e && 'lineno' in e) {\n"
++"\t\t\t\t\tif (h.call(o, e.message, e.filename, e.lineno,\n"
++"\t\t\t\t\t\t\te.colno, e.error) === true) e.preventDefault();\n"
++"\t\t\t\t\treturn;\n"
++"\t\t\t\t}\n"
++"\t\t\t\tr = h.call(o, e);\n"
++"\t\t\t\tif (r === false && e && t !== 'beforeunload') e.preventDefault();\n"
++"\t\t\t}\n"
+ "\t\t\ttry {\n"
+ "\t\t\t\tObject.defineProperty(o, k, { configurable: true, enumerable: true,\n"
+ "\t\t\t\t\tget: function () { return h; },\n"
+ "\t\t\t\t\tset: function (f) {\n"
+-"\t\t\t\t\t\tif (h) o.removeEventListener(t, h);\n"
++"\t\t\t\t\t\tif (h) o.removeEventListener(t, run);\n"
+ "\t\t\t\t\t\th = (typeof f === 'function') ? f : null;\n"
+-"\t\t\t\t\t\tif (h) o.addEventListener(t, h);\n"
++"\t\t\t\t\t\tif (h) o.addEventListener(t, run);\n"
+ "\t\t\t\t\t} });\n"
+ "\t\t\t} catch (e) { /* exotic object refused */ }\n"
+ "\t\t});\n"
+@@ -7382,6 +7398,53 @@
+ "\t\t'rejectionhandled']));\n"
+ "})();\n"
+ "\n"
++"/* ---- uncaught errors (unit 758) ----------------------------------------\n"
++" * The bridge calls __vitaReport(exception, script URL) for what a script, a\n"
++" * listener, a timer or an observer threw and nobody caught; reportError() is\n"
++" * the same for pages. They only went to the log: window.onerror and \"error\"\n"
++" * listeners never heard of them. */\n"
++"\n"
++"(function () {\n"
++"\tvar busy = false;\n"
++"\tfunction where(e, file) {\n"
++"\t\t/* the first frame with a place: \"at f (name:line:column)\" or\n"
++"\t\t * \"at name:line:column\"; inline scripts have no URL for a name */\n"
++"\t\tvar m = /^\\s*at (?:.*\\()?(.*?):(\\d+)(?::(\\d+))?\\)?$/m.exec(\n"
++"\t\t\t\tString((e && typeof e === 'object' && e.stack) || '')) || [];\n"
++"\t\tvar f = /^[a-z][a-z0-9+.-]*:/i.test(m[1] || '') ? m[1] : '';\n"
++"\t\treturn [f || file || String(g.location && g.location.href || ''), +m[2] || 0, +m[3] || 0];\n"
++"\t}\n"
++"\t/* A script from elsewhere tells the page nothing, unless it was asked\n"
++"\t * for with crossorigin. */\n"
++"\tfunction muted(file) {\n"
++"\t\tvar s = file && g.document && g.document.currentScript;\n"
++"\t\tif (!s || !/^https?:/.test(file) || s.hasAttribute('crossorigin')) return false;\n"
++"\t\ttry { return new URL(file).origin !== g.location.origin; } catch (e) { return false; }\n"
++"\t}\n"
++"\tfunction report(e, file) {\n"
++"\t\tvar at, ev, text;\n"
++"\t\tif (busy) return;\t/* thrown by a listener for this very event */\n"
++"\t\tbusy = true;\n"
++"\t\ttry {\n"
++"\t\t\tif (muted(file)) {\n"
++"\t\t\t\tev = new ErrorEvent('error', { cancelable: true, message: 'Script error.',\n"
++"\t\t\t\t\tfilename: '', lineno: 0, colno: 0, error: null });\n"
++"\t\t\t} else {\n"
++"\t\t\t\tat = where(e, file);\n"
++"\t\t\t\ttry { text = String(e); } catch (x) { text = 'exception'; }\n"
++"\t\t\t\tev = new ErrorEvent('error', { cancelable: true, message: 'Uncaught ' + text,\n"
++"\t\t\t\t\tfilename: at[0], lineno: at[1], colno: at[2], error: e });\n"
++"\t\t\t}\n"
++"\t\t\tg.dispatchEvent(ev);\n"
++"\t\t} finally { busy = false; }\n"
++"\t}\n"
++"\tObject.defineProperty(g, '__vitaReport', { value: report });\n"
++"\tg.reportError = function reportError(e) {\n"
++"\t\tif (!arguments.length) throw new TypeError(\"Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.\");\n"
++"\t\treport(e);\n"
++"\t};\n"
++"})();\n"
++"\n"
+ "/* ---- document.title from <title> ---------------------------------------\n"
+ " * The bridge's getter only knew what script had assigned. With no <title>,\n"
+ " * setting makes one (unit 713; HTML 3.1.5). */\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5930,6 +5930,7 @@
+ 				ob = list[i];
+ 				if (!recs[i] || !recs[i].length || !ob._targets || !ob._targets.length) continue;
+ 				try { ob._cb(recs[i], ob); } catch (x) {
++					if (g.__vitaReport) g.__vitaReport(x);	/* unit 758 */
+ 					try { g.__msLife('MUTOBS callback THREW ' + ((x && x.message) || x)); } catch (y) { /* */ }
+ 				}
+ 			}
+@@ -6031,6 +6032,8 @@
+ 			var e = new Event(type, init);
+ 			init = init || {};
+ 			(extra || []).forEach(function (k) { if (k in init) try { e[k] = init[k]; } catch (x) { /* */ } });
++			/* unit 758: instanceof ErrorEvent */
++			Object.setPrototypeOf(e, new.target ? new.target.prototype : C.prototype);
+ 			return e;
+ 		};
+ 		C.prototype = Object.create(Event.prototype);
+@@ -7363,13 +7366,26 @@
+ 		list.forEach(function (t) {
+ 			var k = 'on' + t, h = null;
+ 			if (k in o) return;
++			/* unit 758: what a handler returns counts, and the
++			 * window's onerror gets the parts of the event, true
++			 * meaning "handled" (HTML 8.1.8.1) */
++			function run(e) {
++				var r;
++				if (o === g && t === 'error' && e && 'lineno' in e) {
++					if (h.call(o, e.message, e.filename, e.lineno,
++							e.colno, e.error) === true) e.preventDefault();
++					return;
++				}
++				r = h.call(o, e);
++				if (r === false && e && t !== 'beforeunload') e.preventDefault();
++			}
+ 			try {
+ 				Object.defineProperty(o, k, { configurable: true, enumerable: true,
+ 					get: function () { return h; },
+ 					set: function (f) {
+-						if (h) o.removeEventListener(t, h);
++						if (h) o.removeEventListener(t, run);
+ 						h = (typeof f === 'function') ? f : null;
+-						if (h) o.addEventListener(t, h);
++						if (h) o.addEventListener(t, run);
+ 					} });
+ 			} catch (e) { /* exotic object refused */ }
+ 		});
+@@ -7381,6 +7397,53 @@
+ 		'rejectionhandled']));
+ })();
+ 
++/* ---- uncaught errors (unit 758) ----------------------------------------
++ * The bridge calls __vitaReport(exception, script URL) for what a script, a
++ * listener, a timer or an observer threw and nobody caught; reportError() is
++ * the same for pages. They only went to the log: window.onerror and "error"
++ * listeners never heard of them. */
++
++(function () {
++	var busy = false;
++	function where(e, file) {
++		/* the first frame with a place: "at f (name:line:column)" or
++		 * "at name:line:column"; inline scripts have no URL for a name */
++		var m = /^\s*at (?:.*\()?(.*?):(\d+)(?::(\d+))?\)?$/m.exec(
++				String((e && typeof e === 'object' && e.stack) || '')) || [];
++		var f = /^[a-z][a-z0-9+.-]*:/i.test(m[1] || '') ? m[1] : '';
++		return [f || file || String(g.location && g.location.href || ''), +m[2] || 0, +m[3] || 0];
++	}
++	/* A script from elsewhere tells the page nothing, unless it was asked
++	 * for with crossorigin. */
++	function muted(file) {
++		var s = file && g.document && g.document.currentScript;
++		if (!s || !/^https?:/.test(file) || s.hasAttribute('crossorigin')) return false;
++		try { return new URL(file).origin !== g.location.origin; } catch (e) { return false; }
++	}
++	function report(e, file) {
++		var at, ev, text;
++		if (busy) return;	/* thrown by a listener for this very event */
++		busy = true;
++		try {
++			if (muted(file)) {
++				ev = new ErrorEvent('error', { cancelable: true, message: 'Script error.',
++					filename: '', lineno: 0, colno: 0, error: null });
++			} else {
++				at = where(e, file);
++				try { text = String(e); } catch (x) { text = 'exception'; }
++				ev = new ErrorEvent('error', { cancelable: true, message: 'Uncaught ' + text,
++					filename: at[0], lineno: at[1], colno: at[2], error: e });
++			}
++			g.dispatchEvent(ev);
++		} finally { busy = false; }
++	}
++	Object.defineProperty(g, '__vitaReport', { value: report });
++	g.reportError = function reportError(e) {
++		if (!arguments.length) throw new TypeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.");
++		report(e);
++	};
++})();
++
+ /* ---- document.title from <title> ---------------------------------------
+  * The bridge's getter only knew what script had assigned. With no <title>,
+  * setting makes one (unit 713; HTML 3.1.5). */

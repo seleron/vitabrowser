@@ -36878,3 +36878,38 @@ module and script pages again after the module fix in 758.
 inserted does not run. Not run on the Vita (the files compile for it).
 
 **Gate.** gate757.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 758: microtasks when a script ends, uncaught errors at the window
+
+**Problem.** Promise callbacks, `queueMicrotask()` and mutation observers waited for the event loop: the next `<script>` ran
+before them, and so did every timer that was due. What a script threw and nobody caught was only logged, so
+`window.onerror` and `error` listeners heard nothing. `setTimeout("text")` was dropped without a word.
+
+**Fix (patch 758, netsurf).** When the last script on the stack has returned (script, module, timer callback, listener), the
+pending jobs run at once, except while libdom reports a change or a reconvert is under way. Mutation records are delivered
+by a job queued with the first of them. Uncaught errors become an `error` event at the window; `onerror` gets (message,
+file, line, column, error); a script from another origin without `crossorigin` says "Script error." and nothing else.
+Timers take text.
+
+**A regression found and fixed on the way.** `import()` now starts before the parser reaches the page's module scripts. A
+module script took the queued `import()` of its file for a load under way and left the file to it, while the preload
+scanner already had it on its way: `JS-module-dedupe` fell to 4/5 (one file fetched twice). An `import()` counts as loading
+only once its fetch has begun; until then it waits for the page's. 5/5 again.
+
+**Tests.** `JS-758-microtasks` (MT758 28/28, the same page passes 28/28 in Chromium).
+
+**Taken out one by one** (rows left of 28): no checkpoint 15; checkpoint with a script on the stack 25; observers wait for the
+event loop 22; no checkpoint after a timer 27; scripts do not report 22, timers 27, microtasks 27; `onerror` gets the event
+18; an error thrown while telling is told again 27 (the row was made stricter for this one); text timers 26.
+
+**ASan.** Simulator: all 616 pages with scripts under the three units together, no memory error (leaks not counted, see 735); the 13
+module and script pages again after the module fix in 758.
+
+**Wide check.** Together with 757 and 759, see 759.
+
+**Left.** No checkpoint between two listeners of one event at the window or document. No `unhandledrejection` event. A thrown
+value that is no Error has no line number. An `import()` whose fetch began before the parser came to a module script of the
+same file (a blocking script between them) can still fetch a preloaded file twice, as before. Not run on the Vita (the files
+compile for it).
+
+**Gate.** gate758.log exit 0, on the stack through the unit before it.
