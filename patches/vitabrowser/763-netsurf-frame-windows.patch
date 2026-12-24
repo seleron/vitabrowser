@@ -1,0 +1,701 @@
+# netsurf: frames go elsewhere, and what their windows say (patch 763)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 762)
+#
+#
+# A frame that had loaded stayed where it was: setting its src or srcdoc again did
+# nothing, and contentWindow.location was a stand-in.
+# - macsurf_qjs.c: qjs_iframe_attr(): src or srcdoc set or taken away sends the
+#   frame there (srcdoc wins); __vitaFrameGo() does so for contentWindow.location.
+# - frames.c: browser_window_iframe_go() notes where to; the window goes there from
+#   the main loop, not inside the script. Unnamed frames get a key each: with "" for
+#   all of them event.source was the first one's window.
+# - vita_polyfill.js: contentWindow.location reads and goes; its parent, top,
+#   frameElement, name, closed, innerWidth; window[i] and window.length; window.name
+#   inside a named frame; event.source is the frame's contentWindow.
+# - A text node or comment of a frame's document has data and nodeValue.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -3606,6 +3606,22 @@
+ 					sh = JS_GetPropertyStr(tctx, reg,
+ 							m->source_label);
+ 				JS_FreeValue(tctx, reg);
++				if (JS_IsUndefined(sh) &&
++				    m->source_label != NULL) {
++					/* unit 763: a frame's contentWindow */
++					JSValue ff = JS_GetPropertyStr(tctx, w,
++							"__vitaFrameWindow");
++					JSValue ln = JS_NewString(tctx,
++							m->source_label);
++
++					if (JS_IsFunction(tctx, ff))
++						sh = JS_Call(tctx, ff, w, 1, &ln);
++					if (JS_IsException(sh))
++						JS_FreeValue(tctx,
++							JS_GetException(tctx));
++					JS_FreeValue(tctx, ln);
++					JS_FreeValue(tctx, ff);
++				}
+ 				if (JS_IsObject(sh)) {
+ 					JS_SetPropertyStr(tctx, ev, "source", sh);
+ 					goto source_done;
+@@ -3755,6 +3771,49 @@
+ 	return ret;
+ }
+ 
++static JSValue qjs_frame_go(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv);	/* unit 763 */
++static int qjs_frame_same_origin(struct jsheap *parent, struct content *c);
++
++/* Unit 763: __vitaFrameState(iframeElement) -- 0: it has no window, or one
++ * with nothing in it (about:blank); 1: a page of this page's origin; 2: another page; 3: a
++ * page is on its way */
++static JSValue
++qjs_frame_state(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx), *in;
++	struct browser_window *bw;
++	dom_node *n = argc > 0 && JS_IsObject(argv[0]) ?
++			qjs_get_node(argv[0]) : NULL;
++	int i;
++
++	(void)this_val;
++	if (n == NULL || c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML)
++		return JS_NewInt32(ctx, 0);
++	bw = ((struct html_content *)c)->bw;
++	for (i = 0; bw != NULL && i < bw->iframe_count; i++) {
++		struct browser_window *w = bw->iframes[i];
++
++		if (w->iframe_node != n)
++			continue;
++		in = w->current_content != NULL ?
++			hlcache_handle_get_content(w->current_content) : NULL;
++		if (in != NULL && w->loading_content == NULL &&
++		    w->iframe_next == NULL &&
++		    strcmp(nsurl_access(content_get_url(in)),
++				"about:blank") == 0)
++			return JS_NewInt32(ctx, 0);
++		if (in != NULL && w->jsheap != NULL)
++			return JS_NewInt32(ctx, qjs_frame_same_origin(
++					w->jsheap->parent_heap, in) ? 1 : 2);
++		return JS_NewInt32(ctx, w->loading_content != NULL ||
++				w->iframe_next != NULL ? 3 : 0);
++	}
++	return JS_NewInt32(ctx, 0);
++}
++
+ /* VitaBrowser patch 244: __vitaIframeKey(iframeElement) -- the frame key
+  * the iframe's own window was linked to this realm with (its name, or the
+  * "vbframe-N" a script-made frame gets), so contentWindow.postMessage
+@@ -3986,6 +4045,31 @@
+ 	return attached;
+ }
+ 
++/* Unit 763: is c, a frame's page, of the origin of the page parent runs? A
++ * page with no host has an origin of its own (as in Chromium for a file). */
++static int qjs_frame_same_origin(struct jsheap *parent, struct content *c)
++{
++	struct qjs_realm_owner *o = parent != NULL && parent->ctx != NULL ?
++			qjs_owner_for_ctx(parent->ctx) : NULL;
++	struct nsurl *a, *b;
++
++	if (o == NULL || o->content == NULL || c == NULL)
++		return 0;
++	a = content_get_url(o->content);
++	b = content_get_url(c);
++	if (b != NULL && strcmp(nsurl_access(b), "about:blank") == 0)
++		return 1;	/* it has the origin of who sent the frame there */
++	/* a srcdoc document has its parent's, a file's too; page_url is the
++	 * parent's URL then ("about:srcdoc" if the frame is sandboxed) */
++	if (c->handler != NULL && c->handler->type() == CONTENT_HTML &&
++	    ((struct html_content *) c)->srcdoc && c->page_url != NULL &&
++	    a != NULL && nsurl_compare(a, c->page_url, NSURL_COMPLETE))
++		return 1;
++	return a != NULL && b != NULL && nsurl_has_component(a, NSURL_HOST) &&
++			nsurl_compare(a, b, NSURL_SCHEME | NSURL_HOST |
++					NSURL_PORT);
++}
++
+ /* The child realm's current content/document/generation, or 0 when
+  * the frame is gone, detached, or has no live document yet. */
+ static int qjs_fdoc_current(struct qjs_fbind *b, struct content **cp,
+@@ -3998,6 +4082,10 @@
+ 	o = qjs_owner_for_ctx(b->child->ctx);
+ 	if (o == NULL || o->content == NULL || o->document == NULL)
+ 		return 0;
++	/* unit 763: whatever the element's src says, the frame may be at
++	 * another origin by now */
++	if (!qjs_frame_same_origin(b->child->parent_heap, o->content))
++		return 0;
+ 	if (cp != NULL) *cp = o->content;
+ 	if (dp != NULL) *dp = o->document;
+ 	if (gp != NULL) *gp = qjs_ctx_gen(b->child->ctx);
+@@ -4222,6 +4310,19 @@
+ 	qjs_fdoc_def_getset(ctx, obj, "textContent",
+ 			qjs_fnode_get_text_content,
+ 			qjs_fnode_set_text_content);
++	{	/* unit 763: a text node or comment has its data */
++		dom_node_type type;
++
++		if (macsurf_dom_node_get_node_type(node, &type) == DOM_NO_ERR &&
++		    type != DOM_ELEMENT_NODE) {
++			qjs_fdoc_def_getset(ctx, obj, "data",
++					qjs_fnode_get_text_content,
++					qjs_fnode_set_text_content);
++			qjs_fdoc_def_getset(ctx, obj, "nodeValue",
++					qjs_fnode_get_text_content,
++					qjs_fnode_set_text_content);
++		}
++	}
+ 	qjs_fdoc_def_getset(ctx, obj, "innerHTML",
+ 			qjs_fnode_get_inner_html,
+ 			qjs_fnode_set_inner_html);
+@@ -4942,6 +5043,11 @@
+ 	f = JS_NewCFunction(ctx, qjs_xrealm_post_to_iframe,
+ 			"__vitaPostMessageToIframe", 2);
+ 	JS_SetPropertyStr(ctx, global, "__vitaPostMessageToIframe", f);
++	JS_SetPropertyStr(ctx, global, "__vitaFrameState",	/* unit 763 */
++			JS_NewCFunction(ctx, qjs_frame_state,
++				"__vitaFrameState", 1));
++	JS_SetPropertyStr(ctx, global, "__vitaFrameGo",	/* unit 763 */
++			JS_NewCFunction(ctx, qjs_frame_go, "__vitaFrameGo", 2));
+ 	f = JS_NewCFunction(ctx, qjs_xrealm_iframe_key, "__vitaIframeKey", 1);
+ 	JS_SetPropertyStr(ctx, global, "__vitaIframeKey", f);	/* 244 */
+ 	f = JS_NewCFunction(ctx, qjs_img_state, "__vitaImgState", 1);
+@@ -6747,6 +6853,103 @@
+ 				(dom_html_option_element *)el, val != NULL);
+ }
+ 
++/* VitaBrowser unit 763: an iframe element's frame goes somewhere else. url is
++ * relative to the page; NULL is what its attributes say. */
++static void qjs_iframe_go(JSContext *ctx, dom_node *n, const char *url)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	html_content *h = (html_content *) c;
++	struct content_html_iframe *cur;
++	dom_string *name, *src = NULL;
++	lwc_string *scheme;
++	nsurl *to = NULL;
++	bool js;
++
++	if (c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML || h->base_url == NULL)
++		return;
++	if (url == NULL)
++		to = html_srcdoc_url(h, n);
++	if (to == NULL && url == NULL) {
++		name = qjs_make_domstr("src");
++		if (name != NULL) {
++			macsurf_dom_element_get_attribute((dom_element *) n,
++					name, &src);
++			macsurf_dom_string_unref(name);
++		}
++		url = src != NULL && dom_string_length(src) > 0 ?
++				dom_string_data(src) : "about:blank";
++	}
++	if (to == NULL && nsurl_join(h->base_url, url, &to) != NSERROR_OK)
++		to = NULL;
++	if (src != NULL)
++		macsurf_dom_string_unref(src);
++	if (to == NULL)
++		return;
++	scheme = nsurl_get_component(to, NSURL_SCHEME);
++	js = scheme != NULL && lwc_string_length(scheme) == 10 &&
++			strncmp(lwc_string_data(scheme), "javascript", 10) == 0;
++	if (scheme != NULL)
++		lwc_string_unref(scheme);
++	if (!js && (h->bw == NULL || !browser_window_iframe_go(h->bw, n, to))) {
++		/* no window yet: the one it gets goes there */
++		for (cur = h->iframe; cur != NULL; cur = cur->next) {
++			if (cur->box == NULL || cur->box->node != n)
++				continue;
++			if (cur->url != NULL)
++				nsurl_unref(cur->url);
++			cur->url = nsurl_ref(to);
++		}
++		if (h->base.status == CONTENT_STATUS_READY ||
++		    h->base.status == CONTENT_STATUS_DONE)
++			html_iframe_added_late(h);
++	}
++	nsurl_unref(to);
++}
++
++/* Unit 763: an attribute was set, or taken away; is it where a frame goes? */
++static void qjs_iframe_attr(JSContext *ctx, dom_element *el, const char *name)
++{
++	dom_string *tag = NULL, *nm, *doc = NULL;
++	bool is_src = strcasecmp(name, "src") == 0, go;
++
++	if ((!is_src && strcasecmp(name, "srcdoc") != 0) ||
++	    dom_node_get_node_name((dom_node *) el, &tag) != DOM_NO_ERR ||
++	    tag == NULL)
++		return;
++	go = dom_string_byte_length(tag) == 6 &&
++			strncasecmp(dom_string_data(tag), "iframe", 6) == 0;
++	macsurf_dom_string_unref(tag);
++	if (go && is_src && (nm = qjs_make_domstr("srcdoc")) != NULL) {
++		macsurf_dom_element_get_attribute(el, nm, &doc);
++		macsurf_dom_string_unref(nm);
++		if (doc != NULL) {
++			macsurf_dom_string_unref(doc);
++			go = false;	/* srcdoc wins */
++		}
++	}
++	if (go)
++		qjs_iframe_go(ctx, (dom_node *) el, NULL);
++}
++
++/* __vitaFrameGo(iframeElement, url): contentWindow.location */
++static JSValue
++qjs_frame_go(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	dom_node *n;
++	const char *url;
++
++	(void)this_val;
++	if (argc < 2 || !JS_IsObject(argv[0]) ||
++	    (n = qjs_get_node(argv[0])) == NULL ||
++	    (url = JS_ToCString(ctx, argv[1])) == NULL)
++		return JS_UNDEFINED;
++	qjs_iframe_go(ctx, n, url);
++	JS_FreeCString(ctx, url);
++	return JS_UNDEFINED;
++}
++
+ static JSValue qjs_el_setAttribute_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+@@ -6785,6 +6988,7 @@
+ 				name_ds, &old_ds);
+ 		macsurf_dom_element_set_attribute(el, name_ds, val_ds);
+ 		qjs_ctl_attr_default(el, name_cstr, val_ds);	/* unit 703 */
++		qjs_iframe_attr(ctx, el, name_cstr);	/* unit 763 */
+ 		if (!qjs_ctl_property)
+ 			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 				old_ds ? dom_string_data(old_ds) : NULL);
+@@ -9342,6 +9546,8 @@
+ 				name_ds, &old_ds);
+ 		macsurf_dom_element_remove_attribute(el, name_ds);
+ 		qjs_ctl_attr_default(el, name_cstr, NULL);	/* unit 703 */
++		if (old_ds != NULL)
++			qjs_iframe_attr(ctx, el, name_cstr); /* unit 763 */
+ 		if (old_ds != NULL && !qjs_ctl_property) {
+ 			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 					dom_string_data(old_ds));
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -8048,7 +8048,7 @@
+ "\t\tw.resizeTo = function () {}; w.resizeBy = function () {};\n"
+ "\t\t/* the C bridge hands this object as event.source for messages\n"
+ "\t\t * from `label` (macsurf_qjs.c qjs_xrealm_drain) */\n"
+-"\t\tif (!g.__vitaShimWindows[label]) g.__vitaShimWindows[label] = w;\n"
++"\t\tif (label && !g.__vitaShimWindows[label]) g.__vitaShimWindows[label] = w;\n"
+ "\t\treturn w;\n"
+ "\t}\n"
+ "\tg.__vitaShimWindow = makeShim;\n"
+@@ -8121,7 +8121,25 @@
+ "\t\tif (g.document && g.document.addEventListener) {\n"
+ "\t\t\ttry { g.document.addEventListener('DOMContentLoaded', function () { framesShim.__vitaRefresh(); }); } catch (e) { /* */ }\n"
+ "\t\t}\n"
+-"\t\tif (typeof g.length !== 'number') own('length', 0);\n"
++"\t\t/* unit 763: window.length and window[i] */\n"
++"\t\tvar frameList = function () { return g.document ? g.document.querySelectorAll('iframe') : []; }, indexed = 0;\n"
++"\t\tvar indexFrames = function () {\n"
++"\t\t\tvar n = frameList().length;\n"
++"\t\t\tfor (; indexed < n; indexed++) (function (i) {\n"
++"\t\t\t\tObject.defineProperty(g, '' + i, { enumerable: true, configurable: true,\n"
++"\t\t\t\t\tget: function () { var f = frameList()[i]; return f ? f.contentWindow : undefined; } });\n"
++"\t\t\t})(indexed);\n"
++"\t\t\twhile (indexed > n) delete g[--indexed];\n"
++"\t\t\treturn n;\n"
++"\t\t};\n"
++"\t\tg.__vitaIndexFrames = indexFrames;\n"
++"\t\tObject.defineProperty(g, 'length', { enumerable: true, configurable: true, get: indexFrames,\n"
++"\t\t\tset: function (v) { Object.defineProperty(g, 'length', { value: v, writable: true, enumerable: true, configurable: true }); } });\n"
++"\t\t/* the contentWindow of the frame with this key: event.source */\n"
++"\t\tg.__vitaFrameWindow = function (key) {\n"
++"\t\t\tvar l = frameList();\n"
++"\t\t\tfor (var i = 0; i < l.length; i++) if (g.__vitaIframeKey(l[i]) === key) return l[i].contentWindow;\n"
++"\t\t};\n"
+ "\t\town('__vitaIframeDocKey',\n"
+ "\t\t\ttypeof __vitaIframeContentDocKey === 'function' ? __vitaIframeContentDocKey : function () { return ''; });\n"
+ "\t} else {\n"
+@@ -8132,10 +8150,12 @@
+ "\t\tvar parentShim = makeShim('parent');\n"
+ "\t\town('parent', parentShim); own('top', parentShim);\n"
+ "\t\town('opener', null); own('frameElement', null);\n"
+-"\t\town('closed', false); own('name', '');\n"
++"\t\town('closed', false); own('name', /^vbframe-\\d+$/.test(frameKey) ? '' : frameKey);\n"
+ "\t\t/* window.frames in a frame realm: just self. */\n"
+ "\t\town('frames', g);\n"
+-"\t\tif (typeof g.length !== 'number') own('length', 1);\n"
++"\t\tObject.defineProperty(g, 'length', { enumerable: true, configurable: true,\t/* unit 763 */\n"
++"\t\t\tget: function () { return g.document ? g.document.querySelectorAll('iframe').length : 0; },\n"
++"\t\t\tset: function (v) { Object.defineProperty(g, 'length', { value: v, writable: true, enumerable: true, configurable: true }); } });\n"
+ "\t}\n"
+ "\t/* window.open: a real popup when the frontend can open one. The\n"
+ "\t * returned window is a shim here; the popup is its own realm, and\n"
+@@ -8286,6 +8306,35 @@
+ "\t\t\t\t\t\t});\n"
+ "\t\t\t\t\t} catch (e) { /* */ }\n"
+ "\t\t\t\t}\n"
++"\t\t\t\t/* unit 763: where the frame is, and sending it elsewhere */\n"
++"\t\t\t\tfunction bindWinLocation(w, el) {\n"
++"\t\t\t\t\tfunction get(k, f) { Object.defineProperty(w, k, { enumerable: true, configurable: true, get: f }); }\n"
++"\t\t\t\t\tw.parent = g; w.top = g.top || g; w.length = 0;\n"
++"\t\t\t\t\tget('frameElement', function () { return sameOrigin(el) ? el : null; });\n"
++"\t\t\t\t\tget('name', function () { return el.getAttribute('name') || ''; });\n"
++"\t\t\t\t\tget('closed', function () { return !inDoc(el); });\n"
++"\t\t\t\t\tget('innerWidth', function () { return el.clientWidth; });\n"
++"\t\t\t\t\tget('innerHeight', function () { return el.clientHeight; });\n"
++"\t\t\t\t\tfunction href() {\n"
++"\t\t\t\t\t\tvar h = sameOrigin(el) ? frameDoc(el) : null;\n"
++"\t\t\t\t\t\treturn h ? String(h.URL) : '';\n"
++"\t\t\t\t\t}\n"
++"\t\t\t\t\tfunction go(u) { g.__vitaFrameGo(el, String(u)); }\n"
++"\t\t\t\t\tvar loc = { assign: go, replace: go,\n"
++"\t\t\t\t\t\treload: function () { g.__vitaFrameGo(el, href() || el.src); },\n"
++"\t\t\t\t\t\ttoString: href };\n"
++"\t\t\t\t\tObject.defineProperty(loc, 'href', { enumerable: true, configurable: true, get: href, set: go });\n"
++"\t\t\t\t\t['origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (k) {\n"
++"\t\t\t\t\t\tObject.defineProperty(loc, k, { enumerable: true, configurable: true,\n"
++"\t\t\t\t\t\t\tget: function () { try { return new URL(href())[k]; } catch (e) { return ''; } },\n"
++"\t\t\t\t\t\t\tset: function (v) {\n"
++"\t\t\t\t\t\t\t\tif (k === 'origin') return;\n"
++"\t\t\t\t\t\t\t\ttry { var u = new URL(href()); u[k] = v; go(u.href); } catch (e) { /* */ }\n"
++"\t\t\t\t\t\t\t} });\n"
++"\t\t\t\t\t});\n"
++"\t\t\t\t\tObject.defineProperty(w, 'location', { enumerable: true, configurable: true,\n"
++"\t\t\t\t\t\tget: function () { return loc; }, set: go });\n"
++"\t\t\t\t}\n"
+ "\t\t\t\tfunction labelOf(el) {\n"
+ "\t\t\t\t\t/* patch 244: the key its own window was linked\n"
+ "\t\t\t\t\t * with, when it has one */\n"
+@@ -8325,6 +8374,10 @@
+ "\t\t\t\t}\n"
+ "\t\t\t\tfunction sameOrigin(el) {\n"
+ "\t\t\t\t\tvar src = el.getAttribute ? el.getAttribute('src') : null;\n"
++"\t\t\t\t\t/* unit 763: the page in it, not the attribute */\n"
++"\t\t\t\t\tvar at = g.__vitaFrameState(el);\n"
++"\t\t\t\t\tif (at === 1) return true;\n"
++"\t\t\t\t\tif (at === 2) return false;\n"
+ "\t\t\t\t\t/* unit 762: srcdoc has the page's origin,\n"
+ "\t\t\t\t\t * unless the sandbox withholds it */\n"
+ "\t\t\t\t\tif (hasSrcdoc(el)) return !el.hasAttribute('sandbox') ||\n"
+@@ -8336,7 +8389,10 @@
+ "\t\t\t\t\t} catch (e) { return false; }\n"
+ "\t\t\t\t}\n"
+ "\t\t\t\tfunction localFrame(el) {\n"
+-"\t\t\t\t\treturn scriptMade(el) && !hasSrcdoc(el) && sameOrigin(el);\n"
++"\t\t\t\t\tif (!scriptMade(el)) return false;\n"
++"\t\t\t\t\t/* unit 763: one that has a window of its own keeps it */\n"
++"\t\t\t\t\tif (g.__vitaFrameState(el)) return false;\n"
++"\t\t\t\t\treturn !hasSrcdoc(el) && sameOrigin(el);\n"
+ "\t\t\t\t}\n"
+ "\t\t\t\t/* patch 260: a frame out of the document has no window\n"
+ "\t\t\t\t * (contentWindow / contentDocument null, as in browsers) */\n"
+@@ -8375,7 +8431,7 @@
+ "\t\t\t\t\tnames = Object.getOwnPropertyNames(g);\n"
+ "\t\t\t\t\tfor (i = 0; i < names.length; i++) {\n"
+ "\t\t\t\t\t\tvar k = names[i], d;\n"
+-"\t\t\t\t\t\tif (OWN_FRAME[k] === 1 || k.slice(0, 2) === '__' ||\n"
++"\t\t\t\t\t\tif (OWN_FRAME[k] === 1 || /^\\d+$/.test(k) || k.slice(0, 2) === '__' ||\n"
+ "\t\t\t\t\t\t    Object.prototype.hasOwnProperty.call(w, k)) continue;\n"
+ "\t\t\t\t\t\ttry { d = Object.getOwnPropertyDescriptor(g, k); } catch (e) { continue; }\n"
+ "\t\t\t\t\t\tif (!d) continue;\n"
+@@ -8427,6 +8483,7 @@
+ "\t\t\t\t * listeners and the onload handler once each, as\n"
+ "\t\t\t\t * js_fire_script_load does. */\n"
+ "\t\t\t\tg.__vitaFrameInserted = function (el) {\n"
++"\t\t\t\t\tg.__vitaIndexFrames();\t/* unit 763 */\n"
+ "\t\t\t\t\tif (!localFrame(el) || el.__vitaLoadSent) return;\n"
+ "\t\t\t\t\ttry {\n"
+ "\t\t\t\t\t\tObject.defineProperty(el, '__vitaLoadSent', { value: true,\n"
+@@ -8450,10 +8507,12 @@
+ "\t\t\t\t\t\t\t\t * shares: only an iframe has a window */\n"
+ "\t\t\t\t\t\t\t\tif (String(this.tagName).toUpperCase() !== 'IFRAME') return undefined;\n"
+ "\t\t\t\t\t\t\t\tif (localFrame(this)) return inDoc(this) ? localWindow(this) : null;\n"
++"\t\t\t\t\t\t\t\tif (!inDoc(this)) return null;\t/* unit 763 */\n"
+ "\t\t\t\t\t\t\t\tvar w = winCache.get(this);\n"
+ "\t\t\t\t\t\t\t\tif (!w) {\n"
+ "\t\t\t\t\t\t\t\t\tvar self = this;\n"
+ "\t\t\t\t\t\t\t\t\tw = makeShim(function () { return labelOf(self); });\n"
++"\t\t\t\t\t\t\t\t\tbindWinLocation(w, this);\n"
+ "\t\t\t\t\t\t\t\t\twinCache.set(this, w);\n"
+ "\t\t\t\t\t\t\t\t}\n"
+ "\t\t\t\t\t\t\t\tbindWinDoc(w, this);\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -8047,7 +8047,7 @@
+ 		w.resizeTo = function () {}; w.resizeBy = function () {};
+ 		/* the C bridge hands this object as event.source for messages
+ 		 * from `label` (macsurf_qjs.c qjs_xrealm_drain) */
+-		if (!g.__vitaShimWindows[label]) g.__vitaShimWindows[label] = w;
++		if (label && !g.__vitaShimWindows[label]) g.__vitaShimWindows[label] = w;
+ 		return w;
+ 	}
+ 	g.__vitaShimWindow = makeShim;
+@@ -8120,7 +8120,25 @@
+ 		if (g.document && g.document.addEventListener) {
+ 			try { g.document.addEventListener('DOMContentLoaded', function () { framesShim.__vitaRefresh(); }); } catch (e) { /* */ }
+ 		}
+-		if (typeof g.length !== 'number') own('length', 0);
++		/* unit 763: window.length and window[i] */
++		var frameList = function () { return g.document ? g.document.querySelectorAll('iframe') : []; }, indexed = 0;
++		var indexFrames = function () {
++			var n = frameList().length;
++			for (; indexed < n; indexed++) (function (i) {
++				Object.defineProperty(g, '' + i, { enumerable: true, configurable: true,
++					get: function () { var f = frameList()[i]; return f ? f.contentWindow : undefined; } });
++			})(indexed);
++			while (indexed > n) delete g[--indexed];
++			return n;
++		};
++		g.__vitaIndexFrames = indexFrames;
++		Object.defineProperty(g, 'length', { enumerable: true, configurable: true, get: indexFrames,
++			set: function (v) { Object.defineProperty(g, 'length', { value: v, writable: true, enumerable: true, configurable: true }); } });
++		/* the contentWindow of the frame with this key: event.source */
++		g.__vitaFrameWindow = function (key) {
++			var l = frameList();
++			for (var i = 0; i < l.length; i++) if (g.__vitaIframeKey(l[i]) === key) return l[i].contentWindow;
++		};
+ 		own('__vitaIframeDocKey',
+ 			typeof __vitaIframeContentDocKey === 'function' ? __vitaIframeContentDocKey : function () { return ''; });
+ 	} else {
+@@ -8131,10 +8149,12 @@
+ 		var parentShim = makeShim('parent');
+ 		own('parent', parentShim); own('top', parentShim);
+ 		own('opener', null); own('frameElement', null);
+-		own('closed', false); own('name', '');
++		own('closed', false); own('name', /^vbframe-\d+$/.test(frameKey) ? '' : frameKey);
+ 		/* window.frames in a frame realm: just self. */
+ 		own('frames', g);
+-		if (typeof g.length !== 'number') own('length', 1);
++		Object.defineProperty(g, 'length', { enumerable: true, configurable: true,	/* unit 763 */
++			get: function () { return g.document ? g.document.querySelectorAll('iframe').length : 0; },
++			set: function (v) { Object.defineProperty(g, 'length', { value: v, writable: true, enumerable: true, configurable: true }); } });
+ 	}
+ 	/* window.open: a real popup when the frontend can open one. The
+ 	 * returned window is a shim here; the popup is its own realm, and
+@@ -8285,6 +8305,35 @@
+ 						});
+ 					} catch (e) { /* */ }
+ 				}
++				/* unit 763: where the frame is, and sending it elsewhere */
++				function bindWinLocation(w, el) {
++					function get(k, f) { Object.defineProperty(w, k, { enumerable: true, configurable: true, get: f }); }
++					w.parent = g; w.top = g.top || g; w.length = 0;
++					get('frameElement', function () { return sameOrigin(el) ? el : null; });
++					get('name', function () { return el.getAttribute('name') || ''; });
++					get('closed', function () { return !inDoc(el); });
++					get('innerWidth', function () { return el.clientWidth; });
++					get('innerHeight', function () { return el.clientHeight; });
++					function href() {
++						var h = sameOrigin(el) ? frameDoc(el) : null;
++						return h ? String(h.URL) : '';
++					}
++					function go(u) { g.__vitaFrameGo(el, String(u)); }
++					var loc = { assign: go, replace: go,
++						reload: function () { g.__vitaFrameGo(el, href() || el.src); },
++						toString: href };
++					Object.defineProperty(loc, 'href', { enumerable: true, configurable: true, get: href, set: go });
++					['origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (k) {
++						Object.defineProperty(loc, k, { enumerable: true, configurable: true,
++							get: function () { try { return new URL(href())[k]; } catch (e) { return ''; } },
++							set: function (v) {
++								if (k === 'origin') return;
++								try { var u = new URL(href()); u[k] = v; go(u.href); } catch (e) { /* */ }
++							} });
++					});
++					Object.defineProperty(w, 'location', { enumerable: true, configurable: true,
++						get: function () { return loc; }, set: go });
++				}
+ 				function labelOf(el) {
+ 					/* patch 244: the key its own window was linked
+ 					 * with, when it has one */
+@@ -8324,6 +8373,10 @@
+ 				}
+ 				function sameOrigin(el) {
+ 					var src = el.getAttribute ? el.getAttribute('src') : null;
++					/* unit 763: the page in it, not the attribute */
++					var at = g.__vitaFrameState(el);
++					if (at === 1) return true;
++					if (at === 2) return false;
+ 					/* unit 762: srcdoc has the page's origin,
+ 					 * unless the sandbox withholds it */
+ 					if (hasSrcdoc(el)) return !el.hasAttribute('sandbox') ||
+@@ -8335,7 +8388,10 @@
+ 					} catch (e) { return false; }
+ 				}
+ 				function localFrame(el) {
+-					return scriptMade(el) && !hasSrcdoc(el) && sameOrigin(el);
++					if (!scriptMade(el)) return false;
++					/* unit 763: one that has a window of its own keeps it */
++					if (g.__vitaFrameState(el)) return false;
++					return !hasSrcdoc(el) && sameOrigin(el);
+ 				}
+ 				/* patch 260: a frame out of the document has no window
+ 				 * (contentWindow / contentDocument null, as in browsers) */
+@@ -8374,7 +8430,7 @@
+ 					names = Object.getOwnPropertyNames(g);
+ 					for (i = 0; i < names.length; i++) {
+ 						var k = names[i], d;
+-						if (OWN_FRAME[k] === 1 || k.slice(0, 2) === '__' ||
++						if (OWN_FRAME[k] === 1 || /^\d+$/.test(k) || k.slice(0, 2) === '__' ||
+ 						    Object.prototype.hasOwnProperty.call(w, k)) continue;
+ 						try { d = Object.getOwnPropertyDescriptor(g, k); } catch (e) { continue; }
+ 						if (!d) continue;
+@@ -8426,6 +8482,7 @@
+ 				 * listeners and the onload handler once each, as
+ 				 * js_fire_script_load does. */
+ 				g.__vitaFrameInserted = function (el) {
++					g.__vitaIndexFrames();	/* unit 763 */
+ 					if (!localFrame(el) || el.__vitaLoadSent) return;
+ 					try {
+ 						Object.defineProperty(el, '__vitaLoadSent', { value: true,
+@@ -8449,10 +8506,12 @@
+ 								 * shares: only an iframe has a window */
+ 								if (String(this.tagName).toUpperCase() !== 'IFRAME') return undefined;
+ 								if (localFrame(this)) return inDoc(this) ? localWindow(this) : null;
++								if (!inDoc(this)) return null;	/* unit 763 */
+ 								var w = winCache.get(this);
+ 								if (!w) {
+ 									var self = this;
+ 									w = makeShim(function () { return labelOf(self); });
++									bindWinLocation(w, this);
+ 									winCache.set(this, w);
+ 								}
+ 								bindWinDoc(w, this);
+diff --git a/desktop/browser_private.h b/desktop/browser_private.h
+--- a/desktop/browser_private.h
++++ b/desktop/browser_private.h
+@@ -255,6 +255,10 @@
+ 	/** the <iframe> element an iframe window shows (a reference): windows
+ 	 * are re-linked to the rebuilt box tree by it (patch 244) */
+ 	struct dom_node *iframe_node;
++
++	/** VitaBrowser unit 763: what a script sent this iframe window to;
++	 * browser_window_sync_iframes() takes it there */
++	struct nsurl *iframe_next;
+ 	/** a window for a frame a script made (patch 244: capped per page) */
+ 	bool script_made;
+ 
+diff --git a/desktop/frames.c b/desktop/frames.c
+--- a/desktop/frames.c
++++ b/desktop/frames.c
+@@ -318,11 +318,16 @@
+ 		dom_node_unref(window->iframe_node);
+ 		window->iframe_node = NULL;
+ 	}
++	if (window->iframe_next != NULL)
++		nsurl_unref(window->iframe_next);
+ 	free(window);
+ }
+ 
+ static void browser_window_sync_iframes(void *p);
+ 
++/* the last frame with a made up key, "vbframe-N" */
++static unsigned int seq;
++
+ /* exported function documented in desktop/frames.h */
+ nserror browser_window_create_iframes(struct browser_window *bw)
+ {
+@@ -363,10 +368,15 @@
+ 
+ 	index = 0;
+ 	for (cur = iframe; cur; cur = cur->next) {
++		char key[32];
++
++		/* unit 763: one with no name can be told from the others too */
++		snprintf(key, sizeof(key), "vbframe-%u", ++seq);
+ 		window = calloc(1, sizeof(*window));
+ 		if (window == NULL ||
+ 		    browser_window_iframe_setup(bw, window, cur,
+-				cur->name != NULL ? cur->name : "") !=
++				cur->name != NULL && *cur->name != '\0' ?
++				cur->name : key) !=
+ 				NSERROR_OK) {
+ 			if (window != NULL)
+ 				browser_window_iframe_free(window);
+@@ -500,16 +510,26 @@
+ {
+ 	struct browser_window *bw = p;
+ 	struct content_html_iframe *cur;
+-	static unsigned int seq;
+ 	unsigned int made = 0;
+ 	int i;
+ 
+ 	if (bw->current_content == NULL ||
+ 	    content_get_type(bw->current_content) != CONTENT_HTML)
+ 		return;
+-	for (i = 0; i < bw->iframe_count; i++)
++	for (i = 0; i < bw->iframe_count; i++) {
++		nsurl *next = bw->iframes[i]->iframe_next;
++
+ 		if (bw->iframes[i]->script_made)
+ 			made++;
++		if (next != NULL) {	/* unit 763 */
++			bw->iframes[i]->iframe_next = NULL;
++			browser_window_navigate(bw->iframes[i], next,
++				hlcache_handle_get_url(bw->current_content),
++				BW_NAVIGATE_UNVERIFIABLE, NULL, NULL,
++				bw->current_content);
++			nsurl_unref(next);
++		}
++	}
+ 	/* iframe records (frames with a box) */
+ 	for (cur = html_get_iframe(bw->current_content); cur != NULL;
+ 	     cur = cur->next) {
+@@ -653,6 +673,26 @@
+ 
+ 
+ /* exported function documented in desktop/frames.h */
++bool browser_window_iframe_go(struct browser_window *bw,
++			      struct dom_node *node, struct nsurl *url)
++{
++	int i;
++
++	for (i = 0; i < bw->iframe_count; i++) {
++		struct browser_window *w = bw->iframes[i];
++
++		if (w->iframe_node != node)
++			continue;
++		if (w->iframe_next != NULL)
++			nsurl_unref(w->iframe_next);
++		w->iframe_next = nsurl_ref(url);
++		guit->misc->schedule(0, browser_window_sync_iframes, bw);
++		return true;
++	}
++	return false;
++}
++
++/* exported function documented in desktop/frames.h */
+ struct browser_window *
+ browser_window_iframe_for_name(struct browser_window *bw, const char *name)
+ {
+diff --git a/desktop/frames.h b/desktop/frames.h
+--- a/desktop/frames.h
++++ b/desktop/frames.h
+@@ -105,4 +105,16 @@
+ struct browser_window *browser_window_iframe_for_name(
+ 		struct browser_window *bw, const char *name);
+ 
++/**
++ * VitaBrowser unit 763: a script sends the window of an iframe element
++ * somewhere else (its src or srcdoc attribute, contentWindow.location). It goes
++ * there from the main loop, not inside the script.
++ *
++ * \param bw    the window of the page with the element
++ * \param node  the element
++ * \param url   where to
++ * \return false when the element has no window
++ */
++bool browser_window_iframe_go(struct browser_window *bw, struct dom_node *node, struct nsurl *url);
++
+ #endif

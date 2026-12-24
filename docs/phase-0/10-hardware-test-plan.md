@@ -37037,3 +37037,42 @@ address, not `about:srcdoc`. Setting `srcdoc` or `src` again on a frame that has
 parsed frame that is not displayed is not loaded (unchanged, for memory). Not run on the Vita (the files compile for it).
 
 **Gate.** gate762.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 763: frames go elsewhere, and what their windows say
+
+**Problem.** A frame that had loaded stayed where it was: setting `src` or `srcdoc` again did nothing, and `contentWindow.location` was a
+stand-in that went nowhere. `event.source` was the first unnamed frame's window for all unnamed frames, `window[i]` and
+`window.length` were missing or 0, and a frame window's `parent`, `top`, `name` and size were made up.
+
+**Fix (patch 763, netsurf).**
+- `src` or `srcdoc` set (to the same value too) or taken away sends the frame there; `srcdoc` wins. So do `contentWindow.location`
+  (`=`, `.href`, `assign`, `replace`, `reload`). The window goes there from the main loop, not inside the script; of several in one
+  script the last counts.
+- Every frame has a key of its own, so messages find it and `event.source` is its `contentWindow`.
+- `window[i]`, `window.length`; the frame window's `parent`, `top`, `frameElement`, `name`, `closed`, `innerWidth`; `window.name`
+  inside a named frame; `data` and `nodeValue` of text nodes and comments in a frame's document.
+
+**Safety.** Whether the page may see into a frame was decided by the `src` attribute. A frame can be somewhere else (it could before this
+unit too, by a link in it), so now the URL of the loaded page decides, in C, at every access: a document held from before the
+frame went to another origin does not read the new page.
+
+The first gate was red on this: a page opened as a file could no longer read its own `srcdoc` frames (JS-762-srcdoc 17 of 19). A file has
+no origin to compare, but a `srcdoc` document has its parent's, and is now known by it; a sandboxed one is not.
+
+**Tests.** `JS-763-frame-go` over http (FG763 43/43; Chromium 43/43). In a run as a file 7 rows of the first version differed, as a
+file has no origin; so the gate opens it over http only. The 30 pages with frames give the same results as before.
+
+**Taken out one by one** (rows left of 42, before the last row was added): src over srcdoc 40; only the first of two 41; one key for all
+unnamed frames 28; no name inside 39; length inside always 1 28; no source by key 27; old indexes stay 41; no indexes until length is
+read 41; never closed 41; no data in text nodes 41; parent is itself 41; blank frames counted as pages 41; no reload 40; `src` or
+`contentWindow.location` not followed, or the attribute deciding the origin: the page's script does not finish. The check in C alone
+was shown by no row (the polyfill checks too); the row with the held document was added for it: 42 of 43 without it.
+
+**ASan.** 623 pages with scripts: no report, all exit 0.
+
+**Wide check.** 726 pages against Chromium's first screens: mean distance 1.234 before and 1.235 after; closer 1, farther 1
+(`JS-fetch-headers`, whose first screen is another one at every run, with the build before as well).
+
+**Left.** Moving an iframe element does not load it anew. Not run on the Vita (the files compile for it).
+
+**Gate.** gate763.log exit 0, on the stack through the unit before it.

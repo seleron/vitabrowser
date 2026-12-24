@@ -907,6 +907,7 @@ JS-760-first-measure file:///app0:/testpages/JS-760-first-measure.html
 JS-760-quirks file:///app0:/testpages/JS-760-quirks.html
 JS-761-client-rects file:///app0:/testpages/JS-761-client-rects.html
 JS-762-srcdoc file:///app0:/testpages/JS-762-srcdoc.html
+NET-frame-go http://127.0.0.1:$HP/JS-763-frame-go.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3904,6 +3905,13 @@ r762=$(pgseg JS-762-srcdoc | sed -n 's/.*\(SD762: [0-9]*\/[0-9]* passed\).*/\1/p
 echo "  JS-762-srcdoc: ${r762:-no result} (SD762: 19/19 passed)"
 pgseg JS-762-srcdoc | grep -o '\[js\] SD762 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r762" = "SD762: 19/19 passed" ] || fail "iframe srcdoc (JS-762-srcdoc)"
+# Unit 763: a frame that has loaded goes elsewhere (src, srcdoc, contentWindow.location);
+# window[i], event.source and what a frame window says (Chromium 43/43). Over http: a
+# file has no origin, so no access to its frames.
+r763=$(pgseg NET-frame-go | sed -n 's/.*\(FG763: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  NET-frame-go: ${r763:-no result} (FG763: 43/43 passed)"
+pgseg NET-frame-go | grep -o '\[js\] FG763 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r763" = "FG763: 43/43 passed" ] || fail "frame navigation and windows (NET-frame-go)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
