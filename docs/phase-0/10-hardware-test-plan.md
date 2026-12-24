@@ -37076,3 +37076,28 @@ was shown by no row (the polyfill checks too); the row with the held document wa
 **Left.** Moving an iframe element does not load it anew. Not run on the Vita (the files compile for it).
 
 **Gate.** gate763.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 764: frames that scripts make load their page
+
+**Problem.** `document.createElement('iframe')` with a `src` of the page's own origin gave a stand-in window with an empty document. Only
+frames in the HTML, and those of another origin, were loaded. Print frames, silent sign-in renewals and "load a part of the page"
+scripts wait for that `load` and read the document.
+
+**Fix (patch 764, netsurf).** Such a frame gets a browser window and its page. The window object that a script took before stays the
+frame's; its `document` is the loaded page's once that page has something in its body. (An empty body leaves the stand-in: the hidden
+helper frame of Google's sign-in is written into by a script.) `about:` pages are not loaded. A page may be inside itself once more, and
+frames go 4 deep at most.
+
+**Tests.** `JS-764-made-frames` over http (MF764 14/14; Chromium 14/14); JS-763 43/43, JS-frame-local 6/6, JS-frame-realm 11/11,
+JS-762 19/19.
+
+**Taken out one by one** (rows left of 14): not loaded 8; blank frames loaded too 13; the window does not stay 11; an empty document
+counted 12; another origin's document 13; no messages 13; `load` at once 13; no address: the page's script does not finish. Without
+the limit on a page inside itself 14: the limit of 4 stops it as well, so no row shows that one.
+
+**ASan, wide check.** One run of each covers units 764 and 765: see unit 765.
+
+**Left.** What a script writes into a blank frame (`contentDocument.write`, `body.innerHTML`) can be read but is not shown. Not run on
+the Vita (the files compile for it).
+
+**Gate.** gate764.log exit 0, on the stack through the unit before it.

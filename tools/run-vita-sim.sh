@@ -908,6 +908,7 @@ JS-760-quirks file:///app0:/testpages/JS-760-quirks.html
 JS-761-client-rects file:///app0:/testpages/JS-761-client-rects.html
 JS-762-srcdoc file:///app0:/testpages/JS-762-srcdoc.html
 NET-frame-go http://127.0.0.1:$HP/JS-763-frame-go.html
+NET-made-frames http://127.0.0.1:$HP/JS-764-made-frames.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3912,6 +3913,12 @@ r763=$(pgseg NET-frame-go | sed -n 's/.*\(FG763: [0-9]*\/[0-9]* passed\).*/\1/p'
 echo "  NET-frame-go: ${r763:-no result} (FG763: 43/43 passed)"
 pgseg NET-frame-go | grep -o '\[js\] FG763 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r763" = "FG763: 43/43 passed" ] || fail "frame navigation and windows (NET-frame-go)"
+# Unit 764: an iframe that a script made, with a src of this origin, loads its page
+# (Chromium 14/14). Over http: a file has no origin.
+r764=$(pgseg NET-made-frames | sed -n 's/.*\(MF764: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  NET-made-frames: ${r764:-no result} (MF764: 14/14 passed)"
+pgseg NET-made-frames | grep -o '\[js\] MF764 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r764" = "MF764: 14/14 passed" ] || fail "frames made by scripts (NET-made-frames)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
