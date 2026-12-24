@@ -1,0 +1,186 @@
+# netsurf: comments in style sheets no longer take rules with them (patch 792)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 791)
+#
+#
+# - css_rewrite.c, vita_rewrite_comments(): comments go before the other passes, which look for the names
+#   of properties and mostly did not know a comment. A name in one ("transition: all") was blanked up to
+#   the next ';' or '}', with the end of the comment, and all rules up to the next comment were lost.
+#   What looks like a comment in a string or in url() stays. The same for style attributes.
+# - macsurf__at_declaration(): a declaration is dropped only where one can be, not in a string.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -4719,6 +4719,31 @@
+  *    (10 leading spaces; first cycle still renders via fixes49)
+  *  - `repeating-radial-gradient(` -> `          radial-gradient(`
+  */
++/* Unit 792: is there a declaration's place at d + i: after ';', a brace or a
++ * comment, or at the start, and not in a string? */
++static bool macsurf__at_declaration(const char *d, size_t i)
++{
++	size_t k = i;
++	char q = 0;
++
++	while (k > 0 && isspace((unsigned char) d[k - 1]))
++		k--;
++	if (k > 0 && d[k - 1] != ';' && d[k - 1] != '{' && d[k - 1] != '}' &&
++			d[k - 1] != '/')
++		return false;
++	/* strings: from the brace before it */
++	while (k > 0 && d[k - 1] != '{' && d[k - 1] != '}')
++		k--;
++	for (; k < i; k++) {
++		if (d[k] == '\\')
++			k++;
++		else if (q != 0 ? d[k] == q || d[k] == '\n' :
++				d[k] == '"' || d[k] == '\'')
++			q = q != 0 ? 0 : d[k];
++	}
++	return q == 0;
++}
++
+ /* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
+ static bool
+ macsurf__rewrite_modern_compat_run(const char *data, char **w,
+@@ -4937,7 +4962,8 @@
+ 				size_t end, p;
+ 				if (nlen != e - st ||
+ 						!macsurf__match_prop_name(out,
+-							in_size, st, name, nlen))
++							in_size, st, name, nlen) ||
++						!macsurf__at_declaration(out, st))
+ 					continue;
+ 				end = colon + 1;
+ 				while (end < in_size && out[end] != ';' &&
+@@ -8556,6 +8582,8 @@
+  * omitted - they target stylesheet patterns (selectors, multi-line
+  * declarations) that don't appear in inline-style attributes. Adding
+  * them is cheap if a future inline declaration needs them. */
++static char *vita_rewrite_comments(const char *d, size_t n, size_t *out_len);
++
+ char *macsurf__rewrite_inline_style(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+ {
+@@ -8571,6 +8599,15 @@
+ 		return NULL;
+ 	}
+ 
++	/* unit 792: comments go first, as in the sheet chain */
++	next = vita_rewrite_comments(src, src_size, &next_size);
++	if (next != NULL) {
++		cur = next;
++		cur_size = next_size;
++		src = (const char *)cur;
++		src_size = cur_size;
++	}
++
+ 	/* Patch 692: var() fallback whitespace, as in the sheet chain. */
+ 	next = macsurf__rewrite_var_fallback_ws(src, src_size, &next_size);
+ 	if (next != NULL) {
+@@ -10380,6 +10417,91 @@
+ 
+ #endif
+ 
++/* Unit 792: may a and b not come to stand next to each other when what was
++ * between them goes? */
++static bool vita_would_join(char a, char b)
++{
++	return (vita_ident_ch(a) || (a & 0x80) != 0 || a == '#' || a == '@' ||
++			a == '.' || a == '+' || a == '\\' || a == '/') &&
++		(vita_ident_ch(b) || (b & 0x80) != 0 || b == '(' || b == '%' ||
++			b == '.' || b == '\\' || b == '*');
++}
++
++/* VitaBrowser unit 792: a sheet without its comments. The passes look for the
++ * names of properties, and most did not know a comment: with
++ * "/" "* transition: all *" "/" in it, what they dropped went on to the next ';'
++ * and took the end of the comment along, and so the rules up to the next
++ * comment. Comments in strings and in url() are none; one between two words
++ * leaves an empty one. NULL: nothing to change. */
++static char *vita_rewrite_comments(const char *d, size_t n, size_t *out_len)
++{
++	const char *p = d, *end = d + n;
++	char *out;
++	size_t i = 0, o = 0;
++	char q = 0;
++	bool url = false;
++
++	/* most sheets have none */
++	for (;;) {
++		p = memchr(p, '/', (size_t) (end - p));
++		if (p == NULL || p + 1 >= end)
++			return NULL;
++		if (*++p == '*')
++			break;
++	}
++	out = malloc(n + 1);
++	if (out == NULL)
++		return NULL;
++	while (i < n) {
++		char c = d[i];
++
++		if (c == '\\' && i + 1 < n) {
++			out[o++] = c;
++			out[o++] = d[i + 1];
++			i += 2;
++			continue;
++		}
++		if (q != 0) {
++			if (c == q || c == '\n')
++				q = 0;
++		} else if (url) {
++			if (c == ')')
++				url = false;
++		} else if (c == '"' || c == '\'') {
++			q = c;
++		} else if (c == '(' && o >= 3 &&
++				strncasecmp(out + o - 3, "url", 3) == 0 &&
++				(o == 3 || !vita_ident_ch(out[o - 4]))) {
++			size_t k = i + 1;
++
++			while (k < n && isspace((unsigned char) d[k]))
++				k++;
++			url = k < n && d[k] != '"' && d[k] != '\'';
++		} else if (c == '/' && i + 1 < n && d[i + 1] == '*') {
++			size_t k = i + 2;
++
++			while (k + 1 < n && !(d[k] == '*' && d[k + 1] == '/'))
++				k++;
++			i = k + 1 < n ? k + 2 : n;
++			if (o > 0 && i < n && vita_would_join(out[o - 1],
++					d[i])) {
++				memcpy(out + o, "/**/", 4);
++				o += 4;
++			}
++			continue;
++		}
++		out[o++] = c;
++		i++;
++	}
++	if (o == n) {		/* only empty ones that stay */
++		free(out);
++		return NULL;
++	}
++	out[o] = '\0';
++	*out_len = o;
++	return out;
++}
++
+ char *macsurf_css_rewrite(const char *data, size_t in_size, size_t *out_size)
+ {
+ 	struct macsurf__rw_text t;
+@@ -10392,6 +10514,13 @@
+ 	t.n = in_size;
+ 	t.own = NULL;
+ 
++	{	/* unit 792: first of all */
++		size_t len = 0;
++		char *p = vita_rewrite_comments(t.d, t.n, &len);
++
++		macsurf__rw_take(&t, p, len);
++	}
++
+ 	for (depth = 0; depth < MACSURF_RW_DEPTH_MAX; depth++) {
+ 		size_t cs_len = 0, ld_len = 0, mq_len = 0, len;
+ 		char *p;

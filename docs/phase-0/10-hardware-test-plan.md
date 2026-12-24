@@ -37747,3 +37747,21 @@ All 726 pages with a Chromium picture, units 791 to 795 together: the mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate791.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 792: comments in style sheets no longer take rules with them
+
+**Problem.** Style sheets are rewritten before libcss reads them. The passes look for the names of properties, and most did not know a comment. A comment such as `/* transition: all */` was blanked up to the next `;`, its end included, and every rule up to the end of the next comment was lost. Sheets that are not minified have such comments.
+
+**Fix (patch 792, netsurf: `css_rewrite.c`).** Comments are taken out first, in sheets and in `style` attributes. What looks like one in a string or in `url()` stays, and one between two words leaves an empty comment, so that the words do not join. The pass that drops declarations does so only where a declaration can be, not in a string.
+
+**Tests.** `CSS-792-comments`: 35 of 35 (1 before), widths from Chromium.
+Taking out six parts one by one, five made the page fail; that comments go in `style` attributes too is not noticed by it.
+
+ASan and UBSan: 809 of 809 test pages without a report, with units 791 to 795 together.
+All 726 pages with a Chromium picture, units 791 to 795 together: the mean distance goes from 1.199 to 1.015; 34 pages are closer. The three that are farther are timing pages whose earlier picture was taken before their script had run.
+
+**Left.** The other passes still look into strings.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate792.log exit 0, on the stack through the unit before it.

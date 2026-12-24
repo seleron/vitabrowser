@@ -946,6 +946,7 @@ CSS-789-parts file:///app0:/testpages/CSS-789-parts.html
 JS-790-pointer file:///app0:/testpages/JS-790-pointer.html
 JS-791-clamp file:///app0:/testpages/JS-791-clamp.html
 CSS-791-dots file:///app0:/testpages/CSS-791-dots.html
+CSS-792-comments file:///app0:/testpages/CSS-792-comments.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4186,6 +4187,11 @@ w791='A plain line of text|…|Short|A padded line of t|…|With|bold words|…|
 echo "  JS-791-clamp: ${r791:-no result} (LC791: 50/50 passed); lines drawn: $([ "$t791" = "$w791" ] && echo right || echo "$t791")"
 pgseg JS-791-clamp | grep -o '\[js\] LC791 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r791" = "LC791: 50/50 passed" ] && [ "$t791" = "$w791" ] || fail "line clamp and ellipsis (JS-791-clamp, CSS-791-dots)"
+# Unit 792: comments in style sheets and style attributes, with names of properties, braces and quotes.
+r792=$(pgseg CSS-792-comments | sed -n 's/.*\(CM792: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-792-comments: ${r792:-no result} (CM792: 35/35 passed)"
+pgseg CSS-792-comments | grep -o '\[js\] CM792 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r792" = "CM792: 35/35 passed" ] || fail "comments in style sheets (CSS-792-comments)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
