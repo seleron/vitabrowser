@@ -1,0 +1,285 @@
+# netsurf: getClientRects(): one rect a line, none for what is not displayed (patch 761)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 760)
+#
+#
+# It was always one rect, so jQuery's :visible (offsetWidth || offsetHeight ||
+# getClientRects().length) held for hidden elements.
+# - redraw.c: html_inline_fragments(): the border boxes a wrapped inline is drawn
+#   as, by the rules its backgrounds are painted with.
+# - macsurf_qjs.c: __vbRects(). One rect as before while the layout is not known.
+#   display: contents has no size.
+# - vita_polyfill.js: the list is a DOMRectList with item() and iteration.
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -3033,6 +3033,61 @@
+ }
+ 
+ 
++/* VitaBrowser unit 761: the border boxes an inline that wraps is drawn as, one
++ * per line, against its box's x, y; the walk below for backgrounds has the
++ * same rules. Returns how many there are; out has room for max. */
++int html_inline_fragments(const css_unit_ctx *unit_len_ctx, struct box *box,
++		struct rect *out, int max);
++int html_inline_fragments(const css_unit_ctx *unit_len_ctx, struct box *box,
++		struct rect *out, int max)
++{
++	struct box *ib;
++	struct rect b;
++	plot_font_style_t own, fs;
++	int n = 0, ascent, high;
++
++	if (box->type != BOX_INLINE || box->inline_end == NULL ||
++	    box->style == NULL)
++		return 0;
++	font_plot_style_from_css(unit_len_ctx, box->style, &own);
++	ascent = font_plot_style_baseline(&own, box->height);
++	high = box->border[TOP].width + box->padding[TOP] + box->height +
++			box->padding[BOTTOM] + box->border[BOTTOM].width;
++	b.x0 = -box->border[LEFT].width;
++	b.x1 = b.x0;
++	b.y0 = -box->border[TOP].width;
++	b.y1 = b.y0 + high;
++	for (ib = box; ib != NULL; ib = ib->next) {
++		if (ib->type == BOX_FLOAT_LEFT || ib->type == BOX_FLOAT_RIGHT)
++			continue;
++		if ((ib->flags & NEW_LINE) && ib != box) {
++			if (n < max)
++				out[n] = b;
++			n++;
++			b.x0 = ib->x - box->x - ib->border[LEFT].width;
++			b.y0 = ib->y - box->y;
++			if (ib->style != NULL) {
++				font_plot_style_from_css(unit_len_ctx,
++						ib->style, &fs);
++				b.y0 += font_plot_style_baseline(&fs,
++						ib->height) - ascent;
++				if (ib->type == BOX_INLINE ||
++				    ib->type == BOX_INLINE_END)
++					b.y0 += ib->padding[TOP];
++			}
++			b.y0 -= box->padding[TOP] + box->border[TOP].width;
++			b.y1 = b.y0 + high;
++		}
++		b.x1 = ib->x - box->x + ib->padding[LEFT] + ib->width +
++				ib->padding[RIGHT] + ib->border[RIGHT].width;
++		if (ib == box->inline_end)
++			break;
++	}
++	if (n < max)
++		out[n] = b;
++	return n + 1;
++}
++
+ /**
+  * Plot an inline's background and/or background image.
+  *
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -10557,7 +10557,6 @@
+ 		 * same ordering as the old per-element install. */
+ 		"P.getBoundingClientRect=function(){"
+ 		"return{top:0,left:0,right:0,bottom:0,width:0,height:0,x:0,y:0};};"
+-		"P.getClientRects=function(){return[this.getBoundingClientRect()];};"
+ 		"P.focus=function(){};"
+ 		"P.blur=function(){};"
+ 		/* fixes997 - el.click() synthesises a real dispatch instead of
+@@ -12080,6 +12079,74 @@
+ 	return r;
+ }
+ 
++/* Unit 761: __vbRects(element), for getClientRects(): the number of its rects,
++ * or for an inline that wraps [x, y, width, height, x, ...] line by line. 1 also
++ * as long as its layout is not known. */
++static JSValue qjs_el_rects(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	extern int macos9_reconvert_pending_for(void *cv);
++	extern int html_inline_fragments(const css_unit_ctx *unit_len_ctx,
++			struct box *box, struct rect *out, int max);
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	struct rect few[8], *all = few;
++	dom_node *n;
++	struct box *b;
++	JSValue r;
++	int i, k, x = 0, y = 0;
++
++	(void) this_val;
++	n = argc > 0 ? qjs_get_node(argv[0]) : NULL;
++	if (n == NULL || c == NULL)
++		return JS_NewInt32(ctx, 0);
++	qjs_geometry_flush(ctx, n);
++	(void) qjs_scroll_sync(ctx);
++	b = qjs_box_for(ctx, argv[0]);
++	if (b == NULL) {
++		if (qjs_geom_detached(n))
++			return JS_NewInt32(ctx, 0);
++		return JS_NewInt32(ctx, !qjs_geometry_settled(ctx) ||
++			macos9_reconvert_pending_for(c) ||
++			(c->status != CONTENT_STATUS_DONE &&
++			 !qjs_first_laid_out(c)));
++	}
++	if (b->type == BOX_CONTENTS)
++		return JS_NewInt32(ctx, 0);	/* only its children are drawn */
++	if (b->type != BOX_INLINE || b->inline_end == NULL ||
++	    c->handler == NULL || c->handler->type() != CONTENT_HTML ||
++	    !qjs_box_chain_ok(b))
++		return JS_NewInt32(ctx, 1);
++	k = html_inline_fragments(&((struct html_content *) c)->unit_len_ctx,
++			b, few, 8);
++	if (k <= 1)
++		return JS_NewInt32(ctx, 1);
++	if (k > 8) {
++		all = malloc((size_t) k * sizeof(*all));
++		if (all == NULL)
++			return JS_NewInt32(ctx, 1);
++		k = html_inline_fragments(
++				&((struct html_content *) c)->unit_len_ctx,
++				b, all, k);
++	}
++	qjs_box_origin(b, &x, &y);
++	x -= macsurf_qjs_scroll_x();
++	y -= macsurf_qjs_scroll_y();
++	r = JS_NewArray(ctx);
++	for (i = 0; i < k; i++) {
++		JS_SetPropertyUint32(ctx, r, i * 4,
++				JS_NewInt32(ctx, x + all[i].x0));
++		JS_SetPropertyUint32(ctx, r, i * 4 + 1,
++				JS_NewInt32(ctx, y + all[i].y0));
++		JS_SetPropertyUint32(ctx, r, i * 4 + 2,
++				JS_NewInt32(ctx, all[i].x1 - all[i].x0));
++		JS_SetPropertyUint32(ctx, r, i * 4 + 3,
++				JS_NewInt32(ctx, all[i].y1 - all[i].y0));
++	}
++	if (all != few)
++		free(all);
++	return r;
++}
++
+ /* fixes1015 - geometry-read audit: what measuring code actually SEES is the
+  * question three rounds have argued about from theory. Budgeted. */
+ long g_geom_audit = 200; /* fixes1016: non-static, reset per navigation */
+@@ -12241,6 +12308,8 @@
+ 		return JS_NewInt32(ctx, 0);
+ 	}
+ 
++	if (b->type == BOX_CONTENTS)
++		return JS_NewInt32(ctx, 0);	/* unit 761: display: contents */
+ 	g_geom_real++;				/* fixes1087 */
+ 	bx = b->border[LEFT].width + b->border[RIGHT].width;
+ 	by = b->border[TOP].width + b->border[BOTTOM].width;
+@@ -17147,20 +17216,6 @@
+ 				JS_PROP_CONFIGURABLE);
+ 		JS_FreeAtom(ctx, a);
+ 	}
+-	{
+-		/* getClientRects wraps the single rect (scrollTop and the rest:
+-		 * vita_polyfill.js, unit 720) */
+-		static const char *lay_src =
+-			"(function(){var P=this;"
+-			"P.getClientRects=function(){"
+-				"return [this.getBoundingClientRect()];};"
+-			"})";
+-		fn2 = qjs_helper_fn(ctx, "__ms_h_lay", lay_src, "<el-layout>");
+-		if (!JS_IsException(fn2)) {
+-			JS_Call(ctx, fn2, proto, 0, NULL);
+-		}
+-		JS_FreeValue(ctx, fn2);
+-	}
+ 
+ 	/* fixes878/#211 — the node-level surface: elements, text/comment AND
+ 	 * fragments all reach Node.prototype through the fixes1127 family chain,
+@@ -18893,6 +18948,7 @@
+ 	qjs_set_func(ctx, global, "__vitaFrameDocument", qjs_frame_document, 1); /* 304 */
+ 	qjs_set_func(ctx, global, "__vitaFormCtl", qjs_form_ctl, 2); /* 287 */
+ 	qjs_set_func(ctx, global, "__vbElScroll", qjs_el_scroll, 3); /* 720 */
++	qjs_set_func(ctx, global, "__vbRects", qjs_el_rects, 1); /* 761 */
+ 	qjs_set_func(ctx, global, "__vbElAt", qjs_el_at, 2); /* 721 */
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5510,6 +5510,20 @@
+ "\t\tfn(E, 'webkitMatchesSelector', E.matches);\n"
+ "\t\tfn(E, 'msMatchesSelector', E.matches);\n"
+ "\t}\n"
++"\t/* Unit 761: one rect a line, none for what is not displayed. It was one\n"
++"\t * always, so jQuery's :visible held for hidden elements. */\n"
++"\tclass DOMRectList {\n"
++"\t\titem(i) { return this[i >>> 0] || null; }\n"
++"\t}\n"
++"\tObject.defineProperty(DOMRectList.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });\n"
++"\tObject.defineProperty(DOMRectList.prototype, Symbol.toStringTag, { value: 'DOMRectList', configurable: true });\n"
++"\tdefine(g, 'DOMRectList', DOMRectList);\n"
++"\tfn(E, 'getClientRects', function () {\n"
++"\t\tvar a = g.__vbRects(this), l = new DOMRectList(), n = 0, i;\n"
++"\t\tif (a === 1) l[n++] = this.getBoundingClientRect();\n"
++"\t\telse if (a) for (i = 0; i < a.length; i += 4) l[n++] = new g.DOMRect(a[i], a[i + 1], a[i + 2], a[i + 3]);\n"
++"\t\treturn Object.defineProperty(l, 'length', { value: n });\n"
++"\t});\n"
+ "\t/* Unit 720: an element's own scroll position. <html> (in quirks mode\n"
+ "\t * <body>) stands for the page; one that scrolls nothing is at 0. All of\n"
+ "\t * them scrolled the page before. */\n"
+@@ -10559,7 +10573,7 @@
+ "\t\t'CanvasRenderingContext2D:0 CharacterData:0 Comment:0 ' +\n"
+ "\t\t'CompositionEvent:1 Crypto:0 CryptoKey:0 CustomElementRegistry:0 ' +\n"
+ "\t\t'CustomEvent:1 DOMException:0 DOMMatrix:0 DOMMatrixReadOnly:0 ' +\n"
+-"\t\t'DOMParser:0 DOMPoint:0 DOMPointReadOnly:0 DOMRect:0 DOMRectReadOnly:0 ' +\n"
++"\t\t'DOMParser:0 DOMPoint:0 DOMPointReadOnly:0 DOMRect:0 DOMRectList:0 DOMRectReadOnly:0 ' +\n"
+ "\t\t'DOMTokenList:0 Document:0 DocumentFragment:0 DocumentType:0 Element:0 ' +\n"
+ "\t\t'ErrorEvent:1 Event:1 EventSource:1 EventTarget:0 File:2 FileReader:0 ' +\n"
+ "\t\t'FocusEvent:1 FontFace:2 FormData:0 HTMLAnchorElement:0 ' +\n"
+@@ -10950,7 +10964,7 @@
+ "\t\t'HTMLAreaElement HTMLAnchorElement FormData FontFace FocusEvent ' +\n"
+ "\t\t'FileReader File EventTarget EventSource Event ErrorEvent Element ' +\n"
+ "\t\t'DocumentType DocumentFragment Document DOMTokenList ' +\n"
+-"\t\t'DOMRectReadOnly DOMRect DOMPointReadOnly DOMPoint DOMParser ' +\n"
++"\t\t'DOMRectReadOnly DOMRectList DOMRect DOMPointReadOnly DOMPoint DOMParser ' +\n"
+ "\t\t'DOMMatrixReadOnly DOMMatrix DOMException CustomEvent ' +\n"
+ "\t\t'CustomElementRegistry Crypto CompositionEvent Comment ' +\n"
+ "\t\t'CharacterData CanvasRenderingContext2D CanvasPattern ' +\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5509,6 +5509,20 @@
+ 		fn(E, 'webkitMatchesSelector', E.matches);
+ 		fn(E, 'msMatchesSelector', E.matches);
+ 	}
++	/* Unit 761: one rect a line, none for what is not displayed. It was one
++	 * always, so jQuery's :visible held for hidden elements. */
++	class DOMRectList {
++		item(i) { return this[i >>> 0] || null; }
++	}
++	Object.defineProperty(DOMRectList.prototype, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
++	Object.defineProperty(DOMRectList.prototype, Symbol.toStringTag, { value: 'DOMRectList', configurable: true });
++	define(g, 'DOMRectList', DOMRectList);
++	fn(E, 'getClientRects', function () {
++		var a = g.__vbRects(this), l = new DOMRectList(), n = 0, i;
++		if (a === 1) l[n++] = this.getBoundingClientRect();
++		else if (a) for (i = 0; i < a.length; i += 4) l[n++] = new g.DOMRect(a[i], a[i + 1], a[i + 2], a[i + 3]);
++		return Object.defineProperty(l, 'length', { value: n });
++	});
+ 	/* Unit 720: an element's own scroll position. <html> (in quirks mode
+ 	 * <body>) stands for the page; one that scrolls nothing is at 0. All of
+ 	 * them scrolled the page before. */
+@@ -10558,7 +10572,7 @@
+ 		'CanvasRenderingContext2D:0 CharacterData:0 Comment:0 ' +
+ 		'CompositionEvent:1 Crypto:0 CryptoKey:0 CustomElementRegistry:0 ' +
+ 		'CustomEvent:1 DOMException:0 DOMMatrix:0 DOMMatrixReadOnly:0 ' +
+-		'DOMParser:0 DOMPoint:0 DOMPointReadOnly:0 DOMRect:0 DOMRectReadOnly:0 ' +
++		'DOMParser:0 DOMPoint:0 DOMPointReadOnly:0 DOMRect:0 DOMRectList:0 DOMRectReadOnly:0 ' +
+ 		'DOMTokenList:0 Document:0 DocumentFragment:0 DocumentType:0 Element:0 ' +
+ 		'ErrorEvent:1 Event:1 EventSource:1 EventTarget:0 File:2 FileReader:0 ' +
+ 		'FocusEvent:1 FontFace:2 FormData:0 HTMLAnchorElement:0 ' +
+@@ -10949,7 +10963,7 @@
+ 		'HTMLAreaElement HTMLAnchorElement FormData FontFace FocusEvent ' +
+ 		'FileReader File EventTarget EventSource Event ErrorEvent Element ' +
+ 		'DocumentType DocumentFragment Document DOMTokenList ' +
+-		'DOMRectReadOnly DOMRect DOMPointReadOnly DOMPoint DOMParser ' +
++		'DOMRectReadOnly DOMRectList DOMRect DOMPointReadOnly DOMPoint DOMParser ' +
+ 		'DOMMatrixReadOnly DOMMatrix DOMException CustomEvent ' +
+ 		'CustomElementRegistry Crypto CompositionEvent Comment ' +
+ 		'CharacterData CanvasRenderingContext2D CanvasPattern ' +

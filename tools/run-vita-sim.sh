@@ -905,6 +905,7 @@ JS-758-microtasks file:///app0:/testpages/JS-758-microtasks.html
 JS-759-token-list file:///app0:/testpages/JS-759-token-list.html
 JS-760-first-measure file:///app0:/testpages/JS-760-first-measure.html
 JS-760-quirks file:///app0:/testpages/JS-760-quirks.html
+JS-761-client-rects file:///app0:/testpages/JS-761-client-rects.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3890,6 +3891,12 @@ echo "  JS-760-first-measure: ${r760:-no result} (FM760: 36/36 passed)"
 echo "  JS-760-quirks: ${q760:-no result} (FQ760: 9/9 passed)"
 { pgseg JS-760-first-measure; pgseg JS-760-quirks; } | grep -o '\[js\] F[MQ]760 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r760" = "FM760: 36/36 passed" ] && [ "$q760" = "FQ760: 9/9 passed" ] || fail "first measurements (JS-760-first-measure, JS-760-quirks)"
+# Unit 761: getClientRects() has a rect for each line of a wrapped inline and none
+# for what is not displayed (Chromium 36/36).
+r761=$(pgseg JS-761-client-rects | sed -n 's/.*\(CR761: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-761-client-rects: ${r761:-no result} (CR761: 36/36 passed)"
+pgseg JS-761-client-rects | grep -o '\[js\] CR761 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r761" = "CR761: 36/36 passed" ] || fail "client rects (JS-761-client-rects)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

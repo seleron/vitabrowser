@@ -36980,3 +36980,26 @@ script inserts is not applied to what the same script measures next. `document.b
 the Vita (the files compile for it).
 
 **Gate.** gate760.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 761: getClientRects() has one rect a line and none for hidden elements
+
+**Problem.** It always answered one rect. jQuery's `:visible` is `offsetWidth || offsetHeight || getClientRects().length`, so it
+held for elements with `display: none` and for elements in no document. A wrapped link or highlight had one big rect.
+
+**Fix (patch 761, netsurf).** No rect for an element that is not displayed, is `display: contents` or is in no document; one for
+each line of a wrapped inline, by the rules its background is painted with; one otherwise. As long as the layout is not
+known it is one rect, as before. The list is a `DOMRectList` with `item()` and iteration.
+
+**Tests.** `JS-761-client-rects` (CR761 36/36, the same page passes 36/36 in Chromium).
+
+**Taken out one by one** (rows left of 36): always one rect, or no rect a line: the page's script does not finish; eight lines at
+most 35; left border and padding not counted 35; the second line placed at its box 32; `display: contents` has a box 34;
+hidden not known while loading 35.
+
+**ASan, wide check.** Together with 760, see there.
+
+**Left.** An inline whose closing padding does not fit on the line gets a line of its own for it; browsers move the last word along.
+A plain `<span>` with other inlines in it has their rects in Chromium, here its own. Not run on the Vita (the files
+compile for it).
+
+**Gate.** gate761.log exit 0, on the stack through the unit before it.
