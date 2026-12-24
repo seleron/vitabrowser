@@ -1,0 +1,4858 @@
+# netsurf: getComputedStyle answers from the style, in Chromium's words (patch 732)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 753)
+#
+# Most properties came from a table of initial values in the polyfill: border
+# styles were "none", border colours "", cursor "auto", white-space "normal",
+# font sizes whole pixels, whatever the page's style said. The rest was filled
+# in, all of it, on every call.
+#
+# - computed_value.c (new): a table of 285 properties, each with a function that
+#   writes its value from the style and the box, as Chromium 151 does: used
+#   sizes, margins and insets in px, shorthands, logical names, transforms as
+#   matrices, fractions of a pixel. What libcss does not know is taken from the
+#   element's style attribute, then it is the initial value.
+# - macsurf_qjs.c: the result is an object with only the element in it. A
+#   property is worked out when it is read, so the object is live. It is
+#   read-only (NoModificationAllowedError), enumerates, and is "" for an element
+#   outside the document and for an unknown pseudo-element. ::before and ::after
+#   have their own style. The style of an element without a box is kept between
+#   reads until the document changes.
+# - layout_grid.c, box.h: a grid keeps its column widths, for
+#   gridTemplateColumns in px.
+# - vita_polyfill.js: the Proxy and its table are gone; DOMMatrix reads
+#   "matrix(...)" and "matrix3d(...)".
+# Needs 742 (css_computed_macsurf_transform_c()): the px beside a percent
+# translate and tracks such as calc(30% + 20px) are written too.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -590,6 +590,12 @@
+ 	 */
+ 	css_custom_env *custom_env;
+ 
++	/**
++	 * Unit 732: of a grid laid out, its number of columns and their
++	 * widths, or NULL.
++	 */
++	int *grid_columns;
++
+ };
+ 
+ 
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -68,6 +68,7 @@
+ 
+ #include <utils/string.h>
+ 
++#include "utils/talloc.h"	/* unit 732 */
+ #include "utils/log.h"
+ #include "utils/utils.h"
+ 
+@@ -2712,6 +2713,23 @@
+ 		(void)row_index;
+ 	}
+ 
++	/* unit 732: the column widths, for getComputedStyle: scripts count
++	 * the columns of a grid by them */
++	if (cols >= 1 && cols <= MACSURF_GRID_OCC_COLS) {
++		if (grid->grid_columns == NULL ||
++				grid->grid_columns[0] != cols) {
++			talloc_free(grid->grid_columns);
++			grid->grid_columns = talloc_array(grid, int, cols + 1);
++		}
++		if (grid->grid_columns != NULL) {
++			grid->grid_columns[0] = cols;
++			for (i = 0; i < cols; i++)
++				grid->grid_columns[i + 1] = has_tracks &&
++					i < MACSURF_GRID_TRACK_MAX ?
++					track_widths[i] : col_width;
++		}
++	}
++
+ 	/* Set the grid container's height to fit all rows. Honour
+ 	 * max-height / min-height from CSS. */
+ 	grid->height = row_y;
+diff --git a/content/handlers/javascript/quickjs/Makefile b/content/handlers/javascript/quickjs/Makefile
+--- a/content/handlers/javascript/quickjs/Makefile
++++ b/content/handlers/javascript/quickjs/Makefile
+@@ -12,7 +12,7 @@
+ 	quickjs/macos9_reconvert.c quickjs/macos9_js_fetch.c \
+ 	quickjs/macos9_content_registry.c quickjs/macsurf_dom_dispatch.c \
+ 	quickjs/macsurf_diag_none.c quickjs/macsurf_canvas.c \
+-	quickjs/macsurf_wasm.c quickjs/worker.c
++	quickjs/macsurf_wasm.c quickjs/worker.c quickjs/computed_value.c
+ 
+ # The bridge as imported, under NetSurf's -Werror warning set. All three are
+ # inert for non-Mac builds, and fixing them would mean editing MacSurf's
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -0,0 +1,2956 @@
++/*
++ * VitaBrowser unit 732: the value of one CSS property of one element, as
++ * getComputedStyle() writes it.
++ *
++ * It was one function that filled an object with about 60 properties on
++ * every call, and a table of initial values in vita_polyfill.js for the
++ * rest: border styles were "none", border colours "", cursor "auto" and
++ * font sizes whole pixels whatever the page's style said. Here is a table
++ * of the properties, each with a function that writes its value. Only what
++ * a script reads is worked out.
++ *
++ * The strings are Chromium's (151). Where libcss has no such property, the
++ * element's style attribute answers, then the initial value.
++ */
++
++#ifdef WITH_QUICKJS
++
++#include <ctype.h>
++#include <limits.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include <dom/dom.h>
++
++#include "utils/corestrings.h"
++#include "utils/errors.h"
++#include "content/handlers/html/private.h"
++#include "content/handlers/html/box.h"
++#include "content/handlers/html/box_construct.h"
++#include "content/handlers/html/box_ink.h"
++#include "content/handlers/html/box_inspect.h"
++
++#include "computed_value.h"
++
++#define CV_LONG		1	/* a longhand: enumerations list it */
++#define CV_INHERITED	2	/* inherited: a pseudo-element no rule makes
++				 * has the element's */
++#define CV_CURRENT	4	/* the initial value is the element's color */
++
++/* layout's "not known yet" and "auto" marks are far outside this */
++#define CV_SANE		1000000
++
++/** One read: the source, and where the text goes. */
++struct cv {
++	const struct cv_source *src;
++	const css_computed_style *st;
++	struct box *box;
++	struct cv_buf *out;
++	css_unit_ctx units;
++};
++
++/** A property that is one of a list of words. */
++struct cv_keywords {
++	uint8_t (*get)(const css_computed_style *style);
++	unsigned n;
++	const char *const *word;	/* by libcss' value; NULL: initial */
++};
++
++struct cv_prop {
++	const char *name;
++	const char *initial;
++	void (*write)(struct cv *c, int arg);
++	int arg;
++	const struct cv_keywords *kw;
++	unsigned flags;
++};
++
++static const struct cv_prop *cv_find(const char *name);
++static void cv_read(struct cv *c, const char *name, struct cv_buf *out);
++
++/* ---- text ---------------------------------------------------------------- */
++
++void cv_buf_init(struct cv_buf *b)
++{
++	b->p = b->small;
++	b->n = 0;
++	b->cap = sizeof b->small;
++	b->oom = false;
++	b->small[0] = '\0';
++}
++
++void cv_buf_free(struct cv_buf *b)
++{
++	if (b->p != b->small)
++		free(b->p);
++	b->p = b->small;
++}
++
++static void put_n(struct cv_buf *b, const char *s, size_t n)
++{
++	if (b->n + n + 1 > b->cap) {
++		size_t cap = (b->n + n + 1) * 2;
++		char *p = b->p == b->small ? malloc(cap) : realloc(b->p, cap);
++
++		if (p == NULL) {
++			b->oom = true;
++			return;
++		}
++		if (b->p == b->small)
++			memcpy(p, b->small, b->n);
++		b->p = p;
++		b->cap = cap;
++	}
++	memcpy(b->p + b->n, s, n);
++	b->n += n;
++	b->p[b->n] = '\0';
++}
++
++static void put(struct cv_buf *b, const char *s)
++{
++	put_n(b, s, strlen(s));
++}
++
++static void put_int(struct cv_buf *b, int v)
++{
++	char t[16];
++
++	snprintf(t, sizeof t, "%d", v);
++	put(b, t);
++}
++
++/* A number as browsers print it: six digits, no zeros at the end. */
++static void put_num(struct cv_buf *b, double v)
++{
++	char t[32];
++
++	if (v == 0)
++		v = 0;		/* no "-0" */
++	snprintf(t, sizeof t, "%.6g", v);
++	put(b, t);
++}
++
++/* A number libcss kept in 1/1024: the shortest decimal that is within err of
++ * it, so 0.35 (stored 0.3496) is "0.35". Thirds are common (10pt is
++ * 13.3333px) and no short decimal, so they are tried too. */
++static void put_near(struct cv_buf *b, double v, double err)
++{
++	double scale = 1, r = v, third = floor(v * 3 + 0.5) / 3;
++	int d;
++
++	for (d = 0; d < 4; d++, scale *= 10) {
++		r = floor(v * scale + 0.5) / scale;
++		if (fabs(r - v) <= err)
++			break;
++	}
++	if (d >= 2 && fabs(third - v) <= err && fabs(third - r) < 1 / scale)
++		r = third;
++	put_num(b, r);
++}
++
++#define CV_ERR (1.0 / 1024)
++
++static void put_px(struct cv_buf *b, double v, double err)
++{
++	put_near(b, v, err);
++	put(b, "px");
++}
++
++/* rgb() / rgba(); libcss packs a colour as 0xAARRGGBB. The alpha in two
++ * decimals when they give the same byte, else three (0.5, 0.533). */
++static void put_colour(struct cv_buf *b, css_color c)
++{
++	char t[48];
++	int a = (int)((c >> 24) & 0xff);
++	int hundred = (a * 100 + 127) / 255;
++
++	snprintf(t, sizeof t, a == 255 ? "rgb(%d, %d, %d" : "rgba(%d, %d, %d, ",
++			(int)((c >> 16) & 0xff), (int)((c >> 8) & 0xff),
++			(int)(c & 0xff));
++	put(b, t);
++	if (a != 255)
++		put_num(b, (hundred * 255 + 50) / 100 == a ? hundred / 100.0 :
++				((a * 1000 + 127) / 255) / 1000.0);
++	put(b, ")");
++}
++
++/* a string in double quotes */
++static void put_quoted(struct cv_buf *b, const char *s, size_t n)
++{
++	size_t i;
++
++	put(b, "\"");
++	for (i = 0; i < n; i++) {
++		if (s[i] == '"' || s[i] == '\\')
++			put(b, "\\");
++		put_n(b, s + i, 1);
++	}
++	put(b, "\"");
++}
++
++static void put_url(struct cv_buf *b, lwc_string *url)
++{
++	put(b, "url(");
++	put_quoted(b, lwc_string_data(url), lwc_string_length(url));
++	put(b, ")");
++}
++
++/* ---- lengths ------------------------------------------------------------- */
++
++static css_color colour_of(const struct cv *c)
++{
++	css_color col = 0;
++
++	css_computed_color(c->st, &col);
++	return col;
++}
++
++static double font_px(const struct cv *c)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (css_computed_font_size(c->st, &len, &unit) !=
++			CSS_FONT_SIZE_DIMENSION)
++		return 16;
++	return FIXTOFLT(css_unit_len2css_px(c->st, &c->units, len, unit));
++}
++
++/* calc() from what it comes to at 0, 5000 and 10000 px. min(100%, 300px) is
++ * not on one line: nothing is written then, rather than a wrong calc(). */
++static void put_calc(struct cv *c, int at0, int half, int at1)
++{
++	if (abs(at0 + at1 - 2 * half) > 2)
++		return;
++	if (at1 == at0) {
++		put_px(c->out, at0, 0);
++		return;
++	}
++	put(c->out, "calc(");
++	put_num(c->out, (at1 - at0) / 100.0);
++	put(c->out, at0 < 0 ? "% - " : "% + ");
++	put_px(c->out, abs(at0), 0);
++	put(c->out, ")");
++}
++
++static bool is_calc(css_unit unit)
++{
++	return unit == CSS_UNIT_CALC || unit == CSS_UNIT_MIN ||
++			unit == CSS_UNIT_MAX || unit == CSS_UNIT_CLAMP;
++}
++
++/* A length without a percentage, in px, and how far off it may be. */
++static double to_px(const struct cv *c, css_fixed len, css_unit unit,
++		double *err)
++{
++	*err = CV_ERR;
++	if (unit == CSS_UNIT_PX)
++		return FIXTOFLT(len);
++	if (unit == CSS_UNIT_EM) {	/* libcss rounds the font size */
++		*err = CV_ERR * (font_px(c) / 2 + 1);
++		return FIXTOFLT(len) * font_px(c);
++	}
++	if (unit == CSS_UNIT_EX || unit == CSS_UNIT_REM || unit == CSS_UNIT_CH)
++		*err = CV_ERR * (font_px(c) / 2 + 1);
++	return FIXTOFLT(css_unit_len2css_px(c->st, &c->units, len, unit));
++}
++
++/* A length or percentage: px when ref (what 100% is) is known, that is 0 or
++ * more; else as computed: "50%", "calc(50% - 10px)". */
++static void put_len(struct cv *c, css_fixed len, css_unit unit, int ref)
++{
++	double px, err;
++
++	if (unit == CSS_UNIT_PCT) {
++		if (ref >= 0) {
++			put_px(c->out, FIXTOFLT(len) * ref / 100,
++					CV_ERR * (ref / 100 + 1));
++		} else {
++			put_near(c->out, FIXTOFLT(len), CV_ERR);
++			put(c->out, "%");
++		}
++		return;
++	}
++	if (is_calc(unit)) {
++		int at0 = 0, half = 0, at1 = 0;
++
++		if (ref >= 0) {
++			if (css_unit_len2device_px_ref(c->st, &c->units, len,
++					unit, ref, &at0))
++				put_px(c->out, at0, 0);
++			return;
++		}
++		/* its px part and its percentage, from three references */
++		if (!css_unit_len2device_px_ref(c->st, &c->units, len, unit,
++				0, &at0) ||
++		    !css_unit_len2device_px_ref(c->st, &c->units, len, unit,
++				5000, &half) ||
++		    !css_unit_len2device_px_ref(c->st, &c->units, len, unit,
++				10000, &at1))
++			return;
++		put_calc(c, at0, half, at1);
++		return;
++	}
++	px = to_px(c, len, unit, &err);
++	put_px(c->out, px, err);
++}
++
++/* ---- boxes --------------------------------------------------------------- */
++
++static int sane(int v)
++{
++	return v < 0 || v >= CV_SANE ? 0 : v;
++}
++
++/* An inline box that is not a replaced element: it has no width of its own,
++ * and browsers answer what the style says instead. */
++static bool is_plain_inline(const struct box *b)
++{
++	return b->type == BOX_INLINE && b->object == NULL &&
++			(b->flags & (IS_REPLACED | REPLACE_DIM)) == 0;
++}
++
++static uint8_t position_of(const struct box *b)
++{
++	return b->style != NULL ? css_computed_position(b->style) :
++			CSS_POSITION_STATIC;
++}
++
++/* The box a percentage of this one is of, NULL for the window. */
++static struct box *containing(const struct box *b)
++{
++	uint8_t pos = position_of(b);
++	struct box *p = b->parent;
++
++	if (pos == CSS_POSITION_FIXED)
++		return NULL;
++	if (pos == CSS_POSITION_ABSOLUTE) {
++		while (p != NULL && position_of(p) == CSS_POSITION_STATIC)
++			p = p->parent;
++		return p;
++	}
++	while (p != NULL && (p->style == NULL || p->type == BOX_INLINE ||
++			p->type == BOX_TABLE_ROW ||
++			p->type == BOX_TABLE_ROW_GROUP ||
++			p->type == BOX_CONTENTS))
++		p = p->parent;
++	return p;
++}
++
++/* Its size: the padding box for an absolutely placed box. */
++static void containing_size(const struct cv *c, int *w, int *h)
++{
++	const struct box *p = containing(c->box);
++
++	if (p == NULL) {
++		*w = FIXTOINT(c->units.viewport_width);
++		*h = FIXTOINT(c->units.viewport_height);
++		return;
++	}
++	*w = sane(p->width);
++	*h = sane(p->height);
++	if (position_of(c->box) == CSS_POSITION_ABSOLUTE) {
++		*w += p->padding[LEFT] + p->padding[RIGHT];
++		*h += p->padding[TOP] + p->padding[BOTTOM];
++	}
++}
++
++static int containing_width(const struct cv *c)
++{
++	int w, h;
++
++	if (c->box == NULL || is_plain_inline(c->box))
++		return -1;
++	containing_size(c, &w, &h);
++	return w;
++}
++
++static void border_box(const struct box *b, int *w, int *h)
++{
++	*w = sane(b->width) + b->padding[LEFT] + b->padding[RIGHT] +
++			b->border[LEFT].width + b->border[RIGHT].width;
++	*h = sane(b->height) + b->padding[TOP] + b->padding[BOTTOM] +
++			b->border[TOP].width + b->border[BOTTOM].width;
++}
++
++/* What display the parent element has, for its items. */
++static uint8_t parent_display(const struct cv *c)
++{
++	dom_node *n, *up = NULL;
++	uint8_t d = CSS_DISPLAY_BLOCK;
++
++	if (c->src->pseudo)
++		return css_computed_display_static(c->src->box != NULL &&
++				c->src->box->style != NULL ?
++				c->src->box->style : c->st);
++	if (c->src->node == NULL)
++		return d;
++	n = dom_node_ref(c->src->node);
++	do {
++		struct box *b;
++
++		if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(n);
++		n = up;
++		if (n == NULL)
++			return d;
++		b = box_for_node(n);
++		d = b != NULL && b->style != NULL ?
++				css_computed_display_static(b->style) :
++				CSS_DISPLAY_BLOCK;
++	} while (d == CSS_DISPLAY_CONTENTS);
++	dom_node_unref(n);
++	return d;
++}
++
++static bool is_flex_or_grid(uint8_t d)
++{
++	return d == CSS_DISPLAY_FLEX || d == CSS_DISPLAY_INLINE_FLEX ||
++			d == CSS_DISPLAY_GRID || d == CSS_DISPLAY_INLINE_GRID;
++}
++
++static bool is_tag(const struct cv *c, const char *tag)
++{
++	dom_string *name = NULL;
++	bool r;
++
++	if (c->src->node == NULL || c->src->pseudo ||
++	    dom_node_get_node_name(c->src->node, &name) != DOM_NO_ERR ||
++	    name == NULL)
++		return false;
++	r = strcasecmp(dom_string_data(name), tag) == 0;
++	dom_string_unref(name);
++	return r;
++}
++
++/* ---- words --------------------------------------------------------------- */
++
++static void f_keyword(struct cv *c, int arg)
++{
++	(void) c; (void) arg;	/* cv_write() does these */
++}
++
++#define KW(n, ...) \
++	static const char *const n##_words[] = { __VA_ARGS__ }; \
++	static const struct cv_keywords kw_##n = { css_computed_##n, \
++		sizeof n##_words / sizeof n##_words[0], n##_words }
++
++/* "stretch" and "normal" are one value in libcss */
++KW(align_content, NULL, NULL, "flex-start", "flex-end", "center",
++	"space-between", "space-around", "space-evenly");
++KW(align_items, NULL, NULL, "flex-start", "flex-end", "center", "baseline");
++KW(align_self, NULL, "stretch", "flex-start", "flex-end", "center",
++	"baseline", "auto");
++KW(background_attachment, NULL, "fixed", "scroll");
++KW(background_blend_mode, NULL, "normal", "multiply", "screen", "overlay",
++	"darken", "lighten", "color-dodge", "color-burn", "hard-light",
++	"soft-light", "difference", "exclusion", "hue", "saturation",
++	"color", "luminosity");
++KW(background_clip, NULL, "border-box", "padding-box", "content-box", "text");
++KW(background_origin, NULL, "padding-box", "border-box", "content-box");
++KW(background_repeat, NULL, "repeat-x", "repeat-y", "repeat", "no-repeat");
++KW(border_collapse, NULL, "separate", "collapse");
++KW(box_decoration_break, NULL, "slice", "clone");
++KW(caption_side, NULL, "top", "bottom");
++KW(clear, NULL, "none", "left", "right", "both");
++KW(column_fill, NULL, "balance", "auto");
++KW(column_span, NULL, "none", "all");
++KW(direction, NULL, "ltr", "rtl");
++KW(empty_cells, NULL, "show", "hide");
++KW(flex_direction, NULL, "row", "row-reverse", "column", "column-reverse");
++KW(flex_wrap, NULL, "nowrap", "wrap", "wrap-reverse");
++KW(float, NULL, "left", "right", "none");
++KW(font_style, NULL, "normal", "italic", "oblique");
++KW(font_variant, NULL, "normal", "small-caps");
++KW(hyphens, NULL, "none", "manual", "auto");
++KW(image_rendering, NULL, "auto", "crisp-edges", "pixelated");
++KW(isolation, NULL, "auto", "isolate");
++KW(justify_content, NULL, "flex-start", "flex-end", "center",
++	"space-between", "space-around", "space-evenly", "normal");
++KW(justify_items, NULL, NULL, "start", "center", "end");
++KW(justify_self, NULL, "auto", "stretch", "start", "center", "end");
++KW(list_style_position, NULL, "inside", "outside");
++KW(list_style_type, NULL, "disc", "circle", "square", "decimal",
++	"decimal-leading-zero", "lower-roman", "upper-roman", "lower-greek",
++	"lower-latin", "upper-latin", "armenian", "georgian", "lower-alpha",
++	"upper-alpha", "none", "binary", "octal", "lower-hexadecimal",
++	"upper-hexadecimal", "arabic-indic", "lower-armenian",
++	"upper-armenian", "bengali", "cambodian", "khmer", "cjk-decimal",
++	"devanagari", "gujarati", "gurmukhi", "hebrew", "kannada", "lao",
++	"malayalam", "mongolian", "myanmar", "oriya", "persian", "tamil",
++	"telugu", "thai", "tibetan", "cjk-earthly-branch",
++	"cjk-heavenly-stem", "hiragana", "hiragana-iroha", "katakana",
++	"katakana-iroha", "japanese-informal", "japanese-formal",
++	"korean-hangul-formal", "korean-hanja-informal",
++	"korean-hanja-formal");
++KW(object_fit, NULL, "fill", "contain", "cover", "none", "scale-down");
++KW(overflow_wrap, NULL, "normal", "break-word", "anywhere");
++KW(overflow_x, NULL, "visible", "hidden", "scroll", "auto", "clip");
++KW(overflow_y, NULL, "visible", "hidden", "scroll", "auto", "clip");
++KW(pointer_events, NULL, "auto", "none");
++KW(position, NULL, "static", "relative", "absolute", "fixed", "sticky");
++KW(table_layout, NULL, "auto", "fixed");
++/* the align attribute's values are -webkit-*, as in Chromium */
++KW(text_align, NULL, NULL, "left", "right", "center", "justify", "start",
++	"-webkit-left", "-webkit-center", "-webkit-right");
++KW(text_align_last, NULL, "auto", "left", "right", "center", "justify",
++	"start", "end");
++KW(text_decoration_style, NULL, "solid", "double", "dotted", "dashed", "wavy");
++KW(text_justify, NULL, "auto", "none", "inter-word", "inter-character");
++KW(text_overflow, NULL, "clip", "ellipsis");
++KW(text_transform, NULL, "capitalize", "uppercase", "lowercase", "none");
++KW(unicode_bidi, NULL, "normal", "embed", "bidi-override");
++KW(visibility, NULL, "visible", "hidden", "collapse");
++KW(white_space, NULL, "normal", "pre", "nowrap", "pre-wrap", "pre-line");
++KW(word_break, NULL, "normal", "break-all", "keep-all");
++KW(writing_mode, NULL, "horizontal-tb", "vertical-rl", "vertical-lr");
++
++static void f_box_sizing(struct cv *c, int arg)
++{
++	(void) arg;
++	/* a table is border-box in browsers' own style sheet */
++	if (css_computed_box_sizing(c->st) == CSS_BOX_SIZING_BORDER_BOX ||
++	    is_tag(c, "table"))
++		put(c->out, "border-box");
++}
++
++static uint8_t get_cursor(const css_computed_style *s)
++{
++	lwc_string **urls = NULL;
++
++	return css_computed_cursor(s, &urls);
++}
++static const char *const cursor_words[] = { NULL, "auto", "crosshair",
++	"default", "pointer", "move", "e-resize", "ne-resize", "nw-resize",
++	"n-resize", "se-resize", "sw-resize", "s-resize", "w-resize", "text",
++	"wait", "help", "progress" };
++static const struct cv_keywords kw_cursor = { get_cursor, 18, cursor_words };
++
++static const char *const flow_words[] = { NULL, "row", "column", "row dense",
++	"column dense" };
++static const struct cv_keywords kw_grid_auto_flow = {
++	css_computed_macsurf_grid_flow, 5, flow_words };
++
++static const char *const line_words[] = { NULL, "none", "hidden", "dotted",
++	"dashed", "solid", "double", "groove", "ridge", "inset", "outset" };
++#define KW_LINE(n) static const struct cv_keywords kw_##n = { \
++	css_computed_##n, 11, line_words }
++KW_LINE(border_top_style);
++KW_LINE(border_right_style);
++KW_LINE(border_bottom_style);
++KW_LINE(border_left_style);
++KW_LINE(column_rule_style);
++KW_LINE(outline_style);
++
++static const char *const break_words[] = { NULL, "auto", "avoid", "always",
++	"left", "right", "page", "column", "avoid-page", "avoid-column" };
++#define KW_BREAK(n) static const struct cv_keywords kw_##n = { \
++	css_computed_##n, 10, break_words }
++KW_BREAK(break_after);
++KW_BREAK(break_before);
++KW_BREAK(break_inside);
++KW_BREAK(page_break_after);
++KW_BREAK(page_break_before);
++KW_BREAK(page_break_inside);
++
++static const char *const display_words[] = { NULL, "inline", "block",
++	"list-item", "block", "inline-block", "table", "inline-table",
++	"table-row-group", "table-header-group", "table-footer-group",
++	"table-row", "table-column-group", "table-column", "table-cell",
++	"table-caption", "none", "flex", "inline-flex", "grid", "inline-grid",
++	"contents", "flow-root" };
++
++static void f_display(struct cv *c, int arg)
++{
++	bool root = c->src->html != NULL && c->src->html->layout != NULL &&
++			c->src->html->layout->style == c->st;
++	uint8_t d = css_computed_display(c->st, root);
++
++	(void) arg;
++	/* an item of a flex or grid box is a block (CSS Display 2.7) */
++	if ((d == CSS_DISPLAY_INLINE || d == CSS_DISPLAY_INLINE_BLOCK ||
++	     d == CSS_DISPLAY_INLINE_FLEX || d == CSS_DISPLAY_INLINE_GRID ||
++	     d == CSS_DISPLAY_INLINE_TABLE) &&
++	    is_flex_or_grid(parent_display(c)))
++		d = d == CSS_DISPLAY_INLINE_FLEX ? CSS_DISPLAY_FLEX :
++			d == CSS_DISPLAY_INLINE_GRID ? CSS_DISPLAY_GRID :
++			d == CSS_DISPLAY_INLINE_TABLE ? CSS_DISPLAY_TABLE :
++			CSS_DISPLAY_BLOCK;
++	if (d < sizeof display_words / sizeof display_words[0] &&
++	    display_words[d] != NULL)
++		put(c->out, display_words[d]);
++}
++
++/* libcss' initial value is auto; browsers' is none, and auto for controls */
++static void f_appearance(struct cv *c, int arg)
++{
++	(void) arg;
++	if (css_computed_appearance(c->st) != CSS_APPEARANCE_NONE &&
++	    (is_tag(c, "input") || is_tag(c, "button") ||
++	     is_tag(c, "select") || is_tag(c, "textarea") ||
++	     is_tag(c, "progress") || is_tag(c, "meter")))
++		put(c->out, "auto");
++}
++
++/* ---- numbers ------------------------------------------------------------- */
++
++static void f_number(struct cv *c, int arg)
++{
++	static uint8_t (*const get[])(const css_computed_style *,
++			css_fixed *) = {
++		css_computed_opacity, css_computed_fill_opacity,
++		css_computed_stroke_opacity, css_computed_flex_grow,
++		css_computed_flex_shrink
++	};
++	css_fixed v = 0;
++
++	if (get[arg](c->st, &v) != 0)
++		put_near(c->out, FIXTOFLT(v), CV_ERR);
++}
++
++static void f_integer(struct cv *c, int arg)
++{
++	int32_t v = 0;
++	bool set = true;
++
++	switch (arg) {
++	case 0: set = css_computed_order(c->st, &v) == CSS_ORDER_SET; break;
++	case 1: set = css_computed_orphans(c->st, &v) == CSS_ORPHANS_SET;
++		break;
++	case 2: set = css_computed_widows(c->st, &v) == CSS_WIDOWS_SET; break;
++	case 3: v = css_computed_tab_size(c->st); break;
++	default: set = css_computed_z_index(c->st, &v) == CSS_Z_INDEX_SET;
++		v = FIXTOINT(v); break;
++	}
++	if (set)
++		put_int(c->out, v);
++}
++
++static void f_weight(struct cv *c, int arg)
++{
++	uint8_t v = css_computed_font_weight(c->st);
++
++	(void) arg;
++	put_int(c->out, v >= CSS_FONT_WEIGHT_100 && v <= CSS_FONT_WEIGHT_900 ?
++			(v - CSS_FONT_WEIGHT_100 + 1) * 100 :
++			v == CSS_FONT_WEIGHT_BOLD ||
++			v == CSS_FONT_WEIGHT_BOLDER ? 700 : 400);
++}
++
++static void f_aspect(struct cv *c, int arg)
++{
++	int32_t v = css_computed_aspect_ratio(c->st);
++	int n = (int)(v >> 16), d = (int)(v & 0xffff), a = n, b = d;
++
++	(void) arg;
++	if (v == 0 || d == 0)
++		return;
++	while (b != 0) {	/* libcss keeps thousandths; a fraction reads */
++		int t = a % b;
++		a = b;
++		b = t;
++	}
++	put_int(c->out, a > 1 ? n / a : n);
++	put(c->out, " / ");
++	put_int(c->out, a > 1 ? d / a : d);
++}
++
++/* ---- colours ------------------------------------------------------------- */
++
++static void f_colour(struct cv *c, int arg)
++{
++	(void) arg;
++	put_colour(c->out, colour_of(c));
++}
++
++static void f_bg_colour(struct cv *c, int arg)
++{
++	css_color col = 0;
++
++	(void) arg;
++	if (css_computed_background_color(c->st, &col) ==
++			CSS_BACKGROUND_COLOR_CURRENT_COLOR)
++		col = colour_of(c);
++	put_colour(c->out, col);
++}
++
++static void f_border_colour(struct cv *c, int side)
++{
++	static uint8_t (*const get[4])(const css_computed_style *,
++			css_color *) = {
++		css_computed_border_top_color, css_computed_border_right_color,
++		css_computed_border_bottom_color, css_computed_border_left_color
++	};
++	css_color col = 0;
++
++	if (get[side](c->st, &col) != CSS_BORDER_COLOR_COLOR)
++		col = colour_of(c);
++	put_colour(c->out, col);
++}
++
++static void f_ui_colour(struct cv *c, int caret)
++{
++	css_color col = 0;
++	uint8_t v = caret ? css_computed_caret_color(c->st, &col) :
++			css_computed_accent_color(c->st, &col);
++
++	if (v == CSS_CARET_COLOR_COLOR)
++		put_colour(c->out, col);
++	else if (caret || v == CSS_ACCENT_COLOR_CURRENT_COLOR)
++		put_colour(c->out, colour_of(c));
++}
++
++static void f_paint(struct cv *c, int stroke)
++{
++	css_color col = 0;
++	uint8_t v = stroke ? css_computed_stroke(c->st, &col) :
++			css_computed_fill(c->st, &col);
++
++	if (v == CSS_FILL_NONE)
++		put(c->out, "none");
++	else if (v == CSS_FILL_COLOR)
++		put_colour(c->out, col);
++	else if (v == CSS_FILL_CURRENT_COLOR)
++		put_colour(c->out, colour_of(c));
++}
++
++/* ---- borders and outlines ------------------------------------------------ */
++
++/* The used width of a border, whole px (Chromium: at least 1). */
++static double line_width(struct cv *c, uint8_t type, css_fixed len,
++		css_unit unit, bool drawn)
++{
++	double v, err;
++
++	switch (type) {
++	case CSS_BORDER_WIDTH_THIN: return 1;
++	case CSS_BORDER_WIDTH_THICK: return 5;
++	case CSS_BORDER_WIDTH_WIDTH: break;
++	default: return 3;
++	}
++	/* libcss makes medium 2px. On a line that is not drawn it is almost
++	 * always the initial value, which browsers answer as 3px. */
++	if (!drawn && unit == CSS_UNIT_PX && len == INTTOFIX(2))
++		return 3;
++	if (is_calc(unit)) {
++		int px = 0;
++
++		css_unit_len2device_px_ref(c->st, &c->units, len, unit, 0, &px);
++		return px;
++	}
++	v = to_px(c, len, unit, &err);
++	return v <= 0 ? 0 : v < 1 ? 1 : floor(v + err);
++}
++
++static uint8_t border_style(const css_computed_style *st, int side)
++{
++	return side == TOP ? css_computed_border_top_style(st) :
++			side == RIGHT ? css_computed_border_right_style(st) :
++			side == BOTTOM ? css_computed_border_bottom_style(st) :
++			css_computed_border_left_style(st);
++}
++
++static double border_px(struct cv *c, int side)
++{
++	static uint8_t (*const get[4])(const css_computed_style *,
++			css_fixed *, css_unit *) = {
++		css_computed_border_top_width, css_computed_border_right_width,
++		css_computed_border_bottom_width, css_computed_border_left_width
++	};
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t s = border_style(c->st, side), t;
++
++	if (s <= CSS_BORDER_STYLE_HIDDEN)
++		return 0;
++	t = get[side](c->st, &len, &unit);
++	return line_width(c, t, len, unit, true);
++}
++
++static void f_border_width(struct cv *c, int side)
++{
++	put_px(c->out, border_px(c, side), 0);
++}
++
++static void f_outline(struct cv *c, int width)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	css_color col = 0;
++
++	if (width) {
++		uint8_t t = css_computed_outline_width(c->st, &len, &unit);
++		put_px(c->out, line_width(c, t, len, unit,
++			css_computed_outline_style(c->st) >
++			CSS_OUTLINE_STYLE_NONE), 0);
++		return;
++	}
++	if (css_computed_outline_color(c->st, &col) != CSS_OUTLINE_COLOR_COLOR)
++		col = colour_of(c);
++	put_colour(c->out, col);
++}
++
++static void f_rule(struct cv *c, int width)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	css_color col = 0;
++
++	if (width) {
++		uint8_t t = css_computed_column_rule_width(c->st, &len, &unit);
++		put_px(c->out, line_width(c, t, len, unit,
++			css_computed_column_rule_style(c->st) >
++			CSS_COLUMN_RULE_STYLE_HIDDEN), 0);
++		return;
++	}
++	if (css_computed_column_rule_color(c->st, &col) !=
++			CSS_COLUMN_RULE_COLOR_COLOR)
++		col = colour_of(c);
++	put_colour(c->out, col);
++}
++
++static void f_radius(struct cv *c, int corner)
++{
++	css_fixed h = 0, v = 0;
++	css_unit hu = CSS_UNIT_PX, vu = CSS_UNIT_PX;
++
++	css_computed_border_corner_radius(c->st, corner, &h, &hu, &v, &vu);
++	put_len(c, h, hu, -1);
++	if (h != v || hu != vu) {
++		put(c->out, " ");
++		put_len(c, v, vu, -1);
++	}
++}
++
++/* ---- sizes and places ---------------------------------------------------- */
++
++typedef uint8_t (*cv_len_get)(const css_computed_style *, css_fixed *,
++		css_unit *);
++
++static void put_intrinsic(struct cv *c, css_fixed kind)
++{
++	put(c->out, kind == CSS_INTRINSIC_MIN_CONTENT ? "min-content" :
++			kind == CSS_INTRINSIC_MAX_CONTENT ? "max-content" :
++			"fit-content");
++}
++
++static void f_size(struct cv *c, int height)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t t;
++	int at0 = 0, half = 0, at1 = 0;
++
++	/* the used size, of the box that box-sizing names */
++	if (c->box != NULL && !is_plain_inline(c->box)) {
++		const struct box *b = c->box;
++		int v = sane(height ? b->height : b->width);
++
++		if (css_computed_box_sizing(c->st) == CSS_BOX_SIZING_BORDER_BOX ||
++		    b->type == BOX_TABLE) {
++			int w, h;
++
++			border_box(b, &w, &h);
++			v = height ? h : w;
++		}
++		put_px(c->out, v, 0);
++		return;
++	}
++	t = height ? css_computed_height(c->st, &len, &unit) :
++			css_computed_width(c->st, &len, &unit);
++	if (t == CSS_WIDTH_SET)
++		put_len(c, len, unit, -1);
++	else if (t == CSS_WIDTH_INTRINSIC && !height)
++		put_intrinsic(c, len);
++	/* libcss calls a calc() width auto, but not when asked for its px */
++	else if (t == CSS_WIDTH_AUTO && !height &&
++			css_computed_width_px(c->st, &c->units, 0, &at0) ==
++				CSS_WIDTH_SET &&
++			css_computed_width_px(c->st, &c->units, 5000, &half) ==
++				CSS_WIDTH_SET &&
++			css_computed_width_px(c->st, &c->units, 10000, &at1) ==
++				CSS_WIDTH_SET)
++		put_calc(c, at0, half, at1);
++}
++
++static void f_minmax(struct cv *c, int arg)
++{
++	static const cv_len_get get[4] = {
++		css_computed_min_width, css_computed_min_height,
++		css_computed_max_width, css_computed_max_height
++	};
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t t = get[arg](c->st, &len, &unit);
++
++	if (arg == 0 ? css_computed_min_width_is_auto(c->st) :
++	    arg == 1 && css_computed_min_height_is_auto(c->st)) {
++		/* auto means something on flex and grid items only */
++		put(c->out, is_flex_or_grid(parent_display(c)) ? "auto" :
++				"0px");
++		return;
++	}
++	if (t == CSS_MAX_WIDTH_SET)
++		put_len(c, len, unit, -1);
++	else if (t == CSS_MAX_WIDTH_INTRINSIC)
++		put_intrinsic(c, len);
++}
++
++static void f_margin(struct cv *c, int side)
++{
++	static const cv_len_get get[4] = {
++		css_computed_margin_top, css_computed_margin_right,
++		css_computed_margin_bottom, css_computed_margin_left
++	};
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int cw = containing_width(c);
++
++	if (get[side](c->st, &len, &unit) == CSS_MARGIN_SET) {
++		put_len(c, len, unit, cw);
++	} else if (cw >= 0) {
++		int v = c->box->margin[side];
++
++		put_px(c->out, v <= -CV_SANE || v >= CV_SANE ? 0 : v, 0);
++	} else {
++		put(c->out, "auto");
++	}
++}
++
++/* From the style: the box's padding has the room of its scrollbars in it. */
++static void f_padding(struct cv *c, int side)
++{
++	static const cv_len_get get[4] = {
++		css_computed_padding_top, css_computed_padding_right,
++		css_computed_padding_bottom, css_computed_padding_left
++	};
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (get[side](c->st, &len, &unit) == CSS_PADDING_SET)
++		put_len(c, len, unit, containing_width(c));
++}
++
++static uint8_t inset_of(const css_computed_style *st, int side,
++		css_fixed *len, css_unit *unit)
++{
++	switch (side) {
++	case TOP: return css_computed_top(st, len, unit);
++	case RIGHT: return css_computed_right(st, len, unit);
++	case BOTTOM: return css_computed_bottom(st, len, unit);
++	default: return css_computed_left(st, len, unit);
++	}
++}
++
++static void f_inset(struct cv *c, int side)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t t, pos = CSS_POSITION_STATIC;
++	int cw, ch, w, h, x, y, px = 0, py = 0, v;
++	const struct box *b = c->box, *p;
++	bool vertical = side == TOP || side == BOTTOM;
++
++	t = inset_of(c->st, side, &len, &unit);
++	if (b != NULL)
++		pos = position_of(b);
++	if (pos == CSS_POSITION_STATIC || pos == CSS_POSITION_STICKY) {
++		/* not moved by it: what the style says */
++		if (t == CSS_TOP_SET)
++			put_len(c, len, unit, -1);
++		return;
++	}
++	containing_size(c, &cw, &ch);
++	if (pos == CSS_POSITION_RELATIVE) {
++		css_fixed olen = 0;
++		css_unit ounit = CSS_UNIT_PX;
++		uint8_t o = inset_of(c->st, (side + 2) % 4, &olen, &ounit);
++		int first = vertical ? TOP : css_computed_direction(c->st) ==
++				CSS_DIRECTION_RTL ? RIGHT : LEFT;
++
++		/* one shift: a side is minus the other. With both set, top
++		 * and the side text starts at count. */
++		if (t == CSS_TOP_SET && (o != CSS_TOP_SET || side == first)) {
++			put_len(c, len, unit, vertical ? ch : cw);
++		} else if (o != CSS_TOP_SET) {
++			put(c->out, "0px");
++		} else if (is_calc(ounit)) {
++			struct cv_buf other, *save = c->out;
++
++			cv_buf_init(&other);
++			c->out = &other;
++			put_len(c, olen, ounit, vertical ? ch : cw);
++			c->out = save;
++			put_px(c->out, -strtod(other.p, NULL), 0);
++			cv_buf_free(&other);
++		} else {
++			put_len(c, -olen, ounit, vertical ? ch : cw);
++		}
++		return;
++	}
++	if (t == CSS_TOP_SET) {
++		put_len(c, len, unit, vertical ? ch : cw);
++		return;
++	}
++	/* absolute: from its margin edge to its containing block's edge */
++	box_coords(c->box, &x, &y);
++	p = containing(b);
++	if (p != NULL)
++		box_coords((struct box *) p, &px, &py);
++	border_box(b, &w, &h);
++	x -= px + b->border[LEFT].width + b->margin[LEFT];
++	y -= py + b->border[TOP].width + b->margin[TOP];
++	v = side == TOP ? y : side == LEFT ? x :
++		side == BOTTOM ? ch - y - b->margin[TOP] - h -
++				b->margin[BOTTOM] :
++		cw - x - b->margin[LEFT] - w - b->margin[RIGHT];
++	if (v > -CV_SANE && v < CV_SANE)
++		put_px(c->out, v, 0);
++}
++
++static void f_flex_basis(struct cv *c, int arg)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t t = css_computed_flex_basis(c->st, &len, &unit);
++
++	(void) arg;
++	if (t == CSS_FLEX_BASIS_SET && unit == CSS_UNIT_PX && len == 0)
++		put(c->out, "0%");	/* "flex: 1", which libcss makes 0px */
++	else if (t == CSS_FLEX_BASIS_SET)
++		put_len(c, len, unit, -1);
++	else if (t == CSS_FLEX_BASIS_CONTENT)
++		put(c->out, "content");
++}
++
++static void f_gap(struct cv *c, int column)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t t = column ? css_computed_column_gap(c->st, &len, &unit) :
++			css_computed_row_gap(c->st, &len, &unit);
++
++	if (t == CSS_COLUMN_GAP_SET)
++		put_len(c, len, unit, -1);
++}
++
++static void f_columns(struct cv *c, int arg)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int32_t n = 0;
++	bool count = css_computed_column_count(c->st, &n) ==
++			CSS_COLUMN_COUNT_SET;
++	bool width = css_computed_column_width(c->st, &len, &unit) ==
++			CSS_COLUMN_WIDTH_SET;
++
++	if (arg != 0 && width)
++		put_len(c, len, unit, -1);
++	if (arg == 2 && width && count)
++		put(c->out, " ");
++	if (arg != 1 && count)
++		put_int(c->out, FIXTOINT(n));
++	if (arg == 2 && !width && !count)
++		put(c->out, "auto");
++}
++
++static void f_spacing(struct cv *c, int arg)
++{
++	css_fixed h = 0, v = 0;
++	css_unit hu = CSS_UNIT_PX, vu = CSS_UNIT_PX;
++
++	(void) arg;
++	if (css_computed_border_spacing(c->st, &h, &hu, &v, &vu) !=
++			CSS_BORDER_SPACING_SET)
++		return;
++	put_len(c, h, hu, -1);
++	if (h != v || hu != vu) {
++		put(c->out, " ");
++		put_len(c, v, vu, -1);
++	}
++}
++
++static void f_clip(struct cv *c, int arg)
++{
++	css_computed_clip_rect r;
++
++	(void) arg;
++	if (css_computed_clip(c->st, &r) != CSS_CLIP_RECT)
++		return;
++	put(c->out, "rect(");
++	if (r.top_auto) put(c->out, "auto");
++	else put_len(c, r.top, r.tunit, -1);
++	put(c->out, ", ");
++	if (r.right_auto) put(c->out, "auto");
++	else put_len(c, r.right, r.runit, -1);
++	put(c->out, ", ");
++	if (r.bottom_auto) put(c->out, "auto");
++	else put_len(c, r.bottom, r.bunit, -1);
++	put(c->out, ", ");
++	if (r.left_auto) put(c->out, "auto");
++	else put_len(c, r.left, r.lunit, -1);
++	put(c->out, ")");
++}
++
++/* ---- text ---------------------------------------------------------------- */
++
++static void f_font_size(struct cv *c, int arg)
++{
++	(void) arg;
++	put_px(c->out, font_px(c), CV_ERR);
++}
++
++/* a family name that needs no quotes: an identifier */
++static bool is_ident(const char *s, size_t n)
++{
++	size_t i;
++
++	if (n == 0 || isdigit((unsigned char) s[0]) ||
++	    (s[0] == '-' && n > 1 && isdigit((unsigned char) s[1])))
++		return false;
++	for (i = 0; i < n; i++)
++		if (!isalnum((unsigned char) s[i]) && s[i] != '-' &&
++		    s[i] != '_' && (unsigned char) s[i] < 128)
++			return false;
++	return true;
++}
++
++static void f_family(struct cv *c, int arg)
++{
++	static const char *const generic[] = { NULL, "serif", "sans-serif",
++		"cursive", "fantasy", "monospace" };
++	lwc_string **names = NULL, *last = NULL;
++	uint8_t t = css_computed_font_family(c->st, &names);
++	const char *g = t < 6 ? generic[t] : NULL;
++
++	(void) arg;
++	for (; names != NULL && *names != NULL; names++) {
++		const char *s = lwc_string_data(*names);
++		size_t n = lwc_string_length(*names);
++
++		if (last != NULL)
++			put(c->out, ", ");
++		if (is_ident(s, n))
++			put_n(c->out, s, n);
++		else
++			put_quoted(c->out, s, n);
++		last = *names;
++	}
++	/* the list may end with the generic name already */
++	if (g != NULL && (last == NULL ||
++			lwc_string_length(last) != strlen(g) ||
++			strncasecmp(lwc_string_data(last), g, strlen(g)) != 0)) {
++		if (last != NULL)
++			put(c->out, ", ");
++		put(c->out, g);
++	}
++}
++
++static void f_line_height(struct cv *c, int arg)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t t = css_computed_line_height(c->st, &len, &unit);
++	double fs = font_px(c), err = CV_ERR * (fs + 1);
++
++	(void) arg;
++	if (t == CSS_LINE_HEIGHT_NUMBER)
++		put_px(c->out, FIXTOFLT(len) * fs, err);
++	else if (t == CSS_LINE_HEIGHT_DIMENSION && unit == CSS_UNIT_PCT)
++		put_px(c->out, FIXTOFLT(len) * fs / 100, err / 10);
++	else if (t == CSS_LINE_HEIGHT_DIMENSION)
++		put_len(c, len, unit, 0);
++}
++
++static void f_text_len(struct cv *c, int arg)
++{
++	static const cv_len_get get[3] = {
++		css_computed_letter_spacing, css_computed_word_spacing,
++		css_computed_text_indent
++	};
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (get[arg](c->st, &len, &unit) == CSS_LETTER_SPACING_SET &&
++	    (arg != 0 || len != 0))	/* letter-spacing: 0 is "normal" */
++		put_len(c, len, unit, -1);
++}
++
++static void f_valign(struct cv *c, int arg)
++{
++	static const char *const w[] = { NULL, "baseline", "sub", "super",
++		"top", "text-top", "middle", "bottom", "text-bottom" };
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint8_t t = css_computed_vertical_align(c->st, &len, &unit);
++
++	(void) arg;
++	if (t == CSS_VERTICAL_ALIGN_SET)
++		put_len(c, len, unit, -1);
++	else if (t < 9 && w[t] != NULL)
++		put(c->out, w[t]);
++}
++
++/* text-decoration-color, -line, -thickness and the shorthand */
++static void f_decoration(struct cv *c, int arg)
++{
++	uint8_t line = css_computed_text_decoration(c->st);
++	uint8_t style = css_computed_text_decoration_style(c->st);
++	int32_t thick = css_computed_text_decoration_thickness(c->st);
++	css_color col = 0;
++	bool current = css_computed_text_decoration_color(c->st, &col) !=
++			CSS_TEXT_DECORATION_COLOR_COLOR;
++	const char *sep = "";
++
++	if (arg == 0) {
++		put_colour(c->out, current ? colour_of(c) : col);
++		return;
++	}
++	if ((arg == 1 || arg == 3) && line != CSS_TEXT_DECORATION_NONE) {
++		if (line & CSS_TEXT_DECORATION_UNDERLINE) {
++			put(c->out, "underline");
++			sep = " ";
++		}
++		if (line & CSS_TEXT_DECORATION_OVERLINE) {
++			put(c->out, sep);
++			put(c->out, "overline");
++			sep = " ";
++		}
++		if (line & CSS_TEXT_DECORATION_LINE_THROUGH) {
++			put(c->out, sep);
++			put(c->out, "line-through");
++			sep = " ";
++		}
++		if (line & CSS_TEXT_DECORATION_BLINK) {
++			put(c->out, sep);
++			put(c->out, "blink");
++			sep = " ";
++		}
++	}
++	if ((arg == 2 || arg == 3) && thick > 0) {
++		put(c->out, sep);
++		put_px(c->out, thick, 0);
++		sep = " ";
++	}
++	if (arg == 3 && style > CSS_TEXT_DECORATION_STYLE_SOLID &&
++	    style < kw_text_decoration_style.n) {
++		put(c->out, sep);
++		put(c->out, text_decoration_style_words[style]);
++		sep = " ";
++	}
++	if (arg == 3 && !current) {
++		put(c->out, sep);
++		put_colour(c->out, col);
++	}
++}
++
++static void f_list_image(struct cv *c, int arg)
++{
++	lwc_string *url = NULL;
++
++	(void) arg;
++	css_computed_list_style_image(c->st, &url);
++	if (url != NULL)
++		put_url(c->out, url);
++}
++
++static void f_quotes(struct cv *c, int arg)
++{
++	lwc_string **q = NULL;
++	const char *sep = "";
++
++	(void) arg;
++	css_computed_quotes(c->st, &q);
++	for (; q != NULL && *q != NULL; q++, sep = " ") {
++		put(c->out, sep);
++		put_quoted(c->out, lwc_string_data(*q), lwc_string_length(*q));
++	}
++}
++
++static void f_counter(struct cv *c, int reset)
++{
++	const css_computed_counter *k = NULL;
++	const char *sep = "";
++
++	if (reset)
++		css_computed_counter_reset(c->st, &k);
++	else
++		css_computed_counter_increment(c->st, &k);
++	for (; k != NULL && k->name != NULL; k++, sep = " ") {
++		put(c->out, sep);
++		put_n(c->out, lwc_string_data(k->name),
++				lwc_string_length(k->name));
++		put(c->out, " ");
++		put_int(c->out, FIXTOINT(k->value));
++	}
++}
++
++static void f_content(struct cv *c, int arg)
++{
++	const css_computed_content_item *i = NULL;
++	uint8_t t = css_computed_content(c->st, &i);
++	const char *sep = "";
++
++	(void) arg;
++	/* ::before without content is not made; browsers say "none" */
++	if (c->src->absent || t == CSS_CONTENT_NONE) {
++		put(c->out, "none");
++		return;
++	}
++	if (t != CSS_CONTENT_SET)
++		return;
++	for (; i != NULL && i->type != CSS_COMPUTED_CONTENT_NONE;
++			i++, sep = " ") {
++		lwc_string *s;
++
++		put(c->out, sep);
++		switch (i->type) {
++		case CSS_COMPUTED_CONTENT_STRING:
++			put_quoted(c->out, lwc_string_data(i->data.string),
++					lwc_string_length(i->data.string));
++			break;
++		case CSS_COMPUTED_CONTENT_URI:
++			put_url(c->out, i->data.uri);
++			break;
++		case CSS_COMPUTED_CONTENT_ATTR:
++			s = i->data.attr;
++			put(c->out, "attr(");
++			put_n(c->out, lwc_string_data(s), lwc_string_length(s));
++			put(c->out, ")");
++			break;
++		case CSS_COMPUTED_CONTENT_COUNTER:
++			s = i->data.counter.name;
++			put(c->out, "counter(");
++			put_n(c->out, lwc_string_data(s), lwc_string_length(s));
++			put(c->out, ")");
++			break;
++		case CSS_COMPUTED_CONTENT_COUNTERS:
++			s = i->data.counters.name;
++			put(c->out, "counters(");
++			put_n(c->out, lwc_string_data(s), lwc_string_length(s));
++			put(c->out, ", ");
++			s = i->data.counters.sep;
++			put_quoted(c->out, lwc_string_data(s),
++					lwc_string_length(s));
++			put(c->out, ")");
++			break;
++		case CSS_COMPUTED_CONTENT_OPEN_QUOTE:
++			put(c->out, "open-quote");
++			break;
++		case CSS_COMPUTED_CONTENT_CLOSE_QUOTE:
++			put(c->out, "close-quote");
++			break;
++		case CSS_COMPUTED_CONTENT_NO_OPEN_QUOTE:
++			put(c->out, "no-open-quote");
++			break;
++		default:
++			put(c->out, "no-close-quote");
++			break;
++		}
++	}
++}
++
++static void f_stroke_width(struct cv *c, int arg)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	(void) arg;
++	if (css_computed_stroke_width(c->st, &len, &unit) ==
++			CSS_STROKE_WIDTH_SET)
++		put_len(c, len, unit, -1);
++}
++
++/* ---- backgrounds, shadows ------------------------------------------------ */
++
++static void f_bg_image(struct cv *c, int arg)
++{
++	lwc_string *url = NULL;
++
++	(void) arg;
++	css_computed_background_image(c->st, &url);
++	if (url != NULL)
++		put_url(c->out, url);
++}
++
++/* both, or only one, of background-position */
++static void f_bg_pos(struct cv *c, int arg)
++{
++	css_fixed h = 0, v = 0;
++	css_unit hu = CSS_UNIT_PCT, vu = CSS_UNIT_PCT;
++
++	if (css_computed_background_position(c->st, &h, &hu, &v, &vu) !=
++			CSS_BACKGROUND_POSITION_SET)
++		return;
++	if (arg != 2)
++		put_len(c, h, hu, -1);
++	if (arg == 0)
++		put(c->out, " ");
++	if (arg != 1)
++		put_len(c, v, vu, -1);
++}
++
++static void put_bg_axis(struct cv *c, int code)
++{
++	if (code == 0) {
++		put(c->out, "auto");
++	} else if (code <= -1000) {	/* p_background_size.c: -(1000 + P) */
++		put_int(c->out, -code - 1000);
++		put(c->out, "%");
++	} else {
++		put_px(c->out, code, 0);
++	}
++}
++
++static void f_bg_size(struct cv *c, int arg)
++{
++	int32_t v = css_computed_background_size(c->st);
++	int w = (int16_t)((uint32_t) v >> 16);
++	int h = (int16_t)((uint32_t) v & 0xffff);
++
++	(void) arg;
++	if (v == 0)
++		return;
++	if (w == -1 || w == -2) {
++		put(c->out, w == -1 ? "cover" : "contain");
++		return;
++	}
++	put_bg_axis(c, w);
++	if (h != 0) {
++		put(c->out, " ");
++		put_bg_axis(c, h);
++	}
++}
++
++static void f_object_pos(struct cv *c, int arg)
++{
++	uint8_t kw = css_computed_macsurf_object_position(c->st);
++	uint32_t v = (uint32_t) css_computed_macsurf_object_position_xy(c->st);
++	int axis;
++
++	(void) arg;
++	for (axis = 0; axis < 2; axis++) {
++		int k = axis == 0 ? (kw >> 2) & 3 : kw & 3;
++		int q = (int)(axis == 0 ? (v >> 16) & 0x3fff : v & 0x3fff);
++		bool px = ((v >> (axis == 0 ? 30 : 14)) & 1) != 0;
++
++		if (axis == 1)
++			put(c->out, " ");
++		if ((v >> 31) == 0) {
++			put(c->out, k == CSS_MACSURF_OBJECT_POSITION_START ?
++				"0%" : k == CSS_MACSURF_OBJECT_POSITION_END ?
++				"100%" : "50%");
++			continue;
++		}
++		if (q & 0x2000)
++			q -= 0x4000;	/* quarters, 14 bits, signed */
++		if (px && k == CSS_MACSURF_OBJECT_POSITION_END) {
++			put(c->out, "calc(100% - ");
++			put_num(c->out, q / 4.0);
++			put(c->out, "px)");
++		} else {
++			put_num(c->out, q / 4.0);
++			put(c->out, px ? "px" : "%");
++		}
++	}
++}
++
++static void f_shadow(struct cv *c, int arg)
++{
++	const int32_t *sh = css_computed_box_shadow_full(c->st);
++	int i, k, n = sh == NULL ? 0 : sh[0];
++
++	(void) arg;
++	if (n > CSS_BOX_SHADOW_MAX)
++		n = CSS_BOX_SHADOW_MAX;
++	for (i = 0; i < n; i++) {
++		const int32_t *f = sh + 1 + i * CSS_BOX_SHADOW_FIELDS;
++
++		if (i > 0)
++			put(c->out, ", ");
++		put_colour(c->out, (f[4] & CSS_BOX_SHADOW_FLAG_CURRENT) ?
++				colour_of(c) : (css_color) f[5]);
++		for (k = 0; k < 4; k++) {
++			put(c->out, " ");
++			put_px(c->out, f[k], 0);
++		}
++		if (f[4] & CSS_BOX_SHADOW_FLAG_INSET)
++			put(c->out, " inset");
++	}
++}
++
++static void f_text_shadow(struct cv *c, int arg)
++{
++	int32_t packed = 0;
++	uint32_t v;
++	int h, y, r, g, b;
++
++	(void) arg;
++	if (css_computed_macsurf_text_shadow(c->st, &packed) !=
++			CSS_MACSURF_TEXT_SHADOW_SET)
++		return;
++	/* s_macsurf_text_shadow.c: two 6 bit offsets, 4 bit blur, RGB565 */
++	v = (uint32_t) packed;
++	h = (int)((v >> 26) & 0x3f);
++	y = (int)((v >> 20) & 0x3f);
++	if (h & 0x20) h -= 0x40;
++	if (y & 0x20) y -= 0x40;
++	r = (int)((v >> 11) & 0x1f);
++	g = (int)((v >> 5) & 0x3f);
++	b = (int)(v & 0x1f);
++	put_colour(c->out, 0xff000000u |
++			(uint32_t)((r << 3) | (r >> 2)) << 16 |
++			(uint32_t)((g << 2) | (g >> 4)) << 8 |
++			(uint32_t)((b << 3) | (b >> 2)));
++	put(c->out, " ");
++	put_px(c->out, h, 0);
++	put(c->out, " ");
++	put_px(c->out, y, 0);
++	put(c->out, " ");
++	put_px(c->out, (int)((v >> 16) & 0xf), 0);
++}
++
++/* ---- grid ---------------------------------------------------------------- */
++
++static void f_grid_line(struct cv *c, int arg)
++{
++	uint32_t v = (uint32_t) css_computed_macsurf_grid_placement(c->st);
++	bool row = arg >= 2, end = (arg & 1) != 0;
++	int start = (int)((v >> (row ? 16 : 8)) & 0xff);
++	int span = (int)((v >> (row ? 24 : 0)) & 0xff);
++
++	if (span == 255) {		/* to the last line */
++		if (end)
++			put(c->out, "-1");
++		else
++			put_int(c->out, start > 0 ? start : 1);
++		return;
++	}
++	/* "span 2" alone is the start; after a line, the end */
++	if (!end && start > 0) {
++		put_int(c->out, start);
++	} else if (span > 1 && end == (start > 0)) {
++		put(c->out, "span ");
++		put_int(c->out, span);
++	}
++}
++
++/* The track units of p_macsurf_grid.c / p_macsurf_grid_rows.c. */
++static void f_tracks(struct cv *c, int arg)
++{
++	const int32_t *t = arg == 0 ? css_computed_macsurf_grid_tracks(c->st) :
++			arg == 1 ? css_computed_macsurf_grid_row_tracks(c->st) :
++			css_computed_macsurf_auto_row_tracks(c->st);
++	int i;
++
++	/* what layout made of the columns: scripts count them */
++	if (arg == 0 && c->box != NULL && c->box->grid_columns != NULL) {
++		const int *w = c->box->grid_columns;
++
++		for (i = 1; i <= w[0]; i++) {
++			if (i > 1)
++				put(c->out, " ");
++			put_px(c->out, w[i], 0);
++		}
++		return;
++	}
++	for (i = 0; t != NULL && i < 8; i++) {
++		int unit = (int)(((uint32_t) t[i] >> 28) & 0xf);
++		int32_t v = (int32_t)((uint32_t) t[i] & 0x0fffffffu);
++
++		if (v & 0x08000000)
++			v -= 0x10000000;
++		if (unit == 0)
++			break;
++		if (i > 0)
++			put(c->out, " ");
++		switch (unit) {
++		case 1:
++			put_near(c->out, v / 256.0, 1 / 256.0);
++			put(c->out, "fr");
++			break;
++		case 2:
++			put_px(c->out, v, 0);
++			break;
++		case 3:
++			put_near(c->out, v / 256.0, 1 / 256.0);
++			put(c->out, "%");
++			break;
++		case 5:
++			put(c->out, "minmax(");
++			put_px(c->out, v, 0);
++			put(c->out, ", 1fr)");
++			break;
++		case 9:
++			put(c->out, "minmax(0px, ");
++			put_px(c->out, v, 0);
++			put(c->out, ")");
++			break;
++		case 10:
++			put(c->out, "minmax(");
++			put_px(c->out, v, 0);
++			put(c->out, ", auto)");
++			break;
++		case 11:	/* 15 bits of px, 12 of fr in 1/256 */
++			put(c->out, "minmax(");
++			put_px(c->out, (v >> 12) & 0x7fff, 0);
++			put(c->out, ", ");
++			put_near(c->out, (v & 0xfff) / 256.0, 1 / 256.0);
++			put(c->out, "fr)");
++			break;
++		case 14: {	/* 14 bits of % in 1/64, 14 of px in 1/4 */
++			int px = v & 0x3fff;
++
++			if (px & 0x2000)
++				px -= 0x4000;
++			put(c->out, "calc(");
++			put_near(c->out, (v - px) / 0x4000 / 64.0, 1 / 64.0);
++			put(c->out, px < 0 ? "% - " : "% + ");
++			put_px(c->out, abs(px) / 4.0, 0);
++			put(c->out, ")");
++			break;
++		}
++		case 12:
++			put(c->out, "min-content");
++			break;
++		case 13:
++			put(c->out, "max-content");
++			break;
++		default:
++			put(c->out, "auto");
++			break;
++		}
++	}
++}
++
++/* ---- transform ----------------------------------------------------------- */
++
++typedef double cv_mat[16];	/* by columns, as matrix3d() writes it */
++
++static void mat_mul(cv_mat m, const cv_mat b)
++{
++	cv_mat r;
++	int col, row, k;
++
++	for (col = 0; col < 4; col++)
++		for (row = 0; row < 4; row++) {
++			double s = 0;
++			for (k = 0; k < 4; k++)
++				s += m[k * 4 + row] * b[col * 4 + k];
++			r[col * 4 + row] = s;
++		}
++	memcpy(m, r, sizeof r);
++}
++
++static void mat_unit(cv_mat m)
++{
++	int i;
++
++	for (i = 0; i < 16; i++)
++		m[i] = i % 5 == 0;
++}
++
++static void put_matrix(struct cv_buf *b, const cv_mat m)
++{
++	static const int flat[6] = { 0, 1, 4, 5, 12, 13 };
++	bool is2d = m[2] == 0 && m[3] == 0 && m[6] == 0 && m[7] == 0 &&
++			m[8] == 0 && m[9] == 0 && m[10] == 1 && m[11] == 0 &&
++			m[14] == 0 && m[15] == 1;
++	int i, n = is2d ? 6 : 16;
++
++	put(b, is2d ? "matrix(" : "matrix3d(");
++	for (i = 0; i < n; i++) {
++		double v = m[is2d ? flat[i] : i];
++
++		if (i > 0)
++			put(b, ", ");
++		put_num(b, fabs(v) < 1e-9 ? 0 : v);	/* cos 90deg */
++	}
++	put(b, ")");
++}
++
++/* One argument of a transform function: a number, a length or an angle. */
++static bool mat_arg(struct cv *c, const char **ps, double ref, double *v)
++{
++	char *end;
++	const char *s = *ps;
++
++	while (*s == ' ' || *s == ',')
++		s++;
++	*v = strtod(s, &end);
++	if (end == s)
++		return false;
++	s = end;
++	if (*s == '%') {
++		*v = *v * ref / 100;
++		s++;
++	} else if (strncasecmp(s, "rem", 3) == 0) {
++		*v *= c->units.root_style != NULL ? FIXTOFLT(
++			css_unit_len2css_px(c->st, &c->units, F_1,
++				CSS_UNIT_REM)) : 16;
++	} else if (strncasecmp(s, "em", 2) == 0) {
++		*v *= font_px(c);
++	} else if (strncasecmp(s, "vw", 2) == 0) {
++		*v *= FIXTOFLT(c->units.viewport_width) / 100;
++	} else if (strncasecmp(s, "vh", 2) == 0) {
++		*v *= FIXTOFLT(c->units.viewport_height) / 100;
++	} else if (strncasecmp(s, "turn", 4) == 0) {
++		*v *= 360;
++	} else if (strncasecmp(s, "rad", 3) == 0) {
++		*v *= 180 / 3.14159265358979323846;
++	} else if (strncasecmp(s, "grad", 4) == 0) {
++		*v *= 0.9;
++	}
++	while (isalpha((unsigned char) *s))
++		s++;
++	while (*s == ' ')
++		s++;
++	*ps = s;
++	return *s == ',' || *s == ')';
++}
++
++/* A transform list as in a style attribute; false: not one we can read. */
++static bool mat_parse(struct cv *c, const char *s, int w, int h, cv_mat m)
++{
++	mat_unit(m);
++	for (;;) {
++		char f[16];
++		double a[16];
++		size_t n = 0;
++		int k = 0;
++		cv_mat t;
++
++		while (*s == ' ')
++			s++;
++		if (*s == '\0')
++			return true;
++		while (*s != '(' && *s != '\0' && n + 1 < sizeof f)
++			f[n++] = (char) tolower((unsigned char) *s++);
++		f[n] = '\0';
++		if (*s++ != '(')
++			return false;
++		while (*s != ')') {
++			if (k == 16 || !mat_arg(c, &s, k == 0 &&
++					strcmp(f, "translatey") != 0 ? w : h,
++					&a[k]))
++				return false;
++			k++;
++		}
++		s++;
++		if (k == 0)
++			return false;
++		mat_unit(t);
++		if (strcmp(f, "translate") == 0 ||
++		    strcmp(f, "translate3d") == 0) {
++			t[12] = a[0];
++			t[13] = k > 1 ? a[1] : 0;
++			t[14] = k > 2 ? a[2] : 0;
++		} else if (strcmp(f, "translatex") == 0) {
++			t[12] = a[0];
++		} else if (strcmp(f, "translatey") == 0) {
++			t[13] = a[0];
++		} else if (strcmp(f, "translatez") == 0) {
++			t[14] = a[0];
++		} else if (strcmp(f, "scale") == 0 ||
++			   strcmp(f, "scale3d") == 0) {
++			t[0] = a[0];
++			t[5] = k > 1 ? a[1] : a[0];
++			t[10] = k > 2 ? a[2] : 1;
++		} else if (strcmp(f, "scalex") == 0) {
++			t[0] = a[0];
++		} else if (strcmp(f, "scaley") == 0) {
++			t[5] = a[0];
++		} else if (strcmp(f, "rotate") == 0 ||
++			   strcmp(f, "rotatez") == 0) {
++			double r = a[0] * 3.14159265358979323846 / 180;
++			t[0] = t[5] = cos(r);
++			t[1] = sin(r);
++			t[4] = -t[1];
++		} else if (strcmp(f, "skewx") == 0 || strcmp(f, "skew") == 0) {
++			t[4] = tan(a[0] * 3.14159265358979323846 / 180);
++			if (k > 1)
++				t[1] = tan(a[1] * 3.14159265358979323846 / 180);
++		} else if (strcmp(f, "skewy") == 0) {
++			t[1] = tan(a[0] * 3.14159265358979323846 / 180);
++		} else if (strcmp(f, "matrix") == 0 && k == 6) {
++			t[0] = a[0]; t[1] = a[1]; t[4] = a[2];
++			t[5] = a[3]; t[12] = a[4]; t[13] = a[5];
++		} else if (strcmp(f, "matrix3d") == 0 && k == 16) {
++			memcpy(t, a, sizeof t);
++		} else {
++			return false;
++		}
++		mat_mul(m, t);
++	}
++}
++
++static void f_transform(struct cv *c, int origin)
++{
++	int w, h;
++	int32_t packed = 0, packed_b;
++	uint32_t v;
++	int rot;
++	double tx, ty, sx, sy, r;
++	cv_mat m;
++	struct cv_buf raw;
++	bool inl;
++
++	if (c->box == NULL || is_plain_inline(c->box)) {
++		if (origin && c->box != NULL)
++			put(c->out, "0px 0px");
++		return;		/* "none", "50% 50%" */
++	}
++	border_box(c->box, &w, &h);
++	if (origin) {
++		float x, y;
++
++		box_transform_origin(c->st, w, h, 1.0f, &x, &y);
++		put_px(c->out, x, 0);
++		put(c->out, " ");
++		put_px(c->out, y, 0);
++		return;
++	}
++	if (css_computed_macsurf_transform(c->st, &packed) !=
++			CSS_MACSURF_TRANSFORM_SET)
++		return;
++	/* libcss keeps a translation in 8 bits. Sliders write theirs into
++	 * the style attribute and read it back: take it from there. */
++	cv_buf_init(&raw);
++	inl = !c->src->pseudo && cv_inline(c->src->node, "transform", &raw) &&
++			mat_parse(c, raw.p, w, h, m);
++	cv_buf_free(&raw);
++	if (inl) {
++		put_matrix(c->out, m);
++		return;
++	}
++	packed_b = css_computed_macsurf_transform_b(c->st);
++	v = (uint32_t) packed;
++	rot = (int)((v >> 16) & 0x7fff);
++	if (rot & 0x4000)
++		rot -= 0x8000;
++	tx = (int8_t)((v >> 8) & 0xff);
++	ty = (int8_t)(v & 0xff);
++	if (v >> 31) {
++		/* percentages, and the px beside them: calc(50% + 10px) */
++		uint32_t px = (uint32_t)
++				css_computed_macsurf_transform_c(c->st);
++
++		tx = tx * w / 100 + (int16_t)(px >> 16);
++		ty = ty * h / 100 + (int16_t)(px & 0xffff);
++	}
++	sx = (((uint32_t) packed_b >> 16) & 0xffff) / 256.0;
++	sy = ((uint32_t) packed_b & 0xffff) / 256.0;
++	r = rot / 64.0 * 3.14159265358979323846 / 180;
++	mat_unit(m);
++	m[0] = cos(r) * sx;
++	m[1] = sin(r) * sx;
++	m[4] = -sin(r) * sy;
++	m[5] = cos(r) * sy;
++	m[12] = tx;
++	m[13] = ty;
++	put_matrix(c->out, m);
++}
++
++/* ---- shorthands ---------------------------------------------------------- */
++
++/* top right bottom left, the shortest way: "1px", "1px 2px", ... */
++static void put_four(struct cv_buf *out, struct cv_buf v[4])
++{
++	bool lr = strcmp(v[3].p, v[1].p) == 0;
++	bool tb = strcmp(v[2].p, v[0].p) == 0;
++	int i, n = !lr ? 4 : !tb ? 3 : strcmp(v[1].p, v[0].p) != 0 ? 2 : 1;
++
++	for (i = 0; i < n; i++) {
++		if (i > 0)
++			put(out, " ");
++		put(out, v[i].p);
++	}
++}
++
++static void f_sides(struct cv *c, int arg)
++{
++	static const char *const pat[6] = { "border-%s-color",
++		"border-%s-style", "border-%s-width", "margin-%s",
++		"padding-%s", "%s" };
++	static const char *const side[4] = { "top", "right", "bottom", "left" };
++	struct cv_buf v[4];
++	char name[CV_NAME_MAX];
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		cv_buf_init(&v[i]);
++		snprintf(name, sizeof name, pat[arg], side[i]);
++		cv_read(c, name, &v[i]);
++	}
++	put_four(c->out, v);
++	for (i = 0; i < 4; i++)
++		cv_buf_free(&v[i]);
++}
++
++static void f_corners(struct cv *c, int arg)
++{
++	struct cv_buf h[4], v[4], *save = c->out;
++	int i;
++	bool same = true;
++
++	(void) arg;
++	if (c->src->absent) {
++		put(c->out, "0px");
++		return;
++	}
++	for (i = 0; i < 4; i++) {
++		css_fixed hl = 0, vl = 0;
++		css_unit hu = CSS_UNIT_PX, vu = CSS_UNIT_PX;
++
++		cv_buf_init(&h[i]);
++		cv_buf_init(&v[i]);
++		css_computed_border_corner_radius(c->st, i, &hl, &hu, &vl, &vu);
++		c->out = &h[i];
++		put_len(c, hl, hu, -1);
++		c->out = &v[i];
++		put_len(c, vl, vu, -1);
++		if (strcmp(h[i].p, v[i].p) != 0)
++			same = false;
++	}
++	c->out = save;
++	put_four(c->out, h);
++	if (!same) {
++		put(c->out, " / ");
++		put_four(c->out, v);
++	}
++	for (i = 0; i < 4; i++) {
++		cv_buf_free(&h[i]);
++		cv_buf_free(&v[i]);
++	}
++}
++
++/* "1px solid rgb(...)" of one side */
++static void f_border_side(struct cv *c, int side)
++{
++	static const char *const pat[3] = { "border-%s-width",
++		"border-%s-style", "border-%s-color" };
++	static const char *const word[4] = { "top", "right", "bottom", "left" };
++	char name[CV_NAME_MAX];
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		if (i > 0)
++			put(c->out, " ");
++		snprintf(name, sizeof name, pat[i], word[side]);
++		cv_read(c, name, c->out);
++	}
++}
++
++/* all four sides, "" when they differ */
++static void f_border(struct cv *c, int arg)
++{
++	struct cv_buf a, b, *save = c->out;
++	int i;
++
++	(void) arg;
++	cv_buf_init(&a);
++	c->out = &a;
++	f_border_side(c, 0);
++	for (i = 1; i < 4; i++) {
++		bool same;
++
++		cv_buf_init(&b);
++		c->out = &b;
++		f_border_side(c, i);
++		same = strcmp(a.p, b.p) == 0;
++		cv_buf_free(&b);
++		if (!same)
++			break;
++	}
++	c->out = save;
++	if (i == 4)
++		put(c->out, a.p);
++	cv_buf_free(&a);
++}
++
++/* The other shorthands: their longhands in order. A value is left out when
++ * it is the word after '='; '?' before a name leaves out one that equals the
++ * value before it ("5px 5px" is "5px"); '/' stands between two. */
++static void f_join(struct cv *c, int arg)
++{
++	static const char *const list[] = {
++		"flex-grow flex-shrink flex-basis",
++		"flex-direction flex-wrap",
++		"align-content ?justify-content",
++		"align-items ?justify-items",
++		"align-self ?justify-self",
++		"overflow-x ?overflow-y",
++		"row-gap ?column-gap",
++		"overscroll-behavior-x ?overscroll-behavior-y",
++		"list-style-position list-style-image list-style-type",
++		"outline-color outline-style outline-width",
++		"column-rule-width column-rule-style=none column-rule-color",
++		"background-color background-image background-repeat "
++			"background-attachment background-position / "
++			"background-size background-origin background-clip",
++		"font-style=normal font-variant=normal font-weight=400 "
++			"font-size /line-height=normal font-family",
++	};
++	const char *s = list[arg], *sep = "";
++	struct cv_buf prev, v;
++
++	cv_buf_init(&prev);
++	while (*s != '\0') {
++		char name[CV_NAME_MAX], skip[16];
++		size_t n = 0, k = 0;
++		bool twin = false, slash = false;
++
++		while (*s == ' ')
++			s++;
++		if (*s == '/') {
++			slash = true;
++			s++;
++			while (*s == ' ')
++				s++;
++		}
++		if (*s == '?') {
++			twin = true;
++			s++;
++		}
++		while (*s != ' ' && *s != '=' && *s != '\0' &&
++				n + 1 < sizeof name)
++			name[n++] = *s++;
++		name[n] = '\0';
++		if (*s == '=')
++			for (s++; *s != ' ' && *s != '\0' &&
++					k + 1 < sizeof skip; s++)
++				skip[k++] = *s;
++		skip[k] = '\0';
++		cv_buf_init(&v);
++		cv_read(c, name, &v);
++		if ((k == 0 || strcmp(v.p, skip) != 0) &&
++		    !(twin && strcmp(v.p, prev.p) == 0)) {
++			put(c->out, sep);
++			if (slash)
++				put(c->out, "/ ");
++			put(c->out, v.p);
++			sep = " ";
++		}
++		prev.n = 0;
++		prev.p[0] = '\0';
++		put(&prev, v.p);
++		cv_buf_free(&v);
++	}
++	cv_buf_free(&prev);
++}
++
++/* grid-area, grid-column, grid-row: lines from the end that are auto are
++ * left out */
++static void f_grid_area(struct cv *c, int arg)
++{
++	static const char *const line[3][4] = {
++		{ "grid-row-start", "grid-column-start", "grid-row-end",
++			"grid-column-end" },
++		{ "grid-column-start", "grid-column-end", NULL, NULL },
++		{ "grid-row-start", "grid-row-end", NULL, NULL }
++	};
++	struct cv_buf v[4];
++	int i, n = arg == 0 ? 4 : 2, last = 0;
++
++	for (i = 0; i < n; i++) {
++		cv_buf_init(&v[i]);
++		cv_read(c, line[arg][i], &v[i]);
++		if (strcmp(v[i].p, "auto") != 0)
++			last = i;
++	}
++	for (i = 0; i <= last; i++) {
++		if (i > 0)
++			put(c->out, " / ");
++		put(c->out, v[i].p);
++	}
++	for (i = 0; i < n; i++)
++		cv_buf_free(&v[i]);
++}
++
++/* ---- the table ----------------------------------------------------------- */
++
++/* By name, in strcmp()'s order: cv_find() searches it by halves. */
++static const struct cv_prop cv_props[] = {
++	{ "-webkit-box-orient", "horizontal",
++		NULL, 0, NULL, CV_LONG },
++	{ "-webkit-font-smoothing", "auto",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "-webkit-line-clamp", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "-webkit-tap-highlight-color", "rgba(0, 0, 0, 0.18)",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "-webkit-text-fill-color", "rgb(0, 0, 0)",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED | CV_CURRENT },
++	{ "-webkit-text-stroke-color", "rgb(0, 0, 0)",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED | CV_CURRENT },
++	{ "-webkit-text-stroke-width", "0px",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "-webkit-user-modify", "read-only",
++		NULL, 0, NULL, CV_LONG },
++	{ "accent-color", "auto",
++		f_ui_colour, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "align-content", "normal",
++		f_keyword, 0, &kw_align_content, CV_LONG },
++	{ "align-items", "normal",
++		f_keyword, 0, &kw_align_items, CV_LONG },
++	{ "align-self", "auto",
++		f_keyword, 0, &kw_align_self, CV_LONG },
++	{ "animation", "none",
++		NULL, 0, NULL, 0 },
++	{ "animation-delay", "0s",
++		NULL, 0, NULL, CV_LONG },
++	{ "animation-direction", "normal",
++		NULL, 0, NULL, CV_LONG },
++	{ "animation-duration", "0s",
++		NULL, 0, NULL, CV_LONG },
++	{ "animation-fill-mode", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "animation-iteration-count", "1",
++		NULL, 0, NULL, CV_LONG },
++	{ "animation-name", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "animation-play-state", "running",
++		NULL, 0, NULL, CV_LONG },
++	{ "animation-timing-function", "ease",
++		NULL, 0, NULL, CV_LONG },
++	{ "appearance", "none",
++		f_appearance, 0, NULL, CV_LONG },
++	{ "aspect-ratio", "auto",
++		f_aspect, 0, NULL, CV_LONG },
++	{ "backdrop-filter", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "backface-visibility", "visible",
++		NULL, 0, NULL, CV_LONG },
++	{ "background", "",
++		f_join, 11, NULL, 0 },
++	{ "background-attachment", "scroll",
++		f_keyword, 0, &kw_background_attachment, CV_LONG },
++	{ "background-blend-mode", "normal",
++		f_keyword, 0, &kw_background_blend_mode, CV_LONG },
++	{ "background-clip", "border-box",
++		f_keyword, 0, &kw_background_clip, CV_LONG },
++	{ "background-color", "rgba(0, 0, 0, 0)",
++		f_bg_colour, 0, NULL, CV_LONG },
++	{ "background-image", "none",
++		f_bg_image, 0, NULL, CV_LONG },
++	{ "background-origin", "padding-box",
++		f_keyword, 0, &kw_background_origin, CV_LONG },
++	{ "background-position", "0% 0%",
++		f_bg_pos, 0, NULL, CV_LONG },
++	{ "background-position-x", "0%",
++		f_bg_pos, 1, NULL, 0 },
++	{ "background-position-y", "0%",
++		f_bg_pos, 2, NULL, 0 },
++	{ "background-repeat", "repeat",
++		f_keyword, 0, &kw_background_repeat, CV_LONG },
++	{ "background-size", "auto",
++		f_bg_size, 0, NULL, CV_LONG },
++	{ "border", "",
++		f_border, 0, NULL, 0 },
++	{ "border-bottom", "",
++		f_border_side, 2, NULL, 0 },
++	{ "border-bottom-color", "rgb(0, 0, 0)",
++		f_border_colour, 2, NULL, CV_LONG | CV_CURRENT },
++	{ "border-bottom-left-radius", "0px",
++		f_radius, 3, NULL, CV_LONG },
++	{ "border-bottom-right-radius", "0px",
++		f_radius, 2, NULL, CV_LONG },
++	{ "border-bottom-style", "none",
++		f_keyword, 0, &kw_border_bottom_style, CV_LONG },
++	{ "border-bottom-width", "0px",
++		f_border_width, 2, NULL, CV_LONG },
++	{ "border-collapse", "separate",
++		f_keyword, 0, &kw_border_collapse, CV_LONG | CV_INHERITED },
++	{ "border-color", "",
++		f_sides, 0, NULL, 0 },
++	{ "border-image-outset", "0",
++		NULL, 0, NULL, CV_LONG },
++	{ "border-image-repeat", "stretch",
++		NULL, 0, NULL, CV_LONG },
++	{ "border-image-slice", "100%",
++		NULL, 0, NULL, CV_LONG },
++	{ "border-image-source", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "border-image-width", "1",
++		NULL, 0, NULL, CV_LONG },
++	{ "border-left", "",
++		f_border_side, 3, NULL, 0 },
++	{ "border-left-color", "rgb(0, 0, 0)",
++		f_border_colour, 3, NULL, CV_LONG | CV_CURRENT },
++	{ "border-left-style", "none",
++		f_keyword, 0, &kw_border_left_style, CV_LONG },
++	{ "border-left-width", "0px",
++		f_border_width, 3, NULL, CV_LONG },
++	{ "border-radius", "",
++		f_corners, 0, NULL, 0 },
++	{ "border-right", "",
++		f_border_side, 1, NULL, 0 },
++	{ "border-right-color", "rgb(0, 0, 0)",
++		f_border_colour, 1, NULL, CV_LONG | CV_CURRENT },
++	{ "border-right-style", "none",
++		f_keyword, 0, &kw_border_right_style, CV_LONG },
++	{ "border-right-width", "0px",
++		f_border_width, 1, NULL, CV_LONG },
++	{ "border-spacing", "0px",
++		f_spacing, 0, NULL, CV_LONG },
++	{ "border-style", "",
++		f_sides, 1, NULL, 0 },
++	{ "border-top", "",
++		f_border_side, 0, NULL, 0 },
++	{ "border-top-color", "rgb(0, 0, 0)",
++		f_border_colour, 0, NULL, CV_LONG | CV_CURRENT },
++	{ "border-top-left-radius", "0px",
++		f_radius, 0, NULL, CV_LONG },
++	{ "border-top-right-radius", "0px",
++		f_radius, 1, NULL, CV_LONG },
++	{ "border-top-style", "none",
++		f_keyword, 0, &kw_border_top_style, CV_LONG },
++	{ "border-top-width", "0px",
++		f_border_width, 0, NULL, CV_LONG },
++	{ "border-width", "",
++		f_sides, 2, NULL, 0 },
++	{ "bottom", "auto",
++		f_inset, 2, NULL, CV_LONG },
++	{ "box-decoration-break", "slice",
++		f_keyword, 0, &kw_box_decoration_break, CV_LONG },
++	{ "box-shadow", "none",
++		f_shadow, 0, NULL, CV_LONG },
++	{ "box-sizing", "content-box",
++		f_box_sizing, 0, NULL, CV_LONG },
++	{ "break-after", "auto",
++		f_keyword, 0, &kw_break_after, CV_LONG },
++	{ "break-before", "auto",
++		f_keyword, 0, &kw_break_before, CV_LONG },
++	{ "break-inside", "auto",
++		f_keyword, 0, &kw_break_inside, CV_LONG },
++	{ "caption-side", "top",
++		f_keyword, 0, &kw_caption_side, CV_LONG | CV_INHERITED },
++	{ "caret-color", "rgb(0, 0, 0)",
++		f_ui_colour, 1, NULL, CV_LONG | CV_INHERITED | CV_CURRENT },
++	{ "clear", "none",
++		f_keyword, 0, &kw_clear, CV_LONG },
++	{ "clip", "auto",
++		f_clip, 0, NULL, CV_LONG },
++	{ "clip-path", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "color", "rgb(0, 0, 0)",
++		f_colour, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "color-scheme", "normal",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "column-count", "auto",
++		f_columns, 0, NULL, CV_LONG },
++	{ "column-fill", "balance",
++		f_keyword, 0, &kw_column_fill, CV_LONG },
++	{ "column-gap", "normal",
++		f_gap, 1, NULL, CV_LONG },
++	{ "column-rule", "",
++		f_join, 10, NULL, 0 },
++	{ "column-rule-color", "rgb(0, 0, 0)",
++		f_rule, 0, NULL, CV_LONG | CV_CURRENT },
++	{ "column-rule-style", "none",
++		f_keyword, 0, &kw_column_rule_style, CV_LONG },
++	{ "column-rule-width", "3px",
++		f_rule, 1, NULL, CV_LONG },
++	{ "column-span", "none",
++		f_keyword, 0, &kw_column_span, CV_LONG },
++	{ "column-width", "auto",
++		f_columns, 1, NULL, CV_LONG },
++	{ "columns", "",
++		f_columns, 2, NULL, 0 },
++	{ "contain", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "container-name", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "container-type", "normal",
++		NULL, 0, NULL, CV_LONG },
++	{ "content", "normal",
++		f_content, 0, NULL, CV_LONG },
++	{ "content-visibility", "visible",
++		NULL, 0, NULL, CV_LONG },
++	{ "counter-increment", "none",
++		f_counter, 0, NULL, CV_LONG },
++	{ "counter-reset", "none",
++		f_counter, 1, NULL, CV_LONG },
++	{ "counter-set", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "cursor", "auto",
++		f_keyword, 0, &kw_cursor, CV_LONG | CV_INHERITED },
++	{ "direction", "ltr",
++		f_keyword, 0, &kw_direction, CV_LONG | CV_INHERITED },
++	{ "display", "inline",
++		f_display, 0, NULL, CV_LONG },
++	{ "empty-cells", "show",
++		f_keyword, 0, &kw_empty_cells, CV_LONG | CV_INHERITED },
++	{ "field-sizing", "fixed",
++		NULL, 0, NULL, CV_LONG },
++	{ "fill", "rgb(0, 0, 0)",
++		f_paint, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "fill-opacity", "1",
++		f_number, 1, NULL, CV_LONG | CV_INHERITED },
++	{ "filter", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "flex", "",
++		f_join, 0, NULL, 0 },
++	{ "flex-basis", "auto",
++		f_flex_basis, 0, NULL, CV_LONG },
++	{ "flex-direction", "row",
++		f_keyword, 0, &kw_flex_direction, CV_LONG },
++	{ "flex-flow", "",
++		f_join, 1, NULL, 0 },
++	{ "flex-grow", "0",
++		f_number, 3, NULL, CV_LONG },
++	{ "flex-shrink", "1",
++		f_number, 4, NULL, CV_LONG },
++	{ "flex-wrap", "nowrap",
++		f_keyword, 0, &kw_flex_wrap, CV_LONG },
++	{ "float", "none",
++		f_keyword, 0, &kw_float, CV_LONG },
++	{ "font", "",
++		f_join, 12, NULL, CV_INHERITED },
++	{ "font-family", "sans-serif",
++		f_family, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "font-feature-settings", "normal",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "font-kerning", "auto",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "font-size", "16px",
++		f_font_size, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "font-stretch", "100%",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "font-style", "normal",
++		f_keyword, 0, &kw_font_style, CV_LONG | CV_INHERITED },
++	{ "font-variant", "normal",
++		f_keyword, 0, &kw_font_variant, CV_LONG | CV_INHERITED },
++	{ "font-variant-caps", "normal",
++		f_keyword, 0, &kw_font_variant, CV_LONG | CV_INHERITED },
++	{ "font-variant-ligatures", "normal",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "font-variant-numeric", "normal",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "font-weight", "400",
++		f_weight, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "gap", "",
++		f_join, 6, NULL, 0 },
++	{ "grid-area", "",
++		f_grid_area, 0, NULL, 0 },
++	{ "grid-auto-columns", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "grid-auto-flow", "row",
++		f_keyword, 0, &kw_grid_auto_flow, CV_LONG },
++	{ "grid-auto-rows", "auto",
++		f_tracks, 2, NULL, CV_LONG },
++	{ "grid-column", "",
++		f_grid_area, 1, NULL, 0 },
++	{ "grid-column-end", "auto",
++		f_grid_line, 1, NULL, CV_LONG },
++	{ "grid-column-start", "auto",
++		f_grid_line, 0, NULL, CV_LONG },
++	{ "grid-row", "",
++		f_grid_area, 2, NULL, 0 },
++	{ "grid-row-end", "auto",
++		f_grid_line, 3, NULL, CV_LONG },
++	{ "grid-row-start", "auto",
++		f_grid_line, 2, NULL, CV_LONG },
++	{ "grid-template-areas", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "grid-template-columns", "none",
++		f_tracks, 0, NULL, CV_LONG },
++	{ "grid-template-rows", "none",
++		f_tracks, 1, NULL, CV_LONG },
++	{ "height", "auto",
++		f_size, 1, NULL, CV_LONG },
++	{ "hyphens", "manual",
++		f_keyword, 0, &kw_hyphens, CV_LONG | CV_INHERITED },
++	{ "image-orientation", "from-image",
++		NULL, 0, NULL, CV_LONG },
++	{ "image-rendering", "auto",
++		f_keyword, 0, &kw_image_rendering, CV_LONG | CV_INHERITED },
++	{ "inset", "",
++		f_sides, 5, NULL, 0 },
++	{ "interpolate-size", "numeric-only",
++		NULL, 0, NULL, CV_LONG },
++	{ "isolation", "auto",
++		f_keyword, 0, &kw_isolation, CV_LONG },
++	{ "justify-content", "normal",
++		f_keyword, 0, &kw_justify_content, CV_LONG },
++	{ "justify-items", "normal",
++		f_keyword, 0, &kw_justify_items, CV_LONG },
++	{ "justify-self", "auto",
++		f_keyword, 0, &kw_justify_self, CV_LONG },
++	{ "left", "auto",
++		f_inset, 3, NULL, CV_LONG },
++	{ "letter-spacing", "normal",
++		f_text_len, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "line-break", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "line-height", "normal",
++		f_line_height, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "list-style", "",
++		f_join, 8, NULL, 0 },
++	{ "list-style-image", "none",
++		f_list_image, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "list-style-position", "outside",
++		f_keyword, 0, &kw_list_style_position, CV_LONG | CV_INHERITED },
++	{ "list-style-type", "disc",
++		f_keyword, 0, &kw_list_style_type, CV_LONG | CV_INHERITED },
++	{ "margin", "",
++		f_sides, 3, NULL, 0 },
++	{ "margin-bottom", "0px",
++		f_margin, 2, NULL, CV_LONG },
++	{ "margin-left", "0px",
++		f_margin, 3, NULL, CV_LONG },
++	{ "margin-right", "0px",
++		f_margin, 1, NULL, CV_LONG },
++	{ "margin-top", "0px",
++		f_margin, 0, NULL, CV_LONG },
++	{ "mask-image", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "mask-position", "0% 0%",
++		NULL, 0, NULL, CV_LONG },
++	{ "mask-repeat", "repeat",
++		NULL, 0, NULL, CV_LONG },
++	{ "mask-size", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "max-height", "none",
++		f_minmax, 3, NULL, CV_LONG },
++	{ "max-width", "none",
++		f_minmax, 2, NULL, CV_LONG },
++	{ "min-height", "0px",
++		f_minmax, 1, NULL, CV_LONG },
++	{ "min-width", "0px",
++		f_minmax, 0, NULL, CV_LONG },
++	{ "mix-blend-mode", "normal",
++		NULL, 0, NULL, CV_LONG },
++	{ "object-fit", "fill",
++		f_keyword, 0, &kw_object_fit, CV_LONG },
++	{ "object-position", "50% 50%",
++		f_object_pos, 0, NULL, CV_LONG },
++	{ "opacity", "1",
++		f_number, 0, NULL, CV_LONG },
++	{ "order", "0",
++		f_integer, 0, NULL, CV_LONG },
++	{ "orphans", "2",
++		f_integer, 1, NULL, CV_LONG | CV_INHERITED },
++	{ "outline", "",
++		f_join, 9, NULL, 0 },
++	{ "outline-color", "rgb(0, 0, 0)",
++		f_outline, 0, NULL, CV_LONG | CV_CURRENT },
++	{ "outline-offset", "0px",
++		NULL, 0, NULL, CV_LONG },
++	{ "outline-style", "none",
++		f_keyword, 0, &kw_outline_style, CV_LONG },
++	{ "outline-width", "3px",
++		f_outline, 1, NULL, CV_LONG },
++	{ "overflow", "",
++		f_join, 5, NULL, 0 },
++	{ "overflow-wrap", "normal",
++		f_keyword, 0, &kw_overflow_wrap, CV_LONG | CV_INHERITED },
++	{ "overflow-x", "visible",
++		f_keyword, 0, &kw_overflow_x, CV_LONG },
++	{ "overflow-y", "visible",
++		f_keyword, 0, &kw_overflow_y, CV_LONG },
++	{ "overscroll-behavior", "auto",
++		f_join, 7, NULL, 0 },
++	{ "overscroll-behavior-x", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "overscroll-behavior-y", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "padding", "",
++		f_sides, 4, NULL, 0 },
++	{ "padding-bottom", "0px",
++		f_padding, 2, NULL, CV_LONG },
++	{ "padding-left", "0px",
++		f_padding, 3, NULL, CV_LONG },
++	{ "padding-right", "0px",
++		f_padding, 1, NULL, CV_LONG },
++	{ "padding-top", "0px",
++		f_padding, 0, NULL, CV_LONG },
++	{ "page-break-after", "auto",
++		f_keyword, 0, &kw_page_break_after, 0 },
++	{ "page-break-before", "auto",
++		f_keyword, 0, &kw_page_break_before, 0 },
++	{ "page-break-inside", "auto",
++		f_keyword, 0, &kw_page_break_inside, 0 },
++	{ "paint-order", "normal",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "perspective", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "place-content", "",
++		f_join, 2, NULL, 0 },
++	{ "place-items", "",
++		f_join, 3, NULL, 0 },
++	{ "place-self", "",
++		f_join, 4, NULL, 0 },
++	{ "pointer-events", "auto",
++		f_keyword, 0, &kw_pointer_events, CV_LONG | CV_INHERITED },
++	{ "position", "static",
++		f_keyword, 0, &kw_position, CV_LONG },
++	{ "print-color-adjust", "economy",
++		NULL, 0, NULL, CV_LONG },
++	{ "quotes", "auto",
++		f_quotes, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "resize", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "right", "auto",
++		f_inset, 1, NULL, CV_LONG },
++	{ "rotate", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "row-gap", "normal",
++		f_gap, 0, NULL, CV_LONG },
++	{ "scale", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-behavior", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-margin-bottom", "0px",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-margin-left", "0px",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-margin-right", "0px",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-margin-top", "0px",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-padding-bottom", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-padding-left", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-padding-right", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-padding-top", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-snap-align", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-snap-stop", "normal",
++		NULL, 0, NULL, CV_LONG },
++	{ "scroll-snap-type", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "scrollbar-color", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "scrollbar-gutter", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "scrollbar-width", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "shape-image-threshold", "0",
++		NULL, 0, NULL, CV_LONG },
++	{ "shape-margin", "0px",
++		NULL, 0, NULL, CV_LONG },
++	{ "shape-outside", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "stroke", "none",
++		f_paint, 1, NULL, CV_LONG | CV_INHERITED },
++	{ "stroke-opacity", "1",
++		f_number, 2, NULL, CV_LONG | CV_INHERITED },
++	{ "stroke-width", "1px",
++		f_stroke_width, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "tab-size", "8",
++		f_integer, 3, NULL, CV_LONG | CV_INHERITED },
++	{ "table-layout", "auto",
++		f_keyword, 0, &kw_table_layout, CV_LONG },
++	{ "text-align", "start",
++		f_keyword, 0, &kw_text_align, CV_LONG | CV_INHERITED },
++	{ "text-align-last", "auto",
++		f_keyword, 0, &kw_text_align_last, CV_LONG | CV_INHERITED },
++	{ "text-decoration", "none",
++		f_decoration, 3, NULL, CV_LONG },
++	{ "text-decoration-color", "rgb(0, 0, 0)",
++		f_decoration, 0, NULL, CV_LONG | CV_CURRENT },
++	{ "text-decoration-line", "none",
++		f_decoration, 1, NULL, CV_LONG },
++	{ "text-decoration-skip-ink", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "text-decoration-style", "solid",
++		f_keyword, 0, &kw_text_decoration_style, CV_LONG },
++	{ "text-decoration-thickness", "auto",
++		f_decoration, 2, NULL, CV_LONG },
++	{ "text-emphasis-color", "rgb(0, 0, 0)",
++		NULL, 0, NULL, CV_LONG | CV_CURRENT },
++	{ "text-emphasis-style", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "text-indent", "0px",
++		f_text_len, 2, NULL, CV_LONG | CV_INHERITED },
++	{ "text-justify", "auto",
++		f_keyword, 0, &kw_text_justify, CV_LONG | CV_INHERITED },
++	{ "text-orientation", "mixed",
++		NULL, 0, NULL, CV_LONG },
++	{ "text-overflow", "clip",
++		f_keyword, 0, &kw_text_overflow, CV_LONG },
++	{ "text-rendering", "auto",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "text-shadow", "none",
++		f_text_shadow, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "text-transform", "none",
++		f_keyword, 0, &kw_text_transform, CV_LONG | CV_INHERITED },
++	{ "text-underline-offset", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "text-underline-position", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "text-wrap-mode", "wrap",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "text-wrap-style", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "top", "auto",
++		f_inset, 0, NULL, CV_LONG },
++	{ "touch-action", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "transform", "none",
++		f_transform, 0, NULL, CV_LONG },
++	{ "transform-box", "view-box",
++		NULL, 0, NULL, CV_LONG },
++	{ "transform-origin", "50% 50%",
++		f_transform, 1, NULL, CV_LONG },
++	{ "transform-style", "flat",
++		NULL, 0, NULL, CV_LONG },
++	{ "transition", "all",
++		NULL, 0, NULL, 0 },
++	{ "transition-behavior", "normal",
++		NULL, 0, NULL, CV_LONG },
++	{ "transition-delay", "0s",
++		NULL, 0, NULL, CV_LONG },
++	{ "transition-duration", "0s",
++		NULL, 0, NULL, CV_LONG },
++	{ "transition-property", "all",
++		NULL, 0, NULL, CV_LONG },
++	{ "transition-timing-function", "ease",
++		NULL, 0, NULL, CV_LONG },
++	{ "translate", "none",
++		NULL, 0, NULL, CV_LONG },
++	{ "unicode-bidi", "normal",
++		f_keyword, 0, &kw_unicode_bidi, CV_LONG },
++	{ "user-select", "auto",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "vertical-align", "baseline",
++		f_valign, 0, NULL, CV_LONG },
++	{ "visibility", "visible",
++		f_keyword, 0, &kw_visibility, CV_LONG | CV_INHERITED },
++	{ "white-space", "normal",
++		f_keyword, 0, &kw_white_space, CV_INHERITED },
++	{ "white-space-collapse", "collapse",
++		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++	{ "widows", "2",
++		f_integer, 2, NULL, CV_LONG | CV_INHERITED },
++	{ "width", "auto",
++		f_size, 0, NULL, CV_LONG },
++	{ "will-change", "auto",
++		NULL, 0, NULL, CV_LONG },
++	{ "word-break", "normal",
++		f_keyword, 0, &kw_word_break, CV_LONG | CV_INHERITED },
++	{ "word-spacing", "0px",
++		f_text_len, 1, NULL, CV_LONG | CV_INHERITED },
++	{ "writing-mode", "horizontal-tb",
++		f_keyword, 0, &kw_writing_mode, CV_LONG | CV_INHERITED },
++	{ "z-index", "auto",
++		f_integer, 4, NULL, CV_LONG },
++	{ "zoom", "1",
++		NULL, 0, NULL, CV_LONG },};
++
++#define CV_NPROPS (sizeof cv_props / sizeof cv_props[0])
++
++static const struct cv_prop *cv_find(const char *name)
++{
++	size_t lo = 0, hi = CV_NPROPS;
++
++	while (lo < hi) {
++		size_t mid = (lo + hi) / 2;
++		int r = strcmp(name, cv_props[mid].name);
++
++		if (r == 0)
++			return &cv_props[mid];
++		if (r < 0)
++			hi = mid;
++		else
++			lo = mid + 1;
++	}
++	return NULL;
++}
++
++/* The physical side of a logical property (margin-inline-start is
++ * margin-left, or margin-right in an rtl element; horizontal writing only).
++ * two gets the other side's name when it is about both, else "". */
++static bool cv_logical(const char *name, bool rtl, char one[CV_NAME_MAX],
++		char two[CV_NAME_MAX])
++{
++	static const char *const family[] = { "margin-", "padding-", "border-",
++		"inset-" };
++	const char *s, *a, *b;
++	int f, bound = 0;
++	bool block;
++
++	two[0] = '\0';
++	s = name;
++	if (strncmp(s, "min-", 4) == 0 || strncmp(s, "max-", 4) == 0) {
++		bound = 4;
++		s += 4;
++	}
++	if (strcmp(s, "inline-size") == 0 || strcmp(s, "block-size") == 0) {
++		snprintf(one, CV_NAME_MAX, "%.*s%s", bound, name,
++				s[0] == 'i' ? "width" : "height");
++		return true;
++	}
++	for (f = 0; f < 4; f++)
++		if (strncmp(name, family[f], strlen(family[f])) == 0)
++			break;
++	if (f == 4)
++		return false;
++	s = name + strlen(family[f]);
++	block = strncmp(s, "block", 5) == 0;
++	if (!block && strncmp(s, "inline", 6) != 0)
++		return false;
++	s += block ? 5 : 6;
++	a = block ? "top" : rtl ? "right" : "left";
++	b = block ? "bottom" : rtl ? "left" : "right";
++	if (strncmp(s, "-start", 6) == 0) {
++		s += 6;
++		b = NULL;
++	} else if (strncmp(s, "-end", 4) == 0) {
++		s += 4;
++		a = b;
++		b = NULL;
++	}
++	if (*s != '\0' && (f != 2 || (strcmp(s, "-width") != 0 &&
++			strcmp(s, "-style") != 0 && strcmp(s, "-color") != 0)))
++		return false;
++	snprintf(one, CV_NAME_MAX, "%s%s%s", f == 3 ? "" : family[f], a, s);
++	if (b != NULL)
++		snprintf(two, CV_NAME_MAX, "%s%s%s", f == 3 ? "" : family[f],
++				b, s);
++	return true;
++}
++
++bool cv_name(const char *name, bool css, char out[CV_NAME_MAX])
++{
++	static const char *const alias[][2] = {
++		{ "grid-column-gap", "column-gap" }, { "grid-gap", "gap" },
++		{ "grid-row-gap", "row-gap" },
++		{ "overflow-block", "overflow-y" },
++		{ "overflow-inline", "overflow-x" },
++		{ "word-wrap", "overflow-wrap" },
++	};
++	char one[CV_NAME_MAX], two[CV_NAME_MAX];
++	const char *s = name;
++	size_t n = 0, i;
++
++	if (!css && strcmp(name, "cssFloat") == 0)
++		s = "float";
++	else if (!css && strncasecmp(name, "webkit", 6) == 0 &&
++			isupper((unsigned char) name[6]))
++		out[n++] = '-';
++	for (; *s != '\0'; s++) {
++		bool up = *s >= 'A' && *s <= 'Z';
++
++		if (n + 3 > CV_NAME_MAX || (!up && *s != '-' &&
++				(*s < 'a' || *s > 'z')))
++			return false;	/* most misses: "0", "then", ... */
++		if (up && !css && s != name)
++			out[n++] = '-';
++		else if (up && !css && n == 0)
++			return false;	/* "Color" */
++		out[n++] = (char)(up ? *s + 32 : *s);
++	}
++	out[n] = '\0';
++	if (cv_find(out) != NULL)
++		return true;
++	if (strncmp(out, "-webkit-", 8) == 0) {
++		memmove(out, out + 8, n - 7);
++		if (cv_find(out) != NULL)
++			return true;
++	}
++	for (i = 0; i < sizeof alias / sizeof alias[0]; i++)
++		if (strcmp(out, alias[i][0]) == 0) {
++			strcpy(out, alias[i][1]);
++			return true;
++		}
++	return cv_logical(out, false, one, two);
++}
++
++bool cv_inline(struct dom_node *node, const char *name, struct cv_buf *out)
++{
++	dom_string *attr = NULL;
++	const char *s, *e;
++	size_t len = strlen(name);
++	bool found = false;
++
++	if (node == NULL || dom_element_get_attribute((dom_element *) node,
++			corestring_dom_style, &attr) != DOM_NO_ERR ||
++	    attr == NULL)
++		return false;
++	s = dom_string_data(attr);
++	e = s + dom_string_byte_length(attr);
++	while (s < e) {
++		const char *start = s, *colon = NULL, *bang = NULL, *end;
++		int depth = 0;
++		char quote = 0;
++
++		for (; s < e && (*s != ';' || depth > 0 || quote); s++) {
++			if (quote) {
++				if (*s == quote)
++					quote = 0;
++			} else if (*s == '"' || *s == '\'') {
++				quote = *s;
++			} else if (*s == '(') {
++				depth++;
++			} else if (*s == ')' && depth > 0) {
++				depth--;
++			} else if (*s == ':' && colon == NULL) {
++				colon = s;
++			} else if (*s == '!' && depth == 0) {
++				bang = s;
++			}
++		}
++		end = bang != NULL ? bang : s;
++		s++;
++		if (colon == NULL)
++			continue;
++		while (start < colon && isspace((unsigned char) *start))
++			start++;
++		while (colon > start && isspace((unsigned char) colon[-1]))
++			colon--;
++		/* a custom property's name has its case */
++		if ((size_t)(colon - start) != len || (name[1] == '-' ?
++				strncmp(start, name, len) :
++				strncasecmp(start, name, len)) != 0)
++			continue;
++		colon += strcspn(colon, ":") + 1;
++		while (colon < end && isspace((unsigned char) *colon))
++			colon++;
++		while (end > colon && isspace((unsigned char) end[-1]))
++			end--;
++		if (end <= colon)
++			continue;
++		out->n = 0;	/* the last one counts */
++		out->p[0] = '\0';
++		put_n(out, colon, (size_t)(end - colon));
++		found = true;
++	}
++	dom_string_unref(attr);
++	return found;
++}
++
++static void cv_write(struct cv *c, const struct cv_prop *p)
++{
++	size_t before = c->out->n;
++
++	if (c->src->absent && !(p->flags & CV_INHERITED) &&
++	    p->write != f_content && !(p->write != NULL &&
++			p->initial[0] == '\0')) {
++		/* the initial value */
++	} else if (p->kw != NULL) {
++		uint8_t v = p->kw->get(c->st);
++
++		if (v < p->kw->n && p->kw->word[v] != NULL)
++			put(c->out, p->kw->word[v]);
++	} else if (p->write != NULL) {
++		p->write(c, p->arg);
++	} else if (!c->src->pseudo) {
++		cv_inline(c->src->node, p->name, c->out);
++	}
++	if (c->out->n != before)
++		return;
++	if (p->flags & CV_CURRENT)
++		put_colour(c->out, colour_of(c));
++	else
++		put(c->out, p->initial);
++}
++
++static void cv_read(struct cv *c, const char *name, struct cv_buf *out)
++{
++	const struct cv_prop *p = cv_find(name);
++	struct cv_buf *save = c->out;
++
++	c->out = out;
++	if (p != NULL)
++		cv_write(c, p);
++	c->out = save;
++}
++
++void cv_value(const struct cv_source *src, const char *name,
++		struct cv_buf *out)
++{
++	const struct cv_prop *p = cv_find(name);
++	const css_unit_ctx none = { 0 };
++
++	if (src == NULL || src->style == NULL) {
++		char one[CV_NAME_MAX], two[CV_NAME_MAX];
++
++		/* no cascade: its sheets are still loading, or it is not a
++		 * document's. The style attribute is known. */
++		if (src != NULL && cv_inline(src->node, name, out))
++			return;
++		if (p == NULL && cv_logical(name, false, one, two))
++			p = cv_find(one);
++		if (p != NULL && p->write != f_display)
++			put(out, p->flags & CV_CURRENT ? "rgb(0, 0, 0)" :
++					p->initial);
++		return;
++	}
++	struct cv c = {
++		.src = src,
++		.st = src->style,
++		.box = src->pseudo || (src->box != NULL &&
++				src->box->type == BOX_CONTENTS) ?
++				NULL : src->box,
++		.out = out,
++		.units = src->html != NULL ? src->html->unit_len_ctx : none,
++	};
++	if (src->html != NULL && src->html->layout != NULL &&
++	    src->html->layout->style != NULL)
++		c.units.root_style = src->html->layout->style;
++	if (p != NULL) {
++		cv_write(&c, p);
++	} else {
++		char one[CV_NAME_MAX], two[CV_NAME_MAX];
++		struct cv_buf other;
++
++		if (!cv_logical(name, css_computed_direction(c.st) ==
++				CSS_DIRECTION_RTL, one, two))
++			return;
++		cv_read(&c, one, out);
++		if (two[0] == '\0')
++			return;
++		cv_buf_init(&other);
++		cv_read(&c, two, &other);
++		if (strcmp(other.p, out->p) != 0) {
++			if (strcmp(name, "border-inline") == 0 ||
++			    strcmp(name, "border-block") == 0) {
++				out->n = 0;	/* no such shorthand */
++				out->p[0] = '\0';
++			} else {
++				put(out, " ");
++				put(out, other.p);
++			}
++		}
++		cv_buf_free(&other);
++	}
++}
++
++/* ---- enumeration --------------------------------------------------------- */
++
++/* The longhands, by name, the -webkit- ones last. */
++static unsigned short cv_order[CV_NPROPS];
++static unsigned cv_n_order;
++
++unsigned cv_count(void)
++{
++	size_t i;
++	int webkit;
++
++	if (cv_n_order == 0)
++		for (webkit = 0; webkit < 2; webkit++)
++			for (i = 0; i < CV_NPROPS; i++)
++				if ((cv_props[i].flags & CV_LONG) &&
++				    (cv_props[i].name[0] == '-') == webkit)
++					cv_order[cv_n_order++] =
++							(unsigned short) i;
++	return cv_n_order;
++}
++
++const char *cv_item(unsigned i)
++{
++	return i < cv_count() ? cv_props[cv_order[i]].name : NULL;
++}
++
++#else
++typedef int computed_value_c_not_empty;
++#endif
+diff --git a/content/handlers/javascript/quickjs/computed_value.h b/content/handlers/javascript/quickjs/computed_value.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/javascript/quickjs/computed_value.h
+@@ -0,0 +1,76 @@
++/*
++ * VitaBrowser unit 732: the value of one CSS property of one element, as
++ * getComputedStyle() writes it (see computed_value.c).
++ */
++
++#ifndef VB_COMPUTED_VALUE_H
++#define VB_COMPUTED_VALUE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#include <libcss/libcss.h>
++
++struct box;
++struct dom_node;
++struct html_content;
++
++/** A string that grows; short ones stay in it. */
++struct cv_buf {
++	char *p;		/**< always terminated */
++	size_t n, cap;
++	bool oom;
++	char small[200];
++};
++
++void cv_buf_init(struct cv_buf *b);
++void cv_buf_free(struct cv_buf *b);
++
++/** What a value is read from. */
++struct cv_source {
++	/** the element's style, or its pseudo-element's */
++	const css_computed_style *style;
++	/** style is the element's, of a pseudo-element no rule makes: it has
++	 * the inherited properties of style and the initial value of others */
++	bool absent;
++	/** its box, laid out, or NULL (display: none, a pseudo-element) */
++	struct box *box;
++	/** the element, or NULL */
++	struct dom_node *node;
++	/** style is a pseudo-element's */
++	bool pseudo;
++	/** the document, or NULL */
++	const struct html_content *html;
++};
++
++/** The longest property name cv_name() takes, with its terminator. */
++#define CV_NAME_MAX 48
++
++/**
++ * A property's CSS name.
++ *
++ * \param name  as a script wrote it: borderTopColor, border-top-color,
++ *              cssFloat, webkitTransform
++ * \param css   only CSS names count (getPropertyValue)
++ * \param out   the CSS name
++ * \return false when there is no such property
++ */
++bool cv_name(const char *name, bool css, char out[CV_NAME_MAX]);
++
++/**
++ * Add the value of a property to out.
++ *
++ * \param src   what to read it from; NULL: the initial value
++ * \param name  a name from cv_name()
++ */
++void cv_value(const struct cv_source *src, const char *name,
++		struct cv_buf *out);
++
++/** The value of name in an element's style attribute, raw; false: none. */
++bool cv_inline(struct dom_node *node, const char *name, struct cv_buf *out);
++
++/** Number of longhands an enumeration lists, and the i-th one's CSS name. */
++unsigned cv_count(void);
++const char *cv_item(unsigned i);
++
++#endif
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -81,6 +81,7 @@
+ #include "content/llcache.h"	/* patch 282: llcache_handle_get_header */
+ #include "content/content_factory.h"
+ #include "macos9_reconvert.h"
++#include "computed_value.h"	/* unit 732 */
+ #ifdef __vita__
+ #include <psp2/kernel/threadmgr.h>	/* the stack guard, js_newheap */
+ #endif
+@@ -3142,11 +3143,14 @@
+ 	return 0;
+ }
+ 
++static void qjs_cs_forget(void);	/* unit 732 */
++
+ static void qjs_geom_settle_begin(void)
+ {
+ 	g_geom_settled = 0;
+ 	g_geom_settled_c = NULL;
+ 	g_geom_burst++;		/* unit 708 */
++	qjs_cs_forget();	/* unit 732 */
+ }
+ 
+ 
+@@ -11417,29 +11421,6 @@
+ 	return 613;
+ }
+ 
+-/* CSS display keyword. Only the values a script is likely to test are named;
+- * anything else answers "block", which is what an unknown block-level box
+- * behaves as. `none` is the one that must never be wrong -- see
+- * qjs_get_computed_style. */
+-static const char *qjs_css_display_name(uint8_t v)
+-{
+-	switch (v) {
+-	case CSS_DISPLAY_NONE:         return "none";
+-	case CSS_DISPLAY_INLINE:       return "inline";
+-	case CSS_DISPLAY_INLINE_BLOCK: return "inline-block";
+-	case CSS_DISPLAY_FLEX:         return "flex";
+-	case CSS_DISPLAY_INLINE_FLEX:  return "inline-flex";
+-	case CSS_DISPLAY_GRID:         return "grid";
+-	case CSS_DISPLAY_INLINE_GRID:  return "inline-grid";
+-	case CSS_DISPLAY_FLOW_ROOT:    return "flow-root";
+-	case CSS_DISPLAY_TABLE:        return "table";
+-	case CSS_DISPLAY_TABLE_CELL:   return "table-cell";
+-	case CSS_DISPLAY_TABLE_ROW:    return "table-row";
+-	case CSS_DISPLAY_LIST_ITEM:    return "list-item";
+-	default:                       return "block";
+-	}
+-}
+-
+ /* fixes1014 - is the box tree in a state where geometry answers are TRUE?
+  *
+  * The DONE gate (fixes1012) is crash-correct but it created a WINDOW OF LIES:
+@@ -12497,119 +12478,6 @@
+ 	}
+ }
+ 
+-/* fixes1011 - getComputedStyle, over the REAL cascade.
+- *
+- * It returned only what was in the inline `style` attribute, so
+- *   getComputedStyle(el).display === 'none'
+- * -- one of the most-executed lines on the web -- was false for everything
+- * hidden by a stylesheet, a class, or the UA sheet. Scripts that toggle
+- * visibility by reading it first therefore made the wrong decision every time,
+- * silently.
+- *
+- * Reads box->style through the css_computed_* accessors. Only the properties
+- * scripts actually read are covered rather than all 155: display, visibility,
+- * position, width/height, color/background-color, font-size/family/weight,
+- * line-height, opacity, overflow, z-index, text-align, float. Anything else
+- * falls back to the inline value, which is what the old implementation always
+- * did -- so this is strictly additive, never a regression.
+- *
+- * SERIALIZATION MATTERS as much as the value. getComputedStyle().width is
+- * "100px" (a string with units), offsetWidth is a number, and colours are
+- * "rgb(r, g, b)". Handing back a bare number where a string is expected makes
+- * parseInt() succeed and string comparisons fail, which is the sort of wrong
+- * that produces NaN three lines later instead of an error here. */
+-static void qjs_cs_px(JSContext *ctx, JSValue o, const char *name, int px)
+-{
+-	char buf[32];
+-	sprintf(buf, "%dpx", px);
+-	JS_SetPropertyStr(ctx, o, name, JS_NewString(ctx, buf));
+-}
+-
+-static void qjs_cs_colour(JSContext *ctx, JSValue o, const char *name,
+-		css_color c)
+-{
+-	char buf[48];
+-	int a = (int)((c >> 24) & 0xff);
+-	/* libcss packs colour as 0xAARRGGBB. */
+-	if (a == 255) {
+-		sprintf(buf, "rgb(%d, %d, %d)",
+-			(int)((c >> 16) & 0xff), (int)((c >> 8) & 0xff),
+-			(int)(c & 0xff));
+-	} else {
+-		/* patch 212: keep the alpha, as browsers do -- transparent
+-		 * is "rgba(0, 0, 0, 0)", and it read as black "rgb(0, 0, 0)".
+-		 * Blink's form: 2 decimals when they round-trip to the same
+-		 * byte, else 3 (128 -> 0.5, 136 -> 0.533). */
+-		int hundred = (a * 100 + 127) / 255;
+-		char ab[8];
+-
+-		if ((hundred * 255 + 50) / 100 == a) {
+-			if (hundred % 10 == 0)
+-				sprintf(ab, "%d.%d", hundred / 100,
+-						(hundred / 10) % 10);
+-			else
+-				sprintf(ab, "0.%02d", hundred);
+-		} else {
+-			sprintf(ab, "0.%03d", (a * 1000 + 127) / 255);
+-		}
+-		if (a == 0)
+-			strcpy(ab, "0");
+-		sprintf(buf, "rgba(%d, %d, %d, %s)",
+-			(int)((c >> 16) & 0xff), (int)((c >> 8) & 0xff),
+-			(int)(c & 0xff), ab);
+-	}
+-	JS_SetPropertyStr(ctx, o, name, JS_NewString(ctx, buf));
+-}
+-
+-/* patch 295: qjs_cs_colour's formatting into a caller buffer, for
+- * colours composed into a larger string (box-shadow's list). */
+-static void qjs_cs_colour_str(css_color c, char *buf, size_t buflen)
+-{
+-	int a = (int)((c >> 24) & 0xff);
+-	/* libcss packs colour as 0xAARRGGBB. */
+-	if (a == 255) {
+-		snprintf(buf, buflen, "rgb(%d, %d, %d)",
+-			(int)((c >> 16) & 0xff), (int)((c >> 8) & 0xff),
+-			(int)(c & 0xff));
+-	} else {
+-		int hundred = (a * 100 + 127) / 255;
+-		char ab[8];
+-
+-		if ((hundred * 255 + 50) / 100 == a) {
+-			if (hundred % 10 == 0)
+-				snprintf(ab, sizeof ab, "%d.%d", hundred / 100,
+-						(hundred / 10) % 10);
+-			else
+-				snprintf(ab, sizeof ab, "0.%02d", hundred);
+-		} else {
+-			snprintf(ab, sizeof ab, "0.%03d", (a * 1000 + 127) / 255);
+-		}
+-		if (a == 0)
+-			strcpy(ab, "0");
+-		snprintf(buf, buflen, "rgba(%d, %d, %d, %s)",
+-			(int)((c >> 16) & 0xff), (int)((c >> 8) & 0xff),
+-			(int)(c & 0xff), ab);
+-	}
+-}
+-
+-/* patch 295: a computed length as getComputedStyle prints it. A
+- * percentage stays a percentage (the cascade cannot resolve it);
+- * anything else is the cascade's length in px, the convention
+- * font-size above already follows. */
+-static void qjs_cs_len_str(char *buf, size_t buflen, css_fixed len,
+-		css_unit unit)
+-{
+-	if (unit == CSS_UNIT_PCT) {
+-		double v = FIXTOFLT(len);
+-		if (v == (double)(int)v)
+-			snprintf(buf, buflen, "%d%%", (int)v);
+-		else
+-			snprintf(buf, buflen, "%g%%", v);
+-	} else {
+-		snprintf(buf, buflen, "%dpx", FIXTOINT(len));
+-	}
+-}
+-
+ /* VitaBrowser patch 238: fill in a module's import.meta when QuickJS
+  * creates it (quickjs patch 06). url is the module's URL -- the name the
+  * loader resolved it to; an inline module, named "<document>#inline-
+@@ -12679,535 +12547,567 @@
+ 	return r;
+ }
+ 
+-static JSValue qjs_get_computed_style(JSContext *ctx, JSValueConst this_val,
+-		int argc, JSValueConst *argv)
++/* ---- getComputedStyle --------------------------------------------------- */
++
++/* Unit 732: the result is an object with nothing in it but the element. A
++ * property is worked out when it is read (computed_value.c), so a call costs
++ * the same however many properties there are, and an object a script keeps
++ * answers for the element as it is now, as in browsers. */
++static JSClassID s_cs_class_id;
++
++struct qjs_cs {
++	JSValue el;
++	/* CSS_PSEUDO_ELEMENT_NONE: the element itself; -1: a pseudo-element
++	 * there is none of, every answer is "" */
++	int pseudo;
++};
++
++/* The last style selected for an element without a box (display: none, or
++ * not built yet): scripts read several properties of one element. Good while
++ * neither the document nor its style sheets change, within one burst of
++ * script. */
++static struct {
++	dom_node *node;		/* with a reference */
++	struct html_content *html;
++	css_select_ctx *sctx;
++	unsigned long tree_gen;
++	unsigned int css_gen;
++	int use_boxes;
++	css_select_results *r;
++} g_cs_last;
++
++static void qjs_cs_forget(void)
+ {
+-	JSValue out, inline_style;
+-	struct box *b = NULL;
+-	css_select_results *unboxed = NULL;	/* patch 235 */
+-	css_select_ctx *parse_sctx = NULL;	/* unit 590 */
+-	css_computed_style *s0 = NULL;
+-	(void)this_val;
++	if (g_cs_last.r != NULL)
++		css_select_results_destroy(g_cs_last.r);
++	if (g_cs_last.node != NULL)
++		macsurf_dom_node_unref(g_cs_last.node);
++	memset(&g_cs_last, 0, sizeof g_cs_last);
++}
+ 
+-	qjs_geometry_flush(ctx, NULL);	/* fixes1073 (#265) */
+-	out = JS_NewObject(ctx);
+-	if (argc >= 1 && JS_IsObject(argv[0])) {
+-		b = qjs_box_for(ctx, argv[0]);
+-	}
+-	/* fixes1015 - what did getComputedStyle actually answer? */
+-	if (argc >= 1 && JS_IsObject(argv[0])) {
+-		if (b != NULL && b->style != NULL) {
+-			char rb[48];
+-			sprintf(rb, "disp=%s w=%d",
+-				qjs_css_display_name(
+-					css_computed_display_static(b->style)),
+-				qjs_sane(b->width));
+-			qjs_geom_audit("computedStyle", argv[0], rb);
+-		} else {
+-			qjs_geom_audit("computedStyle", argv[0],
+-				"inline-only (no box/style)");
++static void qjs_cs_finalizer(JSRuntime *rt, JSValue val)
++{
++	struct qjs_cs *cs = JS_GetOpaque(val, s_cs_class_id);
++
++	if (cs == NULL)
++		return;
++	JS_FreeValueRT(rt, cs->el);
++	js_free_rt(rt, cs);
++}
++
++static void qjs_cs_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark)
++{
++	struct qjs_cs *cs = JS_GetOpaque(val, s_cs_class_id);
++
++	if (cs != NULL)
++		JS_MarkValue(rt, cs->el, mark);
++}
++
++extern dom_node *vb_shadow_host_of_root(dom_node *n); /* box_construct.c */
++
++/* Is n in a document, through the hosts of its shadow roots? */
++static int qjs_cs_connected(dom_node *n)
++{
++	dom_node *cur = n;
++	dom_node_type t = 0;
++
++	macsurf_dom_node_ref(cur);
++	for (;;) {
++		dom_node *up = NULL;
++
++		if (macsurf_dom_node_get_parent_node(cur, &up) != DOM_NO_ERR)
++			up = NULL;
++		if (up == NULL) {
++			up = vb_shadow_host_of_root(cur);
++			if (up != NULL)
++				macsurf_dom_node_ref(up);
+ 		}
++		if (up == NULL)
++			break;
++		macsurf_dom_node_unref(cur);
++		cur = up;
+ 	}
++	if (macsurf_dom_node_get_node_type(cur, &t) != DOM_NO_ERR)
++		t = 0;
++	macsurf_dom_node_unref(cur);
++	return t == DOM_DOCUMENT_NODE;
++}
+ 
+-	if (b != NULL && b->style != NULL) {
+-		s0 = b->style;
+-	} else if (argc >= 1 && JS_IsObject(argv[0])) {
+-		/* patch 235: no box -- answer from the cascade */
+-		dom_node *n = qjs_get_node(argv[0]);
+-		dom_node_type nt = 0;
+-		struct content *c = qjs_get_content_for_ctx(ctx);
+-		struct html_content *hc = (struct html_content *)c;
+-		css_select_ctx *sctx = hc != NULL ? hc->select_ctx : NULL;
+-		/* VitaBrowser unit 590: the page's selection context is made
+-		 * when it finishes converting, so a script that ran during the
+-		 * parse -- before then -- had no cascade: every property read
+-		 * its initial value (position "static", colour black) even
+-		 * with the stylesheets in <head> applied. Make one for this
+-		 * call from the sheets the page has, only when every one is
+-		 * loaded and parsed (html_css_sheets_settled: the fixes1193
+-		 * race is a context made over a sheet still being parsed). It
+-		 * is this call's own: c->select_ctx stays NULL, so
+-		 * finish_conversion makes the page's as it always did
+-		 * (fixes1194), and computed styles do not point into it. */
+-		if (n != NULL && hc != NULL && sctx == NULL &&
+-		    hc->stylesheets != NULL &&
+-		    hc->stylesheets[STYLESHEET_BASE].sheet != NULL &&
+-		    html_css_sheets_settled(hc) &&
+-		    html_css_new_selection_context(hc, &parse_sctx) ==
+-				NSERROR_OK)
+-			sctx = parse_sctx;
+-		if (n != NULL && c != NULL &&
+-		    macsurf_dom_node_get_node_type(n, &nt) == DOM_NO_ERR &&
+-		    nt == 1)
+-			unboxed = qjs_style_unboxed(hc, sctx, n,
+-					qjs_geometry_settled(ctx), 0);
+-		if (unboxed != NULL)
+-			s0 = unboxed->styles[CSS_PSEUDO_ELEMENT_NONE];
+-	}
+-	if (s0 != NULL) {
+-		css_computed_style *s = s0;
+-		css_fixed len = 0;
+-		css_unit unit = CSS_UNIT_PX;
+-		css_color col = 0;
+-		uint8_t v;
+-
+-		v = css_computed_display_static(s);
+-		JS_SetPropertyStr(ctx, out, "display",
+-			JS_NewString(ctx, qjs_css_display_name(v)));
+-		v = css_computed_visibility(s);
+-		JS_SetPropertyStr(ctx, out, "visibility",
+-			JS_NewString(ctx,
+-				v == CSS_VISIBILITY_HIDDEN ? "hidden" :
+-				v == CSS_VISIBILITY_COLLAPSE ? "collapse" : "visible"));
+-		v = css_computed_position(s);
+-		JS_SetPropertyStr(ctx, out, "position",
+-			JS_NewString(ctx,
+-				v == CSS_POSITION_ABSOLUTE ? "absolute" :
+-				v == CSS_POSITION_RELATIVE ? "relative" :
+-				v == CSS_POSITION_FIXED ? "fixed" : "static"));
+-		v = css_computed_overflow_x(s);
+-		JS_SetPropertyStr(ctx, out, "overflow",
+-			JS_NewString(ctx,
+-				v == CSS_OVERFLOW_HIDDEN ? "hidden" :
+-				v == CSS_OVERFLOW_SCROLL ? "scroll" :
+-				v == CSS_OVERFLOW_AUTO ? "auto" : "visible"));
+-		/* unit 730 */
+-		JS_SetPropertyStr(ctx, out, "boxSizing", JS_NewString(ctx,
+-				css_computed_box_sizing(s) ==
+-				CSS_BOX_SIZING_BORDER_BOX ? "border-box" :
+-				"content-box"));
+-		v = css_computed_float(s);
+-		JS_SetPropertyStr(ctx, out, "float",
+-			JS_NewString(ctx,
+-				v == CSS_FLOAT_LEFT ? "left" :
+-				v == CSS_FLOAT_RIGHT ? "right" : "none"));
+-		/* VitaBrowser unit 592: the initial value is "start" (it was
+-		 * reported "left", wrong in an rtl block); the align
+-		 * attribute's values are -webkit-*, as Chromium reports them */
+-		v = css_computed_text_align(s);
+-		/* VitaBrowser unit 727: the text decoration, which read ''.
+-		 * What is at its initial value is left to the wrapper
+-		 * (vita_polyfill.js), which also makes the shorthand. */
+-		{
+-			uint8_t line = css_computed_text_decoration(s);
+-			uint8_t dstyle = css_computed_text_decoration_style(s);
+-			int thick = (int)
+-				css_computed_text_decoration_thickness(s);
+-			css_color dcol = 0;
+-			char db[64];
+-
+-			if (line != CSS_TEXT_DECORATION_INHERIT &&
+-					line != CSS_TEXT_DECORATION_NONE) {
+-				snprintf(db, sizeof db, "%s%s%s%s",
+-					(line & CSS_TEXT_DECORATION_UNDERLINE) ?
+-						" underline" : "",
+-					(line & CSS_TEXT_DECORATION_OVERLINE) ?
+-						" overline" : "",
+-					(line & CSS_TEXT_DECORATION_LINE_THROUGH) ?
+-						" line-through" : "",
+-					(line & CSS_TEXT_DECORATION_BLINK) ?
+-						" blink" : "");
+-				if (db[0] == ' ')
+-					JS_SetPropertyStr(ctx, out,
+-						"textDecorationLine",
+-						JS_NewString(ctx, db + 1));
+-			}
+-			if (css_computed_text_decoration_color(s, &dcol) ==
+-					CSS_TEXT_DECORATION_COLOR_COLOR) {
+-				qjs_cs_colour_str(dcol, db, sizeof db);
+-				JS_SetPropertyStr(ctx, out,
+-						"textDecorationColor",
+-						JS_NewString(ctx, db));
+-			}
+-			if (dstyle > CSS_TEXT_DECORATION_STYLE_SOLID &&
+-					dstyle <= CSS_TEXT_DECORATION_STYLE_WAVY) {
+-				static const char *const dn[] = { "double",
+-						"dotted", "dashed", "wavy" };
+-				JS_SetPropertyStr(ctx, out,
+-					"textDecorationStyle", JS_NewString(ctx,
+-					dn[dstyle -
+-					CSS_TEXT_DECORATION_STYLE_SOLID - 1]));
+-			}
+-			if (thick > 0) {
+-				snprintf(db, sizeof db, "%dpx", thick);
+-				JS_SetPropertyStr(ctx, out,
+-						"textDecorationThickness",
+-						JS_NewString(ctx, db));
+-			}
+-		}
+-		JS_SetPropertyStr(ctx, out, "textAlign",
+-			JS_NewString(ctx,
+-				v == CSS_TEXT_ALIGN_CENTER ? "center" :
+-				v == CSS_TEXT_ALIGN_RIGHT ? "right" :
+-				v == CSS_TEXT_ALIGN_LEFT ? "left" :
+-				v == CSS_TEXT_ALIGN_JUSTIFY ? "justify" :
+-				v == CSS_TEXT_ALIGN_LIBCSS_LEFT ? "-webkit-left" :
+-				v == CSS_TEXT_ALIGN_LIBCSS_CENTER ? "-webkit-center" :
+-				v == CSS_TEXT_ALIGN_LIBCSS_RIGHT ? "-webkit-right" :
+-				"start"));
+-		/* unit 592: direction was answered from the inline style
+-		 * only, so it read "ltr" for every element an rtl sheet or
+-		 * dir attribute reached */
+-		v = css_computed_direction(s);
+-		JS_SetPropertyStr(ctx, out, "direction",
+-			JS_NewString(ctx, v == CSS_DIRECTION_RTL ? "rtl" : "ltr"));
+-
+-		css_computed_color(s, &col);
+-		qjs_cs_colour(ctx, out, "color", col);
+-		col = 0;
+-		css_computed_background_color(s, &col);
+-		qjs_cs_colour(ctx, out, "backgroundColor", col);
+-
+-		if (css_computed_font_size(s, &len, &unit) == CSS_FONT_SIZE_DIMENSION) {
+-			qjs_cs_px(ctx, out, "fontSize", FIXTOINT(len));
+-		}
+-		/* Patch 671 (MDN h1 probe): fontFamily and lineHeight were
+-		 * never answered here, so the polyfill's wrapper reported
+-		 * its initial values ('sans-serif', 'normal') for every
+-		 * element -- a script reading MDN's h1 saw no Inter and no
+-		 * 1.25 line-height although the cascade had both. Answer
+-		 * them from the cascade: the family list as Chromium
+-		 * serializes it (a name with a space quoted), line-height
+-		 * as the used px value (a number times the computed
+-		 * font-size, a length as-is), 'normal' left as 'normal'. */
+-		{
+-			lwc_string **fams = NULL;
+-			uint8_t ftype = css_computed_font_family(s, &fams);
+-			char fbuf[512];
+-			size_t foff = 0;
+-			int fi;
+-			const char *generic = NULL;
+-			if (ftype == CSS_FONT_FAMILY_SERIF) generic = "serif";
+-			else if (ftype == CSS_FONT_FAMILY_SANS_SERIF) generic = "sans-serif";
+-			else if (ftype == CSS_FONT_FAMILY_CURSIVE) generic = "cursive";
+-			else if (ftype == CSS_FONT_FAMILY_FANTASY) generic = "fantasy";
+-			else if (ftype == CSS_FONT_FAMILY_MONOSPACE) generic = "monospace";
+-			fbuf[0] = '\0';
+-			if (fams != NULL) {
+-				for (fi = 0; fams[fi] != NULL && foff + 8 < sizeof fbuf; fi++) {
+-					const char *nm = lwc_string_data(fams[fi]);
+-					size_t nl = lwc_string_length(fams[fi]);
+-					if (foff > 0) foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, ", ");
+-					if (strchr(nm, ' ') != NULL && foff + nl + 3 < sizeof fbuf)
+-						foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, "\"%.*s\"", (int)nl, nm);
+-					else if (foff + nl + 1 < sizeof fbuf)
+-						foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, "%.*s", (int)nl, nm);
+-				}
+-			}
+-			if (generic != NULL && foff > 0) {
+-				/* append the generic only if the list does not
+-				 * already end with it */
+-				size_t gl = strlen(generic);
+-				if (foff < gl || strcasecmp(fbuf + foff - gl, generic) != 0) {
+-					foff += (size_t)snprintf(fbuf + foff, sizeof fbuf - foff, ", %s", generic);
+-				/* QC 681: snprintf returns the would-be length;
+-				 * a near-full list would push foff past fbuf and
+-				 * JS_NewStringLen would read stack past it. */
+-				if (foff >= sizeof fbuf) foff = sizeof fbuf - 1;
+-				}
+-			}
+-			if (foff == 0 && generic != NULL) {
+-				snprintf(fbuf, sizeof fbuf, "%s", generic);
+-				foff = strlen(fbuf);
+-			}
+-			if (foff > 0)
+-				JS_SetPropertyStr(ctx, out, "fontFamily", JS_NewStringLen(ctx, fbuf, (int)foff));
+-		}
+-		{
+-			css_fixed lh = 0, fs = 0;
+-			css_unit lhu = CSS_UNIT_PX, fsu = CSS_UNIT_PX;
+-			uint8_t lt = css_computed_line_height(s, &lh, &lhu);
+-			/* Patch 698: rounded, as layout.c's line_height() does:
+-			 * 13px x 1.30769 answered 16px where lines are 17px. */
+-			if (lt == CSS_LINE_HEIGHT_NUMBER) {
+-				if (css_computed_font_size(s, &fs, &fsu) == CSS_FONT_SIZE_DIMENSION)
+-					qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(FMUL(lh, fs) + F_0_5));
+-			} else if (lt == CSS_LINE_HEIGHT_DIMENSION && lhu == CSS_UNIT_PX) {
+-				qjs_cs_px(ctx, out, "lineHeight", FIXTOINT(lh + F_0_5));
+-			} else if (lt == CSS_LINE_HEIGHT_DIMENSION) {
+-				struct content *lc = qjs_get_content_for_ctx(ctx);
+-				struct html_content *hc = lc != NULL ? (struct html_content *)lc : NULL;
+-				if (hc != NULL)
+-					qjs_cs_px(ctx, out, "lineHeight",
+-						FIXTOINT(css_unit_len2device_px(s,
+-							&hc->unit_len_ctx, lh, lhu) +
+-							F_0_5));
+-			}
+-			/* NORMAL (and INHERIT): leave unanswered, the polyfill's
+-			 * initial 'normal' is the correct answer. */
+-		}
+-		/* VitaBrowser unit 620: the offsets and min / max sizes, so
+-		 * the logical properties (insetInlineStart, maxBlockSize, ...)
+-		 * that the polyfill maps onto them have an answer. Keywords as
+-		 * browsers print them; a px length as px; anything else (%, em,
+-		 * calc) left to the fallback, as before. */
+-		{
+-			static const struct {
+-				const char *name;
+-				uint8_t (*get)(const css_computed_style *,
+-						css_fixed *, css_unit *);
+-				uint8_t kw;
+-				const char *kwname;
+-			} lens[] = {
+-				{ "top", css_computed_top, CSS_TOP_AUTO, "auto" },
+-				{ "right", css_computed_right, CSS_RIGHT_AUTO, "auto" },
+-				{ "bottom", css_computed_bottom, CSS_BOTTOM_AUTO, "auto" },
+-				{ "left", css_computed_left, CSS_LEFT_AUTO, "auto" },
+-				{ "maxWidth", css_computed_max_width, CSS_MAX_WIDTH_NONE, "none" },
+-				{ "maxHeight", css_computed_max_height, CSS_MAX_HEIGHT_NONE, "none" },
+-				{ "minWidth", css_computed_min_width, CSS_MIN_WIDTH_AUTO, "auto" },
+-				{ "minHeight", css_computed_min_height, CSS_MIN_HEIGHT_AUTO, "auto" },
+-			};
+-			unsigned li;
+-			for (li = 0; li < sizeof lens / sizeof lens[0]; li++) {
+-				css_fixed lv = 0;
+-				css_unit lu = CSS_UNIT_PX;
+-				uint8_t lt = lens[li].get(s, &lv, &lu);
+-				if (lt == lens[li].kw)
+-					JS_SetPropertyStr(ctx, out, lens[li].name,
+-						JS_NewString(ctx, lens[li].kwname));
+-				else if (lt != 0 && lu == CSS_UNIT_PX)
+-					qjs_cs_px(ctx, out, lens[li].name,
+-							FIXTOINT(lv));
+-			}
+-		}
+-		v = css_computed_font_weight(s);
+-		/* VitaBrowser unit 709: a number, as browsers answer (scripts
+-		 * compare it with 600); it was "bold" or "normal" */
+-		{
+-			char w[8];
+-			snprintf(w, sizeof w, "%d",
+-				v >= CSS_FONT_WEIGHT_100 &&
+-				v <= CSS_FONT_WEIGHT_900 ?
+-				(v - CSS_FONT_WEIGHT_100 + 1) * 100 :
+-				v == CSS_FONT_WEIGHT_BOLD ||
+-				v == CSS_FONT_WEIGHT_BOLDER ? 700 : 400);
+-			JS_SetPropertyStr(ctx, out, "fontWeight",
+-				JS_NewString(ctx, w));
+-		}
++/* The cascade for an element without a box (patch 235). */
++static css_select_results *qjs_cs_select(JSContext *ctx,
++		struct html_content *hc, dom_node *n)
++{
++	css_select_ctx *sctx = hc->select_ctx, *own = NULL;
++	int use_boxes = qjs_geometry_settled(ctx);
++	unsigned long gen = dom_tree_generation();
++	css_select_results *r;
+ 
+-		{
+-			int32_t z = 0;
+-			if (css_computed_z_index(s, &z) == CSS_Z_INDEX_SET) {
+-				/* VitaBrowser unit 589: libcss stores the
+-				 * integer as css_fixed (value << 10), so
+-				 * z-index 5 read 5120 */
+-				JS_SetPropertyStr(ctx, out, "zIndex",
+-					JS_NewInt32(ctx, (int)FIXTOINT(z)));
+-			} else {
+-				JS_SetPropertyStr(ctx, out, "zIndex",
+-					JS_NewString(ctx, "auto"));
+-			}
+-		}
+-		{
+-			css_fixed o = 0;
+-			if (css_computed_opacity(s, &o) == CSS_OPACITY_SET) {
+-				JS_SetPropertyStr(ctx, out, "opacity",
+-					JS_NewFloat64(ctx, FIXTOFLT(o)));
+-			} else {
+-				JS_SetPropertyStr(ctx, out, "opacity",
+-					JS_NewString(ctx, "1"));
+-			}
+-		}
+-		/* fixes1184 - Chromium's getComputedStyle answers appearance
+-		 * (auto/none); a page can branch on it, and the scorecard's
+-		 * dropped-property census needs the cascade value to be readable.
+-		 * The getter clamps anything out of range (inherit included) to
+-		 * auto -- match the clamping, not the raw enum.
+-		 * fixes1196 - also answer the prefixed name: webkit-flavoured
+-		 * pages probe gcs.webkitAppearance and
+-		 * getPropertyValue('-webkit-appearance'); the vgcs proxy's camel()
+-		 * already maps '-webkit-appearance' -> 'webkitAppearance', so the
+-		 * native side just needs the property present. */
+-		JS_SetPropertyStr(ctx, out, "appearance",
+-			JS_NewString(ctx,
+-				css_computed_appearance(s) == CSS_APPEARANCE_NONE ?
+-					"none" : "auto"));
+-		JS_SetPropertyStr(ctx, out, "webkitAppearance",
+-			JS_NewString(ctx,
+-				css_computed_appearance(s) == CSS_APPEARANCE_NONE ?
+-					"none" : "auto"));
+-		/* VitaBrowser patch 295: five more properties scripts read.
+-		 * border-radius, the gaps, box-shadow, tab-size and
+-		 * aspect-ratio were never set here, so the polyfill's
+-		 * wrapper answered them from its initial-value table (or,
+-		 * for border-radius and tab-size, '') -- a stylesheet's
+-		 * 12px radius and its shadow were invisible whatever it
+-		 * said. */
+-		/* VitaBrowser patch 363: the four corners, each "H" or
+-		 * "H V" as Chromium writes them, and borderRadius as the
+-		 * shorthand of the four (one value when they agree). */
+-		{
+-			static const char *const cn[4] = {
+-				"borderTopLeftRadius", "borderTopRightRadius",
+-				"borderBottomRightRadius",
+-				"borderBottomLeftRadius"
+-			};
+-			char cv[4][84], all[360];
+-			int k;
++	if (g_cs_last.r != NULL && g_cs_last.node == n &&
++	    g_cs_last.html == hc && g_cs_last.sctx == sctx &&
++	    g_cs_last.tree_gen == gen && g_cs_last.css_gen == hc->rl_ctx_gen &&
++	    g_cs_last.use_boxes == use_boxes)
++		return g_cs_last.r;
++	/* Unit 590: the page's selection context is made when it finishes
++	 * converting. For a script that runs before that, make one for this
++	 * read from the sheets the page has, when every one is loaded and
++	 * parsed (a context over a sheet being parsed is a race, fixes1193).
++	 * hc->select_ctx stays NULL, so the page still makes its own. */
++	if (sctx == NULL && hc->stylesheets != NULL &&
++	    hc->stylesheets[STYLESHEET_BASE].sheet != NULL &&
++	    html_css_sheets_settled(hc) &&
++	    html_css_new_selection_context(hc, &own) == NSERROR_OK)
++		sctx = own;
++	r = qjs_style_unboxed(hc, sctx, n, use_boxes, 0);
++	if (own != NULL)
++		css_select_ctx_destroy(own);	/* styles do not point into it */
++	qjs_cs_forget();
++	if (r == NULL)
++		return NULL;
++	macsurf_dom_node_ref(n);
++	g_cs_last.node = n;
++	g_cs_last.html = hc;
++	g_cs_last.sctx = hc->select_ctx;
++	g_cs_last.tree_gen = gen;
++	g_cs_last.css_gen = hc->rl_ctx_gen;
++	g_cs_last.use_boxes = use_boxes;
++	g_cs_last.r = r;
++	return r;
++}
+ 
+-			for (k = 0; k < 4; k++) {
+-				css_fixed h = 0, v = 0;
+-				css_unit hu = CSS_UNIT_PX, vu = CSS_UNIT_PX;
+-				char hb[40], vb[40];
+-
+-				css_computed_border_corner_radius(s, k,
+-						&h, &hu, &v, &vu);
+-				qjs_cs_len_str(hb, sizeof hb, h, hu);
+-				qjs_cs_len_str(vb, sizeof vb, v, vu);
+-				if (strcmp(hb, vb) == 0)
+-					snprintf(cv[k], sizeof cv[k], "%s", hb);
+-				else
+-					snprintf(cv[k], sizeof cv[k], "%s %s",
+-							hb, vb);
+-				JS_SetPropertyStr(ctx, out, cn[k],
+-						JS_NewString(ctx, cv[k]));
+-			}
+-			if (strcmp(cv[0], cv[1]) == 0 &&
+-			    strcmp(cv[0], cv[2]) == 0 &&
+-			    strcmp(cv[0], cv[3]) == 0)
+-				snprintf(all, sizeof all, "%s", cv[0]);
+-			else
+-				snprintf(all, sizeof all, "%s %s %s %s",
+-						cv[0], cv[1], cv[2], cv[3]);
+-			JS_SetPropertyStr(ctx, out, "borderRadius",
+-					JS_NewString(ctx, all));
+-		}
+-		{
+-			css_fixed rg = 0, cg = 0;
+-			css_unit rgu = CSS_UNIT_PX, cgu = CSS_UNIT_PX;
+-			char rgs[40], cgs[40], gg[96];
+-			if (css_computed_row_gap(s, &rg, &rgu) ==
+-					CSS_COLUMN_GAP_SET)
+-				qjs_cs_len_str(rgs, sizeof rgs, rg, rgu);
+-			else
+-				strcpy(rgs, "normal");
+-			if (css_computed_column_gap(s, &cg, &cgu) ==
+-					CSS_COLUMN_GAP_SET)
+-				qjs_cs_len_str(cgs, sizeof cgs, cg, cgu);
+-			else
+-				strcpy(cgs, "normal");
+-			JS_SetPropertyStr(ctx, out, "rowGap",
+-					JS_NewString(ctx, rgs));
+-			JS_SetPropertyStr(ctx, out, "columnGap",
+-					JS_NewString(ctx, cgs));
+-			if (strcmp(rgs, cgs) == 0)
+-				snprintf(gg, sizeof gg, "%s", rgs);
+-			else
+-				snprintf(gg, sizeof gg, "%s %s", rgs, cgs);
+-			JS_SetPropertyStr(ctx, out, "gap",
+-					JS_NewString(ctx, gg));
+-		}
+-		{
+-			const int32_t *sh = css_computed_box_shadow_full(s);
+-			if (sh == NULL) {
+-				JS_SetPropertyStr(ctx, out, "boxShadow",
+-						JS_NewString(ctx, "none"));
+-			} else {
+-				char sb[1024];
+-				size_t off = 0;
+-				int i2, n2 = sh[0];
+-				css_color elc = 0;
+-				css_computed_color(s, &elc);
+-				sb[0] = '\0';
+-				if (n2 > CSS_BOX_SHADOW_MAX)
+-					n2 = CSS_BOX_SHADOW_MAX;
+-				for (i2 = 0; i2 < n2; i2++) {
+-					const int32_t *sf = sh + 1 +
+-						i2 * CSS_BOX_SHADOW_FIELDS;
+-					char cb2[48];
+-					qjs_cs_colour_str((css_color)
+-						((sf[4] &
+-						  CSS_BOX_SHADOW_FLAG_CURRENT) ?
+-							elc : (css_color)sf[5]),
+-						cb2, sizeof cb2);
+-					off += snprintf(sb + off,
+-						sizeof sb - off,
+-						"%s%s %dpx %dpx %dpx %dpx%s",
+-						i2 ? ", " : "", cb2,
+-						(int)sf[0], (int)sf[1],
+-						(int)sf[2], (int)sf[3],
+-						(sf[4] &
+-						 CSS_BOX_SHADOW_FLAG_INSET) ?
+-							" inset" : "");
+-					if (off >= sizeof sb)
+-						break;
+-				}
+-				JS_SetPropertyStr(ctx, out, "boxShadow",
+-						JS_NewString(ctx, sb));
+-			}
+-		}
+-		{
+-			char tb[16];
+-			snprintf(tb, sizeof tb, "%d",
+-					(int)css_computed_tab_size(s));
+-			JS_SetPropertyStr(ctx, out, "tabSize",
+-					JS_NewString(ctx, tb));
++/* What to read from. 0: nothing, every answer is "". */
++static int qjs_cs_source(JSContext *ctx, const struct qjs_cs *cs,
++		struct cv_source *src)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	css_select_results *r = NULL;
++	dom_node_type t = 0;
++
++	memset(src, 0, sizeof *src);
++	src->node = qjs_get_node(cs->el);
++	if (cs->pseudo < 0)
++		return 0;
++	if (src->node == NULL)
++		return 1;
++	if (macsurf_dom_node_get_node_type(src->node, &t) != DOM_NO_ERR ||
++	    t != DOM_ELEMENT_NODE || c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML)
++		return 1;
++	qjs_geometry_flush(ctx, NULL);	/* fixes1073 (#265) */
++	src->html = (struct html_content *) c;
++	src->box = qjs_box_for(ctx, cs->el);
++	if (src->box != NULL && src->box->style != NULL) {
++		src->style = src->box->style;
++		r = src->box->styles;
++	} else {
++		src->box = NULL;
++		if (!qjs_cs_connected(src->node))
++			return 0;
++		r = qjs_cs_select(ctx, (struct html_content *) c, src->node);
++		if (r != NULL)
++			src->style = r->styles[CSS_PSEUDO_ELEMENT_NONE];
++	}
++	if (cs->pseudo != CSS_PSEUDO_ELEMENT_NONE) {
++		src->pseudo = true;
++		src->absent = r == NULL || r->styles[cs->pseudo] == NULL;
++		if (!src->absent)
++			src->style = r->styles[cs->pseudo];
++	}
++	return 1;
++}
++
++/* An object that is no node of ours (a script's own stand-in): its style
++ * object answers. */
++static JSValue qjs_cs_from_object(JSContext *ctx, JSValueConst el,
++		const char *name)
++{
++	JSValue style = JS_GetPropertyStr(ctx, el, "style");
++	JSValue v = JS_UNDEFINED;
++	char camel[CV_NAME_MAX];
++	int i, n = 0;
++
++	for (i = 0; name[i] != '\0'; i++)
++		camel[n++] = name[i] == '-' && name[i + 1] != '\0' && i > 0 ?
++				(char)(name[++i] - 32) : name[i];
++	camel[n] = '\0';
++	if (JS_IsObject(style))
++		v = JS_GetPropertyStr(ctx, style, camel);
++	JS_FreeValue(ctx, style);
++	if (JS_IsException(v))
++		JS_FreeValue(ctx, JS_GetException(ctx));
++	if (JS_IsString(v))
++		return v;
++	JS_FreeValue(ctx, v);
++	return JS_UNDEFINED;
++}
++
++/* The value of the property with this CSS name (cv_name), a string. */
++static JSValue qjs_cs_read(JSContext *ctx, const struct qjs_cs *cs,
++		const char *name)
++{
++	struct cv_source src;
++	struct cv_buf b;
++	JSValue v;
++
++	if (!qjs_cs_source(ctx, cs, &src))
++		return JS_NewString(ctx, "");
++	if (src.node == NULL) {
++		v = qjs_cs_from_object(ctx, cs->el, name);
++		if (JS_IsString(v))
++			return v;
++	}
++	cv_buf_init(&b);
++	cv_value(&src, name, &b);
++	v = b.oom ? JS_ThrowOutOfMemory(ctx) : JS_NewStringLen(ctx, b.p, b.n);
++	if (g_geom_audit > 0)
++		qjs_geom_audit("computedStyle", cs->el, name);
++	cv_buf_free(&b);
++	return v;
++}
++
++/* A custom property. libcss does not hand out the ones style sheets set;
++ * those in a style attribute, the element's or an ancestor's, are read
++ * from there. */
++static JSValue qjs_cs_custom(JSContext *ctx, const struct qjs_cs *cs,
++		const char *name)
++{
++	struct cv_source src;
++	struct cv_buf b;
++	dom_node *n;
++	JSValue v;
++
++	if (!qjs_cs_source(ctx, cs, &src) || src.node == NULL)
++		return JS_NewString(ctx, "");
++	cv_buf_init(&b);
++	n = src.node;
++	macsurf_dom_node_ref(n);
++	while (n != NULL) {
++		dom_node *up = NULL;
++		dom_node_type t = 0;
++
++		if (macsurf_dom_node_get_node_type(n, &t) == DOM_NO_ERR &&
++		    t == DOM_ELEMENT_NODE && cv_inline(n, name, &b))
++			break;
++		if (macsurf_dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		macsurf_dom_node_unref(n);
++		n = up;
++	}
++	if (n != NULL)
++		macsurf_dom_node_unref(n);
++	v = JS_NewStringLen(ctx, b.p, b.n);
++	cv_buf_free(&b);
++	return v;
++}
++
++static int qjs_cs_length(JSContext *ctx, const struct qjs_cs *cs)
++{
++	struct cv_source src;
++
++	return qjs_cs_source(ctx, cs, &src) ? (int) cv_count() : 0;
++}
++
++static int qjs_cs_get_own(JSContext *ctx, JSPropertyDescriptor *desc,
++		JSValueConst obj, JSAtom prop)
++{
++	struct qjs_cs *cs = JS_GetOpaque(obj, s_cs_class_id);
++	const char *s;
++	char name[CV_NAME_MAX];
++	JSValue v;
++	bool known;
++
++	if (cs == NULL)
++		return 0;
++	s = JS_AtomToCString(ctx, prop);
++	if (s == NULL)
++		return -1;
++	if (s[0] >= '0' && s[0] <= '9') {
++		char *end;
++		unsigned long i = strtoul(s, &end, 10);
++		int in = *end == '\0' && i < (unsigned long)
++				qjs_cs_length(ctx, cs);
++
++		JS_FreeCString(ctx, s);
++		if (!in)
++			return 0;
++		if (desc != NULL) {
++			desc->value = JS_NewString(ctx, cv_item((unsigned) i));
++			desc->flags = JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE;
++			desc->getter = desc->setter = JS_UNDEFINED;
+ 		}
+-		{
+-			int32_t arv = css_computed_aspect_ratio(s);
+-			if (arv == 0) {
+-				JS_SetPropertyStr(ctx, out, "aspectRatio",
+-						JS_NewString(ctx, "auto"));
+-			} else {
+-				/* the parser stores thousandths (16 / 9
+-				 * arrives as 16000 / 9000, so a fractional
+-				 * ratio survives); browsers print the
+-				 * reduced fraction */
+-				char arb[32];
+-				int an = (int)(arv >> 16), ad = (int)(arv & 0xffff);
+-				int aa = an, ab2 = ad;
+-				if (ad == 0)
+-					ad = 1;
+-				while (ab2 != 0) {
+-					int t2 = aa % ab2;
+-					aa = ab2;
+-					ab2 = t2;
+-				}
+-				if (aa > 1) {
+-					an /= aa;
+-					ad /= aa;
+-				}
+-				snprintf(arb, sizeof arb, "%d / %d", an, ad);
+-				JS_SetPropertyStr(ctx, out, "aspectRatio",
+-						JS_NewString(ctx, arb));
+-			}
+-		}
+-		/* Used width/height come from the BOX, not the cascade -- the
+-		 * cascade may say `auto` while the box knows the resolved pixels,
+-		 * and "used value" is what getComputedStyle is specified to give.
+-		 * (No box, patch 235: left to the inline fallback.) */
+-		if (b != NULL && b->style != NULL) {
+-		qjs_cs_px(ctx, out, "width", qjs_sane(b->width));
+-		qjs_cs_px(ctx, out, "height", qjs_sane(b->height));
+-		qjs_cs_px(ctx, out, "marginTop", b->margin[TOP]);
+-		qjs_cs_px(ctx, out, "marginRight", b->margin[RIGHT]);
+-		qjs_cs_px(ctx, out, "marginBottom", b->margin[BOTTOM]);
+-		qjs_cs_px(ctx, out, "marginLeft", b->margin[LEFT]);
+-		qjs_cs_px(ctx, out, "paddingTop", b->padding[TOP]);
+-		qjs_cs_px(ctx, out, "paddingRight", b->padding[RIGHT]);
+-		qjs_cs_px(ctx, out, "paddingBottom", b->padding[BOTTOM]);
+-		qjs_cs_px(ctx, out, "paddingLeft", b->padding[LEFT]);
+-		/* unit 620: and the used border widths */
+-		qjs_cs_px(ctx, out, "borderTopWidth", b->border[TOP].width);
+-		qjs_cs_px(ctx, out, "borderRightWidth", b->border[RIGHT].width);
+-		qjs_cs_px(ctx, out, "borderBottomWidth", b->border[BOTTOM].width);
+-		qjs_cs_px(ctx, out, "borderLeftWidth", b->border[LEFT].width);
+-		}
+-	}
+-	if (unboxed != NULL)
+-		css_select_results_destroy(unboxed);
+-	if (parse_sctx != NULL)
+-		css_select_ctx_destroy(parse_sctx);
+-
+-	/* Inline style wins where the cascade gave us nothing, preserving the
+-	 * old behaviour for every property not covered above. */
+-	inline_style = JS_UNDEFINED;
+-	if (argc >= 1 && JS_IsObject(argv[0])) {
+-		inline_style = JS_GetPropertyStr(ctx, argv[0], "style");
++		return 1;
+ 	}
+-	qjs_priv_set(ctx, out, "__inline", inline_style);	/* patch 280 */
+-	return out;
++	known = cv_name(s, false, name);
++	JS_FreeCString(ctx, s);
++	if (!known)
++		return 0;
++	if (desc != NULL) {
++		v = qjs_cs_read(ctx, cs, name);
++		if (JS_IsException(v))
++			return -1;
++		desc->value = v;
++		desc->flags = JS_PROP_C_W_E;
++		desc->getter = desc->setter = JS_UNDEFINED;
++	}
++	return 1;
++}
++
++static int qjs_cs_own_names(JSContext *ctx, JSPropertyEnum **ptab,
++		uint32_t *plen, JSValueConst obj)
++{
++	struct qjs_cs *cs = JS_GetOpaque(obj, s_cs_class_id);
++	int i, k, n = cs != NULL ? qjs_cs_length(ctx, cs) : 0;
++	JSPropertyEnum *tab;
++
++	*ptab = NULL;
++	*plen = 0;
++	if (n == 0)
++		return 0;
++	tab = js_mallocz(ctx, sizeof *tab * (size_t) n * 2);
++	if (tab == NULL)
++		return -1;
++	for (i = 0; i < n; i++) {
++		const char *s = cv_item((unsigned) i);
++		char camel[CV_NAME_MAX];
++
++		tab[i].atom = JS_NewAtomUInt32(ctx, (uint32_t) i);
++		tab[i].is_enumerable = true;
++		if (*s == '-')
++			s++;		/* webkitTextFillColor */
++		for (k = 0; *s != '\0'; s++)
++			camel[k++] = *s == '-' ? (char)(*++s - 32) : *s;
++		camel[k] = '\0';
++		tab[n + i].atom = JS_NewAtom(ctx, camel);
++		tab[n + i].is_enumerable = true;
++	}
++	*ptab = tab;
++	*plen = (uint32_t) n * 2;
++	return 0;
++}
++
++static JSValue qjs_cs_read_only(JSContext *ctx, const char *what,
++		const char *name)
++{
++	JSValue global = JS_GetGlobalObject(ctx);
++	JSValue ctor = JS_GetPropertyStr(ctx, global, "DOMException");
++	JSValue arg[2], e;
++	char msg[256];
++
++	snprintf(msg, sizeof msg, "Failed to %s on 'CSSStyleDeclaration': These "
++		"styles are computed, and therefore the '%.60s' property is "
++		"read-only.", what, name);
++	arg[0] = JS_NewString(ctx, msg);
++	arg[1] = JS_NewString(ctx, "NoModificationAllowedError");
++	e = JS_CallConstructor(ctx, ctor, 2, (JSValueConst *) arg);
++	JS_FreeValue(ctx, arg[0]);
++	JS_FreeValue(ctx, arg[1]);
++	JS_FreeValue(ctx, ctor);
++	JS_FreeValue(ctx, global);
++	return JS_IsException(e) ? e : JS_Throw(ctx, e);
++}
++
++static int qjs_cs_set(JSContext *ctx, JSValueConst obj, JSAtom prop,
++		JSValueConst val, JSValueConst receiver, int flags)
++{
++	const char *s = JS_AtomToCString(ctx, prop);
++	char name[CV_NAME_MAX], what[80];
++
++	(void) flags;
++	if (s == NULL)
++		return -1;
++	if (strcmp(s, "cssText") == 0 || cv_name(s, false, name)) {
++		snprintf(what, sizeof what, "set a named property '%.40s'", s);
++		qjs_cs_read_only(ctx, what, s);
++		JS_FreeCString(ctx, s);
++		return -1;
++	}
++	JS_FreeCString(ctx, s);
++	(void) obj;
++	return JS_DefinePropertyValue(ctx, receiver, prop,
++			JS_DupValue(ctx, val), JS_PROP_C_W_E);
++}
++
++static JSClassExoticMethods s_cs_exotic = {
++	.get_own_property = qjs_cs_get_own,
++	.get_own_property_names = qjs_cs_own_names,
++	.set_property = qjs_cs_set,
++};
++
++static JSClassDef s_cs_class = {
++	"CSSStyleDeclaration",
++	.finalizer = qjs_cs_finalizer,
++	.gc_mark = qjs_cs_mark,
++	.exotic = &s_cs_exotic,
++};
++
++/* The methods of CSSStyleDeclaration.prototype. An element's style object
++ * has its own ones: called through the prototype, they are asked. */
++enum { QJS_CS_GET, QJS_CS_PRIORITY, QJS_CS_ITEM, QJS_CS_SET, QJS_CS_REMOVE };
++
++static JSValue qjs_cs_method(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv, int magic)
++{
++	static const char *const method[] = { "getPropertyValue",
++		"getPropertyPriority", "item", "setProperty",
++		"removeProperty" };
++	struct qjs_cs *cs = JS_GetOpaque(this_val, s_cs_class_id);
++	const char *s;
++	char name[CV_NAME_MAX], what[60];
++	JSValue v;
++
++	if (cs == NULL) {
++		JSPropertyDescriptor d;
++		JSAtom a;
++		int has;
++
++		if (!JS_IsObject(this_val))
++			return JS_ThrowTypeError(ctx, "Illegal invocation");
++		a = JS_NewAtom(ctx, method[magic]);
++		has = JS_GetOwnProperty(ctx, &d, this_val, a);
++		JS_FreeAtom(ctx, a);
++		if (has < 0)
++			return JS_EXCEPTION;
++		if (has == 0)
++			return JS_ThrowTypeError(ctx, "Illegal invocation");
++		v = JS_Call(ctx, d.value, this_val, argc, argv);
++		JS_FreeValue(ctx, d.value);
++		JS_FreeValue(ctx, d.getter);
++		JS_FreeValue(ctx, d.setter);
++		return v;
++	}
++	if (argc < (magic == QJS_CS_SET ? 2 : 1))
++		return JS_ThrowTypeError(ctx, "Failed to execute '%s' on "
++			"'CSSStyleDeclaration': %d argument%s required, but "
++			"only %d present.", method[magic],
++			magic == QJS_CS_SET ? 2 : 1,
++			magic == QJS_CS_SET ? "s" : "", argc);
++	if (magic == QJS_CS_ITEM) {
++		uint32_t i = 0;
++
++		if (JS_ToUint32(ctx, &i, argv[0]) != 0)
++			return JS_EXCEPTION;
++		return JS_NewString(ctx, i < (uint32_t) qjs_cs_length(ctx, cs) ?
++				cv_item(i) : "");
++	}
++	s = JS_ToCString(ctx, argv[0]);
++	if (s == NULL)
++		return JS_EXCEPTION;
++	if (magic == QJS_CS_SET || magic == QJS_CS_REMOVE) {
++		snprintf(what, sizeof what, "execute '%s'", method[magic]);
++		v = qjs_cs_read_only(ctx, what, s);
++	} else if (magic == QJS_CS_PRIORITY) {
++		v = JS_NewString(ctx, "");
++	} else if (s[0] == '-' && s[1] == '-') {
++		v = qjs_cs_custom(ctx, cs, s);
++	} else if (cv_name(s, true, name)) {
++		v = qjs_cs_read(ctx, cs, name);
++	} else {
++		v = JS_NewString(ctx, "");
++	}
++	JS_FreeCString(ctx, s);
++	return v;
++}
++
++/* length, cssText and parentRule */
++static JSValue qjs_cs_attr(JSContext *ctx, JSValueConst this_val, int magic)
++{
++	struct qjs_cs *cs = JS_GetOpaque(this_val, s_cs_class_id);
++
++	if (cs == NULL)
++		return magic == 2 ? JS_NULL : JS_UNDEFINED;
++	return magic == 0 ? JS_NewInt32(ctx, qjs_cs_length(ctx, cs)) :
++			magic == 1 ? JS_NewString(ctx, "") : JS_NULL;
++}
++
++static JSValue qjs_get_computed_style(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct qjs_cs *cs;
++	JSValue obj;
++	int pseudo = CSS_PSEUDO_ELEMENT_NONE;
++
++	(void) this_val;
++	if (argc < 1)
++		return JS_ThrowTypeError(ctx, "Failed to execute "
++			"'getComputedStyle' on 'Window': 1 argument required, "
++			"but only 0 present.");
++	if (!JS_IsObject(argv[0]))
++		return JS_ThrowTypeError(ctx, "Failed to execute "
++			"'getComputedStyle' on 'Window': parameter 1 is not of "
++			"type 'Element'.");
++	if (argc > 1 && JS_IsString(argv[1])) {
++		const char *s = JS_ToCString(ctx, argv[1]), *p = s;
++
++		if (s == NULL)
++			return JS_EXCEPTION;
++		while (*p == ':')
++			p++;
++		/* with no colon a word is not a pseudo-element, but the four
++		 * old ones are, and "" is the element */
++		if (*p != '\0')
++			pseudo = strcasecmp(p, "before") == 0 ?
++					CSS_PSEUDO_ELEMENT_BEFORE :
++				strcasecmp(p, "after") == 0 ?
++					CSS_PSEUDO_ELEMENT_AFTER :
++				strcasecmp(p, "first-line") == 0 ?
++					CSS_PSEUDO_ELEMENT_FIRST_LINE :
++				strcasecmp(p, "first-letter") == 0 ?
++					CSS_PSEUDO_ELEMENT_FIRST_LETTER : -1;
++		JS_FreeCString(ctx, s);
++	}
++	obj = JS_NewObjectClass(ctx, s_cs_class_id);
++	if (JS_IsException(obj))
++		return obj;
++	cs = js_malloc(ctx, sizeof *cs);
++	if (cs == NULL) {
++		JS_FreeValue(ctx, obj);
++		return JS_EXCEPTION;
++	}
++	cs->el = JS_DupValue(ctx, argv[0]);
++	cs->pseudo = pseudo;
++	JS_SetOpaque(obj, cs);
++	return obj;
++}
++
++/* After the bridge has made the CSSStyleDeclaration interface. */
++static void qjs_cs_install(JSContext *ctx, JSValueConst global)
++{
++	static const char *const attr[] = { "length", "cssText",
++		"parentRule" };
++	static const struct { const char *name; int magic, args; } fn[] = {
++		{ "getPropertyValue", QJS_CS_GET, 1 },
++		{ "getPropertyPriority", QJS_CS_PRIORITY, 1 },
++		{ "item", QJS_CS_ITEM, 1 },
++		{ "setProperty", QJS_CS_SET, 2 },
++		{ "removeProperty", QJS_CS_REMOVE, 1 },
++	};
++	JSValue ctor = JS_GetPropertyStr(ctx, global, "CSSStyleDeclaration");
++	JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
++	size_t i;
++
++	JS_FreeValue(ctx, ctor);
++	if (!JS_IsObject(proto)) {
++		JS_FreeValue(ctx, proto);
++		return;
++	}
++	for (i = 0; i < sizeof fn / sizeof fn[0]; i++)
++		JS_DefinePropertyValueStr(ctx, proto, fn[i].name,
++			JS_NewCFunctionMagic(ctx, qjs_cs_method, fn[i].name,
++				fn[i].args, JS_CFUNC_generic_magic,
++				fn[i].magic), JS_PROP_C_W_E);
++	for (i = 0; i < sizeof attr / sizeof attr[0]; i++) {
++		JSCFunctionType get;
++		JSAtom a = JS_NewAtom(ctx, attr[i]);
++
++		get.getter_magic = qjs_cs_attr;
++		JS_DefinePropertyGetSet(ctx, proto, a,
++			JS_NewCFunction2(ctx, get.generic, attr[i], 0,
++				JS_CFUNC_getter_magic, (int) i),
++			JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
++		JS_FreeAtom(ctx, a);
++	}
++	JS_SetClassProto(ctx, s_cs_class_id, proto);	/* takes it */
++	qjs_set_func(ctx, (JSValue) global, "getComputedStyle",
++			qjs_get_computed_style, 1);
+ }
+ 
+ /* fixes1006 - call obj.dispatchEvent(ev), swallowing (but LOGGING) a throw.
+@@ -16329,6 +16229,9 @@
+ 	s_blob_class_id = 0;
+ 	JS_NewClassID(rt, &s_blob_class_id);
+ 	JS_NewClass(rt, s_blob_class_id, &s_blob_class);
++	s_cs_class_id = 0;	/* unit 732 */
++	JS_NewClassID(rt, &s_cs_class_id);
++	JS_NewClass(rt, s_cs_class_id, &s_cs_class);
+ 	macsurf_canvas_init_class(rt);	/* patch 251 */
+ 	macsurf_wasm_init_class(rt);	/* patch 254 */
+ 	s_fdoc_class_id = 0;
+@@ -18728,7 +18631,6 @@
+ 	qjs_set_func(ctx, global, "__scrollX",   qjs_js_scroll_x, 0);
+ 	qjs_set_func(ctx, global, "__scrollY",   qjs_js_scroll_y, 0);
+ 	qjs_set_func(ctx, global, "__scrollTo",  qjs_js_scroll_to, 2);
+-	qjs_set_func(ctx, global, "__gcsNative", qjs_get_computed_style, 1);
+ 	qjs_set_func(ctx, global, "__attrNamesNative", qjs_attr_names_native, 1);
+ 	qjs_set_func(ctx, global, "__msLife",    qjs_ms_life, 1); /* fixes1015 */
+ 	qjs_set_func(ctx, global, "__vbMatchMedia", qjs_vb_match_media, 1); /* unit 578 */
+@@ -19771,47 +19673,6 @@
+ 			"}});"
+ 			"if(origin){try{ev.eventPhase=0;ev.currentTarget=null;}catch(_){}}"
+ 			"return true;};"
+-		/* fixes1011 - the REAL getComputedStyle. __gcsNative reads the
+-		 * cascade + box (installed in qjs_dom_install); this wrapper adds
+-		 * getPropertyValue with dash-to-camel mapping and falls back to the
+-		 * inline style for anything the native side does not cover, which is
+-		 * exactly what this function used to do for EVERYTHING. */
+-		/* VitaBrowser unit 550 (RAM): o.getPropertyValue was a closure over o
+-		 * -- a reference cycle, and this runtime's collector runs only at a
+-		 * navigation boundary (fixes593), so every call's whole computed
+-		 * style (all of __gcsNative's properties) stayed live until the page
+-		 * was left: 7.4 MB of oldreddit's JS heap (VB_JSMEM). The two
+-		 * methods are made once and read the element from o (o -> el, no
+-		 * cycle); el.style is read only when one of them needs it (the call
+-		 * made every element's style object, wanted or not), and cssText is
+-		 * the style attribute, which is what that object's cssText reads. */
+-		"this.getComputedStyle=(function(){"
+-		"var GP=function(p){var o=this,el=o.__gcsEl,inl;"
+-			"var k=String(p).replace(/-([a-z])/g,function(m,x){"
+-				"return x.toUpperCase();});"
+-			/* VitaBrowser patch 360: OWN properties only. o
+-			 * inherits CSSStyleDeclaration.prototype (patch 280),
+-			 * whose patch-351 accessors call
+-			 * this.getPropertyValue -- this function -- so any
+-			 * property __gcsNative did not answer (flexGrow...)
+-			 * recursed until the stack overflowed. */
+-			"if(Object.prototype.hasOwnProperty.call(o,k)&&"
+-				"o[k]!==undefined&&typeof o[k]!=='function')"
+-				"return ''+o[k];"
+-			"inl=el?el.style:null;"
+-			"if(inl&&inl.getPropertyValue)return inl.getPropertyValue(p);"
+-			"return '';};"
+-		"var SP=function(p,v){var el=this.__gcsEl,inl=el?el.style:null;"
+-			"if(inl&&inl.setProperty)inl.setProperty(p,v);};"
+-		"return function(el){"
+-			"var c=(typeof __gcsNative==='function')?__gcsNative(el):null;"
+-			"var o=c||{};"
+-			"try{Object.defineProperty(o,'__gcsEl',{value:el||null,configurable:true});}catch(e){}"
+-			"o.getPropertyValue=GP;"
+-			"o.setProperty=SP;"
+-			"o.cssText=(el&&typeof el.getAttribute==='function'&&el.getAttribute('style'))||'';"
+-			"return o;};"
+-		"})();"
+ 		/* fixes1015 - ours answers matches:false unconditionally, so any
+ 		 * rendering that branches on a media query silently takes the
+ 		 * false path. Log which queries the page actually asked. */
+@@ -21309,6 +21170,8 @@
+ 		"}"
+ 		"})(this);");
+ 
++	qjs_cs_install(ctx, global);	/* unit 732 */
++
+ 	/* fixes1280 (#167) - Facebook has reached its application scheduler.
+ 	 *
+ 	 * The successful hardware run loads and evaluates every bootstrap bundle,
+@@ -25590,6 +25453,7 @@
+ 	if (heap->ctx != NULL) {
+ 		qjs_owner_unregister(heap->ctx);
+ 		qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++		qjs_cs_forget();	/* unit 732 */
+ 		/* VitaBrowser unit 682: this realm's workers die with it, before
+ 		 * the context address can be recycled. */
+ 		macsurf_worker_drop_owner(heap->ctx);
+@@ -25721,6 +25585,7 @@
+ 				macsurf_debug_log_writef("LIFE QJS JOBDROP n=%d", dropped);
+ 			}
+ 			qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++			qjs_cs_forget();	/* unit 732 */
+ 			/* VitaBrowser unit 682: the old realm's workers die with it. */
+ 			macsurf_worker_drop_owner(heap->ctx);
+ 			/* VitaBrowser unit 679: the old realm's blob: URLs die
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5391,19 +5391,9 @@
+ "\tvar IT_SKIP = /^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|HEAD|TITLE|META|LINK|BASE|IFRAME|VIDEO|AUDIO|CANVAS|MAP|DATALIST)$/;\n"
+ "\tvar IT_BLOCK = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|CENTER|DD|DETAILS|DIALOG|DIR|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HGROUP|HR|LEGEND|LI|MAIN|MENU|NAV|OL|P|PRE|SECTION|SUMMARY|TABLE|CAPTION|TBODY|THEAD|TFOOT|TR|UL|BODY|HTML)$/;\n"
+ "\tvar IT_BLOCKDISP = /^(block|list-item|table|flex|grid|flow-root|table-row|table-caption|table-row-group|table-header-group|table-footer-group)$/;\n"
+-"\t/* the element's display from its box; null: it has no box -- it or\n"
+-"\t * an ancestor is display:none (the bridge's getComputedStyle has no\n"
+-"\t * cascade for a boxless element, so it cannot say \"none\" itself) */\n"
++"\t/* the element's display; null: it has none or its document has not */\n"
+ "\tfunction itDisplay(el) {\n"
+-"\t\ttry {\n"
+-"\t\t\tvar nat = g.__gcsNative;\n"
+-"\t\t\tif (typeof nat === 'function') {\n"
+-"\t\t\t\tvar o = nat(el);\n"
+-"\t\t\t\treturn o && o.display ? String(o.display) : null;\n"
+-"\t\t\t}\n"
+-"\t\t\tvar f = g.getComputedStyle, v = f && f(el).display;\n"
+-"\t\t\tif (v) return String(v);\n"
+-"\t\t} catch (e) { /* */ }\n"
++"\t\ttry { return g.getComputedStyle(el).display || null; } catch (e) { /* */ }\n"
+ "\t\treturn '';\n"
+ "\t}\n"
+ "\tfunction renderedText(root) {\n"
+@@ -6332,7 +6322,12 @@
+ "\t}\n"
+ "\tif (typeof g.DOMMatrix !== 'function') {\n"
+ "\t\tvar M = function (init) {\n"
+-"\t\t\tvar v = Array.isArray(init) ? init : [1, 0, 0, 1, 0, 0];\n"
++"\t\t\t/* unit 732: getComputedStyle(el).transform, which sliders hand over */\n"
++"\t\t\tvar v = Array.isArray(init) ? init : [1, 0, 0, 1, 0, 0], m = /^\\s*matrix(3d)?\\(([^)]*)\\)\\s*$/.exec(init);\n"
++"\t\t\tif (typeof init === 'string' && m) {\n"
++"\t\t\t\tv = m[2].split(',').map(Number);\n"
++"\t\t\t\tif (m[1]) { this.m43 = v[14]; v = [v[0], v[1], v[4], v[5], v[12], v[13]]; }\n"
++"\t\t\t}\n"
+ "\t\t\tthis.a = v[0]; this.b = v[1]; this.c = v[2]; this.d = v[3]; this.e = v[4]; this.f = v[5];\n"
+ "\t\t\tthis.m11 = this.a; this.m12 = this.b; this.m21 = this.c; this.m22 = this.d; this.m41 = this.e; this.m42 = this.f;\n"
+ "\t\t\tthis.is2D = true; this.isIdentity = this.a === 1 && !this.b && !this.c && this.d === 1 && !this.e && !this.f;\n"
+@@ -7684,146 +7679,6 @@
+ "\tif (!g.CSS) define(g, 'CSS', CSS);\n"
+ "})();\n"
+ "\n"
+-"/* ---- getComputedStyle: every property a string ------------------------\n"
+-" * The bridge answers what the cascade and box give it (display, width,\n"
+-" * colours, ...) and nothing else, so style.animationName.split(',') and\n"
+-" * style.backgroundColor.trim() threw in claude.ai's UI kit. Anything it\n"
+-" * leaves out reads as its CSS initial value, or '' (as a browser gives\n"
+-" * for a property it does not support). */\n"
+-"\n"
+-"(function () {\n"
+-"\tvar gcs = g.getComputedStyle;\n"
+-"\tif (typeof gcs !== 'function' || typeof Proxy !== 'function' || PV(gcs).__vita) return;\n"
+-"\tvar INITIAL = {\n"
+-"\t\tanimationName: 'none', animationDuration: '0s', animationDelay: '0s',\n"
+-"\t\tanimationIterationCount: '1', animationDirection: 'normal', animationFillMode: 'none',\n"
+-"\t\tanimationPlayState: 'running', animationTimingFunction: 'ease',\n"
+-"\t\ttransitionProperty: 'all', transitionDuration: '0s', transitionDelay: '0s',\n"
+-"\t\ttransitionTimingFunction: 'ease', transitionBehavior: 'normal',\n"
+-"\t\tbackgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', color: 'rgb(0, 0, 0)',\n"
+-"\t\tborderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px',\n"
+-"\t\tborderTopStyle: 'none', borderRightStyle: 'none', borderBottomStyle: 'none', borderLeftStyle: 'none',\n"
+-"\t\tmarginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px',\n"
+-"\t\tpaddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px',\n"
+-"\t\tposition: 'static', top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',\n"
+-"\t\ttransform: 'none', transformOrigin: '50% 50% 0px', translate: 'none', rotate: 'none', scale: 'none',\n"
+-"\t\topacity: '1', visibility: 'visible', zIndex: 'auto', overflow: 'visible', overflowX: 'visible',\n"
+-"\t\toverflowY: 'visible', boxSizing: 'content-box', float: 'none', clear: 'none',\n"
+-"\t\tfontSize: '16px', fontWeight: '400', fontStyle: 'normal', fontFamily: 'sans-serif',\n"
+-"\t\tlineHeight: 'normal', letterSpacing: 'normal', textAlign: 'start', textTransform: 'none',\n"
+-"\t\twhiteSpace: 'normal', wordBreak: 'normal', direction: 'ltr', writingMode: 'horizontal-tb',\n"
+-"\t\tcursor: 'auto', pointerEvents: 'auto', userSelect: 'auto', boxShadow: 'none', filter: 'none',\n"
+-"\t\tbackdropFilter: 'none', clipPath: 'none', mask: 'none', maskImage: 'none', willChange: 'auto',\n"
+-"\t\tcontain: 'none', content: 'normal', outlineStyle: 'none', outlineWidth: '0px',\n"
+-"\t\tscrollBehavior: 'auto', scrollbarGutter: 'auto', scrollbarWidth: 'auto',\n"
+-"\t\toverscrollBehavior: 'auto', touchAction: 'auto', colorScheme: 'normal',\n"
+-"\t\tflexDirection: 'row', flexWrap: 'nowrap', flexGrow: '0', flexShrink: '1', flexBasis: 'auto',\n"
+-"\t\tjustifyContent: 'normal', alignItems: 'normal', alignSelf: 'auto', gap: 'normal',\n"
+-"\t\trowGap: 'normal', columnGap: 'normal', order: '0', minWidth: 'auto', minHeight: 'auto',\n"
+-"\t\tmaxWidth: 'none', maxHeight: 'none', aspectRatio: 'auto', objectFit: 'fill',\n"
+-"\t\ttextDecorationLine: 'none', textDecorationStyle: 'solid', textDecorationThickness: 'auto',\n"
+-"\t\tinsetInlineStart: 'auto', insetInlineEnd: 'auto', fieldSizing: 'fixed', interpolateSize: 'numeric-only'\n"
+-"\t};\n"
+-"\tfunction camel(p) {\n"
+-"\t\tp = String(p);\n"
+-"\t\tif (p.slice(0, 2) === '--') return p;\n"
+-"\t\treturn p.replace(/^-(webkit|moz|ms)-/, '$1-').replace(/-([a-z])/g, function (m, x) { return x.toUpperCase(); });\n"
+-"\t}\n"
+-"\t/* unit 620: a logical property's physical side, read through get\n"
+-"\t * (getComputedStyle's plain lookup); undefined when k is not one.\n"
+-"\t * Outside vgcs, so no per-call closure refers back to itself. */\n"
+-"\tfunction logical(k, read) {\n"
+-"\t\tvar m = /^(margin|padding|inset|border)(Inline|Block)(Start|End)?(Width|Style|Color)?$/.exec(k);\n"
+-"\t\tif (m) {\n"
+-"\t\t\tif (m[1] === 'border' ? !m[4] : m[4]) return undefined;\n"
+-"\t\t\tvar phys = function (side) {\n"
+-"\t\t\t\tvar s = m[2] === 'Block' ? (side === 'Start' ? 'Top' : 'Bottom') :\n"
+-"\t\t\t\t\t((side === 'Start') === (read('direction') !== 'rtl') ? 'Left' : 'Right');\n"
+-"\t\t\t\treturn m[1] === 'inset' ? read(s.toLowerCase()) : read(m[1] + s + (m[4] || ''));\n"
+-"\t\t\t};\n"
+-"\t\t\tif (m[3]) return phys(m[3]);\n"
+-"\t\t\tvar a = phys('Start'), b = phys('End');\n"
+-"\t\t\treturn a === b ? a : a + ' ' + b;\n"
+-"\t\t}\n"
+-"\t\tm = /^(min|max)?(Inline|Block)Size$/i.exec(k);\n"
+-"\t\tif (m && /^(minI|maxI|minB|maxB|inlineS|blockS)/.test(k)) {\n"
+-"\t\t\tvar dim = m[2].toLowerCase() === 'inline' ? 'Width' : 'Height';\n"
+-"\t\t\treturn read(m[1] ? m[1] + dim : dim.toLowerCase());\n"
+-"\t\t}\n"
+-"\t\treturn undefined;\n"
+-"\t}\n"
+-"\t/* unit 727: the decoration's colour is the text's unless set, and the\n"
+-"\t * shorthand leaves out what is initial, as Chromium writes it */\n"
+-"\tfunction decoration(k, own, read) {\n"
+-"\t\tif (k === 'textDecorationColor') return read('color');\n"
+-"\t\tif (k !== 'textDecoration') return undefined;\n"
+-"\t\tvar a = [], v;\n"
+-"\t\tif ((v = read('textDecorationLine')) !== 'none') a.push(v);\n"
+-"\t\tif ((v = read('textDecorationThickness')) !== 'auto') a.push(v);\n"
+-"\t\tif ((v = read('textDecorationStyle')) !== 'solid') a.push(v);\n"
+-"\t\tif ((v = own('textDecorationColor')) !== undefined) a.push(v);\n"
+-"\t\treturn a.join(' ') || 'none';\n"
+-"\t}\n"
+-"\tvar vgcs = function (el, pseudo) {\n"
+-"\t\tif (!el || typeof el !== 'object')\n"
+-"\t\t\tthrow new TypeError(\"Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.\");\n"
+-"\t\t/* unit 550: el.style is read when an answer needs it -- reading it\n"
+-"\t\t * made the element's style object (85 accessors) for every element\n"
+-"\t\t * a page only asked the computed style of */\n"
+-"\t\tvar base = gcs.call(g, el, pseudo) || {}, inl;\n"
+-"\t\t/* patch 280: a CSSStyleDeclaration, as in browsers */\n"
+-"\t\tif (g.CSSStyleDeclaration && Object.getPrototypeOf(base) === Object.prototype)\n"
+-"\t\t\ttry { Object.setPrototypeOf(base, g.CSSStyleDeclaration.prototype); } catch (e) { /* */ }\n"
+-"\t\tfunction own(k) {\n"
+-"\t\t\t/* patch 360: own properties only -- an inherited one is a\n"
+-"\t\t\t * patch-351 CSSStyleDeclaration accessor, which calls\n"
+-"\t\t\t * getPropertyValue, which reads here: a property the native\n"
+-"\t\t\t * side did not answer recursed to a stack overflow */\n"
+-"\t\t\tvar v = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;\n"
+-"\t\t\tif (v !== undefined && v !== null && typeof v !== 'function') return String(v);\n"
+-"\t\t\treturn undefined;\n"
+-"\t\t}\n"
+-"\t\tfunction plain(k) {\n"
+-"\t\t\tvar v = own(k);\n"
+-"\t\t\tif (v !== undefined) return v;\n"
+-"\t\t\tif (inl === undefined) inl = el.style || null;\n"
+-"\t\t\tif (inl && typeof inl[k] === 'string' && inl[k] !== '') return inl[k];\n"
+-"\t\t\treturn INITIAL[k] !== undefined ? INITIAL[k] : '';\n"
+-"\t\t}\n"
+-"\t\tfunction read(k) {\n"
+-"\t\t\tvar v = own(k);\n"
+-"\t\t\tif (v !== undefined) return v;\n"
+-"\t\t\t/* unit 620: a logical property is its physical side's value\n"
+-"\t\t\t * (horizontal writing modes: inline = left / right, flipped\n"
+-"\t\t\t * by direction: rtl; block = top / bottom). They read '' --\n"
+-"\t\t\t * wordpress.org's local nav bar sums paddingInlineStart /\n"
+-"\t\t\t * End with parseInt, got NaN and always collapsed its nav.\n"
+-"\t\t\t * logical() is handed plain, not read: a function that\n"
+-"\t\t\t * names itself holds its own closure cell, a cycle freed\n"
+-"\t\t\t * only at a navigation (unit 550's check: 3000 dropped\n"
+-"\t\t\t * results grew the heap 13 MB). */\n"
+-"\t\t\tvar lv = logical(k, plain);\n"
+-"\t\t\tif (lv !== undefined) return lv;\n"
+-"\t\t\tlv = decoration(k, own, plain);\n"
+-"\t\t\tif (lv !== undefined) return lv;\n"
+-"\t\t\treturn plain(k);\n"
+-"\t\t}\n"
+-"\t\treturn new Proxy(base, {\n"
+-"\t\t\tget: function (t, k) {\n"
+-"\t\t\t\tif (k === 'getPropertyValue') return function (p) { return read(camel(p)); };\n"
+-"\t\t\t\tif (k === 'getPropertyPriority') return function () { return ''; };\n"
+-"\t\t\t\tif (typeof k !== 'string' || k in Object.prototype) return t[k];\n"
+-"\t\t\t\tif (k === 'length') return typeof t.length === 'number' ? t.length : 0;\n"
+-"\t\t\t\tif (typeof t[k] === 'function') return t[k];\n"
+-"\t\t\t\tif (/^[a-zA-Z]/.test(k) || k.slice(0, 2) === '--') return read(k);\n"
+-"\t\t\t\treturn t[k];\n"
+-"\t\t\t}\n"
+-"\t\t});\n"
+-"\t};\n"
+-"\tPV(vgcs).__vita = true;\n"
+-"\tdefine(g, 'getComputedStyle', vgcs);\n"
+-"})();\n"
+-"\n"
+ "/* ---- window: the browsing context(s) ------------------------------------\n"
+ " * Each iframe is its own realm (its own QuickJS runtime), so a cross-realm\n"
+ " * reference can never be a shared object -- a JSValue is runtime-specific\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5390,19 +5390,9 @@
+ 	var IT_SKIP = /^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|HEAD|TITLE|META|LINK|BASE|IFRAME|VIDEO|AUDIO|CANVAS|MAP|DATALIST)$/;
+ 	var IT_BLOCK = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|CENTER|DD|DETAILS|DIALOG|DIR|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HGROUP|HR|LEGEND|LI|MAIN|MENU|NAV|OL|P|PRE|SECTION|SUMMARY|TABLE|CAPTION|TBODY|THEAD|TFOOT|TR|UL|BODY|HTML)$/;
+ 	var IT_BLOCKDISP = /^(block|list-item|table|flex|grid|flow-root|table-row|table-caption|table-row-group|table-header-group|table-footer-group)$/;
+-	/* the element's display from its box; null: it has no box -- it or
+-	 * an ancestor is display:none (the bridge's getComputedStyle has no
+-	 * cascade for a boxless element, so it cannot say "none" itself) */
++	/* the element's display; null: it has none or its document has not */
+ 	function itDisplay(el) {
+-		try {
+-			var nat = g.__gcsNative;
+-			if (typeof nat === 'function') {
+-				var o = nat(el);
+-				return o && o.display ? String(o.display) : null;
+-			}
+-			var f = g.getComputedStyle, v = f && f(el).display;
+-			if (v) return String(v);
+-		} catch (e) { /* */ }
++		try { return g.getComputedStyle(el).display || null; } catch (e) { /* */ }
+ 		return '';
+ 	}
+ 	function renderedText(root) {
+@@ -6331,7 +6321,12 @@
+ 	}
+ 	if (typeof g.DOMMatrix !== 'function') {
+ 		var M = function (init) {
+-			var v = Array.isArray(init) ? init : [1, 0, 0, 1, 0, 0];
++			/* unit 732: getComputedStyle(el).transform, which sliders hand over */
++			var v = Array.isArray(init) ? init : [1, 0, 0, 1, 0, 0], m = /^\s*matrix(3d)?\(([^)]*)\)\s*$/.exec(init);
++			if (typeof init === 'string' && m) {
++				v = m[2].split(',').map(Number);
++				if (m[1]) { this.m43 = v[14]; v = [v[0], v[1], v[4], v[5], v[12], v[13]]; }
++			}
+ 			this.a = v[0]; this.b = v[1]; this.c = v[2]; this.d = v[3]; this.e = v[4]; this.f = v[5];
+ 			this.m11 = this.a; this.m12 = this.b; this.m21 = this.c; this.m22 = this.d; this.m41 = this.e; this.m42 = this.f;
+ 			this.is2D = true; this.isIdentity = this.a === 1 && !this.b && !this.c && this.d === 1 && !this.e && !this.f;
+@@ -7683,146 +7678,6 @@
+ 	if (!g.CSS) define(g, 'CSS', CSS);
+ })();
+ 
+-/* ---- getComputedStyle: every property a string ------------------------
+- * The bridge answers what the cascade and box give it (display, width,
+- * colours, ...) and nothing else, so style.animationName.split(',') and
+- * style.backgroundColor.trim() threw in claude.ai's UI kit. Anything it
+- * leaves out reads as its CSS initial value, or '' (as a browser gives
+- * for a property it does not support). */
+-
+-(function () {
+-	var gcs = g.getComputedStyle;
+-	if (typeof gcs !== 'function' || typeof Proxy !== 'function' || PV(gcs).__vita) return;
+-	var INITIAL = {
+-		animationName: 'none', animationDuration: '0s', animationDelay: '0s',
+-		animationIterationCount: '1', animationDirection: 'normal', animationFillMode: 'none',
+-		animationPlayState: 'running', animationTimingFunction: 'ease',
+-		transitionProperty: 'all', transitionDuration: '0s', transitionDelay: '0s',
+-		transitionTimingFunction: 'ease', transitionBehavior: 'normal',
+-		backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', color: 'rgb(0, 0, 0)',
+-		borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px',
+-		borderTopStyle: 'none', borderRightStyle: 'none', borderBottomStyle: 'none', borderLeftStyle: 'none',
+-		marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px',
+-		paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px',
+-		position: 'static', top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
+-		transform: 'none', transformOrigin: '50% 50% 0px', translate: 'none', rotate: 'none', scale: 'none',
+-		opacity: '1', visibility: 'visible', zIndex: 'auto', overflow: 'visible', overflowX: 'visible',
+-		overflowY: 'visible', boxSizing: 'content-box', float: 'none', clear: 'none',
+-		fontSize: '16px', fontWeight: '400', fontStyle: 'normal', fontFamily: 'sans-serif',
+-		lineHeight: 'normal', letterSpacing: 'normal', textAlign: 'start', textTransform: 'none',
+-		whiteSpace: 'normal', wordBreak: 'normal', direction: 'ltr', writingMode: 'horizontal-tb',
+-		cursor: 'auto', pointerEvents: 'auto', userSelect: 'auto', boxShadow: 'none', filter: 'none',
+-		backdropFilter: 'none', clipPath: 'none', mask: 'none', maskImage: 'none', willChange: 'auto',
+-		contain: 'none', content: 'normal', outlineStyle: 'none', outlineWidth: '0px',
+-		scrollBehavior: 'auto', scrollbarGutter: 'auto', scrollbarWidth: 'auto',
+-		overscrollBehavior: 'auto', touchAction: 'auto', colorScheme: 'normal',
+-		flexDirection: 'row', flexWrap: 'nowrap', flexGrow: '0', flexShrink: '1', flexBasis: 'auto',
+-		justifyContent: 'normal', alignItems: 'normal', alignSelf: 'auto', gap: 'normal',
+-		rowGap: 'normal', columnGap: 'normal', order: '0', minWidth: 'auto', minHeight: 'auto',
+-		maxWidth: 'none', maxHeight: 'none', aspectRatio: 'auto', objectFit: 'fill',
+-		textDecorationLine: 'none', textDecorationStyle: 'solid', textDecorationThickness: 'auto',
+-		insetInlineStart: 'auto', insetInlineEnd: 'auto', fieldSizing: 'fixed', interpolateSize: 'numeric-only'
+-	};
+-	function camel(p) {
+-		p = String(p);
+-		if (p.slice(0, 2) === '--') return p;
+-		return p.replace(/^-(webkit|moz|ms)-/, '$1-').replace(/-([a-z])/g, function (m, x) { return x.toUpperCase(); });
+-	}
+-	/* unit 620: a logical property's physical side, read through get
+-	 * (getComputedStyle's plain lookup); undefined when k is not one.
+-	 * Outside vgcs, so no per-call closure refers back to itself. */
+-	function logical(k, read) {
+-		var m = /^(margin|padding|inset|border)(Inline|Block)(Start|End)?(Width|Style|Color)?$/.exec(k);
+-		if (m) {
+-			if (m[1] === 'border' ? !m[4] : m[4]) return undefined;
+-			var phys = function (side) {
+-				var s = m[2] === 'Block' ? (side === 'Start' ? 'Top' : 'Bottom') :
+-					((side === 'Start') === (read('direction') !== 'rtl') ? 'Left' : 'Right');
+-				return m[1] === 'inset' ? read(s.toLowerCase()) : read(m[1] + s + (m[4] || ''));
+-			};
+-			if (m[3]) return phys(m[3]);
+-			var a = phys('Start'), b = phys('End');
+-			return a === b ? a : a + ' ' + b;
+-		}
+-		m = /^(min|max)?(Inline|Block)Size$/i.exec(k);
+-		if (m && /^(minI|maxI|minB|maxB|inlineS|blockS)/.test(k)) {
+-			var dim = m[2].toLowerCase() === 'inline' ? 'Width' : 'Height';
+-			return read(m[1] ? m[1] + dim : dim.toLowerCase());
+-		}
+-		return undefined;
+-	}
+-	/* unit 727: the decoration's colour is the text's unless set, and the
+-	 * shorthand leaves out what is initial, as Chromium writes it */
+-	function decoration(k, own, read) {
+-		if (k === 'textDecorationColor') return read('color');
+-		if (k !== 'textDecoration') return undefined;
+-		var a = [], v;
+-		if ((v = read('textDecorationLine')) !== 'none') a.push(v);
+-		if ((v = read('textDecorationThickness')) !== 'auto') a.push(v);
+-		if ((v = read('textDecorationStyle')) !== 'solid') a.push(v);
+-		if ((v = own('textDecorationColor')) !== undefined) a.push(v);
+-		return a.join(' ') || 'none';
+-	}
+-	var vgcs = function (el, pseudo) {
+-		if (!el || typeof el !== 'object')
+-			throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+-		/* unit 550: el.style is read when an answer needs it -- reading it
+-		 * made the element's style object (85 accessors) for every element
+-		 * a page only asked the computed style of */
+-		var base = gcs.call(g, el, pseudo) || {}, inl;
+-		/* patch 280: a CSSStyleDeclaration, as in browsers */
+-		if (g.CSSStyleDeclaration && Object.getPrototypeOf(base) === Object.prototype)
+-			try { Object.setPrototypeOf(base, g.CSSStyleDeclaration.prototype); } catch (e) { /* */ }
+-		function own(k) {
+-			/* patch 360: own properties only -- an inherited one is a
+-			 * patch-351 CSSStyleDeclaration accessor, which calls
+-			 * getPropertyValue, which reads here: a property the native
+-			 * side did not answer recursed to a stack overflow */
+-			var v = Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined;
+-			if (v !== undefined && v !== null && typeof v !== 'function') return String(v);
+-			return undefined;
+-		}
+-		function plain(k) {
+-			var v = own(k);
+-			if (v !== undefined) return v;
+-			if (inl === undefined) inl = el.style || null;
+-			if (inl && typeof inl[k] === 'string' && inl[k] !== '') return inl[k];
+-			return INITIAL[k] !== undefined ? INITIAL[k] : '';
+-		}
+-		function read(k) {
+-			var v = own(k);
+-			if (v !== undefined) return v;
+-			/* unit 620: a logical property is its physical side's value
+-			 * (horizontal writing modes: inline = left / right, flipped
+-			 * by direction: rtl; block = top / bottom). They read '' --
+-			 * wordpress.org's local nav bar sums paddingInlineStart /
+-			 * End with parseInt, got NaN and always collapsed its nav.
+-			 * logical() is handed plain, not read: a function that
+-			 * names itself holds its own closure cell, a cycle freed
+-			 * only at a navigation (unit 550's check: 3000 dropped
+-			 * results grew the heap 13 MB). */
+-			var lv = logical(k, plain);
+-			if (lv !== undefined) return lv;
+-			lv = decoration(k, own, plain);
+-			if (lv !== undefined) return lv;
+-			return plain(k);
+-		}
+-		return new Proxy(base, {
+-			get: function (t, k) {
+-				if (k === 'getPropertyValue') return function (p) { return read(camel(p)); };
+-				if (k === 'getPropertyPriority') return function () { return ''; };
+-				if (typeof k !== 'string' || k in Object.prototype) return t[k];
+-				if (k === 'length') return typeof t.length === 'number' ? t.length : 0;
+-				if (typeof t[k] === 'function') return t[k];
+-				if (/^[a-zA-Z]/.test(k) || k.slice(0, 2) === '--') return read(k);
+-				return t[k];
+-			}
+-		});
+-	};
+-	PV(vgcs).__vita = true;
+-	define(g, 'getComputedStyle', vgcs);
+-})();
+-
+ /* ---- window: the browsing context(s) ------------------------------------
+  * Each iframe is its own realm (its own QuickJS runtime), so a cross-realm
+  * reference can never be a shared object -- a JSValue is runtime-specific

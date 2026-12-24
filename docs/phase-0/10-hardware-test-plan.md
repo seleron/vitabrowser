@@ -36471,3 +36471,72 @@ from this commit or later (the run 49 ones do not have it), and no PC cable
 during the test.
 
 **Gate.** gate752.log exit 0, 59/59 interaction checks.
+
+## 2026-12-24 -- unit 732: getComputedStyle answers from the style
+
+**Problem.** The native part filled about 60 properties into an object on every call; the rest came
+from a table of initial values in the polyfill. For every element border styles were `none`, border
+colours empty, `cursor` `auto`, `white-space` `normal`, `vertical-align` empty; font sizes were cut to
+whole pixels, shorthands missing, `width` the content box also with `box-sizing: border-box`. A census
+of 73 element states x 233 properties agreed with Chromium 151 in 7712 of 17031 values.
+
+**Fix (patch 732).** `computed_value.c` is a table of 285 properties with a function each that writes
+the value from the style and the box in Chromium's form. `getComputedStyle()` returns an object that
+holds only the element; a property is worked out when it is read. So the result is live, and a call
+costs the same however many properties there are. It is read-only, enumerates its longhands, and is
+empty for an element outside the document or an unknown pseudo-element. `::before` / `::after` answer
+with their own style. The style of an element without a box is selected once and kept until the
+document changes or the script ends. A grid keeps its column widths for `grid-template-columns` in px.
+`DOMMatrix` reads `matrix()` and `matrix3d()` strings. The polyfill's Proxy and table are gone.
+
+**With 742.** The px beside a percent translate (`translate(calc(50% + 10px))`) count in `transform`.
+Grid tracks read `calc(30% + 20px)`, `minmax(0px, 40px)`, `minmax(20px, auto)`, `minmax(30px, 2fr)`. The last
+two were seen on rows only; columns share the code. A calc() `width` without a box reads so too: libcss calls it `auto`.
+
+**Numbers.** Census 16779 of 17031 (7712 before). Simulator, a loaded machine, best of 3, before -> after:
+
+| | before | after |
+|---|---|---|
+| 10000 x `getComputedStyle(el).display` | 140 ms | 2.9 ms |
+| 10000 x three properties | 157 ms | 11.4 ms |
+| 1000 x three properties, hidden element | 20.4 ms | 0.8 ms |
+| 300 x write a style, read one | 35 ms | 27 ms |
+
+**Tests.** `CSS-732-computed-style` (XX732 361/361; 160 before): 57 elements. `JS-732-computed-object`
+(XX732 45/45; 8 before): live, read-only, detached, pseudo-elements, enumeration, a shadow root, and
+what sliders, autosizers and popper read. Both hold Chromium's answers and pass there. 39 parts taken
+out one by one: each turns a row red. Not provable that way: the kept style is also dropped when the
+style sheets change and at the end of a script. Gate in the sandbox exit 0 and first
+screens of 721 pages none worse (timing pages and the two edited ones differ), both on 734. Then moved onto
+742: this unit's pages, 742's, and every page that reads computed styles again, 114 in all with ASan clean.
+The screens were not repeated there.
+Landed on 753: the diff moved by offsets only, and the changed files compile with the Vita compiler (`-Werror`, see 751).
+
+**Existing pages changed**, because they asked for what Chromium does not do: `JS-gcs-retain` and its
+reference (`setProperty()` on the result wrote the style attribute, `cssText` was that attribute),
+`CSS-appearance` and `JS-appearance196` (`appearance` of a plain `<div>` was `auto`; now read off
+controls), `CSS-var-font-family` (a long family list was cut at 511 characters), `JS-style-shared`
+(`for..in` over `el.style` meets `item`, `length` and `parentRule` too: 161).
+
+**Still open.**
+- `getPropertyValue('--x')` finds custom properties in style attributes only, the element's or an
+  ancestor's. Those set by style sheets need an accessor in libcss. Themes read these.
+- Always the initial value unless in the style attribute, as libcss has no such property: `filter`,
+  `resize`, `user-select`, `mix-blend-mode`, `will-change`, `scroll-behavior`, transitions and
+  animations (there are none here: a script must not wait for `transitionend`), gradients.
+- Chromium's words that differ: `break-inside: avoid` reads `auto`, `flex-end` for `end`, `span 2` for
+  a grid end line, `smaller` 16.602px for 16.6667px, `unicode-bidi: isolate`, link blue 0,0,255 for
+  0,0,238, `top` of a static element, implicit grid rows, a pseudo-element's used sizes.
+- `min()`, `max()` and `clamp()` of an element without a box read `auto` or `0px`. `grid-template-rows` with
+  a percentage and px in one calc() reads `none`: the engine drops it. `border-radius`, `letter-spacing` and
+  a translate take `em` in calc() as 16px, `vertical-align: calc(50% + 1px)` reads in px.
+- `width` during the parse is `auto`: nothing is laid out yet. A style sheet a script adds counts from
+  its next turn, not at once, as before.
+- `el.style.borderTopWidth = '3px'` (and the other side widths and styles) still sets a plain
+  property: `el.style` has no such accessor. `setProperty()` works. Older than this unit.
+- Not run on the Vita.
+- Seen on the way, older than this unit: a rebuild of the block around a shadow host drops the styles
+  of its shadow tree (`p` 23px high, 19 after `appendChild` beside it; painted so too), and the
+  children of a shadow root do not inherit from the host (black for the host's `#222`).
+
+**Gate.** gate732.log exit 0, 59/59 interaction checks; master with 753 was gated first (gate753.log exit 0).

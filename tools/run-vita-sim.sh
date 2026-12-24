@@ -886,6 +886,8 @@ CSS-737-float-restyle-ref file:///app0:/testpages/CSS-737-float-restyle-ref.html
 NET-js-737-moves http://127.0.0.1:$HP/JS-737-moves.html
 NET-css-737-moves-ref http://127.0.0.1:$HP/CSS-737-moves-ref.html
 QC-753-followups file:///app0:/testpages/QC-753-followups.html
+CSS-732-computed-style file:///app0:/testpages/CSS-732-computed-style.html
+JS-732-computed-object file:///app0:/testpages/JS-732-computed-object.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3774,6 +3776,16 @@ mv737d=$(fl_rows NET-js-737-moves NET-css-737-moves-ref)
 echo "  JS-737-moves: ${mv737r:-no result} (XM737: 22/22 passed); rows differing from the parse-time build ${mv737d} (0)"
 [ -n "$mv737seg" ] && printf '%s\n' "$mv737seg" | grep -o '\[js\] XM737 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$mv737r" = "XM737: 22/22 passed" ] && [ "$mv737d" = 0 ] || fail "an element moved on the page"
+# Unit 732: getComputedStyle answers from the style, in Chromium's words: 361
+# values of 57 elements; then the object itself (live, read-only, "" outside
+# the document, pseudo-elements, what libraries read). Before 732: 160 and 8.
+for gcs in CSS-732-computed-style:361 JS-732-computed-object:45; do
+	gcsp=${gcs%%:*}; gcsn=${gcs##*:}
+	gcsr=$(pgseg "$gcsp" | sed -n 's/.*\[js\] \(XX732: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+	echo "  $gcsp: ${gcsr:-no result} (XX732: $gcsn/$gcsn passed)"
+	pgseg "$gcsp" | grep -o '\[js\] XX732 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+	[ "$gcsr" = "XX732: $gcsn/$gcsn passed" ] || fail "getComputedStyle ($gcsp)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
