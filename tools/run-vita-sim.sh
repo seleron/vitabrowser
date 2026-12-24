@@ -938,6 +938,7 @@ JS-783-transforms file:///app0:/testpages/JS-783-transforms.html
 CSS-783-move file:///app0:/testpages/CSS-783-move.html
 CSS-784-margins file:///app0:/testpages/CSS-784-margins.html
 CSS-784-space file:///app0:/testpages/CSS-784-space.html
+CSS-785-borders file:///app0:/testpages/CSS-785-borders.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -1652,17 +1653,16 @@ op_shown_opaque=$(grep -c 'STR SHOWNMARK.*OPAQUE' "$op" 2>/dev/null || true)
 # Patch 314: partial group opacity reaches borders -- RECT sides of the
 # 120-wide solid border (120x6 top/bottom, 6x32 sides) carry OPAQUE 2
 # inside .half and no token outside; the double border's 8 POLYGONs and
-# the dashed border's 4 LINEs likewise; the rgba(0,0,0,0.5) border is
+# the dashed border's 4 sides (bitmaps since unit 785) likewise; the rgba(0,0,0,0.5) border is
 # OPAQUE 2 standalone (colour alpha) and OPAQUE 1 inside .half (folded).
 op_brect_h=$(awk '/PLOT RECT/ { if ($8 - $4 == 120 && $10 - $6 == 6 && /OPAQUE 2/) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_brect_s=$(awk '/PLOT RECT/ { if ($8 - $4 == 6 && $10 - $6 == 32 && /OPAQUE 2/) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_brect_ctl=$(awk '/PLOT RECT/ { if ($8 - $4 == 120 && $10 - $6 == 6 && !/OPAQUE/) n++ } END { print n+0 }' "$op" 2>/dev/null)
 op_bdbl_op2=$(grep -c 'PLOT POLYGON.*OPAQUE 2' "$op" 2>/dev/null || true)
 op_bdbl_all=$(grep -c 'PLOT POLYGON' "$op" 2>/dev/null || true)
-# Patch 325: the dashed border's LINEs are the page's long ones (>= 20 px);
-# the checkboxes' are 13 px or shorter.
-op_bdash_op2=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if ((dx >= 20 || dy >= 20) && /OPAQUE 2( ALPHA [0-9]+)?$/) n++ } END { print n+0 }' "$op" 2>/dev/null)
-op_bdash_all=$(awk '/PLOT LINE/ { dx = $8 - $4; dy = $10 - $6; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy; if (dx >= 20 || dy >= 20) n++ } END { print n+0 }' "$op" 2>/dev/null)
+# The dashed border's sides (unit 785): 116x3 and 3x20 bitmaps.
+op_bdash_op2=$(grep -c 'PLOT BITMAP .* WIDTH \(116 HEIGHT 3\|3 HEIGHT 20\) OPAQUE 2\( ALPHA [0-9]*\)\?$' "$op" 2>/dev/null || true)
+op_bdash_all=$(grep -c 'PLOT BITMAP .* WIDTH \(116 HEIGHT 3\|3 HEIGHT 20\)\( \|$\)' "$op" 2>/dev/null || true)
 # Patch 325: the checked checkbox inside .half paints its 13x13 base RECT,
 # four bevel LINEs and two tick LINEs at OPAQUE 2; the control outside
 # paints the same seven ops with no token.
@@ -1705,7 +1705,7 @@ if [ -n "$op_snap" ] && [ -n "$op_b20" ] && [ -n "$op_b16" ] && [ -n "$op_b16c" 
 		$((op_x16 + 60)),$((op_y16 + 28)) $((op_xc + 8)),$((op_yc + 8)) | \
 		awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  CSS-opacity: shown ${op_shown:-0} (1), half ${op_half:-0} (1), hidden ${op_hidden:-?} (0), light-dark box fills ${op_ldbox:-0} (>=1), half-text OPAQUE 2 ${op_half_op2:-?} (1), outer-text OPAQUE 3 ${op_outer_op3:-?} (1), nested-text OPAQUE 1 ${op_nested_op1:-?} (1), shown-text solid ${op_shown_opaque:-?} (0), half-border RECT ${op_brect_h:-?}/${op_brect_s:-?} (2/2), solid-border RECT ${op_brect_ctl:-?} (2), double-border POLYGON ${op_bdbl_op2:-?}/${op_bdbl_all:-?} (8/16), dashed-border LINE ${op_bdash_op2:-?}/${op_bdash_all:-?} (4/8), alpha-border OPAQUE 2/1 ${op_balpha_op2:-?}/${op_balpha_op1:-?} (2/2), bg-tile OPAQUE 2 ${op_bg1:-?} (1), bg-repeat OPAQUE 2/solid ${op_bgrep_op2:-?}/${op_bgrep_ctl:-?} (1/1), radio DISC ${op_disc_op2:-?}/${op_disc_all:-?} (0/0), radio ARC ${op_arc_op2:-?}/${op_arc_all:-?} (0/0), checkbox RECT OPAQUE 2/solid ${op_cbrect_op2:-?}/${op_cbrect_ctl:-?} (0/0), checkbox LINE ${op_cbline_op2:-?}/${op_cbline_all:-?} (0/0), svg, box and radio PATH ${op_path_op2:-?}/${op_path_all:-?} (6/12), image pixels ${op_px:-none} (127,127,255 255,127,127 255,127,127 255,0,0)"
+echo "  CSS-opacity: shown ${op_shown:-0} (1), half ${op_half:-0} (1), hidden ${op_hidden:-?} (0), light-dark box fills ${op_ldbox:-0} (>=1), half-text OPAQUE 2 ${op_half_op2:-?} (1), outer-text OPAQUE 3 ${op_outer_op3:-?} (1), nested-text OPAQUE 1 ${op_nested_op1:-?} (1), shown-text solid ${op_shown_opaque:-?} (0), half-border RECT ${op_brect_h:-?}/${op_brect_s:-?} (2/2), solid-border RECT ${op_brect_ctl:-?} (2), double-border POLYGON ${op_bdbl_op2:-?}/${op_bdbl_all:-?} (8/16), dashed-border sides ${op_bdash_op2:-?}/${op_bdash_all:-?} (4/8), alpha-border OPAQUE 2/1 ${op_balpha_op2:-?}/${op_balpha_op1:-?} (2/2), bg-tile OPAQUE 2 ${op_bg1:-?} (1), bg-repeat OPAQUE 2/solid ${op_bgrep_op2:-?}/${op_bgrep_ctl:-?} (1/1), radio DISC ${op_disc_op2:-?}/${op_disc_all:-?} (0/0), radio ARC ${op_arc_op2:-?}/${op_arc_all:-?} (0/0), checkbox RECT OPAQUE 2/solid ${op_cbrect_op2:-?}/${op_cbrect_ctl:-?} (0/0), checkbox LINE ${op_cbline_op2:-?}/${op_cbline_all:-?} (0/0), svg, box and radio PATH ${op_path_op2:-?}/${op_path_all:-?} (6/12), image pixels ${op_px:-none} (127,127,255 255,127,127 255,127,127 255,0,0)"
 # Patch 319 (doc 24 stage 2): <img> fades with its opacity group, per
 # image format the build decodes. CSS-opacity-image gives each blue
 # fixture its own intrinsic size (png 20, gif 22, svg 24, bmp 26, ico 28,
@@ -2106,13 +2106,13 @@ e353r=$(sed -n 's/.*STR \(EMPTYTXT353: [0-9]*\/[0-9]* passed\).*/\1/p' "$e353p" 
 echo "  js-empty-text-nodes: ${e353r:-no summary}"
 [ -n "$e353p" ] && grep -o 'STR [0-9]* [^"]*FAIL' "$e353p" | sed 's/^STR /  /'
 # Patch 335: outlines honour their colour's alpha and the group opacity.
-# The five 200x20 boxes' 204x24 outline rects: the two transparent ones
-# draw nothing, the 50% one and the one inside opacity:.5 trace OPAQUE 2,
-# the opaque one no token (5 rects, no tokens, before the patch).
+# The four sides (unit 785) of the outlines of five 200x20 boxes: the two
+# transparent ones draw nothing, the 50% one and the one inside opacity:.5
+# trace OPAQUE 2, the opaque one no token.
 o335p=$(ls "$R"/*NET-css-outline-alpha.plot 2>/dev/null | head -1)
-o335all=$(awk '/^PLOT RECT/ && $8 - $4 == 204 && $10 - $6 == 24 { n++ } END { print n + 0 }' "$o335p" 2>/dev/null)
-o335op2=$(awk '/^PLOT RECT/ && $8 - $4 == 204 && $10 - $6 == 24 && /OPAQUE 2( ALPHA [0-9]+)?$/ { n++ } END { print n + 0 }' "$o335p" 2>/dev/null)
-echo "  css-outline-alpha: outline rects ${o335all:-?} (3), OPAQUE 2 ${o335op2:-?} (2)"
+o335all=$(awk '/^PLOT RECT/ && (($8 - $4 == 200 && $10 - $6 == 2) || ($8 - $4 == 2 && $10 - $6 == 24)) { n++ } END { print n + 0 }' "$o335p" 2>/dev/null)
+o335op2=$(awk '/^PLOT RECT/ && (($8 - $4 == 200 && $10 - $6 == 2) || ($8 - $4 == 2 && $10 - $6 == 24)) && /OPAQUE 2( ALPHA [0-9]+)?$/ { n++ } END { print n + 0 }' "$o335p" 2>/dev/null)
+echo "  css-outline-alpha: outline rects ${o335all:-?} (12), OPAQUE 2 ${o335op2:-?} (8)"
 # Patch 332: isolation: isolate creates a stacking context. The z-index:-1
 # fill inside the isolated button paints black over its card; the control
 # (isolation: auto) is covered by its card (white, and culled from the
@@ -2243,16 +2243,16 @@ if [ -n "$s361s" ]; then
 fi
 echo "  js-style-invalid: ${s361px:-none} (0,170,0 255,255,255 0,170,0)"
 # Patch 363: rounded corners -- the four corners (shorthand, longhands,
-# logical names), a solid one-colour border as a ring, a mixed border and
-# its background kept square, a translucent ring.
+# logical names), a solid one-colour border as a ring, a mixed border
+# (round since unit 785), a translucent ring.
 r363s=$(ls "$OUT"/snaps/N-*-CSS-border-radius.png 2>/dev/null | head -1)
 r363px=
 if [ -n "$r363s" ]; then
 	r363px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$r363s" \
-		12,42 60,70 122,42 122,97 232,42 280,41 280,70 342,42 346,46 \
+		12,42 60,70 122,42 122,97 232,42 280,41 280,70 342,42 360,60 \
 		452,42 547,42 562,42 610,41 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  css-border-radius: ${r363px:-none} (255,255,255 0,170,0 255,255,255 0,170,0 255,255,255 0,0,255 0,170,0 0,0,255 0,170,0 255,255,255 0,170,0 255,255,255 127,127,255)"
+echo "  css-border-radius: ${r363px:-none} (255,255,255 0,170,0 255,255,255 0,170,0 255,255,255 0,0,255 0,170,0 255,255,255 0,170,0 255,255,255 0,170,0 255,255,255 127,127,255)"
 # Patch 346: libsvgtiny staged, its relative t / q fixed at source -- the
 # same wave through the <img> path, no serializer rewrite.
 r346s=$(ls "$OUT"/snaps/N-*-CSS-svg-reltq.png 2>/dev/null | head -1)
@@ -4119,6 +4119,18 @@ pgseg CSS-784-margins | grep -o '\[js\] MO784 FAIL.*' | head -8 | cut -c1-200 | 
 r784=$(pgseg CSS-784-space | sed -n 's/.*\(SA784: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-784-space: ${r784:-no result} (SA784: 24/24 passed)"
 [ "$r784" = "SA784: 24/24 passed" ] || fail "spaces in absolute boxes (CSS-784-space)"
+# Unit 785: borders and outlines: dashes, dots, double lines, round corners with sides that differ,
+# inline boxes; points of the picture (tools/vita-sim/samples-785.txt, within 10 of Chromium's).
+s785=$(ls "$OUT"/snaps/N-*-CSS-785-borders.png 2>/dev/null | head -1)
+p785=
+if [ -n "$s785" ]; then
+	p785=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s785" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-785.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-785.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 10 || d < -10) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+echo "  CSS-785-borders points: ${p785##*|}${p785%%|*} (2729 of 2729)"
+[ "$p785" = "|2729 of 2729" ] || fail "border and outline styles (CSS-785-borders)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -6618,7 +6630,7 @@ soft_pass "$dsr" "DOMSTALL: 8/8 passed" "$dsp" 8 && [ "${ds_local:-0}" -ge 3 ] &
 [ "$o349r" = "GRIDOFS349: 7/7 passed" ] && \
 [ "$s351r" = "STYLESET351: 6/6 passed" ] && \
 [ "$e353r" = "EMPTYTXT353: 7/7 passed" ] && \
-[ "${o335all:-0}" -eq 3 ] && [ "${o335op2:-0}" -eq 2 ] && \
+[ "${o335all:-0}" -eq 12 ] && [ "${o335op2:-0}" -eq 8 ] && \
 [ "$i332px" = "0,0,0 255,255,255 " ] && \
 [ "${fa572bad:-1}" = "0" ] && \
 [ "$v343px" = "255,0,0 238,238,238 255,0,0 255,0,0 238,238,238 " ] && \
@@ -6632,7 +6644,7 @@ soft_pass "$dsr" "DOMSTALL: 8/8 passed" "$dsp" 8 && [ "${ds_local:-0}" -ge 3 ] &
 [ "$a359px" = "0,0,0 255,255,255 127,127,127 127,127,127 127,127,127 127,127,127 127,127,127 127,127,127 " ] && \
 [ "$f360px" = "0,0,255 0,170,0 0,170,0 255,0,0 0,170,0 " ] && \
 [ "$s361px" = "0,170,0 255,255,255 0,170,0 " ] && \
-[ "$r363px" = "255,255,255 0,170,0 255,255,255 0,170,0 255,255,255 0,0,255 0,170,0 0,0,255 0,170,0 255,255,255 0,170,0 255,255,255 127,127,255 " ] && \
+[ "$r363px" = "255,255,255 0,170,0 255,255,255 0,170,0 255,255,255 0,0,255 0,170,0 255,255,255 0,170,0 255,255,255 0,170,0 255,255,255 127,127,255 " ] && \
 [ "$r346px" = "255,0,0 238,238,238 255,0,0 " ] && [ "${r346n:-0}" -ge 1 ] && [ "${r346o:-0}" -eq 0 ] && \
 [ "$i221r" = "IBSPACE221: 5/5 passed" ] && \
 [ "$f222r" = "FIELDSET222: 5/5 passed" ] && \

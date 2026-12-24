@@ -1,0 +1,1535 @@
+# netsurf: dashed, dotted and double borders, round corners of inline boxes, outlines (patch 785)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 784)
+#
+#
+# - border_lines.c, .h (new): dashed and dotted lines, spaced as Chromium spaces them: a side starts
+#   and ends with a dash, the gap is changed to fit; dots over 3px are round; with round corners there
+#   is one line all the way round. They are worked out into bitmaps, which are kept (128, 1 MB).
+# - redraw_border.c: round corners whatever the sides: other colours, widths and styles each, double,
+#   groove, ridge, inset, outset (such boxes had square borders). Each line of a square double border is
+#   a third of the width, rounded as Chromium rounds it.
+# - redraw.c: border-radius of inline boxes (badges, code), background and border; only the first piece
+#   of one that wraps has round corners on the left, only the last on the right.
+# - redraw_border.c, redraw.c: outlines take the same way, so they can be dashed, dotted, double and
+#   round. Most were cut off at the edge of the box itself (only the right and the lower line, or
+#   nothing, was left), and one more was drawn round the text in the box.
+# - box_ink.h: a redraw counts the outline as part of the box.
+diff --git a/content/handlers/html/Makefile b/content/handlers/html/Makefile
+--- a/content/handlers/html/Makefile
++++ b/content/handlers/html/Makefile
+@@ -25,6 +25,7 @@
+ 	redraw_border.c		\
+ 	bg_layers.c		\
+ 	box_shadow.c		\
++	border_lines.c		\
+ 	script.c		\
+ 	table.c			\
+ 	textselection.c		\
+diff --git a/content/handlers/html/border_lines.c b/content/handlers/html/border_lines.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/border_lines.c
+@@ -0,0 +1,580 @@
++/*
++ * Copyright 2026 VitaBrowser (unit 785)
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * Licensed under the GNU General Public License, version 2 only
++ */
++
++/** \file
++ * Dashed and dotted borders and outlines, spaced as Chromium spaces them.
++ *
++ * CSS leaves the length of dashes and gaps open. Chromium's: a dash is twice
++ * as long as the line is wide and a gap as long as it is wide (three and two
++ * times, for lines under 3px); dots are squares up to 3px, circles above. The
++ * gap is then changed so that a side begins and ends with a dash; that of the
++ * square dots is not, unless the line goes round corners.
++ *
++ * Without round corners every side is a line of its own from corner to corner.
++ * With them there is one line, all the way round.
++ *
++ * A side of 1px dots is some hundred rectangles, so the lines are worked out
++ * into bitmaps, kept for the next redraw and for the next box of that size:
++ * the strip along the top, that along the bottom, and what is between them on
++ * the left and on the right, each cut into pieces.
++ */
++
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "utils/utils.h"
++#include "utils/errors.h"
++#include "netsurf/bitmap.h"
++#include "netsurf/plotters.h"
++#include "desktop/gui_internal.h"
++#include "desktop/gui_table.h"
++
++#include "html/box.h"
++#include "html/border_lines.h"
++
++#define KEEP_BITMAPS	128
++#define KEEP_BYTES	(1024 * 1024)
++#define PIECE		256		/* px along a side in one bitmap */
++#define CORNER_STEPS	24		/* lines in one corner */
++
++/* ---- the bitmaps kept ---------------------------------------------------- */
++
++struct key {
++	int part;
++	int w, h;
++	int width[4];
++	int line[4];
++	uint32_t argb[4];
++	float rx[4], ry[4];
++};
++
++static struct kept {
++	struct key key;
++	struct bitmap *bm;
++	size_t bytes;
++	unsigned int used;
++} kept[KEEP_BITMAPS];
++static size_t kept_bytes;
++static unsigned int kept_clock;
++
++static struct bitmap *find(const struct key *key)
++{
++	int i;
++
++	for (i = 0; i < KEEP_BITMAPS; i++)
++		if (kept[i].bm != NULL && kept[i].key.part == key->part &&
++				memcmp(&kept[i].key, key, sizeof(*key)) == 0) {
++			kept[i].used = ++kept_clock;
++			return kept[i].bm;
++		}
++	return NULL;
++}
++
++static void keep(const struct key *key, struct bitmap *bm, size_t bytes)
++{
++	int i, at;
++
++	for (;;) {
++		at = -1;
++		for (i = 0; i < KEEP_BITMAPS; i++) {
++			if (kept[i].bm == NULL) {
++				if (kept_bytes + bytes <= KEEP_BYTES ||
++						kept_bytes == 0) {
++					at = i;
++					break;
++				}
++			} else if (at < 0 || kept[i].used < kept[at].used) {
++				at = i;
++			}
++		}
++		if (kept[at].bm == NULL)
++			break;
++		guit->bitmap->destroy(kept[at].bm);
++		kept_bytes -= kept[at].bytes;
++		memset(&kept[at], 0, sizeof(kept[at]));
++	}
++	kept[at].key = *key;
++	kept[at].bm = bm;
++	kept[at].bytes = bytes;
++	kept[at].used = ++kept_clock;
++	kept_bytes += bytes;
++}
++
++/* ---- dashes -------------------------------------------------------------- */
++
++/* how a line is broken up */
++struct pattern {
++	bool round;		/* dots that are circles */
++	bool whole;		/* not at all */
++	float dash, step;	/* a dash; from one to the next */
++	float length, width;
++	bool closed;
++	bool thin;		/* square dots, on whole pixels */
++	int start, dots;	/* of those between the ends */
++	bool stub;		/* a pixel more at both ends */
++};
++
++/* Dots of up to 3px keep a gap as wide as they are: there is one at each end,
++ * and as many as fit are put in the middle between those. */
++static void set_thin(struct pattern *p, int w, int length)
++{
++	int twice;
++
++	p->thin = true;
++	p->dots = length > 3 * w ? (length - 3 * w + w) / (2 * w) : 0;
++	twice = length - (2 * p->dots - 1) * w;
++	if (w == 3 && p->dots > 0 && twice == 3 * w) {
++		p->dots--;
++		twice += 2 * w;
++		p->stub = true;
++	}
++	p->start = twice / 2;
++	if (twice % 2 != 0 && p->start % 2 == 0)
++		p->start++;
++}
++
++static bool thin_covered(const struct pattern *p, float along)
++{
++	int at = (int) floorf(along), w = (int) p->width;
++	int end = (int) p->length - 1 - at, step;
++
++	if (at < 0 || end < 0)
++		return false;
++	if (at < w || end < w || (p->stub && (at == w || end == w)))
++		return true;
++	step = (at - p->start) / (2 * w);
++	return at >= p->start && step < p->dots &&
++			(at - p->start) % (2 * w) < w;
++}
++
++/* the gap closest to the wanted one with which dashes fill a length */
++static float best_gap(float length, float dash, float gap, bool closed)
++{
++	float available = closed ? length : length + gap;
++	float fewer = floorf(available / (dash + gap)), more = fewer + 1;
++	float fewer_gaps = closed ? fewer : fewer - 1;
++	float more_gaps = closed ? more : more - 1;
++	float wide = fewer_gaps > 0 ? (length - fewer * dash) / fewer_gaps :
++			length;
++	float narrow = (length - more * dash) / more_gaps;
++
++	return narrow <= 0 || fabsf(wide - gap) < fabsf(narrow - gap) ?
++			wide : narrow;
++}
++
++static void set_pattern(struct pattern *p, enum border_line line, float width,
++		float length, bool closed)
++{
++	float gap = width;
++
++	memset(p, 0, sizeof(*p));
++	p->length = length;
++	p->width = width;
++	p->closed = closed;
++	p->dash = width;
++	if (line == BORDER_LINE_DOTTED && width > 3) {
++		p->round = true;
++		if (length < 2 * width)
++			p->step = 2 * length + 2 * width;	/* one */
++		else
++			p->step = width + best_gap(length, width, gap, closed);
++		return;
++	}
++	if (line == BORDER_LINE_DOTTED && !closed) {
++		set_thin(p, max((int) width, 1), (int) length);
++		return;
++	}
++	if (line == BORDER_LINE_DASHED) {
++		p->dash = width >= 3 ? 2 * width : 3 * width;
++		gap = width >= 3 ? width : 2 * width;
++	}
++	if (length <= 2 * p->dash) {
++		p->whole = true;
++	} else if (length <= 2 * p->dash + gap) {
++		float f = length / (2 * p->dash + gap);
++
++		p->dash *= f;
++		p->step = p->dash + gap * f;
++	} else {
++		p->step = p->dash + best_gap(length, p->dash, gap, closed);
++	}
++}
++
++/* the share of a pixel at a place along the line, off its middle, that is
++ * covered */
++static float covered(const struct pattern *p, float along, float off)
++{
++	float c = p->width / 2 + 0.5f - fabsf(off), d, k;
++
++	if (c <= 0)
++		return 0;
++	if (c > 1)
++		c = 1;
++	if (p->round) {
++		/* the nearest circle; the first touches the end */
++		float from = p->closed ? 0 : p->width / 2;
++
++		k = roundf((along - from) / p->step);
++		if (!p->closed) {
++			float last = floorf((p->length - p->width) / p->step +
++					0.01f);
++
++			k = k < 0 ? 0 : k > last ? last : k;
++		}
++		d = along - from - k * p->step;
++		c = p->width / 2 + 0.5f - sqrtf(d * d + off * off);
++		return c < 0 ? 0 : c > 1 ? 1 : c;
++	}
++	if (p->thin)
++		return thin_covered(p, along) ? c : 0;
++	if (along < -0.5f || along > p->length + 0.5f)
++		return 0;
++	if (p->whole)
++		return c;
++	/* from the middle of the nearest dash */
++	d = along - p->dash / 2;
++	d -= p->step * roundf(d / p->step);
++	d = p->dash / 2 + 0.5f - fabsf(d);
++	return d <= 0 ? 0 : d >= 1 ? c : c * d;
++}
++
++/* ---- the line around a box ----------------------------------------------- */
++
++struct lines {
++	const struct border_lines *b;
++	float w, h;
++	bool round;		/* one line all round, else one per side */
++	struct pattern side[4];
++	/* the middle of that line, in corner k from from[k] */
++	float mid[4];		/* left, top, right, bottom */
++	float cx[4], cy[4], crx[4], cry[4];
++	float corner[4][CORNER_STEPS + 1];	/* length to each step */
++	float from[4];		/* where a corner begins along the line */
++	float length;
++};
++
++static void corner_point(const struct lines *l, int k, int i, float *x,
++		float *y)
++{
++	float a = (float) M_PI * (1 + k * 0.5f + 0.5f * i / CORNER_STEPS);
++
++	*x = l->cx[k] + l->crx[k] * cosf(a);
++	*y = l->cy[k] + l->cry[k] * sinf(a);
++}
++
++/* the line starts after the top left corner, and goes round clockwise */
++static void set_round(struct lines *l)
++{
++	const struct border_lines *b = l->b;
++	float at;
++	int k, i;
++
++	l->mid[0] = b->width[LEFT] / 2.0f;
++	l->mid[1] = b->width[TOP] / 2.0f;
++	l->mid[2] = l->w - b->width[RIGHT] / 2.0f;
++	l->mid[3] = l->h - b->width[BOTTOM] / 2.0f;
++	for (k = 0; k < 4; k++) {
++		float x, y, px, py;
++
++		l->crx[k] = fmaxf(b->rx[k] - b->width[k == 0 || k == 3 ? LEFT :
++				RIGHT] / 2.0f, 0);
++		l->cry[k] = fmaxf(b->ry[k] - b->width[k < 2 ? TOP : BOTTOM] /
++				2.0f, 0);
++		l->cx[k] = k == 0 || k == 3 ? l->mid[0] + l->crx[k] :
++				l->mid[2] - l->crx[k];
++		l->cy[k] = k < 2 ? l->mid[1] + l->cry[k] :
++				l->mid[3] - l->cry[k];
++		l->corner[k][0] = 0;
++		corner_point(l, k, 0, &px, &py);
++		for (i = 1; i <= CORNER_STEPS; i++) {
++			corner_point(l, k, i, &x, &y);
++			l->corner[k][i] = l->corner[k][i - 1] +
++					hypotf(x - px, y - py);
++			px = x;
++			py = y;
++		}
++	}
++	at = l->cx[1] - l->cx[0];
++	l->from[1] = at;
++	at += l->corner[1][CORNER_STEPS] + l->cy[2] - l->cy[1];
++	l->from[2] = at;
++	at += l->corner[2][CORNER_STEPS] + l->cx[2] - l->cx[3];
++	l->from[3] = at;
++	at += l->corner[3][CORNER_STEPS] + l->cy[3] - l->cy[0];
++	l->from[0] = at;
++	l->length = at + l->corner[0][CORNER_STEPS];
++}
++
++/* where a point is along the line all round, and how far from it */
++static void place(const struct lines *l, float x, float y, float *along,
++		float *off)
++{
++	int k = x < l->w / 2 ? (y < l->h / 2 ? 0 : 3) :
++			(y < l->h / 2 ? 1 : 2), i;
++	bool in_x = k == 0 || k == 3 ? x < l->cx[k] : x > l->cx[k];
++	bool in_y = k < 2 ? y < l->cy[k] : y > l->cy[k];
++	float best = 1e9f, px, py;
++
++	if (!in_x || !in_y) {	/* at a straight part: the nearer one */
++		float dx = k == 0 || k == 3 ? x - l->mid[0] : l->mid[2] - x;
++		float dy = k < 2 ? y - l->mid[1] : l->mid[3] - y;
++
++		if (!in_x && (in_y || fabsf(dy) < fabsf(dx))) {
++			*off = dy;
++			*along = k < 2 ? x - l->cx[0] : l->from[2] +
++					l->corner[2][CORNER_STEPS] +
++					l->cx[2] - x;
++		} else {
++			*off = dx;
++			*along = k == 1 || k == 2 ? l->from[1] +
++					l->corner[1][CORNER_STEPS] + y -
++					l->cy[1] : l->from[3] +
++					l->corner[3][CORNER_STEPS] +
++					l->cy[3] - y;
++		}
++		return;
++	}
++	corner_point(l, k, 0, &px, &py);
++	*along = l->from[k];
++	*off = hypotf(x - px, y - py);
++	best = *off * *off;
++	for (i = 1; i <= CORNER_STEPS; i++) {
++		float qx, qy, ex, ey, t, d, len;
++
++		corner_point(l, k, i, &qx, &qy);
++		ex = qx - px;
++		ey = qy - py;
++		len = ex * ex + ey * ey;
++		t = len > 0 ? ((x - px) * ex + (y - py) * ey) / len : 0;
++		t = t < 0 ? 0 : t > 1 ? 1 : t;
++		ex = x - px - t * ex;
++		ey = y - py - t * ey;
++		d = ex * ex + ey * ey;
++		if (d < best) {
++			best = d;
++			*off = sqrtf(d);
++			*along = l->from[k] + l->corner[k][i - 1] +
++					t * sqrtf(len);
++		}
++		px = qx;
++		py = qy;
++	}
++}
++
++/* which of two sides opposite each other a point is at: the nearer one, but
++ * in a box no wider than its border, that border */
++static bool at_first(float at, float size, int first, int second)
++{
++	bool in_first = at < first, in_second = size - at < second;
++
++	return in_first != in_second ? in_first : at < size / 2;
++}
++
++/* the side a point belongs to: the corners are cut from the outer to the
++ * inner one */
++static int side_at(const struct lines *l, float x, float y)
++{
++	const int *w = l->b->width;
++	float r = l->w - x, b = l->h - y;
++	bool left = at_first(x, l->w, w[LEFT], w[RIGHT]);
++	bool top = at_first(y, l->h, w[TOP], w[BOTTOM]);
++	float dx = left ? x : r, dy = top ? y : b;
++	float wx = w[left ? LEFT : RIGHT], wy = w[top ? TOP : BOTTOM];
++
++	if (l->round && wx == 0 && wy == 0)
++		return top ? TOP : BOTTOM;
++	/* nearer to the one across, by the widths */
++	if (dy * wx < dx * wy)
++		return top ? TOP : BOTTOM;
++	return left ? LEFT : RIGHT;
++}
++
++static float side_covered(const struct lines *l, int k, float x, float y)
++{
++	const struct border_lines *b = l->b;
++	float half = b->width[k] / 2.0f;
++
++	if (b->line[k] == BORDER_LINE_NONE)
++		return 0;
++	switch (k) {
++	case TOP:	return covered(&l->side[k], x, y - half);
++	case BOTTOM:	return covered(&l->side[k], x, l->h - y - half);
++	case LEFT:	return covered(&l->side[k], y, x - half);
++	default:	return covered(&l->side[k], y, l->w - x - half);
++	}
++}
++
++/* the colour of a pixel, 0 for none */
++static uint32_t pixel(const struct lines *l, float x, float y)
++{
++	const struct border_lines *b = l->b;
++	int k = side_at(l, x, y);
++	uint32_t argb = b->argb[k];
++	float c;
++
++	if (l->round) {
++		float along, off;
++
++		if (b->line[k] == BORDER_LINE_NONE)
++			return 0;
++		place(l, x, y, &along, &off);
++		c = covered(&l->side[k], along, off);
++	} else {
++		bool in_x = x < b->width[LEFT] || l->w - x < b->width[RIGHT];
++		bool in_y = y < b->width[TOP] || l->h - y < b->width[BOTTOM];
++		int sx = at_first(x, l->w, b->width[LEFT], b->width[RIGHT]) ?
++				LEFT : RIGHT;
++		int sy = at_first(y, l->h, b->width[TOP], b->width[BOTTOM]) ?
++				TOP : BOTTOM;
++
++		if (in_x && in_y) {	/* a corner: both sides are in it */
++			int o = k == TOP || k == BOTTOM ? sx : sy;
++
++			c = side_covered(l, k, x, y);
++			if (b->line[o] != BORDER_LINE_NONE &&
++					b->argb[o] == argb)
++				c = fmaxf(c, side_covered(l, o, x, y));
++		} else {
++			k = in_y ? sy : sx;
++			c = side_covered(l, k, x, y);
++			argb = b->argb[k];
++		}
++	}
++	if (c <= 0)
++		return 0;
++	return (argb & 0xffffff) |
++			(uint32_t) ((argb >> 24) * c + 0.5f) << 24;
++}
++
++/* ---- drawing ------------------------------------------------------------- */
++
++static struct bitmap *make(const struct lines *l, const struct key *key,
++		const struct rect *r)
++{
++	int bw = r->x1 - r->x0, bh = r->y1 - r->y0, x, y;
++	struct bitmap *bm = guit->bitmap->create(bw, bh, BITMAP_CLEAR);
++	unsigned char *p;
++	size_t stride;
++
++	if (bm == NULL)
++		return NULL;
++	p = guit->bitmap->get_buffer(bm);
++	stride = guit->bitmap->get_rowstride(bm);
++	if (p == NULL) {
++		guit->bitmap->destroy(bm);
++		return NULL;
++	}
++	for (y = 0; y < bh; y++, p += stride)
++		for (x = 0; x < bw; x++) {
++			uint32_t c = pixel(l, r->x0 + x + 0.5f,
++					r->y0 + y + 0.5f);
++
++			p[x * 4] = c >> 16 & 0xff;
++			p[x * 4 + 1] = c >> 8 & 0xff;
++			p[x * 4 + 2] = c & 0xff;
++			p[x * 4 + 3] = c >> 24;
++		}
++	guit->bitmap->set_opaque(bm, false);
++	guit->bitmap->modified(bm);
++	keep(key, bm, (size_t) bw * bh * 4);
++	return bm;
++}
++
++/* a strip along the box, in pieces */
++static bool draw_strip(const struct redraw_context *ctx, const struct lines *l,
++		struct key *key, int part, int x0, int y0, int x1, int y1)
++{
++	const struct border_lines *b = l->b;
++	int x, y;
++
++	for (y = y0; y < y1; y += PIECE)
++		for (x = x0; x < x1; x += PIECE) {
++			struct rect r = { x, y, min(x + PIECE, x1),
++					min(y + PIECE, y1) };
++			int dx = b->box.x0 + r.x0, dy = b->box.y0 + r.y0;
++			struct bitmap *bm;
++
++			if (dx >= b->clip.x1 || dy >= b->clip.y1 ||
++					b->box.x0 + r.x1 <= b->clip.x0 ||
++					b->box.y0 + r.y1 <= b->clip.y0)
++				continue;
++			key->part = part | (x - x0) / PIECE << 4 |
++					(y - y0) / PIECE << 18;
++			bm = find(key);
++			if (bm == NULL)
++				bm = make(l, key, &r);
++			if (bm != NULL && ctx->plot->bitmap(ctx, bm, dx, dy,
++					r.x1 - r.x0, r.y1 - r.y0, 0,
++					BITMAPF_OPACITY(b->opacity)) !=
++					NSERROR_OK)
++				return false;
++		}
++	return true;
++}
++
++/* exported, documented in border_lines.h */
++bool html_border_lines_draw(const struct redraw_context *ctx,
++		const struct border_lines *b)
++{
++	int w = b->box.x1 - b->box.x0, h = b->box.y1 - b->box.y0, k;
++	int top, bottom, left, right;
++	struct lines l;
++	struct key key;
++	bool any = false;
++
++	if (w <= 0 || h <= 0)
++		return true;
++	memset(&l, 0, sizeof(l));
++	memset(&key, 0, sizeof(key));
++	l.b = b;
++	key.w = w;
++	key.h = h;
++	l.w = (float) w;
++	l.h = (float) h;
++	for (k = 0; k < 4; k++) {
++		if (b->width[k] > 0 && b->line[k] != BORDER_LINE_NONE &&
++				(b->argb[k] >> 24) != 0)
++			any = true;
++		if (b->rx[k] > 0 && b->ry[k] > 0)
++			l.round = true;
++		key.width[k] = b->width[k];
++		key.line[k] = b->line[k];
++		key.argb[k] = b->argb[k];
++		key.rx[k] = b->rx[k];
++		key.ry[k] = b->ry[k];
++	}
++	if (!any)
++		return true;
++	if (l.round)
++		set_round(&l);
++	for (k = 0; k < 4; k++)
++		if (b->line[k] != BORDER_LINE_NONE && b->width[k] > 0)
++			set_pattern(&l.side[k], b->line[k], b->width[k],
++					l.round ? l.length : k == TOP ||
++					k == BOTTOM ? l.w : l.h, l.round);
++
++	top = b->width[TOP];
++	bottom = b->width[BOTTOM];
++	left = b->width[LEFT];
++	right = b->width[RIGHT];
++	if (l.round) {	/* the round corners are in the upper and lower strip */
++		top = max(top, (int) ceilf(fmaxf(b->ry[0], b->ry[1])));
++		bottom = max(bottom, (int) ceilf(fmaxf(b->ry[2], b->ry[3])));
++	}
++	top = min(top, h);
++	bottom = min(bottom, h - top);
++	left = min(left, w);
++	right = min(right, w - left);
++	if (ctx->plot->clip(ctx, &b->clip) != NSERROR_OK)
++		return false;
++	return draw_strip(ctx, &l, &key, 0, 0, 0, w, top) &&
++		draw_strip(ctx, &l, &key, 1, 0, h - bottom, w, h) &&
++		draw_strip(ctx, &l, &key, 2, 0, top, left, h - bottom) &&
++		draw_strip(ctx, &l, &key, 3, w - right, top, w, h - bottom);
++}
+diff --git a/content/handlers/html/border_lines.h b/content/handlers/html/border_lines.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/border_lines.h
+@@ -0,0 +1,40 @@
++/*
++ * Copyright 2026 VitaBrowser (unit 785)
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * Licensed under the GNU General Public License, version 2 only
++ */
++
++/** \file
++ * Dashed and dotted borders and outlines.
++ */
++
++#ifndef NETSURF_HTML_BORDER_LINES_H_
++#define NETSURF_HTML_BORDER_LINES_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "netsurf/types.h"
++
++struct redraw_context;
++
++enum border_line { BORDER_LINE_NONE, BORDER_LINE_DASHED, BORDER_LINE_DOTTED };
++
++/** The lines around a box, in device px. Sides: TOP, RIGHT, BOTTOM, LEFT. */
++struct border_lines {
++	struct rect box;	/**< the outer edge */
++	float rx[4], ry[4];	/**< its corners: TL, TR, BR, BL */
++	int width[4];		/**< of every side there is, solid ones too */
++	enum border_line line[4];	/**< the sides to draw */
++	uint32_t argb[4];
++	unsigned int opacity;	/**< BITMAPF_OPACITY()'s byte */
++	struct rect clip;
++};
++
++/** Draw the dashed and dotted sides. The clip is left changed. */
++bool html_border_lines_draw(const struct redraw_context *ctx,
++		const struct border_lines *b);
++
++#endif
+diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -351,6 +351,20 @@
+ 		if (v > fb) fb = (float)v;
+ 	}
+ 
++	if (shadows && css_computed_outline_style(style) !=
++			CSS_OUTLINE_STYLE_NONE) {	/* unit 785 */
++		css_fixed len = 0;
++		css_unit unit = CSS_UNIT_PX;
++		float w;
++
++		css_computed_outline_width(style, &len, &unit);
++		w = FIXTOFLT(len) * (unit == CSS_UNIT_PX ? 1 : 16);
++		if (w > fl) fl = w;
++		if (w > ft) ft = w;
++		if (w > fr) fr = w;
++		if (w > fb) fb = w;
++	}
++
+ 	*l = box_ink__clamp(fl);
+ 	*t = box_ink__clamp(ft);
+ 	*r = box_ink__clamp(fr);
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -570,11 +570,21 @@
+ 		const struct rect *border_box, const struct rect *padding_box,
+ 		const struct rect *o, const struct rect *h, int grow,
+ 		bool inset);
+-/* True when the box's border can be drawn rounded: no side draws, or
+- * every side that does is solid and one colour (*colour, *any). A box
+- * whose border cannot keeps a square background too. */
+-bool html_redraw_border_can_round(const struct box *box, css_color *colour,
+-		bool *any);
++/* True when the box's border and background can be drawn rounded: not when
++ * the plotter turns the box (unit 785). */
++bool html_redraw_border_can_round(const struct box *box);
++/* Unit 785: the corners of a piece of an inline box; only its first piece has
++ * the left ones and only its last the right ones. false: none is round. */
++bool html_redraw_inline_radii(const struct box *box,
++		const css_unit_ctx *unit_len_ctx, float scale,
++		const struct rect *edge, bool first, bool last, float rx[4],
++		float ry[4]);
++/* Unit 785: such a piece's border. false: nothing drawn (no round corners, or
++ * no border). */
++bool html_redraw_inline_borders_rounded(struct box *box, const struct rect *b,
++		const struct rect *clip, float scale, bool first, bool last,
++		const css_unit_ctx *unit_len_ctx,
++		const struct redraw_context *ctx);
+ /* The border of a rounded box as one ring, when every drawn side is
+  * solid and one colour; false (nothing drawn) otherwise. */
+ bool html_redraw_borders_rounded(struct box *box, int x_parent,
+@@ -597,6 +607,13 @@
+ 		const struct redraw_context *ctx);
+ 
+ 
++/* Unit 785: the outline of a box, or of a piece of an inline one, around its
++ * border edge. The clip is left changed. */
++bool html_redraw_outline(const struct box *box, const struct rect *edge,
++		bool first, bool last, const struct rect *clip, float scale,
++		const css_unit_ctx *unit_len_ctx,
++		const struct redraw_context *ctx);
++
+ /* in html/script.c */
+ dom_hubbub_error html_process_script(void *ctx, dom_node *node);
+ 
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -1874,7 +1874,7 @@
+ 	b.w = area.x1 - area.x0;
+ 	b.h = area.y1 - area.y0;
+ 	b.opacity = html_redraw_group_opacity_byte();
+-	if (background == box && html_redraw_border_can_round(box, NULL, NULL))
++	if (background == box && html_redraw_border_can_round(box))
+ 		b.round = html_redraw_corner_radii(box, unit_len_ctx, scale,
+ 				border->x1 - border->x0,
+ 				border->y1 - border->y0, b.rx, b.ry);
+@@ -2805,8 +2805,7 @@
+ 				    pstyle_fill_bg.transform == 0 &&
+ 				    css_computed_background_clip(box->style) ==
+ 						CSS_BACKGROUND_CLIP_BORDER_BOX &&
+-				    html_redraw_border_can_round(box, NULL,
+-						NULL)) {
++				    html_redraw_border_can_round(box)) {
+ 					rr_out[0] = x - box->border[LEFT].width *
+ 							scale;
+ 					rr_out[1] = y - box->border[TOP].width *
+@@ -3469,8 +3468,19 @@
+ 						pstyle_fill_bg.fill_colour, bd);
+ 			}
+ #endif
++			float out[4] = { b.x0, b.y0, b.x1, b.y1 };
++			float rx[4], ry[4];
++
+ 			/* fixes201: gradient bg-size tile loop (inline path). */
+-			res = html_redraw_paint_gradient_tiled(ctx,
++			if (ctx->plot->path != NULL && pstyle_fill_bg.fill_type
++					== PLOT_OP_TYPE_SOLID &&
++			    html_redraw_inline_radii(box, unit_len_ctx, scale,
++					&b, first, last, rx, ry))	/* 785 */
++				res = html_redraw_rounded_shape(ctx,
++						&pstyle_fill_bg, &r, out, rx,
++						ry, NULL, NULL, NULL);
++			else
++				res = html_redraw_paint_gradient_tiled(ctx,
+ 					&pstyle_fill_bg, &r,
+ 					box ? box->style : NULL);
+ 			if (res != NSERROR_OK) {
+@@ -6546,6 +6556,8 @@
+ 	/* backgrounds and borders for non-replaced inlines */
+ 	if (box->style && box->type == BOX_INLINE && box->inline_end &&
+ 			(html_redraw_box_has_background(box) ||
++			css_computed_outline_style(box->style) !=
++				CSS_OUTLINE_STYLE_NONE ||	/* unit 785 */
+ 			border_top || border_right ||
+ 			border_bottom || border_left)) {
+ 		/* inline backgrounds and borders span other boxes and may
+@@ -6620,10 +6632,18 @@
+ 				/* restore previous graphics window */
+ 				if (ctx->plot->clip(ctx, &r) != NSERROR_OK)
+ 					return false;
+-				if (!html_redraw_inline_borders(box, b, &r,
++				if (!html_redraw_inline_borders_rounded(box, &b,
++						&r, scale, first || bdb_clone,
++						bdb_clone, &html->unit_len_ctx,
++						ctx) &&
++				    !html_redraw_inline_borders(box, b, &r,
+ 						scale, first || bdb_clone,
+ 						bdb_clone, ctx))
+ 					return false;
++				if (!html_redraw_outline(box, &b, first, false,
++						&r, scale, &html->unit_len_ctx,
++						ctx))
++					return false;
+ 				/* reset coords. Patch 680: the new fragment's
+ 				 * border box spans the content area, anchored
+ 				 * on the fragment's baseline -- not ib_y (a
+@@ -6691,125 +6711,36 @@
+ 		/* restore previous graphics window */
+ 		if (ctx->plot->clip(ctx, &r) != NSERROR_OK)
+ 			return false;
+-		if (!html_redraw_inline_borders(box, b, &r, scale,
++		if (!html_redraw_inline_borders_rounded(box, &b, &r, scale,
++				first || bdb_clone, true, &html->unit_len_ctx,
++				ctx) &&
++		    !html_redraw_inline_borders(box, b, &r, scale,
+ 				first || bdb_clone, true, ctx))
+ 			return false;
++		if (!html_redraw_outline(box, &b, first, true, &r, scale,
++				&html->unit_len_ctx, ctx) ||
++				ctx->plot->clip(ctx, &r) != NSERROR_OK)
++			return false;
+ 
+ 	}
+ 
+-	/* MacSurf: native CSS outline rendering. libcss exposes
+-	 * outline-color/outline-style/outline-width; NetSurf core never
+-	 * wired them. We FrameRect just outside the border box. The
+-	 * stroke_width path goes through QuickDraw PenSize (fixes170)
+-	 * so widths > 1px render correctly. fixes40. */
+-	if (box->style != NULL) {
+-		uint8_t ostyle_v = css_computed_outline_style(box->style);
+-		if (ostyle_v != CSS_OUTLINE_STYLE_NONE &&
+-		    ostyle_v != CSS_OUTLINE_STYLE_INHERIT) {
+-			css_color ocol;
+-			css_fixed olen = 0;
+-			css_unit ounit = CSS_UNIT_PX;
+-			int owidth_px;
+-			plot_style_t plot_style_outline = {
+-				PLOT_OP_TYPE_SOLID, 0, 0,
+-				PLOT_OP_TYPE_NONE, 0,
+-				0, 0,
+-				0,   /* box_shadow_inset */
+-				0,   /* fill_colour2 */
+-				0,   /* box_shadow_y */
+-				0,   /* box_shadow_color */
+-				0,   /* opacity */
+-				0,   /* transform */
+-				0,   /* transform_b */
+-				0,   /* radial_set */
+-				0,   /* radial_sx */
+-				0,   /* radial_sy */
+-				0,   /* radial_px */
+-				0,  /* radial_py */
+-				0,  /* transform_origin_set (631) */
+-				0,  /* transform_ox */
+-				0, 0, 0, 0   /* transform_oy, stroke_cap, stroke_join, stroke_miterlimit (707) */
+-			};
+-			struct rect orect;
+-			uint8_t ocol_status;
+-			/* fixes365a: honour outline-style at paint time.
+-			 * libcss parses + cascades the style into ostyle_v
+-			 * but the paint path used to hard-code SOLID. Map
+-			 * SOLID/DOTTED/DASHED to the matching PLOT_OP_TYPE_*
+-			 * enums; complex 3D styles (DOUBLE/GROOVE/RIDGE/
+-			 * INSET/OUTSET) fall back to SOLID. NB: the macos9
+-			 * plotter currently rasterises DOT/DASH the same as
+-			 * SOLID (no QuickDraw pen pattern wired yet), so on
+-			 * Mac OS 9 this is a forward-looking emission; other
+-			 * frontends honour it today. */
+-			switch (ostyle_v) {
+-			case CSS_OUTLINE_STYLE_DOTTED:
+-				plot_style_outline.stroke_type =
+-						PLOT_OP_TYPE_DOT;
+-				break;
+-			case CSS_OUTLINE_STYLE_DASHED:
+-				plot_style_outline.stroke_type =
+-						PLOT_OP_TYPE_DASH;
+-				break;
+-			case CSS_OUTLINE_STYLE_SOLID:
+-			case CSS_OUTLINE_STYLE_DOUBLE:
+-			case CSS_OUTLINE_STYLE_GROOVE:
+-			case CSS_OUTLINE_STYLE_RIDGE:
+-			case CSS_OUTLINE_STYLE_INSET:
+-			case CSS_OUTLINE_STYLE_OUTSET:
+-			default:
+-				plot_style_outline.stroke_type =
+-						PLOT_OP_TYPE_SOLID;
+-				break;
+-			}
+-			ocol_status = css_computed_outline_color(box->style, &ocol);
+-			if (ocol_status == CSS_OUTLINE_COLOR_INVERT ||
+-			    ocol_status == CSS_OUTLINE_COLOR_CURRENT_COLOR) {
+-				css_computed_color(box->style, &ocol);
+-			}
+-			css_computed_outline_width(box->style, &olen, &ounit);
+-			owidth_px = (int)FIXTOINT(css_unit_len2device_px(
+-					box->style, &html->unit_len_ctx,
+-					olen, ounit));
+-			if (owidth_px < 1) owidth_px = 1;
+-			if (owidth_px > 16) owidth_px = 16;
+-			plot_style_outline.stroke_width =
+-					(owidth_px << PLOT_STYLE_RADIX);
+-			plot_style_outline.stroke_colour = nscss_color_to_ns(ocol);
+-			/* VitaBrowser patch 335: the outline colour's alpha (and
+-			 * the composed group opacity), as borders take them
+-			 * since patches 100/314. nscss_color_to_ns() drops the
+-			 * alpha, so a transparent outline drew opaque:
+-			 * claude.ai gives every link `outline: 2px solid
+-			 * hsla(var(--accent-100) / 0%)`, and its header link
+-			 * drew a blue frame across the page. */
+-			{
+-				unsigned int oalpha = (ocol >> 24) & 0xff;
+-
+-				if (g_group_opacity <
+-						(plot_style_fixed)PLOT_STYLE_SCALE)
+-					oalpha = (unsigned int)(((uint64_t)oalpha *
+-						(unsigned int)g_group_opacity) /
+-						PLOT_STYLE_SCALE);
+-				if (oalpha == 0)
+-					goto outline_done;
+-				if (oalpha < 255)
+-					plot_style_outline.opacity =
+-						(plot_style_fixed)(oalpha *
+-						PLOT_STYLE_SCALE / 255);
+-			}
+-			orect.x0 = (x - border_left - owidth_px) * scale;
+-			orect.y0 = (y - border_top - owidth_px) * scale;
+-			orect.x1 = (x + padding_width + border_right + owidth_px)
+-					* scale;
+-			orect.y1 = (y + padding_height + border_bottom +
+-					owidth_px) * scale;
+-			if (ctx->plot->rectangle(ctx, &plot_style_outline,
+-					&orect) != NSERROR_OK)
+-				return false;
+-		}
++	/* the outline (a text and an end tag have the style of their element;
++	 * an inline element's was drawn with its background) */
++	if (box->style != NULL && box->type != BOX_TEXT &&
++			box->type != BOX_BR && box->type != BOX_INLINE_END &&
++			box->type != BOX_INLINE_CONTAINER &&
++			(box->type != BOX_INLINE || box->inline_end == NULL) &&
++			css_computed_outline_style(box->style) !=
++				CSS_OUTLINE_STYLE_NONE) {
++		struct rect edge = { x - border_left, y - border_top,
++				x + padding_width + border_right,
++				y + padding_height + border_bottom };
++
++		if (!html_redraw_outline(box, &edge, true, true, clip, scale,
++				&html->unit_len_ctx, ctx) ||
++				ctx->plot->clip(ctx, &r) != NSERROR_OK)
++			return false;
+ 	}
+-outline_done:
+ 
+ 	if (!html_redraw_multicol_rules(html, box, x, y, scale, &r, ctx))
+ 		return false;
+diff --git a/content/handlers/html/redraw_border.c b/content/handlers/html/redraw_border.c
+--- a/content/handlers/html/redraw_border.c
++++ b/content/handlers/html/redraw_border.c
+@@ -33,7 +33,8 @@
+ #include "netsurf/css.h"
+ 
+ #include "html/box.h"
+-#include "html/box_ink.h" /* Patch 674: box_transform_origin */
++#include "html/box_ink.h"
++#include "html/border_lines.h"	/* unit 785 */ /* Patch 674: box_transform_origin */
+ #include "html/private.h"
+ 
+ 
+@@ -266,6 +267,67 @@
+ 	}
+ }
+ 
++/* Unit 785: is a side drawn, and as a line of dashes or dots? */
++static bool html_redraw_side_drawn(const struct box_border *b)
++{
++	return b->width != 0 && b->style != CSS_BORDER_STYLE_NONE &&
++			b->style != CSS_BORDER_STYLE_HIDDEN &&
++			!nscss_color_is_transparent(b->c);
++}
++
++static bool html_redraw_side_dashed(const struct box_border *b)
++{
++	return html_redraw_side_drawn(b) &&
++			(b->style == CSS_BORDER_STYLE_DASHED ||
++			 b->style == CSS_BORDER_STYLE_DOTTED);
++}
++
++/* Unit 785: the dashed and dotted sides of a box
++ *
++ * \param edge  the border edge, in device px
++ * \param rx    the corners' radii, or NULL
++ * \param first, last  as html_redraw_inline_borders()
++ */
++static bool html_redraw_border_dashes(const struct box *box,
++		const struct rect *edge, const float *rx, const float *ry,
++		bool first, bool last, float scale, const struct rect *clip,
++		const struct redraw_context *ctx)
++{
++	struct border_lines b;
++	bool any = false;
++	int k;
++
++	if (html_redraw_border_tfm != 0 ||
++			html_redraw_border_tfm_b != 0x01000100)
++		return true;
++	memset(&b, 0, sizeof(b));
++	for (k = 0; k < 4; k++) {
++		const struct box_border *e = &box->border[k];
++
++		if ((k == LEFT && !first) || (k == RIGHT && !last))
++			continue;
++		b.width[k] = e->width * scale;
++		if (!html_redraw_side_dashed(e))
++			continue;
++		any = true;
++		b.width[k] = max(b.width[k], 1);
++		b.argb[k] = e->c;
++		b.line[k] = e->style == CSS_BORDER_STYLE_DASHED ?
++				BORDER_LINE_DASHED : BORDER_LINE_DOTTED;
++	}
++	if (!any)
++		return true;
++	b.box = *edge;
++	b.clip = *clip;
++	b.opacity = html_redraw_group_opacity_byte();
++	if (rx != NULL) {
++		memcpy(b.rx, rx, sizeof(b.rx));
++		memcpy(b.ry, ry, sizeof(b.ry));
++	}
++	return html_border_lines_draw(ctx, &b) &&
++			ctx->plot->clip(ctx, clip) == NSERROR_OK;
++}
++
+ static colour html_redraw_border_alpha(css_color c)
+ {
+ 	html_redraw_border_cur_alpha = (c >> 24) & 0xff;
+@@ -363,6 +425,11 @@
+ 		plot_style_bdr.stroke_type = PLOT_OP_TYPE_DOT;
+ 		fallthrough;
+ 	case CSS_BORDER_STYLE_DASHED:
++		/* unit 785: html_redraw_border_dashes() draws them, but for
++		 * a box that is turned */
++		if (html_redraw_border_tfm == 0 &&
++				html_redraw_border_tfm_b == 0x01000100)
++			break;
+ 		rect.x0 = (p[0] + p[2]) / 2;
+ 		rect.y0 = (p[1] + p[3]) / 2;
+ 		rect.x1 = (p[4] + p[6]) / 2;
+@@ -405,28 +472,34 @@
+ 		}
+ 		break;
+ 
+-	case CSS_BORDER_STYLE_DOUBLE:
++	case CSS_BORDER_STYLE_DOUBLE: {
++		/* unit 785: each line the third as Chromium rounds it; under
++		 * 3px there is one */
++		int t = thickness < 3 ? thickness : (thickness + 1) / 3;
++		int w = max(thickness, 1);
++
+ 		z[0] = p[0];
+ 		z[1] = p[1];
+-		z[2] = (p[0] * 2 + p[2]) / 3;
+-		z[3] = (p[1] * 2 + p[3]) / 3;
+-		z[4] = (p[6] * 2 + p[4]) / 3;
+-		z[5] = (p[7] * 2 + p[5]) / 3;
++		z[2] = p[0] + (p[2] - p[0]) * t / w;
++		z[3] = p[1] + (p[3] - p[1]) * t / w;
++		z[4] = p[6] + (p[4] - p[6]) * t / w;
++		z[5] = p[7] + (p[5] - p[7]) * t / w;
+ 		z[6] = p[6];
+ 		z[7] = p[7];
+ 		res = ctx->plot->polygon(ctx, &plot_style_fillbdr, z, 4);
+-		if (res == NSERROR_OK) {
++		if (res == NSERROR_OK && t < thickness) {
+ 			z[0] = p[2];
+ 			z[1] = p[3];
+-			z[2] = (p[2] * 2 + p[0]) / 3;
+-			z[3] = (p[3] * 2 + p[1]) / 3;
+-			z[4] = (p[4] * 2 + p[6]) / 3;
+-			z[5] = (p[5] * 2 + p[7]) / 3;
++			z[2] = p[2] + (p[0] - p[2]) * t / w;
++			z[3] = p[3] + (p[1] - p[3]) * t / w;
++			z[4] = p[4] + (p[6] - p[4]) * t / w;
++			z[5] = p[5] + (p[7] - p[5]) * t / w;
+ 			z[6] = p[4];
+ 			z[7] = p[5];
+ 			res = ctx->plot->polygon(ctx, &plot_style_fillbdr, z, 4);
+ 		}
+ 		break;
++	}
+ 
+ 	case CSS_BORDER_STYLE_GROOVE:
+ 		light = 3 - light;
+@@ -937,7 +1010,12 @@
+ 		}
+ 	}
+ 
+-	return true;
++	{
++		struct rect edge = { p[0], p[1], p[6], p[7] };
++
++		return html_redraw_border_dashes(box, &edge, NULL, NULL, true,
++				true, scale, clip, ctx);
++	}
+ }
+ 
+ 
+@@ -1186,7 +1264,8 @@
+ 		}
+ 	}
+ 
+-	return true;
++	return html_redraw_border_dashes(box, &b, NULL, NULL, first, last,
++			scale, clip, ctx);
+ }
+ 
+ 
+@@ -1471,32 +1550,251 @@
+ 	return ctx->plot->path(ctx, &st, p, n, identity);
+ }
+ 
+-bool html_redraw_border_can_round(const struct box *box, css_color *colour,
+-		bool *any)
++/* Unit 785: any border can be, but for one the plotter turns */
++bool html_redraw_border_can_round(const struct box *box)
++{
++	int transform, transform_b;
++
++	return !box_transform_rest(box->style, &transform, &transform_b);
++}
++
++/* the shape of a rounded border: its outer edge, and the widths drawn */
++struct rounded_border {
++	float r[4];		/* x0, y0, x1, y1 */
++	float rx[4], ry[4];	/* TL, TR, BR, BL */
++	float w[4];		/* TOP, RIGHT, BOTTOM, LEFT */
++};
++
++/* that shape with a share f of the widths taken off */
++static void rounded_border_in(const struct rounded_border *o, float f,
++		float r[4], float rx[4], float ry[4])
++{
++	int k;
++
++	r[0] = o->r[0] + o->w[LEFT] * f;
++	r[1] = o->r[1] + o->w[TOP] * f;
++	r[2] = o->r[2] - o->w[RIGHT] * f;
++	r[3] = o->r[3] - o->w[BOTTOM] * f;
++	for (k = 0; k < 4; k++) {
++		rx[k] = o->rx[k] - o->w[k == 0 || k == 3 ? LEFT : RIGHT] * f;
++		ry[k] = o->ry[k] - o->w[k < 2 ? TOP : BOTTOM] * f;
++		if (rx[k] <= 0 || ry[k] <= 0)
++			rx[k] = ry[k] = 0;
++	}
++}
++
++/* what of a border belongs to a side: up to the lines from the outer to the
++ * inner corners, which go on to where they meet or to the middle */
++static void rounded_border_side(const struct rounded_border *o, int side,
++		float by[4][2])
++{
++	float w = o->r[2] - o->r[0], h = o->r[3] - o->r[1];
++	bool flat = side == TOP || side == BOTTOM;
++	float mine = o->w[side], a = o->w[flat ? LEFT : TOP];
++	float b = o->w[flat ? RIGHT : BOTTOM];
++	float along = flat ? w : h, in = (flat ? h : w) / 2, ta, tb;
++	int k;
++
++	/* how far in, and along from each corner */
++	if (a + b > 0 && mine * along / (a + b) < in)
++		in = mine * along / (a + b);
++	ta = mine > 0 ? a * in / mine : 0;
++	tb = mine > 0 ? b * in / mine : 0;
++	by[0][0] = 0;		by[0][1] = 0;
++	by[1][0] = along;	by[1][1] = 0;
++	by[2][0] = along - tb;	by[2][1] = in;
++	by[3][0] = ta;		by[3][1] = in;
++	for (k = 0; k < 4; k++) {
++		float u = by[k][0], v = by[k][1];
++
++		by[k][0] = flat ? o->r[0] + u : side == LEFT ? o->r[0] + v :
++				o->r[2] - v;
++		by[k][1] = !flat ? o->r[1] + u : side == TOP ? o->r[1] + v :
++				o->r[3] - v;
++	}
++	if (side == BOTTOM || side == LEFT) {	/* clockwise */
++		for (k = 0; k < 2; k++) {
++			float t = by[0][k];
++
++			by[0][k] = by[1][k];
++			by[1][k] = t;
++			t = by[2][k];
++			by[2][k] = by[3][k];
++			by[3][k] = t;
++		}
++	}
++}
++
++/* a ring of a border from share f0 to share f1 of its widths, or a side's
++ * part of it */
++static nserror rounded_border_ring(const struct rounded_border *o, float f0,
++		float f1, int side, css_color c, colour shade,
++		const struct redraw_context *ctx)
++{
++	static const float identity[6] = { 1, 0, 0, 1, 0, 0 };
++	float opts[HTML_RR_POINTS + 8][2], hpts[2 * HTML_RR_POINTS + 8][2];
++	float tmp[2 * HTML_RR_POINTS + 8][2];
++	float p[3 * (HTML_RR_POINTS * 3 + 17)];
++	float r[4], rx[4], ry[4], by[4][2];
++	unsigned int n, no, nh = 0, alpha = (c >> 24) & 0xff;
++	plot_style_fixed group = html_redraw_group_opacity();
++	plot_style_t st;
++
++	if (group < (plot_style_fixed) PLOT_STYLE_SCALE)
++		alpha = (unsigned int) (((uint64_t) alpha *
++				(unsigned int) group) / PLOT_STYLE_SCALE);
++	if (alpha == 0)
++		return NSERROR_OK;
++	memset(&st, 0, sizeof(st));
++	st.stroke_type = PLOT_OP_TYPE_NONE;
++	st.fill_type = PLOT_OP_TYPE_SOLID;
++	st.fill_colour = shade;
++	st.opacity = alpha >= 255 ? 0 :
++		(plot_style_fixed) (alpha * PLOT_STYLE_SCALE / 255);
++
++	rounded_border_in(o, f0, r, rx, ry);
++	if (r[2] <= r[0] || r[3] <= r[1])
++		return NSERROR_OK;
++	no = html_rr_points(opts, r, rx, ry);
++	rounded_border_in(o, f1, r, rx, ry);
++	if (r[2] > r[0] && r[3] > r[1])
++		nh = html_rr_points(hpts, r, rx, ry);
++	if (side >= 0) {
++		rounded_border_side(o, side, by);
++		no = html_rr_intersect(opts, no, by, 4, tmp,
++				HTML_RR_POINTS + 8);
++		if (nh > 0)
++			nh = html_rr_intersect(hpts, nh, by, 4, tmp,
++					2 * HTML_RR_POINTS + 8);
++	}
++	if (no < 3)
++		return NSERROR_OK;
++	n = html_rr_emit(p, 0, opts, no, false);
++	if (nh >= 3)
++		n = html_rr_emit(p, n, hpts, nh, true);
++	return ctx->plot->path(ctx, &st, p, n, identity);
++}
++
++/* exported function documented in html/private.h */
++bool html_redraw_inline_radii(const struct box *box,
++		const css_unit_ctx *unit_len_ctx, float scale,
++		const struct rect *edge, bool first, bool last, float rx[4],
++		float ry[4])
+ {
+-	static const unsigned int sides[4] = { TOP, RIGHT, BOTTOM, LEFT };
+-	bool have = false;
+-	css_color col = 0;
++	int k;
++
++	if (box->style == NULL || !html_redraw_corner_radii(box, unit_len_ctx,
++			scale, (float) (edge->x1 - edge->x0),
++			(float) (edge->y1 - edge->y0), rx, ry))
++		return false;
++	for (k = 0; k < 4; k++)
++		if (k == 0 || k == 3 ? !first : !last)
++			rx[k] = ry[k] = 0;
++	return true;
++}
++
++/* the border along an edge with round corners */
++static bool rounded_border_draw(const struct box *box,
++		struct rounded_border *edges, bool with_left, bool with_right,
++		const struct rect *clip, float scale,
++		const struct redraw_context *ctx)
++{
++	struct rounded_border o = *edges;
++	const struct box_border *first = NULL;
++	bool same = true;
++	struct rect edge;
+ 	int k;
+ 
+ 	for (k = 0; k < 4; k++) {
+-		const struct box_border *b = &box->border[sides[k]];
++		const struct box_border *b = &box->border[k];
++
++		if ((k == LEFT && !with_left) || (k == RIGHT && !with_right)) {
++			o.w[k] = 0;
++			continue;
++		}
++		o.w[k] = b->width * scale;
++		if (!html_redraw_side_drawn(b)) {
++			same = same && b->width == 0;
++			continue;
++		}
++		if (first == NULL)
++			first = b;
++		else if (b->style != first->style || b->c != first->c)
++			same = false;
++	}
++	if (first == NULL)
++		return false;
++	if (first->style != CSS_BORDER_STYLE_SOLID &&
++			first->style != CSS_BORDER_STYLE_DOUBLE)
++		same = false;
++	if (ctx->plot->clip(ctx, clip) != NSERROR_OK)
++		return false;
+ 
+-		if (b->width == 0 || b->style == CSS_BORDER_STYLE_NONE ||
+-		    b->style == CSS_BORDER_STYLE_HIDDEN ||
+-		    nscss_color_is_transparent(b->c))
++	for (k = 0; k < 4; k++) {
++		const struct box_border *b = &box->border[k];
++		colour c = nscss_color_to_ns(b->c), in = c, out = c;
++		int side = same ? -1 : k;
++		float third;
++		nserror res;
++
++		if (same)
++			b = first;
++		else if (o.w[k] == 0)
++			continue;
++		if (!html_redraw_side_drawn(b) || html_redraw_side_dashed(b))
+ 			continue;
+-		if (b->style != CSS_BORDER_STYLE_SOLID ||
+-		    (have && b->c != col))
++		if (same)
++			in = out = nscss_color_to_ns(b->c);
++		switch (b->style) {
++		case CSS_BORDER_STYLE_DOUBLE:
++			/* two lines, a third of the width each */
++			third = o.w[same ? (int) (first - box->border) : k];
++			third = third < 3 ? 0.5f :
++				floorf((third + 1) / 3) / third;
++			res = rounded_border_ring(&o, 0, third, side, b->c, c,
++					ctx);
++			if (res == NSERROR_OK)
++				res = rounded_border_ring(&o, 1 - third, 1,
++						side, b->c, c, ctx);
++			break;
++		case CSS_BORDER_STYLE_GROOVE:
++		case CSS_BORDER_STYLE_RIDGE:
++		case CSS_BORDER_STYLE_INSET:
++		case CSS_BORDER_STYLE_OUTSET: {
++			bool dark = (k == TOP || k == LEFT) ==
++				(b->style == CSS_BORDER_STYLE_INSET ||
++				 b->style == CSS_BORDER_STYLE_GROOVE);
++
++			out = html_redraw_border_shade(c, !dark);
++			in = html_redraw_border_shade(c, dark);
++			if (b->style == CSS_BORDER_STYLE_INSET ||
++					b->style == CSS_BORDER_STYLE_OUTSET)
++				in = out;
++			res = rounded_border_ring(&o, 0, in == out ? 1 : 0.5f,
++					side, b->c, out, ctx);
++			if (res == NSERROR_OK && in != out)
++				res = rounded_border_ring(&o, 0.5f, 1, side,
++						b->c, in, ctx);
++			break;
++		}
++		default:
++			res = rounded_border_ring(&o, 0, 1, side, b->c, out,
++					ctx);
++			break;
++		}
++		if (res != NSERROR_OK)
+ 			return false;
+-		col = b->c;
+-		have = true;
++		if (same)
++			break;
+ 	}
+-	if (colour != NULL)
+-		*colour = col;
+-	if (any != NULL)
+-		*any = have;
+-	return true;
++	edge.x0 = (int) o.r[0];
++	edge.y0 = (int) o.r[1];
++	edge.x1 = (int) o.r[2];
++	edge.y1 = (int) o.r[3];
++	html_redraw_border_tfm = 0;	/* (can_round) */
++	html_redraw_border_tfm_b = 0x01000100;
++	return html_redraw_border_dashes(box, &edge, o.rx, o.ry, with_left,
++			with_right, scale, clip, ctx);
+ }
+ 
+ bool html_redraw_borders_rounded(struct box *box, int x_parent,
+@@ -1505,66 +1803,99 @@
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const struct redraw_context *ctx)
+ {
+-	static const unsigned int sides[4] = { TOP, RIGHT, BOTTOM, LEFT };
+-	float bw[4], outer[4], inner[4], rx[4], ry[4], irx[4], iry[4];
+-	css_color col = 0;
+-	bool have = false;
+-	plot_style_t st;
+-	unsigned int alpha;
+-	plot_style_fixed group;
++	struct rounded_border o;
+ 	float x, y;
+-	int k;
+ 
+-	if (box->style == NULL ||
+-	    !html_redraw_border_can_round(box, &col, &have) || !have)
++	if (box->style == NULL || ctx->plot->path == NULL ||
++	    !html_redraw_border_can_round(box))
+ 		return false;
+-	/* the band each side draws (a hidden side draws none) */
+-	for (k = 0; k < 4; k++) {
+-		const struct box_border *b = &box->border[sides[k]];
+-
+-		bw[k] = (b->width == 0 || b->style == CSS_BORDER_STYLE_NONE ||
+-			 b->style == CSS_BORDER_STYLE_HIDDEN ||
+-			 nscss_color_is_transparent(b->c)) ? 0 :
+-			b->width * scale;
+-	}
+-
+ 	x = (x_parent + box->x) * scale;
+ 	y = (y_parent + box->y) * scale;
+-	outer[0] = x - box->border[LEFT].width * scale;
+-	outer[1] = y - box->border[TOP].width * scale;
+-	outer[2] = x + p_width + box->border[RIGHT].width * scale;
+-	outer[3] = y + p_height + box->border[BOTTOM].width * scale;
+-	if (!html_redraw_corner_radii(box, unit_len_ctx, scale,
+-			outer[2] - outer[0], outer[3] - outer[1], rx, ry))
+-		return false;
++	o.r[0] = x - box->border[LEFT].width * scale;
++	o.r[1] = y - box->border[TOP].width * scale;
++	o.r[2] = x + p_width + box->border[RIGHT].width * scale;
++	o.r[3] = y + p_height + box->border[BOTTOM].width * scale;
++	return html_redraw_corner_radii(box, unit_len_ctx, scale,
++			o.r[2] - o.r[0], o.r[3] - o.r[1], o.rx, o.ry) &&
++		rounded_border_draw(box, &o, true, true, clip, scale, ctx);
++}
+ 
+-	/* the hole: the padding box, its radii less the border widths */
+-	inner[0] = outer[0] + bw[3];
+-	inner[1] = outer[1] + bw[0];
+-	inner[2] = outer[2] - bw[1];
+-	inner[3] = outer[3] - bw[2];
+-	irx[0] = rx[0] - bw[3]; iry[0] = ry[0] - bw[0];
+-	irx[1] = rx[1] - bw[1]; iry[1] = ry[1] - bw[0];
+-	irx[2] = rx[2] - bw[1]; iry[2] = ry[2] - bw[2];
+-	irx[3] = rx[3] - bw[3]; iry[3] = ry[3] - bw[2];
+-	for (k = 0; k < 4; k++)
+-		if (irx[k] <= 0 || iry[k] <= 0)
+-			irx[k] = iry[k] = 0;
++/* exported function documented in html/private.h */
++bool html_redraw_inline_borders_rounded(struct box *box, const struct rect *b,
++		const struct rect *clip, float scale, bool first, bool last,
++		const css_unit_ctx *unit_len_ctx,
++		const struct redraw_context *ctx)
++{
++	struct rounded_border o;
+ 
+-	/* the colour's alpha, folded with the group opacity, as
+-	 * html_redraw_border_plot does (0 = opaque for the plotters) */
+-	alpha = (col >> 24) & 0xff;
+-	group = html_redraw_group_opacity();
+-	if (group < (plot_style_fixed)PLOT_STYLE_SCALE)
+-		alpha = (unsigned int)(((uint64_t)alpha *
+-				(unsigned int)group) / PLOT_STYLE_SCALE);
+-	if (alpha == 0)
+-		return true;	/* nothing to draw, and nothing square */
+-	memset(&st, 0, sizeof(st));
+-	st.fill_type = PLOT_OP_TYPE_SOLID;
+-	st.fill_colour = nscss_color_to_ns(col);
+-	st.opacity = alpha >= 255 ? 0 :
+-		(plot_style_fixed)(alpha * PLOT_STYLE_SCALE / 255);
+-	return html_redraw_rounded_shape(ctx, &st, clip, outer, rx, ry,
+-			inner, irx, iry) == NSERROR_OK;
++	if (ctx->plot->path == NULL || !html_redraw_inline_radii(box,
++			unit_len_ctx, scale, b, first, last, o.rx, o.ry))
++		return false;
++	o.r[0] = b->x0;
++	o.r[1] = b->y0;
++	o.r[2] = b->x1;
++	o.r[3] = b->y1;
++	return rounded_border_draw(box, &o, first, last, clip, scale, ctx);
++}
++
++/* exported function documented in html/private.h */
++bool html_redraw_outline(const struct box *box, const struct rect *edge,
++		bool first, bool last, const struct rect *clip, float scale,
++		const css_unit_ctx *unit_len_ctx,
++		const struct redraw_context *ctx)
++{
++	uint8_t style = css_computed_outline_style(box->style);
++	struct rounded_border o;
++	struct box line;
++	struct rect r = *edge;
++	css_color c = 0;
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int w, k;
++
++	if (style == CSS_OUTLINE_STYLE_NONE || style ==
++			CSS_OUTLINE_STYLE_INHERIT || edge->x0 >= edge->x1 ||
++			edge->y0 >= edge->y1)
++		return true;
++	k = css_computed_outline_color(box->style, &c);
++	if (k == CSS_OUTLINE_COLOR_INVERT ||
++			k == CSS_OUTLINE_COLOR_CURRENT_COLOR)
++		css_computed_color(box->style, &c);
++	css_computed_outline_width(box->style, &len, &unit);
++	w = FIXTOINT(css_unit_len2device_px(box->style, unit_len_ctx, len,
++			unit));
++	if (w <= 0 || nscss_color_is_transparent(c))
++		return true;
++	w = max((int) (min(w, 1000) * scale), 1);
++
++	/* as the border of a box around it */
++	memset(&line, 0, sizeof(line));
++	line.type = BOX_BLOCK;
++	line.style = box->style;
++	for (k = 0; k < 4; k++) {
++		line.border[k].width = w;
++		line.border[k].c = c;
++		line.border[k].style = (enum css_border_style_e) style;
++	}
++	r.x0 -= w;
++	r.y0 -= w;
++	r.x1 += w;
++	r.y1 += w;
++	if (ctx->plot->clip(ctx, clip) != NSERROR_OK)
++		return false;
++	if (ctx->plot->path != NULL && html_redraw_border_can_round(box) &&
++			html_redraw_inline_radii(box, unit_len_ctx, scale,
++				edge, first, last, o.rx, o.ry)) {
++		for (k = 0; k < 4; k++)
++			if (o.rx[k] > 0) {
++				o.rx[k] += w;
++				o.ry[k] += w;
++			}
++		o.r[0] = r.x0;
++		o.r[1] = r.y0;
++		o.r[2] = r.x1;
++		o.r[3] = r.y1;
++		return rounded_border_draw(&line, &o, true, true, clip, 1, ctx);
++	}
++	return html_redraw_inline_borders(&line, r, clip, 1, true, true, ctx);
+ }

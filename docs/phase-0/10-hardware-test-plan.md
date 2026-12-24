@@ -37619,3 +37619,23 @@ Not run on the Vita (the files compile for it).
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate784.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 785: dashed, dotted and double borders, round inline boxes, outlines
+
+**Problem.** Dashed and dotted borders had their own spacing and could not go round corners. A box with `border-radius` whose sides differ in colour, width or style, or are double, groove, ridge, inset or outset, had square borders. Inline boxes (badges, `code`, tags) had no round corners at all. Of most outlines only the right and the lower line was drawn, cut off at the edge of the box; one more was drawn round the text in the box; none could be dashed, dotted, double or round.
+
+**Fix (patch 785, netsurf).** New `border_lines.c`: dashes and dots spaced as Chromium spaces them. A side starts and ends with a dash and the gap is changed to fit; dots up to 3px are squares on whole pixels, above that circles; with round corners there is one line all the way round. They are worked out into bitmaps, which are kept (128 of them, 1 MB). Round corners take any mix of sides. The first piece of an inline box that wraps has the round corners on the left, the last those on the right. Outlines go through the same code, and a redraw counts them as part of the box.
+
+**Tests.** `CSS-785-borders`: 81 boxes; 2729 points of the picture within 10 of Chromium's (2231 before). They were taken from 9,624 points at lines and gaps, of which 9,527 agree; the others are at round corners, in the smoothing of dashes. For dotted lines of 1 to 3px, 216 more of 20 to 55px length were compared once by script: every pixel the same.
+
+Parts taken out, points left: dashes and dots 2283, gaps 2258, whole pixels for small dots 2366, boxes that are only a border 2364, square double 2355, outlines of boxes without a border 2357, sides that differ 2306 (these seven of 2382, before 347 points in corners were added, because two of the parts below were not noticed without them); round corners of inline backgrounds 2648, of inline borders 2595, of outlines 2656 (of 2729).
+
+**Checks together with 784.** ASan, UBSan and the leak check over all 799 test pages: no memory error, no leak, no UBSan report. Wide run against the build of 783: 726 pictures against Chromium, mean 1.245 -> 1.215; 16 closer, 3 farther. Most of the 16 are small, `JS-*-stall` and `JS-dom-stall` depend on how far a script got. `CSS-709-values` is farther by 0.19: its outline of style `auto` is now whole, see below.
+
+**Left.** `outline-style: auto` is drawn as `solid`; browsers draw a ring 2px wide whatever the width says. `outline-offset` is not read. An outline of an inline box that wraps is cut off at the left edge of its line. Boxes that are turned keep square corners when their sides differ.
+Not run on the Vita (the files compile for it).
+
+Three older checks said what the old drawing did and were changed: `CSS-outline-alpha` counts the four sides of each outline (12, of which 8 translucent) instead of one rect each, and box d of `CSS-border-radius`, whose left side has another colour, is now round, as its page said Chromium's was.
+`CSS-opacity` counts the four bitmaps of a dashed border instead of four lines.
+
+**Gate.** gate785.log exit 0, on the stack through the unit before it.
