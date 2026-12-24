@@ -37509,3 +37509,27 @@ Wide run against the build of 778: 726 pictures against Chromium, mean distance 
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate779.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 780: `element.style` as browsers have it
+
+**Problem.** `element.style` was a script object over the raw text of the attribute. `style.width = 'x'` was kept (a common way to ask whether a value is known), `10PX`, `0` and `#FFF` read back as written, `style.marginTop` was empty with `margin: 1px` set, a shorthand left older longhands of it in place, `style.length`, `style[0]` and `for ... of` were missing, `el.style = 'color: red'` did nothing, `style['margin-top'] =`, `cssFloat`, `filter`, `willChange` and many others never reached the attribute. Of 107 answers compared with Chromium 100 differed. `CSS.supports('width', 'x')` was true.
+
+**Fix (patch 780, netsurf).** A native object with the parsed block of declarations (`declared_style.c`), one for each element whose style a script asks for, in place of some 170 accessors each. Values are checked against a short description of each property's syntax and written the way browsers write them; a value of a property without a description is taken if it can be a value at all. The object reads the attribute again when that has changed. The `style` of a rule is the same object. `CSS.supports()` checks the value too; which properties it says yes to has not changed (what the engine does not draw stays "no").
+A script that runs while the page is parsed now measures with the rules it has changed and the sheets it has put in since its last measurement.
+
+Time for 20,000 writes of `left` 220 -> 99 ms, of `transform` 262 -> 141 ms, reads 374 -> 27 ms, five properties on each of 5,000 new elements 488 -> 296 ms (on the PC).
+
+**Tests.** `JS-780-style-object` (SO780 976/976; 131 before), the answers wanted are Chromium's own. `JS-style-shared` tested the old object from inside (Chromium 3/8); it has browsers' answers now, 8/8 in both. 150,000 garbled declarations through the parser under AddressSanitizer: no error, and what is written reads back the same.
+
+Parts taken out: wrong values not refused 864 of 976; no setting of a longhand within its shorthand 957; a shorthand not taken apart 970; longhands not put together 966; descriptors 974; the attribute read once 60; `el.style = text` 975; rules changed in the parse 971; sheets put in in the parse 975; `CSS.supports()` of any value 975. Not noticed: an unclosed bracket in a custom property is refused here, Chromium keeps it.
+
+The memory and leak run over all 790 test pages (address and undefined-behaviour checks, leak check at exit) is clean.
+
+Wide run against the build of 779: 726 pictures against Chromium, mean distance 1.231 -> 1.230, 7 closer, 2 farther: `JS-fetch-headers`, which wanders from run to run, and `CSS-style-shared-ref`, whose text is new. The page results it keeps are as before but `JS-style-shared` 7/8 -> 8/8.
+
+The first gate was red, on one row of `JS-appearance196` (21/22), which the wide run had not shown because it keeps only the start of a long title. The row wanted `-webkit-appearance:none` in the attribute; Chromium writes `appearance: none;`, as the engine now does, and the row asks for exactly that.
+
+**Left.** `calc()` is not worked out (`calc(1px * 2)` stays), `border: none` is written so where Chromium lists the longhands, a rule's `cssText` is as written until a script changes the rule.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate780.log exit 0, on the stack through the unit before it.

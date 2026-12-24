@@ -929,6 +929,7 @@ NET-sheet-wait http://127.0.0.1:$HP/parts/JS-777-sheet-wait.html
 NET-late-charset-parts http://127.0.0.1:$HP/parts/JS-777-late-charset-parts.html
 JS-778-grid-names file:///app0:/testpages/JS-778-grid-names.html
 JS-779-grid-tracks file:///app0:/testpages/JS-779-grid-tracks.html
+JS-780-style-object file:///app0:/testpages/JS-780-style-object.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4044,6 +4045,12 @@ r779=$(pgseg JS-779-grid-tracks | sed -n 's/.*\(GT779: [0-9]*\/[0-9]* passed\).*
 echo "  JS-779-grid-tracks: ${r779:-no result} (GT779: 49/49 passed)"
 pgseg JS-779-grid-tracks | grep -o '\[js\] GT779 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r779" = "GT779: 49/49 passed" ] || fail "lists of grid tracks (JS-779-grid-tracks)"
+# Unit 780: element.style and a rule's style: values checked and in one form, longhands and
+# shorthands from each other, items, el.style = text, rules changed in the parse (Chromium 976/976).
+r780=$(pgseg JS-780-style-object | sed -n 's/.*\(SO780: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-780-style-object: ${r780:-no result} (SO780: 976/976 passed)"
+pgseg JS-780-style-object | grep -o '\[js\] SO780 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r780" = "SO780: 976/976 passed" ] || fail "the style object (JS-780-style-object)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
