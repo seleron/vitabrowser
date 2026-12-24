@@ -1,0 +1,421 @@
+# netsurf: sizes while DOMContentLoaded's listeners run, the page's own size at any time (patch 760)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 759)
+#
+#
+# The boxes exist when DOMContentLoaded is sent, their first layout came after it:
+# every offsetWidth, getBoundingClientRect() and computed width was 0 there, and
+# undefined after a change to the document. That is where $(document).ready()
+# code measures.
+# - html.c: html_first_layout(): the first measurement in a listener lays the
+#   document out, at the size its styles were chosen for. The window's own first
+#   layout is left out when nothing asks for another size. html_relayout():
+#   rebuilds there tell nobody, the window still shows the page before.
+# - macos9_reconvert.c: changes made by the listeners are rebuilt when something
+#   is measured after them. The locked content was a reason to refuse.
+# - macsurf_qjs.c: clientWidth/Height of the root element (in quirks mode of the
+#   body) are the viewport's and need no layout; they were undefined until the
+#   page was ready and the document's height after. scrollWidth/Height are the
+#   page's. A frame that is loading knows its own size, not the screen's.
+# - document.scrollingElement; it was undefined.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -587,7 +587,10 @@
+ 	 * navigation (JS-side __ms_ready_fired; the JS realm is rebuilt per
+ 	 * document load so the flag resets automatically). */
+ 	if (c->js_thread != NULL) {
++		c->dom_ready_running = true;	/* unit 760 */
++		c->dom_ready_laid_out = false;
+ 		js_fire_dom_ready(c->js_thread, c->document);
++		c->dom_ready_running = false;
+ 	}
+ 
+ 	content_set_ready(&c->base);
+@@ -4622,6 +4625,20 @@
+  * code here rather than something to silence. */
+ 
+ 
++static void html_reformat(struct content *c, int width, int height);
++
++/* VitaBrowser unit 760: lay the document out again at the size it has. While
++ * DOMContentLoaded's listeners run the window has not taken it yet and shows
++ * the page before it, so nobody is told. */
++static void html_relayout(struct content *c)
++{
++	if (((html_content *) c)->dom_ready_running)
++		html_reformat(c, c->available_width, c->available_height);
++	else
++		content__reformat(c, false, c->available_width,
++				c->available_height);
++}
++
+ static void html_reconvert_done(html_content *c, bool success)
+ {
+ 	nserror err;
+@@ -4698,8 +4715,7 @@
+ 		saved_status = c->base.status;
+ 		if (saved_status == CONTENT_STATUS_LOADING)
+ 			c->base.status = CONTENT_STATUS_READY;
+-		content__reformat(&c->base, false,
+-				c->base.available_width, c->base.available_height);
++		html_relayout(&c->base);	/* unit 760 */
+ 		if (saved_status == CONTENT_STATUS_LOADING)
+ 			c->base.status = saved_status;
+ 		html_reconv_ph_add(RECONV_PH_REFORMAT, t0);
+@@ -5414,6 +5430,41 @@
+ 	return 1;
+ }
+ 
++/* VitaBrowser unit 760: are DOMContentLoaded's listeners running? */
++int html_dom_ready_running(struct content *c);
++int html_dom_ready_running(struct content *c)
++{
++	return ((html_content *) c)->dom_ready_running;
++}
++
++/* VitaBrowser unit 760: a script measures while DOMContentLoaded's listeners
++ * run. The boxes are there, but the first layout comes when the window takes
++ * the document, after them, so everything was 0 wide and high. Lay out now, at
++ * the size the styles were chosen for. */
++void html_first_layout(struct content *c);
++void html_first_layout(struct content *c)
++{
++	extern int macsurf_reconvert_in_progress;
++	html_content *h = (html_content *) c;
++	int width, height;
++
++	if (!h->dom_ready_running || h->dom_ready_laid_out ||
++	    h->layout == NULL || h->reflowing || h->aborted ||
++	    h->box_conversion_context != NULL || macsurf_reconvert_in_progress)
++		return;
++	width = FIXTOINT(h->media.width);
++	height = FIXTOINT(h->media.height);
++	if (width <= 0 || height <= 0)
++		return;
++	h->dom_ready_laid_out = true;
++	h->dom_ready_w = width;
++	h->dom_ready_h = height;
++	c->available_width = width;
++	c->available_height = height;
++	html_reformat(c, width, height);
++	h->had_initial_layout = false;	/* the window's is to come */
++}
++
+ int html_reconvert_content(struct content *c)
+ {
+ 	return (int) html_reconvert((html_content *) c);
+@@ -5848,7 +5899,16 @@
+ 	 * macos9_heap_*) to chase a per-reformat leak on their hardware. Those
+ 	 * live in their frontend and mean nothing here, so only the call
+ 	 * remains. */
+-	layout_document(htmlc, width, height);
++	/* unit 760: a script's measuring in DOMContentLoaded has made this very
++	 * layout; all that changed the boxes since has laid them out again */
++	if (htmlc->dom_ready_laid_out && !htmlc->dom_ready_running &&
++	    width == htmlc->dom_ready_w && height == htmlc->dom_ready_h)
++		macsurf_debug_log_writef("LIFE first layout: made while "
++				"DOMContentLoaded ran");
++	else
++		layout_document(htmlc, width, height);
++	if (!htmlc->dom_ready_running)
++		htmlc->dom_ready_laid_out = false;
+ 	MS_LOG("html_reformat: post-layout_document");
+ 	layout = htmlc->layout;
+ 
+@@ -6416,6 +6476,7 @@
+ 	{
+ 		extern int qjs_geom_prelayout_take(void *c);
+ 		if (htmlc->js_thread != NULL &&
++				!htmlc->dom_ready_running && /* unit 760 */
+ 				qjs_geom_prelayout_take(c)) {
+ 			js_fire_event(htmlc->js_thread, "resize",
+ 					(htmlc->document), NULL);
+@@ -10968,8 +11029,7 @@
+ 		html_rl_layout_pending = true;
+ 		return;
+ 	}
+-	content__reformat(&c->base, false, c->base.available_width,
+-			c->base.available_height);
++	html_relayout(&c->base);
+ }
+ 
+ void html_rl_batch_begin(void);
+@@ -10999,14 +11059,14 @@
+ 	html_rl_layout_pending = false;
+ 	if (base_c != NULL && base_c->handler != NULL &&
+ 	    (base_c->status == CONTENT_STATUS_READY ||
+-	     base_c->status == CONTENT_STATUS_DONE) && !base_c->locked &&
+-	    ((html_content *) base_c)->layout != NULL) {
++	     base_c->status == CONTENT_STATUS_DONE ||
++	     ((html_content *) base_c)->dom_ready_running) &&
++	    !base_c->locked && ((html_content *) base_c)->layout != NULL) {
+ 		if (html_rl_layouts_folded > 0)
+ 			macsurf_debug_log_writef("LIFE rebuild local: one layout "
+ 				"for the batch (%u more folded into it)",
+ 				html_rl_layouts_folded);
+-		content__reformat(base_c, false, base_c->available_width,
+-				base_c->available_height);
++		html_relayout(base_c);
+ 	}
+ }
+ 
+@@ -20308,7 +20368,7 @@
+ 	    base_c->locked)
+ 		RL_SNO("busy");
+ 	if (base_c->status != CONTENT_STATUS_READY &&
+-	    base_c->status != CONTENT_STATUS_DONE)
++	    base_c->status != CONTENT_STATUS_DONE && !c->dom_ready_running)
+ 		RL_SNO("not loaded");
+ 	if (base_c->textsearch.context != NULL)
+ 		RL_SNO("find in page is open");
+@@ -20407,7 +20467,7 @@
+ 	    base_c->locked)
+ 		RL_NO("busy");
+ 	if (base_c->status != CONTENT_STATUS_READY &&
+-	    base_c->status != CONTENT_STATUS_DONE)
++	    base_c->status != CONTENT_STATUS_DONE && !c->dom_ready_running)
+ 		RL_NO("not loaded");
+ 	if (base_c->textsearch.context != NULL)
+ 		RL_NO("find in page is open");
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -183,6 +183,13 @@
+ 	/** Whether an initial layout has been done */
+ 	bool had_initial_layout;
+ 
++	/** VitaBrowser unit 760: DOMContentLoaded's listeners are running:
++	 * the boxes exist, their first layout comes after them unless a
++	 * script measures (html_first_layout, which sets the second) */
++	bool dom_ready_running;
++	bool dom_ready_laid_out;
++	int dom_ready_w, dom_ready_h;	/* the size of that layout */
++
+ 	/** VitaBrowser unit 634: animation frames waiting to be painted --
+ 	 * their merged rect (content px, x1 / y1 exclusive), whether a flush
+ 	 * is scheduled, and when the last one ran (html_anim_flush, object.c;
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -2044,7 +2044,9 @@
+ 	extern int macsurf_reconvert_in_progress;
+ 	extern struct gui_window *macos9_paint_gw;
+ 	extern double macos9_micros(void);
++	extern int html_dom_ready_running(struct content *c);
+ 	struct content *c = (struct content *) cv;
++	bool relock;
+ 	double t0;
+ 	int i;
+ 	int rc;
+@@ -2124,13 +2126,17 @@
+ 	/* VitaBrowser: DOMContentLoaded runs inside html_box_convert_done,
+ 	 * with the content locked; a rebuild there reformats a locked content
+ 	 * (content__reformat asserts). Busy: retry after the burst. */
+-	if (c->locked) {
++	relock = c->locked;
++	if (relock && !html_dom_ready_running(c)) {
+ 		g_sync_r_busy++; g_sync_declined++;
+ 		macos9_reconvert_sync_retry();
+ 		return 0;
+ 	}
+ 
+ 	in_flush = 1;
++	/* unit 760: DOMContentLoaded's listeners run at the very end of the
++	 * conversion, where a rebuild is as safe as after it */
++	c->locked = false;
+ 	t0 = macos9_micros();
+ 	/* VitaBrowser: one text edit rebuilds just its block (WS-C) */
+ 	rc = -1;
+@@ -2152,6 +2158,7 @@
+ 		rc = html_reconvert_content(c);	/* SYNCHRONOUS -- see fixes903 */
+ 	if (rc == 0 && slot >= 0 && !answered)
+ 		macos9_reconvert_fullcause_count(slot);
++	c->locked = relock;
+ 	in_flush = 0;
+ 
+ 	if (rc != 0) {
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4422,6 +4422,11 @@
+ 	    c->handler->type() != CONTENT_HTML)
+ 		return false;
+ 	bw = ((struct html_content *)c)->bw;
++	/* unit 760: the window takes the document when that is ready; until
++	 * then the script thread knows whose it is */
++	if (bw == NULL && c->status == CONTENT_STATUS_LOADING &&
++	    ((struct html_content *)c)->js_thread != NULL)
++		bw = ((struct html_content *)c)->js_thread->win_priv;
+ 	if (bw == NULL || bw->browser_window_type != BROWSER_WINDOW_IFRAME ||
+ 	    bw->width <= 0 || bw->height <= 0)
+ 		return false;
+@@ -11457,6 +11462,7 @@
+ 	extern int macos9_reconvert_flush_now(void *cv);
+ 	extern int macos9_reconvert_pending_for(void *cv);
+ 	extern double macos9_micros(void);
++	extern void html_first_layout(struct content *c);
+ 	struct content *content = qjs_get_content_for_ctx(ctx);
+ 	double t0;
+ 
+@@ -11468,6 +11474,12 @@
+ 	 * difference between two hardware logs. */
+ 	g_geom_reads++;
+ 
++	/* unit 760: nothing has been laid out while DOMContentLoaded's
++	 * listeners run */
++	if (content->status == CONTENT_STATUS_LOADING &&
++	    content->handler != NULL && content->handler->type() == CONTENT_HTML)
++		html_first_layout(content);
++
+ 	/* #265 - settle-once-per-execution (see the flag comment above the
+ 	 * counters): one flush per JS burst is all a script needs, so once
+ 	 * settled, answer from the current box tree without paying for
+@@ -11933,6 +11945,16 @@
+ 	return r;
+ }
+ 
++/* Unit 760: does a loading document have its layout, made because one of
++ * DOMContentLoaded's listeners measures? No box then means not displayed. */
++static bool qjs_first_laid_out(struct content *c)
++{
++	return c->status == CONTENT_STATUS_LOADING && c->handler != NULL &&
++		c->handler->type() == CONTENT_HTML &&
++		((struct html_content *) c)->dom_ready_running &&
++		((struct html_content *) c)->dom_ready_laid_out;
++}
++
+ static JSValue qjs_el_get_rect(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv, int magic, JSValueConst *func_data)
+ {
+@@ -11956,6 +11978,7 @@
+ 		 * was 1000 refcount walks for one latch). */
+ 		if (tc != NULL && nd != NULL &&
+ 				tc->status == CONTENT_STATUS_LOADING &&
++				!qjs_first_laid_out(tc) &&
+ 				!qjs_geom_prelayout_latched(tc)) {
+ 			/* Patch 673 review 1: dom_node_get_parent_node returns a
+ 			 * REFERENCED node, so the walk holds one ref on `cur`
+@@ -12086,6 +12109,39 @@
+ #define QJS_M_CLIT   8	/* patch 234: clientTop/Left (were 0 stubs) */
+ #define QJS_M_CLIL   9
+ 
++/* Unit 760: is n the element that stands for the page (CSSOM View): the root
++ * element, or in quirks mode the body? */
++static bool qjs_page_element(struct content *c, dom_node *n)
++{
++	struct html_content *h = (struct html_content *) c;
++	dom_document_quirks_mode q = DOM_DOCUMENT_QUIRKS_MODE_NONE;
++	dom_element *root = NULL;
++	dom_node *up = NULL;
++	bool quirks, r;
++
++	if (n == NULL || c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML || h->document == NULL)
++		return false;
++	if (!qjs_node_is_tag(n, "html") && !qjs_node_is_tag(n, "body"))
++		return false;
++	quirks = dom_document_get_quirks_mode(h->document, &q) == DOM_NO_ERR &&
++			q == DOM_DOCUMENT_QUIRKS_MODE_FULL;
++	if (dom_document_get_document_element(h->document, &root) !=
++			DOM_NO_ERR || root == NULL)
++		return false;
++	if (!quirks) {
++		r = n == (dom_node *) root;
++	} else {
++		r = qjs_node_is_tag(n, "body") &&
++			dom_node_get_parent_node(n, &up) == DOM_NO_ERR &&
++			up == (dom_node *) root;
++		if (up != NULL)
++			dom_node_unref(up);
++	}
++	dom_node_unref((dom_node *) root);
++	return r;
++}
++
+ static JSValue qjs_el_metric(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv, int magic, JSValueConst *func_data)
+ {
+@@ -12103,6 +12159,29 @@
+ 	 * width/height and the damage outlived the measurement. Once settled, a
+ 	 * missing box really does mean "not rendered" and 0 is the true answer
+ 	 * (jQuery :hidden relies on it). */
++	content = qjs_get_content_for_ctx(ctx);
++	/* unit 760: the page's element has the viewport's size, which needs no
++	 * layout, and scrolls as far as the page does */
++	if ((magic == QJS_M_CLIW || magic == QJS_M_CLIH ||
++	     magic == QJS_M_SCRW || magic == QJS_M_SCRH) &&
++	    qjs_page_element(content, qjs_get_node(this_val))) {
++		bool wide = magic == QJS_M_CLIW || magic == QJS_M_SCRW;
++		int vw, vh;
++
++		if (!qjs_frame_size(ctx, &vw, &vh)) {
++			vw = macsurf_qjs_viewport_w();
++			vh = macsurf_qjs_viewport_h();
++		}
++		v = wide ? vw : vh;
++		if (magic == QJS_M_SCRW || magic == QJS_M_SCRH) {
++			qjs_geometry_flush(ctx, qjs_get_node(this_val));
++			if (qjs_geometry_settled(ctx) &&
++			    qjs_sane(wide ? content->width :
++					content->height) > v)
++				v = wide ? content->width : content->height;
++		}
++		return JS_NewInt32(ctx, v);
++	}
+ 	qjs_geometry_flush(ctx, qjs_get_node(this_val));	/* fixes1073 (#265) */
+ 	if (!qjs_geometry_settled(ctx)) {
+ 		g_geom_undef++;			/* fixes1087 */
+@@ -12110,7 +12189,6 @@
+ 				"undefined (unsettled)");
+ 		return JS_UNDEFINED;
+ 	}
+-	content = qjs_get_content_for_ctx(ctx);
+ 	if (content == NULL) return JS_UNDEFINED;
+ 
+ 	b = qjs_box_for(ctx, this_val);
+@@ -12150,7 +12228,8 @@
+ 		 *
+ 		 * Harness Test 43 asserts exactly this and caught the first cut of
+ 		 * this change fabricating a value in the unsettled window. */
+-		if (content->status != CONTENT_STATUS_DONE) {
++		if (content->status != CONTENT_STATUS_DONE &&
++		    !qjs_first_laid_out(content)) {
+ 			g_geom_undef++;
+ 			qjs_geom_audit(qjs_metric_name(magic), this_val,
+ 					"undefined (no box, not DONE)");
+@@ -21802,8 +21881,6 @@
+ 		"return e;};}"
+ 		"if(typeof g.document.hasFocus!=='function'){"
+ 		"g.document.hasFocus=function(){return true;};}"
+-		"if(!('scrollingElement'in g.document)){"
+-		"g.document.scrollingElement=g.document.documentElement||g.document.body;}"
+ 		"if(!('implementation'in g.document)){"
+ 		"g.document.implementation={createHTMLDocument:function(t){return g.document;},"
+ 		"createDocument:function(){return g.document;},"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6130,6 +6130,9 @@
+ "\tacc(d, 'compatMode', function () {\n"
+ "\t\treturn typeof g.__vitaCompatMode === 'function' ? g.__vitaCompatMode() : 'CSS1Compat';\n"
+ "\t});\n"
++"\tacc(d, 'scrollingElement', function () {\t/* unit 760 */\n"
++"\t\treturn (d.compatMode === 'BackCompat' ? d.body : d.documentElement) || null;\n"
++"\t});\n"
+ "\tacc(d, 'dir', function () { return (d.documentElement && d.documentElement.getAttribute('dir')) || ''; });\n"
+ "\t/* The engine assigns document.currentScript around each script\n"
+ "\t * (js_set_current_script): a getter alone made that assignment throw\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6129,6 +6129,9 @@
+ 	acc(d, 'compatMode', function () {
+ 		return typeof g.__vitaCompatMode === 'function' ? g.__vitaCompatMode() : 'CSS1Compat';
+ 	});
++	acc(d, 'scrollingElement', function () {	/* unit 760 */
++		return (d.compatMode === 'BackCompat' ? d.body : d.documentElement) || null;
++	});
+ 	acc(d, 'dir', function () { return (d.documentElement && d.documentElement.getAttribute('dir')) || ''; });
+ 	/* The engine assigns document.currentScript around each script
+ 	 * (js_set_current_script): a getter alone made that assignment throw

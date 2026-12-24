@@ -36945,3 +36945,38 @@ the wide run was made before that fix, the module pages were run again after it.
 not change is not written, so observers see no record. Not run on the Vita (the files compile for it).
 
 **Gate.** gate759.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 760: pages can measure while DOMContentLoaded's listeners run
+
+**Problem.** The boxes exist when `DOMContentLoaded` is sent, but their first layout came after its listeners. Every
+`offsetWidth`, `getBoundingClientRect()` and computed width was 0 there, and undefined once a listener had changed the
+page. That is where `$(document).ready()` code measures: equal columns, sliders, sticky headers. The root element's
+`clientWidth` / `clientHeight` were undefined until the page was ready and its `clientHeight` was the document's height
+after that, not the viewport's; `document.scrollingElement` was undefined.
+
+**Fix (patch 760, netsurf).** The first measurement in a listener lays the page out, at the size its styles were chosen for.
+Changes made by the listeners are rebuilt when something is measured after them, mostly by the local rebuilds. The window
+is not told: it still shows the page before. Its own first layout is left out when it would be the same one again. The
+root element (in quirks mode the body) has the viewport's size at any time, without a layout. A frame that is loading
+knows its own size, not the screen's.
+
+**Tests.** `JS-760-first-measure` (FM760 36/36) and `JS-760-quirks` (FQ760 9/9); both pass in Chromium.
+
+**Taken out one by one** (rows left of 36 and 9): no first layout 17 and 7; changes there not rebuilt 26; no box means not known
+33; the page's element has its own box 29 and 6; the body stands for the page in no mode 4 of 9; a loading frame has the
+screen's size 34 (these six counted before the last row was added, of 35); a resize event for hidden elements 35 of 36; no
+`scrollingElement` 31 of 35 and 6.
+
+**Time.** 3000 blocks of text, host: the first layout takes 53-60 ms with or without a measuring listener; the second one, 35 ms
+before it was left out, 0-1 ms.
+
+**ASan.** Simulator, 760 and 761 together: all 620 pages with scripts, no memory error (leaks not counted, see 735).
+
+**Wide check (760 and 761 together).** First screens of 726 pages against Chromium's, compared with 759: 2 closer, 1 farther,
+none for its layout (`JS-list-nested-stall` is another moment in time, `JS-module-dedupe` shows its fix in 758).
+
+**Left.** Elements have no size while the page is still being parsed (undefined; Chromium lays out what it has). A `<style>` that a
+script inserts is not applied to what the same script measures next. `document.body` is not null in `<head>`. Not run on
+the Vita (the files compile for it).
+
+**Gate.** gate760.log exit 0, on the stack through the unit before it.

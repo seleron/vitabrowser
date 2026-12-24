@@ -903,6 +903,8 @@ JS-743-late file:///app0:/testpages/JS-743-late.html
 JS-757-inserted-script file:///app0:/testpages/JS-757-inserted-script.html
 JS-758-microtasks file:///app0:/testpages/JS-758-microtasks.html
 JS-759-token-list file:///app0:/testpages/JS-759-token-list.html
+JS-760-first-measure file:///app0:/testpages/JS-760-first-measure.html
+JS-760-quirks file:///app0:/testpages/JS-760-quirks.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3880,6 +3882,14 @@ r759=$(pgseg JS-759-token-list | sed -n 's/.*\(TL759: [0-9]*\/[0-9]* passed\).*/
 echo "  JS-759-token-list: ${r759:-no result} (TL759: 83/83 passed)"
 pgseg JS-759-token-list | grep -o '\[js\] TL759 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r759" = "TL759: 83/83 passed" ] || fail "DOMTokenList (JS-759-token-list)"
+# Unit 760: sizes while DOMContentLoaded's listeners run, also after changes made
+# there, and the page's own size at any time (Chromium 36/36 and 9/9).
+r760=$(pgseg JS-760-first-measure | sed -n 's/.*\(FM760: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+q760=$(pgseg JS-760-quirks | sed -n 's/.*\(FQ760: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-760-first-measure: ${r760:-no result} (FM760: 36/36 passed)"
+echo "  JS-760-quirks: ${q760:-no result} (FQ760: 9/9 passed)"
+{ pgseg JS-760-first-measure; pgseg JS-760-quirks; } | grep -o '\[js\] F[MQ]760 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r760" = "FM760: 36/36 passed" ] && [ "$q760" = "FQ760: 9/9 passed" ] || fail "first measurements (JS-760-first-measure, JS-760-quirks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
