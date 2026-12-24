@@ -36540,3 +36540,67 @@ controls), `CSS-var-font-family` (a long family list was cut at 511 characters),
   children of a shadow root do not inherit from the host (black for the host's `#222`).
 
 **Gate.** gate732.log exit 0, 59/59 interaction checks; master with 753 was gated first (gate753.log exit 0).
+
+## 2026-12-24 -- unit 731: named access on the window; border names of el.style
+
+**Problem.** `<div id=menu>` and then `menu.innerHTML` or `window.menu` gave undefined. Browsers give the
+element (HTML standard, "named access on the Window object"). And a bare name nobody declared read as
+undefined, where it has to throw a ReferenceError. `el.style.borderTopWidth = '3px'` did nothing: twelve
+names (width and style of each side, radius of each corner) were missing on the style object.
+
+**Cause.** The object above the window that logs the names a page looks for (`LIFE WANT`) had the
+engine's `get_property` hook. That one ends the lookup, and cannot say "not found".
+
+**Fix.**
+- `macsurf_qjs.c`: the same object answers `get_own_property` now and is the standard's "named properties
+  object" (it stands between `Window.prototype` and `EventTarget.prototype`). An id gives the element, the
+  name of an embed, form, img or object too, the name of a frame its window, several elements a live
+  HTMLCollection. For anything else the engine looks further, and throws.
+- `window_names.h` (new): 814 names Chromium's window has and ours does not (status, event, Navigation).
+  An element does not appear under one of these, and a bare read of one stays undefined, for a page may use
+  it without asking first. A name we add later may stay in the list.
+- libdom: `dom_name_maybe_used()` knows from 4 KB of bits whether any id or name attribute ever had a
+  value; `dom_document_walk_names()` fills the index of the others, made again only after the name
+  generation (patch 498) moved.
+- The twelve border names are shared accessors on `CSSStyleDeclaration.prototype`; `CSS.supports` knows
+  width, style and colour of the sides.
+
+**Why libdom.** An `appendChild` already ends in a question for a name nobody has. With an index alone, 300
+appends to a page of some 11,000 nodes took 453 ms; before 1.4-2.9. With the bits: 1.4-2.6 ms.
+
+**Test**, against Chromium: `JS-731-window-names` (with `JS-731-frame`), 208 rows, before 70;
+`JS-style-border-names` 38 rows, before 13. All pass. `JS-style-shared` counts 173 names, before 161.
+
+**Failed lookups**, 100,000 each, ms, before -> after, same minute: `typeof x` 6.0 -> 4.2-6.5, `'x' in window`
+16.1 -> 14.8-15.8, `window.x` 14.2 -> 12.5-13.5. An append and then a named element on that page: 0.2-0.3 ms,
+an append and a failing `getElementById` 0.2.
+
+**Disarms** (rows left of 208): bits not kept 80; index not rebuilt 88; one index for all documents 207; frame is
+its element 202; frame waits its turn 206; every named element 189; id and name count twice 206; no
+collection 199; a new collection each time 207; last to first 199; before `Object.prototype` 203; symbols
+207; before what browsers have 196; a bare read of such a name throws 196; unknown names read undefined
+194; listed 207; not writable 207; the names object takes properties 207; another receiver 207; inside
+templates 207; ids only 183. Without the hook for assignments 207, and every global a page makes is
+logged as a missing name (the gate looks for that line).
+
+**Wide check.** 721 pages: 1.468 -> 1.268, the changes are pages that wait for timers (the machine was
+quieter). ASan: 106 pages, no memory errors (libdom itself was not
+instrumented). Both runs were made before the border names went in; the gate has them.
+
+**Differs from Chromium, on purpose or left.** `'use strict'; menu = 1` makes a global (the standard);
+Chromium throws. A frame whose `name` changes later is found under the new name; Chromium keeps the old one.
+`window[0]` is no frame here, so an element with the id "0" shows. The window of a frame a script
+made has no named elements of its own.
+
+**Left.**
+- `transitionDuration`, `transitionProperty`, `transitionDelay`, `transitionTimingFunction`, `columnWidth`, `columnRule`,
+  `strokeWidth`, `tabSize`, `breakInside` and others are missing on the style object in the same way. The
+  transition names would start transitions on live pages: that needs a look of its own.
+- A `<style>` in a shadow tree. It counts for the whole page until its block is built again, and then for
+  nothing. Keeping it would keep the leak; it needs sheets with a scope.
+
+**Moved.** Written on 734 (sandbox gate green), landed on 753 with 732 under it: offsets only.
+
+**On the Vita.** Open the page: `NA731: 208/208 passed`; `JS-style-border-names`: `BN731: 38/38 passed`.
+
+**Gate.** gate731.log exit 0, 59/59 interaction checks, on the stack through 732 and 753.

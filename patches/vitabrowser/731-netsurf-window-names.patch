@@ -1,0 +1,955 @@
+# netsurf: Named access on the window: <div id=menu> makes `menu` the element (patch 731)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 753)
+#
+# `menu` and `window.menu` were undefined. Browsers give the element with that
+# id, the embed, form, img or object with that name, the window of the frame
+# with that name, or a live HTMLCollection when there are several. Many older
+# scripts, demos and inline handlers use elements that way.
+#
+# - macsurf_qjs.c: the object that logs the names window does not have
+#   (LIFE WANT) already stands where the HTML standard has the window's "named
+#   properties object". It answers get_own_property now, so it can say "not
+#   mine": the engine looks further and an undeclared bare name throws a
+#   ReferenceError. Until now it read as undefined.
+# - Own and inherited properties of window, var, let, function and class win;
+#   an assignment makes an ordinary global. Nothing is listed on window.
+# - window_names.h (new): 814 names Chromium's window has and ours does not. An
+#   element called "status", "event" or "Navigation" does not appear under
+#   them, and a bare read of one stays undefined and does not throw.
+# - A name libdom never saw as an id or name is a miss at the cost of a hash; for
+#   the others an index of the document's names is made, again only after
+#   libdom's name generation moved.
+# - vita_polyfill.js: the HTMLCollection for several elements.
+# - el.style: the width and style of the four sides of a border and the radius of
+#   the four corners were not names of the style object, so
+#   `el.style.borderTopWidth = "3px"` made a plain JS property. They are shared
+#   accessors now, and CSS.supports() knows width, style and colour of the sides.
+#   JS-style-shared.html counts the names (161 -> 173).
+#
+# Needs the libdom patch of the same number: build and install libdom first.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -10274,7 +10274,13 @@
+ 		/* unit 727 */
+ 		"'textDecorationLine','textDecorationColor','textDecorationStyle',"
+ 		"'textDecorationThickness','gridGap','gridRowGap','gridColumnGap',"
+-		"'borderInline','borderBlock'"
++		"'borderInline','borderBlock',"
++		/* the sides and corners one by one: el.style.borderTopWidth = */
++		"'borderTopWidth','borderRightWidth','borderBottomWidth',"
++		"'borderLeftWidth','borderTopStyle','borderRightStyle',"
++		"'borderBottomStyle','borderLeftStyle','borderTopLeftRadius',"
++		"'borderTopRightRadius','borderBottomRightRadius',"
++		"'borderBottomLeftRadius'"
+ 		"].forEach(function(p){"
+ 		"if(Object.getOwnPropertyDescriptor(C,p))return;"
+ 		"Object.defineProperty(C,p,{"
+@@ -16253,29 +16259,26 @@
+ /* (the rest), minus the UMD/module denylist.  This is the                */
+ /* implement-next list, written by real sites instead of by hand.         */
+ /*                                                                        */
+-/* QuickJS semantics note: an exotic's has_property/get_property          */
+-/* SHORT-CIRCUIT the engine's prototype walk (quickjs.h: "The following   */
+-/* methods can be emulated with the previous ones, so they are usually    */
+-/* not needed" -- only Proxy implements them upstream).  Returning 0 /    */
+-/* undefined unconditionally would therefore cut the global's chain off   */
+-/* BEFORE Object.prototype: window.hasOwnProperty, window.toString,       */
+-/* 'x' in window would all answer lies.  The handlers instead log, then   */
+-/* continue the lookup on the probe's OWN prototype (the global's former  */
+-/* prototype) and return that answer, so the chain stays intact.          */
++/* Unit 731: the same object is the window's "named properties object" of   */
++/* the HTML standard: a name that window and Window.prototype do not have */
++/* may be the id or the name of an element (see qjs_named_get_own).       */
+ /*                                                                        */
+-/* The one divergence this causes: a BARE reference to a missing global   */
+-/* (no typeof, no window.X) returns undefined instead of throwing         */
+-/* ReferenceError -- the exotic's get_property return bypasses the        */
+-/* engine's throw_ref_error check, and the handler cannot tell a bare     */
+-/* reference from a window.X read.  Verified against a no-probe baseline  */
+-/* in the harness: typeof/in/window.X are unchanged; only the             */
+-/* try/catch-bare-read pattern of a missing name loses its throw.         */
++/* QuickJS semantics note: only get_own_property is implemented for reads. */
++/* has_property / get_property would end the engine's walk up the         */
++/* prototype chain here; and get_property cannot say "not found", so a    */
++/* bare undeclared name gave undefined where it has to throw a            */
++/* ReferenceError. With get_own_property answering "not mine" the walk    */
++/* goes on to EventTarget.prototype and Object.prototype, and throws.     */
+ /* ====================================================================== */
+ 
+ #define QJS_WANT_BUCKETS 64
+ 
++#include "window_names.h"	/* unit 731 */
++
+ struct qjs_want_ent {
+ 	struct qjs_want_ent *next;
++	unsigned hash;
++	int missing;	/* unit 731: browsers have it (window_names.h) */
+ 	char *name;
+ };
+ 
+@@ -16287,15 +16290,16 @@
+ 	"define", "module", "exports", "require", "global", "process"
+ };
+ 
+-static JSValue want_get_property(JSContext *ctx, JSValueConst obj,
+-		JSAtom atom, JSValueConst receiver);
+-static int want_has_property(JSContext *ctx, JSValueConst obj, JSAtom atom);
++static int qjs_named_get_own(JSContext *ctx, JSPropertyDescriptor *desc,
++		JSValueConst obj, JSAtom atom);
++static int qjs_named_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
++		JSValueConst value, JSValueConst receiver, int flags);
+ 
+ static JSClassExoticMethods g_want_exotic = {
+-	NULL, NULL, NULL, NULL,          /* own-property trio + define */
+-	want_has_property,               /* has_property */
+-	want_get_property,               /* get_property */
+-	NULL                             /* set_property */
++	qjs_named_get_own,               /* get_own_property */
++	NULL, NULL, NULL,                /* names, delete, define */
++	NULL, NULL,                      /* has_property, get_property */
++	qjs_named_set                    /* set_property */
+ };
+ 
+ static JSClassDef g_want_class = {
+@@ -16311,32 +16315,48 @@
+ 		h = (h << 5) + h + (unsigned)(unsigned char)*s;
+ 		s++;
+ 	}
+-	return h & (QJS_WANT_BUCKETS - 1);
++	return h;
++}
++
++static int qjs_window_missing_cmp(const void *key, const void *el)
++{
++	return strcmp((const char *)key, *(const char *const *)el);
++}
++
++/* unit 731: a name browsers have on window and we do not? */
++static int qjs_window_lacks(const char *name)
++{
++	return bsearch(name, qjs_window_missing,
++			sizeof qjs_window_missing / sizeof qjs_window_missing[0],
++			sizeof qjs_window_missing[0],
++			qjs_window_missing_cmp) != NULL;
+ }
+ 
+ /* First occurrence of a name per page is logged, the rest are silent.
+- * Returns 1 if a line was written, 0 if filtered or already seen. */
+-static int qjs_want_report(const char *name)
++ * Returns 1 for a name browsers have on window and we do not. */
++static int qjs_want_report(const char *name, unsigned hash)
+ {
+-	unsigned h, i;
++	unsigned h = hash & (QJS_WANT_BUCKETS - 1), i;
+ 	struct qjs_want_ent *e, *n;
+ 
+-	for (i = 0; i < (sizeof g_want_deny / sizeof g_want_deny[0]); i++) {
+-		if (strcmp(name, g_want_deny[i]) == 0) return 0;
+-	}
+-	h = qjs_want_hash(name);
+ 	for (e = g_want_set[h]; e != NULL; e = e->next) {
+-		if (strcmp(e->name, name) == 0) return 0;
++		if (e->hash == hash && strcmp(e->name, name) == 0)
++			return e->missing;
+ 	}
+ 	n = (struct qjs_want_ent *)malloc(sizeof *n);
+-	if (n == NULL) return 0;
++	if (n == NULL) return qjs_window_lacks(name);
+ 	n->name = strdup(name);
+ 	if (n->name == NULL) {
+ 		free(n);
+-		return 0;
++		return qjs_window_lacks(name);
+ 	}
++	n->hash = hash;
++	n->missing = qjs_window_lacks(name);
+ 	n->next = g_want_set[h];
+ 	g_want_set[h] = n;
++	for (i = 0; i < (sizeof g_want_deny / sizeof g_want_deny[0]); i++) {
++		if (strcmp(name, g_want_deny[i]) == 0) return 0;
++	}
+ 	/* Capitalised = constructor/Web-API-looking -> WANT, else WANTLOW.
+ 	 * The URL slot is empty for now (no document URL handy in the
+ 	 * handler); the per-page reset is what groups a page's entries. */
+@@ -16345,9 +16365,11 @@
+ 	} else {
+ 		macsurf_debug_log_writef("LIFE WANTLOW %s []", name);
+ 	}
+-	return 1;
++	return n->missing;
+ }
+ 
++static void qjs_named_reset(void);	/* unit 731 */
++
+ /* Clear the per-page dedupe set.  Called from macsurf_qjs_audit_reset()
+  * (each navigation/realm build) so every page gets its own first-use log. */
+ void qjs_want_reset(void)
+@@ -16364,46 +16386,386 @@
+ 		}
+ 		g_want_set[i] = NULL;
+ 	}
++	qjs_named_reset();
++}
++
++/* ---- unit 731: named access on the window ----------------------------
++ * `<div id=menu>` makes `menu` and `window.menu` the element: the id of any
++ * element, the name of an embed, form, img or object, and the name of a
++ * frame, which gives the frame's window. Many scripts lean on it.
++ *
++ * Pages ask window for names that nobody has all the time (feature probes,
++ * our own polyfill after every appendChild), so a miss must not walk the
++ * document: libdom remembers every value an id or name attribute ever had,
++ * and a name that is not among them is a miss at the cost of a hash. For
++ * the others the names of a document are kept in a small index, built on
++ * the first question after libdom's name generation moved (a node attached
++ * or detached, an id or name attribute changed). The nodes in it are
++ * borrowed: a node cannot leave its document without moving the generation,
++ * and then the index is never read again. */
++#define QJS_NAMED_BUCKETS 256
++#define QJS_NAMED_DOCS 4	/* a page and a few frames asking in turn */
++
++enum { NAMED_ID = 0, NAMED_NAME = 1, NAMED_FRAME = 2 };
++
++struct qjs_named_ent {
++	dom_node *node;
++	unsigned hash;
++	int next;		/* in document order; -1 ends the chain */
++	int kind;
++};
++
++struct qjs_named_index {
++	dom_document *doc;
++	unsigned long gen;
++	struct qjs_named_ent *ent;
++	int n, cap;
++	int failed;		/* out of memory while it was built */
++	int head[QJS_NAMED_BUCKETS];
++};
++
++static struct qjs_named_index g_named[QJS_NAMED_DOCS];
++static int g_named_turn = 0;
++
++static void qjs_named_reset(void)
++{
++	int i;
++
++	for (i = 0; i < QJS_NAMED_DOCS; i++) {
++		free(g_named[i].ent);
++		memset(&g_named[i], 0, sizeof g_named[i]);
++	}
++}
++
++/* the two attribute names, made once: a string per read would cost more
++ * than the read */
++static dom_string *qjs_named_attr(int kind)
++{
++	static dom_string *ds[2];
++	int i = kind == NAMED_ID ? 0 : 1;
++
++	if (ds[i] == NULL) ds[i] = qjs_make_domstr(i == 0 ? "id" : "name");
++	return ds[i];
++}
++
++/* what the name attribute of this element is good for: a kind, or -1 */
++static int qjs_named_kind(dom_node *node)
++{
++	dom_string *tag = NULL;
++	const char *t;
++	int kind = -1;
++
++	if (macsurf_dom_element_get_tag_name((dom_element *)node, &tag) !=
++	    DOM_NO_ERR || tag == NULL)
++		return -1;
++	t = dom_string_data(tag);
++	if (strcasecmp(t, "iframe") == 0 || strcasecmp(t, "frame") == 0)
++		kind = NAMED_FRAME;
++	else if (strcasecmp(t, "form") == 0 || strcasecmp(t, "img") == 0 ||
++		 strcasecmp(t, "embed") == 0 || strcasecmp(t, "object") == 0)
++		kind = NAMED_NAME;
++	macsurf_dom_string_unref(tag);
++	return kind;
++}
++
++static void qjs_named_add(struct qjs_named_index *ix, dom_node *node,
++		dom_string *v, int kind)
++{
++	struct qjs_named_ent *e;
++
++	if (kind < 0 || dom_string_data(v)[0] == '\0') return;
++	if (ix->n == ix->cap) {
++		int cap = ix->cap != 0 ? ix->cap * 2 : 64;
++		e = (struct qjs_named_ent *)realloc(ix->ent,
++				(size_t)cap * sizeof *e);
++		if (e == NULL) {
++			ix->failed = 1;
++			return;
++		}
++		ix->ent = e;
++		ix->cap = cap;
++	}
++	e = &ix->ent[ix->n++];
++	e->node = node;
++	e->hash = qjs_want_hash(dom_string_data(v));
++	e->kind = kind;
++}
++
++static void qjs_named_cb(void *pw, dom_element *el, dom_string *id,
++		dom_string *name)
++{
++	struct qjs_named_index *ix = (struct qjs_named_index *)pw;
++
++	if (id != NULL)
++		qjs_named_add(ix, (dom_node *)el, id, NAMED_ID);
++	if (name != NULL)
++		qjs_named_add(ix, (dom_node *)el, name,
++				qjs_named_kind((dom_node *)el));
++}
++
++/* the index of the document, rebuilt when a name may have changed */
++static struct qjs_named_index *qjs_named_index_for(dom_document *doc)
++{
++	unsigned long gen = dom_tree_name_generation();
++	struct qjs_named_index *ix = NULL;
++	int i;
++
++	for (i = 0; i < QJS_NAMED_DOCS; i++) {
++		if (g_named[i].doc == doc) ix = &g_named[i];
++	}
++	if (ix != NULL && ix->gen == gen) return ix;
++	if (ix == NULL) {
++		ix = &g_named[g_named_turn];
++		g_named_turn = (g_named_turn + 1) % QJS_NAMED_DOCS;
++	}
++	ix->doc = NULL;
++	ix->n = 0;
++	ix->failed = 0;
++	dom_document_walk_names(doc, qjs_named_cb, ix);
++	if (ix->failed) return NULL;
++	for (i = 0; i < QJS_NAMED_BUCKETS; i++) ix->head[i] = -1;
++	for (i = ix->n - 1; i >= 0; i--) {
++		int *h = &ix->head[ix->ent[i].hash % QJS_NAMED_BUCKETS];
++		ix->ent[i].next = *h;
++		*h = i;
++	}
++	ix->doc = doc;
++	ix->gen = gen;
++	return ix;
++}
++
++/* The next entry named `name` at or after entry i of its chain, or -1. An
++ * element whose id and name are both `name` counts once, as its id. */
++static int qjs_named_next(struct qjs_named_index *ix, int i, unsigned hash,
++		const char *name)
++{
++	for (; i >= 0; i = ix->ent[i].next) {
++		struct qjs_named_ent *e = &ix->ent[i];
++		dom_string *v = NULL;
++		int same;
++
++		if (e->hash != hash) continue;
++		if (macsurf_dom_element_get_attribute((dom_element *)e->node,
++				qjs_named_attr(e->kind), &v) != DOM_NO_ERR ||
++		    v == NULL)
++			continue;
++		same = strcmp(dom_string_data(v), name) == 0;
++		macsurf_dom_string_unref(v);
++		if (same) return i;
++	}
++	return -1;
++}
++
++/* What `name` stands for: how many elements, the first one (borrowed), and
++ * whether that one is a frame, which goes before all elements. */
++static int qjs_named_find(dom_document *doc, const char *name, unsigned hash,
++		dom_node **first, int *is_frame)
++{
++	struct qjs_named_index *ix;
++	int i, n = 0;
++
++	*first = NULL;
++	*is_frame = 0;
++	if (doc == NULL || name[0] == '\0' ||
++	    !dom_name_maybe_used(name, strlen(name)))
++		return 0;
++	ix = qjs_named_index_for(doc);
++	if (ix == NULL) return 0;
++	i = qjs_named_next(ix, ix->head[hash % QJS_NAMED_BUCKETS], hash, name);
++	for (; i >= 0; i = qjs_named_next(ix, ix->ent[i].next, hash, name)) {
++		if (ix->ent[i].kind == NAMED_FRAME) {
++			*first = ix->ent[i].node;
++			*is_frame = 1;
++			return 1;
++		}
++		if (*first == ix->ent[i].node) continue;
++		if (n++ == 0) *first = ix->ent[i].node;
++	}
++	return n;
+ }
+ 
+-static int want_has_property(JSContext *ctx, JSValueConst obj, JSAtom atom)
++/* __vitaNamedHits(name): the elements of that name, in document order, for
++ * the live collection vita_polyfill.js makes when there are several */
++static JSValue qjs_named_hits(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
+ {
++	JSValue arr = JS_NewArray(ctx);
++	dom_document *doc = qjs_document_for_ctx(ctx);
+ 	const char *name;
+-	int ret;
+-	JSValue proto;
++	struct qjs_named_index *ix;
++	dom_node **hits = NULL;
++	unsigned hash;
++	int i, n = 0;
+ 
+-	name = JS_AtomToCString(ctx, atom);
+-	if (name != NULL) {
+-		qjs_want_report(name);
+-		JS_FreeCString(ctx, name);
++	(void)this_val;
++	if (argc < 1 || doc == NULL) return arr;
++	name = JS_ToCString(ctx, argv[0]);
++	if (name == NULL) return arr;
++	ix = qjs_named_index_for(doc);
++	if (ix != NULL && ix->n > 0)
++		hits = (dom_node **)malloc((size_t)ix->n * sizeof *hits);
++	if (hits != NULL) {
++		hash = qjs_want_hash(name);
++		i = ix->head[hash % QJS_NAMED_BUCKETS];
++		while ((i = qjs_named_next(ix, i, hash, name)) >= 0) {
++			dom_node *node = ix->ent[i].node;
++			if (ix->ent[i].kind != NAMED_FRAME &&
++			    (n == 0 || hits[n - 1] != node)) {
++				macsurf_dom_node_ref(node);
++				hits[n++] = node;
++			}
++			i = ix->ent[i].next;
++		}
+ 	}
+-	/* Answer from the probe's own prototype (the global's former
+-	 * prototype) so Object.prototype members stay reachable. */
+-	proto = JS_GetPrototype(ctx, obj);
+-	ret = JS_HasProperty(ctx, proto, atom);
+-	JS_FreeValue(ctx, proto);
+-	return ret;
++	JS_FreeCString(ctx, name);
++	/* wrapping can run script, so the index is not used from here on */
++	for (i = 0; i < n; i++)		/* the wrapper takes the ref */
++		JS_SetPropertyUint32(ctx, arr, (uint32_t)i,
++				qjs_wrap_element(ctx, (dom_element *)hits[i]));
++	free(hits);
++	return arr;
+ }
+ 
+-static JSValue want_get_property(JSContext *ctx, JSValueConst obj,
+-		JSAtom atom, JSValueConst receiver)
++static int qjs_named_get_own(JSContext *ctx, JSPropertyDescriptor *desc,
++		JSValueConst obj, JSAtom atom)
+ {
+ 	const char *name;
+-	JSValue proto;
+-	JSValue v;
++	dom_node *node;
++	int n, is_frame, above;
++	unsigned hash;
++	JSValue v, proto, global;
+ 
+-	(void)receiver;
+ 	name = JS_AtomToCString(ctx, atom);
+-	if (name != NULL) {
+-		qjs_want_report(name);
++	if (name == NULL) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return 0;
++	}
++	hash = qjs_want_hash(name);
++	n = qjs_named_find(qjs_document_for_ctx(ctx), name, hash, &node,
++			&is_frame);
++	if (n == 0 || qjs_window_lacks(name)) {
++		int missing = qjs_want_report(name, hash);
+ 		JS_FreeCString(ctx, name);
++		if (!missing || desc == NULL) return 0;
++		/* a read (`in` passes no desc): undefined, and no throw */
++		desc->flags = JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE;
++		desc->value = JS_UNDEFINED;
++		desc->getter = JS_UNDEFINED;
++		desc->setter = JS_UNDEFINED;
++		return 1;
+ 	}
+-	/* Same as want_has_property: continue the walk on the probe's own
+-	 * prototype so the chain above the probe stays intact. */
+-	proto = JS_GetPrototype(ctx, obj);
+-	v = JS_GetProperty(ctx, proto, atom);
+-	JS_FreeValue(ctx, proto);
+-	return v;
++	/* a symbol is not a name, whatever its description says; and what
++	 * EventTarget.prototype and Object.prototype have goes first: an
++	 * element with the id "toString" must not take window.toString */
++	v = JS_AtomToValue(ctx, atom);
++	above = JS_IsSymbol(v);
++	JS_FreeValue(ctx, v);
++	if (!above) {
++		proto = JS_GetPrototype(ctx, obj);
++		above = JS_HasProperty(ctx, proto, atom);
++		JS_FreeValue(ctx, proto);
++	}
++	if (above != 0 || desc == NULL) {
++		JS_FreeCString(ctx, name);
++		return above < 0 ? -1 : above == 0;
++	}
++	macsurf_dom_node_ref(node);
++	v = JS_UNDEFINED;
++	global = JS_GetGlobalObject(ctx);
++	if (n > 1) {
++		v = JS_GetPropertyStr(ctx, global, "__vbNamedAll");
++		if (JS_IsFunction(ctx, v)) {
++			JSValue fn = v, arg = JS_NewString(ctx, name);
++			v = JS_Call(ctx, fn, global, 1, (JSValueConst *)&arg);
++			JS_FreeValue(ctx, arg);
++			JS_FreeValue(ctx, fn);
++		}
++	} else if (is_frame) {
++		JSValue el;
++		macsurf_dom_node_ref(node);	/* the wrapper takes one */
++		el = qjs_wrap_element(ctx, (dom_element *)node);
++		v = JS_GetPropertyStr(ctx, el, "contentWindow");
++		JS_FreeValue(ctx, el);
++	}
++	JS_FreeValue(ctx, global);
++	JS_FreeCString(ctx, name);
++	if (JS_IsException(v)) {
++		macsurf_dom_node_unref(node);
++		return -1;
++	}
++	/* one element; or the first, where the polyfill has no collection
++	 * yet or the frame no window */
++	if (!JS_IsObject(v)) {
++		JS_FreeValue(ctx, v);
++		v = qjs_wrap_element(ctx, (dom_element *)node);
++	} else {
++		macsurf_dom_node_unref(node);
++	}
++	desc->flags = JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE;
++	desc->value = v;
++	desc->getter = JS_UNDEFINED;
++	desc->setter = JS_UNDEFINED;
++	return 1;
++}
++
++/* `x = 1` for a name window does not have yet. Without this the engine asks
++ * qjs_named_get_own first, and every global a page makes would be looked up
++ * and logged as a miss. An element never stands in the way of an
++ * assignment, so: whatever the objects further up say, else a plain new
++ * property on the window. */
++static int qjs_named_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
++		JSValueConst value, JSValueConst receiver, int flags)
++{
++	int thr = flags & (JS_PROP_THROW | JS_PROP_THROW_STRICT);
++	JSValue o = JS_GetPrototype(ctx, obj);
++	JSPropertyDescriptor d;
++	int ret, def;
++
++	while (JS_IsObject(o)) {
++		JSValue up;
++		ret = JS_GetOwnProperty(ctx, &d, o, atom);
++		up = JS_GetPrototype(ctx, o);
++		JS_FreeValue(ctx, o);
++		o = up;
++		if (ret == 0) continue;
++		JS_FreeValue(ctx, o);
++		if (ret < 0) return -1;
++		if ((d.flags & JS_PROP_GETSET) != 0) {
++			JSValue r = JS_UNDEFINED;
++			ret = JS_IsFunction(ctx, d.setter);
++			if (ret) r = JS_Call(ctx, d.setter, receiver, 1, &value);
++			JS_FreeValue(ctx, d.getter);
++			JS_FreeValue(ctx, d.setter);
++			if (JS_IsException(r)) return -1;
++			JS_FreeValue(ctx, r);
++			if (ret) return 1;
++		} else {
++			JS_FreeValue(ctx, d.value);
++			if ((d.flags & JS_PROP_WRITABLE) != 0) {
++				o = JS_NULL;
++				break;
++			}
++		}
++		if ((flags & JS_PROP_THROW) == 0) return 0;
++		JS_ThrowTypeError(ctx, "property is read-only");
++		return -1;
++	}
++	JS_FreeValue(ctx, o);
++	/* the names object itself takes no properties */
++	if (!JS_IsObject(receiver) ||
++	    JS_VALUE_GET_PTR(receiver) == JS_VALUE_GET_PTR(obj)) {
++		if ((flags & JS_PROP_THROW) == 0) return 0;
++		JS_ThrowTypeError(ctx, "cannot add a property");
++		return -1;
++	}
++	ret = JS_GetOwnProperty(ctx, NULL, receiver, atom);
++	if (ret < 0) return -1;
++	def = JS_PROP_HAS_VALUE;	/* Reflect.set with another receiver */
++	if (ret == 0)
++		def |= JS_PROP_C_W_E | JS_PROP_HAS_CONFIGURABLE |
++			JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE;
++	return JS_DefineProperty(ctx, receiver, atom, value, JS_UNDEFINED,
++			JS_UNDEFINED, def | thr);
+ }
+ 
+ /* Give the realm global a probe prototype.  Called once per realm from
+@@ -18660,6 +19022,7 @@
+ 	qjs_set_func(ctx, global, "__vitaResourceTake", qjs_rt_take, 0);	/* patch 282 */
+ 	qjs_set_func(ctx, global, "__vitaDomGen", qjs_dom_gen, 0);	/* patch 324 */
+ 	qjs_set_func(ctx, global, "__vitaDomNameGen", qjs_dom_name_gen, 0);	/* patch 498 */
++	qjs_set_func(ctx, global, "__vitaNamedHits", qjs_named_hits, 1);	/* unit 731 */
+ 	qjs_set_func(ctx, global, "setInterval",   qjs_setinterval, 2);
+ 	qjs_set_func(ctx, global, "clearTimeout",  qjs_cleartimeout, 1);
+ 	qjs_set_func(ctx, global, "clearInterval", qjs_cleartimeout, 1);
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -7644,7 +7644,10 @@
+ "\t\t'text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness ' +\n"
+ "\t\t'border-inline border-inline-width border-inline-style border-inline-color ' +\n"
+ "\t\t'border-block border-block-width border-block-style border-block-color ' +\n"
+-"\t\t'grid-gap grid-row-gap grid-column-gap').split(' ');\n"
++"\t\t'grid-gap grid-row-gap grid-column-gap ' +\n"
++"\t\t'border-top-width border-right-width border-bottom-width border-left-width ' +\n"
++"\t\t'border-top-style border-right-style border-bottom-style border-left-style ' +\n"
++"\t\t'border-top-color border-right-color border-bottom-color border-left-color').split(' ');\n"
+ "\tvar known = {};\n"
+ "\tprops.forEach(function (p) { known[p] = true; });\n"
+ "\tfunction one(p, v) {\n"
+@@ -12065,6 +12068,21 @@
+ "\t\t\treturn live(HCP, function () { return hits; });\n"
+ "\t\t});\n"
+ "\t}\n"
++"\t/* unit 731: window.x where several elements are called x: a live\n"
++"\t * HTMLCollection, the same one each time (qjs_named_get_own) */\n"
++"\tif (typeof g.__vitaNamedHits === 'function') {\n"
++"\t\tvar allNamed = new Map();\n"
++"\t\tD(g, '__vbNamedAll', { configurable: true, writable: true, value: function (n) {\n"
++"\t\t\tvar c = allNamed.get(n);\n"
++"\t\t\tif (!c) {\n"
++"\t\t\t\tc = live(HCP, function () { return g.__vitaNamedHits(n); }, function (k) {\n"
++"\t\t\t\t\treturn HCP.namedItem.call(c, k);\n"
++"\t\t\t\t});\n"
++"\t\t\t\tallNamed.set(n, c);\n"
++"\t\t\t}\n"
++"\t\t\treturn c;\n"
++"\t\t} });\n"
++"\t}\n"
+ "\t/* HTMLCollection.namedItem for the forms collection */\n"
+ "\tif (HC && !GOPD(HC, 'namedItem'))\n"
+ "\t\top(HC, 'namedItem', 1, function (n) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -7643,7 +7643,10 @@
+ 		'text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness ' +
+ 		'border-inline border-inline-width border-inline-style border-inline-color ' +
+ 		'border-block border-block-width border-block-style border-block-color ' +
+-		'grid-gap grid-row-gap grid-column-gap').split(' ');
++		'grid-gap grid-row-gap grid-column-gap ' +
++		'border-top-width border-right-width border-bottom-width border-left-width ' +
++		'border-top-style border-right-style border-bottom-style border-left-style ' +
++		'border-top-color border-right-color border-bottom-color border-left-color').split(' ');
+ 	var known = {};
+ 	props.forEach(function (p) { known[p] = true; });
+ 	function one(p, v) {
+@@ -12064,6 +12067,21 @@
+ 			return live(HCP, function () { return hits; });
+ 		});
+ 	}
++	/* unit 731: window.x where several elements are called x: a live
++	 * HTMLCollection, the same one each time (qjs_named_get_own) */
++	if (typeof g.__vitaNamedHits === 'function') {
++		var allNamed = new Map();
++		D(g, '__vbNamedAll', { configurable: true, writable: true, value: function (n) {
++			var c = allNamed.get(n);
++			if (!c) {
++				c = live(HCP, function () { return g.__vitaNamedHits(n); }, function (k) {
++					return HCP.namedItem.call(c, k);
++				});
++				allNamed.set(n, c);
++			}
++			return c;
++		} });
++	}
+ 	/* HTMLCollection.namedItem for the forms collection */
+ 	if (HC && !GOPD(HC, 'namedItem'))
+ 		op(HC, 'namedItem', 1, function (n) {
+diff --git a/content/handlers/javascript/quickjs/window_names.h b/content/handlers/javascript/quickjs/window_names.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/javascript/quickjs/window_names.h
+@@ -0,0 +1,267 @@
++/* window_names.h -- unit 731: names Chromium's window has and ours does not
++ * (Object.getOwnPropertyNames over the window's prototype chain in both).
++ *
++ * An element with one of these ids must not appear as window.x: a browser
++ * has the real thing there, and a script that asks for window.Navigation
++ * must not get a <div>. And a bare read of one gives undefined, not a
++ * ReferenceError: the page may use it without asking first.
++ * Sorted by byte value (bsearch). A name we add later may stay in the list:
++ * the window's own property is found before it. */
++static const char *const qjs_window_missing[] = {
++	"AbsoluteOrientationSensor", "AbstractRange", "Accelerometer",
++	"AnalyserNode", "Animation", "AnimationEffect", "AnimationEvent",
++	"AnimationPlaybackEvent", "AnimationTimeline", "AnimationTrigger",
++	"AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioData",
++	"AudioDecoder", "AudioDestinationNode", "AudioEncoder", "AudioListener",
++	"AudioNode", "AudioParam", "AudioParamMap", "AudioPlaybackStats",
++	"AudioProcessingEvent", "AudioScheduledSourceNode", "AudioSinkInfo",
++	"AudioWorklet", "AudioWorkletNode", "AuthenticatorAssertionResponse",
++	"AuthenticatorAttestationResponse", "AuthenticatorResponse",
++	"BackgroundFetchManager", "BackgroundFetchRecord",
++	"BackgroundFetchRegistration", "BarProp", "BaseAudioContext",
++	"BeforeInstallPromptEvent", "BeforeUnloadEvent", "BiquadFilterNode",
++	"BlobEvent", "BrowserCaptureMediaStreamTrack",
++	"ByteLengthQueuingStrategy", "CSPViolationReportBody", "CSSAnimation",
++	"CSSCounterStyleRule", "CSSFontFeatureValuesRule",
++	"CSSFontPaletteValuesRule", "CSSFunctionDeclarations",
++	"CSSFunctionDescriptors", "CSSFunctionRule", "CSSImageValue",
++	"CSSKeywordValue", "CSSMarginRule", "CSSMathClamp", "CSSMathInvert",
++	"CSSMathMax", "CSSMathMin", "CSSMathNegate", "CSSMathProduct",
++	"CSSMathSum", "CSSMathValue", "CSSMatrixComponent",
++	"CSSNestedDeclarations", "CSSNumericArray", "CSSNumericValue",
++	"CSSPerspective", "CSSPositionTryDescriptors", "CSSPositionTryRule",
++	"CSSPositionValue", "CSSPropertyRule", "CSSPseudoElement", "CSSRotate",
++	"CSSRuleList", "CSSScale", "CSSScopeRule", "CSSSkew", "CSSSkewX",
++	"CSSSkewY", "CSSStartingStyleRule", "CSSStyleValue",
++	"CSSTransformComponent", "CSSTransformValue", "CSSTransition",
++	"CSSTranslate", "CSSUnitValue", "CSSUnparsedValue",
++	"CSSVariableReferenceValue", "CSSViewTransitionRule", "Cache",
++	"CacheStorage", "CanvasCaptureMediaStreamTrack", "CaptureController",
++	"CaretPosition", "ChannelMergerNode", "ChannelSplitterNode",
++	"ChapterInformation", "CharacterBoundsUpdateEvent", "Clipboard",
++	"ClipboardChangeEvent", "ClipboardEvent", "ClipboardItem", "CloseEvent",
++	"CloseWatcher", "CommandEvent", "CompressionStream", "ConstantSourceNode",
++	"ContentVisibilityAutoStateChangeEvent", "ConvolverNode",
++	"CookieChangeEvent", "CookieStore", "CookieStoreManager",
++	"CountQueuingStrategy", "CrashReportContext", "CreateMonitor",
++	"Credential", "CredentialsContainer", "CropTarget", "CustomStateSet",
++	"DOMError", "DOMImplementation", "DOMQuad", "DOMRectList",
++	"DOMStringList", "DOMStringMap", "DataTransfer", "DataTransferItem",
++	"DataTransferItemList", "DecompressionStream", "DelayNode",
++	"DelegatedInkTrailPresenter", "DeviceMotionEvent",
++	"DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
++	"DeviceOrientationEvent", "DevicePosture", "DigitalCredential",
++	"DocumentPictureInPicture", "DocumentPictureInPictureEvent",
++	"DocumentTimeline", "DragEvent", "DynamicsCompressorNode", "EditContext",
++	"ElementInternals", "EncodedAudioChunk", "EncodedVideoChunk",
++	"EventCounts", "External", "EyeDropper", "FeaturePolicy",
++	"FederatedCredential", "Fence", "FencedFrameConfig", "FetchLaterResult",
++	"FileList", "FileSystemDirectoryHandle", "FileSystemFileHandle",
++	"FileSystemHandle", "FileSystemObserver", "FileSystemWritableFileStream",
++	"FontData", "FontFaceSet", "FontFaceSetLoadEvent", "FormDataEvent",
++	"FragmentDirective", "GPU", "GPUAdapter", "GPUAdapterInfo",
++	"GPUBindGroup", "GPUBindGroupLayout", "GPUBuffer", "GPUBufferUsage",
++	"GPUCanvasContext", "GPUColorWrite", "GPUCommandBuffer",
++	"GPUCommandEncoder", "GPUCompilationInfo", "GPUCompilationMessage",
++	"GPUComputePassEncoder", "GPUComputePipeline", "GPUDevice",
++	"GPUDeviceLostInfo", "GPUError", "GPUExternalTexture", "GPUInternalError",
++	"GPUMapMode", "GPUOutOfMemoryError", "GPUPipelineError",
++	"GPUPipelineLayout", "GPUQuerySet", "GPUQueue", "GPURenderBundle",
++	"GPURenderBundleEncoder", "GPURenderPassEncoder", "GPURenderPipeline",
++	"GPUSampler", "GPUShaderModule", "GPUShaderStage", "GPUSupportedFeatures",
++	"GPUSupportedLimits", "GPUTexture", "GPUTextureUsage", "GPUTextureView",
++	"GPUUncapturedErrorEvent", "GPUValidationError", "GainNode", "Gamepad",
++	"GamepadButton", "GamepadEvent", "GamepadHapticActuator", "Geolocation",
++	"GeolocationCoordinates", "GeolocationPosition",
++	"GeolocationPositionError", "GravitySensor", "Gyroscope", "HID",
++	"HIDConnectionEvent", "HIDDevice", "HIDInputReportEvent",
++	"HTMLAllCollection", "HTMLDirectoryElement", "HTMLFencedFrameElement",
++	"HTMLFontElement", "HTMLFrameElement", "HTMLFrameSetElement",
++	"HTMLGeolocationElement", "HTMLMarqueeElement", "HTMLParamElement",
++	"HTMLSelectedContentElement", "HTMLUserMediaElement", "HashChangeEvent",
++	"Highlight", "HighlightRegistry", "IDBCursor", "IDBCursorWithValue",
++	"IDBRecord", "IDBVersionChangeEvent", "IIRFilterNode",
++	"IdentityCredential", "IdentityCredentialError", "IdentityProvider",
++	"IdleDeadline", "IdleDetector", "ImageBitmap",
++	"ImageBitmapRenderingContext", "ImageCapture", "ImageDecoder",
++	"ImageTrack", "ImageTrackList", "Ink", "InputDeviceCapabilities",
++	"InputDeviceInfo", "IntegrityViolationReportBody",
++	"InteractionContentfulPaint", "InterestEvent",
++	"IntersectionObserverEntry", "Keyboard", "KeyboardLayoutMap",
++	"KeyframeEffect", "LanguageDetector", "LanguageModel",
++	"LargestContentfulPaint", "LaunchParams", "LaunchQueue", "LayoutShift",
++	"LayoutShiftAttribution", "LinearAccelerationSensor", "Lock",
++	"LockManager", "MIDIAccess", "MIDIConnectionEvent", "MIDIInput",
++	"MIDIInputMap", "MIDIMessageEvent", "MIDIOutput", "MIDIOutputMap",
++	"MIDIPort", "MathMLElement", "MediaCapabilities", "MediaDeviceInfo",
++	"MediaDevices", "MediaElementAudioSourceNode", "MediaEncryptedEvent",
++	"MediaError", "MediaKeyMessageEvent", "MediaKeySession",
++	"MediaKeyStatusMap", "MediaKeySystemAccess", "MediaKeys", "MediaList",
++	"MediaMetadata", "MediaQueryListEvent", "MediaRecorder", "MediaSession",
++	"MediaSource", "MediaSourceHandle", "MediaStream",
++	"MediaStreamAudioDestinationNode", "MediaStreamAudioSourceNode",
++	"MediaStreamEvent", "MediaStreamTrack", "MediaStreamTrackAudioStats",
++	"MediaStreamTrackEvent", "MediaStreamTrackGenerator",
++	"MediaStreamTrackProcessor", "MediaStreamTrackVideoStats",
++	"NavigateEvent", "Navigation", "NavigationActivation",
++	"NavigationCurrentEntryChangeEvent", "NavigationDestination",
++	"NavigationHistoryEntry", "NavigationPrecommitController",
++	"NavigationPreloadManager", "NavigationTransition", "NavigatorLogin",
++	"NavigatorManagedData", "NavigatorUAData", "NetworkInformation",
++	"NotRestoredReasonDetails", "NotRestoredReasons", "OTPCredential",
++	"Observable", "OfflineAudioCompletionEvent", "OfflineAudioContext",
++	"OffscreenCanvas", "OffscreenCanvasRenderingContext2D",
++	"OrientationSensor", "Origin", "OscillatorNode", "OverconstrainedError",
++	"PageRevealEvent", "PageSwapEvent", "PageTransitionEvent", "PannerNode",
++	"PasswordCredential", "PaymentAddress", "PaymentManager",
++	"PaymentMethodChangeEvent", "PaymentRequest", "PaymentRequestUpdateEvent",
++	"PaymentResponse", "PerformanceElementTiming", "PerformanceEventTiming",
++	"PerformanceLongAnimationFrameTiming", "PerformanceLongTaskTiming",
++	"PerformanceObserverEntryList", "PerformancePaintTiming",
++	"PerformanceScriptTiming", "PerformanceServerTiming",
++	"PerformanceSoftNavigation", "PerformanceTiming",
++	"PerformanceTimingConfidence", "PeriodicSyncManager", "PeriodicWave",
++	"PictureInPictureEvent", "PictureInPictureWindow", "PopStateEvent",
++	"Presentation", "PresentationAvailability", "PresentationConnection",
++	"PresentationConnectionAvailableEvent",
++	"PresentationConnectionCloseEvent", "PresentationConnectionList",
++	"PresentationReceiver", "PresentationRequest", "PressureObserver",
++	"PressureRecord", "Profiler", "ProgressEvent", "ProtectedAudience",
++	"PublicKeyCredential", "PushManager", "PushSubscription",
++	"PushSubscriptionOptions", "QuotaExceededError", "RTCCertificate",
++	"RTCDTMFSender", "RTCDTMFToneChangeEvent", "RTCDataChannel",
++	"RTCDataChannelEvent", "RTCDtlsTransport", "RTCEncodedAudioFrame",
++	"RTCEncodedVideoFrame", "RTCError", "RTCErrorEvent", "RTCIceCandidate",
++	"RTCIceTransport", "RTCPeerConnection", "RTCPeerConnectionIceErrorEvent",
++	"RTCPeerConnectionIceEvent", "RTCRtpReceiver", "RTCRtpScriptTransform",
++	"RTCRtpSender", "RTCRtpTransceiver", "RTCSctpTransport",
++	"RTCSessionDescription", "RTCStatsReport", "RTCTrackEvent",
++	"ReadableByteStreamController", "ReadableStreamBYOBReader",
++	"ReadableStreamBYOBRequest", "ReadableStreamDefaultController",
++	"RelativeOrientationSensor", "RemotePlayback", "ReportBody",
++	"ReportingObserver", "ResizeObserverEntry", "ResizeObserverSize",
++	"RestrictionTarget", "SVGAElement", "SVGAngle", "SVGAnimateElement",
++	"SVGAnimateMotionElement", "SVGAnimateTransformElement",
++	"SVGAnimatedAngle", "SVGAnimatedBoolean", "SVGAnimatedEnumeration",
++	"SVGAnimatedInteger", "SVGAnimatedLength", "SVGAnimatedLengthList",
++	"SVGAnimatedNumber", "SVGAnimatedNumberList",
++	"SVGAnimatedPreserveAspectRatio", "SVGAnimatedRect", "SVGAnimatedString",
++	"SVGAnimatedTransformList", "SVGAnimationElement", "SVGClipPathElement",
++	"SVGComponentTransferFunctionElement", "SVGDefsElement", "SVGDescElement",
++	"SVGEllipseElement", "SVGFEBlendElement", "SVGFEColorMatrixElement",
++	"SVGFEComponentTransferElement", "SVGFECompositeElement",
++	"SVGFEConvolveMatrixElement", "SVGFEDiffuseLightingElement",
++	"SVGFEDisplacementMapElement", "SVGFEDistantLightElement",
++	"SVGFEDropShadowElement", "SVGFEFloodElement", "SVGFEFuncAElement",
++	"SVGFEFuncBElement", "SVGFEFuncGElement", "SVGFEFuncRElement",
++	"SVGFEGaussianBlurElement", "SVGFEImageElement", "SVGFEMergeElement",
++	"SVGFEMergeNodeElement", "SVGFEMorphologyElement", "SVGFEOffsetElement",
++	"SVGFEPointLightElement", "SVGFESpecularLightingElement",
++	"SVGFESpotLightElement", "SVGFETileElement", "SVGFETurbulenceElement",
++	"SVGFilterElement", "SVGForeignObjectElement", "SVGGeometryElement",
++	"SVGGradientElement", "SVGImageElement", "SVGLength", "SVGLengthList",
++	"SVGLineElement", "SVGLinearGradientElement", "SVGMPathElement",
++	"SVGMarkerElement", "SVGMaskElement", "SVGMatrix", "SVGMetadataElement",
++	"SVGNumber", "SVGNumberList", "SVGPatternElement", "SVGPoint",
++	"SVGPointList", "SVGPolygonElement", "SVGPolylineElement",
++	"SVGPreserveAspectRatio", "SVGRadialGradientElement", "SVGRect",
++	"SVGScriptElement", "SVGSetElement", "SVGStopElement", "SVGStringList",
++	"SVGStyleElement", "SVGSwitchElement", "SVGSymbolElement",
++	"SVGTSpanElement", "SVGTextContentElement", "SVGTextPathElement",
++	"SVGTextPositioningElement", "SVGTitleElement", "SVGTransform",
++	"SVGTransformList", "SVGUnitTypes", "SVGViewElement", "Sanitizer",
++	"Scheduler", "Scheduling", "ScreenDetailed", "ScreenDetails",
++	"ScriptProcessorNode", "ScrollTimeline", "SecurityPolicyViolationEvent",
++	"Selection", "Sensor", "SensorErrorEvent", "Serial", "SerialPort",
++	"ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration",
++	"SharedStorage", "SharedStorageAppendMethod", "SharedStorageClearMethod",
++	"SharedStorageDeleteMethod", "SharedStorageModifierMethod",
++	"SharedStorageSetMethod", "SharedStorageWorklet", "SnapEvent",
++	"SourceBuffer", "SourceBufferList", "SpeechGrammar", "SpeechGrammarList",
++	"SpeechRecognition", "SpeechRecognitionErrorEvent",
++	"SpeechRecognitionEvent", "SpeechRecognitionPhrase", "SpeechSynthesis",
++	"SpeechSynthesisErrorEvent", "SpeechSynthesisEvent",
++	"SpeechSynthesisUtterance", "SpeechSynthesisVoice", "StaticRange",
++	"StereoPannerNode", "StorageBucket", "StorageBucketManager",
++	"StorageEvent", "StorageManager", "StylePropertyMap",
++	"StylePropertyMapReadOnly", "StyleSheetList", "SubmitEvent", "Subscriber",
++	"SubtleCrypto", "Summarizer", "SyncManager", "TaskAttributionTiming",
++	"TaskController", "TaskPriorityChangeEvent", "TaskSignal", "Temporal",
++	"TextEvent", "TextFormat", "TextFormatUpdateEvent", "TextTrack",
++	"TextTrackCue", "TextTrackCueList", "TextTrackList", "TextUpdateEvent",
++	"TimeRanges", "TimelineTrigger", "TimelineTriggerRange",
++	"TimelineTriggerRangeList", "ToggleEvent", "Touch", "TouchList",
++	"TrackEvent", "TransformStreamDefaultController", "TransitionEvent",
++	"Translator", "TrustedHTML", "TrustedScript", "TrustedScriptURL",
++	"TrustedTypePolicy", "TrustedTypePolicyFactory", "URLPattern", "USB",
++	"USBAlternateInterface", "USBConfiguration", "USBConnectionEvent",
++	"USBDevice", "USBEndpoint", "USBInTransferResult", "USBInterface",
++	"USBIsochronousInTransferPacket", "USBIsochronousInTransferResult",
++	"USBIsochronousOutTransferPacket", "USBIsochronousOutTransferResult",
++	"USBOutTransferResult", "UserActivation", "VTTCue", "ValidityState",
++	"VideoColorSpace", "VideoDecoder", "VideoEncoder", "VideoFrame",
++	"VideoPlaybackQuality", "ViewTimeline", "ViewTransition",
++	"ViewTransitionTypeSet", "Viewport", "VirtualKeyboard",
++	"VirtualKeyboardGeometryChangeEvent", "VisibilityStateEntry",
++	"VisualViewport", "WGSLLanguageFeatures", "WakeLock", "WakeLockSentinel",
++	"WaveShaperNode", "WebGL2RenderingContext", "WebGLActiveInfo",
++	"WebGLBuffer", "WebGLContextEvent", "WebGLFramebuffer", "WebGLObject",
++	"WebGLProgram", "WebGLQuery", "WebGLRenderbuffer",
++	"WebGLRenderingContext", "WebGLSampler", "WebGLShader",
++	"WebGLShaderPrecisionFormat", "WebGLSync", "WebGLTexture",
++	"WebGLTransformFeedback", "WebGLUniformLocation",
++	"WebGLVertexArrayObject", "WebKitMutationObserver", "WebSocketError",
++	"WebSocketStream", "WebTransport", "WebTransportBidirectionalStream",
++	"WebTransportDatagramDuplexStream", "WebTransportError",
++	"WindowControlsOverlay", "WindowControlsOverlayGeometryChangeEvent",
++	"Worklet", "WritableStreamDefaultController", "XMLHttpRequestEventTarget",
++	"XMLHttpRequestUpload", "XPathEvaluator", "XPathExpression",
++	"XPathResult", "XRAnchor", "XRAnchorSet", "XRBoundedReferenceSpace",
++	"XRCPUDepthInformation", "XRCamera", "XRCompositionLayer", "XRCubeLayer",
++	"XRCylinderLayer", "XRDOMOverlayState", "XRDepthInformation",
++	"XREquirectLayer", "XRFrame", "XRHand", "XRHitTestResult",
++	"XRHitTestSource", "XRInputSource", "XRInputSourceArray",
++	"XRInputSourceEvent", "XRInputSourcesChangeEvent", "XRJointPose",
++	"XRJointSpace", "XRLayer", "XRLayerEvent", "XRLightEstimate",
++	"XRLightProbe", "XRPlane", "XRPlaneSet", "XRPose", "XRProjectionLayer",
++	"XRQuadLayer", "XRRay", "XRReferenceSpace", "XRReferenceSpaceEvent",
++	"XRRenderState", "XRRigidTransform", "XRSession", "XRSessionEvent",
++	"XRSpace", "XRSubImage", "XRSystem", "XRTransientInputHitTestResult",
++	"XRTransientInputHitTestSource", "XRView", "XRViewerPose", "XRViewport",
++	"XRVisibilityMaskChangeEvent", "XRWebGLBinding",
++	"XRWebGLDepthInformation", "XRWebGLLayer", "XRWebGLSubImage",
++	"XSLTProcessor", "caches", "captureEvents", "clientInformation",
++	"cookieStore", "crashReport", "credentialless", "crossOriginIsolated",
++	"documentPictureInPicture", "event", "external", "fence", "fetchLater",
++	"find", "getScreenDetails", "launchQueue", "locationbar", "menubar",
++	"moveBy", "moveTo", "navigation", "offscreenBuffering", "onabort",
++	"onafterprint", "onanimationcancel", "onappinstalled", "onauxclick",
++	"onbeforeinstallprompt", "onbeforematch", "onbeforeprint",
++	"onbeforetoggle", "onbeforexrselect", "oncancel", "oncanplay",
++	"oncanplaythrough", "onclose", "oncommand",
++	"oncontentvisibilityautostatechange", "oncontextlost",
++	"oncontextrestored", "oncuechange", "ondevicemotion",
++	"ondeviceorientation", "ondeviceorientationabsolute", "ondurationchange",
++	"onemptied", "onended", "onformdata", "ongamepadconnected",
++	"ongamepaddisconnected", "ongotpointercapture", "onlanguagechange",
++	"onloadeddata", "onloadedmetadata", "onloadstart", "onlostpointercapture",
++	"onmousewheel", "onpagereveal", "onpageswap", "onpause", "onplay",
++	"onplaying", "onpointerrawupdate", "onprogress", "onratechange",
++	"onscrollend", "onscrollsnapchange", "onscrollsnapchanging", "onsearch",
++	"onsecuritypolicyviolation", "onseeked", "onseeking", "onslotchange",
++	"onstalled", "onsuspend", "ontimeupdate", "ontransitioncancel",
++	"onvolumechange", "onwaiting", "onwebkitanimationend",
++	"onwebkitanimationiteration", "onwebkitanimationstart",
++	"onwebkittransitionend", "originAgentCluster", "personalbar",
++	"queryLocalFonts", "releaseEvents", "resizeBy", "resizeTo", "scheduler",
++	"screenLeft", "screenTop", "screenX", "screenY", "scrollbars",
++	"sharedStorage", "showDirectoryPicker", "showOpenFilePicker",
++	"showSaveFilePicker", "speechSynthesis", "status", "statusbar", "stop",
++	"styleMedia", "toolbar", "trustedTypes", "viewport",
++	"webkitCancelAnimationFrame", "webkitMediaStream",
++	"webkitRTCPeerConnection", "webkitRequestAnimationFrame",
++	"webkitRequestFileSystem", "webkitResolveLocalFileSystemURL",
++	"webkitSpeechGrammar", "webkitSpeechGrammarList",
++	"webkitSpeechRecognition", "webkitSpeechRecognitionError",
++	"webkitSpeechRecognitionEvent", "when"
++};

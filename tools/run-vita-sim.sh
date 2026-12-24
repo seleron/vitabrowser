@@ -888,6 +888,8 @@ NET-css-737-moves-ref http://127.0.0.1:$HP/CSS-737-moves-ref.html
 QC-753-followups file:///app0:/testpages/QC-753-followups.html
 CSS-732-computed-style file:///app0:/testpages/CSS-732-computed-style.html
 JS-732-computed-object file:///app0:/testpages/JS-732-computed-object.html
+JS-731-window-names file:///app0:/testpages/JS-731-window-names.html
+JS-style-border-names file:///app0:/testpages/JS-style-border-names.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3786,6 +3788,22 @@ for gcs in CSS-732-computed-style:361 JS-732-computed-object:45; do
 	pgseg "$gcsp" | grep -o '\[js\] XX732 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 	[ "$gcsr" = "XX732: $gcsn/$gcsn passed" ] || fail "getComputedStyle ($gcsp)"
 done
+# Unit 731: named access on the window: `menu` is <div id=menu>, a frame's name
+# its window, two of a name a collection; what window has goes first, and an
+# undeclared name throws. Chromium 208/208; before 731: 70. A global a script
+# makes with window.x = is not a name it asked for (no WANTLOW line).
+wnr=$(pgseg JS-731-window-names | sed -n 's/.*\[js\] \(NA731: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-731-window-names: ${wnr:-no result} (NA731: 208/208 passed)"
+pgseg JS-731-window-names | grep -o '\[js\] NA731 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$wnr" = "NA731: 208/208 passed" ] || fail "window names (JS-731-window-names)"
+wnl=$(pgseg JS-731-window-names | grep -c 'LIFE WANTLOW newglobal2 ' || true)
+[ "$wnl" = 0 ] || fail "window names: an assignment is logged as a missing name"
+# el.style.borderTopWidth and its like (four sides, four corners) are names of
+# the style object, and CSS.supports knows the sides. Before: 13 of 38.
+sbn=$(pgseg JS-style-border-names | sed -n 's/.*\[js\] \(BN731: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-style-border-names: ${sbn:-no result} (BN731: 38/38 passed)"
+pgseg JS-style-border-names | grep -o '\[js\] BN731 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$sbn" = "BN731: 38/38 passed" ] || fail "border names of the style object"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

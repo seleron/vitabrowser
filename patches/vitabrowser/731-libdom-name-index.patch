@@ -1,0 +1,197 @@
+# libdom: Which ids and names were ever used, and a fast walk over them (patch 731)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 753)
+#
+# For named access on the window (the netsurf patch of the same number). Scripts
+# ask window for names nobody has all the time, often after a DOM change, and an
+# answer kept per name generation (patch 498) is out of date then.
+#
+# - dom_name_maybe_used(): every value an id or name attribute is given sets two
+#   of 32768 bits (4 KB, for all documents, never cleared). 0 means no element
+#   ever had that name; 1 means one may have.
+# - dom_document_walk_names(): calls back for every element with an id or a name,
+#   in document order, without what is inside a <template>.
+#
+# New functions only; nothing that exists behaves differently.
+diff --git a/include/dom/core/node.h b/include/dom/core/node.h
+--- a/include/dom/core/node.h
++++ b/include/dom/core/node.h
+@@ -581,4 +581,17 @@
+  * no element was added, removed or had an attribute changed in between. */
+ unsigned long dom_tree_generation(void);
+ 
++/* VitaBrowser patch 731: 0 when no id or name attribute, in any document, was
++ * ever given this value; 1 when one may have been. */
++int dom_name_maybe_used(const char *name, size_t len);
++
++/* ... and every element of a document that has an id or a name attribute;
++ * the one it does not have is NULL (core/element.c) */
++struct dom_element;
++struct dom_document;
++typedef void (*dom_names_callback)(void *pw, struct dom_element *el,
++		dom_string *id, dom_string *name);
++void dom_document_walk_names(struct dom_document *doc, dom_names_callback cb,
++		void *pw);
++
+ #endif
+diff --git a/src/core/attr.c b/src/core/attr.c
+--- a/src/core/attr.c
++++ b/src/core/attr.c
+@@ -10,6 +10,7 @@
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ 
+ #include <dom/core/attr.h>
+ #include <dom/core/document.h>
+@@ -578,6 +579,17 @@
+ 		return err;
+ 	}
+ 
++	/* patch 731: remember what ids and names there are. Every string
++	 * value of an attribute comes through here (parser, setAttribute,
++	 * attr.value); a clone's value has been through before. */
++	if (a->name != NULL) {
++		const char *an = dom_string_data(a->name);
++		size_t al = dom_string_byte_length(a->name);
++		if ((al == 2 && strncasecmp(an, "id", 2) == 0) ||
++				(al == 4 && strncasecmp(an, "name", 4) == 0))
++			_dom_name_used(parsed);
++	}
++
+ 	/* Create text node containing new value */
+ 	err = dom_document_create_text_node(a->owner, parsed, &text);
+ 	dom_string_unref(parsed);
+diff --git a/src/core/element.c b/src/core/element.c
+--- a/src/core/element.c
++++ b/src/core/element.c
+@@ -10,6 +10,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ 
+ #include <libwapcaplet/libwapcaplet.h>
+ 
+@@ -1627,6 +1628,61 @@
+ 	return err;
+ }
+ 
++/* VitaBrowser patch 731: calls cb for every element of the document that has
++ * an id or a name attribute, in document order, but not for what is inside a
++ * template (its content is not part of the document). The caller makes an
++ * index of them; through the public functions the same walk cost ten times
++ * as much. cb must not change the document. */
++void dom_document_walk_names(dom_document *doc, dom_names_callback cb, void *pw)
++{
++	dom_node_internal *root = NULL, *node;
++
++	if (dom_document_get_document_element(doc, (void *) &root) !=
++			DOM_NO_ERR || root == NULL)
++		return;
++
++	for (node = root; node != NULL; ) {
++		dom_attr_list *first = node->type == DOM_ELEMENT_NODE ?
++				((dom_element *) node)->attributes : NULL;
++		dom_attr_list *at = first;
++		dom_string *id = NULL, *name = NULL;
++
++		while (at != NULL) {
++			const char *an = dom_string_data(at->name);
++			size_t al = dom_string_byte_length(at->name);
++
++			if (al == 2 && id == NULL && an[0] == 'i' &&
++					an[1] == 'd')
++				_dom_attr_get_value(at->attr, &id);
++			else if (al == 4 && name == NULL &&
++					memcmp(an, "name", 4) == 0)
++				_dom_attr_get_value(at->attr, &name);
++			at = (dom_attr_list *) at->list.next;
++			if (at == first)
++				break;
++		}
++		if (id != NULL || name != NULL)
++			cb(pw, (dom_element *) node, id, name);
++		if (id != NULL)
++			dom_string_unref(id);
++		if (name != NULL)
++			dom_string_unref(name);
++
++		if (node->first_child != NULL &&
++				!(node->type == DOM_ELEMENT_NODE &&
++				dom_string_byte_length(node->name) == 8 &&
++				strncasecmp(dom_string_data(node->name),
++						"template", 8) == 0)) {
++			node = node->first_child;
++			continue;
++		}
++		while (node != root && node->next == NULL)
++			node = node->parent;
++		node = node == root ? NULL : node->next;
++	}
++	dom_node_unref(root);
++}
++
+ /**
+  * The internal helper function for setAttribute and setAttributeNS.
+  *
+diff --git a/src/core/node.c b/src/core/node.c
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -2257,6 +2257,45 @@
+ 	dom_name_gen++;
+ }
+ 
++/* VitaBrowser patch 731: every value an id or name attribute was ever given,
++ * in any document, as a set of bits (two per value). A script that asks
++ * window for a name no element has is told so without a walk over the
++ * document -- and such questions come after almost every DOM change, where
++ * an answer kept per dom_name_gen is out of date. A bit never goes back:
++ * "maybe" costs the caller a look, "no" is certain. */
++#define DOM_NAME_BITS 32768
++
++static unsigned char dom_names_used[DOM_NAME_BITS / 8];
++
++static void _dom_name_bits(const char *s, size_t len, uint32_t *a, uint32_t *b)
++{
++	uint32_t h = 2166136261u;	/* FNV-1a */
++
++	while (len-- > 0)
++		h = (h ^ (unsigned char) *s++) * 16777619u;
++	*a = h % DOM_NAME_BITS;
++	*b = (h >> 16) % DOM_NAME_BITS;
++}
++
++void _dom_name_used(dom_string *value)
++{
++	uint32_t a, b;
++
++	_dom_name_bits(dom_string_data(value), dom_string_byte_length(value),
++			&a, &b);
++	dom_names_used[a >> 3] |= (unsigned char) (1u << (a & 7));
++	dom_names_used[b >> 3] |= (unsigned char) (1u << (b & 7));
++}
++
++int dom_name_maybe_used(const char *name, size_t len)
++{
++	uint32_t a, b;
++
++	_dom_name_bits(name, len, &a, &b);
++	return (dom_names_used[a >> 3] >> (a & 7)) & 1 &&
++		(dom_names_used[b >> 3] >> (b & 7)) & 1;
++}
++
+ dom_exception _dom_node_attach_range(dom_node_internal *first, 
+ 		dom_node_internal *last,
+ 		dom_node_internal *parent, 
+diff --git a/src/core/node.h b/src/core/node.h
+--- a/src/core/node.h
++++ b/src/core/node.h
+@@ -309,5 +309,6 @@
+ /* VitaBrowser patch 324: move the tree generation (node.c) */
+ void _dom_tree_generation_bump(void);
+ void _dom_tree_name_generation_bump(void);	/* patch 498 */
++void _dom_name_used(dom_string *value);		/* patch 731 */
+ 
+ #endif
