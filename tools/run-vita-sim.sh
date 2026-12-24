@@ -902,6 +902,7 @@ JS-743-write file:///app0:/testpages/JS-743-write.html
 JS-743-late file:///app0:/testpages/JS-743-late.html
 JS-757-inserted-script file:///app0:/testpages/JS-757-inserted-script.html
 JS-758-microtasks file:///app0:/testpages/JS-758-microtasks.html
+JS-759-token-list file:///app0:/testpages/JS-759-token-list.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3873,6 +3874,12 @@ r758=$(pgseg JS-758-microtasks | sed -n 's/.*\(MT758: [0-9]*\/[0-9]* passed\).*/
 echo "  JS-758-microtasks: ${r758:-no result} (MT758: 28/28 passed)"
 pgseg JS-758-microtasks | grep -o '\[js\] MT758 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r758" = "MT758: 28/28 passed" ] || fail "microtasks and uncaught errors (JS-758-microtasks)"
+# Unit 759: classList, relList, sandbox and output.htmlFor are DOMTokenLists
+# (Chromium 83/83).
+r759=$(pgseg JS-759-token-list | sed -n 's/.*\(TL759: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-759-token-list: ${r759:-no result} (TL759: 83/83 passed)"
+pgseg JS-759-token-list | grep -o '\[js\] TL759 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r759" = "TL759: 83/83 passed" ] || fail "DOMTokenList (JS-759-token-list)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -36913,3 +36913,35 @@ same file (a blocking script between them) can still fetch a preloaded file twic
 compile for it).
 
 **Gate.** gate758.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 759: DOMTokenList for classList, relList, sandbox and htmlFor
+
+**Problem.** `classList` had no `length`, `item()`, `value`, index or iteration. It knew no separator but the space, so an
+element whose class attribute is broken over lines had none of those classes for a script. `remove()` took the name for a
+regular expression (`w-[10px]`, `a.b`) and left a class that stood there twice. The other token lists were missing.
+
+**Fix (patch 759, netsurf).** `DOMTokenList` as a class with private state in `vita_polyfill.js`, one list per element for
+`classList`, `relList`, `sandbox` and `output.htmlFor`; `label.htmlFor` reflects its attribute. The old one in
+`macsurf_qjs.c` is gone.
+
+**Tests.** `JS-759-token-list` (TL759 83/83, the same page passes 83/83 in Chromium).
+
+**Taken out one by one** (rows left of 83): only spaces separate 80; doubles kept 71; tokens not checked 72; the list read
+once is kept 80. No row shows that a change works on a copy of the kept list.
+
+**Time** (host, microseconds, before and after): contains 0.88, 0.63; add of a class that is there 1.06, 1.31; add and remove
+9.4, 8.2; toggle 5.9, 3.9; first use on an element 6.2, 4.0.
+
+**ASan.** Simulator: all 616 pages with scripts under the three units together, no memory error (leaks not counted, see 735); the 13
+module and script pages again after the module fix in 758.
+
+**Wide check (757, 758 and 759 together).** First screens of 726 pages against Chromium's: 1 closer, 5 farther, none for its
+layout. `JS-list-nested-stall` (+12.25) had finished its test where Chromium's picture shows it waiting; `JS-wasm` (+9.97)
+shows the "WebAssembly took 5.2 s" notice; `IMG-gif-loop`, `JS-module-static-async` and `JS-xorigin-frame-early` are another
+moment in time. The verdicts of all pages are the same but for `JS-module-dedupe`, which showed the regression fixed in 758;
+the wide run was made before that fix, the module pages were run again after it.
+
+**Left.** `Object.keys(list)` is empty and `0 in list` is always true; indices beyond 63 are undefined; an attribute that would
+not change is not written, so observers see no record. Not run on the Vita (the files compile for it).
+
+**Gate.** gate759.log exit 0, on the stack through the unit before it.
