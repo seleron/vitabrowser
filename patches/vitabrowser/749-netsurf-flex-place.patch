@@ -1,0 +1,443 @@
+# netsurf: layout_flex: where the items go (patch 749)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 753)
+#
+#
+# Of 358 containers compared with Chromium 97 were right, now all.
+# - column-reverse with a height of its items: they were placed two billion
+#   pixels up, from a height that was not known yet.
+# - row-reverse: the padding of both sides came off the start.
+# - justify-content center and flex-end when the items do not fit: they
+#   overflow at the start too.
+# - wrap-reverse: lines count from the other side, start and end swap.
+# - margins of auto across the axis (margin: 0 auto in a column).
+# - align-content has no say without flex-wrap, and the line of a container
+#   that may wrap is not cut to the container's height.
+# - a column's item with a height may shrink to the height of its content.
+# - free space is shared out without adding up what rounding lost.
+# - in an rtl container rows, and the columns of a column container, start at
+#   the right.
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -237,6 +237,7 @@
+ 
+ 	bool horizontal;
+ 	bool main_reversed;
++	bool cross_reversed;	/* unit 749: the lines run from the end */
+ 	enum css_flex_wrap_e wrap;
+ 
+ 	/* fixes148 -- gap between flex items on the main axis and between
+@@ -312,6 +313,14 @@
+ 	ctx->wrap = css_computed_flex_wrap(flex->style);
+ 	ctx->horizontal = lh__flex_main_is_horizontal(flex);
+ 	ctx->main_reversed = lh__flex_direction_reversed(flex);
++	ctx->cross_reversed = ctx->wrap == CSS_FLEX_WRAP_WRAP_REVERSE;
++	/* unit 749: columns count from the right in an rtl container */
++	if (css_computed_direction(flex->style) == CSS_DIRECTION_RTL) {
++		if (ctx->horizontal)
++			ctx->main_reversed = !ctx->main_reversed;
++		else
++			ctx->cross_reversed = !ctx->cross_reversed;
++	}
+ 
+ 	return ctx;
+ }
+@@ -545,6 +554,46 @@
+ }
+ 
+ /**
++ * The height of what is in a column's item, for its automatic minimum size
++ * (CSS Flexbox 4.5: the smaller of this and a height that is set).
++ *
++ * VitaBrowser unit 749
++ *
++ * \param[in] b  The item, laid out
++ * \return content height, or the item's own where it is not the sum of blocks
++ */
++static int layout_flex__content_height(const struct box *b)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	const struct box *c;
++	int height = 0;
++
++	if (b->type != BOX_BLOCK || b->object != NULL || b->gadget != NULL ||
++			b->style == NULL || b->float_children != NULL ||
++			(b->flags & (IFRAME | REPLACE_DIM | IS_REPLACED)) != 0 ||
++			css_computed_height(b->style, &len, &unit) !=
++			CSS_HEIGHT_SET)
++		return b->height;
++
++	for (c = b->children; c != NULL; c = c->next) {
++		int bottom;
++
++		if (c->style != NULL && c->type != BOX_INLINE_CONTAINER &&
++				lh__box_is_flex_out_of_flow(c))
++			continue;
++		bottom = c->y + c->height + c->padding[BOTTOM] +
++				c->border[BOTTOM].width +
++				lh__non_auto_margin(c, BOTTOM) -
++				b->padding[TOP];
++		if (bottom > height)
++			height = bottom;
++	}
++
++	return height < b->height ? height : b->height;
++}
++
++/**
+  * Calculate an item's base and target main sizes.
+  *
+  * \param[in] ctx              Flex layout context
+@@ -733,7 +782,8 @@
+ 			 * container. */
+ 			b->height = 0;
+ 		}
+-		item->content_main = b->height + delta_outer_main;
++		item->content_main = layout_flex__content_height(b) +
++				delta_outer_main;
+ 	}
+ 
+ 	if (item->base_size == AUTO) {
+@@ -1616,6 +1666,24 @@
+ }
+ 
+ /**
++ * Part of the free space of a line, to the nearest pixel; half a pixel goes
++ * to the right or down, as in browsers.
++ *
++ * VitaBrowser unit 749
++ */
++static int layout_flex__share(int space, int part, int div, bool reversed)
++{
++	int64_t twice = (int64_t) space * part * 2 + (reversed ? -div : div);
++	int64_t by = (int64_t) div * 2;
++	int64_t q = twice / by;
++
++	if (twice % by != 0 && (twice < 0) != reversed)
++		q += reversed ? 1 : -1;
++
++	return (int) q;
++}
++
++/**
+  * Position items along a line
+  *
+  * \param[in] ctx   Flex layout context
+@@ -1626,7 +1694,7 @@
+ 		struct flex_ctx *ctx,
+ 		struct flex_line_data *line)
+ {
+-	int main_pos = ctx->flex->padding[layout_flex__main_start_side(ctx)];
++	int main_pos = ctx->flex->padding[ctx->horizontal ? LEFT : TOP];
+ 	int post_multiplier = ctx->main_reversed ? 0 : 1;
+ 	int pre_multiplier = ctx->main_reversed ? -1 : 0;
+ 	size_t item_count = line->first + line->count;
+@@ -1634,19 +1702,27 @@
+ 	int extra = 0;
+ 	/* fixes41 -- justify-content distribution. */
+ 	int jc_free = 0;
+-	int jc_between = 0;
++	int jc_add = 0, jc_step = 0, jc_div = 1;	/* unit 749 */
+ 	uint8_t jc_v = CSS_JUSTIFY_CONTENT_FLEX_START;
+ 	size_t i;
+ 
+-	if (ctx->main_reversed) {
+-		main_pos = lh__box_size_main(ctx->horizontal, ctx->flex) -
+-				main_pos;
+-	}
+-
+ 	/* unit 612: an auto-height column's min-height main size */
+ 	int am = (ctx->available_main == AUTO && line->min_main > 0) ?
+ 			line->min_main : ctx->available_main;
+ 
++	if (ctx->main_reversed) {
++		/* unit 749: the end of the content box (it was as far inside
++		 * as the paddings of both sides). A column's height is not
++		 * known yet when it is that of its items: they were put two
++		 * billion pixels up. */
++		int size = lh__box_size_main(ctx->horizontal, ctx->flex);
++
++		if (!ctx->horizontal && ctx->available_main == AUTO)
++			size = max(line->used_main_size + line->gap_total,
++					am == AUTO ? 0 : am);
++		main_pos += size;
++	}
++
+ 	if (am != AUTO &&
+ 	    am != UNKNOWN_WIDTH &&
+ 	    am > line->used_main_size + line->gap_total) {
+@@ -1662,6 +1738,11 @@
+ 			jc_free = am - line->used_main_size -
+ 					line->gap_total;
+ 		}
++	} else if (ctx->available_main != AUTO &&
++			ctx->available_main != UNKNOWN_WIDTH) {
++		/* unit 749: items that do not fit overflow at the start too */
++		jc_free = ctx->available_main - line->used_main_size -
++				line->gap_total;
+ 	}
+ 
+ 	/* fixes41 -- read justify-content and compute initial offset +
+@@ -1675,33 +1756,50 @@
+ 	 * space-between, or any under space-around / space-evenly, took a
+ 	 * share: wordpress.org's local nav bar, whose logo figure is
+ 	 * absolute, sat 45px short of its right edge. */
+-	if (jc_free > 0 && line->in_flow > 0) {
+-		int pre_gap = 0;
++	if (jc_free < 0 && jc_v != CSS_JUSTIFY_CONTENT_CENTER &&
++			jc_v != CSS_JUSTIFY_CONTENT_FLEX_END) {
++		/* the last two of these fall back to "start", which is where
++		 * the text starts, also with the direction reversed */
++		if (lh__flex_direction_reversed(ctx->flex) &&
++				(jc_v == CSS_JUSTIFY_CONTENT_SPACE_AROUND ||
++				 jc_v == CSS_JUSTIFY_CONTENT_SPACE_EVENLY))
++			jc_v = CSS_JUSTIFY_CONTENT_FLEX_END;
++		else
++			jc_free = 0;
++	}
++	if (jc_free != 0 && line->in_flow > 0) {
++		int pre_gap;
++
++		/* the space before item k is (add + step * k) / div of it */
+ 		switch (jc_v) {
+ 		case CSS_JUSTIFY_CONTENT_FLEX_END:
+-			pre_gap = jc_free;
++			jc_add = 1;
+ 			break;
+ 		case CSS_JUSTIFY_CONTENT_CENTER:
+-			pre_gap = jc_free / 2;
++			jc_add = 1;
++			jc_div = 2;
+ 			break;
+ 		case CSS_JUSTIFY_CONTENT_SPACE_BETWEEN:
+ 			if (line->in_flow > 1) {
+-				jc_between = jc_free /
+-					(int)(line->in_flow - 1);
++				jc_step = 1;
++				jc_div = (int)line->in_flow - 1;
+ 			}
+ 			break;
+ 		case CSS_JUSTIFY_CONTENT_SPACE_AROUND:
+-			jc_between = jc_free / (int)line->in_flow;
+-			pre_gap = jc_between / 2;
++			jc_add = 1;
++			jc_step = 2;
++			jc_div = 2 * (int)line->in_flow;
+ 			break;
+ 		case CSS_JUSTIFY_CONTENT_SPACE_EVENLY:
+-			jc_between = jc_free /
+-				(int)(line->in_flow + 1);
+-			pre_gap = jc_between;
++			jc_add = 1;
++			jc_step = 1;
++			jc_div = (int)line->in_flow + 1;
+ 			break;
+ 		default:
+ 			break;
+ 		}
++		pre_gap = layout_flex__share(jc_free, jc_add, jc_div,
++				ctx->main_reversed);
+ 		if (ctx->main_reversed) {
+ 			main_pos -= pre_gap;
+ 		} else {
+@@ -1891,7 +1989,15 @@
+ 			 * main_pos backwards, so the gap flips sign. Skip
+ 			 * the gap after the last item on the line. */
+ 			if (i + 1 < item_count) {
+-				int between_total = ctx->main_gap + jc_between;
++				int between_total = ctx->main_gap +
++					layout_flex__share(jc_free,
++						jc_add + jc_step, jc_div,
++						ctx->main_reversed) -
++					layout_flex__share(jc_free,
++						jc_add, jc_div,
++						ctx->main_reversed);
++
++				jc_add += jc_step;
+ 				if (ctx->main_reversed) {
+ 					main_pos -= between_total;
+ 				} else {
+@@ -2077,7 +2183,10 @@
+ 		struct flex_line_data *line, int extra)
+ {
+ 	enum box_side cross_start = ctx->horizontal ? TOP : LEFT;
++	enum box_side cross_end = ctx->horizontal ? BOTTOM : RIGHT;
+ 	size_t item_count = line->first + line->count;
++	enum css_align_self_e align;
++	int unstretched;
+ 	size_t i;
+ 
+ 	for (i = line->first; i < item_count; i++) {
+@@ -2119,13 +2228,40 @@
+ 		 * before place_line_items_cross runs). */
+ 		if (ctx->available_cross != AUTO &&
+ 		    line->cross_size > ctx->available_cross &&
+-		    ctx->line.count == 1) {
++		    /* unit 749: the line of a container that may wrap is as
++		     * large as its items, also when it is the only one */
++		    ctx->wrap == CSS_FLEX_WRAP_NOWRAP) {
+ 			cross_free_space = ctx->available_cross + extra -
+ 					*box_size_cross -
+ 					lh__delta_outer_cross(ctx->flex, b);
+ 		}
+ 
+-		switch (lh__box_align_self(ctx->flex, b)) {
++		align = lh__box_align_self(ctx->flex, b);
++		unstretched = *box_size_cross;
++
++		/* unit 749: margins of auto take the free space and leave
++		 * nothing to align; there is none to take when it is less
++		 * than nothing */
++		if (b->margin[cross_start] == AUTO ||
++				b->margin[cross_end] == AUTO) {
++			int pre = 0;
++
++			if (b->margin[cross_start] == AUTO &&
++					cross_free_space > 0)
++				pre = b->margin[cross_end] == AUTO ?
++						lh__half(cross_free_space) :
++						cross_free_space;
++			else if (ctx->cross_reversed && cross_free_space < 0)
++				pre = cross_free_space;
++
++			*box_pos_cross = ctx->flex->padding[cross_start] +
++					line->pos + pre +
++					lh__non_auto_margin(b, cross_start) +
++					b->border[cross_start].width;
++			continue;
++		}
++
++		switch (align) {
+ 		default:
+ 		case CSS_ALIGN_SELF_STRETCH:
+ 			if (lh__box_size_cross_is_auto(ctx->horizontal, b) &&
+@@ -2244,13 +2380,13 @@
+ 			}
+ 			fallthrough;
+ 		case CSS_ALIGN_SELF_FLEX_START:
+-			*box_pos_cross = ctx->flex->padding[cross_start] +
+-					line->pos +
+-					lh__non_auto_margin(b, cross_start) +
+-					b->border[cross_start].width;
+-			break;
+-
+ 		case CSS_ALIGN_SELF_FLEX_END:
++			/* unit 749: the start is the other side in lines that
++			 * run from the end; what was stretched fills both */
++			cross_free_space -= *box_size_cross - unstretched;
++			if ((align == CSS_ALIGN_SELF_FLEX_END) ==
++					ctx->cross_reversed)
++				cross_free_space = 0;
+ 			*box_pos_cross = ctx->flex->padding[cross_start] +
+ 					line->pos + cross_free_space +
+ 					lh__non_auto_margin(b, cross_start) +
+@@ -2260,7 +2396,7 @@
+ 		case CSS_ALIGN_SELF_BASELINE:
+ 		case CSS_ALIGN_SELF_CENTER:
+ 			*box_pos_cross = ctx->flex->padding[cross_start] +
+-					line->pos + cross_free_space / 2 +
++					line->pos + lh__half(cross_free_space) +
+ 					lh__non_auto_margin(b, cross_start) +
+ 					b->border[cross_start].width;
+ 			break;
+@@ -2307,10 +2443,8 @@
+  */
+ static void layout_flex__place_lines(struct flex_ctx *ctx)
+ {
+-	bool reversed = ctx->wrap == CSS_FLEX_WRAP_WRAP_REVERSE;
+-	int line_pos = reversed ? ctx->cross_size : 0;
+-	int post_multiplier = reversed ? 0 : 1;
+-	int pre_multiplier = reversed ? -1 : 0;
++	int line_pos = 0;
++	int cross_total = ctx->cross_size;
+ 	int extra_remainder = 0;
+ 	int extra = 0;
+ 	/* fixes41 -- align-content distribution. */
+@@ -2322,6 +2456,13 @@
+ 	if (ctx->flex->style != NULL) {
+ 		ac_v = css_computed_align_content(ctx->flex->style);
+ 	}
++	/* unit 749: it is for containers that may wrap. The one line of
++	 * another is as wide as the container. */
++	if (ctx->wrap == CSS_FLEX_WRAP_NOWRAP)
++		ac_v = CSS_ALIGN_CONTENT_STRETCH;
++
++	if (ctx->available_cross != AUTO)
++		cross_total = ctx->available_cross;
+ 
+ 	if (ctx->available_cross != AUTO &&
+ 	    ctx->available_cross > ctx->cross_size &&
+@@ -2342,7 +2483,7 @@
+ 				pre_offset = ac_free;
+ 				break;
+ 			case CSS_ALIGN_CONTENT_CENTER:
+-				pre_offset = ac_free / 2;
++				pre_offset = lh__half(ac_free);
+ 				break;
+ 			case CSS_ALIGN_CONTENT_SPACE_BETWEEN:
+ 				if (ctx->line.count > 1) {
+@@ -2363,35 +2504,32 @@
+ 			default:
+ 				break;
+ 			}
+-			if (reversed) {
+-				line_pos -= pre_offset;
+-			} else {
+-				line_pos += pre_offset;
+-			}
++			line_pos += pre_offset;
+ 		}
+ 	}
+ 
+ 	for (i = 0; i < ctx->line.count; i++) {
+ 		struct flex_line_data *line = &ctx->line.data[i];
+ 
+-		line_pos += pre_multiplier * line->cross_size;
+ 		line->pos = line_pos;
+-		line_pos += post_multiplier * line->cross_size +
+-				extra + extra_remainder;
++		line_pos += line->cross_size + extra + extra_remainder;
+ 
+ 		/* fixes148 -- insert cross-axis gap between wrapped lines.
+ 		 * Skip after the last line. Reversed-wrap decrements
+ 		 * line_pos, so flip sign. fixes41 stacks align-content
+ 		 * between-line gap on top of the cross-axis gap. */
+ 		if (i + 1 < ctx->line.count) {
+-			int line_gap_total = ctx->cross_gap + ac_between;
+-			if (reversed) {
+-				line_pos -= line_gap_total;
+-			} else {
+-				line_pos += line_gap_total;
+-			}
++			line_pos += ctx->cross_gap + ac_between;
+ 		}
+ 
++		/* unit 749: the same from the other side */
++		if (ctx->cross_reversed)
++			line->pos = cross_total - line->pos -
++					extra - extra_remainder -
++					(ctx->wrap == CSS_FLEX_WRAP_NOWRAP &&
++					 line->cross_size > cross_total ?
++					 cross_total : line->cross_size);
++
+ 		layout_flex__place_line_items_cross(ctx, line,
+ 				extra + extra_remainder);
+ 
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -327,6 +327,12 @@
+ 	}
+ }
+ 
++/** Half of a space, which may be negative; half a pixel goes up, as in browsers */
++static inline int lh__half(int space)
++{
++	return space > 0 ? (space + 1) / 2 : space / 2;
++}
++
+ static inline int lh__non_auto_margin(const struct box *b, enum box_side side)
+ {
+ 	return (b->margin[side] == AUTO) ? 0 : b->margin[side];

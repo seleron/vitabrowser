@@ -891,6 +891,7 @@ JS-732-computed-object file:///app0:/testpages/JS-732-computed-object.html
 JS-731-window-names file:///app0:/testpages/JS-731-window-names.html
 JS-style-border-names file:///app0:/testpages/JS-style-border-names.html
 CSS-747-static-position file:///app0:/testpages/CSS-747-static-position.html
+CSS-749-flex-place file:///app0:/testpages/CSS-749-flex-place.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3811,6 +3812,12 @@ s747=$(pgseg CSS-747-static-position | sed -n 's/.*gw title: \(SP747 [0-9]*\/[0-
 echo "  CSS-747-static-position: ${s747:-no result} (SP747 348/348)"
 pgseg CSS-747-static-position | grep -o '\[js\] SP747 row.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s747" = "SP747 348/348" ] || fail "static position of absolutely positioned boxes"
+# Unit 749: where flex containers put their items: free space of either sign,
+# reversed directions, rtl, wrap-reverse, auto margins across, column items.
+s749=$(pgseg CSS-749-flex-place | sed -n 's/.*gw title: \(FP749 [0-9]*\/[0-9]*\).*/\1/p' | tail -1)
+echo "  CSS-749-flex-place: ${s749:-no result} (FP749 358/358)"
+pgseg CSS-749-flex-place | grep -o '\[js\] FP749 row.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s749" = "FP749 358/358" ] || fail "places of flex items"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

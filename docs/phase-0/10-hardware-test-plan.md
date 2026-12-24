@@ -36632,3 +36632,40 @@ the empty grid 331.
 (unit 748). Not run on the Vita.
 
 **Gate.** gate747.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 749: flex containers put their items where browsers do
+
+**Problem.** Found while testing unit 747: of 358 flex containers compared with Chromium (every `justify-content`,
+`align-items`, `align-content`, `flex-wrap` and direction, ltr and rtl, too much room and too little) 97 were right.
+
+**Causes and fix (patch 749), all in `layout_flex.c`.**
+- `column-reverse` with an automatic height put its items two billion pixels up: it counted from a height that was not
+  known yet. Such a column showed nothing.
+- `row-reverse` came out shifted by the padding of both sides.
+- Items that do not fit were never centred or put at the end; they started at the start.
+- `margin: 0 auto` in a column and `margin: auto 0` in a row did nothing.
+- `wrap-reverse` turned the lines around but not what `flex-start` and `flex-end` mean in them.
+- `align-content` moved the line of a container that does not wrap; the only line of one that may wrap was cut to the
+  container's height.
+- An item with a height in a column did not shrink below that height, though its content is smaller.
+- Free space was divided once and added up, so the last item stood up to several pixels off.
+- In an rtl container rows ran from the left, and so did the columns of a column container.
+
+**Tests.** `CSS-749-flex-place` (FP749 358/358; 80 before). One pixel of difference is allowed in the 70 rows where Chromium
+has fractions of pixels, none elsewhere. Parts taken out one by one leave: rtl rows 276, rtl columns 265, padding of a
+reversed row 298, height of a reversed column 320, overflow at the start 346, `space-around` that does not fit 354,
+`align-content` without wrapping 354, lines from the other side 330, start and end 247, auto margins 332, size of the only
+line 344, content height 314, exact shares 338, half pixels 332.
+
+**Wide check** (747 and 749 together, on the current stack). First screens of 725 pages against Chromium's: 8 closer, 1
+farther. Besides the two new pages: both pages of unit 732 (4.1 -> 0.6), `CSS-flex-replaced-max` (4.50 -> 3.12),
+`CSS-pivot-stretch`, and two frame pages by less than 0.2. The farther one, `JS-module-static-async`, shows times (0.09).
+
+**ASan** (747 and 749 on the current stack). 77 pages: the 71 whose earlier ASan run ended with an exit code, and the units'
+own. No memory error; the exit codes were reports of small leaks in the CSS variable code (unit 735), none in layout.
+
+**Left.** Column containers with several lines and `stretch` do not know the width of their lines (4 rows); an item with
+`flex: 1` in a column whose height is automatic keeps its height instead of taking its content's (4 rows). Not run on the
+Vita.
+
+**Gate.** gate749.log exit 0, on the stack through the unit before it. A first gate had one red check, JS-class-churn (the deferral past the cap did not happen): with the machine overloaded that check misses 1 run in 8 on the build before this unit too, 0 in 16 when idle; other work ran beside that gate.
