@@ -927,6 +927,7 @@ JS-775-late-utf8 file:///app0:/testpages/JS-775-late-utf8.html
 JS-776-cell-height file:///app0:/testpages/JS-776-cell-height.html
 NET-sheet-wait http://127.0.0.1:$HP/parts/JS-777-sheet-wait.html
 NET-late-charset-parts http://127.0.0.1:$HP/parts/JS-777-late-charset-parts.html
+JS-778-grid-names file:///app0:/testpages/JS-778-grid-names.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4032,6 +4033,11 @@ r777=$(pgseg NET-late-charset-parts | sed -n 's/.*\(PC777: [0-9]*\/[0-9]* passed
 echo "  NET-late-charset-parts: ${r777:-no result} (PC777: 1/1 passed)"
 pgseg NET-late-charset-parts | grep -o '\[js\] PC777 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r777" = "PC777: 1/1 passed" ] || fail "an encoding told late in a page that comes in parts (NET-late-charset-parts)"
+# Unit 778: grid areas and lines by name, looked up in the item's own grid (Chromium 21/21).
+r778=$(pgseg JS-778-grid-names | sed -n 's/.*\(GN778: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-778-grid-names: ${r778:-no result} (GN778: 21/21 passed)"
+pgseg JS-778-grid-names | grep -o '\[js\] GN778 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r778" = "GN778: 21/21 passed" ] || fail "grid areas and lines by name (JS-778-grid-names)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

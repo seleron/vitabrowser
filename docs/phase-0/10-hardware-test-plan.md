@@ -37467,3 +37467,24 @@ Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate777.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 778: grid areas and lines by name
+
+**Problem.** `grid-area: main` was turned into numbers when the style sheet was read, with one table for the whole sheet in which the last `grid-template-areas` won. A sheet with areas for a narrow and a wide window, which is how most sites with areas are written,
+or with two grids that both have a `main`, put items in the wrong cells, often all of them on one spot. Areas in one sheet and items in another did not meet. `[name]`s of lines, lines counted from the end (`-3`, `1 / -2`) and `span 2 / -1` were not understood.
+
+**Fix (patches 778, libcss and netsurf).** `grid-template-areas` is a CSS property like others, so the cascade and `@media` decide which one a grid has. The names stay with the items until the grid is laid out, and are looked up in the areas and line names of that grid, by the rules of CSS Grid 8.3 (an area's `-start` and `-end` lines, `name 2`, `span name`, a name that is not there).
+`getComputedStyle()` tells areas and named places; scripts can set them.
+
+**Tests.** `JS-778-grid-names` (GN778 21/21; 3 before): 15 grids, the numbers wanted are Chromium's own. All 51 other test pages with a grid: the same picture as before but for the clock.
+
+Parts taken out: an area's lines have no names 20 of 21; names stay when a later rule has numbers 20; lines from the end 20; names in the track lists 18; a name that is not there 20. The page does not notice: areas not counted as tracks, lines in the wrong order not swapped.
+
+AddressSanitizer and leak check over all 788 test pages with the stack of 774 to 778: no error, no leak.
+
+Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean distance 1.251 -> 1.236; farther by more than 0.05 only pages that differ from run to run.
+
+**Left.** An item can not lie before the first line of the template. The shorthands `grid-template` and `grid`, `grid-auto-columns` and `fit-content()` are still not read.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate778.log exit 0, on the stack through the unit before it.

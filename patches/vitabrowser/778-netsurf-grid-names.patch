@@ -1,0 +1,1233 @@
+# netsurf: grid areas and lines are looked up by name in the item's own grid (patch 778)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 777)
+#
+#
+# `grid-area: main` was made numbers when a style sheet was read, from one table of all the
+# areas in that sheet, the last one written winning: a sheet with areas for several widths
+# (@media) or for two grids put its items on one spot. Names of lines were not known at all.
+# - css_rewrite.c: that pass is gone. The placement pass keeps names, lines counted from the
+#   end and the forms its numbers cannot say as text (-vb-grid-cnames, -rnames); a new pass
+#   numbers the names in the track lists (-vb-grid-clines, -rlines).
+# - layout_grid.c: grid__place_named(): CSS Grid 8.3, with the areas and lines of the grid
+#   that the item is in. Areas count as tracks of the template.
+# - computed_value.c: grid-template-areas; places with names.
+# Needs 778-libcss.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -2292,8 +2292,121 @@
+ 	uint8_t col_span;
+ 	uint8_t row_start;
+ 	uint8_t row_span;
++	/* unit 778: the text of the lines, [0 columns, 1 rows][start, end],
++	 * for what the numbers above cannot say: names, lines counted from
++	 * the end */
++	const char *line[2][2];
++	size_t line_n[2][2];
++	bool noted[2], hard[2];
+ };
+ 
++/* unit 778: is [p, end) a line name, or `span` with one? */
++static bool
++macsurf__grid_line_is_named(const char *p, size_t n)
++{
++	static const char *const words[] = { "auto", "span", "initial",
++			"inherit", "unset", "revert", "revert-layer" };
++	const char *end = p + n;
++
++	while (p < end) {
++		size_t k, w = 0;
++
++		while (p + w < end && !isspace((unsigned char)p[w]))
++			w++;
++		if (w > 0 && (isalpha((unsigned char)p[0]) || p[0] == '_' ||
++				(unsigned char)p[0] >= 0x80 || (p[0] == '-' &&
++				w > 1 && !isdigit((unsigned char)p[1])))) {
++			for (k = 0; k < sizeof(words) / sizeof(words[0]); k++)
++				if (w == strlen(words[k]) && strncasecmp(p,
++						words[k], w) == 0)
++					break;
++			if (k == sizeof(words) / sizeof(words[0]))
++				return true;
++		}
++		p += w;
++		while (p < end && isspace((unsigned char)*p))
++			p++;
++	}
++	return false;
++}
++
++static void
++macsurf__grid_note_line(struct macsurf_grid_placement *acc, int axis,
++		int side, const char *p, const char *end)
++{
++	while (p < end && isspace((unsigned char)*p))
++		p++;
++	while (end > p && isspace((unsigned char)end[-1]))
++		end--;
++	acc->line[axis][side] = p;
++	acc->line_n[axis][side] = (size_t)(end - p);
++	acc->noted[axis] = true;
++}
++
++/* unit 778: note the lines of a placement declaration (the numbers of prop
++ * are macsurf__rewrite_grid_placement()'s) */
++static void
++macsurf__grid_note(struct macsurf_grid_placement *acc, int prop,
++		const char *p, const char *end)
++{
++	const char *part[4] = { p, p, p, p }, *stop[4] = { p, p, p, p }, *q;
++	int n = 0, i, a;
++
++	part[0] = p;
++	for (q = p; q <= end && n < 4; q++)
++		if (q == end || *q == '/') {
++			stop[n++] = q;
++			if (n < 4)
++				part[n] = q + 1;
++		}
++	if (prop >= 3 && prop <= 6) {
++		a = prop >= 5;
++		macsurf__grid_note_line(acc, a, (prop - 3) & 1, p, end);
++	} else if (prop != 7) {
++		a = prop == 2;
++		macsurf__grid_note_line(acc, a, 0, part[0], stop[0]);
++		/* a name alone is that of both lines */
++		if (n > 1)
++			macsurf__grid_note_line(acc, a, 1, part[1], stop[1]);
++		else if (macsurf__grid_line_is_named(acc->line[a][0],
++				acc->line_n[a][0]))
++			macsurf__grid_note_line(acc, a, 1, part[0], stop[0]);
++		else
++			acc->line_n[a][1] = 0;
++	} else {	/* row-start / column-start / row-end / column-end */
++		for (i = n; i < 4; i++) {
++			int from = i == 1 ? 0 : i - 2;
++
++			part[i] = part[from];
++			stop[i] = macsurf__grid_line_is_named(part[from],
++					(size_t)(stop[from] - part[from])) ?
++					stop[from] : part[from];
++		}
++		for (i = 0; i < 4; i++)
++			macsurf__grid_note_line(acc, !(i & 1), i >> 1,
++					part[i], stop[i]);
++	}
++	for (a = 0; a < 2; a++) {
++		const char *s = acc->line[a][0], *e = acc->line[a][1];
++		size_t sn = acc->line_n[a][0], en = acc->line_n[a][1];
++		bool number = sn > 0 && isdigit((unsigned char)s[0]);
++
++		if (prop != 7 && a != (prop == 2 || prop >= 5))
++			continue;
++		acc->hard[a] = macsurf__grid_line_is_named(s, sn) ||
++			macsurf__grid_line_is_named(e, en) ||
++			(sn > 0 && s[0] == '-') ||
++			(en > 0 && e[0] == '-' && !(number && en == 2 &&
++					e[1] == '1')) ||
++			/* `span 2 / 4` */
++			(sn > 4 && en > 0 && strncasecmp(s, "span", 4) == 0) ||
++			/* grid-area's reader knows four numbers, or two */
++			(prop == 7 && (!number || (en > 0 &&
++				!isdigit((unsigned char)e[0]) &&
++				e[0] != '-')));
++	}
++}
++
+ /* Parse a positive integer at *p, return value (1..254 clamped) or
+  * 0 if no digits. Advance *p past the digits. Returns 255 if the
+  * value is -1 (the "fill" sentinel). */
+@@ -2519,6 +2632,60 @@
+  * Leading `;` guards against the previous declaration lacking its
+  * own terminator (legal in CSS for the last decl before `}`). */
+ static bool
++macsurf__grid_emit(char **out_p, size_t *cap_p, size_t *pos_p,
++		const char *s, size_t n)
++{
++	while (*pos_p + n + 1 >= *cap_p) {
++		char *neu = (char *)realloc(*out_p, *cap_p * 2);
++
++		if (neu == NULL)
++			return false;
++		*out_p = neu;
++		*cap_p *= 2;
++	}
++	memcpy(*out_p + *pos_p, s, n);
++	*pos_p += n;
++	return true;
++}
++
++/* unit 778: the names of the block's lines, or that there are none: an
++ * earlier rule may have given some */
++static bool
++macsurf__grid_emit_names(char **out_p, size_t *cap_p, size_t *pos_p,
++		const struct macsurf_grid_placement *acc)
++{
++	int a;
++
++	for (a = 0; a < 2; a++) {
++		const char *name = a == 0 ? ";-vb-grid-cnames:" :
++				";-vb-grid-rnames:";
++
++		if (!acc->noted[a])
++			continue;
++		if (!macsurf__grid_emit(out_p, cap_p, pos_p, name, 17))
++			return false;
++		if (!acc->hard[a] || memchr(acc->line[a][0], '"',
++				acc->line_n[a][0]) != NULL ||
++		    (acc->line_n[a][1] > 0 && memchr(acc->line[a][1], '"',
++				acc->line_n[a][1]) != NULL)) {
++			if (!macsurf__grid_emit(out_p, cap_p, pos_p,
++					"none;", 5))
++				return false;
++			continue;
++		}
++		if (!macsurf__grid_emit(out_p, cap_p, pos_p, "\"", 1) ||
++		    !macsurf__grid_emit(out_p, cap_p, pos_p, acc->line[a][0],
++				acc->line_n[a][0]) ||
++		    !macsurf__grid_emit(out_p, cap_p, pos_p, "/", 1) ||
++		    !macsurf__grid_emit(out_p, cap_p, pos_p, acc->line[a][1],
++				acc->line_n[a][1]) ||
++		    !macsurf__grid_emit(out_p, cap_p, pos_p, "\";", 2))
++			return false;
++	}
++	return true;
++}
++
++static bool
+ macsurf__grid_emit_packed(char **out_p, size_t *cap_p, size_t *pos_p,
+ 		const struct macsurf_grid_placement *acc)
+ {
+@@ -2583,13 +2750,8 @@
+ 	size_t i = 0;
+ 	int k;
+ 
+-	for (k = 0; k < MACSURF_GRID_PLACEMENT_MAX_DEPTH; k++) {
+-		stack[k].any = false;
+-		stack[k].col_start = 0;
+-		stack[k].col_span = 0;
+-		stack[k].row_start = 0;
+-		stack[k].row_span = 0;
+-	}
++	(void)k;
++	memset(stack, 0, sizeof(stack));
+ 
+ 	cap = in_size + 256;
+ 	if (cap < in_size * 2) cap = in_size * 2;
+@@ -2702,6 +2864,7 @@
+ 				if ((prop == 1 || prop == 2) &&
+ 						macsurf__grid_has_var(p, end))
+ 					goto not_grid;
++				macsurf__grid_note(acc, prop, p, end);
+ 
+ 				if (prop == 1) {
+ 					/* grid-column */
+@@ -2897,11 +3060,7 @@
+ 
+ 		if (c == '{') {
+ 			if (depth < MACSURF_GRID_PLACEMENT_MAX_DEPTH) {
+-				stack[depth].any = false;
+-				stack[depth].col_start = 0;
+-				stack[depth].col_span = 0;
+-				stack[depth].row_start = 0;
+-				stack[depth].row_span = 0;
++				memset(&stack[depth], 0, sizeof(stack[depth]));
+ 			}
+ 			depth++;
+ 		} else if (c == '}') {
+@@ -2917,6 +3076,13 @@
+ 				}
+ 				stack[depth - 1].any = false;
+ 			}
++			if (depth >= 1 && depth <=
++					MACSURF_GRID_PLACEMENT_MAX_DEPTH &&
++			    !macsurf__grid_emit_names(&out, &cap, &pos,
++					&stack[depth - 1])) {
++				free(out);
++				return NULL;
++			}
+ 			if (depth > 0) depth--;
+ 		}
+ 
+@@ -3001,355 +3167,168 @@
+  * safe pattern for vendor->standard bridges. */
+ 
+ 
+-/* fixes178b: grid-template-areas + named grid-area resolution.
++/* VitaBrowser unit 778: the names of the lines in a grid's track lists.
+  *
+- * Document-scope V1: scans the input for any
+- *   grid-template-areas: "a b c" "d d e" ...
+- * declarations and builds a flat name->bbox table. Then scans for any
+- *   grid-area: <ident>
+- * single-token declarations and rewrites them to numeric 4-value form
+- *   grid-area: rs / cs / re / ce
+- * which the existing prop==7 handler in the placement pass turns into a
+- * packed `-macsurf-grid-col-span` declaration.
+- *
+- * Limitations:
+- *  - 32 areas max, 32 char per name max, 8x8 grid max
+- *  - last-write-wins on name conflicts across multiple
+- *    grid-template-areas declarations
+- *  - cells named `.` are treated as empty / skipped
+- *  - the original grid-template-areas declaration stays in the output;
+- *    libcss does not have a parser for it, so it parse-fails silently.
+- *  - if the area parse hits any error, the pass returns NULL and the
+- *    caller falls back to the unmodified input.
+- */
+-
+-#define MACSURF_GTA_NAMES_MAX 32
+-#define MACSURF_GTA_NAME_MAX  32
+-
+-struct macsurf_gta_area {
+-	char  name[MACSURF_GTA_NAME_MAX];
+-	uint8_t col_start; /* 1-indexed */
+-	uint8_t row_start;
+-	uint8_t col_end;   /* 1-indexed, inclusive */
+-	uint8_t row_end;
+-};
++ * `grid-template-columns: [full] 1rem [main] 1fr [end]` gets, behind it, the
++ * declaration `-vb-grid-clines: "1 full/2 main/3 end"` (rows: -rlines), for
++ * the layout to look an item's names up in; a list without names gets `none`
++ * if others in the sheet have some. Behind repeat(auto-fill, ...) the lines'
++ * numbers are not known: names there are left out. */
++#define MACSURF_GRID_LINES_MAX 1000
+ 
+-struct macsurf_gta_table {
+-	struct macsurf_gta_area entries[MACSURF_GTA_NAMES_MAX];
+-	int n;
++struct macsurf_grid_lines {
++	char *buf;
++	size_t n, cap;
++	int line;	/* from 1; 0: not known any more */
++	bool oom;
+ };
+ 
+-static int macsurf_gta__is_ident_char(char c)
++static void
++macsurf__grid_lines_scan(struct macsurf_grid_lines *l, const char *p,
++		const char *end, int deep)
+ {
+-	return (c >= 'a' && c <= 'z') ||
+-	       (c >= 'A' && c <= 'Z') ||
+-	       (c >= '0' && c <= '9') ||
+-	       c == '-' || c == '_';
+-}
++	while (p < end && l->line > 0 && l->line < MACSURF_GRID_LINES_MAX) {
++		const char *q = p;
++		int in = 0;
+ 
+-static int macsurf_gta__find(struct macsurf_gta_table *tbl,
+-		const char *name, size_t name_len)
+-{
+-	int k;
+-	for (k = 0; k < tbl->n; k++) {
+-		size_t L = strlen(tbl->entries[k].name);
+-		if (L == name_len &&
+-		    memcmp(tbl->entries[k].name, name, L) == 0)
+-			return k;
+-	}
+-	return -1;
+-}
++		if (isspace((unsigned char)*p)) {
++			p++;
++			continue;
++		}
++		if (*p == '[') {
++			for (p++; p < end && *p != ']'; ) {
++				char num[16];
++				int nn;
+ 
+-/* Parse one `grid-template-areas: "..." "..." ...` declaration value
+- * starting at `p` (just past the `:`) and ending at `end`. Updates the
+- * shared table.
+- *
+- * Per CSS Grid spec each `"..."` is a row of whitespace-separated cell
+- * tokens. Each cell is either a single `.` (null cell) or an
+- * identifier. All cells in a contiguous rectangular bbox sharing the
+- * same name belong to the same area. We compute a bbox per unique
+- * name. Non-rectangular groupings (illegal per spec) end up with the
+- * minimum bbox containing all instances. */
+-static void macsurf_gta__parse_decl(const char *p, const char *end,
+-		struct macsurf_gta_table *tbl)
+-{
+-	int row = 0;
+-	while (p < end) {
+-		const char *str_start;
+-		const char *str_end;
+-		int col = 0;
+-		/* Find next `"..."`. */
+-		while (p < end && *p != '"') p++;
+-		if (p >= end) return;
+-		p++;
+-		str_start = p;
+-		while (p < end && *p != '"') p++;
+-		if (p >= end) return;
+-		str_end = p;
+-		p++;
+-		/* Walk cells inside the string. */
+-		{
+-			const char *q = str_start;
+-			while (q < str_end) {
+-				const char *cell_s;
+-				const char *cell_e;
+-				size_t L;
+-				while (q < str_end &&
+-				       (*q == ' ' || *q == '\t'))
+-					q++;
+-				if (q >= str_end) break;
+-				cell_s = q;
+-				while (q < str_end &&
+-				       *q != ' ' && *q != '\t')
++				while (p < end && isspace((unsigned char)*p))
++					p++;
++				for (q = p; q < end && *q != ']' &&
++						!isspace((unsigned char)*q); )
+ 					q++;
+-				cell_e = q;
+-				L = (size_t)(cell_e - cell_s);
+-				if (L == 0) { col++; continue; }
+-				if (L == 1 && cell_s[0] == '.') {
+-					col++;
++				if (q == p)
+ 					continue;
+-				}
+-				if (L < MACSURF_GTA_NAME_MAX) {
+-					int idx = macsurf_gta__find(tbl,
+-						cell_s, L);
+-					if (idx < 0 &&
+-					    tbl->n < MACSURF_GTA_NAMES_MAX) {
+-						idx = tbl->n++;
+-						memcpy(tbl->entries[idx].name,
+-						       cell_s, L);
+-						tbl->entries[idx].name[L] = 0;
+-						tbl->entries[idx].col_start =
+-							(uint8_t)(col + 1);
+-						tbl->entries[idx].col_end =
+-							(uint8_t)(col + 1);
+-						tbl->entries[idx].row_start =
+-							(uint8_t)(row + 1);
+-						tbl->entries[idx].row_end =
+-							(uint8_t)(row + 1);
+-					} else if (idx >= 0) {
+-						uint8_t cs1 = (uint8_t)(col + 1);
+-						uint8_t rs1 = (uint8_t)(row + 1);
+-						if (cs1 < tbl->entries[idx].col_start)
+-							tbl->entries[idx].col_start = cs1;
+-						if (cs1 > tbl->entries[idx].col_end)
+-							tbl->entries[idx].col_end = cs1;
+-						if (rs1 < tbl->entries[idx].row_start)
+-							tbl->entries[idx].row_start = rs1;
+-						if (rs1 > tbl->entries[idx].row_end)
+-							tbl->entries[idx].row_end = rs1;
+-					}
+-				}
+-				col++;
++				nn = snprintf(num, sizeof(num), "%s%d ",
++						l->n > 0 ? "/" : "", l->line);
++				if (!macsurf__grid_emit(&l->buf, &l->cap,
++						&l->n, num, (size_t)nn) ||
++				    !macsurf__grid_emit(&l->buf, &l->cap,
++						&l->n, p, (size_t)(q - p)))
++					l->oom = true;
++				p = q;
+ 			}
++			p++;
++			continue;
++		}
++		while (q < end && (in > 0 || (!isspace((unsigned char)*q) &&
++				*q != '['))) {
++			if (*q == '(')
++				in++;
++			else if (*q == ')')
++				in--;
++			q++;
++		}
++		if (q - p > 7 && strncasecmp(p, "repeat(", 7) == 0) {
++			const char *c = memchr(p, ',', (size_t)(q - p));
++			int k, n = atoi(p + 7);
++
++			if (c == NULL || n < 1 || deep > 0) {
++				l->line = 0;
++				return;
++			}
++			for (k = 0; k < n && l->line > 0 &&
++					l->line < MACSURF_GRID_LINES_MAX; k++)
++				macsurf__grid_lines_scan(l, c + 1, q - 1,
++						deep + 1);
++		} else {
++			l->line++;
+ 		}
+-		row++;
+-		if (row > 254) return;
++		p = q;
+ 	}
+ }
+ 
+ static char *
+-macsurf__rewrite_grid_template_areas_impl(const char *data, size_t in_size,
++macsurf__rewrite_grid_line_names(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+ {
+-	static const char N_GTA[] = "grid-template-areas";
+-	static const size_t N_GTA_LEN = 19;
+-	static const char N_GA[]  = "grid-area";
+-	static const size_t N_GA_LEN  = 9;
+-	struct macsurf_gta_table tbl;
+-	size_t cap;
+-	size_t pos = 0;
++	static const char *const props[2] = { "grid-template-columns",
++			"grid-template-rows" };
++	struct macsurf_grid_lines l = { NULL, 0, 256, 1, false };
++	size_t cap = in_size + 1024, pos = 0, done = 0, i, j, e;
+ 	char *out;
+-	size_t i = 0;
+-
+-	tbl.n = 0;
+-	memset(&tbl.entries, 0, sizeof(tbl.entries));
++	bool named = false;
++	int a;
+ 
+-	/* --- Pass 1: collect area definitions. */
+-	while (i + N_GTA_LEN <= in_size) {
+-		if (data[i] != 'g') {
+-			/* unit 554: on to the next 'g' */
+-			const char *g = (const char *)memchr(data + i, 'g',
+-					in_size - i);
+-			if (g == NULL)
+-				break;
+-			i = (size_t)(g - data);
++	for (i = 0; i + 14 < in_size; i++) {
++		if (data[i] != '[' && data[i] != 'g' && data[i] != 'G')
+ 			continue;
+-		}
+-		if (data[i] == 'g' &&
+-		    macsurf__match_prop_name(data, in_size, i,
+-				N_GTA, N_GTA_LEN)) {
+-			size_t j = i + N_GTA_LEN;
+-			while (j < in_size && (data[j] == ' ' ||
+-					data[j] == '\t' ||
+-					data[j] == '\n' ||
+-					data[j] == '\r')) j++;
+-			if (j < in_size && data[j] == ':') {
+-				size_t val_start = j + 1;
+-				size_t val_end = val_start;
+-				while (val_end < in_size) {
+-					char vc = data[val_end];
+-					if (vc == ';' || vc == '}') break;
+-					val_end++;
+-				}
+-				macsurf_gta__parse_decl(data + val_start,
+-						data + val_end, &tbl);
+-				i = val_end;
++		for (a = 0; a < 2; a++) {
++			if (!macsurf__grid_match_name(data, in_size, i,
++					props[a], strlen(props[a])))
+ 				continue;
+-			}
++			for (j = i; j < in_size && data[j] != ';' &&
++					data[j] != '}'; j++)
++				if (data[j] == '[')
++					named = true;
+ 		}
+-		i++;
+-	}
+-
+-	if (tbl.n == 0) {
+-		*out_size_p = in_size;
+-		out = (char *)malloc(in_size + 1);
+-		if (out == NULL) return NULL;
+-		memcpy(out, data, in_size);
+-		out[in_size] = 0;
+-		return out;
+ 	}
+-
+-	/* --- Pass 2: rewrite `grid-area: <ident>` to numeric form. */
+-	cap = in_size + 256;
+-	if (cap < 1024) cap = 1024;
+-	out = (char *)malloc(cap);
+-	if (out == NULL) return NULL;
+-	i = 0;
+-	while (i < in_size) {
+-		if (data[i] != 'g') {
+-			/* unit 554: a run of bytes that cannot start
+-			 * grid-area, copied whole */
+-			const char *g = (const char *)memchr(data + i, 'g',
+-					in_size - i);
+-			size_t r = g != NULL ? (size_t)(g - data) : in_size;
+-			while (pos + (r - i) + 1 >= cap) {
+-				size_t newcap = cap * 2;
+-				char *neu = (char *)realloc(out, newcap);
+-				if (neu == NULL) {
+-					free(out);
+-					return NULL;
+-				}
+-				out = neu;
+-				cap = newcap;
+-			}
+-			memcpy(out + pos, data + i, r - i);
+-			pos += r - i;
+-			i = r;
++	if (!named)
++		return NULL;
++	out = malloc(cap);
++	l.buf = malloc(l.cap);
++	for (i = 0; out != NULL && l.buf != NULL && i + 14 < in_size; i++) {
++		if (data[i] != 'g' && data[i] != 'G')
+ 			continue;
+-		}
+-		if (data[i] == 'g' && i + N_GA_LEN <= in_size &&
+-		    macsurf__match_prop_name(data, in_size, i,
+-				N_GA, N_GA_LEN)) {
+-			size_t j = i + N_GA_LEN;
+-			size_t val_start;
+-			size_t val_end;
+-			size_t name_s, name_e;
+-			int idx;
+-			while (j < in_size && (data[j] == ' ' ||
+-					data[j] == '\t' ||
+-					data[j] == '\n' ||
+-					data[j] == '\r')) j++;
+-			if (j >= in_size || data[j] != ':') goto emit_byte;
+-			val_start = j + 1;
+-			while (val_start < in_size &&
+-				(data[val_start] == ' ' ||
+-				 data[val_start] == '\t')) val_start++;
+-			val_end = val_start;
+-			while (val_end < in_size) {
+-				char vc = data[val_end];
+-				if (vc == ';' || vc == '}' ||
+-						vc == '!') break;
+-				val_end++;
+-			}
+-			/* Look at the value: only single-IDENT form is
+-			 * the named-area shorthand. If it contains `/`
+-			 * or a digit anywhere, leave it for the numeric
+-			 * handler. */
+-			{
+-				const char *q;
+-				int has_slash = 0;
+-				for (q = data + val_start;
+-						q < data + val_end; q++) {
+-					if (*q == '/') { has_slash = 1; break; }
+-				}
+-				if (has_slash) goto emit_byte;
+-			}
+-			name_s = val_start;
+-			while (name_s < val_end &&
+-				(data[name_s] == ' ' ||
+-				 data[name_s] == '\t')) name_s++;
+-			name_e = name_s;
+-			while (name_e < val_end &&
+-				macsurf_gta__is_ident_char(data[name_e]))
+-				name_e++;
+-			if (name_e == name_s ||
+-				(name_e - name_s) >= MACSURF_GTA_NAME_MAX)
+-				goto emit_byte;
+-			idx = macsurf_gta__find(&tbl, data + name_s,
+-					(size_t)(name_e - name_s));
+-			if (idx < 0) goto emit_byte;
+-			{
+-				/* Emit `grid-area: rs / cs / re / ce`. */
+-				char tmp[80];
+-				int n;
+-				size_t need;
+-				n = sprintf(tmp,
+-					"grid-area: %u / %u / %u / %u",
+-					(unsigned)tbl.entries[idx].row_start,
+-					(unsigned)tbl.entries[idx].col_start,
+-					(unsigned)(tbl.entries[idx].row_end + 1),
+-					(unsigned)(tbl.entries[idx].col_end + 1));
+-				if (n <= 0) goto emit_byte;
+-				need = pos + (size_t)n + 1;
+-				while (need >= cap) {
+-					size_t newcap = cap * 2;
+-					char *neu = (char *)realloc(out,
+-							newcap);
+-					if (neu == NULL) {
+-						free(out);
+-						return NULL;
+-					}
+-					out = neu;
+-					cap = newcap;
+-				}
+-				memcpy(out + pos, tmp, (size_t)n);
+-				pos += (size_t)n;
+-				i = val_end;
+-				continue;
+-			}
+-		}
+-emit_byte:
+-		{
+-			size_t need = pos + 2;
+-			while (need >= cap) {
+-				size_t newcap = cap * 2;
+-				char *neu = (char *)realloc(out, newcap);
+-				if (neu == NULL) {
+-					free(out);
+-					return NULL;
+-				}
+-				out = neu;
+-				cap = newcap;
+-			}
+-		}
+-		out[pos++] = data[i++];
++		for (a = 0; a < 2; a++)
++			if (macsurf__grid_match_name(data, in_size, i,
++					props[a], strlen(props[a])))
++				break;
++		if (a == 2)
++			continue;
++		j = i + strlen(props[a]);
++		while (j < in_size && isspace((unsigned char)data[j]))
++			j++;
++		if (j >= in_size || data[j] != ':')
++			continue;
++		for (e = ++j; e < in_size && data[e] != ';' &&
++				data[e] != '}' && data[e] != '!'; )
++			e++;
++		if (macsurf__grid_has_var(data + j, data + e))
++			continue;
++		l.n = 0;
++		l.line = 1;
++		macsurf__grid_lines_scan(&l, data + j, data + e, 0);
++		if (e < in_size && data[e] == '!')
++			while (e < in_size && data[e] != ';' && data[e] != '}')
++				e++;
++		if (!macsurf__grid_emit(&out, &cap, &pos, data + done,
++				e - done) ||
++		    !macsurf__grid_emit(&out, &cap, &pos, a == 0 ?
++				";-vb-grid-clines:" : ";-vb-grid-rlines:", 17))
++			l.oom = true;
++		if (l.n == 0 || memchr(l.buf, '"', l.n) != NULL) {
++			if (!macsurf__grid_emit(&out, &cap, &pos, "none", 4))
++				l.oom = true;
++		} else if (!macsurf__grid_emit(&out, &cap, &pos, "\"", 1) ||
++			   !macsurf__grid_emit(&out, &cap, &pos, l.buf, l.n) ||
++			   !macsurf__grid_emit(&out, &cap, &pos, "\"", 1)) {
++			l.oom = true;
++		}
++		done = e;
++		i = e - 1;
++	}
++	if (out == NULL || l.buf == NULL || l.oom ||
++	    !macsurf__grid_emit(&out, &cap, &pos, data + done,
++			in_size - done)) {
++		free(out);
++		free(l.buf);
++		return NULL;
+ 	}
++	free(l.buf);
+ 	*out_size_p = pos;
+ 	return out;
+ }
+ 
+ static char *
+-macsurf__rewrite_grid_template_areas(const char *data, size_t in_size,
+-		size_t *out_size_p)
+-{
+-	static const char *const keys[] = { "grid-template-areas", "grid-area", NULL };
+-	if (!macsurf__has_any_ci(data, in_size, keys))
+-		return NULL;
+-	return macsurf__rewrite_grid_template_areas_impl(data, in_size, out_size_p);
+-}
+-
+-
+-static char *
+ macsurf__rewrite_text_shadow_impl(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+ {
+@@ -10536,6 +10515,17 @@
+ 	 * these return a malloc'd SAME-SIZE buffer (NULL = OOM), so the
+ 	 * size does not change. The broader gap (logical props, place-*,
+ 	 * grid placement etc. also skipped inline) is tracked separately. */
++	/* unit 778: before the names are taken out of the lists */
++	if (memchr(src, '[', src_size) != NULL) {
++		next = macsurf__rewrite_grid_line_names(src, src_size,
++				&next_size);
++		if (next != NULL) {
++			if (cur != NULL) free(cur);
++			cur = next; cur_size = next_size;
++			src = (const char *)cur; src_size = cur_size;
++		}
++	}
++
+ 	next = macsurf__rewrite_grid_template_columns(src, src_size);
+ 	if (next != NULL) {
+ 		if (cur != NULL) free(cur);
+@@ -12488,6 +12478,16 @@
+ 	/* patch 340: remember this sheet's custom properties for var()
+ 	 * in later sheets' grid track lists */
+ 	macsurf__gtc_register(t.d, t.n);
++	/* unit 778: before the names are taken out of the lists */
++	if (memchr(t.d, '[', t.n) != NULL &&
++			macsurf__has_ascii_ci(t.d, t.n, "grid-template-")) {
++		size_t names_size = 0;
++		char *p = macsurf__rewrite_grid_line_names(t.d, t.n,
++				&names_size);
++
++		if (p != NULL)
++			macsurf__rw_take(&t, p, names_size);
++	}
+ 	{
+ 		char *p = macsurf__rewrite_grid_template_columns(t.d, t.n);
+ 		if (p != NULL)
+@@ -12503,18 +12503,6 @@
+ 		macsurf__rw_same(&t, macsurf__rewrite_grid_template_rows_same);
+ 	}
+ 
+-	/* fixes178b - between rows and placement: resolve
+-	 * grid-template-areas + named grid-area shorthand into the
+-	 * numeric 4-value grid-area form that the placement pass below
+-	 * already handles. Pass-through on no-op (no template-areas
+-	 * declarations in the input). */
+-	{
+-		size_t gta_size = 0;
+-		char *p = macsurf__rewrite_grid_template_areas(t.d, t.n,
+-				&gta_size);
+-		macsurf__rw_take(&t, p, gta_size);
+-	}
+-
+ 	/* fixes151 - third pass for `grid-column: VALUE`. This pass needs
+ 	 * a growable output buffer (new property name is longer than the
+ 	 * source), so it allocates fresh and returns the new size. */
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -63,6 +63,8 @@
+  * `-macsurf-grid: 3` to opt into the MacSurf grid layout.
+  */
+ 
++#include <ctype.h>
++#include <stdio.h>
+ #include <stdlib.h>	/* unit 639: malloc */
+ #include <string.h>
+ 
+@@ -1029,6 +1031,278 @@
+ 				it->span[!maj]);
+ }
+ 
++/* ---- lines by name (unit 778), CSS Grid 8.3 -------------------------------
++ *
++ * What an item's numbers in -macsurf-grid-col-span cannot say is there as
++ * text, "start/end" for each axis, and is looked up in the grid the item is
++ * in: the names of its template's areas and lines. */
++
++struct grid_names {
++	const char *areas;	/* "a a b/c d d", or NULL */
++	const char *lines[2];	/* "1 name/3 other", or NULL */
++	int size[2];		/* columns and rows of the areas */
++};
++
++struct grid_line {
++	enum { GRID_LINE_AUTO, GRID_LINE_AT, GRID_LINE_SPAN } kind;
++	int n;			/* AT: the line, from 0; SPAN: tracks, or how
++				 * many lines of the name */
++	const char *name;	/* SPAN to a line of this name */
++	int name_n;
++};
++
++static const char *grid__str(const css_computed_style *style,
++		enum css_vb_grid_str_e which)
++{
++	lwc_string *s = style != NULL ?
++			css_computed_vb_grid_str(style, which) : NULL;
++
++	return s != NULL ? lwc_string_data(s) : NULL;
++}
++
++static void grid__names(const css_computed_style *style,
++		struct grid_names *g)
++{
++	const char *s;
++	int col = 1;
++
++	memset(g, 0, sizeof *g);
++	g->areas = grid__str(style, CSS_VB_GRID_AREAS);
++	g->lines[0] = grid__str(style, CSS_VB_GRID_CLINES);
++	g->lines[1] = grid__str(style, CSS_VB_GRID_RLINES);
++	if (g->areas == NULL)
++		return;
++	g->size[1] = 1;
++	for (s = g->areas; *s != '\0'; s++) {
++		if (*s == ' ' && g->size[1] == 1)
++			col++;
++		else if (*s == '/')
++			g->size[1]++;
++	}
++	g->size[0] = col;
++}
++
++/* the lines, from 0, before and behind an area; false: there is none */
++static bool grid__area_lines(const struct grid_names *g, const char *name,
++		int len, int ax, int edge[2])
++{
++	const char *s = g->areas;
++	int at[2] = { 0, 0 };
++	bool found = false;
++
++	while (s != NULL && *s != '\0') {
++		int n = (int)strcspn(s, " /");
++
++		if (n == len && memcmp(s, name, len) == 0) {
++			if (!found || at[ax] < edge[0])
++				edge[0] = at[ax];
++			if (!found || at[ax] + 1 > edge[1])
++				edge[1] = at[ax] + 1;
++			found = true;
++		}
++		s += n;
++		if (*s == '/') {
++			at[1]++;
++			at[0] = 0;
++		} else {
++			at[0]++;
++		}
++		if (*s != '\0')
++			s++;
++	}
++	return found;
++}
++
++/* does line `at` have the name? */
++static bool grid__line_has(const struct grid_names *g, int ax, int at,
++		const char *name, int len)
++{
++	const char *s = g->lines[ax];
++	int edge[2];
++
++	while (s != NULL && *s != '\0') {
++		int line = atoi(s);
++
++		s += strcspn(s, " ");
++		if (*s == ' ')
++			s++;
++		if (line - 1 == at && (int)strcspn(s, "/") == len &&
++				memcmp(s, name, len) == 0)
++			return true;
++		s += strcspn(s, "/");
++		if (*s == '/')
++			s++;
++	}
++	/* an area gives its first and last line names as well */
++	if (len > 6 && memcmp(name + len - 6, "-start", 6) == 0)
++		return grid__area_lines(g, name, len - 6, ax, edge) &&
++				edge[0] == at;
++	if (len > 4 && memcmp(name + len - 4, "-end", 4) == 0)
++		return grid__area_lines(g, name, len - 4, ax, edge) &&
++				edge[1] == at;
++	return false;
++}
++
++/* the count-th line of the name from line `from` on in direction step; all
++ * lines outside the template have every name. last: that of the template. */
++static int grid__line_named(const struct grid_names *g, int ax, int last,
++		const char *name, int len, int from, int step, int count)
++{
++	int at = from;
++
++	for (;; at += step) {
++		if (at < 0 || at > last)
++			return at + step * (count - 1);
++		if (grid__line_has(g, ax, at, name, len) && --count == 0)
++			return at;
++	}
++}
++
++static void grid__read_line(const struct grid_names *g, int ax, int side,
++		int last, const char *s, int n, struct grid_line *out)
++{
++	const char *end = s + n, *name = NULL;
++	int number = 0, len = 0;
++	bool span = false;
++
++	memset(out, 0, sizeof *out);
++	while (s < end) {
++		int w = 0;
++
++		while (s + w < end && !isspace((unsigned char)s[w]))
++			w++;
++		if (w == 4 && strncasecmp(s, "span", 4) == 0) {
++			span = true;
++		} else if (w > 0 && (isdigit((unsigned char)s[0]) ||
++				((s[0] == '-' || s[0] == '+') && w > 1 &&
++				 isdigit((unsigned char)s[1])))) {
++			number = atoi(s);
++			if (number > GRID_TRACKS_MAX)
++				number = GRID_TRACKS_MAX;
++			if (number < -GRID_TRACKS_MAX)
++				number = -GRID_TRACKS_MAX;
++		} else if (w > 0) {
++			name = s;
++			len = w;
++		}
++		s += w;
++		while (s < end && isspace((unsigned char)*s))
++			s++;
++	}
++	if (span) {
++		out->kind = GRID_LINE_SPAN;
++		out->n = number > 0 ? number : 1;
++		out->name = name;
++		out->name_n = len;
++		return;
++	}
++	if (name != NULL && number == 0) {
++		static const char *const words[] = { "auto", "initial",
++				"unset", "revert", "inherit", "revert-layer" };
++		char own[80];
++		unsigned int k;
++		int edge[2], i;
++
++		for (k = 0; k < NOF_ELEMENTS(words); k++)
++			if ((int)strlen(words[k]) == len &&
++					strncasecmp(name, words[k], len) == 0)
++				return;
++		/* an area's own line, or one named like that */
++		if (grid__area_lines(g, name, len, ax, edge)) {
++			out->kind = GRID_LINE_AT;
++			out->n = edge[side];
++			return;
++		}
++		if (len < (int)sizeof(own) - 6) {
++			int m = snprintf(own, sizeof own, "%.*s%s", len, name,
++					side == 0 ? "-start" : "-end");
++
++			for (i = 0; i <= last; i++)
++				if (grid__line_has(g, ax, i, own, m)) {
++					out->kind = GRID_LINE_AT;
++					out->n = i;
++					return;
++				}
++		}
++		number = 1;
++	}
++	if (number == 0)
++		return;
++	out->kind = GRID_LINE_AT;
++	if (name != NULL)
++		out->n = number > 0 ?
++			grid__line_named(g, ax, last, name, len, 0, 1, number) :
++			grid__line_named(g, ax, last, name, len, last, -1,
++					-number);
++	else
++		out->n = number > 0 ? number - 1 : last + 1 + number;
++}
++
++/**
++ * Where an item with names lies on one axis (8.3.1).
++ *
++ * \param[in] last  the template's last line on the axis
++ * \param[in] text  "start/end"
++ */
++static void grid__place_named(const struct grid_names *g, int ax, int last,
++		const char *text, int *start, int *span)
++{
++	const char *slash = strchr(text, '/');
++	struct grid_line l[2];
++	int k;
++
++	if (slash == NULL)
++		slash = text + strlen(text);
++	grid__read_line(g, ax, 0, last, text, (int)(slash - text), &l[0]);
++	grid__read_line(g, ax, 1, last, *slash != '\0' ? slash + 1 : slash,
++			*slash != '\0' ? (int)strlen(slash + 1) : 0, &l[1]);
++
++	*start = -1;
++	*span = 1;
++	if (l[0].kind == GRID_LINE_AT && l[1].kind == GRID_LINE_AT) {
++		if (l[0].n > l[1].n) {
++			struct grid_line t = l[0];
++
++			l[0] = l[1];
++			l[1] = t;
++		}
++		*start = l[0].n;
++		*span = l[1].n - l[0].n;
++	} else if (l[0].kind == GRID_LINE_AT || l[1].kind == GRID_LINE_AT) {
++		int at = l[0].kind == GRID_LINE_AT ? 0 : 1;
++		const struct grid_line *o = &l[!at];
++		int other;
++
++		if (o->kind != GRID_LINE_SPAN)
++			other = l[at].n + (at == 0 ? 1 : -1);
++		else if (o->name != NULL)
++			other = grid__line_named(g, ax, last, o->name,
++					o->name_n, l[at].n + (at == 0 ? 1 : -1),
++					at == 0 ? 1 : -1, o->n);
++		else
++			other = l[at].n + (at == 0 ? o->n : -o->n);
++		*start = at == 0 ? l[at].n : other;
++		*span = at == 0 ? other - l[at].n : l[at].n - other;
++	} else {
++		for (k = 1; k >= 0; k--)	/* the start's, if both */
++			if (l[k].kind == GRID_LINE_SPAN)
++				*span = l[k].name != NULL ? 1 : l[k].n;
++	}
++	/* no tracks before the first one here */
++	if (l[0].kind == GRID_LINE_AT || l[1].kind == GRID_LINE_AT) {
++		if (*start < 0) {
++			*span += *start;
++			*start = 0;
++		}
++		if (*start > GRID_TRACKS_MAX - 1)
++			*start = GRID_TRACKS_MAX - 1;
++	}
++	if (*span > GRID_TRACKS_MAX)
++		*span = GRID_TRACKS_MAX;
++	if (*span < 1)
++		*span = 1;
++}
++
+ /**
+  * The grid's items and the tracks they lie in (CSS Grid 8.5).
+  *
+@@ -1046,6 +1320,8 @@
+ 	int maj, mnr, n_major, n_minor, cm, cn;
+ 	bool dense, ordered = true, equal = false;
+ 	struct grid_cells cells;
++	struct grid_names names;
++	int n_lines[2];
+ 	int *last;
+ 	struct box *c;
+ 
+@@ -1144,12 +1420,26 @@
+ 		}
+ 	}
+ 
++	/* unit 778: areas are tracks of the template, with or without a size */
++	grid__names(grid->style, &names);
++	n_lines[0] = n_cols > names.size[0] ? n_cols : names.size[0];
++	n_lines[1] = n_rows > names.size[1] ? n_rows : names.size[1];
++
+ 	/* `1 / -1` ends at the last line of the template */
+ 	for (i = 0; i < g->n_items; i++) {
+ 		struct grid_item *it = &g->item[i];
+ 
+ 		for (k = 0; k < 2; k++) {
+-			int n = k == 0 ? n_cols : n_rows;
++			int n = n_lines[k];
++			const char *text = grid__str(it->box->style, k == 0 ?
++					CSS_VB_GRID_CNAMES :
++					CSS_VB_GRID_RNAMES);
++
++			if (text != NULL) {
++				grid__place_named(&names, k, n, text,
++						&it->start[k], &it->span[k]);
++				continue;
++			}
+ 
+ 			if (it->span[k] == 255)
+ 				it->span[k] = n - (it->start[k] > 0 ?
+@@ -1167,7 +1457,7 @@
+ 	mnr = !maj;
+ 
+ 	/* room for every item one after the other */
+-	n_minor = mnr == 0 ? n_cols : n_rows;
++	n_minor = mnr == 0 ? n_lines[0] : n_lines[1];
+ 	if (n_minor < 1)
+ 		n_minor = 1;
+ 	cells.minors = 0;
+@@ -1258,7 +1548,7 @@
+ 	free(cells.taken);
+ 	free(last);
+ 
+-	n_major = maj == 0 ? n_cols : n_rows;
++	n_major = maj == 0 ? n_lines[0] : n_lines[1];
+ 	for (i = 0; i < g->n_items; i++) {
+ 		int end = g->item[i].start[maj] + g->item[i].span[maj];
+ 
+@@ -1267,7 +1557,7 @@
+ 	}
+ 	/* rows of the template without an item are there as well, but no
+ 	 * more minor tracks than the template and the items have */
+-	k = mnr == 0 ? n_cols : n_rows;
++	k = mnr == 0 ? n_lines[0] : n_lines[1];
+ 	for (i = 0; i < g->n_items; i++) {
+ 		int end = g->item[i].start[mnr] + g->item[i].span[mnr];
+ 
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -1524,6 +1524,44 @@
+ 	bool row = arg >= 2, end = (arg & 1) != 0;
+ 	int start = (int)((v >> (row ? 16 : 8)) & 0xff);
+ 	int span = (int)((v >> (row ? 24 : 0)) & 0xff);
++	lwc_string *named = css_computed_vb_grid_str(c->st, row ?
++			CSS_VB_GRID_RNAMES : CSS_VB_GRID_CNAMES);
++
++	/* unit 778: "start/end" in words; a number goes before the name */
++	if (named != NULL) {
++		const char *s = lwc_string_data(named), *name = NULL, *num = NULL;
++		int n, name_n = 0, num_n = 0;
++
++		if (end)
++			s += strcspn(s, "/") + (strchr(s, '/') != NULL);
++		for (; *s != '\0' && *s != '/'; s += n + (s[n] == ' ')) {
++			n = (int) strcspn(s, " \t\n/");
++			if (n == 4 && strncasecmp(s, "span", 4) == 0) {
++				put(c->out, "span ");
++			} else if ((*s >= '0' && *s <= '9') || (n > 1 &&
++					*s == '-' && s[1] >= '0' &&
++					s[1] <= '9')) {
++				num = s;
++				num_n = n;
++			} else if (n > 0) {
++				name = s;
++				name_n = n;
++			} else {
++				n = 1;	/* some other space */
++			}
++			if (s[n] == '\0')
++				break;
++		}
++		for (n = 0; n < num_n + name_n; n++) {
++			char one[2] = { 0, 0 };
++
++			if (n == num_n && num_n > 0)
++				put(c->out, " ");
++			one[0] = n < num_n ? num[n] : name[n - num_n];
++			put(c->out, one);
++		}
++		return;
++	}
+ 
+ 	if (span == 255) {		/* to the last line */
+ 		if (end)
+@@ -2046,6 +2084,26 @@
+ 	cv_buf_free(&prev);
+ }
+ 
++/* unit 778: "a a/b c" is "a a" "b c" */
++static void f_grid_areas(struct cv *c, int arg)
++{
++	lwc_string *areas = css_computed_vb_grid_str(c->st, CSS_VB_GRID_AREAS);
++	const char *s;
++	char one[2] = { 0, 0 };
++
++	(void) arg;
++	if (areas == NULL) {
++		put(c->out, "none");
++		return;
++	}
++	put(c->out, "\"");
++	for (s = lwc_string_data(areas); *s != '\0'; s++) {
++		one[0] = *s;
++		put(c->out, *s == '/' ? "\" \"" : one);
++	}
++	put(c->out, "\"");
++}
++
+ /* grid-area, grid-column, grid-row: lines from the end that are auto are
+  * left out */
+ static void f_grid_area(struct cv *c, int arg)
+@@ -2359,7 +2417,7 @@
+ 	{ "grid-row-start", "auto",
+ 		f_grid_line, 2, NULL, CV_LONG },
+ 	{ "grid-template-areas", "none",
+-		NULL, 0, NULL, CV_LONG },
++		f_grid_areas, 0, NULL, CV_LONG },
+ 	{ "grid-template-columns", "none",
+ 		f_tracks, 0, NULL, CV_LONG },
+ 	{ "grid-template-rows", "none",
