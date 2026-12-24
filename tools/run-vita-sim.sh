@@ -930,6 +930,7 @@ NET-late-charset-parts http://127.0.0.1:$HP/parts/JS-777-late-charset-parts.html
 JS-778-grid-names file:///app0:/testpages/JS-778-grid-names.html
 JS-779-grid-tracks file:///app0:/testpages/JS-779-grid-tracks.html
 JS-780-style-object file:///app0:/testpages/JS-780-style-object.html
+CSS-781-gradients file:///app0:/testpages/CSS-781-gradients.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4051,6 +4052,22 @@ r780=$(pgseg JS-780-style-object | sed -n 's/.*\(SO780: [0-9]*\/[0-9]* passed\).
 echo "  JS-780-style-object: ${r780:-no result} (SO780: 976/976 passed)"
 pgseg JS-780-style-object | grep -o '\[js\] SO780 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r780" = "SO780: 976/976 passed" ] || fail "the style object (JS-780-style-object)"
+# Unit 781: gradients and backgrounds of several layers: what getComputedStyle() says of them, and
+# points of the picture against Chromium's (tools/vita-sim/samples-781.txt, each colour within 10).
+r781=$(pgseg CSS-781-gradients | sed -n 's/.*\(BG781: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-781-gradients: ${r781:-no result} (BG781: 449/449 passed)"
+pgseg CSS-781-gradients | grep -o '\[js\] BG781 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r781" = "BG781: 449/449 passed" ] || fail "backgrounds with layers (CSS-781-gradients)"
+s781=$(ls "$OUT"/snaps/N-*-CSS-781-gradients.png 2>/dev/null | head -1)
+p781=
+if [ -n "$s781" ]; then
+	p781=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s781" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-781.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-781.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 10 || d < -10) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+echo "  CSS-781-gradients points: ${p781##*|}${p781%%|*} (517 of 517)"
+[ "$p781" = "|517 of 517" ] || fail "gradients drawn (CSS-781-gradients)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -6867,12 +6884,19 @@ nb3=$(grep -c "^PLOT BITMAP X .* Y .* WIDTH 450 HEIGHT 225$" "$bp" 2>/dev/null |
 nb4=$(grep -c "^PLOT BITMAP X .* Y .* WIDTH 99 HEIGHT 50$" "$bp" 2>/dev/null || true)
 echo "  CSS-bgsizepct: 100%=$nb1 50%=$nb2 150%=$nb3 33%x25%=$nb4 (1 each expected)"
 [ "${nb1:-0}" = 1 ] && [ "${nb2:-0}" = 1 ] && [ "${nb3:-0}" = 1 ] && [ "${nb4:-0}" = 1 ] || fail "background-size percentages"
-# The 320x200 gradient box at 50% 50% tiles: its stripes are 160 wide in two
-# columns, and none spans the whole 320 (an untiled gradient would).
-g160=$(awk '/^PLOT RECT/ && $8 - $4 == 160 && $10 - $6 < 20 { print $4 }' "$bp" 2>/dev/null | sort -u | wc -l)
-g320=$(awk '/^PLOT RECT/ && $8 - $4 == 320 && $10 - $6 > 1 && $10 - $6 < 20 { n++ } END { print n + 0 }' "$bp" 2>/dev/null)
-echo "  CSS-bgsizepct gradient: $g160 tile columns of 160, $g320 full-width stripes (2, 0 expected)"
-[ "$g160" = 2 ] && [ "$g320" = 0 ] || fail "background-size percentage gradient"
+# The 320x200 gradient box at 50% 50% is two tiles high (unit 781: by its
+# pixels; they were counted by the stripes the gradient was drawn in). Down
+# x=775, reds are 0, green and blue Chromium's within 6.
+bgs781s=$(ls "$OUT"/snaps/N-*-CSS-bgsizepct.png 2>/dev/null | head -1)
+bgs781=
+[ -z "$bgs781s" ] || bgs781=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$bgs781s" \
+	775,232 775,280 775,327 775,333 775,380 775,427 | awk '{ printf "%s,%s,%s ", $2, $3, $4 }')
+bgs781n=$(echo "$bgs781" | awk '{ split("0,134,201 0,101,152 0,70,105 0,134,201 0,101,152 0,70,105", w, " "); n = 0
+	for (i = 1; i <= 6; i++) { split($i, a, ","); split(w[i], b, ","); bad = $i == ""
+		for (k = 1; k <= 3; k++) { d = a[k] - b[k]; if (d > 6 || d < -6) bad = 1 }
+		if (!bad) n++ } print n }')
+echo "  CSS-bgsizepct gradient: ${bgs781:-none} $bgs781n of 6 as Chromium's (6)"
+[ "$bgs781n" = 6 ] || fail "background-size percentage gradient"
 # :is() / :where() (patch 91): each case that matches draws one 10px-high
 # block of its own width; 105 must not match, 198-199 must lose; 197
 # (:not(:where())) matches since patch 328.

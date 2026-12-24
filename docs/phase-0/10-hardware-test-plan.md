@@ -37533,3 +37533,28 @@ The first gate was red, on one row of `JS-appearance196` (21/22), which the wide
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate780.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 781: gradients and backgrounds of several layers
+
+**Problem.** Gradients were made by rewriting the sheet into two colours and an angle, for one layer. Radial, conic and repeating ones became one colour, stripes or nothing; stops at lengths, hints, `background-size` with a gradient, a gradient over an image, and `background-clip: text` with one were guessed at. `background-size` was inherited by children.
+
+**Fix (patches 781, libcss and netsurf).** libcss reads `background` and its longhands by the grammar and keeps what does not fit the old properties as text (`p_vb_background.c`); a wrong value leaves the declaration before it standing. The new `html/bg_layers.c` draws the layers: linear, radial, conic, repeating, in the colour spaces of CSS Color 4, tiled, in round corners, inline, and as the colour of text. An axis-aligned gradient is drawn as strips, the others as bitmaps, of which the last 48 or 3 MB are kept. Some 2,000 lines of the old rewriting are gone.
+
+**Tests.** `CSS-781-gradients`: 92 boxes and texts. 449 computed values as Chromium's (259 before) and 517 points of the picture within 10 of Chromium's. The mean difference over the 92 boxes is 0.1 of 255. The gate's old check of a tiled gradient counted the stripes it was drawn in; it now compares six points with Chromium. Gradients changed by a class, by `style` and on `<body>` are drawn anew (looked at, not in the gate).
+
+Parts taken out, of the 517 points: repeating 514; hints 514; colour spaces 505; corner-sized ellipses 515; round corners 510; the colour of text 489; inline boxes 515; all layers but the first 483. The computed lists: 371 of 449. (All but the text were counted before its 28 points were added.)
+
+**Sanitizers.** ASan, UBSan and the leak check over all 791 test pages, with netsurf, libcss and libdom compiled for ASan and netsurf for UBSan too: no memory error, no leak. UBSan names six places, none of this unit: colours made with `255 << 24` in an `int` (`main.c`, `hints.c` twice, `bitmap.h`), the negation of `INT_MIN` in `layout.c`, a null pointer with length 0 in `css_rewrite.c`. 153,000 garbled backgrounds: no report.
+
+**Correction of earlier records.** While checking which code this run had really covered:
+- the entries of units 757 to 768 say that ASan found no memory error. The simulators kept from those runs (759, 761 to 763, 765 to 768) are linked with ASan, but no netsurf, libdom or libcss code in them was compiled for it: only the leak check and the C library calls ASan replaces could have reported anything.
+- the entries of 779 and 780 name undefined-behaviour checks. There were none; their ASan part holds.
+- the first run of this unit had not covered `redraw.c`, `bg_layers.c` and the other changed files either, and is not counted.
+The run above has the code of all these units in it, as it is now. For the ASan lines of 731, 732, 743, 747, 749 and 750 the simulators were not kept, so it is not known what they covered; their code is in this run too. The build script now names every object without checks.
+
+Wide run against the build of 780: 726 pictures against Chromium. `CSS-background-size-pct`, `CSS-701-text-alpha` and `CSS-691-download` are closer. The mean is 1.230 -> 1.249, from `JS-list-nested-stall`, `JS-mixed-siblings` and `JS-class-churn`: run again three times on both builds they give the same numbers on both, or wander on both. `JS-appearance196` has another text since 780.
+
+**Left.** On a turned or scaled box a gradient is its mean colour. `background-repeat: space` is drawn as `repeat`, `background-attachment: fixed` is ignored for layers. `getComputedStyle()` keeps `0.4turn` and `at right 10px bottom 10px` as written, and gives one value of `background-origin`, `-clip` and `-attachment` for all layers.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate781.log exit 0, on the stack through the unit before it.
