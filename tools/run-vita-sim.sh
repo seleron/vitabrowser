@@ -925,6 +925,8 @@ JS-774-parse-quirks file:///app0:/testpages/JS-774-parse-quirks.html
 JS-775-late-charset file:///app0:/testpages/JS-775-late-charset.html
 JS-775-late-utf8 file:///app0:/testpages/JS-775-late-utf8.html
 JS-776-cell-height file:///app0:/testpages/JS-776-cell-height.html
+NET-sheet-wait http://127.0.0.1:$HP/parts/JS-777-sheet-wait.html
+NET-late-charset-parts http://127.0.0.1:$HP/parts/JS-777-late-charset-parts.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4021,6 +4023,15 @@ r776=$(pgseg JS-776-cell-height | sed -n 's/.*\(CH776: [0-9]*\/[0-9]* passed\).*
 echo "  JS-776-cell-height: ${r776:-no result} (CH776: 21/21 passed)"
 pgseg JS-776-cell-height | grep -o '\[js\] CH776 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r776" = "CH776: 21/21 passed" ] || fail "heights of table cells once painted (JS-776-cell-height)"
+# Unit 777: a script that measures waits for the sheets before it (served slowly; Chromium 8/8 and 1/1).
+r777=$(pgseg NET-sheet-wait | sed -n 's/.*\(SW777: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  NET-sheet-wait: ${r777:-no result} (SW777: 8/8 passed)"
+pgseg NET-sheet-wait | grep -o '\[js\] SW777 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r777" = "SW777: 8/8 passed" ] || fail "measurements with sheets on their way (NET-sheet-wait)"
+r777=$(pgseg NET-late-charset-parts | sed -n 's/.*\(PC777: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  NET-late-charset-parts: ${r777:-no result} (PC777: 1/1 passed)"
+pgseg NET-late-charset-parts | grep -o '\[js\] PC777 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r777" = "PC777: 1/1 passed" ] || fail "an encoding told late in a page that comes in parts (NET-late-charset-parts)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

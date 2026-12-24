@@ -37447,3 +37447,23 @@ Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean dista
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate776.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 777: a script that measures waits for the sheets before it
+
+**Problem.** Browsers do not run a script before the sheets of the `<link>`s that stand before it are in. Here it runs at once, and the sizes it asked for were `undefined`, computed styles those without the sheet.
+
+**Fix (patch 777, netsurf).** The script runs at once as before, and waits only when it asks for sizes or styles: the fetches go on meanwhile, imported sheets too, and nothing else of the page runs. 3 s for all the scripts of a page together; after a wait in vain there is no other.
+The page itself loses no time by it: its first layout needs those sheets anyway. The browser does not answer the buttons during such a wait.
+
+**Tests.** `JS-777-sheet-wait` (SW777 8/8; 1 of 8 before) and `JS-777-late-charset-parts` (PC777 1/1: the encoding changes while the rest of the page arrives in parts; nothing is lost or there twice). Both pass in Chromium. The test server got `/parts/`, which sends a page in parts with pauses.
+
+Without the wait 2 of 8 and 0 of 1; with imported sheets not told, no result in the time given. The limit on what is parsed again (unit 775) is not noticed.
+
+AddressSanitizer and leak check over all 788 test pages with the stack of 774 to 778: no error, no leak.
+
+Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean distance 1.251 -> 1.236; farther by more than 0.05 only pages that differ from run to run.
+
+**Left.** Scripts that do not measure still run before the sheets are in.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate777.log exit 0, on the stack through the unit before it.

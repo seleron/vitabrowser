@@ -187,6 +187,22 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
             # proves timers keep running while it is in flight.
             time.sleep(1.0)
             self.path = self.path[len("/slow"):]
+        if self.path.startswith("/parts/"):
+            # Unit 777: a page that comes in parts, with 0.7 s at each
+            # <!--part-->: what is after it arrives while a script waits.
+            with open(self.translate_path(path[len("/parts"):]), "rb") as f:
+                parts = f.read().split(b"<!--part-->")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length",
+                             str(sum(len(p) for p in parts)))
+            self.end_headers()
+            for i, p in enumerate(parts):
+                if i:
+                    time.sleep(0.7)
+                self.wfile.write(p)
+                self.wfile.flush()
+            return
         return super().do_GET()
 
     def do_POST(self):

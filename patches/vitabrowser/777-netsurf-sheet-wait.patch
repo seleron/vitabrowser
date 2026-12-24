@@ -1,0 +1,197 @@
+# netsurf: a script that measures waits for the sheets before it (patch 777)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 776)
+#
+#
+# Browsers do not run a script before the style sheets that stand before it are in. Here it
+# runs at once, so that the page need not wait for them when nobody asks; but a script that
+# asked for sizes or styles then got none (undefined, 0px).
+# - css.c: html_css_wait(): it waits then, 3 s for all the scripts of a page, while all
+#   fetches go on; imported sheets too. html.c: html_early_boxes_can() asks for it.
+# - fetch.c, curl.c: fetch_run_wait(): waits for traffic and lets the fetchers work.
+# - tools/vita-sim/httpd.py: /parts/: a page that arrives in parts.
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -318,6 +318,12 @@
+ }
+ 
+ #ifndef WITH_CURL
++bool fetch_curl_wait(int ms)
++{
++	(void)ms;
++	return false;
++}
++
+ /* no transfers without curl: every body fails at once */
+ struct fetch_get_set {
+ 	unsigned int n;
+@@ -390,6 +396,15 @@
+ }
+ 
+ /* exported interface documented in content/fetch.h */
++bool fetch_run_wait(int ms)
++{
++	if (!fetch_curl_wait(ms))
++		return false;
++	fetch_pump();
++	return true;
++}
++
++/* exported interface documented in content/fetch.h */
+ void fetch_kick(void *unused)
+ {
+ 	/* As fetch_start() does after queueing: dispatch, and poll the
+diff --git a/content/fetch.h b/content/fetch.h
+--- a/content/fetch.h
++++ b/content/fetch.h
+@@ -218,6 +218,18 @@
+  */
+ void fetch_run_local(void);
+ 
++/**
++ * Let all fetches go on now, for a script that waits for one, and wait for
++ * traffic up to ms milliseconds (unit 777). Their clients are told later, or
++ * by llcache_handle_catch_up().
++ *
++ * \return false if that cannot be done here (called from a fetcher)
++ */
++bool fetch_run_wait(int ms);
++
++/** its waiting (curl.c) */
++bool fetch_curl_wait(int ms);
++
+ 
+ /**
+  * Check if a URL's scheme can be fetched.
+diff --git a/content/fetchers/curl.c b/content/fetchers/curl.c
+--- a/content/fetchers/curl.c
++++ b/content/fetchers/curl.c
+@@ -2021,6 +2021,15 @@
+  *
+  * Must be called regularly to make progress on fetches.
+  */
++/* exported interface documented in content/fetch.h */
++bool fetch_curl_wait(int ms)
++{
++	if (inside_curl || fetch_curl_multi == NULL)
++		return false;
++	curl_multi_poll(fetch_curl_multi, NULL, 0, ms, NULL);
++	return true;
++}
++
+ static void fetch_curl_poll(lwc_string *scheme_ignored)
+ {
+ 	int running, queue;
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -32,6 +32,7 @@
+ 
+ #include "utils/nsoption.h"
+ #include "utils/corestrings.h"
++#include <nsutils/time.h>
+ #include "utils/log.h"
+ #include "netsurf/inttypes.h"
+ #include "netsurf/misc.h"
+@@ -767,6 +768,58 @@
+ 		html_proceed_to_done(c);
+ }
+ 
++/* unit 777: the clients of a sheet and of those it imports are told what has
++ * come */
++static void html_css_sheet_catch_up(hlcache_handle *h, int deep)
++{
++	struct nscss_import *im;
++	uint32_t i, n;
++
++	if (deep < 8 && hlcache_handle_get_content(h) != NULL &&
++	    content_get_type(h) == CONTENT_CSS) {
++		im = nscss_get_imports(h, &n);
++		for (i = 0; i < n; i++)
++			if (im[i].c != NULL)
++				html_css_sheet_catch_up(im[i].c, deep + 1);
++	}
++	hlcache_handle_catch_up(h);
++}
++
++/* exported function documented in html/css.h */
++void html_css_wait(html_content *c)
++{
++	uint64_t t0, now;
++	unsigned int i;
++
++	if (c->css_flushing || c->aborted || c->css_waited >= HTML_CSS_WAIT_MS)
++		return;
++	nsu_getmonotonic_ms(&t0);
++	now = t0;
++	c->css_flushing = true;
++	while (!html_css_sheets_settled(c) &&
++	       c->css_waited + (now - t0) < HTML_CSS_WAIT_MS) {
++		if (!fetch_run_wait(20))
++			break;
++		for (i = 0; i < c->stylesheet_count; i++) {
++			hlcache_handle *h = c->stylesheets[i].sheet;
++
++			if (h != NULL && content_get_status(h) !=
++					CONTENT_STATUS_DONE)
++				html_css_sheet_catch_up(h, 0);
++		}
++		nsu_getmonotonic_ms(&now);
++	}
++	c->css_flushing = false;
++	/* (a wait in vain is the last one) */
++	c->css_waited = html_css_sheets_settled(c) ?
++			c->css_waited + (unsigned int) (now - t0) :
++			HTML_CSS_WAIT_MS;
++	if (c->base.active == 0 && !c->conversion_begun)
++		guit->misc->schedule(0, html_css_flushed_done, c);
++	macsurf_debug_log_writef("LIFE sheets: a script waited %ld ms",
++			(long) (now - t0));
++}
++
+ /* exported function documented in html/css.h */
+ void html_css_flush_styles(struct content *cc)
+ {
+diff --git a/content/handlers/html/css.h b/content/handlers/html/css.h
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -143,6 +143,14 @@
+  */
+ void html_css_catch_up(struct html_content *c);
+ 
++/**
++ * Wait for the sheets of <link>s that are on their way, for a script that
++ * measures while the page is being parsed: browsers do not run it before they
++ * are in (unit 777). HTML_CSS_WAIT_MS for all the scripts of a page.
++ */
++#define HTML_CSS_WAIT_MS 3000
++void html_css_wait(struct html_content *c);
++
+ /** The selection context is made anew from the sheets there are, if all of
+  * them are in (css.c). */
+ void html_css_refresh_selection_context(struct html_content *c);
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -5651,6 +5651,8 @@
+ 	}
+ 	if (h->css_inline_new || !html_css_sheets_settled(h))
+ 		html_css_catch_up(h);
++	if (!html_css_sheets_settled(h))
++		html_css_wait(h);	/* unit 777 */
+ 	return h->stylesheets[STYLESHEET_BASE].sheet != NULL &&
+ 		html_css_sheets_settled(h);
+ }
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -215,6 +215,8 @@
+ 				 * can still change it */
+ 	unsigned int early_gen;
+ 	long early_us;
++	/** unit 777: ms that scripts have waited for sheets (html_css_wait) */
++	unsigned int css_waited;
+ 
+ 	/** VitaBrowser unit 773: the root box is made to fill the viewport,
+ 	 * for what is placed in it and painted under it. By how much, and the
