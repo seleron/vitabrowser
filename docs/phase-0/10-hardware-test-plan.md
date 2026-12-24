@@ -37407,3 +37407,24 @@ Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate774.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 775: an encoding told late does not stop the page
+
+**Problem.** A `<meta charset>` that comes after a `<script src>` and names another encoding than the one guessed left the page unloaded, for good: the parser stops there and says so, and the code that lets it go on after a script took that for an error.
+A page is read as Windows-1252 until it says otherwise, so UTF-8 pages did it too when the `<meta>` came after the first kilobyte. Found with a test page for unit 774.
+
+**Fix (patch 775, netsurf).** The page is parsed anew in the encoding told, as it was when no script stood before the `<meta>`; only with the data the parser had been given: what has come since follows by itself.
+`document.characterSet`, `charset` and `inputEncoding` said UTF-8 for every page; they say what the page was read in.
+
+**Tests.** `JS-775-late-charset` (LC775 9/9) and `JS-775-late-utf8` (LU775 4/4); neither loaded before. Both pass in Chromium.
+
+Without the handling of the change neither page loads. The pages do not notice when the boxes made before are not dropped, or when the parser is given all the data there is.
+
+AddressSanitizer and leak check over all 788 test pages with the stack of 774 to 778: no error, no leak.
+
+Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean distance 1.251 -> 1.236; farther by more than 0.05 only pages that differ from run to run.
+
+**Left.** Scripts before the `<meta>` run twice, as they did for the pages without `<script src>` (browsers look for the `<meta>` in the first 1024 bytes before they parse).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate775.log exit 0, on the stack through the unit before it.

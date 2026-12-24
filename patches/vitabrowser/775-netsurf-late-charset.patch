@@ -1,0 +1,227 @@
+# netsurf: an encoding that is told late does not stop the page (patch 775)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 774)
+#
+#
+# <script src> and then <meta charset> with another encoding than the one guessed: the parser
+# stopped at the <meta> with ENCODINGCHANGE when it was let go on after the script, and
+# nobody took that up: the page never loaded.
+# - script.c: deferred_parser_unpause(): as html_process_data() does, the page is parsed
+#   anew in that encoding; html.c: also when the parse is completed.
+# - html.c, macsurf_qjs.c, vita_polyfill.js: document.characterSet, charset and
+#   inputEncoding tell the encoding (html_encoding_name) and not always UTF-8.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -94,6 +94,8 @@
+ extern unsigned long macsurf_box_backlink_cleared;
+ extern int macsurf__cascade_probe_armed;
+ 
++static nserror html_process_encoding_change(struct content *c,
++		const char *data, unsigned int size);	/* unit 775 */
+ /* Patch 309 - forward: per-content last-full-conversion cost, defined with
+  * the RECONVPHASE instrumentation below; seeded in html_box_convert_done. */
+ static void html_note_full_us(struct content *c, double us);
+@@ -1790,6 +1792,43 @@
+ #endif
+ }
+ 
++/* exported interface documented in html/private.h */
++nserror html_encoding_told(html_content *h)
++{
++	return html_process_encoding_change(&h->base, NULL, 0);
++}
++
++/* exported interface documented in html/private.h */
++const char *html_encoding_name(html_content *h)
++{
++	/* the parser's names that are not the standard's (Encoding, 4.2) */
++	static const struct { const char *ours, *name; } map[] = {
++		{ "ISO-8859-1", "windows-1252" }, { "US-ASCII", "windows-1252" },
++		{ "ISO-8859-9", "windows-1254" }, { "ISO-8859-11", "windows-874" },
++		{ "TIS-620", "windows-874" }, { "GB2312", "GBK" },
++		{ "GB18030", "gb18030" }, { "KS_C_5601-1987", "EUC-KR" },
++		{ "Windows-31J", "Shift_JIS" }, { "macintosh", "macintosh" },
++	};
++	dom_hubbub_encoding_source src;
++	const char *enc = h->early_encoding ? NULL : h->encoding;
++	unsigned int i;
++
++	if (enc == NULL && h->parser != NULL)
++		enc = dom_hubbub_parser_get_encoding(h->parser, &src);
++	if (enc == NULL)
++		return "UTF-8";
++	for (i = 0; i < sizeof(map) / sizeof(map[0]); i++)
++		if (strcasecmp(enc, map[i].ours) == 0)
++			return map[i].name;
++	if (strncasecmp(enc, "windows-", 8) == 0) {
++		static char low[24];
++
++		snprintf(low, sizeof(low), "windows-%s", enc + 8);
++		return low;
++	}
++	return enc;
++}
++
+ /* VitaBrowser unit 771: the boxes that a deferred script or a module had made
+  * by measuring (html_early_boxes) become the conversion's. What the scripts
+  * have changed since goes in first, so that the first picture is the page they
+@@ -2418,6 +2457,11 @@
+ 	}
+ 
+ 	source_data = content__get_source_data(c, &source_size);
++	/* unit 775: what has come since is still to be given to the parser */
++	if (source_data != NULL && c->llcache != NULL &&
++	    llcache_handle_get_told(c->llcache) > 0 &&
++	    llcache_handle_get_told(c->llcache) < source_size)
++		source_size = llcache_handle_get_told(c->llcache);
+ 
+ 	/* fixes506: don't feed a NULL/empty buffer to the parser. After
+ 	 * a double-destroy nulls c->llcache, content__get_source_data
+@@ -2892,6 +2936,10 @@
+ 		htmlc->parse_gen++;	/* unit 774 */
+ 		/* complete parsing */
+ 		error = dom_hubbub_parser_completed(htmlc->parser);
++		if (error == (DOM_HUBBUB_HUBBUB_ERR |
++				HUBBUB_ENCODINGCHANGE) &&
++		    html_encoding_told(htmlc) == NSERROR_OK)	/* unit 775 */
++			error = dom_hubbub_parser_completed(htmlc->parser);
+ 		if (error == DOM_HUBBUB_HUBBUB_ERR_PAUSED) {
+ 			/* The parse paused on a synchronous <script src>. The parser
+ 			 * is resumed by the DEFERRED unpause (macos9_schedule_unpause
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -771,6 +771,13 @@
+ extern struct dom_string *html_dom_string_type;
+ extern struct dom_string *html_dom_string_src;
+ 
++/** VitaBrowser unit 775: the parser has stopped at a <meta> with another
++ * encoding: the page is parsed anew in that (html.c) */
++nserror html_encoding_told(struct html_content *h);
++
++/** the page's encoding by the name browsers give it, "UTF-8" if unknown */
++const char *html_encoding_name(struct html_content *h);
++
+ /** VitaBrowser unit 774: the parser has got as far as a script (html.c) */
+ void html_parse_went_on(struct html_content *h);
+ 
+diff --git a/content/handlers/html/script.c b/content/handlers/html/script.c
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -858,6 +858,16 @@
+ 		}
+ 	}
+ 	err = dom_hubbub_parser_pause(parent->parser, false);
++	/* unit 775: the page tells its encoding after the script: parsed again
++	 * in it, as in html_process_data. Given up here, it never loaded. */
++	if (err == (DOM_HUBBUB_HUBBUB_ERR | HUBBUB_ENCODINGCHANGE)) {
++		if (html_encoding_told(parent) != NSERROR_OK) {
++			content_broadcast_error(&parent->base,
++					NSERROR_ENCODING_CHANGE, NULL);
++			return;
++		}
++		err = DOM_HUBBUB_OK;
++	}
+ 	if (err != DOM_HUBBUB_OK) {
+ 		macsurf_debug_log_writef("deferred_unpause: pause returned %ld",
+ 			(long)err);
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4809,6 +4809,18 @@
+ 	return ret;
+ }
+ 
++/* VitaBrowser unit 775: the name of the encoding the document is read in */
++static JSValue qjs_vb_charset(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++
++	(void) this_val; (void) argc; (void) argv;
++	return JS_NewString(ctx, c != NULL && c->handler != NULL &&
++			c->handler->type() == CONTENT_HTML ?
++			html_encoding_name((html_content *) c) : "UTF-8");
++}
++
+ /* VitaBrowser patch 743: __vitaDocWrite(text) -> true when document.write is
+  * done: the page's parser took the text at the place of the running script,
+  * or the script is one whose writes are ignored (html_script_write). */
+@@ -19644,6 +19656,7 @@
+ 	qjs_set_func(ctx, global, "__msUtf8Decode", qjs_ms_utf8_decode, 3); /* patch 542 */
+ 	qjs_set_func(ctx, global, "__msScript",  qjs_ms_current_script, 0); /* fixes1312 */
+ 	qjs_set_func(ctx, global, "__vitaDocWrite", qjs_vb_doc_write, 1); /* patch 743 */
++	qjs_set_func(ctx, global, "__vitaCharset", qjs_vb_charset, 0); /* unit 775 */
+ 	qjs_set_func(ctx, global, "__msRafFired", qjs_raf_fired, 0); /* fixes1236 */
+ 	/* localStorage persistence backend, consumed by the _Storage shim
+ 	 * below (register_browser_globals runs per navigation, so the saved
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6300,9 +6300,12 @@
+ "\t\t});\n"
+ "\t});\n"
+ "\t/* document */\n"
+-"\tacc(d, 'characterSet', function () { return 'UTF-8'; });\n"
+-"\tacc(d, 'charset', function () { return 'UTF-8'; });\n"
+-"\tacc(d, 'inputEncoding', function () { return 'UTF-8'; });\n"
++"\t/* unit 775: the encoding it was read in, not a constant */\n"
++"\t['characterSet', 'charset', 'inputEncoding'].forEach(function (k) {\n"
++"\t\tacc(d, k, function () {\n"
++"\t\t\treturn typeof g.__vitaCharset === 'function' ? g.__vitaCharset() : 'UTF-8';\n"
++"\t\t});\n"
++"\t});\n"
+ "\tacc(d, 'contentType', function () { return 'text/html'; });\n"
+ "\t/* unit 591: the document's mode (BackCompat in quirks), not a\n"
+ "\t * constant */\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6299,9 +6299,12 @@
+ 		});
+ 	});
+ 	/* document */
+-	acc(d, 'characterSet', function () { return 'UTF-8'; });
+-	acc(d, 'charset', function () { return 'UTF-8'; });
+-	acc(d, 'inputEncoding', function () { return 'UTF-8'; });
++	/* unit 775: the encoding it was read in, not a constant */
++	['characterSet', 'charset', 'inputEncoding'].forEach(function (k) {
++		acc(d, k, function () {
++			return typeof g.__vitaCharset === 'function' ? g.__vitaCharset() : 'UTF-8';
++		});
++	});
+ 	acc(d, 'contentType', function () { return 'text/html'; });
+ 	/* unit 591: the document's mode (BackCompat in quirks), not a
+ 	 * constant */
+diff --git a/content/llcache.c b/content/llcache.c
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -4976,6 +4976,12 @@
+ }
+ 
+ /* See llcache.h for documentation */
++size_t llcache_handle_get_told(const llcache_handle *handle)
++{
++	return handle->bytes;
++}
++
++/* See llcache.h for documentation */
+ const uint8_t *llcache_handle_get_source_data(const llcache_handle *handle,
+ 		size_t *size)
+ {
+diff --git a/content/llcache.h b/content/llcache.h
+--- a/content/llcache.h
++++ b/content/llcache.h
+@@ -276,6 +276,11 @@
+ nsurl *llcache_handle_get_url(const llcache_handle *handle);
+ 
+ /**
++ * How much of the source data the handle's client has been given (unit 775)
++ */
++size_t llcache_handle_get_told(const llcache_handle *handle);
++
++/**
+  * Retrieve source data of a low-level cache object
+  *
+  * \param handle  Handle to retrieve source data from

@@ -922,6 +922,8 @@ JS-773-body-height file:///app0:/testpages/JS-773-body-height.html
 JS-773-body-height-quirks file:///app0:/testpages/JS-773-body-height-quirks.html
 JS-774-parse-measure file:///app0:/testpages/JS-774-parse-measure.html
 JS-774-parse-quirks file:///app0:/testpages/JS-774-parse-quirks.html
+JS-775-late-charset file:///app0:/testpages/JS-775-late-charset.html
+JS-775-late-utf8 file:///app0:/testpages/JS-775-late-utf8.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4003,6 +4005,16 @@ r774=$(pgseg JS-774-parse-quirks | sed -n 's/.*\(PQ774: [0-9]*\/[0-9]* passed\).
 echo "  JS-774-parse-quirks: ${r774:-no result} (PQ774: 6/6 passed)"
 pgseg JS-774-parse-quirks | grep -o '\[js\] PQ774 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r774" = "PQ774: 6/6 passed" ] || fail "measurements in the parse in quirks mode (JS-774-parse-quirks)"
+# Unit 775: a <meta charset> after a script that had to be loaded; the page never loaded
+# (Chromium 9/9 and 4/4).
+r775=$(pgseg JS-775-late-charset | sed -n 's/.*\(LC775: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-775-late-charset: ${r775:-no result} (LC775: 9/9 passed)"
+pgseg JS-775-late-charset | grep -o '\[js\] LC775 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r775" = "LC775: 9/9 passed" ] || fail "an encoding told after a script (JS-775-late-charset)"
+r775=$(pgseg JS-775-late-utf8 | sed -n 's/.*\(LU775: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-775-late-utf8: ${r775:-no result} (LU775: 4/4 passed)"
+pgseg JS-775-late-utf8 | grep -o '\[js\] LU775 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r775" = "LU775: 4/4 passed" ] || fail "UTF-8 told late (JS-775-late-utf8)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
