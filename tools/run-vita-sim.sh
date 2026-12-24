@@ -911,6 +911,7 @@ NET-frame-go http://127.0.0.1:$HP/JS-763-frame-go.html
 NET-made-frames http://127.0.0.1:$HP/JS-764-made-frames.html
 JS-765-made-documents file:///app0:/testpages/JS-765-made-documents.html
 JS-766-xml file:///app0:/testpages/JS-766-xml.html
+JS-767-sheets-now file:///app0:/testpages/JS-767-sheets-now.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3933,6 +3934,12 @@ r766=$(pgseg JS-766-xml | sed -n 's/.*\(XM766: [0-9]*\/[0-9]* passed\).*/\1/p' |
 echo "  JS-766-xml: ${r766:-no result} (XM766: 47/47 passed)"
 pgseg JS-766-xml | grep -o '\[js\] XM766 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r766" = "XM766: 47/47 passed" ] || fail "XML documents (JS-766-xml)"
+# Unit 767: a new or edited <style>, CSSOM edits and adoptedStyleSheets count
+# for what the same script measures next (Chromium 41/41).
+r767=$(pgseg JS-767-sheets-now | sed -n 's/.*\(SH767: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-767-sheets-now: ${r767:-no result} (SH767: 41/41 passed)"
+pgseg JS-767-sheets-now | grep -o '\[js\] SH767 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r767" = "SH767: 41/41 passed" ] || fail "sheets a script puts in (JS-767-sheets-now)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -5514,12 +5521,15 @@ echo "  JS-new-nonplain: rows $k457r (0), parent rebuilds ${k457p} (1 or more), 
 # Patch 458: a sheet change while a <style>'s text update is pending is
 # walked against the live cascade (the full reconvert would cascade it as
 # it is), no still-loading decline, no full rebuild.
+# Unit 767: a <style>'s text no longer waits when a script measures, so the
+# page's last step has a <link> on its way, and then the boxes hold the
+# current cascade already: that branch counts too.
 k458r=$(fl_rows JS-sheet-pending CSS-sheet-pending-ref)
 k458seg=$(pgseg JS-sheet-pending)
-k458l=$(printf '%s\n' "$k458seg" | grep -c "sheet change: a sheet is still loading, against the live cascade" || true)
+k458l=$(printf '%s\n' "$k458seg" | grep -c "sheet change: a sheet is still loading\(, against the live cascade\| or changing, the boxes hold the current cascade\)" || true)
 k458d=$(printf '%s\n' "$k458seg" | grep -c "sheet change: declined (a sheet is still loading" || true)
 k458f=$(printf '%s\n' "$k458seg" | grep -c "LIFE BATCHCAUSE cause=" || true)
-echo "  JS-sheet-pending: rows $k458r (0), against the live cascade ${k458l} (1 or more), still-loading declines ${k458d} (0), full rebuilds ${k458f} (0)"
+echo "  JS-sheet-pending: rows $k458r (0), while one is loading ${k458l} (1 or more), still-loading declines ${k458d} (0), full rebuilds ${k458f} (0)"
 [ "$k458r" = 0 ] && [ "${k458l:-0}" -ge 1 ] && [ "${k458d:-1}" -eq 0 ] && [ "${k458f:-1}" -eq 0 ] || fail "a sheet change while a text update is pending"
 # Patch 459: a sheet removal and a class on <html> that change only the
 # root's own (non-inherited) style restyle the root in place (2), the page

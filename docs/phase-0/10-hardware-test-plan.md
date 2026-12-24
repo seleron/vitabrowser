@@ -37169,3 +37169,46 @@ A prototype by the element's name 46: no row shows it, `instanceof` looks at the
 `tagName` is upper case. An error's column can differ from Chromium's. No XPath. Not run on the Vita (the files compile for it).
 
 **Gate.** gate766.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 767: a sheet that a script puts in counts for what it measures next
+
+**Problem.** A script that adds a `<style>` and measures got the sizes of before. The text of a `<style>` goes through the fetchers and the two
+caches and is a sheet some rounds of the main loop later; edits by the CSSOM (`insertRule`, `rule.style`) were written into their `<style>`
+when the script had ended. CSS-in-JS libraries (emotion, styled-components) do just this: rule in, element in, measure. Of 17 such
+measurements 15 were wrong. `document.adoptedStyleSheets` took any value and did nothing; `replace()` and `replaceSync()` did not exist.
+
+**Fix (patch 767).**
+- Before a measurement the waiting CSSOM edits are written and the waiting texts become sheets: `html_css_flush_styles()` hands them out and
+  has the caches tell that one sheet's client (`hlcache_handle_catch_up()`, `llcache_handle_catch_up()`). Only sheets of `<style>`; a `<link>`
+  takes its time, as in browsers.
+- The time counts for the budget of the script's run (unit 708): a script that has spent it gets old answers, as before.
+- `document.adoptedStyleSheets`: the sheets come after the document's own, in the list's order; `push` and other changes of the list are
+  heard, `disabled` and `media` of a constructed sheet count. Each sheet's text is in a `<style>` that is in no document.
+- Scripts that run from an event of what is just loading (an image's `load`): there the caches and contents hold back all other messages
+  (fixes 460 and the guard in `content_broadcast`). The sheet's message is let through, because its client runs no scripts. With it: a sheet
+  is not freed while its own content is telling something, and `load` of the window does not come inside a script that measures.
+
+**Tests.** `JS-767-sheets-now` (SH767 41/41; Chromium 41/41), also as a file.
+
+**Two older checks changed.** `JS-sheet-pending` (patch 458): its two steps found a `<style>` still pending, which does not happen any more; a third step has a
+`<link>` on its way, and the gate counts both branches of that code. `NET-frame-go` (unit 763) failed in this unit's first gate (11 loads of 12) and
+then on the older builds too: the window's `load` does not wait for its frames', and the page began before the first one was told. It waits
+for them now.
+
+**Taken out one by one** (rows left of 39, * of 41): no flush 12; texts not handed out 12; caches not caught up 12*; CSSOM edits wait 23; adopted ones
+pruned 25; no order among adopted 40*; dropped ones stay 30; a sheet twice in the list, media, `disabled` heard, `disabled` counts, `@import`
+left out, list emptied by a wrong sheet: 38 each; `push` not heard 37; edits of adopted sheets not heard 35; `load` inside the script 40* (two
+places); fetch messages held back 40*; content messages held back: the page does not finish*. No row shows three: the later check for the load event (a guard:
+no page found that needs it), the budget, and that a mere change of order is a new version (Chromium takes no notice of a mere change
+of order, so the page does not ask).
+
+**ASan.** All 627 test pages with scripts, with libdom and netsurf built with the address sanitizer: all ended normally, no report.
+
+**Wide check.** First screens of 726 pages against Chromium: mean distance 1.232 before, 1.268 after; 3 farther, 2 closer. Two of the three
+(`JS-dom-stall`, `JS-class-stall`) were taken before their script had ended: run again one after the other, three times each, they end 8/8 and
+7/7 on both builds and were unfinished on the old build as well. The third is a GIF at another frame. Without them there is no change.
+
+**Left.** The window's `load` does not wait for the frames' (Chromium's does). While a `<link>` is loading, a new `<style>` counts only when that is done. `adoptedStyleSheets` of a shadow root is only a list: styles of shadow trees are not applied at all yet. `style.disabled`: unit 768. The
+`cssText` of a rule is as it was written, not Chromium's form. Not run on the Vita (the files compile for it).
+
+**Gate.** gate767.log exit 0, on the stack through the unit before it.

@@ -1,0 +1,939 @@
+# netsurf: A sheet that a script puts in counts for what it measures next (patch 767)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 766)
+#
+#
+# A <style> that a script adds or edits went through the fetchers and the caches and
+# was a sheet some rounds of the main loop later; CSSOM edits were written into their
+# <style> when the script had ended. What the script measured in between was the old page.
+# - html/css.c: html_css_flush_styles(), called before a measurement: the texts are
+#   handed out at once (html_css_fetcher_run, hlcache_handle_catch_up,
+#   llcache_handle_catch_up). Its time counts for the burst's budget (unit 708).
+# - html/css.c: html_css_adopt(): document.adoptedStyleSheets, after the document's own.
+# - vita_polyfill.js: replace(), replaceSync(), media and disabled of constructed
+#   sheets; adoptedStyleSheets is a list that hears of its changes.
+# - A sheet is not freed while its content is telling something, and the load event is
+#   not fired inside a script that measures.
+diff --git a/content/content.c b/content/content.c
+--- a/content/content.c
++++ b/content/content.c
+@@ -1188,6 +1188,15 @@
+ 	macos9_op_depth--;
+ }
+ 
++/* unit 767, documented in content/content_protected.h */
++bool content_broadcast_nest(bool active)
++{
++	bool was = content_broadcast_active;
++
++	content_broadcast_active = active;
++	return was;
++}
++
+ void content_broadcast(struct content *c, content_msg msg,
+ 		       const union content_msg_data *data)
+ {
+diff --git a/content/content_protected.h b/content/content_protected.h
+--- a/content/content_protected.h
++++ b/content/content_protected.h
+@@ -465,6 +465,15 @@
+ void content_set_status(struct content *c, const char *status_message);
+ 
+ /**
++ * VitaBrowser unit 767: is a message being given out? (Others wait then.)
++ * For hlcache_handle_catch_up() alone, whose client runs no scripts.
++ *
++ * \param active what is to be believed from now on
++ * \return what was
++ */
++bool content_broadcast_nest(bool active);
++
++/**
+  * Send a message to all users.
+  */
+ void content_broadcast(struct content *c, content_msg msg, const union content_msg_data *data);
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -405,7 +405,9 @@
+ 		guit->misc->schedule(50, html_css_deferred_refresh, parent);
+ 	}
+ 
+-	if (html_can_begin_conversion(parent)) {
++	/* (begun already, it would go on to the load event; unit 767: not
++	 * while a script is running) */
++	if (!parent->css_flushing && html_can_begin_conversion(parent)) {
+ 		html_begin_conversion(parent);
+ 	}
+ 
+@@ -417,7 +419,8 @@
+ 	if ((event->type == CONTENT_MSG_DONE ||
+ 	     event->type == CONTENT_MSG_ERROR) &&
+ 	    content__get_status(&parent->base) == CONTENT_STATUS_READY &&
+-	    parent->base.active == 0)
++	    parent->base.active == 0 &&
++	    !parent->css_flushing)	/* unit 767: a script is running */
+ 		html_proceed_to_done(parent);
+ 
+ 	return NSERROR_OK;
+@@ -544,6 +547,7 @@
+ 	c->stylesheets[c->stylesheet_count].mod_count = 0;	/* patch 318 */
+ 	c->stylesheets[c->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	c->stylesheets[c->stylesheet_count].mark_pending = false;
++	c->stylesheets[c->stylesheet_count].adopted = 0;	/* unit 767 */
+ 	c->stylesheets[c->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	c->stylesheets[c->stylesheet_count].reach_cur = NULL;
+ 	c->stylesheet_count++;
+@@ -557,6 +561,15 @@
+ static void html_css_reach_capture(html_content *c,
+ 		struct html_stylesheet *s);
+ 
++/* unit 767: its content is telling its users something just now */
++static bool html_css_sheet_busy(const struct html_stylesheet *s)
++{
++	struct content *c = s->sheet == NULL ? NULL :
++			hlcache_handle_get_content(s->sheet);
++
++	return c != NULL && c->broadcast_in_progress;
++}
++
+ static bool
+ html_css_process_modified_style(html_content *c, struct html_stylesheet *s)
+ {
+@@ -669,12 +682,127 @@
+ 	}
+ 
+ 	s->modified = true;
++	c->css_inline_new = true;	/* unit 767 */
+ 
+ 	guit->misc->schedule(0, html_css_process_modified_styles, c);
+ 
+ 	return true;
+ }
+ 
++/* exported function documented in html/css.h */
++void html_css_adopt(struct content *cc, dom_node **nodes, unsigned int n)
++{
++	html_content *c = (html_content *) cc;
++	unsigned int i, j;
++	bool gone = false, moved = false;
++
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++) {
++		struct html_stylesheet *s = &c->stylesheets[i];
++
++		if (s->adopted == 0 || s->unused)
++			continue;
++		for (j = 0; j < n && nodes[j] != s->node; j++)
++			;
++		if (j == n) {
++			s->adopted = 0;
++			gone = true;
++		} else if (s->adopted != j + 1) {
++			s->adopted = j + 1;
++			s->uid = html_css_new_uid();	/* another context */
++			moved = true;
++		}
++	}
++	for (j = 0; j < n; j++) {
++		for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
++			if (c->stylesheets[i].node == nodes[j] &&
++			    !c->stylesheets[i].unused)
++				break;
++		/* its text came first and made the entry; an empty sheet
++		 * has had none */
++		if (i == c->stylesheet_count &&
++		    (!html_css_update_style(c, nodes[j]) ||
++		     i == c->stylesheet_count))
++			continue;
++		if (c->stylesheets[i].adopted == 0) {
++			c->stylesheets[i].adopted = j + 1;
++			c->stylesheets[i].uid = html_css_new_uid();
++			moved = true;
++		}
++	}
++	if (gone)
++		(void) html_css_prune_detached_sheets(c);
++	else if (moved)
++		html_css_refresh_selection_context(c);
++#ifdef WITH_QUICKJS
++	if (gone || moved)
++		macos9_js_mark_dom_dirty_sheets(&c->base);
++#endif
++}
++
++/* VitaBrowser unit 767: what the last sheet's coming would have done, had it
++ * not come while a script measured */
++static void html_css_flushed_done(void *pw)
++{
++	html_content *c = pw;
++
++	if (!c->aborted && c->conversion_begun &&
++	    content__get_status(&c->base) == CONTENT_STATUS_READY &&
++	    c->base.active == 0)
++		html_proceed_to_done(c);
++}
++
++/* exported function documented in html/css.h */
++void html_css_flush_styles(struct content *cc)
++{
++	html_content *c = (html_content *) cc;
++	unsigned int i, tries;
++	bool waits = false;
++
++	if (!c->css_inline_new || c->css_flushing || c->aborted ||
++	    !c->conversion_begun || c->layout == NULL ||
++	    c->select_ctx == NULL || c->reflowing)
++		return;
++
++	/* This script may run because the old sheet of one has just been told
++	 * done: that one is not to be freed below the telling. */
++	for (i = 0; i < c->stylesheet_count; i++)
++		if (c->stylesheets[i].modified &&
++		    html_css_sheet_busy(&c->stylesheets[i]))
++			return;
++
++	c->css_flushing = true;
++	guit->misc->schedule(-1, html_css_process_modified_styles, c);
++	html_css_process_modified_styles(c);
++	html_css_fetcher_run();
++	for (i = 0; i < c->stylesheet_count; i++) {
++		if (c->stylesheets[i].modified) {
++			waits = true;
++			continue;
++		}
++		if (c->stylesheets[i].mod_count == 0)
++			continue;	/* a <link>: it takes its time */
++		for (tries = 0; tries < 4; tries++) {
++			/* the handle can go away while its client is told */
++			hlcache_handle *h = c->stylesheets[i].sheet;
++
++			/* (no content yet reads as an error too) */
++			if (h == NULL || (hlcache_handle_get_content(h) != NULL &&
++			    (content_get_status(h) == CONTENT_STATUS_DONE ||
++			     content_get_status(h) == CONTENT_STATUS_ERROR)))
++				break;
++			if (!hlcache_handle_catch_up(h) || tries == 3) {
++				waits = true;
++				break;
++			}
++		}
++	}
++	c->css_flushing = false;
++	c->css_inline_new = waits;
++	if (content__get_status(&c->base) == CONTENT_STATUS_READY &&
++	    c->base.active == 0)
++		guit->misc->schedule(0, html_css_flushed_done, c);
++}
++
+ 
+ /* exported function documented in html/css.h */
+ bool html_css_process_style(html_content *c, dom_node *node)
+@@ -805,6 +933,7 @@
+ 	htmlc->stylesheets[htmlc->stylesheet_count].mod_count = 0;	/* patch 318 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].mark_pending = false;
++	htmlc->stylesheets[htmlc->stylesheet_count].adopted = 0;	/* unit 767 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_cur = NULL;
+ 
+@@ -888,6 +1017,7 @@
+ 
+ 	guit->misc->schedule(-1, html_css_process_modified_styles, html);
+ 	guit->misc->schedule(-1, html_css_deferred_refresh, html);	/* 266 */
++	guit->misc->schedule(-1, html_css_flushed_done, html);	/* 767 */
+ 
+ 	for (i = 0; i != html->stylesheet_count; i++) {
+ 		html_css_reach_table_free(html->stylesheets[i].reach_prev);
+@@ -936,7 +1066,8 @@
+ 		dom_node *walk;
+ 		bool attached = true;
+ 
+-		if (hsheet->unused || hsheet->node == NULL)
++		if (hsheet->unused || hsheet->node == NULL ||
++		    hsheet->adopted != 0)	/* unit 767 */
+ 			continue;
+ 
+ 		/* Walk the parent chain: attached iff it reaches the
+@@ -996,8 +1127,12 @@
+ 							c->select_ctx, old);
+ 					html_css_ctx_changed(c); /* 443 */
+ 				}
+-				hlcache_handle_release(hsheet->sheet);
+-				hsheet->sheet = NULL;
++				/* unit 767: not below its own message; the
++				 * page's end frees it then */
++				if (!html_css_sheet_busy(hsheet)) {
++					hlcache_handle_release(hsheet->sheet);
++					hsheet->sheet = NULL;
++				}
+ 			}
+ 		}
+ 		html_css_reach_table_free(hsheet->reach_prev);
+@@ -1140,7 +1275,9 @@
+ 
+ 	for (i = STYLESHEET_START; i < c->stylesheet_count; i++) {
+ 		key[i] = UINT32_MAX;
+-		if (c->stylesheets[i].node != NULL)
++		if (c->stylesheets[i].adopted != 0)	/* unit 767 */
++			key[i] = 0xc0000000u + c->stylesheets[i].adopted;
++		else if (c->stylesheets[i].node != NULL)
+ 			left++;
+ 	}
+ 	if (c->document == NULL || left == 0)
+diff --git a/content/handlers/html/css.h b/content/handlers/html/css.h
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -131,6 +131,20 @@
+ bool html_css_update_style(struct html_content *htmlc, struct dom_node *node);
+ 
+ /**
++ * VitaBrowser unit 767: a script measures: have the <style> elements that it
++ * added or changed count now. Their texts went through the fetchers and the
++ * caches, to be sheets some rounds of the main loop later.
++ */
++void html_css_flush_styles(struct content *c);
++
++/**
++ * VitaBrowser unit 767: document.adoptedStyleSheets: the sheets of these
++ * <style> elements, which are in no document, come after the document's own,
++ * in this order, and those of a former call that are not here any more go.
++ */
++void html_css_adopt(struct content *c, struct dom_node **nodes, unsigned int n);
++
++/**
+  * Walk the parsed DOM tree and discover every <style> and
+  * <link rel="stylesheet"> element. For each, start its CSS fetch
+  * synchronously so c->base.active is bumped before
+diff --git a/content/handlers/html/css_fetcher.c b/content/handlers/html/css_fetcher.c
+--- a/content/handlers/html/css_fetcher.c
++++ b/content/handlers/html/css_fetcher.c
+@@ -279,6 +279,12 @@
+ 	ring = save_ring;
+ }
+ 
++/* unit 767, documented in private.h */
++void html_css_fetcher_run(void)
++{
++	html_css_fetcher_poll(NULL);
++}
++
+ /* exported interface documented in html_internal.h */
+ nserror html_css_fetcher_register(void)
+ {
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -73,6 +73,9 @@
+ 	 * entry for patch 266's deferred refresh mark. */
+ 	unsigned int mod_count;
+ 	bool mark_pending;
++	/* VitaBrowser unit 767: its place in document.adoptedStyleSheets,
++	 * from 1 (0: not there). Its node is in no document then. */
++	unsigned int adopted;
+ 	/* VitaBrowser patch 541: this version's identity, unique in the
+ 	 * process (0: a base entry, which never changes) -- new at each
+ 	 * entry and each (re)process; with the index it names exactly the
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -184,6 +184,9 @@
+ 	bool had_initial_layout;
+ 
+ 	bool srcdoc;	/**< unit 762: the document of an iframe's srcdoc */
++	bool css_inline_new;	/**< unit 767: a <style> changed; its sheet may not be in */
++	bool css_flushing;	/**< unit 767: html_css_flush_styles() runs */
++	bool css_rules_new;	/**< unit 767: CSSOM edits not yet written into their <style> */
+ 
+ 	/** VitaBrowser unit 760: DOMContentLoaded's listeners are running:
+ 	 * the boxes exist, their first layout comes after them unless a
+@@ -672,6 +675,9 @@
+ nserror html_css_fetcher_add_item(dom_string *data, struct nsurl *base_url,
+ 		uint32_t *key);
+ 
++/* unit 767: hand out now the <style> texts that wait for the fetchers' turn */
++void html_css_fetcher_run(void);
++
+ 
+ /* Events */
+ /**
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -3778,6 +3778,10 @@
+ static JSValue qjs_create_cdata(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv);	/* unit 766 */
+ static JSValue qjs_wrap_text_node(JSContext *ctx, dom_text *tn);
++static JSValue qjs_css_wait(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv);	/* unit 767 */
++static JSValue qjs_css_adopt(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv);
+ static int qjs_frame_same_origin(struct jsheap *parent, struct content *c);
+ 
+ /* Unit 763: __vitaFrameState(iframeElement) -- 0: it has no window, or one
+@@ -5050,6 +5054,11 @@
+ 	JS_SetPropertyStr(ctx, global, "__vitaPostMessageToIframe", f);
+ 	JS_SetPropertyStr(ctx, global, "__vitaCData",	/* unit 766 */
+ 			JS_NewCFunction(ctx, qjs_create_cdata, "__vitaCData", 1));
++	JS_SetPropertyStr(ctx, global, "__vitaCssWait",	/* unit 767 */
++			JS_NewCFunction(ctx, qjs_css_wait, "__vitaCssWait", 0));
++	JS_SetPropertyStr(ctx, global, "__vitaCssAdopt",	/* unit 767 */
++			JS_NewCFunction(ctx, qjs_css_adopt,
++				"__vitaCssAdopt", 1));
+ 	JS_SetPropertyStr(ctx, global, "__vitaTreeDoc",	/* unit 765 */
+ 			JS_NewCFunction(ctx, qjs_tree_doc, "__vitaTreeDoc", 1));
+ 	JS_SetPropertyStr(ctx, global, "__vitaFrameState",	/* unit 763 */
+@@ -11900,6 +11909,102 @@
+  *
+  * n is the element the read is about, NULL for getComputedStyle (see
+  * qjs_geometry_again above). */
++/* Unit 767: __vitaCssWait() -- CSSOM edits wait in the polyfill for the end
++ * of the script, when they are written into their <style> in one go
++ * (__vitaCssOut); a script that measures before that has them written then */
++static JSValue
++qjs_css_wait(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++
++	(void)this_val; (void)argc; (void)argv;
++	if (c != NULL && c->handler != NULL &&
++	    c->handler->type() == CONTENT_HTML)
++		((html_content *) c)->css_rules_new = true;
++	return JS_UNDEFINED;
++}
++
++/* Unit 767: __vitaCssAdopt([style, ...]) -- the sheets the document adopted */
++static JSValue
++qjs_css_adopt(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	extern void html_css_adopt(struct content *c, dom_node **nodes,
++			unsigned int n);
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	dom_node **nodes = NULL, *one;
++	unsigned int i, n = 0;
++	int len = 0;
++	JSValue v;
++
++	(void)this_val;
++	if (argc < 1 || !JS_IsObject(argv[0]) || c == NULL ||
++	    c->handler == NULL || c->handler->type() != CONTENT_HTML)
++		return JS_UNDEFINED;
++	v = JS_GetPropertyStr(ctx, argv[0], "length");
++	if (JS_ToInt32(ctx, &len, v) != 0 || len < 0 || len > 4096)
++		len = 0;
++	JS_FreeValue(ctx, v);
++	if (len > 0) {
++		nodes = malloc((size_t) len * sizeof(*nodes));
++		if (nodes == NULL)
++			return JS_ThrowOutOfMemory(ctx);
++	}
++	for (i = 0; i < (unsigned int) len; i++) {
++		/* the caller's array holds the elements meanwhile */
++		v = JS_GetPropertyUint32(ctx, argv[0], i);
++		one = JS_IsObject(v) ? qjs_get_node(v) : NULL;
++		if (one != NULL)
++			nodes[n++] = one;
++		JS_FreeValue(ctx, v);
++	}
++	html_css_adopt(c, nodes, n);
++	free(nodes);
++	return JS_UNDEFINED;
++}
++
++/* Unit 767: the style sheets this script has put in or edited count for what
++ * it measures now. Their cost is the burst's (unit 708), and a burst that has
++ * spent its time gets no more of them either. */
++static void qjs_geometry_styles(JSContext *ctx, struct content *content)
++{
++	extern void html_css_flush_styles(struct content *c);
++	extern double macos9_micros(void);
++	html_content *h = (html_content *) content;
++	struct html_geom_budget *g = &h->vb_geom;
++	double t0;
++	long us;
++
++	if (!h->css_rules_new && !h->css_inline_new)
++		return;
++	if (g->burst == g_geom_burst && (g->burst_us > QJS_GEOM_STALE_US ||
++	    (g->shut & QJS_GEOM_SHUT_STALE)))
++		return;
++	t0 = macos9_micros();
++	if (h->css_rules_new) {
++		JSValue global = JS_GetGlobalObject(ctx);
++		JSValue f = JS_GetPropertyStr(ctx, global, "__vitaCssOut");
++
++		h->css_rules_new = false;
++		if (JS_IsFunction(ctx, f)) {
++			JSValue r = JS_Call(ctx, f, global, 0, NULL);
++
++			if (JS_IsException(r))
++				JS_FreeValue(ctx, JS_GetException(ctx));
++			JS_FreeValue(ctx, r);
++		}
++		JS_FreeValue(ctx, f);
++		JS_FreeValue(ctx, global);
++	}
++	html_css_flush_styles(content);
++	us = (long)(macos9_micros() - t0);
++	if (g->burst == g_geom_burst)
++		g->burst_us += us;
++	g->page_us += us;
++	g_geom_us += us;
++}
++
+ static void qjs_geometry_flush(JSContext *ctx, dom_node *n)
+ {
+ 	extern int macos9_reconvert_flush_now(void *cv);
+@@ -11923,6 +12028,10 @@
+ 	    content->handler != NULL && content->handler->type() == CONTENT_HTML)
+ 		html_first_layout(content);
+ 
++	/* unit 767 */
++	if (content->handler != NULL && content->handler->type() == CONTENT_HTML)
++		qjs_geometry_styles(ctx, content);
++
+ 	/* #265 - settle-once-per-execution (see the flag comment above the
+ 	 * counters): one flush per JS burst is all a script needs, so once
+ 	 * settled, answer from the current box tree without paying for
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -2215,9 +2215,14 @@
+ "\tvar LayerStatement = klass('CSSLayerStatementRule', CSSRule);\n"
+ "\tvar ContainerRule = klass('CSSContainerRule', Condition);\n"
+ "\tvar StyleSheet = klass('StyleSheet', null);\n"
+-"\tvar CSSStyleSheet = klass('CSSStyleSheet', StyleSheet, function CSSStyleSheet() {\n"
++"\tvar CSSStyleSheet = klass('CSSStyleSheet', StyleSheet, function CSSStyleSheet(init) {\n"
+ "\t\tif (!(this instanceof CSSStyleSheet)) throw new TypeError(\"Constructor CSSStyleSheet requires 'new'\");\n"
+ "\t\tinitSheet(this, null);\n"
++"\t\t/* unit 767: a constructed sheet's text is kept in a <style> that\n"
++"\t\t * is in no document; the engine reads it from there */\n"
++"\t\tdefine(this, '_made', d.createElement('style'));\n"
++"\t\tdefine(this, '_media', init && init.media !== undefined ? String(init.media.mediaText || init.media) : '');\n"
++"\t\tif (init && init.disabled) this._disabled = true;\n"
+ "\t});\n"
+ "\tvar DeclBase = typeof g.CSSStyleDeclaration === 'function' ? g.CSSStyleDeclaration : null;\n"
+ "\tPV(CSSStyleSheet).__vbCssom = true;\n"
+@@ -2590,7 +2595,85 @@
+ "\t}\n"
+ "\tvar later = typeof g.queueMicrotask === 'function' ? function (f) { g.queueMicrotask(f); }\n"
+ "\t\t: function (f) { Promise.resolve().then(f); };\n"
++"\t/* unit 767: the engine asks for the edits (__vitaCssOut) when a script\n"
++"\t * measures; else they are written when it has ended */\n"
++"\tvar jobs = [];\n"
++"\tfunction out() {\n"
++"\t\tvar l = jobs;\n"
++"\t\tjobs = [];\n"
++"\t\tfor (var i = 0; i < l.length; i++) l[i]();\n"
++"\t}\n"
++"\tdefine(g, '__vitaCssOut', out);\n"
++"\tfunction job(f) {\n"
++"\t\tif (jobs.push(f) === 1) later(out);\n"
++"\t\tif (typeof g.__vitaCssWait === 'function') g.__vitaCssWait();\n"
++"\t}\n"
++"\tfunction madeText(sh) {\n"
++"\t\tif (sh._disabled) return '';\n"
++"\t\tvar t = sh._rules.map(ruleText).join('\\n');\n"
++"\t\treturn sh._media ? '@media ' + sh._media + ' {\\n' + t + '\\n}' : t;\n"
++"\t}\n"
++"\t/* document.adoptedStyleSheets and a shadow root's: a list that hears of\n"
++"\t * its changes, of constructed sheets only */\n"
++"\tvar native = typeof g.__vitaCssAdopt === 'function' ? g.__vitaCssAdopt : function () {};\n"
++"\tfunction adoptable(s) {\n"
++"\t\tif (!(s instanceof CSSStyleSheet)) throw new TypeError(\"Failed to convert value to 'CSSStyleSheet'.\");\n"
++"\t\tif (!s._made) throw domErr(\"Can't adopt non-constructed stylesheets.\", 'NotAllowedError');\n"
++"\t\treturn s;\n"
++"\t}\n"
++"\tPRIV.adoptList = function (doc) {\n"
++"\t\tvar arr = [], wait = false, used = [];\n"
++"\t\tfunction apply() {\n"
++"\t\t\twait = false;\n"
++"\t\t\tvar l = [], i;\n"
++"\t\t\t/* a sheet that is there twice counts where it is last */\n"
++"\t\t\tfor (i = arr.length - 1; i >= 0; i--) if (l.indexOf(arr[i]) < 0) l.unshift(arr[i]);\n"
++"\t\t\tused.forEach(function (s) { s._live = false; });\n"
++"\t\t\tused = l;\n"
++"\t\t\tl.forEach(function (s) {\n"
++"\t\t\t\ts._live = true;\n"
++"\t\t\t\tvar t = madeText(s);\n"
++"\t\t\t\tif (s._made.textContent !== t) s._made.textContent = t;\n"
++"\t\t\t});\n"
++"\t\t\tnative(l.map(function (s) { return s._made; }));\n"
++"\t\t}\n"
++"\t\tfunction changed() { if (doc && !wait) { wait = true; job(apply); } }\n"
++"\t\tvar view = new Proxy(arr, {\n"
++"\t\t\tset: function (t, k, v) {\n"
++"\t\t\t\tif (typeof k === 'string' && /^\\d+$/.test(k)) {\n"
++"\t\t\t\t\tif (+k > t.length) throw new RangeError('Index out of range');\n"
++"\t\t\t\t\tadoptable(v);\n"
++"\t\t\t\t}\n"
++"\t\t\t\tt[k] = v;\n"
++"\t\t\t\tchanged();\n"
++"\t\t\t\treturn true;\n"
++"\t\t\t},\n"
++"\t\t\tdeleteProperty: function (t, k) { delete t[k]; changed(); return true; }\n"
++"\t\t});\n"
++"\t\treturn { get: function () { return view; }, set: function (v) {\n"
++"\t\t\tif (v === null || typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function')\n"
++"\t\t\t\tthrow new TypeError(\"Failed to set the 'adoptedStyleSheets' property: The object must have a callable @@iterator property.\");\n"
++"\t\t\tv = Array.from(v, function (s) {\n"
++"\t\t\t\tif (!(s instanceof CSSStyleSheet)) throw new TypeError(\"Failed to convert value to 'CSSStyleSheet'.\");\n"
++"\t\t\t\treturn s;\n"
++"\t\t\t});\n"
++"\t\t\tarr.length = 0;\t\t/* a wrong sheet ends it here, as in WebIDL */\n"
++"\t\t\tchanged();\n"
++"\t\t\tv.forEach(function (s) { arr.push(adoptable(s)); });\n"
++"\t\t} };\n"
++"\t};\n"
+ "\tfunction schedule(sh) {\n"
++"\t\tif (sh._made) {\n"
++"\t\t\tif (sh._pending || !sh._live) return;\n"
++"\t\t\tsh._pending = true;\n"
++"\t\t\tjob(function () {\n"
++"\t\t\t\tsh._pending = false;\n"
++"\t\t\t\tif (!sh._live) return;\n"
++"\t\t\t\tvar t = madeText(sh);\n"
++"\t\t\t\tif (sh._made.textContent !== t) sh._made.textContent = t;\n"
++"\t\t\t});\n"
++"\t\t\treturn;\n"
++"\t\t}\n"
+ "\t\tif (sh._pending || !sh._owner || !isStyle(sh._owner)) return;\n"
+ "\t\tsh._pending = true;\n"
+ "\t\t/* Patch 190: capture the element text at schedule time. If page\n"
+@@ -2599,7 +2682,7 @@
+ "\t\t * pending CSSOM serialization is dropped (a re-parse on next\n"
+ "\t\t * access picks up the direct text). */\n"
+ "\t\tvar expect = sh._src;\n"
+-"\t\tlater(function () {\n"
++"\t\tjob(function () {\n"
+ "\t\t\tsh._pending = false;\n"
+ "\t\t\tvar cur = String(sh._owner.textContent || '');\n"
+ "\t\t\tif (cur !== expect) { sh._src = null; return; }\n"
+@@ -2619,10 +2702,10 @@
+ "\t\treturn this._owner && this._owner.getAttribute('title') || null;\n"
+ "\t});\n"
+ "\tgetter(StyleSheet.prototype, 'media', function () {\n"
+-"\t\treturn mediaList(this._owner && this._owner.getAttribute('media'));\n"
++"\t\treturn mediaList(this._owner ? this._owner.getAttribute('media') : this._media);\n"
+ "\t});\n"
+ "\tgetter(StyleSheet.prototype, 'disabled', function () { return this._disabled; },\n"
+-"\t\tfunction (v) { this._disabled = !!v; });\n"
++"\t\tfunction (v) { this._disabled = !!v; if (this._made) schedule(this); });\n"
+ "\tgetter(StyleSheet.prototype, 'parentStyleSheet', function () { return null; });\n"
+ "\tgetter(CSSStyleSheet.prototype, 'ownerRule', function () { return null; });\n"
+ "\tgetter(CSSStyleSheet.prototype, 'cssRules', function () { sync(this); return roRules(this); });\n"
+@@ -2637,6 +2720,22 @@
+ "\t\treturn -1;\n"
+ "\t});\n"
+ "\tdefine(CSSStyleSheet.prototype, 'removeRule', function (i) { deleteFrom(null, sync(this), i || 0, this); });\n"
++"\t/* unit 767 */\n"
++"\tfunction replaceIn(sh, t) {\n"
++"\t\tif (!sh._made) throw domErr(\"Can't call replace on non-constructed CSSStyleSheets.\", 'NotAllowedError');\n"
++"\t\tt = String(t);\n"
++"\t\tsh._rules = parseList(t, 0, t.length, sh, null, false);\n"
++"\t\tfor (var i = sh._rules.length - 1; i >= 0; i--) if (sh._rules[i] instanceof ImportRule) sh._rules.splice(i, 1);\n"
++"\t\tschedule(sh);\n"
++"\t}\n"
++"\tdefine(CSSStyleSheet.prototype, 'replaceSync', function replaceSync(t) {\n"
++"\t\tif (!arguments.length) throw new TypeError(\"Failed to execute 'replaceSync' on 'CSSStyleSheet': 1 argument required, but only 0 present.\");\n"
++"\t\treplaceIn(this, t);\n"
++"\t});\n"
++"\tdefine(CSSStyleSheet.prototype, 'replace', function replace(t) {\n"
++"\t\tvar sh = this;\n"
++"\t\treturn new Promise(function (ok) { replaceIn(sh, t); ok(sh); });\n"
++"\t});\n"
+ "\n"
+ "\t/* one sheet per owner, kept on the element (it points back at it) */\n"
+ "\tfunction sheetOf(n) {\n"
+@@ -6195,8 +6294,8 @@
+ "\tacc(d, 'currentScript', function () { return PV(d).__vbCurrentScript || null; },\n"
+ "\t\tfunction (v) { PV(d).__vbCurrentScript = v || null; });\n"
+ "\t/* document.styleSheets: the CSSOM section above */\n"
+-"\tvar adopted = [];\n"
+-"\tacc(d, 'adoptedStyleSheets', function () { return adopted; }, function (v) { adopted = v || []; });\n"
++"\tvar adopted = PRIV.adoptList(true);\t/* unit 767 */\n"
++"\tacc(d, 'adoptedStyleSheets', adopted.get, adopted.set);\n"
+ "\t/* document.compareDocumentPosition / contains: elements had them,\n"
+ "\t * the document did not. Google's sign-in tests \"is it in the page\"\n"
+ "\t * with ownerDocument.compareDocumentPosition(el) & 16, and the throw\n"
+@@ -6932,7 +7031,8 @@
+ "\t\t\t\tObject.defineProperty(r, 'host', { value: host, configurable: true });\n"
+ "\t\t\t\tObject.defineProperty(r, 'mode', { value: mode, configurable: true });\n"
+ "\t\t\t\tObject.defineProperty(r, 'delegatesFocus', { value: !!(init && init.delegatesFocus), configurable: true });\n"
+-"\t\t\t\tObject.defineProperty(r, 'adoptedStyleSheets', { value: [], writable: true, configurable: true });\n"
++"\t\t\t\tvar al = PRIV.adoptList(false);\t/* unit 767 */\n"
++"\t\t\t\tObject.defineProperty(r, 'adoptedStyleSheets', { get: al.get, set: al.set, configurable: true });\n"
+ "\t\t\t} catch (e) { /* */ }\n"
+ "\t\t\tPV(this).__vbShadow = r;\n"
+ "\t\t\t/* patch 677: register with the engine here too, not only\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -2214,9 +2214,14 @@
+ 	var LayerStatement = klass('CSSLayerStatementRule', CSSRule);
+ 	var ContainerRule = klass('CSSContainerRule', Condition);
+ 	var StyleSheet = klass('StyleSheet', null);
+-	var CSSStyleSheet = klass('CSSStyleSheet', StyleSheet, function CSSStyleSheet() {
++	var CSSStyleSheet = klass('CSSStyleSheet', StyleSheet, function CSSStyleSheet(init) {
+ 		if (!(this instanceof CSSStyleSheet)) throw new TypeError("Constructor CSSStyleSheet requires 'new'");
+ 		initSheet(this, null);
++		/* unit 767: a constructed sheet's text is kept in a <style> that
++		 * is in no document; the engine reads it from there */
++		define(this, '_made', d.createElement('style'));
++		define(this, '_media', init && init.media !== undefined ? String(init.media.mediaText || init.media) : '');
++		if (init && init.disabled) this._disabled = true;
+ 	});
+ 	var DeclBase = typeof g.CSSStyleDeclaration === 'function' ? g.CSSStyleDeclaration : null;
+ 	PV(CSSStyleSheet).__vbCssom = true;
+@@ -2589,7 +2594,85 @@
+ 	}
+ 	var later = typeof g.queueMicrotask === 'function' ? function (f) { g.queueMicrotask(f); }
+ 		: function (f) { Promise.resolve().then(f); };
++	/* unit 767: the engine asks for the edits (__vitaCssOut) when a script
++	 * measures; else they are written when it has ended */
++	var jobs = [];
++	function out() {
++		var l = jobs;
++		jobs = [];
++		for (var i = 0; i < l.length; i++) l[i]();
++	}
++	define(g, '__vitaCssOut', out);
++	function job(f) {
++		if (jobs.push(f) === 1) later(out);
++		if (typeof g.__vitaCssWait === 'function') g.__vitaCssWait();
++	}
++	function madeText(sh) {
++		if (sh._disabled) return '';
++		var t = sh._rules.map(ruleText).join('\n');
++		return sh._media ? '@media ' + sh._media + ' {\n' + t + '\n}' : t;
++	}
++	/* document.adoptedStyleSheets and a shadow root's: a list that hears of
++	 * its changes, of constructed sheets only */
++	var native = typeof g.__vitaCssAdopt === 'function' ? g.__vitaCssAdopt : function () {};
++	function adoptable(s) {
++		if (!(s instanceof CSSStyleSheet)) throw new TypeError("Failed to convert value to 'CSSStyleSheet'.");
++		if (!s._made) throw domErr("Can't adopt non-constructed stylesheets.", 'NotAllowedError');
++		return s;
++	}
++	PRIV.adoptList = function (doc) {
++		var arr = [], wait = false, used = [];
++		function apply() {
++			wait = false;
++			var l = [], i;
++			/* a sheet that is there twice counts where it is last */
++			for (i = arr.length - 1; i >= 0; i--) if (l.indexOf(arr[i]) < 0) l.unshift(arr[i]);
++			used.forEach(function (s) { s._live = false; });
++			used = l;
++			l.forEach(function (s) {
++				s._live = true;
++				var t = madeText(s);
++				if (s._made.textContent !== t) s._made.textContent = t;
++			});
++			native(l.map(function (s) { return s._made; }));
++		}
++		function changed() { if (doc && !wait) { wait = true; job(apply); } }
++		var view = new Proxy(arr, {
++			set: function (t, k, v) {
++				if (typeof k === 'string' && /^\d+$/.test(k)) {
++					if (+k > t.length) throw new RangeError('Index out of range');
++					adoptable(v);
++				}
++				t[k] = v;
++				changed();
++				return true;
++			},
++			deleteProperty: function (t, k) { delete t[k]; changed(); return true; }
++		});
++		return { get: function () { return view; }, set: function (v) {
++			if (v === null || typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function')
++				throw new TypeError("Failed to set the 'adoptedStyleSheets' property: The object must have a callable @@iterator property.");
++			v = Array.from(v, function (s) {
++				if (!(s instanceof CSSStyleSheet)) throw new TypeError("Failed to convert value to 'CSSStyleSheet'.");
++				return s;
++			});
++			arr.length = 0;		/* a wrong sheet ends it here, as in WebIDL */
++			changed();
++			v.forEach(function (s) { arr.push(adoptable(s)); });
++		} };
++	};
+ 	function schedule(sh) {
++		if (sh._made) {
++			if (sh._pending || !sh._live) return;
++			sh._pending = true;
++			job(function () {
++				sh._pending = false;
++				if (!sh._live) return;
++				var t = madeText(sh);
++				if (sh._made.textContent !== t) sh._made.textContent = t;
++			});
++			return;
++		}
+ 		if (sh._pending || !sh._owner || !isStyle(sh._owner)) return;
+ 		sh._pending = true;
+ 		/* Patch 190: capture the element text at schedule time. If page
+@@ -2598,7 +2681,7 @@
+ 		 * pending CSSOM serialization is dropped (a re-parse on next
+ 		 * access picks up the direct text). */
+ 		var expect = sh._src;
+-		later(function () {
++		job(function () {
+ 			sh._pending = false;
+ 			var cur = String(sh._owner.textContent || '');
+ 			if (cur !== expect) { sh._src = null; return; }
+@@ -2618,10 +2701,10 @@
+ 		return this._owner && this._owner.getAttribute('title') || null;
+ 	});
+ 	getter(StyleSheet.prototype, 'media', function () {
+-		return mediaList(this._owner && this._owner.getAttribute('media'));
++		return mediaList(this._owner ? this._owner.getAttribute('media') : this._media);
+ 	});
+ 	getter(StyleSheet.prototype, 'disabled', function () { return this._disabled; },
+-		function (v) { this._disabled = !!v; });
++		function (v) { this._disabled = !!v; if (this._made) schedule(this); });
+ 	getter(StyleSheet.prototype, 'parentStyleSheet', function () { return null; });
+ 	getter(CSSStyleSheet.prototype, 'ownerRule', function () { return null; });
+ 	getter(CSSStyleSheet.prototype, 'cssRules', function () { sync(this); return roRules(this); });
+@@ -2636,6 +2719,22 @@
+ 		return -1;
+ 	});
+ 	define(CSSStyleSheet.prototype, 'removeRule', function (i) { deleteFrom(null, sync(this), i || 0, this); });
++	/* unit 767 */
++	function replaceIn(sh, t) {
++		if (!sh._made) throw domErr("Can't call replace on non-constructed CSSStyleSheets.", 'NotAllowedError');
++		t = String(t);
++		sh._rules = parseList(t, 0, t.length, sh, null, false);
++		for (var i = sh._rules.length - 1; i >= 0; i--) if (sh._rules[i] instanceof ImportRule) sh._rules.splice(i, 1);
++		schedule(sh);
++	}
++	define(CSSStyleSheet.prototype, 'replaceSync', function replaceSync(t) {
++		if (!arguments.length) throw new TypeError("Failed to execute 'replaceSync' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
++		replaceIn(this, t);
++	});
++	define(CSSStyleSheet.prototype, 'replace', function replace(t) {
++		var sh = this;
++		return new Promise(function (ok) { replaceIn(sh, t); ok(sh); });
++	});
+ 
+ 	/* one sheet per owner, kept on the element (it points back at it) */
+ 	function sheetOf(n) {
+@@ -6194,8 +6293,8 @@
+ 	acc(d, 'currentScript', function () { return PV(d).__vbCurrentScript || null; },
+ 		function (v) { PV(d).__vbCurrentScript = v || null; });
+ 	/* document.styleSheets: the CSSOM section above */
+-	var adopted = [];
+-	acc(d, 'adoptedStyleSheets', function () { return adopted; }, function (v) { adopted = v || []; });
++	var adopted = PRIV.adoptList(true);	/* unit 767 */
++	acc(d, 'adoptedStyleSheets', adopted.get, adopted.set);
+ 	/* document.compareDocumentPosition / contains: elements had them,
+ 	 * the document did not. Google's sign-in tests "is it in the page"
+ 	 * with ownerDocument.compareDocumentPosition(el) & 16, and the throw
+@@ -6931,7 +7030,8 @@
+ 				Object.defineProperty(r, 'host', { value: host, configurable: true });
+ 				Object.defineProperty(r, 'mode', { value: mode, configurable: true });
+ 				Object.defineProperty(r, 'delegatesFocus', { value: !!(init && init.delegatesFocus), configurable: true });
+-				Object.defineProperty(r, 'adoptedStyleSheets', { value: [], writable: true, configurable: true });
++				var al = PRIV.adoptList(false);	/* unit 767 */
++				Object.defineProperty(r, 'adoptedStyleSheets', { get: al.get, set: al.set, configurable: true });
+ 			} catch (e) { /* */ }
+ 			PV(this).__vbShadow = r;
+ 			/* patch 677: register with the engine here too, not only
+diff --git a/content/hlcache.c b/content/hlcache.c
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -1426,3 +1426,29 @@
+ 
+ 	return result;
+ }
++
++/* unit 767, documented in content/hlcache.h */
++bool hlcache_handle_catch_up(hlcache_handle *handle)
++{
++	struct content *c = hlcache_handle_get_content(handle);
++	hlcache_retrieval_ctx *ctx;
++	llcache_handle *low = NULL;
++	bool told, outer;
++
++	RING_ITERATE_START(struct hlcache_retrieval_ctx,
++			hlcache->retrieval_ctx_ring, ctx) {
++		if (ctx->handle == handle) {
++			low = ctx->llcache;
++			RING_ITERATE_STOP(hlcache->retrieval_ctx_ring, ctx);
++		}
++	} RING_ITERATE_END(hlcache->retrieval_ctx_ring, ctx);
++
++	if (c != NULL)
++		low = c->llcache;
++	/* The same goes for contents' messages: while one is given out, all
++	 * others wait for the next round. */
++	outer = content_broadcast_nest(false);
++	told = low != NULL && llcache_handle_catch_up(low);
++	content_broadcast_nest(outer);
++	return told;
++}
+diff --git a/content/hlcache.h b/content/hlcache.h
+--- a/content/hlcache.h
++++ b/content/hlcache.h
+@@ -218,4 +218,13 @@
+ nserror hlcache_handle_clone(hlcache_handle *handle, hlcache_handle **result);
+ 
+ 
++/**
++ * VitaBrowser unit 767: tell a handle's client now what has been fetched for
++ * it, not in the next round of the main loop
++ *
++ * \param handle  The handle. Its client may release it meanwhile.
++ * \return false if that cannot be done here
++ */
++bool hlcache_handle_catch_up(hlcache_handle *handle);
++
+ #endif
+diff --git a/content/llcache.c b/content/llcache.c
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -4420,6 +4420,25 @@
+ 	in_progress = 0;
+ }
+ 
++/* unit 767, documented in content/llcache.h */
++bool llcache_handle_catch_up(llcache_handle *handle)
++{
++	bool outer = llcache_notify_in_progress;
++
++	if (handle == NULL || handle->object == NULL ||
++	    handle->object->notify_in_progress)
++		return false;
++	/* A script runs from the callback of what has just come -- itself, a
++	 * picture -- so clients are being told already, and fixes460 has all
++	 * other objects wait. Its reason was a client that runs scripts or
++	 * ends the page; the caller's client (a <style>'s sheet) does
++	 * neither. */
++	llcache_notify_in_progress = false;
++	llcache_object_notify_users(handle->object);
++	llcache_notify_in_progress = outer;
++	return true;
++}
++
+ /**
+  * Ask for ::llcache_catch_up_all_users to be scheduled ASAP to pump the
+  * user state machines.
+diff --git a/content/llcache.h b/content/llcache.h
+--- a/content/llcache.h
++++ b/content/llcache.h
+@@ -258,6 +258,16 @@
+ nserror llcache_handle_invalidate_cache_data(llcache_handle *handle);
+ 
+ /**
++ * VitaBrowser unit 767: tell a handle's client now what its object has got,
++ * not in the next round of the main loop
++ *
++ * \param handle  The handle. Its client may release it meanwhile.
++ *		Told things, the client must not run scripts nor end pages.
++ * \return false if that cannot be done here (the object's are being told)
++ */
++bool llcache_handle_catch_up(llcache_handle *handle);
++
++/**
+  * Retrieve the post-redirect URL of a low-level cache object
+  *
+  * \param handle  Handle to retrieve URL from
