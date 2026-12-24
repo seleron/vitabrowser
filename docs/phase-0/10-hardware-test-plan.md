@@ -37765,3 +37765,21 @@ All 726 pages with a Chromium picture, units 791 to 795 together: the mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate792.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 793: `white-space: nowrap` keeps pictures and inline-blocks on the line
+
+**Problem.** A line could end before and after every picture, control and inline-block, whatever `white-space` said. Rows of cards that scroll sideways (`nowrap` on the row, `inline-block` cards) were stacked, and an icon was parted from its label. The reverse was wrong too: links with `nowrap` and only a space between them, as in lists of tags, stayed on one line and ran out of the box, because the space was judged by the link after it and not by the element around both.
+
+**Fix (patch 793, netsurf: `layout.c`).** Beside such a box a line may end only when lines wrap in the innermost element that holds both neighbours. What may not be broken at the start of a line stays on it to its end. The smallest width of a line, which shrink-to-fit boxes, tables and flex rows use, follows the same rules. A block that does not wrap keeps its line beside a float.
+
+**Tests.** `JS-793-nowrap`: 116 of 116 heights, lines and widths from Chromium. Older pages on lines, spaces, floats, grid and flex pass unchanged.
+Taking out six parts one by one, five made the page fail or hang; that a picture is not broken inside is not noticed by it.
+Correction to unit 791: the line added to `CSS-791-dots` for a box that becomes wider passes also without the code that clears the marks; the other two added lines do fail without theirs.
+
+ASan and UBSan: 809 of 809 test pages without a report, with units 791 to 795 together.
+All 726 pages with a Chromium picture, units 791 to 795 together: the mean distance goes from 1.199 to 1.015; 34 pages are closer. The three that are farther are timing pages whose earlier picture was taken before their script had run.
+
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate793.log exit 0, on the stack through the unit before it.

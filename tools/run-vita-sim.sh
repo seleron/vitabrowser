@@ -947,6 +947,7 @@ JS-790-pointer file:///app0:/testpages/JS-790-pointer.html
 JS-791-clamp file:///app0:/testpages/JS-791-clamp.html
 CSS-791-dots file:///app0:/testpages/CSS-791-dots.html
 CSS-792-comments file:///app0:/testpages/CSS-792-comments.html
+JS-793-nowrap file:///app0:/testpages/JS-793-nowrap.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4192,6 +4193,11 @@ r792=$(pgseg CSS-792-comments | sed -n 's/.*\(CM792: [0-9]*\/[0-9]* passed\).*/\
 echo "  CSS-792-comments: ${r792:-no result} (CM792: 35/35 passed)"
 pgseg CSS-792-comments | grep -o '\[js\] CM792 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r792" = "CM792: 35/35 passed" ] || fail "comments in style sheets (CSS-792-comments)"
+# Unit 793: lines with pictures, inline-blocks and controls where white-space keeps them together.
+r793=$(pgseg JS-793-nowrap | sed -n 's/.*\(NW793: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-793-nowrap: ${r793:-no result} (NW793: 116/116 passed)"
+pgseg JS-793-nowrap | grep -o '\[js\] NW793 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r793" = "NW793: 116/116 passed" ] || fail "nowrap beside pictures and inline-blocks (JS-793-nowrap)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
