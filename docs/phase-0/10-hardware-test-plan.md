@@ -37338,3 +37338,22 @@ wander by that much from run to run).
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate771.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 772: form controls without a form are given back
+
+**Problem.** The leak run of 770 left 14 pages, all with form controls outside a `<form>`, as most script-driven pages have them. Such a control belongs to its box
+alone. An `<input type=submit>` got two, and the first was lost; one that is `display: none` was dropped without being freed. Both happen again each time the page's
+boxes are made. A submit button's control asked for by a script's `requestSubmit()` stayed too, and each layout of a multi-column block left 24 bytes.
+
+**Fix (patch 772, netsurf).** One control per element, and the box, or whoever asked for it, gives it back.
+
+**Tests.** `JS-772-lone-controls` (LC772 13/13; Chromium 13/13): ten controls without a form are hidden and shown 20 times and keep their values, ticks and sizes.
+Leaks on it, before -> after: 146,933 -> 0 bytes. The 14 pages of the last run: 0.
+
+All 780 test pages with ASan and the leak check on a build of 771+772+773: no memory error, no leak (with 771 alone 14 pages with forms leaked).
+
+All 726 first screens against Chromium's, 771 -> 773 (one run for 772 and 773): 1.235 -> 1.251. The one that is farther is `JS-class-stall` (5.4 -> 17.6), which shows whatever it has got to when the picture is taken; without it nothing is farther. 
+
+**Left.** Not run on the Vita (the files compile for it).
+
+**Gate.** gate772.log exit 0, on the stack through the unit before it.

@@ -1,0 +1,116 @@
+# netsurf: form controls without a form are given back (patch 772)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 771)
+#
+#
+# A control belongs to its form's list, or, without a form, to its box alone. Four places
+# lost the second kind:
+# - box_special.c: box_button() made another control for an <input type=submit|reset|button>
+#   whose first one box_input() had just made.
+# - box_construct.c: an element that turns out to be display: none lets go of its control.
+# - macsurf_qjs.c, interaction.c: the control of a submit button that is asked for by its
+#   element is a new one when it has no form.
+# - layout.c: each new layout of a multi-column block left the entry of the one before
+#   (24 bytes) in its list's memory.
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -1851,6 +1851,10 @@
+ 		/* Invalidate associated gadget, if any */
+ 		if (box->gadget != NULL) {
+ 			box->gadget->box = NULL;
++			/* unit 772: without a form it was made for this box
++			 * only and is in no list */
++			if (box->gadget->form == NULL)
++				form_free_control(box->gadget);
+ 			box->gadget = NULL;
+ 		}
+ 
+diff --git a/content/handlers/html/box_special.c b/content/handlers/html/box_special.c
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -900,7 +900,11 @@
+ {
+ 	struct form_control *gadget;
+ 
+-	gadget = html_forms_get_control_for_node(content->forms, n);
++	/* unit 772: box_input() has the control already; without a form it
++	 * is in no list, and a second one was made and the first lost */
++	gadget = box->gadget;
++	if (gadget == NULL)
++		gadget = html_forms_get_control_for_node(content->forms, n);
+ 	if (!gadget)
+ 		return false;
+ 
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -2499,6 +2499,8 @@
+ 				 * work there and cancel the native submit. */
+ 				dom_node *n = dom_node_ref(click_ctl), *up;
+ 				bool sent = false;
++				if (nc != NULL)	/* unit 772: in no list */
++					form_free_control(nc);
+ 				while (n != NULL) {
+ 					dom_string *name = NULL;
+ 					dom_node_type t;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -272,17 +272,12 @@
+ 
+ static void layout_multicol_clear_data(struct box *box)
+ {
+-	struct box_multicol_entry **link = &macsurf_multicol_entries;
+-	struct box_multicol_entry *entry;
++	struct box_multicol_data *data = layout_multicol_data_for_box(box);
+ 
+-	while ((entry = *link) != NULL) {
+-		if (entry->box == box) {
+-			*link = entry->next;
+-			talloc_free(entry->data);
+-			break;
+-		}
+-		link = &entry->next;
+-	}
++	/* unit 772: its destructor takes the entry out and frees it; taken
++	 * out here first, it was not found there and stayed allocated */
++	if (data != NULL)
++		talloc_free(data);
+ }
+ 
+ static struct box_multicol_data *layout_multicol_store_data(
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -18063,7 +18063,7 @@
+ 	struct qjs_realm_owner *owner = qjs_owner_for_ctx(ps->ctx);
+ 	html_content *html;
+ 	struct form *form;
+-	struct form_control *ctl = NULL;
++	struct form_control *ctl = NULL, *lone = NULL;
+ 	struct browser_window *target;
+ 	nserror res;
+ 
+@@ -18095,8 +18095,10 @@
+ 	if (ps->submitter != NULL) {
+ 		ctl = html_forms_get_control_for_node(html->forms,
+ 				ps->submitter);
+-		if (ctl != NULL && ctl->form == NULL)
++		if (ctl != NULL && ctl->form == NULL) {
+ 			ctl->form = form;
++			lone = ctl;
++		}
+ 	}
+ 	/* form_submit takes the action as an absolute URL: resolve it
+ 	 * against the document's base (an empty action is the document) */
+@@ -18118,6 +18120,9 @@
+ 	target = browser_window_find_target(html->bw, form->target, 0);
+ 	res = form_submit(content_get_url(ps->content), target, form, ctl);
+ 	macsurf_debug_log_writef("LIFE js submit: form_submit -> %d", (int)res);
++	/* unit 772: a control in no form's list was made just for this */
++	if (lone != NULL)
++		form_free_control(lone);
+ out:
+ 	dom_node_unref(ps->form);
+ 	if (ps->submitter != NULL)

@@ -917,6 +917,7 @@ JS-769-shadow-styles file:///app0:/testpages/JS-769-shadow-styles.html
 JS-770-env-release file:///app0:/testpages/JS-770-env-release.html
 JS-771-early-measure file:///app0:/testpages/JS-771-early-measure.html
 JS-771-timer-measure file:///app0:/testpages/JS-771-timer-measure.html
+JS-772-lone-controls file:///app0:/testpages/JS-772-lone-controls.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3973,6 +3974,12 @@ r771=$(pgseg JS-771-timer-measure | sed -n 's/.*\(TM771: [0-9]*\/[0-9]* passed\)
 echo "  JS-771-timer-measure: ${r771:-no result} (TM771: 7/7 passed)"
 pgseg JS-771-timer-measure | grep -o '\[js\] TM771 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r771" = "TM771: 7/7 passed" ] || fail "sizes in a timer before DOMContentLoaded (JS-771-timer-measure)"
+# Unit 772: controls without a form hidden and shown 20 times: their values, sizes and
+# clicks are right after it (Chromium 13/13).
+r772=$(pgseg JS-772-lone-controls | sed -n 's/.*\(LC772: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-772-lone-controls: ${r772:-no result} (LC772: 13/13 passed)"
+pgseg JS-772-lone-controls | grep -o '\[js\] LC772 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r772" = "LC772: 13/13 passed" ] || fail "controls without a form (JS-772-lone-controls)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
