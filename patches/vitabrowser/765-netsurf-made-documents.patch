@@ -1,0 +1,1093 @@
+# netsurf: the documents that scripts make are Documents (patch 765)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 764)
+#
+#
+# DOMParser, createHTMLDocument, createDocument and document.cloneNode gave a plain
+# object with a few members over loose elements of the page's document.
+# - vita_polyfill.js: "documents that scripts make": Document objects with the
+#   members of one (getElementById, title, childNodes, doctype, adoptNode, events,
+#   ...). Their nodes are in a fragment of their own; ownerDocument, getRootNode and
+#   parentNode give the document. XMLSerializer writes all of a document.
+# - macsurf_qjs.c: parentNode of a node at the top of such a fragment is the document
+#   (__vbDoc); __vitaTreeDoc(node): whose tree is it in.
+# - isEqualNode() compares (it knew only the node itself).
+# - document instanceof Node is true.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -3773,6 +3773,8 @@
+ 
+ static JSValue qjs_frame_go(JSContext *ctx, JSValueConst this_val,
+ 		int argc, JSValueConst *argv);	/* unit 763 */
++static JSValue qjs_tree_doc(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv);	/* unit 765 */
+ static int qjs_frame_same_origin(struct jsheap *parent, struct content *c);
+ 
+ /* Unit 763: __vitaFrameState(iframeElement) -- 0: it has no window, or one
+@@ -5043,6 +5045,8 @@
+ 	f = JS_NewCFunction(ctx, qjs_xrealm_post_to_iframe,
+ 			"__vitaPostMessageToIframe", 2);
+ 	JS_SetPropertyStr(ctx, global, "__vitaPostMessageToIframe", f);
++	JS_SetPropertyStr(ctx, global, "__vitaTreeDoc",	/* unit 765 */
++			JS_NewCFunction(ctx, qjs_tree_doc, "__vitaTreeDoc", 1));
+ 	JS_SetPropertyStr(ctx, global, "__vitaFrameState",	/* unit 763 */
+ 			JS_NewCFunction(ctx, qjs_frame_state,
+ 				"__vitaFrameState", 1));
+@@ -7952,7 +7956,62 @@
+ 	/* The getter owns the ref returned by libdom. qjs_wrap_any_node consumes it
+ 	 * and preserves the native node family: Element, CharacterData,
+ 	 * DocumentFragment, or the realm's real document object. */
+-	return qjs_wrap_any_node(ctx, parent);
++	{
++		dom_node_type type = 0;
++		JSValue w, doc;
++
++		macsurf_dom_node_get_node_type(parent, &type);
++		w = qjs_wrap_any_node(ctx, parent);
++		if (type != DOM_DOCUMENT_FRAGMENT_NODE)
++			return w;
++		/* unit 765: the nodes of a document that a script made are in
++		 * a fragment, which knows it */
++		doc = JS_GetPropertyStr(ctx, w, "__vbDoc");
++		if (!JS_IsObject(doc)) {
++			JS_FreeValue(ctx, doc);
++			return w;
++		}
++		JS_FreeValue(ctx, w);
++		return doc;
++	}
++}
++
++/* Unit 765: __vitaTreeDoc(node) -- the document whose tree the node is in:
++ * this page's, one that a script made, or null */
++static JSValue qjs_tree_doc(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	dom_node *n = argc > 0 && JS_IsObject(argv[0]) ?
++			qjs_get_node(argv[0]) : NULL, *up;
++	dom_node_type type = 0;
++	JSValue w, doc;
++
++	(void)this_val;
++	if (n == NULL)
++		return JS_NULL;
++	macsurf_dom_node_ref(n);
++	for (;;) {
++		up = NULL;
++		if (macsurf_dom_node_get_parent_node(n, &up) != DOM_NO_ERR ||
++		    up == NULL)
++			break;
++		macsurf_dom_node_unref(n);
++		n = up;
++	}
++	macsurf_dom_node_get_node_type(n, &type);
++	if (type != DOM_DOCUMENT_NODE && type != DOM_DOCUMENT_FRAGMENT_NODE) {
++		macsurf_dom_node_unref(n);
++		return JS_NULL;
++	}
++	w = qjs_wrap_any_node(ctx, n);	/* takes the reference */
++	if (type == DOM_DOCUMENT_NODE)
++		return w;
++	doc = JS_GetPropertyStr(ctx, w, "__vbDoc");
++	JS_FreeValue(ctx, w);
++	if (JS_IsObject(doc))
++		return doc;
++	JS_FreeValue(ctx, doc);
++	return JS_NULL;
+ }
+ 
+ /* ---- nextElementSibling ---- */
+@@ -9755,6 +9814,116 @@
+ 	return n;
+ }
+ 
++/* Unit 765: do two nodes have the same name, value, attributes (in any order)
++ * and children? isEqualNode() only knew the node itself. */
++static int qjs_node_equal(dom_node *a, dom_node *b, int depth)
++{
++	dom_node_type ta = 0, tb = 0;
++	dom_string *sa = NULL, *sb = NULL;
++	dom_namednodemap *ma = NULL, *mb = NULL;
++	dom_ulong la = 0, lb = 0, i;
++	dom_node *ca = NULL, *cb = NULL, *next;
++	int same;
++
++	if (a == b)
++		return 1;
++	if (depth > 1000 ||
++	    macsurf_dom_node_get_node_type(a, &ta) != DOM_NO_ERR ||
++	    macsurf_dom_node_get_node_type(b, &tb) != DOM_NO_ERR || ta != tb)
++		return 0;
++	dom_node_get_node_name(a, &sa);
++	dom_node_get_node_name(b, &sb);
++	same = sa != NULL && sb != NULL && dom_string_isequal(sa, sb);
++	if (sa != NULL)
++		macsurf_dom_string_unref(sa);
++	if (sb != NULL)
++		macsurf_dom_string_unref(sb);
++	if (same && ta != DOM_ELEMENT_NODE &&
++	    ta != DOM_DOCUMENT_FRAGMENT_NODE) {
++		sa = sb = NULL;
++		dom_node_get_node_value(a, &sa);
++		dom_node_get_node_value(b, &sb);
++		same = (sa == NULL) == (sb == NULL) &&
++			(sa == NULL || dom_string_isequal(sa, sb));
++		if (sa != NULL)
++			macsurf_dom_string_unref(sa);
++		if (sb != NULL)
++			macsurf_dom_string_unref(sb);
++		return same;
++	}
++	if (same && ta == DOM_ELEMENT_NODE) {
++		macsurf_dom_node_get_attributes(a, &ma);
++		macsurf_dom_node_get_attributes(b, &mb);
++		if (ma != NULL)
++			dom_namednodemap_get_length(ma, &la);
++		if (mb != NULL)
++			dom_namednodemap_get_length(mb, &lb);
++		same = la == lb;
++		for (i = 0; same && i < la; i++) {
++			dom_node *an = NULL;
++			dom_string *name = NULL;
++
++			if (dom_namednodemap_item(ma, i, &an) != DOM_NO_ERR ||
++			    an == NULL)
++				continue;
++			sa = sb = NULL;
++			if (macsurf_dom_attr_get_name(an, &name) ==
++					DOM_NO_ERR && name != NULL) {
++				macsurf_dom_element_get_attribute(
++						(dom_element *) a, name, &sa);
++				macsurf_dom_element_get_attribute(
++						(dom_element *) b, name, &sb);
++				same = sa != NULL && sb != NULL &&
++					dom_string_isequal(sa, sb);
++				macsurf_dom_string_unref(name);
++			}
++			if (sa != NULL)
++				macsurf_dom_string_unref(sa);
++			if (sb != NULL)
++				macsurf_dom_string_unref(sb);
++			macsurf_dom_node_unref(an);
++		}
++		if (ma != NULL)
++			dom_namednodemap_unref(ma);
++		if (mb != NULL)
++			dom_namednodemap_unref(mb);
++	}
++	if (!same)
++		return 0;
++	macsurf_dom_node_get_first_child(a, &ca);
++	macsurf_dom_node_get_first_child(b, &cb);
++	while (same && ca != NULL && cb != NULL) {
++		same = qjs_node_equal(ca, cb, depth + 1);
++		next = NULL;
++		macsurf_dom_node_get_next_sibling(ca, &next);
++		macsurf_dom_node_unref(ca);
++		ca = next;
++		next = NULL;
++		macsurf_dom_node_get_next_sibling(cb, &next);
++		macsurf_dom_node_unref(cb);
++		cb = next;
++	}
++	if (ca != NULL || cb != NULL) {
++		same = 0;
++		if (ca != NULL)
++			macsurf_dom_node_unref(ca);
++		if (cb != NULL)
++			macsurf_dom_node_unref(cb);
++	}
++	return same;
++}
++
++static JSValue qjs_node_is_equal(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	dom_node *a = qjs_get_node(this_val);
++	dom_node *b = argc > 0 && JS_IsObject(argv[0]) ?
++			qjs_get_node(argv[0]) : NULL;
++
++	return JS_NewBool(ctx, a != NULL && b != NULL &&
++			qjs_node_equal(a, b, 0));
++}
++
+ static JSValue qjs_node_compare_position_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+@@ -10732,7 +10901,6 @@
+ 				"return null;};"
+ 			"return out;}});"
+ 		/* compareDocumentPosition: native on Node.prototype (patch 508) */
+-		"P.isEqualNode=function(o){return o===this;};"
+ 		"P.isSameNode=function(o){return o===this;};"
+ 		/* fixes1009 - ELEMENT-SCOPED getElementsBy*.
+ 		 *
+@@ -10943,6 +11111,9 @@
+ 	JS_SetPropertyStr(ctx, node_proto, "contains", f);
+ 	f = JS_NewCFunctionData(ctx, qjs_node_compare_position_data, 1, 0, 0, NULL);
+ 	JS_SetPropertyStr(ctx, node_proto, "compareDocumentPosition", f);	/* patch 508 */
++	JS_SetPropertyStr(ctx, node_proto, "isEqualNode",	/* unit 765 */
++			JS_NewCFunction(ctx, qjs_node_is_equal, "isEqualNode",
++				1));
+ 
+ 	fn = qjs_helper_fn(ctx, "__ms_h_nav", nav_src, "<node-nav>");
+ 	if (!JS_IsException(fn)) {
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4633,7 +4633,9 @@
+ "\t\tcase 3: return escText(n.data);\n"
+ "\t\tcase 4: return '<![CDATA[' + n.data + ']]>';\n"
+ "\t\tcase 8: return '<!--' + n.data + '-->';\n"
+-"\t\tcase 9: return n.documentElement ? ser(n.documentElement, true) : '';\n"
++"\t\tcase 9: return Array.prototype.map.call(n.childNodes, function (k) { return ser(k, true); }).join('');\n"
++"\t\tcase 10: return '<!DOCTYPE ' + n.name + (n.publicId ? ' PUBLIC \"' + n.publicId + '\"' : n.systemId ? ' SYSTEM' : '') +\n"
++"\t\t\t(n.systemId ? ' \"' + n.systemId + '\"' : '') + '>';\t/* unit 765 */\n"
+ "\t\tcase 11: {\n"
+ "\t\t\tvar out = '';\n"
+ "\t\t\tfor (var f = n.firstChild; f; f = f.nextSibling) out += ser(f, true);\n"
+@@ -12262,7 +12264,9 @@
+ "\t\t\t\treturn true;\n"
+ "\t\t\treturn Reflect.set(t, k, v, r);\n"
+ "\t\t};\n"
+-"\t\tvar px = new Proxy(parent, h);\n"
++"\t\t/* unit 765: over an object of its own: as the target, parent was\n"
++"\t\t * not in the chain any more (document instanceof Node: false) */\n"
++"\t\tvar px = new Proxy(Object.create(parent), h);\n"
+ "\t\ttry { Object.setPrototypeOf(P, px); } catch (e) { return; }\n"
+ "\t\t(PRIV.namedAbove || (PRIV.namedAbove = [])).push(px);\n"
+ "\t}\n"
+@@ -12419,6 +12423,7 @@
+ "\t\treturn null;\n"
+ "\t});\n"
+ "\ttry { D(HCP, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true }); } catch (e) { /* */ }\n"
++"\tPRIV.live = live; PRIV.hcp = HCP;\t/* unit 765 */\n"
+ "\tif (DP) {\n"
+ "\t\tvar dd = null;\n"
+ "\t\tfor (var p = d; p && !(dd = GOPD(p, 'forms')); p = Object.getPrototypeOf(p)) { /* where it is */ }\n"
+@@ -12474,6 +12479,395 @@
+ "\t\t\treturn null;\n"
+ "\t\t});\n"
+ "})();\n"
++"/* ---- documents that scripts make (unit 765) -----------------------------\n"
++" * DOMParser, createHTMLDocument, createDocument and document.cloneNode gave\n"
++" * a plain object with a few members, over loose elements of this page's\n"
++" * document: no getElementById, title, childNodes, adoptNode, events, ...;\n"
++" * their nodes had this document for ownerDocument and no document above\n"
++" * them. What fetches a page and takes a part of it out reads all of that.\n"
++" * Now they are Documents. The nodes stay this page's as libdom sees them, in\n"
++" * a fragment of their own (st.f): so they can go into the page as they are.\n"
++" * The fragment knows its document (__vbDoc: parentNode answers that,\n"
++" * macsurf_qjs.c), a node made by one that is in no tree yet has __vbOwn. */\n"
++"(function () {\n"
++"\tvar d = g.document, DP = g.Document && g.Document.prototype, impl = d && d.implementation;\n"
++"\tif (!d || !DP || !impl || !PRIV.live || typeof g.__vitaTreeDoc !== 'function' || PV(impl).__vbDocs) return;\n"
++"\tPV(impl).__vbDocs = true;\n"
++"\tvar slice = Array.prototype.slice, made = false, HTML = 'http://www.w3.org/1999/xhtml';\n"
++"\tfunction hide(o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true }); }\n"
++"\tfunction st(doc) {\n"
++"\t\tvar s = doc && doc.__vb765;\n"
++"\t\tif (!s) throw new TypeError('Illegal invocation');\n"
++"\t\treturn s;\n"
++"\t}\n"
++"\tfunction fail(name, msg) { throw new DOMException(msg, name); }\n"
++"\t/* the fragment with doc's nodes; what write() was given is parsed when\n"
++"\t * somebody looks */\n"
++"\tfunction tree(doc) {\n"
++"\t\tvar s = st(doc);\n"
++"\t\tif (s.stale) {\n"
++"\t\t\ts.stale = false;\n"
++"\t\t\twhile (s.f.firstChild) s.f.removeChild(s.f.firstChild);\n"
++"\t\t\tfill(s, s.text);\n"
++"\t\t}\n"
++"\t\treturn s.f;\n"
++"\t}\n"
++"\tfunction own(n, doc) { if (n) hide(n, '__vbOwn', doc); return n; }\n"
++"\tfunction root(doc) {\n"
++"\t\tfor (var n = tree(doc).firstChild; n; n = n.nextSibling) if (n.nodeType === 1) return n;\n"
++"\t\treturn null;\n"
++"\t}\n"
++"\tfunction under(doc, re) {\n"
++"\t\tvar r = root(doc), n;\n"
++"\t\tif (r && st(doc).html && r.localName === 'html')\n"
++"\t\t\tfor (n = r.firstChild; n; n = n.nextSibling) if (n.nodeType === 1 && re.test(n.localName)) return n;\n"
++"\t\treturn null;\n"
++"\t}\n"
++"\tfunction kids(doc) {\n"
++"\t\tvar a = slice.call(tree(doc).childNodes), t = st(doc).type;\n"
++"\t\treturn t ? [t].concat(a) : a;\n"
++"\t}\n"
++"\tfunction list(doc, name, get) {\n"
++"\t\tvar s = st(doc);\n"
++"\t\treturn s[name] || (s[name] = PRIV.live(PRIV.hcp, function () { return get(tree(doc)); }));\n"
++"\t}\n"
++"\tfunction all(doc, sel) { return slice.call(tree(doc).querySelectorAll(sel)); }\n"
++"\tfunction doctype(doc, name, pub, sys) {\n"
++"\t\tvar t = Object.create(g.DocumentType && g.DocumentType.prototype || Object.prototype);\n"
++"\t\tfunction get(k, f) { Object.defineProperty(t, k, { get: f, configurable: true }); }\n"
++"\t\tfunction beside(by) { return function () {\n"
++"\t\t\tvar p = t.parentNode, a = p ? kids(p) : [], i = a.indexOf(t);\n"
++"\t\t\treturn i < 0 ? null : a[i + by] || null;\n"
++"\t\t}; }\n"
++"\t\thide(t, 'nodeType', 10); hide(t, 'name', name); hide(t, 'nodeName', name);\n"
++"\t\thide(t, 'publicId', pub || ''); hide(t, 'systemId', sys || ''); hide(t, 'textContent', null);\n"
++"\t\thide(t, '__vbIn', doc);\n"
++"\t\tget('ownerDocument', function () { return t.__vbIn || d; });\n"
++"\t\tget('parentNode', function () { var o = t.__vbIn; return o && st(o).type === t ? o : null; });\n"
++"\t\tget('nextSibling', beside(1)); get('previousSibling', beside(-1));\n"
++"\t\thide(t, 'remove', function () { if (t.parentNode) st(t.__vbIn).type = null; });\n"
++"\t\treturn t;\n"
++"\t}\n"
++"\t/* markup into a document's fragment */\n"
++"\tfunction fill(s, text) {\n"
++"\t\tvar box = d.createElement('div'), m, q = '\\\\s*(\"[^\"]*\"|\\'[^\\']*\\')', c;\n"
++"\t\tfunction bare(x) { return x ? x.slice(1, -1) : ''; }\n"
++"\t\ts.type = null; s.quirks = false;\n"
++"\t\tif (s.html || /<html[\\s>]/i.test(text)) {\n"
++"\t\t\tbox.__setInnerHTML(text, 1);\n"
++"\t\t\twhile ((c = box.firstChild)) s.f.appendChild(c);\n"
++"\t\t\tm = new RegExp('^\\\\ufeff?(?:\\\\s|<!--[^]*?-->)*<!doctype\\\\s+([^\\\\s>]+)(?:\\\\s+(?:public' + q + '(?:' + q + ')?|system' + q + '))?', 'i').exec(text);\n"
++"\t\t\tif (m) s.type = doctype(s.doc, m[1].toLowerCase(), bare(m[2]), bare(m[3] || m[4]));\n"
++"\t\t\ts.quirks = s.html && (!m || m[1].toLowerCase() !== 'html' ||\n"
++"\t\t\t\t/^-\\/\\/(ietf|w3c\\/\\/dtd (html 3|html 4\\.0 (transitional|frameset)|w3 html))/i.test(bare(m[2])) ||\n"
++"\t\t\t\t(/^-\\/\\/w3c\\/\\/dtd html 4\\.01 (transitional|frameset)/i.test(bare(m[2])) && !m[3]));\n"
++"\t\t} else {\n"
++"\t\t\tbox.innerHTML = text;\n"
++"\t\t\tfor (c = box.firstChild; c && c.nodeType !== 1; c = c.nextSibling) { /* the first element */ }\n"
++"\t\t\tif (c) s.f.appendChild(c);\n"
++"\t\t}\n"
++"\t}\n"
++"\t/* o: html, type (the content type), url */\n"
++"\tfunction make(o) {\n"
++"\t\tvar doc = Object.create(o.html ? HP : XP);\n"
++"\t\tvar s = { doc: doc, f: d.createDocumentFragment(), html: o.html, ct: o.type, url: o.url,\n"
++"\t\t\tquirks: false, type: null, text: null, stale: false };\n"
++"\t\thide(doc, '__vb765', s);\n"
++"\t\thide(s.f, '__vbDoc', doc);\n"
++"\t\tmade = true;\n"
++"\t\treturn doc;\n"
++"\t}\n"
++"\tfunction put(doc, n, ref) {\n"
++"\t\tvar s = st(doc), f = tree(doc), t;\n"
++"\t\tif (!n || typeof n.nodeType !== 'number') throw new TypeError('parameter 1 is not of type \\'Node\\'.');\n"
++"\t\tt = n.nodeType;\n"
++"\t\tif (t === 10) {\n"
++"\t\t\tif (s.type && s.type !== n) fail('HierarchyRequestError', 'Only one doctype on document allowed.');\n"
++"\t\t\ts.type = n; hide(n, '__vbIn', doc);\n"
++"\t\t\treturn n;\n"
++"\t\t}\n"
++"\t\tif (t === 3 || t === 9 || t === 2) fail('HierarchyRequestError', 'Nodes of this type may not be inserted inside nodes of type \\'#document\\'.');\n"
++"\t\tif ((t === 1 && root(doc) && root(doc) !== n) || (t === 11 && (n.childElementCount > 1 || (n.childElementCount && root(doc)))))\n"
++"\t\t\tfail('HierarchyRequestError', 'Only one element on document allowed.');\n"
++"\t\tif (ref && ref === s.type) ref = f.firstChild;\n"
++"\t\treturn ref ? f.insertBefore(n, ref) : f.appendChild(n);\n"
++"\t}\n"
++"\tfunction nodes(doc, args) {\n"
++"\t\tvar f = d.createDocumentFragment();\n"
++"\t\tslice.call(args).forEach(function (n) { f.appendChild(n && n.nodeType ? n : d.createTextNode(String(n))); });\n"
++"\t\treturn f;\n"
++"\t}\n"
++"\t/* events: the engine's path ends at the top element; the document is\n"
++"\t * before it (capture) and after it (bubbling) */\n"
++"\tfunction now(e, k, v) { Object.defineProperty(e, k, { value: v, writable: true, enumerable: true, configurable: true }); }\n"
++"\tfunction stopped(e) { return !!(e.__msStopProp || e.__msStopNow || e.cancelBubble === true); }\n"
++"\tfunction run(doc, e, phase, capture) {\n"
++"\t\tvar on = st(doc).on || [], i;\n"
++"\t\tnow(e, 'currentTarget', doc); now(e, 'eventPhase', phase);\n"
++"\t\ton.filter(function (l) { return l.type === String(e.type) && (capture === null || l.capture === capture); }).forEach(function (l) {\n"
++"\t\t\tif (e.__msStopNow || (i = on.indexOf(l)) < 0) return;\n"
++"\t\t\tif (l.once) on.splice(i, 1);\n"
++"\t\t\ttry {\n"
++"\t\t\t\tif (typeof l.fn === 'function') l.fn.call(doc, e); else l.fn.handleEvent(e);\n"
++"\t\t\t} catch (x) { if (g.reportError) g.reportError(x); }\n"
++"\t\t});\n"
++"\t\tnow(e, 'currentTarget', null); now(e, 'eventPhase', 0);\n"
++"\t}\n"
++"\tfunction wants(o) { return !!(o && typeof o === 'object' ? o.capture : o); }\n"
++"\tfunction find(doc, t, fn, cap) {\n"
++"\t\tvar on = st(doc).on || (st(doc).on = []), i;\n"
++"\t\tfor (i = 0; i < on.length; i++) if (on[i].type === String(t) && on[i].fn === fn && on[i].capture === cap) return i;\n"
++"\t\treturn -1;\n"
++"\t}\n"
++"\tvar M = {\n"
++"\t\tget nodeType() { return 9; }, get nodeName() { return '#document'; }, get nodeValue() { return null; },\n"
++"\t\tget textContent() { return null; }, get ownerDocument() { return null; }, get parentNode() { return null; },\n"
++"\t\tget parentElement() { return null; }, get nextSibling() { return null; }, get previousSibling() { return null; },\n"
++"\t\tget isConnected() { return true; }, get defaultView() { return null; }, get location() { return null; },\n"
++"\t\tget URL() { return st(this).url; }, get documentURI() { return st(this).url; },\n"
++"\t\tget baseURI() {\n"
++"\t\t\tvar b = tree(this).querySelector('base[href]'), u = st(this).url;\n"
++"\t\t\tif (b) try { return new g.URL(b.getAttribute('href'), u === 'about:blank' ? d.baseURI : u).href; } catch (e) { /* */ }\n"
++"\t\t\treturn u;\n"
++"\t\t},\n"
++"\t\tget compatMode() { tree(this); return st(this).quirks ? 'BackCompat' : 'CSS1Compat'; },\n"
++"\t\tget contentType() { return st(this).ct; },\n"
++"\t\tget characterSet() { return 'UTF-8'; }, get charset() { return 'UTF-8'; }, get inputEncoding() { return 'UTF-8'; },\n"
++"\t\tget readyState() { return 'complete'; }, get referrer() { return ''; }, get domain() { return ''; },\n"
++"\t\tget cookie() { return ''; }, set cookie(v) { /* it has none */ },\n"
++"\t\tget lastModified() { return d.lastModified || ''; },\n"
++"\t\tget hidden() { return true; }, get visibilityState() { return 'hidden'; },\n"
++"\t\tget currentScript() { return null; }, get scrollingElement() { return null; }, get fullscreenElement() { return null; },\n"
++"\t\tget designMode() { return 'off'; }, set designMode(v) { /* not here */ },\n"
++"\t\tget dir() { var r = root(this); return st(this).html && r ? r.getAttribute('dir') || '' : ''; },\n"
++"\t\tset dir(v) { var r = root(this); if (st(this).html && r) r.setAttribute('dir', v); },\n"
++"\t\tget implementation() { return impl; },\n"
++"\t\tget doctype() { tree(this); return st(this).type; },\n"
++"\t\tget documentElement() { return root(this); },\n"
++"\t\tget head() { return under(this, /^head$/); },\n"
++"\t\tget body() { return under(this, /^(body|frameset)$/); },\n"
++"\t\tset body(n) {\n"
++"\t\t\tvar b = this.body, r = root(this);\n"
++"\t\t\tif (!n || !/^(body|frameset)$/.test(n.localName) || !r) fail('HierarchyRequestError', 'The new body element is not one.');\n"
++"\t\t\tif (b) r.replaceChild(n, b); else r.appendChild(n);\n"
++"\t\t},\n"
++"\t\tget activeElement() { return this.body; },\n"
++"\t\tget title() {\n"
++"\t\t\tvar t = tree(this).querySelector('title');\n"
++"\t\t\treturn t ? String(t.textContent).replace(/[\\t\\n\\f\\r ]+/g, ' ').trim() : '';\n"
++"\t\t},\n"
++"\t\tset title(v) {\n"
++"\t\t\tvar t = tree(this).querySelector('title'), h = this.head;\n"
++"\t\t\tif (!t && h) h.appendChild(t = d.createElement('title'));\n"
++"\t\t\tif (t) t.textContent = String(v);\n"
++"\t\t},\n"
++"\t\tget firstChild() { return kids(this)[0] || null; },\n"
++"\t\tget lastChild() { return tree(this).lastChild || st(this).type; },\n"
++"\t\tget childNodes() { return kids(this); },\n"
++"\t\tget firstElementChild() { return root(this); }, get lastElementChild() { return root(this); },\n"
++"\t\tget childElementCount() { return root(this) ? 1 : 0; },\n"
++"\t\tget children() { return list(this, 'children', function (f) { return slice.call(f.childNodes).filter(function (n) { return n.nodeType === 1; }); }); },\n"
++"\t\tget forms() { return list(this, 'forms', function (f) { return slice.call(f.querySelectorAll('form')); }); },\n"
++"\t\tget images() { return list(this, 'images', function (f) { return slice.call(f.querySelectorAll('img')); }); },\n"
++"\t\tget scripts() { return list(this, 'scripts', function (f) { return slice.call(f.querySelectorAll('script')); }); },\n"
++"\t\tget links() { return list(this, 'links', function (f) { return slice.call(f.querySelectorAll('a[href],area[href]')); }); },\n"
++"\t\tget anchors() { return list(this, 'anchors', function (f) { return slice.call(f.querySelectorAll('a[name]')); }); },\n"
++"\t\tget embeds() { return list(this, 'embeds', function (f) { return slice.call(f.querySelectorAll('embed')); }); },\n"
++"\t\tget styleSheets() { return all(this, 'style').map(function (e) { return e.sheet; }).filter(Boolean); },\n"
++"\t\thasChildNodes() { return this.firstChild !== null; },\n"
++"\t\tgetElementById(id) {\n"
++"\t\t\tvar a = all(this, '[id]'), i;\n"
++"\t\t\tid = String(id);\n"
++"\t\t\tfor (i = 0; i < a.length; i++) if (a[i].getAttribute('id') === id) return a[i];\n"
++"\t\t\treturn null;\n"
++"\t\t},\n"
++"\t\tgetElementsByName(n) { n = String(n); return all(this, '[name]').filter(function (e) { return e.getAttribute('name') === n; }); },\n"
++"\t\tgetElementsByTagName(t) {\n"
++"\t\t\tt = String(t);\n"
++"\t\t\tvar doc = this, low = st(doc).html ? t.toLowerCase() : t;\n"
++"\t\t\treturn PRIV.live(PRIV.hcp, function () {\n"
++"\t\t\t\treturn t === '*' ? all(doc, '*') : all(doc, '*').filter(function (e) { return e.nodeName === t || e.localName === low; });\n"
++"\t\t\t});\n"
++"\t\t},\n"
++"\t\tgetElementsByClassName(c) {\n"
++"\t\t\tvar doc = this, want = String(c).split(/[\\t\\n\\f\\r ]+/).filter(Boolean);\n"
++"\t\t\treturn PRIV.live(PRIV.hcp, function () {\n"
++"\t\t\t\treturn !want.length ? [] : all(doc, '[class]').filter(function (e) {\n"
++"\t\t\t\t\treturn want.every(function (w) { return e.classList.contains(w); });\n"
++"\t\t\t\t});\n"
++"\t\t\t});\n"
++"\t\t},\n"
++"\t\tquerySelector(s) { return tree(this).querySelector(s); },\n"
++"\t\tquerySelectorAll(s) { return tree(this).querySelectorAll(s); },\n"
++"\t\tcreateElement(n, o) { st(this); return own(d.createElement(n, o), this); },\n"
++"\t\tcreateElementNS(ns, n) { st(this); return own(d.createElementNS(ns, n), this); },\n"
++"\t\tcreateTextNode(t) { st(this); return own(d.createTextNode(t), this); },\n"
++"\t\tcreateComment(t) { st(this); return own(d.createComment(t), this); },\n"
++"\t\tcreateDocumentFragment() { st(this); return own(d.createDocumentFragment(), this); },\n"
++"\t\tcreateRange() { var r = d.createRange(); try { r.setStart(this, 0); r.collapse(true); } catch (e) { /* */ } return r; },\n"
++"\t\timportNode(n, deep) {\n"
++"\t\t\tif (n && n.nodeType === 9) fail('NotSupportedError', 'The node provided is a document, which may not be imported.');\n"
++"\t\t\treturn own(n.cloneNode(!!deep), this);\n"
++"\t\t},\n"
++"\t\tadoptNode(n) {\n"
++"\t\t\tif (n && n.nodeType === 9) fail('NotSupportedError', 'The node provided is of type \\'#document\\', which may not be adopted.');\n"
++"\t\t\tif (n.parentNode) n.parentNode.removeChild(n);\n"
++"\t\t\treturn own(n, this);\n"
++"\t\t},\n"
++"\t\tappendChild(n) { return put(this, n, null); },\n"
++"\t\tinsertBefore(n, ref) { return put(this, n, ref); },\n"
++"\t\tremoveChild(n) {\n"
++"\t\t\tvar s = st(this);\n"
++"\t\t\tif (n && n === s.type) { s.type = null; return n; }\n"
++"\t\t\treturn own(tree(this).removeChild(n), this);\n"
++"\t\t},\n"
++"\t\treplaceChild(n, old) {\n"
++"\t\t\tvar next = old.nextSibling;\n"
++"\t\t\tthis.removeChild(old);\n"
++"\t\t\tput(this, n, next);\n"
++"\t\t\treturn old;\n"
++"\t\t},\n"
++"\t\tappend() { put(this, nodes(this, arguments), null); },\n"
++"\t\tprepend() { put(this, nodes(this, arguments), this.firstChild); },\n"
++"\t\treplaceChildren() {\n"
++"\t\t\tvar f = nodes(this, arguments), t = tree(this);\n"
++"\t\t\tst(this).type = null;\n"
++"\t\t\twhile (t.firstChild) t.removeChild(t.firstChild);\n"
++"\t\t\tput(this, f, null);\n"
++"\t\t},\n"
++"\t\tcloneNode(deep) {\n"
++"\t\t\tvar s = st(this), c = make({ html: s.html, type: s.ct, url: s.url }), n = st(c), t;\n"
++"\t\t\ttree(this);\n"
++"\t\t\tn.quirks = s.quirks;\n"
++"\t\t\tif (deep) {\n"
++"\t\t\t\tif ((t = s.type)) n.type = doctype(c, t.name, t.publicId, t.systemId);\n"
++"\t\t\t\tfor (t = s.f.firstChild; t; t = t.nextSibling) n.f.appendChild(t.cloneNode(true));\n"
++"\t\t\t}\n"
++"\t\t\treturn c;\n"
++"\t\t},\n"
++"\t\tcontains(n) { return n === this || (!!n && n.nodeType === 10 ? n.parentNode === this : tree(this).contains(n)); },\n"
++"\t\tgetRootNode() { return this; },\n"
++"\t\tisSameNode(n) { return n === this; },\n"
++"\t\tisEqualNode(n) {\n"
++"\t\t\tif (!n || n.nodeType !== 9) return false;\n"
++"\t\t\tvar a = kids(this), b = slice.call(n.childNodes);\n"
++"\t\t\treturn a.length === b.length && a.every(function (x, i) {\n"
++"\t\t\t\treturn x.nodeType === 10 ? b[i].nodeType === 10 && x.name === b[i].name && x.publicId === b[i].publicId : x.isEqualNode(b[i]);\n"
++"\t\t\t});\n"
++"\t\t},\n"
++"\t\tnormalize() { var r = root(this); if (r && r.normalize) r.normalize(); },\n"
++"\t\tcompareDocumentPosition(n) { return n === this ? 0 : this.contains(n) ? 20 : 37; },\n"
++"\t\tlookupNamespaceURI(p) { var r = root(this); return r && r.lookupNamespaceURI ? r.lookupNamespaceURI(p) : null; },\n"
++"\t\taddEventListener(t, fn, o) {\n"
++"\t\t\tif (fn && find(this, t, fn, wants(o)) < 0)\n"
++"\t\t\t\tst(this).on.push({ type: String(t), fn: fn, capture: wants(o), once: !!(o && o.once) });\n"
++"\t\t},\n"
++"\t\tremoveEventListener(t, fn, o) {\n"
++"\t\t\tvar i = find(this, t, fn, wants(o));\n"
++"\t\t\tif (i >= 0) st(this).on.splice(i, 1);\n"
++"\t\t},\n"
++"\t\tdispatchEvent(e) {\n"
++"\t\t\tnow(e, 'target', this);\n"
++"\t\t\trun(this, e, 2, null);\n"
++"\t\t\treturn !e.defaultPrevented;\n"
++"\t\t},\n"
++"\t\thasFocus() { return false; }, getSelection() { return null; },\n"
++"\t\telementFromPoint() { return null; }, elementsFromPoint() { return []; },\n"
++"\t\texecCommand() { return false; }, queryCommandSupported() { return false; }, queryCommandEnabled() { return false; },\n"
++"\t\topen() { var s = st(this); s.text = ''; s.stale = true; return this; },\n"
++"\t\twrite() {\n"
++"\t\t\tvar s = st(this);\n"
++"\t\t\tif (s.text === null) this.open();\n"
++"\t\t\ts.text += slice.call(arguments).map(String).join('');\n"
++"\t\t\ts.stale = true;\n"
++"\t\t},\n"
++"\t\twriteln() { this.write(slice.call(arguments).map(String).join('') + '\\n'); },\n"
++"\t\tclose() { tree(this); st(this).text = null; }\n"
++"\t};\n"
++"\tfunction proto(C) {\n"
++"\t\tvar P = Object.create(C && C.prototype || DP), k = Object.getOwnPropertyDescriptors(M);\n"
++"\t\treturn Object.defineProperties(P, k);\n"
++"\t}\n"
++"\tif (typeof g.XMLDocument === 'function' && !DP.isPrototypeOf(g.XMLDocument.prototype))\n"
++"\t\tObject.setPrototypeOf(g.XMLDocument.prototype, DP);\n"
++"\tvar HP = proto(g.HTMLDocument), XP = proto(g.XMLDocument);\n"
++"\tObject.defineProperty(XP, 'activeElement', { get: function () { return null; }, enumerable: true, configurable: true });\n"
++"\n"
++"\tdefine(impl, 'createHTMLDocument', function createHTMLDocument(title) {\n"
++"\t\tvar doc = make({ html: true, type: 'text/html', url: 'about:blank' }), s = st(doc), h = d.createElement('html'),\n"
++"\t\t\thead = d.createElement('head'), t;\n"
++"\t\ts.type = doctype(doc, 'html');\n"
++"\t\tif (title !== undefined) {\n"
++"\t\t\thead.appendChild(t = d.createElement('title'));\n"
++"\t\t\tt.textContent = String(title);\n"
++"\t\t}\n"
++"\t\th.appendChild(head); h.appendChild(d.createElement('body'));\n"
++"\t\ts.f.appendChild(h);\n"
++"\t\treturn doc;\n"
++"\t});\n"
++"\tdefine(impl, 'createDocument', function createDocument(ns, name, type) {\n"
++"\t\tvar doc = make({ html: false, url: 'about:blank', type: ns === HTML ? 'application/xhtml+xml' :\n"
++"\t\t\tns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml' : 'application/xml' });\n"
++"\t\tif (type) put(doc, type, null);\n"
++"\t\tif (name) st(doc).f.appendChild(d.createElementNS(ns === undefined ? null : ns, String(name)));\n"
++"\t\treturn doc;\n"
++"\t});\n"
++"\tdefine(impl, 'createDocumentType', function createDocumentType(name, pub, sys) { return doctype(null, String(name), pub, sys); });\n"
++"\tvar TYPES = { 'text/html': 1, 'text/xml': 1, 'application/xml': 1, 'application/xhtml+xml': 1, 'image/svg+xml': 1 };\n"
++"\tif (g.DOMParser) define(g.DOMParser.prototype, 'parseFromString', function parseFromString(text, type) {\n"
++"\t\tif (arguments.length < 2) throw new TypeError(\"Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only \" + arguments.length + ' present.');\n"
++"\t\ttype = String(type);\n"
++"\t\tif (TYPES[type] !== 1) throw new TypeError(\"Failed to execute 'parseFromString' on 'DOMParser': The provided value '\" + type + \"' is not a valid enum value of type SupportedType.\");\n"
++"\t\tvar doc = make({ html: type === 'text/html', type: type, url: d.URL });\n"
++"\t\tfill(st(doc), String(text));\n"
++"\t\treturn doc;\n"
++"\t});\n"
++"\n"
++"\t/* events of a node in one */\n"
++"\t(function () {\n"
++"\t\tfor (var p = Object.getPrototypeOf(d.createElement('section')); p && p !== g.EventTarget.prototype; p = Object.getPrototypeOf(p)) {\n"
++"\t\t\tif (!Object.prototype.hasOwnProperty.call(p, 'dispatchEvent')) continue;\n"
++"\t\t\t(function (f) {\n"
++"\t\t\t\tdefine(p, 'dispatchEvent', ({ dispatchEvent(e) {\n"
++"\t\t\t\t\tvar doc = made && e ? g.__vitaTreeDoc(this) : null;\n"
++"\t\t\t\t\tif (!doc || doc === d || !doc.__vb765 || !doc.__vb765.on) return f.apply(this, arguments);\n"
++"\t\t\t\t\tnow(e, 'target', this);\n"
++"\t\t\t\t\trun(doc, e, 1, true);\n"
++"\t\t\t\t\tif (!stopped(e)) f.apply(this, arguments);\n"
++"\t\t\t\t\tif (e.bubbles && !stopped(e)) { now(e, 'target', this); run(doc, e, 3, false); }\n"
++"\t\t\t\t\treturn !e.defaultPrevented;\n"
++"\t\t\t\t} }).dispatchEvent);\n"
++"\t\t\t})(p.dispatchEvent);\n"
++"\t\t}\n"
++"\t})();\n"
++"\t/* whose is a node? */\n"
++"\tfunction ownerOf(n) {\n"
++"\t\tif (!made) return d;\n"
++"\t\tvar t = g.__vitaTreeDoc(n);\t/* its document; null: in none */\n"
++"\t\tif (t) return t;\n"
++"\t\tfor (; n; n = n.parentNode) if (n.__vbOwn) return n.__vbOwn;\n"
++"\t\treturn d;\n"
++"\t}\n"
++"\t[d.createElement('section'), d.createTextNode('')].forEach(function (n) {\n"
++"\t\tfor (var p = Object.getPrototypeOf(n); p && p !== Object.prototype; p = Object.getPrototypeOf(p))\n"
++"\t\t\tif (Object.prototype.hasOwnProperty.call(p, 'ownerDocument'))\n"
++"\t\t\t\tObject.defineProperty(p, 'ownerDocument', { configurable: true, enumerable: true,\n"
++"\t\t\t\t\tget: Object.getOwnPropertyDescriptor({ get ownerDocument() { return ownerOf(this); } }, 'ownerDocument').get });\n"
++"\t});\n"
++"\t/* a node that comes over into the page's document is the page's */\n"
++"\t['adoptNode', 'importNode'].forEach(function (k) {\n"
++"\t\tvar f = d[k];\n"
++"\t\tif (typeof f !== 'function') return;\n"
++"\t\tdefine(DP, k, ({ [k](n) {\n"
++"\t\t\tif (n && n.nodeType === 9) fail('NotSupportedError', 'The node provided is a document.');\n"
++"\t\t\tvar r = f.apply(d, arguments);\n"
++"\t\t\tif (r && r.__vbOwn) hide(r, '__vbOwn', d);\n"
++"\t\t\treturn r;\n"
++"\t\t} })[k]);\n"
++"\t\tif (Object.prototype.hasOwnProperty.call(d, k)) delete d[k];\n"
++"\t});\n"
++"})();\n"
++"\n"
+ "/* VitaBrowser patch 426: an accessor read through the standard\n"
+ " * prototype -- Reflect.get(Node.prototype, 'parentElement', el), as\n"
+ " * claude's sign-in bundle does (it bypasses instance overrides) --\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4632,7 +4632,9 @@
+ 		case 3: return escText(n.data);
+ 		case 4: return '<![CDATA[' + n.data + ']]>';
+ 		case 8: return '<!--' + n.data + '-->';
+-		case 9: return n.documentElement ? ser(n.documentElement, true) : '';
++		case 9: return Array.prototype.map.call(n.childNodes, function (k) { return ser(k, true); }).join('');
++		case 10: return '<!DOCTYPE ' + n.name + (n.publicId ? ' PUBLIC "' + n.publicId + '"' : n.systemId ? ' SYSTEM' : '') +
++			(n.systemId ? ' "' + n.systemId + '"' : '') + '>';	/* unit 765 */
+ 		case 11: {
+ 			var out = '';
+ 			for (var f = n.firstChild; f; f = f.nextSibling) out += ser(f, true);
+@@ -12261,7 +12263,9 @@
+ 				return true;
+ 			return Reflect.set(t, k, v, r);
+ 		};
+-		var px = new Proxy(parent, h);
++		/* unit 765: over an object of its own: as the target, parent was
++		 * not in the chain any more (document instanceof Node: false) */
++		var px = new Proxy(Object.create(parent), h);
+ 		try { Object.setPrototypeOf(P, px); } catch (e) { return; }
+ 		(PRIV.namedAbove || (PRIV.namedAbove = [])).push(px);
+ 	}
+@@ -12418,6 +12422,7 @@
+ 		return null;
+ 	});
+ 	try { D(HCP, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true }); } catch (e) { /* */ }
++	PRIV.live = live; PRIV.hcp = HCP;	/* unit 765 */
+ 	if (DP) {
+ 		var dd = null;
+ 		for (var p = d; p && !(dd = GOPD(p, 'forms')); p = Object.getPrototypeOf(p)) { /* where it is */ }
+@@ -12473,6 +12478,395 @@
+ 			return null;
+ 		});
+ })();
++/* ---- documents that scripts make (unit 765) -----------------------------
++ * DOMParser, createHTMLDocument, createDocument and document.cloneNode gave
++ * a plain object with a few members, over loose elements of this page's
++ * document: no getElementById, title, childNodes, adoptNode, events, ...;
++ * their nodes had this document for ownerDocument and no document above
++ * them. What fetches a page and takes a part of it out reads all of that.
++ * Now they are Documents. The nodes stay this page's as libdom sees them, in
++ * a fragment of their own (st.f): so they can go into the page as they are.
++ * The fragment knows its document (__vbDoc: parentNode answers that,
++ * macsurf_qjs.c), a node made by one that is in no tree yet has __vbOwn. */
++(function () {
++	var d = g.document, DP = g.Document && g.Document.prototype, impl = d && d.implementation;
++	if (!d || !DP || !impl || !PRIV.live || typeof g.__vitaTreeDoc !== 'function' || PV(impl).__vbDocs) return;
++	PV(impl).__vbDocs = true;
++	var slice = Array.prototype.slice, made = false, HTML = 'http://www.w3.org/1999/xhtml';
++	function hide(o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true }); }
++	function st(doc) {
++		var s = doc && doc.__vb765;
++		if (!s) throw new TypeError('Illegal invocation');
++		return s;
++	}
++	function fail(name, msg) { throw new DOMException(msg, name); }
++	/* the fragment with doc's nodes; what write() was given is parsed when
++	 * somebody looks */
++	function tree(doc) {
++		var s = st(doc);
++		if (s.stale) {
++			s.stale = false;
++			while (s.f.firstChild) s.f.removeChild(s.f.firstChild);
++			fill(s, s.text);
++		}
++		return s.f;
++	}
++	function own(n, doc) { if (n) hide(n, '__vbOwn', doc); return n; }
++	function root(doc) {
++		for (var n = tree(doc).firstChild; n; n = n.nextSibling) if (n.nodeType === 1) return n;
++		return null;
++	}
++	function under(doc, re) {
++		var r = root(doc), n;
++		if (r && st(doc).html && r.localName === 'html')
++			for (n = r.firstChild; n; n = n.nextSibling) if (n.nodeType === 1 && re.test(n.localName)) return n;
++		return null;
++	}
++	function kids(doc) {
++		var a = slice.call(tree(doc).childNodes), t = st(doc).type;
++		return t ? [t].concat(a) : a;
++	}
++	function list(doc, name, get) {
++		var s = st(doc);
++		return s[name] || (s[name] = PRIV.live(PRIV.hcp, function () { return get(tree(doc)); }));
++	}
++	function all(doc, sel) { return slice.call(tree(doc).querySelectorAll(sel)); }
++	function doctype(doc, name, pub, sys) {
++		var t = Object.create(g.DocumentType && g.DocumentType.prototype || Object.prototype);
++		function get(k, f) { Object.defineProperty(t, k, { get: f, configurable: true }); }
++		function beside(by) { return function () {
++			var p = t.parentNode, a = p ? kids(p) : [], i = a.indexOf(t);
++			return i < 0 ? null : a[i + by] || null;
++		}; }
++		hide(t, 'nodeType', 10); hide(t, 'name', name); hide(t, 'nodeName', name);
++		hide(t, 'publicId', pub || ''); hide(t, 'systemId', sys || ''); hide(t, 'textContent', null);
++		hide(t, '__vbIn', doc);
++		get('ownerDocument', function () { return t.__vbIn || d; });
++		get('parentNode', function () { var o = t.__vbIn; return o && st(o).type === t ? o : null; });
++		get('nextSibling', beside(1)); get('previousSibling', beside(-1));
++		hide(t, 'remove', function () { if (t.parentNode) st(t.__vbIn).type = null; });
++		return t;
++	}
++	/* markup into a document's fragment */
++	function fill(s, text) {
++		var box = d.createElement('div'), m, q = '\\s*("[^"]*"|\'[^\']*\')', c;
++		function bare(x) { return x ? x.slice(1, -1) : ''; }
++		s.type = null; s.quirks = false;
++		if (s.html || /<html[\s>]/i.test(text)) {
++			box.__setInnerHTML(text, 1);
++			while ((c = box.firstChild)) s.f.appendChild(c);
++			m = new RegExp('^\\ufeff?(?:\\s|<!--[^]*?-->)*<!doctype\\s+([^\\s>]+)(?:\\s+(?:public' + q + '(?:' + q + ')?|system' + q + '))?', 'i').exec(text);
++			if (m) s.type = doctype(s.doc, m[1].toLowerCase(), bare(m[2]), bare(m[3] || m[4]));
++			s.quirks = s.html && (!m || m[1].toLowerCase() !== 'html' ||
++				/^-\/\/(ietf|w3c\/\/dtd (html 3|html 4\.0 (transitional|frameset)|w3 html))/i.test(bare(m[2])) ||
++				(/^-\/\/w3c\/\/dtd html 4\.01 (transitional|frameset)/i.test(bare(m[2])) && !m[3]));
++		} else {
++			box.innerHTML = text;
++			for (c = box.firstChild; c && c.nodeType !== 1; c = c.nextSibling) { /* the first element */ }
++			if (c) s.f.appendChild(c);
++		}
++	}
++	/* o: html, type (the content type), url */
++	function make(o) {
++		var doc = Object.create(o.html ? HP : XP);
++		var s = { doc: doc, f: d.createDocumentFragment(), html: o.html, ct: o.type, url: o.url,
++			quirks: false, type: null, text: null, stale: false };
++		hide(doc, '__vb765', s);
++		hide(s.f, '__vbDoc', doc);
++		made = true;
++		return doc;
++	}
++	function put(doc, n, ref) {
++		var s = st(doc), f = tree(doc), t;
++		if (!n || typeof n.nodeType !== 'number') throw new TypeError('parameter 1 is not of type \'Node\'.');
++		t = n.nodeType;
++		if (t === 10) {
++			if (s.type && s.type !== n) fail('HierarchyRequestError', 'Only one doctype on document allowed.');
++			s.type = n; hide(n, '__vbIn', doc);
++			return n;
++		}
++		if (t === 3 || t === 9 || t === 2) fail('HierarchyRequestError', 'Nodes of this type may not be inserted inside nodes of type \'#document\'.');
++		if ((t === 1 && root(doc) && root(doc) !== n) || (t === 11 && (n.childElementCount > 1 || (n.childElementCount && root(doc)))))
++			fail('HierarchyRequestError', 'Only one element on document allowed.');
++		if (ref && ref === s.type) ref = f.firstChild;
++		return ref ? f.insertBefore(n, ref) : f.appendChild(n);
++	}
++	function nodes(doc, args) {
++		var f = d.createDocumentFragment();
++		slice.call(args).forEach(function (n) { f.appendChild(n && n.nodeType ? n : d.createTextNode(String(n))); });
++		return f;
++	}
++	/* events: the engine's path ends at the top element; the document is
++	 * before it (capture) and after it (bubbling) */
++	function now(e, k, v) { Object.defineProperty(e, k, { value: v, writable: true, enumerable: true, configurable: true }); }
++	function stopped(e) { return !!(e.__msStopProp || e.__msStopNow || e.cancelBubble === true); }
++	function run(doc, e, phase, capture) {
++		var on = st(doc).on || [], i;
++		now(e, 'currentTarget', doc); now(e, 'eventPhase', phase);
++		on.filter(function (l) { return l.type === String(e.type) && (capture === null || l.capture === capture); }).forEach(function (l) {
++			if (e.__msStopNow || (i = on.indexOf(l)) < 0) return;
++			if (l.once) on.splice(i, 1);
++			try {
++				if (typeof l.fn === 'function') l.fn.call(doc, e); else l.fn.handleEvent(e);
++			} catch (x) { if (g.reportError) g.reportError(x); }
++		});
++		now(e, 'currentTarget', null); now(e, 'eventPhase', 0);
++	}
++	function wants(o) { return !!(o && typeof o === 'object' ? o.capture : o); }
++	function find(doc, t, fn, cap) {
++		var on = st(doc).on || (st(doc).on = []), i;
++		for (i = 0; i < on.length; i++) if (on[i].type === String(t) && on[i].fn === fn && on[i].capture === cap) return i;
++		return -1;
++	}
++	var M = {
++		get nodeType() { return 9; }, get nodeName() { return '#document'; }, get nodeValue() { return null; },
++		get textContent() { return null; }, get ownerDocument() { return null; }, get parentNode() { return null; },
++		get parentElement() { return null; }, get nextSibling() { return null; }, get previousSibling() { return null; },
++		get isConnected() { return true; }, get defaultView() { return null; }, get location() { return null; },
++		get URL() { return st(this).url; }, get documentURI() { return st(this).url; },
++		get baseURI() {
++			var b = tree(this).querySelector('base[href]'), u = st(this).url;
++			if (b) try { return new g.URL(b.getAttribute('href'), u === 'about:blank' ? d.baseURI : u).href; } catch (e) { /* */ }
++			return u;
++		},
++		get compatMode() { tree(this); return st(this).quirks ? 'BackCompat' : 'CSS1Compat'; },
++		get contentType() { return st(this).ct; },
++		get characterSet() { return 'UTF-8'; }, get charset() { return 'UTF-8'; }, get inputEncoding() { return 'UTF-8'; },
++		get readyState() { return 'complete'; }, get referrer() { return ''; }, get domain() { return ''; },
++		get cookie() { return ''; }, set cookie(v) { /* it has none */ },
++		get lastModified() { return d.lastModified || ''; },
++		get hidden() { return true; }, get visibilityState() { return 'hidden'; },
++		get currentScript() { return null; }, get scrollingElement() { return null; }, get fullscreenElement() { return null; },
++		get designMode() { return 'off'; }, set designMode(v) { /* not here */ },
++		get dir() { var r = root(this); return st(this).html && r ? r.getAttribute('dir') || '' : ''; },
++		set dir(v) { var r = root(this); if (st(this).html && r) r.setAttribute('dir', v); },
++		get implementation() { return impl; },
++		get doctype() { tree(this); return st(this).type; },
++		get documentElement() { return root(this); },
++		get head() { return under(this, /^head$/); },
++		get body() { return under(this, /^(body|frameset)$/); },
++		set body(n) {
++			var b = this.body, r = root(this);
++			if (!n || !/^(body|frameset)$/.test(n.localName) || !r) fail('HierarchyRequestError', 'The new body element is not one.');
++			if (b) r.replaceChild(n, b); else r.appendChild(n);
++		},
++		get activeElement() { return this.body; },
++		get title() {
++			var t = tree(this).querySelector('title');
++			return t ? String(t.textContent).replace(/[\t\n\f\r ]+/g, ' ').trim() : '';
++		},
++		set title(v) {
++			var t = tree(this).querySelector('title'), h = this.head;
++			if (!t && h) h.appendChild(t = d.createElement('title'));
++			if (t) t.textContent = String(v);
++		},
++		get firstChild() { return kids(this)[0] || null; },
++		get lastChild() { return tree(this).lastChild || st(this).type; },
++		get childNodes() { return kids(this); },
++		get firstElementChild() { return root(this); }, get lastElementChild() { return root(this); },
++		get childElementCount() { return root(this) ? 1 : 0; },
++		get children() { return list(this, 'children', function (f) { return slice.call(f.childNodes).filter(function (n) { return n.nodeType === 1; }); }); },
++		get forms() { return list(this, 'forms', function (f) { return slice.call(f.querySelectorAll('form')); }); },
++		get images() { return list(this, 'images', function (f) { return slice.call(f.querySelectorAll('img')); }); },
++		get scripts() { return list(this, 'scripts', function (f) { return slice.call(f.querySelectorAll('script')); }); },
++		get links() { return list(this, 'links', function (f) { return slice.call(f.querySelectorAll('a[href],area[href]')); }); },
++		get anchors() { return list(this, 'anchors', function (f) { return slice.call(f.querySelectorAll('a[name]')); }); },
++		get embeds() { return list(this, 'embeds', function (f) { return slice.call(f.querySelectorAll('embed')); }); },
++		get styleSheets() { return all(this, 'style').map(function (e) { return e.sheet; }).filter(Boolean); },
++		hasChildNodes() { return this.firstChild !== null; },
++		getElementById(id) {
++			var a = all(this, '[id]'), i;
++			id = String(id);
++			for (i = 0; i < a.length; i++) if (a[i].getAttribute('id') === id) return a[i];
++			return null;
++		},
++		getElementsByName(n) { n = String(n); return all(this, '[name]').filter(function (e) { return e.getAttribute('name') === n; }); },
++		getElementsByTagName(t) {
++			t = String(t);
++			var doc = this, low = st(doc).html ? t.toLowerCase() : t;
++			return PRIV.live(PRIV.hcp, function () {
++				return t === '*' ? all(doc, '*') : all(doc, '*').filter(function (e) { return e.nodeName === t || e.localName === low; });
++			});
++		},
++		getElementsByClassName(c) {
++			var doc = this, want = String(c).split(/[\t\n\f\r ]+/).filter(Boolean);
++			return PRIV.live(PRIV.hcp, function () {
++				return !want.length ? [] : all(doc, '[class]').filter(function (e) {
++					return want.every(function (w) { return e.classList.contains(w); });
++				});
++			});
++		},
++		querySelector(s) { return tree(this).querySelector(s); },
++		querySelectorAll(s) { return tree(this).querySelectorAll(s); },
++		createElement(n, o) { st(this); return own(d.createElement(n, o), this); },
++		createElementNS(ns, n) { st(this); return own(d.createElementNS(ns, n), this); },
++		createTextNode(t) { st(this); return own(d.createTextNode(t), this); },
++		createComment(t) { st(this); return own(d.createComment(t), this); },
++		createDocumentFragment() { st(this); return own(d.createDocumentFragment(), this); },
++		createRange() { var r = d.createRange(); try { r.setStart(this, 0); r.collapse(true); } catch (e) { /* */ } return r; },
++		importNode(n, deep) {
++			if (n && n.nodeType === 9) fail('NotSupportedError', 'The node provided is a document, which may not be imported.');
++			return own(n.cloneNode(!!deep), this);
++		},
++		adoptNode(n) {
++			if (n && n.nodeType === 9) fail('NotSupportedError', 'The node provided is of type \'#document\', which may not be adopted.');
++			if (n.parentNode) n.parentNode.removeChild(n);
++			return own(n, this);
++		},
++		appendChild(n) { return put(this, n, null); },
++		insertBefore(n, ref) { return put(this, n, ref); },
++		removeChild(n) {
++			var s = st(this);
++			if (n && n === s.type) { s.type = null; return n; }
++			return own(tree(this).removeChild(n), this);
++		},
++		replaceChild(n, old) {
++			var next = old.nextSibling;
++			this.removeChild(old);
++			put(this, n, next);
++			return old;
++		},
++		append() { put(this, nodes(this, arguments), null); },
++		prepend() { put(this, nodes(this, arguments), this.firstChild); },
++		replaceChildren() {
++			var f = nodes(this, arguments), t = tree(this);
++			st(this).type = null;
++			while (t.firstChild) t.removeChild(t.firstChild);
++			put(this, f, null);
++		},
++		cloneNode(deep) {
++			var s = st(this), c = make({ html: s.html, type: s.ct, url: s.url }), n = st(c), t;
++			tree(this);
++			n.quirks = s.quirks;
++			if (deep) {
++				if ((t = s.type)) n.type = doctype(c, t.name, t.publicId, t.systemId);
++				for (t = s.f.firstChild; t; t = t.nextSibling) n.f.appendChild(t.cloneNode(true));
++			}
++			return c;
++		},
++		contains(n) { return n === this || (!!n && n.nodeType === 10 ? n.parentNode === this : tree(this).contains(n)); },
++		getRootNode() { return this; },
++		isSameNode(n) { return n === this; },
++		isEqualNode(n) {
++			if (!n || n.nodeType !== 9) return false;
++			var a = kids(this), b = slice.call(n.childNodes);
++			return a.length === b.length && a.every(function (x, i) {
++				return x.nodeType === 10 ? b[i].nodeType === 10 && x.name === b[i].name && x.publicId === b[i].publicId : x.isEqualNode(b[i]);
++			});
++		},
++		normalize() { var r = root(this); if (r && r.normalize) r.normalize(); },
++		compareDocumentPosition(n) { return n === this ? 0 : this.contains(n) ? 20 : 37; },
++		lookupNamespaceURI(p) { var r = root(this); return r && r.lookupNamespaceURI ? r.lookupNamespaceURI(p) : null; },
++		addEventListener(t, fn, o) {
++			if (fn && find(this, t, fn, wants(o)) < 0)
++				st(this).on.push({ type: String(t), fn: fn, capture: wants(o), once: !!(o && o.once) });
++		},
++		removeEventListener(t, fn, o) {
++			var i = find(this, t, fn, wants(o));
++			if (i >= 0) st(this).on.splice(i, 1);
++		},
++		dispatchEvent(e) {
++			now(e, 'target', this);
++			run(this, e, 2, null);
++			return !e.defaultPrevented;
++		},
++		hasFocus() { return false; }, getSelection() { return null; },
++		elementFromPoint() { return null; }, elementsFromPoint() { return []; },
++		execCommand() { return false; }, queryCommandSupported() { return false; }, queryCommandEnabled() { return false; },
++		open() { var s = st(this); s.text = ''; s.stale = true; return this; },
++		write() {
++			var s = st(this);
++			if (s.text === null) this.open();
++			s.text += slice.call(arguments).map(String).join('');
++			s.stale = true;
++		},
++		writeln() { this.write(slice.call(arguments).map(String).join('') + '\n'); },
++		close() { tree(this); st(this).text = null; }
++	};
++	function proto(C) {
++		var P = Object.create(C && C.prototype || DP), k = Object.getOwnPropertyDescriptors(M);
++		return Object.defineProperties(P, k);
++	}
++	if (typeof g.XMLDocument === 'function' && !DP.isPrototypeOf(g.XMLDocument.prototype))
++		Object.setPrototypeOf(g.XMLDocument.prototype, DP);
++	var HP = proto(g.HTMLDocument), XP = proto(g.XMLDocument);
++	Object.defineProperty(XP, 'activeElement', { get: function () { return null; }, enumerable: true, configurable: true });
++
++	define(impl, 'createHTMLDocument', function createHTMLDocument(title) {
++		var doc = make({ html: true, type: 'text/html', url: 'about:blank' }), s = st(doc), h = d.createElement('html'),
++			head = d.createElement('head'), t;
++		s.type = doctype(doc, 'html');
++		if (title !== undefined) {
++			head.appendChild(t = d.createElement('title'));
++			t.textContent = String(title);
++		}
++		h.appendChild(head); h.appendChild(d.createElement('body'));
++		s.f.appendChild(h);
++		return doc;
++	});
++	define(impl, 'createDocument', function createDocument(ns, name, type) {
++		var doc = make({ html: false, url: 'about:blank', type: ns === HTML ? 'application/xhtml+xml' :
++			ns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml' : 'application/xml' });
++		if (type) put(doc, type, null);
++		if (name) st(doc).f.appendChild(d.createElementNS(ns === undefined ? null : ns, String(name)));
++		return doc;
++	});
++	define(impl, 'createDocumentType', function createDocumentType(name, pub, sys) { return doctype(null, String(name), pub, sys); });
++	var TYPES = { 'text/html': 1, 'text/xml': 1, 'application/xml': 1, 'application/xhtml+xml': 1, 'image/svg+xml': 1 };
++	if (g.DOMParser) define(g.DOMParser.prototype, 'parseFromString', function parseFromString(text, type) {
++		if (arguments.length < 2) throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only " + arguments.length + ' present.');
++		type = String(type);
++		if (TYPES[type] !== 1) throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': The provided value '" + type + "' is not a valid enum value of type SupportedType.");
++		var doc = make({ html: type === 'text/html', type: type, url: d.URL });
++		fill(st(doc), String(text));
++		return doc;
++	});
++
++	/* events of a node in one */
++	(function () {
++		for (var p = Object.getPrototypeOf(d.createElement('section')); p && p !== g.EventTarget.prototype; p = Object.getPrototypeOf(p)) {
++			if (!Object.prototype.hasOwnProperty.call(p, 'dispatchEvent')) continue;
++			(function (f) {
++				define(p, 'dispatchEvent', ({ dispatchEvent(e) {
++					var doc = made && e ? g.__vitaTreeDoc(this) : null;
++					if (!doc || doc === d || !doc.__vb765 || !doc.__vb765.on) return f.apply(this, arguments);
++					now(e, 'target', this);
++					run(doc, e, 1, true);
++					if (!stopped(e)) f.apply(this, arguments);
++					if (e.bubbles && !stopped(e)) { now(e, 'target', this); run(doc, e, 3, false); }
++					return !e.defaultPrevented;
++				} }).dispatchEvent);
++			})(p.dispatchEvent);
++		}
++	})();
++	/* whose is a node? */
++	function ownerOf(n) {
++		if (!made) return d;
++		var t = g.__vitaTreeDoc(n);	/* its document; null: in none */
++		if (t) return t;
++		for (; n; n = n.parentNode) if (n.__vbOwn) return n.__vbOwn;
++		return d;
++	}
++	[d.createElement('section'), d.createTextNode('')].forEach(function (n) {
++		for (var p = Object.getPrototypeOf(n); p && p !== Object.prototype; p = Object.getPrototypeOf(p))
++			if (Object.prototype.hasOwnProperty.call(p, 'ownerDocument'))
++				Object.defineProperty(p, 'ownerDocument', { configurable: true, enumerable: true,
++					get: Object.getOwnPropertyDescriptor({ get ownerDocument() { return ownerOf(this); } }, 'ownerDocument').get });
++	});
++	/* a node that comes over into the page's document is the page's */
++	['adoptNode', 'importNode'].forEach(function (k) {
++		var f = d[k];
++		if (typeof f !== 'function') return;
++		define(DP, k, ({ [k](n) {
++			if (n && n.nodeType === 9) fail('NotSupportedError', 'The node provided is a document.');
++			var r = f.apply(d, arguments);
++			if (r && r.__vbOwn) hide(r, '__vbOwn', d);
++			return r;
++		} })[k]);
++		if (Object.prototype.hasOwnProperty.call(d, k)) delete d[k];
++	});
++})();
++
+ /* VitaBrowser patch 426: an accessor read through the standard
+  * prototype -- Reflect.get(Node.prototype, 'parentElement', el), as
+  * claude's sign-in bundle does (it bypasses instance overrides) --

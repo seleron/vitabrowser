@@ -37101,3 +37101,32 @@ the limit on a page inside itself 14: the limit of 4 stops it as well, so no row
 the Vita (the files compile for it).
 
 **Gate.** gate764.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 765: the documents that scripts make are Documents
+
+**Problem.** `DOMParser`, `createHTMLDocument`, `createDocument` and `document.cloneNode` gave a plain object with a few members. It had no
+`getElementById`, `title`, `childNodes`, `doctype`, `adoptNode` or events; its nodes had the page's document as `ownerDocument` and none
+above them. Scripts that fetch a page and take a part of it out (Turbo, htmx, pjax, sanitizers, readers) use all of that.
+`isEqualNode()` was true only for the node itself, so every comparing update replaced everything.
+
+**Fix (patch 765, netsurf).** They are Documents with a document's members. For libdom the nodes are still the page's, in a fragment of
+their own, so they go into the page without a copy. `isEqualNode()` compares names, values, attributes in any order, and children, in C.
+`document instanceof Node` is true. `XMLSerializer` writes a document's doctype and comments.
+
+**Tests.** `JS-765-made-documents` (MD765 40/40; Chromium 40/40). A probe of about 250 lines, every member of four kinds of documents
+against Chromium's, went from nearly all lines wrong to a few: XPath (`evaluate`) is missing, and XML is parsed as HTML (unit 766).
+
+**Taken out one by one** (rows left of 40): no document above the nodes 38; all nodes the page's 31; a made node not marked 36; the mark
+stays when a node goes into the page: the script does not finish; `isEqualNode` without attributes, values or the number of children
+39 each; no quirks mode 38; no doctype 36; no events 39; a stopped event goes on 39; Node hidden 38; lists not live 39; more than
+one root 37; `write` not parsed 39; `<base>` ignored 39; comments not written 39. Taking the mark off in the page's `adoptNode` 40: no row
+shows it, a node that came out of a tree has no mark by then.
+
+**ASan (units 764 and 765).** 625 pages with scripts: no report, all exit 0.
+
+**Wide check (764 and 765).** 726 pages against Chromium's first screens: mean distance 1.235 before, 1.231 after; closer 2
+(`JS-fetch-stream`, `JS-module-static-async`: both show times), farther 1 (`JS-frame-local`: the number of milliseconds it prints).
+
+**Left.** No XPath. Not run on the Vita (the files compile for it).
+
+**Gate.** gate765.log exit 0, on the stack through the unit before it.
