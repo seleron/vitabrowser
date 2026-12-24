@@ -1,0 +1,434 @@
+# netsurf: document.write writes where the script is (patch 756)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 755)
+#
+#
+# What a script wrote was parsed apart and its nodes put behind the script
+# element. A tag, a table or a comment in two writes, or one that goes on in the
+# page, came out wrong, and written scripts ran late or not at all.
+# - script.c: html_script_write() gives the text to the parser. A script the
+#   parser waits for writes at its place, also an external one; whether the
+#   parser can go on is asked after the script has run, since it may have
+#   written another one. Writes of async, defer and module scripts are ignored,
+#   as in browsers.
+# - macsurf_qjs.c: document.write asks it first. Writes from timers and events
+#   and after the parse are put at the end of <body> as before (a browser blanks
+#   the page there).
+# - vita_polyfill.js: write, writeln, open and close of a document that has no
+#   page: createHTMLDocument() and the frames scripts make. They threw.
+# Needs the libhubbub and libdom patches of the same number.
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -220,6 +220,9 @@
+ 
+ 	/** Number of entries in scripts */
+ 	unsigned int scripts_count;
++	/** Count of running scripts whose document.write is ignored (async,
++	 * defer, module: the parser is elsewhere; html_script_write) */
++	unsigned int scripts_no_write;
+ 	/** Scripts */
+ 	struct html_script *scripts;
+ 	/** javascript thread in use */
+@@ -556,6 +559,19 @@
+  * to html_process_script (not parser-inserted: it runs async). */
+ extern bool html_script_js_inserted;
+ 
++/**
++ * document.write: give text to the parser, if a script it waits for runs
++ *
++ * \param c     The content whose script writes
++ * \param text  The text (UTF-8)
++ * \param len   Length of \p text in bytes
++ * \return true if that is all to be done: the text is parsed (or waits for
++ *         a script written before it), or the write is to be ignored; false
++ *         if the parser has no place for it (a timer, an event, after the
++ *         parse)
++ */
++bool html_script_write(html_content *c, const char *text, size_t len);
++
+ struct form *html_forms_get_forms(const char *docenc, dom_html_document *doc);
+ 
+ /**
+diff --git a/content/handlers/html/script.c b/content/handlers/html/script.c
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -308,8 +308,10 @@
+ 				if (s->node != NULL) {
+ 					js_set_current_script(c->js_thread, s->node);
+ 				}
++				c->scripts_no_write++;
+ 				script_handler(c->js_thread, data, size,
+ 					       nsurl_access(hlcache_handle_get_url(s->data.handle)));
++				c->scripts_no_write--;
+ 				/* Re-acquire BEFORE touching s again: script_handler is JS
+ 				 * and can realloc c->scripts. */
+ 				s = &(c->scripts[i]);
+@@ -399,8 +401,10 @@
+ 	while ((m = c->inline_modules) != NULL && c->js_thread != NULL &&
+ 			m->before <= upto) {
+ 		c->inline_modules = m->next;
++		c->scripts_no_write++;
+ 		js_exec_module(c->js_thread, (const unsigned char *)m->source,
+ 				m->len, m->name);
++		c->scripts_no_write--;
+ 		free(m->name);
+ 		free(m->source);
+ 		free(m);
+@@ -868,6 +872,23 @@
+ }
+ 
+ /**
++ * Count the scripts the parser waits for. Ask after the one that is done has
++ * run: with document.write it may have added one.
++ */
++static unsigned int html_active_sync_scripts(html_content *c)
++{
++	unsigned int i, count = 0;
++
++	for (i = 0; i != c->scripts_count; i++) {
++		if (c->scripts[i].type == HTML_SCRIPT_SYNC &&
++		    c->scripts[i].already_started == false)
++			count++;
++	}
++
++	return count;
++}
++
++/**
+  * Callback for syncronous scripts
+  */
+ static nserror
+@@ -879,7 +900,7 @@
+ 	unsigned int i;
+ 	struct html_script *s;
+ 	script_handler_t *script_handler;
+-	unsigned int active_sync_scripts = 0;
++	unsigned int active_sync_scripts;
+ 
+ 	/* fixes582 DIAG: unconditional entry probe + heap state. Pins whether the
+ 	 * LAST script's DONE even reaches this callback (vs hanging in the content
+@@ -913,14 +934,6 @@
+ 		return NSERROR_OK;
+ 	}
+ 
+-	/* Count sync scripts which have yet to complete (other than us) */
+-	for (i = 0, s = parent->scripts; i != parent->scripts_count; i++, s++) {
+-		if (s->type == HTML_SCRIPT_SYNC &&
+-		    s->data.handle != script && s->already_started == false) {
+-			active_sync_scripts++;
+-		}
+-	}
+-
+ 	/* Find script */
+ 	for (i = 0, s = parent->scripts; i != parent->scripts_count; i++, s++) {
+ 		if (s->type == HTML_SCRIPT_SYNC && s->data.handle == script)
+@@ -949,6 +962,7 @@
+ 		script_handler = select_script_handler(content_get_type(s->data.handle), s);
+ 		if (script_handler != NULL && parent->js_thread != NULL) {
+ 			/* script has a handler */
++			dom_hubbub_parser *parser = parent->parser;
+ 			const uint8_t *data;
+ 			size_t size;
+ 			data = content_get_source_data(s->data.handle, &size );
+@@ -959,8 +973,14 @@
+ 				(long) (i + 1), (long) size,
+ 				nsurl_access(hlcache_handle_get_url(s->data.handle)));
+ 			macsurf_fbtarget_scan((long) (i + 1), data, size);
++			/* VitaBrowser patch 743: the parser waits for this
++			 * script; what it writes goes where the parser is */
++			if (parser != NULL)
++				dom_hubbub_parser_script_begin(parser);
+ 			script_handler(parent->js_thread, data, size,
+ 				       nsurl_access(hlcache_handle_get_url(s->data.handle)));
++			if (parser != NULL && parent->parser == parser)
++				dom_hubbub_parser_script_end(parser);
+ 		} else {
+ 			macsurf_debug_log_writef(
+ 				"LIFE script_exec: SKIP(sync) handler=%p "
+@@ -997,6 +1017,7 @@
+ 		 * prime suspect for the ~179 stuck sync data: URI scripts found
+ 		 * via fixes1254's SPIPE trace (queued, never RUN or SKIP logged),
+ 		 * so its actual value at the decision point needs to be visible. */
++		active_sync_scripts = html_active_sync_scripts(parent);
+ 		macsurf_debug_log_writef(
+ 			"LIFE sync_cb: exec done ord=%ld active_sync=%ld",
+ 			(long) (i + 1), (long) active_sync_scripts);
+@@ -1035,6 +1056,7 @@
+ 		s->already_started = true;
+ 
+ 		/* continue parse -- deferred, same reason as DONE case above. */
++		active_sync_scripts = html_active_sync_scripts(parent);
+ 		if (parent->parser != NULL && active_sync_scripts == 0) {
+ 			macos9_schedule_unpause(parent);
+ 		}
+@@ -1406,6 +1428,26 @@
+ /* exported interface documented in html/private.h */
+ bool html_script_js_inserted;
+ 
++/* exported interface documented in html/private.h */
++bool html_script_write(html_content *c, const char *text, size_t len)
++{
++	bool js_inserted = html_script_js_inserted;
++	dom_hubbub_error err;
++
++	if (c->parser != NULL) {
++		/* A script in the text is the parser's, whoever writes it */
++		html_script_js_inserted = false;
++		err = dom_hubbub_parser_script_write(c->parser,
++				(const uint8_t *) text, len);
++		html_script_js_inserted = js_inserted;
++
++		if (err != (DOM_HUBBUB_HUBBUB_ERR | HUBBUB_INVALID))
++			return true;
++	}
++
++	return c->scripts_no_write > 0;
++}
++
+ dom_hubbub_error
+ html_process_script(void *ctx, dom_node *node)
+ {
+@@ -1479,11 +1521,13 @@
+ 					 * (html_run_inline_modules) unless
+ 					 * the parse is done already. */
+ 					if (c->parse_completed) {
++						c->scripts_no_write++;
+ 						js_exec_module(c->js_thread,
+ 							(const unsigned char *)
+ 							dom_string_data(modsrc),
+ 							dom_string_byte_length(modsrc),
+ 							mname);
++						c->scripts_no_write--;
+ 					} else {
+ 						html_queue_inline_module(c, mname,
+ 							dom_string_data(modsrc),
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4646,6 +4646,32 @@
+ 	return ret;
+ }
+ 
++/* VitaBrowser patch 743: __vitaDocWrite(text) -> true when document.write is
++ * done: the page's parser took the text at the place of the running script,
++ * or the script is one whose writes are ignored (html_script_write). */
++static JSValue qjs_vb_doc_write(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	const char *text;
++	size_t len;
++	bool done;
++
++	(void)this_val; (void)argc;
++	if (c == NULL || c->handler == NULL ||
++			c->handler->type() != CONTENT_HTML)
++		return JS_FALSE;
++
++	text = JS_ToCStringLen(ctx, &len, argv[0]);
++	if (text == NULL)
++		return JS_EXCEPTION;
++
++	done = html_script_write((html_content *)c, text, len);
++	JS_FreeCString(ctx, text);
++
++	return JS_NewBool(ctx, done);
++}
++
+ /* VitaBrowser unit 591: __vitaCompatMode() -> "BackCompat" when the
+  * document is in quirks mode (no doctype, or a legacy one), else
+  * "CSS1Compat" -- limited quirks is CSS1Compat too, as in browsers.
+@@ -18215,6 +18241,8 @@
+  * name js_exec was called with for whatever script is executing right
+  * now) so a JS-side diagnostic can tag its own log lines with it, without
+  * MacSurf needing to thread the name through any JS-visible state. */
++static JSValue qjs_vb_doc_write(JSContext *ctx,
++	JSValueConst this_val, int argc, JSValueConst *argv);
+ static JSValue qjs_ms_current_script(JSContext *ctx,
+ 	JSValueConst this_val, int argc, JSValueConst *argv)
+ {
+@@ -18765,6 +18793,7 @@
+ 	qjs_set_func(ctx, global, "__msDocTree", qjs_ms_doc_tree, 3); /* patch 525 */
+ 	qjs_set_func(ctx, global, "__msUtf8Decode", qjs_ms_utf8_decode, 3); /* patch 542 */
+ 	qjs_set_func(ctx, global, "__msScript",  qjs_ms_current_script, 0); /* fixes1312 */
++	qjs_set_func(ctx, global, "__vitaDocWrite", qjs_vb_doc_write, 1); /* patch 743 */
+ 	qjs_set_func(ctx, global, "__msRafFired", qjs_raf_fired, 0); /* fixes1236 */
+ 	/* localStorage persistence backend, consumed by the _Storage shim
+ 	 * below (register_browser_globals runs per navigation, so the saved
+@@ -19165,27 +19194,22 @@
+ 			 * of that script with it. Still everywhere in ad, analytics
+ 			 * and legacy code.
+ 			 *
+-			 * Deliberately does NOT re-enter hubbub's tokenizer. Doing
+-			 * that mid-parse is the classic source of parser corruption
+-			 * and this tree has already paid for parser re-entrancy once
+-			 * (the fixes512 deferred-unpause machinery). Instead the
+-			 * written markup goes through the REAL fragment parser that
+-			 * innerHTML= already uses (fixes846,
+-			 * dom_hubbub_fragment_parser_create) and the resulting nodes
+-			 * are inserted at the current insertion point -- immediately
+-			 * after document.currentScript, which is where a parser would
+-			 * have put them.
+-			 *
+-			 * A <script> written this way becomes a real script element in
+-			 * the document, so dom_SCRIPT_showed_up picks it up and
+-			 * fetches/executes it exactly like any dynamically injected
+-			 * script (fixes868/869). That is the whole point: the ad
+-			 * script above is writing a script tag.
++			 * VitaBrowser patch 743: what a script writes while the
++			 * parser waits for it (inline, or external and neither
++			 * async nor defer) goes into the parser, right behind that
++			 * script's end tag, and is parsed before write() returns
++			 * (__vitaDocWrite). The interrupted tokeniser is not entered
++			 * again: libhubbub makes a second one on the same tree
++			 * builder. What an async, defer or module script writes is
++			 * ignored, as in browsers.
+ 			 *
+-			 * currentScript is null for anything deferred or async, which
+-			 * is not an edge case -- fall back to <body>. Children are
+-			 * collected BEFORE any move, because moving mutates the
+-			 * sibling chain being walked.
++			 * The rest is for writes with no parser to go to -- timers,
++			 * events, all after the parse: the markup goes through the
++			 * innerHTML= parser and its nodes to the end of <body>
++			 * (behind document.currentScript, if a script runs).
++			 * Scripts in it do not run.
++			 * Children are collected BEFORE any move, because moving
++			 * mutates the sibling chain being walked.
+ 			 *
+ 			 * NOT implemented: post-load document.open()'s full document
+ 			 * replace. Real browsers blank the page there, which is almost
+@@ -19196,7 +19220,7 @@
+ 			"document.write=function(){"
+ 				"var s='',i;"
+ 				"for(i=0;i<arguments.length;i++)s+=String(arguments[i]);"
+-				"if(!s)return;"
++				"if(!s||__vitaDocWrite(s))return;"
+ 				"var ref=document.currentScript||null;"
+ 				"var parent=(ref&&ref.parentNode)||document.body||"
+ 					"document.documentElement;"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -2716,6 +2716,50 @@
+ "\t\ttry { r = root.querySelectorAll(t === '*' ? '*' : t); } catch (e) { return []; }\n"
+ "\t\treturn Array.prototype.slice.call(r);\n"
+ "\t}\n"
++"\t/* VitaBrowser patch 743: write / writeln / open / close of a stand-in\n"
++"\t * document (they did not exist: `iframe.contentDocument.write(...)`\n"
++"\t * into a frame a script made threw). The text so far is parsed as a\n"
++"\t * document when somebody looks. Scripts in it do not run. */\n"
++"\tfunction writable(doc) {\n"
++"\t\tvar text = null, stale = false, on = false, parts = null;\n"
++"\t\tfunction str(args) { return Array.prototype.map.call(args, String).join(''); }\n"
++"\t\tfunction sync() {\n"
++"\t\t\tif (!stale) return;\n"
++"\t\t\tstale = false;\n"
++"\t\t\tvar n = new g.DOMParser().parseFromString(text, 'text/html');\n"
++"\t\t\tvar t = n.querySelector('title');\n"
++"\t\t\tparts = { documentElement: n.documentElement, head: n.head, body: n.body,\n"
++"\t\t\t\ttitle: t ? t.textContent : '' };\n"
++"\t\t\tif (n.documentElement) PV(n.documentElement).__vbDocRoot = true;\n"
++"\t\t}\n"
++"\t\tfunction open() {\n"
++"\t\t\ttext = '';\n"
++"\t\t\tstale = true;\n"
++"\t\t\tif (on) return;\n"
++"\t\t\ton = true;\n"
++"\t\t\t['documentElement', 'head', 'body', 'title'].forEach(function (k) {\n"
++"\t\t\t\tObject.defineProperty(doc, k, { configurable: true, enumerable: true,\n"
++"\t\t\t\t\tget: function () { sync(); return parts[k]; },\n"
++"\t\t\t\t\tset: function (v) { sync(); parts[k] = v; } });\n"
++"\t\t\t});\n"
++"\t\t\tdoc.getElementById = function (id) {\n"
++"\t\t\t\tvar all = this.querySelectorAll('[id]'), i;\n"
++"\t\t\t\tfor (i = 0; i < all.length; i++)\n"
++"\t\t\t\t\tif (all[i].id === String(id)) return all[i];\n"
++"\t\t\t\treturn null;\n"
++"\t\t\t};\n"
++"\t\t}\n"
++"\t\tdoc.open = function () { open(); return doc; };\n"
++"\t\tdoc.write = function () {\n"
++"\t\t\tif (text === null) open();\n"
++"\t\t\ttext += str(arguments);\n"
++"\t\t\tstale = true;\n"
++"\t\t};\n"
++"\t\tdoc.writeln = function () {\n"
++"\t\t\tdoc.write(str(arguments) + '\\n');\n"
++"\t\t};\n"
++"\t\tdoc.close = function () { sync(); text = null; };\n"
++"\t}\n"
+ "\tfunction hat(doc) {\n"
+ "\t\tif (!doc || doc === d || typeof doc !== 'object' || PV(doc).__vbHat) return doc;\n"
+ "\t\ttry {\n"
+@@ -2752,6 +2796,7 @@
+ "\t\t\t\t\tif (!root || typeof root.getElementsByClassName !== 'function') return [];\n"
+ "\t\t\t\t\treturn root.getElementsByClassName(c);\n"
+ "\t\t\t\t};\n"
++"\t\t\twritable(doc);\n"
+ "\t\t\tif (!doc.ownerDocument) doc.ownerDocument = null;\n"
+ "\t\t\tif (typeof doc.createElement !== 'function')\n"
+ "\t\t\t\tdoc.createElement = function (n) { return d.createElement(n); };\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -2715,6 +2715,50 @@
+ 		try { r = root.querySelectorAll(t === '*' ? '*' : t); } catch (e) { return []; }
+ 		return Array.prototype.slice.call(r);
+ 	}
++	/* VitaBrowser patch 743: write / writeln / open / close of a stand-in
++	 * document (they did not exist: `iframe.contentDocument.write(...)`
++	 * into a frame a script made threw). The text so far is parsed as a
++	 * document when somebody looks. Scripts in it do not run. */
++	function writable(doc) {
++		var text = null, stale = false, on = false, parts = null;
++		function str(args) { return Array.prototype.map.call(args, String).join(''); }
++		function sync() {
++			if (!stale) return;
++			stale = false;
++			var n = new g.DOMParser().parseFromString(text, 'text/html');
++			var t = n.querySelector('title');
++			parts = { documentElement: n.documentElement, head: n.head, body: n.body,
++				title: t ? t.textContent : '' };
++			if (n.documentElement) PV(n.documentElement).__vbDocRoot = true;
++		}
++		function open() {
++			text = '';
++			stale = true;
++			if (on) return;
++			on = true;
++			['documentElement', 'head', 'body', 'title'].forEach(function (k) {
++				Object.defineProperty(doc, k, { configurable: true, enumerable: true,
++					get: function () { sync(); return parts[k]; },
++					set: function (v) { sync(); parts[k] = v; } });
++			});
++			doc.getElementById = function (id) {
++				var all = this.querySelectorAll('[id]'), i;
++				for (i = 0; i < all.length; i++)
++					if (all[i].id === String(id)) return all[i];
++				return null;
++			};
++		}
++		doc.open = function () { open(); return doc; };
++		doc.write = function () {
++			if (text === null) open();
++			text += str(arguments);
++			stale = true;
++		};
++		doc.writeln = function () {
++			doc.write(str(arguments) + '\n');
++		};
++		doc.close = function () { sync(); text = null; };
++	}
+ 	function hat(doc) {
+ 		if (!doc || doc === d || typeof doc !== 'object' || PV(doc).__vbHat) return doc;
+ 		try {
+@@ -2751,6 +2795,7 @@
+ 					if (!root || typeof root.getElementsByClassName !== 'function') return [];
+ 					return root.getElementsByClassName(c);
+ 				};
++			writable(doc);
+ 			if (!doc.ownerDocument) doc.ownerDocument = null;
+ 			if (typeof doc.createElement !== 'function')
+ 				doc.createElement = function (n) { return d.createElement(n); };

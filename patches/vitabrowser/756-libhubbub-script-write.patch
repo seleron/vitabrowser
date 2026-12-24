@@ -1,0 +1,629 @@
+# libhubbub: a script writes into the parser while it runs (document.write) (patch 756)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 755)
+#
+#
+# - parser.c: hubbub_parser_script_begin(), _script_write(), _script_end(). What
+#   the running script writes is parsed before the write returns, by a second
+#   tokeniser with an input of its own on the same tree builder: the first one is
+#   in the middle of the script's end tag and is not entered again.
+# - tokeniser.c: at the script's end the first tokeniser takes over the state of
+#   the second (it may be inside a tag, a comment, a script's text) and what it
+#   has not used of its input, and goes on with the page.
+# - generic_rcdata.c: a <script> is off the stack of open elements before it
+#   runs, so what it writes comes behind it.
+# - scripts that write scripts: 21 deep, as in Chromium.
+# New functions only; a page without document.write is parsed as before.
+diff --git a/include/hubbub/parser.h b/include/hubbub/parser.h
+--- a/include/hubbub/parser.h
++++ b/include/hubbub/parser.h
+@@ -78,6 +78,12 @@
+ 		hubbub_parser_opttype type,
+ 		hubbub_parser_optparams *params);
+ 
++/* document.write: a script of the document starts, writes, ends */
++void hubbub_parser_script_begin(hubbub_parser *parser);
++hubbub_error hubbub_parser_script_write(hubbub_parser *parser,
++		const uint8_t *data, size_t len, bool hold);
++hubbub_error hubbub_parser_script_end(hubbub_parser *parser);
++
+ /* Pass a chunk of data to a hubbub parser for parsing */
+ /* This data is encoded in the input charset */
+ hubbub_error hubbub_parser_parse_chunk(hubbub_parser *parser,
+diff --git a/src/hub_parser_api.h b/src/hub_parser_api.h
+--- a/src/hub_parser_api.h
++++ b/src/hub_parser_api.h
+@@ -59,6 +59,11 @@
+ hubbub_error hubbub_parser_setopt(hubbub_parser *parser,
+ 		hubbub_parser_opttype type,
+ 		hubbub_parser_optparams *params);
++void hubbub_parser_script_begin(hubbub_parser *parser);
++hubbub_error hubbub_parser_script_write(hubbub_parser *parser,
++		const uint8_t *data, size_t len, bool hold);
++hubbub_error hubbub_parser_script_end(hubbub_parser *parser);
++
+ hubbub_error hubbub_parser_parse_chunk(hubbub_parser *parser,
+ 		const uint8_t *data, size_t len);
+ hubbub_error hubbub_parser_insert_chunk(hubbub_parser *parser,
+diff --git a/src/parser.c b/src/parser.c
+--- a/src/parser.c
++++ b/src/parser.c
+@@ -18,6 +18,19 @@
+ #include "treebuilder/treebuilder.h"
+ #include "utils/parserutilserror.h"
+ 
++/** Scripts that write scripts: how deep (as Chromium) */
++#define SCRIPT_LEVEL_MAX 21
++
++/**
++ * What one running script writes (made by its first write)
++ */
++struct script_writer {
++	struct script_writer *below;	/**< The one of the script around it */
++	hubbub_tokeniser *tok;		/**< Tokeniser with its own input */
++	uint32_t level;			/**< The script's nesting level */
++	bool busy;			/**< Tokenising now */
++};
++
+ /**
+  * Hubbub parser object
+  */
+@@ -25,6 +38,9 @@
+ 	parserutils_inputstream *stream;	/**< Input stream instance */
+ 	hubbub_tokeniser *tok;		/**< Tokeniser instance */
+ 	hubbub_treebuilder *tb;		/**< Treebuilder instance */
++	struct script_writer *writer;	/**< The innermost writer, or NULL */
++	uint32_t script_level;		/**< Count of scripts running, each
++					 * written by the one before */
+ };
+ 
+ /**
+@@ -88,6 +104,9 @@
+ 		return error;
+ 	}
+ 
++	p->writer = NULL;
++	p->script_level = 0;
++
+ 	*parser = p;
+ 
+ 	return HUBBUB_OK;
+@@ -106,6 +125,14 @@
+ 
+ 	hubbub_treebuilder_destroy(parser->tb);
+ 
++	while (parser->writer != NULL) {
++		struct script_writer *writer = parser->writer;
++
++		parser->writer = writer->below;
++		hubbub_tokeniser_destroy_writer(writer->tok);
++		free(writer);
++	}
++
+ 	hubbub_tokeniser_destroy(parser->tok);
+ 
+ 	parserutils_inputstream_destroy(parser->stream);
+@@ -233,6 +260,109 @@
+ }
+ 
+ /**
++ * A script of the document starts to run
++ *
++ * What it writes until hubbub_parser_script_end() goes where the parser is.
++ *
++ * \param parser  Parser instance
++ */
++void hubbub_parser_script_begin(struct hubbub_parser *parser)
++{
++	parser->script_level++;
++}
++
++/**
++ * Parse what the running script writes, before this returns
++ *
++ * \param parser  Parser instance
++ * \param data    The text (UTF-8)
++ * \param len     Length, in bytes, of data
++ * \param hold    The tree cannot be changed now: keep the text for the next
++ *                write or the script's end
++ * \return HUBBUB_OK on success (the text may wait for a script written
++ *         before it),
++ *         HUBBUB_INVALID if there is no place to write to: no script of the
++ *         document runs, or this is called from within the parsing of an
++ *         earlier write,
++ *         appropriate error otherwise
++ */
++hubbub_error hubbub_parser_script_write(struct hubbub_parser *parser,
++		const uint8_t *data, size_t len, bool hold)
++{
++	struct script_writer *writer = parser->writer;
++	hubbub_tokeniser *outer;
++	hubbub_error err;
++
++	if (parser->script_level == 0 || parser->tb == NULL)
++		return HUBBUB_INVALID;
++
++	if (parser->script_level > SCRIPT_LEVEL_MAX)
++		return HUBBUB_OK;
++
++	if (writer == NULL || writer->level != parser->script_level) {
++		writer = malloc(sizeof(*writer));
++		if (writer == NULL)
++			return HUBBUB_NOMEM;
++
++		err = hubbub_tokeniser_create_writer(parser->writer != NULL ?
++				parser->writer->tok : parser->tok,
++				&writer->tok);
++		if (err != HUBBUB_OK) {
++			free(writer);
++			return err;
++		}
++
++		writer->level = parser->script_level;
++		writer->busy = false;
++		writer->below = parser->writer;
++		parser->writer = writer;
++	}
++
++	if (writer->busy)
++		return HUBBUB_INVALID;
++
++	writer->busy = true;
++	outer = hubbub_treebuilder_set_tokeniser(parser->tb, writer->tok);
++	err = hubbub_tokeniser_write(writer->tok, data, len, hold);
++	hubbub_treebuilder_set_tokeniser(parser->tb, outer);
++	writer->busy = false;
++
++	return (err == HUBBUB_PAUSED) ? HUBBUB_OK : err;
++}
++
++/**
++ * The script has ended: what it wrote and did not finish (a tag, a comment,
++ * an element's text) goes on with the input after the script
++ *
++ * \param parser  Parser instance
++ * \return HUBBUB_OK on success,
++ *         HUBBUB_PAUSED if it wrote a script that is not loaded yet: the
++ *         parser must wait for that one,
++ *         appropriate error otherwise
++ */
++hubbub_error hubbub_parser_script_end(struct hubbub_parser *parser)
++{
++	struct script_writer *writer = parser->writer;
++	hubbub_tokeniser *tok;
++
++	assert(parser->script_level > 0);
++
++	if (writer == NULL || writer->level != parser->script_level) {
++		parser->script_level--;
++		return HUBBUB_OK;
++	}
++
++	parser->script_level--;
++
++	parser->writer = writer->below;
++	tok = writer->tok;
++	free(writer);
++
++	return hubbub_tokeniser_end_writer(parser->writer != NULL ?
++			parser->writer->tok : parser->tok, tok);
++}
++
++/**
+  * Pass a chunk of data to a hubbub parser for parsing
+  *
+  * \param parser  Parser instance to use
+@@ -253,6 +383,11 @@
+ 	if (pu_error != PARSERUTILS_OK)
+ 		return hubbub_error_from_parserutils_error(pu_error);
+ 
++	/* From within a script: the tokeniser is not to be entered again,
++	 * and gets there by itself */
++	if (parser->script_level > 0)
++		return HUBBUB_OK;
++
+ 	error = hubbub_tokeniser_run(parser->tok);
+ 	if (error == HUBBUB_BADENCODING) {
+ 		/* Ok, we autodetected an encoding that we don't actually
+diff --git a/src/tokeniser/tokeniser.c b/src/tokeniser/tokeniser.c
+--- a/src/tokeniser/tokeniser.c
++++ b/src/tokeniser/tokeniser.c
+@@ -185,6 +185,9 @@
+ 
+ 	hubbub_error_handler error_handler;	/**< Error handling callback */
+ 	void *error_pw;				/**< Error handler data */
++
++	hubbub_tokeniser *next;	/**< What to go on as once the current tag is
++				 * done: the writer of the script it ended */
+ };
+ 
+ static hubbub_error hubbub_tokeniser_handle_data(hubbub_tokeniser *tokeniser);
+@@ -329,6 +332,8 @@
+ 	tok->error_handler = NULL;
+ 	tok->error_pw = NULL;
+ 
++	tok->next = NULL;
++
+ 	memset(&tok->context, 0, sizeof(hubbub_tokeniser_context));
+ 
+ 	*tokeniser = tok;
+@@ -347,6 +352,9 @@
+ 	if (tokeniser == NULL)
+ 		return HUBBUB_BADPARM;
+ 
++	if (tokeniser->next != NULL)
++		hubbub_tokeniser_destroy_writer(tokeniser->next);
++
+ 	if (tokeniser->context.current_tag.attributes != NULL) {
+ 		free(tokeniser->context.current_tag.attributes);
+ 	}
+@@ -452,6 +460,155 @@
+ }
+ 
+ /**
++ * Create a tokeniser for what a script writes (document.write)
++ *
++ * The script runs while \p tokeniser emits its end tag, so that one cannot
++ * take more input now. The writer has an input of its own and feeds the same
++ * token handler.
++ *
++ * \param tokeniser  The tokeniser the script came from
++ * \param writer     Pointer to location to receive the writer
++ * \return HUBBUB_OK on success, appropriate error otherwise
++ */
++hubbub_error hubbub_tokeniser_create_writer(hubbub_tokeniser *tokeniser,
++		hubbub_tokeniser **writer)
++{
++	parserutils_inputstream *input;
++	parserutils_error pu_error;
++	hubbub_error err;
++
++	pu_error = parserutils_inputstream_create("UTF-8", 0, NULL, &input);
++	if (pu_error != PARSERUTILS_OK)
++		return hubbub_error_from_parserutils_error(pu_error);
++
++	err = hubbub_tokeniser_create(input, writer);
++	if (err != HUBBUB_OK) {
++		parserutils_inputstream_destroy(input);
++		return err;
++	}
++
++	(*writer)->token_handler = tokeniser->token_handler;
++	(*writer)->token_pw = tokeniser->token_pw;
++	(*writer)->error_handler = tokeniser->error_handler;
++	(*writer)->error_pw = tokeniser->error_pw;
++	(*writer)->process_cdata_section = tokeniser->process_cdata_section;
++
++	return HUBBUB_OK;
++}
++
++/**
++ * Destroy a writer, with its input
++ */
++void hubbub_tokeniser_destroy_writer(hubbub_tokeniser *writer)
++{
++	parserutils_inputstream *input = writer->input;
++
++	hubbub_tokeniser_destroy(writer);
++	parserutils_inputstream_destroy(input);
++}
++
++/**
++ * Tokenise text a script wrote, as far as it goes
++ *
++ * \param writer  The writer
++ * \param data    The text (UTF-8)
++ * \param len     Length, in bytes, of data
++ * \param hold    Only keep it, for the next write or the script's end
++ * \return HUBBUB_OK on success, HUBBUB_PAUSED if the text (or a rest of it)
++ *         waits for a script, appropriate error otherwise
++ */
++hubbub_error hubbub_tokeniser_write(hubbub_tokeniser *writer,
++		const uint8_t *data, size_t len, bool hold)
++{
++	parserutils_inputstream *input = writer->input;
++	parserutils_error pu_error;
++	hubbub_error err;
++
++	if (input->cursor == input->utf8->length)
++		input->cursor = input->utf8->length = 0;
++
++	/* It is UTF-8 already: past the decoder, and no BOM is looked for */
++	pu_error = parserutils_buffer_append(input->utf8, data, len);
++	if (pu_error != PARSERUTILS_OK)
++		return hubbub_error_from_parserutils_error(pu_error);
++
++	if (hold)
++		return HUBBUB_OK;
++
++	err = hubbub_tokeniser_run(writer);
++
++	/* The script can look at the text it wrote. That of a <script> or
++	 * <style> it left open stays: "<!--" and "-->" are looked for in it */
++	if (err == HUBBUB_OK && writer->state == STATE_DATA &&
++			writer->context.pending > 0 &&
++			writer->content_model != HUBBUB_CONTENT_MODEL_CDATA)
++		err = emit_current_chars(writer);
++
++	return err;
++}
++
++/**
++ * Go on where a writer stopped: with its state (it may be in the middle of a
++ * tag, a comment, a script's text), and what it has not used of its input
++ * in front of our own. The writer is destroyed.
++ */
++static hubbub_error take_over(hubbub_tokeniser *tokeniser,
++		hubbub_tokeniser *writer)
++{
++	parserutils_inputstream *input = writer->input;
++	parserutils_buffer *buffer = tokeniser->buffer;
++	hubbub_attribute *attributes =
++			tokeniser->context.current_tag.attributes;
++	parserutils_error pu_error = PARSERUTILS_OK;
++
++	if (input->utf8->length > input->cursor)
++		pu_error = parserutils_inputstream_insert(tokeniser->input,
++				input->utf8->data + input->cursor,
++				input->utf8->length - input->cursor);
++
++	if (pu_error == PARSERUTILS_OK) {
++		tokeniser->state = writer->state;
++		tokeniser->content_model = writer->content_model;
++		tokeniser->escape = writer->escape;
++		tokeniser->process_cdata_section =
++				writer->process_cdata_section;
++		tokeniser->context = writer->context;
++		tokeniser->buffer = writer->buffer;
++
++		writer->buffer = buffer;
++		writer->context.current_tag.attributes = attributes;
++	}
++
++	hubbub_tokeniser_destroy_writer(writer);
++
++	return hubbub_error_from_parserutils_error(pu_error);
++}
++
++/**
++ * The script that used a writer has ended: its tokeniser takes over
++ *
++ * \param tokeniser  The tokeniser the script came from
++ * \param writer     The writer; no longer the caller's
++ * \return HUBBUB_OK on success, HUBBUB_PAUSED if the writer waits for a
++ *         script and so must the tokeniser, appropriate error otherwise
++ */
++hubbub_error hubbub_tokeniser_end_writer(hubbub_tokeniser *tokeniser,
++		hubbub_tokeniser *writer)
++{
++	bool paused = writer->paused;
++	hubbub_error err = HUBBUB_OK;
++
++	/* Paused, it has no tag in hand: the script was an external one.
++	 * Otherwise emit_current_tag() has the script's end tag */
++	if (tokeniser->paused)
++		err = take_over(tokeniser, writer);
++	else
++		tokeniser->next = writer;
++
++	return (err == HUBBUB_OK && paused) ? HUBBUB_PAUSED : err;
++}
++
++/**
+  * Process remaining data in the input stream
+  *
+  * \param tokeniser  The tokeniser instance to invoke
+@@ -3357,6 +3514,16 @@
+ 	/* Reset the self-closing flag */
+ 	tokeniser->context.current_tag.self_closing = false;
+ 
++	if (tokeniser->next != NULL) {
++		hubbub_tokeniser *writer = tokeniser->next;
++		hubbub_error taken;
++
++		tokeniser->next = NULL;
++		taken = take_over(tokeniser, writer);
++		if (err == HUBBUB_OK || err == HUBBUB_PAUSED)
++			err = (taken != HUBBUB_OK) ? taken : err;
++	}
++
+ 	return err;
+ }
+ 
+diff --git a/src/tokeniser/tokeniser.h b/src/tokeniser/tokeniser.h
+--- a/src/tokeniser/tokeniser.h
++++ b/src/tokeniser/tokeniser.h
+@@ -68,6 +68,15 @@
+ hubbub_error hubbub_tokeniser_insert_chunk(hubbub_tokeniser *tokeniser,
+ 		const uint8_t *data, size_t len);
+ 
++/* What a script writes: a tokeniser with an input of its own */
++hubbub_error hubbub_tokeniser_create_writer(hubbub_tokeniser *tokeniser,
++		hubbub_tokeniser **writer);
++void hubbub_tokeniser_destroy_writer(hubbub_tokeniser *writer);
++hubbub_error hubbub_tokeniser_write(hubbub_tokeniser *writer,
++		const uint8_t *data, size_t len, bool hold);
++hubbub_error hubbub_tokeniser_end_writer(hubbub_tokeniser *tokeniser,
++		hubbub_tokeniser *writer);
++
+ /* Process remaining data in the input stream */
+ hubbub_error hubbub_tokeniser_run(hubbub_tokeniser *tokeniser);
+ 
+diff --git a/src/treebuilder/generic_rcdata.c b/src/treebuilder/generic_rcdata.c
+--- a/src/treebuilder/generic_rcdata.c
++++ b/src/treebuilder/generic_rcdata.c
+@@ -26,6 +26,7 @@
+ {
+ 	hubbub_error err = HUBBUB_OK;
+ 	bool done = false;
++	bool script = false;
+ 
+ 	switch (token->type) {
+ 	case HUBBUB_TOKEN_CHARACTER:
+@@ -54,7 +55,7 @@
+ 
+ 		if ((treebuilder->context.enable_scripting == true) &&
+ 		    (type == SCRIPT)) {
+-			err = complete_script(treebuilder);
++			script = !template_on_stack(treebuilder);
+ 		}
+ 
+ 		done = true;
+@@ -76,11 +77,29 @@
+ 	}
+ 
+ 	if (done) {
++		void *node = NULL;
++
++		if (script) {
++			node = treebuilder->context.element_stack[
++				treebuilder->context.current_node].node;
++			treebuilder->tree_handler->ref_node(
++				treebuilder->tree_handler->ctx, node);
++		}
++
+ 		/* Pop the current node from the stack */
+ 		element_stack_pop(treebuilder);
+ 
+ 		/* Return to previous insertion mode */
+ 		treebuilder->context.mode = treebuilder->context.collect.mode;
++
++		/* Only now: what the script writes comes after it */
++		if (script) {
++			tell_process_cdata(treebuilder);
++			err = treebuilder->tree_handler->complete_script(
++				treebuilder->tree_handler->ctx, node);
++			treebuilder->tree_handler->unref_node(
++				treebuilder->tree_handler->ctx, node);
++		}
+ 	}
+ 
+ 	return err;
+diff --git a/src/treebuilder/internal.h b/src/treebuilder/internal.h
+--- a/src/treebuilder/internal.h
++++ b/src/treebuilder/internal.h
+@@ -150,6 +150,7 @@
+ uint32_t element_in_scope(hubbub_treebuilder *treebuilder,
+ 		element_type type, element_scope scope);
+ bool template_on_stack(hubbub_treebuilder *treebuilder);
++void tell_process_cdata(hubbub_treebuilder *treebuilder);
+ hubbub_error reconstruct_active_formatting_list(
+ 		hubbub_treebuilder *treebuilder);
+ hubbub_error remove_node_from_dom(hubbub_treebuilder *treebuilder, 
+@@ -163,7 +164,6 @@
+ void reset_insertion_mode(hubbub_treebuilder *treebuilder);
+ hubbub_error append_text(hubbub_treebuilder *treebuilder,
+ 		const hubbub_string *string);
+-hubbub_error complete_script(hubbub_treebuilder *treebuilder);
+ 
+ bool is_special_element(element_type type);
+ bool is_scoping_element(element_type type);
+diff --git a/src/treebuilder/treebuilder.c b/src/treebuilder/treebuilder.c
+--- a/src/treebuilder/treebuilder.c
++++ b/src/treebuilder/treebuilder.c
+@@ -276,6 +276,23 @@
+ }
+ 
+ /**
++ * Change which tokeniser is told about content models
++ *
++ * \param treebuilder  The treebuilder instance
++ * \param tokeniser    The one that emits the tokens from now on
++ * \return The one before
++ */
++hubbub_tokeniser *hubbub_treebuilder_set_tokeniser(
++		hubbub_treebuilder *treebuilder, hubbub_tokeniser *tokeniser)
++{
++	hubbub_tokeniser *before = treebuilder->tokeniser;
++
++	treebuilder->tokeniser = tokeniser;
++
++	return before;
++}
++
++/**
+  * Handle tokeniser emitting a token
+  *
+  * \param token  The emitted token
+@@ -286,7 +303,6 @@
+ {
+ 	hubbub_treebuilder *treebuilder = (hubbub_treebuilder *) pw;
+ 	hubbub_error err = HUBBUB_REPROCESS;
+-	bool foreign;
+ 
+ 	/* Do nothing if we have no document node or there's no tree handler */
+ 	if (treebuilder->context.document == NULL ||
+@@ -315,8 +331,21 @@
+ 			err = process_in_insertion_mode(treebuilder, token);
+ 	}
+ 
+-	/* <![CDATA[ is only one in foreign content */
+-	foreign = adjusted_current_node(treebuilder)->ns != HUBBUB_NS_HTML;
++	tell_process_cdata(treebuilder);
++
++	return err;
++}
++
++/**
++ * Tell the tokeniser whether <![CDATA[ is one: only in foreign content
++ *
++ * \param treebuilder  The treebuilder instance
++ */
++void tell_process_cdata(hubbub_treebuilder *treebuilder)
++{
++	bool foreign = adjusted_current_node(treebuilder)->ns !=
++			HUBBUB_NS_HTML;
++
+ 	if (foreign != treebuilder->context.process_cdata) {
+ 		hubbub_tokeniser_optparams params;
+ 
+@@ -325,8 +354,6 @@
+ 				HUBBUB_TOKENISER_PROCESS_CDATA, &params);
+ 		treebuilder->context.process_cdata = foreign;
+ 	}
+-
+-	return err;
+ }
+ 
+ /**
+@@ -986,27 +1013,6 @@
+ }
+ 
+ /**
+- * Script processing and execution
+- *
+- * \param treebuilder  The treebuilder instance
+- * \return HUBBUB_OK on success, appropriate error otherwise
+- */
+-hubbub_error complete_script(hubbub_treebuilder *treebuilder)
+-{
+-	hubbub_error error = HUBBUB_OK;
+-
+-	/* One in a template's content does not run */
+-	if (template_on_stack(treebuilder))
+-		return HUBBUB_OK;
+-
+-	error = treebuilder->tree_handler->complete_script(
+-		treebuilder->tree_handler->ctx,
+-		treebuilder->context.element_stack[
+-			treebuilder->context.current_node].node);
+-	return error;
+-}
+-
+-/**
+  * Append text to the current node, inserting into the last child of the
+  * current node, iff it's a Text node.
+  *
+diff --git a/src/treebuilder/treebuilder.h b/src/treebuilder/treebuilder.h
+--- a/src/treebuilder/treebuilder.h
++++ b/src/treebuilder/treebuilder.h
+@@ -53,6 +53,9 @@
+ hubbub_error hubbub_treebuilder_create(hubbub_tokeniser *tokeniser,
+ 		hubbub_treebuilder **treebuilder);
+ 
++/* Change the tokeniser that feeds it */
++hubbub_tokeniser *hubbub_treebuilder_set_tokeniser(
++		hubbub_treebuilder *treebuilder, hubbub_tokeniser *tokeniser);
+ /* Destroy a hubbub treebuilder */
+ hubbub_error hubbub_treebuilder_destroy(hubbub_treebuilder *treebuilder);
+ 

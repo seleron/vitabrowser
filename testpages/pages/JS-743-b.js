@@ -1,0 +1,1 @@
+document.write('<p id=b1>1<b>2');document.write('</b></p><script src=JS-743-d.js></'+'script><p id=b3 class=aft>3</p>');V('b.js sees',[!!document.getElementById('b1'),!!document.getElementById('b3'),!!window.Dr]);document.write('<p id=b4>4 op');

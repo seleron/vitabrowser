@@ -1,0 +1,1 @@
+window.Dr=1;V('d.js sees',[!!document.getElementById('b3'),!!document.getElementById('b5')]);document.write('<p id=b2>d</p><script>V("in d.js",[!!document.getElementById("b2"),!!document.getElementById("b3")])</'+'script><i>le');

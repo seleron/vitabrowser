@@ -36809,3 +36809,46 @@ ASan with the units before it: 254 pages, no memory error (leaks not counted, se
 - Not run on the Vita.
 
 **Gate.** gate755.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 743: document.write writes into the parser
+
+Filed as patch 756: patches are applied in the order of their numbers, and this one is made on top of 753.
+
+**Problem.** What a script wrote was parsed apart, as innerHTML is, and its nodes were put behind the script element. So
+a tag, comment, table or script written in pieces, or one that goes on in the page, came out wrong; written scripts ran
+late or not at all; and `iframe.contentDocument.write()` into a frame a script had made threw. Ads, counters and older
+sites load their scripts this way.
+
+**Fix (patch 743: libhubbub, libdom, netsurf).** The text goes to the parser at the place of the running script and is
+parsed before `write()` returns. The tokeniser is then in the middle of that script's end tag and cannot be entered
+again, so a second one with its own input feeds the same tree builder; when the script ends, the first takes over its
+state and what is left of its input. Scripts may write scripts, inline or external, 21 deep as in Chromium. What async,
+defer and module scripts write is ignored, as in browsers. `write`, `writeln`, `open` and `close` exist on documents
+without a page (`createHTMLDocument()`, frames made by scripts).
+
+**Tests.** `JS-743-write` (PT743 67/67; 6 before): Chromium's trees and what scripts see between writes. `JS-743-late`
+(PT743L 6/6): writes from timers and events go to the end of `<body>`; that is ours, a browser blanks the page. On the
+host, 3600 random pages with nested, cut and external scripts, fed whole and in pieces of 1 and 7 bytes: the same tree as
+with the text in the page. The pages of 724 and 725 are unchanged.
+
+**Taken out one by one** (rows left of 67): place for external scripts 58, frames made by scripts 62, scripts counted
+after the run 63, async writes ignored 66, text held while the tree is locked 66, text seen by the script 66. No row
+shows two: that a written `<meta charset>` is passed over (a page made for it alone did not show it either), and that a
+script in written text counts as the parser's.
+
+**ASan.** Host, with UBSan, libhubbub and libdom: 1800 of the random pages three ways, no report. Simulator: 335 pages with
+scripts, no memory error (leaks not counted, see 735).
+
+**Time.** The saved BBC page (379 KB, no document.write), host, best of 40, four runs: 5.21-5.25 ms before, 5.29-5.42 after.
+
+**Wide check.** First screens of 726 pages against Chromium's: 5 closer, 2 farther, all of them pages that wait for timers or
+show times (`JS-counters-local` +0.56, `JS-module-static-async` +0.11 the two farther). No page changed for its layout.
+
+**Left.**
+- An inline script that a script inserts cannot change the document (DOM exception 7); what it writes is parsed at the
+  latest when the outer script ends.
+- Scripts written after the parse do not run. `document.write` into a parsed blank `<iframe>` still throws.
+- `document.body` is not null while the parser is in `<head>`; a script written into a removed part of the page runs.
+- Not run on the Vita.
+
+**Gate.** gate756.log exit 0, on the stack through the unit before it.

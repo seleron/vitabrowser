@@ -898,6 +898,8 @@ HTML-724-elements file:///app0:/testpages/HTML-724-elements.html
 HTML-724-document file:///app0:/testpages/HTML-724-document.html
 HTML-725-name file:///app0:/testpages/HTML-725-name.html
 CSS-750-grid file:///app0:/testpages/CSS-750-grid.html
+JS-743-write file:///app0:/testpages/JS-743-write.html
+JS-743-late file:///app0:/testpages/JS-743-late.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3847,6 +3849,16 @@ s750=$(pgseg CSS-750-grid | sed -n 's/.*gw title: \(GR750 [0-9]*\/[0-9]*\).*/\1/
 echo "  CSS-750-grid: ${s750:-no result} (GR750 517/517)"
 pgseg CSS-750-grid | grep -o '\[js\] GR750 row.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s750" = "GR750 517/517" ] || fail "grid layout"
+# Unit 743: document.write goes into the parser where the script stands
+# (Chromium 67/67; before 6), and writes after the parse stay at the end of
+# <body> (our own behaviour: browsers blank the page).
+for dw in JS-743-write:PT743:67 JS-743-late:PT743L:6; do
+	dwp=${dw%%:*}; dwn=${dw##*:}; dwt=${dw#*:}; dwt=${dwt%%:*}
+	dwr=$(pgseg "$dwp" | sed -n "s/.*\($dwt: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $dwp: ${dwr:-no result} ($dwt: $dwn/$dwn passed)"
+	pgseg "$dwp" | grep -o "\[js\] $dwt.*FAIL.*" | head -8 | cut -c1-300 | sed 's/^/  /' || true
+	[ "$dwr" = "$dwt: $dwn/$dwn passed" ] || fail "document.write ($dwp)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

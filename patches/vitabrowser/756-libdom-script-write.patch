@@ -1,0 +1,154 @@
+# libdom: the parser's binding for document.write (patch 756)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 755)
+#
+#
+# dom_hubbub_parser_script_begin(), _script_write() and _script_end() pass on to
+# libhubbub's of the same patch. The script callback is inside the first and the
+# last. Text is put into the tree before the write returns, a <meta charset> a
+# script wrote does not count for the page's bytes, and while a mutation event is
+# dispatched (the tree takes no changes then) the text waits.
+diff --git a/bindings/hubbub/parser.c b/bindings/hubbub/parser.c
+--- a/bindings/hubbub/parser.c
++++ b/bindings/hubbub/parser.c
+@@ -62,6 +62,9 @@
+ 
+ 	void *mctx;		/**< Pointer to client data */
+ 
++	unsigned int writing;	/**< Parsing what a script wrote: count of
++				 * dom_hubbub_parser_script_write() calls */
++
+ 	/* VitaBrowser patch 521: the Text node this parser appended last,
+ 	 * that the next parsed text appended to the same parent joins
+ 	 * (HTML "insert a character": the last child, if a Text node, takes
+@@ -943,6 +946,11 @@
+ 	hubbub_charset_source source;
+ 	const char *name;
+ 
++	/* A <meta> a script wrote says nothing of the document's bytes */
++	if (dom_parser->writing > 0) {
++		return HUBBUB_OK;
++	}
++
+ 	/* If we have an encoding here, it means we are *certain* */
+ 	if (dom_parser->encoding != NULL) {
+ 		return HUBBUB_OK;
+@@ -978,9 +986,13 @@
+ {
+ 	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+-	dom_hubbub_error err;
++	dom_hubbub_error err, end;
+ 
++	dom_hubbub_parser_script_begin(dom_parser);
+ 	err = dom_parser->script(dom_parser->mctx, (struct dom_node *)script);
++	end = dom_hubbub_parser_script_end(dom_parser);
++	if (err == DOM_HUBBUB_OK)
++		err = end;
+ 
+ 	if (err == DOM_HUBBUB_OK) {
+ 		return HUBBUB_OK;
+@@ -1082,6 +1094,7 @@
+ 	}
+ 
+ 	binding->complete = false;
++	binding->writing = 0;
+ 	binding->fragment = false;
+ 	binding->pt_node = binding->pt_parent = NULL;	/* patch 521 */
+ 	binding->pt_val = NULL;
+@@ -1219,6 +1232,7 @@
+ 	}
+ 
+ 	binding->complete = false;
++	binding->writing = 0;
+ 	binding->fragment = true;
+ 	binding->pt_node = binding->pt_parent = NULL;	/* patch 521 */
+ 	binding->pt_val = NULL;
+@@ -1407,6 +1421,67 @@
+ 
+ 
+ /**
++ * A script of the document starts to run (one the client runs later than
++ * the script callback: an external one the parser waits for)
++ *
++ * \param parser  The parser object
++ */
++void dom_hubbub_parser_script_begin(dom_hubbub_parser *parser)
++{
++	hubbub_parser_script_begin(parser->parser);
++}
++
++/**
++ * Parse what the running script writes (document.write), before this returns
++ *
++ * \param parser  The parser object
++ * \param data    The text (UTF-8)
++ * \param len     Length, in bytes, of data
++ * \return DOM_HUBBUB_OK on success,
++ *         DOM_HUBBUB_HUBBUB_ERR | HUBBUB_INVALID if there is no place in
++ *         the document to write to,
++ *         DOM_HUBBUB_HUBBUB_ERR | <hubbub_error> on failure
++ */
++dom_hubbub_error dom_hubbub_parser_script_write(dom_hubbub_parser *parser,
++		const uint8_t *data, size_t len)
++{
++	hubbub_error err;
++
++	pt_flush(parser);
++	parser->writing++;
++	/* While a mutation event is dispatched (the script was inserted by
++	 * another one) the document takes no changes: the text waits */
++	err = hubbub_parser_script_write(parser->parser, data, len,
++			parser->doc->dispatching_mutation > 0);
++	parser->writing--;
++	pt_flush(parser);	/* the script can look at it */
++	if (err != HUBBUB_OK)
++		return DOM_HUBBUB_HUBBUB_ERR | err;
++
++	return DOM_HUBBUB_OK;
++}
++
++/**
++ * The script has ended
++ *
++ * \param parser  The parser object
++ * \return DOM_HUBBUB_OK on success,
++ *         DOM_HUBBUB_HUBBUB_ERR_PAUSED if the parser has to wait for a
++ *         script it wrote,
++ *         DOM_HUBBUB_HUBBUB_ERR | <hubbub_error> on failure
++ */
++dom_hubbub_error dom_hubbub_parser_script_end(dom_hubbub_parser *parser)
++{
++	hubbub_error err;
++
++	err = hubbub_parser_script_end(parser->parser);
++	if (err != HUBBUB_OK)
++		return DOM_HUBBUB_HUBBUB_ERR | err;
++
++	return DOM_HUBBUB_OK;
++}
++
++/**
+  * Destroy a Hubbub parser instance
+  *
+  * \param parser  The Hubbub parser object
+diff --git a/bindings/hubbub/parser.h b/bindings/hubbub/parser.h
+--- a/bindings/hubbub/parser.h
++++ b/bindings/hubbub/parser.h
+@@ -90,6 +90,16 @@
+ 		dom_hubbub_parser **parser,
+ 		dom_document_fragment **fragment);
+ 
++/**
++ * document.write: a script of the document starts, writes and ends. The
++ * script callback is within such a pair already; a client that runs a script
++ * later (an external one the parser is paused for) makes one itself.
++ */
++void dom_hubbub_parser_script_begin(dom_hubbub_parser *parser);
++dom_hubbub_error dom_hubbub_parser_script_write(dom_hubbub_parser *parser,
++		const uint8_t *data, size_t len);
++dom_hubbub_error dom_hubbub_parser_script_end(dom_hubbub_parser *parser);
++
+ /* Set the element the fragment's markup is parsed as the content of */
+ dom_hubbub_error dom_hubbub_parser_set_context(dom_hubbub_parser *parser,
+ 		struct dom_element *context);
