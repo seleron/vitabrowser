@@ -37826,3 +37826,21 @@ All 726 pages with a Chromium picture, units 791 to 795 together: the mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate795.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 796: the padding of a table is round its cells
+
+**Problem.** The cells of a table with padding were at its edge, with all of the padding to the right of them and below. A `width` left out the border but not the padding, so a table with `width: 100%` and padding ran out of its container. `box-sizing` did not count, and an element with `display: table` was sized as a `<table>` is.
+
+**Fix (patch 796, netsurf: `layout.c`, `default.css`).** The groups of rows start inside the padding. Width and height are of the border box or of the content as `box-sizing` says; `default.css` gives `<table>` `border-box`, as browsers do. The smallest and largest width follow. A table whose borders collapse has no padding.
+
+**Tests.** `JS-796-table-padding`: 1067 of 1067 sizes and places from Chromium, within 2 px (669 before).
+Of four parts taken out one by one three made the page fail (894, 1015 and 1043); the smallest width of a table with a set width is not noticed. That collapsed tables have no padding was not tried.
+
+ASan and UBSan: the 87 test pages with tables without a report.
+The 60 pages with tables that have a Chromium picture: the mean distance goes from 0.862 to 0.849; two pages are closer, none is farther. Only what lays out tables is changed; the other test pages were not compared again.
+
+**Left.** The shares of the columns of a table with a set width differ from Chromium's by up to 4 px. A `<caption>` in a table with padding was not looked into. Collapsed borders are half a border off.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate796.log exit 0, on the stack through the unit before it.

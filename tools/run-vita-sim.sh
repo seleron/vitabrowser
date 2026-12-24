@@ -952,6 +952,7 @@ JS-794-margins file:///app0:/testpages/JS-794-margins.html
 JS-794-sizes file:///app0:/testpages/JS-794-sizes.html
 JS-795-generated file:///app0:/testpages/JS-795-generated.html
 CSS-795-painted file:///app0:/testpages/CSS-795-painted.html
+JS-796-table-padding file:///app0:/testpages/JS-796-table-padding.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4222,6 +4223,11 @@ fi
 echo "  JS-795-generated: ${r795:-no result} (GC795: 1027/1027 passed); points ${p795##*|}${p795%%|*} (2874 of 2874)"
 pgseg JS-795-generated | grep -o '\[js\] GC795 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r795" = "GC795: 1027/1027 passed" ] && [ "$p795" = "|2874 of 2874" ] || fail "generated content (JS-795-generated, CSS-795-painted)"
+# Unit 796: the padding, border and box-sizing of tables; sizes and places as Chromium's.
+r796=$(pgseg JS-796-table-padding | sed -n 's/.*\(TP796: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-796-table-padding: ${r796:-no result} (TP796: 1067/1067 passed)"
+pgseg JS-796-table-padding | grep -o '\[js\] TP796 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r796" = "TP796: 1067/1067 passed" ] || fail "padding of tables (JS-796-table-padding)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
