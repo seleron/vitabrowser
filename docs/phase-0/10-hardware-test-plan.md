@@ -36771,3 +36771,41 @@ change an element: the in-place restyle of a sheet edit misses it now and then.
 - `<svg><script>` does not run (before, too); `getElementsByTagName('o:p')` throws (before, too).
 
 **Gate.** gate754.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 750: grid layout after CSS Grid 1
+
+Filed as patch 755: patches are applied in the order of their numbers, and this one is made on top of 753.
+
+**Problem.** A grid with more than 256 items ended the browser: such a grid fell back to a block walk that stopped at 512
+items and gave most of them no width, on which the layout after it aborted. Beyond the crash: an item over several rows
+counted for the first of them, items did not keep each other out of a row, columns and rows were sized by different
+rules, and there were fixed arrays for 16 columns, 256 rows and 256 items.
+
+**Fix (patch 750, netsurf and libcss).** `layout_grid.c` has one placement (lines, spans, `order`, `dense`) and one track
+sizing (intrinsic sizes, items over several tracks, limits, `fr`, stretch) for columns, for rows and for the grid's own
+min- and max-content width. Sizes are in 1/64 px, as in Chromium. Alignment on both axes, auto margins, percentage rows
+and gaps, rtl. Arrays are as large as the grid. libcss and the rewriter keep `minmax(N, auto)` and `minmax(N, Kfr)` in
+columns, which rows had since 604: `minmax(0, 1fr)` is no longer `1fr`. The part of 748 for blocks is in it: in an rtl
+block what is over, or missing, of a child's width is on the left.
+
+**With 732.** `getComputedStyle().gridTemplateColumns` reads the new tracks, with their fractions (`33.3281px`), and a grid
+that falls back to blocks no longer keeps old ones.
+
+**Tests.** `CSS-750-grid` (GR750 517/517): Chromium's height of the grid and box of every item, ltr and rtl, and grids of
+300 and 3000 items; the build before aborts on it. 29 parts taken out one by one each turn it red (385 to 516 left).
+ASan with the units before it: 254 pages, no memory error (leaks not counted, see 735).
+
+**Wide check.** First screens of 725 pages against Chromium's: 5 closer, 4 farther. For its layout only `L3-grid` changed
+(8.20 -> 0.03). The others wait for timers, show times or move; looked at because it was the largest, `JS-list-nested-stall`
+(+12.3) is that page finished (7/7) where Chromium's picture caught it waiting.
+
+**Time.** A new layout of a grid of 200 items, best of 12, three runs, same heights before and after: four `1fr` columns
+1.6 -> 1.7 ms, `120px auto minmax(0, 2fr) 1fr` 1.6 -> 1.8, auto-fill with items over two rows and columns 2.2 -> 2.3.
+
+**Left.**
+- `auto-fit`: Chromium lists the columns it collapsed as `0px` in `gridTemplateColumns`; they are left out here.
+- fit-content(), minmax(min-content, ..), grid-auto-columns, negative lines, the `grid` and `grid-template` shorthands,
+  calc(% + px) rows; the rest of 748 (rtl tables, order in a line).
+- Not run on the Vita.
+
+**Gate.** gate755.log exit 0, on the stack through the unit before it.

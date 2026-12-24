@@ -1,0 +1,4170 @@
+# netsurf: layout_grid: tracks, placement and sizing by CSS Grid 1 (patch 755)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 754)
+#
+#
+# The old code was a walker grown from equal columns: an item over several rows
+# counted for the first of them, items did not keep each other out of a row,
+# columns and rows were sized by different rules, and there were fixed arrays for
+# 16 columns, 256 rows and 256 items. A grid with more than 256 items ended the
+# browser. New: one placement (8.5: lines, spans, order, dense) and one track
+# sizing (12: intrinsic sizes, items over several tracks, limits, fr, stretch)
+# for columns, rows and the grid's own min- and max-content width, in 1/64 px.
+# - alignment of items and tracks on both axes, auto margins, rtl.
+# - percentage rows and gaps; items that clip or scroll have no minimum.
+# - layout.c: a grid as wide as its content asks layout_grid_intrinsic().
+# - the column widths for getComputedStyle (patch 732) are kept in 1/64 px:
+#   "33.3281px", as Chromium says.
+# layout.c also has the first part of unit 748: in an rtl block what is over, or
+# missing, of a child's width is on the left.
+# Needs the libcss patch of the same number.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -649,6 +649,10 @@
+ /* Walk a flat (paren-free, repeat-free) chunk of track tokens, emitting
+  * one normalised token per track up to `room` remaining slots. Returns
+  * the number of tracks emitted; *out_pos advanced; *room decremented. */
++static size_t
++macsurf__emit_grid_tracks(const char *p, const char *end,
++		char *out, size_t cap, bool columns);
++
+ static void
+ macsurf__emit_flat_tracks(const char *p, const char *end,
+ 		char *out, size_t cap, size_t *out_pos,
+@@ -701,6 +705,36 @@
+ 		if (p < end && *p == '(') {
+ 			int depth = 1;
+ 			int nfr;
++
++			/* unit 750 */
++			if (tok_len == 6 && strncasecmp(tok_start, "minmax", 6)
++					== 0) {
++				const char *fe = p;
++				int d = 0;
++				size_t w;
++
++				while (fe < end) {
++					if (*fe == '(')
++						d++;
++					else if (*fe == ')' && --d == 0) {
++						fe++;
++						break;
++					}
++					fe++;
++				}
++				w = macsurf__emit_grid_tracks(tok_start, fe,
++						out + *out_pos, cap - *out_pos,
++						true);
++				if (w == 0)
++					return;
++				*out_pos += w;
++				if (*out_pos < cap)
++					out[(*out_pos)++] = ' ';
++				p = fe;
++				(*room)--;
++				(*emitted)++;
++				continue;
++			}
+ 			p++;
+ 			while (p < end && depth > 0) {
+ 				if (*p == '(') depth++;
+@@ -743,6 +777,15 @@
+  * explicit form caps at MACSURF_GRID_TRACK_MAX tracks and must fit in
+  * the declaration's own text, so BBC's `repeat(24, 1fr)` came out as 5
+  * columns, and every span in it filled the row. */
++static bool
++macsurf__has_minmax(const char *p, const char *end)
++{
++	for (; end - p > 7; p++)
++		if (strncasecmp(p, "minmax(", 7) == 0)
++			return true;
++	return false;
++}
++
+ static int
+ macsurf__uniform_fr_repeat(const char *p, const char *end)
+ {
+@@ -1047,7 +1090,10 @@
+ 				p++;
+ 			}
+ 			n = -1;
+-			if (is_minmax && !columns) {
++			/* unit 750: columns too -- minmax(0, 1fr) is not 1fr,
++			 * whose columns grow with their content -- but for
++			 * two lengths, which only rows take as one */
++			if (is_minmax) {
+ 				/* VitaBrowser unit 604: a row minmax keeps both
+ 				 * halves. minmax(L, auto | min-content |
+ 				 * max-content) -> "raN": a content-sized row of
+@@ -1102,7 +1148,7 @@
+ 							n = snprintf(marker,
+ 								sizeof(marker),
+ 								"rf%ldq%ld", fp, kq);
+-					} else {
++					} else if (!columns) {
+ 						/* VitaBrowser unit 614: minmax(L,
+ 						 * M) with M a px / rem / em length:
+ 						 * neither half is content-sized, so
+@@ -1982,8 +2028,14 @@
+ 				/* legacy count from the same text */
+ 				int columns = macsurf__count_grid_columns_text(
+ 						vp, vend);
+-				int nn = sprintf(buf, "-macsurf-grid: %d",
+-						columns);
++				/* unit 750: the second number tells
++				 * minmax(0, 1fr) columns from 1fr ones */
++				int nn = sprintf(buf, "-macsurf-grid: %d%s",
++						columns,
++						macsurf__uniform_fr_repeat(
++							vp, vend) > 0 &&
++						macsurf__has_minmax(vp, vend) ?
++						" 1" : "");
+ 				if (nn > 0 && (size_t)nn <= total_replace) {
+ 					memcpy(out + i, buf, (size_t)nn);
+ 					memset(out + i + nn, ' ',
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -592,7 +592,7 @@
+ 
+ 	/**
+ 	 * Unit 732: of a grid laid out, its number of columns and their
+-	 * widths, or NULL.
++	 * widths in 1/64 px (unit 750), or NULL.
+ 	 */
+ 	int *grid_columns;
+ 
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -1746,8 +1746,11 @@
+ 			wtype != CSS_WIDTH_SET) {
+ 		/* box inside shrink-to-fit context; need minimum width */
+ 		block->flags |= NEED_MIN;
+-	} else if (block->parent && (block->parent->type == BOX_FLEX)) {
+-		/* box is flex item */
++	} else if (block->parent && (block->parent->type == BOX_FLEX ||
++			block->parent->type == BOX_GRID ||
++			block->parent->type == BOX_INLINE_GRID)) {
++		/* box is flex item; unit 750: or a grid's, whose columns
++		 * are as wide as it needs */
+ 		block->flags |= NEED_MIN;
+ 	} else if (wtype == CSS_WIDTH_INTRINSIC) {
+ 		/* intrinsic-sizing round 1: a box using width:min-content or
+@@ -1993,123 +1996,14 @@
+ 		}
+ 	}
+ 
+-	/* VitaBrowser: a grid's intrinsic width is a ROW of its items side
+-	 * by side (plus the column gaps), not its widest item. Block
+-	 * treatment made a shrink-to-fit grid (inline-grid, a floated grid:
+-	 * GitHub's buttons) one column wide. Approximated from the first
+-	 * row's in-flow items. */
+-	if ((block->type == BOX_GRID || block->type == BOX_INLINE_GRID) &&
+-			block->style != NULL) {
+-		int32_t packed = 0;
+-		int cols = 1;
+-		if (css_computed_macsurf_grid(block->style, &packed) ==
+-				CSS_MACSURF_GRID_SET)
+-			cols = (int)(((uint32_t)packed >> 16) & 0xffff);
+-		if (cols > 1) {
+-			int n = 0, rmin = 0, rmax = 0, gap = 0;
+-			css_fixed gl = 0;
+-			css_unit gu = CSS_UNIT_PX;
+-			const int32_t *tracks =
+-				css_computed_macsurf_grid_tracks(block->style);
+-			struct box *c = block->children;
+-			/* per column: a px track is its size (layout_grid.c
+-			 * packing: unit in bits 31..28, 2 = px, 5 = minmax
+-			 * px floor), any other track its first-row item */
+-			for (n = 0; n < cols && n < 8; n++) {
+-				int tmin = 0, tmax = 0, unit = -1, val = 0;
+-				while (c != NULL && c->style != NULL &&
+-				       (css_computed_position(c->style) ==
+-						CSS_POSITION_ABSOLUTE ||
+-					css_computed_position(c->style) ==
+-						CSS_POSITION_FIXED))
+-					c = c->next;
+-				if (c != NULL) {
+-					if (c->min_width > 0)
+-						tmin = c->min_width;
+-					if (c->max_width > 0 && c->max_width !=
+-							UNKNOWN_MAX_WIDTH)
+-						tmax = c->max_width;
+-					c = c->next;
+-				}
+-				if (tracks != NULL && tracks[n] != 0) {
+-					unit = (int)(((uint32_t)tracks[n] >> 28)
+-							& 0xF);
+-					val = (int)((uint32_t)tracks[n] &
+-							0x0FFFFFFFU);
+-					if (val & 0x08000000)
+-						val |= (int)0xF0000000;
+-				}
+-				if (unit == 2) {
+-					tmin = tmax = val;
+-				} else if (unit == 5 && val > 0) {
+-					if (tmin < val)
+-						tmin = val;
+-					if (tmax < val)
+-						tmax = val;
+-				}
+-				rmin += tmin;
+-				rmax += tmax;
+-			}
+-			if (n > 1 && css_computed_column_gap(block->style,
+-					&gl, &gu) == CSS_COLUMN_GAP_SET) {
+-				/* unit 742: a percentage of the width being
+-				 * found counts as 0 */
+-				gap = lh__gap_px(&content->unit_len_ctx,
+-						block->style, gl, gu, 0);
+-				if (gap < 0)
+-					gap = 0;
+-				rmin += gap * (n - 1);
+-				rmax += gap * (n - 1);
+-			}
+-			if (rmin > min)
+-				min = rmin;
+-			if (rmax > max)
+-				max = rmax;
+-			if (tracks == NULL || tracks[0] == 0) {
+-				/* VitaBrowser patch 347: a count-form grid is
+-				 * cols equal 1fr tracks. Grid 6.6: an item
+-				 * spanning several flexible tracks has no
+-				 * content-based minimum, and each track's
+-				 * base is the largest single-span item's
+-				 * min-content. Taking the widest item instead
+-				 * made BBC's `min-width: fit-content` card
+-				 * grids as wide as one nowrap headline. */
+-				int m1 = 0, cgap = 0;
+-				struct box *d;
+-
+-				for (d = block->children; d != NULL;
+-						d = d->next) {
+-					int span = 1;
+-					if (d->style != NULL) {
+-						if (css_computed_position(
+-							d->style) ==
+-							CSS_POSITION_ABSOLUTE ||
+-						    css_computed_position(
+-							d->style) ==
+-							CSS_POSITION_FIXED)
+-							continue;
+-						span = (int)((uint32_t)
+-						    css_computed_macsurf_grid_placement(
+-							d->style) & 0xff);
+-						if (span == 0)
+-							span = 1;
+-					}
+-					if (span == 1 && d->min_width > m1)
+-						m1 = d->min_width;
+-				}
+-				if (css_computed_column_gap(block->style,
+-						&gl, &gu) ==
+-						CSS_COLUMN_GAP_SET) {
+-					cgap = lh__gap_px(
+-						&content->unit_len_ctx,
+-						block->style, gl, gu, 0);
+-					if (cgap < 0)
+-						cgap = 0;
+-				}
+-				min = m1 * cols + cgap * (cols - 1);
+-			}
+-			if (max < min)
+-				max = min;
++	/* VitaBrowser unit 750: a grid is as wide as its columns, not as its
++	 * widest item */
++	if (block->type == BOX_GRID || block->type == BOX_INLINE_GRID) {
++		int gmin, gmax;
++
++		if (layout_grid_intrinsic(block, content, &gmin, &gmax)) {
++			min = gmin;
++			max = gmax;
+ 		}
+ 	}
+ 
+@@ -2162,6 +2056,11 @@
+ 			box_overflow_x(block) !=
+ 				CSS_OVERFLOW_VISIBLE &&
+ 			!layout_only_clips(block) &&
++			/* unit 750: grid__least_width() tells the automatic
++			 * minimum of a grid's item from its min-content width */
++			!(block->parent != NULL &&
++			  (block->parent->type == BOX_GRID ||
++			   block->parent->type == BOX_INLINE_GRID)) &&
+ 			!(block->flags & SVG_INLINE)) {	/* unit 623 */
+ 		min = 0;
+ 	}
+@@ -2736,6 +2635,29 @@
+ 		}
+ 	}
+ 
++	/* VitaBrowser unit 748: in an rtl container what is over, or missing,
++	 * is on the left */
++	if (box->parent != NULL && box->parent->style != NULL &&
++			css_computed_direction(box->parent->style) ==
++			CSS_DIRECTION_RTL) {
++		int margin_left = box->margin[LEFT];
++		int margin_right = box->margin[RIGHT];
++		int over = available_width -
++				(box->border[LEFT].width + box->padding[LEFT] +
++				width + box->padding[RIGHT] +
++				box->border[RIGHT].width);
++
++		if (margin_right == AUTO && margin_left != AUTO)
++			margin_right = max(rm, over - margin_left);
++		else if (margin_right == AUTO)
++			margin_right = rm + max(0, over - lm - rm) / 2;
++
++		box->margin[LEFT] = over - margin_right;
++		box->margin[RIGHT] = margin_right;
++
++		return width;
++	}
++
+ 	if (box->margin[LEFT] == AUTO && box->margin[RIGHT] == AUTO) {
+ 		/* make the margins equal, centering the element */
+ 		box->margin[LEFT] = box->margin[RIGHT] =
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -180,120 +180,6 @@
+ 		cell_w, item_w, outer_w, x_pos, child_x);
+ }
+ 
+-/* fixes168b - Grid local fallback. When a grid container hits an
+- * unsafe input (AUTO/INT_MIN propagated through a parent, child
+- * count overflow, layout failure in a child) we stack its in-flow
+- * children vertically as plain block flow rather than failing the
+- * whole document. The original DOM and CSS tree still render -
+- * only the unsupported layout mode degrades locally, exactly the
+- * same shape fixes167's flex fallback uses.
+- *
+- * Returns true once the subtree has positions. Per-child layout
+- * failures are tolerated (the child gets a minimal-height box and
+- * continues). */
+-static bool layout_grid_fallback_block(struct box *grid, int available_width,
+-		html_content *content)
+-{
+-	struct box *c;
+-	int y;
+-	int avail;
+-	int n;
+-
+-	if (grid == NULL) return false;
+-
+-	avail = layout_dim_sanitize_width(available_width,
+-			LAYOUT_SAFE_MAX);
+-	if (avail <= 0) avail = 0;
+-	if (layout_dim_is_auto_or_bad(grid->width) ||
+-			grid->width > LAYOUT_SAFE_MAX) {
+-		grid->width = avail;
+-	}
+-
+-	macsurf_debug_log_writef(
+-		"GRIDFALLBACK box=%p w=%d avail=%d",
+-		(void *)grid, (int)grid->width, (int)avail);
+-
+-	y = 0;
+-	n = 0;
+-	for (c = grid->children; c != NULL; c = c->next) {
+-		int child_avail;
+-		bool ok;
+-
+-		if (n >= LAYOUT_MAX_CHILDREN) break;
+-		n++;
+-
+-		child_avail = grid->width;
+-		if (child_avail <= 0) child_avail = avail;
+-		if (child_avail > LAYOUT_SAFE_MAX)
+-			child_avail = LAYOUT_SAFE_MAX;
+-
+-		/* Per-child layout. If the child cannot lay out cleanly
+-		 * we give it a minimal-height slot and continue - never
+-		 * crash the whole grid because one child is too modern. */
+-		ok = false;
+-		switch (c->type) {
+-		case BOX_BLOCK:
+-		case BOX_INLINE_BLOCK:
+-			ok = layout_block_context(c, -1, content);
+-			break;
+-		case BOX_TABLE:
+-			c->float_container = c->parent;
+-			ok = layout_table(c, child_avail, content);
+-			c->float_container = NULL;
+-			break;
+-		case BOX_FLEX:
+-		case BOX_INLINE_FLEX:
+-			c->float_container = c->parent;
+-			ok = layout_flex(c, child_avail, content);
+-			c->float_container = NULL;
+-			break;
+-		case BOX_GRID:
+-		case BOX_INLINE_GRID:
+-			/* Nested grid: recurse through the real grid
+-			 * entry point; if it fallback-degrades, fine. */
+-			c->float_container = c->parent;
+-			ok = layout_grid(c, child_avail, content);
+-			c->float_container = NULL;
+-			break;
+-		default:
+-			/* Unsupported child type - give it a zero-height
+-			 * slot and keep walking. The DOM stays intact. */
+-			c->height = 0;
+-			ok = true;
+-			break;
+-		}
+-
+-		if (!ok) {
+-			/* Minimal-height continuation. Real-world impact
+-			 * is "this card renders as a short empty box"
+-			 * which is far better than crashing the page. */
+-			c->height = 0;
+-		}
+-
+-		if (layout_dim_is_auto_or_bad(c->height)) c->height = 0;
+-		if (c->height > LAYOUT_SAFE_MAX) c->height = LAYOUT_SAFE_MAX;
+-		if (layout_dim_is_auto_or_bad(c->width) ||
+-				c->width > LAYOUT_SAFE_MAX) {
+-			c->width = child_avail;
+-		}
+-
+-		c->x = 0;
+-		c->y = y;
+-		y = layout_dim_add_safe(y, c->height);
+-		if (y > LAYOUT_SAFE_MAX) y = LAYOUT_SAFE_MAX;
+-	}
+-
+-	grid->height = layout_dim_clamp(y);
+-	if (grid->height > LAYOUT_SAFE_MAX) grid->height = LAYOUT_SAFE_MAX;
+-
+-	macsurf_debug_log_writef(
+-		"GRIDFALLBACK done box=%p children=%d h=%d",
+-		(void *)grid, n, (int)grid->height);
+-	return true;
+-}
+-
+-
+-
+ /**
+  * Lay out a single grid item into a cell of given width. Mirrors the
+  * dispatch in layout_flex_item but for grid children. The item's height
+@@ -366,37 +252,25 @@
+ 			mbp = 0;
+ 		}
+ 		item->width = cell_width - mbp;
+-		/* #279 justify-items: start / center size the item to its
+-		 * CONTENT (max-content) instead of stretching to fill the
+-		 * track, so it can then be positioned left/centre in the
+-		 * placement pass. Gated on an EXPLICIT non-stretch container
+-		 * value -> the default (stretch) path above is byte-identical,
+-		 * zero regression to existing grids. Falls back to stretch if
+-		 * the content width isn't sensible. */
+-		/* VitaBrowser unit 617: an auto inline margin, too -- a
+-		 * stretch does not apply to an item with one (CSS Grid 11.2
+-		 * / Box Alignment 6.1), so it takes its fit-content width
+-		 * and the margins share the rest in the placement pass. */
+-		if (item->parent != NULL) {
+-			if ((effective_justify == CSS_JUSTIFY_ITEMS_START ||
+-			     effective_justify == CSS_JUSTIFY_ITEMS_CENTER ||
+-			     effective_justify == CSS_JUSTIFY_ITEMS_END ||
+-			     item->margin[LEFT] == AUTO ||
+-			     item->margin[RIGHT] == AUTO) &&
+-			    item->max_width > 0 &&
+-			    item->max_width < item->width) {
+-				item->width = item->max_width;
+-			}
++		/* unit 750: not stretched (justify-items, or a margin of
++		 * auto across, CSS Grid 11.2), it is as wide as its content
++		 * where that fits, and no narrower than its longest word */
++		if (effective_justify != CSS_JUSTIFY_ITEMS_STRETCH ||
++				item->margin[LEFT] == AUTO ||
++				item->margin[RIGHT] == AUTO) {
++			int mn = item->min_width, mx = item->max_width;
++
++			mbp = lh__delta_outer_width(item);
++			if (!layout_dim_is_auto_or_bad(mn) &&
++					mn - mbp > item->width)
++				item->width = mn - mbp;
++			if (!layout_dim_is_auto_or_bad(mx) && mx >= 0 &&
++					mx - mbp < item->width)
++				item->width = mx - mbp;
+ 		}
+ 	} else {
++		/* its own width, though it may be wider than the cell */
+ 		item->width = dummy_w;
+-		if (item->width > cell_width) {
+-			int mbp = lh__delta_outer_width(item);
+-			if (mbp < 0 || mbp > cell_width) {
+-				mbp = 0;
+-			}
+-			item->width = cell_width - mbp;
+-		}
+ 	}
+ 	/* patch 347: min-width / max-width were resolved above and
+ 	 * dropped. `width: 100%; max-width: calc(100% - 32px)` (BBC) kept
+@@ -447,86 +321,6 @@
+ }
+ 
+ 
+-#define MACSURF_GRID_TRACK_MAX 16
+-#define MACSURF_CSS_GRID_TRACK_MAX 8
+-#define MACSURF_GRID_TRACK_UNIT_NONE    0
+-#define MACSURF_GRID_TRACK_UNIT_FR      1
+-#define MACSURF_GRID_TRACK_UNIT_PX      2
+-#define MACSURF_GRID_TRACK_UNIT_PERCENT 3
+-#define MACSURF_GRID_TRACK_UNIT_AUTO    4  /* fixes817 (#62): content-sized */
+-/* VitaBrowser unit 623: content-sized columns that take no free space
+- * (auto_track 2 = min-content, 3 = max-content; 1 = auto, which does) */
+-#define MACSURF_GRID_TRACK_UNIT_MIN_CONTENT 12
+-#define MACSURF_GRID_TRACK_UNIT_MAX_CONTENT 13
+-#define MACSURF_GRID_TRACK_UNIT_MINMAX_FR 5 /* fixes1214: px floor + 1fr */
+-/* patch 206: repeat(auto-fill|auto-fit, ...) markers (p_macsurf_grid.c) */
+-#define MACSURF_GRID_TRACK_UNIT_AUTOFILL_FR 6
+-#define MACSURF_GRID_TRACK_UNIT_AUTOFIT_FR  7
+-#define MACSURF_GRID_TRACK_UNIT_AUTOFILL_PX 8
+-/* patch 337: minmax(0, Npx) (css_rewrite "mxN"): base 0, grows toward N */
+-#define MACSURF_GRID_TRACK_UNIT_MINMAX_ZERO_PX 9
+-/* unit 604: row minmax (p_macsurf_grid_rows.c) -- a content-sized row with
+- * a floor; an fr row whose minimum is a floor, not its content */
+-#define MACSURF_GRID_TRACK_UNIT_ROW_AUTO_FLOOR 10
+-#define MACSURF_GRID_TRACK_UNIT_ROW_FR_FLOOR   11
+-/* VitaBrowser unit 742: calc() of a percentage (1/64, bits 27..14) and a
+- * length (1/4 px, bits 13..0), both signed */
+-#define MACSURF_GRID_TRACK_UNIT_PCT_PX 14
+-/* unit 604: an fr row's minimum when the free height is shared */
+-#define ROW_FR_MIN(r) (row_fr_floor[r] ? row_floor[r] : row_max_h[r])
+-
+-/* fixes158: per-child placement scratch. The two-pass layout assigns
+- * (col, row, col_span, row_span) in pass 1 (placement + child layout
+- * into the cell width); pass 2 positions each child once row heights
+- * are known. Cap at 256 children per grid - anything beyond degrades
+- * to fixes151 single-pass auto-flow.
+- *
+- * Cap at 256 rows so the row_max_height + row_y arrays stay on the
+- * stack. Explicit `grid-row: N` beyond this clamps to the cap. */
+-#define MACSURF_GRID_CHILDREN_MAX 256
+-#define MACSURF_GRID_ROWS_MAX 256
+-
+-/* VitaBrowser unit 615: one packed row track (-macsurf-grid-rows /
+- * -macsurf-arows encoding) into row r's sizing slots; the slots start
+- * zeroed (content-sized). Was inline in the template-rows loop. */
+-static void macsurf_grid_row_decode(int32_t pk, int r, int *track_h,
+-		int *fr_q88, int *floor_px, bool *fr_floor, int *pct_q88)
+-{
+-	uint8_t unit = (uint8_t)(((uint32_t)pk >> 28) & 0xF);
+-	int32_t value = (int32_t)((uint32_t)pk & 0x0FFFFFFFU);
+-
+-	if (value & 0x08000000)
+-		value |= (int32_t)0xF0000000;
+-	if (unit == MACSURF_GRID_TRACK_UNIT_PX) {
+-		track_h[r] = value;
+-	} else if (unit == MACSURF_GRID_TRACK_UNIT_ROW_AUTO_FLOOR) {
+-		/* unit 604: minmax(N, auto) */
+-		floor_px[r] = value;
+-	} else if (unit == MACSURF_GRID_TRACK_UNIT_ROW_FR_FLOOR &&
+-			(value & 0xFFF) > 0) {
+-		/* unit 604: minmax(N, Kfr) */
+-		fr_q88[r] = value & 0xFFF;
+-		floor_px[r] = (value >> 12) & 0x7FFF;
+-		fr_floor[r] = true;
+-	} else if (unit == MACSURF_GRID_TRACK_UNIT_FR && value > 0) {
+-		/* unit 602: sized in pass 2 when the grid's height is
+-		 * definite; content height until then */
+-		fr_q88[r] = value;
+-	} else if (unit == MACSURF_GRID_TRACK_UNIT_PERCENT && value > 0) {
+-		/* unit 614: resolved against the grid height in pass 2 */
+-		pct_q88[r] = value;
+-	}
+-	/* anything else (auto, min-/max-content): content-sized */
+-}
+-
+-struct macsurf_grid_slot {
+-	int col;
+-	int row;
+-	int col_span;
+-	int row_span;
+-	int cell_w;	/* unit 616: the width pass 1b laid it out at */
+-};
+-
+ /* VitaBrowser unit 616: the one-shot definite height for a stretched
+  * grid (layout_grid_stretch_begin), and how deep such layouts nest. */
+ static struct box *grid_stretch_box = NULL;
+@@ -552,48 +346,6 @@
+ 		grid_stretch_depth--;
+ }
+ 
+-/* fixes158a: bit-packed per-row occupancy, bit (1 << col) set if that cell
+- * is occupied. Auto-flow skips occupied cells so explicit placements stay
+- * visible.
+- * VitaBrowser patch 347: 32 bits per row. A uniform count-form grid
+- * (`repeat(24, 1fr)`, BBC) has more columns than the 16 explicit tracks,
+- * and every column from 16 on read as occupied. */
+-#define MACSURF_GRID_OCC_COLS 32
+-static int macsurf_grid_cell_free(const uint32_t *occ, int col, int row)
+-{
+-	if (row < 0 || row >= MACSURF_GRID_ROWS_MAX) return 0;
+-	if (col < 0 || col >= MACSURF_GRID_OCC_COLS) return 0;
+-	return (occ[row] & ((uint32_t)1u << col)) == 0;
+-}
+-
+-static int macsurf_grid_run_free(const uint32_t *occ, int col, int row,
+-		int col_span, int cols)
+-{
+-	int c;
+-	for (c = col; c < col + col_span && c < cols; c++) {
+-		if (!macsurf_grid_cell_free(occ, c, row)) return 0;
+-	}
+-	return 1;
+-}
+-
+-static void macsurf_grid_mark(uint32_t *occ, int col, int row,
+-		int col_span, int row_span, int cols)
+-{
+-	int r;
+-	int c;
+-	int end_r = row + row_span;
+-	int end_c = col + col_span;
+-	if (end_r > MACSURF_GRID_ROWS_MAX) end_r = MACSURF_GRID_ROWS_MAX;
+-	if (end_c > cols) end_c = cols;
+-	for (r = row; r < end_r; r++) {
+-		if (r < 0) continue;
+-		for (c = col; c < end_c; c++) {
+-			if (c < 0 || c >= MACSURF_GRID_OCC_COLS) continue;
+-			occ[r] |= (uint32_t)1u << c;
+-		}
+-	}
+-}
+-
+ /* fixes171 - Watchdog wrapper for layout_grid. */
+ static bool layout_grid_inner(struct box *grid, int available_width,
+ 		html_content *content);
+@@ -619,6 +371,1147 @@
+ 		 css_computed_position(b->style) == CSS_POSITION_FIXED);
+ }
+ 
++/* ---- VitaBrowser unit 750: tracks, placement and sizing ----------------
++ *
++ * CSS Grid 1, sections 8.5 (placement) and 12 (track sizing), one function
++ * for columns, for rows and for the grid's own min- and max-content width.
++ * Sizes are worked out in 1/64 px, as browsers do, and rounded where a cell
++ * is turned into pixels, so shares of an odd width do not add up errors.
++ *
++ * It replaces a walker grown from equal columns, which credited an item
++ * over several rows to the first of them, let no item keep the others out
++ * of its row, sized columns and rows by different rules, and had fixed
++ * arrays for 16 columns, 256 rows and 256 items on the stack. */
++#define GRID_U 64
++#define GRID_LIMIT_NONE (-1)
++#define GRID_FAR 0x3FFFFFFF	/* no line of a grid is further away */
++/* what a size is worked out for, where there is no available size */
++#define GRID_AVAIL_MAX (-1)
++#define GRID_AVAIL_MIN (-2)
++
++/* one packed track of -macsurf-grid, -macsurf-grid-rows, -macsurf-arows:
++ * unit in bits 31..28, a signed value below */
++enum {
++	GRID_PK_FR = 1, GRID_PK_PX = 2, GRID_PK_PCT = 3, GRID_PK_AUTO = 4,
++	GRID_PK_FLOOR_FR = 5,		/* minmax(Npx, 1fr) */
++	GRID_PK_FILL_FR = 6,		/* repeat(auto-fill, minmax(N, 1fr)) */
++	GRID_PK_FIT_FR = 7,		/* repeat(auto-fit, minmax(N, 1fr)) */
++	GRID_PK_FILL_PX = 8,		/* repeat(auto-*, N) */
++	GRID_PK_ZERO_PX = 9,		/* minmax(0, Npx) */
++	GRID_PK_FLOOR_AUTO = 10,	/* minmax(Npx, auto), rows */
++	GRID_PK_FLOOR_KFR = 11,		/* minmax(Npx, Kfr), rows */
++	GRID_PK_MIN = 12, GRID_PK_MAX = 13,
++	GRID_PK_PCT_PX = 14		/* calc(P% + Lpx), unit 742: P in 1/64
++					 * (14 bits), L in 1/4 px (14 bits) */
++};
++#define GRID_PK_LIST 8		/* tracks a computed style holds */
++#define GRID_TRACKS_MAX 1000
++
++enum grid_sizing {
++	GRID_FIXED, GRID_AUTO, GRID_MIN, GRID_MAX, GRID_FLEX
++};
++
++struct grid_track {
++	uint8_t min, max;	/* enum grid_sizing */
++	int min_size, max_size;	/* of the fixed ones */
++	int fr;			/* flex factor, Q8.8 */
++	int pct;		/* percentage row, Q8.8, not resolved yet */
++	int base, limit;
++	int plan;		/* growth in this round; -1 not concerned */
++	int pos;
++};
++
++struct grid_item {
++	struct box *box;
++	int start[2], span[2];	/* columns, rows; start -1: not placed yet */
++	int32_t order;
++	/* contributions to the axis being sized, 1/64 px */
++	int c_auto, c_min, c_max;
++	int cell_w;		/* px, what it was laid out in */
++};
++
++struct grid_layout {
++	struct grid_item *item;
++	int n_items;
++	struct grid_track *track[2];
++	int n[2];		/* tracks, implicit ones too */
++	int gap[2];		/* 1/64 px */
++};
++
++static void grid__free(struct grid_layout *g)
++{
++	free(g->item);
++	free(g->track[0]);
++	free(g->track[1]);
++	memset(g, 0, sizeof *g);
++}
++
++/** A px size in 1/64 px; sizes no page has are cut off. */
++static int grid__u(int px)
++{
++	if (px > LAYOUT_SAFE_MAX)
++		px = LAYOUT_SAFE_MAX;
++	return px <= 0 ? 0 : px * GRID_U;
++}
++
++/** 1/64 px to the nearest px, a half to the right or down. */
++static int grid__px(int u)
++{
++	return (u + GRID_U / 2) >> 6;
++}
++
++/**
++ * One packed track.
++ *
++ * \param[in] whole  what a percentage is of, 1/64 px, or < 0: not known
++ */
++static void grid__decode(int32_t pk, int whole, struct grid_track *t)
++{
++	int unit = (int)(((uint32_t)pk >> 28) & 0xF);
++	int v = (int)((uint32_t)pk & 0x0FFFFFFFU);
++
++	memset(t, 0, sizeof *t);
++	if (unit == GRID_PK_PCT_PX) {
++		int p = (v >> 14) & 0x3fff, l = v & 0x3fff;
++		int64_t size;
++
++		if (p & 0x2000)
++			p -= 0x4000;
++		if (l & 0x2000)
++			l -= 0x4000;
++		size = (int64_t)(whole > 0 ? whole : 0) * p / 6400 +
++				l * (GRID_U / 4);
++		t->min = t->max = whole >= 0 ? GRID_FIXED : GRID_AUTO;
++		t->min_size = t->max_size = size > 0 ? (int)size : 0;
++		return;
++	}
++	if (v & 0x08000000)
++		v = 0;		/* none of the others may be negative */
++	t->min = t->max = GRID_AUTO;
++
++	switch (unit) {
++	case GRID_PK_FR:
++		t->max = GRID_FLEX;
++		t->fr = v;
++		break;
++	case GRID_PK_PX:
++		t->min = t->max = GRID_FIXED;
++		t->min_size = t->max_size = grid__u(v);
++		break;
++	case GRID_PK_PCT:
++		if (whole >= 0) {
++			t->min = t->max = GRID_FIXED;
++			t->min_size = t->max_size =
++				(int)(((int64_t)whole * v) / 25600);
++		} else {
++			t->pct = v;
++		}
++		break;
++	case GRID_PK_FLOOR_FR:
++		t->min = GRID_FIXED;
++		t->min_size = grid__u(v);
++		t->max = GRID_FLEX;
++		t->fr = 256;
++		break;
++	case GRID_PK_ZERO_PX:
++		t->min = t->max = GRID_FIXED;
++		t->max_size = grid__u(v);
++		break;
++	case GRID_PK_FLOOR_AUTO:
++		t->min = GRID_FIXED;
++		t->min_size = grid__u(v);
++		break;
++	case GRID_PK_FLOOR_KFR:
++		t->min = GRID_FIXED;
++		t->min_size = grid__u((v >> 12) & 0x7FFF);
++		t->max = GRID_FLEX;
++		t->fr = v & 0xFFF;
++		break;
++	case GRID_PK_MIN:
++		t->min = t->max = GRID_MIN;
++		break;
++	case GRID_PK_MAX:
++		t->min = t->max = GRID_MAX;
++		break;
++	default:		/* auto */
++		break;
++	}
++}
++
++/**
++ * Share out what an item needs beyond the sizes of its tracks (12.5.1).
++ * The shares go to the tracks' plans, of which each track takes the largest.
++ *
++ * \param[in] affected  kinds of minimum (or, for the limits, of maximum)
++ *                      sizing that take part, 1 << enum grid_sizing
++ * \param[in] limits    the growth limits grow, not the bases
++ * \param[in] flex      only the flexible tracks take part, by their factors
++ */
++static void grid__share(struct grid_track *t, int n, int gap, int need,
++		unsigned affected, bool limits, bool flex)
++{
++	int i, count = 0, left;
++	int64_t fr = 0, over = need - (int64_t)gap * (n - 1);
++	bool beyond = false;
++
++	for (i = 0; i < n; i++) {
++		int size = limits && t[i].limit != GRID_LIMIT_NONE ?
++				t[i].limit : t[i].base;
++
++		over -= size;
++		if ((affected & (1u << (limits ? t[i].max : t[i].min))) == 0 ||
++				(flex && t[i].max != GRID_FLEX))
++			continue;
++		if (t[i].plan < 0)
++			t[i].plan = 0;
++		count++;
++		fr += t[i].fr;
++	}
++	if (over <= 0 || count == 0)
++		return;
++	left = (int)over;
++
++	if (count == 1 || (flex && fr > 0)) {
++		for (i = 0; i < n; i++) {
++			int add = left;
++
++			if ((affected & (1u << (limits ? t[i].max :
++					t[i].min))) == 0 ||
++					(flex && t[i].max != GRID_FLEX))
++				continue;
++			if (count > 1)
++				add = (int)(((int64_t)left * t[i].fr) / fr);
++			if (add > t[i].plan)
++				t[i].plan = add;
++		}
++		return;
++	}
++
++	/* equal shares, up to the limits first and then beyond them */
++	{
++		int give[8], *g = give;
++		int guard = 2 * n + 2;
++
++		if (n > 8 && (g = malloc(n * sizeof *g)) == NULL)
++			return;
++		memset(g, 0, n * sizeof *g);
++		while (left > 0 && guard-- > 0) {
++			int open = 0, share, used = 0;
++
++			for (i = 0; i < n; i++) {
++				if ((affected & (1u << (limits ? t[i].max :
++						t[i].min))) == 0 ||
++						(flex && t[i].max != GRID_FLEX))
++					continue;
++				if (beyond || limits ||
++						t[i].limit == GRID_LIMIT_NONE ||
++						t[i].base + g[i] < t[i].limit)
++					open++;
++			}
++			if (open == 0) {
++				if (beyond)
++					break;
++				beyond = true;
++				continue;
++			}
++			share = left / open;
++			if (share == 0)
++				share = 1;
++			for (i = 0; i < n && used < left; i++) {
++				int add = share;
++
++				if ((affected & (1u << (limits ? t[i].max :
++						t[i].min))) == 0 ||
++						(flex && t[i].max != GRID_FLEX))
++					continue;
++				if (!beyond && !limits &&
++						t[i].limit != GRID_LIMIT_NONE) {
++					int room = t[i].limit - t[i].base -
++							g[i];
++
++					if (room <= 0)
++						continue;
++					if (add > room)
++						add = room;
++				}
++				if (add > left - used)
++					add = left - used;
++				g[i] += add;
++				used += add;
++			}
++			left -= used;
++			if (used == 0)
++				break;
++		}
++		for (i = 0; i < n; i++)
++			if (g[i] > t[i].plan)
++				t[i].plan = g[i];
++		if (g != give)
++			free(g);
++	}
++}
++
++/** Take the plans of a round over into the bases or the limits. */
++static void grid__take(struct grid_track *t, int n, bool limits)
++{
++	int i;
++
++	for (i = 0; i < n; i++) {
++		if (t[i].plan < 0)
++			continue;
++		if (limits) {
++			t[i].limit = (t[i].limit == GRID_LIMIT_NONE ?
++					t[i].base : t[i].limit) + t[i].plan;
++		} else {
++			t[i].base += t[i].plan;
++			if (t[i].limit != GRID_LIMIT_NONE &&
++					t[i].limit < t[i].base)
++				t[i].limit = t[i].base;
++		}
++		t[i].plan = -1;
++	}
++}
++
++/** The size of 1fr, in 1/64 px times 65536 / 256 (12.7.1). */
++static int64_t grid__fr(const struct grid_track *t, int n, int gap, int space)
++{
++	int64_t hyp = 0;
++	int pass, i;
++
++	/* a track larger than its share leaves the sharing: the size only
++	 * goes down from pass to pass, so what was out stays out */
++	for (pass = 0; pass <= n; pass++) {
++		int64_t left = (int64_t)space - (int64_t)gap * (n - 1);
++		int64_t sum = 0, now;
++
++		for (i = 0; i < n; i++) {
++			if (t[i].max == GRID_FLEX && t[i].fr > 0 &&
++					(pass == 0 || ((int64_t)t[i].base << 16)
++					 <= hyp * t[i].fr))
++				sum += t[i].fr;
++			else
++				left -= t[i].base;
++		}
++		if (sum == 0)
++			return 0;
++		if (left < 0)
++			left = 0;
++		now = (left << 16) / (sum < 256 ? 256 : sum);
++		if (pass > 0 && now == hyp)
++			break;
++		hyp = now;
++	}
++	return hyp;
++}
++
++/**
++ * The sizes of the tracks of one axis (CSS Grid 12.3 to 12.8).
++ *
++ * \param[in] ax       0 columns, 1 rows
++ * \param[in] avail    size of the grid's content box on the axis, 1/64 px,
++ *                     GRID_AVAIL_MAX or GRID_AVAIL_MIN
++ * \param[in] least    the grid's minimum size where avail is not known
++ * \param[in] stretch  auto tracks take the space that is left
++ * \return the sum of the tracks and gaps
++ */
++static int grid__size_tracks(struct grid_layout *g, int ax, int avail,
++		int least, bool stretch)
++{
++	struct grid_track *t = g->track[ax];
++	const int n = g->n[ax], gap = g->gap[ax];
++	const unsigned by_content = 1u << GRID_AUTO | 1u << GRID_MIN |
++			1u << GRID_MAX;
++	int i, k, span, next;
++	int64_t sum;
++	bool any_flex = false, flex_items = false;
++
++	if (n == 0)
++		return 0;
++	for (i = 0; i < n; i++) {
++		t[i].base = t[i].min == GRID_FIXED ? t[i].min_size : 0;
++		t[i].limit = t[i].max == GRID_FIXED ? t[i].max_size :
++				GRID_LIMIT_NONE;
++		if (t[i].limit != GRID_LIMIT_NONE && t[i].limit < t[i].base)
++			t[i].limit = t[i].base;
++		t[i].plan = -1;
++		if (t[i].max == GRID_FLEX)
++			any_flex = true;
++	}
++
++	/* 12.5: what the items need, those over fewer tracks first and
++	 * those over flexible ones last */
++	for (span = 1; span > 0; span = next) {
++		next = 0;
++		for (k = 0; k < 5; k++) {
++			for (i = 0; i < g->n_items; i++) {
++				const struct grid_item *it = &g->item[i];
++				struct grid_track *f = t + it->start[ax];
++				int m = it->span[ax], j;
++
++				if (m > span) {
++					if (next == 0 || m < next)
++						next = m;
++					continue;
++				}
++				if (m < span)
++					continue;
++				for (j = 0; any_flex && j < m; j++)
++					if (f[j].max == GRID_FLEX)
++						break;
++				if (any_flex && j < m) {
++					flex_items = true;
++					continue;
++				}
++				switch (k) {
++				case 0:
++					grid__share(f, m, gap, it->c_auto,
++						by_content, false, false);
++					break;
++				case 1:
++					grid__share(f, m, gap, it->c_min,
++						1u << GRID_MIN | 1u << GRID_MAX,
++						false, false);
++					break;
++				case 2:
++					grid__share(f, m, gap, it->c_max,
++						1u << GRID_MAX, false, false);
++					break;
++				case 3:
++					grid__share(f, m, gap, it->c_min,
++						by_content, true, false);
++					break;
++				default:
++					grid__share(f, m, gap, it->c_max,
++						1u << GRID_AUTO | 1u << GRID_MAX,
++						true, false);
++					break;
++				}
++			}
++			grid__take(t, n, k >= 3);
++		}
++	}
++	for (k = 0; flex_items && k < 3; k++) {
++		for (i = 0; i < g->n_items; i++) {
++			const struct grid_item *it = &g->item[i];
++			struct grid_track *f = t + it->start[ax];
++
++			grid__share(f, it->span[ax], gap,
++				k == 0 ? it->c_auto : k == 1 ? it->c_min :
++				it->c_max,
++				k == 0 ? by_content : k == 1 ?
++				(1u << GRID_MIN | 1u << GRID_MAX) :
++				1u << GRID_MAX, false, true);
++		}
++		grid__take(t, n, false);
++	}
++
++	/* 12.6: up to the limits, in equal steps */
++	sum = (int64_t)gap * (n - 1);
++	for (i = 0; i < n; i++) {
++		if (t[i].limit == GRID_LIMIT_NONE || t[i].limit < t[i].base)
++			t[i].limit = t[i].base;
++		if (avail == GRID_AVAIL_MAX)
++			t[i].base = t[i].limit;
++		sum += t[i].base;
++	}
++	for (k = 0; avail > sum && k <= n; k++) {
++		int open = 0, share, left = (int)(avail - sum);
++
++		for (i = 0; i < n; i++)
++			if (t[i].base < t[i].limit)
++				open++;
++		if (open == 0)
++			break;
++		share = left / open;
++		if (share == 0)
++			break;
++		for (i = 0; i < n; i++) {
++			int add = t[i].limit - t[i].base;
++
++			if (add > share)
++				add = share;
++			t[i].base += add;
++			sum += add;
++		}
++	}
++
++	/* 12.7: the flexible tracks */
++	if (any_flex && avail != GRID_AVAIL_MIN) {
++		int64_t fr = 0, carry = 0;
++
++		if (avail >= 0) {
++			fr = grid__fr(t, n, gap, avail);
++		} else {
++			for (i = 0; i < n; i++) {
++				int64_t f;
++
++				if (t[i].max != GRID_FLEX || t[i].fr <= 0)
++					continue;
++				f = ((int64_t)t[i].base << 16) /
++					(t[i].fr < 256 ? 256 : t[i].fr);
++				if (f > fr)
++					fr = f;
++			}
++			for (i = 0; i < g->n_items; i++) {
++				const struct grid_item *it = &g->item[i];
++				int64_t f = grid__fr(t + it->start[ax],
++						it->span[ax], gap, it->c_max);
++
++				if (f > fr)
++					fr = f;
++			}
++			if (least > 0) {
++				int64_t total = (int64_t)gap * (n - 1);
++
++				for (i = 0; i < n; i++) {
++					int64_t s = (fr * t[i].fr) >> 16;
++
++					total += t[i].max == GRID_FLEX &&
++						s > t[i].base ? s : t[i].base;
++				}
++				if (total < least)
++					fr = grid__fr(t, n, gap, least);
++			}
++		}
++		for (i = 0; i < n; i++) {
++			int64_t s;
++
++			if (t[i].max != GRID_FLEX)
++				continue;
++			s = fr * t[i].fr + carry;
++			if ((s >> 16) > t[i].base) {
++				t[i].base = (int)(s >> 16);
++				carry = s & 0xFFFF;
++			}
++		}
++	}
++
++	/* 12.8 */
++	sum = (int64_t)gap * (n - 1);
++	for (i = 0; i < n; i++)
++		sum += t[i].base;
++	if (avail < 0)
++		avail = least;
++	if (stretch && avail > sum) {
++		int autos = 0, left = (int)(avail - sum);
++
++		for (i = 0; i < n; i++)
++			if (t[i].max == GRID_AUTO)
++				autos++;
++		for (i = 0; i < n && autos > 0; i++) {
++			int add;
++
++			if (t[i].max != GRID_AUTO)
++				continue;
++			add = left / autos--;
++			t[i].base += add;
++			left -= add;
++			sum += add;
++		}
++	}
++	return sum > GRID_FAR ? GRID_FAR : (int)sum;
++}
++
++/**
++ * Keep the column widths for getComputedStyle (unit 732): scripts count the
++ * columns of a grid by them. g NULL: it has none.
++ */
++static void grid__keep_columns(struct box *grid, const struct grid_layout *g)
++{
++	const int n = g != NULL ? g->n[0] : 0;
++	int i;
++
++	if (grid->grid_columns != NULL &&
++			(n < 1 || grid->grid_columns[0] != n)) {
++		talloc_free(grid->grid_columns);
++		grid->grid_columns = NULL;
++	}
++	if (n < 1)
++		return;
++	if (grid->grid_columns == NULL)
++		grid->grid_columns = talloc_array(grid, int, n + 1);
++	if (grid->grid_columns == NULL)
++		return;
++	grid->grid_columns[0] = n;
++	for (i = 0; i < n; i++)
++		grid->grid_columns[i + 1] = g->track[0][i].base;
++}
++
++/**
++ * Where the tracks are, with what is left shared by justify-content or
++ * align-content. `how` is a justify-content value; both properties' are
++ * told apart by the caller.
++ */
++static void grid__place_tracks(struct grid_layout *g, int ax, int left,
++		enum css_justify_content_e how)
++{
++	struct grid_track *t = g->track[ax];
++	const int n = g->n[ax];
++	int i, add = 0, step = 0, div = 1;
++	int64_t sum = 0;
++
++	switch (how) {
++	case CSS_JUSTIFY_CONTENT_FLEX_END:
++		add = 1;
++		break;
++	case CSS_JUSTIFY_CONTENT_CENTER:
++		add = 1;
++		div = 2;
++		break;
++	case CSS_JUSTIFY_CONTENT_SPACE_BETWEEN:
++		if (n > 1) {
++			step = 1;
++			div = n - 1;
++		}
++		break;
++	case CSS_JUSTIFY_CONTENT_SPACE_AROUND:
++		add = 1;
++		step = 2;
++		div = 2 * n;
++		break;
++	case CSS_JUSTIFY_CONTENT_SPACE_EVENLY:
++		add = 1;
++		step = 1;
++		div = n + 1;
++		break;
++	default:
++		left = 0;
++		break;
++	}
++	if (left < 0 && step != 0)
++		left = 0;	/* they fall back to the start */
++	if (div < 1)
++		div = 1;
++	for (i = 0; i < n; i++) {
++		int64_t pos = sum + ((int64_t)left * (add + step * i)) / div;
++
++		t[i].pos = pos > GRID_FAR ? GRID_FAR : (int)pos;
++		sum += t[i].base + g->gap[ax];
++	}
++}
++
++/** The size of an item's area on an axis, 1/64 px. */
++static int grid__area(const struct grid_layout *g, const struct grid_item *it,
++		int ax)
++{
++	const struct grid_track *a = &g->track[ax][it->start[ax]];
++	const struct grid_track *b = a + it->span[ax] - 1;
++
++	return b->pos + b->base - a->pos;
++}
++
++/* which cells are taken, a byte each, [major][minor] */
++struct grid_cells {
++	uint8_t *taken;
++	int majors, minors;
++};
++
++static bool grid__is_free(const struct grid_cells *c, int major, int minor,
++		int major_span, int minor_span)
++{
++	int i;
++
++	for (i = major; i < major + major_span && i < c->majors; i++)
++		if (memchr(c->taken + (size_t)i * c->minors + minor, 1,
++				minor_span) != NULL)
++			return false;
++	return true;
++}
++
++static void grid__mark(struct grid_cells *c, const struct grid_item *it,
++		int maj)
++{
++	int i;
++
++	for (i = it->start[maj]; i < it->start[maj] + it->span[maj] &&
++			i < c->majors; i++)
++		memset(c->taken + (size_t)i * c->minors + it->start[!maj], 1,
++				it->span[!maj]);
++}
++
++/**
++ * The grid's items and the tracks they lie in (CSS Grid 8.5).
++ *
++ * \param[in] width  width of the content box, 1/64 px, or < 0: not known
++ * \param[in] height the same for the height
++ */
++static bool grid__build(struct box *grid, int width, int height, int col_gap,
++		int row_gap, struct grid_layout *g)
++{
++	int32_t packed = 0;
++	const int32_t *cols = NULL, *rows, *autos;
++	int n_cols = 0, n_rows = 0, n_autos = 0, spans = 0, i, k;
++	int fill = 0;
++	uint8_t flow;
++	int maj, mnr, n_major, n_minor, cm, cn;
++	bool dense, ordered = true, equal = false;
++	struct grid_cells cells;
++	int *last;
++	struct box *c;
++
++	memset(g, 0, sizeof *g);
++	g->gap[0] = grid__u(col_gap);
++	g->gap[1] = grid__u(row_gap);
++
++	for (c = grid->children; c != NULL; c = c->next)
++		if (!lg__out_of_flow(c))
++			g->n_items++;
++	g->item = calloc(g->n_items + 1, sizeof *g->item);
++	if (g->item == NULL)
++		return false;
++
++	if (css_computed_macsurf_grid(grid->style, &packed) ==
++			CSS_MACSURF_GRID_SET) {
++		cols = css_computed_macsurf_grid_tracks(grid->style);
++		if (cols == NULL || cols[0] == 0) {
++			/* a number of equal columns */
++			cols = NULL;
++			equal = true;
++			n_cols = (int)(((uint32_t)packed >> 16) & 0xffff);
++			if (n_cols < 1)
++				n_cols = 1;
++		}
++	}
++	for (; cols != NULL && n_cols < GRID_PK_LIST && cols[n_cols] != 0;
++			n_cols++)
++		;
++	rows = css_computed_macsurf_grid_row_tracks(grid->style);
++	for (; rows != NULL && n_rows < GRID_PK_LIST && rows[n_rows] != 0;
++			n_rows++)
++		;
++	autos = css_computed_macsurf_auto_row_tracks(grid->style);
++	for (; autos != NULL && n_autos < GRID_PK_LIST &&
++			autos[n_autos] != 0; n_autos++)
++		;
++
++	/* the items and the lines they ask for */
++	for (i = 0, c = grid->children; c != NULL; c = c->next) {
++		struct grid_item *it = &g->item[i];
++		uint32_t p = 0;
++
++		if (lg__out_of_flow(c))
++			continue;
++		it->box = c;
++		if (c->style != NULL) {
++			p = (uint32_t)css_computed_macsurf_grid_placement(
++					c->style);
++			css_computed_order(c->style, &it->order);
++		}
++		if (i > 0 && it->order < g->item[i - 1].order)
++			ordered = false;
++		it->start[0] = (int)((p >> 8) & 0xff) - 1;
++		it->start[1] = (int)((p >> 16) & 0xff) - 1;
++		it->span[0] = (int)(p & 0xff);
++		it->span[1] = (int)((p >> 24) & 0xff);
++		if (it->span[0] == 0)
++			it->span[0] = 1;
++		if (it->span[1] == 0)
++			it->span[1] = 1;
++		spans += it->span[0] == 255 ? 1 : it->span[0];
++		i++;
++	}
++	if (!ordered) {		/* by `order`, ties as in the document */
++		for (i = 1; i < g->n_items; i++) {
++			struct grid_item it = g->item[i];
++
++			for (k = i; k > 0 && g->item[k - 1].order > it.order;
++					k--)
++				g->item[k] = g->item[k - 1];
++			g->item[k] = it;
++		}
++	}
++
++	/* repeat(auto-fill | auto-fit, ...): as many as fit (7.2.3.2);
++	 * auto-fit drops the empty ones, so no more than the items take */
++	if (n_cols == 1 && cols != NULL) {
++		int unit = (int)(((uint32_t)cols[0] >> 28) & 0xF);
++		int size = grid__u((int)((uint32_t)cols[0] & 0x0FFFFFFFU));
++
++		if (unit == GRID_PK_FILL_FR || unit == GRID_PK_FIT_FR ||
++				unit == GRID_PK_FILL_PX) {
++			if (size < GRID_U)
++				size = GRID_U;
++			fill = unit;
++			if (width > 0)
++				n_cols = (width + g->gap[0]) /
++						(size + g->gap[0]);
++			if (unit == GRID_PK_FIT_FR && n_cols > spans)
++				n_cols = spans;
++			if (n_cols < 1)
++				n_cols = 1;
++			if (n_cols > GRID_TRACKS_MAX)
++				n_cols = GRID_TRACKS_MAX;
++		}
++	}
++
++	/* `1 / -1` ends at the last line of the template */
++	for (i = 0; i < g->n_items; i++) {
++		struct grid_item *it = &g->item[i];
++
++		for (k = 0; k < 2; k++) {
++			int n = k == 0 ? n_cols : n_rows;
++
++			if (it->span[k] == 255)
++				it->span[k] = n - (it->start[k] > 0 ?
++						it->start[k] : 0);
++			if (it->span[k] < 1)
++				it->span[k] = 1;
++		}
++	}
++
++	flow = css_computed_macsurf_grid_flow(grid->style);
++	dense = flow == CSS_MACSURF_GRID_FLOW_ROW_DENSE ||
++			flow == CSS_MACSURF_GRID_FLOW_COLUMN_DENSE;
++	maj = (flow == CSS_MACSURF_GRID_FLOW_COLUMN ||
++			flow == CSS_MACSURF_GRID_FLOW_COLUMN_DENSE) ? 0 : 1;
++	mnr = !maj;
++
++	/* room for every item one after the other */
++	n_minor = mnr == 0 ? n_cols : n_rows;
++	if (n_minor < 1)
++		n_minor = 1;
++	cells.minors = 0;
++	cells.majors = 1;
++	for (i = 0; i < g->n_items; i++) {
++		const struct grid_item *it = &g->item[i];
++		int end = (it->start[mnr] >= 0 ? it->start[mnr] : 0) +
++				it->span[mnr];
++
++		if (end > n_minor)
++			n_minor = end;
++		if (it->start[mnr] < 0 && it->start[maj] >= 0)
++			cells.minors += it->span[mnr];
++		if (it->start[maj] < 0)
++			cells.majors += it->span[maj];
++	}
++	for (i = k = 0; i < g->n_items; i++) {
++		int end = g->item[i].start[maj] + g->item[i].span[maj];
++
++		if (g->item[i].start[maj] >= 0 && end > k)
++			k = end;
++	}
++	cells.majors += k;
++	cells.minors += n_minor;
++	/* 4 MB of it is a million items in four columns: not a real page */
++	cells.taken = (int64_t)cells.majors * cells.minors > (4 << 20) ? NULL :
++			calloc(cells.majors, cells.minors);
++	last = calloc(cells.majors, sizeof *last);
++	if (cells.taken == NULL || last == NULL) {
++		free(cells.taken);
++		free(last);
++		grid__free(g);
++		return false;
++	}
++
++	/* those with a place on both axes, then those kept to a row (a
++	 * column with grid-auto-flow: column), then the others in order */
++	for (i = 0; i < g->n_items; i++)
++		if (g->item[i].start[0] >= 0 && g->item[i].start[1] >= 0)
++			grid__mark(&cells, &g->item[i], maj);
++	for (i = 0; i < g->n_items; i++) {
++		struct grid_item *it = &g->item[i];
++		int m;
++
++		if (it->start[maj] < 0 || it->start[mnr] >= 0)
++			continue;
++		for (m = dense ? 0 : last[it->start[maj]];
++				m + it->span[mnr] < cells.minors; m++)
++			if (grid__is_free(&cells, it->start[maj], m,
++					it->span[maj], it->span[mnr]))
++				break;
++		it->start[mnr] = m;
++		if (m + it->span[mnr] > n_minor)
++			n_minor = m + it->span[mnr];
++		last[it->start[maj]] = m + it->span[mnr];
++		grid__mark(&cells, it, maj);
++	}
++	cm = cn = 0;
++	for (i = 0; i < g->n_items; i++) {
++		struct grid_item *it = &g->item[i];
++
++		if (it->start[maj] >= 0)
++			continue;
++		if (dense)
++			cm = cn = 0;
++		if (it->start[mnr] >= 0) {
++			if (it->start[mnr] < cn)
++				cm++;
++			cn = it->start[mnr];
++			while (!grid__is_free(&cells, cm, cn, it->span[maj],
++					it->span[mnr]))
++				cm++;
++		} else {
++			for (;; cn++) {
++				if (cn + it->span[mnr] > n_minor) {
++					cn = 0;
++					cm++;
++				}
++				if (grid__is_free(&cells, cm, cn,
++						it->span[maj], it->span[mnr]))
++					break;
++			}
++			it->start[mnr] = cn;
++		}
++		it->start[maj] = cm;
++		grid__mark(&cells, it, maj);
++	}
++	free(cells.taken);
++	free(last);
++
++	n_major = maj == 0 ? n_cols : n_rows;
++	for (i = 0; i < g->n_items; i++) {
++		int end = g->item[i].start[maj] + g->item[i].span[maj];
++
++		if (end > n_major)
++			n_major = end;
++	}
++	/* rows of the template without an item are there as well, but no
++	 * more minor tracks than the template and the items have */
++	k = mnr == 0 ? n_cols : n_rows;
++	for (i = 0; i < g->n_items; i++) {
++		int end = g->item[i].start[mnr] + g->item[i].span[mnr];
++
++		if (end > k)
++			k = end;
++	}
++	g->n[maj] = n_major;
++	g->n[mnr] = k;
++
++	for (k = 0; k < 2; k++) {
++		g->track[k] = calloc(g->n[k] + 1, sizeof *g->track[k]);
++		if (g->track[k] == NULL) {
++			grid__free(g);
++			return false;
++		}
++	}
++	for (i = 0; i < g->n[0]; i++) {
++		struct grid_track *t = &g->track[0][i];
++
++		if (i >= n_cols) {
++			grid__decode(0, width, t);
++		} else if (equal) {
++			/* the second number: minmax(0, 1fr), not 1fr */
++			grid__decode((int32_t)((uint32_t)((packed & 0xffff) ?
++				GRID_PK_FLOOR_FR : GRID_PK_FR) << 28) |
++				((packed & 0xffff) ? 0 : 256), width, t);
++		} else if (fill != 0) {
++			grid__decode((int32_t)((uint32_t)(
++				fill == GRID_PK_FILL_PX ? GRID_PK_PX :
++				GRID_PK_FLOOR_FR) << 28 |
++				((uint32_t)cols[0] & 0x0FFFFFFFU)), width, t);
++		} else {
++			grid__decode(cols[i], width, t);
++		}
++	}
++	for (i = 0; i < g->n[1]; i++)
++		grid__decode(i < n_rows ? rows[i] : n_autos > 0 ?
++				autos[(i - n_rows) % n_autos] : 0,
++				height, &g->track[1][i]);
++	return true;
++}
++
++/**
++ * An item's minimum contribution to auto columns, px with margins (12.5):
++ * its min-content width `content`, unless a min-width is set, it clips or
++ * scrolls, or it lies over several columns of which one is flexible (6.6).
++ */
++static int grid__least_width(const struct grid_layout *g,
++		const struct grid_item *it, int content,
++		const css_unit_ctx *unit_len_ctx)
++{
++	const struct box *b = it->box;
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int j, least = 0, fixed = 0;
++	float frac = 0;
++
++	if (b->style == NULL || b->object != NULL ||
++			(b->flags & (IS_REPLACED | SVG_INLINE)) != 0 ||
++			b->gadget != NULL)
++		return content;
++	if (css_computed_width(b->style, &len, &unit) == CSS_WIDTH_SET &&
++			unit != CSS_UNIT_PCT)
++		return content;
++	if (css_computed_min_width_is_auto(b->style)) {
++		if (css_computed_overflow_x(b->style) ==
++				CSS_OVERFLOW_VISIBLE) {
++			for (j = 0; it->span[0] > 1 && j < it->span[0]; j++)
++				if (g->track[0][it->start[0] + j].max ==
++						GRID_FLEX)
++					break;
++			if (it->span[0] == 1 || j == it->span[0])
++				return content;
++		}
++	} else if (css_computed_min_width(b->style, &len, &unit) !=
++			CSS_MIN_WIDTH_SET) {
++		return content;
++	} else {
++		/* a percentage is of the columns, not known yet: 0 */
++		if (unit != CSS_UNIT_PCT)
++			least = lh__side_px(unit_len_ctx, b->style, len, unit,
++					0);
++		if (css_computed_box_sizing(b->style) ==
++				CSS_BOX_SIZING_BORDER_BOX) {
++			calculate_mbp_width(unit_len_ctx, b->style, LEFT,
++					false, true, true, &fixed, &frac);
++			calculate_mbp_width(unit_len_ctx, b->style, RIGHT,
++					false, true, true, &fixed, &frac);
++			least = least > fixed ? least - fixed : 0;
++			fixed = 0;
++		}
++	}
++	calculate_mbp_width(unit_len_ctx, b->style, LEFT, true, true, true,
++			&fixed, &frac);
++	calculate_mbp_width(unit_len_ctx, b->style, RIGHT, true, true, true,
++			&fixed, &frac);
++	return least + fixed < content ? least + fixed : content;
++}
++
++/** What the items ask of the columns: the minmax pass' widths. */
++static void grid__column_needs(struct grid_layout *g,
++		const css_unit_ctx *unit_len_ctx)
++{
++	int i;
++
++	for (i = 0; i < g->n_items; i++) {
++		struct grid_item *it = &g->item[i];
++		int mn = it->box->min_width, mx = it->box->max_width;
++
++		if (layout_dim_is_auto_or_bad(mn) || mn < 0)
++			mn = 0;
++		if (layout_dim_is_auto_or_bad(mx) || mx < mn)
++			mx = mn;
++		it->c_min = grid__u(mn);
++		it->c_max = grid__u(mx);
++
++		it->c_auto = grid__u(grid__least_width(g, it, mn,
++				unit_len_ctx));
++	}
++}
++
++/** The gaps of a grid in px; a percentage is of its content box, which is
++ * `width` by `height`, and of one that is not known (AUTO) counts as 0. */
++static void grid__gaps(struct box *grid, const css_unit_ctx *unit_len_ctx,
++		int width, int height, int *col_gap, int *row_gap)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	*col_gap = *row_gap = 0;
++	if (css_computed_column_gap(grid->style, &len, &unit) ==
++			CSS_COLUMN_GAP_SET)
++		*col_gap = lh__gap_px(unit_len_ctx, grid->style, len, unit,
++				width);
++	len = 0;
++	unit = CSS_UNIT_PX;
++	if (css_computed_row_gap(grid->style, &len, &unit) ==
++			CSS_COLUMN_GAP_SET)
++		*row_gap = lh__gap_px(unit_len_ctx, grid->style, len, unit,
++				height);
++	if (*col_gap < 0)
++		*col_gap = 0;
++	if (*row_gap < 0)
++		*row_gap = 0;
++}
++
++/* exported, documented in layout_internal.h */
++bool layout_grid_intrinsic(struct box *grid, const html_content *content,
++		int *min_width, int *max_width)
++{
++	struct grid_layout g;
++	int col_gap, row_gap;
++
++	if (grid->style == NULL)
++		return false;
++	grid__gaps(grid, &content->unit_len_ctx, 0, 0, &col_gap, &row_gap);
++	if (!grid__build(grid, -1, -1, col_gap, row_gap, &g))
++		return false;
++	grid__column_needs(&g, &content->unit_len_ctx);
++	*min_width = grid__px(grid__size_tracks(&g, 0, GRID_AVAIL_MIN, 0,
++			false) + GRID_U / 2 - 1);
++	*max_width = grid__px(grid__size_tracks(&g, 0, GRID_AVAIL_MAX, 0,
++			false) + GRID_U / 2 - 1);
++	if (*max_width < *min_width)
++		*max_width = *min_width;
++	grid__free(&g);
++	return true;
++}
++
++/** What an item takes in its row: its outer height, 1/64 px. */
++static int grid__outer_height(const struct box *b, int content_height)
++{
++	int h = content_height + b->padding[TOP] + b->padding[BOTTOM] +
++			b->border[TOP].width + b->border[BOTTOM].width +
++			lh__non_auto_margin(b, TOP) +
++			lh__non_auto_margin(b, BOTTOM);
++
++	return h;
++}
++
++/** Lay an item out in the width of its area. */
++static void grid__lay_item(struct box *grid, struct grid_item *it,
++		html_content *content)
++{
++	struct box *b = it->box;
++	int saved = grid->width;
++
++	/* fixes75a: the item's own auto width and percentages are of its
++	 * area, which it finds in its parent's width */
++	grid->width = it->cell_w;
++	if (!layout_grid_item(b, it->cell_w, content)) {
++		/* fixes168b: one item must not take the document down */
++		macsurf_debug_log_writef(
++				"GRIDSAFE child fail box=%p type=%d "
++				"-> zero-height slot",
++				(void *)b, (int)b->type);
++		b->height = 0;
++		if (layout_dim_is_auto_or_bad(b->width) ||
++				b->width > LAYOUT_SAFE_MAX)
++			b->width = it->cell_w;
++	}
++	grid->width = saved;
++	if (layout_dim_is_auto_or_bad(b->height))
++		b->height = 0;
++	if (b->height > LAYOUT_SAFE_MAX)
++		b->height = LAYOUT_SAFE_MAX;
++}
++
++/**
++ * A grid there is no memory for, or whose map of cells would be absurd: its
++ * items one below the other. (Unit 750: every one of them. The walk stopped
++ * at 512 and gave most no width, on which the layout after it ended the
++ * browser: every grid of more than 256 items came here.)
++ */
++static bool layout_grid_fallback_block(struct box *grid, int available_width,
++		html_content *content)
++{
++	struct box *c;
++	int y = 0;
++
++	grid__keep_columns(grid, NULL);
++	if (layout_dim_is_auto_or_bad(grid->width) || grid->width < 0 ||
++			grid->width > LAYOUT_SAFE_MAX)
++		grid->width = max(0, layout_dim_sanitize_width(available_width,
++				LAYOUT_SAFE_MAX));
++	for (c = grid->children; c != NULL; c = c->next) {
++		struct grid_item it;
++
++		if (lg__out_of_flow(c))
++			continue;
++		it.box = c;
++		it.cell_w = grid->width;
++		grid__lay_item(grid, &it, content);
++		c->x = grid->padding[LEFT] + lh__non_auto_margin(c, LEFT) +
++				c->border[LEFT].width;
++		c->y = grid->padding[TOP] + y + lh__non_auto_margin(c, TOP) +
++				c->border[TOP].width;
++		y = min(LAYOUT_SAFE_MAX, y + grid__outer_height(c, c->height));
++	}
++	if (layout_dim_is_auto_or_bad(grid->height))
++		grid->height = y;
++	return true;
++}
++
+ bool layout_grid(struct box *grid, int available_width, html_content *content)
+ {
+ 	bool ret;
+@@ -690,161 +1583,144 @@
+ 	return ret;
+ }
+ 
+-static bool layout_grid_inner(struct box *grid, int available_width,
+-		html_content *content)
++/** A min-height in px, content box; 0 for none, auto and percentages. */
++static int grid__least_height(const struct box *b,
++		const css_unit_ctx *unit_len_ctx)
+ {
+-	int32_t packed = 0;
+-	int cols = 1;
+-	int rows = 0;
+-	int container_width;
+-	int max_height = -1;
+-	int min_height = -1;
+-	int col_gap = 0;
+-	int row_gap = 0;
+-	int col_width;
+-	int child_index = 0;
+-	int row_y = 0;
+-	int row_max_height = 0;
+-	int row_index = 0;
+-	struct box *child;
+-	const css_unit_ctx *unit_len_ctx;
+-	uint8_t grid_status;
+-	css_fixed gap_len = 0;
+-	css_unit gap_unit = CSS_UNIT_PX;
+-	const int32_t *raw_tracks;
+-	int32_t auto_tracks[MACSURF_GRID_TRACK_MAX + 1];	/* patch 206 */
+-	int raw_cap = MACSURF_CSS_GRID_TRACK_MAX;		/* patch 206 */
+-	int track_widths[MACSURF_GRID_TRACK_MAX];
+-	int track_base[MACSURF_GRID_TRACK_MAX];
+-	int track_x[MACSURF_GRID_TRACK_MAX];
+-	int uniform_space = 0;	/* patch 347: exact uniform column share */
+-	int auto_track[MACSURF_GRID_TRACK_MAX];
+-	bool fr_track[MACSURF_GRID_TRACK_MAX];	/* unit 623 */
+-	int n_tracks = 0;
+-	bool has_tracks = false;
+-	/* fixes150 -- row tracks (px-only V1; fr/percent degrade to
+-	 * tallest-child sizing when no definite container height). */
+-	const int32_t *raw_row_tracks;
+-	/* unit 615: the row arrays are per ROW (MACSURF_GRID_ROWS_MAX),
+-	 * not per template track: grid-auto-rows sizes the implicit rows
+-	 * too */
+-	const int32_t *raw_auto_rows;
+-	int row_track_h[MACSURF_GRID_ROWS_MAX];
+-	int row_fr_q88[MACSURF_GRID_ROWS_MAX];	/* unit 602 */
+-	int row_floor[MACSURF_GRID_ROWS_MAX];	/* unit 604 */
+-	int row_pct_q88[MACSURF_GRID_ROWS_MAX];	/* unit 614 */
+-	int pct_auto_h = 0;	/* unit 614 */
+-	bool row_fr_floor[MACSURF_GRID_ROWS_MAX];	/* unit 604 */
+-	int fr_avail = 0;	/* unit 602 */
+-	int n_row_tracks = 0;
+-	bool has_row_tracks = false;
+-	int grid_has_placement = 0;
+-	int implicit_cols = 0;	/* unit 624 */
+-	int minmax_fr_tracks = 0;
+-	int i;
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int h;
++
++	if (css_computed_min_height_is_auto(b->style) ||
++			css_computed_min_height(b->style, &len, &unit) !=
++			CSS_MIN_HEIGHT_SET || unit == CSS_UNIT_PCT)
++		return 0;
++	h = lh__side_px(unit_len_ctx, b->style, len, unit, 0);
++	if (css_computed_box_sizing(b->style) == CSS_BOX_SIZING_BORDER_BOX)
++		h -= b->padding[TOP] + b->padding[BOTTOM] +
++				b->border[TOP].width + b->border[BOTTOM].width;
++	return h > 0 ? h : 0;
++}
+ 
+-	/* fixes161e - per-call GRID marker capped at first 100 calls per
+-	 * redraw. Counter resets when macsurf_layout_seq changes. */
+-	{
+-		extern long macsurf_layout_seq;
+-		static long macsurf_grid_calls = 0;
+-		static long macsurf_grid_seq = -1;
+-		if (macsurf_grid_seq != macsurf_layout_seq) {
+-			macsurf_grid_calls = 0;
+-			macsurf_grid_seq = macsurf_layout_seq;
+-		}
+-		macsurf_grid_calls++;
+-		if (macsurf_grid_calls <= 100) {
+-			macsurf_debug_log_writef(
+-				"LAYOUTPHASE grid #%ld box=%p w=%d",
+-				macsurf_grid_calls, (void *)grid,
+-				(int)available_width);
+-		}
++/**
++ * Give an item with an automatic height that of its row (11.6; units 599
++ * and 616). What it holds sees the new height: a grid's rows and a flex
++ * container's lines are laid out again in it.
++ *
++ * \param[in] height  the new content height
++ */
++static void grid__stretch_item(struct box *grid, struct grid_item *it,
++		int height, html_content *content)
++{
++	struct box *b = it->box;
++
++	if ((b->type == BOX_GRID || b->type == BOX_INLINE_GRID) &&
++			layout_grid_stretch_begin(b, height)) {
++		grid__lay_item(grid, it, content);
++		layout_grid_stretch_end();
++	} else if ((b->type == BOX_FLEX || b->type == BOX_INLINE_FLEX) &&
++			(b->flags & VB_DEFINITE_HEIGHT) == 0 &&
++			grid_stretch_depth < GRID_STRETCH_DEPTH_MAX) {
++		int saved = grid->width;
++
++		/* as patch 674 does for a flex container's own items */
++		grid_stretch_depth++;
++		grid->width = it->cell_w;
++		b->height = height;
++		b->flags |= VB_DEFINITE_HEIGHT;
++		b->float_container = grid;
++		(void) layout_flex(b, it->cell_w, content);
++		b->float_container = NULL;
++		b->flags &= ~VB_DEFINITE_HEIGHT;
++		grid->width = saved;
++		grid_stretch_depth--;
+ 	}
++	b->height = height;
++	layout_center_control(b);	/* unit 730 */
++}
++
++/**
++ * How much taller align-self: stretch makes an item, px. Less than 0 where
++ * its row is lower than its content, as minmax(0, 1fr) rows are and those of
++ * items that scroll.
++ */
++static int grid__stretch_by(const struct box *b, int room,
++		const css_unit_ctx *unit_len_ctx)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int least;
++
++	/* an <img>'s `normal` is start, and libcss cannot tell it from
++	 * stretch */
++	if (room == 0 || b->style == NULL || b->object != NULL ||
++			((b->flags & IS_REPLACED) &&
++			 !layout_control_stretches(b)) ||
++			css_computed_height(b->style, &len, &unit) !=
++			CSS_HEIGHT_AUTO)
++		return 0;
++	if (css_computed_max_height(b->style, &len, &unit) ==
++			CSS_MAX_HEIGHT_SET) {
++		if (unit != CSS_UNIT_PX)
++			return 0;
++		if (FIXTOINT(len) - b->height < room)
++			room = FIXTOINT(len) - b->height;
++	}
++	least = grid__least_height(b, unit_len_ctx) - b->height;
++	if (room < least)
++		room = least > 0 ? 0 : least;
++	return b->height + room < 0 ? -b->height : room;
++}
+ 
+-	for (i = 0; i < MACSURF_GRID_TRACK_MAX; i++) {
+-		track_widths[i] = 0;
+-		track_base[i] = 0;
+-		track_x[i] = 0;
+-		auto_track[i] = 0;
+-		fr_track[i] = false;	/* unit 623 */
+-	}
+-	for (i = 0; i < MACSURF_GRID_ROWS_MAX; i++) {	/* unit 615 */
+-		row_track_h[i] = 0;
+-		row_fr_q88[i] = 0;	/* unit 602 */
+-		row_floor[i] = 0;	/* unit 604 */
+-		row_pct_q88[i] = 0;	/* unit 614 */
+-		row_fr_floor[i] = false;
++/**
++ * Where an item stands in its area on one axis, 1/64 px from the start.
++ *
++ * \param[in] room        the area less the item, both with margins
++ * \param[in] auto_start  the margin at the start is auto
++ * \param[in] auto_end    the one at the end is
++ * \param[in] align       0 start, 1 centre, 2 end
++ */
++static int grid__offset(int room, bool auto_start, bool auto_end, int align)
++{
++	if (auto_start || auto_end) {
++		/* 11.2: margins of auto take the space there is and leave
++		 * nothing to align */
++		if (room <= 0 || !auto_start)
++			return 0;
++		return auto_end ? room / 2 : room;
+ 	}
++	return align == 1 ? room / 2 : align == 2 ? room : 0;
++}
+ 
+-	if (grid == NULL) return false;
+-	if (grid->style == NULL) {
+-		/* fixes168b - no style means we can't compute tracks. Fall
+-		 * back to block flow so the children still get positions
+-		 * instead of failing the whole document. */
++static bool layout_grid_inner(struct box *grid, int available_width,
++		html_content *content)
++{
++	struct grid_layout g;
++	int max_height = -1, min_height = -1;
++	int col_gap, row_gap, width, height, total, i;
++	enum css_align_content_e ac;
++	enum css_justify_content_e jc, how;
++	uint8_t align_items;
++	bool rtl, by_pct = false;
++
++	if (grid == NULL)
++		return false;
++	if (grid->style == NULL)
++		/* fixes168b */
+ 		return layout_grid_fallback_block(grid, available_width,
+ 				content);
+-	}
+-
+-	/* fixes168a - sanitize available_width at the entry boundary so
+-	 * no AUTO/INT_MIN/absurd value reaches grid track sizing. */
+ 	if (layout_dim_is_auto_or_bad(available_width)) {
++		/* fixes168a */
+ 		macsurf_debug_log_writef(
+ 			"GRIDSAFE entry avail=AUTO box=%p -> fallback",
+ 			(void *)grid);
+ 		return layout_grid_fallback_block(grid, 0, content);
+ 	}
+ 
+-	unit_len_ctx = &content->unit_len_ctx;
+-
+-	/* Read -macsurf-grid packed value. cols default 1, rows default 0
+-	 * (auto). If the property isn't set, fall back to a 1-column
+-	 * grid which is visually identical to block layout - the
+-	 * `display: grid` user got what they asked for without crashing. */
+-	grid_status = css_computed_macsurf_grid(grid->style, &packed);
+-	if (grid_status == CSS_MACSURF_GRID_SET) {
+-		cols = (int)(((uint32_t)packed >> 16) & 0xffff);
+-		rows = (int)(((uint32_t)packed)       & 0xffff);
+-	}
+-	if (cols < 1) cols = 1;
+-	/* VitaBrowser unit 624: implicit columns (CSS Grid 7.5). An item
+-	 * placed past the explicit columns -- a named area of a
+-	 * grid-template-areas with no grid-template-columns (css_rewrite.c
+-	 * turns the names into line numbers), or grid-column: 3 -- was
+-	 * clamped into the last column: every item of `"a b c"` sat in
+-	 * column 1. The largest explicit column end sets the column count
+-	 * when there is no template, and adds auto columns after one
+-	 * (below). */
+-	{
+-		struct box *pc;
+-		for (pc = grid->children; pc != NULL; pc = pc->next) {
+-			int32_t pp;
+-			int cs, cst, end;
+-			if (pc->style == NULL)
+-				continue;
+-			pp = css_computed_macsurf_grid_placement(pc->style);
+-			cs  = (int)((uint32_t)pp        & 0xff);
+-			cst = (int)(((uint32_t)pp >>  8) & 0xff);
+-			if (cst <= 0)
+-				continue;
+-			end = cst - 1 + ((cs > 0 && cs != 255) ? cs : 1);
+-			if (end > implicit_cols)
+-				implicit_cols = end;
+-		}
+-		if (implicit_cols > MACSURF_GRID_TRACK_MAX)
+-			implicit_cols = MACSURF_GRID_TRACK_MAX;
+-		if (grid_status != CSS_MACSURF_GRID_SET && implicit_cols > cols)
+-			cols = implicit_cols;
+-	}
+-	(void)rows;  /* V1: auto-rows only. */
+-
+-	/* VitaBrowser: an inline-grid (or floated grid) with width:auto
+-	 * arrives already shrink-to-fit sized by layout_float; keep that
+-	 * width -- re-resolving auto below made every inline grid as wide
+-	 * as its line. */
++	/* An inline-grid (or floated grid) with width:auto arrives already
++	 * shrink-to-fit sized by layout_float; keep that width. */
+ 	{
+ 		int stf = grid->width;
+-		enum css_width_e wt;
+ 		css_fixed wl = 0;
+ 		css_unit wu = CSS_UNIT_PX;
+ 		bool shrink = (grid->type == BOX_INLINE_GRID ||
+@@ -852,1896 +1728,197 @@
+ 				 lh__box_is_float_box(grid->parent))) &&
+ 				stf > 0 && stf != AUTO &&
+ 				stf != UNKNOWN_WIDTH;
+-		wt = css_computed_width(grid->style, &wl, &wu);
+ 
+-		/* Container dimensions. layout_find_dimensions resolves
+-		 * auto widths, margins, padding, borders from CSS. */
+-		layout_find_dimensions(unit_len_ctx, available_width, -1,
+-				grid, grid->style, NULL, &grid->height,
+-				NULL, NULL, &max_height, &min_height,
+-				grid->margin, grid->padding, grid->border);
+-		if (shrink && wt == CSS_WIDTH_AUTO)
++		layout_find_dimensions(&content->unit_len_ctx,
++				available_width, -1, grid, grid->style, NULL,
++				&grid->height, NULL, NULL, &max_height,
++				&min_height, grid->margin, grid->padding,
++				grid->border);
++		if (shrink && css_computed_width(grid->style, &wl, &wu) ==
++				CSS_WIDTH_AUTO)
+ 			grid->width = stf;
+ 	}
+ 
+-	/* VitaBrowser unit 616: a stretched grid item (grid or flex
+-	 * parent) is laid out again at its stretched height, taken here
+-	 * as definite. Only an auto CSS height: a set one already is.
+-	 * Consumed at once, so the grids inside lay out as usual. */
++	/* unit 616: a stretched item takes its stretched height as definite */
+ 	if (grid_stretch_box == grid) {
+ 		grid_stretch_box = NULL;
+ 		if (grid->height == AUTO)
+ 			grid->height = grid_stretch_h;
+ 	}
+ 
+-	container_width = grid->width;
+-	if (container_width <= 0) {
+-		container_width = available_width;
++	if (grid->width <= 0)
+ 		grid->width = available_width;
+-	}
+-	/* fixes168a - container_width must be a real pixel value before
+-	 * it feeds track sizing. AUTO/INT_MIN here would propagate into
+-	 * (container_width - total_gap) / cols below and produce
+-	 * INT_MIN-sized cells. */
+-	if (layout_dim_is_auto_or_bad(container_width)) {
+-		container_width = layout_dim_sanitize_width(
+-				available_width, LAYOUT_SAFE_MAX);
+-		grid->width = container_width;
+-	}
+-	if (container_width > LAYOUT_SAFE_MAX)
+-		container_width = LAYOUT_SAFE_MAX;
+-
+-	/* column-gap applies between adjacent columns. */
+-	if (css_computed_column_gap(grid->style, &gap_len, &gap_unit) ==
+-			CSS_COLUMN_GAP_SET) {
+-		col_gap = lh__gap_px(unit_len_ctx, grid->style, gap_len,
+-				gap_unit, container_width);
+-		if (col_gap < 0) col_gap = 0;
+-	}
+-	/* row-gap applies between adjacent rows; its own property. */
+-	gap_len = 0;
+-	gap_unit = CSS_UNIT_PX;
+-	if (css_computed_row_gap(grid->style, &gap_len, &gap_unit) ==
+-			CSS_COLUMN_GAP_SET) {
+-		row_gap = lh__gap_px(unit_len_ctx, grid->style, gap_len,
+-				gap_unit, grid->height);
+-		if (row_gap < 0) row_gap = 0;
+-	}
+-
+-	/* fixes117: explicit track widths from grid-template-columns
+-	 * (rewritten by cssh_css.c preprocessor and parsed by
+-	 * p_macsurf_grid.c V2 grammar). track[i] packs:
+-	 *   bits 31..28 = unit, bits 27..0 = value (signed 28-bit).
+-	 *   PX:      value = pixels
+-	 *   FR:      value = Q20.8 fixed-point ratio
+-	 *   PERCENT: value = Q20.8 fixed-point of 100%
+-	 * Distribution: subtract PX + PERCENT widths from container,
+-	 * divide remainder proportionally across FR units. */
+-	raw_tracks = css_computed_macsurf_grid_tracks(grid->style);
+-	if (grid_status == CSS_MACSURF_GRID_SET && raw_tracks != NULL &&
+-			raw_tracks[0] != 0) {
+-		int fixed_total = 0;
+-		int mm_base_total = 0;	/* patch 337 */
+-		int mx_limit[MACSURF_GRID_TRACK_MAX] = { 0 };	/* patch 337 */
+-		int fr_total_q88 = 0;
+-		int auto_total = 0;
+-		int total_gap;
+-		int remaining;
+-
+-		/* fixes817 (#62): GUARD -- content-based AUTO track sizing
+-		 * (Round 1) runs ONLY for pure auto-flow grids. If ANY child
+-		 * carries explicit placement or a span, the i%n_tracks column
+-		 * mapping below would mis-assign content, so fall back to the
+-		 * pre-fixes817 behavior (AUTO folds to 1fr). Placement-aware
+-		 * auto sizing + across-track span distribution are Round 2. */
+-		{
+-			struct box *pc;
+-			for (pc = grid->children; pc != NULL; pc = pc->next) {
+-				int32_t pp;
+-				int cs, cst, rst, rsp;
+-				if (pc->style == NULL) continue;
+-				pp = css_computed_macsurf_grid_placement(
+-						pc->style);
+-				cs  = (int)((uint32_t)pp        & 0xff);
+-				cst = (int)(((uint32_t)pp >>  8) & 0xff);
+-				rst = (int)(((uint32_t)pp >> 16) & 0xff);
+-				rsp = (int)(((uint32_t)pp >> 24) & 0xff);
+-				if (cst > 0 || rst > 0 || cs > 1 || rsp > 1) {
+-					grid_has_placement = 1;
+-					break;
+-				}
+-			}
+-		}
+-
+-		/* patch 206: repeat(auto-fill|auto-fit, minmax(Npx, ...)) /
+-		 * repeat(auto-*, Npx) arrive as one marker track. Expand it
+-		 * to as many tracks as fit this container: n = floor((W +
+-		 * gap) / (N + gap)), at least 1 (CSS Grid 7.2.3.2); auto-fit
+-		 * collapses the empty ones, so it is never more tracks than
+-		 * items. minmax tracks become fixes1214's px-floor + 1fr
+-		 * tracks, plain lengths px tracks. */
+-		if (raw_tracks[1] == 0) {
+-			uint8_t au = (uint8_t)(((uint32_t)raw_tracks[0] >> 28) &
+-					0xF);
+-			int32_t amin = (int32_t)((uint32_t)raw_tracks[0] &
+-					0x0FFFFFFFU);
+-
+-			if (au == MACSURF_GRID_TRACK_UNIT_AUTOFILL_FR ||
+-			    au == MACSURF_GRID_TRACK_UNIT_AUTOFIT_FR ||
+-			    au == MACSURF_GRID_TRACK_UNIT_AUTOFILL_PX) {
+-				int an, k;
+-				uint8_t out_unit =
+-					(au == MACSURF_GRID_TRACK_UNIT_AUTOFILL_PX)
+-					? MACSURF_GRID_TRACK_UNIT_PX
+-					: MACSURF_GRID_TRACK_UNIT_MINMAX_FR;
+-
+-				if (amin < 1)
+-					amin = 1;
+-				an = (container_width + col_gap) /
+-						(amin + col_gap);
+-				if (au == MACSURF_GRID_TRACK_UNIT_AUTOFIT_FR) {
+-					struct box *ac;
+-					int items = 0;
+-					for (ac = grid->children; ac != NULL;
+-							ac = ac->next)
+-						if (ac->style != NULL &&
+-						    css_computed_position(
+-							ac->style) !=
+-						    CSS_POSITION_ABSOLUTE &&
+-						    css_computed_position(
+-							ac->style) !=
+-						    CSS_POSITION_FIXED)
+-							items++;
+-					if (an > items)
+-						an = items;
+-				}
+-				if (an < 1)
+-					an = 1;
+-				if (an > MACSURF_GRID_TRACK_MAX)
+-					an = MACSURF_GRID_TRACK_MAX;
+-				for (k = 0; k < an; k++)
+-					auto_tracks[k] = (int32_t)(
+-						((uint32_t)out_unit << 28) |
+-						((uint32_t)amin & 0x0FFFFFFFU));
+-				auto_tracks[an] = 0;
+-				raw_tracks = auto_tracks;
+-				raw_cap = MACSURF_GRID_TRACK_MAX;
+-			}
+-		}
+-
+-		for (i = 0; i < raw_cap; i++) {
+-			int32_t pk = raw_tracks[i];
+-			uint8_t unit;
+-			int32_t value;
+-			if (pk == 0) break;
+-			unit = (uint8_t)(((uint32_t)pk >> 28) & 0xF);
+-			/* Sign-extend the 28-bit value. */
+-			value = (int32_t)((uint32_t)pk & 0x0FFFFFFFU);
+-			if (value & 0x08000000) {
+-				value |= (int32_t)0xF0000000;
+-			}
+-			n_tracks++;
+-			if (unit == MACSURF_GRID_TRACK_UNIT_PX) {
+-				track_widths[i] = value;
+-				fixed_total += value;
+-			} else if (unit ==
+-					MACSURF_GRID_TRACK_UNIT_PERCENT) {
+-				/* percent applied to container width. */
+-				int px = (int)(((long)value *
+-						(long)container_width) /
+-						(256L * 100L));
+-				if (px < 0) px = 0;
+-				track_widths[i] = px;
+-				fixed_total += px;
+-			} else if (unit == MACSURF_GRID_TRACK_UNIT_PCT_PX) {
+-				int l = (int) ((uint32_t) pk & 0x3fff);
+-				float w;
+-
+-				if (l & 0x2000)
+-					l -= 0x4000;
+-				/* value is sign-extended, so is value / 2^14 */
+-				w = (float) ((value - l) / 0x4000) *
+-						(float) container_width /
+-						6400.0f + (float) l / 4.0f;
+-				track_widths[i] = w > 0.0f ? (int) (w + 0.01f) : 0;
+-				fixed_total += track_widths[i];
+-			} else if (unit == MACSURF_GRID_TRACK_UNIT_FR) {
+-				fr_track[i] = true;	/* unit 623 */
+-				/* Marker: negative means "fr placeholder";
+-				 * the real width is filled in below once the
+-				 * remainder is known. Stash Q8.8 in the
+-				 * negative-encoded slot so we can read it
+-				 * back without a second pass. */
+-				track_widths[i] = -value;
+-				if (value > 0) fr_total_q88 += value;
+-			} else if (unit == MACSURF_GRID_TRACK_UNIT_AUTO) {
+-				auto_track[i] = 1;
+-				track_widths[i] = 0;
+-			} else if (unit == MACSURF_GRID_TRACK_UNIT_MIN_CONTENT ||
+-					unit == MACSURF_GRID_TRACK_UNIT_MAX_CONTENT) {
+-				/* unit 623: sized from content as auto is, but
+-				 * never stretched (min-content stays at its
+-				 * items' min-content, max-content at their
+-				 * max-content). They were 1fr. */
+-				auto_track[i] = (unit ==
+-					MACSURF_GRID_TRACK_UNIT_MIN_CONTENT) ? 2 : 3;
+-				track_widths[i] = 0;
+-			} else if (unit == MACSURF_GRID_TRACK_UNIT_MINMAX_FR) {
+-				fr_track[i] = true;	/* unit 623 */
+-				/* minmax(Npx, 1fr): reserve N before sharing the
+-				 * remainder among flexible tracks. */
+-				if (value < 0) value = 0;
+-				track_base[i] = value;
+-				track_widths[i] = -256;
+-				/* patch 337: the floor is not a fixed width;
+-				 * it is honoured in the fr sizing below. Auto
+-				 * tracks still leave room for it. */
+-				mm_base_total += value;
+-				fr_total_q88 += 256;
+-				minmax_fr_tracks++;
+-			} else if (unit ==
+-					MACSURF_GRID_TRACK_UNIT_MINMAX_ZERO_PX) {
+-				/* patch 337: sized after the fixed and auto
+-				 * tracks, before the fr tracks */
+-				mx_limit[i] = value > 0 ? value : 0;
+-				track_widths[i] = 0;
+-			}
+-		}
+-
+-		/* unit 624: implicit auto columns after the template, for
+-		 * items placed past it */
+-		for (i = n_tracks; i < implicit_cols &&
+-				i < MACSURF_GRID_TRACK_MAX; i++) {
+-			auto_track[i] = 1;
+-			track_widths[i] = 0;
+-			n_tracks++;
+-		}
+-
+-		/* fixes817 (#62): size the content-based AUTO tracks (auto-flow
+-		 * only, guarded above). Spec order: each auto track's base is
+-		 * its column min-content; grow toward max-content with the free
+-		 * space; fr divides only what remains. box->min_width/max_width
+-		 * (min/max-content) are filled by the document-scope minmax
+-		 * pass; item i is in column i%n_tracks (correct for the guarded
+-		 * no-placement case). */
+-		if (!grid_has_placement && n_tracks > 0) {
+-			int col_min[MACSURF_GRID_TRACK_MAX];
+-			int col_max[MACSURF_GRID_TRACK_MAX];
+-			int auto_min_total = 0;
+-			int auto_max_total = 0;
+-			int any_auto = 0;
+-			int j;
+-			for (j = 0; j < n_tracks; j++) {
+-				col_min[j] = 0;
+-				col_max[j] = 0;
+-					if (!auto_track[j]) continue;
+-				any_auto = 1;
+-				{
+-					struct box *cc;
+-					int ci = 0;
+-					for (cc = grid->children; cc != NULL;
+-							cc = cc->next, ci++) {
+-						int mn, mx;
+-						if ((ci % n_tracks) != j)
+-							continue;
+-						mn = cc->min_width;
+-						mx = cc->max_width;
+-						if (layout_dim_is_auto_or_bad(mn)
+-								|| mn < 0 || mn >
+-								LAYOUT_SAFE_MAX)
+-							mn = 0;
+-						if (layout_dim_is_auto_or_bad(mx)
+-								|| mx < 0 || mx >
+-								LAYOUT_SAFE_MAX)
+-							mx = mn;
+-						if (mx < mn) mx = mn;
+-						if (mn > col_min[j])
+-							col_min[j] = mn;
+-						if (mx > col_max[j])
+-							col_max[j] = mx;
+-					}
+-				}
+-				/* unit 623: min-content does not grow toward
+-				 * max-content; max-content starts there */
+-				if (auto_track[j] == 2)
+-					col_max[j] = col_min[j];
+-				else if (auto_track[j] == 3)
+-					col_min[j] = col_max[j];
+-				track_widths[j] = col_min[j];
+-				auto_min_total += col_min[j];
+-				auto_max_total += col_max[j];
+-			}
+-			if (any_auto) {
+-				int avail = container_width -
+-						col_gap * (n_tracks - 1);
+-				int freesp = avail - fixed_total -
+-						mm_base_total -
+-						auto_min_total;
+-				int grow_room = auto_max_total -
+-						auto_min_total;
+-				int grow = freesp;
+-				if (grow > grow_room) grow = grow_room;
+-				if (grow < 0) grow = 0;   /* clamp: floor at
+-							   * min-content, overflow */
+-				if (grow > 0 && grow_room > 0) {
+-					for (j = 0; j < n_tracks; j++) {
+-						int room;
+-						if (!auto_track[j]) continue;
+-						room = col_max[j] - col_min[j];
+-						track_widths[j] += (int)(
+-							((long)grow *
+-							 (long)room) /
+-							(long)grow_room);
+-					}
+-				}
+-				for (j = 0; j < n_tracks; j++)
+-						if (auto_track[j])
+-						auto_total += track_widths[j];
+-			}
+-		}
+-
+-		if (n_tracks > 0) {
+-				if (minmax_fr_tracks > 0) {
+-					macsurf_debug_log_writef(
+-						"LIFE fixes1214 minmax pxfr tracks=%d",
+-						minmax_fr_tracks);
+-				}
+-			has_tracks = true;
+-			cols = n_tracks;
+-			total_gap = col_gap * (n_tracks - 1);
+-			remaining = container_width - total_gap -
+-					fixed_total - auto_total;
+-			if (remaining < 0) remaining = 0;
+-
+-			/* patch 337: minmax(0, N) tracks grow toward N with
+-			 * the free space left after the fixed, auto and
+-			 * minmax-floor tracks (CSS Grid 12.6 "maximize
+-			 * tracks" runs before 12.7 "expand flexible
+-			 * tracks"), equally, each capped at its N. */
+-			{
+-				int free_mx = remaining - mm_base_total;
+-				int n_mx = 0, pass;
+-
+-				for (i = 0; i < n_tracks; i++)
+-					if (mx_limit[i] > 0) n_mx++;
+-				for (pass = 0; pass < n_tracks && n_mx > 0 &&
+-						free_mx > 0; pass++) {
+-					int share = free_mx / n_mx;
+-					int capped = 0;
+-					if (share < 1) break;
+-					for (i = 0; i < n_tracks; i++) {
+-						int g;
+-						if (mx_limit[i] <= 0 ||
+-							track_widths[i] >=
+-								mx_limit[i])
+-							continue;
+-						g = mx_limit[i] - track_widths[i];
+-						if (g > share) g = share;
+-						track_widths[i] += g;
+-						free_mx -= g;
+-						remaining -= g;
+-						if (track_widths[i] >= mx_limit[i])
+-							capped++;
+-					}
+-					n_mx -= capped;
+-				}
+-				if (remaining < 0) remaining = 0;
+-			}
+-
+-			if (fr_total_q88 > 0) {
+-				/* VitaBrowser patch 337: CSS Grid 12.7.1, find
+-				 * the size of an fr. A minmax(Npx, 1fr) track
+-				 * is max(N, its share), not N + its share
+-				 * (fixes1214 added them, so MDN's 240px sidebar
+-				 * took 469px of 960). A track whose floor
+-				 * exceeds its share is sized at the floor and
+-				 * the rest re-shared, until none does. */
+-				char inflex[MACSURF_GRID_TRACK_MAX];
+-				long flex = fr_total_q88;
+-				long left = remaining;
+-				bool changed = true;
+-
+-				for (i = 0; i < n_tracks; i++)
+-					inflex[i] = 0;
+-				while (changed && flex > 0) {
+-					changed = false;
+-					for (i = 0; i < n_tracks; i++) {
+-						long q88, share;
+-						if (track_widths[i] >= 0 ||
+-								inflex[i] ||
+-								track_base[i] <= 0)
+-							continue;
+-						q88 = -track_widths[i];
+-						share = left > 0 ?
+-							(left * q88) / flex : 0;
+-						if (track_base[i] > share) {
+-							inflex[i] = 1;
+-							left -= track_base[i];
+-							flex -= q88;
+-							changed = true;
+-						}
+-					}
+-				}
+-				for (i = 0; i < n_tracks; i++) {
+-					if (track_widths[i] < 0) {
+-						int q88 = -track_widths[i];
+-						int w;
+-
+-						if (inflex[i]) {
+-							track_widths[i] =
+-								track_base[i];
+-							continue;
+-						}
+-						w = (flex > 0 && left > 0) ?
+-							(int)((left * (long)q88) /
+-								flex) : 0;
+-						if (w < track_base[i])
+-							w = track_base[i];
+-						if (w < 1) w = 1;
+-						track_widths[i] = w;
+-					}
+-				}
+-			} else {
+-				/* CSS Grid 12.8: the initial `justify-content: normal`
+-				 * stretches AUTO tracks to consume remaining inline space.
+-				 * Our compact libcss vintage represents that initial value as
+-				 * FLEX_START, so this is deliberately limited to actual AUTO
+-				 * tracks; fixed/percent-only grids retain their existing unused
+-				 * right-side space. */
+-				int auto_count = 0;
+-				int extra_per_auto = 0;
+-				int extra_remainder = 0;
+-				/* VitaBrowser unit 595: libcss now tells the
+-				 * initial `normal` (and `stretch`) from an
+-				 * explicit start / end / center / space-*: only
+-				 * those stretch the auto tracks (CSS Grid 12.8,
+-				 * "stretch auto tracks"); any other value leaves
+-				 * the free space to justify-content. */
+-				bool stretch_auto = true;
+-				if (grid->style != NULL &&
+-				    css_computed_justify_content(grid->style) !=
+-						CSS_JUSTIFY_CONTENT_NORMAL)
+-					stretch_auto = false;
+-				for (i = 0; i < n_tracks; i++) {
+-						if (auto_track[i] == 1) auto_count++;	/* 623 */
+-					if (track_widths[i] < 0)
+-						track_widths[i] = 0;
+-				}
+-				if (stretch_auto && auto_count > 0 && remaining > 0) {
+-					extra_per_auto = remaining / auto_count;
+-					extra_remainder = remaining % auto_count;
+-					for (i = 0; i < n_tracks; i++) {
+-						if (auto_track[i] != 1) continue;	/* 623 */
+-						track_widths[i] += extra_per_auto;
+-						if (extra_remainder > 0) {
+-							track_widths[i]++;
+-							extra_remainder--;
+-						}
+-					}
+-					macsurf_debug_log_writef(
+-						"LIFE fixes1212 gridauto stretch tracks=%d free=%d",
+-						auto_count, remaining);
+-				}
+-			}
++	if (layout_dim_is_auto_or_bad(grid->width))	/* fixes168a */
++		grid->width = layout_dim_sanitize_width(available_width,
++				LAYOUT_SAFE_MAX);
++	width = grid__u(grid->width);
++
++	height = GRID_AVAIL_MAX;
++	if (grid->height != AUTO && grid->height >= 0) {
++		if (max_height >= 0 && grid->height > max_height)
++			grid->height = max_height;
++		if (grid->height < min_height)
++			grid->height = min_height;
++		height = grid__u(grid->height);
++	}
++
++	grid__gaps(grid, &content->unit_len_ctx, grid->width, grid->height,
++			&col_gap, &row_gap);
++	if (!grid__build(grid, width, height, col_gap, row_gap, &g))
++		return layout_grid_fallback_block(grid, available_width,
++				content);
+ 
+-			/* Compute per-track x offset. */
+-			{
+-				int x = 0;
+-				for (i = 0; i < n_tracks; i++) {
+-					track_x[i] = x;
+-					x += track_widths[i] + col_gap;
+-				}
++	/* the columns, and every item in the width of its own */
++	jc = css_computed_justify_content(grid->style);
++	grid__column_needs(&g, &content->unit_len_ctx);
++	total = grid__size_tracks(&g, 0, width, 0,
++			jc == CSS_JUSTIFY_CONTENT_NORMAL ||
++			jc == CSS_JUSTIFY_CONTENT_INHERIT);
++	grid__place_tracks(&g, 0, width - total, jc);
++	grid__keep_columns(grid, &g);
++	for (i = 0; i < g.n_items; i++) {
++		struct grid_item *it = &g.item[i];
++		struct box *b = it->box;
++		int from = g.track[0][it->start[0]].pos;
++
++		it->cell_w = grid__px(from + grid__area(&g, it, 0)) -
++				grid__px(from);
++		grid__lay_item(grid, it, content);
++
++		it->c_min = it->c_max = it->c_auto =
++				grid__u(grid__outer_height(b, b->height));
++		if (b->style != NULL) {
++			css_fixed l = 0;
++			css_unit u = CSS_UNIT_PX;
++
++			/* 6.6: no automatic minimum for one that scrolls or
++			 * has a min-height, which its own height counts */
++			if ((css_computed_overflow_y(b->style) !=
++					CSS_OVERFLOW_VISIBLE ||
++			     !css_computed_min_height_is_auto(b->style)) &&
++			    css_computed_height(b->style, &l, &u) !=
++					CSS_HEIGHT_SET) {
++				int h = grid__least_height(b,
++						&content->unit_len_ctx);
++
++				if (h < b->height)
++					it->c_auto = grid__u(
++						grid__outer_height(b, h));
+ 			}
+-
+-
+ 		}
+ 	}
+ 
+-	if (has_tracks) {
+-		/* col_width is no longer a single uniform value -- the
+-		 * walker reads track_widths[col] per child. Keep the
+-		 * legacy `col_width` variable populated to track_widths[0]
+-		 * so any downstream code that reads it gets a sensible
+-		 * default. */
+-		col_width = track_widths[0];
+-	} else if (cols >= 1) {
+-		int total_gap = col_gap * (cols - 1);
+-		col_width = (container_width - total_gap) / cols;
+-		if (col_width < 1) col_width = 1;
+-		/* patch 347: spans and offsets use the exact share
+-		 * (uniform_space * c / cols), not c whole col_widths -- the
+-		 * floor lost up to 1px per column, 11px over a 16-column
+-		 * span of BBC's 24. */
+-		uniform_space = container_width - total_gap;
+-		if (uniform_space < cols) uniform_space = 0;
+-	} else {
+-		col_width = container_width;
+-	}
++	/* the rows */
++	ac = css_computed_align_content(grid->style);
++	total = grid__size_tracks(&g, 1, height, grid__u(min_height),
++			ac == CSS_ALIGN_CONTENT_STRETCH ||
++			ac == CSS_ALIGN_CONTENT_INHERIT);
++	for (i = 0; i < g.n[1]; i++)
++		if (g.track[1][i].pct > 0)
++			by_pct = true;
++	if (height < 0) {
++		height = total;
++		if (max_height >= 0 && height > grid__u(max_height))
++			height = grid__u(max_height);
++		if (height < grid__u(min_height))
++			height = grid__u(min_height);
++		if (by_pct) {
++			/* 7.2.1: percentages were auto while the height was
++			 * found and are of that height now */
++			for (i = 0; i < g.n[1]; i++) {
++				struct grid_track *t = &g.track[1][i];
+ 
+-	/* fixes270 (#4) - justify-content on the grid container distributes
+-	 * tracks along the inline (horizontal) axis. CSS Grid V2 alignment.
+-	 * Only kicks in when the sum of track widths + gaps is less than the
+-	 * container width (free space). When tracks already fill the
+-	 * container (1fr expansion typical case), justify-content is a
+-	 * no-op.
+-	 *
+-	 * V1 supported values:
+-	 *   - flex-start (default)        : tracks packed at the left
+-	 *   - flex-end                    : tracks packed at the right
+-	 *   - center                      : tracks packed at the centre
+-	 *   - space-between               : extra space split between tracks
+-	 *   - space-around / space-evenly : extra space wraps the tracks
+-	 *
+-	 * Implementation: compute used_width (tracks + gaps), then either
+-	 * shift track_x[] by a uniform delta (start/end/center) or rebuild
+-	 * track_x[] with redistributed gaps (space-*). For the non-tracks
+-	 * uniform-spacing path, derive a synthetic track_x[] so the same
+-	 * code path applies. */
+-	{
+-		uint8_t jc = CSS_JUSTIFY_CONTENT_INHERIT;
+-		if (grid->style != NULL) {
+-			jc = css_computed_justify_content(grid->style);
+-		}
+-		/* patch 347: a uniform grid wider than the track arrays
+-		 * keeps its start alignment (no track_x[] to rebuild). */
+-		if (cols >= 1 && (has_tracks || cols <= MACSURF_GRID_TRACK_MAX) &&
+-		    jc != CSS_JUSTIFY_CONTENT_INHERIT &&
+-		    jc != CSS_JUSTIFY_CONTENT_NORMAL &&	/* unit 595 */
+-		    jc != CSS_JUSTIFY_CONTENT_FLEX_START) {
+-			int used_width;
+-			int free_space;
+-			int total_gap_w = col_gap * (cols - 1);
+-			if (!has_tracks) {
+-				/* Synthesize track_x[] from uniform spacing so
+-				 * the same redistribute logic applies below. */
+-				for (i = 0; i < cols && i < MACSURF_GRID_TRACK_MAX; i++) {
+-					track_x[i] = i * (col_width + col_gap);
+-					track_widths[i] = col_width;
+-				}
+-				if (cols <= MACSURF_GRID_TRACK_MAX) {
+-					n_tracks = cols;
+-				} else {
+-					n_tracks = MACSURF_GRID_TRACK_MAX;
+-				}
+-				has_tracks = true;
+-			}
+-			used_width = 0;
+-			for (i = 0; i < n_tracks; i++) {
+-				used_width += track_widths[i];
+-			}
+-			used_width += total_gap_w;
+-			free_space = container_width - used_width;
+-			if (free_space > 0) {
+-				int delta_start = 0;
+-				int extra_gap = 0;
+-				int leading_gap = 0;
+-				switch (jc) {
+-				case CSS_JUSTIFY_CONTENT_FLEX_END:
+-					delta_start = free_space;
+-					break;
+-				case CSS_JUSTIFY_CONTENT_CENTER:
+-					delta_start = free_space / 2;
+-					break;
+-				case CSS_JUSTIFY_CONTENT_SPACE_BETWEEN:
+-					if (n_tracks > 1) {
+-						extra_gap = free_space /
+-							(n_tracks - 1);
+-					}
+-					break;
+-				case CSS_JUSTIFY_CONTENT_SPACE_AROUND:
+-					if (n_tracks > 0) {
+-						extra_gap = free_space / n_tracks;
+-						leading_gap = extra_gap / 2;
+-					}
+-					break;
+-				case CSS_JUSTIFY_CONTENT_SPACE_EVENLY:
+-					if (n_tracks > 0) {
+-						extra_gap = free_space /
+-							(n_tracks + 1);
+-						leading_gap = extra_gap;
+-					}
+-					break;
+-				default:
+-					/* flex-start / start / left / normal */
+-					break;
+-				}
+-				{
+-					int x = delta_start + leading_gap;
+-					for (i = 0; i < n_tracks; i++) {
+-						track_x[i] = x;
+-						x += track_widths[i] + col_gap +
+-							extra_gap;
+-					}
+-				}
+-			}
+-		}
+-	}
+-
+-	/* fixes150 -- read row tracks. V1 honours PX heights; FR and
+-	 * PERCENT row tracks degrade to tallest-child sizing (the
+-	 * existing auto-row behaviour) because we don't have a definite
+-	 * container height to distribute against in the auto case. */
+-	raw_row_tracks = css_computed_macsurf_grid_row_tracks(grid->style);
+-	if (raw_row_tracks != NULL && raw_row_tracks[0] != 0) {
+-		for (i = 0; i < MACSURF_CSS_GRID_TRACK_MAX; i++) {
+-			int32_t pk = raw_row_tracks[i];
+-			if (pk == 0) break;
+-			n_row_tracks++;
+-			macsurf_grid_row_decode(pk, i, row_track_h,
+-					row_fr_q88, row_floor, row_fr_floor,
+-					row_pct_q88);
+-		}
+-		has_row_tracks = (n_row_tracks > 0);
+-	}
+-
+-	/* fixes158: three-pass placement.
+-	 *
+-	 * Pass 0 - pre-mark cells occupied by every child that has an
+-	 *          explicit placement (col_start AND row_start both > 0).
+-	 *          Pass 1's auto-flow then skips those cells so the
+-	 *          explicit items stay visible.
+-	 * Pass 1 - assign each child a (col, row, col_span, row_span).
+-	 *          Auto-flow advances row-major through unoccupied cells.
+-	 * Pass 2 - lay out each child into its cell width; track per-row
+-	 *          max heights.
+-	 * Pass 3 - compute row_y once heights are known; position each
+-	 *          child.
+-	 *
+-	 * Backwards compat: a child with all-zero placement falls into
+-	 * the auto-flow branch and behaves exactly like the original
+-	 * fixes151 walker (modulo skipping cells now occupied by
+-	 * explicit siblings). */
+-	{
+-		struct macsurf_grid_slot slots[MACSURF_GRID_CHILDREN_MAX];
+-		int row_max_h[MACSURF_GRID_ROWS_MAX];
+-		int row_y_arr[MACSURF_GRID_ROWS_MAX];
+-		uint32_t occupancy[MACSURF_GRID_ROWS_MAX];	/* 347 */
+-		int n_children = 0;
+-		int cur_col = 0;
+-		int cur_row = 0;
+-		int max_row_used = -1;
+-		int slot_index;
+-		/* fixes275 (#65): read grid-auto-flow from container style.
+-		 * 1=row, 2=column, 3=row dense, 4=column dense. */
+-		uint8_t grid_flow = (grid->style != NULL)
+-				? css_computed_macsurf_grid_flow(grid->style)
+-				: (uint8_t)CSS_MACSURF_GRID_FLOW_ROW;
+-		bool flow_dense = (grid_flow ==
+-					CSS_MACSURF_GRID_FLOW_ROW_DENSE ||
+-				grid_flow ==
+-					CSS_MACSURF_GRID_FLOW_COLUMN_DENSE);
+-		bool flow_column = (grid_flow ==
+-					CSS_MACSURF_GRID_FLOW_COLUMN ||
+-				grid_flow ==
+-					CSS_MACSURF_GRID_FLOW_COLUMN_DENSE);
+-
+-		memset(row_max_h, 0, sizeof(row_max_h));
+-		memset(row_y_arr, 0, sizeof(row_y_arr));
+-		memset(occupancy, 0, sizeof(occupancy));
+-
+-		/* --- Pass 0: reserve cells for explicit-both placements.
+-		 * We only pre-reserve when BOTH axes are explicit because
+-		 * that's the only case whose cell is knowable without
+-		 * walking auto-flow. col-only / row-only explicit items
+-		 * are still cursor-dependent on the other axis and get
+-		 * resolved during pass 1; their cells are marked there. */
+-		child = grid->children;
+-		while (child != NULL && n_children <
+-				MACSURF_GRID_CHILDREN_MAX) {
+-			int32_t packed = 0;
+-			int col_start;
+-			int row_start;
+-			int col_span;
+-			int row_span;
+-
+-			if (child->style != NULL) {
+-				packed = css_computed_macsurf_grid_placement(
+-						child->style);
+-			}
+-			col_span  = (int)((uint32_t)packed         & 0xff);
+-			col_start = (int)(((uint32_t)packed >>  8) & 0xff);
+-			row_start = (int)(((uint32_t)packed >> 16) & 0xff);
+-			row_span  = (int)(((uint32_t)packed >> 24) & 0xff);
+-
+-			if (col_start > 0 && row_start > 0) {
+-				int sc = col_start - 1;
+-				int sr = row_start - 1;
+-				int span_c;
+-				int span_r;
+-				if (col_span == 0) col_span = 1;
+-				if (col_span == 255) {
+-					span_c = cols - sc;
+-				} else {
+-					span_c = col_span;
+-				}
+-				if (row_span == 0) row_span = 1;
+-				span_r = (row_span == 255) ? 1 : row_span;
+-				if (sc < 0) sc = 0;
+-				if (sc >= cols) sc = cols - 1;
+-				if (sc + span_c > cols) span_c = cols - sc;
+-				if (span_c < 1) span_c = 1;
+-				if (sr < 0) sr = 0;
+-				if (sr >= MACSURF_GRID_ROWS_MAX)
+-					sr = MACSURF_GRID_ROWS_MAX - 1;
+-				if (sr + span_r > MACSURF_GRID_ROWS_MAX)
+-					span_r = MACSURF_GRID_ROWS_MAX - sr;
+-				if (span_r < 1) span_r = 1;
+-				macsurf_grid_mark(occupancy, sc, sr,
+-						span_c, span_r, cols);
+-			}
+-
+-			n_children++;
+-			child = child->next;
+-		}
+-
+-		/* --- Pass 1: assign every child a slot. */
+-		n_children = 0;
+-		cur_col = 0;
+-		cur_row = 0;
+-		child = grid->children;
+-		while (child != NULL && n_children <
+-				MACSURF_GRID_CHILDREN_MAX) {
+-			int32_t packed = 0;
+-			int col_start;
+-			int col_span;
+-			int row_start;
+-			int row_span;
+-			int slot_col;
+-			int slot_row;
+-
+-			if (child->style != NULL) {
+-				packed = css_computed_macsurf_grid_placement(
+-						child->style);
+-			}
+-			col_span  = (int)((uint32_t)packed         & 0xff);
+-			col_start = (int)(((uint32_t)packed >>  8) & 0xff);
+-			row_start = (int)(((uint32_t)packed >> 16) & 0xff);
+-			row_span  = (int)(((uint32_t)packed >> 24) & 0xff);
+-
+-			/* Resolve span sentinels and zero defaults. */
+-			if (col_span == 0) col_span = 1;
+-			if (col_span == 255) {
+-				int from = (col_start > 0) ?
+-						(col_start - 1) : cur_col;
+-				col_span = cols - from;
+-				if (col_span < 1) col_span = 1;
+-			}
+-			if (row_span == 0) row_span = 1;
+-			if (row_span == 255) row_span = 1; /* V1: degrade */
+-
+-			/* Resolve cell origin. */
+-			if (col_start > 0 && row_start > 0) {
+-				/* Both explicit - cells were marked in
+-				 * pass 0. Auto-cursor unaffected. */
+-				slot_col = col_start - 1;
+-				slot_row = row_start - 1;
+-			} else if (col_start > 0) {
+-				/* Explicit col, auto row. Find first row
+-				 * from cur_row where this col-run is free. */
+-				int sr = cur_row;
+-				slot_col = col_start - 1;
+-				if (slot_col < 0) slot_col = 0;
+-				if (slot_col >= cols) slot_col = cols - 1;
+-				/* VitaBrowser unit 624: CSS Grid 8.5 step 4 --
+-				 * the cursor moves to this item's column, a row
+-				 * down if that is left of it, and the auto items
+-				 * after it continue from there (sparse row flow).
+-				 * They backfilled the rows before it. */
+-				if (!flow_dense && !flow_column &&
+-						slot_col < cur_col)
+-					sr = cur_row + 1;
+-				while (sr < MACSURF_GRID_ROWS_MAX &&
+-						!macsurf_grid_run_free(
+-							occupancy, slot_col,
+-							sr, col_span, cols)) {
+-					sr++;
+-				}
+-				slot_row = sr;
+-				macsurf_grid_mark(occupancy, slot_col,
+-						slot_row, col_span, row_span,
+-						cols);
+-				if (!flow_dense && !flow_column) {
+-					cur_row = slot_row;
+-					cur_col = slot_col + col_span;
+-				}
+-			} else if (row_start > 0) {
+-				/* Explicit row, auto col. Find first col
+-				 * from cur_col in row_start-1 with a free
+-				 * col-run. */
+-				int sc = cur_col;
+-				slot_row = row_start - 1;
+-				if (slot_row < 0) slot_row = 0;
+-				if (slot_row >= MACSURF_GRID_ROWS_MAX)
+-					slot_row = MACSURF_GRID_ROWS_MAX - 1;
+-				while (sc + col_span <= cols &&
+-						!macsurf_grid_run_free(
+-							occupancy, sc, slot_row,
+-							col_span, cols)) {
+-					sc++;
+-				}
+-				if (sc + col_span > cols) sc = 0;
+-				slot_col = sc;
+-				macsurf_grid_mark(occupancy, slot_col,
+-						slot_row, col_span, row_span,
+-						cols);
+-			} else {
+-				/* Pure auto-flow. fixes275 (#65): honor
+-				 * grid-auto-flow row/column/dense.
+-				 *
+-				 * row (default): advance cursor row-major
+-				 *   (cur_col 0..cols, then cur_row++).
+-				 * column: advance column-major
+-				 *   (cur_row 0..row_wrap, then cur_col++).
+-				 *   row_wrap = explicit grid-template-rows
+-				 *   count if set, else MACSURF_GRID_ROWS_MAX
+-				 *   (safety cap).
+-				 * dense: each item starts its scan from
+-				 *   (0,0) instead of the running cursor,
+-				 *   backfilling earlier holes. */
+-				int row_wrap = has_row_tracks ?
+-						n_row_tracks :
+-						MACSURF_GRID_ROWS_MAX;
+-				int safety = MACSURF_GRID_ROWS_MAX *
+-						MACSURF_GRID_TRACK_MAX + 4;
+-				int scan_col = flow_dense ? 0 : cur_col;
+-				int scan_row = flow_dense ? 0 : cur_row;
+-				while (safety-- > 0) {
+-					if (flow_column) {
+-						if (scan_row + row_span >
+-								row_wrap) {
+-							scan_row = 0;
+-							scan_col++;
+-						}
+-						if (scan_col + col_span > cols)
+-							break;
+-					} else {
+-						if (scan_col + col_span > cols) {
+-							scan_col = 0;
+-							scan_row++;
+-						}
+-						if (scan_row >=
+-								MACSURF_GRID_ROWS_MAX)
+-							break;
+-					}
+-					if (macsurf_grid_run_free(occupancy,
+-							scan_col, scan_row,
+-							col_span, cols)) {
+-						break;
+-					}
+-					if (flow_column) scan_row++;
+-					else scan_col++;
+-				}
+-				slot_col = scan_col;
+-				slot_row = scan_row;
+-				macsurf_grid_mark(occupancy, slot_col,
+-						slot_row, col_span, row_span,
+-						cols);
+-				/* Cursor advance only in non-dense modes;
+-				 * dense leaves cursor at (0,0) so the next
+-				 * item also re-scans from origin. */
+-				if (!flow_dense) {
+-					if (flow_column) {
+-						cur_col = scan_col;
+-						cur_row = scan_row + row_span;
+-						if (cur_row >= row_wrap) {
+-							cur_row = 0;
+-							cur_col++;
+-						}
+-					} else {
+-						cur_col = scan_col + col_span;
+-						cur_row = scan_row;
+-						if (cur_col >= cols) {
+-							cur_col = 0;
+-							cur_row++;
+-						}
+-					}
+-				}
+-			}
+-
+-			/* Final clamps (re-derive col_span / row_span in case
+-			 * the chosen origin pushes us out of bounds). */
+-			if (slot_col < 0) slot_col = 0;
+-			if (slot_col >= cols) slot_col = cols - 1;
+-			if (slot_col + col_span > cols)
+-				col_span = cols - slot_col;
+-			if (col_span < 1) col_span = 1;
+-			if (slot_row < 0) slot_row = 0;
+-			if (slot_row >= MACSURF_GRID_ROWS_MAX)
+-				slot_row = MACSURF_GRID_ROWS_MAX - 1;
+-			if (slot_row + row_span > MACSURF_GRID_ROWS_MAX)
+-				row_span = MACSURF_GRID_ROWS_MAX - slot_row;
+-			if (row_span < 1) row_span = 1;
+-
+-			slots[n_children].col = slot_col;
+-			slots[n_children].row = slot_row;
+-			slots[n_children].col_span = col_span;
+-			slots[n_children].row_span = row_span;
+-			slots[n_children].cell_w = 0;	/* unit 616 */
+-
+-			if (slot_row > max_row_used) {
+-				max_row_used = slot_row;
+-			}
+-			if (slot_row + row_span - 1 > max_row_used) {
+-				max_row_used = slot_row + row_span - 1;
+-			}
+-
+-				n_children++;
+-				child = child->next;
+-			}
+-
+-			/* fixes1213 (#279): Round 1 could size AUTO tracks from
+-			 * content only while every child was in simple row-major flow.
+-			 * The slots above are the authoritative resolved placement, so
+-			 * use them here for explicit placement and spans as well. A
+-			 * spanning item's unmet min/max contribution is shared only by
+-			 * the AUTO tracks it crosses; fixed tracks remain fixed. */
+-			if (grid_has_placement && has_tracks) {
+-				int min_track[MACSURF_GRID_TRACK_MAX];
+-				int max_track[MACSURF_GRID_TRACK_MAX];
+-				int auto_count = 0;
+-				int span_count = 0;
+-				int used;
+-				int free_space;
+-				int j;
+-
+-				for (j = 0; j < n_tracks; j++) {
+-					min_track[j] = auto_track[j] ? 0 :
+-						track_widths[j];
+-					max_track[j] = min_track[j];
+-					if (auto_track[j] == 1) auto_count++;	/* 623 */
+-				}
+-
+-				/* First satisfy min-content contributions. */
+-				child = grid->children;
+-				for (slot_index = 0; child != NULL &&
+-						slot_index < n_children;
+-						slot_index++, child = child->next) {
+-					int start = slots[slot_index].col;
+-					int end = start + slots[slot_index].col_span;
+-					int mn = child->min_width;
+-					int current = 0;
+-					int eligible = 0;
+-					int need;
+-					int share;
+-					int rem;
+-
+-					if (end > n_tracks) end = n_tracks;
+-					if (layout_dim_is_auto_or_bad(mn) || mn < 0 ||
+-							mn > LAYOUT_SAFE_MAX) mn = 0;
+-					for (j = start; j < end; j++) {
+-						current += min_track[j];
+-						if (j > start) current += col_gap;
+-						if (auto_track[j]) eligible++;
+-					}
+-					need = mn - current;
+-					if (need <= 0 || eligible == 0) continue;
+-					share = need / eligible;
+-					rem = need % eligible;
+-					for (j = start; j < end; j++) {
+-						if (!auto_track[j]) continue;
+-						min_track[j] += share;
+-						if (rem-- > 0) min_track[j]++;
+-					}
+-					if (end - start > 1) span_count++;
+-				}
+-
+-				/* Then grow toward max-content with the same resolved slots. */
+-				for (j = 0; j < n_tracks; j++)
+-					max_track[j] = min_track[j];
+-				child = grid->children;
+-				for (slot_index = 0; child != NULL &&
+-						slot_index < n_children;
+-						slot_index++, child = child->next) {
+-					int start = slots[slot_index].col;
+-					int end = start + slots[slot_index].col_span;
+-					int mx = child->max_width;
+-					int current = 0;
+-					int eligible = 0;
+-					int need;
+-					int share;
+-					int rem;
+-
+-					if (end > n_tracks) end = n_tracks;
+-					if (layout_dim_is_auto_or_bad(mx) || mx < 0 ||
+-							mx > LAYOUT_SAFE_MAX) mx = 0;
+-					for (j = start; j < end; j++) {
+-						current += max_track[j];
+-						if (j > start) current += col_gap;
+-						if (auto_track[j] == 1 ||
+-						    auto_track[j] == 3)	/* 623 */
+-							eligible++;
+-					}
+-					need = mx - current;
+-					if (need <= 0 || eligible == 0) continue;
+-					share = need / eligible;
+-					rem = need % eligible;
+-					for (j = start; j < end; j++) {
+-						if (auto_track[j] != 1 &&
+-						    auto_track[j] != 3)	/* 623 */
+-							continue;
+-						max_track[j] += share;
+-						if (rem-- > 0) max_track[j]++;
+-					}
+-				}
+-
+-				for (j = 0; j < n_tracks; j++)
+-					track_widths[j] = max_track[j];
+-				/* VitaBrowser unit 623: the fr tracks were given
+-				 * the whole free width before these content tracks
+-				 * were sized (they read 0 then), so with items
+-				 * placed (named areas, line numbers) the grid
+-				 * overflowed by its content tracks: GitHub's button
+-				 * content, `min-content minmax(0, auto)
+-				 * min-content` by area names, ran 36px past its
+-				 * 200px. The fr tracks now share what the other
+-				 * tracks leave, in their current proportions (each
+-				 * keeps at least 0). */
+-				{
+-					long fr_sum = 0;
+-					int other = col_gap * (n_tracks - 1);
+-					int frw;
+-					for (j = 0; j < n_tracks; j++) {
+-						if (fr_track[j] && !auto_track[j])
+-							fr_sum += track_widths[j];
+-						else
+-							other += track_widths[j];
+-					}
+-					frw = container_width - other;
+-					if (frw < 0)
+-						frw = 0;
+-					if (fr_sum > 0 && frw < fr_sum) {
+-						for (j = 0; j < n_tracks; j++)
+-							if (fr_track[j] && !auto_track[j])
+-								track_widths[j] = (int)
+-									(((long)track_widths[j] *
+-									  frw) / fr_sum);
+-					}
+-				}
+-				used = col_gap * (n_tracks - 1);
+-				for (j = 0; j < n_tracks; j++)
+-					used += track_widths[j];
+-				free_space = container_width - used;
+-				if (free_space > 0 && auto_count > 0) {
+-					int share = free_space / auto_count;
+-					int rem = free_space % auto_count;
+-					for (j = 0; j < n_tracks; j++) {
+-						if (auto_track[j] != 1)	/* 623 */
+-							continue;
+-						track_widths[j] += share;
+-						if (rem-- > 0) track_widths[j]++;
+-					}
+-				}
+-				used = 0;
+-				for (j = 0; j < n_tracks; j++) {
+-					track_x[j] = used;
+-					used += track_widths[j] + col_gap;
+-				}
+-				macsurf_debug_log_writef(
+-					"LIFE fixes1213 gridauto placed tracks=%d spans=%d",
+-					auto_count, span_count);
+-			}
+-
+-			/* --- Pass 1b: layout each child into its cell width. */
+-		child = grid->children;
+-		slot_index = 0;
+-		while (child != NULL && slot_index < n_children) {
+-			int slot_col = slots[slot_index].col;
+-			int slot_col_span = slots[slot_index].col_span;
+-			int slot_row = slots[slot_index].row;
+-			int this_col_width;
+-			int saved_grid_width;
+-			int child_total_h;
+-			int k;
+-			int end_col;
+-
+-			if (has_tracks) {
+-				this_col_width = track_widths[slot_col];
+-			} else {
+-				this_col_width = col_width;
+-			}
+-			end_col = slot_col + slot_col_span;
+-			if (end_col > cols) end_col = cols;
+-			if (!has_tracks && uniform_space > 0) {
+-				/* patch 347: exact uniform span */
+-				this_col_width = (int)(((int64_t)end_col *
+-						uniform_space) / cols -
+-						((int64_t)slot_col *
+-						uniform_space) / cols) +
+-						(end_col - slot_col - 1) * col_gap;
+-			}
+-			for (k = (!has_tracks && uniform_space > 0) ?
+-					end_col : slot_col + 1;
+-					k < end_col; k++) {
+-				if (has_tracks) {
+-					this_col_width += col_gap +
+-							track_widths[k];
+-				} else {
+-					this_col_width += col_gap + col_width;
+-				}
+-			}
+-
+-			/* fixes75a: narrow grid->width while laying out so
+-			 * child auto-width resolves against the cell, not the
+-			 * full container. */
+-			saved_grid_width = grid->width;
+-			grid->width = this_col_width;
+-			slots[slot_index].cell_w = this_col_width;	/* 616 */
+-
+-			if (!layout_grid_item(child, this_col_width, content)) {
+-				/* fixes168b - child layout failed. Don't abort
+-				 * the whole grid (which would then abort the
+-				 * whole document); give this child a zero-height
+-				 * slot and keep walking. Other children in the
+-				 * grid still get positions. */
+-				macsurf_debug_log_writef(
+-					"GRIDSAFE child fail box=%p type=%d "
+-					"-> zero-height slot",
+-					(void *)child, (int)child->type);
+-				child->height = 0;
+-				if (layout_dim_is_auto_or_bad(child->width) ||
+-				    child->width > LAYOUT_SAFE_MAX) {
+-					child->width = this_col_width;
+-				}
+-			}
+-
+-			grid->width = saved_grid_width;
+-
+-			/* Sanitize what the child layout produced before it
+-			 * propagates into row-height tracking. */
+-			if (layout_dim_is_auto_or_bad(child->height))
+-				child->height = 0;
+-			if (child->height > LAYOUT_SAFE_MAX)
+-				child->height = LAYOUT_SAFE_MAX;
+-
+-			if (child->width > this_col_width) {
+-				child->width = this_col_width;
+-			}
+-
+-			/* Total cell height contribution. */
+-			child_total_h = child->height;
+-			if (child->padding[TOP] > 0)
+-				child_total_h += child->padding[TOP];
+-			if (child->padding[BOTTOM] > 0)
+-				child_total_h += child->padding[BOTTOM];
+-			if (child->border[TOP].width > 0)
+-				child_total_h += child->border[TOP].width;
+-			if (child->border[BOTTOM].width > 0)
+-				child_total_h += child->border[BOTTOM].width;
+-			if (child->margin[TOP] != AUTO &&
+-					child->margin[TOP] > 0)
+-				child_total_h += child->margin[TOP];
+-			if (child->margin[BOTTOM] != AUTO &&
+-					child->margin[BOTTOM] > 0)
+-				child_total_h += child->margin[BOTTOM];
+-
+-			/* Credit this child's height to the row it occupies.
+-			 * Multi-row spans only credit the first row in V1 -
+-			 * full distribution waits for V2. */
+-			if (slot_row >= 0 && slot_row < MACSURF_GRID_ROWS_MAX) {
+-				if (child_total_h > row_max_h[slot_row])
+-					row_max_h[slot_row] = child_total_h;
+-			}
+-
+-			slot_index++;
+-			child = child->next;
+-		}
+-
+-		/* VitaBrowser unit 615: grid-auto-rows. The implicit rows
+-		 * -- placed past the template's -- were always content-sized
+-		 * (`grid-auto-rows: 35px` holding empty items: 0 tall). They
+-		 * take the auto-row tracks in turn (CSS Grid 7.6: the list
+-		 * repeats, starting after the last explicit row) and are
+-		 * row tracks from here on, sized by every pass below as a
+-		 * template row is. */
+-		raw_auto_rows = css_computed_macsurf_auto_row_tracks(
+-				grid->style);
+-		if (raw_auto_rows != NULL && raw_auto_rows[0] != 0 &&
+-				max_row_used >= n_row_tracks) {
+-			int n_auto = 0, rr, last = max_row_used;
+-			while (n_auto < MACSURF_CSS_GRID_TRACK_MAX &&
+-					raw_auto_rows[n_auto] != 0)
+-				n_auto++;
+-			if (last >= MACSURF_GRID_ROWS_MAX)
+-				last = MACSURF_GRID_ROWS_MAX - 1;
+-			for (rr = n_row_tracks; rr <= last; rr++)
+-				macsurf_grid_row_decode(raw_auto_rows[
+-						(rr - n_row_tracks) % n_auto],
+-						rr, row_track_h, row_fr_q88,
+-						row_floor, row_fr_floor,
+-						row_pct_q88);
+-			n_row_tracks = last + 1;
+-			has_row_tracks = true;
+-		}
+-
+-		/* --- Pass 2: compute row_y per row. fixes150 row tracks
+-		 * give explicit px heights when present; otherwise use the
+-		 * tallest-child height we tracked above. */
+-		/* VitaBrowser unit 604: a minmax(N, auto) row is at least N
+-		 * tall -- the floor joins its content height, which is what
+-		 * a content-sized row is from here on. */
+-		{
+-			int rr;
+-			for (rr = 0; rr < n_row_tracks &&
+-					rr < MACSURF_GRID_ROWS_MAX; rr++)
+-				if (row_fr_q88[rr] == 0 && row_floor[rr] > 0 &&
+-				    row_max_h[rr] < row_floor[rr])
+-					row_max_h[rr] = row_floor[rr];
+-		}
+-
+-		/* VitaBrowser unit 602: fr row tracks in a grid of definite
+-		 * height (CSS Grid 12.7.1, "find the size of an fr"). They
+-		 * were content-sized: `1fr 2fr` in 90px gave 45 / 45 (the
+-		 * auto-row share), not 30 / 60. The free height -- the
+-		 * grid's, less the other rows and the gaps -- is shared by
+-		 * the fr rows in proportion to their flex factors; a row
+-		 * whose content is taller than its share keeps its content
+-		 * height and leaves the sharing, which is redone without
+-		 * it. The result is the row's height from here on, as a px
+-		 * track's. An auto-height grid keeps content-sized fr rows
+-		 * (its free space is not known). */
+-		/* unit 602: an auto-height grid's fr rows (12.7.1, free
+-		 * space indefinite): the size of 1fr is the largest of each
+-		 * fr row's content divided by its flex factor (by 1 when
+-		 * the factor is less than 1); each row is its factor times
+-		 * that. `1fr 1fr` rows holding 20px and 10px are both 20. */
+-		/* VitaBrowser unit 614: percentage rows of a grid of
+-		 * definite height are that share of it (CSS Grid 7.2.1) --
+-		 * px rows from here on, before the fr rows share what is
+-		 * left. They were content-sized: `25% 75%` in 80px gave
+-		 * 40 / 40 (the auto-row stretch), not 20 / 60. Against an
+-		 * indefinite height a percentage row stays auto. */
+-		if (has_row_tracks && grid->height > 0) {
+-			int rr;
+-			for (rr = 0; rr < n_row_tracks; rr++)
+-				if (row_pct_q88[rr] > 0)
+-					row_track_h[rr] = (int)(((long)
+-						row_pct_q88[rr] * grid->height) /
+-						25600L);
+-		}
+-		if (has_row_tracks && grid->height <= 0 && max_row_used >= 0) {
+-			int rr, n_rows = max_row_used + 1;
+-			long fr1 = 0;	/* px per 1fr, Q8.8 */
+-
+-			if (n_rows > n_row_tracks)
+-				n_rows = n_row_tracks;
+-			for (rr = 0; rr < n_rows; rr++) {
+-				long c;
+-				if (row_fr_q88[rr] <= 0)
++				if (t->pct <= 0)
+ 					continue;
+-				c = row_fr_q88[rr] > 256 ?
+-					((long)row_max_h[rr] * 65536L) /
+-						row_fr_q88[rr] :
+-					(long)row_max_h[rr] * 256L;
+-				if (c > fr1)
+-					fr1 = c;
+-			}
+-			if (fr1 > 0)
+-				for (rr = 0; rr < n_rows; rr++)
+-					if (row_fr_q88[rr] > 0)
+-						row_track_h[rr] = (int)
+-							((fr1 * row_fr_q88[rr]) /
+-							 65536L);
+-			/* unit 604: and at least a minmax floor */
+-			for (rr = 0; rr < n_rows; rr++)
+-				if (row_fr_q88[rr] > 0 &&
+-				    row_track_h[rr] < row_floor[rr])
+-					row_track_h[rr] = row_floor[rr];
+-		}
+-
+-		/* unit 603: an auto-height grid with a min-height (mdn's page
+-		 * grid: min-height 100svh, `min-content min-content 1fr
+-		 * min-content`): when its rows come out shorter than the
+-		 * minimum, the fr rows share the minimum as a definite height
+-		 * (12.7.1, "if using this flex fraction would cause the grid
+-		 * to be smaller than its min-height"). */
+-		fr_avail = grid->height > 0 ? grid->height : 0;
+-		if (fr_avail == 0 && has_row_tracks && min_height > 0 &&
+-				max_row_used >= 0) {
+-			int rr, tot = 0, nr = max_row_used + 1;
+-			bool anyfr = false;
+-			if (nr > MACSURF_GRID_ROWS_MAX)
+-				nr = MACSURF_GRID_ROWS_MAX;
+-			for (rr = 0; rr < nr; rr++) {
+-				int hh = row_max_h[rr];
+-				if (rr < n_row_tracks && row_track_h[rr] > 0)
+-					hh = row_track_h[rr];
+-				if (rr < n_row_tracks && row_fr_q88[rr] > 0)
+-					anyfr = true;
+-				tot += hh;
+-			}
+-			tot += row_gap * (nr - 1);
+-			if (anyfr && tot < min_height)
+-				fr_avail = min_height;
+-		}
+-		if (has_row_tracks && fr_avail > 0 && max_row_used >= 0) {
+-			int n_rows = max_row_used + 1, rr, pass;
+-			int nfr = 0, other = 0;
+-			bool inflex[MACSURF_GRID_ROWS_MAX];	/* unit 615 */
+-
+-			if (n_rows > MACSURF_GRID_ROWS_MAX)
+-				n_rows = MACSURF_GRID_ROWS_MAX;
+-			for (rr = 0; rr < MACSURF_GRID_ROWS_MAX; rr++)
+-				inflex[rr] = false;
+-			for (rr = 0; rr < n_rows; rr++) {
+-				if (rr < n_row_tracks && row_fr_q88[rr] > 0)
+-					nfr++;
+-				else if (rr < n_row_tracks && row_track_h[rr] > 0)
+-					other += row_track_h[rr];
+-				else
+-					other += row_max_h[rr];
+-			}
+-			for (pass = 0; nfr > 0 && pass <= n_row_tracks; pass++) {
+-				long fr_sum = 0;
+-				int free_h = fr_avail - other -
+-					row_gap * (n_rows - 1);
+-				bool again = false;
+-
+-				if (free_h < 0)
+-					free_h = 0;
+-				for (rr = 0; rr < n_rows && rr < n_row_tracks; rr++)
+-					if (row_fr_q88[rr] > 0 && !inflex[rr])
+-						fr_sum += row_fr_q88[rr];
+-				if (fr_sum <= 0)
+-					break;
+-				for (rr = 0; rr < n_rows && rr < n_row_tracks; rr++) {
+-					int share;
+-					if (row_fr_q88[rr] <= 0 || inflex[rr])
+-						continue;
+-					share = (int)(((long)free_h *
+-						row_fr_q88[rr]) / fr_sum);
+-					/* unit 604: a minmax(N, fr) row's
+-					 * minimum is N, not its content */
+-					if (ROW_FR_MIN(rr) > share) {
+-						inflex[rr] = true;
+-						other += ROW_FR_MIN(rr);
+-						again = true;
+-					}
+-				}
+-				if (again)
+-					continue;
+-				for (rr = 0; rr < n_rows && rr < n_row_tracks; rr++) {
+-					if (row_fr_q88[rr] <= 0)
+-						continue;
+-					row_track_h[rr] = inflex[rr] ?
+-						ROW_FR_MIN(rr) :
+-						(int)(((long)free_h *
+-						row_fr_q88[rr]) / fr_sum);
+-				}
+-				break;
+-			}
+-			/* rows that all left the sharing keep their content */
+-			for (rr = 0; rr < n_rows && rr < n_row_tracks; rr++)
+-				if (row_fr_q88[rr] > 0 && inflex[rr] &&
+-				    row_track_h[rr] == 0)
+-					row_track_h[rr] = ROW_FR_MIN(rr);
+-		}
+-		/* unit 614: an auto-height grid's percentage rows were
+-		 * auto while its height was found; they then resolve
+-		 * against that height (7.2.1), which the grid keeps.
+-		 * `50% 10px` holding a 15px item: the grid is 25 tall and
+-		 * row 1 is 12.5. */
+-		pct_auto_h = 0;
+-		if (has_row_tracks && grid->height <= 0 && max_row_used >= 0) {
+-			int rr, tot = 0, nr = max_row_used + 1;
+-			bool anypct = false;
+-			if (nr > MACSURF_GRID_ROWS_MAX)
+-				nr = MACSURF_GRID_ROWS_MAX;
+-			for (rr = 0; rr < nr; rr++) {
+-				int hh = row_max_h[rr];
+-				if (rr < n_row_tracks && row_track_h[rr] > 0)
+-					hh = row_track_h[rr];
+-				if (rr < n_row_tracks && row_pct_q88[rr] > 0)
+-					anypct = true;
+-				tot += hh;
+-			}
+-			tot += row_gap * (nr - 1);
+-			if (anypct && tot > 0) {
+-				pct_auto_h = tot;
+-				for (rr = 0; rr < n_row_tracks; rr++)
+-					if (row_pct_q88[rr] > 0)
+-						row_track_h[rr] = (int)(((long)
+-							row_pct_q88[rr] * tot +
+-							12800L) / 25600L);
+-			}
+-		}
+-		{
+-			int r;
+-			int y = 0;
+-			int last_h = 0;
+-			for (r = 0; r <= max_row_used &&
+-					r < MACSURF_GRID_ROWS_MAX; r++) {
+-				int h = row_max_h[r];
+-				if (has_row_tracks && r < n_row_tracks &&
+-						row_track_h[r] > 0) {
+-					h = row_track_h[r];
+-				}
+-				row_y_arr[r] = y;
+-				y += h + row_gap;
+-				last_h = h;
+-			}
+-			/* The total grid height is y minus the trailing
+-			 * row_gap (no row after the last row). */
+-			row_y = y;
+-			if (max_row_used >= 0) {
+-				row_y -= row_gap;
+-			}
+-			if (row_y < pct_auto_h)	/* unit 614 */
+-				row_y = pct_auto_h;
+-			(void)last_h;
+-
+-			/* fixes270 (#4) - align-content on the grid container
+-			 * distributes rows along the block (vertical) axis.
+-			 * Mirrors the justify-content logic on the inline
+-			 * axis. Only kicks in when there is a definite
+-			 * container height and rows leave free space.
+-			 *
+-			 * Without a definite height we can't tell where the
+-			 * "free space" is, so align-content is a no-op
+-			 * (matches CSS spec: aligns to the container's
+-			 * block-size; an indefinite block-size means no
+-			 * free space to redistribute). */
+-			if (max_row_used >= 0 && grid->height > 0 &&
+-			    grid->height > row_y) {
+-				uint8_t ac = CSS_ALIGN_CONTENT_INHERIT;
+-				int container_height = grid->height;
+-				if (grid->style != NULL) {
+-					ac = css_computed_align_content(
+-							grid->style);
+-				}
+-				if (ac != CSS_ALIGN_CONTENT_INHERIT &&
+-				    ac != CSS_ALIGN_CONTENT_STRETCH &&
+-				    ac != CSS_ALIGN_CONTENT_FLEX_START) {
+-					int n_rows = max_row_used + 1;
+-					int free_v = container_height - row_y;
+-					int delta_top = 0;
+-					int extra_gap = 0;
+-					int leading = 0;
+-					switch (ac) {
+-					case CSS_ALIGN_CONTENT_FLEX_END:
+-						delta_top = free_v;
+-						break;
+-					case CSS_ALIGN_CONTENT_CENTER:
+-						delta_top = free_v / 2;
+-						break;
+-					case CSS_ALIGN_CONTENT_SPACE_BETWEEN:
+-						if (n_rows > 1) {
+-							extra_gap = free_v /
+-								(n_rows - 1);
+-						}
+-						break;
+-					case CSS_ALIGN_CONTENT_SPACE_AROUND:
+-						if (n_rows > 0) {
+-							extra_gap = free_v /
+-								n_rows;
+-							leading = extra_gap / 2;
+-						}
+-						break;
+-					case CSS_ALIGN_CONTENT_SPACE_EVENLY:
+-						if (n_rows > 0) {
+-							extra_gap = free_v /
+-								(n_rows + 1);
+-							leading = extra_gap;
+-						}
+-						break;
+-					default:
+-						break;
+-					}
+-					{
+-						int yy = delta_top + leading;
+-						int rr;
+-						for (rr = 0;
+-						     rr <= max_row_used &&
+-						     rr < MACSURF_GRID_ROWS_MAX;
+-						     rr++) {
+-							int h = row_max_h[rr];
+-							if (has_row_tracks &&
+-							    rr < n_row_tracks &&
+-							    row_track_h[rr] > 0) {
+-								h = row_track_h[rr];
+-							}
+-							row_y_arr[rr] = yy;
+-							yy += h + row_gap +
+-								extra_gap;
+-						}
+-					}
+-					/* fixes270a - preserve the CSS-declared
+-					 * container height through the grid->height
+-					 * assignment at the tail of this function.
+-					 * Without this, row_y (natural content
+-					 * height) overwrites grid->height, the
+-					 * container paints at content height, and
+-					 * the just-shifted tracks render OUTSIDE
+-					 * the painted container. */
+-					row_y = container_height;
+-				} else {
+-					/* VitaBrowser patch 349: the default
+-					 * (normal/stretch) shares the free
+-					 * height among auto rows; flex-start
+-					 * leaves it below them. Either way the
+-					 * CSS height stands -- it was replaced
+-					 * by the rows' total, so a `height:
+-					 * 60px` grid shrank to its content. */
+-					int n_auto = 0, rr, yy = 0, add, rem;
+-
+-					for (rr = 0; rr <= max_row_used &&
+-					     rr < MACSURF_GRID_ROWS_MAX; rr++)
+-						if (!(has_row_tracks &&
+-						      rr < n_row_tracks &&
+-						      row_track_h[rr] > 0))
+-							n_auto++;
+-					if (ac != CSS_ALIGN_CONTENT_FLEX_START &&
+-							n_auto > 0) {
+-						int free_v = container_height -
+-							row_y;
+-						add = free_v / n_auto;
+-						rem = free_v - add * n_auto;
+-						for (rr = 0;
+-						     rr <= max_row_used &&
+-						     rr < MACSURF_GRID_ROWS_MAX;
+-						     rr++) {
+-							int h = row_max_h[rr];
+-							if (has_row_tracks &&
+-							    rr < n_row_tracks &&
+-							    row_track_h[rr] > 0) {
+-								h = row_track_h[rr];
+-							} else {
+-								h += add +
+-								    (rem > 0 ? 1 : 0);
+-								if (rem > 0)
+-									rem--;
+-								row_max_h[rr] = h;
+-							}
+-							row_y_arr[rr] = yy;
+-							yy += h + row_gap;
+-						}
+-					}
+-					row_y = container_height;
+-				}
+-			} else if (max_row_used >= 0 && grid->height > 0 &&
+-					grid->height < row_y) {
+-				/* patch 349: a definite height smaller than
+-				 * the rows still stands; they overflow. */
+-				row_y = grid->height;
+-			}
+-		}
+-
+-		/* --- Pass 3: position each child.
+-		 *
+-		 * fixes178d: honour align-items on the grid container and
+-		 * align-self per child (cross-axis = vertical). V1 supports
+-		 * stretch (default - no offset), flex-start, flex-end,
+-		 * center, baseline (treated as flex-start). justify-items and
+-		 * justify-self handle the inline axis. */
+-		{
+-			uint8_t grid_align_items =
+-				CSS_ALIGN_ITEMS_STRETCH;
+-			if (grid->style != NULL) {
+-				grid_align_items =
+-					css_computed_align_items(grid->style);
+-			}
+-
+-			child = grid->children;
+-			slot_index = 0;
+-			while (child != NULL && slot_index < n_children) {
+-				int slot_col = slots[slot_index].col;
+-				int slot_row = slots[slot_index].row;
+-				int slot_row_span = slots[slot_index].row_span;
+-				int x_pos;
+-				int y_pos;
+-				int cell_h;
+-				int outer_h;	/* patch 349 */
+-				int r;
+-				int end_row;
+-				uint8_t self_align;
+-				uint8_t effective;
+-
+-				if (has_tracks) {
+-					x_pos = track_x[slot_col];
+-				} else if (uniform_space > 0) {
+-					/* patch 347: exact uniform offset */
+-					x_pos = slot_col * col_gap + (int)(
+-						((int64_t)slot_col *
+-						uniform_space) / cols);
+-				} else {
+-					x_pos = slot_col * (col_width + col_gap);
+-				}
+-				/* VitaBrowser patch 342: the grid's own padding
+-				 * comes before the first track (the border is
+-				 * already accounted for); items sat 16px left of
+-				 * MDN's padded page grid. */
+-				x_pos += grid->padding[LEFT];
+-				/* patch 347: and the item's own left margin
+-				 * (its width already excludes it). BBC's page
+-				 * grid, an item of a one-column section grid,
+-				 * lost `margin-inline: 16px`. */
+-				if (child->margin[LEFT] != AUTO)
+-					x_pos += child->margin[LEFT];
+-				/* patch 349: and its left border (x is the
+-				 * padding edge, as y above) */
+-				x_pos += child->border[LEFT].width;
+-				child->x = x_pos;
+-
+-				/* #279 justify-items: position the item on the
+-				 * inline (horizontal) axis within its cell.
+-				 * center offsets by half the slack; start leaves
+-				 * it at the cell edge (default). Mirrors the
+-				 * align-items vertical logic below. V1 uses the
+-				 * first track's width for the cell (span-centre
+-				 * is uncommon). */
+-				{
+-					uint8_t grid_ji =
+-						layout_grid_justify_effective(
+-							grid, child);
+-					int cell_w = has_tracks ?
+-						track_widths[slot_col] :
+-						col_width;
+-					int outer_w = child->width +
+-					  lh__delta_outer_width(child);
+-					if (grid_ji == CSS_JUSTIFY_ITEMS_CENTER) {
+-						if (cell_w > outer_w) {
+-							child->x = x_pos +
+-							  (cell_w - outer_w) / 2;
+-						}
+-					} else if (grid_ji ==
+-						   CSS_JUSTIFY_ITEMS_END) {
+-						/* unit 709: the cell it was
+-						 * laid out in, spans included */
+-						int cw = slots[slot_index].cell_w > 0 ?
+-							slots[slot_index].cell_w :
+-							cell_w;
+-						if (cw > outer_w)
+-							child->x = x_pos +
+-								(cw - outer_w);
+-					}
+-					/* VitaBrowser unit 617: auto
+-					 * inline margins take the cell's
+-					 * free width before justify-self
+-					 * (CSS Grid 11.2): both centre the
+-					 * item, a left one alone puts it at
+-					 * the end, a right one at the start.
+-					 * The cell is the spanned width pass
+-					 * 1b laid the item out at. Both were
+-					 * 0: the item sat at the start. */
+-					if (child->margin[LEFT] == AUTO ||
+-					    child->margin[RIGHT] == AUTO) {
+-						int cw = slots[slot_index].cell_w > 0 ?
+-							slots[slot_index].cell_w :
+-							cell_w;
+-						int fw = cw - outer_w;
+-						if (fw < 0)
+-							fw = 0;
+-						if (child->margin[LEFT] == AUTO &&
+-						    child->margin[RIGHT] == AUTO)
+-							child->x = x_pos + fw / 2;
+-						else if (child->margin[LEFT] == AUTO)
+-							child->x = x_pos + fw;
+-						else
+-							child->x = x_pos;
+-					}
+-					layout_grid_log_justify("place",
+-							grid, child, grid_ji,
+-							cell_w, child->width,
+-							outer_w, x_pos,
+-							child->x);
+-				}
+-
+-				if (slot_row < 0 ||
+-				    slot_row >= MACSURF_GRID_ROWS_MAX) {
+-					child->y = 0;
+-					slot_index++;
+-					child = child->next;
+-					continue;
+-				}
+-
+-				/* Cell height = sum of row heights covered +
+-				 * inter-row gaps. */
+-				cell_h = 0;
+-				end_row = slot_row + slot_row_span;
+-				if (end_row > MACSURF_GRID_ROWS_MAX)
+-					end_row = MACSURF_GRID_ROWS_MAX;
+-				for (r = slot_row; r < end_row; r++) {
+-					int h = row_max_h[r];
+-					if (has_row_tracks &&
+-					    r < n_row_tracks &&
+-					    row_track_h[r] > 0) {
+-						h = row_track_h[r];
+-					}
+-					cell_h += h;
+-					if (r + 1 < end_row)
+-						cell_h += row_gap;
+-				}
+-
+-				y_pos = row_y_arr[slot_row];
+-				/* VitaBrowser patch 349: the item's outer
+-				 * height. The row already reserves its margins
+-				 * (child_total_h), but alignment compared the
+-				 * content height and the box sat at the row's
+-				 * top edge. */
+-				outer_h = child->height +
+-					child->padding[TOP] +
+-					child->padding[BOTTOM] +
+-					child->border[TOP].width +
+-					child->border[BOTTOM].width +
+-					(child->margin[TOP] != AUTO ?
+-					 child->margin[TOP] : 0) +
+-					(child->margin[BOTTOM] != AUTO ?
+-					 child->margin[BOTTOM] : 0);
+-
+-				self_align = CSS_ALIGN_SELF_AUTO;
+-				if (child->style != NULL) {
+-					self_align =
+-						css_computed_align_self(
+-							child->style);
+-				}
+-				if (self_align == CSS_ALIGN_SELF_AUTO ||
+-				    self_align == CSS_ALIGN_SELF_INHERIT) {
+-					effective = grid_align_items;
+-				} else {
+-					effective = self_align;
+-				}
+-				/* VitaBrowser unit 617: auto block margins take
+-				 * the cell's free height before align-self
+-				 * (11.2): both centre, a top one alone puts the
+-				 * item at the bottom, a bottom one at the top.
+-				 * The switch below then leaves it where it is. */
+-				if (child->margin[TOP] == AUTO ||
+-				    child->margin[BOTTOM] == AUTO) {
+-					int fh = cell_h - outer_h;
+-					if (fh < 0)
+-						fh = 0;
+-					if (child->margin[TOP] == AUTO &&
+-					    child->margin[BOTTOM] == AUTO)
+-						y_pos += fh / 2;
+-					else if (child->margin[TOP] == AUTO)
+-						y_pos += fh;
+-					effective = CSS_ALIGN_ITEMS_FLEX_START;
+-				}
+-
+-				switch (effective) {
+-				case CSS_ALIGN_ITEMS_FLEX_END:
+-					if (cell_h > outer_h) {
+-						y_pos += cell_h - outer_h;
+-					}
+-					break;
+-				case CSS_ALIGN_ITEMS_CENTER:
+-					if (cell_h > outer_h) {
+-						y_pos += (cell_h - outer_h) / 2;
+-					}
+-					break;
+-				case CSS_ALIGN_ITEMS_STRETCH:
+-					/* VitaBrowser unit 599: stretch (the grid
+-					 * default -- normal computes to it) fills
+-					 * the cell's height: an auto-height item
+-					 * grows by the cell's spare height, as in
+-					 * CSS Grid 11.6 / Box Alignment 6.1. It
+-					 * sat at its content height (cards in a
+-					 * row of different heights; an empty item
+-					 * in a 60px row was 0px). Not for an item
+-					 * with a set height or an auto vertical
+-					 * margin, nor a replaced one (an <img>'s
+-					 * normal is start in browsers, and libcss
+-					 * cannot tell normal from stretch). A px
+-					 * max-height caps it; any other max-height
+-					 * leaves the item as it was. */
+-					if (cell_h > outer_h && child->style != NULL &&
+-					    (!(child->flags & IS_REPLACED) ||
+-					     layout_control_stretches(child)) &&
+-					    child->object == NULL &&
+-					    child->margin[TOP] != AUTO &&
+-					    child->margin[BOTTOM] != AUTO) {
+-						css_fixed hl = 0, ml = 0;
+-						css_unit hu = CSS_UNIT_PX, mu = CSS_UNIT_PX;
+-						uint8_t ht = css_computed_height(
+-							child->style, &hl, &hu);
+-						uint8_t mt = css_computed_max_height(
+-							child->style, &ml, &mu);
+-						int grow = cell_h - outer_h;
+-						bool ok = (ht == CSS_HEIGHT_AUTO);
+-						if (ok && mt == CSS_MAX_HEIGHT_SET) {
+-							if (mu == CSS_UNIT_PX) {
+-								int cap = FIXTOINT(ml) -
+-									child->height;
+-								if (cap < grow)
+-									grow = cap;
+-							} else {
+-								ok = false;
+-							}
+-						}
+-						if (ok && grow > 0) {
+-							int target = child->height +
+-								grow;
+-							/* VitaBrowser unit 616: a
+-							 * grid item is laid out
+-							 * again at the stretched
+-							 * height, so its own rows
+-							 * fill it (two auto rows
+-							 * in a 50px cell: 25 each,
+-							 * not 10 and a gap), as
+-							 * pass 1b laid it out. */
+-							if ((child->type == BOX_GRID ||
+-							     child->type ==
+-							     BOX_INLINE_GRID) &&
+-							    slots[slot_index].cell_w > 0 &&
+-							    layout_grid_stretch_begin(
+-							    child, target)) {
+-								int sw = grid->width;
+-								int cw = slots[slot_index].
+-									cell_w;
+-								grid->width = cw;
+-								if (!layout_grid_item(child,
+-										cw, content))
+-									macsurf_debug_log_writef(
+-									"GRIDSAFE stretch relayout fail box=%p",
+-									(void *)child);
+-								grid->width = sw;
+-								layout_grid_stretch_end();
+-							}
+-							child->height = target;
+-							/* unit 730 */
+-							layout_center_control(
+-								child);
+-						}
+-					}
+-					break;
+-				case CSS_ALIGN_ITEMS_FLEX_START:
+-				case CSS_ALIGN_ITEMS_BASELINE:
+-				default:
+-					/* Top of cell - current behaviour. */
+-					break;
+-				}
+-
+-				/* 342: the grid's padding. 349: and, as
+-				 * everywhere in NetSurf, a box's y is its
+-				 * padding edge -- past its own top margin and
+-				 * border. Items with margin-top sat on the
+-				 * row's top edge, bordered ones poked their
+-				 * border above it. */
+-				child->y = y_pos + grid->padding[TOP] +
+-					(child->margin[TOP] != AUTO ?
+-					 child->margin[TOP] : 0) +
+-					child->border[TOP].width;
+-
+-				slot_index++;
+-				child = child->next;
+-			}
+-		}
+-
+-		/* Suppress unused-variable warnings from the legacy
+-		 * single-pass scaffolding the old loop relied on. */
+-		(void)child_index;
+-		(void)row_max_height;
+-		(void)row_index;
+-	}
+-
+-	/* unit 732: the column widths, for getComputedStyle: scripts count
+-	 * the columns of a grid by them */
+-	if (cols >= 1 && cols <= MACSURF_GRID_OCC_COLS) {
+-		if (grid->grid_columns == NULL ||
+-				grid->grid_columns[0] != cols) {
+-			talloc_free(grid->grid_columns);
+-			grid->grid_columns = talloc_array(grid, int, cols + 1);
+-		}
+-		if (grid->grid_columns != NULL) {
+-			grid->grid_columns[0] = cols;
+-			for (i = 0; i < cols; i++)
+-				grid->grid_columns[i + 1] = has_tracks &&
+-					i < MACSURF_GRID_TRACK_MAX ?
+-					track_widths[i] : col_width;
++				t->min = t->max = GRID_FIXED;
++				t->min_size = t->max_size = (int)
++					(((int64_t)height * t->pct) / 25600);
++			}
++			total = grid__size_tracks(&g, 1, height, 0,
++				ac == CSS_ALIGN_CONTENT_STRETCH ||
++				ac == CSS_ALIGN_CONTENT_INHERIT);
+ 		}
+ 	}
+-
+-	/* Set the grid container's height to fit all rows. Honour
+-	 * max-height / min-height from CSS. */
+-	if (grid->children == NULL && grid->height > row_y)
+-		row_y = grid->height;	/* unit 747: no rows, a set height */
+-	grid->height = row_y;
+-	if (grid->height < 0) grid->height = 0;
+-	if (max_height >= 0 && grid->height > max_height) {
+-		grid->height = max_height;
++	switch (ac) {
++	case CSS_ALIGN_CONTENT_FLEX_END:
++		how = CSS_JUSTIFY_CONTENT_FLEX_END;
++		break;
++	case CSS_ALIGN_CONTENT_CENTER:
++		how = CSS_JUSTIFY_CONTENT_CENTER;
++		break;
++	case CSS_ALIGN_CONTENT_SPACE_BETWEEN:
++		how = CSS_JUSTIFY_CONTENT_SPACE_BETWEEN;
++		break;
++	case CSS_ALIGN_CONTENT_SPACE_AROUND:
++		how = CSS_JUSTIFY_CONTENT_SPACE_AROUND;
++		break;
++	case CSS_ALIGN_CONTENT_SPACE_EVENLY:
++		how = CSS_JUSTIFY_CONTENT_SPACE_EVENLY;
++		break;
++	default:
++		how = CSS_JUSTIFY_CONTENT_FLEX_START;
++		break;
+ 	}
+-	if (min_height > 0 && grid->height < min_height) {
+-		grid->height = min_height;
++	grid__place_tracks(&g, 1, height - total, how);
++
++	/* the items in their areas */
++	align_items = css_computed_align_items(grid->style);
++	rtl = css_computed_direction(grid->style) == CSS_DIRECTION_RTL;
++	for (i = 0; i < g.n_items; i++) {
++		struct grid_item *it = &g.item[i];
++		struct box *b = it->box;
++		const int from = g.track[1][it->start[1]].pos;
++		const int area_w = grid__area(&g, it, 0);
++		const int area_h = grid__area(&g, it, 1);
++		const int start = rtl ? RIGHT : LEFT;
++		int room, left, outer_w;
++		uint8_t js, as = align_items;
++
++		/* across: the column axis runs from the right in rtl */
++		js = layout_grid_justify_effective(grid, b);
++		outer_w = (b->width + lh__delta_outer_width(b)) * GRID_U;
++		left = g.track[0][it->start[0]].pos + grid__offset(
++				area_w - outer_w,
++				b->margin[start] == AUTO,
++				b->margin[rtl ? LEFT : RIGHT] == AUTO,
++				js == CSS_JUSTIFY_ITEMS_CENTER ? 1 :
++				js == CSS_JUSTIFY_ITEMS_END ? 2 : 0);
++		if (rtl)
++			left = width - left - outer_w;
++		b->x = grid->padding[LEFT] + grid__px(left) +
++				lh__non_auto_margin(b, LEFT) +
++				b->border[LEFT].width;
++
++		/* and down */
++		if (b->style != NULL) {
++			uint8_t self = css_computed_align_self(b->style);
++
++			if (self != CSS_ALIGN_SELF_AUTO &&
++					self != CSS_ALIGN_SELF_INHERIT)
++				as = self;
++		}
++		if (as == CSS_ALIGN_ITEMS_STRETCH && b->margin[TOP] != AUTO &&
++				b->margin[BOTTOM] != AUTO) {
++			int grow = grid__stretch_by(b, grid__px(from + area_h) -
++					grid__px(from) -
++					grid__outer_height(b, b->height),
++					&content->unit_len_ctx);
++
++			if (grow != 0)
++				grid__stretch_item(grid, it, b->height + grow,
++						content);
++		}
++		room = area_h - grid__outer_height(b, b->height) * GRID_U;
++		b->y = grid->padding[TOP] + grid__px(from + grid__offset(room,
++				b->margin[TOP] == AUTO,
++				b->margin[BOTTOM] == AUTO,
++				as == CSS_ALIGN_ITEMS_CENTER ? 1 :
++				as == CSS_ALIGN_ITEMS_FLEX_END ? 2 : 0)) +
++				lh__non_auto_margin(b, TOP) +
++				b->border[TOP].width;
+ 	}
+ 
++	grid->height = grid__px(height);
++	grid__free(&g);
+ 	return true;
+ }
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -113,6 +113,14 @@
+ bool layout_grid_stretch_begin(struct box *grid, int height);
+ void layout_grid_stretch_end(void);
+ 
++/**
++ * VitaBrowser unit 750: the min- and max-content width of what is in a grid.
++ *
++ * \return false if there was no memory for it
++ */
++bool layout_grid_intrinsic(struct box *grid, const html_content *content,
++		int *min_width, int *max_width);
++
+ typedef uint8_t (*css_len_func)(
+ 		const css_computed_style *style,
+ 		css_fixed *length, css_unit *unit);
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -1554,7 +1554,8 @@
+ 		for (i = 1; i <= w[0]; i++) {
+ 			if (i > 1)
+ 				put(c->out, " ");
+-			put_px(c->out, w[i], 0);
++			put_num(c->out, w[i] / 64.0);
++			put(c->out, "px");
+ 		}
+ 		return;
+ 	}

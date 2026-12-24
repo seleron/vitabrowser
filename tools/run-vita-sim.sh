@@ -897,6 +897,7 @@ HTML-724-fragment file:///app0:/testpages/HTML-724-fragment.html
 HTML-724-elements file:///app0:/testpages/HTML-724-elements.html
 HTML-724-document file:///app0:/testpages/HTML-724-document.html
 HTML-725-name file:///app0:/testpages/HTML-725-name.html
+CSS-750-grid file:///app0:/testpages/CSS-750-grid.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3840,6 +3841,12 @@ for p724 in "HTML-724-page PM724 53" "HTML-724-fragment PT724 502" \
 	[ -n "$seg724" ] && printf '%s\n' "$seg724" | grep -o "\[js\] $2 [0-9]* FAIL.*" | head -20 | cut -c1-300 | sed 's/^/  /'
 	[ "$r724" = "$2: $3/$3 passed" ] || fail "parsed tree ($1)"
 done
+# Unit 750: grids: placement, track sizes, alignment, rtl, and grids of 300 and
+# 3000 items (more than 256 ended the browser).
+s750=$(pgseg CSS-750-grid | sed -n 's/.*gw title: \(GR750 [0-9]*\/[0-9]*\).*/\1/p' | tail -1)
+echo "  CSS-750-grid: ${s750:-no result} (GR750 517/517)"
+pgseg CSS-750-grid | grep -o '\[js\] GR750 row.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s750" = "GR750 517/517" ] || fail "grid layout"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
