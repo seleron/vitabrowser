@@ -1,0 +1,456 @@
+# libcss: a transform's translation is kept whole (patch 783)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 782)
+#
+#
+# - macsurf_translate replaces macsurf_transform_c: px, per cent of the box and em, along x and y,
+#   as fixed point numbers (they were 8 bit pixels and percentages; a translation of more than
+#   127 px was cut). css_computed_macsurf_translate() has them, NULL when there is none.
+# - p_macsurf_transform.c: several translate() add up, after a scale() or rotate() they are scaled
+#   and turned; matrix() and matrix3d(); translate3d(), vw, vh, calc().
+# - important.c: the new length of the value.
+# Needs 781-libcss.
+diff --git a/include/libcss/computed.h b/include/libcss/computed.h
+--- a/include/libcss/computed.h
++++ b/include/libcss/computed.h
+@@ -332,9 +332,10 @@
+ int32_t css_computed_macsurf_transform_b(
+ 		const css_computed_style *style);
+ 
+-/* VitaBrowser unit 742: the px that go with a percent translate (bit 31 of
+- * the transform): x in bits 31..16, y in bits 15..0, int16 each. */
+-int32_t css_computed_macsurf_transform_c(
++/* VitaBrowser unit 783: the transform's translation: px x, px y, per cent of
++ * the border box's width, of its height, em x, em y; NULL if there is none. The packed
++ * transform has bit 31 set when there is one, and no numbers of it. */
++const css_fixed *css_computed_macsurf_translate(
+ 		const css_computed_style *style);
+ 
+ /* fixes75: -macsurf-grid: <cols> [<rows>]. packed = (cols << 16) | rows.
+diff --git a/src/parse/important.c b/src/parse/important.c
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -559,9 +559,9 @@
+ 
+ 			case CSS_PROP_MACSURF_TRANSFORM:
+ 				if (value == 0x0080)
+-					offset += 5; /* rotation, tx, ty, sx, sy */
++					offset += 3; /* rotation, sx, sy */
+ 				else if (value == 0x0081)
+-					offset += 7; /* and px, py (742) */
++					offset += 9; /* and the move (783) */
+ 				break;
+ 
+ 			case CSS_PROP_MACSURF_GRID_ROWS:
+diff --git a/src/parse/properties/p_macsurf_transform.c b/src/parse/properties/p_macsurf_transform.c
+--- a/src/parse/properties/p_macsurf_transform.c
++++ b/src/parse/properties/p_macsurf_transform.c
+@@ -104,7 +104,7 @@
+ /** VitaBrowser unit 742: one length or percentage of a translate function,
+  * added to the two sums. A calc() may be both. */
+ static bool translate_part(css_language *c, const parserutils_vector *vector,
+-		int32_t *ctx, css_fixed *px, css_fixed *pct)
++		int32_t *ctx, css_fixed *px, css_fixed *pct, css_fixed *em)
+ {
+ 	const css_token *t = parserutils_vector_peek(vector, *ctx);
+ 	css_fixed v = 0;
+@@ -126,15 +126,69 @@
+ 		return false;
+ 	if (unit & UNIT_PCT)
+ 		*pct = css_add_fixed(*pct, v);
+-	else if (unit == UNIT_REM || unit == UNIT_EM)
++	else if (unit == UNIT_EM)
++		*em = css_add_fixed(*em, v);
++	else if (unit == UNIT_REM)
+ 		/* the size the rewriter assumes; it was 1px */
+ 		*px = css_add_fixed(*px, css_multiply_fixed(v,
+ 				INTTOFIX(16)));
++	else if (unit == UNIT_VW)	/* unit 783: of the Vita's screen */
++		*px = css_add_fixed(*px, css_multiply_fixed(v,
++				FLTTOFIX(9.6)));
++	else if (unit == UNIT_VH)
++		*px = css_add_fixed(*px, css_multiply_fixed(v,
++				FLTTOFIX(5.44)));
+ 	else
+ 		*px = css_add_fixed(*px, v);
+ 	return true;
+ }
+ 
++/** VitaBrowser unit 783: add a translation to those before it. After a scale()
++ * or a rotate() it goes along the turned and scaled axes. */
++static void move_by(css_fixed move[6], const css_fixed by[6],
++		css_fixed rotation, css_fixed scale_x, css_fixed scale_y)
++{
++	double r = FIXTOFLT(rotation) * 3.14159265358979 / 180.0;
++	int i;
++
++	for (i = 0; i < 6; i += 2) {
++		double x = FIXTOFLT(by[i]) * FIXTOFLT(scale_x);
++		double y = FIXTOFLT(by[i + 1]) * FIXTOFLT(scale_y);
++
++		/* (per cent of the width along y cannot be kept: as if not
++		 * turned) */
++		if (rotation != 0 && i != 2) {
++			double t = x * cos(r) - y * sin(r);
++
++			y = x * sin(r) + y * cos(r);
++			x = t;
++		}
++		move[i] = css_add_fixed(move[i], FLTTOFIX(x));
++		move[i + 1] = css_add_fixed(move[i + 1], FLTTOFIX(y));
++	}
++}
++
++/** VitaBrowser unit 783: the numbers of matrix() or matrix3d(), which end at
++ * the ')'. \return how many */
++static int matrix_numbers(const parserutils_vector *vector, int32_t *ctx,
++		double m[16])
++{
++	const css_token *t;
++	int n = 0;
++
++	while ((t = parserutils_vector_iterate(vector, ctx)) != NULL &&
++			!tokenIsChar(t, ')')) {
++		struct css_math_value v;
++
++		if (t->type == CSS_TOKEN_S || tokenIsChar(t, ','))
++			continue;
++		if (n == 16 || !css__math_token(t, &v) || v.unit[0] != '\0')
++			return 0;
++		m[n++] = v.v;
++	}
++	return n;
++}
++
+ css_error css__parse_macsurf_transform(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result)
+@@ -144,9 +198,7 @@
+ 	const css_token *token;
+ 	enum flag_value flag_value;
+ 	css_fixed rotation = 0;     /* Q22.10 deg */
+-	css_fixed tx = 0;           /* Q22.10 px  */
+-	css_fixed ty = 0;           /* Q22.10 px  */
+-	css_fixed tx_pct = 0, ty_pct = 0;	/* unit 742: Q22.10 % */
++	css_fixed move[6] = { 0, 0, 0, 0, 0, 0 };	/* unit 783: px, %, em */
+ 	/* fixes73: scale defaults to 1.0 (identity). Stored in Q22.10
+ 	 * for consistency with the other css_fixed values; cascade
+ 	 * packs both into the macsurf_transform_b storage slot. */
+@@ -278,6 +330,7 @@
+ 		} else if (is_translate) {
+ 			int32_t arg_ctx = *ctx;
+ 			bool got = true;
++			css_fixed by[6] = { 0, 0, 0, 0, 0, 0 };
+ 
+ 			/* fixes201/610: compose by accumulating; respect the
+ 			 * axis. translateY(v) sets Y; translate() and
+@@ -287,10 +340,10 @@
+ 			consumeWhitespace(vector, ctx);
+ 			if (translate_axis_y) {
+ 				got = translate_part(c, vector, ctx,
+-						&ty, &ty_pct);
++						&by[1], &by[3], &by[5]);
+ 			} else {
+ 				got = translate_part(c, vector, ctx,
+-						&tx, &tx_pct);
++						&by[0], &by[2], &by[4]);
+ 				consumeWhitespace(vector, ctx);
+ 				if (got && !translate_axis_x && tokenIsChar(
+ 						parserutils_vector_peek(vector,
+@@ -298,7 +351,7 @@
+ 					parserutils_vector_iterate(vector, ctx);
+ 					consumeWhitespace(vector, ctx);
+ 					got = translate_part(c, vector, ctx,
+-							&ty, &ty_pct);
++							&by[1], &by[3], &by[5]);
+ 				}
+ 			}
+ 			got_any = 1;
+@@ -308,6 +361,7 @@
+ 				skip_function_args(vector, ctx);
+ 				continue;
+ 			}
++			move_by(move, by, rotation, scale_x, scale_y);
+ 			/* skip until ')' */
+ 			consumeWhitespace(vector, ctx);
+ 			token = parserutils_vector_iterate(vector, ctx);
+@@ -402,6 +456,41 @@
+ 				}
+ 				token = parserutils_vector_iterate(vector, ctx);
+ 			}
++		} else if (strncasecmp(fname, "matrix", 6) == 0) {
++			/* unit 783: what a rotation, a scale and a move make
++			 * of it; it may not be skewed */
++			int32_t arg_ctx = *ctx;
++			double m[16];
++			int n = matrix_numbers(vector, ctx, m);
++			int col = n == 16 ? 4 : 2;	/* of the y axis */
++
++			if (n == 6 || n == 16) {
++				double *e = n == 16 ? m + 12 : m + 4;
++				css_fixed by[6] = { 0, 0, 0, 0, 0, 0 };
++				double sx = sqrt(m[0] * m[0] + m[1] * m[1]);
++				double sy = sqrt(m[col] * m[col] +
++						m[col + 1] * m[col + 1]);
++
++				if (fabs(e[0]) > 1e6 || fabs(e[1]) > 1e6 ||
++						sx > 32 || sy > 32) {
++					*ctx = orig_ctx;
++					return CSS_INVALID;
++				}
++				by[0] = FLTTOFIX(e[0]);
++				by[1] = FLTTOFIX(e[1]);
++				move_by(move, by, rotation, scale_x, scale_y);
++				if (sx > 0)
++					rotation += FLTTOFIX(atan2(m[1], m[0]) *
++						180.0 / 3.14159265358979);
++				scale_x = css_multiply_fixed(scale_x,
++						FLTTOFIX(sx));
++				scale_y = css_multiply_fixed(scale_y,
++						FLTTOFIX(sy));
++			} else {
++				*ctx = arg_ctx;
++				skip_function_args(vector, ctx);
++			}
++			got_any = 1;
+ 		} else {
+ 			/* Unknown / unsupported function - consume to ')' */
+ 			skip_function_args(vector, ctx);
+@@ -414,25 +503,21 @@
+ 		return CSS_INVALID;
+ 	}
+ 
+-	/* fixes610: 0x0081 == SET with percent translate; 0x0080 == SET (px).
+-	 * fixes73: append scale_x and scale_y in addition to the
+-	 * rotation/translate triple. Unit 742: 0x0081 has the px that go with
+-	 * the percentages after those. */
+-	if (tx_pct == 0 && ty_pct == 0) {
++	/* 0x0081: with a translation (unit 783: its px and per cent) */
++	if (move[0] == 0 && move[1] == 0 && move[2] == 0 && move[3] == 0 &&
++			move[4] == 0 && move[5] == 0) {
+ 		error = css__stylesheet_style_appendOPV(result,
+ 				CSS_PROP_MACSURF_TRANSFORM, 0, 0x0080);
+ 		if (error != CSS_OK)
+ 			return error;
+-		return css__stylesheet_style_vappend(result, 5,
+-				(css_fixed)rotation, (css_fixed)tx, (css_fixed)ty,
+-				(css_fixed)scale_x, (css_fixed)scale_y);
++		return css__stylesheet_style_vappend(result, 3, rotation,
++				scale_x, scale_y);
+ 	}
+ 	error = css__stylesheet_style_appendOPV(result,
+ 			CSS_PROP_MACSURF_TRANSFORM, 0, 0x0081);
+ 	if (error != CSS_OK)
+ 		return error;
+-	return css__stylesheet_style_vappend(result, 7,
+-			(css_fixed)rotation, (css_fixed)tx_pct, (css_fixed)ty_pct,
+-			(css_fixed)scale_x, (css_fixed)scale_y,
+-			(css_fixed)tx, (css_fixed)ty);
++	return css__stylesheet_style_vappend(result, 9, rotation, scale_x,
++			scale_y, move[0], move[1], move[2], move[3], move[4],
++			move[5]);
+ }
+diff --git a/src/select/autogenerated_computed.h b/src/select/autogenerated_computed.h
+--- a/src/select/autogenerated_computed.h
++++ b/src/select/autogenerated_computed.h
+@@ -284,9 +284,10 @@
+ 	 * and scale_y_q88 (bits 15..0). Identity = 0x01000100 (1.0, 1.0).
+ 	 * Zero = author wrote scale(0). */
+ 	int32_t macsurf_transform_b;
+-	/* VitaBrowser unit 742: the px that go with a percent translate:
+-	 * x (bits 31..16) and y (bits 15..0), int16 each. */
+-	int32_t macsurf_transform_c;
++	/* VitaBrowser unit 783: the translation: px x, px y, per cent of the
++	 * box's width, of its height, em x, em y. Bit 31 of the transform:
++	 * there is one. */
++	css_fixed macsurf_translate[6];
+ 	/* fixes75: -macsurf-grid: cols (bits 31..16) and rows (bits 15..0).
+ 	 * rows == 0 means auto-rows. */
+ 	int32_t macsurf_grid;
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -675,9 +675,15 @@
+ 	return get_macsurf_transform_b_raw(style);
+ }
+ 
+-int32_t css_computed_macsurf_transform_c(const css_computed_style *style)
++const css_fixed *css_computed_macsurf_translate(const css_computed_style *style)
+ {
+-	return style->i.macsurf_transform_c;
++	int32_t packed = 0;
++
++	if (get_macsurf_transform(style, &packed) !=
++			CSS_MACSURF_TRANSFORM_SET ||
++			((uint32_t) packed >> 31) == 0)
++		return NULL;
++	return style->i.macsurf_translate;
+ }
+ 
+ uint8_t css_computed_macsurf_grid(const css_computed_style *style,
+diff --git a/src/select/properties/s_macsurf_transform.c b/src/select/properties/s_macsurf_transform.c
+--- a/src/select/properties/s_macsurf_transform.c
++++ b/src/select/properties/s_macsurf_transform.c
+@@ -5,6 +5,8 @@
+  * Copyright 2026 MacSurf (fixes71)
+  */
+ 
++#include <string.h>
++
+ #include "bytecode/bytecode.h"
+ #include "bytecode/opcodes.h"
+ #include "select/propset.h"
+@@ -38,48 +40,26 @@
+ 	return (int32_t)out;
+ }
+ 
+-/* fixes71 -- pack rotation + translate into one int32_t storage slot.
+- *   bits 31..16 rotation angle Q10.6 deg (signed, treated mod 360)
+- *   bits 15..8  translate-x int8 px (-128..127)
+- *   bits 7..0   translate-y int8 px (-128..127)
++/* fixes71 -- pack the rotation into one int32_t storage slot.
++ *   bit  31     there is a translation (unit 783: macsurf_translate[])
++ *   bits 30..16 rotation angle Q10.6 deg (signed, in (-180, 180])
++ *   bits 15..0  not used
+  *
+  * Rotation conversion: bytecode rotation arrives as Q22.10 degrees
+  * (the libcss native unit format). Shift right by 4 to land in Q10.6
+- * (one degree = 64 ticks).  Wrap into ±32768 range so the int16 cast
+- * doesn't overflow.
+- *
+- * Translation arrives as Q22.10 px. Shift right by 10 to land in
+- * integer px; clamp to int8 range. */
+-static int32_t macsurf_transform_pack(css_fixed rotation,
+-		css_fixed tx, css_fixed ty, int translate_is_pct)
++ * (one degree = 64 ticks). */
++static int32_t macsurf_transform_pack(css_fixed rotation, bool translated)
+ {
+ 	int32_t rot_q106 = (int32_t)(rotation >> 4);
+-	int32_t tx_px = (int32_t)(tx >> 10);
+-	int32_t ty_px = (int32_t)(ty >> 10);
+ 	int32_t half = 180 * 64;  /* 180deg in Q10.6 */
+ 	int32_t full = 360 * 64;  /* 360deg in Q10.6 */
+-	uint32_t out;
+ 
+-	/* fixes610: rotation now occupies bits 30..16 (15-bit signed) so bit
+-	 * 31 can flag percent-translate. Wrap into (-180,180] to fit the
+-	 * narrower field; the value is mod-360 identical and the unpack
+-	 * re-normalises to 0..359. */
+-	while (rot_q106 <= -half) rot_q106 += full;
+-	while (rot_q106 >   half) rot_q106 -= full;
+-
+-	/* tx/ty hold px, or (when translate_is_pct) the raw percent number
+-	 * (-100..100 comfortably fits int8); redraw resolves % vs box size. */
+-	if (tx_px > 127) tx_px = 127;
+-	if (tx_px < -128) tx_px = -128;
+-	if (ty_px > 127) ty_px = 127;
+-	if (ty_px < -128) ty_px = -128;
+-
+-	out = ((translate_is_pct ? 1u : 0u)          << 31) |
+-	      (((uint32_t)(rot_q106 & 0x7fff))        << 16) |
+-	      (((uint32_t)((uint8_t)tx_px))           << 8)  |
+-	       ((uint32_t)((uint8_t)ty_px));
++	rot_q106 %= full;
++	if (rot_q106 <= -half) rot_q106 += full;
++	if (rot_q106 >   half) rot_q106 -= full;
+ 
+-	return (int32_t)out;
++	return (int32_t) ((translated ? 1u << 31 : 0u) |
++			((uint32_t) (rot_q106 & 0x7fff)) << 16);
+ }
+ 
+ css_error css__cascade_macsurf_transform(uint32_t opv, css_style *style,
+@@ -87,50 +67,38 @@
+ {
+ 	uint16_t value = CSS_MACSURF_TRANSFORM_INHERIT;
+ 	css_fixed rotation = 0;
+-	css_fixed tx = 0;
+-	css_fixed ty = 0;
++	css_fixed move[6] = { 0, 0, 0, 0, 0, 0 };	/* unit 783 */
+ 	css_fixed scale_x = (css_fixed)(1 << 10);  /* identity 1.0 in Q22.10 */
+ 	css_fixed scale_y = (css_fixed)(1 << 10);
+ 	int32_t packed = 0;
+ 	int32_t packed_b = (int32_t)0x01000100;    /* identity sentinel */
+-	int32_t packed_c = 0;	/* VitaBrowser unit 742 */
+ 	css_error err;
++	int i;
+ 
+ 	if (hasFlagValue(opv) == false) {
+ 		switch (getValue(opv)) {
+ 		case 0x0000: /* NONE */
+ 			value = CSS_MACSURF_TRANSFORM_NONE;
+ 			break;
+-		case 0x0080: /* SET (px translate) */
+-		case 0x0081: /* fixes610: SET with percent translate */
++		case 0x0080: /* SET, no translation */
++		case 0x0081: /* SET with one */
+ 			value = CSS_MACSURF_TRANSFORM_SET;
+ 			rotation = *((css_fixed *) style->bytecode);
+ 			advance_bytecode(style, sizeof(css_fixed));
+-			tx = *((css_fixed *) style->bytecode);
+-			advance_bytecode(style, sizeof(css_fixed));
+-			ty = *((css_fixed *) style->bytecode);
+-			advance_bytecode(style, sizeof(css_fixed));
+ 			scale_x = *((css_fixed *) style->bytecode);
+ 			advance_bytecode(style, sizeof(css_fixed));
+ 			scale_y = *((css_fixed *) style->bytecode);
+ 			advance_bytecode(style, sizeof(css_fixed));
+-			packed = macsurf_transform_pack(rotation, tx, ty,
+-					getValue(opv) == 0x0081 ? 1 : 0);
++			if (getValue(opv) == 0x0081)
++				for (i = 0; i < 6; i++) {
++					move[i] = *((css_fixed *)
++							style->bytecode);
++					advance_bytecode(style,
++							sizeof(css_fixed));
++				}
++			packed = macsurf_transform_pack(rotation,
++					getValue(opv) == 0x0081);
+ 			packed_b = macsurf_transform_b_pack(scale_x, scale_y);
+-			if (getValue(opv) == 0x0081) {
+-				int32_t px, py;
+-
+-				px = FIXTOINT(*((css_fixed *) style->bytecode));
+-				advance_bytecode(style, sizeof(css_fixed));
+-				py = FIXTOINT(*((css_fixed *) style->bytecode));
+-				advance_bytecode(style, sizeof(css_fixed));
+-				if (px > 32767) px = 32767;
+-				if (px < -32767) px = -32767;
+-				if (py > 32767) py = 32767;
+-				if (py < -32767) py = -32767;
+-				packed_c = (int32_t) (((uint32_t) px << 16) |
+-						((uint32_t) py & 0xffff));
+-			}
+ 			break;
+ 		}
+ 	}
+@@ -140,7 +108,8 @@
+ 		err = set_macsurf_transform(state->computed, value, packed);
+ 		if (err != CSS_OK) return err;
+ 		set_macsurf_transform_b_raw(state->computed, packed_b);
+-		state->computed->i.macsurf_transform_c = packed_c;
++		memcpy(state->computed->i.macsurf_translate, move,
++				sizeof(move));
+ 		return CSS_OK;
+ 	}
+ 
+@@ -163,7 +132,8 @@
+ 	 * coerces back to identity - so scale-only rules looked like they
+ 	 * never took effect. */
+ 	set_macsurf_transform_b_raw(state->computed, (int32_t)0x01000100);
+-	state->computed->i.macsurf_transform_c = 0;
++	memset(state->computed->i.macsurf_translate, 0,
++			sizeof(state->computed->i.macsurf_translate));
+ 	return set_macsurf_transform(state->computed,
+ 			CSS_MACSURF_TRANSFORM_NONE, 0);
+ }
+@@ -185,7 +155,8 @@
+ 	 * dropped the scale field and the plotter saw 0/identity. */
+ 	integer_b = get_macsurf_transform_b_raw(from);
+ 	set_macsurf_transform_b_raw(to, integer_b);
+-	to->i.macsurf_transform_c = from->i.macsurf_transform_c;
++	memcpy(to->i.macsurf_translate, from->i.macsurf_translate,
++			sizeof(to->i.macsurf_translate));
+ 
+ 	return set_macsurf_transform(to, type, integer);
+ }

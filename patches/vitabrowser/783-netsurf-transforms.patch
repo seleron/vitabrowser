@@ -1,0 +1,1244 @@
+# netsurf: transforms move and scale all of a box, not its background alone (patch 783)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 782)
+#
+#
+# translate() moved the background and the border of a box, by up to 127 px; its text, pictures and
+# children stayed. scale() was the same. So sliders showed the wrong slide, centred dialogs and
+# menus (translate(-50%, -50%)) had their contents beside their frame.
+# - box_inspect.c, box_ink.h: how far a box is moved (libcss keeps px, per cent and em apart, 783-
+#   libcss), by what it is scaled, where a point of it is on the page. A transformed box is what
+#   positioned and fixed boxes in it are placed by, and it draws the floats in it.
+# - redraw.c: the whole subtree is drawn moved, and scaled when the scale is the same both ways.
+# - interaction.c, textselection.c, form.c, object.c, frames.c, box_textarea.c, html.c: clicks,
+#   carets, selections, menus, frames where the box is drawn. A float is hit before the blocks it
+#   lies on, also without a transform.
+# - layout.c: the scroll size counts boxes where they are drawn.
+# - macsurf_qjs.c, computed_value.c: getBoundingClientRect() with moves, scales and turns; offsetParent,
+#   offsetLeft below 0; the matrix of getComputedStyle().
+# - desktop/knockout.c: a box the plotter turns cuts no hole in what is under it.
+# Needs 783-libcss.
+diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -61,6 +61,96 @@
+ }
+ 
+ /**
++ * VitaBrowser unit 783: how far a transform moves a box of bw x bh CSS px (its
++ * border box).
++ *
++ * \return false if it does not
++ */
++static inline bool box_transform_move(const css_computed_style *style,
++		int bw, int bh, float *dx, float *dy)
++{
++	const css_fixed *move = style != NULL ?
++			css_computed_macsurf_translate(style) : NULL;
++
++	*dx = *dy = 0;
++	if (move == NULL)
++		return false;
++	*dx = FIXTOFLT(move[0]) + FIXTOFLT(move[2]) * (float) bw / 100.0f;
++	*dy = FIXTOFLT(move[1]) + FIXTOFLT(move[3]) * (float) bh / 100.0f;
++	if (move[4] != 0 || move[5] != 0) {
++		css_fixed size = 0;
++		css_unit unit = CSS_UNIT_PX;
++		float em;
++
++		css_computed_font_size(style, &size, &unit);
++		em = FIXTOFLT(size) * (unit == CSS_UNIT_PT ? 4.0f / 3.0f : 1);
++		*dx += FIXTOFLT(move[4]) * em;
++		*dy += FIXTOFLT(move[5]) * em;
++	}
++	return true;
++}
++
++/**
++ * VitaBrowser unit 783: the scale of a transform that redraw applies to the box
++ * and all that is in it: one that is the same along both axes, not turned.
++ *
++ * \return 1 if there is none, or the plotters have to do it
++ */
++static inline float box_transform_zoom(const css_computed_style *style)
++{
++	int32_t tfm = 0;
++	uint32_t b;
++
++	if (style == NULL || css_computed_macsurf_transform(style, &tfm) !=
++			CSS_MACSURF_TRANSFORM_SET ||
++			((uint32_t) tfm & 0x7fff0000) != 0)
++		return 1;
++	b = (uint32_t) css_computed_macsurf_transform_b(style);
++	if ((b >> 16) != (b & 0xffff) || (b >> 16) < 3)
++		return 1;
++	return (float) (b >> 16) / 256.0f;
++}
++
++/**
++ * VitaBrowser unit 783: is there nothing left of a box, scaled to 0? (A menu
++ * that is closed, a card that has yet to grow.)
++ */
++static inline bool box_transform_gone(const css_computed_style *style)
++{
++	int32_t tfm = 0;
++	uint32_t b;
++
++	if (style == NULL || css_computed_macsurf_transform(style, &tfm) !=
++			CSS_MACSURF_TRANSFORM_SET)
++		return false;
++	b = (uint32_t) css_computed_macsurf_transform_b(style);
++	return (b >> 16) == 0 || (b & 0xffff) == 0;
++}
++
++/**
++ * VitaBrowser unit 783: what is left of a transform for the plotters, which
++ * only turn and scale backgrounds, borders and text by themselves. (Redraw
++ * has moved the box; box_transform_zoom().)
++ *
++ * \return false if nothing is
++ */
++static inline bool box_transform_rest(const css_computed_style *style,
++		int *transform, int *transform_b)
++{
++	int32_t tfm = 0;
++
++	*transform = 0;
++	*transform_b = 0x01000100;
++	if (style == NULL || css_computed_macsurf_transform(style, &tfm) !=
++			CSS_MACSURF_TRANSFORM_SET)
++		return false;
++	*transform = (int) ((uint32_t) tfm & 0x7fff0000);
++	if (box_transform_zoom(style) == 1)
++		*transform_b = (int) css_computed_macsurf_transform_b(style);
++	return *transform != 0 || *transform_b != 0x01000100;
++}
++
++/**
+  * VitaBrowser unit 631: a box's transform-origin, from its border box's
+  * top-left, in the units of bw / bh (CSS px times scale).
+  *
+@@ -141,6 +231,7 @@
+ 		tfm_b = css_computed_macsurf_transform_b(style);
+ 	else
+ 		tfm = 0;
++	tfm &= 0x7fff0000;	/* unit 783: the move is not the box's own */
+ 	/* fixes77: an animated rotation replaces the angle at draw time,
+ 	 * so no single angle bounds it. */
+ 	animated = css_computed_macsurf_animation_rotate(style, &anim_rot) ==
+@@ -149,8 +240,7 @@
+ 	if (tfm != 0 || animated ||
+ 			(tfm_b != 0 && tfm_b != (int32_t)0x01000100)) {
+ 		/* The plotter's quad: scale about the centre (Q8.8, 0 = 1),
+-		 * rotate (Q10.6 degrees in bits 30..16), translate by the
+-		 * int8 tx/ty in bits 15..0 unless bit 31 (percent) is set. */
++		 * rotate (Q10.6 degrees in bits 30..16). */
+ 		int sx = (int)((((uint32_t)tfm_b) >> 16) & 0xffff);
+ 		int sy = (int)(((uint32_t)tfm_b) & 0xffff);
+ 		float hw, hh, ex, ey, tx = 0, ty = 0;
+@@ -173,10 +263,6 @@
+ 			ex = hw * c + hh * s;
+ 			ey = hw * s + hh * c;
+ 		}
+-		if (((((uint32_t)tfm) >> 31) & 1) == 0) {
+-			tx = (float)(int8_t)((((uint32_t)tfm) >> 8) & 0xff);
+-			ty = (float)(int8_t)(((uint32_t)tfm) & 0xff);
+-		}
+ 		/* VitaBrowser unit 631: about an origin d from the centre the
+ 		 * quad's centre moves by d - M d (M = rotate * scale). */
+ 		{
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -24,6 +24,7 @@
+ 
+ #include <stdio.h>
+ #include <stdint.h>
++#include <math.h>
+ #include <dom/dom.h>
+ 
+ #include "utils/utils.h"
+@@ -39,6 +40,7 @@
+ #include "html/private.h"
+ #include "html/box.h"
+ #include "html/box_inspect.h"
++#include "html/box_ink.h"	/* unit 783 */
+ 
+ /**
+  * Direction to move in a box-tree walk
+@@ -201,6 +203,184 @@
+ }
+ 
+ 
++/* exported interface documented in html/box_inspect.h */
++bool box_transformable(const struct box *b)
++{
++	if (b->style == NULL)
++		return false;
++	switch (b->type) {
++	case BOX_TEXT:
++	case BOX_INLINE_END:
++	case BOX_BR:
++	case BOX_INLINE_CONTAINER:
++	case BOX_FLOAT_LEFT:
++	case BOX_FLOAT_RIGHT:
++		return false;
++	case BOX_INLINE:
++		return b->object != NULL || b->gadget != NULL ||
++				(b->flags & (IFRAME | REPLACE_DIM)) != 0;
++	default:
++		return b->parent == NULL || b->parent->list_marker != b;
++	}
++}
++
++/* exported interface documented in html/box_inspect.h */
++bool box_is_transformed(const struct box *b)
++{
++	int32_t tfm;
++
++	return b->style != NULL && css_computed_macsurf_transform(b->style,
++			&tfm) == CSS_MACSURF_TRANSFORM_SET &&
++			box_transformable(b);
++}
++
++static void box_border_size(const struct box *b, int *w, int *h)
++{
++	*w = b->border[LEFT].width + b->padding[LEFT] + b->width +
++			b->padding[RIGHT] + b->border[RIGHT].width;
++	*h = b->border[TOP].width + b->padding[TOP] + b->height +
++			b->padding[BOTTOM] + b->border[BOTTOM].width;
++}
++
++/* exported interface documented in html/box_inspect.h */
++bool box_translation(const struct box *b, int *dx, int *dy)
++{
++	float x, y;
++	int w, h;
++
++	*dx = *dy = 0;
++	if (b->style == NULL || css_computed_macsurf_translate(b->style) ==
++			NULL || !box_transformable(b))
++		return false;
++	box_border_size(b, &w, &h);
++	box_transform_move(b->style, w, h, &x, &y);
++	*dx = (int) lroundf(x);
++	*dy = (int) lroundf(y);
++	return *dx != 0 || *dy != 0;
++}
++
++/* exported interface documented in html/box_inspect.h */
++bool box_shift(const struct box *b, int *dx, int *dy)
++{
++	const struct box *p;
++	int x, y;
++
++	if (!box_is_float(b))
++		return box_translation(b, dx, dy);
++	*dx = *dy = 0;
++	for (p = b->parent; p != NULL && p != b->float_container;
++			p = p->parent)
++		if (box_translation(p, &x, &y)) {
++			*dx += x;
++			*dy += y;
++		}
++	return *dx != 0 || *dy != 0;
++}
++
++/* one box's transform, on points from the corner of its padding box */
++static void box_transform_points(const struct box *b, float x[4], float y[4])
++{
++	int w, h, tfm, q, i;
++	uint32_t scale;
++	float ox, oy, dx, dy, c, s;
++
++	if (!box_is_transformed(b))
++		return;
++	css_computed_macsurf_transform(b->style, &tfm);
++	scale = (uint32_t) css_computed_macsurf_transform_b(b->style);
++	box_border_size(b, &w, &h);
++	box_transform_origin(b->style, w, h, 1.0f, &ox, &oy);
++	ox -= b->border[LEFT].width;
++	oy -= b->border[TOP].width;
++	box_transform_move(b->style, w, h, &dx, &dy);
++	q = (int) ((uint32_t) tfm >> 16 & 0x7fff);
++	if (q & 0x4000)
++		q -= 0x8000;
++	c = cosf((float) q / 64.0f * (float) M_PI / 180.0f);
++	s = sinf((float) q / 64.0f * (float) M_PI / 180.0f);
++	for (i = 0; i < 4; i++) {
++		float px = (x[i] - ox) * (float) (scale >> 16) / 256.0f;
++		float py = (y[i] - oy) * (float) (scale & 0xffff) / 256.0f;
++
++		x[i] = ox + dx + (q == 0 ? px : px * c - py * s);
++		y[i] = oy + dy + (q == 0 ? py : px * s + py * c);
++	}
++}
++
++/* exported interface documented in html/box_inspect.h */
++void box_rect_drawn(struct box *b, float *x0, float *y0, float *x1, float *y1)
++{
++	float x[4] = { *x0, *x1, *x1, *x0 }, y[4] = { *y0, *y0, *y1, *y1 };
++	int i;
++
++	for (;;) {
++		struct box *up = b->parent, *p;
++
++		if (up != NULL && box_is_float(b)) {
++			/* the boxes between: each about its own place */
++			int fx, fy, px, py;
++
++			up = b->float_container;
++			box_coords(b, &fx, &fy);
++			for (i = 0; i < 4; i++) {
++				x[i] += fx;
++				y[i] += fy;
++			}
++			for (p = b->parent; p != NULL && p != up;
++					p = p->parent) {
++				if (!box_is_transformed(p))
++					continue;
++				box_coords(p, &px, &py);
++				for (i = 0; i < 4; i++) {
++					x[i] -= px;
++					y[i] -= py;
++				}
++				box_transform_points(p, x, y);
++				for (i = 0; i < 4; i++) {
++					x[i] += px;
++					y[i] += py;
++				}
++			}
++			box_coords(up, &fx, &fy);
++			for (i = 0; i < 4; i++) {
++				x[i] -= fx;
++				y[i] -= fy;
++			}
++			b = up;
++			continue;
++		}
++		box_transform_points(b, x, y);
++		for (i = 0; i < 4; i++) {
++			x[i] += b->x;
++			y[i] += b->y;
++			if (up != NULL) {
++				x[i] -= scrollbar_get_offset(up->scroll_x);
++				y[i] -= scrollbar_get_offset(up->scroll_y);
++			}
++		}
++		if (up == NULL)
++			break;
++		b = up;
++	}
++	*x0 = fminf(fminf(x[0], x[1]), fminf(x[2], x[3]));
++	*x1 = fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3]));
++	*y0 = fminf(fminf(y[0], y[1]), fminf(y[2], y[3]));
++	*y1 = fmaxf(fmaxf(y[0], y[1]), fmaxf(y[2], y[3]));
++}
++
++/* unit 783: where a box is in its parent, as it is drawn */
++static inline void box_step(const struct box *b, int sign, int *x, int *y)
++{
++	int dx, dy;
++
++	*x += sign * b->x;
++	*y += sign * b->y;
++	if (box_shift(b, &dx, &dy)) {
++		*x += sign * dx;
++		*y += sign * dy;
++	}
++}
++
+ /**
+  * Move from box to next box in given direction, adjusting for box coord change
+  *
+@@ -221,8 +401,7 @@
+ 		b = b->children;
+ 		if (b == NULL)
+ 			break;
+-		*x += b->x;
+-		*y += b->y;
++		box_step(b, 1, x, y);
+ 		if (!box_is_float(b)) {
+ 			rb = b;
+ 			break;
+@@ -231,20 +410,17 @@
+ 
+ 	case BOX_WALK_NEXT_SIBLING:
+ 		do {
+-			*x -= b->x;
+-			*y -= b->y;
++			box_step(b, -1, x, y);
+ 			b = b->next;
+ 			if (b == NULL)
+ 				break;
+-			*x += b->x;
+-			*y += b->y;
++			box_step(b, 1, x, y);
+ 		} while (box_is_float(b));
+ 		rb = b;
+ 		break;
+ 
+ 	case BOX_WALK_PARENT:
+-		*x -= b->x;
+-		*y -= b->y;
++		box_step(b, -1, x, y);
+ 		rb = b->parent;
+ 		break;
+ 
+@@ -252,25 +428,21 @@
+ 		b = b->float_children;
+ 		if (b == NULL)
+ 			break;
+-		*x += b->x;
+-		*y += b->y;
++		box_step(b, 1, x, y);
+ 		rb = b;
+ 		break;
+ 
+ 	case BOX_WALK_NEXT_FLOAT_SIBLING:
+-		*x -= b->x;
+-		*y -= b->y;
++		box_step(b, -1, x, y);
+ 		b = b->next_float;
+ 		if (b == NULL)
+ 			break;
+-		*x += b->x;
+-		*y += b->y;
++		box_step(b, 1, x, y);
+ 		rb = b;
+ 		break;
+ 
+ 	case BOX_WALK_FLOAT_CONTAINER:
+-		*x -= b->x;
+-		*y -= b->y;
++		box_step(b, -1, x, y);
+ 		rb = b->float_container;
+ 		break;
+ 
+@@ -584,11 +756,27 @@
+ 
+ 
+ /* Exported function documented in html/box.h */
++void box_coords_drawn(struct box *box, int *x, int *y)
++{
++	int dx, dy;
++
++	box_coords(box, x, y);
++	while (box != NULL) {
++		if (box_shift(box, &dx, &dy)) {
++			*x += dx;
++			*y += dy;
++		}
++		box = box_is_float(box) ? box->float_container : box->parent;
++	}
++}
++
++
++/* Exported function documented in html/box.h */
+ void box_bounds(struct box *box, struct rect *r)
+ {
+ 	int width, height;
+ 
+-	box_coords(box, &r->x0, &r->y0);
++	box_coords_drawn(box, &r->x0, &r->y0);
+ 
+ 	width = box->padding[LEFT] + box->width + box->padding[RIGHT];
+ 	height = box->padding[TOP] + box->height + box->padding[BOTTOM];
+@@ -674,8 +862,9 @@
+ 	    css_computed_position(b->style) != CSS_POSITION_FIXED)
+ 		return false;
+ 	for (p = b->parent; p != NULL; p = p->parent)
+-		if (p->style != NULL && css_computed_position(p->style) ==
+-				CSS_POSITION_FIXED)
++		if (p->style != NULL && (css_computed_position(p->style) ==
++				CSS_POSITION_FIXED ||
++				box_is_transformed(p)))	/* unit 783 */
+ 			return false;
+ 	return true;
+ }
+@@ -744,7 +933,8 @@
+ 	    y >= -b->border[TOP].width && y < h)
+ 		return true;
+ 	/* overflow visible: descendants poking out count too */
+-	if (box_overflow_x(b) == CSS_OVERFLOW_VISIBLE &&
++	if ((b->children != NULL || b->float_children != NULL) &&
++	    box_overflow_x(b) == CSS_OVERFLOW_VISIBLE &&
+ 	    box_overflow_y(b) == CSS_OVERFLOW_VISIBLE &&
+ 	    x >= b->descendant_x0 && x < b->descendant_x1 &&
+ 	    y >= b->descendant_y0 && y < b->descendant_y1)
+@@ -765,8 +955,12 @@
+ 	if (depth > 200)
+ 		return NULL;
+ 	for (c = box->children; c; c = c->next) {
+-		int cx = x_off + c->x, cy = y_off + c->y;
++		int cx = x_off + c->x, cy = y_off + c->y, mx, my;
+ 		struct rect hc;
++		bool moved = box_shift(c, &mx, &my);	/* unit 783 */
++
++		if (box_transform_gone(c->style) && box_transformable(c))
++			continue;
+ 
+ 		if (box_is_hoisted(c)) {
+ 			int32_t z = box_hoist_z(c);
+@@ -785,6 +979,8 @@
+ 				cy += sy;
+ 			}
+ 			box_hoist_clip(c, sc, &hc);
++			cx += mx;
++			cy += my;
+ 			if (x - dx < hc.x0 || x - dx >= hc.x1 ||
+ 			    y - dy < hc.y0 || y - dy >= hc.y1)
+ 				continue;
+@@ -845,7 +1041,13 @@
+ 		if (c->children != NULL && c->gadget == NULL) {
+ 			int32_t nz = INT32_MIN;
+ 			int nx, ny;
+-			struct box *n = box_hoist_search(html, c, sc, dx, dy,
++			struct box *n;
++
++			if (moved) {
++				cx += mx;
++				cy += my;
++			}
++			n = box_hoist_search(html, c, sc, dx + mx, dy + my,
+ 				cx - scrollbar_get_offset(c->scroll_x),
+ 				cy - scrollbar_get_offset(c->scroll_y),
+ 				x, y, depth + 1, &nz, &nx, &ny);
+@@ -904,7 +1106,9 @@
+ 
+ 	skip_children = false;
+ 	while ((box = box_next_xy(box, box_x, box_y, skip_children))) {
+-		if (box_walk_skip_hoisted && box_is_hoisted(box)) {
++		if ((box_walk_skip_hoisted && box_is_hoisted(box)) ||
++				(box_transform_gone(box->style) &&
++				box_transformable(box))) {	/* unit 783 */
+ 			skip_children = true;
+ 			continue;
+ 		}
+diff --git a/content/handlers/html/box_inspect.h b/content/handlers/html/box_inspect.h
+--- a/content/handlers/html/box_inspect.h
++++ b/content/handlers/html/box_inspect.h
+@@ -25,6 +25,47 @@
+ #define NETSURF_HTML_BOX_INSPECT_H
+ 
+ /**
++ * VitaBrowser unit 783: is this the box that its style's transform is for?
++ * Text, the ends of inline elements and list markers have the style of their
++ * element, and an inline element cannot be transformed.
++ */
++bool box_transformable(const struct box *box);
++
++/**
++ * VitaBrowser unit 783: has it a transform? Such a box is what the positioned
++ * boxes in it, fixed ones too, are placed by, and draws what floats in it.
++ */
++bool box_is_transformed(const struct box *box);
++
++/**
++ * VitaBrowser unit 783: how far a box's own transform moves it and all that is
++ * in it, in CSS px.
++ *
++ * \return false if it does not
++ */
++bool box_translation(const struct box *box, int *dx, int *dy);
++
++/**
++ * VitaBrowser unit 783: how far a box is drawn from its x and y. That is
++ * box_translation(), but for a float, whose x and y are from its container:
++ * how far the boxes between the two are moved.
++ */
++bool box_shift(const struct box *box, int *dx, int *dy);
++
++/**
++ * VitaBrowser unit 783: where transforms put a rectangle of a box, given from
++ * the corner of its padding box, on the page: the bounds of its corners.
++ */
++void box_rect_drawn(struct box *box, float *x0, float *y0, float *x1,
++		float *y1);
++
++/**
++ * VitaBrowser unit 783: box_coords() and the translations: where the box is
++ * seen, and the mouse finds it.
++ */
++void box_coords_drawn(struct box *box, int *x, int *y);
++
++/**
+  * Find the absolute coordinates of a box.
+  *
+  * \param  box  the box to calculate coordinates of
+diff --git a/content/handlers/html/box_textarea.c b/content/handlers/html/box_textarea.c
+--- a/content/handlers/html/box_textarea.c
++++ b/content/handlers/html/box_textarea.c
+@@ -268,7 +268,7 @@
+ 			break;
+ 		}
+ 
+-		box_coords(box, &x, &y);
++		box_coords_drawn(box, &x, &y);
+ 
+ 		content__request_redraw((struct content *)html,
+ 				x + msg->data.redraw.x0,
+diff --git a/content/handlers/html/form.c b/content/handlers/html/form.c
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -2600,7 +2600,7 @@
+ 	box = control->box;
+ 
+ 	/* Get global coords of scrollbar */
+-	box_coords(box, &box_x, &box_y);
++	box_coords_drawn(box, &box_x, &box_y);
+ 	box_x -= box->border[LEFT].width;
+ 	box_y += box->height + box->border[BOTTOM].width +
+ 			box->padding[BOTTOM] + box->padding[TOP];
+@@ -2646,7 +2646,7 @@
+ 	struct box *box;
+ 
+ 	box = html->visible_select_menu->box;
+-	box_coords(box, &menu_x, &menu_y);
++	box_coords_drawn(box, &menu_x, &menu_y);
+ 
+ 	menu_x -= box->border[LEFT].width;
+ 	menu_y += box->height + box->border[BOTTOM].width +
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -6898,7 +6898,7 @@
+ {
+ 	int x, y;
+ 
+-	box_coords(box, &x, &y);
++	box_coords_drawn(box, &x, &y);
+ 
+ 	content_request_redraw(h, x, y,
+ 			box->padding[LEFT] + box->width + box->padding[RIGHT],
+@@ -6917,7 +6917,7 @@
+ {
+ 	int x, y;
+ 
+-	box_coords(box, &x, &y);
++	box_coords_drawn(box, &x, &y);
+ 
+ 	x -= box->border[LEFT].width;
+ 	y -= box->border[TOP].width;
+@@ -22388,7 +22388,7 @@
+ 		size = strlen(utf8_buff);
+ 
+ 		/* Simulate a click over the input box, to place caret */
+-		box_coords(text_box, &bx, &by);
++		box_coords_drawn(text_box, &bx, &by);
+ 		textarea_mouse_action(text_box->gadget->data.text.ta,
+ 				BROWSER_MOUSE_PRESS_1, x - bx, y - by);
+ 
+@@ -22659,7 +22659,7 @@
+ 		return false;
+ 
+ 	if ((pos = box_find_by_id(layout, frag_id)) != 0) {
+-		box_coords(pos, x, y);
++		box_coords_drawn(pos, x, y);
+ 		return true;
+ 	}
+ 	return false;
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -187,7 +187,7 @@
+ 	int box_x, box_y;
+ 	int scroll_mouse_x, scroll_mouse_y;
+ 
+-	box_coords(box, &box_x, &box_y);
++	box_coords_drawn(box, &box_x, &box_y);
+ 
+ 	if (box->scroll_x != NULL) {
+ 		scroll_mouse_x = x - box_x ;
+@@ -318,7 +318,7 @@
+ 	struct box *box;
+ 
+ 	box = data->box;
+-	box_coords(box, &box_x, &box_y);
++	box_coords_drawn(box, &box_x, &box_y);
+ 
+ 	if (scrollbar_is_horizontal(scrollbar)) {
+ 		scroll_mouse_x = x - box_x;
+@@ -365,7 +365,7 @@
+ 	}
+ 
+ 	box = html->visible_select_menu->box;
+-	box_coords(box, &box_x, &box_y);
++	box_coords_drawn(box, &box_x, &box_y);
+ 
+ 	box_x -= box->border[LEFT].width;
+ 	box_y += box->height + box->border[BOTTOM].width +
+@@ -487,7 +487,7 @@
+ 
+ 	box = data->box;
+ 
+-	box_coords(box, &box_x, &box_y);
++	box_coords_drawn(box, &box_x, &box_y);
+ 
+ 	if (scrollbar_is_horizontal(scr)) {
+ 		scroll_mouse_x = x - box_x ;
+@@ -544,7 +544,7 @@
+ 	       box->gadget->type == GADGET_PASSWORD ||
+ 	       box->gadget->type == GADGET_TEXTBOX);
+ 
+-	box_coords(box, &box_x, &box_y);
++	box_coords_drawn(box, &box_x, &box_y);
+ 	textarea_mouse_action(box->gadget->data.text.ta,
+ 			      mouse,
+ 			      x - box_x,
+@@ -571,7 +571,7 @@
+ 	box = html->drag_owner.content;
+ 	assert(box->object != NULL);
+ 
+-	box_coords(box, &box_x, &box_y);
++	box_coords_drawn(box, &box_x, &box_y);
+ 	content_mouse_track(box->object,
+ 			    bw, mouse,
+ 			    x - box_x,
+@@ -959,12 +959,37 @@
+ 	}
+ }
+ 
++/* unit 783 */
++static bool box_is_in(const struct box *b, const struct box *in)
++{
++	while (b != NULL && b != in)
++		b = b->parent;
++	return b != NULL;
++}
++
++static bool box_is_flow_block(const struct box *b)
++{
++	switch (b->type) {
++	case BOX_BLOCK:
++	case BOX_INLINE_CONTAINER:
++	case BOX_TABLE:
++	case BOX_TABLE_ROW_GROUP:
++	case BOX_TABLE_ROW:
++	case BOX_TABLE_CELL:
++	case BOX_FLEX:
++	case BOX_GRID:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static nserror
+ get_mouse_action_node(html_content *html,
+ 		      int x, int y,
+ 		      struct mouse_action_state *man)
+ {
+-	struct box *box;
++	struct box *box, *over = NULL;
+ 	int box_x = 0;
+ 	int box_y = 0;
+ 
+@@ -1050,6 +1075,21 @@
+ 			goto next_box;
+ 		}
+ 
++		/* unit 783: the walk comes to the floats of a block formatting
++		 * context before its blocks, which are painted under them:
++		 * a float kept neither its clicks nor its pointer. */
++		if (box->type == BOX_FLOAT_LEFT ||
++				box->type == BOX_FLOAT_RIGHT) {
++			over = box;
++		} else if (over != NULL && !box_is_in(box, over)) {
++			if (box_is_flow_block(box)) {
++				if (box->title != NULL && man->title == NULL)
++					man->title = box->title;
++				goto next_box;
++			}
++			over = NULL;	/* what is in lines is over floats */
++		}
++
+ 		if (box->node != NULL) {
+ 			man->node = box->node;
+ 		}
+@@ -3287,12 +3327,12 @@
+ 		break;
+ 
+ 	case HTML_FOCUS_CONTENT:
+-		box_coords(focus_owner.content, &x_off, &y_off);
++		box_coords_drawn(focus_owner.content, &x_off, &y_off);
+ 		vb_focus_node = NULL;
+ 		break;
+ 
+ 	case HTML_FOCUS_TEXTAREA:
+-		box_coords(focus_owner.textarea, &x_off, &y_off);
++		box_coords_drawn(focus_owner.textarea, &x_off, &y_off);
+ 		vb_focus_html = html;
+ 		vb_focus_node = focus_owner.textarea->gadget != NULL ?
+ 				focus_owner.textarea->gadget->node : NULL;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -9674,7 +9674,24 @@
+ 						CSS_POSITION_ABSOLUTE ||
+ 				 css_computed_position(c->style) ==
+ 						CSS_POSITION_FIXED)) {
++			struct box *turned = NULL;	/* unit 783 */
++
+ 			if (css_computed_position(c->style) ==
++					CSS_POSITION_FIXED)
++				for (turned = box; turned != NULL &&
++						!box_is_transformed(turned);
++						turned = turned->parent)
++					;
++			if (turned != NULL) {
++				/* fixed to a box with a transform */
++				int ax, ay, bx, by;
++
++				box_coords(box, &ax, &ay);
++				box_coords(turned, &bx, &by);
++				if (!layout_absolute(c, turned, ax - bx,
++						ay - by, content))
++					return false;
++			} else if (css_computed_position(c->style) ==
+ 					CSS_POSITION_FIXED && vb_viewport_w > 0 &&
+ 					vb_viewport_h > 0) {
+ 				/* VitaBrowser: a fixed box's containing
+@@ -9705,7 +9722,9 @@
+ 				CSS_POSITION_RELATIVE ||
+ 				/* unit 721 */
+ 				css_computed_position(c->style) ==
+-				CSS_POSITION_STICKY)) {
++				CSS_POSITION_STICKY ||
++				/* unit 783 */
++				box_is_transformed(c))) {
+ 			if (!layout_position_absolute(c, c, 0, 0, content))
+ 				return false;
+ 		} else {
+@@ -10057,6 +10076,7 @@
+ 	/* get coordinates of child relative to box */
+ 	int child_x = child->x - off_x;
+ 	int child_y = child->y - off_y;
++	int move_x, move_y;
+ 
+ 	bool html_object = (child->object &&
+ 			content_get_type(child->object) == CONTENT_HTML);
+@@ -10069,6 +10089,12 @@
+ 		overflow_y = box_overflow_y(child);
+ 	}
+ 
++	/* unit 783: where its transform moves it, with all that is in it */
++	if (box_shift(child, &move_x, &move_y)) {
++		child_x += move_x;
++		child_y += move_y;
++	}
++
+ 	/* Get child's border edge */
+ 	layout_get_box_bbox(unit_len_ctx, child,
+ 			&child_desc_x0, &child_desc_y0,
+@@ -10195,7 +10221,7 @@
+ 
+ 	if (box->iframe != NULL) {
+ 		int x, y;
+-		box_coords(box, &x, &y);
++		box_coords_drawn(box, &x, &y);
+ 
+ 		browser_window_set_position(box->iframe, x, y);
+ 		browser_window_set_dimensions(box->iframe,
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -712,7 +712,7 @@
+ 			if (!box_visible(box))
+ 				break;
+ 
+-			box_coords(box, &x, &y);
++			box_coords_drawn(box, &x, &y);
+ 
+ 			data.redraw.x = x + box->padding[LEFT];
+ 			data.redraw.y = y + box->padding[TOP];
+@@ -762,7 +762,7 @@
+ 			if (!box_visible(box))
+ 				break;
+ 
+-			box_coords(box, &x, &y);
++			box_coords_drawn(box, &x, &y);
+ 
+ 			if (object == box->background) {
+ 				/* Redraw request is for background */
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -2194,13 +2194,10 @@
+ 	        /* fixes71 -- -macsurf-transform packed value to the plotter.
+ 	         * fixes73 -- scale companion in transform_b. */
+ 	        {
+-	                int32_t tfm = 0;
+-	                if (css_computed_macsurf_transform(background->style, &tfm) ==
+-	                                CSS_MACSURF_TRANSFORM_SET) {
+-	                        pstyle_fill_bg.transform = (int)tfm;
+-	                        pstyle_fill_bg.transform_b =
+-	                                (int)css_computed_macsurf_transform_b(
+-	                                        background->style);
++	                /* (unit 783: less what moves the whole box) */
++	                if (box_transform_rest(background->style,
++	                                &pstyle_fill_bg.transform,
++	                                &pstyle_fill_bg.transform_b)) {
+ 	                        /* VitaBrowser unit 631: pivot on the
+ 	                         * transform-origin point of the border box
+ 	                         * (default its centre), not on the centre of
+@@ -2231,9 +2228,6 @@
+ 	                                pstyle_fill_bg.transform_oy = (int)
+ 	                                        ((float)y - bt * scale + oy);
+ 	                        }
+-	                } else {
+-	                        pstyle_fill_bg.transform = 0;
+-	                        pstyle_fill_bg.transform_b = (int)0x01000100;
+ 	                }
+ 	        }
+ 	        /* fixes77 -- -macsurf-animation-rotate overrides the rotation
+@@ -3205,20 +3199,9 @@
+ 	                        }
+ 	                }
+ 	        }
+-	        /* fixes71 -- -macsurf-transform mirror for inline path.
+-	         * fixes73 -- scale companion in transform_b. */
+-	        {
+-	                int32_t tfm_inl = 0;
+-	                if (css_computed_macsurf_transform(box->style, &tfm_inl) ==
+-	                                CSS_MACSURF_TRANSFORM_SET) {
+-	                        pstyle_fill_bg.transform = (int)tfm_inl;
+-	                        pstyle_fill_bg.transform_b =
+-	                                (int)css_computed_macsurf_transform_b(box->style);
+-	                } else {
+-	                        pstyle_fill_bg.transform = 0;
+-	                        pstyle_fill_bg.transform_b = (int)0x01000100;
+-	                }
+-	        }
++	        /* unit 783: an inline element cannot be transformed */
++	        pstyle_fill_bg.transform = 0;
++	        pstyle_fill_bg.transform_b = (int)0x01000100;
+ 	        /* fixes77 -- animation-rotate override for inline path. */
+ 	        {
+ 	                int32_t anim_rot_il = 0;
+@@ -5311,7 +5294,7 @@
+ 
+ 	for (p = f->parent; p != NULL && p != container && depth < 256;
+ 			p = p->parent, depth++)
+-		if (html_redraw_box_hoisted(p))
++		if (html_redraw_box_hoisted(p) || box_is_transformed(p))
+ 			return p;
+ 	return NULL;
+ }
+@@ -5474,7 +5457,8 @@
+ 	 * float container is outside it, with its own floats. A float's
+ 	 * position is relative to its container: map the container's
+ 	 * document position into this paint through this box's. */
+-	if (ok && html_redraw_box_hoisted(box)) {
++	if (ok && (html_redraw_box_hoisted(box) ||
++			box_is_transformed(box))) {	/* unit 783 */
+ 		struct box *a;
+ 		int bx, by, dx, dy;
+ 
+@@ -5915,6 +5899,8 @@
+ {
+ 	plot_style_fixed saved = g_group_opacity, saved_parent = g_group_parent;
+ 	const css_computed_style *saved_style = g_group_style;
++	int dx, dy;
++	float zoom;
+ 	bool ok;
+ 
+ 	/* VitaBrowser unit 619: a zero scale on either axis (scaleX(0),
+@@ -5955,8 +5941,39 @@
+ 			return true;	/* fully transparent: paints nothing */
+ 		}
+ 	}
+-	ok = html_redraw_box_inner(html, box, x_parent, y_parent, clip, scale,
+-			current_background_color, ctx);
++	/* position: sticky: at its place for this scroll (unit 720; the
++	 * shift is shared with hit testing and scripts) */
++	if (box->style != NULL && css_computed_position(box->style) ==
++			CSS_POSITION_STICKY) {
++		int sx, sy;
++		html_sticky_shift((html_content *) html, box, &sx, &sy);
++		x_parent += sx;
++		y_parent += sy;
++	}
++	/* unit 783: a transform moves the box and all that is in it, and so
++	 * does a scale that is the same along both axes */
++	if (box_translation(box, &dx, &dy)) {
++		x_parent += dx;
++		y_parent += dy;
++	}
++	zoom = box_transformable(box) ? box_transform_zoom(box->style) : 1;
++	if (zoom != 1) {
++		int bw = box->border[LEFT].width + box->padding[LEFT] +
++				box->width + box->padding[RIGHT] +
++				box->border[RIGHT].width;
++		int bh = box->border[TOP].width + box->padding[TOP] +
++				box->height + box->padding[BOTTOM] +
++				box->border[BOTTOM].width;
++		float ox, oy, k = (1 - zoom) / zoom;
++
++		box_transform_origin(box->style, bw, bh, 1.0f, &ox, &oy);
++		ox += x_parent + box->x - box->border[LEFT].width;
++		oy += y_parent + box->y - box->border[TOP].width;
++		x_parent += (int) lroundf(ox * k);
++		y_parent += (int) lroundf(oy * k);
++	}
++	ok = html_redraw_box_inner(html, box, x_parent, y_parent, clip,
++			scale * zoom, current_background_color, ctx);
+ 	g_group_opacity = saved;
+ 	g_group_parent = saved_parent;
+ 	g_group_style = saved_style;
+@@ -6065,47 +6082,7 @@
+ 			box->descendant_y1 = box->descendant_y0 + 200000;
+ 	}
+ 
+-	/* position: sticky: laid out as if it were static, then painted, with
+-	 * all in it, as far on as its scroller asks (unit 721: the function is
+-	 * shared with hit testing and scripts) */
+-	if (box->style != NULL && css_computed_position(box->style) ==
+-			CSS_POSITION_STICKY) {
+-		int sx, sy;
+-		html_sticky_shift((html_content *) html, box, &sx, &sy);
+-		x_parent += sx;
+-		y_parent += sy;
+-	}
+-
+-	/* fixes610 - box-level percent translate (e.g. the off-canvas
+-	 * sidebar's transform:translateX(-100%)). A % translate resolves
+-	 * against the box's OWN padding-box size, known only here at paint
+-	 * time; shifting x_parent/y_parent moves the box AND its whole subtree
+-	 * (same mechanism as the sticky block above). Only the percent case
+-	 * (packed bit 31, emitted by the 0x0081 cascade) is handled here -
+-	 * pixel translate stays on the background/text transform path - so
+-	 * existing transforms never double-apply. */
+-	if (box->style != NULL) {
+-		int32_t tfm_packed = 0;
+-		uint8_t tfm_type = css_computed_macsurf_transform(box->style,
+-				&tfm_packed);
+-		if (tfm_type == CSS_MACSURF_TRANSFORM_SET &&
+-				(((uint32_t)tfm_packed >> 31) & 1)) {
+-			int tx_pct = (int)(int8_t)
+-					(((uint32_t)tfm_packed >> 8) & 0xff);
+-			int ty_pct = (int)(int8_t)
+-					(((uint32_t)tfm_packed) & 0xff);
+-			int box_w = box->width + box->padding[LEFT] +
+-					box->padding[RIGHT];
+-			int box_h = box->height + box->padding[TOP] +
+-					box->padding[BOTTOM];
+-			int32_t px = css_computed_macsurf_transform_c(
+-					box->style);	/* unit 742 */
+-			x_parent += (tx_pct * box_w) / 100 +
+-					(int16_t) ((uint32_t) px >> 16);
+-			y_parent += (ty_pct * box_h) / 100 +
+-					(int16_t) ((uint32_t) px & 0xffff);
+-		}
+-	}
++	/* (html_redraw_box() has moved x_parent and y_parent) */
+ 
+ 	/* avoid trivial FP maths */
+ 	if (scale == 1.0) {
+@@ -7404,7 +7381,7 @@
+ 	if (select) {
+ 		int menu_x, menu_y;
+ 		box = html->visible_select_menu->box;
+-		box_coords(box, &menu_x, &menu_y);
++		box_coords_drawn(box, &menu_x, &menu_y);
+ 
+ 		menu_x -= box->border[LEFT].width;
+ 		menu_y += box->height + box->border[BOTTOM].width +
+diff --git a/content/handlers/html/redraw_border.c b/content/handlers/html/redraw_border.c
+--- a/content/handlers/html/redraw_border.c
++++ b/content/handlers/html/redraw_border.c
+@@ -252,19 +252,11 @@
+ static void html_redraw_border_set_transform(struct box *box,
+ 		int bb_x, int bb_y, int bb_w, int bb_h, float scale)
+ {
+-	int32_t tfm = 0;
+-
+-	html_redraw_border_tfm = 0;
+-	html_redraw_border_tfm_b = 0x01000100;
+ 	html_redraw_border_tfm_origin_set = false;
+-	if (box->style == NULL ||
+-		css_computed_macsurf_transform(box->style, &tfm) !=
+-			CSS_MACSURF_TRANSFORM_SET) {
++	/* unit 783: less what moves the whole box */
++	if (!box_transform_rest(box->style, &html_redraw_border_tfm,
++			&html_redraw_border_tfm_b))
+ 		return;
+-	}
+-	html_redraw_border_tfm = (int)tfm;
+-	html_redraw_border_tfm_b =
+-		(int)css_computed_macsurf_transform_b(box->style);
+ 	{
+ 		float ox, oy;
+ 		box_transform_origin(box->style, bb_w, bb_h, scale, &ox, &oy);
+diff --git a/content/handlers/html/textselection.c b/content/handlers/html/textselection.c
+--- a/content/handlers/html/textselection.c
++++ b/content/handlers/html/textselection.c
+@@ -167,7 +167,7 @@
+ 			 * \todo it should be possible to reduce the redrawn
+ 			 *        area using the offsets
+ 			 */
+-			box_coords(box, &x, &y);
++			box_coords_drawn(box, &x, &y);
+ 
+ 			width = box->padding[LEFT] + box->width + box->padding[RIGHT];
+ 			height = box->padding[TOP] + box->height + box->padding[BOTTOM];
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -1876,7 +1876,8 @@
+ 	int32_t packed = 0, packed_b;
+ 	uint32_t v;
+ 	int rot;
+-	double tx, ty, sx, sy, r;
++	float tx, ty;
++	double sx, sy, r;
+ 	cv_mat m;
+ 	struct cv_buf raw;
+ 	bool inl;
+@@ -1899,8 +1900,8 @@
+ 	if (css_computed_macsurf_transform(c->st, &packed) !=
+ 			CSS_MACSURF_TRANSFORM_SET)
+ 		return;
+-	/* libcss keeps a translation in 8 bits. Sliders write theirs into
+-	 * the style attribute and read it back: take it from there. */
++	/* the style attribute may have what libcss does not keep, a skew or a
++	 * third dimension */
+ 	cv_buf_init(&raw);
+ 	inl = !c->src->pseudo && cv_inline(c->src->node, "transform", &raw) &&
+ 			mat_parse(c, raw.p, w, h, m);
+@@ -1914,16 +1915,7 @@
+ 	rot = (int)((v >> 16) & 0x7fff);
+ 	if (rot & 0x4000)
+ 		rot -= 0x8000;
+-	tx = (int8_t)((v >> 8) & 0xff);
+-	ty = (int8_t)(v & 0xff);
+-	if (v >> 31) {
+-		/* percentages, and the px beside them: calc(50% + 10px) */
+-		uint32_t px = (uint32_t)
+-				css_computed_macsurf_transform_c(c->st);
+-
+-		tx = tx * w / 100 + (int16_t)(px >> 16);
+-		ty = ty * h / 100 + (int16_t)(px & 0xffff);
+-	}
++	box_transform_move(c->st, w, h, &tx, &ty);
+ 	sx = (((uint32_t) packed_b >> 16) & 0xffff) / 256.0;
+ 	sy = ((uint32_t) packed_b & 0xffff) / 256.0;
+ 	r = rot / 64.0 * 3.14159265358979323846 / 180;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -12209,6 +12209,15 @@
+ 	*oy = y;
+ }
+ 
++/* Unit 783: the same where its transform and those around it move it to. Their
++ * scales do not count. */
++static void qjs_box_origin_drawn(struct box *b, int *ox, int *oy)
++{
++	*ox = *oy = 0;
++	if (qjs_box_chain_ok(b))
++		box_coords_drawn(b, ox, oy);
++}
++
+ /* VitaBrowser patch 234: is n an element named tag? */
+ static int qjs_node_is_tag(dom_node *n, const char *tag)
+ {
+@@ -12271,6 +12280,7 @@
+ 			    pb->style != NULL &&
+ 			    (css_computed_position(pb->style) !=
+ 					CSS_POSITION_STATIC ||
++			     box_is_transformed(pb) ||	/* unit 783 */
+ 			     (static_el && (qjs_node_is_tag(p, "td") ||
+ 					    qjs_node_is_tag(p, "th") ||
+ 					    qjs_node_is_tag(p, "table"))))) {
+@@ -12544,6 +12554,24 @@
+ 			}
+ 		}
+ 	}
++	/* unit 783: transforms move it, scale it and turn it */
++	if (b != NULL && qjs_box_chain_ok(b)) {
++		int bx, by;
++		float x0, y0, x1, y1;
++
++		qjs_box_origin(b, &bx, &by);
++		bx -= macsurf_qjs_scroll_x();
++		by -= macsurf_qjs_scroll_y();
++		x0 = x - bx;
++		y0 = y - by;
++		x1 = x0 + w;
++		y1 = y0 + h;
++		box_rect_drawn(b, &x0, &y0, &x1, &y1);
++		x = (int) lroundf(x0) - macsurf_qjs_scroll_x();
++		y = (int) lroundf(y0) - macsurf_qjs_scroll_y();
++		w = (int) lroundf(x1 - x0);
++		h = (int) lroundf(y1 - y0);
++	}
+ 	/* fixes1014 - no box (hidden element, or geometry not settled yet):
+ 	 * the LITERAL all-zero rect, exactly what a real browser answers for
+ 	 * display:none and what this engine answered for everything pre-1011.
+@@ -12617,7 +12645,7 @@
+ 				&((struct html_content *) c)->unit_len_ctx,
+ 				b, all, k);
+ 	}
+-	qjs_box_origin(b, &x, &y);
++	qjs_box_origin_drawn(b, &x, &y);
+ 	x -= macsurf_qjs_scroll_x();
+ 	y -= macsurf_qjs_scroll_y();
+ 	r = JS_NewArray(ctx);
+@@ -12926,7 +12954,7 @@
+ 	default: v = 0; break;
+ 	}
+ metric_done:
+-	if (v < 0) v = 0;
++	if (v < 0 && magic != QJS_M_OFFT && magic != QJS_M_OFFL) v = 0;
+ 	{	/* fixes1015 */
+ 		char rb[24];
+ 		sprintf(rb, "%d", v);
+@@ -14358,7 +14386,7 @@
+ 					    macsurf_ptr_is_heap((const void *) ev_b) &&
+ 					    qjs_box_chain_ok(ev_b)) {
+ 						int bx = 0, by = 0, ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+-						qjs_box_origin(ev_b, &bx, &by);
++						qjs_box_origin_drawn(ev_b, &bx, &by);
+ 						if (qjs_inline_extent(ev_b, &ix0, &iy0, &ix1, &iy1)) {
+ 							/* Patch 681: the inline
+ 							 * extent is the border
+diff --git a/desktop/frames.c b/desktop/frames.c
+--- a/desktop/frames.c
++++ b/desktop/frames.c
+@@ -823,7 +823,7 @@
+ 				    cur->box->height >= 0 &&
+ 				    cur->box->height < 0x100000) {
+ 					int x, y;
+-					box_coords(cur->box, &x, &y);
++					box_coords_drawn(cur->box, &x, &y);
+ 					browser_window_set_position(window, x, y);
+ 					browser_window_set_dimensions(window,
+ 						cur->box->width,
+diff --git a/desktop/knockout.c b/desktop/knockout.c
+--- a/desktop/knockout.c
++++ b/desktop/knockout.c
+@@ -530,6 +530,23 @@
+ 	int kx0, ky0, kx1, ky1;
+ 	nserror res = NSERROR_OK;
+ 
++	/* VitaBrowser unit 783: one that the plotter turns or scales is not
++	 * where its rectangle is: no hole for it in what is under it (white
++	 * patches on a coloured page), and none in it for what is over it. */
++	if (pstyle->fill_type != PLOT_OP_TYPE_NONE &&
++	    (((uint32_t) pstyle->transform & 0x7fff0000) != 0 ||
++	     (pstyle->transform_b != 0 &&
++	      pstyle->transform_b != 0x01000100))) {
++		knockout_entries[knockout_entry_cur].data.rectangle.r = *rect;
++		knockout_entries[knockout_entry_cur].data.rectangle.plot_style =
++				*pstyle;
++		knockout_entries[knockout_entry_cur].type =
++				KNOCKOUT_PLOT_RECTANGLE;
++		if (++knockout_entry_cur >= KNOCKOUT_ENTRIES)
++			res = knockout_plot_flush(ctx);
++		return res;
++	}
++
+ 	if (pstyle->fill_type != PLOT_OP_TYPE_NONE) {
+ 		/* filled draw */
+ 

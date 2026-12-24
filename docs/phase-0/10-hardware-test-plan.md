@@ -37579,3 +37579,26 @@ Wide run against the build of 781: 726 pictures against Chromium. `CSS-701-shado
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate782.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 783: transforms move and scale all of a box
+
+**Problem.** `transform: translate()` and `scale()` were applied to the background and the border of a box and to nothing else: its text, its pictures and its children stayed where they were. A translation was kept in 8 bits and stopped at 127 px. So a slider showed the wrong slide, and a dialog centred with `translate(-50%, -50%)` had its contents beside its frame. Clicks and `getBoundingClientRect()` agreed with neither.
+
+**Fix (patches 783, libcss and netsurf).** libcss keeps the translation whole, as px, per cent and em, with several `translate()`, `matrix()`, `matrix3d()` and translations after a scale or a turn worked out. Redraw moves the whole subtree, and scales it when the scale is the same both ways. What asks where a box is on the page (clicks, carets, selections, drop-down lists, frames, controls) asks where it is drawn. A transformed box is what positioned and fixed boxes in it are placed by, it is their `offsetParent`, and it draws the floats in it. `getBoundingClientRect()` follows moves, scales and turns; the scroll size counts boxes where they are drawn; `offsetLeft` and `offsetTop` can be negative. A box scaled to 0 takes no clicks.
+
+**Also fixed, without any transform:**
+- a float never got its clicks when the block it lies on is not its own formatting context: the block came later in the walk and took them. `elementFromPoint()` and event targets were wrong with it.
+- a box that is turned left a white patch where it would be without its transform, on any page with a background: `desktop/knockout.c` leaves out what a later rectangle covers, and did not know that this one is elsewhere.
+
+**Tests.** `JS-783-transforms`: 28 boxes, and 5 of them again after a script changed the transform; matrices, rectangles, offsets, scroll sizes and hits, 127 of 127 as Chromium's. `CSS-783-move`: 1357 points of the picture within 10 of Chromium's (1030 before).
+
+Parts taken out, answers of 127 and points of 1357: translation 105 and 872; scale of the contents 1316 points; em 124; containing block 124 and 1352; fixed boxes 1353 points; floats 1143 points; clicks on floats 125; scaled to nothing 126; `offsetParent` 102; the white patches 1333 points; scroll size 123; negative offsets 125.
+
+**Sanitizers.** ASan, UBSan and the leak check over all 796 test pages: no memory error, no leak, the same six UBSan places as in 781.
+
+Wide run against the build of 782: 726 pictures against Chromium, 7 closer, none farther; mean 1.281 -> 1.245, most of it the two stall pages that had moved the other way in 782's run. `CSS-701-shadow-scroll` and `CSS-742-calc` are among the others.
+
+**Left.** The contents of a box that is turned, skewed, flipped or scaled along one axis only are still drawn as if it were not. A box that is scaled is hit where it was without the scale. The properties `translate`, `scale` and `rotate` are not read yet.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate783.log exit 0, on the stack through the unit before it.

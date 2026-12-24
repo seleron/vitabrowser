@@ -934,6 +934,8 @@ CSS-781-gradients file:///app0:/testpages/CSS-781-gradients.html
 CSS-782-shadows file:///app0:/testpages/CSS-782-shadows.html
 JS-782-hit-refs file:///app0:/testpages/JS-782-hit-refs.html
 JS-782-hit-once file:///app0:/testpages/JS-782-hit-once.html
+JS-783-transforms file:///app0:/testpages/JS-783-transforms.html
+CSS-783-move file:///app0:/testpages/CSS-783-move.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4090,6 +4092,22 @@ for t in "JS-782-hit-refs HR782 12/12" "JS-782-hit-once HO782 1/1"; do
 	echo "  $1: ${r782:-no result} ($2: $3 passed)"
 	[ "$r782" = "$2: $3 passed" ] || fail "elementFromPoint and its nodes ($1)"
 done
+# Unit 783: transforms: matrices, rectangles, offsets, hits and scroll sizes as Chromium's, before
+# and after a script changes them; points of the picture (tools/vita-sim/samples-783.txt, within 10).
+r783=$(pgseg JS-783-transforms | sed -n 's/.*\(TR783: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-783-transforms: ${r783:-no result} (TR783: 127/127 passed)"
+pgseg JS-783-transforms | grep -o '\[js\] TR783 FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r783" = "TR783: 127/127 passed" ] || fail "transforms (JS-783-transforms)"
+s783=$(ls "$OUT"/snaps/N-*-CSS-783-move.png 2>/dev/null | head -1)
+p783=
+if [ -n "$s783" ]; then
+	p783=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s783" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-783.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-783.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 10 || d < -10) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+echo "  CSS-783-move points: ${p783##*|}${p783%%|*} (1357 of 1357)"
+[ "$p783" = "|1357 of 1357" ] || fail "transforms drawn (CSS-783-move)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
