@@ -3299,6 +3299,57 @@ printf 'settle 2000\npress SELECT CROSS\nwait 700\nshot during\nwait 4000\nshot 
 tm698=$(for s in during after; do python3 "$ROOT/tools/vita-sim/png-pixel.py" "$TM/$s.png" 190,245 2>/dev/null | awk '{printf "%s,%s,%s ", $2, $3, $4}'; done)
 echo "  timed message on an idle page: ${tm698:-none} (32,32,32 255,255,255 )"
 [ "$tm698" = "32,32,32 255,255,255 " ] || fail "a timed message leaves an idle page"
+# Patch 752: the first failed save is the last one (vita/card.c). Three
+# autotests side by side, each on a card with one fault: "eio" refuses the
+# third page's dump half way (the test stops there, the warning covers
+# 118,300 until CROSS, no later file appears); "ro" takes no new file (the
+# test does not start); "path" has one bad path on a good card (the test
+# goes on). After a failure the reason goes out over the network only, so
+# the log is read at a receiver.
+card752() {	# CASE LAN-PORT
+	local d="$OUT/card752/$1" v rx
+	v="$d/ux0:data/VitaBrowser"; mkdir -p "$v"
+	cp -r "$OUT/run/app0:" "$d/"
+	echo "127.0.0.1:$(($2 + 10))" > "$v/netlog.cfg"
+	printf 'press SELECT SQUARE\nwait 12000\nshot warn\npress CROSS\nwait 700\nshot read\nquit\n' > "$d/script.txt"
+	case $1 in
+	eio) ln -s /proc/self/mem "$v/03-L3-grid.plot" ;;
+	ro) : > "$v/log.txt"; : > "$v/netsurf.log"; chmod 555 "$v" "$d/ux0:data" ;;
+	path) ln -s nowhere/x "$v/02-L2-macsurf-css.plot" ;;
+	esac
+	python3 "$ROOT/tools/vita-netlog.py" --port $(($2 + 10)) --bind 127.0.0.1 \
+		--out "$d/net" --quiet --timeout 60 > "$d/rx.log" 2>&1 & rx=$!
+	sleep 1
+	( cd "$d" && VITA_SIM_SCRIPT="$d/script.txt" VITA_SIM_OUT="$d" VITA_SIM_REMOTE_PORT=$2 \
+		timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/L1-layout-basics.html > "$d/stdout.log" 2>&1 ) || true
+	kill -INT $rx 2>/dev/null || true; wait $rx 2>/dev/null || true
+	chmod -R u+w "$v" "$d/ux0:data" 2>/dev/null || true
+}
+if [ -d "$OUT/card752" ]; then chmod -R u+w "$OUT/card752" 2>/dev/null || true; rm -rf "$OUT/card752"; fi
+cd752p="${CARD_REMOTE_PORT:-31220}"
+cd752j=
+for c in eio ro path; do card752 $c $cd752p & cd752j="$cd752j $!"; cd752p=$((cd752p + 1)); done
+wait $cd752j || true
+cd752bad=
+for c in eio ro path; do
+	d="$OUT/card752/$c"; v="$d/ux0:data/VitaBrowser"
+	first=$(cat "$d"/net/*/log.txt 2>/dev/null | grep -c 'card: FIRST FAILED SAVE' || true)
+	stop=$(cat "$d"/net/*/log.txt 2>/dev/null | grep -o 'autotest: STOPPED\|autotest: not started' | tr '\n' ' ' || true)
+	px=$(for s in warn read; do python3 "$ROOT/tools/vita-sim/png-pixel.py" "$d/$s.png" 118,300 2>/dev/null | awk '{printf "%s,%s,%s ", $2, $3, $4}'; done)
+	later=$(ls "$v" 2>/dev/null | grep -c '^0[4-6]-.*plot$\|^cookies$\|^urldb$\|^card-check' || true)
+	[ "$later" -eq 0 ] && later=no || later=some
+	red=no; case "$px" in "192,32,32 "*) red=yes ;; esac
+	gone=yes; case "$px" in *" 192,32,32 ") gone=no ;; esac
+	got="$first failure, ${stop:-ran on }| warning $red, closed $gone | $later later files"
+	case $c in
+	eio) want="1 failure, autotest: STOPPED | warning yes, closed yes | no later files" ;;
+	ro) want="1 failure, autotest: not started | warning yes, closed yes | no later files" ;;
+	path) want="0 failure, ran on | warning no, closed yes | some later files" ;;
+	esac
+	echo "  memory card, $c: $got"
+	[ "$got" = "$want" ] || { echo "    wanted: $want"; cd752bad="$cd752bad $c"; }
+done
+[ -z "$cd752bad" ] || fail "a failed save must stop the writing and the autotest:$cd752bad"
 # Unit 705: a line may end without a space -- after a hyphen, between
 # ideographs, and not before closing punctuation (UAX #14, measured from
 # Chromium by tools/gen-linebreak-table.py). CSS-705-linebreak puts every

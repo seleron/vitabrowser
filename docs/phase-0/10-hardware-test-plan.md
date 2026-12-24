@@ -36428,3 +36428,46 @@ hwtest-2026-12-23-run49/ plus both hand-off folders (run 49 doc:
 docs/phase-0/30-device-test-run49-2026-12-23.md). Ungated sandboxes
 (731/732/724/725/747/749) and unfinished 743/750 stay queued; Claude set
 loop_stopped.
+
+## 2026-12-24 -- patch 752: the first failed save is the last one
+
+**Why.** Run 49's ext-mem autotest lost its memory card 78 s in: every save
+to ux0: failed from then on (reads still worked), and the browser went on
+trying to the end of the run. The run of 2026-11-27 had the same signature.
+The card is dead: two Vitas and a PC could not format it. The cause is not
+proven (a weak card, the PC cable plugged in to charge during the test, or
+something in the ext-mem run).
+
+**What changed.** The first failed save stops all writing to ux0: until the
+app is started again, ends the autotest, and puts up a warning that stays
+until CROSS or CIRCLE. The status line then begins "CARD NOT SAVING".
+Reading goes on, and so do the logs, over the network only; look for
+`card: FIRST FAILED SAVE` there, with the file, the errno and the time. The
+autotest writes a small file first and does not start if that fails. A full
+card gets its own wording.
+
+New `vita/card.c`. The link wraps fopen, fclose, mkdir, remove and rename, so
+the cookie jar, the URL database and the script cache are covered too. EIO,
+ENOSPC, EROFS, ENODEV and ENXIO count at once; after any other error a small
+file next to the logs decides, so one bad path on a good card stops nothing.
+Limit: a file that is half written when the card fails is noticed when it is
+closed, so its remaining buffers are still tried.
+
+**Checked in the simulator.** Gate section "memory card" (three faults: a
+write error, a card that takes no file, one bad path on a good card); the
+build before 752 fails it on the first two. By hand as well: a full card, a
+failure in the cookie jar, and one during the interaction pass. The Vita
+program links with the wrapped calls in a scratch tree; no package was
+built, and it has not run on a Vita.
+
+**Patch 751 did not apply from a fresh checkout.** Its paths began with
+`netsurf/`, which apply-patches.sh does not expect, so only the already
+edited tree had the fix and a fresh Vita build would have stopped on the
+same compiler error. The paths are corrected here; the change itself is the
+same. Restage: applied 822, failed 2 (the two known ones).
+
+**Before the next device run:** new storage with a backup, packages built
+from this commit or later (the run 49 ones do not have it), and no PC cable
+during the test.
+
+**Gate.** gate752.log exit 0, 59/59 interaction checks.

@@ -1,0 +1,732 @@
+# netsurf: the first failed save is the last one (patch 752)
+# On 2026-11-27 and 2026-12-23 every save to the memory card failed from
+# one moment on, and the autotest went on trying for minutes; the card of
+# the second run turned out to be dead. Now the first failed save stops all
+# writing to ux0: until the app is started again (reading goes on, the logs
+# go on over the network), ends the autotest, and puts up a warning that
+# stays until CROSS or CIRCLE; the status line keeps saying it. The
+# autotest does not start on a card that takes no file.
+# New vita/card.c: the link wraps fopen, fclose, mkdir, remove and rename
+# (-Wl,--wrap), so the core's cookie jar, URL database and script cache are
+# covered without a change there. The card's own errors (EIO, ENOSPC,
+# EROFS, ENODEV, ENXIO) count at once; after any other error a small file
+# next to the logs decides, so one bad path on a good card stops nothing.
+# A file that is being written when the card fails is finished with failing
+# writes (stdio's buffers) and noticed when it is closed.
+
+--- a/frontends/vita/Makefile
++++ b/frontends/vita/Makefile
+@@ -44,7 +44,13 @@
+ # include/wasm3) by the same script.
+ CFLAGS += -I$(VITA_QUICKJS)/include/wasm3
+ 
++# Patch 752: whoever writes to the memory card goes through vita/card.c,
++# which stops all writing at the first failed save.
++LDFLAGS += -Wl,--wrap=fopen,--wrap=fclose,--wrap=mkdir
++LDFLAGS += -Wl,--wrap=remove,--wrap=rename
++
+ ifeq ($(VITA_HOST_SIM),YES)
++LDFLAGS += -Wl,--wrap=fopen64
+ # Host simulator (see Makefile.tools): stand-in SDK headers and library.
+ CFLAGS += -I$(VITA_SIM_INCLUDE) -DVITA_HOST_SIM
+ LDFLAGS += $(VITA_SIM_LIB) $(shell pkg-config --libs --static freetype2) \
+@@ -90,7 +96,7 @@
+ S_FRONTEND := main.c window.c schedule.c fetch.c file.c layout.c bitmap.c \
+ 	plot.c plot_geom.c pathstroke.c replay.c diag.c text.c netlog.c net.c jsprobe.c \
+ 	qjs_hooks.c js_platform.c netprobe.c resolve.c input.c chrome.c \
+-	remote.c interact.c texpool.c pathfill.c download.c find.c
++	remote.c interact.c texpool.c pathfill.c download.c find.c card.c
+ 
+ # This is the final source build list
+ # Note this is deliberately *not* expanded here as common and image
+--- /dev/null
++++ b/frontends/vita/card.c
+@@ -0,0 +1,307 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * Vita frontend: the memory card's guard (vita/card.h).
++ */
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdio_ext.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++
++#include "vita/card.h"
++#include "vita/diag.h"
++
++/* The C library's own, and the names the linker sends the callers to. */
++FILE *__real_fopen(const char *path, const char *mode);
++FILE *__wrap_fopen(const char *path, const char *mode);
++int __real_fclose(FILE *fp);
++int __wrap_fclose(FILE *fp);
++int __real_mkdir(const char *path, mode_t mode);
++int __wrap_mkdir(const char *path, mode_t mode);
++int __real_remove(const char *path);
++int __wrap_remove(const char *path);
++int __real_rename(const char *from, const char *to);
++int __wrap_rename(const char *from, const char *to);
++#ifdef VITA_HOST_SIM
++/* glibc's name for fopen under _FILE_OFFSET_BITS=64 */
++FILE *__wrap_fopen64(const char *path, const char *mode);
++#endif
++
++/** Files open for writing on the card, so that fclose() can tell. More
++ * than this at once are written unwatched. */
++#define CARD_FILES 16
++static struct {
++	FILE *fp;
++	char path[96];
++} card_files[CARD_FILES];
++
++static bool card_failed, card_is_full;
++static char card_reason[224];
++
++static bool on_card(const char *path)
++{
++	return path != NULL && strncmp(path, "ux0:", 4) == 0;
++}
++
++static bool is_write(const char *mode)
++{
++	return strpbrk(mode, "wa+") != NULL;
++}
++
++/* exported interface documented in vita/card.h */
++bool vita_card_ok(void)
++{
++	return !card_failed;
++}
++
++/* exported interface documented in vita/card.h */
++bool vita_card_full(void)
++{
++	return card_is_full;
++}
++
++/* exported interface documented in vita/card.h */
++const char *vita_card_reason(void)
++{
++	return card_reason;
++}
++
++/* exported interface documented in vita/card.h */
++void vita_card_fail(const char *op, const char *path, int err)
++{
++	unsigned int ms;
++
++	if (card_failed)
++		return;
++	card_failed = true;
++	card_is_full = err == ENOSPC;
++	ms = vita_diag_ms();
++	snprintf(card_reason, sizeof(card_reason), "card: FIRST FAILED SAVE at "
++		 "%u.%03u s: %s %.96s, errno %d (%s); nothing more is written "
++		 "to the card", ms / 1000, ms % 1000, op, path, err,
++		 card_is_full ? "the card is full" : "the card refused it");
++	vita_diag_card_failed();
++}
++
++/* exported interface documented in vita/card.h */
++bool vita_card_check(void)
++{
++	static const char path[] = VITA_DIAG_DIR "card-check.tmp";
++	static const char text[] = "VitaBrowser card check\n";
++	FILE *fp;
++	bool ok;
++	int err;
++
++	if (card_failed)
++		return false;
++	errno = 0;
++	fp = __real_fopen(path, "w");
++	if (fp == NULL) {
++		vita_card_fail("open", path, errno);
++		return false;
++	}
++	ok = fwrite(text, 1, sizeof(text) - 1, fp) == sizeof(text) - 1 &&
++		fflush(fp) == 0;
++	err = errno;
++	if (!ok)
++		__fpurge(fp);
++	if (__real_fclose(fp) != 0 && ok) {
++		ok = false;
++		err = errno;
++	}
++	if (!ok) {
++		vita_card_fail("write", path, err);
++		return false;
++	}
++	__real_remove(path);
++	return true;
++}
++
++/**
++ * An open, mkdir or rename on the card failed. The card's own errors stop
++ * the writing at once. The rest can be about that one path (no such
++ * folder, no permission, a name too long): a small file written next to
++ * the logs decides.
++ */
++static void save_refused(const char *op, const char *path, int err)
++{
++	switch (err) {
++	case EEXIST:
++	case EISDIR:
++	case EMFILE:
++	case ENFILE:
++	case ENOMEM:
++	case ENAMETOOLONG:
++		return;
++	case EIO:
++	case ENOSPC:
++	case EROFS:
++	case ENODEV:
++	case ENXIO:
++		vita_card_fail(op, path, err);
++		return;
++	default:
++		if (vita_card_check())
++			vita_diag_log("card: %s %s failed (errno %d), but the "
++				      "card takes other files", op, path, err);
++		return;
++	}
++}
++
++FILE *__wrap_fopen(const char *path, const char *mode)
++{
++	FILE *fp;
++	unsigned int i;
++	int err;
++
++	if (!on_card(path) || !is_write(mode))
++		return __real_fopen(path, mode);
++	if (card_failed) {
++		errno = EIO;
++		return NULL;
++	}
++	errno = 0;
++	fp = __real_fopen(path, mode);
++	if (fp == NULL) {
++		err = errno;
++		save_refused("open", path, err);
++		errno = err;
++		return NULL;
++	}
++	for (i = 0; i < CARD_FILES; i++)
++		if (card_files[i].fp == NULL) {
++			card_files[i].fp = fp;
++			snprintf(card_files[i].path, sizeof(card_files[i].path),
++				 "%s", path);
++			break;
++		}
++	return fp;
++}
++
++#ifdef VITA_HOST_SIM
++FILE *__wrap_fopen64(const char *path, const char *mode)
++{
++	return __wrap_fopen(path, mode);
++}
++#endif
++
++int __wrap_fclose(FILE *fp)
++{
++	unsigned int i;
++	bool bad;
++	int r, err;
++
++	for (i = 0; i < CARD_FILES; i++)
++		if (card_files[i].fp == fp)
++			break;
++	if (fp == NULL || i == CARD_FILES)
++		return __real_fclose(fp);
++	card_files[i].fp = NULL;
++	if (card_failed) {
++		/* what is still in the buffer stays off the card */
++		__fpurge(fp);
++		__real_fclose(fp);
++		errno = EIO;
++		return EOF;
++	}
++	/* A buffer that filled up earlier may already have failed: few
++	 * callers look at what fprintf() returned. */
++	bad = ferror(fp) != 0;
++	errno = 0;
++	if (fflush(fp) != 0)
++		bad = true;
++	err = errno;
++	if (bad)
++		__fpurge(fp);
++	r = __real_fclose(fp);
++	if (r != 0 && !bad)
++		err = errno;
++	if (r != 0 || bad) {
++		vita_card_fail("write", card_files[i].path, err);
++		errno = err;
++		return EOF;
++	}
++	return 0;
++}
++
++int __wrap_mkdir(const char *path, mode_t mode)
++{
++	int r, err;
++
++	if (!on_card(path))
++		return __real_mkdir(path, mode);
++	if (card_failed) {
++		errno = EIO;
++		return -1;
++	}
++	errno = 0;
++	r = __real_mkdir(path, mode);
++	if (r != 0) {
++		struct stat st;
++
++		err = errno;
++		/* a folder that is there already is no failure, whatever
++		 * the system calls it */
++		if (stat(path, &st) != 0)
++			save_refused("mkdir", path, err);
++		errno = err;
++	}
++	return r;
++}
++
++int __wrap_remove(const char *path)
++{
++	int r, err;
++
++	if (!on_card(path))
++		return __real_remove(path);
++	if (card_failed) {
++		errno = EIO;
++		return -1;
++	}
++	errno = 0;
++	r = __real_remove(path);
++	err = errno;
++	if (r != 0 && (err == EIO || err == EROFS))
++		vita_card_fail("delete", path, err);
++	errno = err;
++	return r;
++}
++
++int __wrap_rename(const char *from, const char *to)
++{
++	int r, err;
++
++	if (!on_card(to))
++		return __real_rename(from, to);
++	if (card_failed) {
++		errno = EIO;
++		return -1;
++	}
++	errno = 0;
++	r = __real_rename(from, to);
++	if (r != 0) {
++		err = errno;
++		if (err != ENOENT)
++			save_refused("rename", to, err);
++		errno = err;
++	}
++	return r;
++}
+--- /dev/null
++++ b/frontends/vita/card.h
+@@ -0,0 +1,59 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * Vita frontend: the memory card's guard (VitaBrowser patch 752).
++ *
++ * In hardware runs of 2026-11-27 and 2026-12-23 every save failed from one
++ * moment on, and the browser went on trying for minutes; the card turned
++ * out to be dead. Now the FIRST failed save is the last one: nothing more
++ * is written to ux0: until the app is started again, the autotest stops,
++ * and the screen says so (vita/main.c).
++ *
++ * Every writer is covered without knowing about it: the link wraps fopen,
++ * fclose, mkdir, remove and rename (-Wl,--wrap, vita/Makefile), so the
++ * core's cookie jar and the script cache go through here too. Reading is
++ * never blocked. Files that stay open (the logs, a download) also ask
++ * vita_card_ok() before they write.
++ */
++
++#ifndef NETSURF_VITA_CARD_H
++#define NETSURF_VITA_CARD_H
++
++#include <stdbool.h>
++
++/** Whether the card may still be written to. */
++bool vita_card_ok(void);
++
++/** Whether the failure was a full card (not a broken one). */
++bool vita_card_full(void);
++
++/**
++ * A save failed: no more writes from here on. Only the first call counts.
++ *
++ * \param op    what failed ("open", "write", ...)
++ * \param path  the file
++ * \param err   errno, 0 if unknown
++ */
++void vita_card_fail(const char *op, const char *path, int err);
++
++/** Write, close and delete a small file: false (and vita_card_fail) if the
++ * card does not take it. The autotest asks before it starts. */
++bool vita_card_check(void);
++
++/** The first failure as a line for the log; "" while there is none. */
++const char *vita_card_reason(void);
++
++#endif
+--- a/frontends/vita/diag.c
++++ b/frontends/vita/diag.c
+@@ -29,6 +29,7 @@
+ #include <stdarg.h>
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <stdio_ext.h>	/* __fpurge (patch 752) */
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -52,6 +53,7 @@
+ 
+ #include "vita/plot.h"
+ #include "vita/text.h"
++#include "vita/card.h"
+ #include "vita/diag.h"
+ #include "vita/netlog.h"
+ #include "vita/jsprobe.h"
+@@ -125,8 +127,8 @@
+ 
+ /** log.txt, open for the whole run; NULL if it could not be opened. */
+ static FILE *diag_fp;
+-/** errno of the failed log.txt open / first failed write, 0 if none. */
+-static int diag_open_errno, diag_write_errno;
++/** errno of the failed log.txt open, 0 if none. */
++static int diag_open_errno;
+ 
+ /* exported interface documented in vita/diag.h */
+ uint64_t vita_mono_us(void)
+@@ -153,7 +155,8 @@
+ 	char line[512];
+ 	va_list ap;
+ 	unsigned int ms;
+-	int n;
++	int n, card_err = 0;
++	bool card_bad = false;
+ 
+ 	if (!diag_ready)
+ 		return;
+@@ -173,14 +176,8 @@
+ 	 * log.txt shows up with its errno instead of silently. */
+ 	if (diag_fp != NULL) {
+ 		if (fprintf(diag_fp, "%s\n", line) < 0 || fflush(diag_fp) != 0) {
+-			if (diag_write_errno == 0) {
+-				diag_write_errno = errno ? errno : -1;
+-				if (engine_log != NULL)
+-					fprintf(engine_log, "DIAG log.txt write "
+-						"failed: errno %d\n",
+-						diag_write_errno);
+-			}
+-			clearerr(diag_fp);
++			card_bad = true;	/* patch 752: below */
++			card_err = errno;
+ 		}
+ 	}
+ 	if (engine_log != NULL)
+@@ -202,11 +199,30 @@
+ 		}
+ 		log_off += (uint32_t)len;
+ 	}
++	/* Once this line is on its way: the first failure logs one more. */
++	if (card_bad)
++		vita_card_fail("write", VITA_DIAG_DIR "log.txt", card_err);
++}
++
++/* exported interface documented in vita/diag.h */
++void vita_diag_card_failed(void)
++{
++	/* Not closed: closing would write. What is buffered is dropped. */
++	if (diag_fp != NULL)
++		__fpurge(diag_fp);
++	diag_fp = NULL;
++	if (engine_log != NULL)
++		__fpurge(engine_log);
++	engine_log = NULL;
++	verbose_log = false;	/* NSLOG writes to the same file */
++	vita_diag_log("%s", vita_card_reason());
+ }
+ 
+ /* exported interface documented in vita/diag.h */
+ void vita_diag_init(void)
+ {
++	bool card_bad;
++
+ 	diag_t0_us = vita_mono_us();
+ 	/* ux0:data exists on every Vita; our directory may not. */
+ 	mkdir("ux0:data", 0777);
+@@ -224,7 +240,10 @@
+ 	log_crc = (uint32_t)crc32(0L, Z_NULL, 0);
+ 	engine_crc = log_crc;
+ 	diag_ready = true;
++	card_bad = !vita_card_ok();	/* patch 752: before there was a log */
+ 	vita_diag_log("==== VitaBrowser boot (build " __DATE__ " " __TIME__ ") ====");
++	if (card_bad)
++		vita_diag_log("%s", vita_card_reason());
+ #ifdef __vita__
+ 	{
+ 		/* 12 = TITLE_ID: tells the default and extended-memory VPKs
+@@ -869,7 +888,11 @@
+ 	}
+ 	if (engine_log == NULL)
+ 		return;
+-	fflush(engine_log);
++	if (fflush(engine_log) != 0 || ferror(engine_log)) {
++		/* patch 752: also a buffer that failed since the last call */
++		vita_card_fail("write", VITA_DIAG_DIR "netsurf.log", errno);
++		return;
++	}
+ 	engine_tail(ENGINE_TAIL_STEP);
+ 	if (diag_fp != NULL)
+ 		fflush(diag_fp);
+--- a/frontends/vita/diag.h
++++ b/frontends/vita/diag.h
+@@ -44,6 +44,12 @@
+ void vita_diag_log(const char *fmt, ...)
+ 	__attribute__((format(printf, 1, 2)));
+ 
++/**
++ * Patch 752 (vita/card.h): a save has failed. The logs let go of their
++ * files and go on over the network only, starting with the reason.
++ */
++void vita_diag_card_failed(void);
++
+ /** Milliseconds since vita_diag_init(), monotonic enough for timing. */
+ unsigned int vita_diag_ms(void);
+ 
+--- a/frontends/vita/download.c
++++ b/frontends/vita/download.c
+@@ -42,6 +42,7 @@
+ #include "netsurf/download.h"
+ #include "desktop/download.h"
+ 
++#include "vita/card.h"
+ #include "vita/diag.h"
+ #include "vita/download.h"
+ 
+@@ -258,6 +259,8 @@
+ 
+ 	if (dw == NULL || dw->fp == NULL)
+ 		return NSERROR_SAVE_FAILED;
++	if (!vita_card_ok())	/* patch 752 */
++		return NSERROR_SAVE_FAILED;
+ 	if (size > 0 && fwrite(data, 1, size, dw->fp) != size) {
+ 		vita_diag_log("download: write failed on %s (errno %d)",
+ 			      dw->path, errno);
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -65,6 +65,7 @@
+ #include "netsurf/netsurf.h"
+ 
+ #include "vita/bitmap.h"
++#include "vita/card.h"
+ #include "vita/diag.h"
+ #include "vita/net.h"
+ #include "vita/netlog.h"
+@@ -336,6 +337,9 @@
+ static char vita_message[128];		/**< overlay message, "" = none */
+ static unsigned int vita_message_until;	/**< ms; 0 = until replaced */
+ static bool vita_overlay_dirty = true;	/**< HUD / message needs painting */
++/** Patch 752: the failed-save warning: not needed, up, or read. */
++static enum { CARD_FINE, CARD_WARN, CARD_READ } vita_card_warning;
++static bool vita_card_stopped_test;	/**< ... and it ended the autotest */
+ 
+ static void autotest_start(struct browser_window *bw);
+ 
+@@ -579,7 +583,8 @@
+ 		if (pressed & SCE_CTRL_CROSS) {
+ 			/* The frame now on screen, HUD included. */
+ 			vita_diag_screenshot();
+-			set_message(1500, "screenshot saved");
++			set_message(1500, vita_card_ok() ? "screenshot saved" :
++				    "screenshot not saved: memory card");
+ 		}
+ 		if (pressed & SCE_CTRL_TRIANGLE) {
+ 			set_message(0, "memory probe...");
+@@ -898,6 +903,13 @@
+  * network pages. */
+ static void autotest_start(struct browser_window *bw)
+ {
++	/* Patch 752: no run without a card that takes its results. */
++	if (!vita_card_check()) {
++		vita_diag_log("autotest: not started, the card does not save");
++		vita_card_warning = CARD_WARN;
++		vita_overlay_dirty = true;
++		return;
++	}
+ 	vita_diag_log("autotest: start, %u passes x %u pages, then %u network "
+ 		      "pages", (unsigned int)VITA_PASS_COUNT - 1,
+ 		      VITA_LOCAL_PAGES, vita_net_count);
+@@ -971,6 +983,55 @@
+ 		set_message(0, "AUTOTEST DONE - copy ux0:data/VitaBrowser/");
+ }
+ 
++/**
++ * Patch 752: once a pass, has a save failed? Then the autotest ends here
++ * -- each page after that would only try the card again -- and the warning
++ * goes up. It stays until CROSS or CIRCLE is pressed; the status line says
++ * so for as long as the app runs.
++ */
++static void card_watch(void)
++{
++	if (vita_card_ok() || vita_card_warning != CARD_FINE)
++		return;
++	vita_card_warning = CARD_WARN;
++	vita_overlay_dirty = true;
++	if (vita_autotest != AT_OFF) {
++		vita_card_stopped_test = true;
++		vita_autotest = AT_OFF;
++		vita_input_auto_keyboard = true;
++		vita_js_dialog_auto = false;
++		interact_dump[0] = '\0';
++		vita_diag_trace_end();
++		vita_message[0] = '\0';
++		apply_run_profile();
++		vita_diag_log("autotest: STOPPED, the card does not save");
++		vita_diag_net_report();
++	}
++	vita_diag_log("screen: memory card warning");
++}
++
++/** Patch 752: the warning takes the controls until it has been read. */
++static void card_warning_input(struct vita_input *in,
++			       const struct vita_input *prev)
++{
++	unsigned int pressed = in->buttons & ~prev->buttons;
++
++	/* SELECT + START still quits */
++	if (vita_card_warning != CARD_WARN ||
++	    (in->buttons & SCE_CTRL_SELECT) != 0)
++		return;
++	if (pressed & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE)) {
++		vita_card_warning = CARD_READ;
++		vita_overlay_dirty = true;
++		vita_window_force_redraw(vita_window_current());
++	}
++	{
++		unsigned int held = in->buttons;	/* for `prev` */
++		vita_input_idle(in);
++		in->buttons = held;
++	}
++}
++
+ /** Autotest step before drawing: what the next frame is for. */
+ static enum frame_kind autotest_pre(struct gui_window *gw)
+ {
+@@ -1071,6 +1132,34 @@
+ 	autotest_next(bw);
+ }
+ 
++/** Patch 752: the failed-save warning, over everything else. */
++static void draw_card_warning(void)
++{
++	const char *line[5];
++	unsigned int i;
++
++	line[0] = vita_card_full() ? "The memory card is full" :
++		"The memory card is not saving";
++	line[1] = vita_card_stopped_test ?
++		"The automatic test was stopped. Nothing more will be saved." :
++		"Nothing more will be saved until you restart VitaBrowser.";
++	line[2] = vita_card_full() ?
++		"Close VitaBrowser and free some space on the card." :
++		"Close VitaBrowser, turn the Vita off and on again, and back up";
++	line[3] = vita_card_full() ? "" :
++		"the card before you use it again. It may be failing.";
++	line[4] = "X or O: close this message";
++
++	vita_plot_fill_rect(116, 156, 844, 388, 0x2020c0, 255);
++	vita_plot_fill_rect(120, 160, 840, 384, 0x202020, 255);
++	for (i = 0; i < 5; i++)
++		if (line[i][0] != '\0')
++			vita_plot_text(144, 204 + (int)i * 38 + (i > 0 ? 6 : 0),
++				       line[i], strlen(line[i]),
++				       i == 0 ? 0x6060ff : 0xffffff,
++				       i == 0 ? 26 : 19);
++}
++
+ /** Draw a status line / message over the page (never dumped). */
+ static void draw_overlay(void)
+ {
+@@ -1092,8 +1181,9 @@
+ 	if (vita_hud) {
+ 		const char *remote = vita_remote_address();
+ 		snprintf(hud, sizeof(hud),
+-			 "cpu %u gpu %u ms | %u calls | zoom %d%% | blocked %u"
++			 "%scpu %u gpu %u ms | %u calls | zoom %d%% | blocked %u"
+ 			 " | log %s | send URLs: %s | O hud",
++			 vita_card_ok() ? "" : "CARD NOT SAVING | ",
+ 			 vita_stats.cpu_ms_last, vita_stats.gpu_ms_last,
+ 			 vita_stats.calls_last,
+ 			 (int)(vita_zoom_steps[vita_input_zoom_step()] * 100.0f
+@@ -1148,6 +1238,11 @@
+ 				       0xffffff, 13);
+ 		}
+ 	}
++	if (vita_card_warning == CARD_WARN) {
++		vita_message[0] = '\0';	/* or its expiry repaints */
++		draw_card_warning();
++		return;
++	}
+ 	if (vita_message[0] != '\0') {
+ 		if (vita_message_until != 0 &&
+ 		    vita_diag_ms() > vita_message_until) {
+@@ -1611,7 +1706,14 @@
+ 		} else {
+ 			vita_input_read(&in);
+ 		}
+-		step = vita_controls(gw, bw, &in, &prev);
++		card_watch();	/* patch 752 */
++		if (vita_card_warning == CARD_WARN) {
++			card_warning_input(&in, &prev);
++			step = (in.buttons & SCE_CTRL_SELECT) ?
++				vita_controls(gw, bw, &in, &prev) : 0;
++		} else {
++			step = vita_controls(gw, bw, &in, &prev);
++		}
+ 		prev = in;
+ 		if (step != 0) {
+ 			log_page_summary(gw, "left");
