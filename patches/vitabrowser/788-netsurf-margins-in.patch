@@ -1,0 +1,152 @@
+# netsurf: margins in boxes with a height, a min-height, or text before a paragraph (patch 788)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 787)
+#
+#
+# - layout.c, layout_next_margin_block(): the top margin of a first child goes through the top of a box
+#   that has a height of its own, and moves the box (it was put inside). A margin does not go past the
+#   end of such a box, nor of an empty one with a min-height.
+# - layout_block_context_inner(): the bottom margin of the last child is lost only in a box whose height is set or
+#   is changed by min-height or max-height. A box that starts with text lost it as well.
+# - MAKE_HEIGHT on the first line of a box tells that it has text; an absolutely positioned inline-block
+#   gives a line no height; a box with columns is a block formatting context.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -1144,7 +1144,7 @@
+ 				macsurf_debug_log_writef("LIFE layout: test hook: "
+ 					"an inline-block left unmeasured "
+ 					"(data-vb-unmeasured)");
+-				if (b->flags & HAS_HEIGHT)
++				if (b->flags & HAS_HEIGHT && !layout_is_away(b))
+ 					*line_has_height = true;
+ 				continue;
+ 			}
+@@ -1159,8 +1159,8 @@
+ 				max += vb_atomic_space(b, font_func,
+ 						content);
+ 
+-			if (b->flags & HAS_HEIGHT)
+-				*line_has_height = true;
++			if (b->flags & HAS_HEIGHT && !layout_is_away(b))
++				*line_has_height = true;	/* unit 788 */
+ 			continue;
+ 		}
+ 
+@@ -2048,6 +2048,7 @@
+ 						child ==
+ 						child->parent->children) {
+ 					block->flags |= MAKE_HEIGHT;
++					child->flags |= MAKE_HEIGHT; /* 788 */
+ 				}
+ 				break;
+ 			case BOX_TABLE:
+@@ -2446,9 +2447,57 @@
+  */
+ static inline bool layout_box_is_flow_root(const struct box *box)
+ {
+-	return box->style != NULL &&
+-			css_computed_display(box->style, false) ==
+-				CSS_DISPLAY_FLOW_ROOT;
++	int32_t count = 0;
++	css_fixed width = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (box->style == NULL)
++		return false;
++	if (css_computed_display(box->style, false) == CSS_DISPLAY_FLOW_ROOT)
++		return true;
++	/* unit 788: columns are one too (as at MULTICOL_HINT) */
++	return box->type == BOX_BLOCK &&
++			((css_computed_column_count(box->style, &count) ==
++				CSS_COLUMN_COUNT_SET && count > 1) ||
++			 css_computed_column_width(box->style, &width,
++				&unit) == CSS_COLUMN_WIDTH_SET);
++}
++
++/**
++ * Unit 788: whether the top margin of the first child of a box that has a
++ * height of its own is one with the box's: a height keeps margins from going
++ * through the box, not into it (CSS 2.1 8.3.1).
++ */
++static bool layout_margin_goes_in(const struct box *box)
++{
++	return box->type == BOX_BLOCK && box->object == NULL &&
++			!(box->flags & (IFRAME | REPLACE_DIM | IS_REPLACED)) &&
++			box->gadget == NULL && box->children != NULL;
++}
++
++/**
++ * Unit 788: whether margins that come to the end of this box go no further:
++ * it has a height, or a min-height and nothing in it.
++ */
++static bool layout_margin_ends_in(const struct box *box)
++{
++	css_fixed value = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (box->type != BOX_BLOCK)
++		return false;
++	/* MAKE_HEIGHT also says that it starts with text */
++	if (box->flags & MAKE_HEIGHT && (box->children == NULL ||
++			!(box->children->type == BOX_INLINE_CONTAINER &&
++			  box->children->flags & MAKE_HEIGHT)))
++		return true;
++	if (box->style != NULL && css_computed_height(box->style, &value,
++			&unit) == CSS_HEIGHT_SET && unit != CSS_UNIT_PCT &&
++			value > 0)
++		return true;
++	return !(box->flags & HAS_HEIGHT) && box->style != NULL &&
++			ns_computed_min_height(box->style, &value, &unit) ==
++				CSS_MIN_HEIGHT_SET && value > 0;
+ }
+ 
+ /**
+@@ -2550,7 +2599,8 @@
+ 				vb_mh > 0;
+ 			if (box->type == BOX_FLEX || box->type == BOX_GRID ||
+ 					vb_has_min_h ||
+-					box->flags & MAKE_HEIGHT ||
++					(box->flags & MAKE_HEIGHT &&
++					 !layout_margin_goes_in(box)) ||
+ 					box->border[TOP].width ||
+ 					box->padding[TOP] ||
+ 					(box->style &&
+@@ -2584,6 +2634,11 @@
+ 							max_neg_margin);
+ 
+ 					box = box->parent;
++					/* Unit 788: and no further than
++					 * the end of a box with a height */
++					if (box != block &&
++							layout_margin_ends_in(box))
++						return box;
+ 				} while (box != block && !box->next);
+ 
+ 				if (box == block) {
+@@ -8425,7 +8480,11 @@
+ 				/* Margin is invalidated if this is a box
+ 				 * margins can't collapse through. */
+ 				if (box->type == BOX_BLOCK &&
+-						box->flags & MAKE_HEIGHT) {
++						box->height != AUTO &&
++						box->flags & HAS_HEIGHT) {
++						/* unit 788: or 0, per cent;
++						 * not one that only starts
++						 * with text */
+ 					margin_collapse = NULL;
+ 					in_margin = false;
+ 					max_pos_margin = max_neg_margin = 0;
+@@ -8455,6 +8514,12 @@
+ 					/* Set current cy */
+ 					cy += box->height -
+ 							(y - box->padding[TOP]);
++					/* unit 788: the bottom margin of the
++					 * last child is in the space added,
++					 * or beyond what is cut off */
++					margin_collapse = NULL;
++					in_margin = false;
++					max_pos_margin = max_neg_margin = 0;
+ 				}
+ 
+ 				cy += box->padding[BOTTOM] +

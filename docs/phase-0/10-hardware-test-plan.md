@@ -37675,3 +37675,21 @@ Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean di
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate787.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 788: margins in boxes with a height, or with text before a paragraph
+
+**Problem.** The top margin of a first child stayed inside a box with a height or a min-height; browsers move the box. A box that starts with text and ends with a paragraph (`<div>text<p>…</p></div>`) lost the paragraph's bottom margin, so what follows sat too high.
+
+**Fix (patch 788, netsurf: `layout.c`).** `layout_margin_goes_in()` and `layout_margin_ends_in()` say which margins go through a box's top and where they must stop. The last child's margin is dropped only when the box's height is set or was changed by `min-height`/`max-height`. An absolutely positioned inline-block gives a line no height; a box with columns is a block formatting context.
+
+**Tests.** `JS-788-margins`: 130 of 130 (44 before), places from Chromium.
+Parts taken out, all noticed (of 130): margin goes in 76, no further than the end 128, empty with a min-height 128, text first 124, height of 0 or per cent 122, changed by min-height 106, absolute inline-block 128, columns 128.
+
+Memory checks (ASan, UBSan) over 804 pages, together with units 786 to 790: no finding.
+Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean distance 1.215 before, 1.199 after. The pages that were farther are ones that change from run to run (streams, modules), but for `HTML-embed-placeholders` (+0.29): an iframe without a `src` let margins through; 786 was changed for it, and the page is as close as before.
+
+**Left.** An empty block with margins between others sits at another place than in Chromium (it has no size, so only `getBoundingClientRect()` tells). A box with `height: 0` still reports the height of its content.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate788.log exit 0, on the stack through the unit before it.

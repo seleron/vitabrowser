@@ -941,6 +941,7 @@ CSS-784-space file:///app0:/testpages/CSS-784-space.html
 CSS-785-borders file:///app0:/testpages/CSS-785-borders.html
 JS-786-ratio file:///app0:/testpages/JS-786-ratio.html
 JS-787-flex file:///app0:/testpages/JS-787-flex.html
+JS-788-margins file:///app0:/testpages/JS-788-margins.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4145,6 +4146,12 @@ r787=$(pgseg JS-787-flex | sed -n 's/.*\(FX787: [0-9]*\/[0-9]* passed\).*/\1/p' 
 echo "  JS-787-flex: ${r787:-no result} (FX787: 100/100 passed)"
 pgseg JS-787-flex | grep -o '\[js\] FX787 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r787" = "FX787: 100/100 passed" ] || fail "sharing out a flex line (JS-787-flex)"
+# Unit 788: margins of the first and last child of a box with a height, min-height or ratio
+# (Chromium's places).
+r788=$(pgseg JS-788-margins | sed -n 's/.*\(MG788: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-788-margins: ${r788:-no result} (MG788: 130/130 passed)"
+pgseg JS-788-margins | grep -o '\[js\] MG788 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r788" = "MG788: 130/130 passed" ] || fail "margins in boxes with a height (JS-788-margins)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
