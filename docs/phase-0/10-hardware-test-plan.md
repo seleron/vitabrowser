@@ -37693,3 +37693,21 @@ Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean di
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate788.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 789: the properties translate, rotate and scale
+
+**Problem.** The separate properties `translate`, `rotate` and `scale` were not read. Tailwind 4 writes all its moves, turns and centring (`-translate-x-1/2`) with them, so such boxes sat in the wrong place.
+
+**Fix (patch 789, libcss and netsurf).** libcss parses the three (lengths, percentages, `calc()`, angles with an axis, one to three factors) and cascades each by itself. At the end of a style's computation they are put together with `transform`, in the order of the standard, and the functions that drawing, hit testing and measuring already call give the result. `getComputedStyle()` tells each by itself.
+
+**Tests.** `CSS-789-parts`: 71 of 71 values and places, and 3108 of 3108 points of the picture, from Chromium.
+Parts taken out, all noticed (values of 71, points of 3108): translate 44 and 2688, rotate 2951 points, scale 70 and 2931, `transform` as well 67 and 3045, moved before turned 3084 points, not inherited 68 and 3027, per cent of a scale 69 and 1202, axis 69, own `transform` told 69, `translate` told 52.
+
+Memory checks (ASan, UBSan) over 804 pages, together with units 786 to 790: no finding.
+Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean distance 1.215 before, 1.199 after. The pages that were farther are ones that change from run to run (streams, modules), but for `HTML-embed-placeholders` (+0.29): an iframe without a `src` let margins through; 786 was changed for it, and the page is as close as before.
+
+**Left.** As with `transform`: turns out of the plane and mirrors are not drawn, what is in a turned box stays upright. The third length of `translate` is not kept. Two points in a half-transparent box were left out (group opacity, known).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate789.log exit 0, on the stack through the unit before it.

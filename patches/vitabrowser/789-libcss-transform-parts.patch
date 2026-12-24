@@ -1,0 +1,694 @@
+# libcss: the properties translate, rotate and scale (patch 789)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 788)
+#
+#
+# - p_macsurf_transform.c: their parsers (lengths, per cent, calc(); an angle with an axis; numbers or
+#   per cent). s_macsurf_transform.c: each cascades by itself, not inherited.
+# - css__combine_transforms(), at the end of a style's computation: translate, rotate, scale and
+#   transform put together, in that order. css_computed_macsurf_transform(), _b() and _translate()
+#   give the result, so all who draw, place and test by a transform need no change.
+# - css_computed_vb_transform(), css_computed_vb_own_transform(): each by itself, for getComputedStyle().
+# Needs 786-libcss.
+diff --git a/include/libcss/computed.h b/include/libcss/computed.h
+--- a/include/libcss/computed.h
++++ b/include/libcss/computed.h
+@@ -335,6 +335,27 @@
+ /* VitaBrowser unit 783: the transform's translation: px x, px y, per cent of
+  * the border box's width, of its height, em x, em y; NULL if there is none. The packed
+  * transform has bit 31 set when there is one, and no numbers of it. */
++/* VitaBrowser unit 789: transform (css_computed_macsurf_transform and _b,
++ * _translate) is what the properties translate, rotate, scale and transform
++ * come to together. Each by itself: v gets the translation as from
++ * css_computed_macsurf_translate; the angle in degrees; the two scales; or the
++ * translation of the property transform, whose other parts are those of
++ * css_computed_vb_own_transform. */
++enum css_vb_transform_e {
++	CSS_VB_TRANSFORM_INHERIT	= 0,
++	CSS_VB_TRANSFORM_NONE		= 1,
++	CSS_VB_TRANSFORM_SET		= 2
++};
++enum css_vb_transform_part_e {
++	CSS_VB_TRANSFORM_TRANSLATE, CSS_VB_TRANSFORM_ROTATE,
++	CSS_VB_TRANSFORM_SCALE, CSS_VB_TRANSFORM_OWN
++};
++enum css_vb_transform_e css_computed_vb_transform(
++		const css_computed_style *style,
++		enum css_vb_transform_part_e part, css_fixed v[6]);
++int32_t css_computed_vb_own_transform(const css_computed_style *style,
++		int32_t *packed_b);
++
+ const css_fixed *css_computed_macsurf_translate(
+ 		const css_computed_style *style);
+ 
+diff --git a/include/libcss/properties.h b/include/libcss/properties.h
+--- a/include/libcss/properties.h
++++ b/include/libcss/properties.h
+@@ -208,6 +208,9 @@
+ 	CSS_PROP_VB_BG_POSITION                 = 0x0bd,
+ 	CSS_PROP_VB_BG_SIZE                     = 0x0be,
+ 	CSS_PROP_VB_BG_REPEAT                   = 0x0bf,
++	CSS_PROP_VB_TRANSLATE                   = 0x0c0, /* VitaBrowser 789 */
++	CSS_PROP_VB_ROTATE                      = 0x0c1,
++	CSS_PROP_VB_SCALE                       = 0x0c2,
+ 	CSS_N_PROPERTIES
+ };
+ 
+diff --git a/src/parse/important.c b/src/parse/important.c
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -557,6 +557,21 @@
+ 					offset += 4; /* h, v, blur, colour */
+ 				break;
+ 
++			case CSS_PROP_VB_TRANSLATE:	/* VitaBrowser 789 */
++				if (value == 0x0080)
++					offset += 6;
++				break;
++
++			case CSS_PROP_VB_ROTATE:
++				if (value == 0x0080)
++					offset++;
++				break;
++
++			case CSS_PROP_VB_SCALE:
++				if (value == 0x0080)
++					offset += 2;
++				break;
++
+ 			case CSS_PROP_MACSURF_TRANSFORM:
+ 				if (value == 0x0080)
+ 					offset += 3; /* rotation, sx, sy */
+diff --git a/src/parse/properties/p_macsurf_transform.c b/src/parse/properties/p_macsurf_transform.c
+--- a/src/parse/properties/p_macsurf_transform.c
++++ b/src/parse/properties/p_macsurf_transform.c
+@@ -145,7 +145,7 @@
+ 
+ /** VitaBrowser unit 783: add a translation to those before it. After a scale()
+  * or a rotate() it goes along the turned and scaled axes. */
+-static void move_by(css_fixed move[6], const css_fixed by[6],
++void css__transform_move_by(css_fixed move[6], const css_fixed by[6],
+ 		css_fixed rotation, css_fixed scale_x, css_fixed scale_y)
+ {
+ 	double r = FIXTOFLT(rotation) * 3.14159265358979 / 180.0;
+@@ -361,7 +361,7 @@
+ 				skip_function_args(vector, ctx);
+ 				continue;
+ 			}
+-			move_by(move, by, rotation, scale_x, scale_y);
++			css__transform_move_by(move, by, rotation, scale_x, scale_y);
+ 			/* skip until ')' */
+ 			consumeWhitespace(vector, ctx);
+ 			token = parserutils_vector_iterate(vector, ctx);
+@@ -478,7 +478,7 @@
+ 				}
+ 				by[0] = FLTTOFIX(e[0]);
+ 				by[1] = FLTTOFIX(e[1]);
+-				move_by(move, by, rotation, scale_x, scale_y);
++				css__transform_move_by(move, by, rotation, scale_x, scale_y);
+ 				if (sx > 0)
+ 					rotation += FLTTOFIX(atan2(m[1], m[0]) *
+ 						180.0 / 3.14159265358979);
+@@ -521,3 +521,190 @@
+ 			scale_y, move[0], move[1], move[2], move[3], move[4],
+ 			move[5]);
+ }
++
++/** VitaBrowser unit 789: what is the same for the properties translate, rotate
++ * and scale. \return true: *error is the answer */
++static bool transform_keyword(css_language *c, const parserutils_vector *vector,
++		int32_t *ctx, css_style *result, enum css_properties_e prop,
++		css_error *error)
++{
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	enum flag_value flag_value;
++	bool match = false;
++
++	*error = CSS_INVALID;
++	if (token == NULL)
++		return true;
++	flag_value = get_css_flag_value(c, token);
++	if (flag_value != FLAG_VALUE__NONE) {
++		parserutils_vector_iterate(vector, ctx);
++		*error = css_stylesheet_style_flag_value(result, flag_value,
++				prop);
++		return true;
++	}
++	if (token->type == CSS_TOKEN_IDENT &&
++			lwc_string_caseless_isequal(token->idata,
++				c->strings[NONE], &match) == lwc_error_ok &&
++			match) {
++		parserutils_vector_iterate(vector, ctx);
++		*error = css__stylesheet_style_appendOPV(result, prop, 0,
++				0x0000 /* NONE */);
++		return true;
++	}
++	return false;
++}
++
++/** translate: none | <length-percentage>{1,2} <length>? (the third is depth,
++ * which is not drawn) */
++css_error css__parse_vb_translate(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	int32_t orig_ctx = *ctx;
++	css_fixed v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++	css_error error;
++	int n;
++
++	if (transform_keyword(c, vector, ctx, result, CSS_PROP_VB_TRANSLATE,
++			&error))
++		return error;
++	for (n = 0; n < 3; n++) {
++		css_fixed none[3] = { 0, 0, 0 };
++
++		if (!(n < 2 ? translate_part(c, vector, ctx, &v[n], &v[n + 2],
++					&v[n + 4]) :
++				translate_part(c, vector, ctx, &none[0],
++					&none[1], &none[2])) ||
++				none[1] != 0)
++			break;
++		consumeWhitespace(vector, ctx);
++		if (parserutils_vector_peek(vector, *ctx) == NULL ||
++				tokenIsChar(parserutils_vector_peek(vector,
++					*ctx), '!')) {
++			n++;
++			break;
++		}
++	}
++	if (n == 0) {
++		*ctx = orig_ctx;
++		return CSS_INVALID;
++	}
++	error = css__stylesheet_style_appendOPV(result, CSS_PROP_VB_TRANSLATE,
++			0, 0x0080);
++	if (error != CSS_OK)
++		return error;
++	return css__stylesheet_style_vappend(result, 6, v[0], v[1], v[2],
++			v[3], v[4], v[5]);
++}
++
++/** rotate: none | <angle> | [ x | y | z | <number>{3} ] && <angle>. Only a
++ * turn in the plane is drawn. */
++css_error css__parse_vb_rotate(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	int32_t orig_ctx = *ctx;
++	double axis[3] = { 0, 0, 1 };
++	css_fixed angle = 0;
++	bool got_angle = false, got_axis = false;
++	const css_token *t;
++	css_error error;
++	int n = 0;
++
++	if (transform_keyword(c, vector, ctx, result, CSS_PROP_VB_ROTATE,
++			&error))
++		return error;
++	if (constant_angle_or_number(vector, *ctx))
++		return CSS_INVALID;	/* comes back worked out */
++	while ((t = parserutils_vector_peek(vector, *ctx)) != NULL &&
++			!tokenIsChar(t, '!')) {
++		struct css_math_value v;
++
++		if (t->type == CSS_TOKEN_S) {
++			;
++		} else if (t->type == CSS_TOKEN_IDENT && !got_axis && n == 0 &&
++				lwc_string_length(t->idata) == 1) {
++			char a = lwc_string_data(t->idata)[0] | 0x20;
++
++			if (a < 'x' || a > 'z')
++				goto invalid;
++			axis[0] = a == 'x';
++			axis[1] = a == 'y';
++			axis[2] = a == 'z';
++			got_axis = true;
++		} else if (css__math_token(t, &v) && v.unit[0] == '\0' &&
++				!got_axis) {
++			axis[n++] = v.v;
++			got_axis = n == 3;
++		} else if (!got_angle && (n == 0 || n == 3) &&
++				css__math_token(t, &v) && angle_deg(&v)) {
++			angle = FLTTOFIX(v.v);
++			got_angle = true;
++		} else {
++			goto invalid;
++		}
++		parserutils_vector_iterate(vector, ctx);
++	}
++	if (!got_angle || (n != 0 && n != 3))
++		goto invalid;
++	if (axis[0] != 0 || axis[1] != 0)
++		angle = 0;
++	else if (axis[2] < 0)
++		angle = -angle;
++	else if (axis[2] == 0)
++		angle = 0;
++	error = css__stylesheet_style_appendOPV(result, CSS_PROP_VB_ROTATE, 0,
++			0x0080);
++	if (error != CSS_OK)
++		return error;
++	return css__stylesheet_style_append(result, angle);
++invalid:
++	*ctx = orig_ctx;
++	return CSS_INVALID;
++}
++
++/** scale: none | [ <number> | <percentage> ]{1,3} */
++css_error css__parse_vb_scale(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	int32_t orig_ctx = *ctx;
++	css_fixed s[3];
++	const css_token *t;
++	css_error error;
++	int n = 0;
++
++	if (transform_keyword(c, vector, ctx, result, CSS_PROP_VB_SCALE,
++			&error))
++		return error;
++	if (constant_angle_or_number(vector, *ctx))
++		return CSS_INVALID;	/* comes back worked out */
++	while ((t = parserutils_vector_peek(vector, *ctx)) != NULL &&
++			!tokenIsChar(t, '!')) {
++		struct css_math_value v;
++
++		if (t->type != CSS_TOKEN_S) {
++			if (n == 3 || !css__math_token(t, &v) ||
++					(v.unit[0] != '\0' &&
++					 strcmp(v.unit, "%") != 0)) {
++				*ctx = orig_ctx;
++				return CSS_INVALID;
++			}
++			if (v.unit[0] != '\0')
++				v.v /= 100;
++			/* (a mirror is not drawn, unit 619) */
++			v.v = fabs(v.v);
++			s[n++] = FLTTOFIX(v.v > 32 ? 32 : v.v);
++		}
++		parserutils_vector_iterate(vector, ctx);
++	}
++	if (n == 0) {
++		*ctx = orig_ctx;
++		return CSS_INVALID;
++	}
++	error = css__stylesheet_style_appendOPV(result, CSS_PROP_VB_SCALE, 0,
++			0x0080);
++	if (error != CSS_OK)
++		return error;
++	return css__stylesheet_style_vappend(result, 2, s[0], s[n > 1]);
++}
+diff --git a/src/parse/properties/properties.c b/src/parse/properties/properties.c
+--- a/src/parse/properties/properties.c
++++ b/src/parse/properties/properties.c
+@@ -232,7 +232,10 @@
+ 	css__parse_vb_bg,	/* VitaBrowser 781 */
+ 	css__parse_vb_bg,
+ 	css__parse_vb_bg,
+-	css__parse_vb_bg
++	css__parse_vb_bg,
++	css__parse_vb_translate,	/* VitaBrowser 789 */
++	css__parse_vb_rotate,
++	css__parse_vb_scale,
+ };
+ 
+ /** Mapping from property bytecode index to bytecode unit class mask. */
+@@ -425,6 +428,9 @@
+ 	[CSS_PROP_VB_BG_POSITION]               = 0,
+ 	[CSS_PROP_VB_BG_SIZE]                   = 0,
+ 	[CSS_PROP_VB_BG_REPEAT]                 = 0,
++	[CSS_PROP_VB_TRANSLATE]                 = 0,	/* VitaBrowser 789 */
++	[CSS_PROP_VB_ROTATE]                    = 0,
++	[CSS_PROP_VB_SCALE]                     = 0,
+ };
+ 
+ /*
+diff --git a/src/parse/properties/properties.h b/src/parse/properties/properties.h
+--- a/src/parse/properties/properties.h
++++ b/src/parse/properties/properties.h
+@@ -255,6 +255,17 @@
+ css_error css__parse_macsurf_arows(css_language *c,
+                 const parserutils_vector *vector, int32_t *ctx,
+                 css_style *result);
++/* VitaBrowser 789 (p_macsurf_transform.c) */
++css_error css__parse_vb_translate(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
++css_error css__parse_vb_rotate(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
++css_error css__parse_vb_scale(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
++
+ /* VitaBrowser 778 (p_vb_grid_str.c) */
+ css_error css__parse_vb_grid_areas(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+diff --git a/src/parse/properties/utils.h b/src/parse/properties/utils.h
+--- a/src/parse/properties/utils.h
++++ b/src/parse/properties/utils.h
+@@ -339,4 +339,9 @@
+ 		css_code_t OPV,
+ 		uint32_t unit,
+ 		enum css_calc_func_e func);
++/** VitaBrowser unit 783: add a translation to those before it (px, per cent and
++ * em, each of x and y); in p_macsurf_transform.c */
++void css__transform_move_by(css_fixed move[6], const css_fixed by[6],
++		css_fixed rotation, css_fixed scale_x, css_fixed scale_y);
++
+ #endif
+diff --git a/src/parse/propstrings.c b/src/parse/propstrings.c
+--- a/src/parse/propstrings.c
++++ b/src/parse/propstrings.c
+@@ -302,6 +302,9 @@
+ 	SMAP("-vb-bg-position"),	/* VitaBrowser 781 */
+ 	SMAP("-vb-bg-size"),	/* VitaBrowser 781 */
+ 	SMAP("-vb-bg-repeat"),	/* VitaBrowser 781 */
++	SMAP("translate"),	/* VitaBrowser 789 */
++	SMAP("rotate"),
++	SMAP("scale"),
+ 	SMAP("inherit"),
+ 	SMAP("unset"),
+ 	SMAP("important"),
+diff --git a/src/parse/propstrings.h b/src/parse/propstrings.h
+--- a/src/parse/propstrings.h
++++ b/src/parse/propstrings.h
+@@ -134,8 +134,9 @@
+ 	VB_BG_POSITION,		/* VitaBrowser 781 */
+ 	VB_BG_SIZE,		/* VitaBrowser 781 */
+ 	VB_BG_REPEAT,		/* VitaBrowser 781 */
++	VB_TRANSLATE, VB_ROTATE, VB_SCALE,	/* VitaBrowser 789 */
+ 
+-	LAST_PROP = VB_BG_REPEAT,
++	LAST_PROP = VB_SCALE,
+ 	/* Other keywords */
+ 	INHERIT, UNSET, IMPORTANT, NONE, BOTH, FIXED, SCROLL, TRANSPARENT,
+ 	NO_REPEAT, REPEAT_X, REPEAT_Y, REPEAT, HIDDEN, DOTTED, DASHED,
+diff --git a/src/select/autogenerated_computed.h b/src/select/autogenerated_computed.h
+--- a/src/select/autogenerated_computed.h
++++ b/src/select/autogenerated_computed.h
+@@ -512,6 +512,17 @@
+ 	 * of a percent (computed.h, css_computed_macsurf_invert); 0 = none.
+ 	 * Appended, self-aligning, written whole by every path. */
+ 	int32_t macsurf_invert;
++	/* VitaBrowser unit 789: the properties translate, rotate and scale,
++	 * and what they and transform come to together, which is what is
++	 * drawn (css__combine_transforms). vb_tr_type: enum css_vb_transform_e
++	 * of each. Appended, self-aligning, written whole by every path. */
++	int32_t vb_tr_type[3];
++	css_fixed vb_tr_move[6];	/* as macsurf_translate */
++	css_fixed vb_tr_angle;
++	css_fixed vb_tr_scale[2];
++	int32_t vb_all_transform;	/* as macsurf_transform */
++	int32_t vb_all_transform_b;
++	css_fixed vb_all_translate[6];
+ };
+ 
+ struct css_computed_style {
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -16,6 +16,7 @@
+ #include "select/dispatch.h"
+ #include "select/propget.h"
+ #include "select/propset.h"
++#include "select/properties/helpers.h"
+ #include "select/properties/s_transition_helpers.h"
+ #include "select/unit.h"
+ #include "utils/utils.h"
+@@ -664,21 +665,71 @@
+ 	return get_macsurf_text_shadow(style, packed);
+ }
+ 
++/* VitaBrowser unit 789: is one of translate, rotate and scale set? */
++static bool css__has_vb_transform(const css_computed_style *style)
++{
++	return style->i.vb_tr_type[0] == CSS_VB_TRANSFORM_SET ||
++			style->i.vb_tr_type[1] == CSS_VB_TRANSFORM_SET ||
++			style->i.vb_tr_type[2] == CSS_VB_TRANSFORM_SET;
++}
++
++enum css_vb_transform_e css_computed_vb_transform(
++		const css_computed_style *style,
++		enum css_vb_transform_part_e part, css_fixed v[6])
++{
++	if (part == CSS_VB_TRANSFORM_OWN) {
++		int32_t packed = 0;
++
++		if (get_macsurf_transform(style, &packed) !=
++				CSS_MACSURF_TRANSFORM_SET)
++			return CSS_VB_TRANSFORM_NONE;
++		memcpy(v, style->i.macsurf_translate, 6 * sizeof(v[0]));
++		return CSS_VB_TRANSFORM_SET;
++	}
++	if (part == CSS_VB_TRANSFORM_TRANSLATE)
++		memcpy(v, style->i.vb_tr_move, 6 * sizeof(v[0]));
++	else if (part == CSS_VB_TRANSFORM_ROTATE)
++		v[0] = style->i.vb_tr_angle;
++	else
++		memcpy(v, style->i.vb_tr_scale, 2 * sizeof(v[0]));
++	return style->i.vb_tr_type[part] == CSS_VB_TRANSFORM_SET ?
++			CSS_VB_TRANSFORM_SET : CSS_VB_TRANSFORM_NONE;
++}
++
++int32_t css_computed_vb_own_transform(const css_computed_style *style,
++		int32_t *packed_b)
++{
++	int32_t packed = 0;
++
++	(void) get_macsurf_transform(style, &packed);
++	*packed_b = get_macsurf_transform_b_raw(style);
++	return packed;
++}
++
+ uint8_t css_computed_macsurf_transform(const css_computed_style *style,
+ 		int32_t *packed)
+ {
++	/* unit 789: with translate, rotate and scale */
++	if (css__has_vb_transform(style)) {
++		*packed = style->i.vb_all_transform;
++		return CSS_MACSURF_TRANSFORM_SET;
++	}
+ 	return get_macsurf_transform(style, packed);
+ }
+ 
+ int32_t css_computed_macsurf_transform_b(const css_computed_style *style)
+ {
+-	return get_macsurf_transform_b_raw(style);
++	return css__has_vb_transform(style) ? style->i.vb_all_transform_b :
++			get_macsurf_transform_b_raw(style);
+ }
+ 
+ const css_fixed *css_computed_macsurf_translate(const css_computed_style *style)
+ {
+ 	int32_t packed = 0;
+ 
++	if (css__has_vb_transform(style))	/* unit 789 */
++		return style->i.vb_all_transform < 0 ?
++				style->i.vb_all_translate : NULL;
+ 	if (get_macsurf_transform(style, &packed) !=
+ 			CSS_MACSURF_TRANSFORM_SET ||
+ 			((uint32_t) packed >> 31) == 0)
+@@ -1924,6 +1975,8 @@
+ 	css_hint psize, size, ex_size;
+ 	css_error error;
+ 
++	css__combine_transforms(style);	/* VitaBrowser unit 789 */
++
+ 	/* Get reference font-size for relative sizes. */
+ 	if (parent != NULL) {
+ 		psize.status = get_font_size(parent,
+diff --git a/src/select/dispatch.c b/src/select/dispatch.c
+--- a/src/select/dispatch.c
++++ b/src/select/dispatch.c
+@@ -801,5 +801,17 @@
+ 	{
+ 	        PROPERTY_FUNCS(vb_bg_repeat),	/* VitaBrowser 781 */
+ 	        0,
+-	}
++	},
++	{
++	        PROPERTY_FUNCS(vb_translate),	/* VitaBrowser 789 */
++		0,
++	},
++	{
++	        PROPERTY_FUNCS(vb_rotate),	/* VitaBrowser 789 */
++		0,
++	},
++	{
++	        PROPERTY_FUNCS(vb_scale),	/* VitaBrowser 789 */
++		0,
++	},
+ 	};
+diff --git a/src/select/properties/helpers.h b/src/select/properties/helpers.h
+--- a/src/select/properties/helpers.h
++++ b/src/select/properties/helpers.h
+@@ -35,6 +35,9 @@
+ css_error css__cascade_bg_border_color(uint32_t opv, css_style *style,
+ 		css_select_state *state,
+ 		css_error (*fun)(css_computed_style *, uint8_t, css_color));
++/* VitaBrowser unit 789: s_macsurf_transform.c */
++void css__combine_transforms(css_computed_style *style);
++
+ /* VitaBrowser unit 781: s_vb_grid_str.c */
+ void css__vb_bg_clear(css_computed_style *style, int which);
+ 
+diff --git a/src/select/properties/properties.h b/src/select/properties/properties.h
+--- a/src/select/properties/properties.h
++++ b/src/select/properties/properties.h
+@@ -86,6 +86,9 @@
+ PROPERTY_FUNCS(vb_bg_position);	/* VitaBrowser 781 */
+ PROPERTY_FUNCS(vb_bg_size);	/* VitaBrowser 781 */
+ PROPERTY_FUNCS(vb_bg_repeat);	/* VitaBrowser 781 */
++PROPERTY_FUNCS(vb_translate);	/* VitaBrowser 789 (s_macsurf_transform.c) */
++PROPERTY_FUNCS(vb_rotate);
++PROPERTY_FUNCS(vb_scale);
+ PROPERTY_FUNCS(macsurf_invert);		/* VitaBrowser 691b */
+ PROPERTY_FUNCS(macsurf_grid_col_span);
+ PROPERTY_FUNCS(aspect_ratio);
+diff --git a/src/select/properties/s_macsurf_transform.c b/src/select/properties/s_macsurf_transform.c
+--- a/src/select/properties/s_macsurf_transform.c
++++ b/src/select/properties/s_macsurf_transform.c
+@@ -13,6 +13,7 @@
+ #include "select/propget.h"
+ #include "utils/utils.h"
+ 
++#include "parse/properties/utils.h"
+ #include "select/properties/properties.h"
+ #include "select/properties/helpers.h"
+ 
+@@ -180,3 +181,132 @@
+ 	(void)bytecode;
+ 	return 0;
+ }
++
++/* VitaBrowser unit 789: translate, rotate and scale. Each is cascaded by
++ * itself; css__combine_transforms puts them together with transform. */
++static void vb_tr__put(css_computed_style *style, int part, int type,
++		const css_fixed v[6])
++{
++	style->i.vb_tr_type[part] = type;
++	if (part == CSS_VB_TRANSFORM_TRANSLATE)
++		memcpy(style->i.vb_tr_move, v, sizeof(style->i.vb_tr_move));
++	else if (part == CSS_VB_TRANSFORM_ROTATE)
++		style->i.vb_tr_angle = v[0];
++	else
++		memcpy(style->i.vb_tr_scale, v, sizeof(style->i.vb_tr_scale));
++}
++
++static void vb_tr__copy(css_computed_style *to, const css_computed_style *from,
++		int part)
++{
++	vb_tr__put(to, part, from->i.vb_tr_type[part],
++			part == CSS_VB_TRANSFORM_TRANSLATE ?
++				from->i.vb_tr_move :
++			part == CSS_VB_TRANSFORM_ROTATE ?
++				&from->i.vb_tr_angle : from->i.vb_tr_scale);
++}
++
++static const css_fixed vb_tr__none[6];
++
++static css_error vb_tr__cascade(uint32_t opv, css_style *style,
++		css_select_state *state, int part, int n)
++{
++	css_fixed v[6] = { 0, 0, 0, 0, 0, 0 };
++	int type = CSS_VB_TRANSFORM_INHERIT, i;
++
++	if (hasFlagValue(opv) == false) {
++		type = CSS_VB_TRANSFORM_NONE;
++		if (getValue(opv) == 0x0080) {
++			type = CSS_VB_TRANSFORM_SET;
++			for (i = 0; i < n; i++) {
++				v[i] = *((css_fixed *) style->bytecode);
++				advance_bytecode(style, sizeof(css_fixed));
++			}
++		}
++	}
++	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
++			getFlagValue(opv)))
++		vb_tr__put(state->computed, part, type, v);
++	return CSS_OK;
++}
++
++#define VB_TR(name, part, n) \
++css_error css__cascade_##name(uint32_t opv, css_style *style, \
++		css_select_state *state) \
++{ \
++	return vb_tr__cascade(opv, style, state, part, n); \
++} \
++css_error css__set_##name##_from_hint(const css_hint *hint, \
++		css_computed_style *style) \
++{ \
++	(void) hint; \
++	vb_tr__put(style, part, CSS_VB_TRANSFORM_NONE, vb_tr__none); \
++	return CSS_OK; \
++} \
++css_error css__initial_##name(css_select_state *state) \
++{ \
++	vb_tr__put(state->computed, part, CSS_VB_TRANSFORM_NONE, \
++			vb_tr__none); \
++	return CSS_OK; \
++} \
++css_error css__copy_##name(const css_computed_style *from, \
++		css_computed_style *to) \
++{ \
++	if (from != to) \
++		vb_tr__copy(to, from, part); \
++	return CSS_OK; \
++} \
++css_error css__compose_##name(const css_computed_style *parent, \
++		const css_computed_style *child, css_computed_style *result) \
++{ \
++	return css__copy_##name(child->i.vb_tr_type[part] == \
++			CSS_VB_TRANSFORM_INHERIT ? parent : child, result); \
++}
++
++VB_TR(vb_translate, CSS_VB_TRANSFORM_TRANSLATE, 6)
++VB_TR(vb_rotate, CSS_VB_TRANSFORM_ROTATE, 1)
++VB_TR(vb_scale, CSS_VB_TRANSFORM_SCALE, 2)
++
++/* First translate, then rotate, then scale, then transform (CSS Transforms 2,
++ * 6). As within transform, a turn after an uneven scale is not skewed. */
++void css__combine_transforms(css_computed_style *style)
++{
++	css_fixed move[6] = { 0, 0, 0, 0, 0, 0 };
++	css_fixed angle = 0, sx = INTTOFIX(1), sy = INTTOFIX(1);
++	int32_t own = 0;
++	bool moved = false;
++	int i;
++
++	style->i.vb_all_transform = 0;
++	style->i.vb_all_transform_b = 0;
++	memset(style->i.vb_all_translate, 0, sizeof(move));
++	if (style->i.vb_tr_type[0] != CSS_VB_TRANSFORM_SET &&
++			style->i.vb_tr_type[1] != CSS_VB_TRANSFORM_SET &&
++			style->i.vb_tr_type[2] != CSS_VB_TRANSFORM_SET)
++		return;
++	if (style->i.vb_tr_type[0] == CSS_VB_TRANSFORM_SET)
++		memcpy(move, style->i.vb_tr_move, sizeof(move));
++	if (style->i.vb_tr_type[1] == CSS_VB_TRANSFORM_SET)
++		angle = style->i.vb_tr_angle;
++	if (style->i.vb_tr_type[2] == CSS_VB_TRANSFORM_SET) {
++		sx = style->i.vb_tr_scale[0];
++		sy = style->i.vb_tr_scale[1];
++	}
++	if (get_macsurf_transform(style, &own) == CSS_MACSURF_TRANSFORM_SET) {
++		uint32_t b = (uint32_t) get_macsurf_transform_b_raw(style);
++		int32_t turn = (own >> 16) & 0x7fff;
++
++		if (turn & 0x4000)
++			turn -= 0x8000;
++		css__transform_move_by(move, style->i.macsurf_translate,
++				angle, sx, sy);
++		angle += turn * 16;	/* Q10.6 to Q22.10 */
++		sx = css_multiply_fixed(sx, (css_fixed) ((b >> 16) * 4));
++		sy = css_multiply_fixed(sy, (css_fixed) ((b & 0xffff) * 4));
++	}
++	for (i = 0; i < 6; i++)
++		moved = moved || move[i] != 0;
++	memcpy(style->i.vb_all_translate, move, sizeof(move));
++	style->i.vb_all_transform = macsurf_transform_pack(angle, moved);
++	style->i.vb_all_transform_b = macsurf_transform_b_pack(sx, sy);
++}

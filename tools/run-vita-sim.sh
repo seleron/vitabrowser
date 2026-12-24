@@ -942,6 +942,7 @@ CSS-785-borders file:///app0:/testpages/CSS-785-borders.html
 JS-786-ratio file:///app0:/testpages/JS-786-ratio.html
 JS-787-flex file:///app0:/testpages/JS-787-flex.html
 JS-788-margins file:///app0:/testpages/JS-788-margins.html
+CSS-789-parts file:///app0:/testpages/CSS-789-parts.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4152,6 +4153,20 @@ r788=$(pgseg JS-788-margins | sed -n 's/.*\(MG788: [0-9]*\/[0-9]* passed\).*/\1/
 echo "  JS-788-margins: ${r788:-no result} (MG788: 130/130 passed)"
 pgseg JS-788-margins | grep -o '\[js\] MG788 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r788" = "MG788: 130/130 passed" ] || fail "margins in boxes with a height (JS-788-margins)"
+# Unit 789: the properties translate, rotate and scale: getComputedStyle() and places as Chromium's, and
+# points of the picture (tools/vita-sim/samples-789.txt, within 10 of Chromium's).
+r789=$(pgseg CSS-789-parts | sed -n 's/.*\(TP789: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s789=$(ls "$OUT"/snaps/N-*-CSS-789-parts.png 2>/dev/null | head -1)
+p789=
+if [ -n "$s789" ]; then
+	p789=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s789" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-789.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-789.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 10 || d < -10) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+echo "  CSS-789-parts: ${r789:-no result} (TP789: 71/71 passed); points ${p789##*|}${p789%%|*} (3108 of 3108)"
+pgseg CSS-789-parts | grep -o '\[js\] TP789 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r789" = "TP789: 71/71 passed" ] && [ "$p789" = "|3108 of 3108" ] || fail "translate, rotate and scale (CSS-789-parts)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

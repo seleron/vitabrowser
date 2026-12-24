@@ -1,0 +1,171 @@
+# netsurf: getComputedStyle() for translate, rotate and scale (patch 789)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 788)
+#
+#
+# - computed_value.c: the three properties, and transform without them.
+# - box_ink.h: box_move_px(), a translation in px, on its own.
+# Needs 789-libcss, which has the properties.
+diff --git a/content/handlers/html/box_ink.h b/content/handlers/html/box_ink.h
+--- a/content/handlers/html/box_ink.h
++++ b/content/handlers/html/box_ink.h
+@@ -61,20 +61,12 @@
+ }
+ 
+ /**
+- * VitaBrowser unit 783: how far a transform moves a box of bw x bh CSS px (its
+- * border box).
+- *
+- * \return false if it does not
++ * VitaBrowser unit 783: a translation (css_computed_macsurf_translate) of a box
++ * of bw x bh CSS px, its border box, in px.
+  */
+-static inline bool box_transform_move(const css_computed_style *style,
+-		int bw, int bh, float *dx, float *dy)
++static inline void box_move_px(const css_computed_style *style,
++		const css_fixed *move, int bw, int bh, float *dx, float *dy)
+ {
+-	const css_fixed *move = style != NULL ?
+-			css_computed_macsurf_translate(style) : NULL;
+-
+-	*dx = *dy = 0;
+-	if (move == NULL)
+-		return false;
+ 	*dx = FIXTOFLT(move[0]) + FIXTOFLT(move[2]) * (float) bw / 100.0f;
+ 	*dy = FIXTOFLT(move[1]) + FIXTOFLT(move[3]) * (float) bh / 100.0f;
+ 	if (move[4] != 0 || move[5] != 0) {
+@@ -87,6 +79,23 @@
+ 		*dx += FIXTOFLT(move[4]) * em;
+ 		*dy += FIXTOFLT(move[5]) * em;
+ 	}
++}
++
++/**
++ * VitaBrowser unit 783: how far a transform moves a box of bw x bh CSS px.
++ *
++ * \return false if it does not
++ */
++static inline bool box_transform_move(const css_computed_style *style,
++		int bw, int bh, float *dx, float *dy)
++{
++	const css_fixed *move = style != NULL ?
++			css_computed_macsurf_translate(style) : NULL;
++
++	*dx = *dy = 0;
++	if (move == NULL)
++		return false;
++	box_move_px(style, move, bw, bh, dx, dy);
+ 	return true;
+ }
+ 
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -1878,6 +1878,7 @@
+ 	int32_t packed = 0, packed_b;
+ 	uint32_t v;
+ 	int rot;
++	css_fixed move[6];
+ 	float tx, ty;
+ 	double sx, sy, r;
+ 	cv_mat m;
+@@ -1899,9 +1900,11 @@
+ 		put_px(c->out, y, 0);
+ 		return;
+ 	}
+-	if (css_computed_macsurf_transform(c->st, &packed) !=
+-			CSS_MACSURF_TRANSFORM_SET)
++	/* unit 789: without translate, rotate and scale */
++	if (css_computed_vb_transform(c->st, CSS_VB_TRANSFORM_OWN, move) !=
++			CSS_VB_TRANSFORM_SET)
+ 		return;
++	packed = css_computed_vb_own_transform(c->st, &packed_b);
+ 	/* the style attribute may have what libcss does not keep, a skew or a
+ 	 * third dimension */
+ 	cv_buf_init(&raw);
+@@ -1912,12 +1915,11 @@
+ 		put_matrix(c->out, m);
+ 		return;
+ 	}
+-	packed_b = css_computed_macsurf_transform_b(c->st);
+ 	v = (uint32_t) packed;
+ 	rot = (int)((v >> 16) & 0x7fff);
+ 	if (rot & 0x4000)
+ 		rot -= 0x8000;
+-	box_transform_move(c->st, w, h, &tx, &ty);
++	box_move_px(c->st, move, w, h, &tx, &ty);
+ 	sx = (((uint32_t) packed_b >> 16) & 0xffff) / 256.0;
+ 	sy = ((uint32_t) packed_b & 0xffff) / 256.0;
+ 	r = rot / 64.0 * 3.14159265358979323846 / 180;
+@@ -1931,6 +1933,48 @@
+ 	put_matrix(c->out, m);
+ }
+ 
++/* unit 789: translate, rotate, scale (enum css_vb_transform_part_e) */
++static void f_transform_part(struct cv *c, int part)
++{
++	css_fixed v[6];
++	int i;
++
++	if (css_computed_vb_transform(c->st, part, v) != CSS_VB_TRANSFORM_SET)
++		return;		/* "none" */
++	if (part == CSS_VB_TRANSFORM_ROTATE) {
++		put_near(c->out, FIXTOFLT(v[0]), CV_ERR);
++		put(c->out, "deg");
++	} else if (part == CSS_VB_TRANSFORM_SCALE) {
++		put_near(c->out, FIXTOFLT(v[0]), CV_ERR);
++		if (v[1] != v[0]) {
++			put(c->out, " ");
++			put_near(c->out, FIXTOFLT(v[1]), CV_ERR);
++		}
++	} else for (i = 0; i < 2; i++) {
++		css_fixed pct[6] = { v[0], v[1], 0, 0, v[4], v[5] };
++		float p[2];
++
++		if (i == 1 && v[1] == 0 && v[3] == 0 && v[5] == 0)
++			break;
++		box_move_px(c->st, pct, 0, 0, &p[0], &p[1]);
++		if (i == 1)
++			put(c->out, " ");
++		if (v[2 + i] != 0 && p[i] != 0)
++			put(c->out, "calc(");
++		if (v[2 + i] != 0) {
++			put_near(c->out, FIXTOFLT(v[2 + i]), CV_ERR);
++			put(c->out, "%");
++		}
++		if (v[2 + i] != 0 && p[i] != 0) {
++			put(c->out, p[i] < 0 ? " - " : " + ");
++			put_px(c->out, p[i] < 0 ? -p[i] : p[i], CV_ERR);
++			put(c->out, ")");
++		} else if (v[2 + i] == 0) {
++			put_px(c->out, p[i], CV_ERR);
++		}
++	}
++}
++
+ /* ---- shorthands ---------------------------------------------------------- */
+ 
+ /* top right bottom left, the shortest way: "1px", "1px 2px", ... */
+@@ -2594,11 +2638,11 @@
+ 	{ "right", "auto",
+ 		f_inset, 1, NULL, CV_LONG },
+ 	{ "rotate", "none",
+-		NULL, 0, NULL, CV_LONG },
++		f_transform_part, CSS_VB_TRANSFORM_ROTATE, NULL, CV_LONG },
+ 	{ "row-gap", "normal",
+ 		f_gap, 0, NULL, CV_LONG },
+ 	{ "scale", "none",
+-		NULL, 0, NULL, CV_LONG },
++		f_transform_part, CSS_VB_TRANSFORM_SCALE, NULL, CV_LONG },
+ 	{ "scroll-behavior", "auto",
+ 		NULL, 0, NULL, CV_LONG },
+ 	{ "scroll-margin-bottom", "0px",
+@@ -2712,7 +2756,7 @@
+ 	{ "transition-timing-function", "ease",
+ 		NULL, 0, NULL, CV_LONG },
+ 	{ "translate", "none",
+-		NULL, 0, NULL, CV_LONG },
++		f_transform_part, CSS_VB_TRANSFORM_TRANSLATE, NULL, CV_LONG },
+ 	{ "unicode-bidi", "normal",
+ 		f_keyword, 0, &kw_unicode_bidi, CV_LONG },
+ 	{ "user-select", "auto",
