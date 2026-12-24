@@ -885,6 +885,7 @@ JS-737-float-restyle file:///app0:/testpages/JS-737-float-restyle.html
 CSS-737-float-restyle-ref file:///app0:/testpages/CSS-737-float-restyle-ref.html
 NET-js-737-moves http://127.0.0.1:$HP/JS-737-moves.html
 NET-css-737-moves-ref http://127.0.0.1:$HP/CSS-737-moves-ref.html
+QC-753-followups file:///app0:/testpages/QC-753-followups.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3495,6 +3496,25 @@ th708r=$(printf '%s\n' "$th708seg" | sed -n 's/.*\[js\] \(TH708: [0-9]*\/[0-9]* 
 echo "  JS-708-thrash: ${th708r:-no result} (TH708: 7/7 passed)"
 [ -n "$th708seg" ] && printf '%s\n' "$th708seg" | grep -o '\[js\] TH708 \([0-9]* FAIL\|time\).*' | head -20 | sed 's/^/  /'
 [ "$th708r" = "TH708: 7/7 passed" ] || fail "the time limit on layouts forced by measuring"
+# QC 723: invalid @layer names dropped (not unlayered), match-parent,
+# env() unknown safe-area fallback, placeholder var() expansion cap,
+# tr/tbody innerHTML unwrapping its own tag, fragment prepend.
+qc753seg=$(pgseg QC-753-followups)
+qc753r=$(printf '%s\n' "$qc753seg" | sed -n 's/.*\[js\] \(QC753: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  QC-753-followups: ${qc753r:-no result} (QC753: 23/23 passed)"
+[ -n "$qc753seg" ] && printf '%s\n' "$qc753seg" | grep -o '\[js\] QC753 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$qc753r" = "QC753: 23/23 passed" ] || fail "QC 753 follow-ups for units 696-752"
+qc753s=$(ls "$OUT"/snaps/N-*-QC-753-followups.png 2>/dev/null | head -1)
+qc753px=
+[ -n "$qc753s" ] && qc753px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$qc753s" 40,415 | awk '{printf "%s,%s,%s", $2, $3, $4}')
+echo "  QC-723 placeholder pixel: ${qc753px:-none} (0,0,255)"
+[ "$qc753px" = "0,0,255" ] || fail "placeholder var() expansion cap / later colour"
+# QC 753: filter: invert(-1) is invalid and drops; the black SVG
+# background at (320,420) must stay black, not invert to white.
+qc753inv=
+[ -n "$qc753s" ] && qc753inv=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$qc753s" 320,420 | awk '{printf "%s,%s,%s", $2, $3, $4}')
+echo "  QC-753 invert(-1) pixel: ${qc753inv:-none} (0,0,0)"
+[ "$qc753inv" = "0,0,0" ] || fail "filter: invert(-1) dropped"
 
 # Unit 716: values written to controls outside a form, and to one without a box.
 un716seg=$(pgseg FORM-716-unowned)

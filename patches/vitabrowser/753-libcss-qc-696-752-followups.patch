@@ -1,0 +1,252 @@
+# libcss: QC follow-ups for units 696-752 (patch 753)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser a21cdbe (patch stack through 752)
+#
+# round() with no interval pushed a plain number 1, which the
+# same-unit check rejected for lengths/percentages -- now a
+# unary opcode rounding to 1 of its own unit; calc_type stack
+# underflow reads guarded; -webkit-text-decoration aliases
+# restored (unit 727 removed the rewriter cutter without one);
+# relative-colour recursion capped, NaN channels no longer cast
+# to int. Plus the 696-722 fixes: text-align match-parent and
+# env() safe-area names.
+diff --git a/src/bytecode/bytecode.h b/src/bytecode/bytecode.h
+--- a/src/bytecode/bytecode.h
++++ b/src/bytecode/bytecode.h
+@@ -54,6 +54,13 @@
+ 	/* VitaBrowser unit 742: round() by its strategy, mod(), rem(), abs()
+ 	 * and sign() */
+ 	CALC_ROUND       = 'r',
++	/* QC 753: round() with no interval rounds to 1 of its own
++	 * unit; the parser pushed a plain number 1, which the
++	 * same-unit check then rejected for lengths/percentages. */
++	CALC_ROUND1      = 'R',
++	CALC_ROUND1_UP   = 'U',
++	CALC_ROUND1_DOWN = 'D',
++	CALC_ROUND1_ZERO = 'Z',
+ 	CALC_ROUND_UP    = 'u',
+ 	CALC_ROUND_DOWN  = 'd',
+ 	CALC_ROUND_ZERO  = 'z',
+diff --git a/src/parse/properties/properties.c b/src/parse/properties/properties.c
+--- a/src/parse/properties/properties.c
++++ b/src/parse/properties/properties.c
+@@ -455,6 +455,11 @@
+ 	 * has the logical longhands) */
+ 	{ "text-decoration-line", TEXT_DECORATION,
+ 			css__parse_text_decoration_line },
++	/* QC 753: unit 727 removed the rewriter's -webkit- cutter
++	 * without an alias, so these dropped whole. */
++	{ "-webkit-text-decoration", TEXT_DECORATION, NULL },
++	{ "-webkit-text-decoration-line", TEXT_DECORATION,
++			css__parse_text_decoration_line },
+ 	{ "grid-column", MACSURF_GRID_COL_SPAN, css__parse_grid_column },
+ 	{ "grid-row", MACSURF_GRID_COL_SPAN, css__parse_grid_row },
+ 	{ "grid-gap", GAP, NULL },
+@@ -524,6 +529,9 @@
+ 	{ TEXT_ALIGN, "start", INITIAL },
+ 	{ TEXT_ALIGN, "end", RIGHT },
+ 	{ TEXT_ALIGN, "-webkit-match-parent", INHERIT },
++	/* QC 753: unprefixed too; it read as right, and the gate's
++	 * row expected that */
++	{ TEXT_ALIGN, "match-parent", INHERIT },
+ 	{ TEXT_ALIGN, "-webkit-left", LIBCSS_LEFT },
+ 	{ TEXT_ALIGN, "-webkit-center", LIBCSS_CENTER },
+ 	{ TEXT_ALIGN, "-webkit-right", LIBCSS_RIGHT },
+@@ -647,6 +655,23 @@
+ 		strncasecmp(lwc_string_data(t->idata), s, strlen(s)) == 0;
+ }
+ 
++/* QC 753: the four safe-area insets env() defines here */
++static bool vb_env_safe_area(lwc_string *name)
++{
++	static const char *const insets[] = {
++		"safe-area-inset-top", "safe-area-inset-right",
++		"safe-area-inset-bottom", "safe-area-inset-left",
++	};
++	size_t k;
++
++	for (k = 0; k < sizeof(insets) / sizeof(insets[0]); k++)
++		if (lwc_string_length(name) == strlen(insets[k]) &&
++		    strncasecmp(lwc_string_data(name), insets[k],
++				strlen(insets[k])) == 0)
++			return true;
++	return false;
++}
++
+ /* exported interface documented in properties.h */
+ void css__resolve_env(const parserutils_vector *vector, int32_t ctx)
+ {
+@@ -681,9 +706,9 @@
+ 		}
+ 		if (end < 0)
+ 			return;
+-		if (lwc_string_length(name->idata) > 10 &&
+-		    strncasecmp(lwc_string_data(name->idata), "safe-area-",
+-				10) == 0) {
++		/* QC 753: only the four real insets are defined (as 0);
++		 * env(safe-area-foo, 9px) took 0 instead of its fallback */
++		if (vb_env_safe_area(name->idata)) {
+ 			if (zero == NULL && lwc_intern_string("0px", 3,
+ 					&zero) != lwc_error_ok) {
+ 				zero = NULL;
+diff --git a/src/parse/properties/utils.c b/src/parse/properties/utils.c
+--- a/src/parse/properties/utils.c
++++ b/src/parse/properties/utils.c
+@@ -1016,7 +1016,7 @@
+ static int vb_srgb_of_linear(float l)
+ {
+ 	int lo = 0, hi = 255;
+-	if (l <= 0.0f) return 0;
++	if (!(l > 0.0f)) return 0; /* QC 753: NaN too */
+ 	if (l >= 1.0f) return 255;
+ 	while (hi - lo > 1) {
+ 		int mid = (lo + hi) / 2;
+@@ -1082,7 +1082,10 @@
+ 		float c[3];
+ 		int k;
+ 		for (k = 0; k < 3; k++)
+-			c[k] = in[k] < 0.0f ? 0.0f : (in[k] > 1.0f ? 1.0f : in[k]);
++			/* QC 753: !(x >= 0) also catches NaN, whose cast
++			 * to int was UB */
++			c[k] = !(in[k] >= 0.0f) ? 0.0f :
++					(in[k] > 1.0f ? 1.0f : in[k]);
+ 		r = (int)(c[0] * 255.0f + 0.5f);
+ 		g = (int)(c[1] * 255.0f + 0.5f);
+ 		b = (int)(c[2] * 255.0f + 0.5f);
+@@ -1107,6 +1110,8 @@
+ 		g = vb_srgb_of_linear(lg);
+ 		b = vb_srgb_of_linear(lb);
+ 	}
++	if (!(alpha >= 0.0f)) alpha = 0.0f; /* QC 753: NaN */
++	if (alpha > 1.0f) alpha = 1.0f;
+ 	a = (int)(alpha * 255.0f + 0.5f);
+ 	if (a < 0) a = 0;
+ 	if (a > 255) a = 255;
+@@ -1154,9 +1159,18 @@
+ static bool vb_nested_colour(css_language *c, const parserutils_vector *vector,
+ 		int32_t *ctx, uint32_t *argb)
+ {
++	/* QC 753: rgb(from rgb(from ...)) recursed without a cap;
++	 * deep nesting overflowed the Vita stack. */
++	static int depth;
+ 	uint16_t value = 0;
+-	if (css__parse_colour_specifier(c, vector, ctx, &value, argb) !=
+-			CSS_OK)
++	css_error err;
++
++	if (depth >= 16)
++		return false;
++	depth++;
++	err = css__parse_colour_specifier(c, vector, ctx, &value, argb);
++	depth--;
++	if (err != CSS_OK)
+ 		return false;
+ 	if (value == COLOR_CURRENT_COLOR)
+ 		return false;
+@@ -2787,17 +2801,26 @@
+ 			type[n++] = op == CALC_PUSH_NUMBER ? 1 : 2;
+ 			from += op == CALC_PUSH_NUMBER ? sizeof(css_fixed) :
+ 					sizeof(css_fixed) + sizeof(uint32_t);
+-		} else if (op == CALC_ABS) {
++		} else if (op == CALC_ABS || op == CALC_ROUND1 ||
++				op == CALC_ROUND1_UP || op == CALC_ROUND1_DOWN ||
++				op == CALC_ROUND1_ZERO) {
++			if (n < 1) /* QC 753: was an underflow read */
++				return 0;
+ 			continue;
+ 		} else if (op == CALC_SIGN) {
++			if (n < 1)
++				return 0;
+ 			type[n - 1] = 1;
+ 		} else if (op == CALC_CLAMP) {
+-			if (type[n - 1] != type[n - 2] ||
++			if (n < 3 || type[n - 1] != type[n - 2] ||
+ 					type[n - 1] != type[n - 3])
+ 				return 0;
+ 			n -= 2;
+ 		} else {
+-			uint8_t right = type[--n];
++			uint8_t right;
++			if (n < 2)
++				return 0;
++			right = type[--n];
+ 
+ 			if (op == CALC_DIVIDE ? right != 1 :
+ 					op == CALC_MULTIPLY ? right == 2 &&
+@@ -3166,13 +3189,14 @@
+ 			if (func == CSS_CALC_FUNC_ROUND && tokenIsChar(
+ 					parserutils_vector_peek(vector, *ctx),
+ 					')')) {
+-				css_code_t one[2] = { CALC_PUSH_NUMBER,
+-						(css_code_t) INTTOFIX(1) };
+-
+-				error = css_error_from_parserutils_error(
+-					parserutils_buffer_append(result,
+-						(const uint8_t *) one,
+-						sizeof(one)));
++				/* QC 753: no interval: the unary form */
++				func_op = func_op == CALC_ROUND_UP ?
++						CALC_ROUND1_UP :
++					func_op == CALC_ROUND_DOWN ?
++						CALC_ROUND1_DOWN :
++					func_op == CALC_ROUND_ZERO ?
++						CALC_ROUND1_ZERO :
++						CALC_ROUND1;
+ 			} else {
+ 				error = css__parse_calc_comma_arg(c, property,
+ 						vector, ctx, result);
+diff --git a/src/select/arena.c b/src/select/arena.c
+--- a/src/select/arena.c
++++ b/src/select/arena.c
+@@ -453,7 +453,9 @@
+ 		const struct css_computed_style *b)
+ {
+ 	struct css_computed_style tmp = *b;
+-	css_color c;
++	/* QC 753: a getter whose type is not a colour leaves c unset;
++	 * copying it into tmp compared an uninitialised colour */
++	css_color c = 0;
+ 	uint8_t type;
+ 
+ 	if (css__computed_style_semantic_equal(a, &tmp))
+diff --git a/src/select/calc.c b/src/select/calc.c
+--- a/src/select/calc.c
++++ b/src/select/calc.c
+@@ -374,6 +374,37 @@
+ 			CALC_PUSH(u_left, (css_fixed) a);
+ 			break;
+ 		}
++		case CALC_ROUND1: /* QC 753: interval 1 of its own unit */
++		case CALC_ROUND1_UP:
++		case CALC_ROUND1_DOWN:
++		case CALC_ROUND1_ZERO: {
++			unit u;
++			css_fixed v;
++			int64_t a, b = INTTOFIX(1), down;
++
++			CALC_POP(u, v);
++			a = v;
++			down = a / b;
++			if (a % b < 0)
++				down--;
++			down *= b;
++			switch (op) {
++			case CALC_ROUND1:
++				a = (a - down) * 2 >= b ? down + b : down;
++				break;
++			case CALC_ROUND1_UP:
++				a = a == down ? down : down + b;
++				break;
++			case CALC_ROUND1_DOWN:
++				a = down;
++				break;
++			default:
++				a -= a % b;
++				break;
++			}
++			CALC_PUSH(u, (css_fixed) a);
++			break;
++		}
+ 		case CALC_ABS: /* fallthrough */
+ 		case CALC_SIGN: {
+ 			unit u;

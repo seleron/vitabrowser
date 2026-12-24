@@ -1,0 +1,866 @@
+# netsurf: QC follow-ups for units 696-752 (patch 753)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser a21cdbe (patch stack through 752)
+#
+# Daily QC of 2b8d9c0..a21cdbe (33 commits), folding in the
+# 2026-12-23 QC fixes for 696-722 that were waiting as patch 723
+# (upstream took 723 itself). Fixes: nested sticky shift was
+# 2^depth (28 nested sticky boxes hung paint/rect/tap) -- the
+# chain is worked out outermost first; vb_bidi gate build failed
+# (maybe-uninitialized), Arabic-Indic digits classed AL reversed,
+# marks swallowed by the R/AL block tests, lam-alef always the
+# isolated form; text-align-last left/right flipped in RTL;
+# filter: invert(-1) stripped its sign and fully inverted;
+# scroll-event throttle inverted for slow handlers (wait > 2 s
+# fell back to 1 ms) and handler-caused scrolls bypassed it,
+# scroll positions of detached elements held for the document's
+# life, textarea scrolling sent no event, huge scrollTop wrapped
+# to 0; a multiple select got drop-down treatment; form feed was
+# not collapsible whitespace after <br>; holder depth short
+# overflowed; memory-card rename off the card and delete errnos
+# escaped the write stop, and its probe wrote a file for plainly
+# path-specific errors. Plus the 696-722 fixes: ::placeholder
+# var() branching cap, invalid @layer names dropped, SVG stroke
+# cast UB, removed <title>, table-family innerHTML unwrapping,
+# fragment prepend.
+Binary files qc753-base/netsurf/.git/index and applytest/upstream/netsurf/.git/index differ
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -3649,9 +3649,12 @@
+ 				data[arg_e - 1] == '\n' ||
+ 				data[arg_e - 1] == '\r'))
+ 			arg_e--;
+-		/* one number or percentage, nothing else */
+-		ok = arg_e > arg_s;
+-		if (ok && (data[arg_s] == '-' || data[arg_s] == '+'))
++		/* one number or percentage, nothing else. QC 753: a
++		 * leading '-' makes invert() invalid; stripping it
++		 * turned invert(-1) into a full inversion. Leave the
++		 * declaration unrewritten and it drops. */
++		ok = arg_e > arg_s && data[arg_s] != '-';
++		if (ok && data[arg_s] == '+')
+ 			arg_s++;
+ 		{
+ 			size_t p = arg_s;
+@@ -7546,9 +7549,13 @@
+  * dropped, the enclosing layer's name put in front. Stops after the ','
+  * that ends it. False when it is empty, no name or does not fit. */
+ static bool layer_next_name(const char *s, size_t *i, size_t e,
+-		const char *outer, char name[LAYER_NAME_MAX])
++		const char *outer, char name[LAYER_NAME_MAX],
++		bool *invalid)
+ {
+ 	size_t n = strlen(outer), own = 0;
++	bool comp_start = true, ws_after = false;
++
++	*invalid = false;
+ 
+ 	memcpy(name, outer, n);
+ 	if (n > 0)
+@@ -7564,8 +7571,28 @@
+ 			*i = (*i + 1 < e) ? *i + 2 : e;
+ 			continue;
+ 		}
+-		if (c != ' ' && c != '\t' && c != '\n' && c != '\r' &&
+-				c != '\f') {
++		if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
++				c == '\f') {
++			if (own > 0 && !comp_start)
++				ws_after = true;
++		} else {
++			/* QC 753: a layer name is ident (. ident)*.
++			 * "@layer a b {}", "@layer a..b {}" and
++			 * "@layer 123 {}" used to merge into a name or
++			 * fall through to unlayered rules, stronger
++			 * than any layered one; browsers drop them. */
++			if (c == '.') {
++				if (comp_start)
++					*invalid = true;
++				comp_start = true;
++			} else {
++				if (ws_after && !comp_start)
++					*invalid = true;
++				if (comp_start && isdigit(c))
++					*invalid = true;
++				comp_start = false;
++			}
++			ws_after = false;
+ 			if (n + 2 > LAYER_NAME_MAX || (!isalnum(c) &&
+ 					c != '-' && c != '_' && c != '.' &&
+ 					c != '\\' && c < 0x80))
+@@ -7579,7 +7606,9 @@
+ 	if (*i < e)
+ 		(*i)++;
+ 	name[n] = '\0';
+-	return own > 0 && own < LAYER_NAME_MAX;
++	if (own > 0 && comp_start)
++		*invalid = true;	/* trailing '.' */
++	return own > 0 && own < LAYER_NAME_MAX && !*invalid;
+ }
+ 
+ static char *
+@@ -7784,9 +7813,11 @@
+ 					semi = scan;
+ 					/* patch 696: keep the order it sets */
+ 					while (j < semi) {
++						bool invalid;
++
+ 						if (!layer_next_name(data, &j,
+ 								semi, layer_cur,
+-								name))
++								name, &invalid))
+ 							continue;
+ 						if (!layer_put(&out, &cap,
+ 								&out_pos, any ? "," :
+@@ -7889,9 +7920,22 @@
+ 			if (is_layer) {		/* patch 696 */
+ 				char name[LAYER_NAME_MAX];
+ 				size_t k = j;
++				bool invalid = false, named;
+ 
+-				if (!layer_next_name(data, &k, brace_open,
+-						layer_cur, name)) {
++				named = layer_next_name(data, &k, brace_open,
++						layer_cur, name, &invalid);
++				/* QC 753: a comma list is statement form;
++				 * in a block it is not a layer name */
++				if (memchr(data + j, ',', brace_open - j) !=
++						NULL)
++					invalid = true;
++				if (invalid) {
++					/* not a layer name: the block is
++					 * dropped, as in browsers, not
++					 * flattened unlayered */
++					keep_inner = false;
++					is_layer = false;
++				} else if (!named) {
+ 					size_t n = strlen(layer_cur);
+ 					if (n + 32 <= sizeof(name))
+ 						snprintf(name, sizeof(name),
+@@ -7900,8 +7944,9 @@
+ 							n > 0 ? "." : "", pass,
+ 							layer_anon++);
+ 				}
+-				if (!layer_put_marker(&out, &cap, &out_pos,
+-						name))
++				if (!invalid &&
++						!layer_put_marker(&out, &cap,
++						&out_pos, name))
+ 					{ free(out); return NULL; }
+ 			}
+ 
+@@ -11857,6 +11902,13 @@
+ {
+ 	size_t i = 0;
+ 
++	/* QC 753: depth was capped, branching was not: a few-KB sheet
++	 * (--a: var(--b) x100; --b: var(--c) x100; ...) expanded to
++	 * gigabytes here. A colour/opacity carrier needs nothing like
++	 * this much; past the cap the value is left unexpanded. */
++	if (out->n >= 16384)
++		return;
++
+ 	while (i < vn) {
+ 		size_t a, b, e, p, na, nb, va, vb;
+ 		bool imp, hit = false;
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -18824,6 +18824,10 @@
+ 	dom_node_unref((dom_node *) root);
+ 
+ 	old = content__get_title(&c->base);
++	/* QC 753: a removed <title> left the old title in the window
++	 * and the history; no title element is an empty title */
++	if (title == NULL && head != NULL)
++		title = strdup("");
+ 	if (title != NULL && (c->title_untold || old == NULL ||
+ 			strcmp(old, title) != 0) &&
+ 	    content__set_title(&c->base, title)) {
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -779,14 +779,22 @@
+ 	return b->margin[side] == INT_MIN ? 0 : b->margin[side];
+ }
+ 
+-/* exported interface documented in html/private.h */
+-void html_sticky_shift(html_content *html, struct box *box, int *sx, int *sy)
++/* QC 753: one sticky box's shift, given the shifts of its sticky
++ * ancestors: chain[0..idx) outermost first, already worked out.
++ * The old code recursed into every sticky ancestor from every
++ * sticky ancestor -- 2^depth calls for nested sticky, so ~25
++ * nested sticky boxes hung paint, rect reads and taps. The chain
++ * is worked out outermost first instead: depth^2 box walks. */
++static void sticky_shift_calc(html_content *html, struct box *box,
++		struct box **chain, const int *chain_sx,
++		const int *chain_sy, int idx, int *sx, int *sy)
+ {
+ 	struct box *p, *cb = NULL, *scroller = NULL;
+ 	css_fixed v[4] = { 0, 0, 0, 0 };
+ 	css_unit u[4] = { CSS_UNIT_PX, CSS_UNIT_PX, CSS_UNIT_PX, CSS_UNIT_PX };
+ 	bool set[4], fixed = false, ax, ay;
+ 	int x, y, cx = 0, cy = 0, px, py, pw, ph, cw, ch, depth = 0;
++	int anc = idx - 1;
+ 
+ 	*sx = *sy = 0;
+ 	if (box->style == NULL || box->parent == NULL ||
+@@ -829,15 +837,15 @@
+ 			int pos = css_computed_position(p->style);
+ 			if (pos == CSS_POSITION_FIXED)
+ 				fixed = true;
+-			if (pos == CSS_POSITION_STICKY) {
+-				int ax1, ay1;
+-				html_sticky_shift(html, p, &ax1, &ay1);
+-				x += ax1;
+-				y += ay1;
++			if (pos == CSS_POSITION_STICKY && anc >= 0 &&
++					chain[anc] == p) {
++				x += chain_sx[anc];
++				y += chain_sy[anc];
+ 				if (cb != NULL) {
+-					cx += ax1;
+-					cy += ay1;
++					cx += chain_sx[anc];
++					cy += chain_sy[anc];
+ 				}
++				anc--;
+ 			}
+ 		}
+ 	}
+@@ -895,20 +903,59 @@
+ 				v[BOTTOM], u[BOTTOM], ph));
+ }
+ 
++/* The sticky boxes from box up, outermost first, each shift worked
++ * out in that order. Returns how many; box itself is last when it
++ * is sticky. */
++static int sticky_chain(html_content *html, struct box *box,
++		struct box **chain, int *chain_sx, int *chain_sy)
++{
++	struct box *rev[512];
++	int n = 0, i, depth = 0;
++
++	for (; box != NULL && depth < 512;
++			box = sticky_up(box), depth++) {
++		if (box->style == NULL || box->type == BOX_TEXT ||
++				css_computed_position(box->style) !=
++				CSS_POSITION_STICKY)
++			continue;
++		rev[n++] = box;
++	}
++	for (i = 0; i < n; i++)
++		chain[i] = rev[n - 1 - i];
++	for (i = 0; i < n; i++)
++		sticky_shift_calc(html, chain[i], chain, chain_sx,
++				chain_sy, i, &chain_sx[i], &chain_sy[i]);
++	return n;
++}
++
++/* exported interface documented in html/private.h */
++void html_sticky_shift(html_content *html, struct box *box, int *sx, int *sy)
++{
++	struct box *chain[512];
++	int chain_sx[512], chain_sy[512], n;
++
++	*sx = *sy = 0;
++	if (box->style == NULL || box->parent == NULL ||
++	    css_computed_position(box->style) != CSS_POSITION_STICKY)
++		return;
++	n = sticky_chain(html, box, chain, chain_sx, chain_sy);
++	if (n > 0 && chain[n - 1] == box) {
++		*sx = chain_sx[n - 1];
++		*sy = chain_sy[n - 1];
++	}
++}
++
+ /* exported interface documented in html/private.h */
+ void html_sticky_total(html_content *html, struct box *box, int *sx, int *sy)
+ {
+-	int depth = 0;
++	struct box *chain[512];
++	int chain_sx[512], chain_sy[512], n, i;
+ 
++	n = sticky_chain(html, box, chain, chain_sx, chain_sy);
+ 	*sx = *sy = 0;
+-	for (; box != NULL && depth < 512; box = sticky_up(box), depth++) {
+-		int x, y;
+-		if (box->style == NULL || box->type == BOX_TEXT ||
+-		    css_computed_position(box->style) != CSS_POSITION_STICKY)
+-			continue;
+-		html_sticky_shift(html, box, &x, &y);
+-		*sx += x;
+-		*sy += y;
++	for (i = 0; i < n; i++) {
++		*sx += chain_sx[i];
++		*sy += chain_sy[i];
+ 	}
+ }
+ 
+@@ -3047,11 +3094,43 @@
+ /* exported interface documented in html/private.h */
+ void html_scroll_pos_apply(html_content *html)
+ {
+-	struct html_scroll_pos *p;
++	struct html_scroll_pos *p, **pp;
+ 
+ 	if (html->scroll_pos == NULL || html->layout == NULL ||
+ 	    html->reflowing || html->box_conversion_context != NULL)
+ 		return;
++	/* QC 753: prune elements no longer in the document. The list
++	 * held a reference to every element ever scrolled for the
++	 * document's life (detached subtrees included) and was scanned
++	 * on every redraw. The parent walk is throttled: this runs per
++	 * redraw, and a connected list must not pay it each time. */
++	{
++		static int prune_tick;
++		if ((++prune_tick & 63) != 0)
++			goto apply;
++	}
++	for (pp = &html->scroll_pos; *pp != NULL; ) {
++		dom_node *n = dom_node_ref((*pp)->node), *parent = NULL;
++
++		while (n != NULL &&
++				n != (dom_node *) html->document) {
++			if (dom_node_get_parent_node(n, &parent) !=
++						DOM_NO_ERR)
++				parent = NULL;
++			dom_node_unref(n);
++			n = parent;
++		}
++		if (n != NULL) {
++			dom_node_unref(n);
++			pp = &(*pp)->next;
++		} else {
++			struct html_scroll_pos *dead = *pp;
++			*pp = dead->next;
++			dom_node_unref(dead->node);
++			free(dead);
++		}
++	}
++apply:
+ 	for (p = html->scroll_pos; p != NULL; p = p->next) {
+ 		struct box *b;
+ 		int mx, my, fw, fh, x, y;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5350,7 +5350,8 @@
+ 		return false;
+ 	for (k = 0; k < b->length; k++)
+ 		if (b->text[k] != ' ' && b->text[k] != '\t' &&
+-		    b->text[k] != '\n' && b->text[k] != '\r')
++		    b->text[k] != '\n' && b->text[k] != '\r' &&
++		    b->text[k] != '\f')	/* QC 753: form feed too */
+ 			return false;
+ 	return true;
+ }
+@@ -7369,12 +7370,18 @@
+ 			first->parent->parent->style) == CSS_DIRECTION_RTL;
+ 		switch (css_computed_text_align_last(
+ 				first->parent->parent->style)) {
++		/* QC 753: left/right are physical; only start/end
++		 * follow direction. */
+ 		case CSS_TEXT_ALIGN_LAST_LEFT:
++			ta_align = CSS_TEXT_ALIGN_LEFT;
++			break;
+ 		case CSS_TEXT_ALIGN_LAST_START:
+ 			ta_align = rtl ? CSS_TEXT_ALIGN_RIGHT :
+ 				    CSS_TEXT_ALIGN_LEFT;
+ 			break;
+ 		case CSS_TEXT_ALIGN_LAST_RIGHT:
++			ta_align = CSS_TEXT_ALIGN_RIGHT;
++			break;
+ 		case CSS_TEXT_ALIGN_LAST_END:
+ 			ta_align = rtl ? CSS_TEXT_ALIGN_LEFT :
+ 				    CSS_TEXT_ALIGN_RIGHT;
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -563,7 +563,10 @@
+ /** Unit 730: a <select> drawn as a drop-down (not appearance: none). */
+ static inline bool lh__is_dropdown(const struct box *b)
+ {
++	/* QC 753: a multiple select is a list box, not a drop-down:
++	 * no arrow room, no centring, no painted arrow. */
+ 	return b->gadget != NULL && b->gadget->type == GADGET_SELECT &&
++		!b->gadget->data.select.multiple &&
+ 		b->style != NULL &&
+ 		css_computed_appearance(b->style) != CSS_APPEARANCE_NONE;
+ }
+diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_inline_svg.c
+--- a/content/handlers/html/vb_inline_svg.c
++++ b/content/handlers/html/vb_inline_svg.c
+@@ -1218,13 +1218,19 @@
+ 		 * and pass cap / join / miter limit through to the
+ 		 * path plotter. */
+ 		ps.stroke_width = (plot_style_fixed)(
+-			d->shape[i].stroke_width *
+-			(float)PLOT_STYLE_SCALE + 0.5f);
++	/* QC 753: page-controlled; the cast overflowed (UB)
++	 * for stroke-width="1e9" or a huge transform */
++	d->shape[i].stroke_width > 0 ?
++	(d->shape[i].stroke_width < 100000.0f ?
++	d->shape[i].stroke_width : 100000.0f) *
++	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+ 		ps.stroke_cap = d->shape[i].stroke_cap;
+ 		ps.stroke_join = d->shape[i].stroke_join;
+ 		ps.stroke_miterlimit = (plot_style_fixed)(
+-			d->shape[i].stroke_miterlimit *
+-			(float)PLOT_STYLE_SCALE + 0.5f);
++	d->shape[i].stroke_miterlimit > 0 ?
++	(d->shape[i].stroke_miterlimit < 100000.0f ?
++	d->shape[i].stroke_miterlimit : 100000.0f) *
++	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+ 		if (d->shape[i].fill == svgtiny_TRANSPARENT) {
+ 			ps.fill_type = PLOT_OP_TYPE_NONE;
+ 			ps.fill_colour = NS_TRANSPARENT;
+diff --git a/content/handlers/image/svg.c b/content/handlers/image/svg.c
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -430,13 +430,19 @@
+ 			 * its fraction, and pass cap / join / miter
+ 			 * limit through to the path plotter. */
+ 			pstyle.stroke_width = (plot_style_fixed)(
+-				diagram->shape[i].stroke_width *
+-				(float)PLOT_STYLE_SCALE + 0.5f);
++	/* QC 753: page-controlled; the cast overflowed (UB)
++	 * for stroke-width="1e9" or a huge transform */
++	diagram->shape[i].stroke_width > 0 ?
++	(diagram->shape[i].stroke_width < 100000.0f ?
++	diagram->shape[i].stroke_width : 100000.0f) *
++	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+ 			pstyle.stroke_cap = diagram->shape[i].stroke_cap;
+ 			pstyle.stroke_join = diagram->shape[i].stroke_join;
+ 			pstyle.stroke_miterlimit = (plot_style_fixed)(
+-				diagram->shape[i].stroke_miterlimit *
+-				(float)PLOT_STYLE_SCALE + 0.5f);
++	diagram->shape[i].stroke_miterlimit > 0 ?
++	(diagram->shape[i].stroke_miterlimit < 100000.0f ?
++	diagram->shape[i].stroke_miterlimit : 100000.0f) *
++	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+ 
+ 			/* fill style */
+ 			if (diagram->shape[i].fill == svgtiny_TRANSPARENT) {
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1664,7 +1664,7 @@
+ static int macos9_reconvert_holders(int i, short *ord)
+ {
+ 	extern void *html_rl_parent_of(void *node);
+-	static short depth[RECONVERT_MAX_EXTRA + 1];
++	static int depth[RECONVERT_MAX_EXTRA + 1]; /* QC 753: short overflowed past 32767 ancestors */
+ 	static short byptr[RECONVERT_MAX_EXTRA + 1];	/* sorted by node */
+ 	static unsigned char holds[RECONVERT_MAX_EXTRA + 1];
+ 	int n = g_pending[i].extra_n + 1;
+@@ -1684,7 +1684,7 @@
+ 	for (a = 0; a < n; a++) {
+ 		void *p = html_rl_parent_of(HOLD_NODE(a));
+ 		depth[a] = 0;
+-		while (p != NULL) {
++		while (p != NULL && depth[a] < 100000) {
+ 			void *up;
+ 			int lo = 0, hi = n;
+ 			depth[a]++;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7178,6 +7178,55 @@
+  * inside the elements ctx opened; what stands before those (text the parser
+  * moved out of the table) or after them (the markup closed them itself) goes
+  * along, so that nothing is lost. */
++/* QC 753: move parent's children to el, unwrapping any element with
++ * the wrapper's own tag: tr.innerHTML = "<tr><td>1</td></tr>" closes
++ * the fed <tr> and opens a sibling one, whose cells are the content;
++ * moving it whole nested a <tr> inside the target <tr>. */
++static void qjs_frag_move_unwrap(dom_node *parent, dom_node *el,
++		const char *tag)
++{
++	dom_node *child = NULL;
++
++	macsurf_dom_node_get_first_child(parent, &child);
++	while (child != NULL) {
++		dom_string *name = NULL;
++		bool unwrap = false;
++
++		if (dom_node_get_node_name(child, &name) == DOM_NO_ERR &&
++		    name != NULL) {
++			unwrap = strcasecmp(dom_string_data(name), tag) == 0;
++			dom_string_unref(name);
++		}
++		if (unwrap) {
++			dom_node *gone = NULL;
++
++			qjs_frag_move_children(child, el, NULL);
++			macsurf_dom_node_remove_child(parent, child, &gone);
++			if (gone != NULL)
++				macsurf_dom_node_unref(gone);
++			macsurf_dom_node_unref(child);
++			child = NULL;
++			macsurf_dom_node_get_first_child(parent, &child);
++		} else {
++			dom_node *res = NULL, *next = NULL;
++			dom_exception err;
++
++			if (dom_node_get_next_sibling(child, &next) !=
++					DOM_NO_ERR)
++				next = NULL;
++			err = macsurf_dom_node_append_child(el, child, &res);
++			if (res != NULL)
++				macsurf_dom_node_unref(res);
++			macsurf_dom_node_unref(child);
++			child = next;
++			if (err != DOM_NO_ERR)
++				break;
++		}
++	}
++	if (child != NULL)
++		macsurf_dom_node_unref(child);
++}
++
+ static void qjs_frag_move(dom_document_fragment *frag, dom_node *el,
+ 		const struct qjs_frag_ctx *ctx)
+ {
+@@ -7209,13 +7258,20 @@
+ 	qjs_frag_move_children(n > 0 ? level[n - 1] : src, el, NULL);
+ 	while (n > 0) {
+ 		dom_node *parent = n > 1 ? level[n - 2] : src, *gone = NULL;
++		const char *tag = ctx->path[n - 1];
+ 
+ 		/* the emptied wrapper out, then what followed it */
+ 		macsurf_dom_node_remove_child(parent, level[n - 1], &gone);
+ 		if (gone != NULL)
+ 			macsurf_dom_node_unref(gone);
+ 		macsurf_dom_node_unref(level[--n]);
+-		qjs_frag_move_children(parent, el, NULL);
++		/* QC 753: table-family wrappers only; a nested <svg>
++		 * is real content */
++		if (tag != NULL && strcmp(tag, "svg") != 0 &&
++				strcmp(tag, "math") != 0)
++			qjs_frag_move_unwrap(parent, el, tag);
++		else
++			qjs_frag_move_children(parent, el, NULL);
+ 	}
+ 	if (body_el != NULL)
+ 		macsurf_dom_node_unref(body_el);
+@@ -11008,13 +11064,14 @@
+  * function below, for the page's, had no caller. On this CPU a slow handler
+  * must not eat the scrolling, so the next event waits four times as long as
+  * the last took. The page's event goes to the document and bubbles. */
+-#define QJS_SCROLLED_MAX 16
++#define QJS_SCROLLED_MAX 64	/* QC 753: 16 dropped events outright */
+ static struct {
+ 	dom_node *node;		/* a reference is held */
+ 	bool page;
+ } qjs_scrolled[QJS_SCROLLED_MAX];
+ static int qjs_scrolled_n;
+ static bool qjs_scrolled_due;
++static bool qjs_scrolled_firing; /* QC 753 */
+ static double qjs_scrolled_next;
+ 
+ /* whether the document is still open (its scripts are there) */
+@@ -11030,6 +11087,25 @@
+ 	return false;
+ }
+ 
++static void qjs_scrolled_cb(void *p);
++
++/* QC 753: schedule the queued events. The wait used to fall back to
++ * 1 ms when it exceeded 2 s -- a handler slower than ~500 ms got no
++ * throttle at all, the case the throttle exists for. */
++static void qjs_scrolled_schedule(void)
++{
++	extern double macos9_micros(void);
++	double wait;
++
++	if (qjs_scrolled_due || qjs_scrolled_firing ||
++			qjs_scrolled_n == 0)
++		return;
++	wait = qjs_scrolled_next - macos9_micros();
++	qjs_scrolled_due = macos9_schedule(wait <= 1000.0 ? 1 :
++			wait >= 6e7 ? 60000 : (int)(wait / 1000.0),
++			qjs_scrolled_cb, NULL) == NSERROR_OK;
++}
++
+ static void qjs_scrolled_cb(void *p)
+ {
+ 	extern double macos9_micros(void);
+@@ -11045,14 +11121,20 @@
+ 	}
+ 	qjs_scrolled_n = 0;
+ 	qjs_scrolled_due = false;
++	/* QC 753: a handler that scrolls queues for after this
++	 * callback, so the 4x wait below applies to it too; before,
++	 * it scheduled from the stale next time, in the past. */
++	qjs_scrolled_firing = true;
+ 	for (i = 0; i < n; i++) {
+ 		if (qjs_scrolled_live(node[i], page[i]))
+ 			(void) fire_generic_dom_event(corestring_dom_scroll,
+ 					node[i], page[i], false);
+ 		dom_node_unref(node[i]);
+ 	}
++	qjs_scrolled_firing = false;
+ 	took = macos9_micros() - t0;
+ 	qjs_scrolled_next = t0 + took + (took > 4000.0 ? 4.0 * took : 16000.0);
++	qjs_scrolled_schedule();
+ }
+ 
+ void vb_js_scrolled(struct content *c, dom_node *node);
+@@ -11060,7 +11142,6 @@
+ {
+ 	extern double macos9_micros(void);
+ 	bool page = node == NULL;
+-	double wait;
+ 	int i;
+ 
+ 	if (c == NULL || c->handler == NULL || c->handler->type() != CONTENT_HTML)
+@@ -11076,12 +11157,7 @@
+ 		return;
+ 	qjs_scrolled[qjs_scrolled_n].node = dom_node_ref(node);
+ 	qjs_scrolled[qjs_scrolled_n++].page = page;
+-	if (qjs_scrolled_due)
+-		return;
+-	wait = qjs_scrolled_next - macos9_micros();
+-	qjs_scrolled_due = macos9_schedule(wait > 1000.0 && wait < 2e6 ?
+-			(int)(wait / 1000.0) : 1, qjs_scrolled_cb, NULL) ==
+-			NSERROR_OK;
++	qjs_scrolled_schedule();
+ }
+ 
+ /* fixes1013 - SCROLL AND RESIZE, dispatched at last.
+@@ -11539,7 +11615,10 @@
+ 	}
+ 	g->burst_us += us;
+ 	g->page_us += us;
+-	g->total_us += us;
++	/* QC 753: 32-bit long on the Vita; saturate the lifetime
++	 * total instead of overflowing after ~36 minutes of flushes. */
++	if (g->total_us < 2000000000L)
++		g->total_us += us;
+ 	g_geom_us += us;
+ }
+ 
+@@ -11986,6 +12065,7 @@
+ 	struct box *b;
+ 	struct textarea *ta = NULL;
+ 	int32_t x = 0, y = 0;
++	double dx = 0, dy = 0;
+ 	bool sx, sy;
+ 	JSValue r;
+ 
+@@ -12001,12 +12081,22 @@
+ 		ta = b->gadget->data.text.ta;
+ 	if (ta == NULL && !html_box_scrolls(b, &sx, &sy))
+ 		return JS_UNDEFINED;
+-	if (argc > 2 && JS_ToInt32(ctx, &x, argv[1]) == 0 &&
+-	    JS_ToInt32(ctx, &y, argv[2]) == 0) {
++	/* QC 753: JS_ToInt32 wrapped 2147483648 to a negative, so a
++	 * huge scrollTop clamped to 0 instead of the maximum. */
++	if (argc > 2 && JS_ToFloat64(ctx, &dx, argv[1]) == 0 &&
++	    JS_ToFloat64(ctx, &dy, argv[2]) == 0) {
++		x = dx != dx ? 0 : dx > 1e9 ? 1000000000 :
++				dx < -1e9 ? -1000000000 : (int32_t) dx;
++		y = dy != dy ? 0 : dy > 1e9 ? 1000000000 :
++				dy < -1e9 ? -1000000000 : (int32_t) dy;
+ 		if (ta != NULL) {
+-			int ox, oy;
++			int ox, oy, nx, ny;
+ 			textarea_get_scroll(ta, &ox, &oy);
+ 			(void) textarea_scroll(ta, x - ox, y - oy);
++			textarea_get_scroll(ta, &nx, &ny);
++			if (nx != ox || ny != oy)
++				vb_js_scrolled((struct content *) html,
++						b->node);
+ 		} else if (html_box_scroll_to(html, b, x, y)) {
+ 			vb_js_scrolled((struct content *) html, b->node);
+ 		}
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -7252,8 +7252,12 @@
+ "\t\tfor (var i = 0; i < arguments.length; i++) this.appendChild(node(arguments[i]));\n"
+ "\t});\n"
+ "\tdef('prepend', function () {\n"
+-"\t\tvar first = this.firstChild;\n"
+-"\t\tfor (var i = 0; i < arguments.length; i++) this.insertBefore(node(arguments[i]), first);\n"
++"\t\tvar n = [], first;\n"
++"\t\tfor (var i = 0; i < arguments.length; i++) n.push(node(arguments[i]));\n"
++"\t\tfirst = this.firstChild;\n"
++"\t\t/* QC 753: prepending the first child itself lost the place */\n"
++"\t\twhile (first && n.indexOf(first) >= 0) first = first.nextSibling;\n"
++"\t\tfor (var i = 0; i < n.length; i++) this.insertBefore(n[i], first);\n"
+ "\t});\n"
+ "\tfunction acc(n, get) {\n"
+ "\t\tif (n in F) return;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -7251,8 +7251,12 @@
+ 		for (var i = 0; i < arguments.length; i++) this.appendChild(node(arguments[i]));
+ 	});
+ 	def('prepend', function () {
+-		var first = this.firstChild;
+-		for (var i = 0; i < arguments.length; i++) this.insertBefore(node(arguments[i]), first);
++		var n = [], first;
++		for (var i = 0; i < arguments.length; i++) n.push(node(arguments[i]));
++		first = this.firstChild;
++		/* QC 753: prepending the first child itself lost the place */
++		while (first && n.indexOf(first) >= 0) first = first.nextSibling;
++		for (var i = 0; i < n.length; i++) this.insertBefore(n[i], first);
+ 	});
+ 	function acc(n, get) {
+ 		if (n in F) return;
+diff --git a/frontends/vita/card.c b/frontends/vita/card.c
+--- a/frontends/vita/card.c
++++ b/frontends/vita/card.c
+@@ -143,6 +143,13 @@
+ static void save_refused(const char *op, const char *path, int err)
+ {
+ 	switch (err) {
++	/* QC 753: plainly about that one path; probing the card for
++	 * each of these wrote and deleted a file every time. */
++	case ENOENT:
++	case ENOTDIR:
++	case EACCES:
++	case EPERM:
++	case EINVAL:
+ 	case EEXIST:
+ 	case EISDIR:
+ 	case EMFILE:
+@@ -234,6 +241,8 @@
+ 	if (r != 0 && !bad)
+ 		err = errno;
+ 	if (r != 0 || bad) {
++		if (err == 0)
++			err = EIO; /* QC 753: ferror set earlier */
+ 		vita_card_fail("write", card_files[i].path, err);
+ 		errno = err;
+ 		return EOF;
+@@ -279,7 +288,9 @@
+ 	errno = 0;
+ 	r = __real_remove(path);
+ 	err = errno;
+-	if (r != 0 && (err == EIO || err == EROFS))
++	/* QC 753: the same card errors as save_refused, not two */
++	if (r != 0 && (err == EIO || err == EROFS || err == ENOSPC ||
++			err == ENODEV || err == ENXIO))
+ 		vita_card_fail("delete", path, err);
+ 	errno = err;
+ 	return r;
+@@ -289,7 +300,8 @@
+ {
+ 	int r, err;
+ 
+-	if (!on_card(to))
++	/* QC 753: renaming off the card deletes a card file too */
++	if (!on_card(to) && !on_card(from))
+ 		return __real_rename(from, to);
+ 	if (card_failed) {
+ 		errno = EIO;
+diff --git a/frontends/vita/pathstroke.c b/frontends/vita/pathstroke.c
+--- a/frontends/vita/pathstroke.c
++++ b/frontends/vita/pathstroke.c
+@@ -84,11 +84,13 @@
+ 	float r = sqrtf(ox * ox + oy * oy), step;
+ 	int i, k;
+ 
+-	if (r <= 0)
++	if (!(r > 0) || !isfinite(r))
+ 		return;
+-	/* a chord at most 0.1 px inside its arc */
++	/* a chord at most 0.1 px inside its arc; QC 753: for a huge
++	 * radius 1 - 0.1f/r rounds to 1, step was 0 and the cast of
++	 * inf to int was UB */
+ 	step = r > 0.1f ? 2.0f * acosf(1.0f - 0.1f / r) : (float)M_PI / 2;
+-	k = (int)ceilf(fabsf(angle) / step);
++	k = step > 0 ? (int)ceilf(fabsf(angle) / step) : STROKE_ARC_MAX;
+ 	if (k < 1)
+ 		k = 1;
+ 	if (k > STROKE_ARC_MAX)
+diff --git a/utils/vb_bidi.c b/utils/vb_bidi.c
+--- a/utils/vb_bidi.c
++++ b/utils/vb_bidi.c
+@@ -47,6 +47,13 @@
+ 
+ static int b_class(uint32_t c)
+ {
++	/* QC 753: marks and Arabic-Indic digits first -- the block tests
++	 * below swallowed them (digits classed AL reversed; marks took
++	 * R/AL instead of the previous character's level). */
++	if (b_mark(c))
++		return B_M;
++	if (in(c, 0x0660, 0x0669))
++		return B_AN;
+ 	if (in(c, 0x0590, 0x05ff) || in(c, 0x0700, 0x074f) ||
+ 	    in(c, 0x0780, 0x07bf) || in(c, 0x07c0, 0x07ff) ||
+ 	    in(c, 0x0800, 0x083f) || in(c, 0x0840, 0x085f) ||
+@@ -56,7 +63,7 @@
+ 	    in(c, 0x08a0, 0x08ff) || in(c, 0xfb50, 0xfdff) ||
+ 	    in(c, 0xfe70, 0xfeff))
+ 		return B_AL;
+-	if (in(c, 0x0030, 0x0039) || in(c, 0x0660, 0x0669) ||
++	if (in(c, 0x0030, 0x0039) ||
+ 	    in(c, 0x06f0, 0x06f9) || in(c, 0xff10, 0xff19))
+ 		return B_EN;
+ 	if (c == 0x0023 || c == 0x0024 || c == 0x0025 || c == 0x002b ||
+@@ -64,8 +71,6 @@
+ 	    c == 0x00a5 || c == 0x00b0 || c == 0x00b1 || c == 0x00d7 ||
+ 	    c == 0x00f7)
+ 		return B_ET;
+-	if (b_mark(c))
+-		return B_M;
+ 	/* Letters of every other script, and anything unrecognised, are L
+ 	 * unless it is plainly punctuation or space. */
+ 	if (((c < 0x80 && !((c >= '0' && c <= '9') ||
+@@ -152,14 +157,16 @@
+ 	{ 0x064a, 0xfef1, 0xfef2, 0xfef3, 0xfef4 },
+ };
+ 
+-/* Lam-alef ligatures, when a lam joins forward to one of these. */
+-static uint32_t lam_alef(uint32_t alef)
++/* Lam-alef ligatures, when a lam joins forward to one of these.
++ * QC 753: a lam joined to the letter before it takes the final form;
++ * the isolated form disconnected it. */
++static uint32_t lam_alef(uint32_t alef, bool joined_prev)
+ {
+ 	switch (alef) {
+-	case 0x0622: return 0xfef5;
+-	case 0x0623: return 0xfef7;
+-	case 0x0625: return 0xfef9;
+-	case 0x0627: return 0xfefb;
++	case 0x0622: return joined_prev ? 0xfef6 : 0xfef5;
++	case 0x0623: return joined_prev ? 0xfef8 : 0xfef7;
++	case 0x0625: return joined_prev ? 0xfefa : 0xfef9;
++	case 0x0627: return joined_prev ? 0xfefc : 0xfefb;
+ 	default: return 0;
+ 	}
+ }
+@@ -370,7 +377,7 @@
+ 			/* Lam-alef ligature: a lam joining forward to an
+ 			 * alef form replaces the lam; the alef is dropped. */
+ 			if (c == 0x0644 && jn && q >= 0) {
+-				uint32_t lig = lam_alef(cps[(size_t)q]);
++				uint32_t lig = lam_alef(cps[(size_t)q], jp);
+ 				if (lig != 0) {
+ 					joined[k] = lig;
+ 					joined[(size_t)q] = 0; /* drop */
+@@ -410,12 +417,16 @@
+ 		}
+ 		/* Emit into a second array, in visual order. */
+ 		{
+-			uint32_t *vis = malloc((n ? n : 1) * sizeof(*vis));
++			uint32_t *vis = calloc(n ? n : 1, sizeof(*vis)); /* QC 753: calloc, see below */
+ 			size_t k = 0;
+ 			if (vis == NULL) {
+ 				free(starts);
+ 				goto oom;
+ 			}
++			/* QC 753: the runs partition the line, so every
++			 * slot is written below; calloc says so for
++			 * -Werror maybe-uninitialized, which failed the
++			 * gate build. */
+ 			for (gi = 0; gi < ng; gi++) {
+ 				size_t g = base ? ng - 1 - gi : gi;
+ 				size_t a = starts[g];
