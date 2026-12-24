@@ -37558,3 +37558,24 @@ Wide run against the build of 780: 726 pictures against Chromium. `CSS-backgroun
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate781.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 782: blurred box shadows, and a crash after elementFromPoint()
+
+**Problem.** A blurred `box-shadow` was a stack of see-through bands (unit 611): edges in steps, corners of the wrong shape, nothing in the corners a rounded box leaves free, inset shadows with square corners. Of the first 671 points taken on the test page, 116 differed from Chromium by more than 10.
+
+**Fix (patch 782, netsurf).** The new `html/box_shadow.c` works out the blur of a rounded rectangle per pixel (a Gaussian of half the blur radius, summed over 9 lines of the shape) into bitmaps for the corners, stretches one row or column along the sides and fills the middle. The last 96 bitmaps, or 2 MB, are kept, so scrolling draws them again without working them out. Outer and inset, any radii, spread, opacity. The bands are gone.
+
+**Also fixed: memory used after it was freed.** `document.elementFromPoint()` gave back a reference to the node that the wrapper object had already taken over. A page that called it once for `<html>` had its root freed twice when it was left. ASan reports it in the builds of 773 and later that were kept; since 780 it could end in a crash. It came to light on a small scratch page for the next unit: the test pages all call the function more often, which hides it.
+
+**Tests.** `CSS-782-shadows`: 41 boxes; 692 of 692 points of the picture are within 10 of Chromium's. 21 of the points are in the corners of rounded boxes; they were added when taking the corners out changed none of the first 671. `JS-782-hit-refs` calls `elementFromPoint()` 1,200 times and then uses the nodes; it passes without the fix too, so `JS-782-hit-once` makes the one call that crashed (exit 139 without the fix). The older shadow checks hold.
+
+Parts taken out, points left: the soft blur 503, the reach halved 622, spread 643, round corners of the shadow 653, opacity 658 (these five of the first 671); the corners left free 685, inset 671 (of 692).
+
+**Sanitizers.** ASan, UBSan and the leak check over all 794 test pages: no memory error, no leak. UBSan names the six places listed under 781, no new one.
+
+Wide run against the build of 781: 726 pictures against Chromium. `CSS-701-shadow-scroll`, `CSS-box-shadow-blur` and `CSS-gcs-props` are closer. The mean is 1.249 -> 1.281, all of it from `JS-class-stall` and `JS-block-class-stall`: their script had run by the time of this picture and had not in the other.
+
+**Left.** Shadows of turned boxes were not looked at.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate782.log exit 0, on the stack through the unit before it.

@@ -931,6 +931,9 @@ JS-778-grid-names file:///app0:/testpages/JS-778-grid-names.html
 JS-779-grid-tracks file:///app0:/testpages/JS-779-grid-tracks.html
 JS-780-style-object file:///app0:/testpages/JS-780-style-object.html
 CSS-781-gradients file:///app0:/testpages/CSS-781-gradients.html
+CSS-782-shadows file:///app0:/testpages/CSS-782-shadows.html
+JS-782-hit-refs file:///app0:/testpages/JS-782-hit-refs.html
+JS-782-hit-once file:///app0:/testpages/JS-782-hit-once.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4068,6 +4071,25 @@ if [ -n "$s781" ]; then
 fi
 echo "  CSS-781-gradients points: ${p781##*|}${p781%%|*} (517 of 517)"
 [ "$p781" = "|517 of 517" ] || fail "gradients drawn (CSS-781-gradients)"
+# Unit 782: blurred shadows: points of the picture against Chromium's (tools/vita-sim/samples-782.txt,
+# each colour within 10); elementFromPoint() does not give away references (it crashed the page
+# after, so a page has to come after JS-782-hit-once).
+s782=$(ls "$OUT"/snaps/N-*-CSS-782-shadows.png 2>/dev/null | head -1)
+p782=
+if [ -n "$s782" ]; then
+	p782=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s782" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-782.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-782.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 10 || d < -10) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+echo "  CSS-782-shadows points: ${p782##*|}${p782%%|*} (692 of 692)"
+[ "$p782" = "|692 of 692" ] || fail "blurred shadows drawn (CSS-782-shadows)"
+for t in "JS-782-hit-refs HR782 12/12" "JS-782-hit-once HO782 1/1"; do
+	set -- $t
+	r782=$(pgseg $1 | sed -n "s/.*\($2: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $1: ${r782:-no result} ($2: $3 passed)"
+	[ "$r782" = "$2: $3 passed" ] || fail "elementFromPoint and its nodes ($1)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
