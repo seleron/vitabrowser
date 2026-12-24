@@ -924,6 +924,7 @@ JS-774-parse-measure file:///app0:/testpages/JS-774-parse-measure.html
 JS-774-parse-quirks file:///app0:/testpages/JS-774-parse-quirks.html
 JS-775-late-charset file:///app0:/testpages/JS-775-late-charset.html
 JS-775-late-utf8 file:///app0:/testpages/JS-775-late-utf8.html
+JS-776-cell-height file:///app0:/testpages/JS-776-cell-height.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4015,6 +4016,11 @@ r775=$(pgseg JS-775-late-utf8 | sed -n 's/.*\(LU775: [0-9]*\/[0-9]* passed\).*/\
 echo "  JS-775-late-utf8: ${r775:-no result} (LU775: 4/4 passed)"
 pgseg JS-775-late-utf8 | grep -o '\[js\] LU775 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r775" = "LU775: 4/4 passed" ] || fail "UTF-8 told late (JS-775-late-utf8)"
+# Unit 776: a table cell keeps its height when it has been painted (Chromium 21/21).
+r776=$(pgseg JS-776-cell-height | sed -n 's/.*\(CH776: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-776-cell-height: ${r776:-no result} (CH776: 21/21 passed)"
+pgseg JS-776-cell-height | grep -o '\[js\] CH776 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r776" = "CH776: 21/21 passed" ] || fail "heights of table cells once painted (JS-776-cell-height)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

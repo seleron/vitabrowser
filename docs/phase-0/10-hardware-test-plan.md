@@ -37428,3 +37428,22 @@ Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate775.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 776: a painted table cell keeps its height
+
+**Problem.** In a cell with a set height, content in the middle is moved down by top padding, and the bottom padding becomes negative by as much. A guard in the painter against nonsense in boxes set that to 0, for good:
+once painted, a cell of 40 px with 10 px of content was 55 px high for `offsetHeight`, its rectangle and for what is under the pointer, and was painted one pixel over its end. Found with a test page for unit 774.
+
+**Fix (patch 776, netsurf).** For cells the guard allows what their own height covers.
+
+**Tests.** `JS-776-cell-height` (CH776 21/21; 20 before; Chromium 21/21): cells before and after painting and after a new layout. On a picture of three such cells the red of the first two ends at row 40 (41 before).
+
+With the guard back at 0: 20/21.
+
+AddressSanitizer and leak check over all 788 test pages with the stack of 774 to 778: no error, no leak.
+
+Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean distance 1.251 -> 1.236; farther by more than 0.05 only pages that differ from run to run.
+
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate776.log exit 0, on the stack through the unit before it.
