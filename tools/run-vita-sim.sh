@@ -948,6 +948,8 @@ JS-791-clamp file:///app0:/testpages/JS-791-clamp.html
 CSS-791-dots file:///app0:/testpages/CSS-791-dots.html
 CSS-792-comments file:///app0:/testpages/CSS-792-comments.html
 JS-793-nowrap file:///app0:/testpages/JS-793-nowrap.html
+JS-794-margins file:///app0:/testpages/JS-794-margins.html
+JS-794-sizes file:///app0:/testpages/JS-794-sizes.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4198,6 +4200,12 @@ r793=$(pgseg JS-793-nowrap | sed -n 's/.*\(NW793: [0-9]*\/[0-9]* passed\).*/\1/p
 echo "  JS-793-nowrap: ${r793:-no result} (NW793: 116/116 passed)"
 pgseg JS-793-nowrap | grep -o '\[js\] NW793 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r793" = "NW793: 116/116 passed" ] || fail "nowrap beside pictures and inline-blocks (JS-793-nowrap)"
+# Unit 794: margins at the bottom of boxes; box-sizing, negative margins and the spare width of tables.
+r794=$(pgseg JS-794-margins | sed -n 's/.*\(MB794: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s794=$(pgseg JS-794-sizes | sed -n 's/.*\(SZ794: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-794-margins: ${r794:-no result} (MB794: 767/767 passed); JS-794-sizes: ${s794:-no result} (SZ794: 668/668 passed)"
+{ pgseg JS-794-margins; pgseg JS-794-sizes; } | grep -oE '\[js\] (MB|SZ)794 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r794" = "MB794: 767/767 passed" ] && [ "$s794" = "SZ794: 668/668 passed" ] || fail "sizes of boxes (JS-794-margins, JS-794-sizes)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

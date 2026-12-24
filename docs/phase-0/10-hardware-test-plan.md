@@ -37783,3 +37783,28 @@ All 726 pages with a Chromium picture, units 791 to 795 together: the mean dista
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate793.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 794: sizes of boxes: margins at the bottom, `box-sizing`, tables
+
+**Problem.** A page of common patterns was compared with Chromium box by box.
+
+- A box with padding or a border below did not hold the bottom margin of its last child: every bordered box that ends with a paragraph was too short, and what follows too high.
+- `min-width` with `box-sizing: border-box` made an inline-block or float narrower than its content and padding: badges cut their number.
+- `flex-basis` ignored `border-box`, and a flex item with a negative margin (rows of overlapping avatars) came out too wide.
+- A table that is wider than its contents shared the rest evenly, so a column of numbers got as much as one of names. Browsers share it in proportion to the contents. A table without a width but with columns in per cent took all of the line.
+- `dt` was bold.
+
+**Fix (patch 794, netsurf: `layout.c`, `layout_flex.c`, `default.css`).** Each as in browsers. Floats and absolutely placed boxes after the last child no longer keep its margin in a box without an edge below.
+
+**Tests.** `JS-794-margins`: 767 of 767. `JS-794-sizes`: 668 of 668 (498 before). All values from Chromium.
+Taking out seven parts one by one, six made a page fail: 683, 763 and 719 of 767, 654 and 557 of 668, and `CSS-archwiki-margin-collapse` with 2 of 3. That a set `width` with `border-box` counts without its padding in the smallest and largest width is not noticed. The shares of per cent columns and `flex-basis` were not tried.
+
+ASan and UBSan: 809 of 809 test pages without a report, with units 791 to 795 together.
+The place of an empty box below its margins came after that run: 149 pages with flex boxes or margins again, without a report.
+All 726 pages with a Chromium picture, units 791 to 795 together: the mean distance goes from 1.199 to 1.015; 34 pages are closer. The three that are farther are timing pages whose earlier picture was taken before their script had run.
+
+**Left.** A flex item whose negative margin is larger than its whole width. The rectangles of `tr` and `tbody` include the spacing around them.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate794.log exit 0, on the stack through the unit before it.
