@@ -939,6 +939,7 @@ CSS-783-move file:///app0:/testpages/CSS-783-move.html
 CSS-784-margins file:///app0:/testpages/CSS-784-margins.html
 CSS-784-space file:///app0:/testpages/CSS-784-space.html
 CSS-785-borders file:///app0:/testpages/CSS-785-borders.html
+JS-786-ratio file:///app0:/testpages/JS-786-ratio.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4131,6 +4132,12 @@ if [ -n "$s785" ]; then
 fi
 echo "  CSS-785-borders points: ${p785##*|}${p785%%|*} (2729 of 2729)"
 [ "$p785" = "|2729 of 2729" ] || fail "border and outline styles (CSS-785-borders)"
+# Unit 786: aspect-ratio in blocks, flex, grid, absolutely positioned boxes and pictures; the size of
+# videos, canvases and iframes (Chromium's sizes, 126/126).
+r786=$(pgseg JS-786-ratio | sed -n 's/.*\(AR786: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-786-ratio: ${r786:-no result} (AR786: 126/126 passed)"
+pgseg JS-786-ratio | grep -o '\[js\] AR786 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r786" = "AR786: 126/126 passed" ] || fail "sizes by aspect-ratio (JS-786-ratio)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

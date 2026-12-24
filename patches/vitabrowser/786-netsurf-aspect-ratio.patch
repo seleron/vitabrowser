@@ -1,0 +1,795 @@
+# netsurf: aspect-ratio works everywhere, videos and canvases have a size (patch 786)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 785)
+#
+#
+# - layout_internal.h: a box's height from its width and its width from its height, by its ratio, with
+#   box-sizing, the four limits (which go through the ratio) and min-height: auto (more content makes
+#   it taller). Such a height counts as set for percentages of children.
+# - layout.c: absolutely positioned boxes (width from top and bottom), shrink-to-fit widths, pictures
+#   with a ratio of their own or one in CSS, the size of video, canvas and iframe.
+# - layout_flex.c, layout_grid.c: items and containers with a ratio.
+# - box_special.c, hints.c: the width and height of a <video> or <canvas> are its ratio, not CSS
+#   sizes, so `width: 100%` keeps its shape; default 300x150.
+# - default.css: the size of an iframe comes from layout, not from a rule.
+# - computed_value.c: getComputedStyle() tells `auto` and the ratio.
+# Needs 786-libcss.
+diff --git a/content/handlers/css/hints.c b/content/handlers/css/hints.c
+--- a/content/handlers/css/hints.c
++++ b/content/handlers/css/hints.c
+@@ -1195,14 +1195,13 @@
+ 	}
+ }
+ 
+-static void css_hint_height_width_canvas(
++static void css_hint_height_width_video(
+ 		nscss_select_ctx *ctx,
+ 		dom_node *node)
+ {
+ 	struct css_hint *hint = &hint_ctx.hints[hint_ctx.len];
+ 	dom_string *attr = NULL;
+ 	dom_exception err;
+-	bool set_dim = false;
+ 
+ 	err = dom_element_get_attribute(node,
+ 			corestring_dom_height, &attr);
+@@ -1216,20 +1215,9 @@
+ 			hint->data.length.unit = CSS_UNIT_PX;
+ 			hint->status = CSS_HEIGHT_SET;
+ 			css_hint_advance(&hint);
+-			set_dim = true;
+ 		}
+ 		dom_string_unref(attr);
+ 	}
+-	if (set_dim == false) {
+-		/* canvas defaults to 150px tall */
+-		hint->prop = CSS_PROP_HEIGHT;
+-		hint->data.length.unit = CSS_UNIT_PX;
+-		hint->data.length.value = INTTOFIX(150);
+-		hint->status = CSS_HEIGHT_SET;
+-		css_hint_advance(&hint);
+-	} else {
+-		set_dim = false;
+-	}
+ 
+ 	err = dom_element_get_attribute(node,
+ 			corestring_dom_width, &attr);
+@@ -1243,18 +1231,10 @@
+ 			hint->data.length.unit = CSS_UNIT_PX;
+ 			hint->status = CSS_WIDTH_SET;
+ 			css_hint_advance(&hint);
+-			set_dim = true;
+ 		}
+ 		dom_string_unref(attr);
+ 	}
+-	if (set_dim == false) {
+-		/* canvas defaults to 300px wide */
+-		hint->prop = CSS_PROP_WIDTH;
+-		hint->data.length.unit = CSS_UNIT_PX;
+-		hint->data.length.value = INTTOFIX(300);
+-		hint->status = CSS_WIDTH_SET;
+-		css_hint_advance(&hint);
+-	}
++	/* unit 786: 300 x 150 without them is the layout's to say */
+ }
+ 
+ static void css_hint_anchor_color(
+@@ -1880,11 +1860,10 @@
+ 		css_hint_font_face(node);
+ 	} else if (dom_string_caseless_lwc_isequal(tag, corestring_lwc_body)) {
+ 		css_hint_body_color(pw, node);
+-	} else if (tname != NULL && (strcasecmp(tname, "canvas") == 0 ||
+-			strcasecmp(tname, "video") == 0)) {
+-		/* patch 219: <video> sizes like <canvas>: width / height
+-		 * attributes, else 300 x 150 */
+-		css_hint_height_width_canvas(pw, node);
++	} else if (tname != NULL && strcasecmp(tname, "video") == 0) {
++		/* patch 219: its width and height attributes; unit 786: a
++		 * canvas's are its natural size, not its CSS one */
++		css_hint_height_width_video(pw, node);
+ 	} else if (tname != NULL && strcasecmp(tname, "ol") == 0) {
+ 		css_hint_list(pw, node);
+ 	} else if (dom_string_caseless_lwc_isequal(tag, corestring_lwc_svg)) {
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -431,6 +431,14 @@
+ 	 * or the end of the line took it: space is 0 */
+ 	bool space_collapsed;
+ 
++	/** VitaBrowser unit 786: the height comes from the width, by
++	 * aspect-ratio; what is in the box can make it taller */
++	bool ratio_height;
++
++	/** VitaBrowser unit 786: an iframe, a video or a canvas, which are
++	 * 300 x 150 when nothing says otherwise */
++	bool embed;
++
+ 	/**
+ 	 * #251: extra px to add to each internal space when rendering this
+ 	 * text box, for text-align:justify. Set per justified line in
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -262,6 +262,8 @@
+ 	box->length = 0;
+ 	box->space = 0;
+ 	box->space_collapsed = false;	/* unit 736 */
++	box->ratio_height = false;	/* unit 786 */
++	box->embed = false;
+ 	box->href = (href == NULL) ? NULL : nsurl_ref(href);
+ 	box->target = target;
+ 	box->title = title;
+diff --git a/content/handlers/html/box_special.c b/content/handlers/html/box_special.c
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -3090,6 +3090,20 @@
+  */
+ 
+ 
++/* Unit 786: a <video>, which libdom has no type for. */
++static bool box_is_video(dom_node *node)
++{
++	dom_string *name = NULL;
++	bool is = false;
++
++	if (dom_element_get_tag_name((dom_element *) node, &name) ==
++			DOM_NO_ERR && name != NULL) {
++		is = strcasecmp(dom_string_data(name), "video") == 0;
++		dom_string_unref(name);
++	}
++	return is;
++}
++
+ /* exported interface documented in html/box_special.h */
+ bool
+ convert_special_elements(dom_node *node,
+@@ -3128,6 +3142,7 @@
+ 		break;
+ 
+ 	case DOM_HTML_ELEMENT_TYPE_CANVAS:
++		box->embed = true;
+ 		res = box_canvas(node, content, box, convert_children);
+ 		break;
+ 
+@@ -3140,6 +3155,7 @@
+ 		break;
+ 
+ 	case DOM_HTML_ELEMENT_TYPE_IFRAME:
++		box->embed = true;
+ 		res = box_iframe(node, content, box, convert_children);
+ 		break;
+ 
+@@ -3172,6 +3188,7 @@
+ 		break;
+ 
+ 	default:
++		box->embed = box_is_video(node);
+ 		res = true;
+ 	}
+ 
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -437,12 +437,27 @@
+ 	assert(box->object != NULL || box->obj_w > 0);
+ 	assert(width != NULL && height != NULL);
+ 
++	if ((*width == AUTO) != (*height == AUTO)) {	/* unit 786 */
++		if (*height == AUTO) {
++			int h = lh__ratio_other(box, max_width >= 0 &&
++					*width > max_width ? max_width :
++					max(*width, min_width), true);
++
++			if (h != AUTO)
++				*height = h;
++		} else {
++			*width = lh__ratio_other(box, *height, false);
++		}
++		if (*width != AUTO && *height != AUTO)
++			return;
++	}
+ 	if (*width == AUTO && *height == AUTO) {
+ 		/* No given dimensions */
+ 
+ 		bool scaled = false;
+ 		int intrinsic_width = lh__box_intrinsic_w(box);
+ 		int intrinsic_height = lh__box_intrinsic_h(box);
++		int by_ratio = lh__ratio_other(box, intrinsic_width, true);
+ 		float rw, rh;
+ 
+ 		/* VitaBrowser unit 565: a ratio and no natural size (an SVG
+@@ -457,6 +472,9 @@
+ 			intrinsic_height = (int)((float)avail * rh / rw + 0.5f);
+ 		}
+ 
++		if (by_ratio != AUTO)
++			intrinsic_height = by_ratio;
++
+ 		/* use intrinsic dimensions */
+ 		*width = intrinsic_width;
+ 		*height = intrinsic_height;
+@@ -1008,6 +1026,9 @@
+ 	return true;
+ }
+ 
++static bool layout_ratio_width(const struct box *b, const html_content *content,
++		int *width);
++
+ /**
+  * Calculate minimum and maximum width of a line.
+  *
+@@ -1361,6 +1382,10 @@
+ 				int temp_height = height;
+ 				vb_inline_svg_resolve_size(b, -1, AUTO,
+ 						&width, &temp_height);
++			} else if (width == AUTO && b->embed) {
++				/* unit 786: a video or canvas */
++				if (!layout_ratio_width(b, content, &width))
++					width = AUTO;
+ 			}
+ 
+ 			fixed = frac = 0;
+@@ -1388,7 +1413,7 @@
+ 		} else if (b->flags & IFRAME) {
+ 			/* TODO: handle percentage widths properly */
+ 			if (width == AUTO)
+-				width = 400;
++				width = 300;	/* unit 786: it was 400 */
+ 
+ 			fixed = frac = 0;
+ 			if (bs == CSS_BOX_SIZING_BORDER_BOX) {
+@@ -1614,6 +1639,85 @@
+  * \post  block->min_width and block->max_width filled in,
+  *        0 <= block->min_width <= block->max_width
+  */
++/* One of the two attributes as px, or -1. */
++static int layout_size_attribute(dom_node *node, dom_string *name)
++{
++	dom_string *value = NULL;
++	const char *p;
++	size_t i, n;
++	int v = -1;
++
++	if (dom_element_get_attribute((dom_element *) node, name, &value) !=
++			DOM_NO_ERR || value == NULL)
++		return -1;
++	p = dom_string_data(value);
++	n = dom_string_byte_length(value);
++	for (i = 0; i < n && (p[i] == ' ' || p[i] == '\n' || p[i] == '\t'); i++)
++		;
++	for (; i < n && p[i] >= '0' && p[i] <= '9' && v < 100000; i++)
++		v = (v < 0 ? 0 : v * 10) + (p[i] - '0');
++	if (i < n && p[i] == '%')
++		v = -1;
++	dom_string_unref(value);
++	return v;
++}
++
++/* documented in layout_internal.h */
++void layout_embed_size(const struct box *b, int *width, int *height,
++		int *num, int *den)
++{
++	dom_html_element_type tag = DOM_HTML_ELEMENT_TYPE__UNKNOWN;
++	int w, h;
++
++	*width = 300;
++	*height = 150;
++	*num = *den = 0;
++	if ((b->flags & IFRAME) || b->node == NULL ||
++			macsurf_html_element_get_tag_type(b->node, &tag) !=
++				DOM_NO_ERR || tag == DOM_HTML_ELEMENT_TYPE_IFRAME)
++		return;
++	w = layout_size_attribute(b->node, corestring_dom_width);
++	h = layout_size_attribute(b->node, corestring_dom_height);
++	if (tag == DOM_HTML_ELEMENT_TYPE_CANVAS) {
++		if (w >= 0)
++			*width = w;
++		if (h >= 0)
++			*height = h;
++		*num = *width;
++		*den = *height;
++	} else if (w > 0 && h > 0) {	/* a video: `aspect-ratio: auto w / h` */
++		*height = (int) ((int64_t) *width * h / w);
++		*num = w;
++		*den = h;
++	}
++}
++
++/* Unit 786: the width a box's height gives it (aspect-ratio), of the box its
++ * box-sizing is about; false: none, or the height is not known here. */
++static bool layout_ratio_width(const struct box *b, const html_content *content,
++		int *width)
++{
++	int num, den, h;
++	bool border_box;
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (b->embed && css_computed_height(b->style, &len, &unit) !=
++			CSS_HEIGHT_SET) {
++		layout_embed_size(b, width, &h, &num, &den);
++		return true;
++	}
++	if (!lh__ratio(b, &num, &den, &border_box) ||
++			css_computed_height(b->style, &len, &unit) !=
++				CSS_HEIGHT_SET || unit == CSS_UNIT_PCT ||
++			!css_unit_len2device_px_ref(b->style,
++				&content->unit_len_ctx, len, unit, -1, &h) ||
++			h < 0)
++		return false;
++	*width = (int) min((int64_t) h * num / den, (int64_t) 0xfffff);
++	return true;
++}
++
+ /* fixes173 - watchdog wrapper for layout_minmax_block. This
+  * function is RECURSIVE (it calls itself via child walks deep
+  * inside the body) and was NOT gated by fixes171's watchdog.
+@@ -2080,6 +2184,12 @@
+ 			} else {
+ 				max = min;
+ 			}
++		} else if (layout_ratio_width(block, content, &fw)) {
++			max = fw > min ? fw : min;	/* unit 786 */
++			if (block->embed)
++				min = max;
++			using_max_border_box =
++					(bs == CSS_BOX_SIZING_BORDER_BOX);
+ 		}
+ 	}
+ 
+@@ -2108,6 +2218,10 @@
+ 			min = max = width;
+ 			using_max_border_box = border_box;
+ 			using_min_border_box = border_box;
++		} else if (layout_ratio_width(block, content, &width)) {
++			min = max = width;	/* unit 786 */
++			using_max_border_box = border_box;
++			using_min_border_box = border_box;
+ 		}
+ 
+ 		min_type = css_computed_min_width(block->style, &value, &unit);
+@@ -2215,6 +2329,17 @@
+ 			height > INTTOFIX(0)) {
+ 		block->flags |= MAKE_HEIGHT;
+ 		block->flags |= HAS_HEIGHT;
++	} else {
++		int num, den;
++		bool border_box;
++
++		/* unit 786: so has one that takes it from its width */
++		if (block->type == BOX_BLOCK &&
++				lh__ratio(block, &num, &den, &border_box))
++			block->flags |= MAKE_HEIGHT | HAS_HEIGHT;
++		/* and an iframe, video or canvas has a height */
++		if (block->embed && htype != CSS_HEIGHT_SET)
++			block->flags |= MAKE_HEIGHT | HAS_HEIGHT;
+ 	}
+ 
+ 	if (lh__is_dropdown(block) && wtype == CSS_WIDTH_AUTO) {
+@@ -2851,51 +2976,11 @@
+ 		}
+ 	}
+ 
+-	/* fixes152: capture pre-solve width/height state for aspect-ratio
+-	 * derivation. layout_solve_width below converts AUTO to container
+-	 * width, which would defeat the "width is auto" check. */
+-	{
+-		int width_was_auto = (width == AUTO);
+-		int height_was_auto = (height == AUTO);
+-
+-		box->width = layout_solve_width(box, available_width, width,
+-				lm, rm, max_width, min_width);
+-		box->height = height;
+-
+-		if (style != NULL) {
+-			int32_t ar = css_computed_aspect_ratio(style);
+-			if (ar != 0) {
+-				int num = (int)(((uint32_t)ar >> 16) & 0xffff);
+-				int denom = (int)((uint32_t)ar & 0xffff);
+-				if (num > 0 && denom > 0) {
+-					if (height_was_auto &&
+-							!width_was_auto &&
+-							box->width != AUTO) {
+-						/* width: Npx; aspect-ratio: A/B
+-						 * -> height = width * B / A. */
+-						box->height = (int)(((long)
+-							box->width * denom) /
+-							num);
+-					} else if (width_was_auto &&
+-							!height_was_auto &&
+-							box->height != AUTO) {
+-						/* height: Npx; aspect-ratio:
+-						 * A/B -> width = height * A / B.
+-						 * Overrides the container-width
+-						 * default that layout_solve_width
+-						 * picked for the auto width. */
+-						box->width = (int)(((long)
+-							box->height * num) /
+-							denom);
+-					}
+-					/* Both AUTO: ratio is undefined here
+-					 * because there's nothing to derive
+-					 * from. V1 leaves both as the layout
+-					 * default. */
+-				}
+-			}
+-		}
+-	}
++	box->width = layout_solve_width(box, available_width, width, lm, rm,
++			max_width, min_width);
++	box->height = height;
++	if (!lh__ratio_replaced(box))
++		lh__take_ratio_height(box);	/* unit 786 */
+ 
+ 	if (margin[TOP] == AUTO)
+ 		margin[TOP] = 0;
+@@ -6608,10 +6693,11 @@
+ 					min_height, max_height, avail);
+ 		} else if (b->flags & IFRAME) {
+ 			/* TODO: should we look at the content dimensions? */
++			/* unit 786: layout_embed_size() has */
+ 			if (b->width == AUTO)
+-				b->width = 400;
++				b->width = 300;
+ 			if (b->height == AUTO)
+-				b->height = 300;
++				b->height = 150;
+ 
+ 			/* We reformat the iframe browser window to new
+ 			 * dimensions in pass 2 */
+@@ -7638,6 +7724,8 @@
+ 		block->height = 0;
+ 		return true;
+ 	}
++	if (!lh__ratio_replaced(block))
++		lh__take_ratio_height(block);	/* unit 786 */
+ 	ret = layout_block_context_inner(block, viewport_height, content);
+ 	layout_watchdog_exit();
+ 	return ret;
+@@ -8315,6 +8403,8 @@
+ 					max_pos_margin = max_neg_margin = 0;
+ 				}
+ 
++				lh__grow_ratio_height(box,	/* unit 786 */
++						y - box->padding[TOP]);
+ 				if (box->height == AUTO) {
+ 					box->height = y - box->padding[TOP];
+ 
+@@ -8377,6 +8467,7 @@
+ 			cy = y;
+ 	}
+ 
++	lh__grow_ratio_height(block, cy - block->padding[TOP]);
+ 	if (block->height == AUTO) {
+ 		block->height = cy - block->padding[TOP];
+ 		/* patch 479: an auto-height textarea is its rows tall (its
+@@ -9233,6 +9324,18 @@
+ 			margin, padding, border);
+ 	box->float_container = NULL;
+ 
++	if (width == AUTO && height == AUTO && top != AUTO && bottom != AUTO &&
++			(left == AUTO || right == AUTO)) {
++		/* unit 786: from the height between top and bottom */
++		int h = containing_block->height - top - bottom -
++				lh__non_auto_margin(box, TOP) -
++				lh__non_auto_margin(box, BOTTOM) -
++				border[TOP].width - padding[TOP] -
++				padding[BOTTOM] - border[BOTTOM].width;
++
++		width = lh__ratio_other(box, h, false);
++	}
++
+ 	/* 10.3.7 */
+ 	NSLOG(layout, DEBUG,
+ 	      "%i + %i + %i + %i + %i + %i + %i + %i + %i = %i",
+@@ -9450,7 +9553,9 @@
+ 	 * The height was only worked out after the children were laid out,
+ 	 * so they all saw AUTO. Settle it first; 10.6.4 below computes the
+ 	 * same value again. */
+-	if (height == AUTO && top != AUTO && bottom != AUTO &&
++	if (!box->object)
++		lh__take_ratio_height(box);	/* unit 786 */
++	if (box->height == AUTO && top != AUTO && bottom != AUTO &&
+ 			containing_block->height != AUTO) {
+ 		int h = containing_block->height - top - bottom -
+ 				(margin[TOP] == AUTO ? 0 : margin[TOP]) -
+@@ -9491,6 +9596,9 @@
+ 		box->float_container = NULL;
+ 	}
+ 
++	if (box->ratio_height)
++		height = box->height;	/* unit 786: not stretched */
++
+ 	/* Patch 688: remember whether the author anchored this box to the
+ 	 * bottom before the 10.6.4 solve below fills `bottom` in for every
+ 	 * branch -- the post-solve `bottom` is non-AUTO even for a box
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -2853,6 +2853,8 @@
+ 		}
+ 	}
+ 
++	lh__take_ratio_height(flex);	/* unit 786 */
++
+ 	layout_flex__set_gaps(ctx, available_width);
+ 
+ 	if (ctx->horizontal) {
+@@ -3058,6 +3060,8 @@
+ 		}
+ 	}
+ 
++	lh__grow_ratio_height(flex, ctx->horizontal ? ctx->cross_size :
++			ctx->main_size);
+ 	if (flex->height == AUTO) {
+ 		flex->height = ctx->horizontal ?
+ 				ctx->cross_size :
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -2664,6 +2664,7 @@
+ 		grid->width = layout_dim_sanitize_width(available_width,
+ 				LAYOUT_SAFE_MAX);
+ 	width = grid__u(grid->width);
++	lh__take_ratio_height(grid);	/* unit 786 */
+ 
+ 	height = GRID_AVAIL_MAX;
+ 	if (grid->height != AUTO && grid->height >= 0) {
+@@ -2816,6 +2817,13 @@
+ 					grid__outer_height(b, b->height),
+ 					&content->unit_len_ctx);
+ 
++			if (b->ratio_height && grow > 0) {
++				/* unit 786: its width goes with the height */
++				b->ratio_height = false;
++				b->flags &= ~VB_DEFINITE_HEIGHT;
++				b->width = lh__ratio_other(b, b->height + grow,
++						false);
++			}
+ 			if (grow != 0)
+ 				grid__stretch_item(grid, it, b->height + grow,
+ 						content);
+@@ -2831,6 +2839,7 @@
+ 	}
+ 
+ 	grid->height = grid__px(height);
++	lh__grow_ratio_height(grid, grid__px(total));
+ 	grid__free(&g);
+ 	return true;
+ }
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -726,6 +726,173 @@
+ 	return -1;
+ }
+ 
++/* ---- unit 786: aspect-ratio ----------------------------------------------- */
++
++/** The size an iframe, a video or a canvas has when nothing says otherwise;
++ * num and den: the ratio by which one side is found from the other, or 0 */
++void layout_embed_size(const struct box *b, int *width, int *height,
++		int *num, int *den);
++
++/** Is a box replaced, with a size or a ratio of its own? */
++static inline bool lh__ratio_replaced(const struct box *b)
++{
++	return (b->object != NULL &&
++			content_get_type(b->object) != CONTENT_HTML) ||
++			b->obj_w > 0 || b->embed || (b->flags & (IFRAME |
++				REPLACE_DIM | IS_REPLACED));
++}
++
++/** The width / height a box is to have, and whether it is that of its border
++ * box; false: none. */
++static inline bool lh__ratio(const struct box *b, int *num, int *den,
++		bool *border_box)
++{
++	uint32_t ar;
++
++	if (b->style == NULL || b->type == BOX_TEXT || b->type == BOX_BR ||
++			b->type == BOX_INLINE_END || b->type == BOX_TABLE ||
++			b->type == BOX_TABLE_CELL || b->type == BOX_TABLE_ROW ||
++			b->type == BOX_TABLE_ROW_GROUP ||
++			b->type == BOX_INLINE_CONTAINER ||
++			(b->flags & SVG_INLINE) ||
++			(b->type == BOX_INLINE && !lh__ratio_replaced(b)))
++		return false;
++	ar = (uint32_t) css_computed_aspect_ratio(b->style);
++	*num = ar >> 16 & 0x7fff;
++	*den = ar & 0x7fff;
++	if (*num == 0 || *den == 0) {
++		int w, h;
++
++		*border_box = false;
++		if (!b->embed || b->object != NULL)
++			return false;
++		layout_embed_size(b, &w, &h, num, den);
++		return *num > 0 && *den > 0;
++	}
++	*border_box = (ar >> 31) == 0 && css_computed_box_sizing(b->style) ==
++			CSS_BOX_SIZING_BORDER_BOX;
++	/* `auto`: a picture's own, once it is known */
++	return (ar >> 31) == 0 || (b->object == NULL && b->obj_w <= 0) ||
++			(b->object != NULL &&
++			 content_get_type(b->object) == CONTENT_HTML);
++}
++
++/** One content size of a box from the other; AUTO: it has no ratio. */
++static inline int lh__ratio_other(const struct box *b, int size, bool height)
++{
++	int num, den, h, v;
++	bool border_box;
++	int64_t r;
++
++	if (!lh__ratio(b, &num, &den, &border_box))
++		return AUTO;
++	h = !border_box ? 0 : b->padding[LEFT] + b->padding[RIGHT] +
++			b->border[LEFT].width + b->border[RIGHT].width;
++	v = !border_box ? 0 : b->padding[TOP] + b->padding[BOTTOM] +
++			b->border[TOP].width + b->border[BOTTOM].width;
++	if (size < 0)
++		size = 0;
++	if (height)
++		r = ((int64_t) (size + h) * den * 2 + num) / (2 * num) - v;
++	else
++		r = ((int64_t) (size + v) * num * 2 + den) / (2 * den) - h;
++	return r < 0 ? 0 : r > 0xfffff ? 0xfffff : (int) r;
++}
++
++/** The height of a box that has none, from its width. */
++static inline void lh__take_ratio_height(struct box *b)
++{
++	int h;
++
++	if (b->height != AUTO || b->width == AUTO || b->width < 0 ||
++			b->width == UNKNOWN_WIDTH)
++		return;
++	h = lh__ratio_other(b, b->width, true);
++	if (h == AUTO)
++		return;
++	b->height = h;
++	b->ratio_height = true;
++	b->flags |= VB_DEFINITE_HEIGHT;
++}
++
++/** Such a height is at least that of what is in the box, unless that is
++ * clipped or there is a min-height. */
++static inline void lh__grow_ratio_height(struct box *b, int inside)
++{
++	if (b->ratio_height && inside > b->height &&
++			css_computed_overflow_x(b->style) ==
++				CSS_OVERFLOW_VISIBLE &&
++			css_computed_overflow_y(b->style) ==
++				CSS_OVERFLOW_VISIBLE &&
++			css_computed_min_height_is_auto(b->style))
++		b->height = inside;
++}
++
++/** What a box's own properties say of the size that is auto. */
++static inline void lh__ratio_dimensions(const struct box *b, int *width,
++		int *height, int *max_width, int *min_width,
++		const int *max_height, const int *min_height)
++{
++	int to;
++
++	if (*width == AUTO && *height != AUTO) {
++		int h = *height;
++
++		if (max_height != NULL && *max_height >= 0 && h > *max_height)
++			h = *max_height;
++		if (min_height != NULL && h < *min_height)
++			h = *min_height;
++		*width = lh__ratio_other(b, h, false);
++	} else if (*height == AUTO && *width != AUTO) {
++		int w = *width;
++
++		/* the others once the layout has settled the width */
++		if (!lh__ratio_replaced(b))
++			return;
++		if (max_width != NULL && *max_width >= 0 && w > *max_width)
++			w = *max_width;
++		if (min_width != NULL && w < *min_width)
++			w = *min_width;
++		*height = lh__ratio_other(b, w, true);
++	} else if (*width == AUTO && !lh__ratio_replaced(b) &&
++			!lh__box_is_flex_item(b)) {
++		/* the limits of the height are limits of the width */
++		if (max_height != NULL && max_width != NULL &&
++				*max_height >= 0) {
++			to = lh__ratio_other(b, *max_height, false);
++			if (to != AUTO && (*max_width < 0 || to < *max_width))
++				*max_width = to;
++		}
++		if (min_height != NULL && min_width != NULL &&
++				*min_height > 0) {
++			to = lh__ratio_other(b, *min_height, false);
++			if (to != AUTO && max_width != NULL &&
++					*max_width >= 0 && to > *max_width)
++				to = *max_width;
++			if (to != AUTO && to > *min_width)
++				*min_width = to;
++		}
++	}
++	if (b->embed && b->object == NULL &&
++			(*width == AUTO || *height == AUTO)) {
++		int w, h, num, den;
++
++		layout_embed_size(b, &w, &h, &num, &den);
++		if (*width == AUTO) {
++			*width = w;
++			if (max_width != NULL && *max_width >= 0 &&
++					w > *max_width)
++				*width = *max_width;
++			if (min_width != NULL && *width < *min_width)
++				*width = *min_width;
++		}
++		if (*height == AUTO)
++			*height = lh__ratio_other(b, *width, true);
++		if (*height == AUTO)
++			*height = h;
++	}
++}
++
+ /**
+  * Calculate width, height, and thickness of margins, paddings, and borders.
+  *
+@@ -764,6 +931,13 @@
+ 	struct box *containing_block = NULL;
+ 	unsigned int i;
+ 
++	if (height != NULL && box->ratio_height) {	/* unit 786 */
++		struct box *b = (struct box *) box;
++
++		b->ratio_height = false;
++		b->flags &= ~VB_DEFINITE_HEIGHT;
++	}
++
+ 	if (width) {
+ 		enum css_width_e wtype = css_computed_width_px(style,
+ 				unit_len_ctx, available_width, width);
+@@ -1275,6 +1449,10 @@
+ 		padding[TOP] += SELECT_V;
+ 		padding[BOTTOM] += SELECT_V;
+ 	}
++
++	if (width != NULL && height != NULL)
++		lh__ratio_dimensions(box, width, height, max_width, min_width,
++				max_height, min_height);
+ }
+ 
+ #endif
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -648,7 +648,7 @@
+ static void f_aspect(struct cv *c, int arg)
+ {
+ 	int32_t v = css_computed_aspect_ratio(c->st);
+-	int n = (int)(v >> 16), d = (int)(v & 0xffff), a = n, b = d;
++	int n = (int)(v >> 16 & 0x7fff), d = (int)(v & 0x7fff), a = n, b = d;
+ 
+ 	(void) arg;
+ 	if (v == 0 || d == 0)
+@@ -658,6 +658,8 @@
+ 		a = b;
+ 		b = t;
+ 	}
++	if (v < 0)	/* unit 786 */
++		put(c->out, "auto ");
+ 	put_int(c->out, a > 1 ? n / a : n);
+ 	put(c->out, " / ");
+ 	put_int(c->out, a > 1 ? d / a : d);
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -115,7 +115,7 @@
+ noframes { display: none; }
+ 
+ /* patch 219: browsers' 300 x 150 and 2px inset border */
+-iframe { width: 300px; height: 150px; border: 2px inset #767676; }
++iframe { border: 2px inset #767676; }
+ /* patch 219: <video> keeps its box (canvas's width/height hints, else
+  * 300 x 150) with nothing inside drawn; silent <audio> takes no space */
+ video { display: inline-block; overflow: hidden; font-size: 0;

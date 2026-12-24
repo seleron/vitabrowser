@@ -37639,3 +37639,21 @@ Three older checks said what the old drawing did and were changed: `CSS-outline-
 `CSS-opacity` counts the four bitmaps of a dashed border instead of four lines.
 
 **Gate.** gate785.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 786: aspect-ratio works everywhere, videos and canvases have a size
+
+**Problem.** `aspect-ratio` worked for a plain block with a width only. Flex and grid items, absolutely positioned boxes, boxes with a height instead of a width, shrink-to-fit boxes, limits (`max-height`) and `box-sizing` ignored it, and children inherited it from their parent, which it must not do. The width and height of a `<video>` or `<canvas>` were turned into CSS sizes, so `width: 100%` stretched them; a `<video>` without them had no size.
+
+**Fix (patch 786, libcss and netsurf).** libcss: finer ratios, `auto 16/9` told apart from `16/9`, no inheritance. netsurf: one set of functions in `layout_internal.h` gives a height from a width and the other way round, with `box-sizing`, the four limits and `min-height: auto` (more content makes the box taller); the block, absolute, flex, grid, shrink-to-fit and picture code calls it. Such a height counts as set for percentages of children. The attributes of videos and canvases are their ratio; default size 300x150, also for iframes. `getComputedStyle()` tells `auto`.
+
+**Tests.** `JS-786-ratio`: 126 of 126 (20 of the first 108 before): 63 boxes, each at two widths, sizes and places from Chromium.
+Parts taken out, all noticed (of the 108 rows there were then): height from width 40, width from height 94, limits 96, more content 96, border box 98, percentages of children 96, between top and bottom 96, not stretched by them 98, shrink to fit 98, margins 104, pictures 96, natural pictures 94, flex containers 94, grid containers 96, size of videos 104, attributes as a ratio 96, canvas 94, inheritance 102, `auto` 104.
+
+Memory checks (ASan, UBSan) over 804 pages, together with units 786 to 790: no finding. The last changes to 786 (canvases, videos and iframes in boxes that shrink, and between margins) came after that run; the 86 pages with such elements were run again with them: no finding.
+Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean distance 1.215 before, 1.199 after. The pages that were farther are ones that change from run to run (streams, modules), but for `HTML-embed-placeholders` (+0.29): an iframe without a `src` let margins through; 786 was changed for it, and the page is as close as before.
+
+**Left.** A grid item made wider by its stretched height does not make its column wider (Chromium does). The top margin of a first child in a box with a ratio does not move the box; that is so for every box with a height, not new. Computed heights are whole pixels (113 for 112.5).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate786.log exit 0, on the stack through the unit before it.
