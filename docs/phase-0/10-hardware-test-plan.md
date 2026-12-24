@@ -37602,3 +37602,20 @@ Wide run against the build of 782: 726 pictures against Chromium, 7 closer, none
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate783.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 784: margins and spaces round absolutely positioned boxes
+
+**Problem 1.** The search for margins that collapse went into absolutely positioned and fixed boxes, and counted their margins too. A page that starts with such a box (a menu, a skip link, a dialog) lost the top margin of the block after it, and after a second layout the margins of such boxes were added to those of the page.
+
+**Problem 2.** In an absolutely positioned or fixed element, the first space of its own text before an inline element was dropped: `a <b>b</b>` was "ab". A text box carries the style of the element it is in, so it was taken for a box that is itself positioned, and what follows one of those at the start of a line has no space before it. An old fault: builds from 743 on have it.
+
+**Problem 3.** The six places UBSan reported on every page since 781's record: `0xff << 24` in `hints.c` (2), `bitmap.h` and `main.c`, `memcpy()` of nothing in `css_rewrite.c`, a margin of `auto` negated in `layout.c`.
+
+**Tests.** `CSS-784-margins`: 56 positions as in Chromium (46 before). `CSS-784-space`: 8 lines in absolutely positioned, fixed and set-width boxes are as long as the same lines elsewhere, 24 of 24 (0 before). Parts taken out: margins of what is in such boxes 52 of 56; their own margins 50 of 56; spaces 0 of 24.
+
+**Checks together with 785** (one build holds both): ASan, UBSan and the leak check over all 799 test pages: no memory error, no leak, and for the first time no UBSan report either. Wide run: see 785.
+
+**Left.** The place scripts are told for an empty block whose margins collapse through it is 0 where Chromium says 20.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate784.log exit 0, on the stack through the unit before it.

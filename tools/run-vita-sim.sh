@@ -936,6 +936,8 @@ JS-782-hit-refs file:///app0:/testpages/JS-782-hit-refs.html
 JS-782-hit-once file:///app0:/testpages/JS-782-hit-once.html
 JS-783-transforms file:///app0:/testpages/JS-783-transforms.html
 CSS-783-move file:///app0:/testpages/CSS-783-move.html
+CSS-784-margins file:///app0:/testpages/CSS-784-margins.html
+CSS-784-space file:///app0:/testpages/CSS-784-space.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4108,6 +4110,15 @@ if [ -n "$s783" ]; then
 fi
 echo "  CSS-783-move points: ${p783##*|}${p783%%|*} (1357 of 1357)"
 [ "$p783" = "|1357 of 1357" ] || fail "transforms drawn (CSS-783-move)"
+# Unit 784: margins that collapse round absolutely positioned boxes, as Chromium's; a line in such a
+# box is as long as the same line elsewhere.
+r784=$(pgseg CSS-784-margins | sed -n 's/.*\(MO784: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-784-margins: ${r784:-no result} (MO784: 56/56 passed)"
+pgseg CSS-784-margins | grep -o '\[js\] MO784 FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r784" = "MO784: 56/56 passed" ] || fail "margins round absolute boxes (CSS-784-margins)"
+r784=$(pgseg CSS-784-space | sed -n 's/.*\(SA784: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-784-space: ${r784:-no result} (SA784: 24/24 passed)"
+[ "$r784" = "SA784: 24/24 passed" ] || fail "spaces in absolute boxes (CSS-784-space)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

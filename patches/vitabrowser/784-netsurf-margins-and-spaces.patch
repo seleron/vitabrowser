@@ -1,0 +1,185 @@
+# netsurf: margins and spaces round absolutely positioned boxes (patch 784)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 783)
+#
+#
+# - layout.c: the search for margins that collapse went into absolutely positioned and fixed boxes, and
+#   their margins were counted. A page that starts with such a box lost the top margin of the block
+#   after it; after a second layout margins of such boxes were added to the page's.
+# - layout.c: in an absolutely positioned or fixed element the first space of its own text before an
+#   inline element was dropped ("a <b>b</b>" was "ab"): a text has the style of its element, and was
+#   taken for a box that is itself out of the line.
+# - hints.c, css_rewrite.c, layout.c, desktop/bitmap.h, frontends/vita/main.c: the six places
+#   UBSan reports in every page (0xff << 24, memcpy of nothing, a margin of `auto` negated).
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -2643,7 +2643,8 @@
+ 		*out_p = neu;
+ 		*cap_p *= 2;
+ 	}
+-	memcpy(*out_p + *pos_p, s, n);
++	if (n > 0)
++		memcpy(*out_p + *pos_p, s, n);
+ 	*pos_p += n;
+ 	return true;
+ }
+diff --git a/content/handlers/css/hints.c b/content/handlers/css/hints.c
+--- a/content/handlers/css/hints.c
++++ b/content/handlers/css/hints.c
+@@ -482,7 +482,7 @@
+ 		g |= (g << 4);
+ 		b |= (b << 4);
+ 
+-		*result = (0xff << 24) | (r << 16) | (g << 8) | b;
++		*result = (0xffu << 24) | (r << 16) | (g << 8) | b;
+ 
+ 		return true;
+ 	} else if (len == 6 && hints_isHex(data[0]) && hints_isHex(data[1]) &&
+@@ -492,7 +492,7 @@
+ 		g = (hints_charToHex(data[2]) << 4) | hints_charToHex(data[3]);
+ 		b = (hints_charToHex(data[4]) << 4) | hints_charToHex(data[5]);
+ 
+-		*result = (0xff << 24) | (r << 16) | (g << 8) | b;
++		*result = (0xffu << 24) | (r << 16) | (g << 8) | b;
+ 
+ 		return true;
+ 	}
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -2310,6 +2310,30 @@
+  */
+ static void vb_legend_margins(struct box *box);
+ 
++/* Unit 784: is a box out of the flow, so that no margin collapses with its own
++ * or with those of what is in it? */
++static bool box_out_of_flow(const struct box *box)
++{
++	return box->style != NULL && box->type != BOX_INLINE_CONTAINER &&
++			(css_computed_position(box->style) ==
++				CSS_POSITION_ABSOLUTE ||
++			css_computed_position(box->style) ==
++				CSS_POSITION_FIXED);
++}
++
++/* a box's bottom margin joins the margins that collapse */
++static void box_bottom_margin(const struct box *box, int *pos, int *neg)
++{
++	int m = box->margin[BOTTOM];
++
++	if (m == AUTO || box_out_of_flow(box))
++		return;
++	if (*pos < m)
++		*pos = m;
++	else if (*neg < -m)
++		*neg = -m;
++}
++
+ static struct box*
+ layout_next_margin_block(const css_unit_ctx *unit_len_ctx,
+ 			 struct box *box,
+@@ -2392,6 +2416,7 @@
+ 				box->style &&
+ 				box_overflow_y(box) ==
+ 				CSS_OVERFLOW_VISIBLE &&
++				!box_out_of_flow(box) &&	/* unit 784 */
+ 				!layout_box_is_flow_root(box)) {
+ 			/* Down into children. */
+ 			box = box->children;
+@@ -2401,14 +2426,8 @@
+ 				 * Go up to first ancestor with a sibling. */
+ 				do {
+ 					/* Apply bottom margin */
+-					if (*max_pos_margin <
+-							box->margin[BOTTOM])
+-						*max_pos_margin =
+-							box->margin[BOTTOM];
+-					else if (*max_neg_margin <
+-							-box->margin[BOTTOM])
+-						*max_neg_margin =
+-							-box->margin[BOTTOM];
++					box_bottom_margin(box, max_pos_margin,
++							max_neg_margin);
+ 
+ 					box = box->parent;
+ 				} while (box != block && !box->next);
+@@ -2422,10 +2441,8 @@
+ 			}
+ 
+ 			/* Apply bottom margin */
+-			if (*max_pos_margin < box->margin[BOTTOM])
+-				*max_pos_margin = box->margin[BOTTOM];
+-			else if (*max_neg_margin < -box->margin[BOTTOM])
+-				*max_neg_margin = -box->margin[BOTTOM];
++			box_bottom_margin(box, max_pos_margin,
++							max_neg_margin);
+ 
+ 			/* To next sibling. */
+ 			box = box->next;
+@@ -5328,10 +5345,13 @@
+ 			b->text == NULL && !(b->flags & (REPLACE_DIM | IFRAME)));
+ }
+ 
+-/** A box that takes no part in the line. */
++/** A box that takes no part in the line. (Unit 784: a text, a line break and an
++ * end tag have the style of the element they are in: they are not away when
++ * that is.) */
+ static bool layout_is_away(const struct box *b)
+ {
+-	return b->style != NULL && (css_computed_position(b->style) ==
++	return b->style != NULL && b->type != BOX_TEXT && b->type != BOX_BR &&
++			b->type != BOX_INLINE_END && (css_computed_position(b->style) ==
+ 			CSS_POSITION_ABSOLUTE || css_computed_position(b->style) ==
+ 			CSS_POSITION_FIXED);
+ }
+@@ -8279,10 +8299,8 @@
+ 				}
+ 
+ 				/* Apply bottom margin */
+-				if (max_pos_margin < box->margin[BOTTOM])
+-					max_pos_margin = box->margin[BOTTOM];
+-				else if (max_neg_margin < -box->margin[BOTTOM])
+-					max_neg_margin = -box->margin[BOTTOM];
++				box_bottom_margin(box, &max_pos_margin,
++						&max_neg_margin);
+ 
+ 				box = box->parent;
+ 				if (box == block)
+@@ -8341,10 +8359,8 @@
+ 			margin_collapse = NULL;
+ 		}
+ 
+-		if (max_pos_margin < box->margin[BOTTOM])
+-			max_pos_margin = box->margin[BOTTOM];
+-		else if (max_neg_margin < -box->margin[BOTTOM])
+-			max_neg_margin = -box->margin[BOTTOM];
++		box_bottom_margin(box, &max_pos_margin,
++						&max_neg_margin);
+ 
+ 		box = box->next;
+ 		box->y = y;
+diff --git a/desktop/bitmap.h b/desktop/bitmap.h
+--- a/desktop/bitmap.h
++++ b/desktop/bitmap.h
+@@ -55,7 +55,7 @@
+ 	return (pixel[bitmap_layout.r] <<  0) |
+ 	       (pixel[bitmap_layout.g] <<  8) |
+ 	       (pixel[bitmap_layout.b] << 16) |
+-	       (pixel[bitmap_layout.a] << 24);
++	       ((colour) pixel[bitmap_layout.a] << 24);
+ }
+ 
+ /**
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1850,7 +1850,7 @@
+ 		if (v2d < 0)
+ 			goto fail;
+ 	}
+-	vita2d_set_clear_color(RGBA8(0xff, 0xff, 0xff, 0xff));
++	vita2d_set_clear_color(RGBA8(0xff, 0xff, 0xff, 0xffu));
+ 	sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+ 	ret = vita_plot_init();
+ 	vita_diag_log("init: fonts (%s) -> %d", VITA_FONT_DIR, ret);
