@@ -944,6 +944,8 @@ JS-787-flex file:///app0:/testpages/JS-787-flex.html
 JS-788-margins file:///app0:/testpages/JS-788-margins.html
 CSS-789-parts file:///app0:/testpages/CSS-789-parts.html
 JS-790-pointer file:///app0:/testpages/JS-790-pointer.html
+JS-791-clamp file:///app0:/testpages/JS-791-clamp.html
+CSS-791-dots file:///app0:/testpages/CSS-791-dots.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4174,6 +4176,16 @@ r790=$(pgseg JS-790-pointer | sed -n 's/.*\(PE790: [0-9]*\/[0-9]* passed\).*/\1/
 echo "  JS-790-pointer: ${r790:-no result} (PE790: 36/36 passed)"
 pgseg JS-790-pointer | grep -o '\[js\] PE790 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r790" = "PE790: 36/36 passed" ] || fail "pointer events (JS-790-pointer)"
+# Unit 791: -webkit-line-clamp: sizes and getComputedStyle() as Chromium's; and what is drawn of lines
+# that are cut, with "..." after it.
+r791=$(pgseg JS-791-clamp | sed -n 's/.*\(LC791: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+p791=$(ls "$R"/*-CSS-791-dots.plot 2>/dev/null | head -1)
+t791=
+[ -z "$p791" ] || t791=$(sed -n 's/^PLOT TEXT X [-0-9]* Y [-0-9]* STR //p' "$p791" | sed 's/ OPAQUE .*//; s/ *$//' | tr '\n' '|')
+w791='A plain line of text|…|Short|A padded line of t|…|With|bold words|…|Ends exactly|her|…|T|…|Spaced letters to|…|Centred line of te|…|Ünïcödé täxt thät|…|Visible overflow has no marker at all|Inter|…|of long|words|Flex item with a|…|x|Half visible text th|…|Cell with a long t|…|Large tex|…|One|Two|…|A line in a box that a script makes wider|'
+echo "  JS-791-clamp: ${r791:-no result} (LC791: 50/50 passed); lines drawn: $([ "$t791" = "$w791" ] && echo right || echo "$t791")"
+pgseg JS-791-clamp | grep -o '\[js\] LC791 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r791" = "LC791: 50/50 passed" ] && [ "$t791" = "$w791" ] || fail "line clamp and ellipsis (JS-791-clamp, CSS-791-dots)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

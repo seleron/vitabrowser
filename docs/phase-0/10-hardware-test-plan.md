@@ -37729,3 +37729,21 @@ Pictures of 726 pages against Chromium's, for units 786 to 790 together: mean di
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate790.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 791: line clamp and "..." as browsers do them
+
+**Problem.** `-webkit-line-clamp`, used for headlines and teasers, was rewritten to a `max-height` of so many line heights. No "..." was drawn; padding, margins and taller lines made the box end in the wrong place; `none`, `unset` or a later `display: block` did not undo it. For `text-overflow: ellipsis` a rectangle was painted over the end of the text, which showed on gradients and pictures, and the marker had the font of the last word.
+
+**Fix (patch 791, libcss and netsurf).** libcss has `-webkit-line-clamp` and `-webkit-box-orient`, and knows when `display` was `-webkit-box`; the clamp counts only with all three, as in browsers. The layout ends such a box after that many lines, counted through its blocks, and marks the last line. A marked line, or one that is too long for its block with `text-overflow: ellipsis`, is drawn up to the last whole character that leaves room for "...", which follows in the block's font. A line that is too long begins at the block's left edge also where text is centred or on the right. `getComputedStyle()` tells the properties.
+
+**Tests.** `JS-791-clamp`: 50 of 50, sizes and values from Chromium, also after changes by a script. `CSS-791-dots`: the pieces of text that are drawn, from the trace.
+Taking out 13 parts one by one, ten made a check fail. For the other three (marks cleared when a box becomes wider, the marker after a line that ends by itself, the font of the marker) lines were added to `CSS-791-dots`.
+
+ASan and UBSan: 809 of 809 test pages without a report, with units 791 to 795 together.
+All 726 pages with a Chromium picture, units 791 to 795 together: the mean distance goes from 1.199 to 1.015; 34 pages are closer. The three that are farther are timing pages whose earlier picture was taken before their script had run.
+
+**Left.** Pictures and inline-blocks beyond the cut are still drawn. The marker takes the opacity of the text it follows. A box with a clamp that is `-webkit-box` without `vertical` is laid out as a block, not as a row.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate791.log exit 0, on the stack through the unit before it.

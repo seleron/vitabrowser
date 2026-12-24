@@ -1,0 +1,707 @@
+# netsurf: "..." after cut lines: -webkit-line-clamp and text-overflow (patch 791)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 790)
+#
+#
+# - layout.c, layout_clamp(): a box with -webkit-line-clamp ends after that many of its lines, also lines in
+#   its blocks; its last line is marked (box->line_cut). It was a max-height of so many line heights,
+#   which padding, margins, taller lines, `none` and a later display: block made wrong.
+# - redraw.c, html_redraw_line_cut(): a line that is marked, or is too long and has text-overflow:
+#   ellipsis, is drawn up to the last character that leaves room for "...", which follows in the
+#   block's font. The marker was drawn on a rectangle over the text, and never for clamped lines.
+# - layout.c: a line that is too long begins at the block's left edge also where text-align is center or
+#   right.
+# - css_rewrite.c: the rewriting to max-height is gone. computed_value.c: the properties, and display.
+# Needs 791-libcss.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -4710,7 +4710,7 @@
+  *  - `:focus-visible` -> `:focus        ` (8 trailing spaces; same length)
+  *  - `:focus-within`  -> `:focus       ` (7 trailing spaces; same length)
+  *  - declarations dropped (name+value replaced with spaces, terminator kept):
+- *    -webkit-line-clamp, line-clamp,
++ *    line-clamp (libcss reads -webkit-line-clamp, unit 791),
+  *    font-variant-numeric, break-inside, outline-offset
+  *    (#256: image-rendering un-dropped -- it now parses/stores in libcss;
+  *     no consumer reads css_computed_image_rendering so behaviour is
+@@ -4719,144 +4719,12 @@
+  *    (10 leading spaces; first cycle still renders via fixes49)
+  *  - `repeating-radial-gradient(` -> `          radial-gradient(`
+  */
+-/* VitaBrowser patch 208: `-webkit-line-clamp: N` / `line-clamp: N` ->
+- * `max-height: Nlh`. Card titles and summaries everywhere clamp to N
+- * lines with display: -webkit-box + -webkit-box-orient: vertical +
+- * overflow: hidden; the declaration used to be dropped (modern_compat),
+- * so every clamped block showed its whole text. The legacy WebKit clamp
+- * sizes the box to N lines and leaves the rest to overflow, which is
+- * what max-height: Nlh does (patch 207 resolves lh); the page's own
+- * overflow: hidden then cuts the text. No ellipsis is drawn. Only an
+- * integer value is rewritten; `none` etc. are still dropped. Returns NULL
+- * when nothing matched. */
+-static char *
+-macsurf__rewrite_line_clamp(const char *data, size_t in_size,
+-		size_t *out_size_p)
+-{
+-	static const char *const keys[] = { "line-clamp", NULL };
+-	static const char *const names[] = { "-webkit-line-clamp", "line-clamp" };
+-	unsigned char cand[256];	/* unit 554 */
+-	char *out;
+-	size_t cap, pos = 0, i = 0;
+-	int changed = 0;
+-
+-	if (!macsurf__has_any_ci(data, in_size, keys))
+-		return NULL;
+-	cap = in_size + 64;
+-	out = (char *)malloc(cap);
+-	if (out == NULL)
+-		return NULL;
+-	macsurf__cand_init_w(cand, "", "-l");
+-	while (i < in_size) {
+-		size_t k;
+-		int matched = 0;
+-
+-		if (!macsurf__cand_at(cand, data, i)) {
+-			/* unit 554: a run of bytes that cannot start either
+-			 * name, copied whole (same room rule as below) */
+-			size_t r = macsurf__cand_next_w(cand, data, i + 1,
+-					in_size);
+-			while (pos + (r - i) + 1 >= cap) {
+-				char *neu;
+-				cap = cap * 2;
+-				neu = (char *)realloc(out, cap);
+-				if (neu == NULL) {
+-					free(out);
+-					return NULL;
+-				}
+-				out = neu;
+-			}
+-			memcpy(out + pos, data + i, r - i);
+-			pos += r - i;
+-			i = r;
+-			continue;
+-		}
+-
+-		for (k = 0; k < 2 && !matched; k++) {
+-			size_t nl = strlen(names[k]), j, v, ve;
+-			int n = 0, digits = 0;
+-			char tmp[40];
+-			int tl;
+-
+-			if (!macsurf__match_prop_name(data, in_size, i,
+-					names[k], nl))
+-				continue;
+-			j = i + nl;
+-			while (j < in_size && (data[j] == ' ' || data[j] == '\t'))
+-				j++;
+-			if (j >= in_size || data[j] != ':')
+-				continue;
+-			v = j + 1;
+-			while (v < in_size && (data[v] == ' ' || data[v] == '\t'))
+-				v++;
+-			ve = v;
+-			while (ve < in_size && data[ve] >= '0' && data[ve] <= '9' &&
+-					digits < 3) {
+-				n = n * 10 + (data[ve] - '0');
+-				ve++;
+-				digits++;
+-			}
+-			if (digits == 0 || n < 1)
+-				continue;
+-			/* the value must end here (spaces, !important ok) */
+-			{
+-				size_t e = ve;
+-				while (e < in_size && (data[e] == ' ' ||
+-						data[e] == '\t'))
+-					e++;
+-				if (e < in_size && data[e] != ';' &&
+-						data[e] != '}' && data[e] != '!')
+-					continue;
+-			}
+-			tl = snprintf(tmp, sizeof(tmp), "max-height: %dlh", n);
+-			if (tl <= 0)
+-				continue;
+-			if (pos + (size_t)tl + 1 >= cap) {
+-				char *neu;
+-				cap = (pos + (size_t)tl + 1) * 2;
+-				neu = (char *)realloc(out, cap);
+-				if (neu == NULL) {
+-					free(out);
+-					return NULL;
+-				}
+-				out = neu;
+-			}
+-			memcpy(out + pos, tmp, (size_t)tl);
+-			pos += (size_t)tl;
+-			i = ve;
+-			matched = 1;
+-			changed = 1;
+-		}
+-		if (matched)
+-			continue;
+-		if (pos + 2 >= cap) {
+-			char *neu;
+-			cap = cap * 2;
+-			neu = (char *)realloc(out, cap);
+-			if (neu == NULL) {
+-				free(out);
+-				return NULL;
+-			}
+-			out = neu;
+-		}
+-		out[pos++] = data[i++];
+-	}
+-	if (!changed) {
+-		free(out);
+-		return NULL;
+-	}
+-	out[pos] = '\0';
+-	*out_size_p = pos;
+-	return out;
+-}
+-
+ /* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
+ static bool
+ macsurf__rewrite_modern_compat_run(const char *data, char **w,
+ 		size_t in_size)
+ {
+ 	static const char *const DROP_PROPS[] = {
+-		"-webkit-line-clamp",
+ 		"line-clamp",
+ 		"font-variant-numeric",
+ 		"break-inside",
+@@ -4899,7 +4767,6 @@
+ 		"-webkit-font-smoothing",
+ 		"-moz-osx-font-smoothing",
+ 		"-webkit-tap-highlight-color",
+-		"-webkit-box-orient",
+ 		"will-change",
+ 		"contain",
+ 		"content-visibility",
+@@ -8824,13 +8691,6 @@
+ 	 * Two contracts, matching nscss_process_data:
+ 	 *   - size-changing (out_size_p): swap + take next_size.
+ 	 *   - same-size in-place (no out_size_p, NULL=OOM): swap + keep size. */
+-	next = macsurf__rewrite_line_clamp(src, src_size, &next_size);
+-	if (next != NULL) {
+-		if (cur != NULL) free(cur);
+-		cur = next; cur_size = next_size;
+-		src = (const char *)cur; src_size = cur_size;
+-	}
+-
+ 	next = macsurf__rewrite_modern_compat(src, src_size, &next_size);
+ 	if (next != NULL) {
+ 		if (cur != NULL) free(cur);
+@@ -9198,7 +9058,6 @@
+  *   -webkit-<standard property>      -> <standard property>    (5-7 each)
+  *   text-decoration-line: x          -> text-decoration: x     (8)
+  *   text-decoration: <line> <more>   -> text-decoration: <line> (6)
+- *   display: -webkit-box|-webkit-inline-box -> block|inline-block (8)
+  *   display: -webkit-flex|-ms-flexbox|-webkit-inline-flex -> flex|inline-flex
+  * A candidate is a declaration only if its value ends at ';' or '}' before
+  * any '{' (so "a:hover{" is left alone). NULL when nothing changed. */
+@@ -9274,8 +9133,6 @@
+ 
+ static const char *vita_map_display(const char *w, size_t n)
+ {
+-	if (vita_word_is(w, n, "-webkit-box")) return "block";
+-	if (vita_word_is(w, n, "-webkit-inline-box")) return "inline-block";
+ 	if (vita_word_is(w, n, "-webkit-flex") ||
+ 	    vita_word_is(w, n, "-ms-flexbox")) return "flex";
+ 	if (vita_word_is(w, n, "-webkit-inline-flex") ||
+@@ -10774,15 +10631,6 @@
+ 	 * declarations (line-clamp, image-rendering, font-variant-numeric,
+ 	 * break-inside, outline-offset). In-place,
+ 	 * length-preserving; returns NULL when no rewrites apply. */
+-	/* patch 208: line-clamp -> max-height: Nlh, before modern_compat
+-	 * drops what is left of it */
+-	{
+-		size_t line_clamp_size = 0;
+-		char *p = macsurf__rewrite_line_clamp(t.d, t.n,
+-				&line_clamp_size);
+-		macsurf__rw_take(&t, p, line_clamp_size);
+-	}
+-
+ 	macsurf__rw_same(&t, macsurf__rewrite_modern_compat_w);
+ 
+ 	/* fixes191a - inset shorthand expansion to top/right/bottom/left.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -439,6 +439,15 @@
+ 	 * 300 x 150 when nothing says otherwise */
+ 	bool embed;
+ 
++	/** VitaBrowser unit 791: on the last line that -webkit-line-clamp
++	 * leaves: "..." comes after the line, or what does not leave room for
++	 * it is not drawn */
++	bool line_cut;
++
++	/** VitaBrowser unit 791: of the first box of a line (NEW_LINE), the
++	 * line's top in the inline container */
++	int line_y;
++
+ 	/**
+ 	 * #251: extra px to add to each internal space when rendering this
+ 	 * text box, for text-align:justify. Set per justified line in
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -2453,7 +2453,8 @@
+ 
+ 	if (box->style == NULL)
+ 		return false;
+-	if (css_computed_display(box->style, false) == CSS_DISPLAY_FLOW_ROOT)
++	if (css_computed_display(box->style, false) == CSS_DISPLAY_FLOW_ROOT ||
++			css_computed_vb_line_clamp(box->style) > 0)	/* 791 */
+ 		return true;
+ 	/* unit 788: columns are one too (as at MULTICOL_HINT) */
+ 	return box->type == BOX_BLOCK &&
+@@ -7509,6 +7510,11 @@
+ 		}
+ 	}
+ 
++	/* unit 791: a line that is too long begins where the block does */
++	if (x > x1 - x0 && css_computed_direction(
++			first->parent->parent->style) != CSS_DIRECTION_RTL)
++		ta_align = CSS_TEXT_ALIGN_LEFT;
++
+ 	switch (ta_align) {
+ 	case CSS_TEXT_ALIGN_RIGHT:
+ 	case CSS_TEXT_ALIGN_LIBCSS_RIGHT:
+@@ -7744,6 +7750,7 @@
+ 		int line_y = y;
+ 
+ 		NSLOG(layout, DEBUG, "c %p", c);
++		c->line_y = line_y;
+ 
+ 		curwidth = inline_container->width;
+ 		if (!layout_line(c, &curwidth, &y, cx, cy + y, cont, first_line,
+@@ -7785,6 +7792,83 @@
+ }
+ 
+ 
++/**
++ * Unit 791: go through the lines of a box with -webkit-line-clamp, also those in
++ * its blocks. Boxes with a formatting context of their own are not looked into.
++ *
++ * \param b       box
++ * \param y       of its padding edge, from that of the box with the clamp
++ * \param left    lines not yet met
++ * \param first   gets the first box of the last line that stays
++ * \param bottom  gets the bottom of that line
++ * \return true when there is a line after it
++ */
++static bool layout_clamp_find(struct box *b, int y, int *left,
++		struct box **first, int *bottom)
++{
++	struct box *c, *i, *n;
++	bool more = false;
++
++	for (c = b->children; c != NULL; c = c->next) {
++		if (c->type == BOX_INLINE_CONTAINER) {
++			for (i = c->children; i != NULL; i = n) {
++				int end = c->height;
++
++				i->line_cut = false;
++				for (n = i->next; n != NULL &&
++						!(n->flags & NEW_LINE);
++						n = n->next)
++					n->line_cut = false;
++				if (n != NULL)
++					end = n->line_y;
++				if (end <= i->line_y)
++					continue;	/* nothing in it */
++				if (*left == 0) {
++					more = true;
++				} else if (--*left == 0) {
++					*first = i;
++					*bottom = y + c->y + end;
++				}
++			}
++		} else if (c->type == BOX_BLOCK && c->style != NULL &&
++				c->object == NULL && c->gadget == NULL &&
++				!(c->flags & (IFRAME | MULTICOL_HINT)) &&
++				css_computed_position(c->style) !=
++					CSS_POSITION_ABSOLUTE &&
++				css_computed_position(c->style) !=
++					CSS_POSITION_FIXED &&
++				box_overflow_x(c) == CSS_OVERFLOW_VISIBLE &&
++				box_overflow_y(c) == CSS_OVERFLOW_VISIBLE &&
++				!layout_box_is_flow_root(c)) {
++			more = layout_clamp_find(c, y + c->y, left, first,
++					bottom) || more;
++		}
++	}
++	return more;
++}
++
++/**
++ * Unit 791: a box with -webkit-line-clamp ends after so many lines.
++ */
++static void layout_clamp(struct box *block)
++{
++	int left, bottom = 0;
++	struct box *first = NULL, *i;
++
++	if (block->style == NULL || block->object != NULL ||
++			block->gadget != NULL)
++		return;
++	left = css_computed_vb_line_clamp(block->style);
++	if (left <= 0 || !layout_clamp_find(block, 0, &left, &first, &bottom))
++		return;
++	for (i = first; i != NULL && (i == first || !(i->flags & NEW_LINE));
++			i = i->next)
++		i->line_cut = true;
++	if (block->height == AUTO)
++		block->height = bottom - block->padding[TOP];
++}
++
++
+ /* Documented in layout_intertnal.h */
+ /* fixes171 - Forward decl for the watchdog wrapper below. The
+  * real body of layout_block_context lives in
+@@ -8560,6 +8644,7 @@
+ 			cy = y;
+ 	}
+ 
++	layout_clamp(block);
+ 	lh__grow_ratio_height(block, cy - block->padding[TOP]);
+ 	if (block->height == AUTO) {
+ 		block->height = cy - block->padding[TOP];
+@@ -10856,6 +10941,8 @@
+ 	if (css_computed_column_count(b->style, &count) ==
+ 			CSS_COLUMN_COUNT_SET && count > 1)
+ 		return false;
++	if (css_computed_vb_line_clamp(b->style) > 0)	/* unit 791 */
++		return false;
+ 	return true;
+ }
+ 
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -4216,31 +4216,105 @@
+  * \return true iff successful and redraw should proceed
+  */
+ 
+-/* fixes135b/135c: locate the nearest styled ancestor and check whether
+- * it specifies text-overflow: ellipsis on a clipped (overflow != visible)
+- * inline axis. Returns true when an ellipsis paint should fire.
++/**
++ * Unit 791: how much of a text box is drawn where its line ends in "...": the
++ * last line of a box with -webkit-line-clamp, or a line that is wider than its
++ * block, which has text-overflow: ellipsis and is not overflow: visible. What
++ * stays ends with a whole character; the rest is not drawn (it was drawn, with
++ * the marker on a rectangle over it).
+  *
+- * Synthetic INLINE_CONTAINER / BOX_TEXT nodes have NULL style; the walk
+- * skips them naturally. We stop at the first styled ancestor: the
+- * containing block carries the text-overflow declaration. */
+-static bool
+-html_redraw_text_overflow_ellipsis_active(const struct box *box)
++ * \param box    text box
++ * \param fstyle its font
++ * \param mstyle gets the font of the marker, which is the block's
++ * \param mark   gets where the marker is, from the left of the box, or -1
++ * \return bytes of the text to draw
++ */
++static size_t html_redraw_line_cut(const html_content *html,
++		const struct box *box, const plot_font_style_t *fstyle,
++		plot_font_style_t *mstyle, int *mark)
+ {
+-	const struct box *p;
+-
+-	for (p = box->parent; p != NULL; p = p->parent) {
+-		if (p->style == NULL) continue;
+-		if (css_computed_text_overflow(p->style) !=
+-				CSS_TEXT_OVERFLOW_ELLIPSIS) {
+-			return false;
+-		}
+-		if (box_overflow_x(p) ==
+-				CSS_OVERFLOW_VISIBLE) {
+-			return false;
+-		}
+-		return true;
++	const struct box *line = box->parent, *block, *n;
++	int room, marker = 0, w = 0, end;
++	size_t len = box->length;
++
++	*mark = -1;
++	if (line == NULL || line->type != BOX_INLINE_CONTAINER)
++		return len;
++	block = line->parent;
++	if (block == NULL || block->style == NULL)
++		return len;
++	if (!box->line_cut && (css_computed_text_overflow(block->style) !=
++				CSS_TEXT_OVERFLOW_ELLIPSIS ||
++			box_overflow_x(block) == CSS_OVERFLOW_VISIBLE))
++		return len;
++
++	/* where the text of the line ends */
++	end = box->x + box->width;
++	for (n = box->next; n != NULL && !(n->flags & NEW_LINE); n = n->next) {
++		if (n->type != BOX_INLINE && n->type != BOX_INLINE_END &&
++				n->type != BOX_BR && n->width > 0)
++			end = n->x + n->width;
++		else if (n->object != NULL)
++			end = n->x + n->width;
++	}
++	room = block->width;
++	if (!box->line_cut && end <= room)
++		return len;
++	font_plot_style_from_css(&html->unit_len_ctx, block->style, mstyle);
++	mstyle->background = fstyle->background;
++	if (guit->layout->width(mstyle, "\xE2\x80\xA6", 3, &marker) !=
++			NSERROR_OK || marker <= 0)
++		return len;
++	if (end + marker <= room) {
++		/* after the last of the line */
++		if (end == box->x + box->width)
++			*mark = box->width;
++		return len;
++	}
++	room -= marker;
++	if (box->x + box->width <= room) {
++		/* all of this one; the marker is here if the next has none */
++		for (n = box->next; n != NULL && !(n->flags & NEW_LINE) &&
++				(n->type != BOX_TEXT || n->length == 0);
++				n = n->next)
++			;
++		if (n == NULL || (n->flags & NEW_LINE) || n->x > room)
++			*mark = box->width;
++		return len;
++	}
++	if (box->x > room) {
++		/* none of it, but a line does not begin with the marker */
++		for (n = box->prev; n != NULL && n->type != BOX_TEXT &&
++				!(n->next->flags & NEW_LINE); n = n->prev)
++			;
++		if (n != NULL && !(box->flags & NEW_LINE) &&
++				n->type == BOX_TEXT)
++			return 0;
++	}
++	if (guit->layout->position(fstyle, box->text, box->length,
++			room > box->x ? room - box->x : 0, &len, &w) !=
++			NSERROR_OK)
++		return box->length;
++	while (len > 0 && (w > room - box->x || ((unsigned char)
++			box->text[len < box->length ? len : 0] & 0xc0) ==
++				0x80)) {
++		do {
++			len--;
++		} while (len > 0 &&
++				((unsigned char) box->text[len] & 0xc0) == 0x80);
++		if (guit->layout->width(fstyle, box->text, len, &w) !=
++				NSERROR_OK)
++			break;
++	}
++	if (len == 0) {		/* the first character stays */
++		do {
++			len++;
++		} while (len < box->length &&
++				((unsigned char) box->text[len] & 0xc0) == 0x80);
++		(void) guit->layout->width(fstyle, box->text, len, &w);
+ 	}
+-	return false;
++	*mark = w;
++	return len;
+ }
+ 
+ #ifdef __MACOS9__
+@@ -4566,8 +4640,10 @@
+ {
+ 	bool excluded = (box->object != NULL);
+ 	bool rendered;
+-	plot_font_style_t fstyle;
++	plot_font_style_t fstyle, mstyle;
+ 	const struct box *fill;
++	size_t length;
++	int mark;
+ #ifdef __MACOS9__
+ 	nserror flush_res;
+ #endif
+@@ -4598,6 +4674,9 @@
+ 	 * layout_line) to word_spacing, which the plotter's per-glyph path
+ 	 * already applies after each ASCII space. 0 for non-justified boxes. */
+ 	fstyle.word_spacing += box->space_expand * PLOT_SPACING_SCALE;
++	length = html_redraw_line_cut(html, box, &fstyle, &mstyle, &mark);
++	if (length == 0 && box->length > 0)
++		return true;
+ 
+ #ifdef __MACOS9__
+ 	/* Knockout defers text callbacks until its queue is flushed. Keep this
+@@ -4617,9 +4696,9 @@
+ 	if (fill == NULL || !html_redraw_text_filled(html, box, fill, x, y,
+ 			clip, scale, &fstyle, ctx, &rendered))
+ 		rendered = text_redraw(box->text,
+-			 box->length,
++			 length,
+ 			 box->byte_offset,
+-			 box->space,
++			 length < box->length ? 0 : box->space,
+ 			 &fstyle,
+ 			 x, y,
+ 			 clip,
+@@ -4643,94 +4722,13 @@
+ 	if (!rendered)
+ 		return false;
+ 
+-	/* fixes135c: paint-after-truncate ellipsis.
+-	 *
+-	 * fixes135b mutated box->text into a stack-buffer truncated copy
+-	 * before passing it to text_redraw; that produced corrupted output
+-	 * I couldn't pin from code review (text starting mid-word with
+-	 * non-deterministic byte patterns). 135c sidesteps the whole
+-	 * text-buffer-mutation class of bug: the original text draws
+-	 * normally (clipped at clip->x1 by overflow:hidden), then we paint
+-	 * an ellipsis on top of the rightmost slice. Two extra plot calls
+-	 * per truncated box. No binary search, no UTF-8 byte-boundary
+-	 * arithmetic, no temporary buffers.
+-	 *
+-	 * Trigger: text-overflow:ellipsis ancestor with overflow != visible
+-	 * AND the text box would paint past clip->x1 (so overflow:hidden
+-	 * has actually clipped something) AND x is still within the clip
+-	 * (so there's room to paint the marker). */
+-	if (box->text != NULL && box->length > 0 && box->width > 0 &&
+-			(x + box->width > clip->x1) && (x < clip->x1) &&
+-			html_redraw_text_overflow_ellipsis_active(box)) {
+-		const char *marker = "\xE2\x80\xA6"; /* U+2026 -> MacRoman 0xC9 */
+-		size_t marker_len = 3;
+-		int marker_w = 0;
+-		nserror res;
+-
+-		res = guit->layout->width(&fstyle, marker, marker_len,
+-				&marker_w);
+-		if (res == NSERROR_OK && marker_w > 0 &&
+-				marker_w < (clip->x1 - x)) {
+-			plot_style_t fill_style = {
+-				PLOT_OP_TYPE_NONE,
+-				0,   /* stroke_width */
+-				0,   /* stroke_colour */
+-				0,   /* fill_type */
+-				0,   /* fill_colour */
+-				0,   /* border_radius */
+-				0,   /* box_shadow */
+-				0,   /* box_shadow_inset */
+-				0,   /* fill_colour2 */
+-				0,   /* box_shadow_y */
+-				0,   /* box_shadow_color */
+-				0,   /* opacity */
+-				0,   /* transform */
+-				0,   /* transform_b */
+-				0,   /* radial_set */
+-				0,   /* radial_sx */
+-				0,   /* radial_sy */
+-				0,   /* radial_px */
+-				0,  /* radial_py */
+-				0,  /* transform_origin_set (631) */
+-				0,  /* transform_ox */
+-				0, 0, 0, 0   /* transform_oy, stroke_cap, stroke_join, stroke_miterlimit (707) */
+-			}; /* fixes361g - zero-init ALL fields so plotters.c
+-			    * doesn't read garbage in box_shadow_2_* etc. */
+-			struct rect r;
+-			int ell_x = clip->x1 - marker_w;
+-
+-			/* Clear the rightmost marker_w pixels with the
+-			 * container's background colour so the partial glyph
+-			 * the original text painted there doesn't bleed
+-			 * through. CW8 C89 positional init order:
+-			 *   stroke_type, stroke_width, stroke_colour,
+-			 *   fill_type, fill_colour. */
+-			fill_style.stroke_type = PLOT_OP_TYPE_NONE;
+-			fill_style.stroke_width = 0;
+-			fill_style.stroke_colour = 0;
+-			fill_style.fill_type = PLOT_OP_TYPE_SOLID;
+-			fill_style.fill_colour = current_background_color;
+-
+-			r.x0 = ell_x;
+-			r.y0 = y;
+-			r.x1 = clip->x1;
+-			r.y1 = y + box->height;
+-			(void) ctx->plot->rectangle(ctx, &fill_style, &r);
+-
+-			/* Paint the ellipsis at the cleared slot. Use the
+-			 * same baseline math text_redraw uses. patch 311:
+-			 * it paints via this style directly, so it takes the
+-			 * group opacity here (body text takes it in
+-			 * text_redraw). */
+-			fstyle.opacity = html_redraw_text_opacity(
+-					fstyle.opacity);
+-			(void) ctx->plot->text(ctx, &fstyle,
+-					ell_x,
+-					y + font_plot_style_baseline(
+-						&fstyle,
+-						(int)(box->height * scale)),
+-					marker, marker_len);
+-		}
++	if (mark >= 0) {
++		/* the marker, on the baseline of the text (unit 791) */
++		mstyle.opacity = html_redraw_text_opacity(mstyle.opacity);
++		(void) ctx->plot->text(ctx, &mstyle, x + (int)(mark * scale),
++				y + font_plot_style_baseline(&fstyle,
++					(int)(box->height * scale)),
++				"\xE2\x80\xA6", 3);
+ 	}
+ 
+ 	return true;
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -584,11 +584,42 @@
+ 			d == CSS_DISPLAY_INLINE_GRID ? CSS_DISPLAY_GRID :
+ 			d == CSS_DISPLAY_INLINE_TABLE ? CSS_DISPLAY_TABLE :
+ 			CSS_DISPLAY_BLOCK;
++	if (d == CSS_DISPLAY_BLOCK || d == CSS_DISPLAY_INLINE_BLOCK) {
++		bool vertical, legacy;		/* unit 791 */
++		int32_t n = css_computed_vb_own_line_clamp(c->st, &vertical,
++				&legacy);
++
++		if (legacy && n > 0 && vertical) {
++			put(c->out, d == CSS_DISPLAY_BLOCK ? "flow-root" :
++					"inline-block");
++			return;
++		} else if (legacy) {
++			put(c->out, d == CSS_DISPLAY_BLOCK ? "-webkit-box" :
++					"-webkit-inline-box");
++			return;
++		}
++	}
+ 	if (d < sizeof display_words / sizeof display_words[0] &&
+ 	    display_words[d] != NULL)
+ 		put(c->out, display_words[d]);
+ }
+ 
++/* unit 791: -webkit-line-clamp (0), -webkit-box-orient (1) */
++static void f_clamp(struct cv *c, int arg)
++{
++	bool vertical, legacy;
++	int32_t n = css_computed_vb_own_line_clamp(c->st, &vertical, &legacy);
++	char num[16];
++
++	if (arg == 1) {
++		if (vertical)
++			put(c->out, "vertical");
++	} else if (n > 0) {
++		snprintf(num, sizeof(num), "%d", (int) n);
++		put(c->out, num);
++	}
++}
++
+ /* libcss' initial value is auto; browsers' is none, and auto for controls */
+ static void f_appearance(struct cv *c, int arg)
+ {
+@@ -2216,11 +2247,11 @@
+ /* By name, in strcmp()'s order: cv_find() searches it by halves. */
+ static const struct cv_prop cv_props[] = {
+ 	{ "-webkit-box-orient", "horizontal",
+-		NULL, 0, NULL, CV_LONG },
++		f_clamp, 1, NULL, CV_LONG },
+ 	{ "-webkit-font-smoothing", "auto",
+ 		NULL, 0, NULL, CV_LONG | CV_INHERITED },
+ 	{ "-webkit-line-clamp", "none",
+-		NULL, 0, NULL, CV_LONG },
++		f_clamp, 0, NULL, CV_LONG },
+ 	{ "-webkit-tap-highlight-color", "rgba(0, 0, 0, 0.18)",
+ 		NULL, 0, NULL, CV_LONG | CV_INHERITED },
+ 	{ "-webkit-text-fill-color", "rgb(0, 0, 0)",
