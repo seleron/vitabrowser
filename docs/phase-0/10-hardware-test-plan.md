@@ -37380,3 +37380,30 @@ All 726 first screens against Chromium's, 771 -> 773 (one run for 772 and 773): 
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate773.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 774: scripts measure while the page is being parsed
+
+**Problem.** The most common place for a script that measures is the body, after what it measures. `offsetWidth` and the like were `undefined` there, and computed sizes `auto`: the first boxes were made after the parse
+(unit 771: for the first deferred script).
+
+**Fix (patch 774, netsurf).** The first such question makes the boxes of the page as far as it is parsed, if it has a `<body>` and the sheets before the script are in. When the parser has gone on, the next question makes them anew, and so does the end of the parse.
+That costs one full build of the boxes for each script that measures; after 1.5 s of it a page gets no more until its end (sizes are `undefined` again then). A page that asks nothing pays nothing.
+The browser's own sheet, asked for only when the page is created, is finished at once for the first script, and the one for quirks mode is asked for at the first script and not at the end.
+
+**Tests.** `JS-774-parse-measure` (PM774 24/24, 5 of the first 24 before; Chromium 24/24): sizes, changes, new elements, text, controls, scroll positions, written text, sheets in the body. `JS-774-parse-quirks` (PQ774 6/6; 2 before).
+By hand: a frame, pictures, a canvas, a select, a textarea, an open `<details>`, an SVG and tables between eleven measuring scripts: all as in Chromium, and the server saw each file asked for once.
+A page with 400 scripts that each measure: 157 answered within the 1.5 s, the end result right.
+
+Parts taken out: not before the parse ends 5 of 23 and 3 of 6; boxes not made anew 15 of 23 and 5 of 6. The pages do not notice: the boxes not remade at the end, the wait for the browser's own sheets (over HTTP; as files 12 of 23), the quirks sheet not at the first script, changes not forgotten, out-of-date boxes asked, the first question's encoding kept.
+
+The wide run found a fault in the first version: when a script fetched the last missing sheets by measuring and all else of its page was there, nothing began the layout, and the page never finished (a frame of `JS-763-frame-go`, 42/43). The last part of `html_css_catch_up()` now sees to that; 43/43.
+`JS-prelayout-measure` (patch 673) wanted a measurement in the parse to be declined and a `resize` to follow. It now wants what Chromium gives: the size at once, and no `resize`.
+
+AddressSanitizer and leak check over all 788 test pages with the stack of 774 to 778: no error, no leak; again after the correction above, over the pages with frames, sheets, links and measuring scripts.
+
+Wide run with the stack of 774 to 778: 726 pictures against Chromium, mean distance 1.251 -> 1.236; farther by more than 0.05 only pages that differ from run to run.
+
+**Left.** A script does not wait for a `<link>`'s sheet that is on its way (unit 777). `document.body` is not null in the `<head>`. On the Vita each build takes much longer than here, so a page reaches the limit after fewer scripts.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate774.log exit 0, on the stack through the unit before it.

@@ -920,6 +920,8 @@ JS-771-timer-measure file:///app0:/testpages/JS-771-timer-measure.html
 JS-772-lone-controls file:///app0:/testpages/JS-772-lone-controls.html
 JS-773-body-height file:///app0:/testpages/JS-773-body-height.html
 JS-773-body-height-quirks file:///app0:/testpages/JS-773-body-height-quirks.html
+JS-774-parse-measure file:///app0:/testpages/JS-774-parse-measure.html
+JS-774-parse-quirks file:///app0:/testpages/JS-774-parse-quirks.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3992,6 +3994,15 @@ r773=$(pgseg JS-773-body-height-quirks | sed -n 's/.*\(BQ773: [0-9]*\/[0-9]* pas
 echo "  JS-773-body-height-quirks: ${r773:-no result} (BQ773: 42/42 passed)"
 pgseg JS-773-body-height-quirks | grep -o '\[js\] BQ773 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r773" = "BQ773: 42/42 passed" ] || fail "height of a short page's body in quirks mode (JS-773-body-height-quirks)"
+# Unit 774: scripts in the body measure what is parsed so far (Chromium 24/24 and 6/6).
+r774=$(pgseg JS-774-parse-measure | sed -n 's/.*\(PM774: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-774-parse-measure: ${r774:-no result} (PM774: 24/24 passed)"
+pgseg JS-774-parse-measure | grep -o '\[js\] PM774 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r774" = "PM774: 24/24 passed" ] || fail "measurements while the page is being parsed (JS-774-parse-measure)"
+r774=$(pgseg JS-774-parse-quirks | sed -n 's/.*\(PQ774: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-774-parse-quirks: ${r774:-no result} (PQ774: 6/6 passed)"
+pgseg JS-774-parse-quirks | grep -o '\[js\] PQ774 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r774" = "PQ774: 6/6 passed" ] || fail "measurements in the parse in quirks mode (JS-774-parse-quirks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

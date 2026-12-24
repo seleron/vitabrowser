@@ -1,0 +1,511 @@
+# netsurf: scripts can measure while the page is being parsed (patch 774)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 773)
+#
+#
+# A script in the body asks for the size of what stands before it; there was no size before
+# the end of the parse (undefined), and since unit 771 before the first deferred script.
+# - html.c: html_early_boxes() also makes the boxes of a page that is parsed in part, if it
+#   has a <body> and all the sheets seen so far are in (html_early_boxes_can). parse_gen
+#   counts how often the parser went on; boxes of an older count are made anew for the next
+#   script that measures, and at the end (html_early_boxes_again). A page whose boxes have
+#   cost 1.5 s in that way gets no more before its end. When the encoding changes the boxes
+#   go with their document (html_early_boxes_drop).
+# - html.c: html_parse_went_on(): the sheet for quirks mode is asked for at the first script.
+# - css.c: html_css_catch_up(), taken out of html_css_flush_styles(): sheets of <style>s, and
+#   the browser's own ones, are finished for the script. fetch.c: fetch_run_local().
+# - macos9_reconvert.c: macos9_reconvert_forget(): changes that a whole new tree has in it.
+# - macsurf_qjs.c: qjs_first_laid_out(): not with boxes that are out of date.
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -375,6 +375,21 @@
+ #endif
+ 
+ /* exported interface documented in content/fetch.h */
++void fetch_run_local(void)
++{
++	int i;
++
++	fetch_dispatch_jobs();
++	for (i = 0; i < MAX_FETCHERS; i++) {
++		const char *s = fetchers[i].refcount > 0 ?
++				lwc_string_data(fetchers[i].scheme) : "";
++
++		if (strcmp(s, "resource") == 0 || strcmp(s, "file") == 0)
++			fetchers[i].ops.poll(fetchers[i].scheme);
++	}
++}
++
++/* exported interface documented in content/fetch.h */
+ void fetch_kick(void *unused)
+ {
+ 	/* As fetch_start() does after queueing: dispatch, and poll the
+diff --git a/content/fetch.h b/content/fetch.h
+--- a/content/fetch.h
++++ b/content/fetch.h
+@@ -212,6 +212,12 @@
+  */
+ void fetch_kick(void *unused);
+ 
++/**
++ * Let the fetches that need no network (files, the browser's resources) go on
++ * now, for a script that waits for one (unit 774).
++ */
++void fetch_run_local(void);
++
+ 
+ /**
+  * Check if a URL's scheme can be fetched.
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -37,6 +37,7 @@
+ #include "netsurf/misc.h"
+ #include "netsurf/content.h"
+ #include "content/hlcache.h"
++#include "content/fetch.h"
+ #include "css/css.h"
+ #include "desktop/gui_internal.h"
+ 
+@@ -254,7 +255,7 @@
+  * Style lookups read c->select_ctx per element, so swapping it between
+  * scheduler callbacks is safe; computed styles do not point into it.
+  */
+-static void html_css_refresh_selection_context(html_content *c)
++void html_css_refresh_selection_context(html_content *c)
+ {
+ 	css_select_ctx *fresh = NULL;
+ 
+@@ -753,8 +754,15 @@
+ {
+ 	html_content *c = pw;
+ 
+-	if (!c->aborted && c->conversion_begun &&
+-	    content__get_status(&c->base) == CONTENT_STATUS_READY &&
++	if (c->aborted)
++		return;
++	/* unit 774: nor begun, if all else of the page was in already */
++	if (!c->conversion_begun) {
++		if (html_can_begin_conversion(c))
++			html_begin_conversion(c);
++		return;
++	}
++	if (content__get_status(&c->base) == CONTENT_STATUS_READY &&
+ 	    c->base.active == 0)
+ 		html_proceed_to_done(c);
+ }
+@@ -763,12 +771,19 @@
+ void html_css_flush_styles(struct content *cc)
+ {
+ 	html_content *c = (html_content *) cc;
++
++	if (c->css_inline_new && c->conversion_begun && c->layout != NULL &&
++	    c->select_ctx != NULL)
++		html_css_catch_up(c);
++}
++
++/* exported function documented in html/css.h */
++void html_css_catch_up(html_content *c)
++{
+ 	unsigned int i, tries;
+ 	bool waits = false;
+ 
+-	if (!c->css_inline_new || c->css_flushing || c->aborted ||
+-	    !c->conversion_begun || c->layout == NULL ||
+-	    c->select_ctx == NULL || c->reflowing)
++	if (c->css_flushing || c->aborted || c->reflowing)
+ 		return;
+ 
+ 	/* This script may run because the old sheet of one has just been told
+@@ -782,6 +797,19 @@
+ 	guit->misc->schedule(-1, html_css_process_modified_styles, c);
+ 	html_css_process_modified_styles(c);
+ 	html_css_fetcher_run();
++	/* unit 774: the browser's own sheets are asked for when the page is
++	 * created, and its first scripts may come with the first of its data:
++	 * they are local, so they can be had now */
++	for (i = 0; i < STYLESHEET_START && i < c->stylesheet_count; i++)
++		for (tries = 0; tries < 8; tries++) {
++			hlcache_handle *h = c->stylesheets[i].sheet;
++
++			if (h == NULL || (hlcache_handle_get_content(h) != NULL &&
++			    content_get_status(h) == CONTENT_STATUS_DONE))
++				break;
++			fetch_run_local();
++			hlcache_handle_catch_up(h);
++		}
+ 	for (i = 0; i < c->stylesheet_count; i++) {
+ 		if (c->stylesheets[i].modified) {
+ 			waits = true;
+@@ -806,8 +834,8 @@
+ 	}
+ 	c->css_flushing = false;
+ 	c->css_inline_new = waits;
+-	if (content__get_status(&c->base) == CONTENT_STATUS_READY &&
+-	    c->base.active == 0)
++	if (c->base.active == 0 && (!c->conversion_begun ||
++	    content__get_status(&c->base) == CONTENT_STATUS_READY))
+ 		guit->misc->schedule(0, html_css_flushed_done, c);
+ }
+ 
+@@ -1757,7 +1785,9 @@
+ 
+ 	assert(c->stylesheets != NULL);
+ 
+-	if (c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL) {
++	/* (unit 774: asked for by the first script already) */
++	if (c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL &&
++	    c->stylesheets[STYLESHEET_QUIRKS].sheet == NULL) {
+ 		child.charset = c->encoding;
+ 		child.quirks = c->base.quirks;
+ 
+diff --git a/content/handlers/html/css.h b/content/handlers/html/css.h
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -138,6 +138,16 @@
+ void html_css_flush_styles(struct content *c);
+ 
+ /**
++ * The sheets of <style>s that are in the document but not parsed yet are
++ * parsed now (unit 767's; unit 774 asks while the page is being parsed).
++ */
++void html_css_catch_up(struct html_content *c);
++
++/** The selection context is made anew from the sheets there are, if all of
++ * them are in (css.c). */
++void html_css_refresh_selection_context(struct html_content *c);
++
++/**
+  * VitaBrowser unit 767: document.adoptedStyleSheets: the sheets of these
+  * <style> elements, which are in no document, come after the document's own,
+  * in this order, and those of a former call that are not here any more go.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -100,6 +100,10 @@
+ /* unit 771 */
+ static void html_early_boxes(struct html_content *h);
+ static void html_early_boxes_go_on(void *p);
++static bool html_early_boxes_again(struct html_content *h);	/* unit 774 */
++static void html_early_boxes_drop(struct html_content *h);
++static void html_destroy_iframe(struct content_html_iframe *iframe);
++static void html_free_layout(struct html_content *htmlc);
+ extern const char *macsurf_talloc_free_ctx;
+ 
+ #include "macsurf_debug.h"
+@@ -1796,8 +1800,8 @@
+ 	extern int macos9_reconvert_pending_for(void *cv);
+ 
+ 	html_css_flush_styles(&htmlc->base);
+-	if (htmlc->early_stale && html_reconvert(htmlc) == NSERROR_OK)
+-		htmlc->early_stale = false;
++	if (htmlc->early_stale || htmlc->early_gen != htmlc->parse_gen)
++		(void) html_early_boxes_again(htmlc);
+ 	if (macos9_reconvert_pending_for(htmlc))
+ 		(void) macos9_reconvert_flush_now(htmlc);
+ 	macsurf_debug_log_writef("LIFE early boxes: they are the page's");
+@@ -2342,11 +2346,13 @@
+ 	if (encoding == NULL) {
+ 		return NSERROR_NOMEM;
+ 	}
++	html_early_boxes_drop(html);	/* unit 774 */
+ 
+ 	if (html->encoding != NULL) {
+ 		free(html->encoding);
+ 		html->encoding = NULL;
+ 	}
++	html->early_encoding = false;
+ 
+ 	html->encoding = strdup(encoding);
+ 	if (html->encoding == NULL) {
+@@ -2619,6 +2625,7 @@
+ 	dom_hubbub_error dom_ret;
+ 	nserror err = NSERROR_OK; /* assume its all going to be ok */
+ 
++	html->parse_gen++;	/* unit 774 */
+ 	if (html->base.active < 64)	/* not while the page has 64 fetches */
+ 		html_preload_scan(html, data, size);
+ 
+@@ -2882,6 +2889,7 @@
+ 	 */
+ 	if (htmlc->parse_completed == false) {
+ 		NSLOG(netsurf, INFO, "Completing parse (%p)", htmlc);
++		htmlc->parse_gen++;	/* unit 774 */
+ 		/* complete parsing */
+ 		error = dom_hubbub_parser_completed(htmlc->parser);
+ 		if (error == DOM_HUBBUB_HUBBUB_ERR_PAUSED) {
+@@ -2979,6 +2987,11 @@
+ 
+ 	/* get encoding (unit 771: before the scripts; the boxes that one of
+ 	 * them has made need it for the forms) */
++	if (htmlc->early_encoding) {	/* unit 774: now it is sure */
++		free(htmlc->encoding);
++		htmlc->encoding = NULL;
++		htmlc->early_encoding = false;
++	}
+ 	if (htmlc->encoding == NULL) {
+ 		const char *encoding;
+ 
+@@ -5548,25 +5561,104 @@
+ 	html_finish_conversion(p);
+ }
+ 
++/* VitaBrowser unit 774: the parser has got as far as a <script>: boxes made
++ * before this do not have the elements since. */
++void html_parse_went_on(html_content *h)
++{
++	h->parse_gen++;
++	/* a page in quirks mode needs one sheet more, and to measure in it a
++	 * script needs that before the parse ends */
++	if (h->parse_completed || h->stylesheets == NULL || h->srcdoc ||
++	    h->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL)
++		return;
++	if (dom_document_get_quirks_mode(h->document, &h->quirks) ==
++			DOM_NO_ERR)
++		(void) html_css_quirks_stylesheets(h);
++}
++
++/* unit 774: can the page be laid out as far as it is parsed? Not without a
++ * body, and not before all the sheets seen so far are in: browsers do not run
++ * a script before that, here it does without its measurements. */
++static bool html_early_boxes_can(html_content *h)
++{
++	dom_html_element *body = NULL;
++
++	if (h->conversion_begun)
++		return true;	/* the conversion's own conditions */
++	if (dom_html_document_get_body((dom_html_document *) h->document,
++			&body) != DOM_NO_ERR || body == NULL)
++		return false;
++	dom_node_unref(body);
++	if (h->encoding == NULL || h->early_encoding) {
++		dom_hubbub_encoding_source src;
++		const char *enc = h->parser != NULL ?
++			dom_hubbub_parser_get_encoding(h->parser, &src) : NULL;
++
++		free(h->encoding);
++		h->encoding = enc != NULL ? strdup(enc) : NULL;
++		if (h->encoding == NULL)
++			return false;
++		h->encoding_source = src;
++		h->early_encoding = true;
++	}
++	if (h->css_inline_new || !html_css_sheets_settled(h))
++		html_css_catch_up(h);
++	return h->stylesheets[STYLESHEET_BASE].sheet != NULL &&
++		html_css_sheets_settled(h);
++}
++
++/* the boxes there are, made anew for the page as it is now */
++static bool html_early_boxes_again(html_content *h)
++{
++	extern void macos9_reconvert_forget(void *cv);
++
++	html_css_refresh_selection_context(h);
++	if (html_reconvert(h) != NSERROR_OK)
++		return false;
++	macos9_reconvert_forget(h);	/* those changes are in */
++	h->early_gen = h->parse_gen;
++	h->early_stale = false;
++	h->had_initial_layout = false;
++	return true;
++}
++
+ /* VitaBrowser unit 771: a deferred script, a module or a timer among them
+  * measures. The page is parsed and its sheets are in, only the boxes are not
+  * made: the conversion makes them after the last of these scripts. Make them
+  * now, as a rebuild does, and lay them out. From here on it is as in
+- * DOMContentLoaded's listeners. */
++ * DOMContentLoaded's listeners.
++ * Unit 774: or a script that the parser has come to. Its boxes are those of
++ * the page so far, and are made anew for the next script that measures, and
++ * at the end; a page that asks for more of that than HTML_EARLY_US has cost
++ * gets no more. */
++#define HTML_EARLY_US 1500000L
+ static void html_early_boxes(html_content *h)
+ {
+ 	extern int macsurf_reconvert_in_progress;
+ 	dom_node *html = NULL;
+ 	int width, height;
++	double t0;
+ 
+ 	if (h->aborted || h->early_failed || h->reflowing ||
+-	    h->encoding == NULL || macsurf_reconvert_in_progress ||
+-	    (h->select_ctx != NULL && h->box_conversion_context == NULL))
++	    h->document == NULL || macsurf_reconvert_in_progress ||
++	    (!h->early_boxes && h->select_ctx != NULL &&
++	     h->box_conversion_context == NULL))
++		return;
++	if (!h->parse_completed && h->early_us > HTML_EARLY_US)
++		return;
++	if (!html_early_boxes_can(h) || h->encoding == NULL)
+ 		return;
++	t0 = macos9_micros();
++	if (h->early_boxes) {
++		(void) html_early_boxes_again(h);
++		h->early_us += (long) (macos9_micros() - t0);
++		return;
++	}
+ 	if (dom_document_get_document_element(h->document, (void *) &html) !=
+ 			DOM_NO_ERR || html == NULL)
+ 		return;
+-	html_flip_no_js(html);
++	if (h->conversion_begun)
++		html_flip_no_js(html);
+ 	dom_node_unref(html);
+ 
+ 	html_get_dimensions(h);
+@@ -5603,12 +5695,46 @@
+ 		macsurf_debug_log_writef("LIFE early boxes: FAILED");
+ 		return;
+ 	}
++	h->early_gen = h->parse_gen;
++	h->early_us += (long) (macos9_micros() - t0);
+ 	h->dom_ready_laid_out = true;
+ 	h->dom_ready_w = width;
+ 	h->dom_ready_h = height;
+ 	h->had_initial_layout = false;	/* the window's is to come */
+ 	macsurf_debug_log_writef("LIFE early boxes: made for a script before "
+-			"DOMContentLoaded");
++			"DOMContentLoaded%s, %ld us", h->parse_completed ? "" :
++			", in the parse", h->early_us);
++}
++
++/* unit 774: the parse starts again in another encoding: its boxes go with the
++ * document they are of */
++static void html_early_boxes_drop(html_content *h)
++{
++	struct form *f, *g;
++
++	if (!h->early_boxes)
++		return;
++	imagemap_destroy(h);
++	h->imagemaps = NULL;
++	if (h->iframe != NULL) {
++		html_destroy_iframe(h->iframe);
++		h->iframe = NULL;
++	}
++	html_reconvert_clear_node_boxes(h);
++	html_object_free_objects(h);
++	html_free_layout(h);
++	h->bctx = NULL;
++	h->layout = NULL;
++	for (f = h->forms; f != NULL; f = g) {
++		g = f->prev;
++		form_free(f);
++	}
++	h->forms = NULL;
++	css_select_ctx_destroy(h->select_ctx);
++	h->select_ctx = NULL;
++	h->early_boxes = false;
++	h->dom_ready_running = false;
++	h->dom_ready_laid_out = false;
+ }
+ 
+ /* VitaBrowser unit 760: a script measures while DOMContentLoaded's listeners
+@@ -5622,7 +5748,8 @@
+ 	html_content *h = (html_content *) c;
+ 	int width, height;
+ 
+-	if (h->conversion_begun && !h->early_boxes && h->layout == NULL) {
++	if (h->early_boxes ? h->early_gen != h->parse_gen :
++			h->layout == NULL) {
+ 		html_early_boxes(h);
+ 		return;
+ 	}
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -207,6 +207,14 @@
+ 	bool early_boxes;
+ 	bool early_failed;	/**< it did not work: not tried again */
+ 	bool early_stale;	/**< they need making anew */
++	/** unit 774: also while the page is being parsed. parse_gen counts
++	 * the times the parser went on, early_gen is the one of the boxes,
++	 * early_us what they have cost so far */
++	unsigned int parse_gen;
++	bool early_encoding;	/**< encoding is the parser's so far: a <meta>
++				 * can still change it */
++	unsigned int early_gen;
++	long early_us;
+ 
+ 	/** VitaBrowser unit 773: the root box is made to fill the viewport,
+ 	 * for what is placed in it and painted under it. By how much, and the
+@@ -763,4 +771,7 @@
+ extern struct dom_string *html_dom_string_type;
+ extern struct dom_string *html_dom_string_src;
+ 
++/** VitaBrowser unit 774: the parser has got as far as a script (html.c) */
++void html_parse_went_on(struct html_content *h);
++
+ #endif
+diff --git a/content/handlers/html/script.c b/content/handlers/html/script.c
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -793,6 +793,7 @@
+ 	 * resume that already decided not to happen - trading Fix A's crash for a
+ 	 * hang. This stays correct no matter how Fix A's bail logic evolves. */
+ 	parent->unpause_pending = false;
++	parent->parse_gen++;	/* unit 774 */
+ 
+ 	/* fixes521: the fixes520 hlcache_content_is_live() gate was removed here
+ 	 * - a false-negative leaves the parser paused forever (page stuck
+@@ -1489,6 +1490,7 @@
+ 		err = dom_hubbub_parser_script_write(c->parser,
+ 				(const uint8_t *) text, len);
+ 		html_script_js_inserted = js_inserted;
++		c->parse_gen++;	/* unit 774: the text is in the page */
+ 
+ 		if (err != (DOM_HUBBUB_HUBBUB_ERR | HUBBUB_INVALID))
+ 			return true;
+@@ -1506,6 +1508,7 @@
+ 	dom_hubbub_error err = DOM_HUBBUB_OK;
+ 
+ 	g_script_tags_seen++;   /* fixes1239 - every callback, no early return skips this */
++	html_parse_went_on(c);	/* unit 774 */
+ 
+ 	/* ensure javascript context is available */
+ 	/* We should only ever be here if scripting was enabled for this
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -2021,6 +2021,22 @@
+ 			NULL);
+ }
+ 
++/* VitaBrowser unit 774: the whole tree of this document has just been made:
++ * what was waiting to be put into it is in it. */
++void macos9_reconvert_forget(void *cv);
++void macos9_reconvert_forget(void *cv)
++{
++	int i;
++
++	for (i = 0; i < RECONVERT_MAX_PENDING; i++)
++		if (g_pending[i].c == cv)
++			macos9_reconvert_slot_clear(i);
++	if (g_pending_overflow == 0 && macos9_reconvert_pending_count() == 0) {
++		g_first_mark_tick = 0;
++		g_defer_reported = 0;
++	}
++}
++
+ static int macos9_reconvert_flush_now_inner(void *cv);
+ 
+ /* unit 644: script-driven relayout's time (the driver; the box build,
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -12539,7 +12539,11 @@
+ 	return c->status == CONTENT_STATUS_LOADING && c->handler != NULL &&
+ 		c->handler->type() == CONTENT_HTML &&
+ 		((struct html_content *) c)->dom_ready_running &&
+-		((struct html_content *) c)->dom_ready_laid_out;
++		((struct html_content *) c)->dom_ready_laid_out &&
++		/* unit 774: and has the page as far as it is parsed */
++		(!((struct html_content *) c)->early_boxes ||
++		 ((struct html_content *) c)->early_gen ==
++				((struct html_content *) c)->parse_gen);
+ }
+ 
+ static JSValue qjs_el_get_rect(JSContext *ctx, JSValueConst this_val,
