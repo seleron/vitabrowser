@@ -37357,3 +37357,26 @@ All 726 first screens against Chromium's, 771 -> 773 (one run for 772 and 773): 
 **Left.** Not run on the Vita (the files compile for it).
 
 **Gate.** gate772.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 773: the body of a short page ends with its content
+
+**Problem.** On a page shorter than the window, `<body>` was made as high as the window. Browsers do that in quirks mode only. With a border on the body, a
+background on both `<html>` and `<body>`, or something placed at the bottom of a `position: relative` body, the picture was wrong; and `document.body.offsetHeight`,
+which frames use to tell the page around them how high they want to be, always said "a whole window".
+
+**Fix (patch 773, netsurf).** The body keeps its own height, but for quirks mode, where it now has the right one (its top border was taken off twice). `<html>` tells scripts the
+height of its content, while its box goes on filling the window for what is painted and placed in it. A block put into a short page made the page scroll by that
+block's height; it no longer does.
+
+**Tests.** `JS-773-body-height` (BH773 42/42; 6 before) and `JS-773-body-height-quirks` (BQ773 42/42; 22 before); both pass in Chromium.
+
+With parts taken out: the body filling the window in standards mode 16/42; `<html>` as high as its box, or its fill counted in quirks mode too 32/42; the computed height of the box 37/42. Two stay green: a root box that is not grown with its content, and short quirks pages taking the partial layout; the tests do not hold those two.
+
+All 780 test pages with ASan and the leak check on a build of 771+772+773: no memory error, no leak (with 771 alone 14 pages with forms leaked).
+
+All 726 first screens against Chromium's, 771 -> 773 (one run for 772 and 773): 1.235 -> 1.251. The one that is farther is `JS-class-stall` (5.4 -> 17.6), which shows whatever it has got to when the picture is taken; without it nothing is farther. `JS-gains-box` and `JS-fetch-body` were 568 and 1008 px high in the window of 544 and are 544.
+
+**Left.** `<html>`'s own border is painted around the window, and what is placed at the bottom of a `position: relative` `<html>` is at the window's. `scrollHeight` of the body counts boxes that are placed outside it.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate773.log exit 0, on the stack through the unit before it.

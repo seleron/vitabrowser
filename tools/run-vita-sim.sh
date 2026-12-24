@@ -918,6 +918,8 @@ JS-770-env-release file:///app0:/testpages/JS-770-env-release.html
 JS-771-early-measure file:///app0:/testpages/JS-771-early-measure.html
 JS-771-timer-measure file:///app0:/testpages/JS-771-timer-measure.html
 JS-772-lone-controls file:///app0:/testpages/JS-772-lone-controls.html
+JS-773-body-height file:///app0:/testpages/JS-773-body-height.html
+JS-773-body-height-quirks file:///app0:/testpages/JS-773-body-height-quirks.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3980,6 +3982,16 @@ r772=$(pgseg JS-772-lone-controls | sed -n 's/.*\(LC772: [0-9]*\/[0-9]* passed\)
 echo "  JS-772-lone-controls: ${r772:-no result} (LC772: 13/13 passed)"
 pgseg JS-772-lone-controls | grep -o '\[js\] LC772 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r772" = "LC772: 13/13 passed" ] || fail "controls without a form (JS-772-lone-controls)"
+# Unit 773: the height of <body> and <html> on a short page, with blocks put in and taken
+# out, in standards and in quirks mode (Chromium 42/42 on both).
+r773=$(pgseg JS-773-body-height | sed -n 's/.*\(BH773: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-773-body-height: ${r773:-no result} (BH773: 42/42 passed)"
+pgseg JS-773-body-height | grep -o '\[js\] BH773 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r773" = "BH773: 42/42 passed" ] || fail "height of a short page's body (JS-773-body-height)"
+r773=$(pgseg JS-773-body-height-quirks | sed -n 's/.*\(BQ773: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-773-body-height-quirks: ${r773:-no result} (BQ773: 42/42 passed)"
+pgseg JS-773-body-height-quirks | grep -o '\[js\] BQ773 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r773" = "BQ773: 42/42 passed" ] || fail "height of a short page's body in quirks mode (JS-773-body-height-quirks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

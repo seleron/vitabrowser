@@ -1,0 +1,243 @@
+# netsurf: the body of a short page ends where its content ends (patch 773)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 772)
+#
+#
+# The root box and the body were made to fill the window. Browsers do that with the body in
+# quirks mode only: its border, its background (when <html> has one too) and whatever is
+# placed at its bottom were at the end of the window on every short page.
+# - layout.c: layout_document() lets the body be, but for quirks mode; there its top border
+#   was taken off twice, 2 px for a border of 2. The root box still fills the window: what
+#   is placed in the page and painted under it needs that. By how much is kept (root_fill).
+# - layout.c: lr_root_grow(): a block put in or taken out of a short page left the root box
+#   that much higher or lower than the window.
+# - html.c, macsurf_qjs.c, computed_value.c: html_root_fill(): offsetHeight, the rectangle
+#   and the computed height of <html> are those of its content.
+diff --git a/content/handlers/html/box_inspect.h b/content/handlers/html/box_inspect.h
+--- a/content/handlers/html/box_inspect.h
++++ b/content/handlers/html/box_inspect.h
+@@ -249,4 +249,10 @@
+ 	return css_computed_overflow_y(box->style);
+ }
+ 
++/**
++ * VitaBrowser unit 773: how much higher than its element the root box is
++ * (html.c); 0 for any other box.
++ */
++int html_root_fill(const struct box *b);
++
+ #endif
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -5509,6 +5509,32 @@
+ 	return 1;
+ }
+ 
++/* VitaBrowser unit 773: how much higher than its element the box is: the root
++ * box fills the viewport, the element <html> is as high as its content (but
++ * for quirks mode). 0 for every other box. */
++int html_root_fill(const struct box *b)
++{
++	dom_document *doc = NULL;
++	void *data = NULL;
++	html_content *h;
++
++	if (b == NULL || b->parent != NULL || b->node == NULL)
++		return 0;
++	if (dom_node_get_owner_document(b->node, &doc) != DOM_NO_ERR ||
++	    doc == NULL)
++		return 0;
++	if (dom_node_get_user_data(doc,
++			corestring_dom___ns_key_html_content_data, &data) !=
++			DOM_NO_ERR)
++		data = NULL;
++	dom_node_unref(doc);
++	h = data;
++	if (h == NULL || h->layout != b ||
++	    h->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL)
++		return 0;
++	return h->root_fill;
++}
++
+ /* VitaBrowser unit 760: are DOMContentLoaded's listeners running? */
+ int html_dom_ready_running(struct content *c);
+ int html_dom_ready_running(struct content *c)
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -10430,7 +10430,12 @@
+ 	macsurf_debug_log_writef(
+ 		"LAYOUTPHASE doc tail pre-htmlbody doc_h=%d height=%d children=%p",
+ 		(int)doc->height, height, (void *)doc->children);
+-	/* make <html> and <body> fill available height */
++	/* make <html> and <body> fill available height
++	 * VitaBrowser unit 773: the body only in quirks mode, as browsers have
++	 * it; else its border, its background and what is placed at its bottom
++	 * went to the end of the window on every short page */
++	content->root_vh = height;
++	content->root_fill = 0;
+ 	if (doc->y + doc->padding[TOP] + doc->height + doc->padding[BOTTOM] +
+ 			doc->border[BOTTOM].width + doc->margin[BOTTOM] <
+ 			height) {
+@@ -10438,17 +10443,19 @@
+ 				doc->padding[BOTTOM] +
+ 				doc->border[BOTTOM].width +
+ 				doc->margin[BOTTOM]);
+-		/* VitaBrowser unit 647: from the body's border edge (its
+-		 * y), not its own top margin: a first child's top margin
+-		 * collapsing through the body moves it down (y 4 for a body
+-		 * of margin 0 holding a <p> of margin 4), and the body then
++		content->root_fill = doc->height - doc_h_after_block;
++		/* VitaBrowser unit 647: from the body's own y (unit 773:
++		 * that is below its top border), not from its top margin: a
++		 * first child's top margin collapsing through the body moves
++		 * it down (y 4 for a body of margin 0 holding a <p> of margin
++		 * 4), and the body then
+ 		 * ran that far past the viewport -- a 40 px iframe's page
+ 		 * was 44 px tall and drew a scrollbar; a short page could
+ 		 * be scrolled by a few pixels. */
+-		if (doc->children)
++		if (doc->children && content->quirks ==
++				DOM_DOCUMENT_QUIRKS_MODE_FULL)
+ 			doc->children->height = doc->height -
+ 					(doc->children->y +
+-					 doc->children->border[TOP].width +
+ 					 doc->children->padding[TOP] +
+ 					 doc->children->padding[BOTTOM] +
+ 					 doc->children->border[BOTTOM].width +
+@@ -10648,6 +10655,30 @@
+ 
+ #define LR_MAX_DEPTH 256
+ 
++/* VitaBrowser unit 773: a page shorter than the window. Its root box fills
++ * that (layout_document) and goes on doing so; in quirks mode the body does
++ * too, and only a whole layout has that right. */
++static bool lr_short_page_no(const html_content *content)
++{
++	return content->root_fill > 0 &&
++		(content->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL ||
++		 css_computed_position(content->layout->style) !=
++				CSS_POSITION_STATIC);
++}
++
++/* unit 773: the content of the root box has grown by delta */
++static void lr_root_grow(html_content *content, int delta)
++{
++	struct box *doc = content->layout;
++	int own = doc->height - content->root_fill + delta;
++	int full = content->root_vh - (doc->y + doc->padding[TOP] +
++			doc->padding[BOTTOM] + doc->border[BOTTOM].width +
++			doc->margin[BOTTOM]);
++
++	doc->height = own < full ? full : own;
++	content->root_fill = doc->height - own;
++}
++
+ /* why the last layout_relayout_object() said no (for the log) */
+ const char *layout_relayout_why = "";
+ #define LR_NO(why) do { layout_relayout_why = (why); return false; } while (0)
+@@ -10840,9 +10871,7 @@
+ 			if (lr_subtree_unsafe(c))
+ 				LR_NO("positioned box or iframe after it");
+ 
+-	/* the page must stay taller than the viewport (html/body fill it
+-	 * otherwise, layout_document) */
+-	if (doc->height < vb_viewport_h)
++	if (lr_short_page_no(content))
+ 		LR_NO("page shorter than the screen");
+ 
+ 	/* 4. min/max widths again (html_object_done invalidated the chain's),
+@@ -10889,8 +10918,9 @@
+ 		for (i = 0; i + 1 < n; i++)
+ 			for (c = chain[i]->next; c != NULL; c = c->next)
+ 				c->y += delta;
+-		for (i = 1; i < n; i++)
++		for (i = 1; i + 1 < n; i++)
+ 			chain[i]->height += delta;
++		lr_root_grow(content, delta);
+ 		/* Patch 191: bottom-anchored abspos in earlier siblings
+ 		 * whose CB grew moves with it. */
+ 		lr_reposition_earlier_abspos(&content->unit_len_ctx,
+@@ -11011,7 +11041,7 @@
+ 		for (c = chain[i]->next; c != NULL; c = c->next)
+ 			if (lr_subtree_unsafe(c))
+ 				LR_NO("positioned box or iframe after it");
+-	if (doc->height < vb_viewport_h)
++	if (lr_short_page_no(content))
+ 		LR_NO("page shorter than the screen");
+ 
+ 	/* min/max widths (and so MAKE_HEIGHT / HAS_HEIGHT) again, as
+@@ -11132,8 +11162,9 @@
+ 	for (i = 0; i + 1 < n; i++)
+ 		for (c = chain[i]->next; c != NULL; c = c->next)
+ 			c->y += delta;
+-	for (i = 0; i < n; i++)
++	for (i = 0; i + 1 < n; i++)
+ 		chain[i]->height += delta;
++	lr_root_grow(content, delta);
+ 	/* Patch 191: bottom-anchored abspos in earlier siblings whose CB
+ 	 * grew moves with it (negative delta moves it up). */
+ 	lr_reposition_earlier_abspos(&content->unit_len_ctx, chain, n,
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -208,6 +208,13 @@
+ 	bool early_failed;	/**< it did not work: not tried again */
+ 	bool early_stale;	/**< they need making anew */
+ 
++	/** VitaBrowser unit 773: the root box is made to fill the viewport,
++	 * for what is placed in it and painted under it. By how much, and the
++	 * viewport's height at that layout. The element is as high as its
++	 * content (html_root_fill). */
++	int root_fill;
++	int root_vh;
++
+ 	/** VitaBrowser unit 634: animation frames waiting to be painted --
+ 	 * their merged rect (content px, x1 / y1 exclusive), whether a flush
+ 	 * is scheduled, and when the last one ran (html_anim_flush, object.c;
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -372,7 +372,8 @@
+ {
+ 	*w = sane(b->width) + b->padding[LEFT] + b->padding[RIGHT] +
+ 			b->border[LEFT].width + b->border[RIGHT].width;
+-	*h = sane(b->height) + b->padding[TOP] + b->padding[BOTTOM] +
++	*h = sane(b->height) - html_root_fill(b) + b->padding[TOP] +
++			b->padding[BOTTOM] +
+ 			b->border[TOP].width + b->border[BOTTOM].width;
+ }
+ 
+@@ -848,7 +849,8 @@
+ 	/* the used size, of the box that box-sizing names */
+ 	if (c->box != NULL && !is_plain_inline(c->box)) {
+ 		const struct box *b = c->box;
+-		int v = sane(height ? b->height : b->width);
++		int v = height ? sane(b->height) - html_root_fill(b) :
++				sane(b->width);
+ 
+ 		if (css_computed_box_sizing(c->st) == CSS_BOX_SIZING_BORDER_BOX ||
+ 		    b->type == BOX_TABLE) {
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -12618,7 +12618,8 @@
+ 		 * plus border on each side. */
+ 		w = qjs_sane(b->width) + b->padding[LEFT] + b->padding[RIGHT] +
+ 			b->border[LEFT].width + b->border[RIGHT].width;
+-		h = qjs_sane(b->height) + b->padding[TOP] + b->padding[BOTTOM] +
++		h = qjs_sane(b->height) - html_root_fill(b) +
++			b->padding[TOP] + b->padding[BOTTOM] +
+ 			b->border[TOP].width + b->border[BOTTOM].width;
+ 		/* fixes1132 - same sentinel-height→descendant-extent
+ 		 * fallback as qjs_el_metric's QJS_M_OFFH above. */
+@@ -12918,7 +12919,7 @@
+ 	switch (magic) {
+ 	case QJS_M_OFFW: v = qjs_sane(b->width) + px + bx; break;
+ 	case QJS_M_OFFH:
+-		v = qjs_sane(b->height) + py + by;
++		v = qjs_sane(b->height) - html_root_fill(b) + py + by;
+ 		/* fixes1132 - slick sets height:0px as a measurement reset
+ 		 * then reads outerHeight(). b->height is 1 (explicit 0px
+ 		 * clamped), but descendant_y1 is the real content extent
