@@ -1,0 +1,478 @@
+# netsurf: sizes for deferred scripts and modules (patch 771)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 770)
+#
+#
+# Deferred scripts and modules run when the page is parsed, before DOMContentLoaded. The
+# boxes were made after the last of them, so whatever they measured was undefined.
+# - html.c: html_early_boxes(): the first measurement after the parse has the boxes made
+#   there and then, as a rebuild makes them, and lays them out; so does a timer that is due
+#   before the conversion's own turn. html_early_boxes_finish(): they stand for the
+#   conversion's, with what the scripts changed since. A page that measures nothing is
+#   loaded as before.
+# - html.c: html_blocking_active(): the images of these boxes do not hold the conversion up
+#   (the scripts and sheets that those scripts put in still do).
+# - html.c: the encoding is looked up before the scripts run; the has-no-js class is a
+#   function.
+# - object.c: an image that arrives in between makes the layout anew.
+# - macsurf_qjs.c: js_fire_interactive(): readyState is "interactive", and
+#   readystatechange says so, from the end of the parse on, not from DOMContentLoaded on.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -97,6 +97,9 @@
+ /* Patch 309 - forward: per-content last-full-conversion cost, defined with
+  * the RECONVPHASE instrumentation below; seeded in html_box_convert_done. */
+ static void html_note_full_us(struct content *c, double us);
++/* unit 771 */
++static void html_early_boxes(struct html_content *h);
++static void html_early_boxes_go_on(void *p);
+ extern const char *macsurf_talloc_free_ctx;
+ 
+ #include "macsurf_debug.h"
+@@ -589,7 +592,8 @@
+ 	 * document load so the flag resets automatically). */
+ 	if (c->js_thread != NULL) {
+ 		c->dom_ready_running = true;	/* unit 760 */
+-		c->dom_ready_laid_out = false;
++		if (!c->early_boxes)	/* unit 771: laid out already */
++			c->dom_ready_laid_out = false;
+ 		js_fire_dom_ready(c->js_thread, c->document);
+ 		c->dom_ready_running = false;
+ 	}
+@@ -1782,6 +1786,27 @@
+ #endif
+ }
+ 
++/* VitaBrowser unit 771: the boxes that a deferred script or a module had made
++ * by measuring (html_early_boxes) become the conversion's. What the scripts
++ * have changed since goes in first, so that the first picture is the page they
++ * left. */
++static void html_early_boxes_finish(html_content *htmlc)
++{
++	extern int macos9_reconvert_flush_now(void *cv);
++	extern int macos9_reconvert_pending_for(void *cv);
++
++	html_css_flush_styles(&htmlc->base);
++	if (htmlc->early_stale && html_reconvert(htmlc) == NSERROR_OK)
++		htmlc->early_stale = false;
++	if (macos9_reconvert_pending_for(htmlc))
++		(void) macos9_reconvert_flush_now(htmlc);
++	macsurf_debug_log_writef("LIFE early boxes: they are the page's");
++	imagemap_destroy(htmlc);	/* html_box_convert_done reads it */
++	htmlc->imagemaps = NULL;
++	html_box_convert_done(htmlc, htmlc->layout != NULL);
++	htmlc->early_boxes = false;
++}
++
+ /* exported function documented in html/html_internal.h */
+ void html_finish_conversion(html_content *htmlc)
+ {
+@@ -1817,6 +1842,11 @@
+ 	 * NetSurf has no concept of dynamically changing documents, so this
+ 	 * would break badly.
+ 	 */
++	if (htmlc->early_boxes && content__get_status(&htmlc->base) ==
++			CONTENT_STATUS_LOADING) {
++		html_early_boxes_finish(htmlc);
++		return;
++	}
+ 	if (htmlc->select_ctx != NULL) {
+ 		NSLOG(netsurf, INFO,
+ 				"Ignoring style change: NS layout is static.");
+@@ -2713,6 +2743,23 @@
+ #endif
+ 
+ /* Exported interface documented in html_internal.h */
++/* VitaBrowser unit 771: the fetches the conversion waits for. The images of
++ * boxes that a script's measuring had made before it are not among them: they
++ * come after the conversion otherwise. */
++static unsigned int html_blocking_active(html_content *htmlc)
++{
++	unsigned int n = htmlc->base.active;
++	struct content_html_object *o;
++
++	if (!htmlc->early_boxes || content__get_status(&htmlc->base) !=
++			CONTENT_STATUS_LOADING)
++		return n;
++	for (o = htmlc->object_list; o != NULL && n > 0; o = o->next)
++		if (o->active_counted)
++			n--;
++	return n;
++}
++
+ bool html_can_begin_conversion(html_content *htmlc)
+ {
+ 	unsigned int i;
+@@ -2727,7 +2774,7 @@
+ 	 * Netscape-style animated puffin throbber (right of the nav bar) now
+ 	 * signals load activity instead. Keep the file-log line above for
+ 	 * diagnostics. */
+-	if (htmlc->base.active != 0)
++	if (html_blocking_active(htmlc) != 0)
+ 		return false;
+ 
+ #ifdef WITH_QUICKJS
+@@ -2750,6 +2797,57 @@
+ 	return true;
+ }
+ 
++/* fixes743 (#204): has-no-js -> has-js on the root element; the reasons are
++ * at the call in html_begin_conversion. Unit 771: a function, for the boxes
++ * made before that. True if the class attribute was changed. */
++static bool html_flip_no_js(dom_node *html)
++{
++	dom_string *class_name = NULL;
++	bool changed = false;
++
++	if (dom_string_create((const uint8_t *) "class", 5, &class_name)
++			== DOM_NO_ERR && class_name != NULL) {
++		dom_string *cls = NULL;
++		if (dom_element_get_attribute(html, class_name, &cls)
++				== DOM_NO_ERR && cls != NULL) {
++			const char *cdata = dom_string_data(cls);
++			size_t clen = dom_string_byte_length(cls);
++			if (cdata != NULL && clen >= 5 &&
++			    strstr(cdata, "no-js") != NULL) {
++				char *buf = (char *) malloc(clen + 1);
++				if (buf != NULL) {
++					size_t si = 0, di = 0;
++					while (si < clen) {
++						if (si + 5 <= clen &&
++						    strncmp(cdata + si, "no-js", 5) == 0) {
++							buf[di++] = 'j';
++							buf[di++] = 's';
++							si += 5;
++						} else {
++							buf[di++] = cdata[si++];
++						}
++					}
++					{
++						dom_string *newcls = NULL;
++						if (dom_string_create(
++							(const uint8_t *) buf, di, &newcls)
++							== DOM_NO_ERR && newcls != NULL) {
++							changed = true;
++							(void) dom_element_set_attribute(
++								html, class_name, newcls);
++							dom_string_unref(newcls);
++						}
++					}
++					free(buf);
++				}
++			}
++			dom_string_unref(cls);
++		}
++		dom_string_unref(class_name);
++	}
++	return changed;
++}
++
+ bool
+ html_begin_conversion(html_content *htmlc)
+ {
+@@ -2841,6 +2939,13 @@
+ 		}
+ 		htmlc->parse_completed = true;
+ 		html_log_facebook_parse_fingerprint(htmlc);
++#ifdef WITH_QUICKJS
++		/* unit 771: the page is parsed ("interactive") from here on,
++		 * not from DOMContentLoaded on: deferred scripts that saw
++		 * "loading" waited for an event they need not wait for */
++		if (htmlc->js_thread != NULL)
++			js_fire_interactive(htmlc->js_thread, htmlc->document);
++#endif
+ 	}
+ 
+ 	/* Walk DOM for <style> and <link rel=stylesheet> once parse is
+@@ -2872,14 +2977,8 @@
+ 	/* Conversion begins proper at this point */
+ 	htmlc->conversion_begun = true;
+ 
+-	/* complete script execution, including deferred scripts */
+-	html_script_exec(htmlc, true);
+-
+-	/* fire a simple event that bubbles named DOMContentLoaded at
+-	 * the Document.
+-	 */
+-
+-	/* get encoding */
++	/* get encoding (unit 771: before the scripts; the boxes that one of
++	 * them has made need it for the forms) */
+ 	if (htmlc->encoding == NULL) {
+ 		const char *encoding;
+ 
+@@ -2901,6 +3000,13 @@
+ 		}
+ 	}
+ 
++	/* complete script execution, including deferred scripts */
++	html_script_exec(htmlc, true);
++
++	/* fire a simple event that bubbles named DOMContentLoaded at
++	 * the Document.
++	 */
++
+ 	/* locate root element and ensure it is html */
+ 	exc = dom_document_get_document_element(htmlc->document, (void *) &html);
+ 	if ((exc != DOM_NO_ERR) || (html == NULL)) {
+@@ -2929,53 +3035,15 @@
+ 	 * account-nav + search boxes and hiding aria-hidden dropdown menus. A
+ 	 * single "no-js"->"js" pass handles both "has-no-js"->"has-js" and a bare
+ 	 * "no-js"->"js" token, and only shrinks the string so clen+1 always fits. */
+-	{
+-		dom_string *class_name = NULL;
+-		if (dom_string_create((const uint8_t *) "class", 5, &class_name)
+-				== DOM_NO_ERR && class_name != NULL) {
+-			dom_string *cls = NULL;
+-			if (dom_element_get_attribute(html, class_name, &cls)
+-					== DOM_NO_ERR && cls != NULL) {
+-				const char *cdata = dom_string_data(cls);
+-				size_t clen = dom_string_byte_length(cls);
+-				if (cdata != NULL && clen >= 5 &&
+-				    strstr(cdata, "no-js") != NULL) {
+-					char *buf = (char *) malloc(clen + 1);
+-					if (buf != NULL) {
+-						size_t si = 0, di = 0;
+-						while (si < clen) {
+-							if (si + 5 <= clen &&
+-							    strncmp(cdata + si, "no-js", 5) == 0) {
+-								buf[di++] = 'j';
+-								buf[di++] = 's';
+-								si += 5;
+-							} else {
+-								buf[di++] = cdata[si++];
+-							}
+-						}
+-						{
+-							dom_string *newcls = NULL;
+-							if (dom_string_create(
+-								(const uint8_t *) buf, di, &newcls)
+-								== DOM_NO_ERR && newcls != NULL) {
+-								(void) dom_element_set_attribute(
+-									html, class_name, newcls);
+-								dom_string_unref(newcls);
+-							}
+-						}
+-						free(buf);
+-					}
+-				}
+-				dom_string_unref(cls);
+-			}
+-			dom_string_unref(class_name);
+-		}
+-	}
++	if (html_flip_no_js(html) && htmlc->early_boxes)
++		htmlc->early_stale = true;
+ 
+ 	/* Retrieve forms from parser */
+-	htmlc->forms = html_forms_get_forms(htmlc->encoding,
+-			(dom_html_document *) htmlc->document);
+-	for (f = htmlc->forms; f != NULL; f = f->prev) {
++	if (!htmlc->early_boxes)	/* unit 771: they have theirs */
++		htmlc->forms = html_forms_get_forms(htmlc->encoding,
++				(dom_html_document *) htmlc->document);
++	for (f = htmlc->early_boxes ? NULL : htmlc->forms; f != NULL;
++			f = f->prev) {
+ 		nsurl *action;
+ 
+ 		/* Make all actions absolute */
+@@ -3025,7 +3093,7 @@
+ 
+ 	dom_node_unref(html);
+ 
+-	if (htmlc->base.active == 0) {
++	if (html_blocking_active(htmlc) == 0) {
+ 		html_finish_conversion(htmlc);
+ 	}
+ 
+@@ -5448,6 +5516,75 @@
+ 	return ((html_content *) c)->dom_ready_running;
+ }
+ 
++/* unit 771: the conversion goes on with the boxes made in place of its own */
++static void html_early_boxes_go_on(void *p)
++{
++	html_finish_conversion(p);
++}
++
++/* VitaBrowser unit 771: a deferred script, a module or a timer among them
++ * measures. The page is parsed and its sheets are in, only the boxes are not
++ * made: the conversion makes them after the last of these scripts. Make them
++ * now, as a rebuild does, and lay them out. From here on it is as in
++ * DOMContentLoaded's listeners. */
++static void html_early_boxes(html_content *h)
++{
++	extern int macsurf_reconvert_in_progress;
++	dom_node *html = NULL;
++	int width, height;
++
++	if (h->aborted || h->early_failed || h->reflowing ||
++	    h->encoding == NULL || macsurf_reconvert_in_progress ||
++	    (h->select_ctx != NULL && h->box_conversion_context == NULL))
++		return;
++	if (dom_document_get_document_element(h->document, (void *) &html) !=
++			DOM_NO_ERR || html == NULL)
++		return;
++	html_flip_no_js(html);
++	dom_node_unref(html);
++
++	html_get_dimensions(h);
++	width = FIXTOINT(h->media.width);
++	height = FIXTOINT(h->media.height);
++	if (width <= 0 || height <= 0)
++		return;
++	if (h->box_conversion_context != NULL) {
++		/* the conversion's own boxes are the next thing to be made:
++		 * these stand for them */
++		if (cancel_dom_to_box(h->box_conversion_context) != NSERROR_OK)
++			return;
++		h->box_conversion_context = NULL;
++		guit->misc->schedule(0, html_early_boxes_go_on, h);
++	} else {
++		if (html_css_new_selection_context(h, &h->select_ctx) !=
++				NSERROR_OK) {
++			h->select_ctx = NULL;
++			return;
++		}
++		html_css_ctx_changed(h);
++	}
++	h->base.available_width = width;
++	h->base.available_height = height;
++	h->early_boxes = true;
++	h->dom_ready_running = true;
++	if (html_reconvert(h) != NSERROR_OK || h->layout == NULL) {
++		/* as if nobody had asked */
++		h->early_failed = true;
++		h->early_boxes = false;
++		h->dom_ready_running = false;
++		css_select_ctx_destroy(h->select_ctx);
++		h->select_ctx = NULL;
++		macsurf_debug_log_writef("LIFE early boxes: FAILED");
++		return;
++	}
++	h->dom_ready_laid_out = true;
++	h->dom_ready_w = width;
++	h->dom_ready_h = height;
++	h->had_initial_layout = false;	/* the window's is to come */
++	macsurf_debug_log_writef("LIFE early boxes: made for a script before "
++			"DOMContentLoaded");
++}
++
+ /* VitaBrowser unit 760: a script measures while DOMContentLoaded's listeners
+  * run. The boxes are there, but the first layout comes when the window takes
+  * the document, after them, so everything was 0 wide and high. Lay out now, at
+@@ -5459,6 +5596,10 @@
+ 	html_content *h = (html_content *) c;
+ 	int width, height;
+ 
++	if (h->conversion_begun && !h->early_boxes && h->layout == NULL) {
++		html_early_boxes(h);
++		return;
++	}
+ 	if (!h->dom_ready_running || h->dom_ready_laid_out ||
+ 	    h->layout == NULL || h->reflowing || h->aborted ||
+ 	    h->box_conversion_context != NULL || macsurf_reconvert_in_progress)
+@@ -21295,6 +21436,7 @@
+ #endif
+ 	guit->misc->schedule(-1, html_relayout_notify, c);
+ 	guit->misc->schedule(-1, html_media_restyle_cb, html);
++	guit->misc->schedule(-1, html_early_boxes_go_on, html);	/* unit 771 */
+ 	html_object_anim_cancel(html);	/* unit 634 */
+ 
+ #ifdef __MACOS9__
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -698,6 +698,8 @@
+ 
+ 		html_object_done(box, object, o->background);
+ 		html_image_object_settled(c, o, true);	/* patch 250 */
++		if (c->early_boxes)	/* unit 771: it has a size now */
++			c->dom_ready_laid_out = false;
+ 
+ 		if (c->base.status != CONTENT_STATUS_LOADING &&
+ 				box->flags & REPLACE_DIM) {
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -199,6 +199,15 @@
+ 	bool dom_ready_laid_out;
+ 	int dom_ready_w, dom_ready_h;	/* the size of that layout */
+ 
++	/** VitaBrowser unit 771: a script that measured between the end of
++	 * the parse and DOMContentLoaded (a deferred one, a module) has had
++	 * the boxes made: they stand for the conversion's
++	 * (html_early_boxes, html_finish_conversion). dom_ready_running is
++	 * true from there to the end of DOMContentLoaded. */
++	bool early_boxes;
++	bool early_failed;	/**< it did not work: not tried again */
++	bool early_stale;	/**< they need making anew */
++
+ 	/** VitaBrowser unit 634: animation frames waiting to be painted --
+ 	 * their merged rect (content px, x1 / y1 exclusive), whether a flush
+ 	 * is scheduled, and when the last one ran (html_anim_flush, object.c;
+diff --git a/content/handlers/javascript/quickjs/js.h b/content/handlers/javascript/quickjs/js.h
+--- a/content/handlers/javascript/quickjs/js.h
++++ b/content/handlers/javascript/quickjs/js.h
+@@ -93,6 +93,8 @@
+ 		const char *name);
+ unsigned char js_fire_event(jsthread *thread, const char *type,
+ 		struct dom_document *doc, struct dom_node *target);
++/* VitaBrowser unit 771: the page is parsed (readyState "interactive") */
++void js_fire_interactive(jsthread *thread, struct dom_document *doc);
+ unsigned char js_fire_dom_ready(jsthread *thread, struct dom_document *doc);
+ 
+ /* fixes869 (#295)  -  fire `load` (ok!=0) or `error` (ok==0) at a <script>
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -27833,7 +27833,6 @@
+ 		"if(typeof document==='undefined')return;"
+ 		"if(__vitaP(document).__ms_ready_fired)return;"
+ 		"__vitaP(document).__ms_ready_fired=true;"
+-		"__vitaP(document).readyState='interactive';"
+ 		/* VitaBrowser: each readyState change fires readystatechange
+ 		 * first (HTML "update the current document readiness"). Google's
+ 		 * Wiz waits on it to finish building a controller whose optional
+@@ -27842,7 +27841,11 @@
+ 		/* VitaBrowser patch 298 - document events go through
+ 		 * __msDocEv so document.dispatchEvent keeps them
+ 		 * document-only (window is dispatched separately below). */
+-		"try{document.dispatchEvent(__vitaP(document).__msDocEv('readystatechange'));}catch(e){}"
++		/* unit 771: that is js_fire_interactive's, when the page is
++		 * parsed; here only for a caller that did not */
++		"try{if(document.readyState==='loading'){"
++		"__vitaP(document).readyState='interactive';"
++		"document.dispatchEvent(__vitaP(document).__msDocEv('readystatechange'));}}catch(e){}"
+ 		"try{document.dispatchEvent(__vitaP(document).__msDocEv('DOMContentLoaded'));}catch(e){}"
+ 		"try{if(typeof window!=='undefined')"
+ 		"window.dispatchEvent(new Event('DOMContentLoaded'));}catch(e){}"
+@@ -27882,6 +27885,27 @@
+ 	return 1;
+ }
+ 
++/* VitaBrowser unit 771: the page is parsed: readyState is "interactive" and
++ * readystatechange says so. The deferred scripts and the modules run after
++ * this, DOMContentLoaded comes after them (js_fire_dom_ready). */
++void js_fire_interactive(struct jsthread *thread, struct dom_document *doc)
++{
++	static const char src[] =
++		"(function(){try{"
++		"if(typeof document==='undefined'||"
++		"document.readyState!=='loading')return;"
++		"__vitaP(document).readyState='interactive';"
++		"document.dispatchEvent(__vitaP(document).__msDocEv('readystatechange'));"
++		"}catch(e){}})();";
++
++	if (thread == NULL || thread->ctx == NULL ||
++	    !qjs_thread_is_live_for_dispatch(thread,
++			(struct content *) thread->doc_priv, doc))
++		return;
++	qjs_page_dispatch_eval(thread, src,
++		MACSURF_JS_TASK_INTERNAL_NOTIFICATION);
++}
++
+ /* fixes881 (Phase 0.7) - readyState='complete' + `load` at document AND window.
+  *
+  * Called from html_proceed_to_done's READY->DONE transition, i.e. once the box

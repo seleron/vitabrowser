@@ -37311,3 +37311,30 @@ stream at another moment (four `*-stall` pages, `JS-fetch-stream`, `JS-module-st
 **Left.** Not run on the Vita (the files compile for it).
 
 **Gate.** gate770.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 771: deferred scripts and modules can measure
+
+**Problem.** 760 gave the listeners of `DOMContentLoaded` real sizes. Deferred scripts and modules run just before it, and there every
+`offsetWidth` was still undefined: the page is parsed, its sheets are in, but the boxes were made after the last of these scripts. That is how
+bundles are loaded today (`<script type="module">` is what build tools write into the page). They also saw `document.readyState` as "loading" where browsers say
+"interactive", so code that asks whether the page is ready went on waiting.
+
+**Fix (patch 771, netsurf).** The first measurement after the parse has the boxes made at once and laid out. They then are the page's: nothing is built
+twice, and what the scripts change afterwards goes in before the first picture. A timer that is due before the boxes get their turn works the same way. A page that measures
+nothing loads as before. `readyState` turns "interactive", with its event, when the page is parsed.
+
+**Tests.** `JS-771-early-measure` (EM771 38/38) and `JS-771-timer-measure` (TM771 7/7); both pass in Chromium. 760's, 767's, 768's and 769's pages pass unchanged.
+
+**Taken out one by one** (rows left of 38 and 7): no boxes before the conversion 13 and 5; "interactive" only with `DOMContentLoaded` 32; the conversion waits for the images
+37 (a frame never finishes loading); not while the conversion is due 5 of 7. Three stay green, because the next measurement repairs what they leave: changes not put in
+before the first picture, an image that arrives in between, the first layout made twice (that one costs time only).
+
+**ASan.** Simulator, with leaks counted: all 777 pages, no memory error; the 14 pages with form controls leak what they did before (772), the others nothing.
+
+**Wide check.** First screens of 726 pages against Chromium's, compared with 770: none closer, two farther by about 0.1 (`JS-module-static-async`, `CSS-style-edit`; both
+wander by that much from run to run).
+
+**Left.** While the page is still being parsed (a plain `<script>` in the body), elements have no size yet. A module's `requestAnimationFrame` is served after the load.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate771.log exit 0, on the stack through the unit before it.

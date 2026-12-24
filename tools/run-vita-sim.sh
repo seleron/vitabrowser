@@ -915,6 +915,8 @@ JS-767-sheets-now file:///app0:/testpages/JS-767-sheets-now.html
 JS-768-links file:///app0:/testpages/JS-768-links.html
 JS-769-shadow-styles file:///app0:/testpages/JS-769-shadow-styles.html
 JS-770-env-release file:///app0:/testpages/JS-770-env-release.html
+JS-771-early-measure file:///app0:/testpages/JS-771-early-measure.html
+JS-771-timer-measure file:///app0:/testpages/JS-771-timer-measure.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3961,6 +3963,16 @@ r770=$(pgseg JS-770-env-release | sed -n 's/.*\(EV770: [0-9]*\/[0-9]* passed\).*
 echo "  JS-770-env-release: ${r770:-no result} (EV770: 6/6 passed)"
 pgseg JS-770-env-release | grep -o '\[js\] EV770 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r770" = "EV770: 6/6 passed" ] || fail "custom properties after rebuilds (JS-770-env-release)"
+# Unit 771: deferred scripts, modules and timers measure before DOMContentLoaded, and
+# what they changed is in the page (Chromium 38/38 and 7/7).
+r771=$(pgseg JS-771-early-measure | sed -n 's/.*\(EM771: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-771-early-measure: ${r771:-no result} (EM771: 38/38 passed)"
+pgseg JS-771-early-measure | grep -o '\[js\] EM771 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r771" = "EM771: 38/38 passed" ] || fail "sizes before DOMContentLoaded (JS-771-early-measure)"
+r771=$(pgseg JS-771-timer-measure | sed -n 's/.*\(TM771: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-771-timer-measure: ${r771:-no result} (TM771: 7/7 passed)"
+pgseg JS-771-timer-measure | grep -o '\[js\] TM771 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r771" = "TM771: 7/7 passed" ] || fail "sizes in a timer before DOMContentLoaded (JS-771-timer-measure)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
