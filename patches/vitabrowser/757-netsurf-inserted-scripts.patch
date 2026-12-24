@@ -1,0 +1,321 @@
+# netsurf: scripts that scripts insert can change the document (patch 757)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 756)
+#
+#
+# libdom reports an insertion from inside it, while the document takes no
+# changes. A script inserted by another one ran right there, so its
+# appendChild, setAttribute, innerHTML ... all failed (DOM exception 7).
+# - dom_event.c: html_scripts_hold() / html_scripts_release(): the bindings hold
+#   the scripts back while they insert and run them when the insertion is over,
+#   in tree order, after all nodes of a fragment are in, as HTML has it. A
+#   script element that has run does not run again when it is moved.
+# - script.c: document.currentScript is the running script for inline scripts
+#   and for external ones the parser waits for (it was null), the outer one
+#   again after a nested one, and null in a module.
+# - macsurf_qjs.c: appendChild and insertBefore, also through frame handles.
+diff --git a/content/handlers/html/dom_event.c b/content/handlers/html/dom_event.c
+--- a/content/handlers/html/dom_event.c
++++ b/content/handlers/html/dom_event.c
+@@ -265,6 +265,75 @@
+ }
+ 
+ 
++/* Unit 757: libdom says that a node was inserted from inside the insertion,
++ * with the document closed to changes (dispatching_mutation). A script run
++ * there could change nothing: every appendChild, setAttribute and innerHTML
++ * of an inline script that another script inserted failed (DOM exception 7).
++ * The bindings hold the scripts back while they insert, and run them when the
++ * insertion is over, as HTML has it: after all nodes of a fragment are in. */
++static struct held_script {
++	html_content *c;
++	dom_node *n;		/* with a reference */
++} *held_scripts;
++static unsigned int held_count, held_max;
++static unsigned int held_depth;
++
++static void
++dom_SCRIPT_showed_up(html_content *htmlc, dom_html_script_element *script);
++
++/* Keep a script for html_scripts_release(). false: run it now. */
++static bool script_hold(html_content *c, dom_node *n)
++{
++	if (held_depth == 0)
++		return false;
++	if (held_count == held_max) {
++		unsigned int max = held_max + 8;
++		struct held_script *h = realloc(held_scripts,
++				max * sizeof(*h));
++
++		if (h == NULL)
++			return false;
++		held_scripts = h;
++		held_max = max;
++	}
++	held_scripts[held_count].c = c;
++	held_scripts[held_count].n = dom_node_ref(n);
++	held_count++;
++	return true;
++}
++
++/* exported interface documented in html/private.h */
++void html_scripts_hold(void)
++{
++	held_depth++;
++}
++
++/* exported interface documented in html/private.h */
++void html_scripts_release(bool run)
++{
++	extern int macos9_content_is_live(struct content *c);
++	struct held_script *h;
++	unsigned int i, count;
++
++	assert(held_depth > 0);
++	if (--held_depth > 0 || held_count == 0)
++		return;
++
++	/* a script that runs can insert others: they have a list of their own */
++	h = held_scripts;
++	count = held_count;
++	held_scripts = NULL;
++	held_count = held_max = 0;
++
++	for (i = 0; i < count; i++) {
++		if (run && macos9_content_is_live(&h[i].c->base))
++			dom_SCRIPT_showed_up(h[i].c,
++				(dom_html_script_element *) h[i].n);
++		dom_node_unref(h[i].n);
++	}
++	free(h);
++}
++
+ /* handler for a SCRIPT which has been added to a tree */
+ static void
+ dom_SCRIPT_showed_up(html_content *htmlc, dom_html_script_element *script)
+@@ -339,6 +408,12 @@
+ 		return;
+ 	}
+ 
++	if (flags & DOM_HTML_SCRIPT_ELEMENT_FLAG_ALREADY_STARTED)
++		return;		/* unit 757: it was moved */
++
++	if (script_hold(htmlc, (dom_node *) script))
++		return;
++
+ 	macsurf_debug_log_writef("WORK scr showed_up RUN flags=%d", (int)flags);
+ 	html_script_js_inserted = true;
+ 	res = html_process_script(htmlc, (dom_node *) script);
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -560,6 +560,21 @@
+ extern bool html_script_js_inserted;
+ 
+ /**
++ * Unit 757: scripts put into the document from here on wait
++ *
++ * To be called before a change a script makes to the tree: libdom takes no
++ * changes while it reports one. Calls nest.
++ */
++void html_scripts_hold(void);
++
++/**
++ * The change is over: run the scripts it put in, in tree order
++ *
++ * \param run  false to forget them (the change failed)
++ */
++void html_scripts_release(bool run);
++
++/**
+  * document.write: give text to the parser, if a script it waits for runs
+  *
+  * \param c     The content whose script writes
+diff --git a/content/handlers/html/script.c b/content/handlers/html/script.c
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -201,6 +201,45 @@
+ }
+ 
+ 
++/* Unit 757: the script that runs, for document.currentScript. One can run
++ * inside another (it was inserted or written by that one), which has to be
++ * the current one again afterwards. */
++static struct running_script {
++	html_content *c;
++	dom_node *node;		/* referenced by who runs it */
++} g_running_script;
++
++/* A script element runs once, wherever it is moved to afterwards. */
++static void script_started(dom_node *node)
++{
++	dom_html_script_element_flags flags;
++
++	if (dom_html_script_element_get_flags((dom_html_script_element *) node,
++			&flags) == DOM_NO_ERR)
++		dom_html_script_element_set_flags(
++			(dom_html_script_element *) node, flags |
++			DOM_HTML_SCRIPT_ELEMENT_FLAG_ALREADY_STARTED);
++}
++
++/* node: NULL for a script that has no element or is a module */
++static struct running_script script_begins(html_content *c, dom_node *node)
++{
++	struct running_script outer = g_running_script;
++
++	g_running_script.c = c;
++	g_running_script.node = node;
++	js_set_current_script(c->js_thread, node);
++	return outer;
++}
++
++static void script_ended(html_content *c, struct running_script outer)
++{
++	g_running_script = outer;
++	js_set_current_script(c->js_thread,
++			outer.c == c ? outer.node : NULL);
++}
++
++
+ /* exported internal interface documented in html/html_internal.h */
+ nserror html_script_exec(html_content *c, bool allow_defer)
+ {
+@@ -305,9 +344,9 @@
+ 				 * getElementsByTagName fallback) come up empty -- killing
+ 				 * the bundle on its own prologue. Set before, cleared after,
+ 				 * so it is null outside script execution as the spec says. */
+-				if (s->node != NULL) {
+-					js_set_current_script(c->js_thread, s->node);
+-				}
++				/* unit 757: a module has none */
++				struct running_script outer = script_begins(c,
++					s->is_module ? NULL : s->node);
+ 				c->scripts_no_write++;
+ 				script_handler(c->js_thread, data, size,
+ 					       nsurl_access(hlcache_handle_get_url(s->data.handle)));
+@@ -315,10 +354,8 @@
+ 				/* Re-acquire BEFORE touching s again: script_handler is JS
+ 				 * and can realloc c->scripts. */
+ 				s = &(c->scripts[i]);
+-				if (s->node != NULL) {
+-					js_set_current_script(c->js_thread, NULL);
+-					s = &(c->scripts[i]);
+-				}
++				script_ended(c, outer);
++				s = &(c->scripts[i]);
+ 				have_run_something = true;
+ 				/* We have to re-acquire this here since the
+ 				 * c->scripts array may have been reallocated
+@@ -977,8 +1014,11 @@
+ 			 * script; what it writes goes where the parser is */
+ 			if (parser != NULL)
+ 				dom_hubbub_parser_script_begin(parser);
++			struct running_script outer = script_begins(parent,
++					s->is_module ? NULL : s->node);
+ 			script_handler(parent->js_thread, data, size,
+ 				       nsurl_access(hlcache_handle_get_url(s->data.handle)));
++			script_ended(parent, outer);
+ 			if (parser != NULL && parent->parser == parser)
+ 				dom_hubbub_parser_script_end(parser);
+ 		} else {
+@@ -1102,6 +1142,8 @@
+ 	dom_hubbub_error ret = DOM_HUBBUB_OK;
+ 	dom_exception exc; /* returned by libdom functions */
+ 
++	script_started(node);
++
+ 	/* src url */
+ 	ns_error = nsurl_join(c->base_url, dom_string_data(src), &joined);
+ 	if (ns_error != NSERROR_OK) {
+@@ -1347,10 +1389,17 @@
+ 	lwc_string_unref(lwcmimetype);
+ 
+ 	if (script_handler != NULL) {
++		struct running_script outer = script_begins(c, node);
++
++		if (dom_string_byte_length(script) > 0)
++			script_started(node);
++		/* what it writes or inserts is judged anew */
++		html_script_js_inserted = false;
+ 		script_handler(c->js_thread,
+ 			       (const uint8_t *)dom_string_data(script),
+ 			       dom_string_byte_length(script),
+ 			       "?inline script?");
++		script_ended(c, outer);
+ 	} else if (dom_string_byte_length(mimetype) == 9 &&
+ 		   strncasecmp(dom_string_data(mimetype), "importmap", 9) == 0) {
+ 		/* VitaBrowser patch 239: an import map, for the module
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -8709,6 +8709,7 @@
+ 			(dom_node *)el, (dom_node *)child_el, NULL);
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+ 	from = qjs_move_from((dom_node *)child_el, (dom_node *)el, &from_next);
++	html_scripts_hold();	/* unit 757 */
+ 	exc = macsurf_dom_node_append_child((dom_node *)el, (dom_node *)child_el,
+ 			&result);
+ 	if (result) macsurf_dom_node_unref(result);
+@@ -8716,6 +8717,7 @@
+ 	err = qjs_dom_mut_check(ctx, "appendChild", exc, (dom_node *)el,
+ 			(dom_node *)child_el);
+ 	if (JS_IsException(err)) {
++		html_scripts_release(false);
+ 		JS_FreeValue(ctx, observed_added);
+ 		return err;
+ 	}
+@@ -8728,6 +8730,7 @@
+ 		qjs_mut_audit("appendChild", (dom_node *)el, "<-", cb);
+ 	}
+ 	qjs_mark_dom_dirty(ctx, (void *) el, MACOS9_DOMMUT_APPENDCHILD);
++	html_scripts_release(true);
+ 	return JS_DupValue(ctx, argv[0]);
+ }
+ 
+@@ -9125,16 +9128,20 @@
+ 	if (arg == NULL) return JS_UNDEFINED; /* not a handle of this
+ 					       * document: dropped */
+ 	from = qjs_move_from(arg->node, st->node, &from_next);	/* unit 737 */
++	html_scripts_hold();	/* unit 757 */
+ 	exc = macsurf_dom_node_append_child(st->node, arg->node, &result);
+ 	if (result) macsurf_dom_node_unref(result);
+ 	qjs_move_mark(st->bind->child->ctx, from, from_next,
+ 			exc == DOM_NO_ERR);
+-	if (exc != DOM_NO_ERR) return JS_UNDEFINED; /* fail closed:
+-					       * no throw across */
++	if (exc != DOM_NO_ERR) {
++		html_scripts_release(false);
++		return JS_UNDEFINED; /* fail closed: no throw across */
++	}
+ 	qjs_mo_queue_for_heap(st->bind->child, QJS_MO_CHILD, st->node,
+ 			arg->node, NULL, NULL, NULL);	/* patch 317 */
+ 	qjs_mark_dom_dirty(st->bind->child->ctx, (void *)st->node,
+ 			MACOS9_DOMMUT_APPENDCHILD);
++	html_scripts_release(true);
+ 	return JS_DupValue(ctx, argv[0]);
+ }
+ 
+@@ -9189,6 +9196,7 @@
+ 			(dom_node *)new_el, (dom_node *)ref_el);
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+ 	from = qjs_move_from((dom_node *)new_el, (dom_node *)el, &from_next);
++	html_scripts_hold();	/* unit 757 */
+ 	exc = macsurf_dom_node_insert_before((dom_node *)el, (dom_node *)new_el,
+ 		(dom_node *)ref_el, &result);
+ 	if (result) macsurf_dom_node_unref(result);
+@@ -9200,6 +9208,7 @@
+ 	err = qjs_dom_mut_check(ctx, "insertBefore", exc, (dom_node *)el,
+ 			(dom_node *)new_el);
+ 	if (JS_IsException(err)) {
++		html_scripts_release(false);
+ 		JS_FreeValue(ctx, observed_added);
+ 		return err;
+ 	}
+@@ -9212,6 +9221,7 @@
+ 		qjs_mut_audit("insertBefore", (dom_node *)el, "<-", cb);
+ 	}
+ 	qjs_mark_dom_dirty(ctx, (void *) el, MACOS9_DOMMUT_INSERTBEFORE);
++	html_scripts_release(true);
+ 	return JS_DupValue(ctx, argv[0]);
+ }
+ 

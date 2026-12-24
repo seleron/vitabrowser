@@ -900,6 +900,7 @@ HTML-725-name file:///app0:/testpages/HTML-725-name.html
 CSS-750-grid file:///app0:/testpages/CSS-750-grid.html
 JS-743-write file:///app0:/testpages/JS-743-write.html
 JS-743-late file:///app0:/testpages/JS-743-late.html
+JS-757-inserted-script file:///app0:/testpages/JS-757-inserted-script.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3859,6 +3860,12 @@ for dw in JS-743-write:PT743:67 JS-743-late:PT743L:6; do
 	pgseg "$dwp" | grep -o "\[js\] $dwt.*FAIL.*" | head -8 | cut -c1-300 | sed 's/^/  /' || true
 	[ "$dwr" = "$dwt: $dwn/$dwn passed" ] || fail "document.write ($dwp)"
 done
+# Unit 757: a script that a script inserts can change the document, runs once and
+# is document.currentScript while it runs (Chromium 145/145).
+r757=$(pgseg JS-757-inserted-script | sed -n 's/.*\(IS757: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-757-inserted-script: ${r757:-no result} (IS757: 145/145 passed)"
+pgseg JS-757-inserted-script | grep -o '\[js\] IS757 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r757" = "IS757: 145/145 passed" ] || fail "inserted scripts (JS-757-inserted-script)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -36852,3 +36852,29 @@ show times (`JS-counters-local` +0.56, `JS-module-static-async` +0.11 the two fa
 - Not run on the Vita.
 
 **Gate.** gate756.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 757: scripts that scripts insert can change the document
+
+**Problem.** libdom reports an insertion from inside it, while the document takes no changes. A script that another script
+inserted ran right there, so its `appendChild`, `setAttribute`, `innerHTML` and the rest failed with DOM exception 7.
+Tag managers and loaders insert inline scripts all the time. Listed as left over by units 751 and 743.
+
+**Fix (patch 757, netsurf).** The bindings hold such scripts back while they insert and run them when the insertion is over,
+in tree order, after all nodes of a fragment are in, as HTML has it. A script element that has run does not run again when
+it is moved. `document.currentScript` is the running script for inline scripts and for external ones the parser waits for
+(it was null), the outer one again after a nested one, and null in a module.
+
+**Tests.** `JS-757-inserted-script` (IS757 145/145, the same page passes 145/145 in Chromium).
+
+**Taken out one by one** (rows left of 145): not held back: the page's own script does not finish; run again when moved 144;
+no current script inline 111, for external ones 143; the outer one not current again 139.
+
+**ASan.** Simulator: all 616 pages with scripts under the three units together, no memory error (leaks not counted, see 735); the 13
+module and script pages again after the module fix in 758.
+
+**Wide check.** Together with 758 and 759, see 759.
+
+**Left.** Scripts in the cloned content of a `<template>` do not run. An empty script element that is filled after it was
+inserted does not run. Not run on the Vita (the files compile for it).
+
+**Gate.** gate757.log exit 0, on the stack through the unit before it.
