@@ -1,0 +1,986 @@
+# libcss: :host, :host-context(), ::slotted(), ::part() and trees of sheets (patch 769)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 768)
+#
+#
+# - Selectors: :host, :host(list), :host-context(list), ::slotted(list), ::part(names).
+#   Rules that select by ::slotted() or ::part() are kept in a list of their own.
+# - css_select_ctx_set_scope(): the shadow tree of the element that is selected next, and
+#   the contexts of other trees whose rules may reach it. In one origin and importance the
+#   outer tree's rules win, and with !important the inner tree's.
+# - Combinators stop at the host. The host is matched in its own tree by :host only.
+# - An element at the top of a shadow tree inherits from the host.
+# - css_select_ctx_reaches(): has the context rules of that kind?
+diff --git a/include/libcss/select.h b/include/libcss/select.h
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -218,6 +218,48 @@
+ css_error css_select_ctx_get_sheet(css_select_ctx *ctx, uint32_t index,
+ 		const css_stylesheet **sheet);
+ 
++/**
++ * VitaBrowser patch 769: shadow trees.
++ *
++ * A context holds the sheets of ONE tree: the document's, or a shadow tree's
++ * (with the UA's and the user's in front). An element is selected for with
++ * the context of the tree it is in; other trees' sheets reach it by :host,
++ * ::slotted() and ::part() only, and are named by the "reaches" here.
++ */
++typedef enum css_select_reach_kind {
++	CSS_REACH_NONE,
++	CSS_REACH_HOST,		/**< the element is the tree's host */
++	CSS_REACH_SLOTTED,	/**< it is in a slot of the tree */
++	CSS_REACH_PART		/**< it is a part in the shadow tree of an
++				 * element of the tree */
++} css_select_reach_kind;
++
++typedef struct css_select_reach {
++	css_select_ctx *ctx;	/**< The other tree's context */
++	void *subject;		/**< The node its selectors are about: the
++				 * element itself, the slot, the host */
++	void *host;		/**< The other tree's host; NULL: a document */
++	css_select_reach_kind kind;
++} css_select_reach;
++
++typedef struct css_select_scope {
++	void *host;		/**< Host of the shadow tree the element is
++				 * in, NULL in a document */
++	const css_select_reach *reach;
++	uint32_t n_reach;	/**< In the order normal declarations count,
++				 * the weakest first */
++	/** The parent of a node, out of shadow trees too */
++	css_error (*composed_parent)(void *pw, void *node, void **parent);
++} css_select_scope;
++
++/** The scope for css_select_style() from now on; borrowed. NULL: none */
++void css_select_ctx_set_scope(css_select_ctx *ctx,
++		const css_select_scope *scope);
++
++/** Has any sheet selectors that reach out that way? */
++bool css_select_ctx_reaches(const css_select_ctx *ctx,
++		css_select_reach_kind kind);
++
+ css_error css_select_default_style(css_select_ctx *ctx,
+ 		css_select_handler *handler, void *pw,
+ 		css_computed_style **style);
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -1616,6 +1616,66 @@
+ 	return false;
+ }
+ 
++/**
++ * VitaBrowser patch 769: the names in ::part(a b), up to and including the
++ * closing ')', as the selector [part~=a][part~=b].
++ */
++static css_error parsePartNames(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_selector_sellist **result)
++{
++	css_selector_sellist *list;
++	css_selector *sel = NULL;
++	css_qname qname;
++	css_error error;
++	uint32_t n = 0;
++
++	list = malloc(sizeof(*list));
++	if (list == NULL)
++		return CSS_NOMEM;
++	list->count = 0;
++	list->specificity = 0;
++
++	qname.ns = c->strings[UNIVERSAL];
++	qname.name = c->strings[UNIVERSAL];
++	error = css__stylesheet_selector_create(c->sheet, &qname, &sel);
++	if (error != CSS_OK) {
++		free(list);
++		return error;
++	}
++	list->sel[list->count++] = sel;
++
++	while (error == CSS_OK) {
++		const css_token *token;
++		css_selector_detail_value value;
++		css_selector_detail det;
++
++		consumeWhitespace(vector, ctx);
++		token = parserutils_vector_iterate(vector, ctx);
++		if (token != NULL && n > 0 && tokenIsChar(token, ')')) {
++			*result = list;
++			return CSS_OK;
++		}
++		if (token == NULL || token->type != CSS_TOKEN_IDENT) {
++			error = CSS_INVALID;
++			break;
++		}
++		value.string = token->idata;
++		qname.ns = NULL;
++		qname.name = c->strings[PART];
++		error = css__stylesheet_selector_detail_init(c->sheet,
++				CSS_SELECTOR_ATTRIBUTE_INCLUDES, &qname, value,
++				CSS_SELECTOR_DETAIL_VALUE_STRING, false, &det);
++		if (error == CSS_OK)
++			error = css__stylesheet_selector_append_specific(
++					c->sheet, &list->sel[0], &det);
++		n++;
++	}
++
++	css__stylesheet_sellist_destroy(c->sheet, list);
++	return error;
++}
++
+ css_error parsePseudo(css_language *c, const parserutils_vector *vector,
+ 		int32_t *ctx, bool in_not, css_selector_detail *specific)
+ {
+@@ -1653,10 +1713,10 @@
+ 		{ IS_FN, CSS_SELECTOR_PSEUDO_CLASS },     /* fixes359 (#68) */
+ 		{ WHERE_FN, CSS_SELECTOR_PSEUDO_CLASS },  /* fixes359 (#68) */
+ 		{ HAS_FN, CSS_SELECTOR_PSEUDO_CLASS },    /* fixes361 (#67) */
+-		/* VitaBrowser (patch 102): shadow-DOM hosts. There are no shadow
+-		 * roots, so these never match; unknown, they invalidated whole
+-		 * selector lists -- Tailwind v4 defines its theme (--spacing,
+-		 * text sizes, fonts, radii) in ":root,:host{...}". */
++		/* VitaBrowser (patch 102, 769): a shadow tree's host. In a sheet
++		 * of the document these never match -- Tailwind v4 defines its
++		 * theme (--spacing, text sizes, fonts, radii) in
++		 * ":root,:host{...}". */
+ 		{ HOST, CSS_SELECTOR_PSEUDO_CLASS },
+ 		{ HOST_CONTEXT, CSS_SELECTOR_PSEUDO_CLASS },
+ 
+@@ -1670,7 +1730,9 @@
+ 		/* VitaBrowser: known, never matches (select.c falls through to
+ 		 * no-match). Unknown, it invalidated Tailwind v4's
+ 		 * "*,:before,:after,::backdrop{--tw-*:...}" list whole. */
+-		{ BACKDROP, CSS_SELECTOR_PSEUDO_ELEMENT }
++		{ BACKDROP, CSS_SELECTOR_PSEUDO_ELEMENT },
++		{ SLOTTED, CSS_SELECTOR_PSEUDO_ELEMENT },	/* patch 769 */
++		{ PART, CSS_SELECTOR_PSEUDO_ELEMENT }
+ 	};
+ 	css_selector_detail_value detail_value;
+ 	css_selector_detail_value_type value_type =
+@@ -1752,6 +1814,15 @@
+ 			pseudo_lut[lut_idx].index == HOST_CONTEXT))
+ 		return CSS_INVALID;
+ 
++	/* patch 769 */
++	if (pseudo_lut[lut_idx].index == HOST)
++		c->sheet->uses_host = true;
++	if (token->type != CSS_TOKEN_FUNCTION &&
++			(pseudo_lut[lut_idx].index == SLOTTED ||
++			pseudo_lut[lut_idx].index == PART ||
++			pseudo_lut[lut_idx].index == HOST_CONTEXT))
++		return CSS_INVALID;
++
+ 	if (token->type == CSS_TOKEN_FUNCTION) {
+ 		int fun_type = pseudo_lut[lut_idx].index;
+ 
+@@ -1801,8 +1872,40 @@
+ 			if (error != CSS_OK)
+ 				css__stylesheet_sellist_destroy(c->sheet, list);
+ 			return error;
+-		} else if (fun_type == HAS_FN || fun_type == HOST ||
+-				fun_type == HOST_CONTEXT) {
++		} else if (fun_type == HOST || fun_type == HOST_CONTEXT ||
++				fun_type == SLOTTED || fun_type == PART) {
++			/* patch 769: what is in the brackets is a list for
++			 * the host, the slotted element or the part */
++			css_selector_sellist *list = NULL;
++
++			error = (fun_type == PART) ?
++				parsePartNames(c, vector, ctx, &list) :
++				parseSelectorArgList(c, vector, ctx, true,
++						true, &list);
++			if (error != CSS_OK)
++				return error;
++
++			if (fun_type == SLOTTED || fun_type == PART)
++				list->specificity += CSS_SPECIFICITY_D;
++			else
++				list->specificity += CSS_SPECIFICITY_C;
++			if (fun_type == SLOTTED)
++				c->sheet->uses_slotted = true;
++			else if (fun_type == PART)
++				c->sheet->uses_part = true;
++			else
++				c->sheet->uses_host = true;
++
++			qname.name = c->strings[fun_type];
++			detail_value.sellist = list;
++			error = css__stylesheet_selector_detail_init(c->sheet,
++					type, &qname, detail_value,
++					CSS_SELECTOR_DETAIL_VALUE_SELLIST,
++					false, specific);
++			if (error != CSS_OK)
++				css__stylesheet_sellist_destroy(c->sheet, list);
++			return error;
++		} else if (fun_type == HAS_FN) {
+ 			/* fixes359 (#68) / fixes361 (#67) V1: consume tokens
+ 			 * up to the closing `)` and discard them. The
+ 			 * selector itself parses as a known pseudo-class so
+diff --git a/src/parse/propstrings.c b/src/parse/propstrings.c
+--- a/src/parse/propstrings.c
++++ b/src/parse/propstrings.c
+@@ -582,8 +582,10 @@
+ 	SMAP("placeholder"),
+ 	SMAP("file-selector-button"),
+ 	SMAP("backdrop"),	/* VitaBrowser: never matches */
+-	SMAP("host"),		/* VitaBrowser: never matches */
+-	SMAP("host-context"),	/* VitaBrowser: never matches */
++	SMAP("host"),
++	SMAP("host-context"),
++	SMAP("slotted"),	/* patch 769 */
++	SMAP("part"),
+ 	SMAP("is"),
+ 	SMAP("where"),
+ 	SMAP("has"),
+diff --git a/src/parse/propstrings.h b/src/parse/propstrings.h
+--- a/src/parse/propstrings.h
++++ b/src/parse/propstrings.h
+@@ -175,6 +175,7 @@
+ 	SMOOTH, HIGH_QUALITY, CRISP_EDGES, PIXELATED,
+ 	WAVY, FROM_FONT,
+ 	MARKER, PLACEHOLDER, FILE_SELECTOR_BUTTON, BACKDROP, HOST, HOST_CONTEXT,
++	SLOTTED, PART,		/* VitaBrowser patch 769 */
+ 	IS_FN, WHERE_FN, HAS_FN,
+ 	START, END,
+ 	MANUAL, INTER_WORD, INTER_CHARACTER, LAST, FORCE_END, ALLOW_END,
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -110,6 +110,8 @@
+ 	 * when no author sheet uses layers. */
+ 	css_layer_table *layers;
+ 	bool layers_valid;
++
++	const css_select_scope *scope;	/**< patch 769; borrowed */
+ };
+ 
+ /**
+@@ -177,6 +179,15 @@
+ static css_error match_selector_list(css_select_ctx *ctx, void *node,
+ 		const css_selector_sellist *list, css_select_state *state,
+ 		bool *match);
++static css_error match_deep_in_sheet(css_select_ctx *ctx,
++		const css_stylesheet *sheet, css_select_state *state);
++static css_error select_reaches(css_select_ctx *ctx, css_select_state *state);
++static css_error match_chain_at(css_select_ctx *ctx,
++		const css_selector *selector, css_select_state *state,
++		void *node, bool *match, css_pseudo_element *pseudo);
++static css_error match_host(css_select_ctx *ctx, void *node,
++		const css_selector_detail *detail, css_select_state *state,
++		bool *match);
+ static css_error cascade_style(const css_style *style, css_select_state *state);
+ extern uint32_t css__select_share_adoptions;
+ /* patch 558 - style-sharing outcome census (diagnostic). */
+@@ -1529,8 +1540,9 @@
+ 	css_error error;
+ 	css_select_state state;
+ 	css_hint *hints = NULL;
+-	void *parent = NULL;
++	void *parent = NULL, *dom_parent;
+ 	struct css_node_data *share;
++	bool reached;
+ 	/* patch 558: take the UA / user snapshots that 'revert' needs only
+ 	 * once a pass has shown this element needs them (see redo_revert). */
+ 	bool track_revert = false;
+@@ -1554,17 +1566,32 @@
+ 	}
+ 
+ 	css__select_calls++;	/* patch 558 census */
++	dom_parent = parent;
++	/* patch 769: at the top of a shadow tree, too, there is something to
++	 * inherit from */
++	if (parent == NULL && ctx->scope != NULL)
++		parent = ctx->scope->host;
+ 
+ select_again:
++	reached = false;
+ 	origin = CSS_ORIGIN_UA;
+ 	hints = NULL;
+ 	nhints = 0;
+ 
+ 	error = css_select__initialise_selection_state(
+-			&state, node, parent, media, unit_ctx, handler, pw);
++			&state, node, dom_parent, media, unit_ctx, handler, pw);
+ 	if (error != CSS_OK)
+ 		return error;
+ 
++	if (ctx->scope != NULL) {
++		state.scope = ctx->scope;
++		state.scope_host = ctx->scope->host;
++		/* what reaches in depends on more than sharing looks at */
++		if (ctx->scope->n_reach > 0)
++			state.node_data->flags |=
++					CSS_NODE_FLAGS_TAINT_PSEUDO_CLASS;
++	}
++
+ 	/* fixes1268c (#167) - seed this element's custom-property
+ 	 * environment from its parent's BEFORE any rule cascades, so a
+ 	 * local definition naturally overrides an inherited one (own
+@@ -1596,6 +1623,10 @@
+ 	}
+ 
+ 	/* Check if we can share another node's style */
++	if (ctx->scope != NULL && ctx->scope->n_reach > 0) {
++		share = NULL;	/* patch 769 */
++		error = CSS_OK;
++	} else
+ 	error = css_select_style__get_sharable_node_data(node, &state, &share);
+ 	if (error != CSS_OK) {
+ 		goto cleanup;
+@@ -1715,6 +1746,14 @@
+ 			origin = s.origin;
+ 		}
+ 
++		/* patch 769: in front of the tree's own sheets */
++		if (s.origin == CSS_ORIGIN_AUTHOR && reached == false) {
++			reached = true;
++			error = select_reaches(ctx, &state);
++			if (error != CSS_OK)
++				goto cleanup;
++		}
++
+ 		if (mq__list_match(s.media, unit_ctx, media, &ctx->str) &&
+ 				s.sheet->disabled == false) {
+ 			error = select_from_sheet(ctx, s.sheet, s.origin,
+@@ -1726,6 +1765,28 @@
+ 		}
+ 	}
+ 
++	/* patch 769: the tree has no sheets of its own */
++	if (reached == false && ctx->scope != NULL &&
++			ctx->scope->n_reach > 0) {
++		if (state.revert != NULL && origin != CSS_ORIGIN_AUTHOR) {
++			for (j = 0; j < CSS_PSEUDO_ELEMENT_COUNT; j++) {
++				if (state.results->styles[j] == NULL)
++					continue;
++				error = css__computed_style_clone(
++						state.results->styles[j],
++						&state.revert[origin].style[j]);
++				if (error != CSS_OK)
++					goto cleanup;
++				memcpy(state.revert[origin].props,
++				       state.props, sizeof(state.props));
++			}
++			origin = CSS_ORIGIN_AUTHOR;
++		}
++		error = select_reaches(ctx, &state);
++		if (error != CSS_OK)
++			goto cleanup;
++	}
++
+ 	/* Consider any inline style for the node */
+ 	if (inline_style != NULL) {
+ 		css_rule_selector *sel =
+@@ -2252,7 +2313,9 @@
+ 			state->layer_ranks = (layer_inst != -1) ?
+ 				ctx->layers->inst[layer_inst].ranks : NULL;
+ 
+-			error = match_selectors_in_sheet(ctx, s, state);
++			error = (state->deep_target != NULL) ?
++				match_deep_in_sheet(ctx, s, state) :
++				match_selectors_in_sheet(ctx, s, state);
+ 			if (error != CSS_OK)
+ 				return error;
+ 
+@@ -2636,6 +2699,161 @@
+ 	state->next_reject--;
+ }
+ 
++/**
++ * VitaBrowser patch 769: where a rule stands in the cascade (patch 696's two
++ * keys). Of two trees' normal declarations the outer tree's count, so :host
++ * and ::slotted() rules go under everything of the element's own tree and
++ * ::part() rules over it, over its style attribute too; for important ones
++ * it is the other way round.
++ */
++static void set_cascade_place(css_select_state *state,
++		const css_selector *selector)
++{
++	uint32_t spec = selector->specificity;
++	uint8_t rank;
++
++	if (state->current_origin != CSS_ORIGIN_AUTHOR) {
++		state->current_specificity = spec;
++		state->current_specificity_important = spec;
++		return;
++	}
++	switch (state->reach) {
++	case CSS_REACH_NONE:
++		/* patch 696: the layer decides before the specificity */
++		rank = (state->layer_ranks != NULL) ?
++				state->layer_ranks[selector->rule->layer] : 0;
++		state->current_specificity = css__layer_key(spec, rank);
++		state->current_specificity_important =
++				css__layer_key_important(spec, rank);
++		break;
++	case CSS_REACH_HOST:
++		spec &= 0x7fffffu;
++		state->current_specificity = spec;
++		state->current_specificity_important =
++				(CSS_LAYER_KEY_INLINE << 24) | 0x800000u | spec;
++		break;
++	case CSS_REACH_SLOTTED:
++		spec &= 0x7fffffu;
++		state->current_specificity = 0x800000u | spec;
++		state->current_specificity_important =
++				(CSS_LAYER_KEY_INLINE << 24) | spec;
++		break;
++	case CSS_REACH_PART:
++		state->current_specificity = (CSS_LAYER_KEY_INLINE << 24) |
++				(spec & 0xffffffu);
++		state->current_specificity_important = 0;
++		break;
++	}
++}
++
++/** patch 769: the end of match_selector_chain(), also for ::slotted() ... */
++static css_error cascade_rule(css_select_ctx *ctx,
++		const css_selector *selector, css_select_state *state,
++		css_pseudo_element pseudo)
++{
++	css_error error;
++
++	set_cascade_place(state, selector);
++
++	/* Ensure that the appropriate computed style exists */
++	if (state->results->styles[pseudo] == NULL) {
++		error = css__computed_style_create(
++				&state->results->styles[pseudo], ctx->calc);
++		if (error != CSS_OK)
++			return error;
++	}
++
++	state->current_pseudo = pseudo;
++	state->computed = state->results->styles[pseudo];
++
++	return cascade_style(((css_rule_selector *) selector->rule)->style,
++			state);
++}
++
++/**
++ * VitaBrowser patch 769: the ::slotted() and ::part() rules of a sheet.
++ * Their selector is about the slot or the host and the element
++ * selected for must match what is in the brackets.
++ */
++static css_error match_deep_in_sheet(css_select_ctx *ctx,
++		const css_stylesheet *sheet, css_select_state *state)
++{
++	struct { const css_selector *sel; css_pseudo_element pseudo; } hit[64], h;
++	uint32_t i, n = 0;
++	int32_t j;
++	css_error error;
++
++	for (i = 0; i < sheet->n_deep && n < N_ELEMENTS(hit); i++) {
++		bool match = false;
++
++		h.sel = sheet->deep[i];
++		h.pseudo = CSS_PSEUDO_ELEMENT_NONE;
++		error = match_chain_at(ctx, h.sel, state,
++				state->scope->reach[state->reach_i].subject,
++				&match, &h.pseudo);
++		if (error != CSS_OK)
++			return error;
++		if (match == false || mq_rule_good_for_media(h.sel->rule,
++				state->unit_ctx, state->media,
++				&ctx->str) == false)
++			continue;
++		/* by specificity, then as written: as the hash gives them */
++		for (j = (int32_t) n - 1; j >= 0 && hit[j].sel->specificity >
++				h.sel->specificity; j--)
++			hit[j + 1] = hit[j];
++		hit[j + 1] = h;
++		n++;
++	}
++	for (i = 0; i < n; i++) {
++		error = cascade_rule(ctx, hit[i].sel, state, hit[i].pseudo);
++		if (error != CSS_OK)
++			return error;
++	}
++	return CSS_OK;
++}
++
++/** patch 769: what other trees' sheets say about the element */
++static css_error select_reaches(css_select_ctx *ctx, css_select_state *state)
++{
++	uint32_t i, k;
++	css_error error = CSS_OK;
++
++	if (state->scope == NULL)
++		return CSS_OK;
++
++	for (i = 0; i < state->scope->n_reach && error == CSS_OK; i++) {
++		const css_select_reach *r = &state->scope->reach[i];
++
++		state->reach = r->kind;
++		state->reach_i = i;
++		state->scope_host = r->host;
++		state->deep_target = (r->kind == CSS_REACH_HOST) ?
++				NULL : state->node;
++		/* the cache is about the ancestors in the other tree */
++		state->next_reject = state->reject_cache +
++				N_ELEMENTS(state->reject_cache) - 1;
++
++		for (k = 0; k < r->ctx->n_sheets && error == CSS_OK; k++) {
++			const css_select_sheet *s = &r->ctx->sheets[k];
++
++			if (s->origin != CSS_ORIGIN_AUTHOR ||
++					s->sheet->disabled ||
++					!mq__list_match(s->media,
++						state->unit_ctx, state->media,
++						&ctx->str))
++				continue;
++			error = select_from_sheet(ctx, s->sheet, s->origin,
++					-1, state);
++		}
++	}
++	state->reach = CSS_REACH_NONE;
++	state->deep_target = NULL;
++	state->scope_host = state->scope->host;
++	state->next_reject = state->reject_cache +
++			N_ELEMENTS(state->reject_cache) - 1;
++	return error;
++}
++
+ css_error match_selector_chain(css_select_ctx *ctx,
+ 		const css_selector *selector, css_select_state *state)
+ {
+@@ -2732,34 +2950,7 @@
+ 	} while (s != NULL);
+ 
+ 	/* If we got here, then the entire selector chain matched, so cascade */
+-	if (state->current_origin == CSS_ORIGIN_AUTHOR) {
+-		/* patch 696: the layer decides before the specificity */
+-		uint8_t rank = (state->layer_ranks != NULL) ?
+-				state->layer_ranks[selector->rule->layer] : 0;
+-
+-		state->current_specificity = css__layer_key(
+-				selector->specificity, rank);
+-		state->current_specificity_important =
+-				css__layer_key_important(
+-						selector->specificity, rank);
+-	} else {
+-		state->current_specificity = selector->specificity;
+-		state->current_specificity_important = selector->specificity;
+-	}
+-
+-	/* Ensure that the appropriate computed style exists */
+-	if (state->results->styles[pseudo] == NULL) {
+-		error = css__computed_style_create(
+-				&state->results->styles[pseudo], ctx->calc);
+-		if (error != CSS_OK)
+-			return error;
+-	}
+-
+-	state->current_pseudo = pseudo;
+-	state->computed = state->results->styles[pseudo];
+-
+-	return cascade_style(((css_rule_selector *) selector->rule)->style,
+-			state);
++	return cascade_rule(ctx, selector, state, pseudo);
+ }
+ 
+ /**
+@@ -2769,7 +2960,7 @@
+  */
+ static css_error match_chain_at(css_select_ctx *ctx,
+ 		const css_selector *selector, css_select_state *state,
+-		void *node, bool *match)
++		void *node, bool *match, css_pseudo_element *pseudo)
+ {
+ 	const css_selector *s = selector;
+ 	void *n = node;
+@@ -2787,7 +2978,7 @@
+ 			return error;
+ 	}
+ 
+-	error = match_details(ctx, node, &s->data, state, match, NULL);
++	error = match_details(ctx, node, &s->data, state, match, pseudo);
+ 	if (error != CSS_OK || *match == false)
+ 		return error;
+ 
+@@ -2830,7 +3021,8 @@
+ 	*match = false;
+ 
+ 	for (i = 0; i < list->count; i++) {
+-		error = match_chain_at(ctx, list->sel[i], state, node, match);
++		error = match_chain_at(ctx, list->sel[i], state, node, match,
++				NULL);
+ 		if (error != CSS_OK || *match)
+ 			return error;
+ 	}
+@@ -2846,6 +3038,12 @@
+ 	void *n = node;
+ 	css_error error;
+ 
++	/* patch 769: a tree's selectors do not look beyond its host */
++	if (n == state->scope_host && n != NULL) {
++		*next_node = NULL;
++		return CSS_OK;
++	}
++
+ 	do {
+ 		bool match = false;
+ 
+@@ -2970,6 +3168,12 @@
+ 	do {
+ 		bool match = false;
+ 
++		/* patch 769: nothing of the tree is beyond its host */
++		if (n == state->scope_host) {
++			n = NULL;
++			break;
++		}
++
+ 		/* Find candidate node */
+ 		switch (type) {
+ 		case CSS_COMBINATOR_ANCESTOR:
+@@ -2977,6 +3181,8 @@
+ 			error = state->handler->parent_node(state->pw, n, &n);
+ 			if (error != CSS_OK)
+ 				return error;
++			if (n == NULL)	/* patch 769: at the root */
++				n = state->scope_host;
+ 			break;
+ 		case CSS_COMBINATOR_SIBLING:
+ 		case CSS_COMBINATOR_GENERIC_SIBLING:
+@@ -3030,6 +3236,13 @@
+ 	else
+ 		detail = NULL;
+ 
++	/* patch 769: a tree's selectors see nothing of its host but that it is
++	 * the host */
++	if (node == state->scope_host && node != NULL && detail == NULL) {
++		*match = false;
++		return CSS_OK;
++	}
++
+ 	/* We match by default (if there are no details other than the element
+ 	 * selector, then we must match) */
+ 	*match = true;
+@@ -3041,7 +3254,36 @@
+ 	 * can be avoided unless absolutely necessary)? */
+ 
+ 	while (detail != NULL) {
+-		error = match_detail(ctx, node, detail, state, match, &pseudo);
++		if (node == state->scope_host && node != NULL &&
++				detail->type != CSS_SELECTOR_PSEUDO_ELEMENT &&
++				(detail->type != CSS_SELECTOR_PSEUDO_CLASS ||
++				(detail->qname.name != ctx->str.host &&
++				 (detail->negate || detail->value_type !=
++					CSS_SELECTOR_DETAIL_VALUE_SELLIST)))) {
++			*match = false;		/* patch 769 */
++			return CSS_OK;
++		}
++		if (detail->type == CSS_SELECTOR_PSEUDO_ELEMENT &&
++				detail->value_type ==
++				CSS_SELECTOR_DETAIL_VALUE_SELLIST) {
++			/* patch 769: ::slotted() / ::part() -- the rest is
++			 * about the element selected for */
++			void *host = state->scope_host;
++
++			*match = false;
++			if (state->deep_target == NULL || detail->qname.name !=
++					(state->reach == CSS_REACH_PART ?
++					ctx->str.part : ctx->str.slotted))
++				return CSS_OK;
++			node = state->deep_target;
++			state->scope_host = NULL;
++			error = match_selector_list(ctx, node,
++					detail->value.sellist, state, match);
++			state->scope_host = host;
++		} else {
++			error = match_detail(ctx, node, detail, state, match,
++					&pseudo);
++		}
+ 		if (error != CSS_OK)
+ 			return error;
+ 
+@@ -3079,6 +3321,35 @@
+ 	}
+ }
+ 
++/** patch 769: :host, :host(), :host-context() */
++static css_error match_host(css_select_ctx *ctx, void *node,
++		const css_selector_detail *detail, css_select_state *state,
++		bool *match)
++{
++	void *host = state->scope_host;
++	css_error error = CSS_OK;
++
++	*match = (host != NULL && node == host);
++	if (*match == false || detail->value_type !=
++			CSS_SELECTOR_DETAIL_VALUE_SELLIST)
++		return CSS_OK;
++
++	/* seen from outside it has a name, classes and attributes */
++	state->scope_host = NULL;
++	do {
++		error = match_selector_list(ctx, node, detail->value.sellist,
++				state, match);
++		if (error != CSS_OK || *match ||
++				detail->qname.name == ctx->str.host ||
++				state->scope->composed_parent == NULL)
++			break;
++		error = state->scope->composed_parent(state->pw, node, &node);
++	} while (error == CSS_OK && node != NULL);
++	state->scope_host = host;
++
++	return error;
++}
++
+ css_error match_detail(css_select_ctx *ctx, void *node,
+ 		const css_selector_detail *detail, css_select_state *state,
+ 		bool *match, css_pseudo_element *pseudo_element)
+@@ -3258,6 +3529,9 @@
+ 		} else if (detail->qname.name == ctx->str.checked) {
+ 			error = state->handler->node_is_checked(state->pw,
+ 					node, match);
++		} else if (detail->qname.name == ctx->str.host ||
++				detail->qname.name == ctx->str.host_context) {
++			error = match_host(ctx, node, detail, state, match);
+ 		} else if (detail->value_type ==
+ 				CSS_SELECTOR_DETAIL_VALUE_SELLIST) {
+ 			/* VitaBrowser: :is() / :where(). The arguments' own
+@@ -3538,6 +3812,47 @@
+ }
+ 
+ /* fixes1268c (#167) - custom-property inheritance handoff. See select.h. */
++/* patch 769, documented in select.h */
++void css_select_ctx_set_scope(css_select_ctx *ctx,
++		const css_select_scope *scope)
++{
++	if (ctx != NULL)
++		ctx->scope = scope;
++}
++
++static bool sheet_reaches(const css_stylesheet *sheet,
++		css_select_reach_kind kind)
++{
++	const css_rule *r;
++
++	if ((kind == CSS_REACH_HOST && sheet->uses_host) ||
++			(kind == CSS_REACH_SLOTTED && sheet->uses_slotted) ||
++			(kind == CSS_REACH_PART && sheet->uses_part))
++		return true;
++	for (r = sheet->rule_list; r != NULL && (r->type == CSS_RULE_CHARSET ||
++			r->type == CSS_RULE_IMPORT); r = r->next) {
++		if (r->type == CSS_RULE_IMPORT &&
++				((const css_rule_import *) r)->sheet != NULL &&
++				sheet_reaches(((const css_rule_import *)
++						r)->sheet, kind))
++			return true;
++	}
++	return false;
++}
++
++bool css_select_ctx_reaches(const css_select_ctx *ctx,
++		css_select_reach_kind kind)
++{
++	uint32_t i;
++
++	for (i = 0; ctx != NULL && i < ctx->n_sheets; i++) {
++		if (ctx->sheets[i].origin == CSS_ORIGIN_AUTHOR &&
++				sheet_reaches(ctx->sheets[i].sheet, kind))
++			return true;
++	}
++	return false;
++}
++
+ css_error css_select_ctx_set_parent_custom_env(css_select_ctx *ctx,
+ 		css_custom_env *env)
+ {
+diff --git a/src/select/select.h b/src/select/select.h
+--- a/src/select/select.h
++++ b/src/select/select.h
+@@ -174,6 +174,15 @@
+ 	uint32_t current_seq;
+ 	uint32_t next_seq;
+ 
++	/* VitaBrowser patch 769: the host of the shadow tree whose sheets
++	 * are matched (only :host matches it), the reach they are matched
++	 * for, and the element that ::slotted() / ::part() must match. */
++	void *scope_host;
++	void *deep_target;
++	css_select_reach_kind reach;
++	uint32_t reach_i;
++	const struct css_select_scope *scope;
++
+ 	/* VitaBrowser patch 696: for author rules current_specificity holds
+ 	 * the cascade layer above the specificity (css__layer_key), and this
+ 	 * the same for the rule's !important declarations, whose layers
+diff --git a/src/select/strings.c b/src/select/strings.c
+--- a/src/select/strings.c
++++ b/src/select/strings.c
+@@ -198,6 +198,30 @@
+ 		return css_error_from_lwc_error(error);
+ 
+ 	error = lwc_intern_string(
++			"host", SLEN("host"),
++			&str->host);
++	if (error != lwc_error_ok)
++		return css_error_from_lwc_error(error);
++
++	error = lwc_intern_string(
++			"host-context", SLEN("host-context"),
++			&str->host_context);
++	if (error != lwc_error_ok)
++		return css_error_from_lwc_error(error);
++
++	error = lwc_intern_string(
++			"slotted", SLEN("slotted"),
++			&str->slotted);
++	if (error != lwc_error_ok)
++		return css_error_from_lwc_error(error);
++
++	error = lwc_intern_string(
++			"part", SLEN("part"),
++			&str->part);
++	if (error != lwc_error_ok)
++		return css_error_from_lwc_error(error);
++
++	error = lwc_intern_string(
+ 			"width", SLEN("width"),
+ 			&str->width);
+ 	if (error != lwc_error_ok)
+@@ -264,6 +288,10 @@
+ 	lwc_string_unref(str->marker);              /* fixes358 (#70) */
+ 	lwc_string_unref(str->placeholder);         /* fixes359 (#71) */
+ 	lwc_string_unref(str->file_selector_button); /* fixes359 (#71) */
++	lwc_string_unref(str->host);
++	lwc_string_unref(str->host_context);
++	lwc_string_unref(str->slotted);
++	lwc_string_unref(str->part);
+ 
+ 	lwc_string_unref(str->width);
+ 	lwc_string_unref(str->height);
+diff --git a/src/select/strings.h b/src/select/strings.h
+--- a/src/select/strings.h
++++ b/src/select/strings.h
+@@ -43,6 +43,10 @@
+ 	lwc_string *marker;   /* fixes358 (#70) */
+ 	lwc_string *placeholder; /* fixes359 (#71) */
+ 	lwc_string *file_selector_button; /* fixes359 (#71) */
++	lwc_string *host;		/* patch 769: shadow trees */
++	lwc_string *host_context;
++	lwc_string *slotted;
++	lwc_string *part;
+ 
+ 	lwc_string *width;
+ 	lwc_string *height;
+diff --git a/src/stylesheet.c b/src/stylesheet.c
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -303,6 +303,7 @@
+ 		lwc_string_unref(sheet->layers[index]);
+ 	free(sheet->layers);
+ 	free(sheet->layer_events);
++	free(sheet->deep);	/* patch 769 */
+ 
+ 	/* destroy string vector */
+ 	for (index = 0; index < sheet->string_vector_c; index++) {
+@@ -1695,6 +1696,56 @@
+  * \param rule	 Rule to consider
+  * \return CSS_OK on success, appropriate error otherwise
+  */
++/* patch 769: ::slotted() or ::part() -- the selector's subject is another
++ * element than the one it styles, so the hash would look for the wrong one */
++static bool _selector_is_deep(const css_selector *sel)
++{
++	const css_selector_detail *d;
++
++	for (d = &sel->data; d != NULL; d = d->next ? d + 1 : NULL) {
++		if (d->type == CSS_SELECTOR_PSEUDO_ELEMENT && d->value_type ==
++				CSS_SELECTOR_DETAIL_VALUE_SELLIST)
++			return true;
++	}
++	return false;
++}
++
++static css_error _insert_selector(css_stylesheet *sheet, css_selector *sel)
++{
++	if (_selector_is_deep(sel) == false)
++		return css__selector_hash_insert(sheet->selectors, sel);
++
++	if ((sheet->n_deep & 7) == 0) {
++		css_selector **grown = realloc(sheet->deep,
++				(sheet->n_deep + 8) * sizeof(*grown));
++
++		if (grown == NULL)
++			return CSS_NOMEM;
++		sheet->deep = grown;
++	}
++	sheet->deep[sheet->n_deep++] = sel;
++	return CSS_OK;
++}
++
++static css_error _remove_selector(css_stylesheet *sheet, css_selector *sel)
++{
++	uint32_t i;
++
++	if (_selector_is_deep(sel) == false)
++		return css__selector_hash_remove(sheet->selectors, sel);
++
++	for (i = 0; i < sheet->n_deep; i++) {
++		if (sheet->deep[i] == sel) {
++			sheet->n_deep--;
++			memmove(&sheet->deep[i], &sheet->deep[i + 1],
++					(sheet->n_deep - i) *
++					sizeof(*sheet->deep));
++			break;
++		}
++	}
++	return CSS_OK;
++}
++
+ css_error _add_selectors(css_stylesheet *sheet, css_rule *rule)
+ {
+ 	css_error error;
+@@ -1714,16 +1765,14 @@
+ 		for (i = 0; i < rule->items; i++) {
+ 			css_selector *sel = s->selectors[i];
+ 
+-			error = css__selector_hash_insert(
+-					sheet->selectors, sel);
++			error = _insert_selector(sheet, sel);
+ 			if (error != CSS_OK) {
+ 				/* Failed, revert our changes */
+ 				for (i--; i >= 0; i--) {
+ 					sel = s->selectors[i];
+ 
+ 					/* Ignore errors */
+-					css__selector_hash_remove(
+-							sheet->selectors, sel);
++					_remove_selector(sheet, sel);
+ 				}
+ 
+ 				return error;
+@@ -1777,7 +1826,7 @@
+ 		for (i = 0; i < rule->items; i++) {
+ 			css_selector *sel = s->selectors[i];
+ 
+-			error = css__selector_hash_remove(sheet->selectors, sel);
++			error = _remove_selector(sheet, sel);
+ 			if (error != CSS_OK)
+ 				return error;
+ 		}
+diff --git a/src/stylesheet.h b/src/stylesheet.h
+--- a/src/stylesheet.h
++++ b/src/stylesheet.h
+@@ -298,6 +298,15 @@
+ 	uint32_t n_layers;
+ 	css_layer_event *layer_events;
+ 	uint32_t n_layer_events;
++
++	/* VitaBrowser patch 769: selectors whose subject is not the element
++	 * they style (::slotted(), ::part()); they are not in the hash.
++	 * And which of the shadow tree selectors the sheet has. */
++	css_selector **deep;
++	uint32_t n_deep;
++	bool uses_host;
++	bool uses_slotted;
++	bool uses_part;
+ };
+ 
+ css_error css__stylesheet_mention_layer(css_stylesheet *sheet,

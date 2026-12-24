@@ -37252,3 +37252,39 @@ before it had finished in the old run and after it, 7/7, in the new one; without
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate768.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 769: shadow trees have their own style sheets
+
+**Problem.** Web components have been drawn since patch 488, but a `<style>` in a shadow tree did nothing, and the document's rules reached in. So every
+component that brings its CSS (nearly all do) was shown without it, `:host { display: block }` did nothing, and `adoptedStyleSheets` of a
+shadow root was a list nobody read.
+
+**Fix (patch 769, libcss and netsurf).**
+- An element in a shadow tree takes the UA's sheets and those of its tree: `<style>`, `<link>`, then `adoptedStyleSheets`. The document's stop
+  at the edge; what is inherited comes from the host, and slotted elements keep the rules of the tree that they are written in.
+- `:host`, `:host()`, `:host-context()`, `::slotted()` (also through a slot in a slot) and `::part()`, with the order between trees that the standard gives:
+  the outer tree wins, with `!important` the inner one.
+- Pages have a component many times. A sheet is parsed once per text and a selection context made once per list of sheets (`html/shadow_css.c`).
+- A change in a tree, of its sheets, or of an attribute that `:host()` or `::slotted()` may ask for styles the host and all below it again. Before, only
+  the content was built again, and blocks whose elements were the same were kept with their old style.
+- A `<link>` in a shadow tree is fetched when the tree gets into the page, and gets its `load` event (unit 768). `ShadowRoot.styleSheets`.
+
+**Tests.** `JS-769-shadow-styles` (SS769 65/65; Chromium 65/65), also as a file.
+
+**Taken out one by one** (rows left; of 58 when it says so, the last seven rows were added after): no sheets of a tree 14 of 58; the page's
+sheets inside 25 of 58; no `:host` 42 of 58; no `::slotted()` 52 of 58; no slot in a slot 57 of 58; nested slots the other way round 57 of 58; no
+`::part()` 54 of 58; adopted sheets left out 54 of 58; links left out 57 of 58; links not looked for early 59 of 60; a changed tree keeps its list 61
+of 65; attributes that do not matter 59 of 60; the content only and not the host 55 of 58; marks in a tree lost 54 of 58; a changed `<style>` not told 57 of
+58; a link in a tree counts for the page 59 of 60; no `.sheet` in a tree: the page does not finish; no `styleSheets` 59 of 60. Two stay green: a `<style>`
+in a tree handed on to the document's list (which refuses it itself), and a freed sheet not taken out of a set (memory safety; ASan's to find).
+
+**ASan.** 629 test pages, all with exit code 0 and no report, for the first time with libcss built for ASan too.
+
+**Wide check.** 726 test pages against Chromium, 768 -> 769: mean distance 1.284 -> 1.300; 3 closer (`IN-shadow-drawing` 0.18 -> 0.00 and `IN-shadow-taps`
+0.25 -> 0.01: they have styles in shadow trees), 3 farther (`JS-list-nested-stall`, which had not finished when it was photographed before and has now, 7/7, and two frame
+pages by 0.2 or less).
+
+**Left.** `@import` in a sheet of a shadow tree is left out. `:host:hover` and the other pointer states are not followed (nor are they in the page's sheets).
+More than 64 sheets in one tree: the rest is left out. Found on the way, for every element and on purpose (fixes1132): a `height` of 0 or 1 px is measured as high as what is in it. Not run on the Vita (the files compile for it).
+
+**Gate.** gate769.log exit 0, on the stack through the unit before it.

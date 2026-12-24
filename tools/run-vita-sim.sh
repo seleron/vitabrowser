@@ -913,6 +913,7 @@ JS-765-made-documents file:///app0:/testpages/JS-765-made-documents.html
 JS-766-xml file:///app0:/testpages/JS-766-xml.html
 JS-767-sheets-now file:///app0:/testpages/JS-767-sheets-now.html
 JS-768-links file:///app0:/testpages/JS-768-links.html
+JS-769-shadow-styles file:///app0:/testpages/JS-769-shadow-styles.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3947,6 +3948,12 @@ r768=$(pgseg JS-768-links | sed -n 's/.*\(LK768: [0-9]*\/[0-9]* passed\).*/\1/p'
 echo "  JS-768-links: ${r768:-no result} (LK768: 42/42 passed)"
 pgseg JS-768-links | grep -o '\[js\] LK768 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r768" = "LK768: 42/42 passed" ] || fail "links and sheets as scripts use them (JS-768-links)"
+# Unit 769: the style sheets of shadow trees: :host, ::slotted(), ::part(), <link>,
+# adoptedStyleSheets, changes of them (Chromium 65/65).
+r769=$(pgseg JS-769-shadow-styles | sed -n 's/.*\(SS769: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-769-shadow-styles: ${r769:-no result} (SS769: 65/65 passed)"
+pgseg JS-769-shadow-styles | grep -o '\[js\] SS769 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r769" = "SS769: 65/65 passed" ] || fail "the sheets of shadow trees (JS-769-shadow-styles)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -1,0 +1,1675 @@
+# netsurf: the style sheets of shadow trees (patch 769)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 768)
+#
+#
+# Shadow trees have been drawn since patch 488, with the document's rules and without their
+# own. Now a tree's elements take the UA's sheets and those of the tree, and the document's
+# stop at its edge.
+# - html/shadow_css.c: a tree's list of sheets: its <style>s and <link>s, then its
+#   adoptedStyleSheets. It is made when the tree is styled first and again after a change.
+#   A sheet is parsed once per text and a selection context made once per list, however
+#   often a page has the component.
+# - box_construct.c: box_get_style_with_select_ctx() takes the tree's context, and tells
+#   libcss which other trees may reach the element: :host, ::slotted(), ::part().
+# - html/css.c: a <link> in a shadow tree is fetched as soon as the tree is in the page and
+#   is not one of the document's sheets.
+# - macos9_reconvert.c, html.c: a change in a tree, of its sheets, or of an attribute that
+#   :host() or ::slotted() may ask for styles the host and all below it again. The content
+#   alone was built again before, and blocks whose elements were the same were kept.
+# - vita_polyfill.js: adoptedStyleSheets of shadow roots reach the engine;
+#   ShadowRoot.styleSheets; .sheet of a <style> in a shadow tree.
+diff --git a/content/handlers/css/css.c b/content/handlers/css/css.c
+--- a/content/handlers/css/css.c
++++ b/content/handlers/css/css.c
+@@ -42,6 +42,7 @@
+ #include "css/hints.h"
+ #include "css/internal.h"
+ #include "css/css_rewrite.h"
++#include "css/select.h"
+ 
+ /* Define to trace import fetches */
+ #undef NSCSS_IMPORT_TRACE
+@@ -376,6 +377,40 @@
+ 	return rw;
+ }
+ 
++/* exported function documented in css/select.h */
++css_stylesheet *nscss_create_text_sheet(const char *data, size_t len,
++		const char *url, bool quirks)
++{
++	css_stylesheet_params params;
++	css_stylesheet *sheet;
++	css_error error;
++	size_t n = 0;
++	char *rw;
++
++	memset(&params, 0, sizeof(params));
++	params.params_version = CSS_STYLESHEET_PARAMS_VERSION_1;
++	params.level = CSS_LEVEL_DEFAULT;
++	params.charset = "UTF-8";
++	params.url = url;
++	params.allow_quirks = quirks;
++	params.resolve = nscss_resolve_url;
++	params.color = ns_system_colour;
++	if (css_stylesheet_create(&params, &sheet) != CSS_OK)
++		return NULL;
++
++	rw = nscss_rewrite_cached(data, len, &n);
++	error = css_stylesheet_append_data(sheet, (const uint8_t *)
++			(rw != NULL ? rw : data), rw != NULL ? n : len);
++	free(rw);
++	if (error == CSS_OK || error == CSS_NEEDDATA)
++		error = css_stylesheet_data_done(sheet);
++	if (error != CSS_OK && error != CSS_IMPORTS_PENDING) {
++		css_stylesheet_destroy(sheet);
++		return NULL;
++	}
++	return sheet;
++}
++
+ /**
+  * Process CSS source data
+  *
+diff --git a/content/handlers/css/select.h b/content/handlers/css/select.h
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -63,6 +63,11 @@
+ 	bool dyn_focus_visible;	/* unit 703: it matches :focus-visible */
+ } nscss_select_ctx;
+ 
++/** VitaBrowser unit 769: a sheet of a text, parsed at once; what it imports is
++ * left out (css/css.c) */
++css_stylesheet *nscss_create_text_sheet(const char *data, size_t len,
++		const char *url, bool quirks);
++
+ css_stylesheet *nscss_create_inline_style(const uint8_t *data, size_t len,
+ 		const char *charset, const char *url, bool allow_quirks);
+ 
+diff --git a/content/handlers/html/Makefile b/content/handlers/html/Makefile
+--- a/content/handlers/html/Makefile
++++ b/content/handlers/html/Makefile
+@@ -8,6 +8,7 @@
+ 	box_textarea.c		\
+ 	css.c			\
+ 	css_fetcher.c		\
++	shadow_css.c		\
+ 	vb_webfont.c		\
+ 	dom_event.c		\
+ 	font.c			\
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -105,6 +105,7 @@
+ #include "html/object.h"
+ #include "html/box.h"
+ #include "html/box_manipulate.h"
++#include "html/shadow_css.h"
+ #include "html/box_construct.h"
+ #include "html/box_special.h"
+ #include "html/box_normalise.h"
+@@ -502,6 +503,8 @@
+ 	css_stylesheet *inline_style = NULL;
+ 	css_select_results *styles;
+ 	nscss_select_ctx ctx;
++	struct html_shadow_reach reach;	/* unit 769 */
++	css_select_ctx *own;
+ 
+ 	/* Firstly, construct inline stylesheet, if any */
+ 	if (nsoption_bool(author_level_css)) {
+@@ -527,7 +530,10 @@
+ 	}
+ 
+ 	/* Populate selection context */
+-	ctx.ctx = select_ctx;
++	own = html_shadow_scope(c, select_ctx, n, &reach);
++	ctx.ctx = own != NULL ? own : select_ctx;
++	if (own != NULL)
++		css_select_ctx_set_scope(own, &reach.scope);
+ 	ctx.quirks = (c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL);
+ 	ctx.base_url = c->base_url;
+ 	ctx.universal = c->universal;
+@@ -558,6 +564,8 @@
+ 		styles = nscss_get_style(&ctx, n, &c->media, &ulc,
+ 				inline_style);
+ 	}
++	if (own != NULL)
++		css_select_ctx_set_scope(own, NULL);
+ 
+ 	/* Transfer the element's environment to the caller, which stores it
+ 	 * on the box so this element's children can inherit it. */
+@@ -3549,9 +3557,7 @@
+  * the engine (__vbShadowAttach, macsurf_qjs.c): the host holds it as user
+  * data (__vb_shadow_root, referenced) and the root names its host
+  * (__vb_shadow_host, weak). The construction walks below use these
+- * instead of the plain DOM links. Styles inside shadow trees (their own
+- * <style> sheets) are not applied yet: shadow content takes the document's
+- * rules and the UA's. */
++ * instead of the plain DOM links. Their styles: html/shadow_css.c (unit 769). */
+ 
+ /* a host's shadow root, borrowed; NULL for anything else */
+ dom_node *vb_shadow_root_of(dom_node *n)
+@@ -3676,7 +3682,7 @@
+ 
+ /* the slot light child c of host is assigned to: the first <slot> in
+  * tree order in the shadow root whose name matches. Borrowed. */
+-static dom_node *vb_assigned_slot(dom_node *sr, dom_node *c)
++dom_node *vb_assigned_slot(dom_node *sr, dom_node *c)
+ {
+ 	dom_node *n = NULL, *next = NULL;
+ 	dom_node_type t;
+diff --git a/content/handlers/html/box_construct.h b/content/handlers/html/box_construct.h
+--- a/content/handlers/html/box_construct.h
++++ b/content/handlers/html/box_construct.h
+@@ -116,6 +116,9 @@
+ /* As box_get_style(), selecting through an explicitly supplied context.
+  * Incremental candidates use a private context so their selection cannot
+  * borrow mutable state from the live layout context. */
++/** The slot of a shadow tree that a child of its host is in; borrowed */
++struct dom_node *vb_assigned_slot(struct dom_node *sr, struct dom_node *c);
++
+ css_select_results *box_get_style_with_select_ctx(struct html_content *c,
+ 		css_select_ctx *select_ctx,
+ 		const css_computed_style *parent,
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -47,6 +47,7 @@
+ 
+ /* VitaBrowser patch 282: Resource Timing (macsurf_frontend_stubs.c) */
+ void macsurf_rt_begin(void *parent, void *handle, const char *initiator);
++#include "html/shadow_css.h"
+ #include "html/css.h"
+ #include "html/vb_webfont.h"	/* unit 648 */
+ 
+@@ -368,6 +369,8 @@
+ 		parent->base.active--;
+ 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
+ 		html_css_sheet_ended(parent, s, true);	/* unit 768 */
++		if (s->shadow && !s->unused && s->node != NULL)
++			html_shadow_style_changed(parent, s->node); /* 769 */
+ 		break;
+ 
+ 	case CONTENT_MSG_ERROR:
+@@ -550,6 +553,7 @@
+ 	c->stylesheets[c->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	c->stylesheets[c->stylesheet_count].mark_pending = false;
+ 	c->stylesheets[c->stylesheet_count].adopted = 0;	/* unit 767 */
++	c->stylesheets[c->stylesheet_count].shadow = false;	/* unit 769 */
+ 	c->stylesheets[c->stylesheet_count].link = NULL;	/* unit 768 */
+ 	c->stylesheets[c->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	c->stylesheets[c->stylesheet_count].reach_cur = NULL;
+@@ -708,6 +712,7 @@
+ 			;
+ 		if (j == n) {
+ 			s->adopted = 0;
++			s->shadow = false;	/* unit 769 */
+ 			gone = true;
+ 		} else if (s->adopted != j + 1) {
+ 			s->adopted = j + 1;
+@@ -872,6 +877,7 @@
+ 	htmlc->stylesheets[htmlc->stylesheet_count].uid = html_css_new_uid(); /* 541 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].mark_pending = false;
+ 	htmlc->stylesheets[htmlc->stylesheet_count].adopted = 0;	/* unit 767 */
++	htmlc->stylesheets[htmlc->stylesheet_count].shadow = false;	/* unit 769 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].link = NULL;	/* unit 768 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_cur = NULL;
+@@ -951,7 +957,7 @@
+ };
+ 
+ /* 1: in the document; 2: in a shadow tree there; 0: neither */
+-static int html_css_connected(html_content *c, dom_node *node)
++int html_css_connected(html_content *c, dom_node *node)
+ {
+ 	extern dom_node *vb_shadow_host_of_root(dom_node *n);
+ 	dom_node *walk = node;	/* borrowed: a parent lives with its child */
+@@ -1080,6 +1086,29 @@
+ 	return want && (st == NULL || !st->off);
+ }
+ 
++/* exported function documented in html/css.h */
++bool html_css_sheet_applies(html_content *c, dom_node *node)
++{
++	return html_css_sheet_wanted(c, node);
++}
++
++/* exported function documented in html/css.h */
++const css_stylesheet *html_css_shadow_link(html_content *c, dom_node *node)
++{
++	unsigned int i;
++
++	html_css_process_link(c, node);
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++) {
++		struct html_stylesheet *s = &c->stylesheets[i];
++
++		if (s->node == node && s->shadow && !s->unused &&
++		    s->sheet != NULL &&
++		    content_get_status(s->sheet) == CONTENT_STATUS_DONE)
++			return nscss_get_stylesheet(s->sheet);
++	}
++	return NULL;
++}
++
+ /* the scheduler's side of html_css_link_events_run() */
+ static void html_css_link_events_cb(void *pw)
+ {
+@@ -1260,7 +1289,7 @@
+ 			 * fetched: it is when it does */
+ 			tell = true;
+ 			st = html_css_link_state(c, node, false);
+-			if (!html_css_sheet_wanted(c, node) || in == 2 ||
++			if (!html_css_sheet_wanted(c, node) ||
+ 			    (html_css_has_word(dom_string_data(rel),
+ 					"alternate") &&
+ 			     (st == NULL || !st->on)))
+@@ -1281,6 +1310,11 @@
+ 	}
+ 	if (sheet && s == NULL) {
+ 		ok = html_css_fetch_link(c, node, url);
++		if (in == 2 && ok)	/* unit 769 */
++			for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
++				if (c->stylesheets[i].node == node &&
++				    !c->stylesheets[i].unused)
++					c->stylesheets[i].shadow = true;
+ 	} else if (tell && !sheet) {
+ 		st = html_css_link_state(c, node, true);
+ 		if (st != NULL && (st->told == NULL ||
+@@ -1389,6 +1423,8 @@
+ 	unsigned int i;
+ 	bool want;
+ 
++	if (html_shadow_style_changed(c, node))	/* unit 769 */
++		return;
+ 	for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
+ 		if (c->stylesheets[i].node == node && !c->stylesheets[i].unused)
+ 			s = &c->stylesheets[i];
+@@ -1562,6 +1598,7 @@
+ 	guit->misc->schedule(-1, html_css_deferred_refresh, html);	/* 266 */
+ 	guit->misc->schedule(-1, html_css_flushed_done, html);	/* 767 */
+ 	html_css_link_free(html);	/* 768 */
++	html_shadow_free(html);		/* 769: has gone already, mostly */
+ 
+ 	for (i = 0; i != html->stylesheet_count; i++) {
+ 		html_css_reach_table_free(html->stylesheets[i].reach_prev);
+@@ -1584,6 +1621,9 @@
+  * unit 768. The caller refreshes the selection context. */
+ static void html_css_drop_sheet(html_content *c, struct html_stylesheet *hsheet)
+ {
++	if (hsheet->shadow && hsheet->sheet != NULL &&	/* unit 769 */
++	    content_get_status(hsheet->sheet) == CONTENT_STATUS_DONE)
++		html_shadow_sheet_gone(c, nscss_get_stylesheet(hsheet->sheet));
+ 	/* The element that brought this sheet into the document
+ 	 * has left it: drop the sheet from the cascade, mirroring
+ 	 * html_css_free_stylesheets() for the one entry. Unit 389:
+@@ -1693,6 +1733,8 @@
+ 			dom_node_unref(up);
+ 			walk = next;
+ 		}
++		if (hsheet->shadow)	/* unit 769 */
++			attached = html_css_connected(c, hsheet->node) == 2;
+ 		if (attached)
+ 			continue;
+ 
+@@ -1878,6 +1920,36 @@
+ }
+ 
+ /* exported function documented in html/css.h */
++nserror html_css_base_context(html_content *c, css_select_ctx **ret)
++{
++	css_select_ctx *ctx;
++	css_error err;
++	uint32_t i;
++
++	if (c->stylesheets == NULL ||
++	    c->stylesheets[STYLESHEET_BASE].sheet == NULL)
++		return NSERROR_CSS_BASE;
++	err = css_select_ctx_create(&ctx);
++	for (i = STYLESHEET_BASE; err == CSS_OK && i < STYLESHEET_START; i++) {
++		const struct html_stylesheet *s = &c->stylesheets[i];
++
++		if (s->unused || s->sheet == NULL ||
++		    content_get_status(s->sheet) != CONTENT_STATUS_DONE)
++			continue;
++		err = css_select_ctx_append_sheet(ctx,
++				nscss_get_stylesheet(s->sheet),
++				i < STYLESHEET_USER ? CSS_ORIGIN_UA :
++					CSS_ORIGIN_USER, "screen");
++		if (err != CSS_OK)
++			css_select_ctx_destroy(ctx);
++	}
++	if (err != CSS_OK)
++		return css_error_to_nserror(err);
++	*ret = ctx;
++	return NSERROR_OK;
++}
++
++/* exported function documented in html/css.h */
+ nserror
+ html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
+ {
+@@ -1936,7 +2008,7 @@
+ 		/* TODO: We should probably pass the sheet in anyway, and let
+ 		 *       libcss handle the filtering.
+ 		 */
+-		if (hsheet->unused) {
++		if (hsheet->unused || hsheet->shadow) {	/* 769 */
+ 			continue;
+ 		}
+ 
+diff --git a/content/handlers/html/css.h b/content/handlers/html/css.h
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -248,4 +248,18 @@
+ bool html_css_entry_in_ctx(struct html_content *c, unsigned int i,
+ 		css_select_ctx *ctx);
+ 
++/** VitaBrowser unit 769: a context with the UA's and the user's sheets only */
++nserror html_css_base_context(struct html_content *c, css_select_ctx **ctx);
++
++/** unit 769: do a <style>'s media match, and has no script disabled it? */
++bool html_css_sheet_applies(struct html_content *c, struct dom_node *node);
++
++/** unit 769: the sheet of a <link> in a shadow tree, NULL: not (yet) there */
++const struct css_stylesheet *html_css_shadow_link(struct html_content *c,
++		struct dom_node *node);
++
++/** unit 769: is a node in the document (1), in a shadow tree that is in it (2),
++ * or neither (0)? */
++int html_css_connected(struct html_content *c, struct dom_node *node);
++
+ #endif
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -157,6 +157,7 @@
+ }
+ #endif
+ 
++#include "html/shadow_css.h"
+ #include "html/css.h"
+ 
+ /* Count parsed Facebook data-sjs nodes directly from libdom at the instant
+@@ -20213,6 +20214,21 @@
+ 	return r;
+ }
+ 
++/* Unit 769: a shadow tree has other sheets, or has changed, or its rules see
++ * the host (or what is in its slots) otherwise now: the element and all below
++ * it are styled again. 0, or -1 for the full rebuild. */
++int html_reconvert_local_host(struct content *base_c, void *vnode);
++int html_reconvert_local_host(struct content *base_c, void *vnode)
++{
++	html_content *c = (html_content *)base_c;
++
++	if (c == NULL || vnode == NULL || c->layout == NULL)
++		return -1;
++	if (!html_rl_in_document(vnode))
++		return 0;
++	return html_rl_sheet_hit_restyle(c, vnode);
++}
++
+ /* Patch 464: the lowest common ancestor of two nodes (either may be NULL:
+  * the other is returned), a new reference; NULL when none */
+ static int html_rl_depth(dom_node *n)
+@@ -21355,6 +21371,7 @@
+ 		html->parser = NULL;
+ 	}
+ 
++	html_shadow_free(html);	/* unit 769: before its nodes go */
+ 	if (html->document != NULL) {
+ #ifdef __MACOS9__
+ 		if (html->ms_diag_doc_id != 0) {
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -78,6 +78,8 @@
+ 	unsigned int adopted;
+ 	/* VitaBrowser unit 768: the URL its <link> asked for; NULL: a <style> */
+ 	struct nsurl *link;
++	/* VitaBrowser unit 769: that <link> is in a shadow tree */
++	bool shadow;
+ 	/* VitaBrowser patch 541: this version's identity, unique in the
+ 	 * process (0: a base entry, which never changes) -- new at each
+ 	 * entry and each (re)process; with the index it names exactly the
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -188,6 +188,7 @@
+ 	bool css_flushing;	/**< unit 767: html_css_flush_styles() runs */
+ 	bool css_rules_new;	/**< unit 767: CSSOM edits not yet written into their <style> */
+ 	struct html_link_state *link_states;	/**< unit 768, html/css.c */
++	struct html_shadow_css *shadow_css;	/**< unit 769; NULL: no shadow root */
+ 	struct html_link_event *link_events;
+ 	struct html_link_load *link_loads;
+ 
+diff --git a/content/handlers/html/shadow_css.c b/content/handlers/html/shadow_css.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/shadow_css.c
+@@ -0,0 +1,747 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 769: the style sheets of shadow trees.
++ *
++ * A shadow tree's elements are styled by the UA's sheets and those of the
++ * tree: its <style> and <link> elements, then its adoptedStyleSheets. The
++ * document's sheets do not count in there, nor the tree's outside, but for
++ * :host, ::slotted() and ::part() (libcss: css_select_scope).
++ *
++ * A tree's list of sheets is made when one of its elements is styled first
++ * and again after the tree has changed. Pages have the same component many
++ * times over, so a sheet is kept once per text and a selection context once
++ * per list of sheets ("set").
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "utils/corestrings.h"
++#include "utils/log.h"
++#include "utils/nsoption.h"
++#include "utils/nsurl.h"
++#include "netsurf/misc.h"
++#include "content/hlcache.h"
++#include "css/css.h"
++#include "css/select.h"
++#include "desktop/gui_internal.h"
++
++#include "html/html.h"
++#include "html/private.h"
++#include "html/css.h"
++#include "html/box.h"
++#include "html/box_construct.h"
++#include "html/macsurf_dom_compat.h"
++#include "html/shadow_css.h"
++
++dom_node *vb_shadow_root_of(dom_node *n);
++dom_node *vb_shadow_host_of_root(dom_node *n);
++
++/* a <style>'s or constructed sheet's text, parsed */
++struct shadow_sheet {
++	struct shadow_sheet *next;
++	unsigned int refs;		/* sets it is in */
++	uint32_t hash;
++	size_t len;
++	char *text;
++	css_stylesheet *sheet;
++};
++
++struct shadow_item {
++	struct shadow_sheet *own;	/* NULL: a <link>'s */
++	const css_stylesheet *sheet;
++};
++
++struct shadow_set {
++	struct shadow_set *next;
++	unsigned int refs;		/* trees that have it */
++	css_select_ctx *ctx;
++	uint32_t n;
++	struct shadow_item item[];
++};
++
++/* a shadow root's, its user data */
++struct shadow_scope {
++	struct shadow_scope *next;
++	html_content *c;		/* NULL: the page has gone */
++	dom_node *root;			/* not referenced */
++	struct shadow_set *set;
++	dom_node **adopted;		/* <style> elements, referenced */
++	uint32_t n_adopted;
++	bool stale;			/* the set is not the tree's now */
++	bool look;			/* a <link> in it may be new */
++};
++
++struct html_shadow_css {
++	struct shadow_scope *scopes;
++	struct shadow_set *sets;
++	struct shadow_sheet *sheets;
++	/* the last answer of shadow_root_containing(): siblings come in a row.
++	 * The parent is referenced */
++	dom_node *last_parent, *last_root;
++	bool look, queued;
++};
++
++static void shadow_forget_last(struct html_shadow_css *sc)
++{
++	dom_node *n = sc->last_parent;
++
++	sc->last_parent = NULL;
++	if (n != NULL)
++		dom_node_unref(n);
++}
++
++/* ---- sheets and sets ---- */
++
++static void shadow_sheet_unref(struct html_shadow_css *sc,
++		struct shadow_sheet *s)
++{
++	struct shadow_sheet **at;
++
++	if (s == NULL || --s->refs > 0)
++		return;
++	for (at = &sc->sheets; *at != NULL; at = &(*at)->next)
++		if (*at == s) {
++			*at = s->next;
++			break;
++		}
++	css_stylesheet_destroy(s->sheet);
++	free(s->text);
++	free(s);
++}
++
++static void shadow_set_unref(struct html_shadow_css *sc, struct shadow_set *set)
++{
++	struct shadow_set **at;
++	uint32_t i;
++
++	if (set == NULL || --set->refs > 0)
++		return;
++	for (at = &sc->sets; *at != NULL; at = &(*at)->next)
++		if (*at == set) {
++			*at = set->next;
++			break;
++		}
++	css_select_ctx_destroy(set->ctx);
++	for (i = 0; i < set->n; i++)
++		shadow_sheet_unref(sc, set->item[i].own);
++	free(set);
++}
++
++/* the sheet of a text, referenced */
++static struct shadow_sheet *shadow_sheet_get(html_content *c, dom_node *style)
++{
++	struct html_shadow_css *sc = c->shadow_css;
++	struct shadow_sheet *s;
++	dom_string *text = NULL;
++	uint32_t hash;
++	size_t len;
++
++	if (dom_node_get_text_content(style, &text) != DOM_NO_ERR ||
++	    text == NULL)
++		return NULL;
++	len = dom_string_byte_length(text);
++	hash = dom_string_hash(text);
++	for (s = sc->sheets; s != NULL; s = s->next)
++		if (s->hash == hash && s->len == len &&
++		    memcmp(s->text, dom_string_data(text), len) == 0)
++			break;
++	if (s == NULL && len > 0) {
++		s = calloc(1, sizeof(*s));
++		if (s != NULL) {
++			s->hash = hash;
++			s->len = len;
++			s->text = malloc(len);
++			if (s->text != NULL)
++				s->sheet = nscss_create_text_sheet(
++					dom_string_data(text), len,
++					nsurl_access(c->base_url),
++					c->quirks ==
++						DOM_DOCUMENT_QUIRKS_MODE_FULL);
++			if (s->sheet == NULL) {
++				free(s->text);
++				free(s);
++				s = NULL;
++			} else {
++				memcpy(s->text, dom_string_data(text), len);
++				s->next = sc->sheets;
++				sc->sheets = s;
++			}
++		}
++	}
++	dom_string_unref(text);
++	if (s != NULL)
++		s->refs++;
++	return s;
++}
++
++/* the set of a list of sheets, referenced; it takes the items' references */
++static struct shadow_set *shadow_set_get(html_content *c,
++		const struct shadow_item *item, uint32_t n)
++{
++	struct html_shadow_css *sc = c->shadow_css;
++	struct shadow_set *set;
++	uint32_t i;
++
++	for (set = sc->sets; set != NULL; set = set->next) {
++		if (set->n != n)
++			continue;
++		for (i = 0; i < n && set->item[i].sheet == item[i].sheet; i++)
++			;
++		if (i == n)
++			break;
++	}
++	if (set != NULL) {
++		for (i = 0; i < n; i++)
++			shadow_sheet_unref(sc, item[i].own);
++		set->refs++;
++		return set;
++	}
++	set = calloc(1, sizeof(*set) + n * sizeof(*item));
++	if (set != NULL && html_css_base_context(c, &set->ctx) != NSERROR_OK) {
++		free(set);
++		set = NULL;
++	}
++	if (set == NULL) {
++		for (i = 0; i < n; i++)
++			shadow_sheet_unref(sc, item[i].own);
++		return NULL;
++	}
++	for (i = 0; i < n; i++) {
++		(void)css_select_ctx_append_sheet(set->ctx, item[i].sheet,
++				CSS_ORIGIN_AUTHOR, "screen");
++		set->item[i] = item[i];
++	}
++	set->n = n;
++	set->refs = 1;
++	set->next = sc->sets;
++	sc->sets = set;
++	return set;
++}
++
++/* ---- the trees ---- */
++
++static void shadow_scope_ud(dom_node_operation op, dom_string *key,
++		void *data, struct dom_node *src, struct dom_node *dst)
++{
++	struct shadow_scope *s = data, **at;
++	uint32_t i;
++
++	(void)key;
++	(void)src;
++	(void)dst;
++	if (op != DOM_NODE_DELETED || s == NULL)
++		return;
++	if (s->c != NULL) {
++		struct html_shadow_css *sc = s->c->shadow_css;
++
++		for (at = &sc->scopes; *at != NULL; at = &(*at)->next)
++			if (*at == s) {
++				*at = s->next;
++				break;
++			}
++		shadow_set_unref(sc, s->set);
++		if (sc->last_root == s->root)
++			sc->last_root = NULL;
++	}
++	for (i = 0; i < s->n_adopted; i++)
++		dom_node_unref(s->adopted[i]);
++	free(s->adopted);
++	free(s);
++}
++
++static struct shadow_scope *shadow_scope_of(html_content *c, dom_node *root)
++{
++	struct shadow_scope *s;
++	void *data = NULL, *old = NULL;
++
++	if (dom_node_get_user_data(root, corestring_dom___vb_shadow_css,
++			&data) == DOM_NO_ERR && data != NULL) {
++		s = data;
++		return s->c == c ? s : NULL;
++	}
++	s = calloc(1, sizeof(*s));
++	if (s == NULL)
++		return NULL;
++	s->c = c;
++	s->root = root;
++	s->stale = s->look = true;
++	if (dom_node_set_user_data(root, corestring_dom___vb_shadow_css, s,
++			shadow_scope_ud, &old) != DOM_NO_ERR) {
++		free(s);
++		return NULL;
++	}
++	s->next = c->shadow_css->scopes;
++	c->shadow_css->scopes = s;
++	return s;
++}
++
++/* next node of a tree in document order; takes n's reference, gives one */
++static dom_node *shadow_next(dom_node *n, dom_node *root)
++{
++	dom_node *next = NULL;
++
++	if (dom_node_get_first_child(n, &next) == DOM_NO_ERR && next != NULL) {
++		dom_node_unref(n);
++		return next;
++	}
++	while (n != NULL && n != root) {
++		if (dom_node_get_next_sibling(n, &next) == DOM_NO_ERR &&
++		    next != NULL)
++			break;
++		if (dom_node_get_parent_node(n, &next) != DOM_NO_ERR)
++			next = NULL;
++		dom_node_unref(n);
++		n = next;
++		next = NULL;
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	return next;
++}
++
++static void shadow_scope_refresh(html_content *c, struct shadow_scope *s)
++{
++	struct html_shadow_css *sc = c->shadow_css;
++	struct shadow_item item[64];
++	struct shadow_set *old = s->set;
++	uint32_t n = 0, i;
++	dom_node *walk;
++
++	s->stale = false;
++	if (nsoption_bool(author_level_css)) {
++		for (walk = shadow_next(dom_node_ref(s->root), s->root);
++		     walk != NULL; walk = shadow_next(walk, s->root)) {
++			dom_html_element_type tag;
++			dom_node_type type;
++
++			if (n == 64) {
++				dom_node_unref(walk);
++				break;
++			}
++			if (dom_node_get_node_type(walk, &type) != DOM_NO_ERR ||
++			    type != DOM_ELEMENT_NODE ||
++			    macsurf_html_element_get_tag_type(walk, &tag) !=
++					DOM_NO_ERR)
++				continue;
++			item[n].own = NULL;
++			item[n].sheet = NULL;
++			if (tag == DOM_HTML_ELEMENT_TYPE_STYLE) {
++				if (html_css_sheet_applies(c, walk))
++					item[n].own = shadow_sheet_get(c, walk);
++				if (item[n].own != NULL)
++					item[n].sheet = item[n].own->sheet;
++			} else if (tag == DOM_HTML_ELEMENT_TYPE_LINK) {
++				item[n].sheet = html_css_shadow_link(c, walk);
++			}
++			if (item[n].sheet != NULL)
++				n++;
++		}
++		for (i = 0; i < s->n_adopted && n < 64; i++) {
++			item[n].own = shadow_sheet_get(c, s->adopted[i]);
++			if (item[n].own == NULL)
++				continue;
++			item[n].sheet = item[n].own->sheet;
++			n++;
++		}
++	}
++	s->set = shadow_set_get(c, item, n);
++	shadow_set_unref(sc, old);
++}
++
++static css_select_ctx *shadow_ctx(html_content *c, dom_node *root)
++{
++	struct shadow_scope *s = shadow_scope_of(c, root);
++
++	if (s == NULL)
++		return NULL;
++	if (s->stale || s->set == NULL)
++		shadow_scope_refresh(c, s);
++	return s->set != NULL ? s->set->ctx : NULL;
++}
++
++/* the shadow root that a node is in, NULL: none; borrowed */
++static dom_node *shadow_root_containing(html_content *c, dom_node *n)
++{
++	struct html_shadow_css *sc = c->shadow_css;
++	dom_node *walk = NULL, *up, *first;
++
++	if (dom_node_get_parent_node(n, &walk) != DOM_NO_ERR || walk == NULL)
++		return NULL;
++	dom_node_unref(walk);	/* it lives with its child */
++	if (walk == sc->last_parent)
++		return sc->last_root;
++	first = walk;
++	for (;;) {
++		up = NULL;
++		if (dom_node_get_parent_node(walk, &up) != DOM_NO_ERR ||
++		    up == NULL)
++			break;
++		dom_node_unref(up);
++		walk = up;
++	}
++	shadow_forget_last(sc);
++	sc->last_parent = dom_node_ref(first);
++	sc->last_root = vb_shadow_host_of_root(walk) != NULL ? walk : NULL;
++	return sc->last_root;
++}
++
++static css_error shadow_composed_parent(void *pw, void *node, void **parent)
++{
++	dom_node *up = NULL;
++
++	(void)pw;
++	*parent = NULL;
++	if (dom_node_get_parent_node(node, &up) != DOM_NO_ERR)
++		return CSS_OK;
++	if (up == NULL) {
++		up = vb_shadow_host_of_root(node);
++	} else {
++		dom_node_type type;
++		dom_node *host;
++
++		dom_node_unref(up);
++		if (dom_node_get_node_type(up, &type) != DOM_NO_ERR ||
++		    type == DOM_DOCUMENT_NODE)
++			return CSS_OK;
++		if (type == DOM_DOCUMENT_FRAGMENT_NODE) {
++			host = vb_shadow_host_of_root(up);
++			up = host;
++		}
++	}
++	*parent = up;
++	return CSS_OK;
++}
++
++/* exported function documented in html/shadow_css.h */
++css_select_ctx *html_shadow_scope(html_content *c, css_select_ctx *doc,
++		dom_node *n, struct html_shadow_reach *r)
++{
++	dom_node *root, *sr, *up = NULL;
++	css_select_ctx *own, *ctx;
++	uint32_t slots = 0, k = 0;
++	bool has = false;
++
++	if (c->shadow_css == NULL)
++		return NULL;
++	root = shadow_root_containing(c, n);
++	own = root != NULL ? shadow_ctx(c, root) : doc;
++	if (own == NULL)
++		return NULL;
++	r->scope.host = root != NULL ? vb_shadow_host_of_root(root) : NULL;
++	r->scope.reach = r->reach;
++	r->scope.composed_parent = shadow_composed_parent;
++
++	/* :host, of the tree it is the host of */
++	sr = vb_shadow_root_of(n);
++	ctx = sr != NULL ? shadow_ctx(c, sr) : NULL;
++	if (ctx != NULL && css_select_ctx_reaches(ctx, CSS_REACH_HOST)) {
++		r->reach[k].ctx = ctx;
++		r->reach[k].subject = n;
++		r->reach[k].host = n;
++		r->reach[k++].kind = CSS_REACH_HOST;
++	}
++	/* ::slotted(), of the tree with its slot; that slot may be in a slot
++	 * itself, of a tree further in, whose rules are the weaker ones */
++	for (up = n; slots < SHADOW_SLOTS; ) {
++		dom_node *host = NULL, *slot;
++
++		if (dom_node_get_parent_node(up, &host) != DOM_NO_ERR ||
++		    host == NULL)
++			break;
++		dom_node_unref(host);
++		sr = vb_shadow_root_of(host);
++		slot = sr != NULL ? vb_assigned_slot(sr, up) : NULL;
++		if (slot == NULL)
++			break;
++		ctx = shadow_ctx(c, sr);
++		if (ctx != NULL &&
++		    css_select_ctx_reaches(ctx, CSS_REACH_SLOTTED)) {
++			memmove(&r->reach[k + 1], &r->reach[k],
++					slots * sizeof(r->reach[0]));
++			r->reach[k].ctx = ctx;
++			r->reach[k].subject = slot;
++			r->reach[k].host = host;
++			r->reach[k].kind = CSS_REACH_SLOTTED;
++			slots++;
++		}
++		up = slot;
++	}
++	k += slots;
++	/* ::part(), of the tree that this one's host is in */
++	if (root != NULL && dom_element_has_attribute(n, corestring_dom_part,
++			&has) == DOM_NO_ERR && has) {
++		dom_node *outer = shadow_root_containing(c, r->scope.host);
++
++		ctx = outer != NULL ? shadow_ctx(c, outer) : doc;
++		if (ctx != NULL && css_select_ctx_reaches(ctx,
++				CSS_REACH_PART)) {
++			r->reach[k].ctx = ctx;
++			r->reach[k].subject = r->scope.host;
++			r->reach[k].host = outer != NULL ?
++					vb_shadow_host_of_root(outer) : NULL;
++			r->reach[k++].kind = CSS_REACH_PART;
++		}
++	}
++	r->scope.n_reach = k;
++	if (root == NULL && k == 0)
++		return NULL;
++	return own;
++}
++
++/* ---- changes ---- */
++
++/* exported function documented in html/shadow_css.h */
++void html_shadow_attached(html_content *c, dom_node *root)
++{
++	if (c->shadow_css == NULL)
++		c->shadow_css = calloc(1, sizeof(*c->shadow_css));
++	if (c->shadow_css == NULL)
++		return;
++	shadow_forget_last(c->shadow_css);
++	if (shadow_scope_of(c, root) != NULL)
++		c->shadow_css->look = true;
++}
++
++/* the <link>s of the trees that are in the page now are fetched */
++static void shadow_look(void *p)
++{
++	html_content *c = p;
++	struct html_shadow_css *sc = c->shadow_css;
++	struct shadow_scope *s;
++	dom_node *walk;
++
++	sc->queued = sc->look = false;
++	for (s = sc->scopes; s != NULL; s = s->next) {
++		if (!s->look)
++			continue;
++		if (html_css_connected(c, s->root) == 0) {
++			sc->look = true;	/* not yet */
++			continue;
++		}
++		s->look = false;
++		for (walk = shadow_next(dom_node_ref(s->root), s->root);
++		     walk != NULL; walk = shadow_next(walk, s->root)) {
++			dom_html_element_type tag;
++			dom_node_type type;
++
++			if (dom_node_get_node_type(walk, &type) == DOM_NO_ERR &&
++			    type == DOM_ELEMENT_NODE &&
++			    macsurf_html_element_get_tag_type(walk, &tag) ==
++					DOM_NO_ERR &&
++			    tag == DOM_HTML_ELEMENT_TYPE_LINK)
++				html_css_process_link(c, walk);
++		}
++	}
++}
++
++/* exported function documented in html/shadow_css.h */
++void html_shadow_moved(html_content *c)
++{
++	struct html_shadow_css *sc = c->shadow_css;
++
++	if (sc == NULL)
++		return;
++	shadow_forget_last(sc);
++	if (sc->look && !sc->queued) {
++		sc->queued = true;
++		guit->misc->schedule(0, shadow_look, c);
++	}
++}
++
++/* exported function documented in html/shadow_css.h */
++void html_shadow_changed(html_content *c, dom_node *n)
++{
++	dom_node *root;
++	void *data = NULL;
++
++	if (c->shadow_css == NULL)
++		return;
++	shadow_forget_last(c->shadow_css);
++	root = vb_shadow_host_of_root(n) != NULL ? n :
++			shadow_root_containing(c, n);
++	if (root != NULL && dom_node_get_user_data(root,
++			corestring_dom___vb_shadow_css, &data) == DOM_NO_ERR &&
++	    data != NULL) {
++		struct shadow_scope *s = data;
++
++		s->stale = s->look = c->shadow_css->look = true;
++	}
++	html_shadow_moved(c);
++}
++
++#ifdef WITH_QUICKJS
++#include "javascript/quickjs/macos9_reconvert.h"
++#endif
++
++/* the tree is styled again, and drawn */
++static void shadow_restyle(html_content *c, struct shadow_scope *s)
++{
++	s->stale = true;
++#ifdef WITH_QUICKJS
++	macos9_js_mark_restyle(&c->base, s->root);
++#endif
++}
++
++/* exported function documented in html/shadow_css.h */
++bool html_shadow_style_changed(html_content *c, dom_node *style)
++{
++	struct shadow_scope *s;
++	dom_node *root;
++	uint32_t i;
++
++	if (c->shadow_css == NULL)
++		return false;
++	shadow_forget_last(c->shadow_css);
++	root = shadow_root_containing(c, style);
++	if (root != NULL) {
++		s = shadow_scope_of(c, root);
++		if (s != NULL)
++			shadow_restyle(c, s);
++		return true;
++	}
++	for (s = c->shadow_css->scopes; s != NULL; s = s->next)
++		for (i = 0; i < s->n_adopted; i++)
++			if (s->adopted[i] == style) {
++				shadow_restyle(c, s);
++				break;
++			}
++	return false;
++}
++
++/* exported function documented in html/shadow_css.h */
++void html_shadow_sheet_gone(html_content *c, const css_stylesheet *sheet)
++{
++	struct shadow_scope *s;
++	struct shadow_set *set;
++	uint32_t i;
++
++	if (c->shadow_css == NULL)
++		return;
++	for (set = c->shadow_css->sets; set != NULL; set = set->next)
++		for (i = 0; i < set->n; i++)
++			if (set->item[i].sheet == sheet) {
++				(void)css_select_ctx_remove_sheet(set->ctx,
++						sheet);
++				/* no list has this one again */
++				set->item[i].sheet = NULL;
++				for (s = c->shadow_css->scopes; s != NULL;
++				     s = s->next)
++					if (s->set == set)
++						s->stale = true;
++			}
++}
++
++/* exported function documented in html/shadow_css.h */
++void html_shadow_adopt(struct content *cc, dom_node *root, dom_node **nodes,
++		unsigned int n)
++{
++	html_content *c = (html_content *) cc;
++	struct shadow_scope *s;
++	dom_node **list = NULL;
++	unsigned int i;
++
++	if (c->shadow_css == NULL)
++		return;
++	s = shadow_scope_of(c, root);
++	if (s == NULL)
++		return;
++	if (n > 0) {
++		list = malloc(n * sizeof(*list));
++		if (list == NULL)
++			return;
++	}
++	for (i = 0; i < n; i++)
++		list[i] = dom_node_ref(nodes[i]);
++	for (i = 0; i < s->n_adopted; i++)
++		dom_node_unref(s->adopted[i]);
++	free(s->adopted);
++	s->adopted = list;
++	s->n_adopted = n;
++	shadow_restyle(c, s);
++}
++
++static bool shadow_has(const struct shadow_sheet *s, const char *what)
++{
++	const char *p = s->text, *end = s->text + s->len;
++	size_t n = strlen(what);
++
++	while ((size_t) (end - p) >= n) {
++		p = memchr(p, what[0], (size_t) (end - p) - n + 1);
++		if (p == NULL)
++			return false;
++		if (memcmp(p, what, n) == 0)
++			return true;
++		p++;
++	}
++	return false;
++}
++
++/* may a tree's rules of one kind (`host(`, `slotted(`) see that attribute? */
++static bool shadow_names(dom_node *root, const char *func, const char *name)
++{
++	const struct shadow_scope *s;
++	void *data = NULL;
++	uint32_t i;
++
++	if (root == NULL || dom_node_get_user_data(root,
++			corestring_dom___vb_shadow_css, &data) != DOM_NO_ERR ||
++	    data == NULL)
++		return false;
++	s = data;
++	if (s->c == NULL || s->set == NULL)
++		return false;	/* nothing of it is styled yet */
++	for (i = 0; i < s->set->n; i++) {
++		const struct shadow_sheet *own = s->set->item[i].own;
++
++		if (own == NULL ||	/* a <link>'s: its text is not kept */
++		    (shadow_has(own, func) && shadow_has(own, name)))
++			return true;
++	}
++	return false;
++}
++
++/* exported function documented in html/shadow_css.h */
++bool html_shadow_attr_matters(html_content *c, dom_node *n, const char *name)
++{
++	dom_node *up = NULL;
++
++	if (c->shadow_css == NULL)
++		return false;
++	if (name == NULL || strcmp(name, "class") == 0)
++		name = ".";
++	else if (strcmp(name, "id") == 0)
++		name = "#";
++	if (shadow_names(vb_shadow_root_of(n), "host(", name))
++		return true;
++	if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR || up == NULL)
++		return false;
++	dom_node_unref(up);
++	return shadow_names(vb_shadow_root_of(up), "slotted(", name);
++}
++
++/* exported function documented in html/shadow_css.h */
++void html_shadow_free(html_content *c)
++{
++	struct html_shadow_css *sc = c->shadow_css;
++	struct shadow_scope *s;
++
++	if (sc == NULL)
++		return;
++	while ((s = sc->scopes) != NULL) {
++		sc->scopes = s->next;
++		shadow_set_unref(sc, s->set);
++		s->set = NULL;
++		s->c = NULL;	/* it goes with its root */
++	}
++	shadow_forget_last(sc);
++	guit->misc->schedule(-1, shadow_look, c);
++	free(sc);
++	c->shadow_css = NULL;
++}
+diff --git a/content/handlers/html/shadow_css.h b/content/handlers/html/shadow_css.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/shadow_css.h
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 769: the style sheets of shadow trees.
++ */
++
++#ifndef NETSURF_HTML_SHADOW_CSS_H
++#define NETSURF_HTML_SHADOW_CSS_H
++
++#include <stdbool.h>
++#include <libcss/libcss.h>
++
++struct content;
++struct html_content;
++struct dom_node;
++
++#define SHADOW_SLOTS 4		/* slots in slots that are looked at */
++
++struct html_shadow_reach {
++	css_select_scope scope;
++	css_select_reach reach[SHADOW_SLOTS + 2];
++};
++
++/**
++ * The selection context for an element in a shadow tree, or that the sheets
++ * of one reach
++ *
++ * \param doc  The document's
++ * \param n    The element
++ * \param r    Filled in for css_select_ctx_set_scope()
++ * \return NULL: the document's, with no scope
++ */
++css_select_ctx *html_shadow_scope(struct html_content *c, css_select_ctx *doc,
++		struct dom_node *n, struct html_shadow_reach *r);
++
++/** A shadow root has been made */
++void html_shadow_attached(struct html_content *c, struct dom_node *root);
++
++/** Nodes have moved, or a tree has got into the page */
++void html_shadow_moved(struct html_content *c);
++
++/** Something in a shadow tree has changed: n, or below it */
++void html_shadow_changed(struct html_content *c, struct dom_node *n);
++
++/** A <style> element has. \return is it in a shadow tree? */
++bool html_shadow_style_changed(struct html_content *c, struct dom_node *style);
++
++/** A <link>'s sheet is about to be freed */
++void html_shadow_sheet_gone(struct html_content *c,
++		const css_stylesheet *sheet);
++
++/** A shadow root's adoptedStyleSheets: the <style> elements with their texts */
++void html_shadow_adopt(struct content *c, struct dom_node *root,
++		struct dom_node **nodes, unsigned int n);
++
++/**
++ * May an attribute of an element decide about a shadow tree's rules, by
++ * :host() or ::slotted()? Then the element is to be styled again.
++ *
++ * \param name  Its name, NULL: class
++ */
++bool html_shadow_attr_matters(struct html_content *c, struct dom_node *n,
++		const char *name);
++
++/** The page goes */
++void html_shadow_free(struct html_content *c);
++
++#endif
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -28,6 +28,7 @@
+ 
+ #include "macos9.h"
+ #include "macsurf_debug.h"
++#include "content/handlers/html/shadow_css.h"
+ #include "macos9_reconvert.h"
+ #include "macsurf_diag.h"
+ 
+@@ -495,9 +496,9 @@
+ static char *
+ macos9_reconvert_attr_dup(int kind, const char *attr_name)
+ {
+-	if ((kind == MACOS9_DOMMUT_SETATTRIBUTE ||
+-	     kind == MACOS9_DOMMUT_REMOVEATTRIBUTE) &&
+-	    attr_name != NULL && attr_name[0] != '\0')
++	if (attr_name != NULL && (attr_name[0] == ':' ||	/* 703, 769 */
++	    ((kind == MACOS9_DOMMUT_SETATTRIBUTE ||
++	      kind == MACOS9_DOMMUT_REMOVEATTRIBUTE) && attr_name[0] != '\0')))
+ 		return strdup(attr_name);
+ 	return NULL;
+ }
+@@ -651,7 +652,10 @@
+ 			g_pending[i].extra[q].node;
+ 		int kk = q == -2 ? kind : q == -1 ? g_pending[i].kind :
+ 			g_pending[i].extra[q].kind;
+-		if (nn == lca && macos9_reconvert_attrish(kk))
++		const char *an = q == -2 ? attr_name : q == -1 ?
++			g_pending[i].attr_name : g_pending[i].extra[q].attr_name;
++		if (nn == lca && (macos9_reconvert_attrish(kk) ||
++				(an != NULL && an[0] == ':')))	/* 769 */
+ 			attr_on = 1;
+ 	}
+ 	lca = macos9_reconvert_lca_fix(lca, attr_on ? lca : NULL,
+@@ -720,12 +724,14 @@
+  * mark on the ancestor itself (its own sibling checks then apply). The
+  * slot has room again after coalescing; a second overflow coalesces
+  * everything it holds then, the coalesced primary included. */
+-static int macos9_reconvert_coalesced_mark(int i, void *node, int kind)
++static int macos9_reconvert_coalesced_mark(int i, void *node, int kind,
++		const char *attr_name)
+ {
+ 	if (html_rl_node_in_head(node))
+ 		return 0;
+ 	if (html_rl_is_within(g_pending[i].node, node) &&
+-	    !(node == g_pending[i].node && macos9_reconvert_attrish(kind)))
++	    !(node == g_pending[i].node && (macos9_reconvert_attrish(kind) ||
++			(attr_name != NULL && attr_name[0] == ':'))))
+ 		return 1;
+ 	return 0;
+ }
+@@ -857,7 +863,7 @@
+ 			/* Patch 464: a coalesced slot covers its subtree */
+ 			if (g_pending[i].coalesced && node != NULL) {
+ 				int r = macos9_reconvert_coalesced_mark(i, node,
+-						kind);
++						kind, attr_name);
+ 				if (r == 1)
+ 					return;		/* covered */
+ 				/* r == 0: an extra as usual */
+@@ -1531,6 +1537,11 @@
+ 	if (attr_name != NULL && attr_name[0] == ':') {
+ 		extern int html_reconvert_local_focus(struct content *c,
+ 				void *node);
++		extern int html_reconvert_local_host(struct content *c,
++				void *node);
++		if (strcmp(attr_name, ":host") == 0)	/* unit 769 */
++			return html_rl_mark_covered(node) ||
++				html_reconvert_local_host(c, node) == 0;
+ 		return html_reconvert_local_focus(c, node) == 0;
+ 	}
+ 	if ((kind == MACOS9_DOMMUT_SETATTR_CLASS ||
+@@ -2634,11 +2645,26 @@
+ 	 * (the outermost host in the document, for nested components). */
+ 	if (node != NULL) {
+ 		void *host = vb_shadow_host_for(node);
++		if (c != NULL && c->handler != NULL &&
++		    c->handler->type() == CONTENT_HTML) {	/* unit 769 */
++			html_shadow_changed((struct html_content *) c, node);
++			if (host == NULL &&
++			    (kind == MACOS9_DOMMUT_SETATTRIBUTE ||
++			     kind == MACOS9_DOMMUT_REMOVEATTRIBUTE ||
++			     kind == MACOS9_DOMMUT_SETATTR_CLASS) &&
++			    (attr_name == NULL || attr_name[0] != ':') &&
++			    /* :host([open]) and ::slotted(.x) */
++			    html_shadow_attr_matters((struct html_content *) c,
++					node, attr_name))
++				macos9_js_mark_restyle(c, node);
++		}
+ 		if (host != NULL) {
++			/* unit 769: with its style and all below it; which
++			 * of them the tree's sheets reach is not looked at */
+ 			node = host;
+ 			kind = MACOS9_DOMMUT_INNERHTML;
+ 			old_class = NULL;
+-			attr_name = NULL;
++			attr_name = ":host";
+ 		}
+ 	}
+ 
+@@ -2805,6 +2831,14 @@
+ 			NULL, ":focus");
+ }
+ 
++/* exported function documented in macos9_reconvert.h */
++void
++macos9_js_mark_restyle(struct content *c, void *node)
++{
++	macos9_js_mark_dom_dirty_node3(c, node, MACOS9_DOMMUT_INNERHTML, NULL,
++			":host");
++}
++
+ /* Patch 186 - legacy entry point without the old class value. */
+ void
+ macos9_js_mark_dom_dirty_node(struct content *c, void *node, int kind)
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.h b/content/handlers/javascript/quickjs/macos9_reconvert.h
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.h
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.h
+@@ -100,6 +100,9 @@
+  * i.e. "something changed, no idea what". Kept so any caller that cannot name
+  * the node still works, and always yields the full rebuild. */
+ void macos9_js_mark_dom_dirty(struct content *c);
++/* VitaBrowser unit 769: node (or, where it is in a shadow tree, the host) is
++ * styled again with everything below it, whatever else changes. */
++void macos9_js_mark_restyle(struct content *c, void *node);
+ /* VitaBrowser patch 318 (doc 23 piece A): a sheet-change mark that
+  * names the one stylesheet entry it came from (its index in
+  * html_content.stylesheets[] and that entry's modification counter).
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -51,6 +51,7 @@
+ #include "content/handlers/html/box.h"
+ #include "content/handlers/html/box_inspect.h"
+ #include "content/handlers/html/box_construct.h"
++#include "content/handlers/html/shadow_css.h"
+ #include "content/handlers/html/css.h"	/* unit 590: html_css_sheets_settled */
+ #include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ /* cross-realm frame bridge (window.parent / iframe.contentWindow /
+@@ -4592,6 +4593,9 @@
+ 	(void)dom_node_set_user_data(root, corestring_dom___vb_shadow_host,
+ 			host, NULL, &old);
+ 	c = qjs_get_content_for_ctx(ctx);
++	if (c != NULL && c->handler != NULL &&
++	    c->handler->type() == CONTENT_HTML)
++		html_shadow_attached((struct html_content *) c, root);
+ 	if (c != NULL)
+ 		qjs_mark_dom_dirty(ctx, (void *) host, MACOS9_DOMMUT_INNERHTML);
+ 	return JS_TRUE;
+@@ -5482,12 +5486,32 @@
+ /* A DOM mutation belongs to the realm that invoked the binding.  Keeping the
+  * lookup in one helper prevents a future mutation surface from accidentally
+  * reviving a process-global reconvert target. */
++/* unit 769: a shadow tree is in no document, but its host may be, and shows
++ * the change. The sheets of a tree that is not shown yet are looked at again
++ * all the same */
++static bool qjs_shadow_in_doc(struct content *c, dom_document *doc,
++		dom_node *node)
++{
++	extern void *vb_shadow_host_for(void *node);
++	dom_node *host = vb_shadow_host_for(node);
++	bool in = false;
++
++	if (host == NULL)
++		return false;
++	if (c->handler != NULL && c->handler->type() == CONTENT_HTML)
++		html_shadow_changed((struct html_content *) c, node);
++	return dom_node_contains((dom_node *) doc, host, &in) == DOM_NO_ERR &&
++			in;
++}
++
+ static void qjs_mark_dom_dirty3(JSContext *ctx, void *node, int kind,
+ 		const char *old_class, const char *attr_name)
+ {
+ 	struct content *content = qjs_get_content_for_ctx(ctx);
+ 	if (content == NULL)
+ 		return;
++	if (content->handler != NULL && content->handler->type() == CONTENT_HTML)
++		html_shadow_moved((struct html_content *) content); /* 769 */
+ 	/* VitaBrowser: a node not in the document has no boxes, so its
+ 	 * change needs no rebuild -- and recording it made the batch
+ 	 * "multi" (a new paragraph's text set before it is inserted), which
+@@ -5501,6 +5525,8 @@
+ 			    dom_node_contains((dom_node *) doc,
+ 					(dom_node *) node, &in_doc) != DOM_NO_ERR)
+ 				in_doc = true;
++			if (!in_doc)
++				in_doc = qjs_shadow_in_doc(content, doc, node);
+ 			dom_node_unref(doc);
+ 		}
+ 		if (!in_doc)
+@@ -5529,12 +5555,16 @@
+ 
+ 	if (content == NULL || node == NULL)
+ 		return;
++	if (content->handler != NULL && content->handler->type() == CONTENT_HTML)
++		html_shadow_moved((struct html_content *) content); /* 769 */
+ 	if (dom_node_get_owner_document((dom_node *) node, &doc) ==
+ 			DOM_NO_ERR && doc != NULL) {
+ 		if ((void *) doc != node &&
+ 		    dom_node_contains((dom_node *) doc, (dom_node *) node,
+ 				&in_doc) != DOM_NO_ERR)
+ 			in_doc = true;
++		if (!in_doc)
++			in_doc = qjs_shadow_in_doc(content, doc, node);
+ 		dom_node_unref(doc);
+ 	}
+ 	if (!in_doc)
+@@ -11959,7 +11989,12 @@
+ 			nodes[n++] = one;
+ 		JS_FreeValue(ctx, v);
+ 	}
+-	html_css_adopt(c, nodes, n);
++	if (argc > 1 && JS_IsObject(argv[1])) {	/* unit 769: a shadow root's */
++		one = qjs_get_node(argv[1]);
++		if (one != NULL)
++			html_shadow_adopt(c, one, nodes, n);
++	} else
++		html_css_adopt(c, nodes, n);
+ 	free(nodes);
+ 	return JS_UNDEFINED;
+ }
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -2621,23 +2621,25 @@
+ "\t\tif (!s._made) throw domErr(\"Can't adopt non-constructed stylesheets.\", 'NotAllowedError');\n"
+ "\t\treturn s;\n"
+ "\t}\n"
+-"\tPRIV.adoptList = function (doc) {\n"
++"\tPRIV.adoptList = function (root) {\t/* a shadow root; none: the document */\n"
+ "\t\tvar arr = [], wait = false, used = [];\n"
+ "\t\tfunction apply() {\n"
+ "\t\t\twait = false;\n"
+ "\t\t\tvar l = [], i;\n"
+ "\t\t\t/* a sheet that is there twice counts where it is last */\n"
+ "\t\t\tfor (i = arr.length - 1; i >= 0; i--) if (l.indexOf(arr[i]) < 0) l.unshift(arr[i]);\n"
+-"\t\t\tused.forEach(function (s) { s._live = false; });\n"
++"\t\t\tused.forEach(function (s) { s._live--; });\n"
+ "\t\t\tused = l;\n"
+ "\t\t\tl.forEach(function (s) {\n"
+-"\t\t\t\ts._live = true;\n"
++"\t\t\t\ts._live = (s._live || 0) + 1;\n"
+ "\t\t\t\tvar t = madeText(s);\n"
+ "\t\t\t\tif (s._made.textContent !== t) s._made.textContent = t;\n"
+ "\t\t\t});\n"
+-"\t\t\tnative(l.map(function (s) { return s._made; }));\n"
++"\t\t\tvar m = l.map(function (s) { return s._made; });\n"
++"\t\t\tif (root) native(m, root);\n"
++"\t\t\telse native(m);\n"
+ "\t\t}\n"
+-"\t\tfunction changed() { if (doc && !wait) { wait = true; job(apply); } }\n"
++"\t\tfunction changed() { if (!wait) { wait = true; job(apply); } }\n"
+ "\t\tvar view = new Proxy(arr, {\n"
+ "\t\t\tset: function (t, k, v) {\n"
+ "\t\t\t\tif (typeof k === 'string' && /^\\d+$/.test(k)) {\n"
+@@ -2773,18 +2775,20 @@
+ "\t});\n"
+ "\tif (YP) getter(YP, 'disabled', function () { var s = this.sheet; return !!s && s.disabled; },\n"
+ "\t\tfunction (v) { var s = this.sheet; if (s) s.disabled = !!v; });\n"
+-"\tObject.defineProperty(d, 'styleSheets', { configurable: true, enumerable: true, get: function () {\n"
+-"\t\tvar out = [], ls = d.querySelectorAll('link[rel~=stylesheet],style');\n"
++"\tfunction sheetsIn(root) {\n"
++"\t\tvar out = [], ls = root.querySelectorAll('link[rel~=stylesheet],style');\n"
+ "\t\tfor (var i = 0; i < ls.length; i++) if (isSheetOwner(ls[i])) out.push(sheetOf(ls[i]));\n"
+ "\t\treturn listOf(out);\n"
+-"\t} });\n"
++"\t}\n"
++"\tObject.defineProperty(d, 'styleSheets', { configurable: true, enumerable: true, get: function () { return sheetsIn(d); } });\n"
++"\tPRIV.sheetsIn = sheetsIn;\t/* unit 769: a shadow root's */\n"
+ "\t/* a sheet exists while its element is in a document -- any document:\n"
+ "\t * Closure's safe-CSS sanitizer (google's _.Sha) parses CSS through a\n"
+ "\t * <style> in document.implementation.createHTMLDocument('') and read\n"
+ "\t * .sheet null there, which failed a whole chain of google's services */\n"
+ "\tfunction connected(n) {\n"
+ "\t\tvar top = n, i = 0;\n"
+-"\t\twhile (top.parentNode && i++ < 4096) top = top.parentNode;\n"
++"\t\tfor (; i < 4096 && (top.parentNode || PV(top).__vbHost); i++) top = top.parentNode || PV(top).__vbHost;\t/* 769: a shadow root's host */\n"
+ "\t\treturn top.nodeType === 9 || !!PV(top).__vbDocRoot;\n"
+ "\t}\n"
+ "\t/* The bridge's createHTMLDocument() is a stand-in: its head, body and\n"
+@@ -6315,7 +6319,7 @@
+ "\tacc(d, 'currentScript', function () { return PV(d).__vbCurrentScript || null; },\n"
+ "\t\tfunction (v) { PV(d).__vbCurrentScript = v || null; });\n"
+ "\t/* document.styleSheets: the CSSOM section above */\n"
+-"\tvar adopted = PRIV.adoptList(true);\t/* unit 767 */\n"
++"\tvar adopted = PRIV.adoptList();\t/* unit 767 */\n"
+ "\tacc(d, 'adoptedStyleSheets', adopted.get, adopted.set);\n"
+ "\t/* document.compareDocumentPosition / contains: elements had them,\n"
+ "\t * the document did not. Google's sign-in tests \"is it in the page\"\n"
+@@ -7052,10 +7056,12 @@
+ "\t\t\t\tObject.defineProperty(r, 'host', { value: host, configurable: true });\n"
+ "\t\t\t\tObject.defineProperty(r, 'mode', { value: mode, configurable: true });\n"
+ "\t\t\t\tObject.defineProperty(r, 'delegatesFocus', { value: !!(init && init.delegatesFocus), configurable: true });\n"
+-"\t\t\t\tvar al = PRIV.adoptList(false);\t/* unit 767 */\n"
++"\t\t\t\tvar al = PRIV.adoptList(r);\t/* unit 767, 769 */\n"
+ "\t\t\t\tObject.defineProperty(r, 'adoptedStyleSheets', { get: al.get, set: al.set, configurable: true });\n"
++"\t\t\t\tObject.defineProperty(r, 'styleSheets', { get: function () { return PRIV.sheetsIn(this); }, configurable: true });\n"
+ "\t\t\t} catch (e) { /* */ }\n"
+ "\t\t\tPV(this).__vbShadow = r;\n"
++"\t\t\tPV(r).__vbHost = this;\t/* unit 769 */\n"
+ "\t\t\t/* patch 677: register with the engine here too, not only\n"
+ "\t\t\t * in the wrapAttach wrapper below -- a prototype the\n"
+ "\t\t\t * wrapper does not reach (e.g. SVGElement) must still draw.\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -2620,23 +2620,25 @@
+ 		if (!s._made) throw domErr("Can't adopt non-constructed stylesheets.", 'NotAllowedError');
+ 		return s;
+ 	}
+-	PRIV.adoptList = function (doc) {
++	PRIV.adoptList = function (root) {	/* a shadow root; none: the document */
+ 		var arr = [], wait = false, used = [];
+ 		function apply() {
+ 			wait = false;
+ 			var l = [], i;
+ 			/* a sheet that is there twice counts where it is last */
+ 			for (i = arr.length - 1; i >= 0; i--) if (l.indexOf(arr[i]) < 0) l.unshift(arr[i]);
+-			used.forEach(function (s) { s._live = false; });
++			used.forEach(function (s) { s._live--; });
+ 			used = l;
+ 			l.forEach(function (s) {
+-				s._live = true;
++				s._live = (s._live || 0) + 1;
+ 				var t = madeText(s);
+ 				if (s._made.textContent !== t) s._made.textContent = t;
+ 			});
+-			native(l.map(function (s) { return s._made; }));
++			var m = l.map(function (s) { return s._made; });
++			if (root) native(m, root);
++			else native(m);
+ 		}
+-		function changed() { if (doc && !wait) { wait = true; job(apply); } }
++		function changed() { if (!wait) { wait = true; job(apply); } }
+ 		var view = new Proxy(arr, {
+ 			set: function (t, k, v) {
+ 				if (typeof k === 'string' && /^\d+$/.test(k)) {
+@@ -2772,18 +2774,20 @@
+ 	});
+ 	if (YP) getter(YP, 'disabled', function () { var s = this.sheet; return !!s && s.disabled; },
+ 		function (v) { var s = this.sheet; if (s) s.disabled = !!v; });
+-	Object.defineProperty(d, 'styleSheets', { configurable: true, enumerable: true, get: function () {
+-		var out = [], ls = d.querySelectorAll('link[rel~=stylesheet],style');
++	function sheetsIn(root) {
++		var out = [], ls = root.querySelectorAll('link[rel~=stylesheet],style');
+ 		for (var i = 0; i < ls.length; i++) if (isSheetOwner(ls[i])) out.push(sheetOf(ls[i]));
+ 		return listOf(out);
+-	} });
++	}
++	Object.defineProperty(d, 'styleSheets', { configurable: true, enumerable: true, get: function () { return sheetsIn(d); } });
++	PRIV.sheetsIn = sheetsIn;	/* unit 769: a shadow root's */
+ 	/* a sheet exists while its element is in a document -- any document:
+ 	 * Closure's safe-CSS sanitizer (google's _.Sha) parses CSS through a
+ 	 * <style> in document.implementation.createHTMLDocument('') and read
+ 	 * .sheet null there, which failed a whole chain of google's services */
+ 	function connected(n) {
+ 		var top = n, i = 0;
+-		while (top.parentNode && i++ < 4096) top = top.parentNode;
++		for (; i < 4096 && (top.parentNode || PV(top).__vbHost); i++) top = top.parentNode || PV(top).__vbHost;	/* 769: a shadow root's host */
+ 		return top.nodeType === 9 || !!PV(top).__vbDocRoot;
+ 	}
+ 	/* The bridge's createHTMLDocument() is a stand-in: its head, body and
+@@ -6314,7 +6318,7 @@
+ 	acc(d, 'currentScript', function () { return PV(d).__vbCurrentScript || null; },
+ 		function (v) { PV(d).__vbCurrentScript = v || null; });
+ 	/* document.styleSheets: the CSSOM section above */
+-	var adopted = PRIV.adoptList(true);	/* unit 767 */
++	var adopted = PRIV.adoptList();	/* unit 767 */
+ 	acc(d, 'adoptedStyleSheets', adopted.get, adopted.set);
+ 	/* document.compareDocumentPosition / contains: elements had them,
+ 	 * the document did not. Google's sign-in tests "is it in the page"
+@@ -7051,10 +7055,12 @@
+ 				Object.defineProperty(r, 'host', { value: host, configurable: true });
+ 				Object.defineProperty(r, 'mode', { value: mode, configurable: true });
+ 				Object.defineProperty(r, 'delegatesFocus', { value: !!(init && init.delegatesFocus), configurable: true });
+-				var al = PRIV.adoptList(false);	/* unit 767 */
++				var al = PRIV.adoptList(r);	/* unit 767, 769 */
+ 				Object.defineProperty(r, 'adoptedStyleSheets', { get: al.get, set: al.set, configurable: true });
++				Object.defineProperty(r, 'styleSheets', { get: function () { return PRIV.sheetsIn(this); }, configurable: true });
+ 			} catch (e) { /* */ }
+ 			PV(this).__vbShadow = r;
++			PV(r).__vbHost = this;	/* unit 769 */
+ 			/* patch 677: register with the engine here too, not only
+ 			 * in the wrapAttach wrapper below -- a prototype the
+ 			 * wrapper does not reach (e.g. SVGElement) must still draw.
+diff --git a/utils/corestringlist.h b/utils/corestringlist.h
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -388,6 +388,8 @@
+ /* patch 488: a shadow host's root, and a shadow root's host */
+ CORESTRING_DOM_STRING(__vb_shadow_root);
+ CORESTRING_DOM_STRING(__vb_shadow_host);
++CORESTRING_DOM_STRING(__vb_shadow_css);
++CORESTRING_DOM_STRING(part);
+ CORESTRING_DOM_STRING(__ns_key_libcss_node_data);
+ CORESTRING_DOM_STRING(__ns_key_file_name_node_data);
+ CORESTRING_DOM_STRING(__ns_key_image_coords_node_data);
