@@ -1,0 +1,455 @@
+# libdom: libdom: the parser's binding for patch 724, and attribute names in SVG (patch 754, unit 725)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 753)
+#
+#
+# - bindings/hubbub/parser.c: dom_hubbub_parser_set_context() gives the parser
+#   the element whose innerHTML is parsed. Text put before a node or at the
+#   end of one joins the text next to it, so text moved out of a table is one
+#   node. A second <html> or <body> adds the attributes that are missing.
+# - "<https://a.b/>" in a text is a tag of an element "https:". The DOM refuses
+#   that name and the parse ended with an error: a page that was still arriving
+#   was replaced by "Error occurred fetching page". The characters it refuses
+#   are "_" now, and the parse goes on.
+# - a doctype in a fragment is no error (it hid the document's quirks mode).
+# - src/html/html_element.c: attribute names are put in lower case for HTML
+#   elements only: an <svg> has a viewBox. Asked for in another case it is
+#   still found, since a style sheet's [viewBox] arrives in lower case.
+diff --git a/bindings/hubbub/parser.c b/bindings/hubbub/parser.c
+--- a/bindings/hubbub/parser.c
++++ b/bindings/hubbub/parser.c
+@@ -9,6 +9,7 @@
+ 
+ #include <stdio.h>
+ #include <string.h>
++#include <strings.h>
+ 
+ /* hubbub_errors.h is this binding's OWN header (same dir). Include it
+  * locally, NOT as <hubbub/hubbub_errors.h>: the angle-bracket form forced
+@@ -318,6 +319,30 @@
+ 		return HUBBUB_OK;
+ }
+ 
++/* Patch 725: a tag's name with what is not a letter, a digit or '-' (it
++ * starts with a letter) replaced by '_' */
++static dom_exception plain_name(const hubbub_tag *tag, dom_string **name)
++{
++	uint8_t *copy = malloc(tag->name.len);
++	dom_exception err;
++	size_t i;
++
++	if (copy == NULL)
++		return DOM_NO_MEM_ERR;
++
++	for (i = 0; i < tag->name.len; i++) {
++		uint8_t c = tag->name.ptr[i];
++
++		copy[i] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++				(c >= '0' && c <= '9') || c == '-' ? c : '_';
++	}
++
++	err = dom_string_create_interned(copy, tag->name.len, name);
++	free(copy);
++
++	return err;
++}
++
+ static hubbub_error create_element(void *parser, const hubbub_tag *tag,
+ 		void **result)
+ {
+@@ -348,6 +373,20 @@
+ 	} else {
+ 		err = dom_document_create_element_ns(dom_parser->doc,
+ 				dom_namespaces[tag->ns], name, &element);
++		if (err == DOM_INVALID_CHARACTER_ERR ||
++				err == DOM_NAMESPACE_ERR) {
++			/* patch 725: "<https://a.b/>" in a page's text is a
++			 * tag of an element "https:". The name is not one for
++			 * the DOM; giving up the parse for it lost the rest
++			 * of the page. */
++			dom_string_unref(name);
++			err = plain_name(tag, &name);
++			if (err != DOM_NO_ERR)
++				goto fail;
++			err = dom_document_create_element_ns(dom_parser->doc,
++					dom_namespaces[tag->ns], name,
++					&element);
++		}
+ 		if (err != DOM_NO_ERR) {
+ 			dom_parser->msg(DOM_MSG_CRITICAL, dom_parser->mctx,
+ 					"Can't create the DOM element");
+@@ -473,6 +512,35 @@
+ 	return HUBBUB_OK;
+ }
+ 
++/* Patch 725: add the text of a Text node to the one it would stand after
++ * (whose reference is taken: it is the result, or it is dropped) */
++static bool join_text(struct dom_node *prev, struct dom_node *text,
++		void **result)
++{
++	dom_node_type type = DOM_ELEMENT_NODE;
++	dom_string *add = NULL;
++	dom_exception err = DOM_NO_MODIFICATION_ALLOWED_ERR;
++
++	if (prev == NULL)
++		return false;
++
++	(void) dom_node_get_node_type(prev, &type);
++	if (type == DOM_TEXT_NODE && dom_characterdata_get_data(
++			(struct dom_characterdata *) text,
++			&add) == DOM_NO_ERR && add != NULL) {
++		err = dom_characterdata_append_data(
++				(struct dom_characterdata *) prev, add);
++		dom_string_unref(add);
++	}
++	if (err != DOM_NO_ERR) {
++		dom_node_unref(prev);
++		return false;
++	}
++
++	*result = prev;
++	return true;
++}
++
+ static hubbub_error append_child(void *parser, void *parent, void *child,
+ 		void **result)
+ {
+@@ -489,6 +557,24 @@
+ 	pt_flush(dom_parser);
+ 	pt_clear(dom_parser);
+ 
++	/* patch 725: a fragment (a whole document for DOMParser) cannot hold
++	 * the doctype; the error stopped the parser before it had learnt the
++	 * mode from it */
++	if (type == DOM_DOCUMENT_TYPE_NODE && dom_parser->fragment) {
++		*result = dom_node_ref((struct dom_node *) child);
++		return HUBBUB_OK;
++	}
++
++	/* patch 725: also if something went elsewhere in between */
++	if (type == DOM_TEXT_NODE) {
++		struct dom_node *last = NULL;
++
++		(void) dom_node_get_last_child((struct dom_node *) parent,
++				&last);
++		if (join_text(last, (struct dom_node *) child, result))
++			return HUBBUB_OK;
++	}
++
+ 	err = dom_node_append_child((struct dom_node *) parent,
+ 				    (struct dom_node *) child,
+ 				    (struct dom_node **) result);
+@@ -513,8 +599,19 @@
+ {
+ 	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
++	dom_node_type type = DOM_ELEMENT_NODE;
++	struct dom_node *prev = NULL;
+ 	dom_exception err;
+ 
++	/* patch 725: text moved out of a table */
++	(void) dom_node_get_node_type((struct dom_node *) child, &type);
++	if (type == DOM_TEXT_NODE) {
++		(void) dom_node_get_previous_sibling(
++				(struct dom_node *) ref_child, &prev);
++		if (join_text(prev, (struct dom_node *) child, result))
++			return HUBBUB_OK;
++	}
++
+ 	err = dom_node_insert_before((struct dom_node *) parent,
+ 			(struct dom_node *) child,
+ 			(struct dom_node *) ref_child,
+@@ -779,6 +876,33 @@
+ 	return HUBBUB_UNKNOWN;
+ }
+ 
++/* Patch 725: a second <html> or <body> tag only adds the attributes that the
++ * element does not have */
++static hubbub_error add_missing_attributes(void *parser, void *node,
++		const hubbub_attribute *attributes, uint32_t n_attributes)
++{
++	hubbub_error err = HUBBUB_OK;
++	uint32_t i;
++
++	for (i = 0; i < n_attributes && err == HUBBUB_OK; i++) {
++		dom_string *name;
++		bool has = false;
++
++		if (dom_string_create_interned(attributes[i].name.ptr,
++				attributes[i].name.len, &name) != DOM_NO_ERR)
++			return HUBBUB_NOMEM;
++
++		(void) dom_element_has_attribute((struct dom_element *) node,
++				name, &has);
++		dom_string_unref(name);
++
++		if (!has)
++			err = add_attributes(parser, node, &attributes[i], 1);
++	}
++
++	return err;
++}
++
+ static hubbub_error set_quirks_mode(void *parser, hubbub_quirks_mode mode)
+ {
+ 	pt_flush((dom_hubbub_parser *) parser);	/* patch 521 */
+@@ -884,7 +1008,7 @@
+ 	get_parent,
+ 	has_children,
+ 	form_associate,
+-	add_attributes,
++	add_missing_attributes,
+ 	set_quirks_mode,
+ 	change_encoding,
+ 	complete_script,
+@@ -1163,6 +1287,111 @@
+ 
+ 	return DOM_HUBBUB_OK;
+ }
++
++
++/**
++ * Set the element a fragment's markup is parsed as the content of
++ *
++ * To be called before any markup is fed. The result is then not in the
++ * fragment itself but in its only child, an html element.
++ *
++ * \param parser   A parser from dom_hubbub_fragment_parser_create
++ * \param context  The context element
++ * \return DOM_HUBBUB_OK on success, appropriate error otherwise
++ */
++dom_hubbub_error
++dom_hubbub_parser_set_context(dom_hubbub_parser *parser,
++			      struct dom_element *context)
++{
++	hubbub_parser_optparams params;
++	hubbub_fragment_context *fc = &params.fragment_context;
++	dom_document_quirks_mode quirks = DOM_DOCUMENT_QUIRKS_MODE_NONE;
++	dom_string *name = NULL, *ns = NULL, *lower = NULL;
++	struct dom_node *node, *up;
++	hubbub_error err;
++
++	memset(&params, 0, sizeof(params));
++
++	if (dom_node_get_local_name(context, &name) != DOM_NO_ERR ||
++			name == NULL) {
++		(void) dom_node_get_node_name(context, &name);
++		if (name == NULL)
++			return DOM_HUBBUB_DOM;
++	}
++	if (dom_string_tolower(name, true, &lower) != DOM_NO_ERR) {
++		dom_string_unref(name);
++		return DOM_HUBBUB_NOMEM;
++	}
++	dom_string_unref(name);
++	fc->name.ptr = (const uint8_t *) dom_string_data(lower);
++	fc->name.len = dom_string_byte_length(lower);
++
++	fc->ns = HUBBUB_NS_HTML;
++	(void) dom_node_get_namespace(context, &ns);
++	if (ns != NULL) {
++		if (dom_string_isequal(ns,
++				dom_namespaces[DOM_NAMESPACE_SVG]))
++			fc->ns = HUBBUB_NS_SVG;
++		else if (dom_string_isequal(ns,
++				dom_namespaces[DOM_NAMESPACE_MATHML]))
++			fc->ns = HUBBUB_NS_MATHML;
++		dom_string_unref(ns);
++	}
++
++	if (fc->ns == HUBBUB_NS_MATHML && fc->name.len ==
++			SLEN("annotation-xml")) {
++		dom_string *encoding = NULL;
++
++		if (dom_string_create((const uint8_t *) "encoding",
++				SLEN("encoding"), &name) == DOM_NO_ERR) {
++			(void) dom_element_get_attribute(context, name,
++					&encoding);
++			dom_string_unref(name);
++		}
++		if (encoding != NULL) {
++			const char *e = dom_string_data(encoding);
++
++			fc->html_integration_point =
++				strcasecmp(e, "text/html") == 0 ||
++				strcasecmp(e, "application/xhtml+xml") == 0;
++			dom_string_unref(encoding);
++		}
++	}
++
++	(void) dom_document_get_quirks_mode(parser->doc, &quirks);
++	fc->quirks = quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL;
++
++	/* A form around the context: a form in the markup is dropped */
++	node = dom_node_ref((struct dom_node *) context);
++	while (node != NULL && fc->form == NULL) {
++		dom_node_type type = DOM_NODE_TYPE_COUNT;
++
++		(void) dom_node_get_node_type(node, &type);
++		if (type != DOM_ELEMENT_NODE)
++			break;
++		name = NULL;
++		(void) dom_node_get_node_name(node, &name);
++		if (name != NULL) {
++			if (strcasecmp(dom_string_data(name), "form") == 0)
++				fc->form = node;
++			dom_string_unref(name);
++		}
++		up = NULL;
++		(void) dom_node_get_parent_node(node, &up);
++		dom_node_unref(node);
++		node = up;
++	}
++	if (node != NULL)
++		dom_node_unref(node);
++
++	err = hubbub_parser_setopt(parser->parser,
++			HUBBUB_PARSER_FRAGMENT_CONTEXT, &params);
++	dom_string_unref(lower);
++	if (err != HUBBUB_OK)
++		return DOM_HUBBUB_HUBBUB_ERR | err;
++
++	return DOM_HUBBUB_OK;
++}
+ 
+ 
+ dom_hubbub_error
+diff --git a/bindings/hubbub/parser.h b/bindings/hubbub/parser.h
+--- a/bindings/hubbub/parser.h
++++ b/bindings/hubbub/parser.h
+@@ -90,6 +90,10 @@
+ 		dom_hubbub_parser **parser,
+ 		dom_document_fragment **fragment);
+ 
++/* Set the element the fragment's markup is parsed as the content of */
++dom_hubbub_error dom_hubbub_parser_set_context(dom_hubbub_parser *parser,
++		struct dom_element *context);
++
+ void dom_hubbub_parser_destroy(dom_hubbub_parser *parser);
+ 
+ dom_hubbub_error dom_hubbub_parser_parse_chunk(dom_hubbub_parser *parser,
+diff --git a/src/core/element.c b/src/core/element.c
+--- a/src/core/element.c
++++ b/src/core/element.c
+@@ -224,6 +224,35 @@
+ }
+ 
+ /**
++ * Get the name an element's attribute has, given it in any case
++ *
++ * VitaBrowser patch 725
++ *
++ * \param element  The element
++ * \param name     The name to look for
++ * \return The attribute's name, or \p name if there is none; no reference is
++ *         taken
++ */
++dom_string *_dom_element_attribute_name(struct dom_element *element,
++		dom_string *name)
++{
++	dom_attr_list *attr = element->attributes;
++
++	if (attr == NULL)
++		return name;
++
++	do {
++		if (attr->namespace == NULL &&
++				dom_string_caseless_isequal(name, attr->name))
++			return attr->name;
++
++		attr = _dom_element_attr_list_next(attr);
++	} while (attr != element->attributes);
++
++	return name;
++}
++
++/**
+  * Get the number of elements in this attribute list
+  *
+  * \param list  The attribute list
+diff --git a/src/core/element.h b/src/core/element.h
+--- a/src/core/element.h
++++ b/src/core/element.h
+@@ -41,6 +41,9 @@
+ 	uint32_t n_classes;
+ };
+ 
++dom_string *_dom_element_attribute_name(struct dom_element *element,
++		dom_string *name);
++
+ dom_exception _dom_element_create(struct dom_document *doc,
+ 		dom_string *name, dom_string *namespace,
+ 		dom_string *prefix, struct dom_element **result);
+diff --git a/src/html/html_element.c b/src/html/html_element.c
+--- a/src/html/html_element.c
++++ b/src/html/html_element.c
+@@ -10,6 +10,8 @@
+ #include <string.h>
+ #include <stdio.h>
+ 
++#include <dom/dom.h>
++
+ #include "html/html_document.h"
+ #include "html/html_element.h"
+ 
+@@ -174,6 +176,24 @@
+ SIMPLE_GET_SET(dir,dir)
+ SIMPLE_GET_SET(class_name,class)
+ 
++/* VitaBrowser patch 725: attribute names are in lower case for HTML elements
++ * only; an <svg> has a viewBox, not a viewbox. An attribute it has is found
++ * by either: a style sheet's [viewBox] arrives here in lower case. */
++static dom_exception attribute_name(struct dom_element *element,
++		dom_string *name, dom_string **result)
++{
++	dom_string *ns = ((dom_node_internal *) element)->namespace;
++
++	if (ns != NULL && !dom_string_isequal(ns,
++			dom_namespaces[DOM_NAMESPACE_HTML])) {
++		*result = dom_string_ref(_dom_element_attribute_name(element,
++				name));
++		return DOM_NO_ERR;
++	}
++
++	return dom_string_tolower(name, true, result);
++}
++
+ dom_exception _dom_html_element_get_attribute(
+ 		struct dom_element *element,
+ 		dom_string *name, dom_string **value)
+@@ -181,7 +201,7 @@
+ 	dom_exception exc;
+ 	dom_string *lower_case_name;
+ 
+-	exc = dom_string_tolower(name, true, &lower_case_name);
++	exc = attribute_name(element, name, &lower_case_name);
+ 	if (exc != DOM_NO_ERR) {
+ 		return exc;
+ 	}
+@@ -199,7 +219,7 @@
+ 	dom_exception exc;
+ 	dom_string *lower_case_name;
+ 
+-	exc = dom_string_tolower(name, true, &lower_case_name);
++	exc = attribute_name(element, name, &lower_case_name);
+ 	if (exc != DOM_NO_ERR) {
+ 		return exc;
+ 	}
+@@ -217,7 +237,7 @@
+ 	dom_exception exc;
+ 	dom_string *lower_case_name;
+ 
+-	exc = dom_string_tolower(name, true, &lower_case_name);
++	exc = attribute_name(element, name, &lower_case_name);
+ 	if (exc != DOM_NO_ERR) {
+ 		return exc;
+ 	}
+@@ -235,7 +255,7 @@
+ 	dom_exception exc;
+ 	dom_string *lower_case_name;
+ 
+-	exc = dom_string_tolower(name, true, &lower_case_name);
++	exc = attribute_name(element, name, &lower_case_name);
+ 	if (exc != DOM_NO_ERR) {
+ 		return exc;
+ 	}

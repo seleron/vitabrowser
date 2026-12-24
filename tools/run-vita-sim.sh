@@ -892,6 +892,11 @@ JS-731-window-names file:///app0:/testpages/JS-731-window-names.html
 JS-style-border-names file:///app0:/testpages/JS-style-border-names.html
 CSS-747-static-position file:///app0:/testpages/CSS-747-static-position.html
 CSS-749-flex-place file:///app0:/testpages/CSS-749-flex-place.html
+HTML-724-page file:///app0:/testpages/HTML-724-page.html
+HTML-724-fragment file:///app0:/testpages/HTML-724-fragment.html
+HTML-724-elements file:///app0:/testpages/HTML-724-elements.html
+HTML-724-document file:///app0:/testpages/HTML-724-document.html
+HTML-725-name file:///app0:/testpages/HTML-725-name.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3818,6 +3823,23 @@ s749=$(pgseg CSS-749-flex-place | sed -n 's/.*gw title: \(FP749 [0-9]*\/[0-9]*\)
 echo "  CSS-749-flex-place: ${s749:-no result} (FP749 358/358)"
 pgseg CSS-749-flex-place | grep -o '\[js\] FP749 row.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s749" = "FP749 358/358" ] || fail "places of flex items"
+# Units 724 and 725: the parser builds the tree a current browser builds.
+# Every row is markup and the tree Chromium 151 makes of it: a page parsed
+# from the network (PM724, with some script checks), innerHTML in 64 kinds of
+# element (PT724), every element name in the same 18 places (PE724) and whole
+# documents through DOMParser (PD724). NM725 is a page with "<https://...>" in
+# its text: before, an error page. Before both units: PM724 19/53, PT724
+# 371/502, PE724 0/139, PD724 46/1312.
+for p724 in "HTML-724-page PM724 53" "HTML-724-fragment PT724 502" \
+	"HTML-724-elements PE724 139" "HTML-724-document PD724 1312" \
+	"HTML-725-name NM725 4"; do
+	set -- $p724
+	seg724=$(pgseg "$1")
+	r724=$(printf '%s\n' "$seg724" | sed -n "s/.*\[js\] \($2: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $1: ${r724:-no result} ($2: $3/$3 passed)"
+	[ -n "$seg724" ] && printf '%s\n' "$seg724" | grep -o "\[js\] $2 [0-9]* FAIL.*" | head -20 | cut -c1-300 | sed 's/^/  /'
+	[ "$r724" = "$2: $3/$3 passed" ] || fail "parsed tree ($1)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

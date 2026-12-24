@@ -36669,3 +36669,105 @@ own. No memory error; the exit codes were reports of small leaks in the CSS vari
 Vita.
 
 **Gate.** gate749.log exit 0, on the stack through the unit before it. A first gate had one red check, JS-class-churn (the deferral past the cap did not happen): with the machine overloaded that check misses 1 run in 8 on the build before this unit too, 0 in 16 when idle; other work ran beside that gate.
+
+## 2026-12-24 -- units 724 and 725: the HTML parser builds the tree a current browser builds
+
+Filed as patch 754: patches are applied in the order of their numbers, and this one is made on top of 753.
+
+**Problem.** Unit 715 found that `<picture><source>` moved the rest of a page into `<picture>`, and
+landed that one fix. It was one case of many: libhubbub follows a 2008 draft of HTML5. Of 4696 pieces
+of markup compared with Chromium 151, 1105 gave another tree. A page with `<https://...>` in its text
+did not load at all.
+
+**Cause.** Several.
+- The draft knows no `template`, `main`, `dialog`, `search`, `rtc`; it lets only options into a
+  `<select>`; its adoption agency, foster parenting, SVG/MathML and script-escape rules are old ones.
+- innerHTML parsed `<table><tr>` + markup as a small document and took the inside out again, so the
+  element it was for had no say: raw text in `<textarea>`, SVG, quirks mode.
+- The DOM refuses `https:` as an element name. The binding returned the error, and an error in a page
+  still arriving ends in "Error occurred fetching page".
+
+**Fix (patch 724, libhubbub).** The tree builder follows the current standard: scopes, implied end
+tags, the template modes (`in_template.c`), foster parenting with table text held back, adoption agency
+8/3 with its bookmark, three equal formatting elements at most, foreign content, quirks doctypes,
+framesets. `<select>` takes any content, as Chromium's does. In the tokeniser: script escapes, `--!>`,
+`&copy=` in attributes, the end of the file inside a tag. A fragment is parsed with its context element.
+
+**Fix (patch 725, libdom and netsurf).** The binding passes the context on, joins text put next to
+text, gives a refused name with `_` for the refused characters, and keeps the capitals of SVG
+attributes. innerHTML, insertAdjacentHTML and DOMParser use it; the wrapper tags of patch 702 and the
+sentinel of patch 488 are gone. Options are found at any depth of a `<select>`.
+
+Templates: the content stays below the `<template>` element, as the polyfill's `.content` expects. A
+script inside one no longer runs (it did).
+
+**The two belong together.** With 724 alone at least 9 rows go red that were green (innerHTML goes
+through the old wrapper, `xlink:href` is not found by `getAttributeNS`); 725 does not build without 724.
+
+**Tests.** Chromium passes all rows of all pages.
+
+| Page | Rows | Before | After |
+|---|---|---|---|
+| `HTML-724-page`: parsed from the network, and script checks | 53 | 19 | 53 |
+| `HTML-724-fragment`: innerHTML in many kinds of element | 502 | 371 | 502 |
+| `HTML-724-elements`: each element name in the same 18 places | 139 | 0 | 139 |
+| `HTML-724-document`: documents through DOMParser | 1312 | 46 | 1312 |
+| `HTML-725-name`: `<https://...>` in a page of 38 KB | 4 | error page | 4 |
+
+Two of the "before" counts are low for one reason each: DOMParser gave no `<html>`, `<head>` or
+`<body>`, and a row of the elements page holds 18 trees. The fair measure is the parser alone on the
+host, whole and in 1-byte pieces: 3591 of 4696 before (with 715), 4680 after. 11 markups that still
+differ are left out of the pages (see Still open).
+
+The saved BBC page and the 705 other test pages of up to 400 KB, scripts not run, against Chromium:
+682 trees equal before, 704 after. In all 22 the first
+difference was `viewBox` in lower case. The last two are the
+comparison's own: a control named `firstChild` misleads the script that reads Chromium's tree.
+
+**Disarms.** Host, rows of all 4696 that go red: `<source>` 41, new block elements 8, end tag by type 1,
+template modes 41, SVG capitals 4, button scope 20, formatting limit 6, table text 14, form in table 9,
+hidden input 8, quirks 3, option rules 2, ruby 26, foreign end tags 280, break-out 119, CDATA 23,
+adoption limits 8, bookmark 2, script escapes 51, `&copy=` 3, `--!>` 3, end in a tag 3, end tag at the
+end 11, context 252, raw text by context 13, form around 1, text joined 13, second `<html>` 3.
+Simulator: refused names 2, doctype in a fragment 6, options at depth 1, option owner 1, xlink 1,
+DOMParser 1, `<noscript>` 1, SVG names 1, SVG attributes 2, `[viewBox]` in another case 1.
+
+**Wide check.** First screens, titles and page sizes of all 720 test pages, before (master at 721,
+with 728) and after. Outside the five new pages no title and no page size differs, and 12 screens:
+11 print a time or the port of the test server, and `JS-sheet-scope-unb` see below. So no page's
+layout changed and there was none to compare with Chromium. An earlier run on 5e581fa (711 pages)
+gave the same list, and `JS-counters-local` caught halfway; with a longer wait it is the same before
+and after.
+
+Moved onto 753 with 731, 732, 747 and 749 below it, and looked at again (725 pages): no layout changed; the four screens
+that differ by more than 0.05 are pages of timers, times and a moving GIF. `tr.innerHTML = '<tr>..'` and its like, which 753 unwrapped by hand in
+the old wrapper code, are the parser's business now; 753's rows for them still pass, and its helper went with the wrappers.
+
+**Sanitizers (on 5e581fa, as the disarms).** ASan and UBSan with leak detection, libhubbub and libdom on the host: 15,000 random
+pieces of tag soup in pieces of 1, 7, 13 bytes or whole, no report; the build before, 8,000: none. The
+simulator with ASan in netsurf, QuickJS and the libraries: the five pages, 60 other test pages, a page
+with 1500 random innerHTML and DOMParser calls and four pages of tag soup: no report. One of the four
+soup pages was an error page before.
+
+**Numbers (host, 5 alternating runs of 40).** The saved BBC page, 379 KB: 5.16 ms before, 5.19
+after. A made-up 1 MB page of small elements: 61.2 and 61.6. In the simulator, innerHTML of a short
+text takes 24 us (29 before), of a table row 25 (37), of a list of 300 items 5.0 ms (4.7: 6 %
+slower, not looked into), DOMParser on a short text 48 (41). ARM code of the changed files: 44.8 to
+43.9 KB.
+
+**Found on the way, not ours.** `JS-sheet-scope-unb` ends at 4/5 in about one run of seven, before
+and after alike (5 of 33 each). The log then says "sheet change restyles nothing" for an edit that does
+change an element: the in-place restyle of a sheet edit misses it now and then.
+
+**Still open.** Not run on the Vita.
+- `<selectedcontent>` gets no copy of the chosen option.
+- Entities of two characters (`&NotEqualTilde;`, `&ThickSpace;`).
+- `<p =x>`: the DOM refuses the attribute; refused element names have `_` in them.
+- `<?pi>` is a comment as before, where Chromium 151 now makes another node.
+- White space in an `<svg>` before a `<frameset>`; `<head>` inside a `<noscript>` with scripting off.
+- `.form` of a control in `<table><form>`: the parser knows the form and submitting uses it, but
+  the polyfill looks for an ancestor (before, too).
+- `getAttribute('viewbox')` on an `<svg>` answers, where Chromium gives null.
+- `<svg><script>` does not run (before, too); `getElementsByTagName('o:p')` throws (before, too).
+
+**Gate.** gate754.log exit 0, on the stack through the unit before it.
