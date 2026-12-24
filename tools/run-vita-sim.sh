@@ -914,6 +914,7 @@ JS-766-xml file:///app0:/testpages/JS-766-xml.html
 JS-767-sheets-now file:///app0:/testpages/JS-767-sheets-now.html
 JS-768-links file:///app0:/testpages/JS-768-links.html
 JS-769-shadow-styles file:///app0:/testpages/JS-769-shadow-styles.html
+JS-770-env-release file:///app0:/testpages/JS-770-env-release.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3954,6 +3955,12 @@ r769=$(pgseg JS-769-shadow-styles | sed -n 's/.*\(SS769: [0-9]*\/[0-9]* passed\)
 echo "  JS-769-shadow-styles: ${r769:-no result} (SS769: 65/65 passed)"
 pgseg JS-769-shadow-styles | grep -o '\[js\] SS769 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r769" = "SS769: 65/65 passed" ] || fail "the sheets of shadow trees (JS-769-shadow-styles)"
+# Unit 770: custom properties after the tree of boxes was built again many times
+# (each tree gives them back; Chromium 6/6).
+r770=$(pgseg JS-770-env-release | sed -n 's/.*\(EV770: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-770-env-release: ${r770:-no result} (EV770: 6/6 passed)"
+pgseg JS-770-env-release | grep -o '\[js\] EV770 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r770" = "EV770: 6/6 passed" ] || fail "custom properties after rebuilds (JS-770-env-release)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

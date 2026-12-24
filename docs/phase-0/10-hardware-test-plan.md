@@ -37288,3 +37288,26 @@ pages by 0.2 or less).
 More than 64 sheets in one tree: the rest is left out. Found on the way, for every element and on purpose (fixes1132): a `height` of 0 or 1 px is measured as high as what is in it. Not run on the Vita (the files compile for it).
 
 **Gate.** gate769.log exit 0, on the stack through the unit before it.
+
+## 2026-12-24 -- unit 770: the memory of custom properties is given back
+
+**Problem.** The queued item "735 leak census" had `css__cp_env_*` and `html_rl_parse_ident`. A box holds the custom properties that its element
+computed. When single boxes are freed they go too, but a whole tree of boxes is freed in one go (the old tree after a full rebuild, the
+last one when the page is left), and there nobody gave them back. On a page with 400 properties on `:root` and 300 boxes that use some, 100
+changes of a class left 1.9 MB behind, in 34,000 blocks. Themes with custom properties are everywhere, and the Vita has no memory to spare for a long session.
+
+**Fix (patch 770).** The boxes' destructor gives them back. Also the names of `::before` and the like read from selectors.
+
+**Tests.** `JS-770-env-release` (EV770 6/6; Chromium 6/6): the values are right after 40 rebuilds, so nothing is given back twice. Leaks as LeakSanitizer
+counts them, before -> after: this page 1,003,928 -> 0 bytes, `CSS-674-themevar` 752 -> 0, `CSS-692-var-inherit` 256 -> 0, `JS-767-sheets-now` 544 -> 0,
+`JS-769-shadow-styles` 9,622 -> 0, `JS-shadow-draw` 16 -> 0.
+
+**ASan.** Simulator, with leaks counted: all 775 pages, no memory error; 761 leave nothing behind, 14 pages with form controls still 48 bytes to 15
+KB (the controls, not these boxes; next).
+
+**Wide check.** First screens of 726 pages against Chromium's, compared with 769: none changed for its layout; the six that differ show their result or a
+stream at another moment (four `*-stall` pages, `JS-fetch-stream`, `JS-module-static-async`).
+
+**Left.** Not run on the Vita (the files compile for it).
+
+**Gate.** gate770.log exit 0, on the stack through the unit before it.
