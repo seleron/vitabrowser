@@ -890,6 +890,7 @@ CSS-732-computed-style file:///app0:/testpages/CSS-732-computed-style.html
 JS-732-computed-object file:///app0:/testpages/JS-732-computed-object.html
 JS-731-window-names file:///app0:/testpages/JS-731-window-names.html
 JS-style-border-names file:///app0:/testpages/JS-style-border-names.html
+CSS-747-static-position file:///app0:/testpages/CSS-747-static-position.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3804,6 +3805,12 @@ sbn=$(pgseg JS-style-border-names | sed -n 's/.*\[js\] \(BN731: [0-9]*\/[0-9]* p
 echo "  JS-style-border-names: ${sbn:-no result} (BN731: 38/38 passed)"
 pgseg JS-style-border-names | grep -o '\[js\] BN731 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$sbn" = "BN731: 38/38 passed" ] || fail "border names of the style object"
+# Unit 747: absolutely positioned boxes without left/right or top/bottom:
+# rtl, justify-content, align-items, grids; the height of an empty grid.
+s747=$(pgseg CSS-747-static-position | sed -n 's/.*gw title: \(SP747 [0-9]*\/[0-9]*\).*/\1/p' | tail -1)
+echo "  CSS-747-static-position: ${s747:-no result} (SP747 348/348)"
+pgseg CSS-747-static-position | grep -o '\[js\] SP747 row.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s747" = "SP747 348/348" ] || fail "static position of absolutely positioned boxes"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

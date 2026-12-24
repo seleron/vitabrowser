@@ -1,0 +1,319 @@
+# netsurf: layout: the static position of absolutely positioned boxes (patch 747)
+# Generated 2026-12-24
+# Base: seleron/vitabrowser (patch stack through 753)
+#
+#
+# A box with neither left nor right (or top nor bottom) goes where it would
+# be in the flow. It was put at the left there whatever the container did:
+# - in an rtl block or line it starts from the right;
+# - in a flex container it is aligned by justify-content, align-items and
+#   align-self as if it were the only item, in a grid by justify-items,
+#   justify-self and the two others. Its margins counted twice in both.
+# layout_absolute() works the position out when it knows the size.
+# With left, width and right all set, left gives way in an rtl block.
+# A grid with nothing in the flow keeps the height that is set.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -7480,8 +7480,12 @@
+ 						CSS_POSITION_FIXED)) {
+ 			/* positioned inline-blocks:
+ 			 * set static position (x,y) only, rest of positioning
+-			 * is handled later */
+-			d->x += x0;
++			 * is handled later. Unit 747: in an rtl line it is
++			 * the right edge, left of what is before it. */
++			d->x = css_computed_direction(
++					first->parent->parent->style) ==
++					CSS_DIRECTION_RTL ?
++					x0 + x - d->x : d->x + x0;
+ 			d->y = *y;
+ 			continue;
+ 		} else if ((d->type == BOX_INLINE &&
+@@ -9131,6 +9135,117 @@
+ 
+ 
+ /**
++ * Where an absolutely positioned box goes without left and right, or without
++ * top and bottom (VitaBrowser unit 747).
++ *
++ * In a block it is where the box would start in the flow, from the right in
++ * an rtl block. In a flex container it is aligned as its only item, in a
++ * grid as the only item of the content box, or of the padding box when the
++ * grid is the containing block.
++ *
++ * \param  box	    the box, its position from the flow in x and y
++ * \param  is_cb   whether the parent is the containing block
++ * \param  hor	    true for left, false for top
++ * \param  origin  position of the parent in the containing block
++ * \param  size    width or height of the parent's content box
++ * \param  outer   width or height of the box with its margins
++ * \return position of the box's margin edge in the containing block
++ */
++static int
++layout_static_position(const struct box *box, bool is_cb, bool hor, int origin,
++		int size, int outer)
++{
++	const struct box *p = box->parent;
++	const struct box *block = p;
++	int start = origin + p->padding[hor ? LEFT : TOP];
++	int space = size - outer;
++	enum { S_START, S_CENTER, S_END } to = S_START;
++	bool flip;
++
++	if (p->type == BOX_INLINE_CONTAINER)
++		block = p->parent;
++	flip = hor && block != NULL && block->style != NULL &&
++			css_computed_direction(block->style) ==
++			CSS_DIRECTION_RTL;
++
++	if (p->style != NULL && (p->type == BOX_FLEX ||
++			p->type == BOX_INLINE_FLEX)) {
++		if (hor == lh__flex_main_is_horizontal(p)) {
++			switch (css_computed_justify_content(p->style)) {
++			case CSS_JUSTIFY_CONTENT_FLEX_END:
++				to = S_END;
++				break;
++			case CSS_JUSTIFY_CONTENT_SPACE_AROUND:
++			case CSS_JUSTIFY_CONTENT_SPACE_EVENLY:
++			case CSS_JUSTIFY_CONTENT_CENTER:
++				to = S_CENTER;
++				break;
++			default:
++				break;
++			}
++			if (lh__flex_direction_reversed(p))
++				flip = !flip;
++		} else {
++			switch (lh__box_align_self(p, box)) {
++			case CSS_ALIGN_SELF_FLEX_END:
++				to = S_END;
++				break;
++			case CSS_ALIGN_SELF_CENTER:
++				to = S_CENTER;
++				break;
++			default:
++				break;
++			}
++			if (css_computed_flex_wrap(p->style) ==
++					CSS_FLEX_WRAP_WRAP_REVERSE)
++				flip = !flip;
++		}
++	} else if (p->style != NULL && (p->type == BOX_GRID ||
++			p->type == BOX_INLINE_GRID)) {
++		if (is_cb) {
++			start = origin;
++			space += hor ? p->padding[LEFT] + p->padding[RIGHT] :
++				p->padding[TOP] + p->padding[BOTTOM];
++		}
++		if (hor) {
++			switch (layout_grid_justify_effective(p, box)) {
++			case CSS_JUSTIFY_ITEMS_CENTER:
++				to = S_CENTER;
++				break;
++			case CSS_JUSTIFY_ITEMS_END:
++				to = S_END;
++				break;
++			default:
++				break;
++			}
++		} else {
++			switch (lh__box_align_self(p, box)) {
++			case CSS_ALIGN_SELF_FLEX_END:
++				to = S_END;
++				break;
++			case CSS_ALIGN_SELF_CENTER:
++				to = S_CENTER;
++				break;
++			default:
++				break;
++			}
++		}
++	} else if (!hor || !flip) {
++		return origin + (hor ? box->x : box->y);
++	} else if (p->type == BOX_INLINE_CONTAINER) {
++		/* layout_line() has put x where the text before it ends */
++		return origin + box->x - outer;
++	}
++
++	if (to == S_CENTER)
++		/* half a pixel goes up, as when a browser draws it */
++		return start + (space + 1 + 2 * outer) / 2 - outer;
++
++	return (to == S_END) != flip ? start + space : start;
++}
++
++
++/**
+  * Layout and position an absolutely positioned box.
+  *
+  * \param  box               absolute box to layout and position
+@@ -9145,7 +9260,8 @@
+ 		struct box *containing_block,
+ 		int cx, int cy,
+ 		html_content *content)
+-{	int static_left, static_top;  /* static position */
++{	const struct box *parent = box->parent;
++	int parent_width = parent->width, parent_height = parent->height;
+ 	int top, right, bottom, left;
+ 	int width, height, max_width, min_width;
+ 	int *margin = box->margin;
+@@ -9161,12 +9277,6 @@
+ 			box->type == BOX_GRID ||
+ 			box->type == BOX_INLINE_GRID);
+ 
+-	/* The static position is where the box would be if it was not
+-	 * absolutely positioned. The x and y are filled in by
+-	 * layout_block_context(). */
+-	static_left = cx + box->x;
+-	static_top = cy + box->y;
+-
+ 	if (layout_absolute_cb_is_block(containing_block)) {
+ 		/* Block level container => temporarily increase containing
+ 		 * block dimensions to include padding (we restore this
+@@ -9203,7 +9313,6 @@
+ 			margin[LEFT] = 0;
+ 		if (margin[RIGHT] == AUTO)
+ 			margin[RIGHT] = 0;
+-		left = static_left;
+ 
+ 		width = min(max(box->min_width, available_width),
+ 			box->max_width);
+@@ -9217,6 +9326,11 @@
+ 		if (max_width >= 0 && width > max_width) width = max_width;
+ 		if (width < min_width) width = min_width;
+ 
++		left = layout_static_position(box, parent == containing_block,
++			true, cx, parent_width,
++			margin[LEFT] + border[LEFT].width + padding[LEFT] +
++			width +
++			padding[RIGHT] + border[RIGHT].width + margin[RIGHT]);
+ 		right = containing_block->width -
+ 			left -
+ 			margin[LEFT] - border[LEFT].width - padding[LEFT] -
+@@ -9251,6 +9365,15 @@
+ 					border[LEFT].width -
+ 					padding[LEFT] - width - padding[RIGHT] -
+ 					border[RIGHT].width - right;
++		} else if (containing_block->style != NULL &&
++				css_computed_direction(
++					containing_block->style) ==
++				CSS_DIRECTION_RTL) {	/* unit 747 */
++			left = containing_block->width -
++					margin[LEFT] - border[LEFT].width -
++					padding[LEFT] - width - padding[RIGHT] -
++					border[RIGHT].width - margin[RIGHT] -
++					right;
+ 		} else {
+ 			right = containing_block->width -
+ 					left - margin[LEFT] -
+@@ -9294,7 +9417,13 @@
+ 			if (min_width >  0 && width < min_width)
+ 				width = min_width;
+ 
+-			left = static_left;
++			left = layout_static_position(box,
++					parent == containing_block, true, cx,
++					parent_width,
++					margin[LEFT] + border[LEFT].width +
++					padding[LEFT] + width +
++					padding[RIGHT] + border[RIGHT].width +
++					margin[RIGHT]);
+ 			right = containing_block->width -
+ 					left - margin[LEFT] -
+ 					border[LEFT].width -
+@@ -9444,12 +9573,17 @@
+ 	      containing_block->height);
+ 
+ 	if (top == AUTO && height == AUTO && bottom == AUTO) {
+-		top = static_top;
+ 		height = box->height;
+ 		if (margin[TOP] == AUTO)
+ 			margin[TOP] = 0;
+ 		if (margin[BOTTOM] == AUTO)
+ 			margin[BOTTOM] = 0;
++		top = layout_static_position(box, parent == containing_block,
++				false, cy, parent_height,
++				margin[TOP] + border[TOP].width +
++				padding[TOP] + height +
++				padding[BOTTOM] + border[BOTTOM].width +
++				margin[BOTTOM]);
+ 		bottom = containing_block->height -
+ 				top - margin[TOP] - border[TOP].width -
+ 				padding[TOP] - height - padding[BOTTOM] -
+@@ -9493,7 +9627,13 @@
+ 					padding[BOTTOM] - border[BOTTOM].width -
+ 					margin[BOTTOM] - bottom;
+ 		} else if (top == AUTO && height != AUTO && bottom == AUTO) {
+-			top = static_top;
++			top = layout_static_position(box,
++					parent == containing_block, false, cy,
++					parent_height,
++					margin[TOP] + border[TOP].width +
++					padding[TOP] + height +
++					padding[BOTTOM] + border[BOTTOM].width +
++					margin[BOTTOM]);
+ 			bottom = containing_block->height -
+ 					top - margin[TOP] - border[TOP].width -
+ 					padding[TOP] - height -
+@@ -9552,12 +9692,25 @@
+ 	 * Top-anchored boxes stay put (the clamp eats into `bottom`). */
+ 	{
+ 		int pre_clamp_height = box->height;
++		int outer = margin[TOP] + border[TOP].width + padding[TOP] +
++				padding[BOTTOM] + border[BOTTOM].width +
++				margin[BOTTOM];
+ 
+ 		layout_apply_minmax_height(&content->unit_len_ctx, box,
+ 					  containing_block);
+ 		if (top_auto && bottom_anchored &&
+ 			    box->height != pre_clamp_height)
+ 			box->y += pre_clamp_height - box->height;
++		else if (top_auto && box->height != pre_clamp_height)
++			/* unit 747: nor is one aligned at its static
++			 * position */
++			box->y += layout_static_position(box,
++					parent == containing_block, false, 0,
++					parent_height, box->height + outer) -
++				layout_static_position(box,
++					parent == containing_block, false, 0,
++					parent_height, pre_clamp_height +
++					outer);
+ 	}
+ 
+ 	return true;
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -86,7 +86,7 @@
+ 
+ #include "frontends/atari/gemtk/utils.h"
+ 
+-static uint8_t layout_grid_justify_effective(const struct box *grid,
++uint8_t layout_grid_justify_effective(const struct box *grid,
+ 		const struct box *item)
+ {
+ 	uint8_t ji = CSS_JUSTIFY_ITEMS_STRETCH;
+@@ -2732,6 +2732,8 @@
+ 
+ 	/* Set the grid container's height to fit all rows. Honour
+ 	 * max-height / min-height from CSS. */
++	if (grid->children == NULL && grid->height > row_y)
++		row_y = grid->height;	/* unit 747: no rows, a set height */
+ 	grid->height = row_y;
+ 	if (grid->height < 0) grid->height = 0;
+ 	if (max_height >= 0 && grid->height > max_height) {
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -310,6 +310,10 @@
+ 	       css_computed_position(b->style) == CSS_POSITION_FIXED;
+ }
+ 
++/** The justify-items value that holds for an item of a grid (layout_grid.c) */
++uint8_t layout_grid_justify_effective(const struct box *grid,
++		const struct box *item);
++
+ static inline bool lh__flex_direction_reversed(const struct box *flex)
+ {
+ 	switch (css_computed_flex_direction(flex->style)) {

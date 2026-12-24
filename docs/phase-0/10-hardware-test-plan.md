@@ -36604,3 +36604,31 @@ made has no named elements of its own.
 **On the Vita.** Open the page: `NA731: 208/208 passed`; `JS-style-border-names`: `BN731: 38/38 passed`.
 
 **Gate.** gate731.log exit 0, 59/59 interaction checks, on the stack through 732 and 753.
+
+## 2026-12-24 -- unit 747: absolutely positioned boxes follow the alignment of their container
+
+**Problem.** On google.com the share button of a doodle stood at the left of the picture instead of at its right. It is
+`position: absolute` without `left` and `right`, in a `dir=rtl` block.
+
+**Cause.** The layout took the place of such a box from the flow, always from the left: direction, `justify-content`,
+`align-items` and the grid's `justify-items` had no say, though a box centred by its flex container is common (spinners,
+overlays, icons in a button). In flex containers and grids its margins were counted twice as well.
+
+**Fix (patch 747).** `layout_absolute()` works the static position out once it knows the size: in an rtl block or line from
+the right; in a flex container as the only item (main and cross axis, reversed directions, wrap-reverse); in a grid as the
+only item of the content box, or of the padding box when the grid is the containing block. With `left`, `width` and
+`right` all set, `left` gives way in an rtl block. Seen on the way: a grid with nothing in the flow had height 0
+whatever its `height` said.
+
+**Tests.** `CSS-747-static-position` (SP747 348/348; 95 before): 346 boxes in blocks, lines, flex containers and grids, ltr
+and rtl, with Chromium's positions, and two empty grids. Parts taken out one by one leave:
+rtl 216, `justify-content` 276, `align-self` 296, reversed main axis 336, wrap-reverse 336, the grid's padding box 332,
+`justify-items` 324, rounding of half pixels 340, the place in an rtl line 344, `left` giving way 346, a clamped height 340,
+the empty grid 331.
+
+**Wide check.** 713 pages: only pages that show times or are caught in motion differ (6). ASan: see unit 749.
+
+**Left.** Everything else in right-to-left layout: blocks, tables, flex, grid and the order in a line still run from the left
+(unit 748). Not run on the Vita.
+
+**Gate.** gate747.log exit 0, on the stack through the unit before it.
