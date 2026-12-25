@@ -1,0 +1,1253 @@
+# libcss: custom properties in any order (patch 826)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 825)
+#
+#
+# - custom_properties.c: each is worked out after those it names, a circle has no value, inherit and unset; a declaration
+#   left without a value is "unset"; the document-wide and the per-sheet list are gone; environments hold their names.
+# - parse.c: "--x:;". select.c, select.h: css_custom_env_text().
+diff --git a/include/libcss/select.h b/include/libcss/select.h
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -337,23 +337,6 @@
+ /** Destroy a standalone media-query list. */
+ void css_media_query_destroy(struct css_media_query *query);
+ 
+-/* fixes267 - register a stylesheet's custom_properties list into the
+- * doc-global inline-extras table. Used by NetSurf's
+- * nscss_create_inline_style so element-scoped --custom-props (parent
+- * defines, child uses) resolve correctly. Tokens are deep-cloned;
+- * caller retains ownership of `sheet`. */
+-css_error css_inline_extras_register_sheet(const css_stylesheet *sheet);
+-
+-/* fixes267 - clear the doc-global inline-extras table. Call on
+- * new-document navigation to prevent cross-page bleed. */
+-void css_inline_extras_clear(void);
+-/* VitaBrowser patch 483: css_inline_extras_clear RETIRES the table (computed
+- * styles' custom-property environments borrow its names and tokens) under
+- * the current generation and starts the next one. A document records the
+- * generation it was created in; once no live document is older than a
+- * retired table's generation, css_inline_extras_release_before frees it. */
+-uint32_t css_inline_extras_generation(void);
+-void css_inline_extras_release_before(uint32_t generation);
+ 
+ #ifdef __cplusplus
+ }
+@@ -415,6 +398,17 @@
+ bool css_custom_env_equal(const css_custom_env *a, const css_custom_env *b);
+ 
+ /**
++ * VitaBrowser unit 826: the computed value of a custom property as text.
++ *
++ * \param env   the environment of the element, may be NULL
++ * \param name  the name with its two dashes
++ * \param text  updated to the value (free() it), NULL if it has none
++ * \return CSS_OK or CSS_NOMEM
++ */
++css_error css_custom_env_text(const css_custom_env *env, lwc_string *name,
++		char **text);
++
++/**
+  * VitaBrowser unit 804: test the :has() \a list, which has_tested() was
+  * told of, on \a node again.
+  */
+diff --git a/src/parse/custom_properties.c b/src/parse/custom_properties.c
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -40,7 +40,6 @@
+ 
+ /* One-shot probe gates: confirm that the two sides of the var()
+  * pipeline reach execution at least once per process lifetime. */
+-static int g_cp_def_logged = 0;
+ static int g_cp_res_logged = 0;
+ 
+ /* Compare two custom-property names ignoring their leading dashes.
+@@ -128,6 +127,9 @@
+ 		}
+ 
+ 		arr[i].type = (uint16_t)t->type;
++		if (t->type == CSS_TOKEN_S)	/* unit 826: how wide */
++			arr[i].pad = t->data.len < 1 ? 1 : t->data.len > 999 ?
++					999 : (uint16_t)t->data.len;
+ 		arr[i].col = t->col;
+ 		arr[i].line = t->line;
+ 		if (t->idata != NULL)
+@@ -552,6 +554,8 @@
+ 						env->items[i].entry.tokens,
+ 						env->items[i].entry.n_tokens);
+ 			}
++			if (env->finalised)	/* unit 826 */
++				lwc_string_unref(env->items[i].entry.name);
+ 		}
+ 
+ 		up = env->inherited;
+@@ -717,313 +721,6 @@
+ 	return CSS_OK;
+ }
+ 
+-css_error css__sheet_add_custom_property(css_stylesheet *sheet,
+-		lwc_string *name, css_cp_token *tokens, uint32_t n)
+-{
+-	css_cp_entry *entry;
+-	css_cp_entry *cur;
+-
+-	if (sheet == NULL || name == NULL) {
+-		if (tokens != NULL)
+-			css__cp_tokens_destroy(tokens, n);
+-		if (name != NULL)
+-			lwc_string_unref(name);
+-		return CSS_BADPARM;
+-	}
+-
+-	/* Replace if an earlier entry has the same name (normalized
+-	 * dash-count comparison). */
+-	for (cur = sheet->custom_properties; cur != NULL; cur = cur->next) {
+-		if (cp_name_equal(cur->name, name)) {
+-			css__cp_tokens_destroy(cur->tokens, cur->n_tokens);
+-			cur->tokens = tokens;
+-			cur->n_tokens = n;
+-			lwc_string_unref(name);
+-			if (!g_cp_def_logged) {
+-				g_cp_def_logged = 1;
+-				/* MS_LOG_STICKY removed (fixes63) */
+-			}
+-			return CSS_OK;
+-		}
+-	}
+-
+-	entry = (css_cp_entry *)calloc(1, sizeof(css_cp_entry));
+-	if (entry == NULL) {
+-		css__cp_tokens_destroy(tokens, n);
+-		lwc_string_unref(name);
+-		return CSS_NOMEM;
+-	}
+-
+-	entry->name = name;
+-	entry->tokens = tokens;
+-	entry->n_tokens = n;
+-	entry->next = NULL;
+-
+-	/* Append at tail so in-sheet source order is preserved. */
+-	if (sheet->custom_properties == NULL) {
+-		sheet->custom_properties = entry;
+-	} else {
+-		cur = sheet->custom_properties;
+-		while (cur->next != NULL)
+-			cur = cur->next;
+-		cur->next = entry;
+-	}
+-
+-	if (!g_cp_def_logged) {
+-		g_cp_def_logged = 1;
+-		/* MS_LOG_STICKY removed (fixes63) */
+-	}
+-	return CSS_OK;
+-}
+-
+-const css_cp_entry *css__sheet_find_custom_property(
+-		const css_stylesheet *sheet, lwc_string *name)
+-{
+-	const css_cp_entry *cur;
+-
+-	if (sheet == NULL || name == NULL)
+-		return NULL;
+-
+-	for (cur = sheet->custom_properties; cur != NULL; cur = cur->next) {
+-		if (cp_name_equal(cur->name, name))
+-			return cur;
+-	}
+-	return NULL;
+-}
+-
+-void css__cp_entry_list_destroy(css_cp_entry *head)
+-{
+-	css_cp_entry *cur;
+-	css_cp_entry *next;
+-
+-	cur = head;
+-	while (cur != NULL) {
+-		next = cur->next;
+-		css__cp_tokens_destroy(cur->tokens, cur->n_tokens);
+-		if (cur->name != NULL)
+-			lwc_string_unref(cur->name);
+-		free(cur);
+-		cur = next;
+-	}
+-}
+-
+-
+-/* ------------------------------------------------------------------ */
+-/* fixes267 - Document-global inline-extras custom-property table     */
+-/* ------------------------------------------------------------------ */
+-/*
+- * Aggregates custom-property declarations harvested from EVERY inline
+- * style="..." attribute parsed by nscss_create_inline_style. This is the
+- * pragmatic V1 of element-scoped custom properties: when an element
+- * defines `style="--header-tile: url(...)"` and the property is
+- * referenced from author CSS that matches a DIFFERENT element (typically
+- * a descendant), libcss's per-sheet custom_properties lists don't see
+- * it. The CSS spec answer is inheritance, but our cascade implements
+- * custom props as parse-time-captured tokens, not computed style
+- * inheritance, so we route around the gap by aggregating all inline
+- * custom props into a doc-global table that lookup_var() consults.
+- *
+- * Trade-off (acknowledged): if two different elements declare the same
+- * `--name` inline with different values, the last writer wins for both.
+- * Spec-correct behaviour would scope per element. For mactrove's
+- * single-`--header-tile`-element case this works exactly right.
+- *
+- * Cleanup: DONE (fixes267) - css_inline_extras_clear() is called from
+- * html_create() in content/handlers/html/html.c, so the table no longer
+- * accumulates across page loads. Last-writer-wins inside a single page
+- * remains the intended semantics.
+- *
+- * KNOWN SCOPING DEFECT (fixes1056, #305): html_create runs for EVERY html
+- * content, and an iframe is an html content. So loading an iframe clears the
+- * PARENT document's inline custom properties, and any later re-cascade of the
+- * parent resolves those var() references against nothing. The clear belongs on
+- * top-level navigation, not on every document create -- the frontend already
+- * has that exact signal in macos9_http_mark_next_as_document() (fixes161a).
+- * Not moved yet because that marker's call sites need auditing first: if any
+- * navigation path does not go through it, moving the clear there would let the
+- * table accumulate again, which is the bug fixes267 fixed.
+- */
+-static css_cp_entry *g_inline_extras_head = NULL;
+-
+-static css_error clone_cp_tokens(const css_cp_token *src, uint32_t n,
+-		css_cp_token **out)
+-{
+-	css_cp_token *dst;
+-	uint32_t i;
+-
+-	if (n == 0) {
+-		*out = NULL;
+-		return CSS_OK;
+-	}
+-	dst = (css_cp_token *)calloc(n, sizeof(css_cp_token));
+-	if (dst == NULL)
+-		return CSS_NOMEM;
+-	for (i = 0; i < n; i++) {
+-		dst[i] = src[i];
+-		if (src[i].idata != NULL)
+-			dst[i].idata = lwc_string_ref(src[i].idata);
+-	}
+-	*out = dst;
+-	return CSS_OK;
+-}
+-
+-css_error css_inline_extras_register_sheet(const css_stylesheet *sh)
+-{
+-	const css_cp_entry *src;
+-	css_cp_entry *cur;
+-	css_cp_entry *new_entry;
+-	css_cp_token *cloned;
+-	css_error err;
+-
+-	if (sh == NULL)
+-		return CSS_BADPARM;
+-
+-	for (src = sh->custom_properties; src != NULL; src = src->next) {
+-		/* Search for existing entry with same normalized name. */
+-		for (cur = g_inline_extras_head; cur != NULL; cur = cur->next) {
+-			if (cp_name_equal(cur->name, src->name))
+-				break;
+-		}
+-		err = clone_cp_tokens(src->tokens, src->n_tokens, &cloned);
+-		if (err != CSS_OK)
+-			return err;
+-
+-		if (cur != NULL) {
+-			/* Replace existing entry's tokens
+-			 * (last-writer-wins). */
+-			css__cp_tokens_destroy(cur->tokens, cur->n_tokens);
+-			cur->tokens = cloned;
+-			cur->n_tokens = src->n_tokens;
+-#ifdef MACSURF_DEBUG
+-			{
+-				extern void macsurf_debug_log_tracef(
+-					const char *fmt, ...);
+-				int t0 = -1;
+-				int t1 = -1;
+-				if (src->n_tokens > 0)
+-					t0 = (int)src->tokens[0].type;
+-				if (src->n_tokens > 1)
+-					t1 = (int)src->tokens[1].type;
+-				macsurf_debug_log_tracef(
+-					"fixes347d extras REPLACE: name=%s ntok=%ld t0=%d t1=%d",
+-					(src->name != NULL) ?
+-						lwc_string_data(src->name) :
+-						"(null)",
+-					(long)src->n_tokens, t0, t1);
+-			}
+-#endif
+-		} else {
+-			new_entry = (css_cp_entry *)calloc(1,
+-					sizeof(css_cp_entry));
+-			if (new_entry == NULL) {
+-				css__cp_tokens_destroy(cloned, src->n_tokens);
+-				return CSS_NOMEM;
+-			}
+-			new_entry->name = lwc_string_ref(src->name);
+-			new_entry->tokens = cloned;
+-			new_entry->n_tokens = src->n_tokens;
+-			new_entry->next = NULL;
+-			if (g_inline_extras_head == NULL) {
+-				g_inline_extras_head = new_entry;
+-			} else {
+-				cur = g_inline_extras_head;
+-				while (cur->next != NULL)
+-					cur = cur->next;
+-				cur->next = new_entry;
+-			}
+-#ifdef MACSURF_DEBUG
+-			{
+-				extern void macsurf_debug_log_tracef(
+-					const char *fmt, ...);
+-				int t0 = -1;
+-				int t1 = -1;
+-				int t2 = -1;
+-				if (src->n_tokens > 0)
+-					t0 = (int)src->tokens[0].type;
+-				if (src->n_tokens > 1)
+-					t1 = (int)src->tokens[1].type;
+-				if (src->n_tokens > 2)
+-					t2 = (int)src->tokens[2].type;
+-				macsurf_debug_log_tracef(
+-					"fixes347d extras ADD: name=%s ntok=%ld t0=%d t1=%d t2=%d",
+-					(src->name != NULL) ?
+-						lwc_string_data(src->name) :
+-						"(null)",
+-					(long)src->n_tokens,
+-					t0, t1, t2);
+-			}
+-#endif
+-		}
+-	}
+-	return CSS_OK;
+-}
+-
+-/* VitaBrowser patch 483: the table is retired, not destroyed. Every
+- * environment built while it was current borrows its entries' names and
+- * token arrays (css__cp_env_add stores the pointers), and the clear runs
+- * at html_create -- for an iframe's document, or the next page, while the
+- * documents styled from it are still alive and restyling. Destroying it
+- * there left their environments reading freed names: make.wordpress.org
+- * crashed in css__cp_env_find during a local flex restyle (ASan, freed by
+- * css_inline_extras_clear from html_create). A retired table is freed by
+- * css_inline_extras_release_before once no live document predates it. */
+-struct cp_retired {
+-	css_cp_entry *head;
+-	uint32_t generation;
+-	struct cp_retired *next;
+-};
+-static struct cp_retired *g_inline_extras_retired = NULL;
+-static uint32_t g_inline_extras_gen = 0;
+-
+-void css_inline_extras_clear(void)
+-{
+-	if (g_inline_extras_head != NULL) {
+-		struct cp_retired *r = malloc(sizeof(*r));
+-		if (r != NULL) {
+-			r->head = g_inline_extras_head;
+-			r->generation = g_inline_extras_gen;
+-			r->next = g_inline_extras_retired;
+-			g_inline_extras_retired = r;
+-		}
+-		/* (no memory for the record: the table leaks rather than
+-		 * being freed under live environments) */
+-	}
+-	g_inline_extras_head = NULL;
+-	g_inline_extras_gen++;
+-}
+-
+-uint32_t css_inline_extras_generation(void)
+-{
+-	return g_inline_extras_gen;
+-}
+-
+-void css_inline_extras_release_before(uint32_t generation)
+-{
+-	struct cp_retired **pp = &g_inline_extras_retired;
+-
+-	while (*pp != NULL) {
+-		struct cp_retired *r = *pp;
+-		if (r->generation < generation) {
+-			*pp = r->next;
+-			css__cp_entry_list_destroy(r->head);
+-			free(r);
+-		} else {
+-			pp = &r->next;
+-		}
+-	}
+-}
+-
+-static const css_cp_entry *find_inline_extras(lwc_string *name)
+-{
+-	const css_cp_entry *cur;
+-	for (cur = g_inline_extras_head; cur != NULL; cur = cur->next) {
+-		if (cp_name_equal(cur->name, name))
+-			return cur;
+-	}
+-	return NULL;
+-}
+-
+-
+ /* ------------------------------------------------------------------ */
+ /* VitaBrowser patch 562: var() consumer memo                         */
+ /* ------------------------------------------------------------------ */
+@@ -1447,70 +1144,34 @@
+ 		const css_stylesheet *inline_sheet,
+ 		const css_cp_env *env)
+ {
+-	const css_cp_entry *found;
+-	const css_cp_entry *hit;
+-
+-	found = NULL;
+-
+-	/* fixes1268e (#167) - the element's environment is now the ONLY
+-	 * source for author-level custom properties.
+-	 *
+-	 * The per-stylesheet last-write-wins scan that used to follow this
+-	 * is gone rather than demoted to a fallback. Left in place it would
+-	 * answer for any name the environment legitimately does NOT have -
+-	 * i.e. precisely when the property is out of scope - handing an
+-	 * element a value declared by a rule that never matched it, which
+-	 * is the whole defect this series removes. A miss must stay a miss
+-	 * so the var() fallback value is used.
+-	 *
+-	 * Correctness for the cases the fallback used to paper over now
+-	 * comes from the mechanisms that replaced it: an ancestor's
+-	 * definition arrives by inheritance (1268c), and a definition made
+-	 * by a rule that cascades later is visible because var() resolution
+-	 * runs as a second pass (1268d).
+-	 *
+-	 * UNUSED: origin_sheet is retained in the signature for the inline
+-	 * paths below and for callers, not for a sheet-wide scan. */
+-	if (env != NULL) {
+-		found = css__cp_env_find(env, name);
+-		if (found != NULL)
+-			return found;
+-	}
+-
+-	UNUSED(ctx);
++	/* fixes1268e (#167) - the element's environment is the ONLY source.
++	 * What it does not have is out of scope, and the var()'s fallback
++	 * is used. Unit 826: a table of the custom properties in every style
++	 * attribute of the document was asked too, from before they were
++	 * inherited: style="--x: red" on one element gave --x to all. */
+ 	UNUSED(origin_sheet);
++	UNUSED(ctx);
++	UNUSED(inline_sheet);
++	return css__cp_env_find(env, name);
++}
+ 
+-	if (inline_sheet != NULL) {
+-		hit = css__sheet_find_custom_property(inline_sheet, name);
+-		if (hit != NULL)
+-			found = hit;   /* inline wins over author cascade */
+-	}
+-
+-	/* fixes267 - doc-global inline-extras table. Aggregates custom
+-	 * properties from EVERY element's inline style="..." so a parent's
+-	 * `style="--header-tile: url(...)"` resolves for child elements
+-	 * whose author CSS references `var(--header-tile)`. Highest
+-	 * priority overall (last write wins) to match CSS spec's
+-	 * inline-style cascade level. */
+-	hit = find_inline_extras(name);
+-	if (hit != NULL)
+-		found = hit;
+-
+-#ifdef MACSURF_DEBUG
+-	{
+-		extern void macsurf_debug_log_tracef(
+-			const char *fmt, ...);
+-		macsurf_debug_log_tracef(
+-			"fixes347d lookup_var: name=%s extras_hit=%d found=%d",
+-			(name != NULL) ? lwc_string_data(name) : "(null)",
+-			(find_inline_extras(name) != NULL) ? 1 : 0,
+-			(found != NULL) ? 1 : 0);
+-	}
+-#endif
++/** Is this the start of a var()? */
++static bool cp_token_is_var(const css_cp_token *t)
++{
++	const char *s;
+ 
+-	return found;
++	if (t->type != CSS_TOKEN_FUNCTION || t->idata == NULL ||
++			lwc_string_length(t->idata) != 3)
++		return false;
++	s = lwc_string_data(t->idata);
++	return (s[0] == 'v' || s[0] == 'V') && (s[1] == 'a' || s[1] == 'A') &&
++			(s[2] == 'r' || s[2] == 'R');
+ }
+ 
++/** Unit 826: a value with more tokens than this after substitution is invalid
++ * (CSS Variables 1, "Safely Handling Overly-Long Variables"). */
++#define CP_VALUE_TOKENS_MAX 16384
++
+ static css_error substitute_tokens(const css_cp_token *arr, uint32_t n,
+ 		const css_stylesheet *origin_sheet,
+ 		const css_select_ctx *ctx,
+@@ -1528,22 +1189,7 @@
+ 
+ 	i = 0;
+ 	while (i < n) {
+-		bool is_var;
+-		const char *s;
+-
+-		is_var = false;
+-		if (arr[i].type == CSS_TOKEN_FUNCTION &&
+-				arr[i].idata != NULL &&
+-				lwc_string_length(arr[i].idata) == 3) {
+-			s = lwc_string_data(arr[i].idata);
+-			if ((s[0] == 'v' || s[0] == 'V') &&
+-					(s[1] == 'a' || s[1] == 'A') &&
+-					(s[2] == 'r' || s[2] == 'R')) {
+-				is_var = true;
+-			}
+-		}
+-
+-		if (is_var) {
++		if (cp_token_is_var(&arr[i])) {
+ 			int32_t close;
+ 			const css_cp_token *name_tok;
+ 			uint32_t fb_s;
+@@ -1591,6 +1237,11 @@
+ 			continue;
+ 		}
+ 
++		/* unit 826: a value that doubles itself over and over */
++		if (out->used >= CP_VALUE_TOKENS_MAX) {
++			*ok = false;
++			return CSS_OK;
++		}
+ 		error = scratch_append(out, &arr[i]);
+ 		if (error != CSS_OK)
+ 			return error;
+@@ -1773,19 +1424,9 @@
+ {
+ 	uint32_t i;
+ 
+-	for (i = 0; i < n; i++) {
+-		const char *s;
+-
+-		if (arr[i].type != CSS_TOKEN_FUNCTION ||
+-				arr[i].idata == NULL ||
+-				lwc_string_length(arr[i].idata) != 3)
+-			continue;
+-		s = lwc_string_data(arr[i].idata);
+-		if ((s[0] == 'v' || s[0] == 'V') &&
+-				(s[1] == 'a' || s[1] == 'A') &&
+-				(s[2] == 'r' || s[2] == 'R'))
++	for (i = 0; i < n; i++)
++		if (cp_token_is_var(&arr[i]))
+ 			return false;
+-	}
+ 	return true;
+ }
+ 
+@@ -1832,23 +1473,200 @@
+ }
+ #endif
+ 
++/** Substitute the var()s of one binding whose own references are settled. */
++static css_error cp_binding_resolve(css_cp_env *env, css_cp_binding *b,
++		const css_stylesheet *origin_sheet,
++		const css_select_ctx *ctx,
++		const css_stylesheet *inline_sheet)
++{
++	cp_scratch scratch;
++	bool ok = true;
++	css_error error;
++	css_cp_token *flat;
++	uint32_t j;
++
++	memset(&scratch, 0, sizeof(scratch));
++
++	error = substitute_tokens(b->entry.tokens,
++			b->entry.n_tokens,
++			origin_sheet, ctx, inline_sheet, env,
++			0, &scratch, &ok);
++	if (error != CSS_OK) {
++		free(scratch.items);
++		return error;
++	}
++	if (!ok) {
++		/* fixes1269 - unresolvable: invalid at computed-value
++		 * time, and the var()s that name it use their fallback. */
++		free(scratch.items);
++		b->invalid = 1;
++		return CSS_OK;
++	}
++
++	flat = (css_cp_token *)calloc(
++			(scratch.used > 0) ? scratch.used : 1,
++			sizeof(css_cp_token));
++	if (flat == NULL) {
++		free(scratch.items);
++		return CSS_NOMEM;
++	}
++
++	for (j = 0; j < scratch.used; j++) {
++		flat[j] = *scratch.items[j];
++		if (flat[j].idata != NULL)
++			(void)lwc_string_ref(flat[j].idata);
++	}
++	free(scratch.items);
++
++	if (b->owns_tokens) {
++		css__cp_tokens_destroy(b->entry.tokens,
++				b->entry.n_tokens);
++	}
++	b->entry.tokens = flat;
++	b->entry.n_tokens = scratch.used;
++	b->owns_tokens = 1;
++
++	return CSS_OK;
++}
++
++/** Unit 826: inherit, unset, revert or revert-layer, all by itself? */
++static bool cp_tokens_are_inherit(const css_cp_token *tokens, uint32_t n)
++{
++	const char *d;
++	size_t l;
++
++	while (n > 0 && tokens[0].type == CSS_TOKEN_S)
++		tokens++, n--;
++	while (n > 0 && tokens[n - 1].type == CSS_TOKEN_S)
++		n--;
++	if (n != 1 || tokens[0].type != CSS_TOKEN_IDENT ||
++			tokens[0].idata == NULL)
++		return false;
++	d = lwc_string_data(tokens[0].idata);
++	l = lwc_string_length(tokens[0].idata);
++	return (l == 7 && strncasecmp(d, "inherit", 7) == 0) ||
++			(l == 5 && strncasecmp(d, "unset", 5) == 0) ||
++			(l == 6 && strncasecmp(d, "revert", 6) == 0) ||
++			(l == 12 && strncasecmp(d, "revert-layer", 12) == 0);
++}
++
++/** Unit 826: one binding on the walk through what bindings refer to. */
++struct cp_visit {
++	uint32_t index;		/**< when it was reached, from 1; 0: not yet */
++	uint32_t low;		/**< the earliest open one it leads back to */
++	uint32_t from;		/**< the binding that led here, + 1 */
++	uint32_t pos;		/**< the next of its tokens to look at */
++	uint32_t open_next;	/**< the open one before it, + 1 */
++	bool open;		/**< still on the list of open ones */
++	bool done;		/**< nothing to do: no var() in it */
++	bool self;		/**< names itself */
++};
++
++/**
++ * Unit 826: substitute the bindings from root on, each after those it names
++ * (Tarjan's strongly connected components).
++ *
++ * They were substituted in the order they were declared, with the raw tokens
++ * of what came later: "--a: var(--b, blue); --b: var(--none)" found a value for
++ * --b, failed inside it and lost the fallback. With b before a it worked. All of
++ * a circle is invalid, and so are references from inside a fallback part of one.
++ */
++static css_error cp_env_settle(css_cp_env *env, struct cp_visit *v,
++		uint32_t root, uint32_t *count, uint32_t *open,
++		const css_stylesheet *origin_sheet,
++		const css_select_ctx *ctx,
++		const css_stylesheet *inline_sheet)
++{
++	uint32_t at = root;
++
++	v[at].index = v[at].low = ++*count;
++	v[at].open = true;
++	v[at].open_next = *open;
++	*open = at + 1;
++	while (true) {
++		css_cp_binding *b = &env->items[at];
++		uint32_t to = 0;
++		bool down = false;
++
++		while (v[at].pos < b->entry.n_tokens) {
++			const css_cp_token *name;
++			uint32_t i = v[at].pos++, fs, fe;
++			int32_t k;
++
++			if (!cp_token_is_var(&b->entry.tokens[i]) ||
++			    !parse_var_body(b->entry.tokens, i + 1,
++					b->entry.n_tokens, &name, &fs, &fe))
++				continue;
++			k = cp_env_lookup(env, name->idata,
++					env->hidx != NULL ?
++					cp_name_hash(name->idata) : 0);
++			if (k < 0 || v[k].done)
++				continue;
++			to = (uint32_t)k;
++			if (to == at) {
++				v[at].self = true;
++			} else if (v[to].index == 0) {
++				down = true;
++				break;
++			} else if (v[to].open && v[to].index < v[at].low) {
++				v[at].low = v[to].index;
++			}
++		}
++		if (down) {
++			v[to].index = v[to].low = ++*count;
++			v[to].from = at + 1;
++			v[to].open = true;
++			v[to].open_next = *open;
++			*open = to + 1;
++			at = to;
++			continue;
++		}
++		if (v[at].low == v[at].index) {
++			if (*open == at + 1 && !v[at].self) {
++				css_error error = cp_binding_resolve(env, b,
++						origin_sheet, ctx,
++						inline_sheet);
++				if (error != CSS_OK)
++					return error;
++				v[at].open = false;
++				*open = v[at].open_next;
++			} else {
++				uint32_t m;
++
++				do {	/* a circle, down to this one */
++					m = *open - 1;
++					env->items[m].invalid = 1;
++					v[m].open = false;
++					*open = v[m].open_next;
++				} while (m != at);
++			}
++		}
++		if (v[at].from == 0)
++			return CSS_OK;
++		to = v[at].from - 1;
++		if (v[at].low < v[to].low)
++			v[to].low = v[at].low;
++		at = to;
++	}
++}
++
+ css_error css__cp_env_finalise(css_cp_env *env,
+ 		const css_stylesheet *origin_sheet,
+ 		const css_select_ctx *ctx,
+ 		const css_stylesheet *inline_sheet)
+ {
+-	uint32_t i, skipped = 0, copied = 0;
++	uint32_t i, skipped = 0, copied = 0, count = 0, open = 0;
++	struct cp_visit *v;
++	css_error error = CSS_OK;
+ 
+ 	if (env == NULL || env->finalised)
+ 		return CSS_OK;
+ 
++	v = (struct cp_visit *)calloc(env->used > 0 ? env->used : 1,
++			sizeof(*v));
++	if (v == NULL)
++		return CSS_NOMEM;
+ 	for (i = 0; i < env->used; i++) {
+-		cp_scratch scratch;
+-		bool ok = true;
+-		css_error error;
+-		css_cp_token *flat;
+-		uint32_t j;
+-
+ 		/* VitaBrowser patch 560: a valid binding without var() is
+ 		 * already its computed value. Leave it on the sheet's tokens
+ 		 * for now: 547's drop below compares the same types and
+@@ -1866,54 +1684,31 @@
+ 					ctx, inline_sheet, env);
+ #endif
+ 			skipped++;
+-			continue;
+-		}
+-
+-		memset(&scratch, 0, sizeof(scratch));
+-
+-		error = substitute_tokens(env->items[i].entry.tokens,
+-				env->items[i].entry.n_tokens,
+-				origin_sheet, ctx, inline_sheet, env,
+-				0, &scratch, &ok);
+-		if (error != CSS_OK) {
+-			free(scratch.items);
+-			return error;
+-		}
+-		if (!ok) {
+-			/* fixes1269 - unresolvable: a missing name, or a
+-			 * var() cycle that hit the depth cap. The property
+-			 * is invalid at computed-value time, so mark it and
+-			 * let consumers fall back. Leaving the raw run in
+-			 * place would re-enter the cycle at every consumer
+-			 * and drop their declarations outright. */
+-			free(scratch.items);
+-			env->items[i].invalid = 1;
+-			continue;
+-		}
+-
+-		flat = (css_cp_token *)calloc(
+-				(scratch.used > 0) ? scratch.used : 1,
+-				sizeof(css_cp_token));
+-		if (flat == NULL) {
+-			free(scratch.items);
+-			return CSS_NOMEM;
+-		}
+-
+-		for (j = 0; j < scratch.used; j++) {
+-			flat[j] = *scratch.items[j];
+-			if (flat[j].idata != NULL)
+-				(void)lwc_string_ref(flat[j].idata);
++			v[i].done = true;
++			if (!env->items[i].owns_tokens && cp_tokens_are_inherit(
++					env->items[i].entry.tokens,
++					env->items[i].entry.n_tokens)) {
++				const css_cp_entry *up = css__cp_env_find(
++						env->inherited,
++						env->items[i].entry.name);
++
++				if (up != NULL) {	/* dropped below */
++					env->items[i].entry.tokens = up->tokens;
++					env->items[i].entry.n_tokens =
++							up->n_tokens;
++				} else {
++					env->items[i].invalid = 1;
++				}
++			}
+ 		}
+-		free(scratch.items);
+-
+-		if (env->items[i].owns_tokens) {
+-			css__cp_tokens_destroy(env->items[i].entry.tokens,
+-					env->items[i].entry.n_tokens);
+-		}
+-		env->items[i].entry.tokens = flat;
+-		env->items[i].entry.n_tokens = scratch.used;
+-		env->items[i].owns_tokens = 1;
+ 	}
++	for (i = 0; i < env->used && error == CSS_OK; i++)
++		if (!v[i].done && v[i].index == 0)
++			error = cp_env_settle(env, v, i, &count, &open,
++					origin_sheet, ctx, inline_sheet);
++	free(v);
++	if (error != CSS_OK)
++		return error;
+ 
+ 	cp_env_drop_inherited_copies(env);
+ 
+@@ -1952,6 +1747,18 @@
+ 				(unsigned) skipped);
+ 	}
+ 
++	/* Unit 826: the sheet of a style attribute is gone after selection,
++	 * and the names were borrowed from it. What has no value needs no
++	 * tokens. */
++	for (i = 0; i < env->used; i++) {
++		css_cp_binding *b = &env->items[i];
++
++		b->entry.name = lwc_string_ref(b->entry.name);
++		if (!b->owns_tokens) {
++			b->entry.tokens = NULL;
++			b->entry.n_tokens = 0;
++		}
++	}
+ 	env->finalised = 1;
+ 
+ 	return CSS_OK;
+@@ -2028,6 +1835,71 @@
+ 	buf[out] = '\0';
+ }
+ 
++/* exported interface documented in custom_properties.h */
++css_error css__cp_tokens_text(const css_cp_token *tokens, uint32_t n,
++		char **text)
++{
++	size_t len = 1;
++	uint32_t i;
++	char *p;
++
++	while (n > 0 && tokens[0].type == CSS_TOKEN_S)
++		tokens++, n--;
++	while (n > 0 && tokens[n - 1].type == CSS_TOKEN_S)
++		n--;
++	for (i = 0; i < n; i++)		/* at most url("") around it */
++		len += 7 + tokens[i].pad + (tokens[i].idata != NULL ?
++				lwc_string_length(tokens[i].idata) : 0);
++	*text = p = (char *)malloc(len);
++	if (p == NULL)
++		return CSS_NOMEM;
++	for (i = 0; i < n; i++) {
++		const char *d = "", *before = "", *after = "";
++		size_t l = 0;
++
++		if (tokens[i].idata != NULL) {
++			d = lwc_string_data(tokens[i].idata);
++			l = lwc_string_length(tokens[i].idata);
++		}
++		switch (tokens[i].type) {	/* what the lexer strips */
++		case CSS_TOKEN_S:
++			l = 0;
++			memset(p, ' ', tokens[i].pad);
++			p += tokens[i].pad;
++			break;
++		case CSS_TOKEN_ATKEYWORD:
++			before = "@";
++			break;
++		case CSS_TOKEN_HASH:
++			before = "#";
++			break;
++		case CSS_TOKEN_PERCENTAGE:
++			after = "%";
++			break;
++		case CSS_TOKEN_FUNCTION:
++			after = "(";
++			break;
++		case CSS_TOKEN_STRING:
++			before = after = memchr(d, '"', l) != NULL ? "'" : "\"";
++			break;
++		case CSS_TOKEN_URI:
++			before = "url(\"";
++			after = "\")";
++			break;
++		case CSS_TOKEN_UNICODE_RANGE:
++			before = "U+";
++			break;
++		default:
++			break;
++		}
++		p = stpcpy(p, before);
++		memcpy(p, d, l);
++		p = stpcpy(p + l, after);
++	}
++	*p = '\0';
++	return CSS_OK;
++}
++
+ /* VitaBrowser patch 562: the memo's lookup and store (see the memo types
+  * above). A run matches an entry when it has the same length and, token
+  * for token, the same type and the same interned string -- everything
+@@ -2385,6 +2257,7 @@
+ 	bool memo_on;
+ 	const cp562_entry *hit;
+ 	css_style cascade_walker;
++	uint32_t i;
+ 
+ 	if (dd == NULL || origin_sheet == NULL || state == NULL)
+ 		return CSS_BADPARM;
+@@ -2424,12 +2297,32 @@
+ 		free(scratch.items);
+ 		return error;
+ 	}
+-	if (!ok) {
+-		/* Unresolvable var() - silently drop declaration. */
+-		free(scratch.items);
+-		return CSS_OK;
+-	}
+-	error = cp_container_lengths(&scratch, state, made, n_made);
++	for (i = 0; ok && i < scratch.used; i++)
++		if (scratch.items[i]->type != CSS_TOKEN_S)
++			break;
++	if (!ok || i == scratch.used) {
++		/* Unit 826: a var() with no value, or nothing left of the
++		 * declaration. That is known only now, when what it won over
++		 * is gone: it reads as "unset" (CSS Variables 1, "invalid at
++		 * computed-value time"). It was dropped, and an earlier or a
++		 * weaker declaration came back. */
++		css_cp_token *unset = (css_cp_token *)calloc(1, sizeof(*unset));
++
++		scratch.used = 0;
++		*made = (css_cp_token **)calloc(1, sizeof(**made));
++		if (unset == NULL || *made == NULL ||
++		    lwc_intern_string("unset", 5, &unset->idata) !=
++				lwc_error_ok) {
++			free(unset);
++			free(scratch.items);
++			return CSS_NOMEM;
++		}
++		unset->type = CSS_TOKEN_IDENT;
++		(*made)[0] = unset;
++		*n_made = 1;
++		error = scratch_append(&scratch, unset);
++	} else
++		error = cp_container_lengths(&scratch, state, made, n_made);
+ 	if (error != CSS_OK) {
+ 		free(scratch.items);
+ 		return error;
+diff --git a/src/parse/custom_properties.h b/src/parse/custom_properties.h
+--- a/src/parse/custom_properties.h
++++ b/src/parse/custom_properties.h
+@@ -55,7 +55,7 @@
+  */
+ typedef struct css_cp_token {
+ 	uint16_t type;           /**< css_token_type */
+-	uint16_t pad;            /**< Alignment */
++	uint16_t pad;            /**< white space (S): characters of it */
+ 	lwc_string *idata;       /**< Interned text, ref-owned, or NULL */
+ 	uint32_t col;
+ 	uint32_t line;
+@@ -140,40 +140,10 @@
+ void css__cp_tokens_destroy(css_cp_token *tokens, uint32_t n);
+ 
+ 
+-/* --- Custom-property list (per stylesheet) --- */
+-
+-/**
+- * Append a custom-property entry to a stylesheet's list. If the sheet
+- * already defines a property with the same name, the existing entry's
+- * tokens are replaced (last-write-wins, matching CSS cascade source
+- * order within a sheet). The function takes ownership of tokens on
+- * success; on failure it destroys them.
+- *
+- * \param sheet Target stylesheet (field custom_properties is updated).
+- * \param name  Custom property name, already ref'd for storage.
+- * \param tokens Owned token array.
+- * \param n      Token count.
+- */
+-css_error css__sheet_add_custom_property(struct css_stylesheet *sheet,
+-		lwc_string *name, css_cp_token *tokens, uint32_t n);
+-
+-/**
+- * Look up a custom property by name within one stylesheet's list.
+- *
+- * \return Non-NULL pointer to the entry on hit, NULL on miss.
+- */
+-const css_cp_entry *css__sheet_find_custom_property(
+-		const struct css_stylesheet *sheet, lwc_string *name);
+-
+-/**
+- * Free an entire cp_entry linked list.
+- */
+-void css__cp_entry_list_destroy(css_cp_entry *head);
+-
+ /* fixes1269 (#167) - rule-scoped custom-property definitions.
+  *
+- * css__sheet_add_custom_property above stores "--name" definitions in a
+- * single per-STYLESHEET list, discarding the selector and @media context
++ * They were in a single per-STYLESHEET list (removed with unit 826), without
++ * the selector and @media context
+  * they were written under. That is wrong: a sheet may define the same
+  * name several times under mutually exclusive scopes (facebook.com's
+  * theme tokens define --web-wash four times, once per theme class, the
+@@ -202,6 +172,10 @@
+  */
+ bool css__cp_decl_is_definition(const struct css_deferred_decl *dd);
+ 
++/** Unit 826: a run of tokens as CSS text, for the caller to free(). */
++css_error css__cp_tokens_text(const css_cp_token *tokens, uint32_t n,
++		char **text);
++
+ /* --- Per-element custom-property environment (fixes1268b, #167) --- */
+ 
+ /*
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -1038,7 +1038,6 @@
+ 			css_cp_token *cp_tokens = NULL;
+ 			uint32_t cp_n = 0;
+ 			int32_t value_start;
+-			lwc_string *name_ref;
+ 			const css_token *colon;
+ 
+ 			/* MS_LOG_STICKY removed (fixes63) */
+@@ -1062,39 +1061,9 @@
+ 					value_start, ctx, &cp_tokens, &cp_n);
+ 			if (error != CSS_OK)
+ 				return error;
+-
+-			name_ref = lwc_string_ref(t1->idata);
+-
+-			/* fixes1268a (#167) - dual-write: rule-scoped copy
+-			 * first (keeps the selector/@media context), then
+-			 * the legacy sheet-global one that resolution still
+-			 * reads until 1268b/1268e. */
+-			{
+-				css_cp_token *rule_tokens = NULL;
+-				uint32_t rule_n = 0;
+-
+-				error = css__cp_tokens_from_vector(vector,
+-						value_start, ctx,
+-						&rule_tokens, &rule_n);
+-				if (error != CSS_OK) {
+-					css__cp_tokens_destroy(cp_tokens, cp_n);
+-					lwc_string_unref(name_ref);
+-					return error;
+-				}
+-
+-				error = css__style_add_custom_property_to_rule(
+-						c, rule,
+-						lwc_string_ref(t1->idata),
+-						rule_tokens, rule_n);
+-				if (error != CSS_OK) {
+-					css__cp_tokens_destroy(cp_tokens, cp_n);
+-					lwc_string_unref(name_ref);
+-					return error;
+-				}
+-			}
+-
+-			return css__sheet_add_custom_property(c->sheet,
+-					name_ref, cp_tokens, cp_n);
++			return css__style_add_custom_property_to_rule(c, rule,
++					lwc_string_ref(t1->idata), cp_tokens,
++					cp_n);
+ 		}
+ 	}
+ 
+@@ -2824,7 +2793,6 @@
+ 		css_cp_token *cp_tokens = NULL;
+ 		uint32_t cp_n = 0;
+ 		int32_t start_ctx;
+-		lwc_string *name_ref;
+ 
+ 		start_ctx = *ctx;
+ 		/* Advance to end of vector to compute token range and keep
+@@ -2837,39 +2805,9 @@
+ 		if (error != CSS_OK)
+ 			return error;
+ 
+-		name_ref = lwc_string_ref(property->idata);
+-
+-		/* fixes1268a (#167) - ALSO attach the definition to the
+-		 * owning rule, so the selector and @media scope it was
+-		 * written under survive to select time. The sheet-global
+-		 * copy below is still what resolution reads today; 1268b
+-		 * switches over and 1268e deletes it. Tokens are re-read
+-		 * from the vector rather than shared, because both stores
+-		 * take ownership of what they are handed. */
+-		{
+-			css_cp_token *rule_tokens = NULL;
+-			uint32_t rule_n = 0;
+-
+-			error = css__cp_tokens_from_vector(vector, start_ctx,
+-					*ctx, &rule_tokens, &rule_n);
+-			if (error != CSS_OK) {
+-				css__cp_tokens_destroy(cp_tokens, cp_n);
+-				lwc_string_unref(name_ref);
+-				return error;
+-			}
+-
+-			error = css__style_add_custom_property_to_rule(c, rule,
+-					lwc_string_ref(property->idata),
+-					rule_tokens, rule_n);
+-			if (error != CSS_OK) {
+-				css__cp_tokens_destroy(cp_tokens, cp_n);
+-				lwc_string_unref(name_ref);
+-				return error;
+-			}
+-		}
+-
+-		return css__sheet_add_custom_property(c->sheet, name_ref,
+-				cp_tokens, cp_n);
++		return css__style_add_custom_property_to_rule(c, rule,
++				lwc_string_ref(property->idata), cp_tokens,
++				cp_n);
+ 	}
+ 
+ 	/* VitaBrowser unit 584: the `all` shorthand (CSS Cascade 4 3.2):
+diff --git a/src/parse/parse.c b/src/parse/parse.c
+--- a/src/parse/parse.c
++++ b/src/parse/parse.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <assert.h>
++#include <string.h>
+ #include <ctype.h>
+ #include <stdbool.h>
+ 
+@@ -1565,9 +1566,37 @@
+ 		if (error != CSS_OK)
+ 			return error;
+ 
++		/* unit 826: "--x:;", a custom property may be empty */
++		token = parserutils_vector_peek(parser->tokens, 0);
++		if (token != NULL && token->type == CSS_TOKEN_S)
++			token = parserutils_vector_peek(parser->tokens, 1);
++		if (token != NULL && token->type == CSS_TOKEN_IDENT &&
++				token->idata != NULL &&
++				lwc_string_length(token->idata) > 2 &&
++				memcmp(lwc_string_data(token->idata), "--",
++						2) == 0) {
++			bool none;
++
++			error = getToken(parser, &token);
++			if (error != CSS_OK)
++				return error;
++			none = token->type == CSS_TOKEN_EOF ||
++				(token->type == CSS_TOKEN_CHAR &&
++				 lwc_string_length(token->idata) == 1 &&
++				 (lwc_string_data(token->idata)[0] == ';' ||
++				  lwc_string_data(token->idata)[0] == '}'));
++			error = pushBack(parser, token);
++			if (error != CSS_OK)
++				return error;
++			if (none) {
++				state->substate = AfterValue1;
++				goto after_value;
++			}
++		}
+ 		return transition(parser, to, subsequent);
+ 	}
+ 	case AfterValue1:
++	after_value:
+ 		if (parser->parseError) {
+ 			parser_state to = { sMalformedDecl, Initial };
+ 
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -4184,6 +4184,17 @@
+ 	css__cp_env_unref(env);
+ }
+ 
++/* VitaBrowser unit 826: see select.h */
++css_error css_custom_env_text(const css_custom_env *env, lwc_string *name,
++		char **text)
++{
++	const css_cp_entry *e = css__cp_env_find(env, name);
++
++	*text = NULL;
++	return e == NULL ? CSS_OK :
++			css__cp_tokens_text(e->tokens, e->n_tokens, text);
++}
++
+ /* VitaBrowser patch 511: see select.h */
+ /* VitaBrowser patch 540: the parents compared by content when they are
+  * not one -- a restyle builds an element's environment on its parent box's
+diff --git a/src/stylesheet.c b/src/stylesheet.c
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -292,13 +292,6 @@
+ 	if (sheet->cached_style != NULL)
+ 		css__stylesheet_style_destroy(sheet->cached_style);
+ 
+-	/* Custom properties hold interned name references and token
+-	 * vectors; drop them before we unref the string vector. */
+-	if (sheet->custom_properties != NULL) {
+-		css__cp_entry_list_destroy(sheet->custom_properties);
+-		sheet->custom_properties = NULL;
+-	}
+-
+ 	/* patch 696 */
+ 	for (index = 0; index < sheet->n_layers; index++)
+ 		lwc_string_unref(sheet->layers[index]);
+diff --git a/src/stylesheet.h b/src/stylesheet.h
+--- a/src/stylesheet.h
++++ b/src/stylesheet.h
+@@ -36,7 +36,6 @@
+ /* Forward struct tags for custom-property ("var()") support.
+  * Full definitions and typedefs live in parse/custom_properties.h. */
+ struct css_deferred_decl;
+-struct css_cp_entry;
+ 
+ typedef struct css_style {
+ 	css_code_t *bytecode;	      /**< Pointer to bytecode */
+@@ -302,10 +301,6 @@
+ 	uint32_t string_vector_c;               /**< The number of string
+ 						 * vector entries used */
+ 
+-	struct css_cp_entry *custom_properties; /**< Head of this sheet's
+-						 * --name:value-tokens list;
+-						 * NULL when the sheet defines
+-						 * no custom properties. */
+ 
+ 	/* VitaBrowser patch 696: the cascade layers this sheet names (full
+ 	 * dotted names), and where it names them. See select/layers.c. */

@@ -1,0 +1,271 @@
+# netsurf: custom properties in any order (patch 826)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 825)
+#
+#
+# - macsurf_qjs.c: getPropertyValue('--x') from the cascade; an element with no box inherits custom properties.
+# - select.c, cssh_select.c, html.c, private.h: the table of all style attributes' custom properties is gone.
+diff --git a/content/handlers/css/cssh_select.c b/content/handlers/css/cssh_select.c
+--- a/content/handlers/css/cssh_select.c
++++ b/content/handlers/css/cssh_select.c
+@@ -218,15 +218,6 @@
+ 		return NULL;
+ 	}
+ 
+-	/* fixes267 - register any custom-property declarations carried by
+-	 * this inline style="..." attribute into the doc-global inline-
+-	 * extras table. Lets a parent's `style="--header-tile: url(...)"`
+-	 * resolve for descendant elements whose author CSS references
+-	 * `var(--header-tile)`. Failure is non-fatal: the sheet still
+-	 * works for the cascading element itself, only the cross-element
+-	 * resolution is degraded. */
+-	(void)css_inline_extras_register_sheet(sheet);
+-
+ 	return sheet;
+ }
+ 
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -279,10 +279,6 @@
+ 		return NULL;
+ 	}
+ 
+-	/* MacSurf (fixes267): the attribute's --custom-properties are seen
+-	 * by descendants' var() too (React sets them as style props). */
+-	(void)css_inline_extras_register_sheet(sheet);
+-
+ 	return sheet;
+ }
+ 
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -2205,10 +2205,6 @@
+ 
+ }
+ 
+-/* VitaBrowser patch 483: live HTML documents, for freeing retired
+- * inline-extras tables (html_destroy) */
+-static html_content *vb_live_docs = NULL;
+-
+ /**
+  * Create a CONTENT_HTML.
+  *
+@@ -2290,14 +2286,6 @@
+ 		macsurf__site_blocker = 0;
+ 	}
+ #endif
+-	/* fixes267 - clear the doc-global inline-extras custom-property
+-	 * table at the start of every new HTML document so element-scoped
+-	 * --custom-prop declarations from the previous page don't bleed
+-	 * into the new one. */
+-	{
+-		css_inline_extras_clear();
+-	}
+-
+ 	html = calloc(1, sizeof(html_content));
+ 	if (html == NULL)
+ 		return NSERROR_NOMEM;
+@@ -2352,11 +2340,6 @@
+ 
+ 	*c = (struct content *) html;
+ 
+-	/* patch 483: this document reads the inline-extras table of the
+-	 * generation it starts in (and any later one) */
+-	html->vb_extras_gen = css_inline_extras_generation();
+-	html->vb_live_next = vb_live_docs;
+-	vb_live_docs = html;
+ 
+ #ifdef __MACOS9__
+ 	{
+@@ -21575,24 +21558,6 @@
+ 	vb_webfont_html_gone(html);	/* unit 648: its faces withdrawn */
+ 	html_scroll_pos_free(html);	/* unit 720 */
+ 
+-	/* patch 483: off the live list; free the inline-extras tables no
+-	 * live document predates (their environments are gone with them) */
+-	{
+-		html_content **pp = &vb_live_docs;
+-		uint32_t oldest = css_inline_extras_generation() + 1;
+-		while (*pp != NULL) {
+-			if (*pp == html) {
+-				*pp = html->vb_live_next;
+-				continue;
+-			}
+-			if ((*pp)->vb_extras_gen < oldest)
+-				oldest = (*pp)->vb_extras_gen;
+-			pp = &(*pp)->vb_live_next;
+-		}
+-		html->vb_live_next = NULL;
+-		css_inline_extras_release_before(oldest);
+-	}
+-
+ #ifdef WITH_QUICKJS
+ 	guit->misc->schedule(-1, html_module_prefetch_poll, c);
+ #endif
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -125,12 +125,6 @@
+ 
+ 	struct html_geom_budget vb_geom;	/**< unit 708 */
+ 
+-	/** VitaBrowser patch 483: the inline-extras generation this document
+-	 * was created in (css_inline_extras_generation), and the live-document
+-	 * list html_destroy scans to free retired tables no one can read */
+-	uint32_t vb_extras_gen;
+-	struct html_content *vb_live_next;
+-
+ 	dom_hubbub_parser *parser; /**< Parser object handle */
+ 	/** VitaBrowser preload scanner (html.c): fetches started, and the
+ 	 * unscanned tail of the previous chunk (a tag split across two) */
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -13259,17 +13259,21 @@
+  * display only when the computed one is "none", left stylesheet-hidden
+  * containers hidden (make.wordpress.org's o2 app: #content and its posts
+  * never got a box). The parent's style comes from its box when the tree
+- * is settled, else from this same selection one level up; custom
+- * properties are not inherited here. Caller destroys the results; NULL
+- * when it cannot be computed. */
++ * is settled, else from this same selection one level up; so do its
++ * custom properties (unit 826), and *env is set to those of the element,
++ * for the caller to release. Caller destroys the results; NULL when it
++ * cannot be computed. */
+ static css_select_results *qjs_style_unboxed(struct html_content *html,
+-		css_select_ctx *sctx, dom_node *n, int use_boxes, int depth)
++		css_select_ctx *sctx, dom_node *n, int use_boxes, int depth,
++		css_custom_env **env)
+ {
++	css_custom_env *up = NULL;
+ 	dom_node *p = NULL;
+ 	dom_node_type t = 0;
+ 	css_select_results *pr = NULL, *r;
+ 	const css_computed_style *ps = NULL;
+ 
++	*env = NULL;
+ 	if (html == NULL || sctx == NULL || depth > 64)
+ 		return NULL;
+ 	macsurf_dom_node_get_parent_node(n, &p);
+@@ -13279,9 +13283,11 @@
+ 		if (pb != NULL && macsurf_ptr_is_heap((const void *)pb) &&
+ 		    pb->style != NULL) {
+ 			ps = pb->style;
++			if (pb->custom_env != NULL)
++				up = css_custom_env_ref(pb->custom_env);
+ 		} else {
+ 			pr = qjs_style_unboxed(html, sctx, p, use_boxes,
+-					depth + 1);
++					depth + 1, &up);
+ 			if (pr != NULL)
+ 				ps = pr->styles[CSS_PSEUDO_ELEMENT_NONE];
+ 		}
+@@ -13290,7 +13296,9 @@
+ 		macsurf_dom_node_unref(p);
+ 	r = box_get_style_with_select_ctx(html, sctx, ps,
+ 			html->layout != NULL ? html->layout->style : ps, n,
+-			NULL, NULL);
++			up, env);
++	if (up != NULL)
++		css_custom_env_unref(up);
+ 	if (pr != NULL)
+ 		css_select_results_destroy(pr);
+ 	return r;
+@@ -13323,12 +13331,15 @@
+ 	unsigned int css_gen;
+ 	int use_boxes;
+ 	css_select_results *r;
++	css_custom_env *env;	/* unit 826 */
+ } g_cs_last;
+ 
+ static void qjs_cs_forget(void)
+ {
+ 	if (g_cs_last.r != NULL)
+ 		css_select_results_destroy(g_cs_last.r);
++	if (g_cs_last.env != NULL)
++		css_custom_env_unref(g_cs_last.env);
+ 	if (g_cs_last.node != NULL)
+ 		macsurf_dom_node_unref(g_cs_last.node);
+ 	memset(&g_cs_last, 0, sizeof g_cs_last);
+@@ -13389,6 +13400,7 @@
+ 	css_select_ctx *sctx = hc->select_ctx, *own = NULL;
+ 	int use_boxes = qjs_geometry_settled(ctx);
+ 	unsigned long gen = dom_tree_generation();
++	css_custom_env *env = NULL;
+ 	css_select_results *r;
+ 
+ 	if (g_cs_last.r != NULL && g_cs_last.node == n &&
+@@ -13406,12 +13418,16 @@
+ 	    html_css_sheets_settled(hc) &&
+ 	    html_css_new_selection_context(hc, &own) == NSERROR_OK)
+ 		sctx = own;
+-	r = qjs_style_unboxed(hc, sctx, n, use_boxes, 0);
++	r = qjs_style_unboxed(hc, sctx, n, use_boxes, 0, &env);
+ 	if (own != NULL)
+ 		css_select_ctx_destroy(own);	/* styles do not point into it */
+ 	qjs_cs_forget();
+-	if (r == NULL)
++	if (r == NULL) {
++		if (env != NULL)
++			css_custom_env_unref(env);
+ 		return NULL;
++	}
++	g_cs_last.env = env;
+ 	macsurf_dom_node_ref(n);
+ 	g_cs_last.node = n;
+ 	g_cs_last.html = hc;
+@@ -13513,38 +13529,29 @@
+ 	return v;
+ }
+ 
+-/* A custom property. libcss does not hand out the ones style sheets set;
+- * those in a style attribute, the element's or an ancestor's, are read
+- * from there. */
++/* A custom property: its computed value. */
+ static JSValue qjs_cs_custom(JSContext *ctx, const struct qjs_cs *cs,
+ 		const char *name)
+ {
+ 	struct cv_source src;
+-	struct cv_buf b;
+-	dom_node *n;
++	css_custom_env *env;
++	lwc_string *key = NULL;
++	char *text = NULL;
+ 	JSValue v;
+ 
+ 	if (!qjs_cs_source(ctx, cs, &src) || src.node == NULL)
+ 		return JS_NewString(ctx, "");
+-	cv_buf_init(&b);
+-	n = src.node;
+-	macsurf_dom_node_ref(n);
+-	while (n != NULL) {
+-		dom_node *up = NULL;
+-		dom_node_type t = 0;
+-
+-		if (macsurf_dom_node_get_node_type(n, &t) == DOM_NO_ERR &&
+-		    t == DOM_ELEMENT_NODE && cv_inline(n, name, &b))
+-			break;
+-		if (macsurf_dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
+-			up = NULL;
+-		macsurf_dom_node_unref(n);
+-		n = up;
++	/* unit 826: from the cascade (only style attributes were read). What
++	 * qjs_cs_source() selected for an element with no box is kept. */
++	env = src.box != NULL ? src.box->custom_env :
++			g_cs_last.node == src.node ? g_cs_last.env : NULL;
++	if (env != NULL && lwc_intern_string(name, strlen(name), &key) ==
++			lwc_error_ok) {
++		(void) css_custom_env_text(env, key, &text);
++		lwc_string_unref(key);
+ 	}
+-	if (n != NULL)
+-		macsurf_dom_node_unref(n);
+-	v = JS_NewStringLen(ctx, b.p, b.n);
+-	cv_buf_free(&b);
++	v = JS_NewString(ctx, text != NULL ? text : "");
++	free(text);
+ 	return v;
+ }
+ 

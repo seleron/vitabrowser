@@ -38427,3 +38427,21 @@ The first gate was red in `HTML-806-quirks` and `HTML-806-margins`, not from thi
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate825.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 826: custom properties in any order
+
+**Problem.** On StackOverflow the buttons "Ask Question", "Sign up" and "Filter" had no colour and every link was in the default blue. Its theme says `--theme-secondary-400: var(--theme-secondary-custom-400, var(--blue-400))`, and further down in the same rule `--theme-secondary-custom-400: hsl(var(--not-set), ...)`, which has no value, so the fallback counts. An element's custom properties were worked out in the order they are declared, each from the raw text of those after it: the fallback was lost whenever the property without a value came later.
+More faults in the same place: a declaration left with no value (`color: var(--not-set)`) was dropped, so an earlier or weaker one came back, where it has to read as `unset`; `--x:;` was not parsed; `--x: inherit` and `unset` were taken as words; a property in the `style` attribute of any element was seen by all elements of the document; `getComputedStyle().getPropertyValue('--x')` only knew style attributes; elements with `display: none` did not inherit custom properties.
+
+**Fix (patch 826, libcss and netsurf).** `custom_properties.c`: `cp_env_settle()` works out each property after those it names (strongly connected components); all of a circle has no value. A value of more than 16384 tokens has none either. What is left without a value is parsed as `unset`. `parse.c`: an empty value for `--x`. The table of all style attributes' properties is gone, and so is the list of definitions kept with each style sheet, which had no reader left and was searched from the start for every definition; an environment now holds its names itself. New in libcss: `css_custom_env_text()`, used by `getPropertyValue()`; hidden elements get their environment from the same selection as their style.
+
+**Tests.** `JS-826-var-order`: 21 sets of definitions in every order, ten ways to take a value from the parent, 35 declarations left with none, 17 values read back from a shown and a hidden element, and scope: 292 of 292 as in Chromium. Build 825 has 17 of the first 290. CSS-692-invalid-order, short of two points since unit 692, passes.
+12 disarms, 10 noticed. Not noticed: a property that names itself (without the mark it fails on its own, slower) and the names an environment holds (memory only).
+726 comparable pages against Chromium's first screens: see unit 825, measured together. CSS-692-invalid-order is 14.3 closer.
+Memory-error build (ASan, leaks, UBSan) with units 825 to 827: 871 pages, no report.
+
+**Left.** Line ends and tabs in a value that is read back are spaces. A value a browser would know and libcss does not is still dropped, not `unset`: that cannot be told apart here. `fill="var(--x)"` in an SVG still uses its fallback.
+`CSS-revert-lazy` (unit 558) had `--d: revert; display: var(--d)` and expected a list item. There `revert` is the custom property's own, which leaves it without a value; Chromium answers `inline`, and so does this build. The page has `var(--none, revert)` now.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate826.log exit 0, on the stack through the unit before it.

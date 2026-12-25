@@ -1007,6 +1007,7 @@ HTML-822-nowrap-line file:///app0:/testpages/HTML-822-nowrap-line.html
 CSS-823-underline-gaps file:///app0:/testpages/CSS-823-underline-gaps.html
 HTML-824-beside-floats file:///app0:/testpages/HTML-824-beside-floats.html
 HTML-825-unseen-letters file:///app0:/testpages/HTML-825-unseen-letters.html
+JS-826-var-order file:///app0:/testpages/JS-826-var-order.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4554,6 +4555,11 @@ PY
 )
 echo "  the same without them: ${r825:-no picture} (0 other rows)"
 case "$r825" in *"|0 other rows, "[1-9]*) ;; *) fail "characters that are not seen are drawn (HTML-825-unseen-letters)";; esac
+# Unit 826: custom properties in any order (rectangles are Chromium's).
+s826=$(pgseg JS-826-var-order | sed -n 's/.*\(CI826: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-826-var-order: ${s826:-no result} (CI826: 292/292 passed)"
+pgseg JS-826-var-order | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s826" = "CI826: 292/292 passed" ] || fail "custom properties in any order (JS-826-var-order)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
