@@ -38610,3 +38610,21 @@ Memory-error build (ASan, leaks, UBSan): 891 pages, no report.
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate836.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 837: `document.body` is `null` until there is one
+
+**Problem.** From the second scorecard set: python.org without its slide show and with a wrapped search field. Until `<body>` was parsed, `document.body` gave a stand-in object with a few methods that did nothing. Many scripts in `<head>` ask `if (!document.body)` and then make a body of their own to measure in. Modernizr 2 is one of them. It filled the stand-in with `innerHTML`, looked for its style sheet in the page, found nothing and threw an error. After that python.org's own script stopped with "Modernizr is not defined".
+The stand-in also kept its children to itself, which had needed several workarounds (fixes1112, 1113, 1127).
+
+**Fix (patch 837).** `document.body`, `head` and `documentElement` are what the document has, or `null`. `document.body = x` works as in HTML 3.1.5, with its errors. A `<frameset>` counts as the body. `MutationObserver.observe(null)` throws, as in browsers.
+
+**Tests.** `JS-837-no-body`: 31 rows (Modernizr's test before, in and after `<body>`; setting, replacing and removing a body). All values are Chromium's.
+Nine disarms, all noticed.
+728 comparable pages against Chromium's first screens: only three with a stream or a fetch changed, as they do from run to run.
+Memory-error build (ASan, leaks, UBSan): 892 pages, no report.
+python.org has its slide show and its code samples again.
+
+**Left.** python.org still has no magnifier: the site hides it when Modernizr finds no SVG interfaces, and we have none (the next unit but one). `(-webkit-transform-3d)` is not known as a media query.
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate837.log exit 0, on the stack through the unit before it.

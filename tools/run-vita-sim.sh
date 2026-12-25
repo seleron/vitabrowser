@@ -1032,6 +1032,7 @@ CSS-835-top-layer file:///app0:/testpages/CSS-835-top-layer.html
 CSS-835-backdrop file:///app0:/testpages/CSS-835-backdrop.html
 CSS-835-top-picture file:///app0:/testpages/CSS-835-top-picture.html
 JS-836-timer-order file:///app0:/testpages/JS-836-timer-order.html
+JS-837-no-body file:///app0:/testpages/JS-837-no-body.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4678,6 +4679,11 @@ t836=$(pgseg JS-836-timer-order | sed -n 's/.*\(TO836: [0-9]*\/[0-9]* passed\).*
 echo "  JS-836-timer-order: ${t836:-no result} (TO836: 9/9 passed)"
 pgseg JS-836-timer-order | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$t836" = "TO836: 9/9 passed" ] || fail "timers do not run in order (JS-836-timer-order)"
+# Unit 837: document.body is null until there is one (values are Chromium's).
+n837=$(pgseg JS-837-no-body | sed -n 's/.*\(NB837: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-837-no-body: ${n837:-no result} (NB837: 31/31 passed)"
+pgseg JS-837-no-body | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$n837" = "NB837: 31/31 passed" ] || fail "document.body before there is one (JS-837-no-body)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
