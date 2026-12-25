@@ -962,6 +962,9 @@ JS-799-below file:///app0:/testpages/JS-799-below.html
 JS-800-contents file:///app0:/testpages/JS-800-contents.html
 JS-801-inline-blocks file:///app0:/testpages/JS-801-inline-blocks.html
 JS-802-balance file:///app0:/testpages/JS-802-balance.html
+JS-803-tables file:///app0:/testpages/JS-803-tables.html
+JS-803-tables-quirks file:///app0:/testpages/JS-803-tables-quirks.html
+CSS-803-tables-painted file:///app0:/testpages/CSS-803-tables-painted.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4287,6 +4290,23 @@ r802=$(pgseg JS-802-balance | sed -n 's/.*\(TW802: [0-9]*\/[0-9]* passed\).*/\1/
 echo "  JS-802-balance: ${r802:-no result} (TW802: 298/298 passed)"
 pgseg JS-802-balance | grep -o '\[js\] .*FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r802" = "TW802: 298/298 passed" ] || fail "text-wrap: balance (JS-802-balance)"
+# Unit 803: tables: sizes and places as Chromium's, also in quirks mode, and
+# points of the picture (tools/vita-sim/samples-803.txt, within 10 of Chromium's).
+r803=$(pgseg JS-803-tables | sed -n 's/.*\(TABLES: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s803=$(ls "$OUT"/snaps/N-*-CSS-803-tables-painted.png 2>/dev/null | head -1)
+p803=
+if [ -n "$s803" ]; then
+	p803=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s803" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-803.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-803.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 10 || d < -10) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+echo "  JS-803-tables: ${r803:-no result} (TABLES: 6231/6231 passed); points ${p803##*|}${p803%%|*} (138 of 138)"
+pgseg JS-803-tables | grep -o '\[js\] TABLES FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r803" = "TABLES: 6231/6231 passed" ] && [ "$p803" = "|138 of 138" ] || fail "tables (JS-803-tables, CSS-803-tables-painted)"
+q803=$(pgseg JS-803-tables-quirks | sed -n 's/.*\(TABLESQ: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-803-tables-quirks: ${q803:-no result} (TABLESQ: 237/237 passed)"
+[ "$q803" = "TABLESQ: 237/237 passed" ] || fail "tables in quirks mode (JS-803-tables-quirks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -37959,3 +37959,22 @@ Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 page
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate802.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 803: tables as in Chromium
+
+**Problem.** 187 kinds of tables measured against Chromium: 4381 of 6231 sizes and places were right. With `border-collapse: collapse` each cell had all of every border it shares, and the table none; captions had no width, height or padding of their own; `tr` and `tbody` had the border-spacing in them; `vertical-align: baseline` was `top`; set widths left out the cell's padding.
+
+**Fix (patch 803).** `table_find_borders()` gives a cell half of each border it shares and the table half of those at its edges; a cell draws its left and top border in full, centred on its edge. `layout_table_inner()` lays rows out in passes (`struct table_row`): the height each needs, what cells over several rows need more, spare height to the rows of bodies. `layout_table_span()` shares the width of a cell over several columns in proportion. Captions count in the table's least width, in flex and grid items, and in `getBoundingClientRect()`, `offsetHeight` and `offsetTop`.
+
+**Tests.** `JS-803-tables`: 6231 of 6231. `JS-803-tables-quirks`: 237 of 237 (175 before). `CSS-803-tables-painted`: 822 pixels unlike Chromium's, 194554 before; the gate looks at 138 points of it, which were chosen among those that are right.
+Of 47 parts taken out one by one, 46 were noticed. Not noticed: that the outer half of a border counts as ink.
+Four pages are a little further from Chromium's picture (`CSS-table-cell-float-ref` 2.93 to 3.33, its `JS-` twin, `CSS-restyle-odd-parent-ref` and its twin by 0.01): their tables' widths are closer, the text in them moved by a pixel.
+
+Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 pages, no report.
+726 still pages against Chromium's picture, units 800 to 803 together: mean distance 0.960 to 0.952, 14 pages closer by more than 0.1, two 0.2 farther that load in steps (24.949 and 24.954 when run alone).
+
+**Left.** `display: inline-table` after text is on a line of its own. No anonymous table around a lone `table-caption`. Cells in per cent with padding in `table-layout: fixed`. The baseline of a cell that begins with a table. Tables as flex or grid items do not grow or stretch.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate803.log exit 0, on the stack through the unit before it.
