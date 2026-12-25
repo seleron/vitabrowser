@@ -38003,3 +38003,21 @@ The first gate found two things. The local rebuilds took a `:has(` that is never
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate804.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 805: selectors go back for a farther ancestor
+
+**Problem.** libcss took the nearest candidate for each combinator and never another. `.nav > li a` did not match a link in a list in the list: the nearest `li` is no child of the `.nav`. The same for `.r > .a .b`, `.a + .b .c`, `.a ~ .b + .c`, and in `:is()`, `:where()` and `:not()` (there it matched too much). Found while writing 804.
+
+**Fix (patch 805, libcss).** `match_chain_rest()` tries the farther ones, only when a `>`, `+` or `~` has failed after a descendant combinator or a `~`, and stops where no farther one can help.
+
+**Tests.** `JS-805-selectors`: 133 random selectors on nested trees, a menu in a menu and a `~` that goes back, 137 of 137 as in Chromium (102 of the first 136 before). Selecting the styles of `JS-list-nested-stall` (about 8000 elements): 72 ms, 76 before.
+Taking out 6 parts one by one: 5 were noticed. Not noticed: the stop where nothing farther helps, which only saves time.
+
+Memory-error build (ASan with libcss, leaks, UBSan) with units 804 and 805: 827 pages, no report.
+726 still pages against Chromium's picture: mean distance 0.936 to 0.937; one page 0.1 closer, two farther that change with time (an animated GIF, counters).
+
+**Left.** Nothing known.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate805.log exit 0, on the stack through the unit before it.

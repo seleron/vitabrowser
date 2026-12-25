@@ -969,6 +969,7 @@ JS-804-has file:///app0:/testpages/JS-804-has.html
 JS-804-has-changes file:///app0:/testpages/JS-804-has-changes.html
 JS-804-has-sheets file:///app0:/testpages/JS-804-has-sheets.html
 CSS-804-has-drawn file:///app0:/testpages/CSS-804-has-drawn.html
+JS-805-selectors file:///app0:/testpages/JS-805-selectors.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4322,6 +4323,11 @@ s804=$(ls "$OUT"/snaps/N-*-CSS-804-has-drawn.png 2>/dev/null | head -1)
 p804=$([ -z "$s804" ] || python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s804" 300,20 300,70 300,120 300,170 300,220 | cut -d' ' -f2- | tr '\n' '|')
 echo "  CSS-804-has-drawn: ${p804:-no picture} (0 0 255|0 0 255|0 0 255|255 255 255|255 255 255|)"
 [ "$p804" = "0 0 255|0 0 255|0 0 255|255 255 255|255 255 255|" ] || fail ":has() after changes nobody looks at (CSS-804-has-drawn)"
+# Unit 805: selectors that go back for a farther ancestor or sibling.
+r805=$(pgseg JS-805-selectors | sed -n 's/.*\(SB805: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-805-selectors: ${r805:-no result} (SB805: 137/137 passed)"
+pgseg JS-805-selectors | grep -o '\[js\] .*FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r805" = "SB805: 137/137 passed" ] || fail "selectors that go back (JS-805-selectors)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

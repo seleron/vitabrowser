@@ -1,0 +1,183 @@
+# libcss: selectors that go back (patch 805)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 804)
+#
+#
+# - select.c: match_chain_rest(): when a "> a", "+ a" or "~ a" fails, the compounds before it that were found
+#   by a descendant or "~" combinator are looked for farther away. Asked only then: a chain that matches, or
+#   fails for want of an ancestor, costs what it did.
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -188,6 +188,9 @@
+ static css_error match_host(css_select_ctx *ctx, void *node,
+ 		const css_selector_detail *detail, css_select_state *state,
+ 		bool *match);
++static css_error match_chain_rest(css_select_ctx *ctx, const css_selector *s,
++		css_select_state *state, void *node, bool *match,
++		bool *hopeless);
+ static css_error cascade_style(const css_style *style, css_select_state *state);
+ extern uint32_t css__select_share_adoptions;
+ /* patch 558 - style-sharing outcome census (diagnostic). */
+@@ -2862,6 +2865,7 @@
+ 	const css_selector_detail *detail;
+ 	bool match = false, may_optimise = true;
+ 	bool rejected_by_cache;
++	bool can_go_back = false;	/* unit 805 */
+ 	css_pseudo_element pseudo;
+ 	css_error error;
+ 
+@@ -2916,9 +2920,14 @@
+ 			if (error != CSS_OK)
+ 				return error;
+ 
+-			/* No match for combinator, so reject selector chain */
+-			if (next_node == NULL)
++			/* No match for combinator, so reject selector chain,
++			 * unless one before it can match farther away */
++			if (next_node == NULL) {
++				if (can_go_back && s->data.comb !=
++						CSS_COMBINATOR_ANCESTOR)
++					goto go_back;
+ 				return CSS_OK;
++			}
+ 		} else if (s->data.comb != CSS_COMBINATOR_NONE) {
+ 			/* Universal combinator */
+ 			may_optimise &=
+@@ -2934,6 +2943,9 @@
+ 
+ 			/* No match for combinator, so reject selector chain */
+ 			if (next_node == NULL) {
++				if (can_go_back && s->data.comb !=
++						CSS_COMBINATOR_ANCESTOR)
++					goto go_back;
+ 				if (may_optimise && s == selector &&
+ 						rejected_by_cache == false) {
+ 					update_reject_cache(state, s->data.comb,
+@@ -2944,6 +2956,9 @@
+ 			}
+ 		}
+ 
++		can_go_back |= (s->data.comb == CSS_COMBINATOR_ANCESTOR ||
++				s->data.comb == CSS_COMBINATOR_GENERIC_SIBLING);
++
+ 		/* Details matched, so progress to combining selector */
+ 		s = s->combinator;
+ 		node = next_node;
+@@ -2951,6 +2966,16 @@
+ 
+ 	/* If we got here, then the entire selector chain matched, so cascade */
+ 	return cascade_rule(ctx, selector, state, pseudo);
++
++go_back:
++	match = false;
++	can_go_back = false;
++	error = match_chain_rest(ctx, selector, state, state->node, &match,
++			&can_go_back);
++	if (error != CSS_OK || match == false)
++		return error;
++
++	return cascade_rule(ctx, selector, state, pseudo);
+ }
+ 
+ /**
+@@ -2962,9 +2987,7 @@
+ 		const css_selector *selector, css_select_state *state,
+ 		void *node, bool *match, css_pseudo_element *pseudo)
+ {
+-	const css_selector *s = selector;
+-	void *n = node;
+-	bool rejected_by_cache;
++	bool hopeless = false;
+ 	css_error error;
+ 
+ 	*match = false;
+@@ -2978,34 +3001,11 @@
+ 			return error;
+ 	}
+ 
+-	error = match_details(ctx, node, &s->data, state, match, pseudo);
++	error = match_details(ctx, node, &selector->data, state, match, pseudo);
+ 	if (error != CSS_OK || *match == false)
+ 		return error;
+ 
+-	while (s->data.comb != CSS_COMBINATOR_NONE) {
+-		void *next_node = NULL;
+-
+-		if (s->combinator->data.qname.name != ctx->str.universal)
+-			error = match_named_combinator(ctx, s->data.comb,
+-					s->combinator, state, n, &next_node);
+-		else
+-			error = match_universal_combinator(ctx, s->data.comb,
+-					s->combinator, state, n, false,
+-					&rejected_by_cache, &next_node);
+-		if (error != CSS_OK)
+-			return error;
+-
+-		if (next_node == NULL) {
+-			*match = false;
+-			return CSS_OK;
+-		}
+-
+-		s = s->combinator;
+-		n = next_node;
+-	}
+-
+-	*match = true;
+-	return CSS_OK;
++	return match_chain_rest(ctx, selector, state, node, match, &hopeless);
+ }
+ 
+ /**
+@@ -3225,6 +3225,51 @@
+ }
+ 
+ /**
++ * unit 805: does the rest of a chain, left of the compound that matched at
++ * \a node, match, with going back? In ".nav > li a" the nearest li around
++ * the a may be one in the other's own list.
++ *
++ * \param hopeless  Set when nothing farther away can help: no ancestor of
++ *                  the ones looked at so far matches
++ */
++static css_error match_chain_rest(css_select_ctx *ctx, const css_selector *s,
++		css_select_state *state, void *node, bool *match,
++		bool *hopeless)
++{
++	const css_combinator comb = s->data.comb;
++	bool rejected_by_cache;
++	void *n = node;
++	css_error error;
++
++	*match = (comb == CSS_COMBINATOR_NONE);
++	while (*match == false) {
++		if (s->combinator->data.qname.name != ctx->str.universal)
++			error = match_named_combinator(ctx, comb,
++					s->combinator, state, n, &n);
++		else
++			error = match_universal_combinator(ctx, comb,
++					s->combinator, state, n, false,
++					&rejected_by_cache, &n);
++		if (error != CSS_OK)
++			return error;
++		if (n == NULL) {
++			if (comb == CSS_COMBINATOR_ANCESTOR)
++				*hopeless = true;
++			return CSS_OK;
++		}
++
++		error = match_chain_rest(ctx, s->combinator, state, n, match,
++				hopeless);
++		if (error != CSS_OK || *hopeless ||
++				comb == CSS_COMBINATOR_PARENT ||
++				comb == CSS_COMBINATOR_SIBLING)
++			return error;
++	}
++
++	return CSS_OK;
++}
++
++/**
+  * VitaBrowser: :is() / :where() -- \a node matches when any argument does.
+  */
+ css_error match_selector_list(css_select_ctx *ctx, void *node,
