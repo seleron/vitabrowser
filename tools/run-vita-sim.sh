@@ -959,6 +959,7 @@ CSS-798-filter file:///app0:/testpages/CSS-798-filter.html
 CSS-798-root file:///app0:/testpages/CSS-798-root.html
 JS-799-clearfix file:///app0:/testpages/JS-799-clearfix.html
 JS-799-below file:///app0:/testpages/JS-799-below.html
+JS-800-contents file:///app0:/testpages/JS-800-contents.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4269,6 +4270,11 @@ echo "  JS-799-clearfix: ${r799:-no result} (CX799: 1430/1430 passed); JS-799-be
 pgseg JS-799-clearfix | grep -o '\[js\] CX799 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$f799" = 0 ] || grep -a REDRAWFAIL "$OUT"/pageseg/* | head -5 | cut -c1-250
 [ "$r799" = "CX799: 1430/1430 passed" ] && [ "$p799" = "0,170,0 221,0,0 " ] && [ "$f799" = 0 ] || fail "lost content (JS-799-clearfix, JS-799-below, REDRAWFAIL)"
+# Unit 800: the children of nested display: contents boxes in grid and flex containers.
+r800=$(pgseg JS-800-contents | sed -n 's/.*\(DC800: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-800-contents: ${r800:-no result} (DC800: 696/696 passed)"
+pgseg JS-800-contents | grep -o '\[js\] DC800 FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r800" = "DC800: 696/696 passed" ] || fail "children of display: contents (JS-800-contents)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

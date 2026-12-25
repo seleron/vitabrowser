@@ -37903,3 +37903,21 @@ All 726 pages with a Chromium picture: the mean distance goes from 0.961 to 0.96
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate799.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 800: children of `display: contents` boxes are grid and flex items
+
+**Problem.** The scorecard: BBC News had uneven columns, and further down its cards were 0 px wide. Its cards are in two nested `display: contents` boxes and are inline by `display: initial`. An inline child of a grid or flex container becomes a block (333), but only a direct one was seen. These went as text into one anonymous item, whose width moved all the columns. Since the new grid layout (755) that shows.
+
+**Fix (patch 800).** `box_construct.c` looks for the parent past `display: contents` boxes. Also `jsprobe.c`: the gate's QuickJS probe failed once on unit 798 ("allocation stopped ...: null"). QuickJS throws `null` when there is no room for the Error object: with the probe alone and a shuffled heap 33 of 4000 runs. The probe now takes `null` too, if the heap is within one of its arrays of the cap. It is no fault of 798, whose second gate was green without this change.
+
+**Tests.** `JS-800-contents`: 696 of 696 sizes as Chromium's (602 before). bbc.com/news, difference from Chromium's first screen: 19.2 before, 1.9 now, 4.4 with unit 754.
+Taking the fix out: noticed.
+
+Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 pages, no report.
+726 still pages against Chromium's picture, units 800 to 803 together: mean distance 0.960 to 0.952, 14 pages closer by more than 0.1, two 0.2 farther that load in steps (24.949 and 24.954 when run alone).
+
+**Left.** `display: inline-table` is laid out as a block table in a line of text.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate800.log exit 0, on the stack through the unit before it.
