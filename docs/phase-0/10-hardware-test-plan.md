@@ -38778,3 +38778,17 @@ Memory-error build (address sanitizer and undefined behaviour) of 844 to 847 tog
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate845.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 846: floats with clear at the start of a line
+
+**Problem.** In OneTrust's consent dialogs (Al Jazeera, and many others) there was a gap between the heading and the text. A float with `clear` that comes after another float, before a tall inline-block, was put below that inline-block.
+
+**Fix (patch 846).** A float that clears others or does not fit, with nothing before it in its line, goes to the next place there is, and the line stands beside it. With something before it, it goes below the line, and now below the line as it turned out, not as high as was guessed.
+
+**Tests.** `JS-846-early-floats`: 27 rows, all with Chromium's values.
+7 disarms, 6 noticed (two only after rows were added). Not noticed: that what is placed after a float that has moved down stays below it (no page was found where the next line does not start there).
+The wide comparison and the memory-error build as in unit 845.
+
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate846.log exit 0, on the stack through the unit before it.

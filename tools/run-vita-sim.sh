@@ -1043,6 +1043,7 @@ JS-842-many-faces file:///app0:/testpages/JS-842-many-faces.html
 JS-843-block-align file:///app0:/testpages/JS-843-block-align.html
 JS-844-position-axes file:///app0:/testpages/JS-844-position-axes.html
 CSS-845-svg-paint file:///app0:/testpages/CSS-845-svg-paint.html
+JS-846-early-floats file:///app0:/testpages/JS-846-early-floats.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4751,6 +4752,11 @@ v845="no picture"
 	{ split(e[NR], c, ","); for (k = 1; k < 4; k++) { d = $(k + 1) - c[k]; if (d > 6 || d < -6) { printf "%s is %s,%s,%s not %s; ", $1, $2, $3, $4, e[NR]; break } } }')
 echo "  CSS-845-svg-paint: ${v845:-as in Chromium}"
 [ -z "$v845" ] || fail "the paint of inline SVG"
+# Unit 846: floats with clear at the start of a line (values are Chromium's).
+r846=$(pgseg JS-846-early-floats | sed -n "s/.*\(EF846: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-846-early-floats: ${r846:-no result} (EF846: 27/27 passed)"
+pgseg JS-846-early-floats | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r846" = "EF846: 27/27 passed" ] || fail "floats at the start of a line"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
