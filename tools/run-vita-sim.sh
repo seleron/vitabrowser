@@ -1041,6 +1041,7 @@ JS-841-linked-sheets file:///app0:/testpages/JS-841-linked-sheets.html
 CSS-842-svg-fit file:///app0:/testpages/CSS-842-svg-fit.html
 JS-842-many-faces file:///app0:/testpages/JS-842-many-faces.html
 JS-843-block-align file:///app0:/testpages/JS-843-block-align.html
+JS-844-position-axes file:///app0:/testpages/JS-844-position-axes.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4736,6 +4737,11 @@ r843=$(pgseg JS-843-block-align | sed -n "s/.*\(BA843: [0-9]*\/[0-9]* passed\).*
 echo "  JS-843-block-align: ${r843:-no result} (BA843: 52/52 passed)"
 pgseg JS-843-block-align | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r843" = "BA843: 52/52 passed" ] || fail "align-content of blocks"
+# Unit 844: background-position-x and -y (values are Chromium's).
+r844=$(pgseg JS-844-position-axes | sed -n "s/.*\(PA844: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-844-position-axes: ${r844:-no result} (PA844: 60/60 passed)"
+pgseg JS-844-position-axes | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r844" = "PA844: 60/60 passed" ] || fail "background-position-x and -y"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

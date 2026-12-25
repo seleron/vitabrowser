@@ -38743,3 +38743,22 @@ A cell with `vertical-align: middle` or `bottom` moved its text but not its floa
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate843.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 844: background-position-x and background-position-y
+
+**Problem.** The two properties were not known. The Register's comment bubble (`background-position-x: right`) lay on its number, at the left; sprites that move on one axis stood still.
+
+**Fix (patch 844).** A declaration of one axis is a `background-position` that leaves the other alone, and each axis has a place of its own in the cascade, so that `!important` or a stronger rule on one of them holds for that one. Sides, offsets from a side, `calc()` and `var()` work; `mask-position-x` and `-y` too. In style objects `background-position` is a shorthand now, as in Chromium: `length`, `cssText`, and the values of an axis from positions of three or four parts. `CSS.supports()` knows them.
+
+**Tests.** `JS-844-position-axes`: 60 rows, all with Chromium's values.
+21 disarms, 17 noticed (five only after rows were added). Not noticed: that a declaration that lost ends early (its result is the same), and what Chromium does otherwise: a list on one axis (two disarms) and lists of unequal length (one).
+728 comparable pages before and after 844 to 847 together: no change but pages with streams and timers (their pictures differ from run to run) and a picture without a size, now as in Chromium.
+Memory-error build (address sanitizer and undefined behaviour) of 844 to 847 together, 907 pages: no report. Until now some 120 of its files, and libcss, were built without the checks; they have them again.
+
+**Left.**
+- A list on one axis: its first value counts for all pictures of the box.
+- `inherit`, where only one axis of the declaration wins, is 0% there; for one axis alone it is refused.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate844.log exit 0, on the stack through the unit before it.
