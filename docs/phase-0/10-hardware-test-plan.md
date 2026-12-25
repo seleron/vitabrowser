@@ -38807,3 +38807,21 @@ The wide comparison and the memory-error build as in unit 845.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate847.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 848: fonts that scripts load
+
+**Problem.** `new FontFace()` was a stub that said "loaded" and drew nothing: python.org's donation banner, and every page that loads its fonts by script, had the system's font. `document.fonts.load()` found no face, not even those of `@font-face` rules; FontFaceObserver, which many sites wait for before they show text, takes that for "not yet" and gives up after three seconds.
+
+**Fix (patch 848).** `FontFace` with its descriptors, source lists, buffers, `load()`, `loaded` and `status`; `document.fonts` with the faces of the page's rules (kept in step with its sheets) and those that were added, `load()`, `check()`, `ready`, `status` and the three events. A face made by a script goes the way of the others: fetched when text needs it or `load()` is called, drawn only while it is in the set. A script that measures right after adding a font gets the new widths.
+Of two faces with the same name, style and weight the later one is used now, and only that is fetched. Family names are compared without regard to case.
+A page's fonts are its own now: the page before it, not gone yet when the next is laid out, lent it a face of the same name (the first gate was red with that, once in four runs), and a frame could draw with its parent's.
+
+**Tests.** `JS-848-font-face`: 29 rows, `JS-848-font-set`: 24 rows, all with Chromium's values. `JS-848-other-page`: two pages, one after the other, the second names a font only the first has.
+14 disarms, 9 noticed. Not noticed: that new faces are laid out again at once for scripts and that a set with one on its way says so (both only save a wrong frame in between), that a face without `add()` stays hidden (the page's own lookup does not find it either), that a file which is no font is refused before FreeType sees it (that refuses it too), and that a face put into the set twice is there once.
+Wide run (728 pages in the simulator, together with unit 849, against Chromium): distance 0.891 before and after; nothing farther but pages whose picture depends on when it is taken.
+ASan (with the units 848 to 852 in one build): 918 pages, no report.
+
+**Left.** Canvas text does not use web fonts yet. `unicodeRange` and the other descriptors of a face that is already in use can be set, but change nothing then. The events for faces of rules come only while a script waits for something, or listens before the page is complete.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate848.log exit 0, on the stack through the unit before it.

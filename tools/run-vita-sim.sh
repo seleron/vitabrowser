@@ -1045,6 +1045,9 @@ JS-844-position-axes file:///app0:/testpages/JS-844-position-axes.html
 CSS-845-svg-paint file:///app0:/testpages/CSS-845-svg-paint.html
 JS-846-early-floats file:///app0:/testpages/JS-846-early-floats.html
 JS-847-line-over file:///app0:/testpages/JS-847-line-over.html
+JS-848-font-face file:///app0:/testpages/JS-848-font-face.html
+JS-848-font-set file:///app0:/testpages/JS-848-font-set.html
+JS-848-other-page file:///app0:/testpages/JS-848-other-page.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4763,6 +4766,19 @@ r847=$(pgseg JS-847-line-over | sed -n "s/.*\(LO847: [0-9]*\/[0-9]* passed\).*/\
 echo "  JS-847-line-over: ${r847:-no result} (LO847: 54/54 passed)"
 pgseg JS-847-line-over | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r847" = "LO847: 54/54 passed" ] || fail "a line over an absolute block"
+# Unit 848: fonts that scripts load (values are Chromium's).
+r848a=$(pgseg JS-848-font-face | sed -n "s/.*\(FF848: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-848-font-face: ${r848a:-no result} (FF848: 29/29 passed)"
+pgseg JS-848-font-face | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r848a" = "FF848: 29/29 passed" ] || fail "new FontFace()"
+r848b=$(pgseg JS-848-font-set | sed -n "s/.*\(FS848: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-848-font-set: ${r848b:-no result} (FS848: 24/24 passed)"
+pgseg JS-848-font-set | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r848b" = "FS848: 24/24 passed" ] || fail "document.fonts"
+r848c=$(pgseg JS-848-other-page | sed -n "s/.*\(OP848: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-848-other-page: ${r848c:-no result} (OP848: 4/4 passed)"
+pgseg JS-848-other-page | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r848c" = "OP848: 4/4 passed" ] || fail "one page's fonts on the next"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

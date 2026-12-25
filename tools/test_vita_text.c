@@ -33,6 +33,8 @@
 
 /* Units 648-649: web fonts. No page here, so no family is ever looked up
  * and no face declared: text.c's web faces stay empty. */
+const void *vb_webfont_page;	/* unit 848: no page: every face is for it */
+
 void vb_webfont_want(lwc_string *family)
 {
 	(void)family;
