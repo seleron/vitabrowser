@@ -38207,3 +38207,37 @@ Memory-error build (ASan with libcss, leaks, UBSan): 889 pages, no report. There
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate814.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 815: script errors that stop real sites
+
+**Problem.** Six scorecard sites stopped, or lost most of their page, over something a script did not find or that filled its heap.
+
+| Site | Cause |
+|---|---|
+| arstechnica, archive.org | what is written in a `<template>` was in the document, so their libraries ran templates nobody had opened |
+| gitlab | the cycle collector never ran: the heap filled with dead component trees, and every later script failed; `new DocumentFragment()` |
+| aljazeera | no `StorageEvent`, `FileList`, `IDBCursor`; `ownerDocument` of a detached form recursed for ever; no `withCredentials` |
+| startpage | no `crypto.subtle` in workers, and 20 digests a pump there |
+| discourse | no `import.meta.resolve()`; `meta.content` undefined |
+
+**Fix (patch 815, libdom and netsurf).**
+- Templates: the contents are a fragment that belongs to the element (`dom_template_get_content()`). The parser puts them there, `innerHTML` reads and writes them, `cloneNode()` copies them.
+- Collection: from half of the heap's limit on, between scripts; and QuickJS's own at 7/8 of it, for one long script.
+- Events: the missing interfaces, `createEvent()` with all its names, the `init...Event()` methods. A script's own mouse, key or pointer event keeps its values when it is dispatched (the last real tap's were written over them).
+- SHA-1/256/384/512 and HMAC by mbedTLS, on the page and in workers; promise jobs of a worker for up to 8 ms a pump.
+- 239 reflected attributes of 60 elements; media elements' properties; `Range` and `Selection`; `item()` and `namedItem()` of lists; `import.meta.resolve()`; `xhr.upload`.
+
+**Tests (wanted values are Chromium's).** `JS-815-events` 39 of 39 (2 before), `JS-815-nodes` 99 of 99 (an endless loop after 18 before), `JS-815-reflect` 3182 of 3182 (152 before), `JS-815-gc` 6 of 6 (out of memory before).
+58 disarms, 54 noticed. The other four: either of the two ways to collect alone is enough for the page (both out is noticed); the page's digest falls back to the script version (slower, same values); `new Audio().preload` is not on a page.
+718 comparable pages against Chromium's first screens: mean distance 0.91 before and after; only `JS-history` differs, whose page was rewritten in unit 813.
+Memory-error build (ASan with libdom, leaks, UBSan): 893 pages, no report.
+
+**Sites (one load each, scorecard before and after):** arstechnica 28 and 96, archive.org 36 and 87, discourse 43 and 88, aljazeera 49 and 72, gitlab 31 to 36 and 61, startpage 31 and 43. Measured on the unit's own build on top of 810, not on this stack.
+
+**Cost.** The polyfill is 11 % longer: 52 to 61 ms a page on the PC under load, most of it compiling. SHA-256 of 1 MiB: 739 ms before, 2.7 after. The Vita was not measured.
+
+**Left.** theguardian.com stayed white in one of four loads with this unit; the cause was there before (a page with early boxes is not taken on when its last sheet comes below a script) and is the next unit. gitlab's content panel is 50 px wide, startpage's logo is missing. Ranges and lists are not live, `selectionchange` does not come, the selection is not drawn. Elements out of the document that have listeners are not freed before the page goes. `importKey()` takes raw HMAC keys only.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate815.log exit 0, on the stack through the unit before it.

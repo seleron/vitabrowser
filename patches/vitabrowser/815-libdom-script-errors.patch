@@ -1,0 +1,207 @@
+# libdom: the contents of a template element (patch 815)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 814)
+#
+#
+# - node.c, node.h: dom_template_get_content(): a fragment that belongs to the element; cloneNode() copies it.
+# - parser.c: what is written in a template goes there, not into the document.
+diff --git a/bindings/hubbub/parser.c b/bindings/hubbub/parser.c
+--- a/bindings/hubbub/parser.c
++++ b/bindings/hubbub/parser.c
+@@ -544,6 +544,20 @@
+ 	return true;
+ }
+ 
++/* Unit 815: where the children of an open element go -- those of a
++ * template into its content, a fragment (HTML 13.2.6.1). The element, or the
++ * template, keeps what it returns alive: no reference is given. */
++static void *children_of(void *node)
++{
++	struct dom_node *content = NULL;
++
++	(void) dom_template_get_content((struct dom_node *) node, &content);
++	if (content == NULL)
++		return node;
++	dom_node_unref(content);
++	return content;
++}
++
+ static hubbub_error append_child(void *parser, void *parent, void *child,
+ 		void **result)
+ {
+@@ -551,6 +565,8 @@
+ 	dom_exception err;
+ 	dom_node_type type = DOM_ELEMENT_NODE;
+ 
++	parent = children_of(parent);
++
+ 	/* patch 521: text joins the Text node before it */
+ 	(void) dom_node_get_node_type((struct dom_node *) child, &type);
+ 	if (type == DOM_TEXT_NODE && pt_join(dom_parser,
+@@ -674,6 +690,8 @@
+ 	dom_exception err;
+ 	struct dom_node *child, *result;
+ 
++	node = children_of(node);
++	new_parent = children_of(new_parent);
+ 	while(true) {
+ 		err = dom_node_get_first_child((struct dom_node *) node,
+ 				&child);
+@@ -738,7 +756,9 @@
+ 				"Error in dom_node_get_type");
+ 		goto fail;
+ 	}
+-	if (type == DOM_ELEMENT_NODE) {
++	/* a table in a template hangs in its contents, a fragment, and what is
++	 * misplaced in it goes before it there (unit 815) */
++	if (type == DOM_ELEMENT_NODE || type == DOM_DOCUMENT_FRAGMENT_NODE) {
+ 		*result = parent;
+ 		return HUBBUB_OK;
+ 	} else {
+@@ -759,7 +779,8 @@
+ 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
+ 	dom_exception err;
+ 
+-	err = dom_node_has_child_nodes((struct dom_node *) node, result);
++	err = dom_node_has_child_nodes((struct dom_node *) children_of(node),
++			result);
+ 	if (err != DOM_NO_ERR) {
+ 		dom_parser->msg(DOM_MSG_CRITICAL, dom_parser->mctx,
+ 				"Error in dom_node_has_child_nodes");
+diff --git a/include/dom/core/node.h b/include/dom/core/node.h
+--- a/include/dom/core/node.h
++++ b/include/dom/core/node.h
+@@ -594,4 +594,9 @@
+ void dom_document_walk_names(struct dom_document *doc, dom_names_callback cb,
+ 		void *pw);
+ 
++/* VitaBrowser unit 815: the content of an HTML template element, a
++ * document fragment of its own (made when missing), with a reference for the
++ * caller; NULL for any other node (core/node.c) */
++dom_exception dom_template_get_content(dom_node *node, dom_node **content);
++
+ #endif
+diff --git a/src/core/node.c b/src/core/node.c
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -35,6 +35,7 @@
+ #include "core/node.h"
+ #include "core/pi.h"
+ #include "core/text.h"
++#include <dom/dom.h>	/* unit 815: dom_namespaces */
+ #include "utils/utils.h"
+ #include "utils/validate.h"
+ #include "events/mutation_event.h"
+@@ -212,6 +213,76 @@
+ 	return _dom_event_target_internal_initialise(&node->eti);
+ }
+ 
++/* VitaBrowser unit 815: what is written in a template is not in the tree
++ * but in a fragment that belongs to the element (HTML 4.12.3): as children of
++ * the element, querySelectorAll() found them, and Alpine.js ran directives
++ * that had no component around them. The fragment is user data of the element,
++ * known by this handler. */
++static void template_content_handler(dom_node_operation operation,
++		dom_string *key, void *data, struct dom_node *src,
++		struct dom_node *dst)
++{
++	UNUSED(key);
++	UNUSED(src);
++	UNUSED(dst);
++
++	if (operation == DOM_NODE_DELETED && data != NULL)
++		dom_node_unref((dom_node *) data);
++}
++
++static dom_node_internal *template_content(const dom_node_internal *node)
++{
++	const struct dom_user_data *ud;
++
++	for (ud = node->user_data; ud != NULL; ud = ud->next) {
++		if (ud->handler == template_content_handler)
++			return ud->data;
++	}
++	return NULL;
++}
++
++/* exported function documented in dom/core/node.h */
++dom_exception dom_template_get_content(dom_node *node, dom_node **content)
++{
++	dom_node_internal *n = (dom_node_internal *) node, *have;
++	dom_document_fragment *frag = NULL;
++	dom_string *key = NULL;
++	void *old;
++	dom_exception err;
++
++	*content = NULL;
++	if (n == NULL || n->type != DOM_ELEMENT_NODE || n->owner == NULL ||
++			n->name == NULL ||
++			dom_string_byte_length(n->name) != 8 ||
++			strncasecmp(dom_string_data(n->name), "template",
++					8) != 0 ||
++			(n->namespace != NULL && !dom_string_isequal(
++			n->namespace, dom_namespaces[DOM_NAMESPACE_HTML])))
++		return DOM_NO_ERR;
++
++	have = template_content(n);
++	if (have == NULL) {
++		err = dom_document_create_document_fragment(n->owner, &frag);
++		if (err != DOM_NO_ERR)
++			return err;
++		err = dom_string_create((const uint8_t *) "template content",
++				16, &key);
++		if (err == DOM_NO_ERR) {
++			err = _dom_node_set_user_data(n, key, frag,
++					template_content_handler, &old);
++			dom_string_unref(key);
++		}
++		if (err != DOM_NO_ERR) {
++			dom_node_unref(frag);
++			return err;
++		}
++		have = (dom_node_internal *) frag;
++	}
++
++	*content = dom_node_ref((dom_node *) have);
++	return DOM_NO_ERR;
++}
++
+ /**
+  * Finalise a DOM node
+  *
+@@ -1141,6 +1212,35 @@
+ 			dom_node_unref(cc);
+ 			child = child->next;
+ 		}
++
++		/* unit 815: and what a template holds */
++		child = template_content(node);
++		child = child != NULL ? child->first_child : NULL;
++		if (child != NULL) {
++			dom_node *to = NULL;
++
++			err = dom_template_get_content((dom_node *) n, &to);
++			while (err == DOM_NO_ERR && to != NULL &&
++					child != NULL) {
++				dom_node *cc = NULL, *r = NULL;
++
++				err = dom_node_clone_node(child, true, &cc);
++				if (err == DOM_NO_ERR)
++					err = dom_node_append_child(to, cc,
++							&r);
++				if (r != NULL)
++					dom_node_unref(r);
++				if (cc != NULL)
++					dom_node_unref(cc);
++				child = child->next;
++			}
++			if (to != NULL)
++				dom_node_unref(to);
++			if (err != DOM_NO_ERR) {
++				dom_node_unref(n);
++				return err;
++			}
++		}
+ 	}
+ 
+ 	*result = n;

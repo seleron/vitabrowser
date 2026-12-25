@@ -992,6 +992,10 @@ CSS-812-bars file:///app0:/testpages/CSS-812-bars.html
 JS-813-return-false file:///app0:/testpages/JS-813-return-false.html
 JS-814-container file:///app0:/testpages/JS-814-container.html
 CSS-814-container file:///app0:/testpages/CSS-814-container.html
+JS-815-events http://127.0.0.1:$HP/JS-815-events.html
+JS-815-nodes http://127.0.0.1:$HP/JS-815-nodes.html
+JS-815-reflect http://127.0.0.1:$HP/JS-815-reflect.html
+JS-815-gc http://127.0.0.1:$HP/JS-815-gc.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4470,6 +4474,14 @@ b814=$(pts808 CSS-814-container samples-814.txt 3)
 echo "  JS-814-container: ${s814:-no result} (CQ814: 915/915 passed); CSS-814-container: ${b814:-no picture} (406 of 406)"
 pgseg JS-814-container | grep -o '\[js\] .*WANTED.*\|\[js\] CQ814 FAIL.*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s814" = "CQ814: 915/915 passed" ] && [ "$b814" = "|406 of 406" ] || fail "container queries (JS-814-container, CSS-814-container)"
+# Unit 815: script errors that stop real sites (wanted values are Chromium's; JS-815-gc fills the script heap with cycles).
+e815=
+for p815 in events:39 nodes:99 reflect:3182 gc:6; do
+	r815=$(pgseg JS-815-${p815%:*} | sed -n 's/.*[A-Z]\{4\}: \([0-9]*\/[0-9]*\) passed.*/\1/p' | tail -1)
+	echo "  JS-815-${p815%:*}: ${r815:-no result} (${p815#*:}/${p815#*:})"
+	[ "$r815" = "${p815#*:}/${p815#*:}" ] || { e815=1; pgseg JS-815-${p815%:*} | grep -o '\[js\] .*FAIL.*' | head -4 | cut -c1-300 | sed 's/^/  /' || true; }
+done
+[ -z "$e815" ] || fail "script errors (JS-815-events, -nodes, -reflect, -gc)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
