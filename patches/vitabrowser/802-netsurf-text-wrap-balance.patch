@@ -1,0 +1,681 @@
+# netsurf: text-wrap: balance (patch 802)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 801)
+#
+#
+# - layout.c: layout_balance() finds the widths that share the words of a block of 2 to 6 lines as Chromium
+#   does: as many lines, and the least sum of the squares of what they leave free. The tries leave no trace
+#   in the box tree.
+# - computed_value.c, declared_style.c, vita_polyfill.js, css_rewrite.c: text-wrap, text-wrap-style and
+#   text-wrap-mode for scripts, CSS.supports() and @supports.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -5405,7 +5405,6 @@
+ 		"background-blend-mode", "isolation",
+ 		"container", "container-type", "container-name",
+ 		"content-visibility", "contain", "contain-intrinsic-size",
+-		"text-wrap", "text-wrap-mode", "text-wrap-style",
+ 		"anchor-name", "position-anchor", "position-area",
+ 		"view-transition-name", "animation-timeline",
+ 		"scroll-timeline", "view-timeline", "field-sizing",
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -6533,6 +6533,30 @@
+ }
+ 
+ 
++/* ---- VitaBrowser unit 802: text-wrap: balance -------------------------
++ *
++ * As in Chromium: of all ways to make as many lines as there are, the one with
++ * the least sum of the squares of what the lines leave free. That is for the
++ * lines up to the first <br>, at most 6. layout_balance() tries lines with
++ * layout_line(), which then only finds where a line ends, and puts the text it
++ * split together again; what it finds are the widths of the lines. */
++#define BALANCE_LINES 6
++#define BALANCE_PIECES 240	/* what a line may end after; more: no balance */
++
++struct layout_balance {
++	int limits[BALANCE_LINES];	/**< the widths of the lines */
++	int line;	/**< number of the line */
++	bool pieces;	/**< lines are as short as can be, floats or not */
++	bool trial;	/**< find where the line ends, no more */
++	bool sized;	/**< pictures and inline-blocks have their sizes */
++	struct box *unsized;	/**< ... those before this one */
++	void *bctx;	/**< the pool of what is not a trial's */
++	int width;	/**< set: how wide the line is */
++	int avail;	/**< set: how wide it could be */
++	bool ended;	/**< set: a <br> ends it */
++	bool overfull;	/**< set: a word is too long for it, or was cut */
++};
++
+ /**
+  * Position a line of boxes in inline formatting context.
+  *
+@@ -6547,6 +6571,8 @@
+  * \param  has_text_children  at least one TEXT in the inline_container
+  * \param  open	   inline elements open at its start, updated to its end's
+  * \param  baseline  updated to the line's baseline from y, or -1
++ * \param  bal     unit 802: how to break the lines of a balanced block, or
++ *                 NULL
+  * \param  next_box  updated to first box for next line, or 0 at end
+  * \param  content  memory pool for any new boxes
+  * \return  true on success, false on memory exhaustion
+@@ -6663,6 +6689,7 @@
+ 	    html_content *content,
+ 	    struct layout_open_inlines *open,
+ 	    int *baseline,
++	    struct layout_balance *bal,
+ 	    struct box **next_box)
+ {
+ 	int height, used_height;
+@@ -6694,6 +6721,7 @@
+ 	unsigned int i;
+ 	const struct gui_layout_table *font_func = content->font_func;
+ 	plot_font_style_t fstyle;
++	int block_x1, limit = INT_MAX;	/* unit 802: x1 without the limit */
+ 
+ 	NSLOG(layout, DEBUG,
+ 	      "first %p, first->text '%.*s', width %i, y %i, cx %i, cy %i",
+@@ -6718,6 +6746,14 @@
+ 
+ 	if (x1 < x0)
+ 		x1 = x0;
++	if (bal != NULL) {
++		if (bal->line < BALANCE_LINES)
++			limit = bal->limits[bal->line];
++		if (bal->pieces)
++			limit = 0;
++		if (x1 - x0 > limit)
++			x1 = x0 + limit;
++	}
+ 
+ 	/* get minimum line height from containing block.
+ 	 * this is the line-height if there are text children and also in the
+@@ -6746,6 +6782,8 @@
+ 		NSLOG(layout, DEBUG,  "pass 1: b %p, x %i", b, x);
+ 		if (b == held)
+ 			hold = false;
++		if (bal != NULL && b == bal->unsized)
++			bal->sized = false;
+ 
+ 		if (b->type == BOX_BR)
+ 			break;
+@@ -6790,9 +6828,19 @@
+ 					layout_449_probe("its block", up);
+ 				}
+ 			}
+-			if (b->max_width != UNKNOWN_WIDTH)
+-				if (!layout_float(b, *width, content))
++			if (b->max_width != UNKNOWN_WIDTH &&
++					(bal == NULL || !bal->sized)) {
++				void *pool = content->bctx;
++				bool ok;
++
++				/* unit 802: this one is for good */
++				if (bal != NULL)
++					content->bctx = bal->bctx;
++				ok = layout_float(b, *width, content);
++				content->bctx = pool;
++				if (!ok)
+ 					return false;
++			}
+ 			h = b->border[TOP].width + b->padding[TOP] + b->height +
+ 					b->padding[BOTTOM] +
+ 					b->border[BOTTOM].width;
+@@ -6948,6 +6996,13 @@
+ 		/* inline replaced, 10.3.2 and 10.6.2 */
+ 		assert(b->style);
+ 
++		if (bal != NULL && bal->sized) {	/* unit 802 */
++			if (height < b->height)
++				height = b->height;
++			x += b->width;
++			continue;
++		}
++
+ 		layout_find_dimensions(&content->unit_len_ctx,
+ 				*width, -1, b, b->style,
+ 				&b->width, &b->height,
+@@ -7080,6 +7135,11 @@
+ 
+ 	if (x1 < x0)
+ 		x1 = x0;
++	block_x1 = x1;			/* unit 802 */
++	if (x1 - x0 > limit)
++		x1 = x0 + limit;
++	if (bal != NULL && bal->pieces)
++		left = right = NULL;
+ 
+ 	space_after = space_before = 0;
+ 
+@@ -7430,6 +7490,8 @@
+ 					(wb == CSS_WORD_BREAK_BREAK_ALL) ||
+ 					(ow == CSS_OVERFLOW_WRAP_BREAK_WORD) ||
+ 					(ow == CSS_OVERFLOW_WRAP_ANYWHERE);
++				if (bal != NULL && bal->pieces)
++					char_break = false;
+ 				if (char_break) {
+ 					size_t char_off = 0;
+ 					int char_x = 0;
+@@ -7480,6 +7542,8 @@
+ 					     wb == CSS_WORD_BREAK_BREAK_ALL)) {
+ 						split = char_off;
+ 						w = char_x;
++						if (bal != NULL)
++							bal->overfull = true;
+ 					}
+ 				}
+ 			}
+@@ -7679,6 +7743,23 @@
+ 		move_y = true;
+ 	}
+ 
++	if (bal != NULL) {	/* unit 802 */
++		bal->width = x;
++		bal->avail = block_x1 - x0;
++		bal->ended = br_box != NULL;
++		if (x > x1 - x0)
++			bal->overfull = true;
++		if (b != first)
++			bal->line++;
++		if (bal->trial && (bal->pieces ||
++				cont->float_children == NULL)) {
++			/* floats need the line's height, nothing else does */
++			*next_box = b;
++			return true;
++		}
++		x1 = block_x1;
++	}
++
+ 	/* set positions */
+ 	{
+ 	uint8_t ta_align =
+@@ -7864,6 +7945,329 @@
+ }
+ 
+ 
++/** Unit 802: what splitting a text box changes, to undo it. */
++struct layout_unsplit {
++	struct box *box;
++	char *text;
++	size_t length;
++	int width;
++	int space;
++	bool measured;
++};
++
++/**
++ * Unit 802: put the boxes of a run of lines back as they were.
++ *
++ * \param u     them
++ * \param n     how many
++ * \param end   the box after them, or NULL
++ */
++static void layout_balance_undo(const struct layout_unsplit *u, int n,
++		struct box *end)
++{
++	struct box *b, *prev = NULL;
++	int i;
++
++	for (i = 0; i < n; i++) {
++		b = u[i].box;
++		b->next = i + 1 < n ? u[i + 1].box : end;
++		if (prev != NULL)
++			b->prev = prev;
++		prev = b;
++		if (u[i].text == NULL || lh__box_is_replace(b))
++			continue;
++		b->text = u[i].text;
++		b->length = u[i].length;
++		b->width = u[i].width;
++		b->space = u[i].space;
++		if (!u[i].measured)
++			b->flags &= ~MEASURED;
++	}
++	if (end != NULL)
++		end->prev = prev;
++	else
++		prev->parent->last = prev;
++}
++
++/** Unit 802: a line that was tried, or a piece no line may end in. */
++struct layout_piece {
++	int width;
++	int avail;	/**< how wide it could be */
++	int gap;	/**< the space after it, when no line ends there */
++	int hyphen;	/**< how much wider it is when one does */
++};
++
++/** Unit 802: the space between a box where a line may start and what is
++ * before it. */
++static int layout_balance_gap(html_content *content, struct box *b)
++{
++	const struct gui_layout_table *font_func = content->font_func;
++	struct box *p;
++	int gap = 0;
++
++	/* the space before an element is with its start */
++	for (p = b; p != NULL && p->type == BOX_INLINE && layout_is_tag(p);
++			p = p->next)
++		gap += vb_atomic_space(p, font_func, content);
++	for (p = b->prev; p != NULL; p = p->prev) {
++		gap += vb_atomic_space(p, font_func, content);
++		if (!layout_is_tag(p) && !layout_is_away(p))
++			break;
++	}
++	return gap;
++}
++
++/**
++ * Unit 802: break the lines up to the first <br> once.
++ *
++ * \param most  the most lines there may be
++ * \param line  gets the lines
++ * \param next  set to the box after the last line, or NULL
++ * \return how many lines it makes; 0: more, or a word does not fit; -1: no
++ *         memory
++ */
++static int layout_balance_try(struct box *ic, struct box *cont, int cx, int cy,
++		bool has_text_children, html_content *content,
++		struct layout_balance *bal, int most,
++		struct layout_piece *line, struct box **next)
++{
++	struct layout_open_inlines open;
++	struct box *c = ic->children, *p;
++	int n = 0, y = 0, w, baseline;
++
++	open.n = 0;
++	open.more = 0;
++	bal->line = 0;
++	bal->overfull = false;
++	do {
++		*next = c;
++		if (n == most)
++			return 0;
++		w = ic->width;
++		if (!layout_line(c, &w, &y, cx, cy + y, cont, n == 0,
++				has_text_children, content, &open, &baseline,
++				bal, next))
++			return -1;
++		/* (nor is a line balanced that goes below a float) */
++		if ((bal->overfull && !bal->pieces) || *next == c)
++			return 0;
++		line[n].width = bal->width;
++		line[n].avail = bal->avail;
++		line[n].gap = line[n].hyphen = 0;
++		c = *next;
++		/* the parts of a word that an earlier layout cut are no lines
++		 * to balance either */
++		if (!bal->pieces && c != NULL && !bal->ended &&
++				(c->flags & CLONE) && c->length > 0 &&
++				c->prev->type == BOX_TEXT &&
++				c->prev->space == 0 && c->prev->length > 0 &&
++				c->prev->text + c->prev->length == c->text &&
++				!layout_break_between(c->prev, c))
++			return 0;
++		if (bal->pieces && c != NULL && !bal->ended) {
++			line[n].gap = layout_balance_gap(content, c);
++			p = c->prev;
++			if ((c->flags & CLONE) && p->type == BOX_TEXT &&
++			    p->length > 0 && p->text[p->length - 1] == '-' &&
++			    p->text + p->length != c->text &&
++			    p->text + p->length + 1 != c->text) {
++				/* layout_text_box_split() put it there, for the
++				 * soft hyphen, which has a width of its own */
++				plot_font_style_t fstyle;
++
++				font_plot_style_from_css(&content->unit_len_ctx,
++						p->style, &fstyle);
++				content->font_func->width(&fstyle,
++						c->text - 1 - p->length,
++						p->length + 1, &w);
++				line[n].hyphen = p->width - w;
++			}
++		}
++		n++;
++	} while (c != NULL && !bal->ended);
++	return n;
++}
++
++/**
++ * Unit 802: share the pieces out.
++ *
++ * \param piece   the pieces
++ * \param n       how many
++ * \param line    the lines as they are without balance
++ * \param lines   how many
++ * \param from    room for n * lines numbers
++ * \param limits  gets the widths of the lines but the last, with a little to
++ *                spare: these are sums of rounded numbers
++ * \return false: it cannot be done
++ */
++static bool layout_balance_share(const struct layout_piece *piece, int n,
++		const struct layout_piece *line, int lines, int *from,
++		int limits[BALANCE_LINES])
++{
++	/* the least cost of lines that end after each piece */
++	double cost[2][BALANCE_PIECES], c, free;
++	int i, k, end, w;
++
++	for (end = 0; end < n; end++)
++		cost[0][end] = cost[1][end] = -1;
++
++	for (k = 0; k < lines; k++) {
++		double *now = cost[k & 1], *before = cost[(k & 1) ^ 1];
++
++		for (end = 0; end < n; end++) {
++			now[end] = -1;
++			w = piece[end].width;
++			for (i = end; i >= 0; i--) {
++				/* a line of the pieces i to end */
++				if (i < end)
++					w += piece[i].width - piece[i].hyphen +
++							piece[i].gap;
++				if (w > line[k].avail)
++					break;
++				if (k == 0 ? i != 0 : i == 0 ||
++						before[i - 1] < 0)
++					continue;
++				free = line[k].avail - w;
++				c = free * free + (k == 0 ? 0 : before[i - 1]);
++				if (now[end] < 0 || c < now[end]) {
++					now[end] = c;
++					from[k * n + end] = i;
++				}
++			}
++		}
++	}
++	if (cost[(lines - 1) & 1][n - 1] < 0)
++		return false;
++	/* (the last line gets all of its room, for what they are off) */
++	for (k = lines - 1, end = n - 1; k > 0; ) {
++		end = from[k * n + end] - 1;
++		k--;
++		w = piece[end].width + min((piece[end].gap +
++				piece[end + 1].width) / 2, 6);
++		for (i = end - 1; i >= from[k * n + end]; i--)
++			w += piece[i].width - piece[i].hyphen + piece[i].gap;
++		limits[k] = w;
++	}
++	return true;
++}
++
++/**
++ * Unit 802: find widths that balance the lines up to the first <br> of an
++ * inline container. Chromium does it for 2 to 6 lines, none with a word that is
++ * too long for it, and no more than -webkit-line-clamp leaves.
++ *
++ * \param bal  set up for layout_line(), when the result is true
++ * \param ok   set to false when there is no memory
++ * \return whether to lay out the lines up to a <br> with \a bal
++ */
++static bool layout_balance(struct box *ic, struct box *cont, int cx, int cy,
++		bool has_text_children, html_content *content,
++		struct layout_balance *bal, bool *ok)
++{
++	const struct box *block = ic->parent;
++	struct layout_unsplit *u;
++	struct layout_piece line[BALANCE_LINES], *piece;
++	struct box *b, *next, *end;
++	void *pool = content->bctx;
++	int most = BALANCE_LINES, clamp, n = 0, i, lines, pieces;
++	int *from;
++
++	*ok = true;
++	if (block == NULL || block->style == NULL || ic->children == NULL ||
++	    css_computed_text_wrap_style(block->style) !=
++			CSS_TEXT_WRAP_STYLE_BALANCE || block->gadget != NULL)
++		return false;
++	/* one line? And a line of preserved white space after the first is an
++	 * inline container of its own: as after a <br> */
++	if ((ic->max_width != UNKNOWN_WIDTH && ic->max_width <= ic->width &&
++			cont->float_children == NULL) ||
++	    (ic->prev != NULL && ic->prev->type == BOX_INLINE_CONTAINER))
++		return false;
++	clamp = css_computed_vb_line_clamp(block->style);
++	if (clamp > 0 && clamp < most)
++		most = clamp;
++	for (b = ic->children; b != NULL; b = b->next) {
++		if (lh__box_is_float_box(b) && !layout_float_is_empty(b))
++			return false;	/* it would be placed again and again */
++		n++;
++		if (b->type == BOX_BR)
++			break;
++	}
++
++	/* what the trials split off is in a pool of its own */
++	content->bctx = talloc_new(pool);
++	u = content->bctx == NULL ? NULL :
++			talloc_array(content->bctx, struct layout_unsplit, n);
++	if (u == NULL) {
++		talloc_free(content->bctx);
++		content->bctx = pool;
++		*ok = false;
++		return false;
++	}
++	for (i = 0, b = ic->children; i < n; i++, b = b->next) {
++		u[i].box = b;
++		u[i].text = b->text;
++		u[i].length = b->length;
++		u[i].width = b->width;
++		u[i].space = b->space;
++		u[i].measured = (b->flags & MEASURED) != 0;
++	}
++	end = b;
++
++	for (i = 0; i < BALANCE_LINES; i++)
++		bal->limits[i] = INT_MAX;
++	bal->pieces = false;
++	bal->trial = true;
++	bal->sized = false;
++	bal->unsized = NULL;
++	bal->bctx = pool;
++	lines = layout_balance_try(ic, cont, cx, cy, has_text_children, content,
++			bal, most, line, &next);
++	/* what the lines so far hold has its size; what follows them may have
++	 * been looked at too, but is not counted on */
++	bal->sized = true;
++	for (b = next; b != NULL && (b->flags & CLONE); )
++		b = b->prev;
++	bal->unsized = b;
++	layout_balance_undo(u, n, end);
++
++	pieces = 0;
++	if (lines > 1) {
++		piece = talloc_array(content->bctx, struct layout_piece,
++				BALANCE_PIECES);
++		from = talloc_array(content->bctx, int,
++				BALANCE_PIECES * BALANCE_LINES);
++		bal->pieces = true;
++		pieces = piece == NULL || from == NULL ? -1 :
++				layout_balance_try(ic, cont, cx, cy,
++					has_text_children, content, bal,
++					BALANCE_PIECES, piece, &next);
++		bal->pieces = false;
++		layout_balance_undo(u, n, end);
++		if (pieces >= lines && layout_balance_share(piece, pieces, line,
++				lines, from, bal->limits)) {
++			/* are they as many? */
++			i = layout_balance_try(ic, cont, cx, cy,
++					has_text_children, content, bal, lines,
++					line, &next);
++			layout_balance_undo(u, n, end);
++			if (i != lines)
++				for (clamp = 0; clamp < BALANCE_LINES; clamp++)
++					bal->limits[clamp] = INT_MAX;
++			if (i < 0)
++				pieces = -1;
++		}
++	}
++	talloc_free(content->bctx);
++	content->bctx = pool;
++	if (lines < 0 || pieces < 0)
++		*ok = false;
++	bal->trial = false;
++	bal->line = 0;
++	return true;
++}
++
++
+ /**
+  * Layout lines of text or inline boxes with floats.
+  *
+@@ -7922,6 +8326,8 @@
+ 	int lh_px = 0;
+ 	struct layout_open_inlines open;	/* unit 726 */
+ 	int baseline;
++	struct layout_balance balance, *bal = NULL;
++	bool ok;
+ 
+ 	open.n = 0;
+ 	open.more = 0;
+@@ -7968,6 +8374,11 @@
+ 	 * shrink back to 'width' if no word is wider than 'width' (Or just set
+ 	 * curwidth = width and have the multiword lines wrap to the min width)
+ 	 */
++	if (layout_balance(inline_container, cont, cx, cy, has_text_children,
++			content, &balance, &ok))
++		bal = &balance;
++	if (!ok)
++		return false;
+ 	for (c = inline_container->children; c; ) {
+ 		int line_y = y;
+ 
+@@ -7977,7 +8388,7 @@
+ 		curwidth = inline_container->width;
+ 		if (!layout_line(c, &curwidth, &y, cx, cy + y, cont, first_line,
+ 				has_text_children, content, &open, &baseline,
+-				&next))
++				bal, &next))
+ 			return false;
+ 		if (baseline >= 0) {
+ 			if (LINE_FIRST_BASELINE(inline_container) < 0)
+@@ -7988,6 +8399,8 @@
+ 		}
+ 		maxwidth = max(maxwidth,curwidth);
+ 		c = next;
++		if (bal != NULL && bal->ended)
++			bal = NULL;
+ 		first_line = false;
+ 
+ 		/* Patch 698: a plain line of text (as tall as the block's
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -507,6 +507,7 @@
+ KW(text_justify, NULL, "auto", "none", "inter-word", "inter-character");
+ KW(text_overflow, NULL, "clip", "ellipsis");
+ KW(text_transform, NULL, "capitalize", "uppercase", "lowercase", "none");
++KW(text_wrap_style, NULL, "auto", "balance", "pretty", "stable");
+ KW(unicode_bidi, NULL, "normal", "embed", "bidi-override");
+ KW(visibility, NULL, "visible", "hidden", "collapse");
+ KW(white_space, NULL, "normal", "pre", "nowrap", "pre-wrap", "pre-line");
+@@ -620,6 +621,23 @@
+ 	}
+ }
+ 
++/* unit 802: text-wrap (0), text-wrap-mode (1): a part of white-space */
++static void f_text_wrap(struct cv *c, int arg)
++{
++	uint8_t ws = css_computed_white_space(c->st);
++	uint8_t st = css_computed_text_wrap_style(c->st);
++	bool nowrap = ws == CSS_WHITE_SPACE_NOWRAP || ws == CSS_WHITE_SPACE_PRE;
++
++	if (nowrap)
++		put(c->out, "nowrap");
++	if (arg == 0 && st > CSS_TEXT_WRAP_STYLE_AUTO &&
++			st <= CSS_TEXT_WRAP_STYLE_STABLE) {
++		if (nowrap)
++			put(c->out, " ");
++		put(c->out, text_wrap_style_words[st]);
++	}
++}
++
+ /* libcss' initial value is auto; browsers' is none, and auto for controls */
+ static void f_appearance(struct cv *c, int arg)
+ {
+@@ -2784,10 +2802,12 @@
+ 		NULL, 0, NULL, CV_LONG },
+ 	{ "text-underline-position", "auto",
+ 		NULL, 0, NULL, CV_LONG },
++	{ "text-wrap", "wrap",
++		f_text_wrap, 0, NULL, CV_INHERITED },
+ 	{ "text-wrap-mode", "wrap",
+-		NULL, 0, NULL, CV_LONG | CV_INHERITED },
++		f_text_wrap, 1, NULL, CV_LONG | CV_INHERITED },
+ 	{ "text-wrap-style", "auto",
+-		NULL, 0, NULL, CV_LONG },
++		f_keyword, 0, &kw_text_wrap_style, CV_LONG | CV_INHERITED },
+ 	{ "top", "auto",
+ 		f_inset, 0, NULL, CV_LONG },
+ 	{ "touch-action", "auto",
+diff --git a/content/handlers/javascript/quickjs/declared_style.c b/content/handlers/javascript/quickjs/declared_style.c
+--- a/content/handlers/javascript/quickjs/declared_style.c
++++ b/content/handlers/javascript/quickjs/declared_style.c
+@@ -871,6 +871,8 @@
+ 		" -webkit-optimize-contrast", 1, 1, false, 0 },
+ 	{ "text-wrap", "wrap nowrap balance pretty stable auto", 1, 2, false,
+ 		0 },
++	{ "text-wrap-mode", "wrap nowrap", 1, 1, false, 0 },
++	{ "text-wrap-style", "auto balance pretty stable", 1, 1, false, 0 },
+ 	{ "page-break-before page-break-after page-break-inside break-before"
+ 		" break-after break-inside", "auto avoid always all left right"
+ 		" recto verso page column avoid-page avoid-column", 1, 1, false,
+@@ -1185,7 +1187,7 @@
+ 	" shape-rendering vector-effect stop-color stop-opacity flood-color"
+ 	" flood-opacity lighting-color color-interpolation"
+ 	" color-interpolation-filters color-rendering mask-clip mask-composite"
+-	" mask-mode mask-origin mask-type text-wrap text-size-adjust"
++	" mask-mode mask-origin mask-type text-size-adjust"
+ 	" text-combine-upright text-spacing-trim ruby-align ruby-position"
+ 	" hyphenate-character hyphenate-limit-chars initial-letter"
+ 	" overflow-anchor overflow-clip-margin scroll-timeline"
+@@ -1596,6 +1598,18 @@
+ 			put(out, ", ");
+ 		}
+ 	}
++	if (strcmp(name, "text-wrap") == 0) {	/* unit 802 */
++		const char *at = s;
++		int modes = 0;
++
++		for (n = 0; next_part(&at, end, &p); n++)
++			if ((p.n == 4 && strncasecmp(p.s, "wrap", 4) == 0) ||
++			    (p.n == 6 && strncasecmp(p.s, "nowrap", 6) == 0))
++				modes++;
++		if (n > 1 && modes != 1)	/* one word of each kind */
++			return false;
++		n = 0;
++	}
+ 	if (strcmp(name, "transform-origin") == 0) {
+ 		const char *at = s, *two = end;
+ 
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -8018,7 +8018,9 @@
+ "\t\t'grid-row-start grid-row-end grid-column-start grid-column-end ' +\n"
+ "\t\t'border-top-width border-right-width border-bottom-width border-left-width ' +\n"
+ "\t\t'border-top-style border-right-style border-bottom-style border-left-style ' +\n"
+-"\t\t'border-top-color border-right-color border-bottom-color border-left-color').split(' ');\n"
++"\t\t'border-top-color border-right-color border-bottom-color border-left-color ' +\n"
++"\t\t/* unit 802 */\n"
++"\t\t'text-wrap text-wrap-mode text-wrap-style').split(' ');\n"
+ "\tvar known = {};\n"
+ "\tprops.forEach(function (p) { known[p] = true; });\n"
+ "\tfunction one(p, v) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -8017,7 +8017,9 @@
+ 		'grid-row-start grid-row-end grid-column-start grid-column-end ' +
+ 		'border-top-width border-right-width border-bottom-width border-left-width ' +
+ 		'border-top-style border-right-style border-bottom-style border-left-style ' +
+-		'border-top-color border-right-color border-bottom-color border-left-color').split(' ');
++		'border-top-color border-right-color border-bottom-color border-left-color ' +
++		/* unit 802 */
++		'text-wrap text-wrap-mode text-wrap-style').split(' ');
+ 	var known = {};
+ 	props.forEach(function (p) { known[p] = true; });
+ 	function one(p, v) {

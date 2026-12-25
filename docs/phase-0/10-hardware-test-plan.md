@@ -37939,3 +37939,23 @@ Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 page
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate801.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 802: `text-wrap: balance`
+
+**Problem.** `text-wrap` was read only as `nowrap` (709). Many sites balance their headings, which then broke at other words than in Chromium.
+
+**What Chromium does** (measured on 312 random headings of 2 to 6 lines). Not the smallest width with as many lines (244 of 312), but of all ways to make as many lines the one with the least sum of the squares of what they leave free (312 of 312). Only the lines up to the first `<br>`, only 2 to 6 of them, and not if `-webkit-line-clamp` cuts them or a word is too long.
+
+**Fix (patch 802, libcss and netsurf).** `text-wrap-style` is a property, inherited; `text-wrap` sets it. `layout_balance()` lays the lines out once without a result, collects the pieces that lines may end after, shares them out and gives `layout_line()` a width for each line. What the tries split is put together again. About 0.08 ms for a block of 6 lines on the PC; other blocks pay one comparison. `getComputedStyle()`, `CSS.supports()` and `@supports` know the property.
+
+**Tests.** `JS-802-balance`: 298 of 298 as Chromium's (173 before). 400 random headings: the same words on every line in 367 (127 before).
+Of 23 parts taken out one by one, 17 were noticed. Not noticed: three that only save time, two against rounding, and that blocks with a float in them are left alone.
+
+Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 pages, no report.
+726 still pages against Chromium's picture, units 800 to 803 together: mean distance 0.960 to 0.952, 14 pages closer by more than 0.1, two 0.2 farther that load in steps (24.949 and 24.954 when run alone).
+
+**Left.** Blocks with a float in them. `pretty` and `stable` lay out as `auto`. `text-wrap: wrap` does not undo an inherited `nowrap`. Automatic hyphens. A soft hyphen in a line takes about 6 px (older).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate802.log exit 0, on the stack through the unit before it.

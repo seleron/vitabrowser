@@ -961,6 +961,7 @@ JS-799-clearfix file:///app0:/testpages/JS-799-clearfix.html
 JS-799-below file:///app0:/testpages/JS-799-below.html
 JS-800-contents file:///app0:/testpages/JS-800-contents.html
 JS-801-inline-blocks file:///app0:/testpages/JS-801-inline-blocks.html
+JS-802-balance file:///app0:/testpages/JS-802-balance.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4281,6 +4282,11 @@ r801=$(pgseg JS-801-inline-blocks | sed -n 's/.*\(IB801: [0-9]*\/[0-9]* passed\)
 echo "  JS-801-inline-blocks: ${r801:-no result} (IB801: 490/490 passed)"
 pgseg JS-801-inline-blocks | grep -o '\[js\] IB801 FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r801" = "IB801: 490/490 passed" ] || fail "inlines around blocks (JS-801-inline-blocks)"
+# Unit 802: text-wrap: balance.
+r802=$(pgseg JS-802-balance | sed -n 's/.*\(TW802: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-802-balance: ${r802:-no result} (TW802: 298/298 passed)"
+pgseg JS-802-balance | grep -o '\[js\] .*FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r802" = "TW802: 298/298 passed" ] || fail "text-wrap: balance (JS-802-balance)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
