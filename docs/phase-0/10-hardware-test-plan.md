@@ -38098,3 +38098,20 @@ cppreference.com was a crash; its first screen is now nearly the same as Chromiu
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate809.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 810: floats in stacking contexts, white space between items
+
+**Problem.** A picture that floats in a box with `transform` and no height of its own was not drawn (debian.org's front page): the box is what draws the float, and it was skipped as empty. `opacity` and `filter` did not reach the floats in a box. In a flex or grid container with `white-space: pre` the line ends between the items were items themselves (the lines of code on nodejs.org stood twice as far apart).
+
+**Fix (patch 810, netsurf).** A float counts in the extent of the boxes between it and the one it is laid out in (`layout_bbox_float_parents()`). Every stacking context draws the floats in it (`hrb_owns_floats()`). Text that is only white space is no flex or grid item, whatever `white-space` is.
+
+**Tests.** Chromium's numbers. `JS-810-items`: 366 of 366 (200 before). `CSS-810-floats`: 1525 of 1525 points (1212 before). Of 11 parts taken out one by one, 7 were noticed by these pages and 2 more did not compile alone (without them it is as before the unit). Not noticed: the extent of an inline container around a float, and that white space next to inline text stays.
+
+726 still pages against Chromium's picture: mean distance 0.926 -> 0.945. All of the difference is `JS-list-nested-stall`, whose picture depends on how far its script is when it is taken; with the same wait both binaries give the same picture.
+Memory-error build (ASan with libcss, leaks, UBSan): 842 pages, no report.
+
+**Left.** An empty box with margins after floats at the end of a box (8 cases left out). A line break alone in an inline under `pre`. A child with `z-index` in a scaled box is drawn without the scale.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate810.log exit 0, on the stack through the unit before it.

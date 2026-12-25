@@ -982,6 +982,8 @@ JS-809-inline-local file:///app0:/testpages/JS-809-inline-local.html
 JS-809-clear file:///app0:/testpages/JS-809-clear.html
 JS-809-early-float file:///app0:/testpages/JS-809-early-float.html
 CSS-809-inline-painted file:///app0:/testpages/CSS-809-inline-painted.html
+JS-810-items file:///app0:/testpages/JS-810-items.html
+CSS-810-floats file:///app0:/testpages/CSS-810-floats.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4378,6 +4380,12 @@ e809=$(pgseg JS-809-early-float | grep -c 'EF809: ok' || true)
 echo "  JS-809-inline: ${a809:-no result} (IL: 11986/11986 passed), -local: ${l809:-no result} (ILL: 184/184 passed); JS-809-clear: ${c809:-no result} (CL809: 222/222 passed); JS-809-early-float: $e809 (1 or more)"
 { pgseg JS-809-inline; pgseg JS-809-inline-local; pgseg JS-809-clear; } | grep -E -o '\[js\] (IL|ILL|CL809) FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$a809" = "IL: 11986/11986 passed" ] && [ "$l809" = "ILL: 184/184 passed" ] && [ "$c809" = "CL809: 222/222 passed" ] && [ "$e809" -ge 1 ] || fail "inline tables, cleared boxes (JS-809-inline, JS-809-inline-local, JS-809-clear, JS-809-early-float)"
+# Unit 810: floats in stacking contexts (points of the picture, Chromium's), white space between items.
+i810=$(pgseg JS-810-items | sed -n 's/.*\(IT810: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+f810=$(pts808 CSS-810-floats samples-810.txt 3)
+echo "  JS-810-items: ${i810:-no result} (IT810: 366/366 passed); CSS-810-floats: ${f810##*|} (1525 of 1525)$(echo "${f810%%|*}" | cut -c1-200)"
+pgseg JS-810-items | grep -o '\[js\] IT810 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$i810" = "IT810: 366/366 passed" ] && [ "${f810##*|}" = "1525 of 1525" ] || fail "floats in stacking contexts, white space between items (JS-810-items, CSS-810-floats)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -1,0 +1,151 @@
+# netsurf: floats in transformed boxes, white space between items (patch 810)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 809)
+#
+#
+# - layout.c: layout_bbox_float_parents(): a float counts in the extent of the boxes between it and the one it is
+#   laid out in. A box with transform draws its floats itself and was skipped, having no height.
+# - redraw.c: every stacking context draws the floats in it (opacity and filter did not reach them).
+# - box_construct.c: text that is only white space is no flex or grid item under white-space: pre either.
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -2655,6 +2655,19 @@
+ }
+ 
+ 
++/** Unit 810: are the children of a box flex or grid items? */
++static bool box_is_items_parent(const struct box *b)
++{
++	enum css_display_e display;
++
++	if (b == NULL || b->style == NULL)
++		return false;
++	display = css_computed_display_static(b->style);
++	return display == CSS_DISPLAY_FLEX || display == CSS_DISPLAY_GRID ||
++			display == CSS_DISPLAY_INLINE_FLEX ||
++			display == CSS_DISPLAY_INLINE_GRID;
++}
++
+ /**
+  * Construct the box tree for an XML text node.
+  *
+@@ -2929,6 +2942,16 @@
+ 
+ 		dom_string_unref(content);
+ 
++		/* Unit 810: white space alone is no item of a flex or grid
++		 * container, kept or not (nodejs.org: the line ends between
++		 * lines of code that are grid items) */
++		if (props.inline_container == NULL &&
++				box_is_items_parent(props.containing_block) &&
++				text[strspn(text, " \t\r\n\f")] == '\0') {
++			free(text);
++			return true;
++		}
++
+ 		/* fixes804 (#251): expand tabs to the next tab-stop per CSS
+ 		 * `tab-size` (css_computed_tab_size, default 8) instead of
+ 		 * collapsing each tab to a single space, so <pre> code
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -11983,6 +11983,44 @@
+ 
+ 
+ /**
++ * Unit 810: a float hangs out of the boxes between it and the one it is laid
++ * out in. One of them may be who draws it (transform, z-index), and is not
++ * drawn if nothing of it is on the screen.
++ *
++ * \param  unit_len_ctx  Length conversion context
++ * \param  container  box that has the float in its float_children
++ * \param  f          the float; its own descendant bbox is right
++ */
++static void layout_bbox_float_parents(const css_unit_ctx *unit_len_ctx,
++		const struct box *container, struct box *f)
++{
++	struct box *p;
++	int x = 0, y = 0, dx, dy;
++
++	for (p = f->parent; p != NULL && p != container; p = p->parent) {
++		x += p->x;
++		y += p->y;
++		if (box_shift(p, &dx, &dy)) {
++			x += dx;
++			y += dy;
++		}
++	}
++	if (p == NULL)
++		return;
++	for (p = f->parent; p != container; p = p->parent) {
++		if (p->type == BOX_BLOCK || p->type == BOX_INLINE_CONTAINER)
++			layout_update_descendant_bbox(unit_len_ctx, p, f, x, y);
++		x -= p->x;
++		y -= p->y;
++		if (box_shift(p, &dx, &dy)) {
++			x -= dx;
++			y -= dy;
++		}
++	}
++}
++
++
++/**
+  * Recursively calculate the descendant_[xy][01] values for a laid-out box tree
+  * and inform iframe browser windows of their size and position.
+  *
+@@ -12110,6 +12148,7 @@
+ 		layout_calculate_descendant_bboxes(unit_len_ctx, child);
+ 
+ 		layout_update_descendant_bbox(unit_len_ctx, box, child, 0, 0);
++		layout_bbox_float_parents(unit_len_ctx, box, child);
+ 	}
+ 
+ 	if (box->list_marker) {
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -5563,6 +5563,8 @@
+  * backgrounds over them. The float belongs to the stacking context it is
+  * in (CSS 2.1 Appendix E): its nearest hoisted ancestor below the
+  * container paints it, with its own floats. */
++static bool hrb_owns_floats(const struct box *b);
++
+ static struct box *hrb_float_owner(const struct box *f,
+ 		const struct box *container)
+ {
+@@ -5571,12 +5573,21 @@
+ 
+ 	for (p = f->parent; p != NULL && p != container && depth < 256;
+ 			p = p->parent, depth++)
+-		if (html_redraw_box_hoisted(p) || box_is_transformed(p) ||
+-				clip_path_has(p))	/* unit 808 */
++		if (hrb_owns_floats(p))
+ 			return p;
+ 	return NULL;
+ }
+ 
++/** Unit 810: a stacking context draws the floats in it itself: with its
++ * opacity, its filter, cut and moved as it is. */
++static bool hrb_owns_floats(const struct box *b)
++{
++	int32_t z;
++
++	return html_redraw_box_hoisted(b) || box_is_transformed(b) ||
++			html_redraw_box_classify(b, &z) != HRBSC_NONE;
++}
++
+ /* position: fixed stays put while the page scrolls (box_inspect.h) */
+ static inline int hrb_fixed_dx(const struct box *b)
+ {
+@@ -5744,8 +5755,7 @@
+ 	 * float container is outside it, with its own floats. A float's
+ 	 * position is relative to its container: map the container's
+ 	 * document position into this paint through this box's. */
+-	if (ok && (html_redraw_box_hoisted(box) || clip_path_has(box) ||
+-			box_is_transformed(box))) {	/* unit 783 */
++	if (ok && hrb_owns_floats(box)) {
+ 		struct box *a;
+ 		int bx, by, dx, dy;
+ 
