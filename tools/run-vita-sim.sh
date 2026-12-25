@@ -1033,6 +1033,8 @@ CSS-835-backdrop file:///app0:/testpages/CSS-835-backdrop.html
 CSS-835-top-picture file:///app0:/testpages/CSS-835-top-picture.html
 JS-836-timer-order file:///app0:/testpages/JS-836-timer-order.html
 JS-837-no-body file:///app0:/testpages/JS-837-no-body.html
+JS-838-match-media file:///app0:/testpages/JS-838-match-media.html
+CSS-838-media file:///app0:/testpages/CSS-838-media.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4684,6 +4686,15 @@ n837=$(pgseg JS-837-no-body | sed -n 's/.*\(NB837: [0-9]*\/[0-9]* passed\).*/\1/
 echo "  JS-837-no-body: ${n837:-no result} (NB837: 31/31 passed)"
 pgseg JS-837-no-body | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$n837" = "NB837: 31/31 passed" ] || fail "document.body before there is one (JS-837-no-body)"
+# Unit 838: media queries (values are Chromium's, on a touch screen).
+mq838() {	# page, prefix, count
+	r838=$(pgseg $1 | sed -n "s/.*\($2: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $1: ${r838:-no result} ($2: $3/$3 passed)"
+	pgseg $1 | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+	[ "$r838" = "$2: $3/$3 passed" ] || fail "media queries ($1)"
+}
+mq838 JS-838-match-media MM838 95
+mq838 CSS-838-media MS838 133
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

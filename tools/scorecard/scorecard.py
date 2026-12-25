@@ -492,7 +492,8 @@ def run_chrome(refdir, sites, settle_ms, host_fonts=False):
             b = pw.chromium.launch(env=launch_env) if launch_env else \
                 pw.chromium.launch()
             for tier, name, url in sites:
-                ctx = b.new_context(viewport={"width": W, "height": H},
+                # the Vita is a touch screen without a mouse, and sites ask (unit 838)
+                ctx = b.new_context(viewport={"width": W, "height": H}, has_touch=True,
                                     user_agent=UA, locale="en-IE")
                 ctx.add_cookies([{"name": "SOCS", "value": "CAI", "domain": d,
                                   "path": "/"} for d in (".google.com",

@@ -38628,3 +38628,24 @@ python.org has its slide show and its code samples again.
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate837.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 838: media queries as in browsers, the same for scripts and style sheets
+
+**Problem.** python.org asks whether there is a touch screen, which led to `matchMedia`. It answered yes to `(hover: hover)` and `(pointer: fine)`, while style sheets get `hover: none` and `pointer: coarse` (patch 213). This was left open for the owner after unit 578. Compared with Chromium on 127 queries in a style sheet, 54 of ours were wrong. Among them:
+- `(width >= 960px)` and `(width <= 960px)`: false at exactly 960 pixels, which is our width (the operator was negated instead of turned round);
+- `(min-width: 0)`, `(width)`, `resolution`, `-webkit-min-device-pixel-ratio`, `device-width`, `aspect-ratio`, `color`, `calc()`: always false;
+- `not (something unknown)`: true, and one wrong query in a list could drop those after it.
+
+**Decision.** The Vita is a touch screen without a mouse, for scripts too. The scorecard's reference browser gets a touch screen as well (`has_touch`), or it would be shown other layouts than we are. Scores from before this unit are not quite comparable.
+
+**Fix (patch 838).** libcss: the grammar and the features of Media Queries 4, with its third value "unknown". `matchMedia()` asks libcss for every answer. `media` is written as in browsers, wrong queries are `not all`, and the list is a real `MediaQueryList` (an `EventTarget` with `onchange`, `addListener`).
+
+**Tests.** `CSS-838-media` (133 queries in a style sheet; also that `matchMedia` agrees) and `JS-838-match-media` (95 rows). All values are Chromium's, with a touch screen.
+30 disarms, all noticed (three only after rows were added for them).
+728 comparable pages against Chromium's first screens: only an animated GIF and pages with a stream or a fetch changed, as they do from run to run.
+Memory-error build (ASan, leaks, UBSan): 894 pages, no report.
+
+**Left.** Listeners are never called: nothing a query can ask for changes while a page is shown. Lengths have 10 bits behind the point: `(min-width: 25.4cm)` is false at 960 pixels.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate838.log exit 0, on the stack through the unit before it.
