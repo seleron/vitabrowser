@@ -38762,3 +38762,19 @@ Memory-error build (address sanitizer and undefined behaviour) of 844 to 847 tog
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate844.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 845: the paint of inline SVG
+
+**Problem.** Al Jazeera's icons were blue. `.icon path { fill: var(--grey) }` found no custom properties, so the picture was drawn in the colour of the text; so was a picture that says nothing about its paint, which browsers draw black. `fill="var(--x, #c4c4c4)"` gave the fallback even where `--x` is set.
+
+**Fix (patch 845).** The styles of what is in the picture are selected with the custom properties of where it is, and `fill`, `stroke` and their opacities are written from the computed style, alpha included. `var()` works in any attribute of the picture. The two guesses (the text's colour, the literal fallback) are gone. An inline SVG is cut at its box unless `overflow` is `visible`, as the default sheet of browsers says.
+
+**Tests.** `CSS-845-svg-paint`: 53 points, all with Chromium's colours. The check of unit 683 held a gap in place (a property set in a wrapper was not found, so the fallback was painted); it has Chromium's green now.
+14 disarms, 12 noticed (four only after points were added). Not noticed: that a picture that says nothing about its paint is given black (which is what it is drawn in anyway), and the search for custom properties above the box itself (it has them).
+728 comparable pages before and after 844 to 847 together: no change but pages with streams and timers (their pictures differ from run to run) and a picture without a size, now as in Chromium.
+Memory-error build (address sanitizer and undefined behaviour) of 844 to 847 together, 907 pages: no report.
+
+**Left.** `stop-color` from a rule (an attribute works); the computed value of `fill: url(#x)`.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate845.log exit 0, on the stack through the unit before it.

@@ -1042,6 +1042,7 @@ CSS-842-svg-fit file:///app0:/testpages/CSS-842-svg-fit.html
 JS-842-many-faces file:///app0:/testpages/JS-842-many-faces.html
 JS-843-block-align file:///app0:/testpages/JS-843-block-align.html
 JS-844-position-axes file:///app0:/testpages/JS-844-position-axes.html
+CSS-845-svg-paint file:///app0:/testpages/CSS-845-svg-paint.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4742,6 +4743,14 @@ r844=$(pgseg JS-844-position-axes | sed -n "s/.*\(PA844: [0-9]*\/[0-9]* passed\)
 echo "  JS-844-position-axes: ${r844:-no result} (PA844: 60/60 passed)"
 pgseg JS-844-position-axes | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r844" = "PA844: 60/60 passed" ] || fail "background-position-x and -y"
+# Unit 845: the paint of inline SVG from the page's CSS, at 53 points (values are Chromium's).
+s845=$(ls "$OUT"/snaps/N-*-CSS-845-svg-paint.png 2>/dev/null | head -1)
+w845="0,170,0 0,170,0 0,170,0 0,170,0 255,255,255 170,0,170 0,136,136 0,0,0 255,127,127 127,127,127 136,68,0 255,255,255 127,191,127 170,0,0 170,0,0 0,170,0 0,170,0 0,170,0 0,170,0 0,170,0 0,170,0 255,255,255 0,0,255 170,0,170 0,170,0 0,170,0 0,170,0 0,170,0 0,170,0 255,136,0 0,170,0 0,0,0 255,255,255 255,255,255 0,0,0 0,0,0 0,0,0 255,255,255 255,0,0 0,0,0 255,255,255 170,0,0 255,0,255 255,170,0 0,153,0 170,0,0 170,0,0 0,136,170 255,136,0 136,0,68 170,0,0 255,255,255 255,255,255"
+v845="no picture"
+[ -n "$s845" ] && v845=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s845" 24,54 72,54 120,54 168,54 216,54 264,54 312,54 360,54 408,54 456,54 504,54 552,54 600,54 648,54 696,54 744,54 792,54 840,54 888,54 936,54 198,54 194,54 24,106 72,106 24,158 72,158 120,158 168,158 216,158 264,158 24,210 24,274 24,251 5,255 72,274 72,252 126,268 126,245 100,268 24,326 24,303 24,374 72,374 120,374 168,374 216,374 264,374 324,454 372,454 420,454 468,454 2,274 104,268 | awk -v w="$w845" 'BEGIN { split(w, e, " ") }
+	{ split(e[NR], c, ","); for (k = 1; k < 4; k++) { d = $(k + 1) - c[k]; if (d > 6 || d < -6) { printf "%s is %s,%s,%s not %s; ", $1, $2, $3, $4, e[NR]; break } } }')
+echo "  CSS-845-svg-paint: ${v845:-as in Chromium}"
+[ -z "$v845" ] || fail "the paint of inline SVG"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -4764,9 +4773,8 @@ echo "  SVG-683-varfill: ${sg683r:-no result} (SG683: 4/4 passed)"
 [ "$sg683r" = "SG683: 4/4 passed" ] || fail "inline SVG var()/url() fill geometry"
 # Painted pixels: logo1 --cds-clay defined on :root (= fallback colour),
 # logo2 undefined (fallback), logo3 defined as #00ff00 in a wrapper
-# (GAP, unit 683 Review 2: no public libcss custom-property accessor,
-# so the literal fallback paints, not green -- see
-# notes/libcss-accessor.md), app icon url(#gradient), centre white
+# (green, as in Chromium, since unit 845; the check used to hold the
+# fallback colour, a gap), app icon url(#gradient), centre white
 # rect. Unit 811: the gradient is one now (Chromium: 217,115,81); it was
 # painted flat in its second stop, 219,104,67.
 sg683s=$(ls "$OUT"/snaps/N-*-SVG-683-varfill.png 2>/dev/null | head -1)
@@ -4775,8 +4783,8 @@ if [ -n "$sg683s" ]; then
 	sg683px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sg683s" \
 		24,24 24,72 24,120 8,152 16,160 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 217,119,87 218,115,82 250,249,245)"
-[ "$sg683px" = "217,119,87 217,119,87 217,119,87 218,115,82 250,249,245 " ] || fail "inline SVG var() fill paints literal fallback (defined-property gap: notes/libcss-accessor.md), url() gradient paints"
+echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 0,255,0 218,115,82 250,249,245)"
+[ "$sg683px" = "217,119,87 217,119,87 0,255,0 218,115,82 250,249,245 " ] || fail "inline SVG var() fill paints the property or its fallback, url() gradient paints"
 # Unit 689 (make.wordpress.org): the "Hide welcome box" chevron is a
 # ::after with overflow:auto on a shrink-to-fit inline-block; the
 # scrollbar reserve must not shrink its content area (one line, h 25).

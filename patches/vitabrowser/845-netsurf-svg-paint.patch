@@ -1,0 +1,985 @@
+# netsurf: the paint of inline SVG: var() in rules and attributes, black, opacity, and the cut at its box (patch 845)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 844)
+#
+#
+# - vb_inline_svg.c: the children's styles are selected with the custom properties of where they are. fill and stroke
+#   are written from the computed style, with their alpha; fill-opacity and stroke-opacity too. An attribute the cascade
+#   does not read (url(), hsl()) stays. var() in any other attribute is replaced. The guess at the text's colour for a
+#   root without a fill, and at the fallback of a var(), are gone.
+# - css/hints.c: css_hint_svg_paint(), css_hint_resolve_vars(): fill="var(--x)" is a hint as fill="#0a0" is.
+# - css/select.c: hints know the custom properties (css_hint_set_env()).
+# - redraw.c, default.css: svg { overflow: hidden }, as in browsers.
+diff --git a/content/handlers/css/hints.c b/content/handlers/css/hints.c
+--- a/content/handlers/css/hints.c
++++ b/content/handlers/css/hints.c
+@@ -16,6 +16,8 @@
+  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <ctype.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
+ 
+@@ -1352,48 +1354,118 @@
+ 	}
+ }
+ 
+-/* SVG presentation attribute. This enters the author cascade as a
+- * zero-specificity hint, so a class rule (for example Facebook's
+- * path-specific fill) correctly outranks fill="currentColor" inherited
+- * from the SVG root. */
+-static void css_hint_svg_fill(dom_node *node)
+-{
+-	struct css_hint *hint = &hint_ctx.hints[hint_ctx.len];
+-	dom_string *name = NULL;
+-	dom_string *value = NULL;
+-	const char *text;
+-
+-	if (dom_string_create((const uint8_t *)"fill", 4, &name) !=
+-			DOM_NO_ERR) {
+-		return;
+-	}
+-	if (dom_element_get_attribute(node, name, &value) != DOM_NO_ERR) {
+-		dom_string_unref(name);
+-		return;
+-	}
+-	dom_string_unref(name);
+-	if (value == NULL) return;
++/* Unit 845 */
++static const css_custom_env *hint_env;
+ 
+-	text = (const char *)dom_string_data(value);
+-	if (strcasecmp(text, "none") == 0) {
+-		hint->prop = CSS_PROP_FILL;
+-		hint->status = CSS_FILL_NONE;
+-		css_hint_advance(&hint);
+-	} else if (strcasecmp(text, "currentColor") == 0) {
+-		hint->prop = CSS_PROP_FILL;
+-		hint->status = CSS_FILL_CURRENT_COLOR;
+-		css_hint_advance(&hint);
+-	} else if (nscss_parse_colour(text, &hint->data.color)) {
+-		hint->prop = CSS_PROP_FILL;
+-		hint->status = CSS_FILL_COLOR;
+-		css_hint_advance(&hint);
+-	}
+-	dom_string_unref(value);
++/* exported interface documented in css/hints.h */
++void css_hint_set_env(const css_custom_env *env)
++{
++	hint_env = env;
+ }
+ 
+-/* VitaBrowser patch 358: the stroke and stroke-width presentation
+- * attributes, as fill above, so author CSS outranks them in the cascade
+- * (stroke: none on a class beats stroke="#00f"). */
++/* the value of var(ARGS), or NULL */
++static char *svg_var(const css_custom_env *env, const char *args, size_t n)
++{
++	size_t name = 0, end, comma = 0;
++	lwc_string *key;
++	char *value = NULL;
++
++	while (comma < n && args[comma] != ',')
++		comma++;
++	while (name < comma && isspace((unsigned char) args[name]))
++		name++;
++	for (end = comma; end > name && isspace((unsigned char)
++			args[end - 1]); )
++		end--;
++	if (end - name < 3 || args[name] != '-' || args[name + 1] != '-')
++		return NULL;
++	if (lwc_intern_string(args + name, end - name, &key) != lwc_error_ok)
++		return NULL;
++	if (css_custom_env_text(env, key, &value) != CSS_OK)
++		value = NULL;
++	lwc_string_unref(key);
++	if (value != NULL || comma == n)
++		return value;
++	return css_hint_resolve_vars(env, args + comma + 1, n - comma - 1);
++}
++
++/* exported interface documented in css/hints.h */
++char *css_hint_resolve_vars(const css_custom_env *env, const char *text,
++		size_t n)
++{
++	size_t i = 0, len = 0, room = n + 1, from, k;
++	char *out = malloc(room), *value, *more;
++	int depth;
++
++	while (out != NULL && i < n) {
++		if (n - i < 4 || strncasecmp(text + i, "var(", 4) != 0 ||
++				(i > 0 && (isalnum((unsigned char)
++					text[i - 1]) || text[i - 1] == '-' ||
++					text[i - 1] == '_'))) {
++			out[len++] = text[i++];
++			continue;
++		}
++		from = i + 4;
++		for (i = from, depth = 1; i < n; i++) {
++			if (text[i] == '(')
++				depth++;
++			else if (text[i] == ')' && --depth == 0)
++				break;
++		}
++		value = depth == 0 ? svg_var(env, text + from, i - from) :
++				NULL;
++		if (value == NULL) {
++			free(out);
++			return NULL;
++		}
++		i++;
++		k = strlen(value);
++		room += k;
++		more = realloc(out, room);
++		if (more == NULL)
++			free(out);
++		else
++			memcpy(more + len, value, k);
++		out = more;
++		len += k;
++		free(value);
++	}
++	if (out != NULL)
++		out[len] = '\0';
++	return out;
++}
++
++/* exported interface documented in css/hints.h */
++enum css_hint_paint css_hint_svg_paint(const char *text, css_color *colour)
++{
++	char word[32];
++	size_t n;
++
++	while (isspace((unsigned char) *text))
++		text++;
++	for (n = strlen(text); n > 0 && isspace((unsigned char)
++			text[n - 1]); )
++		n--;
++	if (n == 0 || n >= sizeof(word))
++		return CSS_HINT_PAINT_OTHER;
++	memcpy(word, text, n);
++	word[n] = '\0';
++	if (strcasecmp(word, "none") == 0)
++		return CSS_HINT_PAINT_NONE;
++	if (strcasecmp(word, "currentColor") == 0)
++		return CSS_HINT_PAINT_CURRENT;
++	if (strcasecmp(word, "transparent") == 0) {
++		*colour = 0;
++		return CSS_HINT_PAINT_COLOUR;
++	}
++	return nscss_parse_colour(word, colour) ? CSS_HINT_PAINT_COLOUR :
++			CSS_HINT_PAINT_OTHER;
++}
++
++/* SVG presentation attributes: fill, stroke (patch 358). They enter the author
++ * cascade as zero-specificity hints, so a class rule (for example Facebook's
++ * path-specific fill) correctly outranks fill="currentColor" inherited from
++ * the SVG root. */
+ static dom_string *css_hint_svg_attr(dom_node *node, const char *attr)
+ {
+ 	dom_string *name = NULL, *value = NULL;
+@@ -1407,31 +1479,34 @@
+ 	return value;
+ }
+ 
+-static void css_hint_svg_stroke(dom_node *node)
++static void css_hint_svg_colour(dom_node *node, const char *attr,
++		uint32_t prop, uint8_t none, uint8_t current, uint8_t set)
+ {
+ 	struct css_hint *hint = &hint_ctx.hints[hint_ctx.len];
+-	dom_string *value = css_hint_svg_attr(node, "stroke");
++	dom_string *value = css_hint_svg_attr(node, attr);
++	enum css_hint_paint paint;
+ 	const char *text;
++	char *own = NULL;
+ 
+ 	if (value == NULL)
+ 		return;
+ 	text = (const char *)dom_string_data(value);
+-	if (strcasecmp(text, "none") == 0) {
+-		hint->prop = CSS_PROP_STROKE;
+-		hint->status = CSS_STROKE_NONE;
+-		css_hint_advance(&hint);
+-	} else if (strcasecmp(text, "currentColor") == 0) {
+-		hint->prop = CSS_PROP_STROKE;
+-		hint->status = CSS_STROKE_CURRENT_COLOR;
+-		css_hint_advance(&hint);
+-	} else if (nscss_parse_colour(text, &hint->data.color)) {
+-		hint->prop = CSS_PROP_STROKE;
+-		hint->status = CSS_STROKE_COLOR;
++	if (strchr(text, '(') != NULL)
++		text = own = css_hint_resolve_vars(hint_env, text,
++				strlen(text));
++	paint = text != NULL ? css_hint_svg_paint(text, &hint->data.color) :
++			CSS_HINT_PAINT_OTHER;
++	if (paint != CSS_HINT_PAINT_OTHER) {
++		hint->prop = prop;
++		hint->status = paint == CSS_HINT_PAINT_NONE ? none :
++			paint == CSS_HINT_PAINT_CURRENT ? current : set;
+ 		css_hint_advance(&hint);
+ 	}
++	free(own);
+ 	dom_string_unref(value);
+ }
+ 
++/* VitaBrowser patch 358 */
+ static void css_hint_svg_stroke_width(dom_node *node)
+ {
+ 	struct css_hint *hint = &hint_ctx.hints[hint_ctx.len];
+@@ -1903,8 +1978,11 @@
+ 	 * because absent attributes produce no hints. */
+ 	if (is_known == 0 && css_hint_is_svg_node(node, tname)) {
+ 		css_hint_color(pw, node);
+-		css_hint_svg_fill(node);
+-		css_hint_svg_stroke(node);		/* patch 358 */
++		css_hint_svg_colour(node, "fill", CSS_PROP_FILL, CSS_FILL_NONE,
++				CSS_FILL_CURRENT_COLOR, CSS_FILL_COLOR);
++		css_hint_svg_colour(node, "stroke", CSS_PROP_STROKE,
++				CSS_STROKE_NONE, CSS_STROKE_CURRENT_COLOR,
++				CSS_STROKE_COLOR);
+ 		css_hint_svg_stroke_width(node);	/* patch 358 */
+ 	}
+ 
+diff --git a/content/handlers/css/hints.h b/content/handlers/css/hints.h
+--- a/content/handlers/css/hints.h
++++ b/content/handlers/css/hints.h
+@@ -52,4 +52,32 @@
+  */
+ bool nscss_parse_colour(const char *data, css_color *result);
+ 
++/**
++ * VitaBrowser unit 845: the environment var() in presentation attributes is
++ * looked up in while hints are asked for (borrowed; NULL: none).
++ */
++void css_hint_set_env(const css_custom_env *env);
++
++/**
++ * VitaBrowser unit 845: a text with its var()s replaced.
++ *
++ * \param env   the element's custom properties, may be NULL
++ * \param text  the text, n bytes of it
++ * \return the new text (free() it), or NULL: a property has no value and there
++ *         is no fallback, or no memory
++ */
++char *css_hint_resolve_vars(const css_custom_env *env, const char *text,
++		size_t n);
++
++/** What an SVG paint attribute says. */
++enum css_hint_paint {
++	CSS_HINT_PAINT_OTHER,	/**< url(), a colour we leave to libsvgtiny */
++	CSS_HINT_PAINT_NONE,
++	CSS_HINT_PAINT_CURRENT,
++	CSS_HINT_PAINT_COLOUR
++};
++
++/** VitaBrowser unit 845: read one (NUL-terminated, its var()s replaced). */
++enum css_hint_paint css_hint_svg_paint(const char *text, css_color *colour);
++
+ #endif
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -502,8 +502,10 @@
+ 	css_select_ctx_set_parent_custom_env(ctx->ctx, ctx->parent_custom_env);
+ 	visited_memo_subject = n;	/* patch 558 */
+ 	visited_memo_state = -1;
++	css_hint_set_env(ctx->parent_custom_env);	/* unit 845 */
+ 	error = css_select_style(ctx->ctx, n, unit_len_ctx, media, inline_style,
+ 			&selection_handler, ctx, &styles);
++	css_hint_set_env(NULL);
+ 	visited_memo_subject = NULL;	/* patch 558 */
+ 	visited_memo_state = -1;
+ 	if (ctx->produced_custom_env != NULL) {
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -7654,8 +7654,21 @@
+ 		 * width x height) is the viewBox target. */
+ #ifndef __MACOS9__
+ 		/* VitaBrowser: libsvgtiny (vb_inline_svg.c) */
+-		if (!vb_inline_svg_paint(box, x + padding_left,
+-				y + padding_top, width, height, ctx, html))
++		struct rect cut = r;	/* unit 845: at its box, SVG 2 */
++		bool whole = box->style == NULL || css_computed_overflow_x(
++				box->style) == CSS_OVERFLOW_VISIBLE;
++
++		if (!whole) {
++			cut.x0 = max(cut.x0, x + padding_left);
++			cut.y0 = max(cut.y0, y + padding_top);
++			cut.x1 = min(cut.x1, x + padding_left + width);
++			cut.y1 = min(cut.y1, y + padding_top + height);
++		}
++		if ((whole || (cut.x0 < cut.x1 && cut.y0 < cut.y1)) &&
++		    ((!whole && ctx->plot->clip(ctx, &cut) != NSERROR_OK) ||
++		     !vb_inline_svg_paint(box, x + padding_left,
++				y + padding_top, width, height, ctx, html) ||
++		     (!whole && ctx->plot->clip(ctx, &r) != NSERROR_OK)))
+ 			return false;
+ #else
+ 		macsurf_debug_log_writef(
+diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_inline_svg.c
+--- a/content/handlers/html/vb_inline_svg.c
++++ b/content/handlers/html/vb_inline_svg.c
+@@ -26,10 +26,8 @@
+  *
+  * The element's DOM subtree is serialised back to SVG markup and parsed by
+  * libsvgtiny (the same library that renders SVG images) at the box's size;
+- * the shapes are plotted as svg.c does. Page CSS does not reach the SVG
+- * children, so two things are carried over from the <svg> box's style:
+- * "currentColor" becomes the CSS colour, and a root with no fill of its own
+- * fills with it (icon sets rely on "fill: currentColor" in CSS). Elements a
++ * the shapes are plotted as svg.c does. The page's CSS for them (patches 357,
++ * 358, units 811, 845) goes into their attributes. Elements a
+  * <use href="#id"> refers to are copied into a <defs> (sprite sheets).
+  *
+  * Parsed diagrams are cached by box, node, size and the reconvert sequence
+@@ -52,6 +50,7 @@
+ #include "netsurf/plotters.h"
+ #include "netsurf/types.h"
+ #include "css/utils.h"
++#include "css/hints.h"
+ 
+ #include "html/private.h"
+ #include "html/box.h"
+@@ -125,10 +124,10 @@
+ struct ser {
+ 	struct sbuf out;
+ 	char color[8];		/* "#rrggbb": what currentColor means */
+-	char fill[8];		/* patch 356: the root's CSS fill, or "none" */
+ 	/* patch 357: the page cascade for the children */
+ 	const html_content *html;
+ 	const css_computed_style *style;	/* the current parent's */
++	const css_custom_env *env;	/* unit 845: and its custom properties */
+ 	char *refs[16];		/* ids that <use> elements point at */
+ 	int nrefs;
+ 	int nodes;
+@@ -400,30 +399,55 @@
+ 
+ static void ser_node(struct ser *z, dom_node *n, int depth, bool root);
+ 
+-/* patch 358: an SVG paint value for a computed CSS stroke; false for none
+- * or an unusable status (an absent stroke attribute already means none) */
+-static bool css_stroke_str(const css_computed_style *s, char out[8],
+-		bool *none)
+-{
+-	css_color sc = 0, col = 0xff000000;
+-	uint8_t st = css_computed_stroke(s, &sc);
+-
+-	*none = false;
+-	if (st == CSS_STROKE_CURRENT_COLOR) {
+-		css_computed_color(s, &col);
+-		sc = col;
+-	} else if (st == CSS_STROKE_NONE || (sc >> 24) == 0) {
+-		*none = true;
+-		strcpy(out, "none");
+-		return true;
+-	} else if (st != CSS_STROKE_COLOR) {
++/* Unit 845: a computed paint as SVG text; false: there is none */
++static bool css_paint_str(const css_computed_style *s, bool stroke,
++		char out[10])
++{
++	css_color c = 0;
++	uint8_t t = stroke ? css_computed_stroke(s, &c) :
++			css_computed_fill(s, &c);
++
++	if (t == (stroke ? CSS_STROKE_CURRENT_COLOR : CSS_FILL_CURRENT_COLOR))
++		css_computed_color(s, &c);
++	else if (t == (stroke ? CSS_STROKE_NONE : CSS_FILL_NONE))
++		c = 0;
++	else if (t != (stroke ? CSS_STROKE_COLOR : CSS_FILL_COLOR))
+ 		return false;
+-	}
+-	snprintf(out, 8, "#%02x%02x%02x", (unsigned int)((sc >> 16) & 0xff),
+-		 (unsigned int)((sc >> 8) & 0xff), (unsigned int)(sc & 0xff));
++	if ((c >> 24) == 0)
++		strcpy(out, "none");
++	else if ((c >> 24) == 0xff)
++		snprintf(out, 10, "#%06x", (unsigned int)(c & 0xffffff));
++	else
++		snprintf(out, 10, "#%06x%02x", (unsigned int)(c & 0xffffff),
++				(unsigned int)(c >> 24));
+ 	return true;
+ }
+ 
++/* Unit 845: fill-opacity, stroke-opacity */
++static int css_paint_opacity(const css_computed_style *s, bool stroke)
++{
++	css_fixed o = INTTOFIX(1);
++
++	if (stroke)
++		css_computed_stroke_opacity(s, &o);
++	else
++		css_computed_fill_opacity(s, &o);
++	return (int)(FIXTOFLT(o) * 1000 + 0.5f);
++}
++
++/* Unit 845: a paint attribute the cascade has read (css/hints.c), so that the
++ * computed value has settled it against the page's CSS */
++static bool paint_known(const struct ser *z, const char *v, size_t n)
++{
++	char *text = css_hint_resolve_vars(z->env, v, n);
++	css_color c;
++	bool known = text == NULL || css_hint_svg_paint(text, &c) !=
++			CSS_HINT_PAINT_OTHER;
++
++	free(text);
++	return known;
++}
++
+ /* patch 358: stroke-width in user units -- a CSS px inside an SVG is a
+  * user unit, scaled by the viewBox like any other coordinate */
+ static float css_stroke_width_uu(const struct ser *z,
+@@ -439,27 +463,6 @@
+ 	return FIXTOFLT(len);
+ }
+ 
+-/* patch 357: an SVG paint value for a computed CSS fill; false for an
+- * unusable status */
+-static bool css_fill_str(const css_computed_style *s, char out[8])
+-{
+-	css_color fc = 0, col = 0xff000000;
+-	uint8_t ft = css_computed_fill(s, &fc);
+-
+-	if (ft == CSS_FILL_CURRENT_COLOR) {
+-		css_computed_color(s, &col);
+-		fc = col;
+-	} else if (ft == CSS_FILL_NONE || (fc >> 24) == 0) {
+-		strcpy(out, "none");
+-		return true;
+-	} else if (ft != CSS_FILL_COLOR) {
+-		return false;
+-	}
+-	snprintf(out, 8, "#%02x%02x%02x", (unsigned int)((fc >> 16) & 0xff),
+-		 (unsigned int)((fc >> 8) & 0xff), (unsigned int)(fc & 0xff));
+-	return true;
+-}
+-
+ static void ser_children(struct ser *z, dom_node *n, int depth)
+ {
+ 	dom_node *c = NULL, *next;
+@@ -475,145 +478,6 @@
+ 	}
+ }
+ 
+-/* Unit 683 Review 2: a var() fill paints its literal fallback
+- * and nothing else. The previous delivery resolved --name from
+- * the element's css_custom_env by mirroring libcss's internal
+- * entry/token structs and calling the internal css__cp_env_find;
+- * those layouts are 64-bit host sizes (the Vita is 32-bit ARM)
+- * and mirroring a shared library's private layout is not
+- * acceptable in this tree. There is no public libcss accessor
+- * for a custom-property value, so a defined property (e.g. a
+- * dark theme setting --cds-clay) is NOT honoured here -- the
+- * fallback is painted whether or not the property is defined.
+- * Log that once per name so the gap stays visible.
+- * Proposed public accessor: notes/libcss-accessor.md. */
+-static char vb683_fallback_logged[32][129];
+-static int vb683_n_fallback_logged;
+-
+-static void
+-vb683_log_var_fallback(const char *v, size_t n)
+-{
+-	char name[129];
+-	size_t a, b, depth = 0;
+-	int i;
+-
+-	if (n < 5 || strncasecmp(v, "var(", 4) != 0)
+-		return;
+-	a = 4;
+-	while (a < n && isspace((unsigned char)v[a]))
+-		a++;
+-	b = a;
+-	while (b < n) {
+-		if (v[b] == '(') depth++;
+-		else if (v[b] == ')') {
+-			if (depth == 0)
+-				break;
+-			depth--;
+-		} else if (v[b] == ',' && depth == 0)
+-			break;
+-		b++;
+-	}
+-	while (b > a && isspace((unsigned char)v[b - 1]))
+-		b--;
+-	if (b - a < 3 || b - a >= sizeof(name))
+-		return;
+-	for (i = 0; i < vb683_n_fallback_logged; i++)
+-		if (strlen(vb683_fallback_logged[i]) == b - a &&
+-				strncmp(vb683_fallback_logged[i], v + a, b - a) == 0)
+-			return;
+-	if (vb683_n_fallback_logged < 32) {
+-		memcpy(vb683_fallback_logged[vb683_n_fallback_logged], v + a, b - a);
+-		vb683_fallback_logged[vb683_n_fallback_logged][b - a] = '\0';
+-		vb683_n_fallback_logged++;
+-	}
+-	memcpy(name, v + a, b - a);
+-	name[b - a] = '\0';
+-	macsurf_debug_log_writef("SVG683 var fill fallback %s", name);
+-}
+-
+-/* unit 683 (claude.ai/login): the literal fallback colour of a
+- * `fill="var(--name, #d97757)"` attribute, if the segment after
+- * the last top-level comma is a colour literal (#rgb / #rrggbb /
+- * rgb() / rgba()). libcss cannot resolve var() in a presentation
+- * attribute, so the computed fill stays the initial black and the
+- * logo star drew black; the fallback is what browsers paint when
+- * the custom property is unset (and, until a public libcss
+- * accessor lands, what we paint even when it is defined). */
+-static bool
+-vb_var_fallback_colour(const char *v, size_t n, char out[8])
+-{
+-	size_t i, depth = 0, last_comma = SIZE_MAX;
+-	size_t a, b;
+-
+-	if (n < 5 || strncasecmp(v, "var(", 4) != 0)
+-		return false;
+-	for (i = 4; i < n; i++) {
+-		if (v[i] == '(') depth++;
+-		else if (v[i] == ')') {
+-			if (depth == 0)
+-				break;
+-			depth--;
+-		} else if (v[i] == ',' && depth == 0)
+-			last_comma = i;
+-	}
+-	if (last_comma == SIZE_MAX || i >= n)
+-		return false;
+-	a = last_comma + 1;
+-	b = i;
+-	while (a < b && isspace((unsigned char)v[a])) a++;
+-	while (b > a && isspace((unsigned char)v[b - 1])) b--;
+-	if (b - a >= 4 && v[a] == '#') {
+-		unsigned r, g, bl;
+-		if (b - a == 4) {
+-			if (!isxdigit((unsigned char)v[a + 1]) ||
+-					!isxdigit((unsigned char)v[a + 2]) ||
+-					!isxdigit((unsigned char)v[a + 3]))
+-				return false;
+-			r = strtoul(v + a + 1, NULL, 16) * 17;
+-			g = strtoul(v + a + 2, NULL, 16) * 17;
+-			bl = strtoul(v + a + 3, NULL, 16) * 17;
+-		} else if (b - a == 7) {
+-			if (!isxdigit((unsigned char)v[a + 1]) ||
+-					!isxdigit((unsigned char)v[a + 2]) ||
+-					!isxdigit((unsigned char)v[a + 3]) ||
+-					!isxdigit((unsigned char)v[a + 4]) ||
+-					!isxdigit((unsigned char)v[a + 5]) ||
+-					!isxdigit((unsigned char)v[a + 6]))
+-				return false;
+-			r = strtoul(v + a + 1, NULL, 16);
+-			g = strtoul(v + a + 3, NULL, 16);
+-			bl = strtoul(v + a + 5, NULL, 16);
+-		} else
+-			return false;
+-		snprintf(out, 8, "#%02x%02x%02x", r, g, bl);
+-		return true;
+-	}
+-	if (b - a >= 4 && strncasecmp(v + a, "rgb", 3) == 0) {
+-		const char *p = v + a + 3;
+-		long r, g, bl;
+-		char *end = NULL;
+-		if (*p == 'a') p++;
+-		if (*p != '(') return false;
+-		p++;
+-		while (isspace((unsigned char)*p)) p++;
+-		r = strtol(p, &end, 10);
+-		if (end == p) return false;
+-		p = end;
+-		while (*p == ',' || isspace((unsigned char)*p)) p++;
+-		g = strtol(p, &end, 10);
+-		if (end == p) return false;
+-		p = end;
+-		while (*p == ',' || isspace((unsigned char)*p)) p++;
+-		bl = strtol(p, &end, 10);
+-		if (end == p) return false;
+-		if (r < 0 || r > 255 || g < 0 || g > 255 || bl < 0 || bl > 255)
+-			return false;
+-		snprintf(out, 8, "#%02x%02x%02x", (unsigned int)r, (unsigned int)g, (unsigned int)bl);
+-		return true;
+-	}
+-	return false;
+-}
+-
+ static float css_opacity(const css_computed_style *s)
+ {
+ 	css_fixed o = INTTOFIX(1);
+@@ -636,6 +500,17 @@
+ 	return has;
+ }
+ 
++/* unit 845 */
++static bool has_var(const char *v, size_t n)
++{
++	size_t i;
++
++	for (i = 0; i + 4 < n; i++)
++		if (strncasecmp(v + i, "var(", 4) == 0)
++			return true;
++	return false;
++}
++
+ static int css_font_px(const struct ser *z, const css_computed_style *s)
+ {
+ 	css_fixed len = 0;
+@@ -724,18 +599,15 @@
+ 	dom_string *name = NULL;
+ 	dom_namednodemap *attrs = NULL;
+ 	uint32_t i, na = 0;
+-	bool has_fill = false, has_xmlns = false;
++	bool has_xmlns = false;
+ 	css_select_results *sel = NULL;			/* patch 357 */
+ 	const css_computed_style *saved = z->style, *own = NULL;
+-	char css_fill[8];
+-	bool css_fill_set = false;
+-	bool fill_computed_ok = false; /* unit 683: computed fill is not the
+-					   initial black (var()/url() unresolved) */
+-	bool fill_written = false; /* unit 683 */
+-	char css_stroke[8];			/* patch 358 */
+-	bool attr_fill = false, attr_stroke = false, attr_sw = false;
+-	bool css_stroke_set = false, css_sw_set = false, has_stroke = false;
+-	bool has_sw = false, has_color = false;
++	const css_custom_env *saved_env = z->env;	/* unit 845 */
++	css_custom_env *own_env = NULL;
++	struct { char text[10]; bool set, has, write; int opacity; } paint[2];
++	bool attr_sw = false, css_sw_set = false, has_sw = false;
++	bool has_color = false;
++	int k;
+ 	float css_sw = 1;
+ 
+ 	if (depth > 64 || ++z->nodes > 20000 || z->out.oom)
+@@ -767,7 +639,8 @@
+ 	 * differs from the parent's) becomes a fill attribute, unless the
+ 	 * element has its own, and display: none drops the element. */
+ 	if (!root && z->html != NULL && z->style != NULL) {
+-		sel = html_svg_get_style(z->html, n, z->style, NULL, NULL);
++		sel = html_svg_get_style(z->html, n, z->style,
++				(css_custom_env *) z->env, &own_env);
+ 		if (sel != NULL && sel->styles[CSS_PSEUDO_ELEMENT_NONE] != NULL) {
+ 			own = sel->styles[CSS_PSEUDO_ELEMENT_NONE];
+ 			/* unit 811: a style element is not shown, but read */
+@@ -775,81 +648,58 @@
+ 					CSS_DISPLAY_NONE &&
+ 					!dstr_eq(name, "style")) {
+ 				css_select_results_destroy(sel);
++				if (own_env != NULL)
++					css_custom_env_unref(own_env);
+ 				dom_string_unref(name);
+ 				return;
+ 			}
+ 		}
+ 	}
+-	if (own != NULL) {
+-		/* patch 358: the presentation attributes enter the cascade
+-		 * as hints (css/hints.c), so where the element has one the
+-		 * computed value already settles attribute against CSS --
+-		 * write it in the attribute's place. Without one, write only
+-		 * what differs from the parent (the rest inherits). */
+-		dom_string *k = NULL;
+-		bool h = false;
+-
+-		if (dom_string_create((const uint8_t *)"fill", 4, &k) ==
+-				DOM_NO_ERR) {
+-			if (dom_element_has_attribute((dom_element *)n, k, &h) ==
+-					DOM_NO_ERR)
+-				attr_fill = h;
+-			dom_string_unref(k);
+-		}
+-		if (dom_string_create((const uint8_t *)"stroke", 6, &k) ==
+-				DOM_NO_ERR) {
+-			if (dom_element_has_attribute((dom_element *)n, k, &h) ==
+-					DOM_NO_ERR)
+-				attr_stroke = h;
+-			dom_string_unref(k);
+-		}
+-		if (dom_string_create((const uint8_t *)"stroke-width", 12,
+-				&k) == DOM_NO_ERR) {
+-			if (dom_element_has_attribute((dom_element *)n, k, &h) ==
+-					DOM_NO_ERR)
+-				attr_sw = h;
+-			dom_string_unref(k);
++	if (own_env != NULL)
++		z->env = own_env;
++	/* Unit 845 (patches 357 and 358 before it): fill and stroke. The
++	 * attributes are in the cascade as hints, so the computed value has
++	 * settled them against the page's CSS: it is written in their place,
++	 * where it is not the parent's or there was an attribute. Paint that is
++	 * not known there (url(), hsl()) stays as it is. */
++	for (k = 0; k < 2; k++) {
++		const css_computed_style *me = own != NULL ? own :
++				root ? z->style : NULL;
++		dom_string *v = NULL, *an = NULL;
++		bool known = false, differs = false;
++		char up[10] = "";
++
++		memset(&paint[k], 0, sizeof(paint[k]));
++		paint[k].opacity = 1000;
++		if (dom_string_create((const uint8_t *)(k ? "stroke" : "fill"),
++				k ? 6 : 4, &an) == DOM_NO_ERR) {
++			if (dom_element_get_attribute((dom_element *)n, an,
++					&v) == DOM_NO_ERR && v != NULL) {
++				paint[k].has = true;
++				known = paint_known(z, dom_string_data(v),
++						dom_string_byte_length(v));
++				dom_string_unref(v);
++			}
++			dom_string_unref(an);
+ 		}
+-	}
+-	if (own != NULL) {
+-		/* patch 357: a fill the page sets on this element (one that
+-		 * differs from its parent's) -- author CSS beats the fill
+-		 * attribute, as in browsers */
+-		css_color a = 0, b = 0, ca = 0, cb = 0;
+-		uint8_t fa = css_computed_fill(own, &a);
+-		uint8_t fb = css_computed_fill(saved, &b);
+-
+-		if (fa == CSS_FILL_CURRENT_COLOR) {
+-			css_computed_color(own, &ca);
+-			if (fb == CSS_FILL_CURRENT_COLOR)
+-				css_computed_color(saved, &cb);
+-		}
+-		fill_computed_ok = fa == CSS_FILL_NONE ||
+-				fa == CSS_FILL_CURRENT_COLOR ||
+-				(fa == CSS_FILL_COLOR && a != 0xff000000);
+-		css_fill_set = (attr_fill || fa != fb || a != b || ca != cb) &&
+-				css_fill_str(own, css_fill);	/* 358: attr_fill */
++		if (me == NULL || !css_paint_str(me, k, paint[k].text))
++			continue;
++		if (own == NULL)
++			differs = !paint[k].has && (k == 0 ||
++					strcmp(paint[k].text, "none") != 0);
++		else
++			differs = !css_paint_str(saved, k, up) ||
++					strcmp(up, paint[k].text) != 0;
++		paint[k].set = known || differs;
++		paint[k].opacity = css_paint_opacity(me, k);
++		paint[k].write = paint[k].opacity != (own != NULL ?
++				css_paint_opacity(saved, k) : 1000);
+ 	}
+ 	if (own != NULL || (root && z->style != NULL)) {
+-		/* patch 358: stroke and stroke-width the page sets -- on a
+-		 * child, one differing from its parent's; on the root, one
+-		 * differing from the initial (none, 1) */
++		/* patch 358: stroke-width */
+ 		const css_computed_style *me = own != NULL ? own : z->style;
+-		css_color a = 0, b = 0, ca = 0, cb = 0;
+-		uint8_t sa = css_computed_stroke(me, &a);
+-		uint8_t sb = own != NULL ? css_computed_stroke(saved, &b) :
+-				CSS_STROKE_NONE;
+-		bool none;
+-
+-		if (sa == CSS_STROKE_CURRENT_COLOR) {
+-			css_computed_color(me, &ca);
+-			if (own != NULL && sb == CSS_STROKE_CURRENT_COLOR)
+-				css_computed_color(saved, &cb);
+-		}
+-		css_stroke_set = (attr_stroke || sa != sb || a != b ||
+-				ca != cb) &&
+-				css_stroke_str(me, css_stroke, &none) &&
+-				!(none && own == NULL);
++
++		attr_sw = own != NULL && has_attr(n, "stroke-width");
+ 		css_sw = css_stroke_width_uu(z, me);
+ 		css_sw_set = own != NULL ?
+ 				(attr_sw || css_sw != css_stroke_width_uu(z, saved)) :
+@@ -873,62 +723,20 @@
+ 			const char *vp = av ? dom_string_data(av) : "";
+ 			size_t vn = av ? dom_string_byte_length(av) : 0;
+ 
+-			if (dstr_eq(an, "fill")) {
+-				has_fill = true;
+-				if (vn >= 4 && strncasecmp(vp, "url(", 4) == 0) {
+-					/* unit 683: a gradient reference -- keep it
+-					 * verbatim; the computed fill (libcss has no
+-					 * url() paints) would paint black over it. */
+-				} else if (vn >= 4 &&
+-						strncasecmp(vp, "var(", 4) == 0) {
+-					/* unit 683: libcss ignores var() in a
+-					 * presentation attribute, so the computed
+-					 * fill is an inherited guess, not the
+-					 * attribute's value. Paint the literal
+-					 * fallback (Review 2: a defined --name
+-					 * is not resolved -- no public libcss
+-					 * accessor; see notes/libcss-accessor.md).
+-					 * Logged once per name. */
+-					char fb[8];
+-					if (vb_var_fallback_colour(vp, vn, fb)) {
+-						vb683_log_var_fallback(vp, vn);
+-						sb_str(&z->out, " fill=\"");
+-						sb_str(&z->out, fb);
+-						sb_str(&z->out, "\"");
+-						fill_written = true;
+-						dom_string_unref(an);
+-						if (av != NULL)
+-							dom_string_unref(av);
+-						dom_node_unref(a);
+-						continue;
+-					}
+-				} else if (css_fill_set && fill_computed_ok) {	/* patch 357 */
+-					dom_string_unref(an);
+-					if (av != NULL)
+-						dom_string_unref(av);
+-					dom_node_unref(a);
+-					continue;
+-				}
+-			}
+-			if (dstr_eq(an, "stroke") ||
+-			    dstr_eq(an, "stroke-width")) {	/* patch 358 */
+-				bool sw = dstr_eq(an, "stroke-width");
+-				if (!sw && vn >= 4 && strncasecmp(vp, "url(",
+-						4) == 0)	/* unit 811 */
+-					css_stroke_set = false;
+-				if (sw)
+-					has_sw = true;
+-				else
+-					has_stroke = true;
+-				if ((sw && css_sw_set && own != NULL) ||
+-				    (!sw && css_stroke_set && own != NULL &&
+-				     !(vn >= 4 && strncasecmp(vp, "url(", 4) == 0))) {
+-					dom_string_unref(an);
+-					if (av != NULL)
+-						dom_string_unref(av);
+-					dom_node_unref(a);
+-					continue;
+-				}
++			if (dstr_eq(an, "stroke-width"))
++				has_sw = true;
++			/* written below, from the computed style */
++			if ((dstr_eq(an, "fill") && paint[0].set) ||
++			    (dstr_eq(an, "stroke") && paint[1].set) ||
++			    (dstr_eq(an, "fill-opacity") && paint[0].write) ||
++			    (dstr_eq(an, "stroke-opacity") && paint[1].write) ||
++			    (dstr_eq(an, "stroke-width") && css_sw_set &&
++			     own != NULL)) {
++				dom_string_unref(an);
++				if (av != NULL)
++					dom_string_unref(av);
++				dom_node_unref(a);
++				continue;
+ 			}
+ 			if (dstr_eq(an, "xmlns"))
+ 				has_xmlns = true;
+@@ -965,6 +773,13 @@
+ 			sb_str(&z->out, "=\"");
+ 			if (vn == 12 && strncasecmp(vp, "currentColor", 12) == 0)
+ 				sb_str(&z->out, z->color);
++			else if (vn > 6 && has_var(vp, vn)) {	/* unit 845 */
++				char *t = css_hint_resolve_vars(z->env, vp, vn);
++
++				if (t != NULL)
++					sb_esc(&z->out, t, strlen(t));
++				free(t);
++			}
+ 			else if (dstr_eq(an, "d") && memchr(vp, 't', vn) != NULL &&
+ 					vb_path_fix_t(&z->out, vp, vn))
+ 				;	/* patch 344: relative t made absolute */
+@@ -980,17 +795,21 @@
+ 	}
+ 	if (attrs != NULL)
+ 		dom_namednodemap_unref(attrs);
+-	if (css_fill_set && fill_computed_ok && !fill_written) {	/* patch 357 */
+-		sb_str(&z->out, " fill=\"");
+-		sb_str(&z->out, css_fill);
+-		sb_str(&z->out, "\"");
+-	}
+-	/* patch 358: on a child the page's value replaces the attribute
+-	 * (skipped above); on the root it only fills a gap */
+-	if (css_stroke_set && (own != NULL || !has_stroke)) {
+-		sb_str(&z->out, " stroke=\"");
+-		sb_str(&z->out, css_stroke);
+-		sb_str(&z->out, "\"");
++	for (k = 0; k < 2; k++) {
++		char o[40];
++
++		if (paint[k].set) {
++			sb_str(&z->out, k ? " stroke=\"" : " fill=\"");
++			sb_str(&z->out, paint[k].text);
++			sb_str(&z->out, "\"");
++		}
++		if (paint[k].write) {
++			snprintf(o, sizeof(o), " %s-opacity=\"%d.%03d\"",
++				 k ? "stroke" : "fill",
++				 paint[k].opacity / 1000,
++				 paint[k].opacity % 1000);
++			sb_str(&z->out, o);
++		}
+ 	}
+ 	if (css_sw_set && (own != NULL || !has_sw)) {
+ 		/* integers only: the Vita's newlib may lack float printf */
+@@ -1012,11 +831,6 @@
+ 		if (!has_xmlns)
+ 			sb_str(&z->out, " xmlns=\"http://www.w3.org/2000/svg\""
+ 			       " xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+-		if (!has_fill) {
+-			sb_str(&z->out, " fill=\"");
+-			sb_str(&z->out, z->fill);	/* patch 356 */
+-			sb_str(&z->out, "\"");
+-		}
+ 	}
+ 	sb_str(&z->out, ">");
+ 	if (own != NULL)
+@@ -1054,6 +868,9 @@
+ 	sb_str(&z->out, ">");
+ 	dom_string_unref(name);
+ 	z->style = saved;			/* patch 357 */
++	z->env = saved_env;
++	if (own_env != NULL)
++		css_custom_env_unref(own_env);
+ 	if (sel != NULL)
+ 		css_select_results_destroy(sel);
+ }
+@@ -1076,6 +893,7 @@
+ 		const html_content *html)
+ {
+ 	struct vb_svg_entry *e, *victim = &cache[0];
++	const struct box *up;
+ 	struct ser z;
+ 	css_color col = 0xff000000;
+ 	int i;
+@@ -1099,32 +917,10 @@
+ 		 (unsigned int)((col >> 16) & 0xff),
+ 		 (unsigned int)((col >> 8) & 0xff),
+ 		 (unsigned int)(col & 0xff));
+-	/* VitaBrowser patch 356: a root with no fill attribute takes the
+-	 * CSS `fill` it inherits (libcss computes it), not `color`: a
+-	 * wrapper's `fill: red` drew the icon in the text colour.
+-	 * `fill: currentColor` -- what icon sets use -- gives the colour,
+-	 * and `fill: none` nothing. Opaque black is the initial value and
+-	 * cannot be told from an author's `fill: black`; there `color`
+-	 * stays, as before. Chromium would draw black, but page CSS does not
+-	 * reach the SVG children here, and those are what usually carry the
+-	 * fill (MDN's logo letters: `.logo__letter` in the brand colour),
+-	 * which the text colour matches far more often than black does. */
+-	strcpy(z.fill, z.color);
+-	if (box->style != NULL) {
+-		css_color fc = 0xff000000;
+-		uint8_t ft = css_computed_fill(box->style, &fc);
+-
+-		if (ft == CSS_FILL_NONE || (ft == CSS_FILL_COLOR &&
+-				(fc >> 24) == 0))
+-			strcpy(z.fill, "none");
+-		else if (ft == CSS_FILL_COLOR && fc != 0xff000000)
+-			snprintf(z.fill, sizeof(z.fill), "#%02x%02x%02x",
+-				 (unsigned int)((fc >> 16) & 0xff),
+-				 (unsigned int)((fc >> 8) & 0xff),
+-				 (unsigned int)(fc & 0xff));
+-	}
+ 	z.html = html;				/* patch 357 */
+ 	z.style = box->style;
++	for (up = box; up != NULL && z.env == NULL; up = up->parent)
++		z.env = up->custom_env;		/* unit 845 */
+ 	ser_node(&z, box->node, 0, true);
+ 	for (i = 0; i < z.nrefs; i++)
+ 		free(z.refs[i]);
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -243,3 +243,6 @@
+ details:not([open]) > :not(summary) { display: none; }
+ details > summary:first-of-type::before { content: "\25B8  "; }
+ details[open] > summary:first-of-type::before { content: "\25BE  "; }
++
++/* VitaBrowser unit 845: a picture is cut at its box (SVG 2) */
++svg { overflow: hidden; }
