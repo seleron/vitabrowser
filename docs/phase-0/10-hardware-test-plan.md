@@ -38340,3 +38340,20 @@ Memory-error build (ASan, leaks, UBSan): 899 pages, no report
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate820.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 821: justified lines
+
+**Problem.** `text-align: justify` widened the spaces inside each run of text, by the same whole number of px, and did nothing else. A link, bold text or a picture on the line stayed where it was, so words were drawn over each other; spaces between two elements were not widened; lines ended a few px before the edge. Apart from that, the space after an element at the end of a line was counted when the line was aligned to the right or centred.
+
+**Fix (patch 821).** `layout.c`: `layout_justify_line()` counts all spaces of a line (within texts, no-break ones too, and between boxes; not the one at its end), shares the room among them in 1/256 px and moves what comes after. The texts get the width they are drawn with; that is undone before the lines are laid out or measured again (`layout_justify_widths()`). `layout_line_room_used()`: the space at the end of a line, and the spaces of `pre-wrap` that hang there, take no room. `interaction.c`: the letter under the pointer is found with the wider spaces. `save_text.c`: a space of no width (unit 820) is still saved.
+
+**Tests.** `HTML-821-justify`: 213 cases with Chromium's rectangles, each laid out twice (the second time after another width): 426 of 426. Build 820 has 83 of the 213.
+16 disarms, 10 noticed. Not noticed on this page: boxes placed elsewhere, spaces before anything on the line, the count of hanging spaces (two), and the undoing of the widths in either of its two places (each covers for the other there).
+726 comparable pages against Chromium's first screens: mean distance 0.917 before and after; only pages that depend on timing differ, and CSS-letter-spacing is closer.
+Memory-error build (ASan, leaks, UBSan): 900 pages, no report
+
+**Left.** An underline has gaps at the spaces between boxes. Chromium kerns ("Te"), the Vita's text does not. In right-to-left lines boxes are not put in reverse order.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate821.log exit 0, on the stack through the unit before it.

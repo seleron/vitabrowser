@@ -1,0 +1,378 @@
+# netsurf: justified lines (patch 821)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 820)
+#
+#
+# - layout.c: layout_justify_line() shares out the room left on a line among all its spaces, those between boxes and the
+#   no-break ones too, in fractions of a px, and moves what comes after them; the texts get the width they are drawn with.
+# - layout.c: layout_line_room_used(): the space at the end of a line that ends in an inline element, and those of
+#   pre-wrap that hang there, are not counted when it is aligned.
+# - interaction.c: the place in the text under the pointer takes the wider spaces into account.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -471,13 +471,17 @@
+ 	int line_y;
+ 
+ 	/**
+-	 * #251: extra px to add to each internal space when rendering this
+-	 * text box, for text-align:justify. Set per justified line in
++	 * #251: extra room to add to each internal space when rendering this
++	 * text box, for text-align:justify, in 1/PLOT_SPACING_SCALE px. Set per justified line in
+ 	 * layout_line; folded into plot word_spacing in html_redraw_text_box.
+ 	 * 0 for non-justified boxes.
+ 	 */
+ 	int space_expand;
+ 
++	/** VitaBrowser unit 821: how much wider all of that makes the box, px;
++	 * in its width except while its line is laid out */
++	int justify_width;
++
+ 	/**
+ 	 * Byte offset within a textual representation of this content.
+ 	 */
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -263,6 +263,7 @@
+ 	box->length = 0;
+ 	box->space = 0;
+ 	box->space_collapsed = false;	/* unit 736 */
++	box->space_expand = box->justify_width = 0;	/* unit 821 */
+ 	box->ratio_height = false;	/* unit 786 */
+ 	box->embed = false;
+ 	box->href = (href == NULL) ? NULL : nsurl_ref(href);
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -231,6 +231,7 @@
+ 		plot_font_style_t fstyle;
+ 
+ 		font_plot_style_from_css(&html->unit_len_ctx, box->style, &fstyle);
++		fstyle.word_spacing += box->space_expand;	/* unit 821 */
+ 
+ 		guit->layout->position(&fstyle, box->text, box->length,
+ 				       dx, &idx, &pixel_offset);
+@@ -444,6 +445,7 @@
+ 	box = box_pick_text_box(html, x, y, dir, &dx, &dy);
+ 	if (box != NULL) {
+ 		font_plot_style_from_css(&html->unit_len_ctx, box->style, &fstyle);
++		fstyle.word_spacing += box->space_expand;	/* unit 821 */
+ 
+ 		guit->layout->position(&fstyle,
+ 				       box->text,
+@@ -2002,6 +2004,7 @@
+ 		font_plot_style_from_css(&html->unit_len_ctx,
+ 					 mas->text.box->style,
+ 					 &fstyle);
++		fstyle.word_spacing += mas->text.box->space_expand;
+ 
+ 		guit->layout->position(&fstyle,
+ 				       mas->text.box->text,
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -986,6 +986,194 @@
+ 	return b->space == SPACE_NO_ROOM ? 0 : b->space;
+ }
+ 
++/** The spaces in a text box that justification widens: those that the plotter
++ * adds word-spacing to. */
++static int layout_text_spaces(const struct box *b)
++{
++	int n = 0;
++	size_t i;
++
++	for (i = 0; b->text != NULL && i < b->length; i++)
++		if (b->text[i] == ' ' || (i + 1 < b->length &&
++				(unsigned char) b->text[i] == 0xc2 &&
++				(unsigned char) b->text[i + 1] == 0xa0))
++			n++;
++	return n;
++}
++
++/** The spaces that end a text with white-space: pre-wrap. Where a line ends
++ * there they hang: nothing is aligned or shared out by them. */
++static size_t layout_hanging_spaces(const struct box *b)
++{
++	size_t n = 0;
++
++	if (b->type == BOX_TEXT && b->text != NULL && b->object == NULL &&
++			b->style != NULL && css_computed_white_space(b->style)
++				== CSS_WHITE_SPACE_PRE_WRAP)
++		while (n < b->length && b->text[b->length - 1 - n] == ' ')
++			n++;
++	return n;
++}
++
++/** Is a box part of its line: no float, and not placed elsewhere? */
++static inline bool layout_on_line(const struct box *b)
++{
++	return b->type != BOX_FLOAT_LEFT && b->type != BOX_FLOAT_RIGHT &&
++			!(b->type == BOX_INLINE_BLOCK && b->style != NULL &&
++			  (css_computed_position(b->style) ==
++				CSS_POSITION_ABSOLUTE ||
++			   css_computed_position(b->style) ==
++				CSS_POSITION_FIXED));
++}
++
++/** Does a box on a line hold something to see, so that a space next to it is
++ * between two things? */
++static inline bool layout_fills_line(const struct box *b)
++{
++	return b->type == BOX_TEXT ? b->text == NULL ||
++				b->length > layout_hanging_spaces(b) :
++			b->type != BOX_INLINE_END && b->type != BOX_BR &&
++			(b->type != BOX_INLINE || lh__box_is_replace(b));
++}
++
++/**
++ * Where what is on a line ends: without the space at its end, which takes no
++ * room (CSS Text 4.1.3) but was counted where an element ends before it, and
++ * without spaces that hang.
++ *
++ * \param first  first box of the line
++ * \param end    the box after its last, or NULL
++ * \param x      the end that was found, from the start of the line
++ */
++static int layout_line_room_used(const html_content *content,
++		const struct box *first, const struct box *end, int x)
++{
++	const struct box *b, *last = NULL;
++	int at;
++
++	for (b = first; b != end; b = b->next)
++		if (layout_on_line(b))
++			last = b;
++	for (b = last; b != NULL; b = b == first ? NULL : b->prev) {
++		size_t n = layout_hanging_spaces(b);
++		plot_font_style_t fstyle;
++
++		if (!layout_on_line(b) || (b->type == BOX_INLINE_END &&
++				b->space == 0 && b->padding[RIGHT] == 0 &&
++				b->border[RIGHT].width == 0 &&
++				b->margin[RIGHT] == 0))
++			continue;
++		if (n == 0)
++			break;
++		at = 0;
++		if (n < b->length) {
++			font_plot_style_from_css(&content->unit_len_ctx,
++					b->style, &fstyle);
++			if (content->font_func->width(&fstyle, b->text,
++					b->length - n, &at) != NSERROR_OK)
++				break;
++		}
++		x = min(x, b->x + at);
++		if (n < b->length)
++			break;
++	}
++	if (last == NULL || last->space <= 0)
++		return x;
++	if (last->type == BOX_INLINE_END)
++		at = last->x + last->padding[RIGHT] + last->border[RIGHT].width
++				+ last->margin[RIGHT];
++	else if (last->type == BOX_TEXT && last->text != NULL)
++		at = last->x + last->width;
++	else
++		return x;
++	return at < x && x - at <= last->space ? at : x;
++}
++
++/**
++ * text-align: justify: share out the room left on a line among its spaces.
++ *
++ * VitaBrowser unit 821: those between boxes too, and what comes after a space
++ * moves. Only the spaces within each text got wider, by the same whole px, and
++ * a link after them stayed where it was, under the end of the text before it.
++ *
++ * \param first  first box of the line
++ * \param end    the box after its last, or NULL
++ * \param room   px left, 0 for a line that is not justified
++ */
++static void layout_justify_line(struct box *first, struct box *end, int room)
++{
++	struct box *b, *last = NULL;
++	bool some = false;
++	int spaces = 0;
++	int64_t at = 0;		/* 1/PLOT_SPACING_SCALE px */
++	int each;
++
++	for (b = first; b != end; b = b->next) {
++		b->space_expand = b->justify_width = 0;
++		if (layout_on_line(b) && layout_fills_line(b))
++			last = b;
++	}
++	if (room <= 0 || last == NULL)
++		return;
++	for (b = first; b != last->next; b = b->next) {
++		if (!layout_on_line(b))
++			continue;
++		if (b->type == BOX_TEXT)
++			spaces += layout_text_spaces(b) - (b == last ?
++					(int) layout_hanging_spaces(b) : 0);
++		some = some || layout_fills_line(b);
++		if (some && b != last && b->space != 0)
++			spaces++;
++	}
++	if (spaces == 0)
++		return;
++
++	each = (int)((int64_t) room * PLOT_SPACING_SCALE / spaces);
++	some = false;
++	for (b = first; b != end; b = b->next) {
++		int from = (int)((at + PLOT_SPACING_SCALE / 2) /
++				PLOT_SPACING_SCALE);
++
++		if (!layout_on_line(b))
++			continue;
++		b->x += from;
++		if (b->type == BOX_TEXT) {
++			at += (int64_t) each * layout_text_spaces(b);
++			b->space_expand = each;
++			b->justify_width = (int)((at + PLOT_SPACING_SCALE / 2) /
++					PLOT_SPACING_SCALE) - from;
++		}
++		some = some || layout_fills_line(b);
++		if (b == last)
++			break;
++		if (some && b->space != 0)
++			at += each;
++	}
++	/* the ends of the inlines around the last of it */
++	for (b = last->next; b != end; b = b->next)
++		if (layout_on_line(b))
++			b->x += (int)((at + PLOT_SPACING_SCALE / 2) /
++					PLOT_SPACING_SCALE);
++}
++
++/** The widths of justified texts: as they are drawn, or (to lay out or measure
++ * the lines again) as they were before. */
++static void layout_justify_widths(struct box *inline_container, bool drawn)
++{
++	struct box *b;
++
++	for (b = inline_container->children; b != NULL; b = b->next) {
++		if (b->type != BOX_TEXT || b->justify_width == 0)
++			continue;
++		if (drawn) {
++			b->width += b->justify_width;
++		} else {
++			b->width -= b->justify_width;
++			b->justify_width = 0;
++		}
++	}
++}
++
+ /** Measure the space after a box. */
+ static void layout_measure_space(const struct gui_layout_table *font_func,
+ 		const plot_font_style_t *fstyle, struct box *b)
+@@ -1789,6 +1977,7 @@
+ 
+ 	*has_height = false;
+ 
++	layout_justify_widths(inline_container, false);	/* unit 821 */
+ 	layout_collapse_spaces(inline_container, font_func, content);
+ 
+ 	for (child = inline_container->children; child; ) {
+@@ -8322,6 +8511,8 @@
+ 		}
+ 	}
+ 
++	x = layout_line_room_used(content, first, b, x);	/* unit 821 */
++
+ 	/* unit 791: a line that is too long begins where the block does */
+ 	if (x > x1 - x0 && css_computed_direction(
+ 			first->parent->parent->style) != CSS_DIRECTION_RTL)
+@@ -8354,45 +8545,12 @@
+ 		break;
+ 	}
+ 
+-	/* #251: text-align:justify. Reset per line, then for a non-last
+-	 * justified line spread the leftover width across the spaces INSIDE
+-	 * the text boxes: set each text box's space_expand (extra px per
+-	 * space), which html_redraw_text_box folds into word_spacing so the
+-	 * plotter's per-glyph path adds it after each ASCII space. This is
+-	 * how the words visually justify, since a paragraph line is a single
+-	 * text box (inter-box gaps are 0). */
+-	{
+-		struct box *g;
+-
+-		for (g = first; g != b; g = g->next)
+-			g->space_expand = 0;
+-
+-		/* justify inner lines (b != NULL) OR the last line when its
+-		 * resolved alignment is justify (text-align-last:justify;
+-		 * text-align-last:auto already resolved to left above). */
+-		if (ta_align == CSS_TEXT_ALIGN_JUSTIFY &&
+-				css_computed_text_justify(
+-					first->parent->parent->style) !=
+-						CSS_TEXT_JUSTIFY_NONE) {
+-			int leftover = (x1 - x0) - x;
+-			int spaces = 0;
+-
+-			for (g = first; g != b; g = g->next) {
+-				if (g->type == BOX_TEXT && g->text != NULL) {
+-					size_t k;
+-					for (k = 0; k < g->length; k++)
+-						if (g->text[k] == ' ')
+-							spaces++;
+-				}
+-			}
+-			if (leftover > 0 && spaces > 0) {
+-				int per = leftover / spaces;
+-				for (g = first; g != b; g = g->next)
+-					if (g->type == BOX_TEXT)
+-						g->space_expand = per;
+-			}
+-		}
+-	}
++	/* #251: justify inner lines (b != NULL), or the last line when its
++	 * resolved alignment is justify (text-align-last: justify;
++	 * text-align-last: auto already resolved to left above). */
++	layout_justify_line(first, b, ta_align == CSS_TEXT_ALIGN_JUSTIFY &&
++			css_computed_text_justify(first->parent->parent->style)
++				!= CSS_TEXT_JUSTIFY_NONE ? (x1 - x0) - x : 0);
+ 	}
+ 
+ 	for (d = first; d != b; d = d->next) {
+@@ -8842,6 +9000,7 @@
+ 	open.more = 0;
+ 	LINE_FIRST_BASELINE(inline_container) = -1;
+ 	LINE_LAST_BASELINE(inline_container) = -1;
++	layout_justify_widths(inline_container, false);	/* unit 821 */
+ 
+ 	NSLOG(layout, DEBUG,
+ 	      "inline_container %p, width %i, cont %p, cx %i, cy %i",
+@@ -8931,6 +9090,7 @@
+ 
+ 	inline_container->width = maxwidth;
+ 	inline_container->height = y;
++	layout_justify_widths(inline_container, true);	/* unit 821 */
+ 
+ 	return true;
+ }
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -4952,7 +4952,7 @@
+ 	 * adding a per-space delta (computed per justified line in
+ 	 * layout_line) to word_spacing, which the plotter's per-glyph path
+ 	 * already applies after each ASCII space. 0 for non-justified boxes. */
+-	fstyle.word_spacing += box->space_expand * PLOT_SPACING_SCALE;
++	fstyle.word_spacing += box->space_expand;
+ 	length = html_redraw_line_cut(html, box, &fstyle, &mstyle, &mark);
+ 	if (length == 0 && box->length > 0)
+ 		return true;
+diff --git a/desktop/save_text.c b/desktop/save_text.c
+--- a/desktop/save_text.c
++++ b/desktop/save_text.c
+@@ -276,7 +276,7 @@
+ 
+ 	assert(save);
+ 
+-	if (box->space > 0)
++	if (box->space != 0)
+ 		space = 1;
+ 
+ 	if (whitespace_text)

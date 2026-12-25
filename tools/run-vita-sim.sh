@@ -1002,6 +1002,7 @@ JS-817-nav http://127.0.0.1:$HP/JS-817-nav.html
 HTML-818-column-items file:///app0:/testpages/HTML-818-column-items.html
 HTML-819-flex-content-width file:///app0:/testpages/HTML-819-flex-content-width.html
 HTML-820-font-size-zero file:///app0:/testpages/HTML-820-font-size-zero.html
+HTML-821-justify file:///app0:/testpages/HTML-821-justify.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4512,6 +4513,11 @@ s820=$(pgseg HTML-820-font-size-zero | sed -n 's/.*\(CI820: [0-9]*\/[0-9]* passe
 echo "  HTML-820-font-size-zero: ${s820:-no result} (CI820: 195/195 passed)"
 pgseg HTML-820-font-size-zero | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s820" = "CI820: 195/195 passed" ] || fail "text of size 0 (HTML-820-font-size-zero)"
+# Unit 821: justified lines (rectangles are Chromium's).
+s821=$(pgseg HTML-821-justify | sed -n 's/.*\(CI821: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  HTML-821-justify: ${s821:-no result} (CI821: 426/426 passed)"
+pgseg HTML-821-justify | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s821" = "CI821: 426/426 passed" ] || fail "justified lines (HTML-821-justify)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
