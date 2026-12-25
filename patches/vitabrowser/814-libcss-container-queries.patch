@@ -1,0 +1,733 @@
+# libcss: container queries (patch 814)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 813)
+#
+#
+# - stylesheet.c, language.c, select.c: rules that apply where a container query is true; the client answers it.
+# - custom_properties.c: lengths in cqw, cqh, cqi, cqb, cqmin and cqmax are made where the declaration applies.
+# - p_vb_background.c, s_vb_grid_str.c: container-type, container-name and container.
+diff --git a/include/libcss/computed.h b/include/libcss/computed.h
+--- a/include/libcss/computed.h
++++ b/include/libcss/computed.h
+@@ -653,6 +653,12 @@
+  * three lengths and a colour (AARRGGBB, or currentcolor). */
+ lwc_string *css_computed_vb_text_shadow(const css_computed_style *style);
+ 
++/* Unit 814: container-type, NULL for normal: `size` or `inline-size`,
++ * with ` scroll-state` after it or that alone. And container-name, NULL for
++ * none: names with one space between them. */
++lwc_string *css_computed_vb_container_type(const css_computed_style *style);
++lwc_string *css_computed_vb_container_name(const css_computed_style *style);
++
+ /* VitaBrowser unit 802: a css_text_wrap_style_e */
+ uint8_t css_computed_text_wrap_style(const css_computed_style *style);
+ 
+diff --git a/include/libcss/properties.h b/include/libcss/properties.h
+--- a/include/libcss/properties.h
++++ b/include/libcss/properties.h
+@@ -217,6 +217,8 @@
+ 	CSS_PROP_VB_CLIP_PATH                   = 0x0c6, /* VitaBrowser clip */
+ 	CSS_PROP_VB_TEXT_SHADOW                 = 0x0c7,
+ 	CSS_PROP_VB_SCROLLBAR_WIDTH             = 0x0c8, /* VitaBrowser 812 */
++	CSS_PROP_VB_CONTAINER_TYPE              = 0x0c9, /* VitaBrowser 814 */
++	CSS_PROP_VB_CONTAINER_NAME              = 0x0ca,
+ 	CSS_N_PROPERTIES
+ };
+ 
+@@ -246,6 +248,9 @@
+ 	/* text-shadow, which is inherited: NULL is what the parent has, till the
+ 	 * style is composed; css_computed_vb_text_shadow() */
+ 	CSS_VB_TEXT_SHADOW,
++	/* Unit 814: container-type (NULL: normal) and container-name */
++	CSS_VB_CONTAINER_TYPE,
++	CSS_VB_CONTAINER_NAME,
+ 	CSS_VB_GRID_STRS
+ };
+ 
+diff --git a/include/libcss/select.h b/include/libcss/select.h
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -176,6 +176,22 @@
+ 	 */
+ 	bool (*has_known)(void *pw, void *node,
+ 			const struct css_selector_sellist *list, bool *match);
++
++	/**
++	 * Unit 814: is what an \@container asks true for \a node?
++	 * \a pseudo: for a pseudo-element of it, whose container it may be
++	 * itself. May be NULL: no \@container applies.
++	 */
++	css_error (*container_matches)(void *pw, void *node, bool pseudo,
++			lwc_string *query, bool *match);
++
++	/**
++	 * Unit 814: how wide (\a block: high) is what the units cqi and
++	 * cqb are hundredths of, in CSS pixels? May be NULL: the units are
++	 * unknown.
++	 */
++	css_error (*container_length)(void *pw, void *node, bool pseudo,
++			bool block, css_fixed *length);
+ } css_select_handler;
+ 
+ /**
+diff --git a/src/parse/custom_properties.c b/src/parse/custom_properties.c
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -1208,6 +1208,30 @@
+ 	return lwc_string_data(t->idata)[0] == ch;
+ }
+ 
++/* Unit 814: 0 none of cqw cqi cqh cqb cqmin cqmax, 1 the inline size,
++ * 2 the block size, 3 the smaller, 4 the larger; *number: where the unit is */
++static int cp_container_unit(lwc_string *s, size_t *number)
++{
++	static const struct { const char *name; int kind; } units[] = {
++		{ "cqw", 1 }, { "cqi", 1 }, { "cqh", 2 }, { "cqb", 2 },
++		{ "cqmin", 3 }, { "cqmax", 4 } };
++	const char *d = lwc_string_data(s);
++	size_t n = lwc_string_length(s), i;
++
++	for (i = 0; i < N_ELEMENTS(units); i++) {
++		size_t l = strlen(units[i].name);
++
++		if (n > l && (d[n - l] | 0x20) == 'c' &&
++				strncasecmp(d + n - l, units[i].name, l) == 0 &&
++				((d[n - l - 1] >= '0' && d[n - l - 1] <= '9') ||
++				 d[n - l - 1] == '.')) {
++			*number = n - l;
++			return units[i].kind;
++		}
++	}
++	return 0;
++}
++
+ bool css__value_contains_var(const parserutils_vector *vec, int32_t start)
+ {
+ 	int32_t i;
+@@ -1220,6 +1244,14 @@
+ 			return false;
+ 		if (token_is_var_function(t))
+ 			return true;
++		/* Unit 814: these, too, are known only where the
++		 * declaration applies */
++		if (t->type == CSS_TOKEN_DIMENSION && t->idata != NULL) {
++			size_t number;
++
++			if (cp_container_unit(t->idata, &number) != 0)
++				return true;
++		}
+ 		i++;
+ 	}
+ }
+@@ -2256,11 +2288,95 @@
+ }
+ #endif
+ 
++/* Unit 814: the lengths in units of the container, in px. *made (of
++ * *n) are the tokens put in the place of others. */
++static css_error cp_container_lengths(cp_scratch *scratch,
++		css_select_state *state, css_cp_token ***made, uint32_t *n)
++{
++	uint32_t i;
++
++	for (i = 0; i < scratch->used; i++) {
++		const css_cp_token *was = scratch->items[i];
++		css_fixed w = 0, h = 0, len;
++		css_cp_token *t, **more;
++		css_error error = CSS_OK;
++		size_t number = 0;
++		char buf[64];
++		int kind, k;
++
++		if (was->type != CSS_TOKEN_DIMENSION || was->idata == NULL)
++			continue;
++		kind = cp_container_unit(was->idata, &number);
++		if (kind == 0 || number >= sizeof(buf))
++			continue;
++		/* (see cascade_rule()) */
++		state->node_data->flags |= CSS_NODE_FLAGS_TAINT_PSEUDO_CLASS;
++		if (state->handler->container_length == NULL)
++			return CSS_OK;
++		for (k = 1; k <= 2 && error == CSS_OK; k++)
++			if (kind == k || kind > 2)
++				error = state->handler->container_length(
++						state->pw, state->node,
++						state->current_pseudo !=
++						CSS_PSEUDO_ELEMENT_NONE,
++						k == 2, k == 1 ? &w : &h);
++		if (error != CSS_OK)
++			return error;
++		len = kind == 1 ? w : kind == 2 ? h :
++				(kind == 3) == (w < h) ? w : h;
++		memcpy(buf, lwc_string_data(was->idata), number);
++		buf[number] = '\0';
++		k = snprintf(buf, sizeof(buf), "%.3fpx", strtod(buf, NULL) *
++				((double) len / (1 << CSS_RADIX_POINT)) / 100);
++		if (k < 0 || k >= (int) sizeof(buf))
++			continue;
++		if ((*n & 7) == 0) {
++			more = realloc(*made, (*n + 8) * sizeof(*more));
++			if (more == NULL)
++				return CSS_NOMEM;
++			*made = more;
++		}
++		t = malloc(sizeof(*t));
++		if (t == NULL)
++			return CSS_NOMEM;
++		*t = *was;
++		if (lwc_intern_string(buf, (size_t) k, &t->idata) !=
++				lwc_error_ok) {
++			free(t);
++			return CSS_NOMEM;
++		}
++		(*made)[(*n)++] = t;
++		scratch->items[i] = t;
++	}
++	return CSS_OK;
++}
++
++static css_error cp_decl_resolve(const css_deferred_decl *dd,
++		const css_stylesheet *origin_sheet, css_select_ctx *ctx,
++		css_select_state *state, css_cp_token ***made, uint32_t *n_made);
++
+ css_error css__deferred_decl_resolve(const css_deferred_decl *dd,
+ 		const css_stylesheet *origin_sheet,
+ 		css_select_ctx *ctx,
+ 		css_select_state *state)
+ {
++	css_cp_token **made = NULL;
++	uint32_t i, n = 0;
++	css_error error = cp_decl_resolve(dd, origin_sheet, ctx, state, &made,
++			&n);
++
++	for (i = 0; i < n; i++) {
++		lwc_string_unref(made[i]->idata);
++		free(made[i]);
++	}
++	free(made);
++	return error;
++}
++
++static css_error cp_decl_resolve(const css_deferred_decl *dd,
++		const css_stylesheet *origin_sheet, css_select_ctx *ctx,
++		css_select_state *state, css_cp_token ***made, uint32_t *n_made)
++{
+ 	cp_scratch scratch;
+ 	bool ok;
+ 	css_error error;
+@@ -2313,6 +2429,11 @@
+ 		free(scratch.items);
+ 		return CSS_OK;
+ 	}
++	error = cp_container_lengths(&scratch, state, made, n_made);
++	if (error != CSS_OK) {
++		free(scratch.items);
++		return error;
++	}
+ 
+ 	if (state->element.name != NULL && cp__qname_is_body(&state->element)) {
+ 		char rawbuf[160];
+diff --git a/src/parse/important.c b/src/parse/important.c
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -527,6 +527,8 @@
+ 			case CSS_PROP_VB_BG_REPEAT:
+ 			case CSS_PROP_VB_CLIP_PATH:	/* VitaBrowser clip */
+ 			case CSS_PROP_VB_TEXT_SHADOW:
++			case CSS_PROP_VB_CONTAINER_TYPE:	/* Unit 814 */
++			case CSS_PROP_VB_CONTAINER_NAME:
+ 				if (value == 0x0080)
+ 					offset++; /* one packed word */
+ 				break;
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -300,12 +300,19 @@
+  *   @vb-layer{}	... in no layer
+  *   @vb-layer-order a,b{}	"@layer a, b;"
+  *
++ *
++ * Unit 814: and the same for @container, with what it asks:
++ *
++ *   @vb-container "name (width > 300px)"{}
++ *   @vb-container{}	... in none
++ *
+  * At the top level a marker is an at-rule; inside @media it arrives as
+  * block content. */
+ enum layer_marker {
+ 	LAYER_MARKER_NONE,
+ 	LAYER_MARKER_ENTER,
+-	LAYER_MARKER_ORDER
++	LAYER_MARKER_ORDER,
++	LAYER_MARKER_CONTAINER		/* Unit 814 */
+ };
+ 
+ static enum layer_marker layer_marker_type(const css_token *token)
+@@ -323,6 +330,8 @@
+ 		return LAYER_MARKER_ENTER;
+ 	if (len == 14 && memcmp(s, "vb-layer-order", 14) == 0)
+ 		return LAYER_MARKER_ORDER;
++	if (len == 12 && memcmp(s, "vb-container", 12) == 0)
++		return LAYER_MARKER_CONTAINER;
+ 	return LAYER_MARKER_NONE;
+ }
+ 
+@@ -369,6 +378,15 @@
+ 	uint16_t layer;
+ 	css_error error;
+ 
++	if (type == LAYER_MARKER_CONTAINER) {
++		const css_token *token;
++
++		consumeWhitespace(vector, &ctx);
++		token = parserutils_vector_peek(vector, ctx);
++		return css__stylesheet_in_container(c->sheet, token != NULL &&
++				token->type == CSS_TOKEN_STRING ?
++				token->idata : NULL);
++	}
+ 	if (type == LAYER_MARKER_ENTER) {
+ 		c->layer = 0;
+ 		if (!layer_marker_name(vector, &ctx, name, &len))
+diff --git a/src/parse/properties/p_vb_background.c b/src/parse/properties/p_vb_background.c
+--- a/src/parse/properties/p_vb_background.c
++++ b/src/parse/properties/p_vb_background.c
+@@ -1470,3 +1470,155 @@
+ 		*ctx = orig_ctx;
+ 	return error;
+ }
++
++/* ---- container-type, container-name, container (Unit 814) ---------- *
++ *
++ * Strings as well: css_computed_vb_container_type() and _name().
++ */
++
++/* `normal`, or a size, or scroll-state, or both */
++static bool put_container_type(struct text *t,
++		const parserutils_vector *vector, int32_t *ctx)
++{
++	static const char *const kinds[] = { "size", "inline-size",
++			"scroll-state", NULL };
++	int size = 0;
++	bool scroll = false, any = false;
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++
++	if (is_word(token, "normal")) {
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++		return true;
++	}
++	while ((token = parserutils_vector_peek(vector, *ctx)) != NULL) {
++		int k = is_one_of(token, kinds);
++
++		if (k == 0)
++			break;
++		if (k == 3 ? scroll : size != 0)
++			return false;
++		if (k == 3)
++			scroll = true;
++		else
++			size = k;
++		any = true;
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++	}
++	if (size != 0)
++		put(t, kinds[size - 1]);
++	if (scroll)
++		put(t, size != 0 ? " scroll-state" : "scroll-state");
++	return any && !t->failed;
++}
++
++/* `none`, or names, each as it is written */
++static bool put_container_names(struct text *t,
++		const parserutils_vector *vector, int32_t *ctx)
++{
++	static const char *const not_names[] = { "none", "and", "or", "not",
++			"inherit", "initial", "unset", "revert",
++			"revert-layer", "default", NULL };
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	int n = 0;
++
++	if (is_word(token, "none")) {
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++		return true;
++	}
++	while ((token = parserutils_vector_peek(vector, *ctx)) != NULL &&
++			token->type == CSS_TOKEN_IDENT) {
++		if (is_one_of(token, not_names) > 0)
++			return false;
++		put(t, n++ > 0 ? " " : "");
++		put_n(t, lwc_string_data(token->idata),
++				lwc_string_length(token->idata));
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++	}
++	return n > 0 && !t->failed;
++}
++
++/* the text of one, or that it has its initial value */
++static css_error emit_container(css_language *c, css_style *result,
++		opcode_t op, struct text *t)
++{
++	return t->n > 0 ? emit_text(c, result, op, t) :
++			css__stylesheet_style_appendOPV(result, op, 0, 0);
++}
++
++/* what: 1 the name, 2 the type, 3 both, with a / between them */
++static css_error parse_container(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result, unsigned int what)
++{
++	int32_t orig_ctx = *ctx;
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	struct text name = { NULL, 0, 0, false }, type = { NULL, 0, 0, false };
++	enum flag_value flag;
++	css_error error = CSS_INVALID;
++
++	if (token == NULL)
++		return CSS_INVALID;
++	flag = get_css_flag_value(c, token);
++	if (flag != FLAG_VALUE__NONE) {
++		parserutils_vector_iterate(vector, ctx);
++		error = CSS_OK;
++		if (what & 1)
++			error = css_stylesheet_style_flag_value(result, flag,
++					CSS_PROP_VB_CONTAINER_NAME);
++		if (error == CSS_OK && (what & 2))
++			error = css_stylesheet_style_flag_value(result, flag,
++					CSS_PROP_VB_CONTAINER_TYPE);
++		return error;
++	}
++	if ((what & 1) && !put_container_names(&name, vector, ctx))
++		goto done;
++	if (what == 3 && tokenIsChar(parserutils_vector_peek(vector, *ctx),
++			'/')) {
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++		if (!put_container_type(&type, vector, ctx))
++			goto done;
++	}
++	if (what == 2 && !put_container_type(&type, vector, ctx))
++		goto done;
++	if (!at_end(vector, *ctx))
++		goto done;
++	error = CSS_OK;
++	if (what & 1)
++		error = emit_container(c, result, CSS_PROP_VB_CONTAINER_NAME,
++				&name);
++	if (error == CSS_OK && (what & 2))
++		error = emit_container(c, result, CSS_PROP_VB_CONTAINER_TYPE,
++				&type);
++done:
++	free(name.d);
++	free(type.d);
++	if (error != CSS_OK)
++		*ctx = orig_ctx;
++	return error;
++}
++
++css_error css__parse_vb_container(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	return parse_container(c, vector, ctx, result, 3);
++}
++
++css_error css__parse_vb_container_type(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	return parse_container(c, vector, ctx, result, 2);
++}
++
++css_error css__parse_vb_container_name(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	return parse_container(c, vector, ctx, result, 1);
++}
+diff --git a/src/parse/properties/properties.c b/src/parse/properties/properties.c
+--- a/src/parse/properties/properties.c
++++ b/src/parse/properties/properties.c
+@@ -243,6 +243,9 @@
+ 	css__parse_vb_clip_path,	/* VitaBrowser clip */
+ 	css__parse_vb_text_shadow,
+ 	css__parse_vb_scrollbar_width,	/* VitaBrowser 812 */
++	css__parse_vb_container,	/* Unit 814 */
++	css__parse_vb_container_type,
++	css__parse_vb_container_name,
+ };
+ 
+ /** Mapping from property bytecode index to bytecode unit class mask. */
+@@ -444,6 +447,8 @@
+ 	[CSS_PROP_VB_CLIP_PATH]                 = 0,	/* VitaBrowser clip */
+ 	[CSS_PROP_VB_TEXT_SHADOW]               = 0,
+ 	[CSS_PROP_VB_SCROLLBAR_WIDTH]           = 0,	/* VitaBrowser 812 */
++	[CSS_PROP_VB_CONTAINER_TYPE]            = 0,	/* Unit 814 */
++	[CSS_PROP_VB_CONTAINER_NAME]            = 0,
+ };
+ 
+ /*
+diff --git a/src/parse/properties/properties.h b/src/parse/properties/properties.h
+--- a/src/parse/properties/properties.h
++++ b/src/parse/properties/properties.h
+@@ -334,6 +334,15 @@
+ css_error css__parse_vb_clip_path(css_language *c,	/* VitaBrowser clip */
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result);
++css_error css__parse_vb_container(css_language *c,	/* Unit 814 */
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
++css_error css__parse_vb_container_type(css_language *c,	/* Unit 814 */
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
++css_error css__parse_vb_container_name(css_language *c,	/* Unit 814 */
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
+ css_error css__parse_vb_bg(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result);
+diff --git a/src/parse/propstrings.c b/src/parse/propstrings.c
+--- a/src/parse/propstrings.c
++++ b/src/parse/propstrings.c
+@@ -312,6 +312,9 @@
+ 	SMAP("clip-path"),	/* VitaBrowser clip */
+ 	SMAP("text-shadow"),
+ 	SMAP("scrollbar-width"),	/* VitaBrowser 812 */
++	SMAP("container"),	/* Unit 814 */
++	SMAP("container-type"),
++	SMAP("container-name"),
+ 	SMAP("inherit"),
+ 	SMAP("unset"),
+ 	SMAP("important"),
+diff --git a/src/parse/propstrings.h b/src/parse/propstrings.h
+--- a/src/parse/propstrings.h
++++ b/src/parse/propstrings.h
+@@ -138,10 +138,11 @@
+ 	VB_LINE_CLAMP, VB_BOX_ORIENT,	/* VitaBrowser 791 */
+ 	VB_TEXT_WRAP, VB_TEXT_WRAP_STYLE,	/* VitaBrowser 802 */
+ 	VB_CLIP_PATH, VB_TEXT_SHADOW,	/* VitaBrowser clip */
+-
+ 	VB_SCROLLBAR_WIDTH,	/* VitaBrowser 812 */
++	VB_CONTAINER, VB_CONTAINER_TYPE, VB_CONTAINER_NAME, /* Unit 814 */
++
++	LAST_PROP = VB_CONTAINER_NAME,
+ 
+-	LAST_PROP = VB_SCROLLBAR_WIDTH,
+ 	/* Other keywords */
+ 	INHERIT, UNSET, IMPORTANT, NONE, BOTH, FIXED, SCROLL, TRANSPARENT,
+ 	NO_REPEAT, REPEAT_X, REPEAT_Y, REPEAT, HIDDEN, DOTTED, DASHED,
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -1226,6 +1226,21 @@
+ 	return (uint8_t) style->i.vb_scrollbar_width;
+ }
+ 
++/* Unit 814 */
++lwc_string *css_computed_vb_container_type(const css_computed_style *style)
++{
++	lwc_string *s = style->vb_grid_str[CSS_VB_CONTAINER_TYPE];
++
++	return s != NULL && lwc_string_data(s)[0] == '=' ? NULL : s;
++}
++
++lwc_string *css_computed_vb_container_name(const css_computed_style *style)
++{
++	lwc_string *s = style->vb_grid_str[CSS_VB_CONTAINER_NAME];
++
++	return s != NULL && lwc_string_data(s)[0] == '=' ? NULL : s;
++}
++
+ /* VitaBrowser unit 802 */
+ uint8_t css_computed_text_wrap_style(const css_computed_style *style)
+ {
+diff --git a/src/select/dispatch.c b/src/select/dispatch.c
+--- a/src/select/dispatch.c
++++ b/src/select/dispatch.c
+@@ -838,4 +838,12 @@
+ 	        PROPERTY_FUNCS(vb_scrollbar_width),	/* VitaBrowser 812 */
+ 		0,
+ 	},
++	{
++	        PROPERTY_FUNCS(vb_container_type),	/* Unit 814 */
++		0,
++	},
++	{
++	        PROPERTY_FUNCS(vb_container_name),
++		0,
++	},
+ 	};
+diff --git a/src/select/properties/properties.h b/src/select/properties/properties.h
+--- a/src/select/properties/properties.h
++++ b/src/select/properties/properties.h
+@@ -88,6 +88,8 @@
+ PROPERTY_FUNCS(vb_bg_repeat);	/* VitaBrowser 781 */
+ PROPERTY_FUNCS(vb_clip_path);	/* VitaBrowser clip (s_vb_grid_str.c) */
+ PROPERTY_FUNCS(vb_text_shadow);
++PROPERTY_FUNCS(vb_container_type);	/* Unit 814 */
++PROPERTY_FUNCS(vb_container_name);
+ PROPERTY_FUNCS(vb_translate);	/* VitaBrowser 789 (s_macsurf_transform.c) */
+ PROPERTY_FUNCS(vb_rotate);
+ PROPERTY_FUNCS(vb_scale);
+diff --git a/src/select/properties/s_vb_grid_str.c b/src/select/properties/s_vb_grid_str.c
+--- a/src/select/properties/s_vb_grid_str.c
++++ b/src/select/properties/s_vb_grid_str.c
+@@ -145,6 +145,9 @@
+ /* unit 808 */
+ VB_GRID_STR(vb_clip_path, CSS_VB_CLIP_PATH)
+ VB_GRID_STR_BUT_INITIAL(vb_text_shadow, CSS_VB_TEXT_SHADOW)
++/* Unit 814 */
++VB_GRID_STR(vb_container_type, CSS_VB_CONTAINER_TYPE)
++VB_GRID_STR(vb_container_name, CSS_VB_CONTAINER_NAME)
+ 
+ css_error css__initial_vb_text_shadow(css_select_state *state)
+ {
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -2755,6 +2755,30 @@
+ 		css_pseudo_element pseudo)
+ {
+ 	css_error error;
++	const css_style *style = ((css_rule_selector *) selector->rule)->style;
++
++	/* Unit 814: asked last, when all else of the rule matches */
++	if (style != NULL && style->sheet != NULL &&
++			style->sheet->n_containers > 0) {
++		lwc_string *query = css__stylesheet_container_of(style->sheet,
++				selector->rule);
++		bool match = false;
++
++		if (query != NULL) {
++			/* its siblings are to ask for themselves: what the
++			 * client keeps of this is about one element */
++			state->node_data->flags |=
++					CSS_NODE_FLAGS_TAINT_PSEUDO_CLASS;
++			if (state->handler->container_matches == NULL)
++				return CSS_OK;
++			error = state->handler->container_matches(state->pw,
++					state->node,
++					pseudo != CSS_PSEUDO_ELEMENT_NONE,
++					query, &match);
++			if (error != CSS_OK || !match)
++				return error;
++		}
++	}
+ 
+ 	set_cascade_place(state, selector);
+ 
+diff --git a/src/stylesheet.c b/src/stylesheet.c
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -304,6 +304,9 @@
+ 		lwc_string_unref(sheet->layers[index]);
+ 	free(sheet->layers);
+ 	free(sheet->layer_events);
++	for (index = 0; index < sheet->n_containers; index++)
++		lwc_string_unref(sheet->containers[index].query);
++	free(sheet->containers);	/* Unit 814 */
+ 	free(sheet->deep);	/* patch 769 */
+ 
+ 	/* destroy string vector */
+@@ -1205,6 +1208,55 @@
+ 	return CSS_OK;
+ }
+ 
++/* Unit 814: documented in stylesheet.h */
++css_error css__stylesheet_in_container(css_stylesheet *sheet,
++		lwc_string *query)
++{
++	css_container_range *r;
++	uint32_t n = sheet->n_containers;
++
++	if (n > 0 && sheet->containers[n - 1].end == UINT32_MAX) {
++		r = &sheet->containers[n - 1];
++		r->end = sheet->rule_count;
++		if (r->first == r->end) {	/* no rule in it */
++			lwc_string_unref(r->query);
++			n = --sheet->n_containers;
++		}
++	}
++	if (query == NULL)
++		return CSS_OK;
++	if ((n & 15) == 0) {
++		r = realloc(sheet->containers, (n + 16) * sizeof(*r));
++		if (r == NULL)
++			return CSS_NOMEM;
++		sheet->containers = r;
++	}
++	r = &sheet->containers[n];
++	r->first = sheet->rule_count;
++	r->end = UINT32_MAX;
++	r->query = lwc_string_ref(query);
++	sheet->n_containers++;
++	return CSS_OK;
++}
++
++lwc_string *css__stylesheet_container_of(const css_stylesheet *sheet,
++		const css_rule *rule)
++{
++	uint32_t lo = 0, hi = sheet->n_containers;
++
++	while (lo < hi) {	/* the first that ends after the rule */
++		uint32_t mid = lo + (hi - lo) / 2;
++
++		if (sheet->containers[mid].end <= rule->index)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	return lo < sheet->n_containers &&
++			sheet->containers[lo].first <= rule->index ?
++			sheet->containers[lo].query : NULL;
++}
++
+ /**
+  * VitaBrowser patch 696: note that the sheet names a cascade layer here
+  *
+diff --git a/src/stylesheet.h b/src/stylesheet.h
+--- a/src/stylesheet.h
++++ b/src/stylesheet.h
+@@ -245,6 +245,15 @@
+ 
+ #define CSS_LAYER_INDEX_MAX 2047	/* css_rule.layer */
+ 
++/**
++ * Unit 814: rules [first, end) of the sheet are in an \@container (or
++ * several, one in another): this is what it asks, for the client to answer.
++ */
++typedef struct css_container_range {
++	uint32_t first, end;
++	lwc_string *query;
++} css_container_range;
++
+ struct css_stylesheet {
+ 	css_selector_hash *selectors;		/**< Hashtable of selectors */
+ 
+@@ -305,6 +314,9 @@
+ 	css_layer_event *layer_events;
+ 	uint32_t n_layer_events;
+ 
++	css_container_range *containers;	/**< Unit 814; by index */
++	uint32_t n_containers;
++
+ 	/* VitaBrowser patch 769: selectors whose subject is not the element
+ 	 * they style (::slotted(), ::part()); they are not in the hash.
+ 	 * And which of the shadow tree selectors the sheet has. */
+@@ -319,6 +331,14 @@
+ 		const char *name, size_t len, const css_rule *media,
+ 		uint16_t *layer);
+ 
++/** The rules from here on are in an \@container; NULL: in none */
++css_error css__stylesheet_in_container(css_stylesheet *sheet,
++		lwc_string *query);
++
++/** What the \@container around a rule asks; NULL: there is none */
++lwc_string *css__stylesheet_container_of(const css_stylesheet *sheet,
++		const css_rule *rule);
++
+ css_error css__stylesheet_style_create(css_stylesheet *sheet,
+ 		css_style **style);
+ css_error css__stylesheet_style_append(css_style *style, css_code_t code);

@@ -1,0 +1,2433 @@
+# netsurf: container queries (patch 814)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 813)
+#
+#
+# - css_rewrite.c: an @container block is unwrapped, as @layer is, with marks that say what it asks.
+# - container_cond.c: reads and answers what is asked: names, width, height, inline-size, block-size, aspect-ratio,
+#   orientation; and, or, not; ranges; calc().
+# - container_query.c: the page's containers, their sizes after the last layout and the answers given. After a layout
+#   that gives a container another size the elements whose answer changes are styled again.
+# - layout.c, layout_flex.c, layout_grid.c: the size of a container does not come from what is in it.
+# - computed_value.c, declared_style.c, vita_polyfill.js: container, container-type, container-name; CSS.supports();
+#   CSSContainerRule.
+diff --git a/content/handlers/css/Makefile b/content/handlers/css/Makefile
+--- a/content/handlers/css/Makefile
++++ b/content/handlers/css/Makefile
+@@ -1,4 +1,4 @@
+ # CSS sources
+ 
+-S_CSS := css.c css_rewrite.c dump.c internal.c hints.c select.c
++S_CSS := css.c container_cond.c css_rewrite.c dump.c internal.c hints.c select.c
+ 
+diff --git a/content/handlers/css/container_cond.c b/content/handlers/css/container_cond.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/css/container_cond.c
+@@ -0,0 +1,541 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 814: what an @container asks.
++ *
++ * (CSS Conditional 5.) A feature that is not known makes the whole question
++ * false, with a `not` before it too, as in Chromium: no container can answer
++ * it. style() and scroll-state() are such features here.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include "css/container_cond.h"
++
++#define COND_DEEP 16	/* brackets in brackets */
++
++struct cond {
++	const char *p, *end;
++	const struct container_cond_env *env;
++	unsigned int axes;
++	bool bad;		/* it is no question, or not a known one */
++	int deep;
++};
++
++/* a value: a length in px, a number (a ratio too), or a word */
++struct cond_value {
++	enum { COND_NUMBER, COND_LENGTH, COND_WORD } type;
++	double v;
++	const char *word;
++	size_t len;
++};
++
++static bool cond_space(char c)
++{
++	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
++}
++
++static void cond_skip(struct cond *c)
++{
++	while (c->p < c->end && cond_space(*c->p))
++		c->p++;
++}
++
++static bool cond_name_char(char c)
++{
++	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++			(c >= '0' && c <= '9') || c == '-' || c == '_' ||
++			c == '\\' || (unsigned char) c >= 0x80;
++}
++
++static size_t cond_word(const struct cond *c, const char **word)
++{
++	const char *p = c->p;
++
++	*word = p;
++	if (p < c->end && *p >= '0' && *p <= '9')
++		return 0;
++	while (p < c->end && cond_name_char(*p))
++		p += *p == '\\' && p + 1 < c->end ? 2 : 1;
++	return (size_t) (p - *word);
++}
++
++static bool cond_is(const char *s, size_t n, const char *word)
++{
++	return strlen(word) == n && strncasecmp(s, word, n) == 0;
++}
++
++/* a word that is there, with an end after it, is read */
++static bool cond_take(struct cond *c, const char *word)
++{
++	const char *w;
++	size_t n;
++
++	cond_skip(c);
++	n = cond_word(c, &w);
++	/* (`not(` is a function, and no known one) */
++	if (!cond_is(w, n, word) || (w + n < c->end && w[n] == '('))
++		return false;
++	c->p += n;
++	return true;
++}
++
++static bool cond_take_char(struct cond *c, char what)
++{
++	cond_skip(c);
++	if (c->p >= c->end || *c->p != what)
++		return false;
++	c->p++;
++	return true;
++}
++
++static bool cond_unit(const struct cond *c, const char *u, size_t n,
++		double *px)
++{
++	const struct container_cond_env *e = c->env;
++	const struct { const char *name; double px; } units[] = {
++		{ "px", 1 }, { "em", e->em }, { "rem", e->rem },
++		{ "vw", e->vw / 100 }, { "vh", e->vh / 100 },
++		{ "vi", e->vw / 100 }, { "vb", e->vh / 100 },
++		{ "vmin", (e->vw < e->vh ? e->vw : e->vh) / 100 },
++		{ "vmax", (e->vw < e->vh ? e->vh : e->vw) / 100 },
++		{ "svw", e->vw / 100 }, { "svh", e->vh / 100 },
++		{ "lvw", e->vw / 100 }, { "lvh", e->vh / 100 },
++		{ "dvw", e->vw / 100 }, { "dvh", e->vh / 100 },
++		{ "ch", e->em / 2 }, { "ex", e->em / 2 },
++		{ "in", 96 }, { "cm", 96 / 2.54 }, { "mm", 96 / 25.4 },
++		{ "q", 96 / 101.6 }, { "pt", 96 / 72.0 }, { "pc", 16 } };
++	size_t i;
++
++	for (i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
++		if (cond_is(u, n, units[i].name)) {
++			*px = units[i].px;
++			return true;
++		}
++	}
++	return false;
++}
++
++static struct cond_value cond_sum(struct cond *c);
++
++static struct cond_value cond_bad(struct cond *c)
++{
++	struct cond_value none = { COND_NUMBER, 0, NULL, 0 };
++
++	c->bad = true;
++	return none;
++}
++
++/* min(), max(), clamp() and calc(), after the bracket */
++static struct cond_value cond_function(struct cond *c, const char *name,
++		size_t len)
++{
++	struct cond_value a = cond_sum(c), b;
++	int n;
++
++	if (cond_is(name, len, "calc") || len == 0) {
++		;
++	} else if (cond_is(name, len, "min") || cond_is(name, len, "max")) {
++		while (!c->bad && cond_take_char(c, ',')) {
++			b = cond_sum(c);
++			if (b.type != a.type)
++				return cond_bad(c);
++			if (((name[1] | 0x20) == 'i') == (b.v < a.v))
++				a.v = b.v;
++		}
++	} else if (cond_is(name, len, "clamp")) {
++		struct cond_value v[2];
++
++		for (n = 0; n < 2; n++) {
++			if (c->bad || !cond_take_char(c, ','))
++				return cond_bad(c);
++			v[n] = cond_sum(c);
++			if (v[n].type != a.type)
++				return cond_bad(c);
++		}
++		b = v[0].v > v[1].v ? v[1] : v[0];
++		a = b.v < a.v ? a : b;
++	} else {
++		return cond_bad(c);
++	}
++	if (!cond_take_char(c, ')'))
++		return cond_bad(c);
++	return a;
++}
++
++/* a number, with a unit or without, or one of the functions */
++static struct cond_value cond_term(struct cond *c)
++{
++	struct cond_value v = { COND_NUMBER, 0, NULL, 0 };
++	char buf[40];
++	const char *w;
++	size_t n;
++	double px;
++
++	cond_skip(c);
++	n = cond_word(c, &w);
++	if (c->p + n < c->end && c->p[n] == '(') {
++		if (++c->deep > COND_DEEP)
++			return cond_bad(c);
++		c->p += n + 1;
++		v = cond_function(c, w, n);
++		c->deep--;
++		return v;
++	}
++	for (n = 0; c->p + n < c->end && n < sizeof(buf) - 1; n++) {
++		char ch = c->p[n];
++
++		if (!((ch >= '0' && ch <= '9') || ch == '.' ||
++				(n == 0 && (ch == '-' || ch == '+'))))
++			break;
++		buf[n] = ch;
++	}
++	buf[n] = '\0';
++	if (strpbrk(buf, "0123456789") == NULL)
++		return cond_bad(c);
++	v.v = strtod(buf, NULL);
++	c->p += n;
++	n = cond_word(c, &w);
++	if (n > 0) {
++		if (!cond_unit(c, w, n, &px))
++			return cond_bad(c);
++		v.v *= px;
++		v.type = COND_LENGTH;
++		c->p += n;
++	}
++	return v;
++}
++
++static struct cond_value cond_product(struct cond *c)
++{
++	struct cond_value a = cond_term(c), b;
++
++	while (!c->bad) {
++		bool times;
++
++		cond_skip(c);
++		if (c->p >= c->end || (*c->p != '*' && *c->p != '/'))
++			break;
++		times = *c->p++ == '*';
++		b = cond_term(c);
++		if (b.type == COND_LENGTH && (!times || a.type == COND_LENGTH))
++			return cond_bad(c);
++		if (!times && b.v == 0)
++			return cond_bad(c);
++		a.v = times ? a.v * b.v : a.v / b.v;
++		if (b.type == COND_LENGTH)
++			a.type = COND_LENGTH;
++	}
++	return a;
++}
++
++static struct cond_value cond_sum(struct cond *c)
++{
++	struct cond_value a = cond_product(c), b;
++
++	while (!c->bad) {
++		bool plus;
++
++		cond_skip(c);
++		if (c->p + 1 >= c->end || (*c->p != '+' && *c->p != '-') ||
++				!cond_space(c->p[1]))
++			break;
++		plus = *c->p++ == '+';
++		b = cond_product(c);
++		if (b.type != a.type)
++			return cond_bad(c);
++		a.v += plus ? b.v : -b.v;
++	}
++	return a;
++}
++
++/* a value of a feature: only in calc() is there a sum */
++static struct cond_value cond_value(struct cond *c)
++{
++	struct cond_value v = { COND_WORD, 0, NULL, 0 }, d;
++	size_t n;
++
++	cond_skip(c);
++	n = cond_word(c, &v.word);
++	if (n > 0 && !(c->p + n < c->end && c->p[n] == '(') &&
++			!(*v.word == '-' && n > 1 && v.word[1] >= '0' &&
++			  v.word[1] <= '9')) {
++		v.len = n;
++		c->p += n;
++		return v;
++	}
++	v = cond_term(c);
++	if (!c->bad && v.type == COND_NUMBER && cond_take_char(c, '/')) {
++		d = cond_term(c);
++		if (d.type != COND_NUMBER)
++			return cond_bad(c);
++		v.v = d.v != 0 ? v.v / d.v : 1e9;
++	}
++	return v;
++}
++
++/* the size a feature is, and the kind of its values */
++static bool cond_feature(struct cond *c, const char *s, size_t n, double *is,
++		int *type)
++{
++	double w = c->env->width, h = c->env->height;
++
++	*type = COND_LENGTH;
++	if (cond_is(s, n, "width") || cond_is(s, n, "inline-size")) {
++		c->axes |= CONTAINER_COND_WIDTH;
++		*is = w;
++	} else if (cond_is(s, n, "height") || cond_is(s, n, "block-size")) {
++		c->axes |= CONTAINER_COND_HEIGHT;
++		*is = h;
++	} else if (cond_is(s, n, "aspect-ratio")) {
++		c->axes |= CONTAINER_COND_WIDTH | CONTAINER_COND_HEIGHT;
++		*is = h > 0 ? w / h : w > 0 ? 1e9 : 0;
++		*type = COND_NUMBER;
++	} else if (cond_is(s, n, "orientation")) {
++		c->axes |= CONTAINER_COND_WIDTH | CONTAINER_COND_HEIGHT;
++		*is = w > h;
++		*type = COND_WORD;
++	} else {
++		return false;
++	}
++	return true;
++}
++
++/* what a value is to a feature; a length is no more exact than 1/64 px */
++static double cond_number(struct cond *c, const struct cond_value *v, int type)
++{
++	if (type == COND_LENGTH && v->type == COND_NUMBER && v->v == 0)
++		return 0;
++	if ((int) v->type != type || type == COND_WORD)
++		c->bad = true;
++	return v->v;
++}
++
++static bool cond_compare(double a, int op, double b)
++{
++	double near = a - b;
++
++	if (near < 0.001 && near > -0.001)
++		return op != '<' && op != '>';
++	return op == '<' || op == 'l' ? a < b : op == '>' || op == 'g' ?
++			a > b : false;
++}
++
++/* < > = and l, g for <= and >=; 0: none of them */
++static int cond_operator(struct cond *c)
++{
++	int op;
++
++	cond_skip(c);
++	if (c->p >= c->end || strchr("<>=", *c->p) == NULL)
++		return 0;
++	op = *c->p++;
++	if (op != '=' && c->p < c->end && *c->p == '=') {
++		c->p++;
++		op = op == '<' ? 'l' : 'g';
++	}
++	return op;
++}
++
++/* what is in the brackets when it is no other question */
++static bool cond_in_brackets(struct cond *c)
++{
++	const char *start = c->p, *w;
++	struct cond_value v, u;
++	size_t n;
++	double is = 0, val;
++	int type, op, op2;
++	bool holds;
++
++	cond_skip(c);
++	n = cond_word(c, &w);
++	if (n > 0) {
++		op = 0;
++		if (n > 4 && w[3] == '-' && (cond_is(w, 4, "min-") ||
++				cond_is(w, 4, "max-"))) {
++			op = (w[1] | 0x20) == 'i' ? 'g' : 'l';
++			w += 4;
++			n -= 4;
++		}
++		if (cond_feature(c, w, n, &is, &type)) {
++			if (op != 0 && type == COND_WORD)
++				return c->bad = true, false;
++			c->p = w + n;
++			if (cond_take_char(c, ':')) {
++				v = cond_value(c);
++				if (type != COND_WORD) {
++					val = cond_number(c, &v, type);
++					return cond_compare(is, op != 0 ? op :
++							'=', val);
++				}
++				if (v.type != COND_WORD ||
++				    (!cond_is(v.word, v.len, "landscape") &&
++				     !cond_is(v.word, v.len, "portrait")))
++					c->bad = true;
++				return !c->bad && ((v.word[0] | 0x20) == 'l') ==
++						(is != 0);
++			}
++			if (op != 0) {
++				c->bad = true;
++				return false;
++			}
++			op = cond_operator(c);
++			if (op == 0)
++				return type == COND_WORD || is != 0;
++			v = cond_value(c);
++			val = cond_number(c, &v, type);
++			return cond_compare(is, op, val);
++		}
++	}
++	/* a value first: `200px < width <= 400px` */
++	c->p = start;
++	v = cond_value(c);
++	op = cond_operator(c);
++	cond_skip(c);
++	n = cond_word(c, &w);
++	if (c->bad || op == 0 || v.type == COND_WORD ||
++			!cond_feature(c, w, n, &is, &type)) {
++		c->bad = true;
++		return false;
++	}
++	c->p += n;
++	val = cond_number(c, &v, type);
++	holds = cond_compare(val, op, is);
++	op2 = cond_operator(c);
++	if (op2 != 0) {
++		if (op == '=' || op2 == '=' || (strchr("<l", op) == NULL) !=
++				(strchr("<l", op2) == NULL))
++			c->bad = true;
++		u = cond_value(c);
++		val = cond_number(c, &u, type);
++		holds = cond_compare(is, op2, val) && holds;
++	}
++	return holds;
++}
++
++/* after this bracket, is there another question, or a feature? */
++static bool cond_nested(const struct cond *c)
++{
++	struct cond at = *c;
++
++	cond_skip(&at);
++	return at.p < at.end && (*at.p == '(' ? true : cond_take(&at, "not"));
++}
++
++static bool cond_query(struct cond *c);
++
++static bool cond_part(struct cond *c)
++{
++	bool holds;
++
++	/* (style(), scroll-state() and what else is to come are not known) */
++	if (c->bad || !cond_take_char(c, '(') || ++c->deep > COND_DEEP) {
++		c->bad = true;
++		return false;
++	}
++	holds = cond_nested(c) ? cond_query(c) : cond_in_brackets(c);
++	c->deep--;
++	if (!c->bad && !cond_take_char(c, ')'))
++		c->bad = true;
++	return holds;
++}
++
++static bool cond_query(struct cond *c)
++{
++	bool holds;
++
++	if (cond_take(c, "not"))
++		return !cond_part(c);
++	holds = cond_part(c);
++	if (cond_take(c, "and")) {
++		do {
++			holds = cond_part(c) && holds;
++		} while (!c->bad && cond_take(c, "and"));
++	} else if (cond_take(c, "or")) {
++		do {
++			holds = cond_part(c) || holds;
++		} while (!c->bad && cond_take(c, "or"));
++	}
++	return holds;
++}
++
++static bool cond_whole(struct cond *c)
++{
++	bool holds = cond_query(c);
++
++	cond_skip(c);
++	if (c->p != c->end)	/* `(a) and (b) or (c)` */
++		c->bad = true;
++	return holds && !c->bad;
++}
++
++/* exported function documented in css/container_cond.h */
++int container_cond_next(const char **p, const char *end,
++		struct container_cond *q)
++{
++	static const char *const no_names[] = { "none", "and", "or", "not",
++			"inherit", "initial", "unset", "revert",
++			"revert-layer", "default" };
++	static const struct container_cond_env some = { 100, 100, 16, 16, 100,
++			100 };
++	struct cond c = { *p, end, &some, 0, false, 0 };
++	const char *w;
++	size_t n, i;
++	int deep = 0;
++
++	memset(q, 0, sizeof(*q));
++	cond_skip(&c);
++	if (c.p >= end)
++		return -1;
++	/* where it ends */
++	for (w = c.p; w < end && !(*w == ',' && deep == 0); w++) {
++		if (*w == '"' || *w == '\'') {
++			char quote = *w;
++
++			while (w + 1 < end && *++w != quote)
++				;
++		} else if (*w == '(') {
++			deep++;
++		} else if (*w == ')') {
++			deep--;
++		}
++	}
++	*p = w < end ? w + 1 : w;
++	c.end = w;
++	while (c.end > c.p && cond_space(c.end[-1]))
++		c.end--;
++
++	n = cond_word(&c, &w);
++	if (n > 0 && !(w + n < c.end && w[n] == '(') && !cond_is(w, n, "not")) {
++		for (i = 0; i < sizeof(no_names) / sizeof(no_names[0]); i++)
++			if (cond_is(w, n, no_names[i]))
++				return 0;
++		q->name = w;
++		q->name_len = n;
++		c.p += n;
++		cond_skip(&c);
++	}
++	if (c.p >= c.end)
++		return q->name != NULL;
++	q->query = c.p;
++	q->query_len = (size_t) (c.end - c.p);
++	(void) cond_whole(&c);
++	q->axes = c.axes;
++	return !c.bad;
++}
++
++/* exported function documented in css/container_cond.h */
++bool container_cond_holds(const struct container_cond *q,
++		const struct container_cond_env *env)
++{
++	struct cond c = { q->query, q->query + q->query_len, env, 0, false, 0 };
++
++	return q->query == NULL || cond_whole(&c);
++}
+diff --git a/content/handlers/css/container_cond.h b/content/handlers/css/container_cond.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/css/container_cond.h
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 814: what an @container asks.
++ *
++ * Text only: css_rewrite.c drops the blocks whose question nothing can ever
++ * answer, html/container_query.c finds the containers and has them asked.
++ */
++
++#ifndef NETSURF_CSS_CONTAINER_COND_H
++#define NETSURF_CSS_CONTAINER_COND_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++/** What of the container a question is about */
++#define CONTAINER_COND_WIDTH 1u
++#define CONTAINER_COND_HEIGHT 2u
++
++/** One of the questions in the list of an @container: `name (query)` */
++struct container_cond {
++	const char *name;	/**< not terminated; NULL: any container */
++	size_t name_len;
++	const char *query;	/**< NULL: that there is one of that name */
++	size_t query_len;
++	unsigned int axes;	/**< CONTAINER_COND_... */
++};
++
++/** What answers it, in CSS pixels */
++struct container_cond_env {
++	double width, height;
++	double em, rem;		/**< font sizes: the container's, the root's */
++	double vw, vh;		/**< the viewport */
++};
++
++/**
++ * Read the next question of a list.
++ *
++ * \param p    where to read; moves behind it and its comma
++ * \param end  end of the text
++ * \param q    what it is
++ * \return 1; 0: it is none, or can never be true; -1: there are no more
++ */
++int container_cond_next(const char **p, const char *end,
++		struct container_cond *q);
++
++/** Is it so? */
++bool container_cond_holds(const struct container_cond *q,
++		const struct container_cond_env *env);
++
++#endif
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -44,6 +44,7 @@
+ #include <libcss/libcss.h>
+ 
+ #include "css/internal.h"
++#include "css/container_cond.h"
+ #include "css/css_rewrite.h"
+ #include "macsurf_debug.h"
+ 
+@@ -5299,7 +5300,6 @@
+ 		"backdrop-filter", "-webkit-backdrop-filter",
+ 		"mix-blend-mode",
+ 		"background-blend-mode", "isolation",
+-		"container", "container-type", "container-name",
+ 		"content-visibility", "contain", "contain-intrinsic-size",
+ 		"anchor-name", "position-anchor", "position-area",
+ 		"view-transition-name", "animation-timeline",
+@@ -5497,6 +5497,11 @@
+  *   @vb-layer a.b{}         rules from here on are in layer a.b
+  *   @vb-layer{}             ... in no layer
+  *   @vb-layer-order a,b{}   @layer a, b;
++ * Unit 814: @container goes the same way,
++ *   @vb-container "q"{}     rules from here on are in an @container q
++ *   @vb-container{}         ... in none
++ * with q = outer&&inner for one in another. A block whose question nothing
++ * can ever answer (css/container_cond.h) is dropped.
+  * An empty block, not a ';', so that a pass that takes everything after
+  * the last '}' for the next rule's selector still sees just the selector.
+  *
+@@ -5506,6 +5511,9 @@
+ #define LAYER_NAME_MAX 480	/* libcss reads up to 511 */
+ #define LAYER_MARKER "@vb-layer"
+ #define LAYER_MARKER_LEN 9
++#define CONTAINER_MARKER "@vb-container"
++#define CONTAINER_MARKER_LEN 13
++#define CONTAINER_MAX 1000	/* what the marker holds */
+ 
+ /* Append n bytes at *pos, growing the buffer. */
+ static bool layer_put(char **out, size_t *cap, size_t *pos, const char *s,
+@@ -5529,6 +5537,89 @@
+ 			layer_put(out, cap, pos, "{}", 2);
+ }
+ 
++/* What the marker at s[i, n) says: the text between its quotes, as it is
++ * there. *after is the index of its {. False when it does not fit. */
++static bool container_read_marker(const char *s, size_t i, size_t n,
++		char cur[CONTAINER_MAX], size_t *after)
++{
++	size_t a = i + CONTAINER_MARKER_LEN, b;
++
++	cur[0] = '\0';
++	if (a < n && s[a] == ' ')
++		a++;
++	if (a < n && s[a] == '"') {
++		for (b = ++a; b < n && s[b] != '"'; b++)
++			if (s[b] == '\\')
++				b++;
++		if (b < n && b - a < CONTAINER_MAX) {
++			memcpy(cur, s + a, b - a);
++			cur[b - a] = '\0';
++		}
++		a = b < n ? b + 1 : n;
++	}
++	*after = a;
++	return a < n && s[a] == '{';
++}
++
++/* The prelude s[a, e) of an @container in one that asks `outer`: into q, as
++ * it is written in a marker. False when no container can be what it asks. */
++static bool container_question(const char *s, size_t a, size_t e,
++		const char *outer, char q[CONTAINER_MAX])
++{
++	struct container_cond cond;
++	char plain[CONTAINER_MAX];
++	const char *p = plain;
++	size_t n = 0, k = 0, i;
++	bool any = false, space = false;
++	int r;
++
++	for (i = a; i < e; i++) {
++		if (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
++				s[i] == '\r' || s[i] == '\f') {
++			space = k > 0;
++			continue;
++		}
++		if (k + 3 > sizeof(plain))
++			return false;
++		if (space)
++			plain[k++] = ' ';
++		space = false;
++		plain[k++] = s[i];
++	}
++	while ((r = container_cond_next(&p, plain + k, &cond)) >= 0)
++		any |= r > 0;
++	if (!any)
++		return false;
++	if (outer[0] != '\0') {
++		n = strlen(outer);
++		if (n + 3 > CONTAINER_MAX)
++			return false;
++		memcpy(q, outer, n);
++		memcpy(q + n, "&&", 2);
++		n += 2;
++	}
++	for (i = 0; i < k; i++) {
++		if (n + 3 > CONTAINER_MAX)
++			return false;
++		if (plain[i] == '"' || plain[i] == '\\')
++			q[n++] = '\\';
++		q[n++] = plain[i];
++	}
++	q[n] = '\0';
++	return true;
++}
++
++static bool container_put_marker(char **out, size_t *cap, size_t *pos,
++		const char *q)
++{
++	return layer_put(out, cap, pos, CONTAINER_MARKER,
++			CONTAINER_MARKER_LEN) && (q[0] == '\0' ||
++			(layer_put(out, cap, pos, " \"", 2) &&
++			 layer_put(out, cap, pos, q, strlen(q)) &&
++			 layer_put(out, cap, pos, "\"", 1))) &&
++			layer_put(out, cap, pos, "{}", 2);
++}
++
+ /* The next name of an @layer prelude s[*i, e): comments and white space
+  * dropped, the enclosing layer's name put in front. Stops after the ','
+  * that ends it. False when it is empty, no name or does not fit. */
+@@ -5609,6 +5700,8 @@
+ 	 * earlier pass left, and a count for naming anonymous layers */
+ 	char layer_cur[LAYER_NAME_MAX] = "";
+ 	unsigned int layer_anon = 0;
++	/* Unit 814: and the @container */
++	char container_cur[CONTAINER_MAX] = "";
+ 
+ 	cap = in_size + 256;
+ 	out = (char *)malloc(cap);
+@@ -5618,6 +5711,7 @@
+ 	while (i < in_size) {
+ 		bool is_supports = false;
+ 		bool is_layer = false;
++		bool is_container = false;
+ 		size_t name_len = 0;
+ 
+ 		/* unit 554: a run of bytes that none of the tests below
+@@ -5717,6 +5811,20 @@
+ 			continue;
+ 		}
+ 
++		/* Unit 814: so with these */
++		if (data[i] == '@' && in_size - i > CONTAINER_MARKER_LEN &&
++				memcmp(data + i, CONTAINER_MARKER,
++					CONTAINER_MARKER_LEN) == 0) {
++			size_t b;
++
++			(void) container_read_marker(data, i, in_size,
++					container_cur, &b);
++			if (!layer_put(&out, &cap, &out_pos, data + i, b - i))
++				{ free(out); return NULL; }
++			i = b;
++			continue;
++		}
++
+ 		/* Detect @supports / @layer at this position. Must be at
+ 		 * statement start (preceded by whitespace, ';', '{', '}',
+ 		 * or start-of-input). */
+@@ -5739,11 +5847,17 @@
+ 					    data[i + 6] == '/')) {
+ 					is_layer = true;
+ 					name_len = 6;
++				} else if (i + 11 <= in_size &&
++					   strncasecmp(data + i, "@container",
++						10) == 0 && strchr(" \t\n\r\f(",
++						data[i + 10]) != NULL) {
++					is_container = true;
++					name_len = 10;
+ 				}
+ 			}
+ 		}
+ 
+-		if (!is_supports && !is_layer) {
++		if (!is_supports && !is_layer && !is_container) {
+ 			if (out_pos + 1 >= cap) {
+ 				char *bigger;
+ 				cap = cap * 2 + 64;
+@@ -5901,6 +6015,17 @@
+ 				keep_inner = true;   /* @layer always flattens */
+ 			}
+ 
++			if (is_container) {
++				char q[CONTAINER_MAX];
++
++				keep_inner = container_question(data, j,
++						brace_open, container_cur, q);
++				is_container = keep_inner;
++				if (keep_inner && !container_put_marker(&out,
++						&cap, &out_pos, q))
++					{ free(out); return NULL; }
++			}
++
+ 			if (is_layer) {		/* patch 696 */
+ 				char name[LAYER_NAME_MAX];
+ 				size_t k = j;
+@@ -5950,6 +6075,9 @@
+ 			if (is_layer && !layer_put_marker(&out, &cap,
+ 					&out_pos, layer_cur))
+ 				{ free(out); return NULL; }
++			if (is_container && !container_put_marker(&out, &cap,
++					&out_pos, container_cur))
++				{ free(out); return NULL; }
+ 
+ 			i = brace_close + 1;
+ 		}
+@@ -5968,7 +6096,8 @@
+ macsurf__rewrite_at_rules(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+ {
+-	static const char *const keys[] = { "@layer", "@supports", NULL };
++	static const char *const keys[] = { "@layer", "@supports",
++			"@container", NULL };
+ 	char *out;
+ 	char *next;
+ 	size_t out_size;
+@@ -5987,7 +6116,7 @@
+ 	 * reached libcss, which drops unknown at-rule blocks whole. Run the
+ 	 * pass again while it still finds work; nesting deeper than a few
+ 	 * levels is not seen in practice. */
+-	for (pass = 0; pass < 4 &&
++	for (pass = 0; pass < 7 &&	/* (4, unit 814) */
+ 			macsurf__has_any_ci(out, out_size, keys); pass++) {
+ 		next = macsurf__rewrite_at_rules_impl(out, out_size,
+ 				&next_size, pass + 1);
+@@ -7878,6 +8007,25 @@
+ };
+ 
+ /* unit 555: copy on write (macsurf__rw_cow); true when it changed *w */
++/* Unit 814: is s[i] in the value of container, container-type or
++ * contain, whose `inline-size` is no property? */
++static bool container_value(const char *s, size_t i)
++{
++	size_t e;
++
++	while (i > 0 && s[i - 1] != ':' && s[i - 1] != ';' &&
++			s[i - 1] != '{' && s[i - 1] != '}')
++		i--;
++	if (i == 0 || s[i - 1] != ':')
++		return false;
++	for (e = i - 1; e > 0 && s[e - 1] == ' '; e--)
++		;
++	for (i = e; i > 0 && (macsurf__ident_byte(s[i - 1]) ||
++			s[i - 1] == '-'); i--)
++		;
++	return e - i >= 7 && strncasecmp(s + i, "contain", 7) == 0;
++}
++
+ static bool
+ macsurf__rewrite_logical_properties_run(const char *data, char **w,
+ 		size_t size)
+@@ -7944,6 +8092,9 @@
+ 					lname, llen)) {
+ 				continue;
+ 			}
++			if (lname[0] == 'i' && llen == 11 &&
++					container_value(out, i))
++				continue;
+ 			/* Replace name in place, pad with spaces. */
+ 			if (!macsurf__rw_cow(w, &out, size))
+ 				return false;
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -33,6 +33,7 @@
+ #include "css/hints.h"
+ #include "css/select.h"
+ #include "html/has_watch.h"
++#include "html/container_query.h"
+ #include "dom/html/html_input_element.h"
+ #include "dom/html/html_button_element.h"
+ #include "dom/html/html_select_element.h"
+@@ -160,6 +161,10 @@
+ 		const struct css_selector_sellist *list, bool match);
+ static bool has_known(void *pw, void *node,
+ 		const struct css_selector_sellist *list, bool *match);
++static css_error container_matches(void *pw, void *node, bool pseudo,
++		lwc_string *query, bool *match);
++static css_error container_length(void *pw, void *node, bool pseudo,
++		bool block, css_fixed *length);
+ 
+ static css_select_handler selection_handler = {
+ 	CSS_SELECT_HANDLER_VERSION_1,
+@@ -203,6 +208,8 @@
+ 	node_relative,
+ 	has_tested,
+ 	has_known,
++	container_matches,
++	container_length,
+ };
+ 
+ /**
+@@ -409,6 +416,27 @@
+ 			html_has_known(ctx->has_content, node, list, match);
+ }
+ 
++/* Unit 814 (html/container_query.h) */
++static css_error container_matches(void *pw, void *node, bool pseudo,
++		lwc_string *query, bool *match)
++{
++	nscss_select_ctx *ctx = pw;
++
++	*match = ctx->has_content != NULL && html_container_matches(
++			ctx->has_content, node, pseudo, query);
++	return CSS_OK;
++}
++
++static css_error container_length(void *pw, void *node, bool pseudo,
++		bool block, css_fixed *length)
++{
++	nscss_select_ctx *ctx = pw;
++
++	*length = ctx->has_content == NULL ? 0 : html_container_length(
++			ctx->has_content, node, pseudo, block);
++	return CSS_OK;
++}
++
+ /* exported function documented in css/select.h */
+ bool nscss_has(nscss_select_ctx *ctx, dom_node *n,
+ 		const struct css_selector_sellist *list, bool *match)
+@@ -489,6 +517,12 @@
+ 		styles->styles[CSS_PSEUDO_ELEMENT_NONE] = composed;
+ 	}
+ 
++	/* Unit 814: before what is in it is styled */
++	if (ctx->has_content != NULL)
++		html_container_styled(ctx->has_content, n,
++				styles->styles[CSS_PSEUDO_ELEMENT_NONE],
++				unit_len_ctx);
++
+ 	for (pseudo_element = CSS_PSEUDO_ELEMENT_NONE + 1;
+ 			pseudo_element < CSS_PSEUDO_ELEMENT_COUNT;
+ 			pseudo_element++) {
+diff --git a/content/handlers/html/Makefile b/content/handlers/html/Makefile
+--- a/content/handlers/html/Makefile
++++ b/content/handlers/html/Makefile
+@@ -10,6 +10,7 @@
+ 	css_fetcher.c		\
+ 	shadow_css.c		\
+ 	has_watch.c		\
++	container_query.c	\
+ 	vb_webfont.c		\
+ 	dom_event.c		\
+ 	font.c			\
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -4210,6 +4210,15 @@
+ 	return DOM_NO_ERR;
+ }
+ 
++/* Unit 814: the same for html/container_query.c; NULL: none */
++dom_node *html_composed_parent(dom_node *n);
++dom_node *html_composed_parent(dom_node *n)
++{
++	dom_node *up;
++
++	return vb_composed_parent(n, &up) == DOM_NO_ERR ? up : NULL;
++}
++
+ static dom_exception vb_composed_has_children(dom_node *n, bool *has)
+ {
+ 	dom_node *c = NULL;
+diff --git a/content/handlers/html/container_query.c b/content/handlers/html/container_query.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/container_query.c
+@@ -0,0 +1,859 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 814: a page's containers, and what was asked of them.
++ */
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <dom/dom.h>
++#include <libcss/libcss.h>
++
++#include "utils/utils.h"
++#include "netsurf/content.h"
++#include "netsurf/misc.h"
++#include "content/content_protected.h"
++#include "desktop/gui_internal.h"
++#include "css/utils.h"
++#include "css/container_cond.h"
++#include "html/private.h"
++#include "html/box.h"
++#include "html/box_construct.h"
++#include "html/container_query.h"
++#include "macsurf_debug.h"
++#ifdef WITH_QUICKJS
++#include "javascript/quickjs/macos9_reconvert.h"
++#endif
++
++/** more elements than this are answered by what holds them all */
++#define CQ_MARKS 24
++
++/** times a container may go back to the size it had, without a change of the
++ * document in between, before it is left as it is */
++#define CQ_TURNS 3
++
++#define CQ_NONE UINT32_MAX
++
++/* in the place of a question: a length was asked for */
++#define CQ_WIDTH ((lwc_string *) 1)
++#define CQ_HEIGHT ((lwc_string *) 2)
++
++struct cq_box {
++	dom_node *node;		/**< a reference; NULL: free */
++	lwc_string *name, *type;	/**< of the style; NULL: none, normal */
++	unsigned int axes;	/**< CONTAINER_COND_...: what it contains */
++	bool sized;		/**< it is of a kind that has a size */
++	bool laid_out;		/**< width and height are no guess */
++	bool moved;		/**< in this look at the sizes */
++	uint8_t turns;
++	int width, height;	/**< of its content, CSS pixels */
++	int old_width, old_height;	/**< what it had before that */
++	float em;
++};
++
++struct cq_test {
++	dom_node *node;		/**< a reference; NULL: gone */
++	lwc_string *query;	/**< a reference, or CQ_WIDTH, CQ_HEIGHT */
++	uint32_t box;		/**< who answered, CQ_NONE: nobody (or one of
++				 * several questions) */
++	int answer;		/**< or the length */
++	bool pseudo;
++};
++
++struct html_containers {
++	html_content *c;
++	struct html_containers *next;
++
++	struct cq_box *box;
++	uint32_t n_box, cap_box, used_box;
++	uint32_t *box_slot;	/**< hash of the nodes: index + 1 */
++	uint32_t n_box_slot;	/**< a power of two */
++
++	struct cq_test *test;
++	uint32_t n, cap;
++	uint32_t *slot;
++	uint32_t n_slot;
++	uint32_t looked;	/**< n when detached nodes were last dropped */
++
++	bool others;		/**< there are other containers than at the
++				 * last look */
++	bool late;		/**< a layout nobody has looked at */
++	int vw, vh;		/**< the viewport of the last look */
++	float rem;		/**< the root's font size */
++};
++
++static struct html_containers *cq_all;
++
++static uint32_t cq_hash(const void *node, const void *query)
++{
++	uintptr_t h = (uintptr_t) node / 8 * 31 + (uintptr_t) query / 8 +
++			((uintptr_t) query & 3) * 7;
++
++	return (uint32_t) (h ^ (h >> 11));
++}
++
++static struct html_containers *cq_of(html_content *c, bool make)
++{
++	struct html_containers *w = c->containers;
++
++	if (w == NULL && make) {
++		w = calloc(1, sizeof(*w));
++		if (w == NULL)
++			return NULL;
++		w->c = c;
++		w->next = cq_all;
++		cq_all = c->containers = w;
++	}
++	return w;
++}
++
++/* ---- the containers ----------------------------------------------------- */
++
++static uint32_t cq_box_find(const struct html_containers *w,
++		const dom_node *node)
++{
++	uint32_t h, i;
++
++	if (w->used_box == 0)
++		return CQ_NONE;
++	for (h = cq_hash(node, NULL); (i = w->box_slot[h &
++			(w->n_box_slot - 1)]) != 0; h++)
++		if (w->box[i - 1].node == node)
++			return i - 1;
++	return CQ_NONE;
++}
++
++static bool cq_box_rehash(struct html_containers *w, uint32_t n_slot)
++{
++	uint32_t i, h;
++
++	if (n_slot != w->n_box_slot) {
++		uint32_t *slot = malloc(n_slot * sizeof(*slot));
++
++		if (slot == NULL)
++			return false;
++		free(w->box_slot);
++		w->box_slot = slot;
++		w->n_box_slot = n_slot;
++	}
++	memset(w->box_slot, 0, n_slot * sizeof(*w->box_slot));
++	for (i = 0; i < w->n_box; i++) {
++		if (w->box[i].node == NULL)
++			continue;
++		for (h = cq_hash(w->box[i].node, NULL);
++				w->box_slot[h & (n_slot - 1)] != 0; h++)
++			;
++		w->box_slot[h & (n_slot - 1)] = i + 1;
++	}
++	return true;
++}
++
++static void cq_box_drop(struct html_containers *w, uint32_t i)
++{
++	struct cq_box *b = &w->box[i];
++
++	if (b->name != NULL)
++		lwc_string_unref(b->name);
++	if (b->type != NULL)
++		lwc_string_unref(b->type);
++	dom_node_unref(b->node);
++	memset(b, 0, sizeof(*b));
++	w->used_box--;
++	w->others = true;
++}
++
++static uint32_t cq_box_add(struct html_containers *w, dom_node *node)
++{
++	uint32_t i;
++
++	if ((w->used_box + 1) * 2 > w->n_box_slot && !cq_box_rehash(w,
++			w->n_box_slot == 0 ? 16 : w->n_box_slot * 2))
++		return CQ_NONE;
++	for (i = w->used_box < w->n_box ? 0 : w->n_box; i < w->n_box; i++)
++		if (w->box[i].node == NULL)
++			break;
++	if (i == w->cap_box) {
++		uint32_t cap = w->cap_box == 0 ? 8 : w->cap_box * 2;
++		struct cq_box *box = realloc(w->box, cap * sizeof(*box));
++
++		if (box == NULL)
++			return CQ_NONE;
++		w->box = box;
++		w->cap_box = cap;
++	}
++	if (i == w->n_box)
++		w->n_box++;
++	memset(&w->box[i], 0, sizeof(w->box[i]));
++	w->box[i].node = dom_node_ref(node);
++	w->used_box++;
++	(void) cq_box_rehash(w, w->n_box_slot);
++	return i;
++}
++
++/* the element a node is in, out of shadow trees too; a new reference */
++static dom_node *cq_up(dom_node *node)
++{
++	extern dom_node *html_composed_parent(dom_node *node);
++	dom_node *up = html_composed_parent(node);
++
++	dom_node_unref(node);
++	return up;
++}
++
++/* is a name among those of a container? */
++static bool cq_named(const struct cq_box *b, const char *name, size_t len)
++{
++	char plain[128];
++	const char *p, *end;
++	size_t i, n = 0;
++
++	if (name == NULL)
++		return true;
++	if (b->name == NULL)
++		return false;
++	for (i = 0; i < len && n < sizeof(plain); i++) {
++		if (name[i] == '\\' && i + 1 < len)	/* `\/main` */
++			i++;
++		plain[n++] = name[i];
++	}
++	p = lwc_string_data(b->name);
++	end = p + lwc_string_length(b->name);
++	while (p < end) {
++		const char *e = memchr(p, ' ', (size_t) (end - p));
++
++		if (e == NULL)
++			e = end;
++		if ((size_t) (e - p) == n && memcmp(p, plain, n) == 0)
++			return true;
++		p = e + 1;
++	}
++	return false;
++}
++
++/**
++ * The nearest container of a node that contains these axes and has this name.
++ */
++static uint32_t cq_nearest(const struct html_containers *w, dom_node *node,
++		bool pseudo, const char *name, size_t len, unsigned int axes,
++		bool sized)
++{
++	dom_node *n;
++	uint32_t i;
++
++	if (w->used_box == 0)
++		return CQ_NONE;
++	n = dom_node_ref(node);
++	if (!pseudo)
++		n = cq_up(n);
++	for (; n != NULL; n = cq_up(n)) {
++		i = cq_box_find(w, n);
++		if (i != CQ_NONE && (w->box[i].axes & axes) == axes &&
++				(!sized || w->box[i].sized) &&
++				cq_named(&w->box[i], name, len)) {
++			dom_node_unref(n);
++			return i;
++		}
++	}
++	return CQ_NONE;
++}
++
++static void cq_viewport(const html_content *c, int *w, int *h)
++{
++	*w = FIXTOINT(c->unit_len_ctx.viewport_width);
++	*h = FIXTOINT(c->unit_len_ctx.viewport_height);
++}
++
++/* the width of a container nobody has laid out yet: its own if it has one,
++ * else no more than the container around it, or the page, has */
++static void cq_guess(struct html_containers *w, struct cq_box *b,
++		const css_computed_style *style, const css_unit_ctx *units)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	uint32_t in = cq_nearest(w, b->node, false, NULL, 0,
++			CONTAINER_COND_WIDTH, true);
++
++	cq_viewport(w->c, &b->width, &b->height);
++	if (in != CQ_NONE)
++		b->width = w->box[in].width;
++	if (css_computed_width(style, &len, &unit) == CSS_WIDTH_SET &&
++			(unit == CSS_UNIT_PX || unit == CSS_UNIT_REM ||
++			 unit == CSS_UNIT_EM || unit == CSS_UNIT_PCT))
++		b->width = unit == CSS_UNIT_PCT ?
++				FIXTOINT(FMUL(INTTOFIX(b->width),
++					FDIV(len, F_100))) :
++				FIXTOINT(css_unit_len2css_px(style, units, len,
++					unit));
++	len = 0;
++	unit = CSS_UNIT_PX;
++	if (css_computed_height(style, &len, &unit) == CSS_HEIGHT_SET &&
++			unit == CSS_UNIT_PX)
++		b->height = FIXTOINT(len);
++}
++
++/* a size container is a box of its own: no inline, no part of a table */
++static bool cq_display_sized(const css_computed_style *style, bool root)
++{
++	switch (css_computed_display(style, root)) {
++	case CSS_DISPLAY_NONE:	/* (nothing in it has a style to apply) */
++	case CSS_DISPLAY_CONTENTS:
++	case CSS_DISPLAY_INLINE:
++	case CSS_DISPLAY_TABLE:
++	case CSS_DISPLAY_INLINE_TABLE:
++	case CSS_DISPLAY_TABLE_ROW_GROUP:
++	case CSS_DISPLAY_TABLE_HEADER_GROUP:
++	case CSS_DISPLAY_TABLE_FOOTER_GROUP:
++	case CSS_DISPLAY_TABLE_ROW:
++	case CSS_DISPLAY_TABLE_COLUMN_GROUP:
++	case CSS_DISPLAY_TABLE_COLUMN:
++	case CSS_DISPLAY_TABLE_CELL:
++		return false;
++	default:
++		return true;
++	}
++}
++
++static float cq_font(const css_computed_style *style,
++		const css_unit_ctx *units, float otherwise)
++{
++	css_fixed size = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (style == NULL || css_computed_font_size(style, &size, &unit) !=
++			CSS_FONT_SIZE_DIMENSION)
++		return otherwise;
++	return FIXTOFLT(css_unit_len2css_px(style, units, size, unit));
++}
++
++/* exported function documented in html/container_query.h */
++void html_container_styled(html_content *c, dom_node *node,
++		const css_computed_style *style, const css_unit_ctx *units)
++{
++	struct html_containers *w = c->containers;
++	lwc_string *type = css_computed_vb_container_type(style);
++	lwc_string *name = css_computed_vb_container_name(style);
++	unsigned int axes = 0;
++	struct cq_box *b;
++	uint32_t i;
++	bool fresh;
++
++	if (type == NULL && name == NULL && (w == NULL || w->used_box == 0))
++		return;
++	w = cq_of(c, true);
++	if (w == NULL)
++		return;
++	i = cq_box_find(w, node);
++	if (type == NULL && name == NULL) {
++		if (i != CQ_NONE) {
++			cq_box_drop(w, i);
++			(void) cq_box_rehash(w, w->n_box_slot);
++		}
++		return;
++	}
++	if (type != NULL && lwc_string_data(type)[0] == 'i')
++		axes = CONTAINER_COND_WIDTH;
++	else if (type != NULL && lwc_string_data(type)[1] == 'i')
++		axes = CONTAINER_COND_WIDTH | CONTAINER_COND_HEIGHT;
++	fresh = i == CQ_NONE;
++	if (fresh)
++		i = cq_box_add(w, node);
++	if (i == CQ_NONE)
++		return;
++	b = &w->box[i];
++	/* (another font size has what is in it styled again anyway) */
++	b->em = cq_font(style, units, 16);
++	w->rem = cq_font(units->root_style, units, b->em);
++	if (!fresh && b->type == type && b->name == name)
++		return;
++	if (b->type != NULL)
++		lwc_string_unref(b->type);
++	if (b->name != NULL)
++		lwc_string_unref(b->name);
++	b->type = type != NULL ? lwc_string_ref(type) : NULL;
++	b->name = name != NULL ? lwc_string_ref(name) : NULL;
++	b->axes = axes;
++	if (fresh || !b->laid_out) {
++		b->sized = axes != 0 && cq_display_sized(style, false);
++		if (b->sized)
++			cq_guess(w, b, style, units);
++	}
++	w->others = true;	/* (its ::before has asked already) */
++}
++
++/* ---- the questions ------------------------------------------------------ */
++
++/* one @container, with the commas it may have */
++static bool cq_ask_list(const struct html_containers *w, dom_node *node,
++		bool pseudo, const char *p, const char *end, uint32_t *who)
++{
++	struct container_cond q;
++	bool holds = false;
++	int r;
++
++	while (!holds && (r = container_cond_next(&p, end, &q)) >= 0) {
++		struct container_cond_env env;
++		const struct cq_box *b;
++		uint32_t i;
++		int vw, vh;
++
++		if (r == 0)
++			continue;
++		i = cq_nearest(w, node, pseudo, q.name, q.name_len, q.axes,
++				false);
++		if (i == CQ_NONE)
++			continue;
++		*who = *who == CQ_NONE || *who == i ? i : CQ_NONE - 1;
++		b = &w->box[i];
++		if (q.axes != 0 && !b->sized)
++			continue;
++		cq_viewport(w->c, &vw, &vh);
++		env.width = b->width;
++		env.height = b->height;
++		env.em = b->em;
++		env.rem = w->rem;
++		env.vw = vw;
++		env.vh = vh;
++		holds = container_cond_holds(&q, &env);
++	}
++	return holds;
++}
++
++/* what the marker of css_rewrite.c says: outer&&inner */
++static bool cq_ask(const struct html_containers *w, dom_node *node,
++		bool pseudo, lwc_string *query, uint32_t *who)
++{
++	const char *p = lwc_string_data(query);
++	const char *end = p + lwc_string_length(query), *e;
++
++	*who = CQ_NONE;
++	for (;;) {
++		for (e = p; e + 1 < end && !(e[0] == '&' && e[1] == '&'); e++)
++			;
++		if (e + 1 >= end)
++			e = end;
++		if (!cq_ask_list(w, node, pseudo, p, e, who))
++			return false;
++		if (e == end)
++			return true;
++		p = e + 2;
++		/* (the inner one may have another container) */
++	}
++}
++
++static int cq_length(const struct html_containers *w, dom_node *node,
++		bool pseudo, bool block, uint32_t *who)
++{
++	int vw, vh;
++
++	*who = cq_nearest(w, node, pseudo, NULL, 0, block ?
++			CONTAINER_COND_HEIGHT : CONTAINER_COND_WIDTH, true);
++	if (*who != CQ_NONE)
++		return block ? w->box[*who].height : w->box[*who].width;
++	cq_viewport(w->c, &vw, &vh);
++	return block ? vh : vw;
++}
++
++static struct cq_test *cq_test_find(const struct html_containers *w,
++		const dom_node *node, const lwc_string *query, bool pseudo)
++{
++	uint32_t h, i;
++
++	if (w->n_slot == 0)
++		return NULL;
++	for (h = cq_hash(node, query); (i = w->slot[h & (w->n_slot - 1)]) !=
++			0; h++) {
++		struct cq_test *t = &w->test[i - 1];
++
++		if (t->node == node && t->query == query &&
++				t->pseudo == pseudo)
++			return t;
++	}
++	return NULL;
++}
++
++static void cq_test_gone(struct cq_test *t)
++{
++	if (t->query > CQ_HEIGHT)
++		lwc_string_unref(t->query);
++	dom_node_unref(t->node);
++	t->node = NULL;
++}
++
++static bool cq_rehash(struct html_containers *w, uint32_t n_slot)
++{
++	uint32_t i, h, n = 0;
++
++	if (n_slot != w->n_slot) {
++		uint32_t *slot = malloc(n_slot * sizeof(*slot));
++
++		if (slot == NULL)
++			return false;
++		free(w->slot);
++		w->slot = slot;
++		w->n_slot = n_slot;
++	}
++	memset(w->slot, 0, n_slot * sizeof(*w->slot));
++	for (i = 0; i < w->n; i++) {
++		if (w->test[i].node == NULL)
++			continue;
++		w->test[n] = w->test[i];
++		for (h = cq_hash(w->test[n].node, w->test[n].query);
++				w->slot[h & (n_slot - 1)] != 0; h++)
++			;
++		w->slot[h & (n_slot - 1)] = ++n;
++	}
++	w->n = n;
++	return true;
++}
++
++/* keep an answer */
++static void cq_note(struct html_containers *w, dom_node *node, bool pseudo,
++		lwc_string *query, uint32_t who, int answer)
++{
++	struct cq_test *t = cq_test_find(w, node, query, pseudo);
++	uint32_t h;
++
++	if (t == NULL) {
++		if ((w->n + 1) * 4 > w->n_slot * 3 && !cq_rehash(w,
++				w->n_slot == 0 ? 64 : w->n_slot * 2))
++			return;
++		if (w->n == w->cap) {
++			uint32_t cap = w->cap == 0 ? 48 : w->cap * 2;
++
++			t = realloc(w->test, cap * sizeof(*t));
++			if (t == NULL)
++				return;
++			w->test = t;
++			w->cap = cap;
++		}
++		for (h = cq_hash(node, query);
++				w->slot[h & (w->n_slot - 1)] != 0; h++)
++			;
++		t = &w->test[w->n++];
++		w->slot[h & (w->n_slot - 1)] = w->n;
++		t->node = dom_node_ref(node);
++		t->query = query > CQ_HEIGHT ? lwc_string_ref(query) : query;
++		t->pseudo = pseudo;
++	}
++	t->box = who;
++	t->answer = answer;
++}
++
++/* exported function documented in html/container_query.h */
++bool html_container_matches(html_content *c, dom_node *node, bool pseudo,
++		lwc_string *query)
++{
++	struct html_containers *w = cq_of(c, true);
++	uint32_t who;
++	bool holds;
++
++	if (w == NULL)
++		return false;
++	holds = cq_ask(w, node, pseudo, query, &who);
++	cq_note(w, node, pseudo, query, who, holds);
++	return holds;
++}
++
++/* exported function documented in html/container_query.h */
++css_fixed html_container_length(html_content *c, dom_node *node, bool pseudo,
++		bool block)
++{
++	struct html_containers *w = cq_of(c, true);
++	uint32_t who;
++	int len;
++
++	if (w == NULL)
++		return 0;
++	len = cq_length(w, node, pseudo, block, &who);
++	cq_note(w, node, pseudo, block ? CQ_HEIGHT : CQ_WIDTH, who, len);
++	return INTTOFIX(len);
++}
++
++/* ---- after a layout ----------------------------------------------------- */
++
++/* exported function documented in html/container_query.h */
++void html_container_touched(struct content *base)
++{
++	struct html_containers *w;
++	uint32_t i;
++
++	if (base == NULL || base->handler == NULL ||
++	    base->handler->type() != CONTENT_HTML)
++		return;
++	w = ((html_content *) base)->containers;
++	for (i = 0; w != NULL && i < w->n_box; i++)
++		w->box[i].turns = 0;
++}
++
++/* is it in a document, or in a shadow tree? */
++static bool cq_attached(dom_node *node)
++{
++	dom_node *n = dom_node_ref(node), *up;
++	dom_node_type type = DOM_ELEMENT_NODE;
++
++	while (n != NULL) {
++		if (dom_node_get_node_type(n, &type) != DOM_NO_ERR)
++			type = DOM_ELEMENT_NODE;
++		up = NULL;
++		if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(n);
++		n = up;
++	}
++	return type == DOM_DOCUMENT_NODE || type == DOM_DOCUMENT_FRAGMENT_NODE;
++}
++
++/* the sizes as they are now. Is one another than was? */
++static bool cq_look(struct html_containers *w)
++{
++	const css_fixed dpi = w->c->unit_len_ctx.device_dpi;
++	bool any = false;
++	uint32_t i;
++
++	for (i = 0; i < w->n_box; i++) {
++		struct cq_box *b = &w->box[i];
++		struct box *box;
++		int width, height;
++		bool sized;
++
++		b->moved = false;
++		if (b->node == NULL || b->axes == 0)
++			continue;
++		box = box_for_node(b->node);
++		if (box == NULL)
++			continue;
++		sized = box->type == BOX_BLOCK || box->type == BOX_FLEX ||
++				box->type == BOX_GRID ||
++				box->type == BOX_INLINE_BLOCK ||
++				box->type == BOX_INLINE_FLEX ||
++				box->type == BOX_INLINE_GRID;
++		width = FIXTOINT(css_unit_device2css_px(INTTOFIX(box->width),
++				dpi));
++		height = FIXTOINT(css_unit_device2css_px(INTTOFIX(box->height),
++				dpi));
++		b->laid_out = true;
++		if (sized == b->sized && (!sized || (width == b->width &&
++				(height == b->height ||
++				 !(b->axes & CONTAINER_COND_HEIGHT)))))
++			continue;
++		if (width == b->old_width && height == b->old_height) {
++			if (b->turns >= CQ_TURNS)
++				continue;	/* it would never end */
++			b->turns++;
++		}
++		b->old_width = b->width;
++		b->old_height = b->height;
++		b->width = width;
++		b->height = height;
++		b->sized = sized;
++		b->moved = any = true;
++	}
++	return any;
++}
++
++/* the elements to be styled again */
++struct cq_marks {
++	dom_node *node[CQ_MARKS];
++	uint32_t n;
++	dom_node *all;		/**< what holds them, when they are more */
++	bool many;
++};
++
++static void cq_mark(struct cq_marks *m, dom_node *node)
++{
++	extern void *html_rl_lca(void *a, void *b);
++	dom_node *up;
++	uint32_t k;
++
++	for (k = 0; k < m->n; k++)
++		if (m->node[k] == node)
++			return;
++	if (!m->many && m->n < CQ_MARKS) {
++		m->node[m->n++] = dom_node_ref(node);
++		return;
++	}
++	if (!m->many) {
++		m->many = true;
++		for (k = 0; k < m->n; k++) {
++			/* (of NULL and a node: the node) */
++			up = k > 0 && m->all == NULL ? NULL :
++					html_rl_lca(m->all, m->node[k]);
++			if (m->all != NULL)
++				dom_node_unref(m->all);
++			dom_node_unref(m->node[k]);
++			m->all = up;
++		}
++		m->n = 0;
++	}
++	if (m->all == NULL)
++		return;
++	up = html_rl_lca(m->all, node);
++	dom_node_unref(m->all);
++	m->all = up;
++}
++
++/* exported function documented in html/container_query.h */
++bool html_container_changed(struct content *base, bool late)
++{
++	html_content *c = (html_content *) base;
++	struct html_containers *w;
++	struct cq_marks m;
++	uint32_t i, k, changed = 0;
++	bool moved, all, prune;
++	int vw, vh;
++
++	if (base == NULL || base->handler == NULL ||
++	    base->handler->type() != CONTENT_HTML)
++		return false;
++	w = c->containers;
++	if (w == NULL || (late && !w->late) || c->layout == NULL)
++		return false;
++	w->late = false;
++	cq_viewport(c, &vw, &vh);
++	all = w->others || vw != w->vw || vh != w->vh;
++	w->others = false;
++	w->vw = vw;
++	w->vh = vh;
++	moved = cq_look(w);
++	if (!moved && !all)
++		return false;
++
++	memset(&m, 0, sizeof(m));
++	prune = w->n > w->looked * 2 + 64;
++	for (i = 0; i < w->n; i++) {
++		struct cq_test *t = &w->test[i];
++		uint32_t who;
++		int answer;
++
++		if (t->node == NULL)
++			continue;
++		if (prune && !cq_attached(t->node)) {
++			cq_test_gone(t);
++			continue;
++		}
++		if (!all && t->box < w->n_box && !w->box[t->box].moved)
++			continue;
++		if (t->query <= CQ_HEIGHT)
++			answer = cq_length(w, t->node, t->pseudo,
++					t->query == CQ_HEIGHT, &who);
++		else
++			answer = cq_ask(w, t->node, t->pseudo, t->query, &who);
++		t->box = who;
++		if (answer == t->answer)
++			continue;
++		t->answer = answer;
++		if (!prune && !cq_attached(t->node))
++			continue;
++		changed++;
++		cq_mark(&m, t->node);
++	}
++	if (prune) {
++		for (i = 0; i < w->n_box; i++)
++			if (w->box[i].node != NULL &&
++					!cq_attached(w->box[i].node))
++				cq_box_drop(w, i);
++		(void) cq_box_rehash(w, w->n_box_slot);
++		(void) cq_rehash(w, w->n_slot);
++		w->others = false;
++		w->looked = w->n;
++	}
++	if (changed == 0)
++		return false;
++
++	macsurf_debug_log_writef("LIFE container: %u of %u answers of %u "
++			"containers changed, %u elements to style%s",
++			(unsigned) changed, (unsigned) w->n,
++			(unsigned) w->used_box, (unsigned) (m.many ? 1 : m.n),
++			m.many ? " (what holds them all)" : "");
++#ifdef WITH_QUICKJS
++	for (k = 0; k < m.n; k++)
++		macos9_js_mark_restyle(base, m.node[k]);
++	if (m.many) {
++		if (m.all != NULL)
++			macos9_js_mark_restyle(base, m.all);
++		else
++			macos9_js_mark_dom_dirty(base);
++	}
++#endif
++	for (k = 0; k < m.n; k++)
++		dom_node_unref(m.node[k]);
++	if (m.all != NULL)
++		dom_node_unref(m.all);
++	return true;
++}
++
++/* exported function documented in html/container_query.h */
++void html_container_settle(void)
++{
++#ifdef WITH_QUICKJS
++	extern int macos9_reconvert_flush_extra(void *cv);
++	static bool settling;
++	struct html_containers *w;
++	html_content *c;
++
++	if (settling)
++		return;
++	settling = true;
++again:
++	for (w = cq_all; w != NULL; w = w->next) {
++		c = w->c;
++		if (html_container_changed(&c->base, false)) {
++			/* (it goes on while there is something to answer; if
++			 * now is not the time, the marks wait for theirs) */
++			(void) macos9_reconvert_flush_extra(&c->base);
++			for (w = cq_all; w != NULL && w->c != c; w = w->next)
++				;
++			if (w == NULL)
++				goto again;	/* that page has gone */
++		}
++	}
++	settling = false;
++#endif
++}
++
++static void cq_soon(void *p)
++{
++	(void) p;
++	html_container_settle();
++}
++
++/* exported function documented in html/container_query.h */
++void html_container_laid_out(html_content *c)
++{
++	if (c->containers == NULL)
++		return;
++	c->containers->late = true;
++	guit->misc->schedule(0, cq_soon, NULL);
++}
++
++/* exported function documented in html/container_query.h */
++void html_container_free(html_content *c)
++{
++	struct html_containers *w = c->containers, **p;
++	uint32_t i;
++
++	if (w == NULL)
++		return;
++	for (p = &cq_all; *p != w; p = &(*p)->next)
++		;
++	*p = w->next;
++	for (i = 0; i < w->n; i++)
++		if (w->test[i].node != NULL)
++			cq_test_gone(&w->test[i]);
++	for (i = 0; i < w->n_box; i++)
++		if (w->box[i].node != NULL)
++			cq_box_drop(w, i);
++	free(w->test);
++	free(w->slot);
++	free(w->box);
++	free(w->box_slot);
++	free(w);
++	c->containers = NULL;
++}
+diff --git a/content/handlers/html/container_query.h b/content/handlers/html/container_query.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/container_query.h
+@@ -0,0 +1,70 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 814: a page's containers, and what was asked of them.
++ *
++ * How large a container is, only the layout can tell, and what is in it is
++ * styled before that. So: styles are selected with the size a container had
++ * at the last layout (before the first one: a guess), each question is kept
++ * with its answer, and after a layout those are asked again whose container
++ * has another size. An element whose answer is another now is styled again,
++ * with what is in it, by the local rebuilds that answer a script's changes.
++ * A container's width does not come from what is in it (layout.c), so that
++ * is one more round for each container in a container; HTML_CONTAINER_ROUNDS
++ * is the end in any case.
++ *
++ * A page without container-type or @container has none of this
++ * (html_content.containers is NULL).
++ */
++
++#ifndef NETSURF_HTML_CONTAINER_QUERY_H
++#define NETSURF_HTML_CONTAINER_QUERY_H
++
++#include <stdbool.h>
++#include <libwapcaplet/libwapcaplet.h>
++#include <libcss/libcss.h>
++
++struct content;
++struct html_content;
++struct dom_node;
++
++#define HTML_CONTAINER_ROUNDS 8
++
++/** The style selected for a node, and the units it was with: a container? */
++void html_container_styled(struct html_content *c, struct dom_node *node,
++		const css_computed_style *style, const css_unit_ctx *units);
++
++/** Is what an @container asks true for node (pseudo: in it)? */
++bool html_container_matches(struct html_content *c, struct dom_node *node,
++		bool pseudo, lwc_string *query);
++
++/** What cqi (block: cqb) is a hundredth of there, in CSS pixels */
++css_fixed html_container_length(struct html_content *c, struct dom_node *node,
++		bool pseudo, bool block);
++
++/** A layout is done: look at the sizes soon */
++void html_container_laid_out(struct html_content *c);
++
++/** The document has changed */
++void html_container_touched(struct content *c);
++
++/**
++ * Look at the containers' sizes and mark what is to be styled again.
++ *
++ * \param late  only if a layout is done that nobody has looked at since
++ * \return whether anything is marked
++ */
++bool html_container_changed(struct content *c, bool late);
++
++/** All pages: do so and have the marks answered */
++void html_container_settle(void);
++
++/** The page goes */
++void html_container_free(struct html_content *c);
++
++#endif
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -168,6 +168,7 @@
+ 
+ #include "html/shadow_css.h"
+ #include "html/has_watch.h"
++#include "html/container_query.h"
+ #include "html/css.h"
+ 
+ /* Count parsed Facebook data-sjs nodes directly from libdom at the instant
+@@ -6845,6 +6846,7 @@
+ 	selection_reinit(htmlc->sel);
+ 
+ 	htmlc->reflowing = false;
++	html_container_laid_out(htmlc);
+ 	htmlc->had_initial_layout = true;
+ 	htmlc->late_reflow_pending = false;
+ 
+@@ -21680,6 +21682,7 @@
+ 
+ 	html_shadow_free(html);	/* unit 769: before its nodes go */
+ 	html_has_free(html);	/* unit 804 */
++	html_container_free(html);
+ 	if (html->document != NULL) {
+ #ifdef __MACOS9__
+ 		if (html->ms_diag_doc_id != 0) {
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -2333,6 +2333,8 @@
+ 			!(block->flags & SVG_INLINE)) {	/* unit 623 */
+ 		min = 0;
+ 	}
++	if (lh__contained(block) & CONTAINED_WIDTH)
++		min = max = 0;	/* Unit 814 */
+ 
+ 	/* VitaBrowser patch 334: a flex item's specified width is its
+ 	 * max-content contribution. The block below skips flex items (their
+@@ -2605,6 +2607,8 @@
+ 	if (css_computed_display(box->style, false) == CSS_DISPLAY_FLOW_ROOT ||
+ 			css_computed_vb_line_clamp(box->style) > 0)	/* 791 */
+ 		return true;
++	if (lh__contained(box) != 0)	/* Unit 814 */
++		return true;
+ 	/* unit 788: columns are one too (as at MULTICOL_HINT) */
+ 	return box->type == BOX_BLOCK &&
+ 			((css_computed_column_count(box->style, &count) ==
+@@ -9862,6 +9866,8 @@
+ 	}
+ 
+ 	layout_clamp(block);
++	if (lh__contained(block) & CONTAINED_HEIGHT)	/* Unit 814 */
++		cy = block->padding[TOP];
+ 	lh__grow_ratio_height(block, cy - block->padding[TOP]);
+ 	if (block->height == AUTO) {
+ 		block->height = cy - block->padding[TOP];
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -2784,7 +2784,8 @@
+ 			 * ancestor rescue below. */
+ 			available_width = flex->width;
+ 		} else if (flex->type == BOX_INLINE_FLEX && flex->width == 0 &&
+-				flex->max_width == 0) {
++				(flex->max_width == 0 || /* Unit 814 */
++				 (lh__contained(flex) & CONTAINED_WIDTH))) {
+ 			/* unit 809: nothing in it is wider */
+ 			available_width = 0;
+ 		} else if (paired <= 0) {
+@@ -3030,8 +3031,11 @@
+ 		}
+ 	}
+ 
+-	lh__grow_ratio_height(flex, ctx->horizontal ? ctx->cross_size :
+-			ctx->main_size);
++	if (!(lh__contained(flex) & CONTAINED_HEIGHT))
++		lh__grow_ratio_height(flex, ctx->horizontal ? ctx->cross_size :
++				ctx->main_size);
++	else if (flex->height == AUTO)
++		flex->height = 0;	/* Unit 814 */
+ 	if (flex->height == AUTO) {
+ 		flex->height = ctx->horizontal ?
+ 				ctx->cross_size :
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -2657,7 +2657,8 @@
+ 			grid->width = stf;
+ 		/* unit 809: nothing in it is wider */
+ 		empty = grid->type == BOX_INLINE_GRID && stf == 0 &&
+-				grid->max_width == 0;
++				(grid->max_width == 0 || /* Unit 814 */
++				 (lh__contained(grid) & CONTAINED_WIDTH));
+ 	}
+ 
+ 	/* unit 616: a stretched item takes its stretched height as definite */
+@@ -2739,7 +2740,7 @@
+ 		if (g.track[1][i].pct > 0)
+ 			by_pct = true;
+ 	if (height < 0) {
+-		height = total;
++		height = lh__contained(grid) & CONTAINED_HEIGHT ? 0 : total;
+ 		if (max_height >= 0 && height > grid__u(max_height))
+ 			height = grid__u(max_height);
+ 		if (height < grid__u(min_height))
+@@ -2848,7 +2849,8 @@
+ 	}
+ 
+ 	grid->height = grid__px(height);
+-	lh__grow_ratio_height(grid, grid__px(total));
++	if (!(lh__contained(grid) & CONTAINED_HEIGHT))	/* Unit 814 */
++		lh__grow_ratio_height(grid, grid__px(total));
+ 	grid__free(&g);
+ 	return true;
+ }
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -279,6 +279,33 @@
+ 	return (b->object != NULL) ? content_get_height(b->object) : b->obj_h;
+ }
+ 
++static inline bool lh__box_is_object(const struct box *b);
++
++/**
++ * Unit 814: which sizes of the box are not to come from what is in it,
++ * as a container for questions about them (CSS Contain 3): 0, CONTAINED_WIDTH
++ * or both.
++ */
++#define CONTAINED_WIDTH 1u
++#define CONTAINED_HEIGHT 2u
++static inline unsigned int lh__contained(const struct box *b)
++{
++	lwc_string *type;
++
++	if (b->style == NULL || (type = css_computed_vb_container_type(
++			b->style)) == NULL || lh__box_is_object(b) ||
++			b->gadget != NULL || (b->type != BOX_BLOCK &&
++			b->type != BOX_FLEX && b->type != BOX_GRID &&
++			b->type != BOX_INLINE_BLOCK &&
++			b->type != BOX_INLINE_FLEX &&
++			b->type != BOX_INLINE_GRID))
++		return 0;
++	/* `inline-size`, `size`, `scroll-state` */
++	return lwc_string_data(type)[0] == 'i' ? CONTAINED_WIDTH :
++			lwc_string_data(type)[1] == 'i' ?
++			CONTAINED_WIDTH | CONTAINED_HEIGHT : 0;
++}
++
+ /** Layout helper: Check whether box is an object. */
+ static inline bool lh__box_is_object(const struct box *b)
+ {
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -192,6 +192,8 @@
+ 	bool has_quirk_text;	/**< unit 806: in quirks mode, the colour of */
+ 	css_color quirk_text;	/**< the body's text, for its tables */
+ 	struct html_has_watch *has_watch;	/**< unit 804; NULL: no :has() tested */
++	/** html/container_query.h; NULL: no container, no @container */
++	struct html_containers *containers;
+ 	struct html_link_event *link_events;
+ 	struct html_link_load *link_loads;
+ 
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -1973,6 +1973,20 @@
+ }
+ 
+ /* unit 798 */
++/* Unit 814: 1 the names, 2 the type, 3 both */
++static void f_container(struct cv *c, int arg)
++{
++	lwc_string *name = css_computed_vb_container_name(c->st);
++	lwc_string *type = css_computed_vb_container_type(c->st);
++
++	if (arg & 1)
++		put(c->out, name != NULL ? lwc_string_data(name) : "none");
++	if (arg == 3 && type != NULL)
++		put(c->out, " / ");
++	if (arg == 2 || (arg == 3 && type != NULL))
++		put(c->out, type != NULL ? lwc_string_data(type) : "normal");
++}
++
+ static void f_filter(struct cv *c, int arg)
+ {
+ 	static const char *const names[] = { "", "grayscale", "sepia",
+@@ -2584,10 +2598,12 @@
+ 		f_columns, 2, NULL, 0 },
+ 	{ "contain", "none",
+ 		NULL, 0, NULL, CV_LONG },
++	{ "container", "",
++		f_container, 3, NULL, 0 },
+ 	{ "container-name", "none",
+-		NULL, 0, NULL, CV_LONG },
++		f_container, 1, NULL, CV_LONG },
+ 	{ "container-type", "normal",
+-		NULL, 0, NULL, CV_LONG },
++		f_container, 2, NULL, CV_LONG },
+ 	{ "content", "normal",
+ 		f_content, 0, NULL, CV_LONG },
+ 	{ "content-visibility", "visible",
+diff --git a/content/handlers/javascript/quickjs/declared_style.c b/content/handlers/javascript/quickjs/declared_style.c
+--- a/content/handlers/javascript/quickjs/declared_style.c
++++ b/content/handlers/javascript/quickjs/declared_style.c
+@@ -1222,6 +1222,7 @@
+ 		0 },
+ 	{ "container-type", "normal size inline-size scroll-state", 1, 2,
+ 		false, 0 },
++	{ "container-name", "X", 1, 100, false, FORM_CASE },
+ 	{ "-webkit-line-clamp", "I none", 1, 1, false, 0 },
+ 	{ "-webkit-box-orient", "horizontal vertical inline-axis block-axis",
+ 		1, 1, false, 0 },
+@@ -1392,7 +1393,7 @@
+ 	SH_BORDER,	/* that for the four sides */
+ 	SH_FLEX, SH_ANY,	/* each part to the first longhand it fits */
+ 	SH_LIST,	/* the same, in lists: transition, animation */
+-	SH_FONT, SH_BACKGROUND,
++	SH_FONT, SH_BACKGROUND, SH_CONTAINER,
+ 	SH_OPAQUE	/* its longhands are not read from it */
+ };
+ 
+@@ -1517,7 +1518,7 @@
+ 		NULL },
+ 	{ "text-emphasis", SH_OPAQUE, "text-emphasis-style"
+ 		" text-emphasis-color", NULL },
+-	{ "container", SH_OPAQUE, "container-name container-type", NULL },
++	{ "container", SH_CONTAINER, "container-name container-type", NULL },
+ };
+ 
+ /* names cv_name() does not know */
+@@ -1957,6 +1958,21 @@
+ 			return false;
+ 		n = 0;
+ 	}
++	if (strncmp(name, "container-", 10) == 0) {	/* Unit 814 */
++		const char *at = s;
++		bool type = name[10] == 't', states = false, alone = false;
++
++		for (n = 0; next_part(&at, end, &p); n++) {
++			if (is_word(&p, type ? "normal" : "none"))
++				alone = true;
++			else if (type ? is_word(&p, "scroll-state") :
++					is_word(&p, "and or not default"))
++				states = true;
++		}
++		if ((alone && n > 1) || (type ? n > 1 && !states : states))
++			return false;
++		n = 0;
++	}
+ 	if (strcmp(name, "transform-origin") == 0) {
+ 		const char *at = s, *two = end;
+ 
+@@ -2345,6 +2361,19 @@
+ 			set_piece(&x->v[k], at, len);
+ 		}
+ 	switch (h->kind) {
++	case SH_CONTAINER:	/* Unit 814: names / type */
++		at = s;
++		stop[0] = end;
++		while (next_part(&at, end, &p))
++			if (p.kind == PART_SLASH) {
++				stop[0] = p.s;
++				break;
++			}
++		if (stop[0] == end)
++			put(&x->v[1], "normal");
++		else if (!longhand_value("container-type", at, end, &x->v[1]))
++			return false;
++		return longhand_value("container-name", s, stop[0], &x->v[0]);
+ 	case SH_SIDES:
+ 	case SH_PAIR:
+ 	case SH_LINES: {
+@@ -2604,6 +2633,13 @@
+ 			put(out, x->v[1].p);
+ 		}
+ 		return true;
++	case SH_CONTAINER:
++		put(out, x->v[0].p);
++		if (strcmp(x->v[1].p, "normal") != 0) {
++			put(out, " / ");
++			put(out, x->v[1].p);
++		}
++		return true;
+ 	case SH_LINES:
+ 		for (n = x->n; n > 1; n--) {
+ 			const struct cv_buf *from = &x->v[n == 4 ? 1 : n == 3 ||
+@@ -3181,7 +3217,8 @@
+ 
+ 		if ((h->kind != SH_SIDES && h->kind != SH_PAIR && h->kind !=
+ 				SH_RADIUS && h->kind != SH_LINE && h->kind !=
+-				SH_LINES && h->kind != SH_FLEX) || b->n < count_words(h->parts) ||
++				SH_LINES && h->kind != SH_FLEX &&
++				h->kind != SH_CONTAINER) || b->n < count_words(h->parts) ||
+ 				!word_in(h->parts, name, strlen(name)) ||
+ 				h->name[0] == 'p')
+ 			continue;
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -27,6 +27,7 @@
+ #include <string.h>
+ 
+ #include "html/has_watch.h"
++#include "html/container_query.h"
+ #include "macos9.h"
+ #include "macsurf_debug.h"
+ #include "content/handlers/html/shadow_css.h"
+@@ -2045,10 +2046,16 @@
+ int
+ macos9_reconvert_flush_now(void *cv)
+ {
+-	int r;
++	int r, i;
+ 
+ 	vb_phase_enter(VB_PH_REBUILD);
++	html_container_changed(cv, true);
+ 	r = macos9_reconvert_flush_now_inner(cv);
++	/* Unit 814: the containers have other sizes now, and what is in
++	 * them another style, and what is in those ... */
++	for (i = 0; r != 0 && i < HTML_CONTAINER_ROUNDS &&
++			html_container_changed(cv, false); i++)
++		r = macos9_reconvert_flush_now_inner(cv) != 0 || r;
+ 	vb_phase_leave(VB_PH_REBUILD);
+ 	return r;
+ }
+@@ -2245,6 +2252,7 @@
+ {
+ 	vb_phase_enter(VB_PH_REBUILD);	/* unit 644 */
+ 	macos9_reconvert_cb_inner(p);
++	html_container_settle();
+ 	vb_phase_leave(VB_PH_REBUILD);
+ }
+ 
+@@ -2666,8 +2674,10 @@
+ 		return;
+ 
+ 	/* unit 804: not the marks that answer a change (":host", ":focus") */
+-	if (attr_name == NULL || attr_name[0] != ':')
++	if (attr_name == NULL || attr_name[0] != ':') {
+ 		html_has_dirty(c, kind == MACOS9_DOMMUT_SETATTR_STYLE);
++		html_container_touched(c);
++	}
+ 
+ 	/* VitaBrowser patch 488: shadow trees are drawn (box_construct.c's
+ 	 * composed tree), but a change inside one is on a node outside the
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -54,6 +54,7 @@
+ #include "content/handlers/html/box_construct.h"
+ #include "content/handlers/html/shadow_css.h"
+ #include "content/handlers/html/css.h"	/* unit 590: html_css_sheets_settled */
++#include "content/handlers/html/container_query.h"
+ #include "content/handlers/html/vb_phase.h"	/* unit 644 */
+ /* cross-realm frame bridge (window.parent / iframe.contentWindow /
+  * postMessage): struct browser_window's jsheap/name/parent fields for
+@@ -12090,6 +12091,10 @@
+ 	if (content->handler != NULL && content->handler->type() == CONTENT_HTML)
+ 		qjs_geometry_styles(ctx, content);
+ 
++	/* Unit 814: the last layout may have changed what is in a
++	 * container */
++	(void) html_container_changed(content, true);
++
+ 	/* #265 - settle-once-per-execution (see the flag comment above the
+ 	 * counters): one flush per JS burst is all a script needs, so once
+ 	 * settled, answer from the current box tree without paying for
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -2350,7 +2350,9 @@
+ "\t\tswitch (name) {\n"
+ "\t\tcase 'media': r = base(MediaRule, 4, sheet, parent); break;\n"
+ "\t\tcase 'supports': r = base(SupportsRule, 12, sheet, parent); break;\n"
+-"\t\tcase 'container': r = base(ContainerRule, 0, sheet, parent); break;\n"
++"\t\tcase 'container':\n"
++"\t\t\tif (!rest || /^(?:none|and|or)(?![-\\w\\\\])/i.test(rest)) return null;\n"
++"\t\t\tr = base(ContainerRule, 0, sheet, parent); break;\n"
+ "\t\tcase 'layer': r = base(LayerBlock, 0, sheet, parent); break;\n"
+ "\t\tcase 'document': case 'scope': case 'starting-style': r = base(Grouping, 0, sheet, parent); break;\n"
+ "\t\tcase 'keyframes':\n"
+@@ -2423,6 +2425,35 @@
+ "\t\treturn o;\n"
+ "\t}\n"
+ "\tgetter(Condition.prototype, 'conditionText', function () { return this._cond; });\n"
++"\t/* unit 814: what is asked, as browsers write it */\n"
++"\tfunction asked(t) {\n"
++"\t\treturn t.replace(/\\(\\s*((?:m(?:in|ax)-)?(?:width|height|(?:inline|block)-size|aspect-ratio)|orientation|--[-\\w]+)\\s*:\\s*/gi, '($1: ').replace(/\\s*(<=|>=|[<>]|(?<![<>])=)\\s*/g, ' $1 ')\n"
++"\t\t\t.replace(/\\(\\s+/g, '(').replace(/\\s+\\)/g, ')').replace(/\\s*,\\s*/g, ', ')\n"
++"\t\t\t.replace(/([(\\s])(AND|OR|NOT)(?=\\s)/gi, function (m, a, b) { return a + b.toLowerCase(); });\n"
++"\t}\n"
++"\tfunction container(r) {\n"
++"\t\tif (r._query === undefined) {\n"
++"\t\t\tvar t = asked(r._cond), list = stopComma(t),\n"
++"\t\t\t\tm = /^(?!not\\s)((?:\\\\.|[-\\w\\u0080-\\uffff])+)(?:\\s+(.*))?$/i.exec(t);\n"
++"\t\t\tdefine(r, '_name', !list && m ? m[1] : '');\n"
++"\t\t\tdefine(r, '_query', list ? '' : m ? m[2] || '' : t);\n"
++"\t\t\tr._cond = t;\n"
++"\t\t}\n"
++"\t\treturn r;\n"
++"\t}\n"
++"\t/* is there a comma outside of brackets? */\n"
++"\tfunction stopComma(t) {\n"
++"\t\tfor (var i = 0, n = 0; i < t.length; i++) {\n"
++"\t\t\tvar c = t.charAt(i);\n"
++"\t\t\tif (c === '(') n++;\n"
++"\t\t\telse if (c === ')') n--;\n"
++"\t\t\telse if (c === ',' && n === 0) return true;\n"
++"\t\t}\n"
++"\t\treturn false;\n"
++"\t}\n"
++"\tgetter(ContainerRule.prototype, 'conditionText', function () { return container(this)._cond; });\n"
++"\tgetter(ContainerRule.prototype, 'containerName', function () { return container(this)._name; });\n"
++"\tgetter(ContainerRule.prototype, 'containerQuery', function () { return container(this)._query; });\n"
+ "\tgetter(MediaRule.prototype, 'media', function () { return mediaList(this._cond); });\n"
+ "\tgetter(LayerBlock.prototype, 'name', function () { return this._cond; });\n"
+ "\tgetter(LayerStatement.prototype, 'nameList', function () { return this._cond.split(/\\s*,\\s*/); });\n"
+@@ -8062,7 +8093,9 @@
+ "\t\t/* unit 807 */\n"
+ "\t\t'transition-property transition-duration transition-timing-function transition-delay animation-name animation-duration ' +\n"
+ "\t\t'animation-timing-function animation-delay animation-iteration-count animation-direction animation-fill-mode ' +\n"
+-"\t\t'animation-play-state').split(' ');\n"
++"\t\t'animation-play-state ' +\n"
++"\t\t/* unit 814 */\n"
++"\t\t'container container-name container-type').split(' ');\n"
+ "\tvar known = {};\n"
+ "\tprops.forEach(function (p) { known[p] = true; });\n"
+ "\tfunction one(p, v) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -2349,7 +2349,9 @@
+ 		switch (name) {
+ 		case 'media': r = base(MediaRule, 4, sheet, parent); break;
+ 		case 'supports': r = base(SupportsRule, 12, sheet, parent); break;
+-		case 'container': r = base(ContainerRule, 0, sheet, parent); break;
++		case 'container':
++			if (!rest || /^(?:none|and|or)(?![-\w\\])/i.test(rest)) return null;
++			r = base(ContainerRule, 0, sheet, parent); break;
+ 		case 'layer': r = base(LayerBlock, 0, sheet, parent); break;
+ 		case 'document': case 'scope': case 'starting-style': r = base(Grouping, 0, sheet, parent); break;
+ 		case 'keyframes':
+@@ -2422,6 +2424,35 @@
+ 		return o;
+ 	}
+ 	getter(Condition.prototype, 'conditionText', function () { return this._cond; });
++	/* unit 814: what is asked, as browsers write it */
++	function asked(t) {
++		return t.replace(/\(\s*((?:m(?:in|ax)-)?(?:width|height|(?:inline|block)-size|aspect-ratio)|orientation|--[-\w]+)\s*:\s*/gi, '($1: ').replace(/\s*(<=|>=|[<>]|(?<![<>])=)\s*/g, ' $1 ')
++			.replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/\s*,\s*/g, ', ')
++			.replace(/([(\s])(AND|OR|NOT)(?=\s)/gi, function (m, a, b) { return a + b.toLowerCase(); });
++	}
++	function container(r) {
++		if (r._query === undefined) {
++			var t = asked(r._cond), list = stopComma(t),
++				m = /^(?!not\s)((?:\\.|[-\w\u0080-\uffff])+)(?:\s+(.*))?$/i.exec(t);
++			define(r, '_name', !list && m ? m[1] : '');
++			define(r, '_query', list ? '' : m ? m[2] || '' : t);
++			r._cond = t;
++		}
++		return r;
++	}
++	/* is there a comma outside of brackets? */
++	function stopComma(t) {
++		for (var i = 0, n = 0; i < t.length; i++) {
++			var c = t.charAt(i);
++			if (c === '(') n++;
++			else if (c === ')') n--;
++			else if (c === ',' && n === 0) return true;
++		}
++		return false;
++	}
++	getter(ContainerRule.prototype, 'conditionText', function () { return container(this)._cond; });
++	getter(ContainerRule.prototype, 'containerName', function () { return container(this)._name; });
++	getter(ContainerRule.prototype, 'containerQuery', function () { return container(this)._query; });
+ 	getter(MediaRule.prototype, 'media', function () { return mediaList(this._cond); });
+ 	getter(LayerBlock.prototype, 'name', function () { return this._cond; });
+ 	getter(LayerStatement.prototype, 'nameList', function () { return this._cond.split(/\s*,\s*/); });
+@@ -8061,7 +8092,9 @@
+ 		/* unit 807 */
+ 		'transition-property transition-duration transition-timing-function transition-delay animation-name animation-duration ' +
+ 		'animation-timing-function animation-delay animation-iteration-count animation-direction animation-fill-mode ' +
+-		'animation-play-state').split(' ');
++		'animation-play-state ' +
++		/* unit 814 */
++		'container container-name container-type').split(' ');
+ 	var known = {};
+ 	props.forEach(function (p) { known[p] = true; });
+ 	function one(p, v) {

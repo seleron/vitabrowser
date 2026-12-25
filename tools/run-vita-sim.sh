@@ -990,6 +990,8 @@ CSS-811-svg-page file:///app0:/testpages/CSS-811-svg-page.html
 JS-812-scroll-bars file:///app0:/testpages/JS-812-scroll-bars.html
 CSS-812-bars file:///app0:/testpages/CSS-812-bars.html
 JS-813-return-false file:///app0:/testpages/JS-813-return-false.html
+JS-814-container file:///app0:/testpages/JS-814-container.html
+CSS-814-container file:///app0:/testpages/CSS-814-container.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4462,6 +4464,12 @@ u813=$(grep -a 'gw url' "$OUT/tap813/part/ux0:data/VitaBrowser/log.txt" | tail -
 echo "  JS-813-taps part, the window's address: ${u813:-none} (#x)"
 [ "$u813" = "#x" ] || bad813="$bad813 address"
 [ -z "$bad813" ] || fail "taps on links within the page:$bad813"
+# Unit 814: container queries: what @container rules and cq units come to (values and points are Chromium's).
+s814=$(pgseg JS-814-container | sed -n 's/.*\(CQ814: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+b814=$(pts808 CSS-814-container samples-814.txt 3)
+echo "  JS-814-container: ${s814:-no result} (CQ814: 915/915 passed); CSS-814-container: ${b814:-no picture} (406 of 406)"
+pgseg JS-814-container | grep -o '\[js\] .*WANTED.*\|\[js\] CQ814 FAIL.*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s814" = "CQ814: 915/915 passed" ] && [ "$b814" = "|406 of 406" ] || fail "container queries (JS-814-container, CSS-814-container)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

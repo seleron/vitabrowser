@@ -38181,3 +38181,29 @@ Memory-error build (ASan with libcss and libsvgtiny, leaks, UBSan): 887 pages an
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate813.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 814: container queries
+
+**Problem.** `@container` rules were dropped as an unknown at-rule, `container-type` and `container-name` were not known, and a length like `10cqw` dropped its declaration. In the style sheets saved from the scorecard sites: claude.ai 887 rules and 505 lengths, gitlab 510 and 22, vercel 257 and 1058, cnn 144 and 47; also github, stripe, apnews, reddit.
+
+**Fix (patch 814, libcss and netsurf).**
+- `css_rewrite.c` unwraps an `@container` as it does `@layer` and leaves marks with the question. libcss keeps, per sheet, which rules a question belongs to, and asks netsurf when all else of a rule matches.
+- `container_query.c` answers with the size the container had at the last layout; before the first one with a guess (its own width, else that of what is around it). Every answer is noted.
+- After a layout that gives a container another size its questions are asked again, and the elements whose answer changed are styled again. This happens before a script reads a size, in the same flush, or by itself when nobody reads.
+- It ends: a container's size does not come from what is in it, so there is one more round per level of nesting. Besides that, 8 rounds in a flush, and a container that goes to and fro 3 times stays as it is.
+- Lengths in `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax` are made where the declaration applies.
+- Layout: the width (and for `size` the height) of a container is not taken from its content, and it holds its floats and margins.
+- `getComputedStyle`, `el.style`, `CSS.supports()`, `CSSContainerRule`.
+
+**Tests.** `JS-814-container` (915 values from Chromium: questions, sizes, units, changes by script, shadow trees, CSSOM): all; 557 of 913 before. `CSS-814-container` (406 points of Chromium's picture, no script reads a size): 406; 257 before.
+39 disarms, 29 noticed; the other ten: looking again after a layout and after a rebuild (each does for the other; both out is noticed), the first guess (saves a round), elements out of the document (work and memory only), the count of 3 turns (tried by hand without containment: 47296 rounds in 2.5 s without it, 8 with it), sharing styles between siblings (libcss shares none on these pages), an unknown question (dropped before), `conditionText` (read after `containerName`).
+All 726 comparable pages against Chromium's first screens: mean distance 0.909 before and after, none farther (three that looked so gave the same on both builds when run alone).
+Memory-error build (ASan with libcss, leaks, UBSan): 889 pages, no report. There the test page at first scored 905 to 908: measuring in one run of script has a time limit (unit 708), and a slow build passes it. The page pauses between its groups now (all right in that build too).
+
+**Cost.** A page without containers: one test of a count per matched rule, two reads per style, 8 bytes more per computed style. 1200 containers with 6000 answers, all changing at once: about 145 ms on the PC (36 ms for a change of width alone). The Vita was not measured.
+
+**Left.** `style()` and `scroll-state()` questions are false. `contain-intrinsic-size` does not count for a container. An `@container` inside a style rule works but is not in the CSSOM. Not tried: container lengths in `@keyframes`, containers in frames, `:hover` on a container.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate814.log exit 0, on the stack through the unit before it.
