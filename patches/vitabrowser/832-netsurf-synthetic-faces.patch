@@ -1,0 +1,213 @@
+# netsurf: web fonts without a bold or an italic face (patch 832)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 831)
+#
+#
+# - text.c (Vita): where the style is bold (from 600) or italic and the web font has no such face, the glyphs are made so
+#   on their outlines, with Skia's numbers: 1/24 em wider at 9 px to 1/32 em at 36 px, the same on each side; a quarter
+#   of the height to the right, not hinted. Also for the fallback fonts (Chinese, Japanese, Korean), which have one face.
+# - text.c: the nearest weight is looked for in the order CSS gives: 400 to 500 first up to 500, then lighter, then
+#   heavier; under 400 lighter first; over 500 heavier first. It was the smallest difference.
+# - layout.c: glyphs reach over the edges of their text (slanted ones to the right, all of them above and below a line
+#   that is lower than they are). Boxes that are drawn by themselves cut them off there.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -12225,6 +12225,26 @@
+ 		*desc_y1 += ink_b;
+ 	}
+ 
++	/* Unit 832: glyphs reach over the edges of their text: slanted ones to the
++	 * right, and all of them above and below a line that is lower than they
++	 * are. Not scrolled to. */
++	if (box->type == BOX_TEXT && box->style != NULL && box->text != NULL) {
++		css_fixed size = 0;
++		css_unit unit = CSS_UNIT_PX;
++		int em, high;
++
++		css_computed_font_size(box->style, &size, &unit);
++		em = FIXTOINT(css_unit_len2device_px(box->style, unit_len_ctx,
++				size, unit));
++		em = max(0, min(em, 1000));
++		high = max(0, (em * 5 / 4 - box->height) / 2) + em / 16;
++		*desc_x0 -= em / 8;
++		*desc_y0 -= high;
++		*desc_x1 += css_computed_font_style(box->style) ==
++				CSS_FONT_STYLE_NORMAL ? em / 8 : em * 3 / 8;
++		*desc_y1 += high;
++	}
++
+ 	/* unit 808: a text's shadows, which are not scrolled to either */
+ 	if (box->type == BOX_TEXT && box->style != NULL &&
+ 			css_computed_vb_text_shadow(box->style) != NULL) {
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -44,6 +44,7 @@
+ 
+ #include <ft2build.h>
+ #include FT_FREETYPE_H
++#include FT_OUTLINE_H
+ #include FT_TRUETYPE_TABLES_H
+ #include FT_MULTIPLE_MASTERS_H	/* unit 649: variable fonts' weight axis */
+ #include <vita2d.h>
+@@ -144,6 +145,11 @@
+ 	(int)(sizeof(fallback_cover) / sizeof(fallback_cover[0])) ==
+ 	FACE_COUNT - FACE_FIRST_FALLBACK ? 1 : -1];
+ 
++/* Unit 832: a face that is not bold or not italic where the style is: its
++ * glyphs are made so, as browsers do. Weights from 600 count as bold. */
++#define MADE_BOLD 1
++#define MADE_SLANTED 2
++
+ static bool fallback_covers(int face, uint32_t cp)
+ {
+ 	const uint32_t *r = fallback_cover[face - FACE_FIRST_FALLBACK].runs;
+@@ -188,6 +194,7 @@
+ 	int16_t adv;
+ 	bool valid;
+ 	bool unseen;	/**< unit 825: takes no room and is not drawn */
++	uint8_t made;	/**< unit 832: MADE_BOLD, MADE_SLANTED */
+ };
+ 
+ struct glyph_entry {
+@@ -199,6 +206,7 @@
+ 	uint16_t x, y, w, h;
+ 	int16_t left, top;
+ 	bool valid;
++	uint8_t made;	/**< unit 832, as in adv_entry */
+ };
+ 
+ struct atlas_page {
+@@ -558,6 +566,16 @@
+ 	e->face = (uint8_t)face;
+ 	e->gi = gi;
+ 	e->unseen = false;
++	e->made = 0;
++	if (face >= FACE_WEB) {		/* unit 832 */
++		if (s->weight >= 600 && web[s->web - 1].whi < 600)
++			e->made |= MADE_BOLD;
++		if (s->italic && !web[s->web - 1].italic)
++			e->made |= MADE_SLANTED;
++	} else if (face >= FACE_FIRST_FALLBACK) {
++		e->made = (s->bold ? MADE_BOLD : 0) |
++				(s->italic ? MADE_SLANTED : 0);
++	}
+ 	e->adv = 0;
+ 	/* unit 820: text of size 0 takes no room, and none is drawn */
+ 	f = px > 0 ? face_at(face, px) : NULL;
+@@ -807,12 +825,49 @@
+ 	return v;
+ }
+ 
++/* Unit 832: load and draw a glyph, made bold or slanted on its outline by what
++ * Skia takes: a little wider, and a quarter of its height to the right, not
++ * hinted then. */
++static bool glyph_draw(FT_Face f, uint32_t gi, int made)
++{
++	FT_GlyphSlot slot = f->glyph;
++
++	if (made == 0)
++		return FT_Load_Glyph(f, gi, FT_LOAD_RENDER) == 0;
++	if (FT_Load_Glyph(f, gi, FT_LOAD_NO_BITMAP | (made & MADE_SLANTED ?
++			FT_LOAD_NO_HINTING : FT_LOAD_DEFAULT)) != 0)
++		return false;
++	if (slot->format == FT_GLYPH_FORMAT_OUTLINE) {
++		if (made & MADE_SLANTED) {
++			FT_Matrix m = { 0x10000, 0x4000, 0, 0x10000 };
++
++			FT_Outline_Transform(&slot->outline, &m);
++		}
++		if (made & MADE_BOLD) {
++			/* 1/24 em up to 9px, 1/32 from 36px, between them on
++			 * a line; as much on each side */
++			FT_Pos em = FT_MulFix(f->units_per_EM,
++					f->size->metrics.y_scale);
++			FT_Pos px = em < 9 * 64 ? 9 * 64 :
++					em > 36 * 64 ? 36 * 64 : em;
++			FT_Pos wider = em * (4 * 27 * 64 - (px - 9 * 64)) /
++					(96 * 27 * 64);
++
++			FT_Outline_Embolden(&slot->outline, wider);
++			FT_Outline_Translate(&slot->outline, -(wider / 2),
++					-(wider / 2));
++		}
++	}
++	return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) == 0;
++}
++
+ /** The atlas entry for a resolved glyph, rendering it on first use. */
+ static const struct glyph_entry *glyph_get(int face, uint32_t gi, int px,
+-		int blur)
++		int blur, int made)
+ {
+ 	struct glyph_entry *g = &glyph_cache[hash3(gi, (uint32_t)(px | blur << 16),
+-						   (uint32_t)face) % GLYPH_CACHE];
++						   (uint32_t)(face | made << 8)) %
++						   GLYPH_CACHE];
+ 	FT_Bitmap *bm;
+ 	FT_Face f;
+ 	int page, x, y, r, c;
+@@ -822,12 +877,12 @@
+ 	int pad = 0, w, h;
+ 
+ 	if (g->valid && g->gi == gi && g->px == px && g->face == face &&
+-	    g->blur == blur) {
++	    g->blur == blur && g->made == made) {
+ 		vita_text_stats.atlas_hits++;
+ 		return g;
+ 	}
+ 	f = face_at(face, px);
+-	if (f == NULL || FT_Load_Glyph(f, gi, FT_LOAD_RENDER) != 0)
++	if (f == NULL || !glyph_draw(f, gi, made))
+ 		return NULL;
+ 	bm = &f->glyph->bitmap;
+ 	if (blur > 0 && bm->width > 0 && bm->rows > 0) {
+@@ -845,6 +900,7 @@
+ 	g->px = (uint16_t)px;
+ 	g->face = (uint8_t)face;
+ 	g->blur = (uint8_t)blur;
++	g->made = (uint8_t)made;
+ 	g->w = (uint16_t)w;
+ 	g->h = (uint16_t)h;
+ 	g->left = (int16_t)(f->glyph->bitmap_left - pad);
+@@ -991,7 +1047,8 @@
+ 		i = utf8_next(text, vlen, i);
+ 		if (e->cp >= 0x20 && e->cp != 0x20 && e->cp != 0xa0 &&
+ 		    e->px > 0 && !e->unseen) {
+-			g = glyph_get(e->face, e->gi, e->px, style->blur);
++			g = glyph_get(e->face, e->gi, e->px, style->blur,
++					e->made);
+ 			if (g == NULL) {
+ 				vita_text_stats.dropped++;
+ 			} else if (g->w > 0 && g->h > 0 && unbatched()) {
+@@ -1046,7 +1103,7 @@
+ 		if (fn != NULL && e->cp > 0x20 && e->cp != 0xa0 && e->px > 0 &&
+ 		    !e->unseen &&
+ 		    (f = face_at(e->face, e->px)) != NULL &&
+-		    FT_Load_Glyph(f, e->gi, FT_LOAD_RENDER) == 0) {
++		    glyph_draw(f, e->gi, e->made)) {
+ 			FT_Bitmap *bm = &f->glyph->bitmap;
+ 			int w = (int)bm->width, h = (int)bm->rows, r, c;
+ 			if (w > 0 && h > 0 && bm->pixel_mode ==
+@@ -1125,12 +1182,18 @@
+ 	style->blur = 0;
+ }
+ 
+-/* unit 648: CSS weight distance from a face's weights */
++/* unit 648: CSS weight distance from a face's weights. Unit 832: in the order
++ * CSS says: from 400 to 500 first up to 500, then lighter ones, then heavier;
++ * below 400 lighter ones first, above 500 heavier ones */
+ static int web_weight_distance(int w, int lo, int hi)
+ {
+ 	if (w >= lo && w <= hi)
+ 		return 0;
+-	return w < lo ? lo - w : w - hi;
++	if (w >= 400 && w <= 500 && lo > w)
++		return lo <= 500 ? lo - w : 2000 + lo - w;
++	if (lo > w)
++		return w > 500 ? lo - w : 1000 + lo - w;
++	return w >= 400 ? 1000 + w - hi : w - hi;
+ }
+ 
+ /* unit 648: the declared face standing for the first font-family name

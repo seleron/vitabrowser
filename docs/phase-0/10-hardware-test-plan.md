@@ -38526,3 +38526,19 @@ Memory-error build (ASan, leaks, UBSan): 875 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate831.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 832: bold and italic of web fonts that have no such face
+
+**Problem.** A web font with a regular face only (or no italic one) was drawn regular and upright in headings, `<b>` and `<em>`; browsers make the missing face. Chinese, Japanese and Korean text was never bold. A weight between two faces took the nearer one, not the one CSS names (550 of 500 and 900 is 900). Slanted letters lost their right edge in absolutely positioned, see-through and moved boxes.
+
+**Fix (patch 832).** `text.c` of the Vita frontend: `glyph_draw()` widens and slants the outline before it is drawn, with Skia's numbers; `web_weight_distance()` follows the order of CSS Fonts. `layout.c`: the area a text paints is larger than its box by what letters reach over it; the area that is scrolled is the same as before.
+
+**Tests.** `CSS-832-synthetic`: 82 widths (7 families with faces for some weights, whose `a` is as wide as the weight) and 28 letters that are boxes, 5034 points at their edges, all as in Chromium; no pixel of the letters differs by more than 33 of 255.
+16 disarms, 14 noticed. Not noticed on this page: hinting of slanted letters (a box has no hints) and the comparison in the cache of glyphs (only two letters in one slot would show it).
+728 comparable pages against Chromium's first screens: mean distance as before (0.881), none farther; four pages that stop on purpose were caught before or after their timer.
+Memory-error build (ASan, leaks, UBSan) of this unit and 833 together: 879 pages, no report (one in `CSS-hyphens` came from unit 825 and is mended in 833).
+
+**Left.** `font-synthesis` is not read. The minimum font size (8.5pt, 11.3 px) is ours and stays.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate832.log exit 0, on the stack through the unit before it.

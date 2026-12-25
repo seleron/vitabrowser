@@ -1013,6 +1013,7 @@ CSS-828-lengths file:///app0:/testpages/CSS-828-lengths.html
 HTML-829-defaults file:///app0:/testpages/HTML-829-defaults.html
 CSS-830-lines file:///app0:/testpages/CSS-830-lines.html
 CSS-831-stacks file:///app0:/testpages/CSS-831-stacks.html
+CSS-832-synthetic file:///app0:/testpages/CSS-832-synthetic.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4610,6 +4611,14 @@ s831=$(pgseg CSS-831-stacks | sed -n 's/.*\(CI831: [0-9]*\/[0-9]* passed\).*/\1/
 echo "  CSS-831-stacks: ${s831:-no result} (CI831: 121/121 passed)"
 pgseg CSS-831-stacks | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s831" = "CI831: 121/121 passed" ] || fail "blocks after lines whose height has a fraction (CSS-831-stacks)"
+# Unit 832: bold and italic made from a regular face, nearest weights (values and points are Chromium's).
+s832=$(pgseg CSS-832-synthetic | sed -n 's/.*\(SY832: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-832-synthetic: ${s832:-no result} (SY832: 82/82 passed)"
+pgseg CSS-832-synthetic | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s832" = "SY832: 82/82 passed" ] || fail "weights of web fonts (CSS-832-synthetic)"
+p832=$(pts808 CSS-832-synthetic samples-832.txt 40)
+echo "  its letters: ${p832:-no picture} (5034 of 5034)"
+[ "$p832" = "|5034 of 5034" ] || fail "bold and slanted letters are not as in Chromium (CSS-832-synthetic)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
