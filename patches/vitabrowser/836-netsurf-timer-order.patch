@@ -1,0 +1,127 @@
+# netsurf: timers run in the order they are due (patch 836)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 835)
+#
+#
+# - macsurf_qjs.c: macsurf_qjs_run_timers() sorts what is due by when it was due, and what was due at the same time by when
+#   it was set (HTML 8.6). It took them in the order of their slots, and clearTimeout() leaves a free slot in front.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -2162,9 +2162,8 @@
+  * the cost is purely memory: ~120 B/slot * 256 = ~30 KB against a ~195 MB
+  * partition. Cheap insurance against a class of silent, page-visible loss.
+  *
+- * Also sizes run_timers' due_idx/due_id stack arrays: 2 * 256 * 4 = 2 KB per
+- * frame. run_timers is called only from macsurf_qjs_pump_all and is not
+- * recursive, so this is a one-off 2 KB, not a per-depth cost. */
++ * Also sizes run_timers' static due[] (24 bytes each on the Vita). run_timers
++ * is called only from macsurf_qjs_pump_all and is not recursive. */
+ #define QJS_MAX_TIMERS 256
+ 
+ /* VitaBrowser patch 522: the arena GROWS, a chunk of QJS_MAX_TIMERS slots
+@@ -2208,6 +2207,7 @@
+ 	unsigned long ctx_gen;
+ 	int        id;
+ 	double     expiry_ms;
++	unsigned long seq;	/* unit 836: the how manieth to be set */
+ 	int        repeating;
+ 	double     interval_ms;
+ 	int        live;
+@@ -2456,6 +2456,26 @@
+ 	return v;
+ }
+ 
++/* Unit 836: of two timers that are due the one runs first that was due first,
++ * and of two due at the same time the one set first (HTML 8.6): they ran in
++ * the order of their places in the arena, which clearTimeout() mixes up. */
++struct qjs_timer_due {
++	int idx, id;
++	double expiry_ms;
++	unsigned long seq;
++};
++
++static unsigned long s_timer_seq;
++
++static int qjs_timer_due_cmp(const void *pa, const void *pb)
++{
++	const struct qjs_timer_due *a = pa, *b = pb;
++
++	if (a->expiry_ms != b->expiry_ms)
++		return a->expiry_ms < b->expiry_ms ? -1 : 1;
++	return a->seq < b->seq ? -1 : a->seq > b->seq;
++}
++
+ static JSValue qjs_settimeout_impl(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int repeating)
+@@ -2501,6 +2521,7 @@
+ 	t->id = id;
+ 	g_timer_created++;   /* fixes1273 */
+ 	t->expiry_ms = macsurf_qjs_get_now() + delay_ms;
++	t->seq = ++s_timer_seq;
+ 	t->repeating = repeating == 1;
+ 	t->interval_ms = delay_ms;
+ 	t->live = 1;
+@@ -2770,8 +2791,7 @@
+ 	JSContext *qctx;
+ 	/* patch 522: static, sized for the grown arena (run_timers is not
+ 	 * recursive -- see the QJS_MAX_TIMERS note) */
+-	static int due_idx[QJS_TIMER_CAP_MAX];
+-	static int due_id[QJS_TIMER_CAP_MAX];
++	static struct qjs_timer_due due[QJS_TIMER_CAP_MAX];
+ 	int ndue;
+ 	int run_level = 0, prev_level = 0;	/* patch 281 */
+ 	int k;
+@@ -2802,8 +2822,10 @@
+ 		 * WRONG runtime. */
+ 		if (qjs_timer_owned_by(TIMER_AT(i), qctx)) {
+ 			if ((*TIMER_AT(i)).expiry_ms <= now + QJS_TIMER_SLACK_MS) {
+-				due_idx[ndue] = i;
+-				due_id[ndue] = (*TIMER_AT(i)).id;
++				due[ndue].idx = i;
++				due[ndue].id = (*TIMER_AT(i)).id;
++				due[ndue].expiry_ms = (*TIMER_AT(i)).expiry_ms;
++				due[ndue].seq = (*TIMER_AT(i)).seq;
+ 				ndue++;
+ 				g_timer_due++;   /* fixes1273 */
+ 			}
+@@ -2816,8 +2838,11 @@
+ 		}
+ 	}
+ 
++	if (ndue > 1)
++		qsort(due, ndue, sizeof(due[0]), qjs_timer_due_cmp);
++
+ 	for (k = 0; k < ndue; k++) {
+-		struct qjs_timer *t = TIMER_AT(due_idx[k]);
++		struct qjs_timer *t = TIMER_AT(due[k].idx);
+ 		JSValue fn;
+ 		double prevdl;
+ 		double mydl;
+@@ -2834,7 +2859,7 @@
+ 		 * arbitrary JS, and an eviction may have handed this slot to a
+ 		 * DIFFERENT heap's setTimeout since we snapshotted, which would make
+ 		 * the JS_DupValue below cross-runtime. */
+-		if (!qjs_timer_owned_by(t, qctx) || t->id != due_id[k]) continue;
++		if (!qjs_timer_owned_by(t, qctx) || t->id != due[k].id) continue;
+ 
+ 		/* #265 - a timer callback is its own JS execution burst: clear the
+ 		 * settle-once geometry flag so its first read settles fresh. Two
+@@ -2856,6 +2881,7 @@
+ 				t->interval_ms = 4.0;
+ 			t->nesting++;
+ 			t->expiry_ms = macsurf_qjs_get_now() + t->interval_ms;
++			t->seq = ++s_timer_seq;
+ 		} else {
+ 			timer_slot_clear(t, 1);
+ 		}
+@@ -2915,7 +2941,7 @@
+ 			 * repeating timer that merely THREW would be killed as
+ 			 * if it had timed out. Only a real deadline can retire
+ 			 * a timer. */
+-			if (t->live && t->id == due_id[k] && t->ctx == qctx &&
++			if (t->live && t->id == due[k].id && t->ctx == qctx &&
+ 			    mydl != 0.0 && qjs_script_now() >= mydl) {
+ 				macsurf_debug_log_writef(
+ 					"qjs: TIMER TIMEOUT -- repeating timer KILLED");

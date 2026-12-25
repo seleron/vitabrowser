@@ -38595,3 +38595,18 @@ Memory-error build (ASan, leaks, UBSan): 890 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate835.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 836: timers run in the order they are due
+
+**Problem.** Found by the events of unit 835, which came in the wrong order. The timers that are due in one round ran in the order of their slots in the table. `setTimeout(f, 30); setTimeout(g, 10)` followed by 40 ms of work ran `f` first. `clearTimeout()` frees a slot, which the next timer gets: after a debounce (clear, set again) that timer ran before others set earlier.
+
+**Fix (patch 836).** What is due is sorted by when it was due, then by the order it was set in.
+
+**Tests.** `JS-836-timer-order`: nine rows (cleared timers, several due after work, intervals, timers set by timers, a debounce). All values are Chromium's; six of the nine rows were wrong before.
+Four disarms, two noticed by the page. The other two are the order of timers due at exactly the same moment, which the clock on the PC never gives (it counts in fractions of a millisecond).
+728 comparable pages against Chromium's first screens: one with a stream changed, as it does from run to run.
+Memory-error build (ASan, leaks, UBSan): 891 pages, no report.
+
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate836.log exit 0, on the stack through the unit before it.

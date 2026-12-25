@@ -1031,6 +1031,7 @@ JS-835-dialog-focus file:///app0:/testpages/JS-835-dialog-focus.html
 CSS-835-top-layer file:///app0:/testpages/CSS-835-top-layer.html
 CSS-835-backdrop file:///app0:/testpages/CSS-835-backdrop.html
 CSS-835-top-picture file:///app0:/testpages/CSS-835-top-picture.html
+JS-836-timer-order file:///app0:/testpages/JS-836-timer-order.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4672,6 +4673,11 @@ dl835 CSS-835-backdrop BD835 4
 p835=$(pts808 CSS-835-top-picture samples-835.txt 4)
 echo "  CSS-835-top-picture: ${p835:-no picture} (990 of 990)"
 [ "$p835" = "|990 of 990" ] || fail "the top layer is not drawn as in Chromium (CSS-835-top-picture)"
+# Unit 836: timers run in the order they are due (values are Chromium's).
+t836=$(pgseg JS-836-timer-order | sed -n 's/.*\(TO836: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-836-timer-order: ${t836:-no result} (TO836: 9/9 passed)"
+pgseg JS-836-timer-order | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$t836" = "TO836: 9/9 passed" ] || fail "timers do not run in order (JS-836-timer-order)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
