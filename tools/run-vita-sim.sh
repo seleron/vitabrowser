@@ -965,6 +965,10 @@ JS-802-balance file:///app0:/testpages/JS-802-balance.html
 JS-803-tables file:///app0:/testpages/JS-803-tables.html
 JS-803-tables-quirks file:///app0:/testpages/JS-803-tables-quirks.html
 CSS-803-tables-painted file:///app0:/testpages/CSS-803-tables-painted.html
+JS-804-has file:///app0:/testpages/JS-804-has.html
+JS-804-has-changes file:///app0:/testpages/JS-804-has-changes.html
+JS-804-has-sheets file:///app0:/testpages/JS-804-has-sheets.html
+CSS-804-has-drawn file:///app0:/testpages/CSS-804-has-drawn.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4307,6 +4311,17 @@ pgseg JS-803-tables | grep -o '\[js\] TABLES FAIL.*' | head -8 | cut -c1-300 | s
 q803=$(pgseg JS-803-tables-quirks | sed -n 's/.*\(TABLESQ: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  JS-803-tables-quirks: ${q803:-no result} (TABLESQ: 237/237 passed)"
 [ "$q803" = "TABLESQ: 237/237 passed" ] || fail "tables in quirks mode (JS-803-tables-quirks)"
+# Unit 804: :has(): what it matches, after changes of the document, and with sheets that come and go.
+r804a=$(pgseg JS-804-has | sed -n 's/.*\(HS804: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+r804b=$(pgseg JS-804-has-changes | sed -n 's/.*\(HD804: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+r804c=$(pgseg JS-804-has-sheets | sed -n 's/.*\(HT804: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-804-has: ${r804a:-no result} (104/104), JS-804-has-changes: ${r804b:-no result} (1176/1176), JS-804-has-sheets: ${r804c:-no result} (47/47)"
+for p in JS-804-has JS-804-has-changes JS-804-has-sheets; do pgseg $p | grep -o '\[js\] .*FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true; done
+[ "$r804a" = "HS804: 104/104 passed" ] && [ "$r804b" = "HD804: 1176/1176 passed" ] && [ "$r804c" = "HT804: 47/47 passed" ] || fail ":has() (JS-804-has, JS-804-has-changes, JS-804-has-sheets)"
+s804=$(ls "$OUT"/snaps/N-*-CSS-804-has-drawn.png 2>/dev/null | head -1)
+p804=$([ -z "$s804" ] || python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s804" 300,20 300,70 300,120 300,170 300,220 | cut -d' ' -f2- | tr '\n' '|')
+echo "  CSS-804-has-drawn: ${p804:-no picture} (0 0 255|0 0 255|0 0 255|255 255 255|255 255 255|)"
+[ "$p804" = "0 0 255|0 0 255|0 0 255|255 255 255|255 255 255|" ] || fail ":has() after changes nobody looks at (CSS-804-has-drawn)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

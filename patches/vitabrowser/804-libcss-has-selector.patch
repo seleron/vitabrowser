@@ -1,0 +1,641 @@
+# libcss: :has() (patch 804)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 803)
+#
+#
+# - language.c: its argument is a list of relative selectors; the leading combinator is kept in the leftmost
+#   compound. Not forgiving, no :has() in :has(), and allowed in :not() now.
+# - select.c: match_has() looks for the subject only where it can be (children for "> a", the next sibling for
+#   "+ a") and goes back when a nearer ancestor does not lead to the element.
+# - select.h: node_relative(), has_tested(), has_known() of the client; css_select_has() tests again.
+diff --git a/include/libcss/select.h b/include/libcss/select.h
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -51,6 +51,8 @@
+ 	CSS_SELECT_HANDLER_VERSION_1 = 1
+ } css_select_handler_version;
+ 
++struct css_selector_sellist;	/* unit 804 */
++
+ typedef struct css_select_handler {
+ 	/** ABI version of this structure */
+ 	uint32_t handler_version;
+@@ -151,6 +153,29 @@
+ 	 */
+ 	css_error (*get_libcss_node_data)(void *pw, void *node,
+ 			void **libcss_node_data);
++
++	/**
++	 * VitaBrowser unit 804, for :has(): the first element in \a node
++	 * (\a child) or the next one after it. NULL: :has() never matches.
++	 */
++	css_error (*node_relative)(void *pw, void *node, bool child,
++			void **relative);
++
++	/**
++	 * unit 804: a :has() was tested on \a node while a style was
++	 * selected (not only on the node it was selected for). A client whose
++	 * document changes keeps these: css_select_has() asks again. May be
++	 * NULL.
++	 */
++	css_error (*has_tested)(void *pw, void *node,
++			const struct css_selector_sellist *list, bool match);
++
++	/**
++	 * unit 804: is the answer known, from a has_tested() since which the
++	 * document has not changed? May be NULL.
++	 */
++	bool (*has_known)(void *pw, void *node,
++			const struct css_selector_sellist *list, bool *match);
+ } css_select_handler;
+ 
+ /**
+@@ -374,6 +399,31 @@
+ bool css_custom_env_equal(const css_custom_env *a, const css_custom_env *b);
+ 
+ /**
++ * VitaBrowser unit 804: test the :has() \a list, which has_tested() was
++ * told of, on \a node again.
++ */
++css_error css_select_has(css_select_ctx *ctx, void *node,
++		const struct css_selector_sellist *list,
++		css_select_handler *handler, void *pw, bool *match);
++
++/**
++ * unit 804: does the list's answer decide, besides the element and what is
++ * in it, about its later siblings (".a:has(b) + .c")?
++ */
++bool css_has_reaches_siblings(const struct css_selector_sellist *list);
++
++/**
++ * unit 804: does the :has() test the attribute \a name (in lower case)?
++ */
++bool css_has_tests_attribute(const struct css_selector_sellist *list,
++		const char *name);
++
++/**
++ * unit 804: have \a gone called with each :has() list that is freed.
++ */
++void css_set_has_gone(void (*gone)(const struct css_selector_sellist *list));
++
++/**
+  * fixes1269 (#167) - number of times a node adopted another node's
+  * computed styles through the style-sharing path since process start.
+  * Diagnostic; lets a test prove it actually exercised sharing.
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -166,6 +166,8 @@
+ 	c->num_namespaces = 0;
+ 	c->strings = sheet->propstrings;
+ 	c->layer = 0;	/* patch 744: rules before the first marker */
++	c->in_has = false;
++	c->in_has_arg = false;
+ 
+ 	*language = c;
+ 
+@@ -1584,7 +1586,7 @@
+ /**
+  * VitaBrowser patch 328: does a selector (any compound of its chain, or an
+  * :is()/:where() list inside it) use a pseudo-class this libcss parses but
+- * never matches (:has(), :host, :host-context())? Negated by :not(), such a
++ * never matches (:host, :host-context())? Negated by :not(), such a
+  * selector would match every element; fixes360b rejects them inside a
+  * simple :not() for the same reason.
+  */
+@@ -1607,8 +1609,7 @@
+ 				}
+ 				continue;
+ 			}
+-			if (d->qname.name == c->strings[HAS_FN] ||
+-					d->qname.name == c->strings[HOST] ||
++			if (d->qname.name == c->strings[HOST] ||
+ 					d->qname.name == c->strings[HOST_CONTEXT])
+ 				return true;
+ 		}
+@@ -1635,6 +1636,8 @@
+ 		return CSS_NOMEM;
+ 	list->count = 0;
+ 	list->specificity = 0;
++	list->is_has = false;
++	list->reaches_siblings = false;
+ 
+ 	qname.ns = c->strings[UNIVERSAL];
+ 	qname.name = c->strings[UNIVERSAL];
+@@ -1906,34 +1909,30 @@
+ 				css__stylesheet_sellist_destroy(c->sheet, list);
+ 			return error;
+ 		} else if (fun_type == HAS_FN) {
+-			/* fixes359 (#68) / fixes361 (#67) V1: consume tokens
+-			 * up to the closing `)` and discard them. The
+-			 * selector itself parses as a known pseudo-class so
+-			 * author CSS does not error; at match time the
+-			 * matcher silently returns no-match (until V2 lands
+-			 * a comma-separated selector-list with proper match
+-			 * semantics). :where() gets zero specificity per
+-			 * spec; :is() / :has() take the highest specificity
+-			 * of their arguments (deferred). For V1, specificity
+-			 * is simply 0 (treated as :where) for all three. */
+-			int depth = 1;
+-			while (depth > 0) {
+-				token = parserutils_vector_iterate(vector, ctx);
+-				if (token == NULL) return CSS_INVALID;
+-				/* VitaBrowser: a FUNCTION token (":not(") opens a
+-				 * level too, or ":has(:not(.x))" closed early. */
+-				if (token->type == CSS_TOKEN_FUNCTION ||
+-						tokenIsChar(token, '(')) depth++;
+-				else if (tokenIsChar(token, ')')) depth--;
+-			}
+-			/* Already consumed the matching ')'; tag this
+-			 * selector with the function-name keyword so the
+-			 * matcher can recognise it and short-circuit. */
+-			qname.name = c->strings[fun_type];
+-			return css__stylesheet_selector_detail_init(c->sheet,
++			/* unit 804: a list of relative selectors, matched in
++			 * select.c. (Was: read and thrown away, and the
++			 * selector never matched.) */
++			css_selector_sellist *list = NULL;
++
++			if (c->in_has)
++				return CSS_INVALID;	/* no :has() in :has() */
++			c->in_has = true;
++			error = parseSelectorArgList(c, vector, ctx,
++					true, false, &list);
++			c->in_has = false;
++			if (error != CSS_OK)
++				return error;
++
++			qname.name = c->strings[HAS_FN];
++			detail_value.sellist = list;
++			error = css__stylesheet_selector_detail_init(c->sheet,
+ 					CSS_SELECTOR_PSEUDO_CLASS, &qname,
+-					detail_value, value_type,
++					detail_value,
++					CSS_SELECTOR_DETAIL_VALUE_SELLIST,
+ 					false, specific);
++			if (error != CSS_OK)
++				css__stylesheet_sellist_destroy(c->sheet, list);
++			return error;
+ 		} else if (fun_type == NOT) {
+ 			/* VitaBrowser patch 328: an argument that is not one
+ 			 * simple selector -- a compound (:not(.a.b)), a list
+@@ -2379,12 +2378,17 @@
+ 	uint32_t cap = 4;
+ 	int depth = 1;
+ 	css_error error = CSS_OK;
++	/* unit 804: the list of the :has() being read itself, not one of an
++	 * :is() or :not() in it */
++	bool rel = c->in_has && !c->in_has_arg;
+ 
+ 	list = malloc(sizeof(*list) + (cap - 1) * sizeof(css_selector *));
+ 	if (list == NULL)
+ 		return CSS_NOMEM;
+ 	list->count = 0;
+ 	list->specificity = 0;
++	list->is_has = rel;
++	list->reaches_siblings = false;
+ 
+ 	if (parserutils_vector_create(sizeof(css_token), 16, &alt) !=
+ 			PARSERUTILS_OK) {
+@@ -2423,11 +2427,38 @@
+ 			const css_selector_detail *d;
+ 			int32_t actx = 0;
+ 			bool ok;
++			css_combinator lead = CSS_COMBINATOR_ANCESTOR;
+ 
+ 			consumeWhitespace(alt, &actx);
++			if (rel) {
++				const css_token *t =
++						parserutils_vector_peek(alt, actx);
++
++				if (t != NULL && tokenIsChar(t, '>'))
++					lead = CSS_COMBINATOR_PARENT;
++				else if (t != NULL && tokenIsChar(t, '+'))
++					lead = CSS_COMBINATOR_SIBLING;
++				else if (t != NULL && tokenIsChar(t, '~'))
++					lead = CSS_COMBINATOR_GENERIC_SIBLING;
++				if (lead != CSS_COMBINATOR_ANCESTOR) {
++					parserutils_vector_iterate(alt, &actx);
++					consumeWhitespace(alt, &actx);
++				}
++				c->in_has_arg = true;
++			}
+ 			ok = parserutils_vector_peek(alt, actx) != NULL &&
+ 				parseSelector(c, alt, &actx, &sel) == CSS_OK &&
+ 				parserutils_vector_peek(alt, actx) == NULL;
++			if (rel) {
++				c->in_has_arg = false;
++				if (sel != NULL) {
++					css_selector *left = sel;
++
++					while (left->combinator != NULL)
++						left = left->combinator;
++					left->data.comb = lead;
++				}
++			}
+ 
+ 			/* Pseudo-elements are not valid in :is() */
+ 			for (d = ok ? &sel->data : NULL; d != NULL;
+diff --git a/src/parse/language.h b/src/parse/language.h
+--- a/src/parse/language.h
++++ b/src/parse/language.h
+@@ -54,6 +54,10 @@
+ 	css_namespace *namespaces;	/**< Array of namespace mappings */
+ 	uint32_t num_namespaces;	/**< Number of namespace mappings */
+ 
++	bool in_has;			/**< unit 804: in the brackets of a
++					 * :has(), */
++	bool in_has_arg;		/**< and in one of its selectors */
++
+ 	uint16_t layer;			/**< patch 696: layer of the rules
+ 					 * being parsed (css_rule.layer) */
+ } css_language;
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -3009,6 +3009,222 @@
+ }
+ 
+ /**
++ * unit 804: does the rest of a chain, left of the compound that matched at
++ * \a node, match up to \a anchor, the element with the :has()? With going
++ * back: in ":has(> .a .b)" the nearest .a around the .b need not be the
++ * child of the element.
++ */
++static css_error match_has_rest(css_select_ctx *ctx, const css_selector *s,
++		css_select_state *state, void *node, void *anchor, bool *match)
++{
++	const css_combinator comb = s->data.comb;
++	void *n = node;
++	css_error error;
++
++	*match = false;
++
++	do {
++		if (comb == CSS_COMBINATOR_ANCESTOR ||
++				comb == CSS_COMBINATOR_PARENT) {
++			/* nothing around the element itself is asked for */
++			if (n == anchor)
++				return CSS_OK;
++			error = state->handler->parent_node(state->pw, n, &n);
++		} else {
++			error = state->handler->sibling_node(state->pw, n, &n);
++		}
++		if (error != CSS_OK || n == NULL)
++			return error;
++
++		if (s->combinator == NULL) {
++			*match = (n == anchor);
++		} else {
++			const css_selector *left = s->combinator;
++
++			*match = true;
++			if (left->data.qname.name != ctx->str.universal)
++				error = state->handler->node_has_name(
++						state->pw, n,
++						&left->data.qname, match);
++			if (error == CSS_OK && *match)
++				error = match_details(ctx, n, &left->data,
++						state, match, NULL);
++			if (error == CSS_OK && *match)
++				error = match_has_rest(ctx, left, state, n,
++						anchor, match);
++		}
++		if (error != CSS_OK || *match)
++			return error;
++	} while (comb == CSS_COMBINATOR_ANCESTOR ||
++			comb == CSS_COMBINATOR_GENERIC_SIBLING);
++
++	return CSS_OK;
++}
++
++/** unit 804: is \a node the subject of a selector of a :has() at anchor? */
++static css_error match_has_at(css_select_ctx *ctx, const css_selector *sel,
++		css_select_state *state, void *node, void *anchor, bool *match)
++{
++	css_error error = CSS_OK;
++
++	*match = true;
++	if (sel->data.qname.name != ctx->str.universal)
++		error = state->handler->node_has_name(state->pw, node,
++				&sel->data.qname, match);
++	if (error == CSS_OK && *match)
++		error = match_details(ctx, node, &sel->data, state, match,
++				NULL);
++	if (error == CSS_OK && *match)
++		error = match_has_rest(ctx, sel, state, node, anchor, match);
++
++	return error;
++}
++
++/**
++ * unit 804: one selector of a :has(): look for its subject among the
++ * elements that can be it.
++ */
++static css_error match_has_one(css_select_ctx *ctx, const css_selector *sel,
++		css_select_state *state, void *anchor, bool *match)
++{
++	const css_selector *s;
++	uint32_t down = 0, next = 0, depth = 0;
++	bool any_down = false, any_next = false, from_siblings;
++	void *top, *n;
++	css_error error;
++
++	*match = false;
++
++	/* How far down and along the subject can be */
++	for (s = sel; ; s = s->combinator) {
++		switch (s->data.comb) {
++		case CSS_COMBINATOR_ANCESTOR:
++			any_down = true;
++			next = 0;
++			any_next = false;
++			break;
++		case CSS_COMBINATOR_PARENT:
++			down++;
++			next = 0;
++			any_next = false;
++			break;
++		case CSS_COMBINATOR_SIBLING:
++			next++;
++			break;
++		case CSS_COMBINATOR_GENERIC_SIBLING:
++			any_next = true;
++			break;
++		case CSS_COMBINATOR_NONE:
++			break;
++		}
++		if (s->combinator == NULL)
++			break;
++	}
++	/* what is left in next is of the combinators before the first that
++	 * goes down: along the element's own siblings */
++	from_siblings = (s->data.comb == CSS_COMBINATOR_SIBLING ||
++			s->data.comb == CSS_COMBINATOR_GENERIC_SIBLING);
++
++	error = state->handler->node_relative(state->pw, anchor,
++			!from_siblings, &top);
++	for (; error == CSS_OK && top != NULL; ) {
++		/* top and what is in it, in the document's order */
++		n = top;
++		depth = from_siblings ? 0 : 1;
++		while (n != NULL) {
++			void *to = NULL;
++
++			error = match_has_at(ctx, sel, state, n, anchor,
++					match);
++			if (error != CSS_OK || *match)
++				return error;
++
++			if (any_down || depth < down) {
++				error = state->handler->node_relative(
++						state->pw, n, true, &to);
++				if (error != CSS_OK)
++					return error;
++				if (to != NULL)
++					depth++;
++			}
++			while (to == NULL && n != top) {
++				error = state->handler->node_relative(
++						state->pw, n, false, &to);
++				if (error != CSS_OK)
++					return error;
++				if (to == NULL) {
++					error = state->handler->parent_node(
++							state->pw, n, &n);
++					if (error != CSS_OK || n == NULL)
++						return error;
++					depth--;
++				}
++			}
++			n = to;
++		}
++
++		if (from_siblings && !any_next && --next == 0)
++			break;
++		error = state->handler->node_relative(state->pw, top, false,
++				&top);
++	}
++
++	return error;
++}
++
++/** unit 804: :has() */
++static css_error match_has(css_select_ctx *ctx, void *node,
++		const css_selector_sellist *list, css_select_state *state,
++		bool *match)
++{
++	void *subject = state->node;
++	css_error error = CSS_OK;
++	uint32_t i;
++
++	*match = false;
++	if (state->handler->node_relative == NULL)
++		return CSS_OK;
++	/* ":host(:has(b))": what is in the host is not its tree's to see, as
++	 * in Chromium */
++	if (node == state->host_of)
++		return CSS_OK;
++	if (state->handler->has_known != NULL &&
++			state->handler->has_known(state->pw, node, list, match))
++		return CSS_OK;
++
++	/* What is looked at in there says nothing of whether the style of the
++	 * element selected for can be shared; the caller notes that for the
++	 * :has() itself. */
++	state->node = NULL;
++	for (i = 0; i < list->count && error == CSS_OK && !*match; i++)
++		error = match_has_one(ctx, list->sel[i], state, node, match);
++	state->node = subject;
++
++	if (error == CSS_OK && state->handler->has_tested != NULL)
++		error = state->handler->has_tested(state->pw, node, list,
++				*match);
++
++	return error;
++}
++
++/* exported function documented in libcss/select.h */
++css_error css_select_has(css_select_ctx *ctx, void *node,
++		const struct css_selector_sellist *list,
++		css_select_handler *handler, void *pw, bool *match)
++{
++	static css_select_state state;	/* all zero, and large */
++	css_error error;
++
++	state.handler = handler;
++	state.pw = pw;
++	error = match_has(ctx, node, list, &state, match);
++	state.handler = NULL;
++	state.pw = NULL;
++
++	return error;
++}
++
++/**
+  * VitaBrowser: :is() / :where() -- \a node matches when any argument does.
+  */
+ css_error match_selector_list(css_select_ctx *ctx, void *node,
+@@ -3336,6 +3552,7 @@
+ 
+ 	/* seen from outside it has a name, classes and attributes */
+ 	state->scope_host = NULL;
++	state->host_of = host;		/* unit 804 */
+ 	do {
+ 		error = match_selector_list(ctx, node, detail->value.sellist,
+ 				state, match);
+@@ -3346,6 +3563,7 @@
+ 		error = state->scope->composed_parent(state->pw, node, &node);
+ 	} while (error == CSS_OK && node != NULL);
+ 	state->scope_host = host;
++	state->host_of = NULL;
+ 
+ 	return error;
+ }
+@@ -3534,6 +3752,14 @@
+ 			error = match_host(ctx, node, detail, state, match);
+ 		} else if (detail->value_type ==
+ 				CSS_SELECTOR_DETAIL_VALUE_SELLIST) {
++			if (detail->value.sellist->is_has) {
++				/* unit 804; keeps the flag set above */
++				error = match_has(ctx, node,
++						detail->value.sellist, state,
++						match);
++				add_node_flags(node, state, flags);
++				break;
++			}
+ 			/* VitaBrowser: :is() / :where(). The arguments' own
+ 			 * details taint the node as they match. */
+ 			error = match_selector_list(ctx, node,
+diff --git a/src/select/select.h b/src/select/select.h
+--- a/src/select/select.h
++++ b/src/select/select.h
+@@ -182,6 +182,7 @@
+ 	css_select_reach_kind reach;
+ 	uint32_t reach_i;
+ 	const struct css_select_scope *scope;
++	void *host_of;			/* unit 804: in a :host(), the host */
+ 
+ 	/* VitaBrowser patch 696: for author rules current_specificity holds
+ 	 * the cascade layer above the specificity (css__layer_key), and this
+diff --git a/src/stylesheet.c b/src/stylesheet.c
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -7,6 +7,7 @@
+ 
+ #include <assert.h>
+ #include <string.h>
++#include <strings.h>
+ #include <stdarg.h>
+ 
+ #include "stylesheet.h"
+@@ -954,6 +955,72 @@
+ 	return CSS_OK;
+ }
+ 
++/* unit 804: told of each :has() list before it is freed */
++static void (*css__has_gone)(const css_selector_sellist *list);
++
++/* exported function documented in libcss/select.h */
++void css_set_has_gone(void (*gone)(const struct css_selector_sellist *list))
++{
++	css__has_gone = gone;
++}
++
++/* exported function documented in libcss/select.h */
++bool css_has_reaches_siblings(const struct css_selector_sellist *list)
++{
++	return list->reaches_siblings;
++}
++
++/* exported function documented in libcss/select.h */
++bool css_has_tests_attribute(const struct css_selector_sellist *list,
++		const char *name)
++{
++	const css_selector *s;
++	const css_selector_detail *d;
++	size_t len = strlen(name);
++	uint32_t i;
++
++	for (i = 0; i < list->count; i++) {
++		for (s = list->sel[i]; s != NULL; s = s->combinator) {
++			for (d = &s->data; d != NULL;
++					d = d->next ? d + 1 : NULL) {
++				if (d->value_type ==
++				    CSS_SELECTOR_DETAIL_VALUE_SELLIST) {
++					if (css_has_tests_attribute(
++							d->value.sellist, name))
++						return true;
++				} else if (d->type >= CSS_SELECTOR_ATTRIBUTE &&
++				    lwc_string_length(d->qname.name) == len &&
++				    strncasecmp(lwc_string_data(d->qname.name),
++						name, len) == 0) {
++					return true;
++				}
++			}
++		}
++	}
++	return false;
++}
++
++/**
++ * unit 804: a sibling combinator follows this compound: what its :has()
++ * says is about the elements after it too.
++ */
++static void has_reaches_siblings(css_selector *sel)
++{
++	css_selector_detail *d;
++	uint32_t i;
++
++	for (d = &sel->data; d != NULL; d = d->next ? d + 1 : NULL) {
++		if (d->value_type != CSS_SELECTOR_DETAIL_VALUE_SELLIST)
++			continue;
++		if (d->value.sellist->is_has) {
++			d->value.sellist->reaches_siblings = true;
++			continue;
++		}
++		for (i = 0; i < d->value.sellist->count; i++)
++			has_reaches_siblings(d->value.sellist->sel[i]);
++	}
++}
++
+ /**
+  * VitaBrowser: free an :is() / :where() argument list and its selectors.
+  *
+@@ -968,6 +1035,9 @@
+ 	if (list == NULL)
+ 		return;
+ 
++	if (list->is_has && css__has_gone != NULL)
++		css__has_gone(list);		/* unit 804 */
++
+ 	for (i = 0; i < list->count; i++)
+ 		css__stylesheet_selector_destroy(sheet, list->sel[i]);
+ 
+@@ -1125,6 +1195,10 @@
+ 	b->combinator = a;
+ 	b->data.comb = type;
+ 
++	if (type == CSS_COMBINATOR_SIBLING ||
++			type == CSS_COMBINATOR_GENERIC_SIBLING)
++		has_reaches_siblings(a);
++
+ 	/* And propagate A's specificity to B */
+ 	b->specificity += a->specificity;
+ 
+diff --git a/src/stylesheet.h b/src/stylesheet.h
+--- a/src/stylesheet.h
++++ b/src/stylesheet.h
+@@ -110,6 +110,12 @@
+ typedef struct css_selector_sellist {
+ 	uint32_t count;			/**< Entries in sel[] (may be 0) */
+ 	uint32_t specificity;		/**< 0 for :where, the max for :is */
++	bool is_has;			/**< unit 804: of :has(). The leftmost
++					 * compound of each entry has the
++					 * leading combinator in data.comb,
++					 * and no combinator selector */
++	bool reaches_siblings;		/**< unit 804: a + or ~ follows the
++					 * compound with this :has() */
+ 	css_selector *sel[1];		/**< Subject selectors, count long */
+ } css_selector_sellist;
+ 

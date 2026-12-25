@@ -1,0 +1,1473 @@
+# netsurf: :has() (patch 804)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 803)
+#
+#
+# - has_watch.c: each :has() test made while a style is selected is kept (element, selector list, answer).
+#   Before a change of the document is answered they are asked again, and the elements whose answer is another
+#   are styled again: the reasoning of the local rebuilds (a change reaches the element, what is in it and its
+#   later siblings) stays true for all other selectors. While the document stays as it is the table answers.
+# - html.c: the sibling scan reads a selector without its :has()s; it dropped the selector.
+# - css_rewrite.c: the pass that cut a :has() out of a :not() (683) is gone. @supports selector(...).
+# - vita_polyfill.js: CSS.supports('selector(...)'). macsurf_qjs.c: outerHTML can be set.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -5459,6 +5459,41 @@
+ 	return NULL;
+ }
+ 
++/* unit 804: selector(...): the ones pages ask for by name */
++static int sv_selector(const char *s, const char *e)
++{
++	static const char *const known[] = {
++		"has", "is", "where", "not", "focus-visible", "focus-within",
++		"focus", "hover", "active", "checked", "disabled", "enabled",
++		"empty", "root", "target", "link", "visited", "first-child",
++		"last-child", "only-child", "nth-child", "nth-last-child",
++		"first-of-type", "last-of-type", "only-of-type",
++		"nth-of-type", "nth-last-of-type", "before", "after",
++		"slotted", "part", "host", "host-context", "placeholder"
++	};
++
++	for (; s < e; s++) {
++		size_t n = 0, i;
++
++		if (*s == '[' || *s == '"' || *s == '\'' || *s == '\\')
++			return SV_UNKNOWN;
++		if (*s != ':')
++			continue;
++		if (s + 1 < e && s[1] == ':')
++			s++;
++		while (s + 1 + n < e && (isalpha((unsigned char) s[1 + n]) ||
++				s[1 + n] == '-'))
++			n++;
++		for (i = 0; i < sizeof(known) / sizeof(known[0]); i++)
++			if (strlen(known[i]) == n &&
++			    strncasecmp(known[i], s + 1, n) == 0)
++				break;
++		if (i == sizeof(known) / sizeof(known[0]))
++			return SV_UNKNOWN;
++	}
++	return SV_TRUE;
++}
++
+ /* "(" condition-or-feature ")", or a function such as selector(...). */
+ static int sv_term(const char **p, const char *e, int depth)
+ {
+@@ -5470,12 +5505,16 @@
+ 	if (*p >= e)
+ 		return SV_UNKNOWN;
+ 	if (**p != '(') {
+-		/* a function (selector(...), font-tech(...)): unknown */
++		/* a function (selector(...), font-tech(...)): unknown, but
++		 * for selectors whose pseudo-classes are all known */
++		bool sel = sv_word(p, e, "selector");
++
+ 		while (*p < e && **p != '(')
+ 			(*p)++;
++		in = *p + 1;
+ 		q = (*p < e) ? sv_close(*p, e) : NULL;
+ 		*p = q ? q + 1 : e;
+-		return SV_UNKNOWN;
++		return sel && q != NULL ? sv_selector(in, q) : SV_UNKNOWN;
+ 	}
+ 	q = sv_close(*p, e);
+ 	if (q == NULL) {
+@@ -7257,289 +7296,6 @@
+ 	return out;
+ }
+ 
+-/* unit 683 (claude.ai/login): libcss has no :has(), so a rule whose
+- * selector uses it is dropped whole. The cds-button host rule that
+- * sets --_button-served-* is
+- *   cds-button:not([hydrated],[icononly]:not(...),:has(>...,>...))
+- * Drop a :has(...) argument from a multi-argument :not() and keep the
+- * rule with its remaining arguments; a lone :has() argument is left
+- * alone (the rule drops, as before).
+- *
+- * Review 1 safety: dropping the :has() argument is an over-
+- * approximation -- :not(A, :has(B)) means "not A AND no B", so the
+- * rewritten rule also matches elements that DO have B. The rewrite
+- * is therefore narrowed to the shape the live sheet uses and the
+- * wide check could audit: (1) the compound selector immediately
+- * before :not() is a custom-element tag (contains '-', e.g.
+- * cds-button), not a class / plain element / descendant compound;
+- * (2) every dropped :has() argument is child-combinator scoped
+- * (starts with '>'), so only direct children are involved. A
+- * descendant or sibling :has() test, or a non-custom-element
+- * subject, is left alone and the rule still drops. Every drop is
+- * logged as `CSS683 not-has dropped <selector>` (truncated) so the
+- * wide check can count and inspect each firing site. */
+-/* Is the :not( at `i` immediately preceded (no whitespace) by a
+- * custom-element tag name, e.g. `cds-button:not(`? */
+-static bool
+-macsurf__683_not_has_custom_subject(const char *data, size_t i)
+-{
+-	size_t e, s;
+-	bool hyphen = false;
+-
+-	if (i == 0)
+-		return false;
+-	e = i;
+-	while (e > 0 && (isalnum((unsigned char)data[e - 1]) ||
+-			data[e - 1] == '-' || data[e - 1] == '_')) {
+-		if (data[e - 1] == '-')
+-			hyphen = true;
+-		e--;
+-	}
+-	if (e == i || !hyphen)
+-		return false;
+-	s = e;
+-	if (s > 0 && (isalnum((unsigned char)data[s - 1]) ||
+-			data[s - 1] == '-' || data[s - 1] == '_' ||
+-			data[s - 1] == '.' || data[s - 1] == '#' ||
+-			data[s - 1] == ':' || data[s - 1] == '[' ||
+-			data[s - 1] == '('))
+-		return false;
+-	return true;
+-}
+-
+-/* Do all :has() arguments of the :not( at `i` (closing paren at
+- * `close`) start, after whitespace, with the child combinator '>'? */
+-static bool
+-macsurf__683_not_has_all_child(const char *data, size_t i, size_t close)
+-{
+-	size_t a = i + 5;
+-	int depth = 0;
+-	bool any = false;
+-
+-	for (;;) {
+-		size_t b;
+-		while (a < close && isspace((unsigned char)data[a]))
+-			a++;
+-		b = a;
+-		while (b < close) {
+-			if (data[b] == '(') depth++;
+-			else if (data[b] == ')') depth--;
+-			else if (data[b] == ',' && depth == 0) break;
+-			b++;
+-		}
+-		if (b > a && strncasecmp(data + a, ":has(", 5) == 0) {
+-			size_t q = a + 5;
+-			any = true;
+-			while (q < b && isspace((unsigned char)data[q]))
+-				q++;
+-			if (q >= b || data[q] != '>')
+-				return false;
+-		}
+-		if (b >= close)
+-			break;
+-		a = b + 1;
+-	}
+-	return any;
+-}
+-
+-/* Log a drop: `CSS683 not-has dropped <selector>`, selector = the
+- * text back to the previous '{', '}' or start, truncated to 200. */
+-static void
+-macsurf__683_not_has_log(const char *data, size_t i)
+-{
+-	size_t s = i;
+-	char buf[201];
+-	size_t n;
+-
+-	while (s > 0 && data[s - 1] != '{' && data[s - 1] != '}' &&
+-			data[s - 1] != ';')
+-		s--;
+-	while (s < i && isspace((unsigned char)data[s]))
+-		s++;
+-	n = i > s ? i - s : 0;
+-	if (n > 200)
+-		n = 200;
+-	{
+-		size_t q = 0, r;
+-		bool sp = false;
+-		for (r = 0; r < n; r++) {
+-			if (isspace((unsigned char)data[s + r])) {
+-				if (!sp && q > 0)
+-					buf[q++] = ' ';
+-				sp = true;
+-			} else {
+-				buf[q++] = data[s + r];
+-				sp = false;
+-			}
+-		}
+-		buf[q] = '\0';
+-	}
+-	macsurf_debug_log_writef("CSS683 not-has dropped %s", buf);
+-}
+-
+-static char *
+-macsurf__rewrite_not_has_drop_impl(const char *data, size_t in_size,
+-		size_t *out_size_p)
+-{
+-	char *out;
+-	size_t cap, out_pos = 0, i = 0;
+-	int changed = 0;
+-
+-	if (data == NULL || in_size == 0)
+-		return NULL;
+-	cap = in_size + 256;
+-	out = (char *)malloc(cap);
+-	if (out == NULL)
+-		return NULL;
+-	while (i < in_size) {
+-		size_t j, close, a, b;
+-		int depth;
+-
+-		if (i + 5 > in_size || strncasecmp(data + i, ":not(", 5) != 0) {
+-			if (out_pos + 1 >= cap) {
+-				char *bigger;
+-				cap *= 2;
+-				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
+-				out = bigger;
+-			}
+-			out[out_pos++] = data[i++];
+-			continue;
+-		}
+-		/* find the matching close of this :not( */
+-		depth = 1;
+-		for (close = i + 5; close < in_size; close++) {
+-			if (data[close] == '(') depth++;
+-			else if (data[close] == ')') {
+-				if (--depth == 0) break;
+-			}
+-		}
+-		if (close >= in_size) {
+-			if (out_pos + 1 >= cap) {
+-				char *bigger;
+-				cap *= 2;
+-				bigger = (char *)realloc(out, cap);
+-				if (bigger == NULL) { free(out); return NULL; }
+-				out = bigger;
+-			}
+-			out[out_pos++] = data[i++];
+-			continue;
+-		}
+-		/* split the argument list at top-level commas */
+-		{
+-			bool drop_has = false, keep_one = false;
+-			a = i + 5;
+-			depth = 0;
+-			for (;;) {
+-				while (a < close &&
+-						isspace((unsigned char)data[a])) a++;
+-				b = a;
+-				while (b < close) {
+-					if (data[b] == '(') depth++;
+-					else if (data[b] == ')') depth--;
+-					else if (data[b] == ',' && depth == 0) break;
+-					b++;
+-				}
+-				if (b > a && strncasecmp(data + a, ":has(", 5) == 0)
+-					drop_has = true;
+-				else if (b > a)
+-					keep_one = true;
+-				if (b >= close)
+-					break;
+-				a = b + 1;
+-			}
+-			if (drop_has && keep_one &&
+-				macsurf__683_not_has_custom_subject(data, i) &&
+-				macsurf__683_not_has_all_child(data, i, close)) {
+-				macsurf__683_not_has_log(data, i);
+-				size_t k = i;
+-				bool first = true;
+-				while (out_pos + (close - i) + 2 >= cap) {
+-					char *bigger;
+-					cap *= 2;
+-					bigger = (char *)realloc(out, cap);
+-					if (bigger == NULL) { free(out); return NULL; }
+-					out = bigger;
+-				}
+-				while (out_pos + (k - i) >= cap) {
+-					char *bigger;
+-					cap *= 2;
+-					bigger = (char *)realloc(out, cap);
+-					if (bigger == NULL) { free(out); return NULL; }
+-					out = bigger;
+-				}
+-				memcpy(out + out_pos, data + i, 5); /* ":not(" */
+-				out_pos += 5;
+-				k = i + 5;
+-				depth = 0;
+-				for (;;) {
+-					size_t sa = k, ea;
+-					while (k < close &&
+-							isspace((unsigned char)data[k])) k++;
+-					sa = k;
+-					ea = k;
+-					while (ea < close) {
+-						if (data[ea] == '(') depth++;
+-						else if (data[ea] == ')') depth--;
+-						else if (data[ea] == ',' && depth == 0) break;
+-						ea++;
+-					}
+-					if (!(ea > sa && strncasecmp(data + sa, ":has(", 5) == 0)) {
+-						size_t trim = ea;
+-						while (trim > sa &&
+-							isspace((unsigned char)data[trim - 1])) trim--;
+-						if (!first) {
+-							out[out_pos++] = ',';
+-						}
+-						while (out_pos + (trim - sa) + 1 >= cap) {
+-							char *bigger;
+-							cap *= 2;
+-							bigger = (char *)realloc(out, cap);
+-							if (bigger == NULL) { free(out); return NULL; }
+-							out = bigger;
+-						}
+-						memcpy(out + out_pos, data + sa, trim - sa);
+-						out_pos += trim - sa;
+-						first = false;
+-					}
+-					if (ea >= close)
+-						break;
+-					k = ea + 1;
+-				}
+-				out[out_pos++] = ')';
+-				i = close + 1;
+-				changed = 1;
+-				continue;
+-			}
+-		}
+-		/* no rewrite: copy one byte and rescan inside */
+-		if (out_pos + 1 >= cap) {
+-			char *bigger;
+-			cap *= 2;
+-			bigger = (char *)realloc(out, cap);
+-			if (bigger == NULL) { free(out); return NULL; }
+-			out = bigger;
+-		}
+-		out[out_pos++] = data[i++];
+-	}
+-	if (changed == 0) {
+-		free(out);
+-		return NULL;
+-	}
+-	*out_size_p = out_pos;
+-	return out;
+-}
+-
+-static char *
+-macsurf__rewrite_not_has_drop(const char *data, size_t in_size,
+-		size_t *out_size_p)
+-{
+-	static const char *const keys[] = { ":not(", ":has(", NULL };
+-	if (!macsurf__has_any_ci(data, in_size, keys))
+-		return NULL;
+-	return macsurf__rewrite_not_has_drop_impl(data, in_size, out_size_p);
+-}
+-
+ static char *
+ macsurf__rewrite_px_calc(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+@@ -10433,14 +10189,6 @@
+ 		char *p = macsurf__rewrite_px_calc(t.d, t.n, &px_size);
+ 		macsurf__rw_take(&t, p, px_size);
+ 	}
+-	/* unit 683 (claude.ai/login) - drop a :has() argument from a
+-	 * multi-argument :not() so the cds-button served-host rule
+-	 * survives libcss's lack of :has(). */
+-	{
+-		size_t nh_size = 0;
+-		char *p = macsurf__rewrite_not_has_drop(t.d, t.n, &nh_size);
+-		macsurf__rw_take(&t, p, nh_size);
+-	}
+ 
+ 	/* Patch 700: ::placeholder colour and opacity, carried on the field
+ 	 * (after nesting and the at-rules: plain rules only from here) */
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -32,6 +32,7 @@
+ #include "css/internal.h"
+ #include "css/hints.h"
+ #include "css/select.h"
++#include "html/has_watch.h"
+ #include "dom/html/html_input_element.h"
+ #include "dom/html/html_button_element.h"
+ #include "dom/html/html_select_element.h"
+@@ -153,6 +154,13 @@
+ /**
+  * Selection callback table for libcss
+  */
++static css_error node_relative(void *pw, void *node, bool child,
++		void **relative);
++static css_error has_tested(void *pw, void *node,
++		const struct css_selector_sellist *list, bool match);
++static bool has_known(void *pw, void *node,
++		const struct css_selector_sellist *list, bool *match);
++
+ static css_select_handler selection_handler = {
+ 	CSS_SELECT_HANDLER_VERSION_1,
+ 
+@@ -192,6 +200,9 @@
+ 	ua_default_for_property,
+ 	set_libcss_node_data,
+ 	get_libcss_node_data,
++	node_relative,
++	has_tested,
++	has_known,
+ };
+ 
+ /**
+@@ -351,6 +362,64 @@
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const css_stylesheet *inline_style);
+ 
++/* unit 804: the first element in a node, or the next one after it (borrowed,
++ * as the callbacks for the ones around it and before it are) */
++static css_error node_relative(void *pw, void *node, bool child,
++		void **relative)
++{
++	dom_node *n = NULL, *next;
++	dom_exception err;
++
++	*relative = NULL;
++	err = child ? dom_node_get_first_child((dom_node *) node, &n) :
++			dom_node_get_next_sibling((dom_node *) node, &n);
++	while (err == DOM_NO_ERR && n != NULL) {
++		dom_node_type type;
++
++		if (dom_node_get_node_type(n, &type) == DOM_NO_ERR &&
++		    type == DOM_ELEMENT_NODE) {
++			dom_node_unref(n);
++			*relative = n;
++			return CSS_OK;
++		}
++		next = NULL;
++		err = dom_node_get_next_sibling(n, &next);
++		dom_node_unref(n);
++		n = next;
++	}
++	return CSS_OK;
++}
++
++static css_error has_tested(void *pw, void *node,
++		const struct css_selector_sellist *list, bool match)
++{
++	nscss_select_ctx *ctx = pw;
++
++	if (ctx->has_content != NULL)
++		html_has_note(ctx->has_content, node, list, match);
++	return CSS_OK;
++}
++
++static bool has_known(void *pw, void *node,
++		const struct css_selector_sellist *list, bool *match)
++{
++	nscss_select_ctx *ctx = pw;
++
++	return ctx->has_content != NULL &&
++			html_has_known(ctx->has_content, node, list, match);
++}
++
++/* exported function documented in css/select.h */
++bool nscss_has(nscss_select_ctx *ctx, dom_node *n,
++		const struct css_selector_sellist *list, bool *match)
++{
++	if (ctx->dyn_focus_node != NULL)
++		focus_names();	/* the first element with the focus, and no
++				 * style selected since */
++	return css_select_has(ctx->ctx, n, list, &selection_handler, ctx,
++			match) == CSS_OK;
++}
++
+ /* unit 644: style selection's time */
+ css_select_results *nscss_get_style(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media,
+diff --git a/content/handlers/css/select.h b/content/handlers/css/select.h
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -61,6 +61,8 @@
+ 	void *dyn_active_node;
+ 	void *dyn_focus_node;
+ 	bool dyn_focus_visible;	/* unit 703: it matches :focus-visible */
++	struct html_content *has_content; /* unit 804: whose :has() tests are
++					 * kept (html/has_watch.h); NULL: not */
+ } nscss_select_ctx;
+ 
+ /** VitaBrowser unit 769: a sheet of a text, parsed at once; what it imports is
+@@ -71,6 +73,10 @@
+ css_stylesheet *nscss_create_inline_style(const uint8_t *data, size_t len,
+ 		const char *charset, const char *url, bool allow_quirks);
+ 
++/** unit 804: test a :has() again (html/has_watch.c). \return could it be? */
++bool nscss_has(nscss_select_ctx *ctx, dom_node *n,
++		const struct css_selector_sellist *list, bool *match);
++
+ css_select_results *nscss_get_style(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media,
+ 		const css_unit_ctx *unit_len_ctx,
+diff --git a/content/handlers/html/Makefile b/content/handlers/html/Makefile
+--- a/content/handlers/html/Makefile
++++ b/content/handlers/html/Makefile
+@@ -9,6 +9,7 @@
+ 	css.c			\
+ 	css_fetcher.c		\
+ 	shadow_css.c		\
++	has_watch.c		\
+ 	vb_webfont.c		\
+ 	dom_event.c		\
+ 	font.c			\
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -106,6 +106,7 @@
+ #include "html/box.h"
+ #include "html/box_manipulate.h"
+ #include "html/shadow_css.h"
++#include "html/has_watch.h"
+ #include "html/box_construct.h"
+ #include "html/box_special.h"
+ #include "html/box_normalise.h"
+@@ -551,6 +552,7 @@
+ 	ctx.dyn_active_node = c->dyn_active_node;
+ 	ctx.dyn_focus_node = c->dyn_focus_node;
+ 	ctx.dyn_focus_visible = c->dyn_focus_visible;	/* unit 703 */
++	ctx.has_content = c;	/* unit 804 */
+ 
+ 	/* Select style for element. VitaBrowser: rem is relative to the
+ 	 * root element's font size, but the cascade ran with the unit
+@@ -3650,6 +3652,8 @@
+ 
+ 	assert(box_conversion_context != NULL);
+ 
++	html_has_dirty(&c->base, false);	/* unit 804: the parser has gone on */
++
+ 	if (macsurf_reconvert_in_progress) {
+ 		/* fixes895 - start of the re-convert box build. Reset the node
+ 		 * index and mark ENTER so a batch-1 crash (before the first yield
+diff --git a/content/handlers/html/has_watch.c b/content/handlers/html/has_watch.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/has_watch.c
+@@ -0,0 +1,352 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 804: what the :has() tests of a page's styles answered.
++ */
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <dom/dom.h>
++#include <libcss/libcss.h>
++
++#include "utils/log.h"
++#include "netsurf/content.h"
++#include "content/content_protected.h"
++#include "css/select.h"
++#include "html/private.h"
++#include "html/has_watch.h"
++#ifdef WITH_QUICKJS
++#include "javascript/quickjs/macos9_reconvert.h"
++#endif
++
++/** more elements than this are answered by what holds them all */
++#define HAS_MARKS 12
++
++struct has_test {
++	dom_node *node;		/**< a reference; NULL: gone */
++	const struct css_selector_sellist *list;
++	uint32_t when;		/**< html_has_watch.now of the answer */
++	bool match;
++};
++
++struct html_has_watch {
++	struct has_test *test;
++	uint32_t n, cap;
++	uint32_t *slot;		/**< hash: index into test + 1, 0: free */
++	uint32_t n_slot;	/**< a power of two, over 4/3 n */
++	uint32_t now;		/**< counts the changes of the document */
++	bool dirty;		/**< it has changed since html_has_changed() */
++	bool style;		/**< some test the style attribute */
++	uint32_t looked;	/**< n when detached nodes were last dropped */
++	struct html_has_watch *next;
++};
++
++static struct html_has_watch *has_all;	/* of every page there is */
++
++static uint32_t has_hash(const void *node, const void *list)
++{
++	uintptr_t h = (uintptr_t) node / 8 * 31 + (uintptr_t) list / 8;
++
++	return (uint32_t) (h ^ (h >> 11));
++}
++
++/* the hash anew, without the tests that are gone */
++static bool has_rehash(struct html_has_watch *w, uint32_t n_slot)
++{
++	uint32_t i, n = 0;
++
++	if (n_slot != w->n_slot) {
++		uint32_t *slot = malloc(n_slot * sizeof(*slot));
++
++		if (slot == NULL)
++			return false;
++		free(w->slot);
++		w->slot = slot;
++		w->n_slot = n_slot;
++	}
++	memset(w->slot, 0, w->n_slot * sizeof(*w->slot));
++	for (i = 0; i < w->n; i++) {
++		uint32_t h;
++
++		if (w->test[i].node == NULL)
++			continue;
++		w->test[n] = w->test[i];
++		h = has_hash(w->test[n].node, w->test[n].list);
++		while (w->slot[h & (w->n_slot - 1)] != 0)
++			h++;
++		w->slot[h & (w->n_slot - 1)] = ++n;
++	}
++	w->n = n;
++	return true;
++}
++
++/* libcss is about to free a list (its sheet goes, or the rule) */
++static void has_list_gone(const struct css_selector_sellist *list)
++{
++	struct html_has_watch *w;
++	uint32_t i;
++
++	for (w = has_all; w != NULL; w = w->next) {
++		bool any = false;
++
++		for (i = 0; i < w->n; i++) {
++			if (w->test[i].list != list)
++				continue;
++			dom_node_unref(w->test[i].node);
++			w->test[i].node = NULL;
++			any = true;
++		}
++		if (any)
++			has_rehash(w, w->n_slot);
++	}
++}
++
++static struct has_test *has_find(struct html_has_watch *w,
++		const dom_node *node, const struct css_selector_sellist *list)
++{
++	uint32_t h, i;
++
++	if (w->n_slot == 0)
++		return NULL;
++	for (h = has_hash(node, list);
++	     (i = w->slot[h & (w->n_slot - 1)]) != 0; h++) {
++		if (w->test[i - 1].node == node && w->test[i - 1].list == list)
++			return &w->test[i - 1];
++	}
++	return NULL;
++}
++
++/* exported function documented in html/has_watch.h */
++bool html_has_known(html_content *c, dom_node *node,
++		const struct css_selector_sellist *list, bool *match)
++{
++	struct has_test *t = c->has_watch == NULL ? NULL :
++			has_find(c->has_watch, node, list);
++
++	if (t == NULL || t->when != c->has_watch->now)
++		return false;
++	*match = t->match;
++	return true;
++}
++
++/* exported function documented in html/has_watch.h */
++void html_has_dirty(struct content *base, bool style)
++{
++	struct html_has_watch *w;
++
++	if (base == NULL || base->handler == NULL ||
++	    base->handler->type() != CONTENT_HTML)
++		return;
++	w = ((html_content *) base)->has_watch;
++	if (w == NULL || (style && !w->style))
++		return;
++	w->now++;
++	w->dirty = true;
++}
++
++/* exported function documented in html/has_watch.h */
++void html_has_note(html_content *c, dom_node *node,
++		const struct css_selector_sellist *list, bool match)
++{
++	struct html_has_watch *w = c->has_watch;
++	struct has_test *t;
++	uint32_t h;
++
++	if (w == NULL) {
++		w = calloc(1, sizeof(*w));
++		if (w == NULL)
++			return;
++		css_set_has_gone(has_list_gone);
++		w->next = has_all;
++		has_all = c->has_watch = w;
++	}
++	t = has_find(w, node, list);
++	if (t != NULL) {
++		t->match = match;
++		t->when = w->now;
++		return;
++	}
++	if ((w->n + 1) * 4 > w->n_slot * 3 &&
++	    !has_rehash(w, w->n_slot == 0 ? 64 : w->n_slot * 2))
++		return;
++	if (w->n == w->cap) {
++		uint32_t cap = w->cap == 0 ? 48 : w->cap * 2;
++
++		t = realloc(w->test, cap * sizeof(*t));
++		if (t == NULL)
++			return;
++		w->test = t;
++		w->cap = cap;
++	}
++	for (h = has_hash(node, list); w->slot[h & (w->n_slot - 1)] != 0; h++)
++		;
++	w->test[w->n].node = dom_node_ref(node);
++	w->test[w->n].list = list;
++	w->test[w->n].match = match;
++	w->test[w->n].when = w->now;
++	if (!w->style)
++		w->style = css_has_tests_attribute(list, "style");
++	w->slot[h & (w->n_slot - 1)] = ++w->n;
++}
++
++/* is it in a document, or in a shadow tree? */
++static bool has_attached(dom_node *node)
++{
++	dom_node *n = dom_node_ref(node), *up;
++	dom_node_type type = DOM_ELEMENT_NODE;
++
++	while (n != NULL) {
++		if (dom_node_get_node_type(n, &type) != DOM_NO_ERR)
++			type = DOM_ELEMENT_NODE;
++		up = NULL;
++		if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(n);
++		n = up;
++	}
++	/* a fragment: a shadow root, or one a script holds, whose mark is
++	 * for a node that has no box */
++	return type == DOM_DOCUMENT_NODE || type == DOM_DOCUMENT_FRAGMENT_NODE;
++}
++
++/* exported function documented in html/has_watch.h */
++void html_has_changed(struct content *base)
++{
++	extern void *html_rl_lca(void *a, void *b);
++	html_content *c = (html_content *) base;
++	struct html_has_watch *w;
++	dom_node *mark[HAS_MARKS], *all = NULL;
++	uint32_t i, k, n = 0, changed = 0;
++	bool many = false, prune;
++	nscss_select_ctx ctx;
++
++	if (base == NULL || base->handler == NULL ||
++	    base->handler->type() != CONTENT_HTML)
++		return;
++	w = c->has_watch;
++	if (w == NULL || !w->dirty || c->select_ctx == NULL)
++		return;
++	w->dirty = false;
++
++	memset(&ctx, 0, sizeof(ctx));
++	ctx.ctx = c->select_ctx;
++	ctx.quirks = (c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL);
++	ctx.base_url = c->base_url;
++	ctx.universal = c->universal;
++	ctx.dyn_hover_node = c->dyn_hover_node;
++	ctx.dyn_active_node = c->dyn_active_node;
++	ctx.dyn_focus_node = c->dyn_focus_node;
++	ctx.dyn_focus_visible = c->dyn_focus_visible;
++
++	prune = w->n > w->looked * 2 + 64;
++	for (i = 0; i < w->n; i++) {
++		struct has_test *t = &w->test[i];
++		dom_node *to;
++		bool match = t->match;
++
++		if (prune && !has_attached(t->node)) {
++			dom_node_unref(t->node);
++			t->node = NULL;
++			continue;
++		}
++		if (!nscss_has(&ctx, t->node, t->list, &match))
++			continue;
++		t->when = w->now;
++		if (match == t->match)
++			continue;
++		t->match = match;
++		if (!prune && !has_attached(t->node))
++			continue;
++		changed++;
++
++		if (css_has_reaches_siblings(t->list)) {
++			to = NULL;
++			if (dom_node_get_parent_node(t->node, &to) !=
++					DOM_NO_ERR || to == NULL)
++				continue;
++		} else {
++			to = dom_node_ref(t->node);
++		}
++		for (k = 0; k < n && mark[k] != to; k++)
++			;
++		if (many) {
++			dom_node *up = html_rl_lca(all, to);
++
++			dom_node_unref(all);
++			dom_node_unref(to);
++			all = up;
++			if (all == NULL)
++				break;
++		} else if (k < n) {
++			dom_node_unref(to);
++		} else if (n < HAS_MARKS) {
++			mark[n++] = to;
++		} else {
++			many = true;
++			all = to;
++			for (k = 0; k < n; k++) {
++				dom_node *up = all == NULL ? NULL :
++						html_rl_lca(all, mark[k]);
++
++				if (all != NULL)
++					dom_node_unref(all);
++				dom_node_unref(mark[k]);
++				all = up;
++			}
++			n = 0;
++			if (all == NULL)
++				break;
++		}
++	}
++	if (prune) {
++		has_rehash(w, w->n_slot);
++		w->looked = w->n;
++	}
++	if (changed == 0)
++		return;
++
++	macsurf_debug_log_writef("LIFE has: %u of %u :has() tests changed, "
++			"%u elements to style%s", (unsigned) changed,
++			(unsigned) w->n, (unsigned) (many ? 1 : n),
++			many ? " (what holds them all)" : "");
++#ifdef WITH_QUICKJS
++	for (k = 0; k < n; k++)
++		macos9_js_mark_restyle(base, mark[k]);
++	if (many) {
++		if (all != NULL)
++			macos9_js_mark_restyle(base, all);
++		else
++			macos9_js_mark_dom_dirty(base);
++	}
++#endif
++	for (k = 0; k < n; k++)
++		dom_node_unref(mark[k]);
++	if (all != NULL)
++		dom_node_unref(all);
++}
++
++/* exported function documented in html/has_watch.h */
++void html_has_free(html_content *c)
++{
++	struct html_has_watch *w = c->has_watch, **p;
++	uint32_t i;
++
++	if (w == NULL)
++		return;
++	for (p = &has_all; *p != w; p = &(*p)->next)
++		;
++	*p = w->next;
++	for (i = 0; i < w->n; i++)
++		dom_node_unref(w->test[i].node);
++	free(w->test);
++	free(w->slot);
++	free(w);
++	c->has_watch = NULL;
++}
+diff --git a/content/handlers/html/has_watch.h b/content/handlers/html/has_watch.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/has_watch.h
+@@ -0,0 +1,46 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 804: what the :has() tests of a page's styles answered.
++ *
++ * Every other selector looks at an element, at what is around it and before
++ * it, so a change in the document can restyle only the element changed, what
++ * is in it and its later siblings: the rebuilds of html.c rest on that.
++ * :has() looks the other way. Each test made while a style is selected is
++ * kept here, and asked again before a change of the document is answered: an
++ * element whose answer is another now is styled again.
++ */
++
++#ifndef NETSURF_HTML_HAS_WATCH_H
++#define NETSURF_HTML_HAS_WATCH_H
++
++#include <stdbool.h>
++
++struct content;
++struct html_content;
++struct dom_node;
++struct css_selector_sellist;
++
++/** A :has() has been tested on node */
++void html_has_note(struct html_content *c, struct dom_node *node,
++		const struct css_selector_sellist *list, bool match);
++
++/** What it answered, if the document has not changed since */
++bool html_has_known(struct html_content *c, struct dom_node *node,
++		const struct css_selector_sellist *list, bool *match);
++
++/** The document has changed (style: only a style attribute), or is built */
++void html_has_dirty(struct content *c, bool style);
++
++/** Before a change is answered: mark what is to be styled again for it */
++void html_has_changed(struct content *c);
++
++/** The page goes */
++void html_has_free(struct html_content *c);
++
++#endif
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -167,6 +167,7 @@
+ #endif
+ 
+ #include "html/shadow_css.h"
++#include "html/has_watch.h"
+ #include "html/css.h"
+ 
+ /* Count parsed Facebook data-sjs nodes directly from libdom at the instant
+@@ -8529,9 +8530,9 @@
+ 			}
+ 			while (b < len && !html_rl_struct_boundary(s[b]))
+ 				b++;
+-			/* Patch 704: libcss parses :has() but never matches it
+-			 * and does not even read its argument (patch 328): no
+-			 * element's match can hang on a structural pseudo-class
++			/* Patch 704: what a :has() answers is asked apart when
++			 * the document changes (unit 804): no element's match
++			 * hangs, for this check, on a structural pseudo-class
+ 			 * in there. github's ".x:has(div:last-child:empty) a"
+ 			 * was kept unbounded, hit every child of <body>, and
+ 			 * each element its scripts insert there built the whole
+@@ -9721,11 +9722,7 @@
+  * -webkit-any() / -moz-any(): the compound holding the function does, in
+  * turn (WordPress core: html :where([style^=border-color], ...)). Inside
+  * :has(): no -- the attribute moves an ancestor's (or a sibling's)
+- *  match, not the changed element's, and a caller that re-selects only
+- *  the changed element (patch 684's no-op) would miss it. libcss
+- *  parses :has() but never matches it today (patch 416), so this costs
+- *  only extra restyles, but unit 683 is adding :has() matching; do not
+- *  rely on the never-matches behaviour here (patch 684 Review 1).
++ *  match, not the changed element's (which is asked apart, unit 804).
+  * Inside any other function, or where the way back is unsure: no.
+  * (511 read a comma inside :is( as the selector's end: ":is([style], .x)
+  * .c" counted as a subject [style] -- a grandchild it styles kept its old
+@@ -11364,7 +11361,7 @@
+  * the element's subtree cascaded and built again from the DOM)? JS does not
+  * run inside a batch, so that rebuild read the DOM this mark is about. Such
+  * a change reaches vnode's own subtree, its siblings (+ / ~, structural
+- * rules) and theirs -- :has() never matches here (patch 328) -- so all of
++ * rules) and theirs -- a :has() is asked apart (unit 804) -- so all of
+  * it lies in the rebuilt subtree when vnode is STRICTLY inside it. Not for
+  * the rebuilt element itself: its class or :empty can reach its own
+  * siblings. A text node's change is its parent's (the parent's :empty), so
+@@ -14299,7 +14296,7 @@
+ 	}
+ 	/* Patch 446: a + / ~ rule that could see the insert or removal (or a
+ 	 * box-less element among the children) reaches only the parent's
+-	 * children and their descendants (:has() never matches, patch 328):
++	 * children and their descendants (a :has() is asked apart, unit 804):
+ 	 * the parent block is built again whole (440), as 445 does for an
+ 	 * attribute (wpblog: 7 over three loads). */
+ 	if (sib_why != NULL) {
+@@ -15798,167 +15795,94 @@
+ 	return 1;
+ }
+ 
+-/* Patch 416: libcss here parses :has() but never matches it (patch 328,
+- * selector_never_matches_part), and rejects it inside :not() (fixes360b).
+- * A selector of a prelude that holds :has( directly in a compound, or
+- * directly inside :not(, never applies: it is dropped before the sibling
+- * parser reads the prelude (inside a forgiving :is()/:where() list only
+- * that branch would drop, so those are left alone). google's
+- * ".mj3qce:has(.cDeo3)+.CHVz3d", rte's ":has(~ .blur-container ...)" and
+- * wpblog's ":not(.wp-block-cover:has(...+...))" made whole sheets
+- * conservative. 0: nothing dropped (read the prelude as it is); 1: *out
+- * (malloc'd, *outlen bytes, possibly 0 = nothing left) holds the kept
+- * selectors joined by commas; -1: no memory (read it as it is).
+- * Patch 699: a :is() / :where() list whose EVERY branch is dropped that
+- * way matches nothing (libcss's list matches when a branch does), so the
+- * compound it stands on never applies either, however deep the lists
+- * nest: github's one ".x:where(:has(+ .y...)) .z" made a whole sheet
+- * conservative, and every class change on the page rebuilt the changed
+- * element's parent. A list with a branch left still is left alone. */
+-static int html_rl_prelude_drop_has(const uint8_t *s, size_t a, size_t b,
++/* Unit 804: a prelude [a, b) as the sibling parser reads it: without its
++ * :has(...)s. What one of them answers is kept and asked again apart
++ * (html/has_watch.c), so to the checks made with the parsed preludes it is
++ * a pseudo-class that they ignore, a broader match; standing alone it is a
++ * '*'. (Patch 416 dropped the whole selector: it never matched.) 0: there
++ * is none, read the prelude as it is; 1: *out (malloc'd, *outlen bytes; NULL
++ * when a :has( has no end); -1: no memory (as it is, too: the sheet is
++ * conservative then). */
++static int html_rl_prelude_no_has(const uint8_t *s, size_t a, size_t b,
+ 		uint8_t **out, size_t *outlen)
+ {
+-	size_t i = a, part = a, o = 0;
+-	int depth = 0, br = 0, dropped = 0;
+-	uint8_t q = 0;
+-	bool kill = false;
+-	/* patch 699: per open parenthesis -- what it belongs to, whether the
+-	 * branch being read is dropped, whether one before it was kept */
+-	enum { FN_OTHER = 0, FN_NOT, FN_LIST } fn[16];
+-	bool fn_kill[16], fn_kept[16];
+-	uint8_t *buf = NULL;
+-	memset(fn, 0, sizeof(fn));
+-	memset(fn_kill, 0, sizeof(fn_kill));
+-	memset(fn_kept, 0, sizeof(fn_kept));
+-	for (;;) {
+-		uint8_t ch = i < b ? s[i] : ',';
+-		if (i < b && q != 0) {
+-			if (ch == '\\' && i + 1 < b)
+-				i++;
+-			else if (ch == q)
+-				q = 0;
++	uint8_t *buf = NULL, q = 0;
++	size_t i, o = 0, done = a;
++	int br = 0;
++
++	for (i = a; i < b; i++) {
++		uint8_t ch = s[i], before;
++		size_t e;
++		int depth = 0;
++
++		if (ch == '\\') {
+ 			i++;
+ 			continue;
+ 		}
+-		/* patch 699: a comment before or in the prelude is no part of
+-		 * a selector: one naming :has( dropped the real rule after it,
+-		 * an apostrophe in one opened a string that never closed */
+-		if (i + 1 < b && ch == '/' && s[i + 1] == '*') {
++		if (q != 0) {
++			if (ch == q)
++				q = 0;
++			continue;
++		}
++		if (ch == '/' && i + 1 < b && s[i + 1] == '*') {
+ 			for (i += 2; i + 1 < b && !(s[i] == '*' &&
+ 					s[i + 1] == '/'); i++)
+ 				;
+-			i = i + 2 < b ? i + 2 : b;
+-			continue;
+-		}
+-		if (i < b && ch == '\\') {
+-			i += 2;
+-			continue;
+-		}
+-		if (i < b && (ch == '"' || ch == '\'')) {
+-			q = ch;
+ 			i++;
+ 			continue;
+ 		}
+-		if (i < b && ch == '[') {
++		if (ch == '"' || ch == '\'')
++			q = ch;
++		else if (ch == '[')
+ 			br++;
+-			i++;
+-			continue;
+-		}
+-		if (i < b && ch == ']') {
+-			if (br > 0)
+-				br--;
+-			i++;
+-			continue;
+-		}
+-		if (br > 0 && i < b) {
+-			i++;
++		else if (ch == ']' && br > 0)
++			br--;
++		if (br > 0 || ch != ':' || i + 5 > b ||
++		    (i > a && s[i - 1] == ':') ||
++		    strncasecmp((const char *) s + i + 1, "has(", 4) != 0)
+ 			continue;
+-		}
+-		if (i < b && ch == ':' && !(i > a && s[i - 1] == ':') &&
+-		    i + 5 <= b && strncasecmp((const char *)s + i + 1,
+-				"has(", 4) == 0 && depth < 16) {
+-			if (depth == 0)
+-				kill = true;
+-			else
+-				fn_kill[depth] = true;	/* patch 699 */
+-		}
+-		if (i < b && ch == '(') {
+-			depth++;
+-			if (depth < 16) {
+-				fn[depth] = FN_OTHER;
+-				if (i >= a + 4 && strncasecmp((const char *)s +
+-						i - 4, ":not", 4) == 0)
+-					fn[depth] = FN_NOT;
+-				else if ((i >= a + 3 && strncasecmp(
+-						(const char *)s + i - 3,
+-						":is", 3) == 0) ||
+-					 (i >= a + 6 && strncasecmp(
+-						(const char *)s + i - 6,
+-						":where", 6) == 0))
+-					fn[depth] = FN_LIST;
+-				fn_kill[depth] = false;
+-				fn_kept[depth] = false;
++
++		/* the bracket that closes it */
++		for (e = i + 4; e < b; e++) {
++			if (s[e] == '\\') {
++				e++;
++			} else if (q != 0) {
++				if (s[e] == q)
++					q = 0;
++			} else if (s[e] == '"' || s[e] == '\'') {
++				q = s[e];
++			} else if (s[e] == '(') {
++				depth++;
++			} else if (s[e] == ')' && --depth == 0) {
++				break;
+ 			}
+-			i++;
+-			continue;
+ 		}
+-		if (i < b && ch == ')') {
+-			/* patch 699: :not() with a dropped branch is
+-			 * rejected, a list with only dropped ones matches
+-			 * nothing: either drops the branch it stands in */
+-			if (depth > 0 && depth < 16 && fn_kill[depth] &&
+-			    (fn[depth] == FN_NOT ||
+-			     (fn[depth] == FN_LIST && !fn_kept[depth]))) {
+-				if (depth == 1)
+-					kill = true;
+-				else
+-					fn_kill[depth - 1] = true;
+-			}
+-			if (depth > 0)
+-				depth--;
+-			i++;
+-			continue;
++		if (e >= b) {
++			free(buf);	/* it has none: no selector */
++			*out = NULL;
++			*outlen = 0;
++			return 1;
+ 		}
+-		/* patch 699: the next branch of a list (:not() keeps the
+-		 * flag: one dropped branch drops it all) */
+-		if (i < b && ch == ',' && depth > 0 && depth < 16 &&
+-		    fn[depth] == FN_LIST) {
+-			if (!fn_kill[depth])
+-				fn_kept[depth] = true;
+-			fn_kill[depth] = false;
+-		}
+-		/* the prelude's end always closes the last selector (its
+-		 * parentheses may not balance) */
+-		if (ch == ',' && (depth == 0 || i >= b)) {
+-			if (kill) {
+-				dropped++;
+-			} else {
+-				if (buf == NULL) {
+-					buf = malloc(b - a + 1);
+-					if (buf == NULL)
+-						return -1;
+-				}
+-				size_t e = i < b ? i : b;
+-				if (o > 0)
+-					buf[o++] = ',';
+-				if (e > part) {
+-					memcpy(buf + o, s + part, e - part);
+-					o += e - part;
+-				}
+-			}
+-			kill = false;
+-			if (i >= b)
+-				break;
+-			part = i + 1;
++		if (buf == NULL) {
++			buf = malloc(b - a + 1);
++			if (buf == NULL)
++				return -1;
+ 		}
+-		i++;
++		memcpy(buf + o, s + done, i - done);
++		o += i - done;
++		before = o > 0 ? buf[o - 1] : ',';
++		if (html_rl_is_ws(before) || before == ',' || before == '(' ||
++		    before == '>' || before == '+' || before == '~' ||
++		    before == '/')
++			buf[o++] = '*';
++		done = e + 1;
++		i = e;
+ 	}
+-	if (dropped == 0) {
+-		free(buf);
++	if (buf == NULL)
+ 		return 0;
+-	}
++	memcpy(buf + o, s + done, b - done);
+ 	*out = buf;
+-	*outlen = o;
++	*outlen = o + (b - done);
+ 	return 1;
+ }
+ 
+@@ -16057,7 +15981,7 @@
+ 				size_t fl = 0;
+ 				const uint8_t *ps = s;
+ 				size_t pa = start, pb = i;
+-				if (html_rl_prelude_drop_has(s, start, i, &fb,
++				if (html_rl_prelude_no_has(s, start, i, &fb,
+ 						&fl) == 1) {
+ 					ps = fb != NULL ? fb :
+ 						(const uint8_t *)"";
+@@ -17376,11 +17300,8 @@
+ 		 * an existing sibling: a sibling combinator restyles the
+ 		 * element AFTER its left one, and nothing (boxed) follows.
+ 		 * The moved elements are built afresh. Left: the parent's
+-		 * :empty flipping. :has() is not: this libcss parses it and
+-		 * never matches it (patch 328, selector_never_matches_part),
+-		 * so no :has() rule applies before or after -- as patch 369's
+-		 * table restyle relies on. If :has() matching is ever added,
+-		 * this must decline on it (youtube's sheets name :has()). */
++		 * :empty flipping. (What a :has() answers now is asked apart,
++		 * unit 804.) */
+ 		if (tail) {
+ 			if (nadd > 0 || nrem > 0) {
+ 				unsigned int nel = 0;
+@@ -17513,11 +17434,8 @@
+  * it was; the page is then laid out once (which makes the column types
+  * again, layout.c). Outside the table a class could reach through a
+  * counter it changes -- a counter in the page's CSS declines, as does a
+- * table holding objects, controls, frames or list markers -- or through
+- * :has() on an ancestor, but this libcss parses :has() and never matches
+- * it (patch 328, selector_never_matches_part), so a full build applies no
+- * such rule either. If :has() matching is ever added, this must decline
+- * on it. */
++ * table holding objects, controls, frames or list markers. (A :has() on
++ * an ancestor is asked apart, unit 804.) */
+ 
+ /* Patch 374: counters across a local build. Box construction numbers
+  * counters in one flat table per build pass (fixes134b), so a subtree
+@@ -18621,7 +18539,7 @@
+ 	 * element differently under the old vs new class (patch 186) */
+ 	/* Patch 448: as 445 says for an attribute, a + / ~ rule the class
+ 	 * can move reaches only the element's later siblings and their
+-	 * descendants -- without :has() (never matched, patch 328) a
++	 * descendants -- without :has() (asked apart, unit 804) a
+ 	 * selector sees an element's ancestors and earlier siblings, so a
+ 	 * class on el can restyle only el's subtree, its later siblings'
+ 	 * subtrees: all inside the parent. The parent is built again whole
+@@ -18873,7 +18791,7 @@
+ /* Patch 370: could a style attribute change restyle something the
+  * rebuild does not? The rebuild selects the element and everything under
+  * it afresh, so a [style...] selector matching the element or a
+- * descendant is covered; :has() never matches in this libcss (patch 328).
++ * descendant is covered; a :has() is asked apart (unit 804).
+  * What is left is a sibling combinator whose left compound tests the
+  * attribute (`[style*="display: none"] + p`): the patch-186 cache holds
+  * every such compound. A sheet that scan gave up on (state 2) is a
+@@ -18895,7 +18813,7 @@
+  * on (state 2), can a style attribute change reach a sibling? Only
+  * through a + or ~ that FOLLOWS a [style...] attribute selector in the
+  * same complex selector (patch 370's reasoning: the rebuild re-selects
+- * the element and its subtree; :has() never matches here, patch 328).
++ * the element and its subtree; a :has() is asked apart, unit 804).
+  * This scans the selectors themselves -- comments, strings and
+  * declaration blocks skipped -- where 310's textual scan asked whether
+  * the sheet can select on the attribute at all and declined on any
+@@ -19431,7 +19349,7 @@
+  * the style attribute) -- the page-wide check of 370/409/417 sent the change
+  * to the full rebuild. Such a rule (X[attr] + Y, X[attr] ~ Y Z) reaches only
+  * the element's later siblings and their descendants: all in its parent's
+- * subtree (:has() never matches here, patch 328). The parent's box is built
++ * subtree (a :has() is asked apart, unit 804). The parent's box is built
+  * again whole -- a block (440), a flex or grid box (438) -- which re-selects
+  * the element, its siblings and everything below them. A parent with no
+  * box, or any other box, keeps the full rebuild. */
+@@ -20465,6 +20383,8 @@
+ 		macos9_js_mark_focus(base_c, now);
+ 	if (old == now) {
+ 		dom_node_unref(old);
++		html_has_dirty(base_c, false);	/* unit 804 */
++		html_has_changed(base_c);
+ 		return;
+ 	}
+ 	/* :focus-within: what holds one of them and not the other */
+@@ -20507,6 +20427,8 @@
+ 	c->dyn_focus_chain_n = n_chain;
+ 	if (old != NULL)
+ 		dom_node_unref(old);
++	html_has_dirty(base_c, false);	/* unit 804: ":has(:focus)" */
++	html_has_changed(base_c);
+ }
+ 
+ /* Before a batch of marks: a focused element that left the document has
+@@ -20982,8 +20904,8 @@
+ 	 * <style> or <meta> inserted, moved or removed: youtube, bbc and
+ 	 * claude do it on every page) renders nothing. <head> and all it
+ 	 * holds have no box; no selector reaches from it into <body> (its
+-	 * children are siblings only of each other, and :has() never
+-	 * matches in this libcss, patch 328). A sheet that arrives marks
++	 * children are siblings only of each other, and a :has() is
++	 * asked apart, unit 804). A sheet that arrives marks
+ 	 * for itself (html_css_process_style / _link -> a sheet mark), as
+ 	 * patch 320 relies on. A <style> or <link> REMOVED keeps applying
+ 	 * -- the stylesheet list is never re-collected, by a full rebuild
+@@ -21011,8 +20933,8 @@
+ 	 * a <title>'s text, a <script>'s (youtube: textContent, the walk
+ 	 * climbed to <html> and declined "no inserted or removed block
+ 	 * found") -- renders nothing, as 362's child-list case says: no
+-	 * selector reaches from <head> into <body> (:has() never matches,
+-	 * patch 328), a <style>'s text is a sheet change of its own
++	 * selector reaches from <head> into <body> (a :has() is asked
++	 * apart, unit 804), a <style>'s text is a sheet change of its own
+ 	 * (html_rl_style_text_absorb / the sheet mark). Not a <base> or
+ 	 * <meta>, which a build reads (URLs, refresh). */
+ 	if (html_rl_in_boxless_head((dom_node *) vnode)) {
+@@ -21728,6 +21650,7 @@
+ 	}
+ 
+ 	html_shadow_free(html);	/* unit 769: before its nodes go */
++	html_has_free(html);	/* unit 804 */
+ 	if (html->document != NULL) {
+ #ifdef __MACOS9__
+ 		if (html->ms_diag_doc_id != 0) {
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -189,6 +189,7 @@
+ 	bool css_rules_new;	/**< unit 767: CSSOM edits not yet written into their <style> */
+ 	struct html_link_state *link_states;	/**< unit 768, html/css.c */
+ 	struct html_shadow_css *shadow_css;	/**< unit 769; NULL: no shadow root */
++	struct html_has_watch *has_watch;	/**< unit 804; NULL: no :has() tested */
+ 	struct html_link_event *link_events;
+ 	struct html_link_load *link_loads;
+ 
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -26,6 +26,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
++#include "html/has_watch.h"
+ #include "macos9.h"
+ #include "macsurf_debug.h"
+ #include "content/handlers/html/shadow_css.h"
+@@ -2161,6 +2162,7 @@
+ 	}
+ 
+ 	in_flush = 1;
++	html_has_changed(c);	/* unit 804 */
+ 	/* unit 760: DOMContentLoaded's listeners run at the very end of the
+ 	 * conversion, where a rebuild is as safe as after it */
+ 	c->locked = false;
+@@ -2293,6 +2295,15 @@
+ 		return;
+ 	}
+ 
++	/* unit 804: what a change elsewhere restyles by a :has() is marked
++	 * too, for the same batch */
++	for (i = 0; i < RECONVERT_MAX_PENDING; i++) {
++		c = g_pending[i].c;
++		if (c != NULL && macos9_content_is_live(c) &&
++		    macos9_content_token_valid(c, g_pending[i].token))
++			html_has_changed(c);
++	}
++
+ 	/* fixes874 (#303) - rebuild the contents that actually MUTATED, not
+ 	 * whatever the front window happens to hold. See the pending-set comment
+ 	 * above for why those are not the same thing once frames are involved. */
+@@ -2654,6 +2665,10 @@
+ 	if (!g_reconvert_enabled)
+ 		return;
+ 
++	/* unit 804: not the marks that answer a change (":host", ":focus") */
++	if (attr_name == NULL || attr_name[0] != ':')
++		html_has_dirty(c, kind == MACOS9_DOMMUT_SETATTR_STYLE);
++
+ 	/* VitaBrowser patch 488: shadow trees are drawn (box_construct.c's
+ 	 * composed tree), but a change inside one is on a node outside the
+ 	 * document -- every later stage would answer it with "nothing to
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -10546,6 +10546,17 @@
+ 		"get:function(){return (typeof this.__getOuterHTML==='function')"
+ 			"?this.__getOuterHTML():'<'+String(this.tagName).toLowerCase()+'>'"
+ 			"+this.innerHTML+'</'+String(this.tagName).toLowerCase()+'>';},"
++		/* unit 804: there was no setter, so nothing happened */
++		"set:function(v){var p=this.parentNode,c,n;if(!p)return;"
++			"if(p.nodeType===9)throw new DOMException("
++			"\"Failed to set the 'outerHTML' property on 'Element': "
++			"This element's parent is of type '#document', which is not "
++			"an element node.\",'NoModificationAllowedError');"
++			"c=this.ownerDocument.createElement("
++			"p.nodeType===1?p.tagName.toLowerCase():'body');"
++			"c.innerHTML=v===null?'':String(v);"
++			"while((n=c.firstChild))p.insertBefore(n,this);"
++			"p.removeChild(this);},"
+ 		"configurable:true});"
+ 		/* dataset proxy -- lazy per-instance factory (captures the element) */
+ 		"(function(){"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -8042,7 +8042,11 @@
+ "\t\tif (ors.length > 1) return ors.some(function (x, i) { return cond((i ? '(' : '') + x + (i < ors.length - 1 ? ')' : '')); });\n"
+ "\t\tvar ands = t.split(/\\)\\s+and\\s+\\(/i);\n"
+ "\t\tif (ands.length > 1) return ands.every(function (x, i) { return cond((i ? '(' : '') + x + (i < ands.length - 1 ? ')' : '')); });\n"
+-"\t\tif (/^selector\\(/i.test(t)) return !/:has\\(|:is\\(|:where\\(|::part|:focus-visible/.test(t);\n"
++"\t\tif (/^selector\\(/i.test(t)) {\n"
++"\t\t\t/* unit 804: libcss matches :has(), and has long matched :is() ... */\n"
++"\t\t\tt = t.replace(/^selector\\(/i, '').replace(/\\)$/, '').trim();\n"
++"\t\t\treturn t !== '' && !/^[>+~]|:has\\([^()]*:has\\(|:-?(?:moz|ms|o)-/i.test(t);\n"
++"\t\t}\n"
+ "\t\tif ((m = /^\\(\\s*([^:]+):(.*)\\)$/.exec(t))) return one(m[1], m[2]);\n"
+ "\t\tif (/^\\(.*\\)$/.test(t)) return cond(t.slice(1, -1));\n"
+ "\t\treturn false;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -8041,7 +8041,11 @@
+ 		if (ors.length > 1) return ors.some(function (x, i) { return cond((i ? '(' : '') + x + (i < ors.length - 1 ? ')' : '')); });
+ 		var ands = t.split(/\)\s+and\s+\(/i);
+ 		if (ands.length > 1) return ands.every(function (x, i) { return cond((i ? '(' : '') + x + (i < ands.length - 1 ? ')' : '')); });
+-		if (/^selector\(/i.test(t)) return !/:has\(|:is\(|:where\(|::part|:focus-visible/.test(t);
++		if (/^selector\(/i.test(t)) {
++			/* unit 804: libcss matches :has(), and has long matched :is() ... */
++			t = t.replace(/^selector\(/i, '').replace(/\)$/, '').trim();
++			return t !== '' && !/^[>+~]|:has\([^()]*:has\(|:-?(?:moz|ms|o)-/i.test(t);
++		}
+ 		if ((m = /^\(\s*([^:]+):(.*)\)$/.exec(t))) return one(m[1], m[2]);
+ 		if (/^\(.*\)$/.test(t)) return cond(t.slice(1, -1));
+ 		return false;

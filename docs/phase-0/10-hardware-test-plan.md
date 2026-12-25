@@ -37978,3 +37978,28 @@ Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 page
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate803.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 804: `:has()`
+
+**Problem.** `:has()` was read and never matched. Ten of the 21 scorecard sites use it, with 259 different selectors in the sheets fetched for the scorecard.
+
+**What was in the way.** Every local rebuild rests on one sentence: a change reaches the element, what is in it and its later siblings. `:has()` looks the other way.
+
+**Fix (patch 804, libcss and netsurf).** libcss reads the argument as relative selectors and looks for the subject only where it can be: the children for `> a`, the next sibling for `+ a`. `html/has_watch.c` keeps each test made while a style is selected: the element, the selector list, the answer. When the document has changed, they are asked again before the change is answered, and an element whose answer is another is styled again (its parent, if a `+` or `~` follows). So the sentence stays true for everything else, and nothing in the local rebuilds had to decline. More than 12 such elements are answered by what holds them all. `:focus` in `:has()` is asked when the focus moves.
+Also: `outerHTML` can be set (there was no setter, so nothing happened), `@supports selector(...)` and `CSS.supports('selector(...)')` answer, and the pass that cut a `:has()` out of a `:not()` (683) is gone.
+
+**Cost.** 3000 elements and ten `:has()` rules: selecting all styles took 579 ms instead of 25, as `div:has(.none) .t` looked through the `div` for each `.t`. The table answers while the document stays as it is: 27 ms. A class change with layout: 1.3 ms with and without the rules (PC).
+
+**Tests.** `JS-804-has`: 104 of 104 (selectors, specificity, what is no selector). `JS-804-has-changes`: 41 changes for 28 rules, 1176 of 1176. `JS-804-has-sheets`: sheets that come and go, shadow trees, focus, `outerHTML`, 47 of 47. All as in Chromium. `CSS-804-has-drawn`: five changes that no script looks at, by their pixels.
+Taking out 20 parts one by one: 14 were noticed. Not noticed: that answers of a freed list go (only a memory-error build could tell), that a known answer ends with a change (each is asked again before it is used; it matters while the page is parsed, as does the call at the start of the box build), that detached elements are dropped, that the style of such an element is not shared, and `@supports selector()` with an unknown one.
+
+Memory-error build (ASan with libcss, leaks, UBSan) with units 804 and 805: 827 pages, no report.
+726 still pages against Chromium's picture: mean distance 0.952 to 0.936, 8 pages closer, none farther.
+
+The first gate found two things. The local rebuilds took a `:has(` that is never closed for a selector they could not read, and built a parent again where one line was enough (`JS-inline-mid`); such a selector is none. And `CSS-is-where` had a `:has()` that was not to match and now does, as in Chromium; the page has another one now.
+
+**Left.** `.checked` is kept in the `checked` attribute, so a `setAttribute('checked', '')` after a script or tap has changed the box checks it, unlike in Chromium. `:has(:hover)` is as `:hover`: not styled again when the finger moves. A complex selector outside `:has()` does not go back (`.r > .a .b` with an `.a` in the `.a`).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate804.log exit 0, on the stack through the unit before it.
