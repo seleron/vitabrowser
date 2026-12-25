@@ -1035,6 +1035,7 @@ JS-836-timer-order file:///app0:/testpages/JS-836-timer-order.html
 JS-837-no-body file:///app0:/testpages/JS-837-no-body.html
 JS-838-match-media file:///app0:/testpages/JS-838-match-media.html
 CSS-838-media file:///app0:/testpages/CSS-838-media.html
+JS-839-svg-dom file:///app0:/testpages/JS-839-svg-dom.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4695,6 +4696,11 @@ mq838() {	# page, prefix, count
 }
 mq838 JS-838-match-media MM838 95
 mq838 CSS-838-media MS838 133
+# Unit 839: the interfaces of SVG elements (values are Chromium's).
+r839=$(pgseg JS-839-svg-dom | sed -n "s/.*\(SD839: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-839-svg-dom: ${r839:-no result} (SD839: 163/163 passed)"
+pgseg JS-839-svg-dom | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r839" = "SD839: 163/163 passed" ] || fail "the interfaces of SVG elements"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

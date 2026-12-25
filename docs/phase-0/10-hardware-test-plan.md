@@ -38649,3 +38649,23 @@ Memory-error build (ASan, leaks, UBSan): 894 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate838.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 839: the interfaces of SVG elements
+
+**Problem.** SVG elements were plain `HTMLElement`s here. `getBBox()`, `getCTM()`, `getScreenCTM()`, `createSVGPoint()`, `getTotalLength()`, `getPointAtLength()`, `x.baseVal`, `transform.baseVal`, `ownerSVGElement` did not exist, `className` was a string, and `getBoundingClientRect()` was 0 x 0 for everything inside an `<svg>`. D3's axes and labels, GSAP and icon scripts use them.
+
+**Fix (patch 839).** The prototype chains of SVG 2 with their members, in `vita_polyfill.js`. They are made when a page's first SVG element is wrapped, so other pages do not pay for them. Boxes are worked out from the attributes: `viewBox` and `preserveAspectRatio`, nested `<svg>`, transforms, `<use>`, curves with their true extremes, text with the canvas' measures. Path lengths are measured as Skia does it. `getBoundingClientRect()` and `getClientRects()` use the same boxes.
+
+**Tests.** `JS-839-svg-dom`: 163 rows, all with Chromium's values.
+38 disarms, all but one noticed (seven only after rows were added); the other is a record of a list item that no script can tell.
+728 comparable pages against Chromium's first screens: only pages with a stream or a fetch changed, as they do from run to run.
+Memory-error build (ASan, leaks, UBSan): 895 pages, no report.
+
+**Left.**
+- Transforms from a style sheet (only `style=""` and the attribute count), and percentages in CSS transforms.
+- `<textPath>`, `rotate`, `textLength` do not move letters in the measures.
+- `consolidate()` writes the new list to the attribute, as SVG 2 says; Chromium leaves the text as it was.
+- Animations: `animVal` is always `baseVal`.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate839.log exit 0, on the stack through the unit before it.
