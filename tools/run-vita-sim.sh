@@ -953,6 +953,7 @@ JS-794-sizes file:///app0:/testpages/JS-794-sizes.html
 JS-795-generated file:///app0:/testpages/JS-795-generated.html
 CSS-795-painted file:///app0:/testpages/CSS-795-painted.html
 JS-796-table-padding file:///app0:/testpages/JS-796-table-padding.html
+JS-797-text-transform file:///app0:/testpages/JS-797-text-transform.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4228,6 +4229,11 @@ r796=$(pgseg JS-796-table-padding | sed -n 's/.*\(TP796: [0-9]*\/[0-9]* passed\)
 echo "  JS-796-table-padding: ${r796:-no result} (TP796: 1067/1067 passed)"
 pgseg JS-796-table-padding | grep -o '\[js\] TP796 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r796" = "TP796: 1067/1067 passed" ] || fail "padding of tables (JS-796-table-padding)"
+# Unit 797: text-transform beyond ASCII, and where words begin for capitalize: widths against the text typed out.
+r797=$(pgseg JS-797-text-transform | sed -n 's/.*\(TT797: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-797-text-transform: ${r797:-no result} (TT797: 198/198 passed)"
+pgseg JS-797-text-transform | grep -o '\[js\] TT797 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r797" = "TT797: 198/198 passed" ] || fail "text-transform beyond ASCII (JS-797-text-transform)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

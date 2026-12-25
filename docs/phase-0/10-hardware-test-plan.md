@@ -37844,3 +37844,21 @@ The 60 pages with tables that have a Chromium picture: the mean distance goes fr
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate796.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-24 -- unit 797: `text-transform` for letters beyond ASCII
+
+**Problem.** `text-transform` changed only the letters a to z. Headings and buttons in capitals read "éCOLE" or "GRößE", and Greek and Cyrillic ones did not change at all. `capitalize` found a word only after a space, so "(word)" and "co-op" kept their small letters.
+
+**Fix (patch 797, netsurf: `box_construct.c`).** `box_text_transform()` has a table of ranges for Latin (with Romanian and Vietnamese), Greek and Cyrillic letters. The text is changed in place; a letter that would take more bytes than it has stays as it is, but ß becomes SS, which has as many. A word begins after all but letters, digits, "_" and an apostrophe after a letter, as in Chromium.
+
+**Tests.** `JS-797-text-transform`: 198 of 198 (40 before): widths against the text typed out, which Chromium passes too. The C function alone, with ASan and UBSan, against Chromium's `innerText`: 12000 random strings differ in 12 (a sigma beside an accent of its own or an apostrophe, an apostrophe after an accent of its own); of the letters up to U+1FFF, those listed below.
+Taking out nine parts one by one, each made the page fail.
+
+ASan and UBSan: 812 of 812 test pages without a report, with unit 796.
+All 726 pages with a Chromium picture, with unit 796: the mean distance goes from 1.015 to 0.960; eight pages are closer (three of them, and four that are farther, move from run to run: timers, frames, an animated picture).
+
+**Left.** Not changed: Greek with ancient accents, Armenian, most of Latin Extended-B, letters that would grow (ŉ, ΐ, ΰ, İ). No rules by language (Turkish i, Greek capitals without accents).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate797.log exit 0, on the stack through the unit before it.

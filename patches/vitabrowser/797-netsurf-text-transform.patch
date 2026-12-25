@@ -1,0 +1,236 @@
+# netsurf: text-transform for letters beyond ASCII, and words after punctuation (patch 797)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 796)
+#
+#
+# - box_construct.c, box_text_transform(): a table of ranges for Latin (with Romanian and Vietnamese),
+#   Greek and Cyrillic letters, in place. Sharp s becomes SS, sigma at the end of a word its final form.
+#   Letters that would take more bytes than they have stay as they are.
+# - capitalize: a word begins after all but letters, digits, "_" and an apostrophe after a letter
+#   (case_in_word()). It began only after a space.
+# - It returns the length: a dotless i or a long s becomes an ASCII letter, one byte less.
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -797,41 +797,175 @@
+ 	return n;
+ }
+ 
++/* Unit 797: text-transform beyond ASCII. Capitals and what to add for the small
++ * letter: every one of the range, or each second one where capital and small
++ * letter take turns. Both have as many bytes of UTF-8. Not from towlower():
++ * that goes by the C locale. */
++static const struct case_range {
++	uint16_t first, last;
++	uint8_t step;
++	int8_t lower;
++} case_ranges[] = {
++	{ 0x00c0, 0x00d6, 1, 32 },	/* Latin-1 */
++	{ 0x00d8, 0x00de, 1, 32 },
++	{ 0x0100, 0x012e, 2, 1 },	/* Latin Extended-A */
++	{ 0x0132, 0x0136, 2, 1 },
++	{ 0x0139, 0x0147, 2, 1 },
++	{ 0x014a, 0x0176, 2, 1 },
++	{ 0x0178, 0x0178, 1, -121 },
++	{ 0x0179, 0x017d, 2, 1 },
++	{ 0x01a0, 0x01a0, 1, 1 },	/* Vietnamese */
++	{ 0x01af, 0x01af, 1, 1 },
++	{ 0x0218, 0x021a, 2, 1 },	/* Romanian */
++	{ 0x0386, 0x0386, 1, 38 },	/* Greek */
++	{ 0x0388, 0x038a, 1, 37 },
++	{ 0x038c, 0x038c, 1, 64 },
++	{ 0x038e, 0x038f, 1, 63 },
++	{ 0x0391, 0x03a1, 1, 32 },
++	{ 0x03a3, 0x03ab, 1, 32 },
++	{ 0x0400, 0x040f, 1, 80 },	/* Cyrillic */
++	{ 0x0410, 0x042f, 1, 32 },
++	{ 0x0460, 0x0480, 2, 1 },
++	{ 0x048a, 0x04be, 2, 1 },
++	{ 0x04c0, 0x04c0, 1, 15 },
++	{ 0x04c1, 0x04cd, 2, 1 },
++	{ 0x04d0, 0x052e, 2, 1 },
++	{ 0x1e00, 0x1e94, 2, 1 },	/* Latin Extended Additional: */
++	{ 0x1ea0, 0x1efe, 2, 1 }	/* Vietnamese */
++};
++
++/* the other case of a letter, or the letter itself */
++static unsigned int case_map(unsigned int c, bool upper)
++{
++	unsigned int i;
++
++	if (upper && c == 0x00b5)	/* the micro sign is a Greek mu */
++		return 0x039c;
++	if (upper && c == 0x03c2)	/* final sigma */
++		return 0x03a3;
++	for (i = 0; i < NOF_ELEMENTS(case_ranges); i++) {
++		const struct case_range *r = &case_ranges[i];
++		unsigned int cap = upper ? c - r->lower : c;
++
++		if (cap >= r->first && cap <= r->last &&
++				(cap - r->first) % r->step == 0)
++			return upper ? cap : cap + r->lower;
++	}
++	return c;
++}
++
++#define CASE_OTHER 0xffff
++
++/* the character at s, if it is of one to three bytes; a byte of a longer or a
++ * broken one is given as CASE_OTHER */
++static unsigned int case_char(const char *s, unsigned int len)
++{
++	unsigned char a = s[0], b = len > 1 ? s[1] : 0, c = len > 2 ? s[2] : 0;
++
++	if (a < 0x80)
++		return a;
++	if (a >= 0xc2 && a < 0xe0 && (b & 0xc0) == 0x80)
++		return (a & 0x1f) << 6 | (b & 0x3f);
++	if (a >= 0xe0 && a < 0xf0 && (b & 0xc0) == 0x80 &&
++			(c & 0xc0) == 0x80 && (a > 0xe0 || b >= 0xa0))
++		return (a & 0x0f) << 12 | (b & 0x3f) << 6 | (c & 0x3f);
++	return CASE_OTHER;
++}
++
++/* is it a letter, for a sigma or a small letter next to it? */
++static bool case_letter(unsigned int c)
++{
++	if (c < 0x80)
++		return ascii_is_alpha(c);
++	return (c >= 0xc0 && c < 0x530 && !(c >= 0x300 && c < 0x370) && c != 0xd7 && c != 0xf7 &&
++			c != 0x37e && c != 0x387) ||
++			(c >= 0x1e00 && c < 0x2000);
++}
++
++/* capitalize: is the next character still in a word, after c, which is after
++ * prev? A word begins after all but letters, digits and "_", and an apostrophe
++ * that follows a letter (don't, l'an); an accent of its own, a soft hyphen and
++ * a joiner are as what is before them. */
++static bool case_in_word(unsigned int c, unsigned int prev, bool in_word)
++{
++	if (c == '\'' || c == 0x2019)
++		return in_word && case_letter(prev);
++	if (c == 0xad || c == 0x200d || (c >= 0x300 && c < 0x370))
++		return in_word;
++	return case_letter(c) || (c >= '0' && c <= '9') || c == '_' ||
++			c == 0xaa || c == 0xb5 || c == 0xba;
++}
++
+ /**
+- * Apply the CSS text-transform property to given text for its ASCII chars.
++ * Apply the CSS text-transform property to given text, in place.
++ *
++ * Letters that would take more bytes than they have are left as they are.
+  *
+- * \param  s	string to transform
++ * \param  s	string to transform, with a NUL somewhere at or after its end
+  * \param  len  length of s
+  * \param  tt	transform type
++ * \return the new length: less where a letter became an ASCII one; what was
++ *         behind the text, up to the NUL, is moved up to its new end
+  */
+-static void
++static unsigned int
+ box_text_transform(char *s, unsigned int len, enum css_text_transform_e tt)
+ {
+-	unsigned int i;
+-	if (len == 0)
+-		return;
+-	switch (tt) {
+-		case CSS_TEXT_TRANSFORM_UPPERCASE:
+-			for (i = 0; i < len; ++i)
+-				if ((unsigned char) s[i] < 0x80)
+-					s[i] = ascii_to_upper(s[i]);
+-			break;
+-		case CSS_TEXT_TRANSFORM_LOWERCASE:
+-			for (i = 0; i < len; ++i)
+-				if ((unsigned char) s[i] < 0x80)
+-					s[i] = ascii_to_lower(s[i]);
+-			break;
+-		case CSS_TEXT_TRANSFORM_CAPITALIZE:
+-			if ((unsigned char) s[0] < 0x80)
+-				s[0] = ascii_to_upper(s[0]);
+-			for (i = 1; i < len; ++i)
+-				if ((unsigned char) s[i] < 0x80 &&
+-						ascii_is_space(s[i - 1]))
+-					s[i] = ascii_to_upper(s[i]);
+-			break;
+-		default:
+-			break;
++	unsigned int i, n, c, m, prev = ' ', o = 0;
++	bool in_word = false, start, upper;
++
++	if (tt != CSS_TEXT_TRANSFORM_UPPERCASE &&
++			tt != CSS_TEXT_TRANSFORM_LOWERCASE &&
++			tt != CSS_TEXT_TRANSFORM_CAPITALIZE)
++		return len;
++	for (i = 0; i < len; i += n, prev = c) {
++		c = case_char(s + i, len - i);
++		n = c < 0x80 || c == CASE_OTHER ? 1 : c < 0x800 ? 2 : 3;
++		start = !in_word;
++		in_word = case_in_word(c, prev, in_word);
++		upper = tt == CSS_TEXT_TRANSFORM_UPPERCASE;
++		if (c == CASE_OTHER || (tt == CSS_TEXT_TRANSFORM_CAPITALIZE &&
++				!start)) {
++			/* as it is */
++			for (m = 0; m < n; m++)
++				s[o++] = s[i + m];
++			continue;
++		}
++		if (tt == CSS_TEXT_TRANSFORM_CAPITALIZE)
++			upper = true;
++		if (tt == CSS_TEXT_TRANSFORM_UPPERCASE && c == 0xdf) {
++			/* sharp s: two letters, in as many bytes. No word
++			 * starts with one; capitalize leaves it, as Chromium */
++			s[o++] = 'S';
++			s[o++] = 'S';
++			continue;
++		}
++		if (c < 0x80)
++			m = (unsigned char) (upper ? ascii_to_upper(c) :
++					ascii_to_lower(c));
++		else if (upper && c == 0x131)	/* dotless i */
++			m = 'I';
++		else if (upper && c == 0x17f)	/* long s */
++			m = 'S';
++		else if (!upper && c == 0x3a3 && case_letter(prev) &&
++				(i + 2 >= len || !case_letter(case_char(
++					s + i + 2, len - i - 2))))
++			m = 0x3c2;	/* a sigma that ends a word */
++		else
++			m = case_map(c, upper);
++		if (m < 0x80) {
++			s[o++] = m;
++		} else if (m >= 0x800) {
++			s[o++] = 0xe0 | m >> 12;
++			s[o++] = 0x80 | (m >> 6 & 0x3f);
++			s[o++] = 0x80 | (m & 0x3f);
++		} else {
++			s[o++] = 0xc0 | m >> 6;
++			s[o++] = 0x80 | (m & 0x3f);
++		}
+ 	}
++	if (o < len)
++		memmove(s + o, s + len, strlen(s + len) + 1);
++	return o;
+ }
+ 
+ 
+@@ -1116,7 +1250,7 @@
+ 		gen_white_space(style, p);
+ 		if (css_computed_text_transform(style) !=
+ 				CSS_TEXT_TRANSFORM_NONE)
+-			box_text_transform(p->text, p->len,
++			p->len = box_text_transform(p->text, p->len,
+ 					css_computed_text_transform(style));
+ 		while (from <= p->len) {
+ 			const char *nl = memchr(p->text + from, '\n',
+@@ -2596,7 +2730,8 @@
+ 
+ 		if (css_computed_text_transform(props.parent_style) !=
+ 				CSS_TEXT_TRANSFORM_NONE)
+-			box_text_transform(box->text, box->length,
++			box->length = box_text_transform(box->text,
++				box->length,
+ 				css_computed_text_transform(
+ 					props.parent_style));
+ 
