@@ -1,0 +1,344 @@
+# netsurf: blocks after lines whose height has a fraction (patch 831)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 830)
+#
+#
+# - layout.c, box.h: a block and a line container know the fraction of a pixel their top and their end stand on; the lines in them start with it.
+#   A height that is given, or from min-height or max-height, goes on with the fraction above the box, a cleared box with that of the float.
+# - layout.c, private.h: local layouts start with the right one and move what follows by whole pixels; when that has put it off by more than 3px
+#   the page is laid out as a whole.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -470,6 +470,11 @@
+ 	 * it is not drawn */
+ 	bool line_cut;
+ 
++	/** VitaBrowser unit 831: the box's top, and what comes after it, are
++	 * this many 1/64 px below the whole px y and height say (-32 to 31).
++	 * Of blocks and line containers in the flow of a block */
++	signed char frac_top, frac_end;
++
+ 	/** VitaBrowser unit 791: of the first box of a line (NEW_LINE), the
+ 	 * line's top in the inline container */
+ 	int line_y;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -3295,6 +3295,18 @@
+ }
+ 
+ 
++/** Unit 831: the fraction of a px that the float ends on whose lower edge is y. */
++static int layout_float_frac(const struct box *fl, int y)
++{
++	for (; fl != NULL; fl = fl->next_float)
++		if (fl->y + fl->height + fl->padding[BOTTOM] +
++				fl->border[BOTTOM].width +
++				fl->margin[BOTTOM] == y)
++			return fl->frac_end;
++	return 0;
++}
++
++
+ /**
+  * Find y coordinate which clears all floats on left and/or right.
+  *
+@@ -3952,6 +3964,7 @@
+ {
+ 	if (child->type == BOX_INLINE_CONTAINER) {
+ 		child->width = available_width;
++		child->frac_top = 0;
+ 		if (!layout_inline_container(child, available_width,
+ 				cont, 0, 0, content))
+ 			return false;
+@@ -8075,8 +8088,13 @@
+ 			d->cached_place_below_level = 0;
+ 			b->float_container = d->float_container = cont;
+ 
++			/* unit 831: its top is the line's, fraction and all */
++			content->flow_frac = open->carry;
++			d->frac_end = 0;
+ 			if (!layout_float(d, *width, content))
+ 				return false;
++			content->flow_frac = 0;
++			b->frac_end = d->frac_end;
+ 
+ 			NSLOG(layout, DEBUG,
+ 			      "%p : %d %d",
+@@ -9136,7 +9154,7 @@
+ 
+ 	open.n = 0;
+ 	open.more = 0;
+-	open.carry = 0;
++	open.carry = inline_container->frac_top;	/* unit 831 */
+ 	LINE_FIRST_BASELINE(inline_container) = -1;
+ 	LINE_LAST_BASELINE(inline_container) = -1;
+ 	layout_justify_widths(inline_container, false);	/* unit 821 */
+@@ -9206,6 +9224,7 @@
+ 
+ 	inline_container->width = maxwidth;
+ 	inline_container->height = y;
++	inline_container->frac_end = open.carry;
+ 	layout_justify_widths(inline_container, true);	/* unit 821 */
+ 
+ 	return true;
+@@ -9528,6 +9547,10 @@
+ 	struct box *out_box = NULL;
+ 	int max_neg_margin = 0;
+ 	int y = 0;
++	/* Unit 831: what cy is short of, in 1/64 px. Lines have heights with
++	 * a fraction, and what comes after them stands on it: 30 items of
++	 * 19.6px are 588px high, not 600. */
++	int frac = content->flow_frac;
+ 	bool ok = true;
+ 	struct box *margin_collapse = NULL;
+ 	bool in_margin = false, empty;
+@@ -9548,6 +9571,8 @@
+ 		macsurf_lbc_calls = 0;
+ 		macsurf_lbc_seq = macsurf_layout_seq;
+ 	}
++	content->flow_frac = 0;
++	block->frac_top = block->frac_end = frac;
+ 	macsurf_lbc_calls++;
+ 	if (macsurf_lbc_calls <= 200) {
+ 		/* fixes161e - entry probe. The last LAYOUTPHASE block line
+@@ -9911,11 +9936,16 @@
+ 		through_at = 0;
+ 		if (box->type != BOX_INLINE_CONTAINER && (clears_at == box ||
+ 				(in_margin && y > 0))) {
++			int was = cy;
++
+ 			layout_go_below(content, block, box, viewport_height,
+ 					y, clears_at == box, from, &cy,
+ 					&max_pos_margin, &max_neg_margin,
+ 					&quirk, &margin_collapse,
+ 					&through, &through_at);
++			if (cy != was)
++				frac = layout_float_frac(block->float_children,
++						y);
+ 			in_margin = true;
+ 			clears_at = NULL;
+ 		}
+@@ -9993,8 +10023,11 @@
+ 			/* box clears something*/
+ 			y += box->border[TOP].width;
+ 			box->y += y - cy;
++			frac = layout_float_frac(block->float_children,
++					y - box->border[TOP].width);
+ 			cy = y;
+ 		}
++		box->frac_top = box->frac_end = frac;	/* unit 831 */
+ 
+ 		/* fixes182b - detect CSS multi-column. Plain BOX_BLOCK with
+ 		 * column-count or column-width set must establish a new
+@@ -10049,9 +10082,13 @@
+ 							viewport_height,
+ 							content);
+ 				}
++				box->frac_top = box->frac_end = frac;
+ 			} else {
++				content->flow_frac = frac;
+ 				layout_block_context(box,
+ 						viewport_height, content);
++				content->flow_frac = 0;
++				frac = box->frac_end;
+ 			}
+ 
+ 			cy += box->padding[TOP];
+@@ -10084,6 +10121,7 @@
+ 			if (!layout_inline_container(box, box->width, block,
+ 					cx, cy, content))
+ 				return false;
++			frac = box->frac_end;
+ 
+ 		} else if (box->type == BOX_TABLE) {
+ 			/* patch 201: top captions sit between the
+@@ -10249,11 +10287,13 @@
+ 
+ 				lh__grow_ratio_height(box,	/* unit 786 */
+ 						y - box->padding[TOP]);
+-				if (box->height == AUTO)
++				if (box->height == AUTO) {
+ 					box->height = y - box->padding[TOP];
+-				else
++				} else {
+ 					cy += box->height -
+ 							(y - box->padding[TOP]);
++					frac = box->frac_top;	/* unit 831 */
++				}
+ 
+ 				/* Apply any min-height and max-height to
+ 				 * boxes in normal flow */
+@@ -10267,6 +10307,7 @@
+ 					/* Set current cy */
+ 					cy += box->height -
+ 							(y - box->padding[TOP]);
++					frac = box->frac_top;
+ 					/* unit 788: the bottom margin of the
+ 					 * last child is in the space added,
+ 					 * or beyond what is cut off */
+@@ -10283,6 +10324,7 @@
+ 				y = box->y + box->padding[TOP] + box->height +
+ 						box->padding[BOTTOM] +
+ 						box->border[BOTTOM].width;
++				box->frac_end = frac;
+ 
+ 			} while (box->next == NULL);
+ 			if (box == block)
+@@ -10316,10 +10358,13 @@
+ 	for (box = block->float_children; box; box = box->next_float) {
+ 		y = box->y + box->height + box->padding[BOTTOM] +
+ 				box->border[BOTTOM].width + box->margin[BOTTOM];
+-		if (cy < y)
++		if (cy < y) {
+ 			cy = y;
++			frac = box->frac_end;
++		}
+ 	}
+ 
++	y = cy;
+ 	layout_clamp(block);
+ 	if (lh__contained(block) & CONTAINED_HEIGHT)	/* Unit 814 */
+ 		cy = block->padding[TOP];
+@@ -10350,6 +10395,9 @@
+ 		 * (Patch 675). */
+ 		layout_apply_minmax_height(&content->unit_len_ctx, block, NULL);
+ 	}
++	/* unit 831: when it is as high as what is in it */
++	if (block->height == y - block->padding[TOP])
++		block->frac_end = frac;
+ 
+ 	layout_center_control(block);	/* unit 730 */
+ 
+@@ -12624,6 +12672,7 @@
+ 	macsurf_debug_log_writef(
+ 		"LAYOUTPHASE doc pre-block doc=%p w=%d h=%d",
+ 		(void *)doc, (int)doc->width, (int)height);
++	content->flow_frac = content->frac_off = 0;	/* unit 831 */
+ 	ret = layout_block_context(doc, height, content);
+ 	macsurf_debug_log_writef(
+ 		"LAYOUTPHASE doc post-block ret=%d doc=%p w=%d h=%d",
+@@ -12923,6 +12972,37 @@
+ const char *layout_relayout_why = "";
+ #define LR_NO(why) do { layout_relayout_why = (why); return false; } while (0)
+ 
++/* Unit 831: the fraction of a px a box in the flow starts on. */
++static int lr_frac_at(const struct box *b)
++{
++	return b->prev != NULL ? b->prev->frac_end : b->parent->frac_top;
++}
++
++/* What comes after a box starts on another fraction of a px. It is not laid out
++ * again, only moved by whole px, so its lines may be a px off; false when that
++ * has added up to more than 3px. b: the box, if nothing comes after it in its
++ * parent, else NULL. */
++static bool lr_frac_moves(html_content *content, struct box *b, int by)
++{
++	if (by == 0)
++		return true;
++	content->frac_off += by;
++	/* the ends of the boxes it is the last in */
++	for (; b != NULL && b->next == NULL && b->parent != NULL &&
++			b->parent->style != NULL; b = b->parent) {
++		css_fixed v = 0;
++		css_unit u = CSS_UNIT_PX;
++		int end = b->parent->frac_end + by;
++
++		if (css_computed_height(b->parent->style, &v, &u) ==
++				CSS_HEIGHT_SET)
++			break;
++		b->parent->frac_end = end > 31 ? end - 64 :
++				end < -32 ? end + 64 : end;
++	}
++	return content->frac_off <= 192 && content->frac_off >= -192;
++}
++
+ /* The shared core: an object's box (box), or a rebuilt inline container
+  * (new_ic) that replaced one of new_old_h px with the flags
+  * new_old_flags (html_reconvert_local, a script's text change). */
+@@ -13146,12 +13226,19 @@
+ 		delta = ic->height + ic->padding[TOP] + ic->padding[BOTTOM] +
+ 			ic->border[TOP].width + ic->border[BOTTOM].width - old_h;
+ 	} else {
++		int end = ic->next != NULL ? ic->next->frac_top :
++				ic->parent->frac_end;
++
+ 		old_h = new_ic != NULL ? new_old_h : ic->height;
+ 		ic->width = ic->parent->width;
++		ic->frac_top = lr_frac_at(ic);
+ 		if (!layout_inline_container(ic, ic->width, ic->parent, 0, 0,
+ 				content))
+ 			LR_NO("line layout failed");
+ 		delta = ic->height - old_h;
++		if (!lr_frac_moves(content, ic->next == NULL ? ic : NULL,
++				ic->frac_end - end))
++			LR_NO("fractions of a px have added up");
+ 	}
+ 	layout_calculate_descendant_bboxes(&content->unit_len_ctx, ic);
+ 
+@@ -13254,7 +13341,7 @@
+ 	unsigned int fl[LR_MAX_DEPTH];
+ 	struct box *b, *c, *ic = NULL, *doc = content->layout;
+ 	unsigned int n = 0, i;
+-	int delta;
++	int delta, frac;
+ 	bool one_line = false;
+ 
+ 	if (delta_out != NULL)
+@@ -13331,6 +13418,7 @@
+ 	}
+ 
+ 	/* where it goes, and how far what follows moves */
++	frac = prev != NULL ? prev->frac_end : parent->frac_top;
+ 	if (nb != NULL) {
+ 		/* its own layout, as layout_block_context does for a block
+ 		 * holding one inline container */
+@@ -13344,16 +13432,19 @@
+ 			ic->x = nb->padding[LEFT];
+ 			ic->y = nb->padding[TOP];
+ 			ic->width = nb->width;
++			nb->frac_top = ic->frac_top = frac;
+ 			if (!layout_inline_container(ic, nb->width, nb, 0, 0,
+ 						     content))
+ 				LR_NO("line layout failed");
+ 			nb->height = ic->height;
++			nb->frac_end = ic->frac_end;
+ 		} else {
+ 			/* Patch 662: a block with nested blocks, generated
+ 			 * content or images, laid out whole -- the same
+ 			 * call the full build makes for it. Children are
+ 			 * placed in block-local coordinates; y and the
+ 			 * delta below are as for one line. */
++			content->flow_frac = frac;
+ 			if (!layout_block_context(nb, vb_viewport_h, content))
+ 				LR_NO("block layout failed");
+ 			if (nb->height == AUTO)
+@@ -13400,6 +13491,13 @@
+ 		delta = lr_bottom(prev) - removed->bottom;
+ 	}
+ 
++	/* unit 831: inserted: what came after prev comes after nb; removed:
++	 * what came after the removed one comes after prev */
++	if (!lr_frac_moves(content, next != NULL ? NULL : nb != NULL ? nb : prev,
++			(nb != NULL ? nb->frac_end : frac) -
++			(next != NULL ? next->frac_top : parent->frac_end)))
++		LR_NO("fractions of a px have added up");
++
+ 	/* move what follows, grow the parent and its ancestors */
+ 	for (c = next; c != NULL; c = c->next)
+ 		c->y += delta;
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -223,6 +223,10 @@
+ 	 * content (html_root_fill). */
+ 	int root_fill;
+ 	int root_margin;	/**< unit 806: the margin after all that is in it */
++	int flow_frac;		/**< unit 831: a block's frac_top, for the call of
++				 * layout_block_context() that takes it */
++	int frac_off;		/**< unit 831: how far local layouts since the last
++				 * full one have put what follows them off, 1/64 px */
+ 	int root_vh;
+ 
+ 	/** VitaBrowser unit 634: animation frames waiting to be painted --

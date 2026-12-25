@@ -38509,3 +38509,20 @@ Memory-error build (ASan, leaks, UBSan) of this unit and 831 together: 875 pages
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate830.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 831: blocks after lines whose height has a fraction
+
+**Problem.** 16px text with `line-height: 1.6`, as on many a site, has lines of 25.6px. A paragraph of several lines came out right (patch 698), but each block began on a whole pixel, so a list of 30 items with one line each was 30 x 26 = 780px high, not 768, and everything below stood 12px too low.
+
+**Fix (patch 831, netsurf).** `layout_block_context()` goes through the blocks from top to bottom with one running place; now it has the fraction of a pixel (in 1/64, from -32 to 31) that this place is short of. A line container starts its first line with it and gives back what its last line ends on. So a block's height is 25 or 26px, as the pixels it covers, and the sum is right. The fraction goes into and out of boxes with a formatting context of their own (`overflow: hidden`, `flow-root`) and floats; after a box with a height of its own, or one from `min-height` or `max-height`, it is the one above the box; below a float that is cleared it is the float's. Layouts of one block after a script begin with the fraction of the block before. What follows is only moved, by whole pixels, not laid out again, and may be a pixel off; `frac_off` adds that up, and when it is more than 3px the page is laid out as a whole.
+
+**Tests.** `CSS-831-stacks`: 120 lists of 4 to 14 items of 23 kinds (nested lists, headings, heights, minimum and maximum heights, floats, `clear`, inline-blocks, margins, borders, `overflow: hidden`) in 9 font sizes and 12 line heights, the top of every block as in Chromium; and 90 steps of a script that puts in, takes out and changes paragraphs. 121 of 121; build 830 has 32.
+12 disarms, 12 noticed.
+The rows of `CSS-726-line-box` and its quirks twin are flex items now: they stood on the fractions of the rows above, as in Chromium, and the page's numbers are rounded differences, which holds for rows that start on a whole pixel. Its 156 values are the same.
+728 comparable pages against Chromium's first screens: mean distance 0.884 before and 0.881 after, without the two pages just named; JS-storage, CSS-mask-icon and JS-mutation 0.4 to 1.6 closer, none farther but two that load over the network.
+Memory-error build (ASan, leaks, UBSan): 875 pages, no report.
+
+**Left.** Flex and grid containers and tables still begin and end on whole pixels inside, and so do their items; margins, paddings and heights with a fraction are rounded one by one. `getBoundingClientRect()` gives whole pixels.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate831.log exit 0, on the stack through the unit before it.

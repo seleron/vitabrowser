@@ -1012,6 +1012,7 @@ CSS-827-keywords file:///app0:/testpages/CSS-827-keywords.html
 CSS-828-lengths file:///app0:/testpages/CSS-828-lengths.html
 HTML-829-defaults file:///app0:/testpages/HTML-829-defaults.html
 CSS-830-lines file:///app0:/testpages/CSS-830-lines.html
+CSS-831-stacks file:///app0:/testpages/CSS-831-stacks.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4604,6 +4605,11 @@ s830=$(pgseg CSS-830-lines | sed -n 's/.*\(CI830: [0-9]*\/[0-9]* passed\).*/\1/p
 echo "  CSS-830-lines: ${s830:-no result} (CI830: 240/240 passed)"
 pgseg CSS-830-lines | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s830" = "CI830: 240/240 passed" ] || fail "text in lines whose height has a fraction (CSS-830-lines)"
+# Unit 831: blocks after lines whose height has a fraction (values are Chromium's).
+s831=$(pgseg CSS-831-stacks | sed -n 's/.*\(CI831: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-831-stacks: ${s831:-no result} (CI831: 121/121 passed)"
+pgseg CSS-831-stacks | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s831" = "CI831: 121/121 passed" ] || fail "blocks after lines whose height has a fraction (CSS-831-stacks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
