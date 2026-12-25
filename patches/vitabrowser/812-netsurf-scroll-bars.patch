@@ -1,0 +1,1028 @@
+# netsurf: scroll bars over the content (patch 812)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 811)
+#
+#
+# - layout.c, box_manipulate.c, frames.c, browser_window.c, textarea.c: a scroll bar takes no room any more: not of a
+#   box, a table cell, a frame or a text area. It was 16 px, added to the height of what scrolls sideways.
+# - scrollbar.c: scrollbar_redraw_over() draws it as a strip 4 px wide, grey at 0.6, over the content. Any number
+#   of bars is kept track of; a page with more than 256 could not scroll the rest.
+# - interaction.c, browser_window.c: the bars take no taps, what is under them does.
+# - redraw.c: none with scrollbar-width: none. computed_value.c: scrollbar-width for scripts.
+# - box_manipulate.c: the end padding of a scroller comes after its children, not after what hangs out of them.
+# - macsurf_qjs.c: scrollWidth and scrollHeight without the box's own border.
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -32,6 +32,7 @@
+ /* fixes889 - corestring_dom___ns_key_box_node_data (the box<->node backlink)
+  * and the WORK diagnostic channel. */
+ #include "utils/corestrings.h"
++#include "utils/utils.h"
+ #include "macsurf_debug_log.h"
+ #include "netsurf/types.h"
+ #include "netsurf/mouse.h"
+@@ -430,6 +431,45 @@
+ /* exported interface documented in html/box_manipulate.h */
+ bool html_scroll_quiet;
+ 
++/**
++ * Unit 812: how far the children of a scroller in the flow reach, with their
++ * margins: its end padding comes after them, not after what hangs out of them.
++ */
++static int box_children_end(const struct box *box, int side)
++{
++	const struct box *c, *in;
++	int end = 0, e;
++
++	if (box->padding[side] == 0)
++		return 0;
++	for (c = box->children; c != NULL; c = c->next) {
++		if (c->type != BOX_INLINE_CONTAINER) {
++			if (c->style != NULL && (css_computed_position(
++					c->style) == CSS_POSITION_ABSOLUTE ||
++			    css_computed_position(c->style) ==
++					CSS_POSITION_FIXED))
++				continue;
++			e = side == RIGHT ? c->x + c->padding[LEFT] + c->width :
++					c->y + c->padding[TOP] + c->height;
++			e += c->padding[side] + c->border[side].width +
++					max(c->margin[side], 0);
++			end = max(end, e);
++			continue;
++		}
++		if (side == BOTTOM) {
++			end = max(end, c->y + c->height);
++			continue;
++		}
++		for (in = c->children; in != NULL; in = in->next)
++			if (in->type != BOX_INLINE)
++				end = max(end, c->x + in->x +
++						in->padding[LEFT] + in->width +
++						in->padding[RIGHT] +
++						in->border[RIGHT].width);
++	}
++	return end;
++}
++
+ /* exported interface documented in html/box_manipulate.h */
+ void box_scroll_extents(const struct box *box, int *visible_width,
+ 		int *visible_height, int *full_width, int *full_height)
+@@ -437,14 +477,16 @@
+ 	*visible_width = box->width + box->padding[RIGHT] + box->padding[LEFT];
+ 	*visible_height = box->height + box->padding[TOP] +
+ 			box->padding[BOTTOM];
+-	*full_width = ((box->overflow_x1 - box->border[RIGHT].width) >
+-			*visible_width) ?
+-			box->overflow_x1 + box->padding[RIGHT] :
+-			*visible_width;
+-	*full_height = ((box->overflow_y1 - box->border[BOTTOM].width) >
+-			*visible_height) ?
+-			box->overflow_y1 + box->padding[BOTTOM] :
+-			*visible_height;
++	*full_width = *visible_width;
++	if (box->overflow_x1 - box->border[RIGHT].width > *visible_width)
++		*full_width = max(box->overflow_x1,
++				box_children_end(box, RIGHT) +
++				box->padding[RIGHT]);
++	*full_height = *visible_height;
++	if (box->overflow_y1 - box->border[BOTTOM].width > *visible_height)
++		*full_height = max(box->overflow_y1,
++				box_children_end(box, BOTTOM) +
++				box->padding[BOTTOM]);
+ }
+ 
+ 
+@@ -551,7 +593,7 @@
+ 			data->c = c;
+ 			data->box = box;
+ 			res = scrollbar_create(true,
+-					       visible_width - (right ? SCROLLBAR_WIDTH : 0),
++					       visible_width,
+ 					       full_width,
+ 					       visible_width,
+ 					       data,
+@@ -563,8 +605,7 @@
+ 			}
+ 		} else {
+ 			scrollbar_set_extents(box->scroll_x,
+-					visible_width -
+-					(right ? SCROLLBAR_WIDTH : 0),
++					visible_width,
+ 					visible_width, full_width);
+ 		}
+ 	}
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -642,13 +642,6 @@
+ 	/** candidate box for drag operation */
+ 	struct box *drag_candidate;
+ 
+-	/** scrollbar */
+-	struct {
+-		struct scrollbar *bar;
+-		int mouse_x;
+-		int mouse_y;
+-	} scroll;
+-
+ 	/** text in box */
+ 	struct {
+ 		struct box *box;
+@@ -794,13 +787,6 @@
+  * pointer
+  *
+  * drag_candidate - first box with scroll
+- * padding_left - box with scroll
+- * padding_right
+- * padding_top
+- * padding_bottom
+- * scrollbar - inside padding box stops decent
+- * scroll_mouse_x - inside padding box stops decent
+- * scroll_mouse_y - inside padding box stops decent
+  *
+  * text_box - text box
+  * text_box_x - text_box
+@@ -1267,59 +1253,15 @@
+ 
+ 		man->result.pointer = get_pointer_shape(box, false);
+ 
+-		/* (unit 720: overflow: hidden has no bar to hit or drag) */
++		/* (unit 720: overflow: hidden is not dragged; unit 812: the
++		 * bars take no clicks) */
+ 		if ((box->scroll_x != NULL &&
+ 		     box_overflow_x(box) != CSS_OVERFLOW_HIDDEN) ||
+ 		    (box->scroll_y != NULL &&
+ 		     box_overflow_y(box) != CSS_OVERFLOW_HIDDEN)) {
+-			int padding_left;
+-			int padding_right;
+-			int padding_top;
+-			int padding_bottom;
+-
+ 			if (man->drag_candidate == NULL) {
+ 				man->drag_candidate = box;
+ 			}
+-
+-			padding_left = box_x +
+-					scrollbar_get_offset(box->scroll_x);
+-			padding_right = padding_left + box->padding[LEFT] +
+-					box->width + box->padding[RIGHT];
+-			padding_top = box_y +
+-					scrollbar_get_offset(box->scroll_y);
+-			padding_bottom = padding_top + box->padding[TOP] +
+-					box->height + box->padding[BOTTOM];
+-
+-			if ((x > padding_left) &&
+-			    (x < padding_right) &&
+-			    (y > padding_top) &&
+-			    (y < padding_bottom)) {
+-				/* mouse inside padding box */
+-
+-				if ((box->scroll_y != NULL) &&
+-				    box_overflow_y(box) !=
+-						CSS_OVERFLOW_HIDDEN &&
+-				    (x > (padding_right - SCROLLBAR_WIDTH))) {
+-					/* mouse above vertical box scroll */
+-
+-					man->scroll.bar = box->scroll_y;
+-					man->scroll.mouse_x = x - (padding_right - SCROLLBAR_WIDTH);
+-					man->scroll.mouse_y = y - padding_top;
+-					break;
+-
+-				} else if ((box->scroll_x != NULL) &&
+-					   box_overflow_x(box) !=
+-						CSS_OVERFLOW_HIDDEN &&
+-					   (y > (padding_bottom -
+-							SCROLLBAR_WIDTH))) {
+-					/* mouse above horizontal box scroll */
+-
+-					man->scroll.bar = box->scroll_x;
+-					man->scroll.mouse_x = x - padding_left;
+-					man->scroll.mouse_y = y - (padding_bottom - SCROLLBAR_WIDTH);
+-					break;
+-				}
+-			}
+ 		}
+ 
+ 		if (box->text && !box->object) {
+@@ -2317,14 +2259,6 @@
+ 		mas.result.action = ACTION_BACK;
+ 	} else if (mouse & BROWSER_MOUSE_CLICK_5) {
+ 		mas.result.action = ACTION_FORWARD;
+-	} else if (mas.scroll.bar) {
+-		mas.result.status = scrollbar_mouse_status_to_message(
+-				scrollbar_mouse_action(mas.scroll.bar,
+-						       mouse,
+-						       mas.scroll.mouse_x,
+-						       mas.scroll.mouse_y));
+-		mas.result.pointer = BROWSER_POINTER_DEFAULT;
+-
+ 	} else if (mas.gadget.control) {
+ 		res = gadget_mouse_action(html, mouse, x, y, &mas);
+ 		/* VitaBrowser unit 640: a button with nothing of its own to
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -3364,58 +3364,6 @@
+ 
+ 
+ /**
+- * Manipulate a block's [RB]padding/height/width to accommodate scrollbars
+- *
+- * \param  box	  Box to apply scrollbar space too. Must be BOX_BLOCK.
+- * \param  which  Which scrollbar to make space for. Must be RIGHT or BOTTOM.
+- */
+-static void layout_block_add_scrollbar(struct box *box, int which)
+-{
+-	enum css_overflow_e overflow_x, overflow_y;
+-
+-	assert(box->type == BOX_BLOCK && (which == RIGHT || which == BOTTOM));
+-
+-	if (box->style == NULL)
+-		return;
+-
+-	overflow_x = box_overflow_x(box);
+-	overflow_y = box_overflow_y(box);
+-
+-	if (which == BOTTOM &&
+-			(overflow_x == CSS_OVERFLOW_SCROLL ||
+-			 overflow_x == CSS_OVERFLOW_AUTO ||
+-			(box->object &&
+-			 content_get_type(box->object) == CONTENT_HTML))) {
+-		/* make space for scrollbar, unless height is AUTO */
+-		if (box->height != AUTO &&
+-				(overflow_x == CSS_OVERFLOW_SCROLL ||
+-				box_hscrollbar_present(box))) {
+-			box->padding[BOTTOM] += SCROLLBAR_WIDTH;
+-		}
+-
+-	} else if (which == RIGHT &&
+-			(overflow_y == CSS_OVERFLOW_SCROLL ||
+-			 overflow_y == CSS_OVERFLOW_AUTO ||
+-			(box->object &&
+-			 content_get_type(box->object) == CONTENT_HTML))) {
+-		/* make space for scrollbars, unless width is AUTO */
+-		enum css_height_e htype;
+-		css_fixed height = 0;
+-		css_unit hunit = CSS_UNIT_PX;
+-		htype = css_computed_height(box->style, &height, &hunit);
+-
+-		if (which == RIGHT && box->width != AUTO &&
+-				htype == CSS_HEIGHT_SET &&
+-				(overflow_y == CSS_OVERFLOW_SCROLL ||
+-				box_vscrollbar_present(box))) {
+-			box->width -= SCROLLBAR_WIDTH;
+-			box->padding[RIGHT] += SCROLLBAR_WIDTH;
+-		}
+-	}
+-}
+-
+-
+-/**
+  * Moves the children of a box by a specified amount
+  *
+  * \param  box  top of tree of boxes
+@@ -3682,16 +3630,10 @@
+ 	if (child->type == BOX_BLOCK) {
+ 		layout_block_find_dimensions(&content->unit_len_ctx,
+ 				available_width, viewport_height, 0, 0, child);
+-		if (!(child->flags & IFRAME)) {
+-			layout_block_add_scrollbar(child, RIGHT);
+-			layout_block_add_scrollbar(child, BOTTOM);
+-		}
+ 		if (!layout_block_context(child, viewport_height, content))
+ 			return false;
+-		if (child->height == AUTO) {
++		if (child->height == AUTO)
+ 			child->height = 0;
+-			layout_block_add_scrollbar(child, BOTTOM);
+-		}
+ 		return true;
+ 	}
+ 
+@@ -4578,28 +4520,11 @@
+ 			row_group = row_group->next) {
+ 		for (row = row_group->children; row; row = row->next) {
+ 			for (c = row->children; c; c = c->next) {
+-				enum css_overflow_e overflow_x;
+-				enum css_overflow_e overflow_y;
+-
+ 				assert(c->style);
+ 				layout_find_dimensions(&content->unit_len_ctx,
+ 						available_width, -1, c,
+ 						c->style, 0, 0, 0, 0, 0, 0,
+ 						0, c->padding, c->border);
+-
+-				overflow_x = box_overflow_x(c);
+-				overflow_y = box_overflow_y(c);
+-
+-				if (overflow_x == CSS_OVERFLOW_SCROLL ||
+-						overflow_x ==
+-						CSS_OVERFLOW_AUTO) {
+-					c->padding[BOTTOM] += SCROLLBAR_WIDTH;
+-				}
+-				if (overflow_y == CSS_OVERFLOW_SCROLL ||
+-						overflow_y ==
+-						CSS_OVERFLOW_AUTO) {
+-					c->padding[RIGHT] += SCROLLBAR_WIDTH;
+-				}
+ 			}
+ 		}
+ 	}
+@@ -5475,48 +5400,16 @@
+ 	int *margin = box->margin;
+ 	int *padding = box->padding;
+ 	struct box_border *border = box->border;
+-	enum css_overflow_e overflow_x = css_computed_overflow_x(style);
+-	enum css_overflow_e overflow_y = css_computed_overflow_y(style);
+-	int scrollbar_width_x =
+-			(overflow_x == CSS_OVERFLOW_SCROLL ||
+-			 overflow_x == CSS_OVERFLOW_AUTO) ?
+-			SCROLLBAR_WIDTH : 0;
+-	int scrollbar_width_y =
+-			(overflow_y == CSS_OVERFLOW_SCROLL ||
+-			 overflow_y == CSS_OVERFLOW_AUTO) ?
+-			SCROLLBAR_WIDTH : 0;
+ 
+ 	layout_find_dimensions(unit_len_ctx, available_width, -1, box, style,
+ 			&width, &height, &max_width, &min_width,
+ 			&max_height, &min_height, margin, padding, border);
+ 
+-	/* Patch 689: an auto-sized float / inline-block grows to fit its
+-	 * content, so no scrollbar can appear in an auto dimension and
+-	 * there is nothing to reserve room for. Reserving SCROLLBAR_WIDTH
+-	 * of padding unconditionally shrank the content area of every
+-	 * shrink-to-fit overflow:auto box: the welcome-box chevron
+-	 * (::after, a generated inline-block in an inline-block button)
+-	 * wrapped inside its own 17px box and pushed the button to two
+-	 * lines. Only reserve where the dimension that scrolls is definite
+-	 * -- the same guard layout_block_add_scrollbar() applies. Width and
+-	 * height arrive as AUTO from layout_find_dimensions() above. */
+-	/* overflow: scroll always shows its scrollbar (Chrome too):
+-	 * only an overflow: auto reserve depends on the size. */
+-	if (width == AUTO && overflow_x == CSS_OVERFLOW_AUTO)
+-		scrollbar_width_x = 0;
+-	if (height == AUTO && overflow_y == CSS_OVERFLOW_AUTO)
+-		scrollbar_width_y = 0;
+-
+ 	if (margin[LEFT] == AUTO)
+ 		margin[LEFT] = 0;
+ 	if (margin[RIGHT] == AUTO)
+ 		margin[RIGHT] = 0;
+ 
+-	if (box->gadget == NULL) {
+-		padding[RIGHT] += scrollbar_width_y;
+-		padding[BOTTOM] += scrollbar_width_x;
+-	}
+-
+ 	if ((box->object || box->obj_w > 0) && !(box->flags & REPLACE_DIM) &&
+ 			(box->object == NULL ||
+ 			 content_get_type(box->object) != CONTENT_HTML)) {
+@@ -5577,7 +5470,6 @@
+ 	} else {
+ 		if (max_width >= 0 && width > max_width) width = max_width;
+ 		if (min_width >  0 && width < min_width) width = min_width;
+-		width -= scrollbar_width_y;
+ 	}
+ 
+ 	box->width = width;
+@@ -9452,10 +9344,6 @@
+ 			layout_block_find_dimensions(&content->unit_len_ctx,
+ 					box->parent->width,
+ 					viewport_height, lm, rm, box);
+-			if (box->type == BOX_BLOCK && !(box->flags & IFRAME)) {
+-				layout_block_add_scrollbar(box, RIGHT);
+-				layout_block_add_scrollbar(box, BOTTOM);
+-			}
+ 		} else if (box->type == BOX_TABLE) {
+ 			if (box->style != NULL) {
+ 				enum css_width_e wtype;
+@@ -9671,10 +9559,8 @@
+ 
+ 			cy += box->padding[TOP];
+ 
+-			if (box->height == AUTO) {
++			if (box->height == AUTO)
+ 				box->height = 0;
+-				layout_block_add_scrollbar(box, BOTTOM);
+-			}
+ 
+ 			cx -= box->x;
+ 			cy += box->height + box->padding[BOTTOM] +
+@@ -9791,10 +9677,8 @@
+ 				box->flags & IFRAME)
+ 			cy += box->padding[TOP];
+ 
+-		if (box->type == BOX_BLOCK && box->height == AUTO) {
++		if (box->type == BOX_BLOCK && box->height == AUTO)
+ 			box->height = 0;
+-			layout_block_add_scrollbar(box, BOTTOM);
+-		}
+ 		/* VitaBrowser unit 630: a block with no children is a leaf
+ 		 * here and never passes the ascent below, where its
+ 		 * ancestors get their min- / max-height -- so an empty
+@@ -9906,13 +9790,9 @@
+ 
+ 				lh__grow_ratio_height(box,	/* unit 786 */
+ 						y - box->padding[TOP]);
+-				if (box->height == AUTO) {
++				if (box->height == AUTO)
+ 					box->height = y - box->padding[TOP];
+-
+-					if (box->type == BOX_BLOCK)
+-						layout_block_add_scrollbar(box,
+-								BOTTOM);
+-				} else
++				else
+ 					cy += box->height -
+ 							(y - box->padding[TOP]);
+ 
+@@ -9992,8 +9872,6 @@
+ 				block->style != NULL)
+ 			block->height = vb_textarea_natural_height(
+ 					&content->unit_len_ctx, block);
+-		if (block->type == BOX_BLOCK && block->gadget == NULL)
+-			layout_block_add_scrollbar(block, BOTTOM);
+ 	}
+ 
+ 	if (block->style && css_computed_position(block->style) !=
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -7573,18 +7573,24 @@
+ 			return false;
+ 		}
+ 
+-		if (box->scroll_x != NULL && overflow_x != CSS_OVERFLOW_HIDDEN)
+-			scrollbar_redraw(box->scroll_x,
++		/* unit 812: no bars with scrollbar-width: none */
++		has_x_scroll = box->style == NULL ||
++				css_computed_scrollbar_width(box->style) !=
++				CSS_SCROLLBAR_WIDTH_NONE;
++		if (has_x_scroll && box->scroll_x != NULL &&
++				overflow_x != CSS_OVERFLOW_HIDDEN)
++			scrollbar_redraw_over(box->scroll_x,
+ 					x_parent + box->x,
+ 					y_parent + box->y + box->padding[TOP] +
+-					box->height + box->padding[BOTTOM] -
+-					SCROLLBAR_WIDTH, clip, scale, ctx);
+-		if (box->scroll_y != NULL && overflow_y != CSS_OVERFLOW_HIDDEN)
+-			scrollbar_redraw(box->scroll_y,
++					box->height + box->padding[BOTTOM],
++					box->scroll_y != NULL, scale, ctx);
++		if (has_x_scroll && box->scroll_y != NULL &&
++				overflow_y != CSS_OVERFLOW_HIDDEN)
++			scrollbar_redraw_over(box->scroll_y,
+ 					x_parent + box->x + box->padding[LEFT] +
+-					box->width + box->padding[RIGHT] -
+-					SCROLLBAR_WIDTH,
+-					y_parent + box->y, clip, scale, ctx);
++					box->width + box->padding[RIGHT],
++					y_parent + box->y,
++					box->scroll_x != NULL, scale, ctx);
+ 	}
+ 
+ 	if (box->type == BOX_BLOCK || box->type == BOX_INLINE_BLOCK ||
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -503,6 +503,7 @@
+ /* the align attribute's values are -webkit-*, as in Chromium */
+ KW(text_align, NULL, NULL, "left", "right", "center", "justify", "start",
+ 	"-webkit-left", "-webkit-center", "-webkit-right");
++KW(scrollbar_width, NULL, "auto", "thin", "none");
+ KW(text_align_last, NULL, "auto", "left", "right", "center", "justify",
+ 	"start", "end");
+ KW(text_decoration_style, NULL, "solid", "double", "dotted", "dashed", "wavy");
+@@ -979,7 +980,7 @@
+ 	}
+ }
+ 
+-/* From the style: the box's padding has the room of its scrollbars in it. */
++/* From the style, not from the box's padding. */
+ static void f_padding(struct cv *c, int side)
+ {
+ 	static const cv_len_get get[4] = {
+@@ -2851,8 +2852,8 @@
+ 		NULL, 0, NULL, CV_LONG },
+ 	{ "scrollbar-gutter", "auto",
+ 		NULL, 0, NULL, CV_LONG },
+-	{ "scrollbar-width", "auto",
+-		NULL, 0, NULL, CV_LONG },
++	{ "scrollbar-width", "auto",	/* unit 812 */
++		f_keyword, 0, &kw_scrollbar_width, CV_LONG },
+ 	{ "shape-image-threshold", "0",
+ 		NULL, 0, NULL, CV_LONG },
+ 	{ "shape-margin", "0px",
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -13027,14 +13027,17 @@
+ 				v = th;
+ 			break;
+ 		}
++		/* (unit 812: the extent has the box's own border in it) */
+ 		if (magic == QJS_M_SCRH) {
+-			v = qjs_sane(b->overflow_y1) > 0 ?
+-				qjs_sane(b->overflow_y1) :
+-				(qjs_sane(b->height) + py);
++			v = qjs_sane(b->height) + py;
++			if (qjs_sane(b->overflow_y1) >
++					v + b->border[BOTTOM].width)
++				v = qjs_sane(b->overflow_y1);
+ 			break;
+ 		}
+-		v = qjs_sane(b->overflow_x1) > 0 ? qjs_sane(b->overflow_x1)
+-			: (qjs_sane(b->width) + px);
++		v = qjs_sane(b->width) + px;
++		if (qjs_sane(b->overflow_x1) > v + b->border[RIGHT].width)
++			v = qjs_sane(b->overflow_x1);
+ 		break;
+ 	}
+ 	default: v = 0; break;
+diff --git a/desktop/browser_window.c b/desktop/browser_window.c
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -171,33 +171,6 @@
+ 
+ 
+ /**
+- * Get browser window horizontal scrollbar widget length
+- *
+- * \param bw The browser window
+- * \return the scrollbar's length
+- */
+-static inline int get_horz_scrollbar_len(struct browser_window *bw)
+-{
+-	if (bw->scroll_y == NULL) {
+-		return bw->width;
+-	}
+-	return bw->width - SCROLLBAR_WIDTH;
+-}
+-
+-
+-/**
+- * Get browser window vertical scrollbar widget length
+- *
+- * \param bw The browser window
+- * \return the scrollbar's length
+- */
+-static inline int get_vert_scrollbar_len(struct browser_window *bw)
+-{
+-	return bw->height;
+-}
+-
+-
+-/**
+  * Set or remove a selection.
+  *
+  * \param bw browser window with selection
+@@ -2368,53 +2341,6 @@
+ 	if (!c)
+ 		return;
+ 
+-	if (bw->scroll_x != NULL) {
+-		int scr_x, scr_y;
+-		browser_window_get_scrollbar_pos(bw, true, &scr_x, &scr_y);
+-		scr_x = x - scr_x - scrollbar_get_offset(bw->scroll_x);
+-		scr_y = y - scr_y - scrollbar_get_offset(bw->scroll_y);
+-
+-		if (scr_x > 0 && scr_x < get_horz_scrollbar_len(bw) &&
+-		    scr_y > 0 && scr_y < SCROLLBAR_WIDTH) {
+-			status = scrollbar_mouse_status_to_message(
+-					   scrollbar_mouse_action(
+-						  bw->scroll_x, mouse,
+-						  scr_x, scr_y));
+-			pointer = BROWSER_POINTER_DEFAULT;
+-
+-			if (status != NULL)
+-				browser_window_set_status(bw, status);
+-
+-			browser_window_set_pointer(bw, pointer);
+-			return;
+-		}
+-	}
+-
+-	if (bw->scroll_y != NULL) {
+-		int scr_x, scr_y;
+-		browser_window_get_scrollbar_pos(bw, false, &scr_x, &scr_y);
+-		scr_x = x - scr_x - scrollbar_get_offset(bw->scroll_x);
+-		scr_y = y - scr_y - scrollbar_get_offset(bw->scroll_y);
+-
+-		if (scr_y > 0 && scr_y < get_vert_scrollbar_len(bw) &&
+-		    scr_x > 0 && scr_x < SCROLLBAR_WIDTH) {
+-			status = scrollbar_mouse_status_to_message(
+-						scrollbar_mouse_action(
+-							bw->scroll_y,
+-							mouse,
+-							scr_x,
+-							scr_y));
+-			pointer = BROWSER_POINTER_DEFAULT;
+-
+-			if (status != NULL) {
+-				browser_window_set_status(bw, status);
+-			}
+-
+-			browser_window_set_pointer(bw, pointer);
+-			return;
+-		}
+-	}
+-
+ 	switch (content_get_type(c)) {
+ 	case CONTENT_HTML:
+ 	case CONTENT_TEXTPLAIN:
+@@ -2552,66 +2478,6 @@
+ 		browser_window_mouse_drag_end(bw, mouse, x, y);
+ 	}
+ 
+-	/* Browser window's horizontal scrollbar */
+-	if (bw->scroll_x != NULL && bw->drag.type != DRAGGING_SCR_Y) {
+-		int scr_x, scr_y;
+-		browser_window_get_scrollbar_pos(bw, true, &scr_x, &scr_y);
+-		scr_x = x - scr_x - scrollbar_get_offset(bw->scroll_x);
+-		scr_y = y - scr_y - scrollbar_get_offset(bw->scroll_y);
+-
+-		if ((bw->drag.type == DRAGGING_SCR_X) ||
+-		    (scr_x > 0 &&
+-		     scr_x < get_horz_scrollbar_len(bw) &&
+-		     scr_y > 0 &&
+-		     scr_y < SCROLLBAR_WIDTH &&
+-		     bw->drag.type == DRAGGING_NONE)) {
+-			/* Start a scrollbar drag, or continue existing drag */
+-			status = scrollbar_mouse_status_to_message(
+-					scrollbar_mouse_action(bw->scroll_x,
+-							       mouse,
+-							       scr_x,
+-							       scr_y));
+-			pointer = BROWSER_POINTER_DEFAULT;
+-
+-			if (status != NULL) {
+-				browser_window_set_status(bw, status);
+-			}
+-
+-			browser_window_set_pointer(bw, pointer);
+-			return;
+-		}
+-	}
+-
+-	/* Browser window's vertical scrollbar */
+-	if (bw->scroll_y != NULL) {
+-		int scr_x, scr_y;
+-		browser_window_get_scrollbar_pos(bw, false, &scr_x, &scr_y);
+-		scr_x = x - scr_x - scrollbar_get_offset(bw->scroll_x);
+-		scr_y = y - scr_y - scrollbar_get_offset(bw->scroll_y);
+-
+-		if ((bw->drag.type == DRAGGING_SCR_Y) ||
+-		    (scr_y > 0 &&
+-		     scr_y < get_vert_scrollbar_len(bw) &&
+-		     scr_x > 0 &&
+-		     scr_x < SCROLLBAR_WIDTH &&
+-		     bw->drag.type == DRAGGING_NONE)) {
+-			/* Start a scrollbar drag, or continue existing drag */
+-			status = scrollbar_mouse_status_to_message(
+-					scrollbar_mouse_action(bw->scroll_y,
+-							       mouse,
+-							       scr_x,
+-							       scr_y));
+-			pointer = BROWSER_POINTER_DEFAULT;
+-
+-			if (status != NULL) {
+-				browser_window_set_status(bw, status);
+-			}
+-
+-			browser_window_set_pointer(bw, pointer);
+-			return;
+-		}
+-	}
+-
+ 	if (bw->drag.type == DRAGGING_FRAME) {
+ 		browser_window_resize_frame(bw, bw->x + x, bw->y + y);
+ 	} else if (bw->drag.type == DRAGGING_PAGE_SCROLL) {
+@@ -2961,10 +2827,8 @@
+ 	if (!bw->window) {
+ 		int x0 = x * bw->scale;
+ 		int y0 = y * bw->scale;
+-		int x1 = (x + bw->width - ((bw->scroll_y != NULL) ?
+-					   SCROLLBAR_WIDTH : 0)) * bw->scale;
+-		int y1 = (y + bw->height - ((bw->scroll_x != NULL) ?
+-					    SCROLLBAR_WIDTH : 0)) * bw->scale;
++		int x1 = (x + bw->width) * bw->scale;
++		int y1 = (y + bw->height) * bw->scale;
+ 
+ 		if (content_clip.x0 < x0) content_clip.x0 = x0;
+ 		if (content_clip.y0 < y0) content_clip.y0 = y0;
+@@ -2980,30 +2844,15 @@
+ 	new_ctx.plot->clip(&new_ctx, clip);
+ 
+ 	if (!bw->window) {
+-		/* Render scrollbars */
+-		int off_x, off_y;
+-	{ extern void macsurf_debug_log_writef(const char *fmt, ...);
+-	macsurf_debug_log_writef("LIFE SCROLLCHK scroll_x=%p scroll_y=%p", (void *)bw->scroll_x, (void *)bw->scroll_y); }
+-		if (bw->scroll_x != NULL) {
+-			browser_window_get_scrollbar_pos(bw, true,
+-							 &off_x, &off_y);
+-			res = scrollbar_redraw(bw->scroll_x,
+-					       x + off_x, y + off_y, clip,
+-					       bw->scale, &new_ctx);
+-			if (res != NSERROR_OK) {
+-				plot_ok = false;
+-			}
+-		}
+-		if (bw->scroll_y != NULL) {
+-			browser_window_get_scrollbar_pos(bw, false,
+-							 &off_x, &off_y);
+-			res = scrollbar_redraw(bw->scroll_y,
+-					       x + off_x, y + off_y, clip,
+-					       bw->scale, &new_ctx);
+-			if (res != NSERROR_OK) {
+-				plot_ok = false;
+-			}
+-		}
++		/* Render scrollbars (unit 812: over the content) */
++		if (bw->scroll_x != NULL && scrollbar_redraw_over(bw->scroll_x,
++				x, y + bw->height, bw->scroll_y != NULL,
++				bw->scale, &new_ctx) != NSERROR_OK)
++			plot_ok = false;
++		if (bw->scroll_y != NULL && scrollbar_redraw_over(bw->scroll_y,
++				x + bw->width, y, bw->scroll_x != NULL,
++				bw->scale, &new_ctx) != NSERROR_OK)
++			plot_ok = false;
+ 	}
+ 
+ 	if (bw->window != NULL && ctx->plot->option_knockout) {
+@@ -4626,10 +4475,7 @@
+ 	}
+ 
+ 	if (bw->window == NULL) {
+-		/* Core managed browser window; subtract scrollbar width */
+-		width  -= bw->scroll_y ? SCROLLBAR_WIDTH : 0;
+-		height -= bw->scroll_x ? SCROLLBAR_WIDTH : 0;
+-
++		/* (unit 812: its bars take no room) */
+ 		width  = width  > 0 ? width  : 0;
+ 		height = height > 0 ? height : 0;
+ 	}
+diff --git a/desktop/frames.c b/desktop/frames.c
+--- a/desktop/frames.c
++++ b/desktop/frames.c
+@@ -165,10 +165,6 @@
+ 		int bw_width = bw->width;
+ 		int bw_height = bw->height;
+ 
+-		/* subtract existing scrollbar width */
+-		bw_width -= bw->scroll_y ? SCROLLBAR_WIDTH : 0;
+-		bw_height -= bw->scroll_x ? SCROLLBAR_WIDTH : 0;
+-
+ 		scroll_y = (c_height > bw_height) ? true : false;
+ 		scroll_x = (c_width > bw_width) ? true : false;
+ 	} else {
+@@ -189,7 +185,7 @@
+ 
+ 	if (scroll_y) {
+ 		int length = bw->height;
+-		int visible = bw->height - (scroll_x ? SCROLLBAR_WIDTH : 0);
++		int visible = bw->height;	/* unit 812 */
+ 
+ 		if (bw->scroll_y == NULL) {
+ 			/* create vertical scrollbar */
+@@ -206,7 +202,7 @@
+ 	}
+ 
+ 	if (scroll_x) {
+-		int length = bw->width - (scroll_y ? SCROLLBAR_WIDTH : 0);
++		int length = bw->width;
+ 		int visible = length;
+ 
+ 		if (bw->scroll_x == NULL) {
+diff --git a/desktop/scrollbar.c b/desktop/scrollbar.c
+--- a/desktop/scrollbar.c
++++ b/desktop/scrollbar.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ 
+ #include "utils/log.h"
+@@ -83,6 +84,7 @@
+ 	 *  perpendicular scrollbar too
+ 	 */
+ 	bool pair_drag;
++	struct scrollbar *live_next;	/* scrollbar_live_link() */
+ };
+ 
+ 
+@@ -114,47 +116,42 @@
+  * pointer and proves the use-after-free is real, without taking the machine
+  * down first.
+  *
+- * Cost: a linear scan of at most SB_MAX_LIVE on each call. Scrollbars per page
+- * are a handful; box_at_point touches a few boxes per hover. Negligible, and a
+- * hover that no longer crashes is worth more than the cycles. */
+-#define SB_MAX_LIVE 256
+-static struct scrollbar *s_sb_live[SB_MAX_LIVE];
+-static int s_sb_live_n = 0;
++ * VitaBrowser unit 812: a hash of the addresses, chained through the live bars
++ * themselves (never through the pointer in question). It was a table of 256: on
++ * a page with more, the rest could not be scrolled, and were not freed. */
++#define SB_LIVE_HASH 256
++static struct scrollbar *s_sb_live[SB_LIVE_HASH];
+ static unsigned long s_sb_stale_hits = 0;
+ 
++/* the link that points at s, or the chain's end if s is not live */
++static struct scrollbar **scrollbar_live_link(const struct scrollbar *s)
++{
++	uintptr_t h = (uintptr_t) s >> 4;
++	struct scrollbar **p = &s_sb_live[(h ^ h >> 8) % SB_LIVE_HASH];
++
++	while (*p != NULL && *p != s)
++		p = &(*p)->live_next;
++	return p;
++}
++
+ static void scrollbar_live_add(struct scrollbar *s)
+ {
+-	if (s_sb_live_n < SB_MAX_LIVE) {
+-		s_sb_live[s_sb_live_n++] = s;
+-	} else {
+-		/* Full: we can no longer vouch for new bars. Report it rather
+-		 * than silently degrade to "everything looks stale". */
+-		macsurf_debug_log_writef(
+-			"WORK scrollbar: live registry FULL (%d) -- validity "
+-			"checking is now incomplete for new scrollbars",
+-			SB_MAX_LIVE);
+-	}
++	s->live_next = NULL;
++	*scrollbar_live_link(s) = s;
+ }
+ 
+ static void scrollbar_live_remove(struct scrollbar *s)
+ {
+-	int i;
+-	for (i = 0; i < s_sb_live_n; i++) {
+-		if (s_sb_live[i] == s) {
+-			s_sb_live[i] = s_sb_live[--s_sb_live_n];
+-			return;
+-		}
+-	}
++	struct scrollbar **p = scrollbar_live_link(s);
++
++	if (*p != NULL)
++		*p = s->live_next;
+ }
+ 
+ /* 1 = this pointer is a scrollbar we created and have not destroyed. */
+ static int scrollbar_is_live(struct scrollbar *s)
+ {
+-	int i;
+-	for (i = 0; i < s_sb_live_n; i++) {
+-		if (s_sb_live[i] == s) return 1;
+-	}
+-	return 0;
++	return *scrollbar_live_link(s) != NULL;
+ }
+ 
+ nserror
+@@ -599,6 +596,48 @@
+ }
+ 
+ 
++/*
++ * Exported interface.  Documented in scrollbar.h
++ */
++nserror scrollbar_redraw_over(struct scrollbar *s, int x, int y, bool pair,
++		float scale, const struct redraw_context *ctx)
++{
++	plot_style_t style = {
++		.fill_type = PLOT_OP_TYPE_SOLID,
++		.fill_colour = SCROLLBAR_OVER_COLOUR,
++		.opacity = SCROLLBAR_OVER_OPACITY * PLOT_STYLE_SCALE,
++	};
++	int well = s->length - 2 * SCROLLBAR_OVER_GAP -
++			(pair ? SCROLLBAR_OVER_WIDTH : 0);
++	int range = s->full_size - s->visible_size;
++	int len, pos;
++	struct rect r;
++
++	if (range <= 0 || well < SCROLLBAR_OVER_MIN)
++		return NSERROR_OK;	/* nothing to scroll, or no room */
++	len = max(SCROLLBAR_OVER_MIN,
++			(int) ((float) well * s->visible_size / s->full_size));
++	pos = SCROLLBAR_OVER_GAP +
++			(int) ((float) (well - len) * s->offset / range);
++	if (s->horizontal) {
++		r.x0 = x + pos;
++		r.x1 = r.x0 + len;
++		r.y1 = y - SCROLLBAR_OVER_GAP;
++		r.y0 = r.y1 - SCROLLBAR_OVER_WIDTH;
++	} else {
++		r.y0 = y + pos;
++		r.y1 = r.y0 + len;
++		r.x1 = x - SCROLLBAR_OVER_GAP;
++		r.x0 = r.x1 - SCROLLBAR_OVER_WIDTH;
++	}
++	r.x0 *= scale;
++	r.y0 *= scale;
++	r.x1 *= scale;
++	r.y1 *= scale;
++	return ctx->plot->rectangle(ctx, &style, &r);
++}
++
++
+ /*
+  * Exported interface.  Documented in scrollbar.h
+  */
+diff --git a/desktop/scrollbar.h b/desktop/scrollbar.h
+--- a/desktop/scrollbar.h
++++ b/desktop/scrollbar.h
+@@ -31,6 +31,14 @@
+ 
+ #define SCROLLBAR_WIDTH 16
+ 
++/* unit 812: bars over the content, of boxes and frames: they take no room and
++ * no clicks, and show how far it is scrolled */
++#define SCROLLBAR_OVER_WIDTH 4
++#define SCROLLBAR_OVER_GAP 2		/* to the box's edges */
++#define SCROLLBAR_OVER_MIN 16		/* the shortest bar */
++#define SCROLLBAR_OVER_COLOUR 0x808080
++#define SCROLLBAR_OVER_OPACITY 0.6
++
+ /* Region dependent values for scrollbar_scroll function */
+ #define SCROLL_TOP	 INT_MIN
+ #define SCROLL_PAGE_UP	 (INT_MIN + 1)
+@@ -135,6 +143,20 @@
+ 		const struct redraw_context *ctx);
+ 
+ /**
++ * Draw a scrollbar that lies over what it scrolls (unit 812).
++ *
++ * \param s	the scrollbar; nothing is drawn if there is nothing to scroll
++ * \param x	the area's left edge, or its right one for a vertical bar
++ * \param y	the area's bottom edge, or its top one for a vertical bar
++ * \param pair	leave the corner to the other bar
++ * \param scale	scale for redraw
++ * \param ctx	current redraw context
++ */
++nserror scrollbar_redraw_over(struct scrollbar *s, int x, int y, bool pair,
++		float scale, const struct redraw_context *ctx);
++
++
++/**
+  * Set the scroll value of the scrollbar.
+  *
+  * \param s		the scrollbar to have the value set
+diff --git a/desktop/textarea.c b/desktop/textarea.c
+--- a/desktop/textarea.c
++++ b/desktop/textarea.c
+@@ -41,6 +41,11 @@
+ #include "desktop/scrollbar.h"
+ #include "desktop/gui_internal.h"
+ 
++/* VitaBrowser unit 812: a text area's bars lie over its text: they take no
++ * room and no clicks */
++#undef SCROLLBAR_WIDTH
++#define SCROLLBAR_WIDTH 0
++
+ #define CARET_COLOR 0x0000FF
+ #define TA_ALLOC_STEP 512
+ 
+@@ -2470,19 +2475,17 @@
+ 	ctx->plot->clip(ctx, clip);
+ 
+ 	if (ta->bar_x != NULL) {
+-		scrollbar_redraw(ta->bar_x,
++		scrollbar_redraw_over(ta->bar_x,
+ 				x / scale + ta->border_width,
+-				y / scale + ta->vis_height - ta->border_width -
+-						SCROLLBAR_WIDTH,
+-				clip, scale, ctx);
++				y / scale + ta->vis_height - ta->border_width,
++				ta->bar_y != NULL, scale, ctx);
+ 	}
+ 
+ 	if (ta->bar_y != NULL) {
+-		scrollbar_redraw(ta->bar_y,
+-				x / scale + ta->vis_width - ta->border_width -
+-						SCROLLBAR_WIDTH,
++		scrollbar_redraw_over(ta->bar_y,
++				x / scale + ta->vis_width - ta->border_width,
+ 				y / scale + ta->border_width,
+-				clip, scale, ctx);
++				ta->bar_x != NULL, scale, ctx);
+ 	}
+ }
+ 
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -177,7 +177,7 @@
+ select:disabled { color: #808080;
+ 	border-color: rgba(118, 118, 118, 0.3); }
+ 
+-textarea { background-color: #fff; font-family: monospace; overflow: scroll;
++textarea { background-color: #fff; font-family: monospace; overflow: auto;
+ 	white-space: pre-wrap;
+ 	border: 1px solid #767676; padding: 2px; }
+ textarea:disabled { background-color: rgba(239, 239, 239, 0.3);

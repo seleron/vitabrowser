@@ -987,6 +987,8 @@ CSS-810-floats file:///app0:/testpages/CSS-810-floats.html
 CSS-811-svg-inline file:///app0:/testpages/CSS-811-svg-inline.html
 CSS-811-svg-image file:///app0:/testpages/CSS-811-svg-image.html
 CSS-811-svg-page file:///app0:/testpages/CSS-811-svg-page.html
+JS-812-scroll-bars file:///app0:/testpages/JS-812-scroll-bars.html
+CSS-812-bars file:///app0:/testpages/CSS-812-bars.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3329,7 +3331,7 @@ so701r=$(printf '%s\n' "$so701seg" | sed -n 's/.*\[js\] \(SO701: [0-9]*\/[0-9]* 
 so701s=$(ls "$OUT"/snaps/N-*-CSS-701-shadow-scroll.png 2>/dev/null | head -1)
 so701px=
 [ -n "$so701s" ] && so701px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$so701s" \
-	172,80 100,112 372,112 572,80 700,112 | awk '{printf "%s ", $2}')
+	172,80 100,112 372,112 576,60 650,116 | awk '{printf "%s ", $2}')
 echo "  CSS-701-shadow-scroll: ${so701r:-no result} (SO701: 10/10 passed); reds ${so701px:-none}(221 221 180, then two bars, not 221)"
 [ -n "$so701seg" ] && printf '%s\n' "$so701seg" | grep -o '\[js\] SO701 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$so701r" = "SO701: 10/10 passed" ] || fail "box-shadow counted as scrollable overflow"
@@ -4395,6 +4397,12 @@ b811=$(pts808 CSS-811-svg-image samples-811-image.txt 6)
 c811=$(pts808 CSS-811-svg-page samples-811-page.txt 6)
 echo "  CSS-811-svg-inline: ${a811:-no picture} (2224 of 2224), CSS-811-svg-image: ${b811:-no picture} (2224 of 2224), CSS-811-svg-page: ${c811:-no picture} (640 of 640)"
 [ "$a811" = "|2224 of 2224" ] && [ "$b811" = "|2224 of 2224" ] && [ "$c811" = "|640 of 640" ] || fail "SVG pictures (CSS-811-svg-inline, CSS-811-svg-image, CSS-811-svg-page)"
+# Unit 812: scroll bars take no room (sizes and scroll extents are Chromium's), and what they look like (by hand).
+s812=$(pgseg JS-812-scroll-bars | sed -n 's/.*\(SB812: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+b812=$(pts808 CSS-812-bars samples-812.txt 3)
+echo "  JS-812-scroll-bars: ${s812:-no result} (SB812: 1161/1161 passed); CSS-812-bars: ${b812:-no picture} (88 of 88)"
+pgseg JS-812-scroll-bars | grep -o '\[js\] SB812 FAIL.*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s812" = "SB812: 1161/1161 passed" ] && [ "$b812" = "|88 of 88" ] || fail "scroll bars (JS-812-scroll-bars, CSS-812-bars)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

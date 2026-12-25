@@ -38136,3 +38136,21 @@ The check of `SVG-683-varfill` had the old colour of a gradient drawn flat (219,
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate811.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 812: scroll bars lie over the content
+
+**Problem.** A box, frame or text area that scrolls had desktop bars: 16 px wide, with arrows. They took room (a box that scrolls sideways was 16 px too tall: tab rows, code blocks, carousels), hid content (nodejs.org's tabs) and took the taps on what was next to them. `scrollbar-width` (6 of the 21 sites) was not known. Two more faults came to light: `overflow-x: auto` alone did not make a box scroll down, and only 256 bars were kept track of, so on a page with more boxes the rest could not be scrolled at all.
+
+**Fix (patches 812, netsurf and libcss).** The bars are strips over the content, as on phones: 4 px wide, 2 px from the edge, grey at 0.6, as long as the part that is seen. They take no room and no taps; a finger scrolls the box itself, as before. `scrollbar-width: none` hides them, for scripts too it has its value. `visible` counts as `auto` if the other direction scrolls (CSS Overflow 3), in libcss's accessors, so for layout, drawing and scripts alike. The bars are in a hash without a limit. `scrollWidth` and `scrollHeight` do not count the box's own border, and the end padding comes after the children, not after what hangs out of them. A text area is `overflow: auto`.
+
+**Tests.** `JS-812-scroll-bars` (1161 boxes: sizes, scroll extents, how far they scroll, computed values, all Chromium's): 1161. With unit 811's build an earlier cut had 456 of 1152. `CSS-812-bars`: 88 of 88 points, worked out by hand, as Chromium's reference shows no bars. By script on the simulator: a tap under a bar follows the link there, and reaches the page in a frame; both were lost before.
+18 disarms, all noticed (two needed a case or an edit of their own first).
+All 726 comparable pages against Chromium's first screens: mean distance 0.915 before, 0.913 after, none farther. The gain is small because Chromium's reference pictures show no bars.
+Memory-error build (ASan with libcss and libsvgtiny, leaks, UBSan): 884 pages, no report.
+`CSS-701-shadow-scroll` looks for the bars where they are now.
+
+**Left.** A table cell with `overflow` does not grow with wide content. The margin after the last inline-block of a scroller is not scrolled to. A select's own menu has the old bar. `scrollbar-color` and `scrollbar-gutter` do nothing. The bars are always shown, not only while scrolling.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate812.log exit 0, on the stack through the unit before it.
