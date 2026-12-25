@@ -37880,3 +37880,26 @@ All 726 pages with a Chromium picture: the mean distance goes from 0.960 to 0.96
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate798.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 799: a clearfix takes no room; a failed box does not end the redraw
+
+**Problem.** The scorecard on the live sites, the build of 797 against that of 734, showed three faults no test page had:
+- jquery.com and rte.ie were too long: `:before { content: " "; display: table }`, the clearfix of Bootstrap and Foundation, was a line high since unit 795.
+- MDN lost its header and side bar. An inline background with round corners below the screen asked the plotter for a clip that is inside out. The plotter says no, and that ended the redraw of the whole page, before what is painted last. Since unit 785.
+- `content: " " attr(x)` got the style of `content: " "` when a page had both: libcss compared only the first item of `content`, `counter-reset` and `counter-increment`.
+
+**Fix (patch 799).** `box_construct.c`: spaces at the ends of generated content that is not inline are dropped, and an inline one of only spaces at an end of a block makes no box. `redraw_border.c`: a shape with an empty clip is not drawn. `redraw.c`: a box that fails is logged as `REDRAWFAIL`, and the rest of the page is drawn. libcss `arena.c`: all items are compared.
+
+**Tests.** `JS-799-clearfix`: 1430 of 1430 sizes as Chromium's. `JS-799-below`: a sticky bar and a positioned box are there. The gate looks for `REDRAWFAIL` in the logs of all its pages.
+On the live sites, difference from Chromium's first screen: jquery.com 24.6 to 7.3, rte.ie 18.4 to 7.5, MDN 6.5 to 4.8.
+Taking out six parts one by one: five were noticed; that the rest of the page is drawn after a failure was not, as no page has one now.
+
+ASan and UBSan: 817 test pages with units 798 and 799, one report: on `JS-796-table-padding` an `auto` top margin was negated in `layout.c` (undefined; the layout came out right). Fixed here; then the 25 pages with such margins or of these units again, without a report.
+**Correction to unit 797:** its entry says 812 of 812 pages without a report. That run had this same report; the summary counted only exit codes, which UBSan does not change. It now counts reports too. The logs of the runs of 790, 795 and 796 have none.
+All 726 pages with a Chromium picture: the mean distance goes from 0.961 to 0.960; only pages with timers or loading order change.
+
+**Left.** An empty `inline-block` after a paragraph loses 10px of the parent's height; a clearfix with a border beside a float is 1px off; the items of an `inline-flex` container with `display: table` in it are not on one baseline.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate799.log exit 0, on the stack through the unit before it.

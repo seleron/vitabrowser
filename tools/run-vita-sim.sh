@@ -957,6 +957,8 @@ JS-797-text-transform file:///app0:/testpages/JS-797-text-transform.html
 JS-798-filter file:///app0:/testpages/JS-798-filter.html
 CSS-798-filter file:///app0:/testpages/CSS-798-filter.html
 CSS-798-root file:///app0:/testpages/CSS-798-root.html
+JS-799-clearfix file:///app0:/testpages/JS-799-clearfix.html
+JS-799-below file:///app0:/testpages/JS-799-below.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4256,6 +4258,17 @@ echo "  CSS-798-root: ${r798p:-none}(0,51,255 255,255,0)"
 echo "  JS-798-filter: ${r798:-no result} (FJ798: 57/57 passed); CSS-798-filter points ${p798##*|}${p798%%|*} (503 of 503)"
 pgseg JS-798-filter | grep -o '\[js\] FJ798 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r798" = "FJ798: 57/57 passed" ] && [ "$p798" = "|503 of 503" ] || fail "filter (JS-798-filter, CSS-798-filter)"
+# Unit 799: spaces at the ends of generated content; boxes below the screen that ended the redraw (a sticky bar and a
+# positioned box are painted after them); and no page of this run has a redraw that failed.
+r799=$(pgseg JS-799-clearfix | sed -n 's/.*\(CX799: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s799=$(ls "$OUT"/snaps/N-*-JS-799-below.png 2>/dev/null | head -1)
+p799=
+[ -z "$s799" ] || p799=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s799" 600,55 325,125 | awk '{ printf "%s,%s,%s ", $2, $3, $4 }')
+f799=$(grep -al REDRAWFAIL "$OUT"/pageseg/* 2>/dev/null | wc -l)
+echo "  JS-799-clearfix: ${r799:-no result} (CX799: 1430/1430 passed); JS-799-below ${p799:-none}(0,170,0 221,0,0); pages with a redraw that failed: $f799 (0)"
+pgseg JS-799-clearfix | grep -o '\[js\] CX799 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$f799" = 0 ] || grep -a REDRAWFAIL "$OUT"/pageseg/* | head -5 | cut -c1-250
+[ "$r799" = "CX799: 1430/1430 passed" ] && [ "$p799" = "0,170,0 221,0,0 " ] && [ "$f799" = 0 ] || fail "lost content (JS-799-clearfix, JS-799-below, REDRAWFAIL)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

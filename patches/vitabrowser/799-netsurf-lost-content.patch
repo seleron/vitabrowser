@@ -1,0 +1,136 @@
+# netsurf: a clearfix takes no room; one box that cannot be drawn does not end the redraw (patch 799)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 798)
+#
+#
+# - redraw_border.c: a box with round corners in an inline element, below the screen, asked for a clip that
+#   is inside out; the plotter says no, and that ended the redraw of the whole page (since 785).
+# - redraw.c: what a box could not draw is logged (REDRAWFAIL), and the rest is drawn.
+# - box_construct.c: the spaces at the ends of generated content that is not inline are dropped, and
+#   generated content of only spaces at an end of a block makes no box (since 795 each was a line high).
+# - layout.c: an auto top margin is not negated (undefined behaviour, found by UBSan; the layout is the same).
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -1191,6 +1191,55 @@
+ 	p->text[o] = '\0';
+ }
+ 
++/* Unit 799: the spaces at the start and the end of a pseudo-element's line, in
++ * one that is not inline. Without them a clearfix, content: " ", is a line high. */
++static void gen_trim(const css_computed_style *style, struct gen_content *gc)
++{
++	enum css_white_space_e ws = css_computed_white_space(style);
++	int i;
++
++	if (ws == CSS_WHITE_SPACE_PRE || ws == CSS_WHITE_SPACE_PRE_WRAP)
++		return;
++	for (i = 0; i < gc->count && gc->part[i].text != NULL; i++) {
++		struct gen_part *p = &gc->part[i];
++
++		gen_white_space(style, p);
++		if (p->len > 0 && p->text[0] == ' ')
++			memmove(p->text, p->text + 1, p->len--);
++		if (p->len > 0)
++			break;
++	}
++	for (i = gc->count - 1; i >= 0 && gc->part[i].text != NULL; i--) {
++		struct gen_part *p = &gc->part[i];
++
++		gen_white_space(style, p);
++		if (p->len > 0 && p->text[p->len - 1] == ' ')
++			p->text[--p->len] = '\0';
++		if (p->len > 0)
++			break;
++	}
++}
++
++/* Unit 799: is it nothing but white space that goes at the end of a line? */
++static bool gen_blank(const css_computed_style *style,
++		const struct gen_content *gc)
++{
++	enum css_white_space_e ws = css_computed_white_space(style);
++	size_t k;
++	int i;
++
++	if (ws != CSS_WHITE_SPACE_NORMAL && ws != CSS_WHITE_SPACE_NOWRAP)
++		return false;
++	for (i = 0; i < gc->count; i++) {
++		if (gc->part[i].text == NULL)
++			return false;
++		for (k = 0; k < gc->part[i].len; k++)
++			if (strchr(" \t\n\r\f", gc->part[i].text[k]) == NULL)
++				return false;
++	}
++	return true;
++}
++
+ /* a box for a run, with the link the element is in; NULL: no memory */
+ static struct box *gen_box(struct box_construct_ctx *ctx, struct gen_run *run,
+ 		const css_computed_style *style, const struct box *of,
+@@ -1425,7 +1474,9 @@
+ 
+ 	if (!items && !away && display == CSS_DISPLAY_INLINE) {
+ 		/* a tag around its pieces, as any inline element */
+-		if (gc.count == 0 && !gen_inline_shows(style))
++		if ((gc.count == 0 || (box->type != BOX_INLINE &&
++				gen_blank(style, &gc))) &&
++				!gen_inline_shows(style))
+ 			return;
+ 		gen = gen_box(ctx, &run, style, box, BOX_INLINE);
+ 		if (gen == NULL || !gen_pieces(ctx, &run, style, box, &gc))
+@@ -1470,6 +1521,7 @@
+ 			/** \todo a block in an inline element parts its line */
+ 			type = BOX_INLINE_BLOCK;
+ 		}
++		gen_trim(style, &gc);
+ 		gen = gen_box(ctx, NULL, style, box, type);
+ 		if (gen == NULL || !gen_pieces(ctx, &run, style, box, &gc))
+ 			return;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -2647,7 +2647,8 @@
+ 				/* Apply top margin */
+ 				if (*max_pos_margin < box->margin[TOP])
+ 					*max_pos_margin = box->margin[TOP];
+-				else if (*max_neg_margin < -box->margin[TOP])
++				else if (box->margin[TOP] != AUTO &&
++						*max_neg_margin < -box->margin[TOP])
+ 					*max_neg_margin = -box->margin[TOP];
+ 			}
+ 
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -5999,6 +5999,16 @@
+ 	ok = html_redraw_box_inner(html, box, x_parent, y_parent, clip,
+ 			scale * zoom, current_background_color, ctx);
+ 	color_filter_pop(filters);
++	if (!ok) {
++		/* unit 799: what one box could not draw must not take the rest
++		 * of the page with it (the gate looks for this line) */
++		macsurf_debug_log_writef("REDRAWFAIL type %d at %d,%d size %dx%d "
++				"clip %d,%d,%d,%d", (int) box->type,
++				x_parent + box->x, y_parent + box->y,
++				box->width, box->height, clip->x0, clip->y0,
++				clip->x1, clip->y1);
++		ok = ctx->plot->clip(ctx, clip) == NSERROR_OK;
++	}
+ 	g_group_opacity = saved;
+ 	g_group_parent = saved_parent;
+ 	g_group_style = saved_style;
+diff --git a/content/handlers/html/redraw_border.c b/content/handlers/html/redraw_border.c
+--- a/content/handlers/html/redraw_border.c
++++ b/content/handlers/html/redraw_border.c
+@@ -1540,6 +1540,10 @@
+ 		n = html_rr_subpath(p, n, inner, irx, iry, true);
+ 	st.stroke_type = PLOT_OP_TYPE_NONE;
+ 	st.fill_type = PLOT_OP_TYPE_SOLID;
++	/* unit 799: out of sight; a clip inside out is an error to the plotter,
++	 * and that ended the redraw of the page */
++	if (clip != NULL && (clip->x0 >= clip->x1 || clip->y0 >= clip->y1))
++		return NSERROR_OK;
+ 	/* VitaBrowser unit 611: a NULL clip keeps the current one (the
+ 	 * box-shadow bands are drawn inside the caller's clip) */
+ 	if (clip != NULL) {
