@@ -1,0 +1,629 @@
+# quickjs: running out of memory leaks nothing, frees nothing twice and writes nowhere it should not
+#
+# VitaBrowser unit 817. gitlab.com ran its script heap out of memory (256 MB in the simulator, 128 MB on the Vita), and the
+# browser then aborted in JS_FreeRuntime ("list_empty(&rt->gc_obj_list)") when a frame, a worker or a tab of it went. Cause:
+# JS_SetPrototypeInternal took its reference to the new prototype before js_shape_prepare_update(), which can fail.
+# Then every allocation of six scripts was made to fail in turn (one, three in a row, and all from there on), and each abort,
+# leak or bad write was mended at its cause:
+#   JS_SetPrototypeInternal, js_bytecode_eval, JS_NewObjectFromShape (an array without its length), the compiler (after a failed
+#   allocation nothing more is emitted, and it ends at the next token), bound functions, resolving functions, withResolvers,
+#   regexp results, call sites, Promise.allSettled / any, JSON.stringify, BigInt powers, constants of the compiler, the regexp
+#   compiler's buffer, unicode_script (it looped for ever), a built-in whose first use failed (it stayed undefined), a value
+#   that shadows an unused built-in, a context without its class table.
+# The assertion is as it was. Checked: no leftover object, no live allocation and no report of AddressSanitizer in any of the runs.
+--- a/cutils.h
++++ b/cutils.h
+@@ -549,6 +549,7 @@
+ static inline void dbuf_set_error(DynBuf *s)
+ {
+     s->error = true;
++    s->allocated_size = s->size;    /* unit 817: see dbuf_claim() */
+ }
+ 
+ /*---- UTF-8 and UTF-16 handling ----*/
+@@ -834,6 +835,10 @@
+         new_buf = s->realloc_func(s->opaque, s->buf, new_allocated_size);
+         if (!new_buf) {
+             s->error = true;
++            /* VitaBrowser unit 817: nothing may be added after what is
++               missing (a smaller put still fitted), or a reader of the
++               buffer loses its place */
++            s->allocated_size = s->size;
+             return -1;
+         }
+         s->buf = new_buf;
+--- a/libregexp.c
++++ b/libregexp.c
+@@ -347,6 +347,14 @@
+ }
+ 
+ /* return the offset of the u32 value */
++/* VitaBrowser unit 817: without memory (dbuf_error) `pos' may lie past the
++   end of the buffer; lre_compile() reports the error in the end */
++static void re_put_u32(REParseState *s, int pos, uint32_t val)
++{
++    if (!dbuf_error(&s->byte_code))
++        put_u32(s->byte_code.buf + pos, val);
++}
++
+ static int re_emit_op_u32(REParseState *s, int op, uint32_t val)
+ {
+     int pos;
+@@ -1278,7 +1286,7 @@
+                 /* jump after the 'match' after the lookahead is successful */
+                 if (dbuf_error(&s->byte_code))
+                     return -1;
+-                put_u32(s->byte_code.buf + pos, s->byte_code.size - (pos + 4));
++                re_put_u32(s, pos, s->byte_code.size - (pos + 4));
+             } else if (p[2] == '<') {
+                 p += 3;
+                 if (re_parse_group_name(s->u.tmp_buf, sizeof(s->u.tmp_buf),
+@@ -1590,7 +1598,7 @@
+                             goto out_of_memory;
+                         s->byte_code.buf[last_atom_start] = REOP_split_goto_first +
+                             greedy;
+-                        put_u32(s->byte_code.buf + last_atom_start + 1,
++                        re_put_u32(s, last_atom_start + 1,
+                                 len + 5 * has_goto + add_zero_advance_check * 2);
+                         if (add_zero_advance_check) {
+                             s->byte_code.buf[last_atom_start + 1 + 4] = REOP_push_char_pos;
+@@ -1603,10 +1611,10 @@
+                             goto out_of_memory;
+                         pos = last_atom_start;
+                         s->byte_code.buf[pos++] = REOP_push_i32;
+-                        put_u32(s->byte_code.buf + pos, quant_max);
++                        re_put_u32(s, pos, quant_max);
+                         pos += 4;
+                         s->byte_code.buf[pos++] = REOP_split_goto_first + greedy;
+-                        put_u32(s->byte_code.buf + pos, len + 5 + add_zero_advance_check * 2);
++                        re_put_u32(s, pos, len + 5 + add_zero_advance_check * 2);
+                         pos += 4;
+                         if (add_zero_advance_check) {
+                             s->byte_code.buf[pos++] = REOP_push_char_pos;
+@@ -1626,7 +1634,7 @@
+                         if (dbuf_insert(&s->byte_code, last_atom_start, 5))
+                             goto out_of_memory;
+                         s->byte_code.buf[last_atom_start] = REOP_push_i32;
+-                        put_u32(s->byte_code.buf + last_atom_start + 1,
++                        re_put_u32(s, last_atom_start + 1,
+                                 quant_min);
+                         last_atom_start += 5;
+                         re_emit_goto(s, REOP_loop, last_atom_start);
+@@ -1729,7 +1737,7 @@
+             return re_parse_out_of_memory(s);
+         }
+         s->byte_code.buf[start] = REOP_split_next_first;
+-        put_u32(s->byte_code.buf + start + 1, len + 5);
++        re_put_u32(s, start + 1, len + 5);
+ 
+         pos = re_emit_op_u32(s, REOP_goto, 0);
+ 
+@@ -1738,7 +1746,7 @@
+ 
+         /* patch the goto */
+         len = s->byte_code.size - (pos + 4);
+-        put_u32(s->byte_code.buf + pos, len);
++        re_put_u32(s, pos, len);
+     }
+     return 0;
+ }
+@@ -2000,7 +2008,7 @@
+         goto error;
+     }
+ 
+-    if (dbuf_error(&s->byte_code)) {
++    if (dbuf_error(&s->byte_code) || dbuf_error(&s->group_names)) {
+         re_parse_out_of_memory(s);
+         goto error;
+     }
+@@ -2018,7 +2026,12 @@
+ 
+     /* add the named groups if needed */
+     if (s->group_names.size > (s->capture_count - 1)) {
+-        dbuf_put(&s->byte_code, s->group_names.buf, s->group_names.size);
++        if (dbuf_put(&s->byte_code, s->group_names.buf,
++                     s->group_names.size)) {
++            /* unit 817: lre_exec() went past the end for them */
++            re_parse_out_of_memory(s);
++            goto error;
++        }
+         put_u16(s->byte_code.buf + RE_HEADER_FLAGS,
+                 LRE_FLAG_NAMED_GROUPS | lre_get_flags(s->byte_code.buf));
+     }
+@@ -2034,8 +2047,8 @@
+             bc[5] == REOP_any && bc[6] == REOP_goto &&
+             bc[11] == REOP_save_start &&
+             lre_compute_prefilter(s->opaque, bc, bc_len, 13, pf)) {
+-            dbuf_put(&s->byte_code, pf, LRE_PREFILTER_LEN);
+-            put_u16(s->byte_code.buf + RE_HEADER_FLAGS,
++            if (dbuf_put(&s->byte_code, pf, LRE_PREFILTER_LEN) == 0)
++                put_u16(s->byte_code.buf + RE_HEADER_FLAGS,
+                     LRE_FLAG_PREFILTER | lre_get_flags(s->byte_code.buf));
+         }
+     }
+--- a/libunicode.c
++++ b/libunicode.c
+@@ -1165,7 +1165,7 @@
+         cr_free(cr1);
+         cr_free(cr2);
+     }
+-    goto fail;
++    return -1;  /* VitaBrowser unit 817: it was `goto fail', for ever */
+ }
+ 
+ #define M(id) (1U << UNICODE_GC_ ## id)
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2571,6 +2571,7 @@
+     ctx->class_proto = js_malloc_rt(rt, sizeof(ctx->class_proto[0]) *
+                                     rt->class_count);
+     if (!ctx->class_proto) {
++        remove_gc_object(&ctx->header);     /* unit 817 */
+         js_free_rt(rt, ctx);
+         return NULL;
+     }
+@@ -5866,10 +5867,16 @@
+                 if (likely(sh == ctx->array_shape)) {
+                     pr = &p->prop[0];
+                 } else {
+-                    /* only used for the first array */
+-                    /* cannot fail */
++                    /* VitaBrowser unit 817: used for every array
++                       of a constructor, and fails without memory */
+                     pr = add_property(ctx, p, JS_ATOM_length,
+                                       JS_PROP_WRITABLE | JS_PROP_LENGTH);
++                    if (unlikely(!pr)) {
++                        sh = p->shape;
++                        js_free(ctx, p->prop);
++                        js_free(ctx, p);
++                        goto fail;
++                    }
+                 }
+                 pr->u.value = js_int32(0);
+             }
+@@ -6689,6 +6696,8 @@
+     JSBoundFunction *bf = p->u.bound_function;
+     int i;
+ 
++    if (!bf)
++        return; /* unit 817: js_function_bind() had no memory for it */
+     JS_FreeValueRT(rt, bf->func_obj);
+     JS_FreeValueRT(rt, bf->this_val);
+     for(i = 0; i < bf->argc; i++) {
+@@ -6704,6 +6713,8 @@
+     JSBoundFunction *bf = p->u.bound_function;
+     int i;
+ 
++    if (!bf)
++        return;
+     JS_MarkValue(rt, bf->func_obj, mark_func);
+     JS_MarkValue(rt, bf->this_val, mark_func);
+     for(i = 0; i < bf->argc; i++)
+@@ -8030,10 +8041,8 @@
+                 JSValue v = js_new_callsite(ctx, &csd[j]);
+                 if (JS_IsException(v))
+                     break;
+-                if (JS_DefinePropertyValueUint32(ctx, stack, j, v, JS_PROP_C_W_E) < 0) {
+-                    JS_FreeValue(ctx, v);
+-                    break;
+-                }
++                if (JS_DefinePropertyValueUint32(ctx, stack, j, v, JS_PROP_C_W_E) < 0)
++                    break;  /* and v is freed (unit 817) */
+             }
+         }
+         /* Clear the csd's we didn't use in case of error. */
+@@ -8426,11 +8435,14 @@
+             /* Note: for Proxy objects, proto is NULL */
+             p1 = p1->shape->proto;
+         } while (p1 != NULL);
+-        js_dup(proto_val);
+     }
+ 
+     if (js_shape_prepare_update(ctx, p, NULL))
+         return -1;
++    /* VitaBrowser unit 817: only now, the line above can fail (out of
++       memory), and nobody gave the reference back */
++    if (proto)
++        js_dup(proto_val);
+     sh = p->shape;
+     if (sh->proto)
+         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
+@@ -8670,17 +8682,21 @@
+     JSValue obj, fun, result;
+     int i;
+ 
++    fun = JS_EXCEPTION;
++    result = JS_EXCEPTION;
+     obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
+-    if (JS_IsException(obj))
+-        return JS_EXCEPTION;
+-    fun = JS_EvalFunction(ctx, obj);
+-    if (JS_IsException(fun))
+-        return JS_EXCEPTION;
+-    assert(JS_IsFunction(ctx, fun));
+-    result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
++    if (!JS_IsException(obj))
++        fun = JS_EvalFunction(ctx, obj);
++    if (!JS_IsException(fun)) {
++        assert(JS_IsFunction(ctx, fun));
++        result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
++    }
++    /* VitaBrowser unit 817: also when one of the above failed */
+     for (i = 0; i < argc; i++)
+         JS_FreeValue(ctx, argv[i]);
+     JS_FreeValue(ctx, fun);
++    if (JS_IsException(result))
++        return JS_EXCEPTION;
+     if (JS_SetPrototypeInternal(ctx, result, ctx->function_proto,
+                                 /*throw_flag*/true) < 0) {
+         JS_FreeValue(ctx, result);
+@@ -8780,11 +8796,13 @@
+     func = js_autoinit_func_table[js_autoinit_get_id(pr)];
+     /* 'func' shall not modify the object properties 'pr' */
+     val = func(realm, p, prop, pr->u.init.opaque);
+-    js_autoinit_free(ctx->rt, pr);
+-    prs->flags &= ~JS_PROP_TMASK;
+-    pr->u.value = JS_UNDEFINED;
++    /* VitaBrowser unit 817: out of memory: leave it for the next time. It
++       became undefined, so one failure took Array.prototype.filter (or
++       whichever was asked for) away from the page for good */
+     if (JS_IsException(val))
+         return -1;
++    js_autoinit_free(ctx->rt, pr);
++    prs->flags &= ~JS_PROP_TMASK;
+     pr->u.value = val;
+     return 0;
+ }
+@@ -10384,7 +10402,7 @@
+             } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+                 /* Instantiate property and retry (potentially useless) */
+                 if (JS_AutoInitProperty(ctx, p1, prop, pr, prs))
+-                    return -1;
++                    goto fail;      /* unit 817: 'val' was never freed */
+                 goto retry2;
+             } else if (!(prs->flags & JS_PROP_WRITABLE)) {
+                 goto read_only_prop;
+@@ -12882,14 +12900,18 @@
+     memcpy(r->tab, a->tab, a->len * sizeof(a->tab[0]));
+     for(i = n_bits - 2; i >= 0; i--) {
+         r1 = js_bigint_mul(ctx, r, r);
+-        if (!r1)
++        if (!r1) {
++            js_free(ctx, r);    /* unit 817 */
+             return NULL;
++        }
+         js_free(ctx, r);
+         r = r1;
+         if ((e >> i) & 1) {
+             r1 = js_bigint_mul(ctx, r, a);
+-            if (!r1)
++            if (!r1) {
++                js_free(ctx, r);
+                 return NULL;
++            }
+             js_free(ctx, r);
+             r = r1;
+         }
+@@ -22664,6 +22686,11 @@
+         JS_ThrowStackOverflow(s->ctx);
+         return -1;
+     }
++    /* VitaBrowser unit 817: no memory for the bytecode (see emit_u8) */
++    if (unlikely(s->cur_func && dbuf_error(&s->cur_func->byte_code))) {
++        JS_ThrowOutOfMemory(s->ctx);
++        return -1;
++    }
+ 
+     free_token(s, &s->token);
+ 
+@@ -23578,6 +23605,10 @@
+     }
+ }
+ 
++/* VitaBrowser unit 817: when the bytecode buffer cannot grow, or there is
++   no memory for a label (-1), its error flag is set; next_token() ends the
++   parse at the next token, and until then nothing is emitted. It went on to
++   the end before, with asserts and wild writes on the way. */
+ static void emit_u8(JSParseState *s, uint8_t val)
+ {
+     dbuf_putc(&s->cur_func->byte_code, val);
+@@ -23630,6 +23661,8 @@
+ {
+     LabelSlot *ls;
+ 
++    if (unlikely(label < 0 && dbuf_error(&s->byte_code)))
++        return 0;
+     assert(label >= 0 && label < s->label_count);
+     ls = &s->label_slots[label];
+     ls->ref_count += delta;
+@@ -23669,6 +23702,8 @@
+ /* don't update the last opcode and don't emit line number info */
+ static void emit_label_raw(JSParseState *s, int label)
+ {
++    if (unlikely(label < 0))
++        return;
+     emit_u8(s, OP_label);
+     emit_u32(s, label);
+     s->cur_func->label_slots[label].pos = s->cur_func->byte_code.size;
+@@ -23710,8 +23745,10 @@
+     JSFunctionDef *fd = s->cur_func;
+ 
+     if (js_resize_array(s->ctx, (void *)&fd->cpool, sizeof(fd->cpool[0]),
+-                        &fd->cpool_size, fd->cpool_count + 1))
++                        &fd->cpool_size, fd->cpool_count + 1)) {
++        JS_FreeValue(s->ctx, val);      /* unit 817 */
+         return -1;
++    }
+     fd->cpool[fd->cpool_count++] = val;
+     return fd->cpool_count - 1;
+ }
+@@ -23728,7 +23765,8 @@
+         atom = JS_NewAtomStr(s->ctx, JS_VALUE_GET_STRING(val));
+         if (atom != JS_ATOM_NULL && !__JS_AtomIsTaggedInt(atom)) {
+             emit_op(s, OP_push_atom_value);
+-            emit_u32(s, atom);
++            emit_atom(s, atom);         /* unit 817: may have no room */
++            JS_FreeAtom(s->ctx, atom);
+             return 0;
+         }
+     }
+@@ -23937,13 +23975,17 @@
+             new_size = max_int(fd->scope_count + 1, fd->scope_size * 3 / 2);
+             if (fd->scopes == fd->def_scope_array) {
+                 new_buf = js_realloc2(s->ctx, NULL, new_size * sizeof(*fd->scopes), &slack);
+-                if (!new_buf)
++                if (!new_buf) {
++                    dbuf_set_error(&fd->byte_code); /* unit 817 */
+                     return -1;
++                }
+                 memcpy(new_buf, fd->scopes, fd->scope_count * sizeof(*fd->scopes));
+             } else {
+                 new_buf = js_realloc2(s->ctx, fd->scopes, new_size * sizeof(*fd->scopes), &slack);
+-                if (!new_buf)
++                if (!new_buf) {
++                    dbuf_set_error(&fd->byte_code);
+                     return -1;
++                }
+             }
+             new_size += slack / sizeof(*new_buf);
+             fd->scopes = new_buf;
+@@ -24008,14 +24050,21 @@
+         return -1;
+     }
+     if (js_resize_array(ctx, (void **)&fd->vars, sizeof(fd->vars[0]),
+-                        &fd->var_size, fd->var_count + 1))
++                        &fd->var_size, fd->var_count + 1)) {
++        /* VitaBrowser unit 817: many callers do not look at -1 (nor do
++           those of add_arg() and add_closure_var()); this stops the
++           compilation, see emit_u8() */
++        dbuf_set_error(&fd->byte_code);
+         return -1;
++    }
+     vd = &fd->vars[fd->var_count++];
+     memset(vd, 0, sizeof(*vd));
+     vd->var_name = JS_DupAtom(ctx, name);
+     vd->func_pool_idx = -1;
+-    if (update_var_htab(ctx, fd))
++    if (update_var_htab(ctx, fd)) {
++        dbuf_set_error(&fd->byte_code);
+         return -1;
++    }
+     return fd->var_count - 1;
+ }
+ 
+@@ -24092,8 +24141,10 @@
+         return -1;
+     }
+     if (js_resize_array(ctx, (void **)&fd->args, sizeof(fd->args[0]),
+-                        &fd->arg_size, fd->arg_count + 1))
++                        &fd->arg_size, fd->arg_count + 1)) {
++        dbuf_set_error(&fd->byte_code); /* see add_var() */
+         return -1;
++    }
+     vd = &fd->args[fd->arg_count++];
+     memset(vd, 0, sizeof(*vd));
+     vd->var_name = JS_DupAtom(ctx, name);
+@@ -25246,6 +25297,8 @@
+     s->cur_func = s->cur_func->parent;
+ 
+     cpool_idx = cpool_add(s, JS_NULL);
++    if (cpool_idx < 0)      /* unit 817: see emit_u8 */
++        dbuf_set_error(&s->cur_func->byte_code);
+     cf->fields_init_fd->parent_cpool_idx = cpool_idx;
+     emit_op(s, OP_fclosure);
+     emit_u32(s, cpool_idx);
+@@ -32701,6 +32754,14 @@
+                         fd->use_short_opcodes);
+     dbuf_free(&fd->byte_code);
+     js_free(ctx, fd->jump_slots);
++    for(i = 0; i < fd->label_count && fd->label_slots; i++) {
++        /* only when resolve_labels() failed */
++        RelocEntry *re, *re_next;
++        for(re = fd->label_slots[i].first_reloc; re != NULL; re = re_next) {
++            re_next = re->next;
++            js_free(ctx, re);
++        }
++    }
+     js_free(ctx, fd->label_slots);
+     js_free(ctx, fd->source_loc_slots);
+ 
+@@ -33253,8 +33314,10 @@
+ 
+     if (js_resize_array(ctx, (void **)&s->closure_var,
+                         sizeof(s->closure_var[0]),
+-                        &s->closure_var_size, s->closure_var_count + 1))
++                        &s->closure_var_size, s->closure_var_count + 1)) {
++        dbuf_set_error(&s->byte_code);  /* see add_var() */
+         return -1;
++    }
+     cv = &s->closure_var[s->closure_var_count++];
+     cv->closure_type = closure_type;
+     cv->is_const = is_const;
+@@ -34794,6 +34857,8 @@
+     line_num = 0; /* avoid warning */
+     col_num = 0;
+     for (pos = 0; pos < bc_len; pos = pos_next) {
++        if (unlikely(dbuf_error(&bc_out) || dbuf_error(&s->byte_code)))
++            goto fail;  /* unit 817 */
+         op = bc_buf[pos];
+         len = opcode_info[op].size;
+         pos_next = pos + len;
+@@ -35124,6 +35189,8 @@
+         }
+     }
+ 
++    if (dbuf_error(&s->byte_code))  /* unit 817: see add_var() */
++        dbuf_set_error(&bc_out);
+     /* set the new byte code */
+     dbuf_free(&s->byte_code);
+     s->byte_code = bc_out;
+@@ -35382,6 +35449,7 @@
+     JumpSlot *jp;
+ 
+     label_slots = s->label_slots;
++    pos_next = 0;
+ 
+     line_num = s->line_num;
+     col_num = s->col_num;
+@@ -35470,6 +35538,8 @@
+     }
+ 
+     for (pos = 0; pos < bc_len; pos = pos_next) {
++        if (unlikely(dbuf_error(&bc_out) || dbuf_error(&s->byte_code)))
++            goto fail;  /* unit 817 */
+         int val;
+         op = bc_buf[pos];
+         len = opcode_info[op].size;
+@@ -36183,6 +36253,8 @@
+         }
+     }
+ 
++    if (unlikely(dbuf_error(&bc_out)))
++        goto fail;
+     /* check that there were no missing labels */
+     for(i = 0; i < s->label_count; i++) {
+         assert(label_slots[i].first_reloc == NULL);
+@@ -36281,7 +36353,12 @@
+     }
+     return 0;
+  fail:
+-    /* XXX: not safe */
++    /* VitaBrowser unit 817: the instructions before pos_next have given
++       their atoms to bc_out; the caller only frees what is in byte_code
++       (they were freed twice) */
++    free_bytecode_atoms(ctx->rt, bc_out.buf, bc_out.size, true);
++    free_bytecode_atoms(ctx->rt, bc_buf + pos_next, bc_len - pos_next, false);
++    s->byte_code.size = 0;
+     dbuf_free(&bc_out);
+     return -1;
+ }
+@@ -36584,6 +36661,12 @@
+     int function_size, byte_code_offset, cpool_offset;
+     int closure_var_offset, vardefs_offset;
+ 
++    if (dbuf_error(&fd->byte_code)) {
++        /* out of memory while parsing (see emit_u8) */
++        JS_ThrowOutOfMemory(ctx);
++        goto fail;
++    }
++
+     /* recompute scope linkage */
+     for (scope = 0; scope < fd->scope_count; scope++) {
+         fd->scopes[scope].first = -1;
+@@ -37504,6 +37587,8 @@
+ 
+         /* the real object will be set at the end of the compilation */
+         idx = cpool_add(s, JS_NULL);
++        if (idx < 0)
++            goto fail;
+         fd->parent_cpool_idx = idx;
+ 
+         if (is_expr) {
+@@ -49261,10 +49346,9 @@
+                 }
+             }
+ 
+-            if (JS_DefinePropertyValueUint32(ctx, obj, i, val, prop_flags) < 0) {
+-                JS_FreeValue(ctx, val);
++            /* unit 817: which frees val when it fails, too */
++            if (JS_DefinePropertyValueUint32(ctx, obj, i, val, prop_flags) < 0)
+                 goto fail;
+-            }
+         }
+         }
+ 
+@@ -50967,8 +51051,10 @@
+                     goto exception;
+                 /* XXX: could do this string conversion only when needed */
+                 prop = JS_ToStringFree(ctx, js_int64(i));
+-                if (JS_IsException(prop))
++                if (JS_IsException(prop)) {
++                    JS_FreeValue(ctx, v);   /* unit 817 */
+                     goto exception;
++                }
+                 v = js_json_check(ctx, jsc, val, v, prop);
+                 JS_FreeValue(ctx, prop);
+                 prop = JS_UNDEFINED;
+@@ -55051,8 +55137,12 @@
+             JS_FreeValue(ctx, obj);
+         fail:
+ 
+-            if (i != 0)
++            if (i != 0) {
+                 JS_FreeValue(ctx, resolving_funcs[0]);
++                /* unit 817: js_async_function_call() and others free it
++                   again */
++                resolving_funcs[0] = JS_UNDEFINED;
++            }
+             ret = -1;
+             break;
+         }
+@@ -55363,20 +55453,19 @@
+     obj = JS_NewObject(ctx);
+     if (JS_IsException(obj))
+         goto exception;
+-    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_promise, result_promise,
+-                               JS_PROP_C_W_E) < 0) {
+-        goto exception;
+-    }
+-    result_promise = JS_UNDEFINED;
+-    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_resolve, resolving_funcs[0],
+-                               JS_PROP_C_W_E) < 0) {
+-        goto exception;
+-    }
+-    resolving_funcs[0] = JS_UNDEFINED;
+-    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_reject, resolving_funcs[1],
++    /* unit 817: JS_DefinePropertyValue() frees the value when it fails,
++       too, so `exception' must not */
++    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_promise, js_dup(result_promise),
++                               JS_PROP_C_W_E) < 0 ||
++        JS_DefinePropertyValue(ctx, obj, JS_ATOM_resolve, js_dup(resolving_funcs[0]),
++                               JS_PROP_C_W_E) < 0 ||
++        JS_DefinePropertyValue(ctx, obj, JS_ATOM_reject, js_dup(resolving_funcs[1]),
+                                JS_PROP_C_W_E) < 0) {
+         goto exception;
+     }
++    JS_FreeValue(ctx, resolving_funcs[0]);
++    JS_FreeValue(ctx, resolving_funcs[1]);
++    JS_FreeValue(ctx, result_promise);
+     return obj;
+ exception:
+     JS_FreeValue(ctx, resolving_funcs[0]);
+@@ -55590,12 +55679,16 @@
+                                         magic | 4, 5, resolve_element_data);
+                 if (JS_IsException(reject_element)) {
+                     JS_FreeValue(ctx, next_promise);
++                    JS_FreeValue(ctx, resolve_element);     /* unit 817 */
+                     goto fail_reject1;
+                 }
+             } else if (magic == PROMISE_MAGIC_any) {
+                 if (JS_DefinePropertyValueUint32(ctx, values, index,
+-                                                 JS_UNDEFINED, JS_PROP_C_W_E) < 0)
++                                                 JS_UNDEFINED, JS_PROP_C_W_E) < 0) {
++                    JS_FreeValue(ctx, next_promise);        /* unit 817 */
++                    JS_FreeValue(ctx, resolve_element);
+                     goto fail_reject1;
++                }
+                 reject_element = resolve_element;
+                 resolve_element = js_dup(resolving_funcs[0]);
+             } else {

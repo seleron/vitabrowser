@@ -997,6 +997,8 @@ JS-815-nodes http://127.0.0.1:$HP/JS-815-nodes.html
 JS-815-reflect http://127.0.0.1:$HP/JS-815-reflect.html
 JS-815-gc http://127.0.0.1:$HP/JS-815-gc.html
 JS-816-sheet-race http://127.0.0.1:$HP/JS-816-sheet-race.html
+JS-817-oom http://127.0.0.1:$HP/JS-817-oom.html
+JS-817-nav http://127.0.0.1:$HP/JS-817-nav.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4487,6 +4489,11 @@ done
 s816=$(pgseg JS-816-sheet-race | sed -n 's/.*\(SR816: [a-z ]*\).*/\1/p' | tail -1)
 echo "  JS-816-sheet-race: ${s816:-no result} (SR816: loaded in time)"
 [ "$s816" = "SR816: loaded in time" ] || fail "a page waits for ever (JS-816-sheet-race)"
+# Unit 817: script memory runs out in a frame, a worker and the page, and a page is opened from one that has none left.
+o817=$(pgseg JS-817-oom | sed -n 's/.*\(JS-817-oom: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+n817=$(pgseg JS-817-nav | sed -n 's/.*\(JS-817-nav: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  ${o817:-JS-817-oom: no result} (8/8); ${n817:-JS-817-nav: no result} (10/10)"
+[ "$o817" = "JS-817-oom: 8/8 passed" ] && [ "$n817" = "JS-817-nav: 10/10 passed" ] || fail "script memory runs out (JS-817-oom, JS-817-nav)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

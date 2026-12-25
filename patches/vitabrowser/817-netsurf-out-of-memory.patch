@@ -1,0 +1,157 @@
+# netsurf: script memory that runs out no longer ends the browser (patch 817)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 816)
+#
+#
+# - macsurf_qjs.c: every part of a script world (JS_AddIntrinsic...) can run out of memory and is looked at: no world is better
+#   than half of one. A page opened from one that has used up its memory may use a quarter more until the old one is gone; its
+#   scripts had no `location` and no DOM. The module registry is freed when no world could be made.
+# - worker.c: a worker whose world cannot be made ends with an error.
+# - main.c: the simulator is told whether the page is loaded, for the script command "done" (the scorecard reads the page's text then).
+# - QuickJS itself: patches/quickjs/15-quickjs-out-of-memory.patch.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -24732,18 +24732,33 @@
+ 		return NULL;
+ 	}
+ 	MS_LOG("qjs intr: raw ctx ok");
+-	MS_LOG("qjs intr: BaseObjects"); JS_AddIntrinsicBaseObjects(ctx);
+-	MS_LOG("qjs intr: Date");        JS_AddIntrinsicDate(ctx);
+-	MS_LOG("qjs intr: Eval");        JS_AddIntrinsicEval(ctx);
+-	MS_LOG("qjs intr: RegExp");      JS_AddIntrinsicRegExp(ctx);
+-	MS_LOG("qjs intr: JSON");        JS_AddIntrinsicJSON(ctx);
+-	MS_LOG("qjs intr: Proxy");       JS_AddIntrinsicProxy(ctx);
+-	MS_LOG("qjs intr: MapSet");      JS_AddIntrinsicMapSet(ctx);
+-	MS_LOG("qjs intr: TypedArrays"); JS_AddIntrinsicTypedArrays(ctx);
+-	MS_LOG("qjs intr: Promise");     JS_AddIntrinsicPromise(ctx);
+-	MS_LOG("qjs intr: WeakRef");     JS_AddIntrinsicWeakRef(ctx);
+-	MS_LOG("qjs intr: AToB");        JS_AddIntrinsicAToB(ctx);
+-	MS_LOG("qjs intr: Performance"); JS_AddPerformance(ctx);
++	/* unit 817: each can run out of memory, and the next one then took
++	 * what the failed one had not made (a crash in JS_AddIntrinsicPromise
++	 * when a frame was made). No realm is better than half of one. */
++	MS_LOG("qjs intr: BaseObjects");
++	if (JS_AddIntrinsicBaseObjects(ctx)) goto no_memory;
++	MS_LOG("qjs intr: Date");
++	if (JS_AddIntrinsicDate(ctx)) goto no_memory;
++	MS_LOG("qjs intr: Eval");
++	if (JS_AddIntrinsicEval(ctx)) goto no_memory;
++	MS_LOG("qjs intr: RegExp");
++	if (JS_AddIntrinsicRegExp(ctx)) goto no_memory;
++	MS_LOG("qjs intr: JSON");
++	if (JS_AddIntrinsicJSON(ctx)) goto no_memory;
++	MS_LOG("qjs intr: Proxy");
++	if (JS_AddIntrinsicProxy(ctx)) goto no_memory;
++	MS_LOG("qjs intr: MapSet");
++	if (JS_AddIntrinsicMapSet(ctx)) goto no_memory;
++	MS_LOG("qjs intr: TypedArrays");
++	if (JS_AddIntrinsicTypedArrays(ctx)) goto no_memory;
++	MS_LOG("qjs intr: Promise");
++	if (JS_AddIntrinsicPromise(ctx)) goto no_memory;
++	MS_LOG("qjs intr: WeakRef");
++	if (JS_AddIntrinsicWeakRef(ctx)) goto no_memory;
++	MS_LOG("qjs intr: AToB");
++	if (JS_AddIntrinsicAToB(ctx)) goto no_memory;
++	MS_LOG("qjs intr: Performance");
++	if (JS_AddPerformance(ctx)) goto no_memory;
+ 	MS_LOG("qjs intr: all done");
+ 
+ 	/* fixes1008 (1g) - UNHANDLED PROMISE REJECTIONS, made visible.
+@@ -24793,6 +24808,12 @@
+ 	macsurf_debug_log_writef("LIFE realm built: %ld us",
+ 			(long)(macos9_micros() - t_build));
+ 	return ctx;
++
++no_memory:
++	macsurf_debug_log_writef("LIFE realm: out of memory");
++	qjs_owner_unregister(ctx);
++	JS_FreeContext(ctx);
++	return NULL;
+ }
+ 
+ /* VitaBrowser: web APIs the bridge lacks or approximates (URL,
+@@ -27335,6 +27356,8 @@
+ 	 * literally JS_NewContextRaw followed by that same chain). */
+ 	heap->ctx = qjs_build_context(heap, NULL, NULL);
+ 	if (heap->ctx == NULL) {
++		qjs_module_registry_free(heap->module_reg);
++		free(heap->module_reg);
+ 		qjs_jsmem_forget_rt(heap->rt);
+ 		JS_FreeRuntime(heap->rt);
+ 		free(heap);
+@@ -27511,6 +27534,12 @@
+ 				g_qjs_nav_elapsed_ms =
+ 					(double)(nms - nbw->last_action);
+ 		}
++		/* unit 817: the old page still has its memory. When that was
++		 * all there is, the new realm lost some of its parts, or all
++		 * (`location is not defined' in every script of the next page);
++		 * so it may use a quarter more until the old one is gone. */
++		JS_SetMemoryLimit(heap->rt,
++				QJS_HEAP_LIMIT + QJS_HEAP_LIMIT / 4);
+ 		fresh = qjs_build_context(heap, htmlc->document,
+ 				(struct content *)htmlc);
+ 		fresh_built = fresh != NULL;	/* unit 544: no polyfill run yet */
+@@ -27602,6 +27631,7 @@
+ 		} else {
+ 			MS_LOG("qjs: realm reset FAILED, reusing old ctx");
+ 		}
++		JS_SetMemoryLimit(heap->rt, QJS_HEAP_LIMIT);
+ 	}
+ 
+ 	thread->heap = heap;
+diff --git a/content/handlers/javascript/quickjs/worker.c b/content/handlers/javascript/quickjs/worker.c
+--- a/content/handlers/javascript/quickjs/worker.c
++++ b/content/handlers/javascript/quickjs/worker.c
+@@ -1304,17 +1304,26 @@
+ 		return;
+ 	}
+ 	JS_SetContextOpaque(w->ctx, w);
+-	JS_AddIntrinsicBaseObjects(w->ctx);
+-	JS_AddIntrinsicDate(w->ctx);
+-	JS_AddIntrinsicEval(w->ctx);
+-	JS_AddIntrinsicRegExp(w->ctx);
+-	JS_AddIntrinsicJSON(w->ctx);
+-	JS_AddIntrinsicProxy(w->ctx);
+-	JS_AddIntrinsicMapSet(w->ctx);
+-	JS_AddIntrinsicTypedArrays(w->ctx);
+-	JS_AddIntrinsicPromise(w->ctx);
+-	JS_AddIntrinsicWeakRef(w->ctx);
+-	JS_AddIntrinsicAToB(w->ctx);
++	/* unit 817: without memory for one of them, no worker */
++	if (JS_AddIntrinsicBaseObjects(w->ctx) ||
++			JS_AddIntrinsicDate(w->ctx) ||
++			JS_AddIntrinsicEval(w->ctx) ||
++			JS_AddIntrinsicRegExp(w->ctx) ||
++			JS_AddIntrinsicJSON(w->ctx) ||
++			JS_AddIntrinsicProxy(w->ctx) ||
++			JS_AddIntrinsicMapSet(w->ctx) ||
++			JS_AddIntrinsicTypedArrays(w->ctx) ||
++			JS_AddIntrinsicPromise(w->ctx) ||
++			JS_AddIntrinsicWeakRef(w->ctx) ||
++			JS_AddIntrinsicAToB(w->ctx)) {
++		JS_FreeContext(w->ctx);
++		w->ctx = NULL;
++		JS_FreeRuntime(w->rt);
++		w->rt = NULL;
++		w->state = WORKER_ERROR;
++		snprintf(w->err_msg, sizeof(w->err_msg), "out of memory");
++		return;
++	}
+ 	JS_AddPerformance(w->ctx);
+ 	worker_build_globals(w);
+ 	w->t_origin = macsurf_qjs_get_now();
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1332,7 +1332,8 @@
+ 	if (h == NULL)
+ 		return 0;
+ 	st = content_get_status(h);
+-	return st == CONTENT_STATUS_READY || st == CONTENT_STATUS_DONE;
++	/* unit 817: 2 = loaded; an "eval" runs in no page before that */
++	return st == CONTENT_STATUS_DONE ? 2 : st == CONTENT_STATUS_READY;
+ }
+ 
+ static void vitasim_command(struct browser_window *bw)

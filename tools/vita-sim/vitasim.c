@@ -553,6 +553,7 @@ static void write_png(const char *path, const uint32_t *px)
  *   ready [MAX_MS]    wait until the page's content is current (READY or
  *                     DONE: frontend vitasim_page_ready) and no frame for
  *                     ~1 s, or MAX_MS (default 60000) has passed
+ *   done MAX_MS       wait until the page is loaded (DONE), or MAX_MS have passed
  *   wait MS           wall-clock wait
  *   tap X Y           finger down and up at screen X,Y (a click)
  *   drag X0 Y0 X1 Y1  finger drag (a scroll)
@@ -694,6 +695,17 @@ static int script_step(SceCtrlData *pad)
 		} else if (now_ms() - t0 >= max) {
 			printf("vitasim: script: ready timed out after %ld ms "
 			       "(content %s)\n", max, ok ? "ready" : "not ready");
+			fflush(stdout);
+			have = 0;
+		}
+		return 1;
+	}
+	if (strncmp(line, "done ", 5) == 0) {
+		/* unit 817: the load event is over, or MAX ms are */
+		if (vitasim_page_ready == NULL || vitasim_page_ready() >= 2 ||
+		    now_ms() - t0 >= atol(arg)) {
+			printf("vitasim: script: done after %ld ms\n",
+			       now_ms() - t0);
 			fflush(stdout);
 			have = 0;
 		}

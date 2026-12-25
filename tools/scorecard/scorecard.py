@@ -215,20 +215,20 @@ JSERR_RE = re.compile(r"(TypeError|ReferenceError|SyntaxError|RangeError|"
 
 # how long the script's "ready" may wait past the settle (patch 435)
 READY_MAX_MS = 60000
-_HAS_READY = {}
+_HAS = {}
 
 
-def sim_has_ready(sim):
-    """Whether this nsvita-sim knows the script's "ready" (patch 435): an
-    older binary exits 7 on an unknown command, so A/B runs against one
-    leave it out."""
-    if sim not in _HAS_READY:
+def sim_has(sim, words):
+    """Whether this nsvita-sim knows a script command, told by what it
+    prints: an older binary exits 7 on an unknown command, so A/B runs
+    against one leave it out."""
+    if (sim, words) not in _HAS:
         try:
             with open(sim, "rb") as f:
-                _HAS_READY[sim] = b"script: ready after" in f.read()
+                _HAS[sim, words] = words in f.read()
         except OSError:
-            _HAS_READY[sim] = False
-    return _HAS_READY[sim]
+            _HAS[sim, words] = False
+    return _HAS[sim, words]
 
 
 def retain_latest(out_root, keep=10):
@@ -293,7 +293,12 @@ def run_sim(outdir, name, url, slot, settle, timeout, sim=None,
         # page's content is also current (READY/DONE), up to READY_MAX_MS
         # more. Without it guardian, ready ~15.2 s in, met a 15 s settle
         # with no content: "sim eval: content missing", text 0 (patch 428).
-        ready = ("ready %d\n" % READY_MAX_MS) if sim_has_ready(sim) else ""
+        ready = ("ready %d\n" % READY_MAX_MS) if sim_has(
+            sim, b"script: ready after") else ""
+        # done: loaded, which a script to run needs (unit 817: wpblog, 16.2 s
+        # in, was only READY: "sim eval: ... FAILED", text 0)
+        if sim_has(sim, b"script: done after"):
+            ready += "done 30000\n"
         f.write("settle %d\n%seval %s\nsettle 1500\nshot first\nquit\n"
                 % (settle, ready, evaljs))
     env = dict(os.environ, VITA_SIM_SCRIPT=script, VITA_CSSGAP="1",

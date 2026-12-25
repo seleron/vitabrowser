@@ -38261,3 +38261,23 @@ Eight loads of theguardian.com with this build all finished; none of them came t
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate816.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 817: script memory that runs out no longer ends the browser
+
+**Problem.** gitlab.com ran its script memory out (256 MB in the simulator, 128 MB on the Vita), and the browser then aborted: `JS_FreeRuntime`'s assertion that no object is left. It runs when a frame is removed, a worker ends, a tab is closed, and at quit; assertions are on in the Vita build. A page opened from one that had used up its memory had no script world: no `location`, no DOM.
+
+**Fix.** `patches/quickjs/15-quickjs-out-of-memory.patch`: `JS_SetPrototypeInternal` took its reference to the new prototype before a step that can fail. A harness then made every allocation of six scripts fail in turn, and each abort, leak or bad write found was mended at its cause (listed in the patch). `macsurf_qjs.c`: each part of a script world is looked at; a new page may use a quarter more memory until the old one is gone. `worker.c`: the same for a worker.
+
+**Scorecard.** The page's text is read once the page is loaded (script command `done`), not only when it settles: wpblog 54.6 -> 99.6, a fault of the harness. References are to be fetched anew for each scorecard: with the day-old ones bbc had 80.2 and rte 82.9; with new ones 97.2 and 97.3.
+
+**Tests.** `JS-817-oom` (frame, worker, frame, page; 8/8) and `JS-817-nav` (10/10), values as in Chromium. Before: the first aborts the browser, the second never gets its scripts.
+Disarms on this base: the prototype's reference (aborts) and the memory for a new page (no scripts) are noticed by the pages. The checks of a world's parts, of a worker's and the module registry are not: they need the memory to end while a world is made. 28 of the engine's parts were disarmed singly on the base of 811: 18 are noticed by the harness or the pages; the others (a second failure in a row, or a write past a buffer that only AddressSanitizer sees) are not.
+Injection run with AddressSanitizer and a count of live allocations, one, three and all allocations failing: no report, nothing left.
+726 comparable pages against Chromium's first screens: mean distance 0.921 before and after, none farther, no title changed.
+Memory-error build (ASan, leaks, UBSan; QuickJS with ASan too): 896 pages, no report.
+
+**Left.** Parked: text at fractional sizes. It was measured against Chromium with the host's font settings; with the scorecard's (whole-pixel letters) build 816 is the nearer one (0.909 against 1.314 on 598 pages).
+Not run on the Vita (QuickJS and the files compile for it).
+
+**Gate.** gate817.log exit 0, on the stack through the unit before it.
