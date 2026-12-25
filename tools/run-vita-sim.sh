@@ -1008,6 +1008,7 @@ CSS-823-underline-gaps file:///app0:/testpages/CSS-823-underline-gaps.html
 HTML-824-beside-floats file:///app0:/testpages/HTML-824-beside-floats.html
 HTML-825-unseen-letters file:///app0:/testpages/HTML-825-unseen-letters.html
 JS-826-var-order file:///app0:/testpages/JS-826-var-order.html
+CSS-827-keywords file:///app0:/testpages/CSS-827-keywords.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4560,6 +4561,11 @@ s826=$(pgseg JS-826-var-order | sed -n 's/.*\(CI826: [0-9]*\/[0-9]* passed\).*/\
 echo "  JS-826-var-order: ${s826:-no result} (CI826: 292/292 passed)"
 pgseg JS-826-var-order | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s826" = "CI826: 292/292 passed" ] || fail "custom properties in any order (JS-826-var-order)"
+# Unit 827: border keywords, link colours, hsl(), @supports (values are Chromium's).
+s827=$(pgseg CSS-827-keywords | sed -n 's/.*\(CI827: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-827-keywords: ${s827:-no result} (CI827: 501/501 passed)"
+pgseg CSS-827-keywords | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s827" = "CI827: 501/501 passed" ] || fail "border keywords, link colours, hsl(), @supports (CSS-827-keywords)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

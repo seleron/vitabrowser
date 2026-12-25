@@ -38445,3 +38445,19 @@ Memory-error build (ASan, leaks, UBSan) with units 825 to 827: 871 pages, no rep
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate826.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 827: the browsers' keywords and link colours
+
+**Problem.** Small things every page has: `border: solid` was 2px wide and `thick` 4px, browsers have 3 and 5; a link without a colour of its own was `#00f` and a visited one `#609`, browsers have `#0000ee` and `#551a8b`; `hsl()` and `hwb()` were computed in fixed point and cut off, so many a colour was one lower than in Chromium. On StackOverflow the search field had 16px text instead of 13: the rule stands in `@supports (-webkit-overflow-scrolling: touch)`, meant for iOS, and a feature we do not know counted as there.
+
+**Fix (patch 827, libcss and netsurf).** `computed.c`: the widths for borders, outlines and column rules. `default.css`: the link colours. `utils.c`: both functions in floating point, to the nearest byte. `css_rewrite.c`: `@supports` is false for the prefixes `-moz-`, `-ms-`, `-o-`, `-khtml-` and `-apple-`, in names and values, and for a list of names Chromium answers no to as well. `custom_properties.c`: a colour that is refused after `var()` reads as `unset`, not as if it were not there; a `!` outside brackets makes a custom property invalid. `hyphens.c`: "super-", cut at its soft hyphen, is not divided by the patterns again (left over from unit 825).
+
+**Tests.** `CSS-827-keywords`: 319 colours, borders with keywords on blocks, tables and inline elements, outlines, links, the `@supports` conditions and 51 values refused after `var()`: 501 of 501 as in Chromium. Build 826 has 187.
+13 disarms, 13 noticed.
+726 comparable pages against Chromium's first screens: mean distance 0.931 before and 0.897 after, all of it two pages that time long scripts (12.2 each); CSS-hyphens is 0.05 closer, two pages that load over the network differ by 0.2 and less.
+Memory-error build (ASan, leaks, UBSan): 871 pages, no report. After it only a name was taken off the `@supports` list.
+
+**Left.** `(-webkit-hyphens: none)` stays true where Chromium says no: Tailwind 4 gives its defaults, `--tw-border-style: solid` among them, to browsers without `@property` under that condition, and `@property` is not implemented here. `@supports (zoom: reset)` and `(background: -webkit-named-image(x))` are taken as true. `field-sizing` is not implemented, so its answer stays false where Chromium says true. Other properties than colours that are refused after `var()` are still dropped: libcss does not know every value a browser knows.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate827.log exit 0, on the stack through the unit before it.

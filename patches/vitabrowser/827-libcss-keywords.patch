@@ -1,0 +1,371 @@
+# libcss: the browsers' keywords and link colours (patch 827)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 826)
+#
+#
+# - computed.c: border, outline and column-rule widths: medium is 3px, thick 5px (were 2 and 4).
+# - utils.c: hsl() and hwb() to the nearest byte.
+# - custom_properties.c, language.c: a colour refused after var() is "unset"; a stray "!" makes a custom property invalid.
+diff --git a/src/parse/custom_properties.c b/src/parse/custom_properties.c
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -223,6 +223,29 @@
+ 	return seen_important;
+ }
+ 
++/* exported interface documented in custom_properties.h */
++bool css__cp_tokens_stray_bang(const css_cp_token *toks, uint32_t n)
++{
++	uint32_t i, end;
++	int depth = 0;
++
++	cp_tokens_trailing_important(toks, n, &end);
++	for (i = 0; i < end; i++) {
++		char c = toks[i].type == CSS_TOKEN_CHAR &&
++				toks[i].idata != NULL ?
++				lwc_string_data(toks[i].idata)[0] : 0;
++
++		if (toks[i].type == CSS_TOKEN_FUNCTION || c == '(' ||
++				c == '[' || c == '{')
++			depth++;
++		else if (c == ')' || c == ']' || c == '}')
++			depth--;
++		else if (c == '!' && depth <= 0)
++			return true;
++	}
++	return false;
++}
++
+ /* ------------------------------------------------------------------ */
+ /* Per-element custom-property environment (fixes1268b, #167)         */
+ /* ------------------------------------------------------------------ */
+@@ -2245,6 +2268,37 @@
+ 	return error;
+ }
+ 
++/** The one token "unset" in a new list: what a declaration left without a value
++ * reads as. */
++static css_error cp_make_unset(css_cp_token ***made, uint32_t *n_made)
++{
++	css_cp_token *t = (css_cp_token *)calloc(1, sizeof(*t));
++
++	*made = (css_cp_token **)calloc(1, sizeof(**made));
++	if (t == NULL || *made == NULL ||
++	    lwc_intern_string("unset", 5, &t->idata) != lwc_error_ok) {
++		free(t);
++		free(*made);
++		*made = NULL;
++		return CSS_NOMEM;
++	}
++	t->type = CSS_TOKEN_IDENT;
++	(*made)[0] = t;
++	*n_made = 1;
++	return CSS_OK;
++}
++
++/** Is this color, or another property with a colour and nothing else? */
++static bool cp_name_is_colour(lwc_string *name)
++{
++	size_t l = lwc_string_length(name);
++	const char *d = lwc_string_data(name);
++
++	return l >= 5 && strncasecmp(d + l - 5, "color", 5) == 0 &&
++			(l == 5 || d[l - 6] == '-') &&
++			!(l == 15 && strncasecmp(d, "scrollbar", 9) == 0);
++}
++
+ static css_error cp_decl_resolve(const css_deferred_decl *dd,
+ 		const css_stylesheet *origin_sheet, css_select_ctx *ctx,
+ 		css_select_state *state, css_cp_token ***made, uint32_t *n_made)
+@@ -2306,21 +2360,10 @@
+ 		 * is gone: it reads as "unset" (CSS Variables 1, "invalid at
+ 		 * computed-value time"). It was dropped, and an earlier or a
+ 		 * weaker declaration came back. */
+-		css_cp_token *unset = (css_cp_token *)calloc(1, sizeof(*unset));
+-
+ 		scratch.used = 0;
+-		*made = (css_cp_token **)calloc(1, sizeof(**made));
+-		if (unset == NULL || *made == NULL ||
+-		    lwc_intern_string("unset", 5, &unset->idata) !=
+-				lwc_error_ok) {
+-			free(unset);
+-			free(scratch.items);
+-			return CSS_NOMEM;
+-		}
+-		unset->type = CSS_TOKEN_IDENT;
+-		(*made)[0] = unset;
+-		*n_made = 1;
+-		error = scratch_append(&scratch, unset);
++		error = cp_make_unset(made, n_made);
++		if (error == CSS_OK)
++			error = scratch_append(&scratch, (*made)[0]);
+ 	} else
+ 		error = cp_container_lengths(&scratch, state, made, n_made);
+ 	if (error != CSS_OK) {
+@@ -2375,6 +2418,28 @@
+ 		free(scratch.items);
+ 		return error;
+ 	}
++	if (parsed == NULL && cp_name_is_colour(dd->property)) {
++		/* Unit 827: "none" for a colour, say. Here libcss knows what
++		 * browsers know, and what it refuses is "unset". */
++		css_cp_token **more = NULL;
++		uint32_t n = 0;
++		bool ignored;
++
++		error = cp_make_unset(&more, &n);
++		if (error == CSS_OK) {
++			const css_cp_token *one = more[0];
++
++			error = cp_parse_run(dd, origin_sheet, &one, 1,
++					&parsed, &ignored);
++			lwc_string_unref(more[0]->idata);
++			free(more[0]);
++			free(more);
++		}
++		if (error != CSS_OK) {
++			free(scratch.items);
++			return error;
++		}
++	}
+ 	if (parsed == NULL) {
+ 		/* Invalid value post-substitution - dropped (cp_parse_run). */
+ 		if (memo_on && memo_ok)
+diff --git a/src/parse/custom_properties.h b/src/parse/custom_properties.h
+--- a/src/parse/custom_properties.h
++++ b/src/parse/custom_properties.h
+@@ -134,6 +134,10 @@
+ 		int32_t start, int32_t end,
+ 		css_cp_token **out_tokens, uint32_t *out_n);
+ 
++/** Has the value of a custom property a "!" outside brackets that is not that of
++ * its "!important"? Then the declaration is not valid (unit 827). */
++bool css__cp_tokens_stray_bang(const css_cp_token *toks, uint32_t n);
++
+ /**
+  * Free a css_cp_token[] array (unrefs each idata, frees the array).
+  */
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -2593,7 +2593,8 @@
+ 	 * inside @font-face is meaningless anyway, so drop it rather than
+ 	 * corrupt the rule. */
+ 	if (rule == NULL || (rule->type != CSS_RULE_SELECTOR &&
+-			rule->type != CSS_RULE_PAGE)) {
++			rule->type != CSS_RULE_PAGE) ||
++	    css__cp_tokens_stray_bang(tokens, n)) {
+ 		css__cp_tokens_destroy(tokens, n);
+ 		lwc_string_unref(name);
+ 		return CSS_OK;
+diff --git a/src/parse/properties/utils.c b/src/parse/properties/utils.c
+--- a/src/parse/properties/utils.c
++++ b/src/parse/properties/utils.c
+@@ -268,98 +268,22 @@
+ 	return error;
+ }
+ 
+-/**
+- * Convert Hue Saturation Lightness value to RGB.
+- *
+- * \param[in]  hue Hue in degrees 0..360
+- * \param[in]  sat Saturation value in percent 0..100
+- * \param[in]  lit Lightness value in percent 0..100
+- * \param[out] r   red component (0..25500)
+- * \param[out] g   green component (0..25500)
+- * \param[out] b   blue component (0..25500)
+- */
+-static void HSL_to_RGB_fixed(
+-		css_fixed hue, css_fixed sat, css_fixed lit,
+-		css_fixed *r, css_fixed *g, css_fixed *b)
+-{
+-	css_fixed min_rgb, max_rgb, chroma;
+-	css_fixed relative_hue, scaled_hue, mid1, mid2;
+-	int sextant;
+-
+-#define ORGB(R, G, B) \
+-	*r = FMUL((R), F_255); \
+-	*g = FMUL((G), F_255); \
+-	*b = FMUL((B), F_255)
+-
+-	/* If saturation is zero there is no hue and r = g = b = lit */
+-	if (sat == INTTOFIX(0)) {
+-		ORGB(lit, lit, lit);
+-		return;
+-	}
+-
+-	/* Compute max(r,g,b) */
+-	if (lit <= INTTOFIX(50)) {
+-		max_rgb = FDIV(FMUL(lit, FADD(sat, F_100)), F_100);
+-	} else {
+-		max_rgb = FDIV(FSUB(FMUL(FADD(lit, sat), F_100), FMUL(lit, sat)), F_100);
+-	}
+-
+-	/* Compute min(r,g,b) */
+-	min_rgb = FSUB(FMUL(lit, INTTOFIX(2)), max_rgb);
+-
+-	/* We know that the value of at least one of the components is
+-	 * max(r,g,b) and that the value of at least one of the other
+-	 * components is min(r,g,b).
+-	 *
+-	 * We can determine which components have these values by
+-	 * considering which the sextant of the hexcone the hue lies
+-	 * in:
+-	 *
+-	 * Sextant:	max(r,g,b):	min(r,g,b):
+-	 *
+-	 * 0		r		b
+-	 * 1		g		b
+-	 * 2		g		r
+-	 * 3		b		r
+-	 * 4		b		g
+-	 * 5		r		g
+-	 *
+-	 * Thus, we need only compute the value of the third component
+-	 */
+-
+-	/* Chroma is the difference between min and max */
+-	chroma = FSUB(max_rgb, min_rgb);
+-
+-	/* Compute which sextant the hue lies in (truncates result) */
+-	hue = FDIV(FMUL(hue, INTTOFIX(6)), F_360);
+-	sextant = FIXTOINT(hue);
+-
+-	/* Compute offset of hue from start of sextant */
+-	relative_hue = FSUB(hue, INTTOFIX(sextant));
+-
+-	/* Scale offset by chroma */
+-	scaled_hue = FMUL(relative_hue, chroma);
+-
+-	/* Compute potential values of the third colour component */
+-	mid1 = FADD(min_rgb, scaled_hue);
+-	mid2 = FSUB(max_rgb, scaled_hue);
+-
+-	/* Populate result */
+-	switch (sextant) {
+-	case 0: ORGB(max_rgb,   mid1,      min_rgb); break;
+-	case 1: ORGB(mid2,      max_rgb,   min_rgb); break;
+-	case 2: ORGB(min_rgb,   max_rgb,   mid1); break;
+-	case 3: ORGB(min_rgb,   mid2,      max_rgb); break;
+-	case 4: ORGB(mid1,      min_rgb,   max_rgb); break;
+-	case 5: ORGB(max_rgb,   min_rgb,   mid2); break;
+-	}
++static void vb_hue_to_rgb(float h, float lo, float hi, float out[3]);
+ 
+-#undef ORGB
++/** A channel from 0..1 as a byte, to the nearest; a half, which may have come
++ * out a little less, goes up. */
++static uint8_t vb_channel_byte(float c)
++{
++	return c <= 0.0f ? 0 : c >= 1.0f ? 255 :
++			(uint8_t) (c * 255.0f + 0.5005f);
+ }
+ 
+ /**
+  * Convert Hue Saturation Lightness value to RGB.
+  *
++ * Unit 827: to the nearest byte. In fixed point, cut off, many a colour was one
++ * less than in browsers.
++ *
+  * \param hue Hue in degrees 0..360
+  * \param sat Saturation value in percent 0..100
+  * \param lit Lightness value in percent 0..100
+@@ -371,17 +295,18 @@
+ 		css_fixed hue, css_fixed sat, css_fixed lit,
+ 		uint8_t *r, uint8_t *g, uint8_t *b)
+ {
+-	css_fixed rf, gf, bf;
+-
+-	HSL_to_RGB_fixed(hue, sat, lit, &rf, &gf, &bf);
+-
+-	*r = FIXTOINT(FDIV(rf, F_100));
+-	*g = FIXTOINT(FDIV(gf, F_100));
+-	*b = FIXTOINT(FDIV(bf, F_100));
++	float s = FIXTOFLT(sat) / 100.0f, l = FIXTOFLT(lit) / 100.0f;
++	float hi = l <= 0.5f ? l * (1.0f + s) : l + s - l * s;
++	float c[3];
++
++	vb_hue_to_rgb(FIXTOFLT(hue), 2.0f * l - hi, hi, c);
++	*r = vb_channel_byte(c[0]);
++	*g = vb_channel_byte(c[1]);
++	*b = vb_channel_byte(c[2]);
+ }
+ 
+ /**
+- * Convert Hue Saturation Lightness value to RGB.
++ * Convert Hue Whiteness Blackness value to RGB.
+  *
+  * \param hue   Hue in degrees 0..360
+  * \param white Whiteness value in percent 0..100
+@@ -394,24 +319,16 @@
+ 		css_fixed hue, css_fixed white, css_fixed black,
+ 		uint8_t *r, uint8_t *g, uint8_t *b)
+ {
+-	if (FADD(white, black) >= F_100) {
+-		css_fixed grey = (FDIV(FMUL(white, F_255), FADD(white, black)));
+-		uint8_t grey_int = FIXTOINT(grey);
+-
+-		*r = grey_int;
+-		*g = grey_int;
+-		*b = grey_int;
+-	} else {
+-		css_fixed rf, gf, bf; /* 0..25500 */
+-		css_fixed val = FSUB(F_100, FADD(white, black)); /* 0..100 */
+-
+-		HSL_to_RGB_fixed(hue, INTTOFIX(100), INTTOFIX(50),
+-				&rf, &gf, &bf);
+-
+-		*r = FIXTOINT(FDIV(FADD(FMUL(FDIV(rf, F_100), val), FMUL(white, F_255)), F_100));
+-		*g = FIXTOINT(FDIV(FADD(FMUL(FDIV(gf, F_100), val), FMUL(white, F_255)), F_100));
+-		*b = FIXTOINT(FDIV(FADD(FMUL(FDIV(bf, F_100), val), FMUL(white, F_255)), F_100));
+-	}
++	float w = FIXTOFLT(white) / 100.0f, k = FIXTOFLT(black) / 100.0f;
++	float c[3];
++
++	if (w + k >= 1.0f)	/* a grey */
++		c[0] = c[1] = c[2] = w / (w + k);
++	else
++		vb_hue_to_rgb(FIXTOFLT(hue), w, 1.0f - k, c);
++	*r = vb_channel_byte(c[0]);
++	*g = vb_channel_byte(c[1]);
++	*b = vb_channel_byte(c[2]);
+ }
+ 
+ /* VitaBrowser patch 212: an alpha number or percentage token as a byte,
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -494,7 +494,7 @@
+ 	/* This property is in the uncommon block, so we need to handle
+ 	 * absolute value calculation for initial value (medium) here. */
+ 	if (get_outline_width(style, length, unit) == CSS_BORDER_WIDTH_MEDIUM) {
+-		*length = INTTOFIX(2);
++		*length = INTTOFIX(3);	/* unit 827, was 2 */
+ 		*unit = CSS_UNIT_PX;
+ 	}
+ 
+@@ -1784,7 +1784,7 @@
+ 	 * absolute value calculation for initial value (medium) here. */
+ 	if (get_column_rule_width(style, length, unit) ==
+ 			CSS_BORDER_WIDTH_MEDIUM) {
+-		*length = INTTOFIX(2);
++		*length = INTTOFIX(3);	/* unit 827, was 2 */
+ 		*unit = CSS_UNIT_PX;
+ 	}
+ 
+@@ -2473,12 +2473,12 @@
+ 		length = INTTOFIX(1);
+ 		unit = CSS_UNIT_PX;
+ 		break;
+-	case CSS_BORDER_WIDTH_MEDIUM:
+-		length = INTTOFIX(2);
++	case CSS_BORDER_WIDTH_MEDIUM:	/* unit 827: 3 and 5, as browsers */
++		length = INTTOFIX(3);
+ 		unit = CSS_UNIT_PX;
+ 		break;
+ 	case CSS_BORDER_WIDTH_THICK:
+-		length = INTTOFIX(4);
++		length = INTTOFIX(5);
+ 		unit = CSS_UNIT_PX;
+ 		break;
+ 	case CSS_BORDER_WIDTH_WIDTH:
