@@ -1,0 +1,2435 @@
+# netsurf: clip-path and text-shadow (patch 808)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 807)
+#
+#
+# - clip_path.c (new), redraw.c, box_inspect.c: the shape cuts what a box draws, all in it, and taps. A rectangle
+#   only makes the clip rectangle smaller.
+# - plotters.h: clip_path, optional. knockout.c draws what it keeps before a shape goes on or off. vita/plot.c keeps
+#   a shape as runs of pixels: what is all inside or outside costs a look, a plain fill across the edge is drawn as
+#   the shape, antialiased, and text and pictures there use the stencil.
+# - text_shadow.c (new), vita/text.c: a text is drawn once for each shadow; blurred glyphs are kept in the atlas.
+# - redraw.c: text of an absolutely placed box is drawn in its turn, not after all else in the box.
+# - css_rewrite.c: the rename to -macsurf-text-shadow is gone, that was never drawn.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -3147,27 +3147,6 @@
+ }
+ 
+ 
+-/* fixes175 - rewrite every author `text-shadow: VALUE` declaration to
+- * `-macsurf-text-shadow: VALUE` so the existing vendor parser
+- * (p_macsurf_text_shadow.c from fixes50) picks up standard CSS3
+- * text-shadow without touching libcss internals.
+- *
+- * Standard CSS3 text-shadow accepts an optional blur radius and lets the
+- * color appear first or last. The vendor parser is stricter and accepts
+- * only `<hoff> <voff> <color>`. This pass renames the declaration but
+- * does NOT normalise the value, so authors using a blur radius or
+- * color-first form will still see the declaration parse-fail at libcss.
+- * Closing that gap is a separate, narrower fix on the vendor parser.
+- *
+- * The grow-buffer scheme is the same one fixes151 uses for grid-column:
+- * malloc with worst-case headroom, copy bytes through, substitute
+- * property name on match.
+- *
+- * Property-level aliasing inside libcss (the fixes141 approach) hung the
+- * browser pre-reformat on real hardware; the preprocessor route is the
+- * safe pattern for vendor->standard bridges. */
+-
+-
+ /* VitaBrowser unit 779: lists of tracks.
+  *
+  * -macsurf-grid holds eight tracks of a few forms. A list of plain ones
+@@ -3566,89 +3545,6 @@
+ 	return o.d;
+ }
+ 
+-static char *
+-macsurf__rewrite_text_shadow_impl(const char *data, size_t in_size,
+-		size_t *out_size_p)
+-{
+-	static const char NEEDLE[] = "text-shadow";
+-	static const size_t NEEDLE_LEN = 11;
+-	unsigned char cand[256];	/* unit 554 */
+-	static const char REPLACE[] = "-macsurf-text-shadow";
+-	static const size_t REPLACE_LEN = 20;
+-	char *out;
+-	size_t cap;
+-	size_t pos = 0;
+-	size_t i = 0;
+-
+-	/* Worst case: every NEEDLE_LEN-byte window is a match. Each match
+-	 * grows by REPLACE_LEN - NEEDLE_LEN = 9 bytes. Plus 256 padding so
+-	 * single-byte appends near the tail never reallocate. */
+-	cap = in_size +
+-		(in_size / NEEDLE_LEN + 1) * (REPLACE_LEN - NEEDLE_LEN) + 256;
+-	out = (char *)malloc(cap);
+-	if (out == NULL) return NULL;
+-
+-	/* unit 554: only a byte that starts NEEDLE can match; a run of
+-	 * others is copied whole (the per-byte room check fails exactly
+-	 * when this one does) */
+-	macsurf__cand_init_w(cand, "", "t");
+-	while (i < in_size) {
+-		if (!macsurf__cand_at(cand, data, i)) {
+-			size_t r = macsurf__cand_next_w(cand, data, i + 1,
+-					in_size);
+-			if (pos + (r - i) >= cap) {
+-				free(out);
+-				return NULL;
+-			}
+-			memcpy(out + pos, data + i, r - i);
+-			pos += r - i;
+-			i = r;
+-			continue;
+-		}
+-		if (macsurf__match_prop_name(data, in_size, i,
+-				NEEDLE, NEEDLE_LEN)) {
+-			/* Boundary check passed; confirm this is a real
+-			 * declaration by looking for optional whitespace
+-			 * then ':'. The boundary check already rejects
+-			 * `-macsurf-text-shadow` (prev byte is '-'). */
+-			size_t j = i + NEEDLE_LEN;
+-			while (j < in_size && (data[j] == ' ' ||
+-					data[j] == '\t' ||
+-					data[j] == '\n' ||
+-					data[j] == '\r')) j++;
+-			if (j < in_size && data[j] == ':') {
+-				if (pos + REPLACE_LEN >= cap) {
+-					free(out);
+-					return NULL;
+-				}
+-				memcpy(out + pos, REPLACE, REPLACE_LEN);
+-				pos += REPLACE_LEN;
+-				i += NEEDLE_LEN;
+-				continue;
+-			}
+-		}
+-		if (pos + 1 >= cap) {
+-			free(out);
+-			return NULL;
+-		}
+-		out[pos++] = data[i++];
+-	}
+-
+-	*out_size_p = pos;
+-	return out;
+-}
+-
+-static char *
+-macsurf__rewrite_text_shadow(const char *data, size_t in_size,
+-		size_t *out_size_p)
+-{
+-	static const char *const keys[] = { "text-shadow", NULL };
+-	if (!macsurf__has_any_ci(data, in_size, keys))
+-		return NULL;
+-	return macsurf__rewrite_text_shadow_impl(data, in_size, out_size_p);
+-}
+-
+-
+ /* fixes183 - rewrite standard `transform:` → `-macsurf-transform:` so
+  * author CSS reaches the existing vendor transform paint path (sin/cos
+  * LUT rotation, translate, scale composition). Mirrors fixes175 text-shadow
+@@ -5397,11 +5293,11 @@
+ 		/* patch 216: properties this engine does not implement (no
+ 		 * libcss property, or dropped by the rewrite). Pages put the
+ 		 * fallback for them in `@supports not (...)` -- opaque
+-		 * backgrounds instead of backdrop blur, plain boxes instead of
+-		 * clip-path shapes -- and that block was dropped, while
+-		 * `@supports (...)` blocks needing them were kept. */
++		 * backgrounds instead of backdrop blur -- and that block was
++		 * dropped, while `@supports (...)` blocks needing them were
++		 * kept. */
+ 		"backdrop-filter", "-webkit-backdrop-filter",
+-		"clip-path", "-webkit-clip-path", "mix-blend-mode",
++		"mix-blend-mode",
+ 		"background-blend-mode", "isolation",
+ 		"container", "container-type", "container-name",
+ 		"content-visibility", "contain", "contain-intrinsic-size",
+@@ -5436,6 +5332,17 @@
+ 					strncasecmp(v, "url(", 4) == 0)
+ 				return SV_FALSE;
+ 	}
++	/* unit 808: the shapes that are not drawn */
++	if (pe - s >= 9 && strncasecmp(pe - 9, "clip-path", 9) == 0) {
++		static const char *const not[] = { "path(", "shape(", "url(" };
++		const char *v;
++		for (v = colon + 1; v < e; v++)
++			for (k = 0; k < 3; k++)
++				if ((size_t)(e - v) >= strlen(not[k]) &&
++						strncasecmp(v, not[k],
++							strlen(not[k])) == 0)
++					return SV_FALSE;
++	}
+ 	/* Apple system font keywords (font: -apple-system-body ...) */
+ 	{
+ 		const char *v;
+@@ -8276,15 +8183,6 @@
+ 		src_size = cur_size;
+ 	}
+ 
+-	next = macsurf__rewrite_text_shadow(src, src_size, &next_size);
+-	if (next != NULL) {
+-		if (cur != NULL) free(cur);
+-		cur = next;
+-		cur_size = next_size;
+-		src = (const char *)cur;
+-		src_size = cur_size;
+-	}
+-
+ 	/* VitaBrowser unit 668: calc() inside translate*() in inline
+ 	 * styles, before the transform rename below (see the sheet
+ 	 * chain). */
+@@ -10353,16 +10251,6 @@
+ 		macsurf__rw_take(&t, p, col_span_size);
+ 	}
+ 
+-	/* fixes175 - fourth pass: rewrite standard `text-shadow:` to the
+-	 * vendor `-macsurf-text-shadow:` so author CSS uses the bound
+-	 * paint path. Allocates a new growable buffer. */
+-	{
+-		size_t text_shadow_size = 0;
+-		char *p = macsurf__rewrite_text_shadow(t.d, t.n,
+-				&text_shadow_size);
+-		macsurf__rw_take(&t, p, text_shadow_size);
+-	}
+-
+ 	/* fixes183 - fifth pass: rewrite standard `transform:` to the
+ 	 * vendor `-macsurf-transform:` so author CSS reaches the existing
+ 	 * paint path. */
+diff --git a/content/handlers/html/Makefile b/content/handlers/html/Makefile
+--- a/content/handlers/html/Makefile
++++ b/content/handlers/html/Makefile
+@@ -27,6 +27,8 @@
+ 	bg_layers.c		\
+ 	box_shadow.c		\
+ 	color_filter.c		\
++	clip_path.c		\
++	text_shadow.c		\
+ 	border_lines.c		\
+ 	script.c		\
+ 	table.c			\
+diff --git a/content/handlers/html/bg_layers.c b/content/handlers/html/bg_layers.c
+--- a/content/handlers/html/bg_layers.c
++++ b/content/handlers/html/bg_layers.c
+@@ -363,6 +363,29 @@
+ 	*y = out[1];
+ }
+ 
++/* exported interface documented in html/bg_layers.h */
++double html_css_length(const char **p, const css_computed_style *style,
++		const css_unit_ctx *units, float scale, double whole)
++{
++	struct reader r = { *p, style, units, scale, 0, false };
++	double v = length(&r, whole);
++
++	skip(&r);
++	*p = r.p;
++	return v;
++}
++
++/* exported interface documented in html/bg_layers.h */
++void html_css_position(const char **p, const css_computed_style *style,
++		const css_unit_ctx *units, float scale, double w, double h,
++		double *x, double *y)
++{
++	struct reader r = { *p, style, units, scale, 0, false };
++
++	position(&r, w, h, x, y);
++	*p = r.p;
++}
++
+ /* ---- gradients ----------------------------------------------------------- */
+ 
+ enum space { SRGB, LINEAR, OKLAB, OKLCH, HSL, HWB };
+diff --git a/content/handlers/html/bg_layers.h b/content/handlers/html/bg_layers.h
+--- a/content/handlers/html/bg_layers.h
++++ b/content/handlers/html/bg_layers.h
+@@ -44,6 +44,20 @@
+ 	void *pw;
+ };
+ 
++/**
++ * Unit 808: a length out of a style's text, math functions too, in device px.
++ *
++ * \param p      the text; moved past the length and the spaces after it
++ * \param whole  what a percentage is of, device px
++ */
++double html_css_length(const char **p, const css_computed_style *style,
++		const css_unit_ctx *units, float scale, double whole);
++
++/** A <position>, in an area of w by h device px. */
++void html_css_position(const char **p, const css_computed_style *style,
++		const css_unit_ctx *units, float scale, double w, double h,
++		double *x, double *y);
++
+ /** Whether a style's background needs this file */
+ bool html_bg_has_layers(const css_computed_style *style);
+ 
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -41,6 +41,7 @@
+ #include "html/box.h"
+ #include "html/box_inspect.h"
+ #include "html/box_ink.h"	/* unit 783 */
++#include "html/clip_path.h"
+ 
+ /**
+  * Direction to move in a box-tree walk
+@@ -1004,6 +1005,11 @@
+ 		if (box_transform_gone(c->style) && box_transformable(c))
+ 			continue;
+ 
++		/* unit 808: (a hoisted one is moved first, below) */
++		if (!box_is_hoisted(c) && clip_path_misses(c,
++				&html->unit_len_ctx, x - cx - mx, y - cy - my))
++			continue;
++
+ 		if (box_is_hoisted(c)) {
+ 			int32_t z = box_hoist_z(c);
+ 			int bx, by;
+@@ -1026,6 +1032,9 @@
+ 			if (x - dx < hc.x0 || x - dx >= hc.x1 ||
+ 			    y - dy < hc.y0 || y - dy >= hc.y1)
+ 				continue;
++			if (clip_path_misses(c, &html->unit_len_ctx, x - cx,
++					y - cy))
++				continue;	/* unit 808 */
+ 			box_coords(c, &bx, &by);
+ 			bx = cx - bx;	/* what box_coords() does not count */
+ 			by = cy - by;
+@@ -1129,6 +1138,30 @@
+ 			x, y, 0, &z, hx, hy);
+ }
+ 
++/* Unit 808: is a point, from the box's corner, cut off by its clip-path, or by
++ * that of a box between a float and what it is placed by? (The walk comes to a
++ * float from there.) */
++static bool box_cut_off(const css_unit_ctx *units, struct box *b, int x, int y)
++{
++	struct box *p;
++	int bx, by, px, py;
++
++	if (clip_path_misses(b, units, x, y))
++		return true;
++	if (!box_is_float(b))
++		return false;
++	for (p = b->parent; p != NULL && p != b->float_container;
++			p = p->parent) {
++		if (!clip_path_has(p))
++			continue;
++		box_coords(b, &bx, &by);
++		box_coords(p, &px, &py);
++		if (clip_path_misses(p, units, x + bx - px, y + by - py))
++			return true;
++	}
++	return false;
++}
++
+ /* Exported function documented in html/box.h */
+ struct box *
+ box_at_point(const css_unit_ctx *unit_len_ctx,
+@@ -1158,7 +1191,9 @@
+ 	while ((box = box_next_xy(box, box_x, box_y, skip_children))) {
+ 		if ((box_walk_skip_hoisted && box_is_hoisted(box)) ||
+ 				(box_transform_gone(box->style) &&
+-				box_transformable(box))) {	/* unit 783 */
++				box_transformable(box)) ||	/* unit 783 */
++				box_cut_off(unit_len_ctx, box, x - *box_x,
++					y - *box_y)) {	/* unit 808 */
+ 			skip_children = true;
+ 			continue;
+ 		}
+diff --git a/content/handlers/html/clip_path.c b/content/handlers/html/clip_path.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/clip_path.c
+@@ -0,0 +1,549 @@
++/*
++ * This file is part of VitaBrowser, a fork of NetSurf.
++ * Licensed under the GNU General Public License, version 2.
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 808: see clip_path.h.
++ */
++
++#include <ctype.h>
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include "utils/utils.h"
++#include "utils/errors.h"
++#include "netsurf/types.h"
++#include "netsurf/plotters.h"
++#include "css/utils.h"
++
++#include "html/private.h"
++#include "html/box.h"
++#include "html/box_ink.h"
++#include "html/box_inspect.h"
++#include "html/bg_layers.h"
++#include "html/clip_path.h"
++
++/* ---- the text ------------------------------------------------------------ */
++
++/* (p_vb_background.c writes the words in small letters, but for those of a
++ * position and closest-side) */
++static bool take(const char **p, const char *s)
++{
++	size_t n = strlen(s);
++
++	if (strncasecmp(*p, s, n) != 0)
++		return false;
++	*p += n;
++	while (**p == ' ')
++		(*p)++;
++	return true;
++}
++
++/* A length, the next of t's or its k'th; a percentage is of `whole` */
++#define LENGTH(k, whole) \
++	do { \
++		const char *was = p; \
++\
++		t->v[k] = html_css_length(&p, style, units, scale, whole); \
++		t->pct[k] = memchr(was, '%', (size_t) (p - was)) != NULL; \
++	} while (0)
++
++/* one of a position: a word, or a percentage? */
++static bool is_share(const char *p)
++{
++	return (isalpha((unsigned char) *p) && strncasecmp(p, "calc", 4) != 0) ||
++			p[strcspn(p, " )%")] == '%';
++}
++
++/* exported interface documented in html/clip_path.h */
++void clip_path_text_free(struct clip_path_text *t)
++{
++	free(t->v);
++	t->v = NULL;
++}
++
++/* exported interface documented in html/clip_path.h */
++bool clip_path_read(const css_computed_style *style, const css_unit_ctx *units,
++		float scale, double w, double h, struct clip_path_text *t)
++{
++	static const char *const boxes[] = { "border-box", "padding-box",
++			"content-box", "margin-box", "fill-box", "stroke-box",
++			"view-box" };
++	lwc_string *s = css_computed_vb_clip_path(style);
++	const char *p, *q;
++	unsigned int i;
++	int k, room = 12;
++
++	memset(t, 0, sizeof(*t));
++	if (s == NULL)
++		return false;
++	p = lwc_string_data(s);	/* (ends with a 0) */
++	if (take(&p, "url(")) {
++		t->kind = 'u';
++		return true;
++	}
++	for (q = p; *q != '\0'; q++)
++		room += *q == ',' ? 2 : 0;
++	t->v = calloc((size_t) room, sizeof(double) + sizeof(bool));
++	if (t->v == NULL)
++		return false;
++	t->pct = (bool *) (t->v + room);
++
++	if (take(&p, "inset(")) {
++		t->kind = 'i';
++		t->n = 12;
++		for (k = 0; k < 4; k++)
++			LENGTH(k, k % 2 == 0 ? h : w);
++		t->round = take(&p, "round ");
++		for (k = 4; t->round && k < 12; k++) {
++			if (k == 8)
++				take(&p, "/");
++			LENGTH(k, k < 8 ? w : h);
++		}
++	} else if (take(&p, "circle(") || take(&p, "ellipse(")) {
++		t->kind = lwc_string_data(s)[0];
++		t->n = 4;
++		for (k = 0; k < (t->kind == 'c' ? 1 : 2); k++) {
++			if (take(&p, "closest-side") || *p == ')' ||
++					strncasecmp(p, "at ", 3) == 0)
++				t->side[k] = 1;
++			else if (take(&p, "farthest-side"))
++				t->side[k] = 2;
++			else
++				LENGTH(k, t->kind == 'c' ?
++						sqrt((w * w + h * h) / 2) :
++						k == 0 ? w : h);
++		}
++		if (t->kind == 'c') {
++			t->side[1] = t->side[0];
++			t->v[1] = t->v[0];
++		}
++		t->v[2] = w / 2;
++		t->v[3] = h / 2;
++		t->at = take(&p, "at ");
++		if (t->at) {
++			const char *from = p, *last;
++
++			html_css_position(&p, style, units, scale, w, h,
++					&t->v[2], &t->v[3]);
++			for (last = p; last > from && last[-1] != ' '; last--)
++				;
++			t->pct[2] = is_share(from);
++			t->pct[3] = is_share(last);
++		}
++	} else if (take(&p, "polygon(")) {
++		t->kind = 'p';
++		t->evenodd = take(&p, "evenodd,");
++		do {
++			LENGTH(t->n, w);
++			LENGTH(t->n + 1, h);
++			t->n += 2;
++		} while (t->n + 2 <= room && take(&p, ","));
++	} else {
++		t->kind = 'b';
++	}
++	take(&p, ")");
++	for (i = 0; i < sizeof(boxes) / sizeof(boxes[0]); i++)
++		if (take(&p, boxes[i]))
++			t->box = boxes[i];
++	return true;
++}
++
++/* ---- the shape ----------------------------------------------------------- */
++
++/* a rectangle with corners (an ellipse is one too), or a polygon */
++struct shape {
++	bool all;		/* nothing is cut off */
++	bool corners;
++	float r[4];		/* x0, y0, x1, y1; what a polygon is in */
++	float rx[4], ry[4];	/* TL, TR, BR, BL */
++	struct clip_path_text t;	/* a polygon's points, from ox, oy */
++	float ox, oy;
++};
++
++/* exported interface documented in html/clip_path.h */
++bool clip_path_has(const struct box *box)
++{
++	return box->style != NULL && box->parent != NULL &&
++			css_computed_vb_clip_path(box->style) != NULL &&
++			box_transformable(box);
++}
++
++/* a polygon that is an upright rectangle (what slides open and shut) */
++static bool polygon_is_rect(const struct clip_path_text *t)
++{
++	const double *v = t->v;
++	int k, n = t->n;
++
++	if (n == 10 && v[8] == v[0] && v[9] == v[1])
++		n = 8;
++	if (n != 8)
++		return false;
++	for (k = 0; k < 8; k += 2) {
++		/* the sides go along the one axis and the other in turn */
++		int axis = (v[0] == v[2]) ^ (k / 2 % 2);
++
++		if (v[k + axis] == v[(k + 2) % 8 + axis] ||
++				v[k + 1 - axis] != v[(k + 2) % 8 + 1 - axis])
++			return false;
++	}
++	return true;
++}
++
++/* the box that the shape is measured by: its place and size */
++static void shape_box(const struct box *b, const char *name, float scale,
++		float x, float y, float o[4], float in[4])
++{
++	int side;
++
++	for (side = 0; side < 4; side++) {	/* TOP RIGHT BOTTOM LEFT */
++		float d = 0;
++
++		/* fill-box is the content box, stroke-box and view-box are the
++		 * border box, where there is no SVG */
++		if (name == NULL || name[0] == 'b' || name[0] == 's' ||
++				name[0] == 'v')
++			d = 0;
++		else if (name[0] == 'm')
++			d = -b->margin[side];
++		else
++			d = b->border[side].width + (name[0] == 'p' ? 0 :
++					b->padding[side]);
++		in[side] = d * scale;
++	}
++	o[0] = x + in[LEFT];
++	o[1] = y + in[TOP];
++	o[2] = x + (b->border[LEFT].width + b->padding[LEFT] + b->width +
++			b->padding[RIGHT] + b->border[RIGHT].width) * scale -
++			in[RIGHT];
++	o[3] = y + (b->border[TOP].width + b->padding[TOP] + b->height +
++			b->padding[BOTTOM] + b->border[BOTTOM].width) * scale -
++			in[BOTTOM];
++}
++
++/* corners that are larger than the sides get smaller, all alike */
++static void shape_fit(struct shape *s)
++{
++	float w = s->r[2] - s->r[0], h = s->r[3] - s->r[1], f = 1;
++	int k;
++
++	f = fminf(f, w / fmaxf(s->rx[0] + s->rx[1], w));
++	f = fminf(f, w / fmaxf(s->rx[2] + s->rx[3], w));
++	f = fminf(f, h / fmaxf(s->ry[0] + s->ry[3], h));
++	f = fminf(f, h / fmaxf(s->ry[1] + s->ry[2], h));
++	for (k = 0; k < 4; k++) {
++		s->rx[k] *= f;
++		s->ry[k] *= f;
++		if (s->rx[k] <= 0 || s->ry[k] <= 0)
++			s->rx[k] = s->ry[k] = 0;
++		else
++			s->corners = true;
++	}
++}
++
++/* The shape of a box that has one, its border box at x, y. False: there is
++ * nothing in it. If true, clip_path_text_free(&s->t). */
++static bool shape_make(const struct box *b, const css_unit_ctx *units,
++		float scale, float x, float y, struct shape *s)
++{
++	struct clip_path_text t;
++	float o[4], in[4], w, h;
++	int k;
++
++	memset(s, 0, sizeof(*s));
++	s->all = true;
++	/* the box first: a percentage is of its size */
++	if (!clip_path_read(b->style, units, scale, 0, 0, &t))
++		return true;
++	clip_path_text_free(&t);
++	if (t.kind == 'u')
++		return true;
++	shape_box(b, t.box, scale, x, y, o, in);
++	w = fmaxf(0, o[2] - o[0]);
++	h = fmaxf(0, o[3] - o[1]);
++	if (!clip_path_read(b->style, units, scale, w, h, &t))
++		return true;
++	s->all = false;
++	s->ox = o[0];
++	s->oy = o[1];
++
++	switch (t.kind) {
++	case 'p':
++		s->t = t;
++		s->r[0] = s->r[1] = 1e9f;
++		s->r[2] = s->r[3] = -1e9f;
++		for (k = 0; k < t.n; k++) {
++			float at = o[k % 2] + (float) t.v[k];
++
++			s->r[k % 2] = fminf(s->r[k % 2], at);
++			s->r[2 + k % 2] = fmaxf(s->r[2 + k % 2], at);
++		}
++		break;
++	case 'c':
++	case 'e':
++		for (k = 0; k < 2; k++) {
++			float at = (float) t.v[2 + k], size = k == 0 ? w : h;
++			float a = fabsf(at), z = fabsf(size - at);
++
++			t.v[k] = fmax(0, t.v[k]);
++			if (t.side[k] != 0)
++				t.v[k] = t.side[k] == 1 ? fminf(a, z) :
++						fmaxf(a, z);
++		}
++		if (t.kind == 'c' && t.side[0] != 0)
++			t.v[0] = t.v[1] = t.side[0] == 1 ?
++					fmin(t.v[0], t.v[1]) :
++					fmax(t.v[0], t.v[1]);
++		for (k = 0; k < 2; k++) {
++			s->r[k] = o[k] + (float) (t.v[2 + k] - t.v[k]);
++			s->r[2 + k] = o[k] + (float) (t.v[2 + k] + t.v[k]);
++		}
++		for (k = 0; k < 4; k++) {
++			s->rx[k] = (float) t.v[0];
++			s->ry[k] = (float) t.v[1];
++		}
++		s->corners = true;
++		break;
++	case 'i':
++		s->r[0] = o[0] + (float) t.v[3];
++		s->r[1] = o[1] + (float) t.v[0];
++		s->r[2] = o[2] - (float) t.v[1];
++		s->r[3] = o[3] - (float) t.v[2];
++		for (k = 0; k < 4; k++) {
++			s->rx[k] = fmaxf(0, (float) t.v[4 + k]);
++			s->ry[k] = fmaxf(0, (float) t.v[8 + k]);
++		}
++		break;
++	default:	/* the box, with the corners of its border */
++		memcpy(s->r, o, sizeof(s->r));
++		if (!html_redraw_corner_radii(b, units, scale,
++				o[2] - o[0] + in[LEFT] + in[RIGHT],
++				o[3] - o[1] + in[TOP] + in[BOTTOM],
++				s->rx, s->ry))
++			break;
++		for (k = 0; k < 4; k++) {
++			s->rx[k] -= in[k == 0 || k == 3 ? LEFT : RIGHT];
++			s->ry[k] -= in[k < 2 ? TOP : BOTTOM];
++			if (s->rx[k] <= 0 || s->ry[k] <= 0)
++				s->rx[k] = s->ry[k] = 0;
++		}
++		break;
++	}
++	if (t.kind != 'p')
++		clip_path_text_free(&t);
++	if (!(s->r[2] > s->r[0] && s->r[3] > s->r[1])) {
++		clip_path_text_free(&s->t);
++		return false;
++	}
++	if (t.kind == 'i' || t.kind == 'b')
++		shape_fit(s);
++	return true;
++}
++
++/* ---- drawing ------------------------------------------------------------- */
++
++/* the shape as the plotters' path; the room for it is there */
++static unsigned int shape_path(const struct shape *s, float *p)
++{
++	unsigned int n = 0;
++	int k;
++
++	if (s->t.kind == 'p') {
++		for (k = 0; k + 1 < s->t.n; k += 2) {
++			p[n++] = k == 0 ? PLOTTER_PATH_MOVE : PLOTTER_PATH_LINE;
++			p[n++] = s->ox + (float) s->t.v[k];
++			p[n++] = s->oy + (float) s->t.v[k + 1];
++		}
++	} else for (k = 0; k < 4; k++) {
++		/* clockwise; each corner from the side before it to the next */
++		static const float dir[4][2] = { { 1, 1 }, { -1, 1 },
++				{ -1, -1 }, { 1, -1 } };
++		float cx = s->r[k == 0 || k == 3 ? 0 : 2];
++		float cy = s->r[k < 2 ? 1 : 3];
++		float dx = s->rx[k] * dir[k][0], dy = s->ry[k] * dir[k][1];
++		const float round = 1 - 0.55228475f;
++		bool up = k % 2 == 0;	/* the side before goes up or down */
++
++		p[n++] = k == 0 ? PLOTTER_PATH_MOVE : PLOTTER_PATH_LINE;
++		p[n++] = up ? cx : cx + dx;
++		p[n++] = up ? cy + dy : cy;
++		if (dx == 0)
++			continue;
++		p[n++] = PLOTTER_PATH_BEZIER;
++		p[n++] = up ? cx : cx + dx * round;
++		p[n++] = up ? cy + dy * round : cy;
++		p[n++] = up ? cx + dx * round : cx;
++		p[n++] = up ? cy : cy + dy * round;
++		p[n++] = up ? cx + dx : cx;
++		p[n++] = up ? cy : cy + dy;
++	}
++	p[n++] = PLOTTER_PATH_CLOSE;
++	return n;
++}
++
++/* What the plotters turn and scale by themselves (box_transform_rest()), about
++ * the box's origin, as a matrix of theirs. False: nothing. */
++static bool shape_turn(const struct box *b, float scale, float x, float y,
++		float m[6])
++{
++	int t, tb, q, w, h;
++	float ox, oy, c, s, sx, sy;
++
++	m[0] = m[3] = 1;
++	m[1] = m[2] = m[4] = m[5] = 0;
++	if (!box_transform_rest(b->style, &t, &tb))
++		return false;
++	w = (b->border[LEFT].width + b->padding[LEFT] + b->width +
++			b->padding[RIGHT] + b->border[RIGHT].width) * scale;
++	h = (b->border[TOP].width + b->padding[TOP] + b->height +
++			b->padding[BOTTOM] + b->border[BOTTOM].width) * scale;
++	box_transform_origin(b->style, w, h, scale, &ox, &oy);
++	ox += x;
++	oy += y;
++	q = (int) ((uint32_t) t >> 16 & 0x7fff);
++	if (q & 0x4000)
++		q -= 0x8000;
++	c = cosf((float) q / 64 * (float) M_PI / 180);
++	s = sinf((float) q / 64 * (float) M_PI / 180);
++	sx = (float) ((uint32_t) tb >> 16) / 256;
++	sy = (float) ((uint32_t) tb & 0xffff) / 256;
++	m[0] = c * sx;
++	m[1] = s * sx;
++	m[2] = -s * sy;
++	m[3] = c * sy;
++	m[4] = ox - m[0] * ox - m[2] * oy;
++	m[5] = oy - m[1] * ox - m[3] * oy;
++	return true;
++}
++
++/* exported interface documented in html/clip_path.h */
++bool clip_path_begin(const struct box *box, const css_unit_ctx *units,
++		float scale, float x, float y, const struct rect *clip,
++		struct rect *inside, bool *shape,
++		const struct redraw_context *ctx)
++{
++	struct shape s;
++	float m[6], r[4], *p;
++	bool turned;
++	int k;
++
++	*inside = *clip;
++	*shape = false;
++	if (!shape_make(box, units, scale, x, y, &s))
++		return false;
++	if (s.all)
++		return true;
++	turned = shape_turn(box, scale, x, y, m);
++	memcpy(r, s.r, sizeof(r));
++	if (turned) {
++		r[0] = r[1] = 1e9f;
++		r[2] = r[3] = -1e9f;
++		for (k = 0; k < 4; k++) {
++			float px = s.r[k & 1 ? 2 : 0], py = s.r[k & 2 ? 3 : 1];
++			float tx = m[0] * px + m[2] * py + m[4];
++			float ty = m[1] * px + m[3] * py + m[5];
++
++			r[0] = fminf(r[0], tx);
++			r[1] = fminf(r[1], ty);
++			r[2] = fmaxf(r[2], tx);
++			r[3] = fmaxf(r[3], ty);
++		}
++	}
++	for (k = 0; k < 4; k++)	/* (what is far off has to stay an int) */
++		r[k] = fminf(fmaxf(r[k], -1e6f), 1e6f);
++	if ((s.t.kind == 'p' ? polygon_is_rect(&s.t) : !s.corners) && !turned) {
++		for (k = 0; k < 4; k++)
++			r[k] = floorf(r[k] + 0.5f);
++	} else if (ctx->plot->clip_path != NULL) {
++		*shape = true;
++	}
++	inside->x0 = max(clip->x0, (int) floorf(r[0]));
++	inside->y0 = max(clip->y0, (int) floorf(r[1]));
++	inside->x1 = min(clip->x1, (int) ceilf(r[2]));
++	inside->y1 = min(clip->y1, (int) ceilf(r[3]));
++	if (inside->x0 >= inside->x1 || inside->y0 >= inside->y1) {
++		*shape = false;
++		clip_path_text_free(&s.t);
++		return false;
++	}
++	if (turned)	/* a background is cut to the clip before it is turned */
++		*inside = *clip;
++	if (*shape) {
++		p = malloc((size_t) (s.t.n * 3 + 48) * sizeof(float));
++		*shape = p != NULL && ctx->plot->clip_path(ctx, p,
++				shape_path(&s, p), s.t.evenodd, m) ==
++				NSERROR_OK;
++		free(p);
++	}
++	clip_path_text_free(&s.t);
++	return true;
++}
++
++/* exported interface documented in html/clip_path.h */
++void clip_path_end(const struct redraw_context *ctx)
++{
++	(void) ctx->plot->clip_path(ctx, NULL, 0, false, NULL);
++}
++
++/* ---- hits ---------------------------------------------------------------- */
++
++static bool shape_holds(const struct shape *s, float x, float y)
++{
++	int k, wind = 0;
++
++	if (x < s->r[0] || x >= s->r[2] || y < s->r[1] || y >= s->r[3])
++		return false;
++	if (s->t.kind == 'p') {
++		const double *v = s->t.v;
++		int n = s->t.n / 2;
++
++		x -= s->ox;
++		y -= s->oy;
++		for (k = 0; k < n; k++) {
++			const double *a = v + 2 * k, *b = v + 2 * ((k + 1) % n);
++
++			if ((a[1] <= y) == (b[1] <= y) || x >= a[0] +
++					(b[0] - a[0]) * (y - a[1]) /
++					(b[1] - a[1]))
++				continue;
++			wind += b[1] > a[1] ? 1 : -1;
++		}
++		return s->t.evenodd ? wind % 2 != 0 : wind != 0;
++	}
++	for (k = 0; k < 4; k++) {
++		/* how far into the corner, from the centre of its curve */
++		float dx = k == 0 || k == 3 ? s->r[0] + s->rx[k] - x :
++				x - s->r[2] + s->rx[k];
++		float dy = k < 2 ? s->r[1] + s->ry[k] - y :
++				y - s->r[3] + s->ry[k];
++
++		if (s->rx[k] <= 0 || dx <= 0 || dy <= 0)
++			continue;
++		dx /= s->rx[k];
++		dy /= s->ry[k];
++		if (dx * dx + dy * dy > 1)
++			return false;
++	}
++	return true;
++}
++
++/* exported interface documented in html/clip_path.h */
++bool clip_path_misses(const struct box *box, const css_unit_ctx *units,
++		int x, int y)
++{
++	struct shape s;
++	bool in;
++
++	if (!clip_path_has(box))
++		return false;
++	if (!shape_make(box, units, 1, -box->border[LEFT].width,
++			-box->border[TOP].width, &s))
++		return true;
++	in = s.all || shape_holds(&s, x, y);
++	clip_path_text_free(&s.t);
++	return !in;
++}
+diff --git a/content/handlers/html/clip_path.h b/content/handlers/html/clip_path.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/clip_path.h
+@@ -0,0 +1,84 @@
++/*
++ * This file is part of VitaBrowser, a fork of NetSurf.
++ * Licensed under the GNU General Public License, version 2.
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 808: the CSS property clip-path, its basic shapes and
++ * boxes. (url() is read and cuts nothing off.)
++ *
++ * A box with a clip-path and all that is in it is drawn inside the shape: a
++ * rectangle is the redraw's own clip rectangle, any other shape goes to the
++ * plotters (struct plotter_table, clip_path). Points outside it do not hit the
++ * box or what is in it.
++ */
++
++#ifndef NETSURF_HTML_CLIP_PATH_H
++#define NETSURF_HTML_CLIP_PATH_H
++
++#include <stdbool.h>
++#include <libcss/libcss.h>
++
++struct box;
++struct rect;
++struct redraw_context;
++
++/** What a clip-path says, its lengths worked out for a box of one size */
++struct clip_path_text {
++	/** 'i' inset, 'c' circle, 'e' ellipse, 'p' polygon, 'b' only a box,
++	 * 'u' a url */
++	char kind;
++	const char *box;	/**< the word; NULL: border-box */
++	bool evenodd, round;	/**< polygon's rule; inset has corners */
++	bool at;		/**< a circle or an ellipse has a place */
++	/** a circle's radius, an ellipse's two: 0 a length, 1 closest-side,
++	 * 2 farthest-side */
++	char side[2];
++	/** inset: top right bottom left, 4 horizontal radii (from the top left
++	 * corner on), 4 vertical ones; circle, ellipse: 2 radii (or one, twice),
++	 * x, y; polygon: x and y of each point */
++	double *v;
++	/** which have a percentage (or a word) in them; 0% is not 0px in a
++	 * computed value */
++	bool *pct;
++	int n;			/**< how many */
++};
++
++/**
++ * Read a style's clip-path. The box it is about is w by h device px.
++ *
++ * \param t set; clip_path_text_free() it
++ * \return false: none, or no memory
++ */
++bool clip_path_read(const css_computed_style *style, const css_unit_ctx *units,
++		float scale, double w, double h, struct clip_path_text *t);
++
++void clip_path_text_free(struct clip_path_text *t);
++
++/** Has the box a clip-path that applies to it? */
++bool clip_path_has(const struct box *box);
++
++/**
++ * Begin to draw inside a box's clip-path, which it has.
++ *
++ * \param x, y   where its border box is drawn, device px
++ * \param clip   the clip rectangle
++ * \param inside set to what is left of it
++ * \param shape  set to whether the plotters have a shape: clip_path_end()
++ * \return false: nothing of the box is to be seen
++ */
++bool clip_path_begin(const struct box *box, const css_unit_ctx *units,
++		float scale, float x, float y, const struct rect *clip,
++		struct rect *inside, bool *shape,
++		const struct redraw_context *ctx);
++
++/** Take the plotters' shape off. */
++void clip_path_end(const struct redraw_context *ctx);
++
++/** Is a point, from the corner of the box's padding box, cut off by the box's
++ * clip-path? (false if it has none) */
++bool clip_path_misses(const struct box *box, const css_unit_ctx *units,
++		int x, int y);
++
++#endif
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -73,6 +73,7 @@
+ #include "html/form_internal.h"
+ #include "html/layout.h"
+ #include "html/box_ink.h"
++#include "html/text_shadow.h"
+ #include "html/layout_internal.h"
+ #include "html/layout_safe.h"
+ #include "html/macsurf_dom_compat.h"
+@@ -11350,6 +11351,25 @@
+ 		*desc_y1 += ink_b;
+ 	}
+ 
++	/* unit 808: a text's shadows, which are not scrolled to either */
++	if (box->type == BOX_TEXT && box->style != NULL &&
++			css_computed_vb_text_shadow(box->style) != NULL) {
++		struct text_shadow s[TEXT_SHADOW_MAX];
++		int n = text_shadow_read(box->style, unit_len_ctx, 1, s);
++		int x0 = *desc_x0, y0 = *desc_y0, x1 = *desc_x1, y1 = *desc_y1;
++
++		while (n-- > 0) {
++			float soft = s[n].blur * 1.5f + 1;
++
++			if (soft > 50)
++				soft = 50;	/* (vita/text.c) */
++			*desc_x0 = min(*desc_x0, x0 + (int) (s[n].x - soft));
++			*desc_y0 = min(*desc_y0, y0 + (int) (s[n].y - soft));
++			*desc_x1 = max(*desc_x1, x1 + (int) (s[n].x + soft));
++			*desc_y1 = max(*desc_y1, y1 + (int) (s[n].y + soft));
++		}
++	}
++
+ 	/* To stop the top of text getting clipped when css line-height is
+ 	 * reduced, we increase the top of the descendant bbox. */
+ 	if (box->type == BOX_BLOCK && box->style != NULL &&
+@@ -11464,6 +11484,9 @@
+ 				child->border[BOTTOM].width;
+ 			child_over_y1 = child_desc_y1;
+ 		}
++		/* unit 808: and without the text's shadows */
++		child_desc_x0 = -child->border[LEFT].width;
++		child_desc_x1 = child_over_x1;
+ 	}
+ 
+ 	child_desc_x0 += child_x;
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -84,6 +84,8 @@
+ #include "html/vb_inline_svg.h"
+ #include "image/svg.h"	/* unit 627: svg_set_tint */
+ #include "html/color_filter.h"
++#include "html/clip_path.h"
++#include "html/text_shadow.h"
+ #include "html/box_manipulate.h"
+ #include "html/font.h"
+ #include "html/form_internal.h"
+@@ -4846,6 +4848,37 @@
+ 	return true;
+ }
+ 
++/** Unit 808: a text's shadows, the last one first (it is the lowest). The
++ * alpha of the text's colour is not theirs. */
++static bool html_redraw_text_shadows(const html_content *html,
++		const struct box *box, size_t length,
++		const plot_font_style_t *fstyle, int x, int y, float scale,
++		const struct redraw_context *ctx)
++{
++	struct text_shadow s[TEXT_SHADOW_MAX];
++	int k = text_shadow_read(box->style, &html->unit_len_ctx, scale, s);
++
++	while (k-- > 0) {
++		plot_font_style_t style = *fstyle;
++		unsigned int alpha = s[k].colour >> 24;
++
++		if (alpha == 0)
++			continue;
++		style.size *= scale;
++		style.foreground = nscss_color_to_ns(s[k].colour);
++		style.opacity = html_redraw_text_opacity((plot_style_fixed)
++				((int64_t) PLOT_STYLE_SCALE * alpha / 255));
++		style.shadow_blur = (int) (s[k].blur * PLOT_BLUR_SCALE + 0.5f);
++		if (ctx->plot->text(ctx, &style, x + (int) lroundf(s[k].x),
++				y + (int) lroundf(s[k].y) +
++				font_plot_style_baseline(&style,
++					(int)(box->height * scale)),
++				box->text, length) != NSERROR_OK)
++			return false;
++	}
++	return true;
++}
++
+ static bool html_redraw_text_box(const html_content *html, struct box *box,
+ 		int x, int y, const struct rect *clip, float scale,
+ 		colour current_background_color,
+@@ -4890,6 +4923,9 @@
+ 	length = html_redraw_line_cut(html, box, &fstyle, &mstyle, &mark);
+ 	if (length == 0 && box->length > 0)
+ 		return true;
++	if (!html_redraw_text_shadows(html, box, length, &fstyle, x, y, scale,
++			ctx))	/* unit 808 */
++		return false;
+ 
+ #ifdef __MACOS9__
+ 	/* Knockout defers text callbacks until its queue is flushed. Keep this
+@@ -5355,6 +5391,10 @@
+ 			return HRBSC_ZERO;
+ 	}
+ 
++	/* unit 808: and a clip-path */
++	if (clip_path_has(c))
++		return HRBSC_ZERO;
++
+ 	/* Non-identity -macsurf-transform / transform creates a stacking
+ 	 * context (fixes73 stores non-identity values as non-zero packed
+ 	 * int32; identity is 0). */
+@@ -5523,7 +5563,8 @@
+ 
+ 	for (p = f->parent; p != NULL && p != container && depth < 256;
+ 			p = p->parent, depth++)
+-		if (html_redraw_box_hoisted(p) || box_is_transformed(p))
++		if (html_redraw_box_hoisted(p) || box_is_transformed(p) ||
++				clip_path_has(p))	/* unit 808 */
+ 			return p;
+ 	return NULL;
+ }
+@@ -5578,6 +5619,18 @@
+ 			current_background_color, ctx);
+ }
+ 
++/** Is a box absolutely placed or fixed? Unit 808: a text is not, though it has
++ * the style of its element: it was drawn after all else in that, so its shadow
++ * covered the next text. */
++static bool hrb_is_placed(const struct box *c)
++{
++	return c->style != NULL && c->type != BOX_TEXT &&
++			(css_computed_position(c->style) ==
++				CSS_POSITION_ABSOLUTE ||
++			 css_computed_position(c->style) ==
++				CSS_POSITION_FIXED);
++}
++
+ static bool html_redraw_box_children(const html_content *html, struct box *box,
+ 		int x_parent, int y_parent,
+ 		const struct rect *clip, float scale,
+@@ -5659,10 +5712,7 @@
+ 		 * typesense-minibar magnifier is a form::before (first
+ 		 * child) whose background the in-flow <input> then painted
+ 		 * straight over. */
+-		if (c->style != NULL &&
+-		    (css_computed_position(c->style) ==
+-		     CSS_POSITION_ABSOLUTE ||
+-		     css_computed_position(c->style) == CSS_POSITION_FIXED))
++		if (hrb_is_placed(c))
+ 			continue;
+ 		if (sc_root) {
+ 			if (html_redraw_box_classify(c, &zval) != HRBSC_NONE ||
+@@ -5686,7 +5736,7 @@
+ 	 * float container is outside it, with its own floats. A float's
+ 	 * position is relative to its container: map the container's
+ 	 * document position into this paint through this box's. */
+-	if (ok && (html_redraw_box_hoisted(box) ||
++	if (ok && (html_redraw_box_hoisted(box) || clip_path_has(box) ||
+ 			box_is_transformed(box))) {	/* unit 783 */
+ 		struct box *a;
+ 		int bx, by, dx, dy;
+@@ -5714,10 +5764,7 @@
+ 	 * (f): absolute / fixed children in tree order, after floats
+ 	 * and before the z-index buckets. */
+ 	for (c = box->children; ok && c; c = c->next) {
+-		if (c->style == NULL ||
+-		    (css_computed_position(c->style) !=
+-		     CSS_POSITION_ABSOLUTE &&
+-		     css_computed_position(c->style) != CSS_POSITION_FIXED))
++		if (!hrb_is_placed(c))
+ 			continue;
+ 		if (sc_root) {
+ 			if (html_redraw_box_classify(c, &zval) != HRBSC_NONE ||
+@@ -6131,7 +6178,9 @@
+ 	struct redraw_context filtered;
+ 	int dx, dy, filters = 0;
+ 	float zoom;
+-	bool ok;
++	bool ok, seen = true, shape = false;
++	struct rect inside;	/* unit 808 */
++	const struct rect *outside = clip;
+ 
+ 	/* VitaBrowser unit 619: a zero scale on either axis (scaleX(0),
+ 	 * scale(0) -- the collapsed state of the common hover underline,
+@@ -6208,11 +6257,27 @@
+ 		x_parent += (int) lroundf(ox * k);
+ 		y_parent += (int) lroundf(oy * k);
+ 	}
++	/* unit 808: the shape cuts the box's background, borders, shadows and
++	 * outline, and all that is in it */
++	if (clip_path_has(box)) {
++		seen = clip_path_begin(box, &html->unit_len_ctx, scale * zoom,
++				(x_parent + box->x - box->border[LEFT].width) *
++				scale * zoom,
++				(y_parent + box->y - box->border[TOP].width) *
++				scale * zoom, clip, &inside, &shape, ctx);
++		clip = &inside;
++	}
+ 	if (filters > 0)
+ 		ctx = color_filter_context(ctx, &filtered);
+-	ok = html_redraw_box_inner(html, box, x_parent, y_parent, clip,
++	ok = !seen || html_redraw_box_inner(html, box, x_parent, y_parent, clip,
+ 			scale * zoom, current_background_color, ctx);
+ 	color_filter_pop(filters);
++	if (shape)
++		clip_path_end(ctx);
++	if (clip != outside) {	/* for what comes after it */
++		clip = outside;
++		ok = ctx->plot->clip(ctx, clip) == NSERROR_OK && ok;
++	}
+ 	if (!ok) {
+ 		/* unit 799: what one box could not draw must not take the rest
+ 		 * of the page with it (the gate looks for this line) */
+diff --git a/content/handlers/html/text_shadow.c b/content/handlers/html/text_shadow.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/text_shadow.c
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of VitaBrowser, a fork of NetSurf.
++ * Licensed under the GNU General Public License, version 2.
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 808: see text_shadow.h.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "utils/errors.h"
++#include "netsurf/types.h"
++#include "css/utils.h"
++
++#include "html/bg_layers.h"
++#include "html/text_shadow.h"
++
++/* exported interface documented in html/text_shadow.h */
++int text_shadow_read(const css_computed_style *style,
++		const css_unit_ctx *units, float scale, struct text_shadow *s)
++{
++	lwc_string *text = css_computed_vb_text_shadow(style);
++	const char *p;
++	char *end;
++	int n = 0;
++
++	if (text == NULL)
++		return 0;
++	/* (a text that ends with a 0) */
++	for (p = lwc_string_data(text); n < TEXT_SHADOW_MAX; n++) {
++		s[n].x = (float) html_css_length(&p, style, units, scale, 0);
++		s[n].y = (float) html_css_length(&p, style, units, scale, 0);
++		s[n].blur = (float) html_css_length(&p, style, units, scale, 0);
++		if (s[n].blur < 0)
++			s[n].blur = 0;
++		if (*p == '#') {
++			s[n].colour = (css_color) strtoul(p + 1, &end, 16);
++			p = end;
++		} else {
++			css_computed_color(style, &s[n].colour);
++		}
++		p = strchr(p, ',');
++		if (p == NULL)
++			return n + 1;
++		p += strspn(p, ", ");
++	}
++	return n;
++}
+diff --git a/content/handlers/html/text_shadow.h b/content/handlers/html/text_shadow.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/text_shadow.h
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of VitaBrowser, a fork of NetSurf.
++ * Licensed under the GNU General Public License, version 2.
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 808: text-shadow, read from libcss's text of it
++ * (css_computed_vb_text_shadow()).
++ */
++
++#ifndef NETSURF_HTML_TEXT_SHADOW_H
++#define NETSURF_HTML_TEXT_SHADOW_H
++
++struct text_shadow {
++	float x, y, blur;	/**< device px (scale is in them) */
++	css_color colour;	/**< AARRGGBB */
++};
++
++/** What of a text's shadows is drawn and told: the first ones. */
++#define TEXT_SHADOW_MAX 8
++
++/**
++ * \param s for TEXT_SHADOW_MAX; the first is the uppermost
++ * \return how many
++ */
++int text_shadow_read(const css_computed_style *style,
++		const css_unit_ctx *units, float scale, struct text_shadow *s);
++
++#endif
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -33,6 +33,8 @@
+ #include "content/handlers/html/box_construct.h"
+ #include "content/handlers/html/box_ink.h"
+ #include "content/handlers/html/box_inspect.h"
++#include "content/handlers/html/clip_path.h"
++#include "content/handlers/html/text_shadow.h"
+ #include "content/handlers/html/layout_internal.h"
+ 
+ #include "computed_value.h"
+@@ -1570,33 +1572,20 @@
+ 
+ static void f_text_shadow(struct cv *c, int arg)
+ {
+-	int32_t packed = 0;
+-	uint32_t v;
+-	int h, y, r, g, b;
++	struct text_shadow s[TEXT_SHADOW_MAX];
++	int n = text_shadow_read(c->st, &c->units, 1, s), k;
+ 
+ 	(void) arg;
+-	if (css_computed_macsurf_text_shadow(c->st, &packed) !=
+-			CSS_MACSURF_TEXT_SHADOW_SET)
+-		return;
+-	/* s_macsurf_text_shadow.c: two 6 bit offsets, 4 bit blur, RGB565 */
+-	v = (uint32_t) packed;
+-	h = (int)((v >> 26) & 0x3f);
+-	y = (int)((v >> 20) & 0x3f);
+-	if (h & 0x20) h -= 0x40;
+-	if (y & 0x20) y -= 0x40;
+-	r = (int)((v >> 11) & 0x1f);
+-	g = (int)((v >> 5) & 0x3f);
+-	b = (int)(v & 0x1f);
+-	put_colour(c->out, 0xff000000u |
+-			(uint32_t)((r << 3) | (r >> 2)) << 16 |
+-			(uint32_t)((g << 2) | (g >> 4)) << 8 |
+-			(uint32_t)((b << 3) | (b >> 2)));
+-	put(c->out, " ");
+-	put_px(c->out, h, 0);
+-	put(c->out, " ");
+-	put_px(c->out, y, 0);
+-	put(c->out, " ");
+-	put_px(c->out, (int)((v >> 16) & 0xf), 0);
++	for (k = 0; k < n; k++) {	/* unit 808 */
++		put(c->out, k > 0 ? ", " : "");
++		put_colour(c->out, s[k].colour);
++		put(c->out, " ");
++		put_px(c->out, s[k].x, CV_ERR);
++		put(c->out, " ");
++		put_px(c->out, s[k].y, CV_ERR);
++		put(c->out, " ");
++		put_px(c->out, s[k].blur, CV_ERR);
++	}
+ }
+ 
+ /* ---- grid ---------------------------------------------------------------- */
+@@ -2008,6 +1997,122 @@
+ 	}
+ }
+ 
++/* unit 808: a length that is px and a percentage */
++static void put_px_pct(struct cv_buf *out, double px, double pct, bool is_pct)
++{
++	if (pct == 0 && (px != 0 || !is_pct)) {
++		put_px(out, px, CV_ERR);
++		return;
++	}
++	put(out, px != 0 ? "calc(" : "");
++	put_near(out, pct, CV_ERR);
++	put(out, "%");
++	if (px != 0) {
++		put(out, px < 0 ? " - " : " + ");
++		put_px(out, fabs(px), CV_ERR);
++		put(out, ")");
++	}
++}
++
++static void put_four(struct cv_buf *out, struct cv_buf v[4]);
++
++/* unit 808: read twice, for a box of no size and one of 100px, the difference
++ * is what the percentages are (max() of the two kinds is not so simple, and
++ * comes out as a sum) */
++static void f_clip_path(struct cv *c, int arg)
++{
++	static const char *const side[] = { "", "closest-side",
++			"farthest-side" };
++	struct clip_path_text a, b;
++	int k, i;
++
++	(void) arg;
++	if (!clip_path_read(c->st, &c->units, 1, 0, 0, &a))
++		return;		/* "none" */
++	if (a.kind == 'u') {
++		put(c->out, lwc_string_data(css_computed_vb_clip_path(c->st)));
++		return;
++	}
++	if (!clip_path_read(c->st, &c->units, 1, 100, 100, &b)) {
++		clip_path_text_free(&a);
++		return;
++	}
++#define PUT(i) put_px_pct(c->out, a.v[i], b.v[i] - a.v[i], a.pct[i])
++	switch (a.kind) {
++	case 'i':
++		put(c->out, "inset(");
++		for (k = 0; k < (a.round ? 3 : 1); k++) {
++			struct cv_buf v[4], text = { 0 };
++
++			memset(v, 0, sizeof(v));
++			for (i = 0; i < 4; i++)
++				put_px_pct(&v[i], a.v[4 * k + i],
++						b.v[4 * k + i] - a.v[4 * k + i],
++						a.pct[4 * k + i]);
++			put_four(&text, v);
++			for (i = 0; i < 4; i++)
++				cv_buf_free(&v[i]);
++			if (k == 1) {
++				bool none = true, same = true;
++
++				for (i = 4; i < 12; i++)
++					none = none && b.v[i] == 0;
++				for (i = 4; i < 8; i++)
++					same = same && b.v[i] == b.v[i + 4] &&
++							a.v[i] == a.v[i + 4];
++				if (none) {
++					cv_buf_free(&text);
++					break;
++				}
++				put(c->out, " round ");
++				a.round = !same;
++			} else if (k == 2) {
++				put(c->out, a.round ? " / " : "");
++			}
++			if (k < 2 || a.round)
++				put(c->out, text.p);
++			cv_buf_free(&text);
++		}
++		break;
++	case 'c':
++	case 'e':
++		put(c->out, a.kind == 'c' ? "circle(" : "ellipse(");
++		/* closest-side need not be said */
++		if (a.side[0] != 1 || a.side[1] != 1) {
++			for (k = 0; k < (a.kind == 'c' ? 1 : 2); k++) {
++				put(c->out, k > 0 ? " " : "");
++				if (a.side[k] != 0)
++					put(c->out, side[(int) a.side[k]]);
++				else
++					PUT(k);
++			}
++			put(c->out, a.at ? " " : "");
++		}
++		if (a.at) {
++			put(c->out, "at ");
++			PUT(2);
++			put(c->out, " ");
++			PUT(3);
++		}
++		break;
++	case 'p':
++		put(c->out, a.evenodd ? "polygon(evenodd, " : "polygon(");
++		for (k = 0; k < a.n; k++) {
++			put(c->out, k == 0 ? "" : k % 2 != 0 ? " " : ", ");
++			PUT(k);
++		}
++		break;
++	}
++#undef PUT
++	put(c->out, a.kind == 'b' ? "" : ")");
++	if (a.box != NULL) {
++		put(c->out, a.kind == 'b' ? "" : " ");
++		put(c->out, a.box);
++	}
++	clip_path_text_free(&a);
++	clip_path_text_free(&b);
++}
++
+ /* unit 789: translate, rotate, scale (enum css_vb_transform_part_e) */
+ static void f_transform_part(struct cv *c, int part)
+ {
+@@ -2451,7 +2556,7 @@
+ 	{ "clip", "auto",
+ 		f_clip, 0, NULL, CV_LONG },
+ 	{ "clip-path", "none",
+-		NULL, 0, NULL, CV_LONG },
++		f_clip_path, 0, NULL, CV_LONG },
+ 	{ "color", "rgb(0, 0, 0)",
+ 		f_colour, 0, NULL, CV_LONG | CV_INHERITED },
+ 	{ "color-scheme", "normal",
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -8019,7 +8019,7 @@
+ "\t\t'background-size border border-bottom border-bottom-left-radius border-bottom-right-radius border-collapse border-color ' +\n"
+ "\t\t'border-end-end-radius border-end-start-radius border-left border-radius border-right border-start-end-radius ' +\n"
+ "\t\t'border-start-start-radius border-top-left-radius border-top-right-radius ' +\n"
+-"\t\t'border-spacing border-style border-top border-width bottom box-shadow box-sizing caption-side clear clip ' +\n"
++"\t\t'border-spacing border-style border-top border-width bottom box-shadow box-sizing caption-side clear clip clip-path ' +\n"
+ "\t\t'color column-count column-gap columns content counter-increment counter-reset cursor direction display ' +\n"
+ "\t\t'empty-cells fill filter flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap float font ' +\n"
+ "\t\t'font-family font-size font-style font-variant font-weight gap grid grid-area grid-column grid-row ' +\n"
+@@ -8057,6 +8057,7 @@
+ "\t\tif (/\\b(container|anchor)\\(/.test(v)) return false;\n"
+ "\t\t/* unit 798: not drawn */\n"
+ "\t\tif (/filter$/.test(p) && /\\b(blur|drop-shadow|url)\\(/i.test(v)) return false;\n"
++"\t\tif (/clip-path$/.test(p) && /\\b(path|shape|url)\\(/i.test(v)) return false;\t/* unit 808 */\n"
+ "\t\treturn v !== '' && (typeof g.__vbCssValue !== 'function' || g.__vbCssValue(p, v) !== null);\n"
+ "\t}\n"
+ "\tfunction cond(t) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -8018,7 +8018,7 @@
+ 		'background-size border border-bottom border-bottom-left-radius border-bottom-right-radius border-collapse border-color ' +
+ 		'border-end-end-radius border-end-start-radius border-left border-radius border-right border-start-end-radius ' +
+ 		'border-start-start-radius border-top-left-radius border-top-right-radius ' +
+-		'border-spacing border-style border-top border-width bottom box-shadow box-sizing caption-side clear clip ' +
++		'border-spacing border-style border-top border-width bottom box-shadow box-sizing caption-side clear clip clip-path ' +
+ 		'color column-count column-gap columns content counter-increment counter-reset cursor direction display ' +
+ 		'empty-cells fill filter flex flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap float font ' +
+ 		'font-family font-size font-style font-variant font-weight gap grid grid-area grid-column grid-row ' +
+@@ -8056,6 +8056,7 @@
+ 		if (/\b(container|anchor)\(/.test(v)) return false;
+ 		/* unit 798: not drawn */
+ 		if (/filter$/.test(p) && /\b(blur|drop-shadow|url)\(/i.test(v)) return false;
++		if (/clip-path$/.test(p) && /\b(path|shape|url)\(/i.test(v)) return false;	/* unit 808 */
+ 		return v !== '' && (typeof g.__vbCssValue !== 'function' || g.__vbCssValue(p, v) !== null);
+ 	}
+ 	function cond(t) {
+diff --git a/desktop/knockout.c b/desktop/knockout.c
+--- a/desktop/knockout.c
++++ b/desktop/knockout.c
+@@ -725,6 +725,24 @@
+ }
+ 
+ 
++/**
++ * VitaBrowser unit 808: a shape cuts what is plotted from now on, so what is
++ * kept is drawn first.
++ */
++static nserror
++knockout_plot_clip_path(const struct redraw_context *ctx, const float *p,
++		unsigned int n, bool evenodd, const float transform[6])
++{
++	nserror res;
++
++	if (real_plot.clip_path == NULL)
++		return p == NULL ? NSERROR_OK : NSERROR_NOT_IMPLEMENTED;
++	res = knockout_plot_flush(ctx);
++	if (res != NSERROR_OK && p != NULL)
++		return res;
++	return real_plot.clip_path(ctx, p, n, evenodd, transform);
++}
++
+ static nserror
+ knockout_plot_clip(const struct redraw_context *ctx, const struct rect *clip)
+ {
+@@ -1044,6 +1062,7 @@
+ 	.line = knockout_plot_line,
+ 	.polygon = knockout_plot_polygon,
+ 	.clip = knockout_plot_clip,
++	.clip_path = knockout_plot_clip_path,	/* unit 808 */
+ 	.text = knockout_plot_text,
+ 	.disc = knockout_plot_disc,
+ 	.arc = knockout_plot_arc,
+diff --git a/frontends/vita/plot.c b/frontends/vita/plot.c
+--- a/frontends/vita/plot.c
++++ b/frontends/vita/plot.c
+@@ -79,6 +79,15 @@
+ 
+ static bool vita_text_ready;
+ 
++/** A path's points */
++struct path_pts {
++	float *xy;		/* all subpaths' points */
++	int *counts;		/* points per subpath */
++	bool *closed;
++	unsigned int n, size;	/* points */
++	int nsub, subsize;
++};
++
+ unsigned int vita_plot_calls;
+ 
+ /** Current clip; drawing is suppressed while it is empty. */
+@@ -120,6 +129,121 @@
+ static bool stencil_valid;	/**< the stencil holds stencil_rect */
+ static struct rect stencil_rect;
+ 
++/* Unit 808: a shape (CSS clip-path) that cuts as well as vita_clip.
++ *
++ * It is kept as the runs of pixels it has on each row of the screen, at most a
++ * few KB. What is drawn wholly inside or outside it costs a look at these; a
++ * plain fill that crosses its edge is drawn as the shape itself, antialiased
++ * (shape_fill). Only text, pictures and the like that cross it need the
++ * stencil: what of the clip rectangle is outside the shape is cut out of it, in
++ * one draw, and it stays as it is for what follows. */
++struct clip_shape {
++	struct clip_shape *under;	/**< the one before it, already in it */
++	unsigned int id;
++	struct path_pts *pts;		/**< its outline */
++	enum polyfill_rule rule;
++	int rows;			/**< of row[], while it is made */
++	int row[VITA_SCREEN_HEIGHT + 1];	/**< the first run of a row */
++	int (*run)[2];			/**< from, to */
++	int n, size;
++	bool failed;
++};
++
++static struct clip_shape *vita_shape;
++static unsigned int stencil_shape;	/**< cut into the stencil; 0: none */
++
++/** Is a part of the screen outside the shape that is on (-1), across its edge
++ * (0) or inside it (1)? */
++static int shape_test(int x0, int y0, int x1, int y1)
++{
++	const struct clip_shape *s = vita_shape;
++	bool some = false, all = true;
++	int y, i;
++
++	for (y = y0; y < y1 && !(some && !all); y++) {
++		bool in = false;
++
++		for (i = s->row[y]; i < s->row[y + 1]; i++) {
++			if (s->run[i][0] >= x1 || s->run[i][1] <= x0)
++				continue;
++			some = true;
++			in = s->run[i][0] <= x0 && s->run[i][1] >= x1;
++		}
++		all = all && in;
++	}
++	return !some ? -1 : all ? 1 : 0;
++}
++
++/** Take what is outside the shape out of the stencil, which has the clip
++ * rectangle. */
++static void shape_cut_stencil(const struct clip_shape *s, const struct rect *c)
++{
++	vita2d_color_vertex *v = NULL;
++	unsigned int n = 0, pass, k;
++	int y, end, i;
++
++	for (pass = 0; pass < 2; pass++) {
++		if (pass == 1) {
++			size_t need = n * 6 * sizeof(*v);
++
++			if (n == 0 || vita2d_pool_free_space() < need +
++					1024 * 1024)
++				return;	/* (short of memory: only the rectangle) */
++			v = vita2d_pool_memalign((unsigned int) need,
++					sizeof(*v));
++			if (v == NULL)
++				return;
++			n = 0;
++		}
++		for (y = c->y0; y < c->y1; y = end) {
++			int runs = s->row[y + 1] - s->row[y], x = c->x0;
++
++			/* rows that are the same */
++			for (end = y + 1; end < c->y1 && s->row[end + 1] -
++					s->row[end] == runs && (runs == 0 ||
++					memcmp(s->run + s->row[end],
++						s->run + s->row[y], (size_t)
++						runs * sizeof(s->run[0])) == 0);
++					end++)
++				;
++			for (i = 0; i <= runs; i++) {
++				const int *r = s->run[s->row[y] + i];
++				int to = i == runs ? c->x1 : min(r[0], c->x1);
++
++				if (to > x && pass == 1)
++					for (k = 0; k < 6; k++) {
++						vita2d_color_vertex *t =
++							v + n * 6 + k;
++
++						t->x = (float) (k == 0 ||
++							k == 2 || k == 5 ? x :
++							to);
++						t->y = (float) (k == 0 ||
++							k == 1 || k == 3 ? y :
++							end);
++						t->z = 0.5f;
++						t->color = 0;
++					}
++				n += to > x;
++				if (i < runs)
++					x = max(x, r[1]);
++			}
++		}
++	}
++	/* as vita2d_set_clip_rectangle() does it: nothing passes, and where the
++	 * test fails the stencil is written */
++	sceGxmSetFrontStencilFunc(vita2d_get_context(),
++			SCE_GXM_STENCIL_FUNC_NEVER, SCE_GXM_STENCIL_OP_ZERO,
++			SCE_GXM_STENCIL_OP_ZERO, SCE_GXM_STENCIL_OP_ZERO,
++			0xff, 0xff);
++	vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, v, n * 6);
++	sceGxmSetFrontStencilFunc(vita2d_get_context(),
++			SCE_GXM_STENCIL_FUNC_EQUAL, SCE_GXM_STENCIL_OP_KEEP,
++			SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
++			0xff, 0xff);
++	vita_plot_clip_stats.stencil_writes++;
++}
++
+ static bool rect_inside(int x0, int y0, int x1, int y1, const struct rect *r)
+ {
+ 	return x0 >= r->x0 && y0 >= r->y0 && x1 <= r->x1 && y1 <= r->y1;
+@@ -133,6 +257,7 @@
+ static bool clip_prepare(int x0, int y0, int x1, int y1)
+ {
+ 	const struct rect *c = &vita_clip;
++	unsigned int shape = 0;
+ 
+ 	if (vita_clip_empty)
+ 		return false;
+@@ -142,11 +267,23 @@
+ 		vita_plot_clip_stats.culled++;
+ 		return false;
+ 	}
+-	if (rect_inside(x0, y0, x1, y1, c)) {
++	if (vita_shape != NULL) {
++		int in = shape_test(max(x0, c->x0), max(y0, c->y0),
++				min(x1, c->x1), min(y1, c->y1));
++
++		if (in < 0) {
++			vita_plot_clip_stats.culled++;
++			return false;
++		}
++		shape = in == 0 ? vita_shape->id : 0;
++	}
++	if (shape == 0 && rect_inside(x0, y0, x1, y1, c)) {
+ 		/* Needs no clip -- but a live stencil test for some other
+ 		 * rectangle must not cut it. Disabling is a state change only. */
+ 		if (gpu_clip_on &&
+-		    !rect_inside(x0, y0, x1, y1, &stencil_rect)) {
++		    (!rect_inside(x0, y0, x1, y1, &stencil_rect) ||
++		     (stencil_shape != 0 && (vita_shape == NULL ||
++				vita_shape->id != stencil_shape)))) {
+ 			vita2d_disable_clipping();
+ 			gpu_clip_on = false;
+ 		}
+@@ -155,10 +292,11 @@
+ 	/* Crosses the clip edge: only the stencil can cut it exactly. */
+ 	if (!stencil_valid || stencil_rect.x0 != c->x0 ||
+ 	    stencil_rect.y0 != c->y0 || stencil_rect.x1 != c->x1 ||
+-	    stencil_rect.y1 != c->y1) {
++	    stencil_rect.y1 != c->y1 || stencil_shape != shape) {
+ 		vita2d_set_clip_rectangle(c->x0, c->y0, c->x1, c->y1);
+ 		stencil_rect = *c;
+ 		stencil_valid = true;
++		stencil_shape = 0;
+ 		vita_plot_clip_stats.stencil_writes++;
+ 	}
+ 	if (!gpu_clip_on) {
+@@ -166,17 +304,27 @@
+ 		 * to switch the test on. */
+ 		vita2d_enable_clipping();
+ 		gpu_clip_on = true;
++		stencil_shape = 0;
+ 		vita_plot_clip_stats.stencil_writes++;
+ 	}
++	if (shape != stencil_shape) {	/* unit 808 */
++		shape_cut_stencil(vita_shape, c);
++		stencil_shape = shape;
++	}
+ 	vita_plot_clip_stats.gpu_clipped++;
+ 	return true;
+ }
+ 
++static void shape_pop(void);
++
+ /* exported interface documented in vita/plot.h */
+ void vita_plot_frame_begin(void)
+ {
+ 	memset(&vita_plot_clip_stats, 0, sizeof(vita_plot_clip_stats));
+ 	stencil_valid = false;
++	stencil_shape = 0;
++	while (vita_shape != NULL)	/* (none is left on) */
++		shape_pop();
+ 	if (vita_plot_clip_mode == VITA_CLIP_CPU) {
+ 		/* A stencil mode frame before this one may have left the
+ 		 * test on; switching it off is a state change, no fill. */
+@@ -238,7 +386,9 @@
+ 		if (cx0 != x0 || cy0 != y0 || cx1 != x1 || cy1 != y1)
+ 			vita_plot_clip_stats.cut++;
+ 		x0 = cx0; y0 = cy0; x1 = cx1; y1 = cy1;
+-		clip_prepare(x0, y0, x1, y1);	/* inside now: no stencil */
++		/* inside now: no stencil, but for a shape's edge (unit 808) */
++		if (!clip_prepare(x0, y0, x1, y1))
++			return;
+ 	}
+ 	vita_plot_calls++;
+ 	vita2d_draw_rectangle((float)x0, (float)y0,
+@@ -405,6 +555,8 @@
+ 
+ /* ---- the rectangle contract ---------------------------------------- */
+ 
++static bool shape_fill(int x0, int y0, int x1, int y1, colour c, int bucket);
++
+ static void geom_rect(void *pw, enum vita_geom_kind kind,
+ 		      int x0, int y0, int x1, int y1,
+ 		      colour c, int bucket, bool paint)
+@@ -415,7 +567,8 @@
+ 				      bucket);
+ 		trace("%s", line);
+ 	}
+-	if (paint)
++	if (paint && !(kind == VITA_GEOM_FILL && shape_fill(x0, y0, x1, y1, c,
++			bucket)))
+ 		vita_plot_fill_rect(x0, y0, x1, y1, c, bucket);
+ }
+ 
+@@ -820,14 +973,6 @@
+ 	vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, v, n * 6);
+ }
+ 
+-struct path_pts {
+-	float *xy;		/* all subpaths' points */
+-	int *counts;		/* points per subpath */
+-	bool *closed;
+-	unsigned int n, size;	/* points */
+-	int nsub, subsize;
+-};
+-
+ static bool pts_point(struct path_pts *pp, float x, float y)
+ {
+ 	if (pp->nsub == 0 || pp->n >= 65536)
+@@ -872,8 +1017,9 @@
+  * through the same antialiased scanline filler as path fills, so a
+  * stroke takes its fractional width and a translucent stroke is even
+  * where its quads overlap (nonzero, as the fill above). */
+-static void stroke_fill_polys(const float *xy, const int *counts,
+-			      int nsub, colour c, int bucket)
++static void fill_polys(const float *xy, const int *counts, int nsub,
++		       enum polyfill_rule rule, const struct rect *clip,
++		       colour c, int bucket)
+ {
+ 	struct span_merge m;
+ 	struct path_aa aa;
+@@ -887,13 +1033,14 @@
+ 	aa.m = &m;
+ 	vita_plot_calls++;
+ 	if (bucket > 0 &&
+-	    polyfill_aa(xy, counts, nsub, POLYFILL_NONZERO,
+-			vita_clip.x0, vita_clip.y0, vita_clip.x1,
+-			vita_clip.y1, path_aa_cov, &aa) != 0 &&
++	    polyfill_aa(xy, counts, nsub, rule, clip->x0, clip->y0, clip->x1,
++			clip->y1, path_aa_cov, &aa) != 0 &&
+ 	    !aa.any) {
+-		(void)polyfill(xy, counts, nsub, POLYFILL_NONZERO,
+-			       vita_clip.x0, vita_clip.y0, vita_clip.x1,
+-			       vita_clip.y1, span_cb, &m);
++		/* No memory to start with: the aliased filler. (Out of memory
++		 * part-way keeps the rows already made, so no pixel is blended
++		 * twice.) */
++		(void)polyfill(xy, counts, nsub, rule, clip->x0, clip->y0,
++			       clip->x1, clip->y1, span_cb, &m);
+ 	}
+ 	while (m.n > 0)
+ 		span_flush_one(&m, 0);
+@@ -901,49 +1048,150 @@
+ 	free(aa.q);
+ }
+ 
+-static nserror
+-vita_plot_path(const struct redraw_context *ctx,
+-	       const plot_style_t *pstyle,
+-	       const float *p,
+-	       unsigned int n,
+-	       const float transform[6])
++/** Unit 808: a rectangle filled in one colour inside the shape that is on, if
++ * it crosses its edge. */
++static bool shape_fill(int x0, int y0, int x1, int y1, colour c, int bucket)
++{
++	struct clip_shape *s = vita_shape;
++	struct rect r = { max(x0, vita_clip.x0), max(y0, vita_clip.y0),
++			min(x1, vita_clip.x1), min(y1, vita_clip.y1) };
++
++	/* (a shape in a shape has no outline of its own) */
++	if (s == NULL || s->under != NULL || vita_clip_empty ||
++			r.x0 >= r.x1 || r.y0 >= r.y1 ||
++			vita_plot_clip_mode != VITA_CLIP_CPU ||
++			shape_test(r.x0, r.y0, r.x1, r.y1) != 0)
++		return false;
++	vita_shape = NULL;
++	fill_polys(s->pts->xy, s->pts->counts, s->pts->nsub, s->rule, &r, c,
++			bucket);
++	vita_shape = s;
++	return true;
++}
++
++static void pts_free(struct path_pts *pp)
++{
++	free(pp->xy);
++	free(pp->counts);
++	free(pp->closed);
++}
++
++/** Take the last shape off. */
++static void shape_pop(void)
++{
++	struct clip_shape *s = vita_shape;
++
++	vita_shape = s->under;
++	pts_free(s->pts);
++	free(s->pts);
++	free(s->run);
++	free(s);
++}
++
++static void shape_add(struct clip_shape *s, int x0, int x1)
++{
++	if (s->n == s->size) {
++		int size = s->size ? s->size * 2 : 256;
++		void *run = realloc(s->run, size * sizeof(s->run[0]));
++
++		if (run == NULL) {
++			s->failed = true;
++			return;
++		}
++		s->run = run;
++		s->size = size;
++	}
++	s->run[s->n][0] = x0;
++	s->run[s->n++][1] = x1;
++}
++
++/* polyfill() has a run of a row; the rows come from the top down */
++static void shape_run(void *pw, int y, int x0, int x1)
++{
++	struct clip_shape *s = pw;
++	const struct clip_shape *u = s->under;
++	int i;
++
++	while (s->rows <= y)
++		s->row[s->rows++] = s->n;
++	if (u == NULL) {
++		shape_add(s, x0, x1);
++		return;
++	}
++	for (i = u->row[y]; i < u->row[y + 1]; i++)
++		if (u->run[i][0] < x1 && u->run[i][1] > x0)
++			shape_add(s, max(x0, u->run[i][0]),
++					min(x1, u->run[i][1]));
++}
++
++static void path_points(struct path_pts *pp, const float *p, unsigned int n,
++		const float transform[6]);
++
++/* unit 808: struct plotter_table, clip_path */
++static nserror vita_plot_clip_path(const struct redraw_context *ctx,
++		const float *p, unsigned int n, bool evenodd,
++		const float transform[6])
++{
++	static unsigned int last;
++	struct clip_shape *s;
++
++	(void)ctx;
++	if (p == NULL) {
++		if (vita_shape != NULL)
++			shape_pop();
++		return NSERROR_OK;
++	}
++	s = calloc(1, sizeof(*s));
++	if (s != NULL)
++		s->pts = calloc(1, sizeof(*s->pts));
++	if (s == NULL || s->pts == NULL) {
++		free(s);
++		return NSERROR_NOMEM;
++	}
++	if (++last == 0)
++		last = 1;
++	s->id = last;
++	s->rule = evenodd ? POLYFILL_EVENODD : POLYFILL_NONZERO;
++	s->under = vita_shape;
++	vita_shape = s;
++	path_points(s->pts, p, n, transform);
++	if (polyfill(s->pts->xy, s->pts->counts, s->pts->nsub, s->rule, 0, 0,
++			VITA_SCREEN_WIDTH, VITA_SCREEN_HEIGHT, shape_run, s) !=
++			0 || s->failed) {
++		shape_pop();
++		return NSERROR_NOMEM;
++	}
++	while (s->rows <= VITA_SCREEN_HEIGHT)
++		s->row[s->rows++] = s->n;
++	return NSERROR_OK;
++}
++
++/** The points of a path as the plotters have it, on the screen. */
++static void path_points(struct path_pts *pp, const float *p, unsigned int n,
++		const float transform[6])
+ {
+-	struct path_pts pp;
+ 	unsigned int i = 0;
+ 	float cx = 0, cy = 0;
+-	int k;
+-	/* VitaBrowser patch 315: the filler's spans and the strokes take
+-	 * the style's opacity bucket (an inline SVG inside an opacity
+-	 * group); the trace carries it only when non-solid. */
+-	int bucket = vita_geom_opacity_bucket(pstyle);
+ 
+-	(void)ctx;
+-	if (bucket == VITA_BUCKET_SOLID)
+-		trace("PATH VERTICIES %u WIDTH %f", n,
+-		      plot_style_fixed_to_float(pstyle->stroke_width));
+-	else
+-		trace("PATH VERTICIES %u WIDTH %f OPAQUE %d ALPHA %d", n,
+-		      plot_style_fixed_to_float(pstyle->stroke_width),
+-		      vita_alpha_bucket(bucket), bucket);
+-	memset(&pp, 0, sizeof(pp));
++	memset(pp, 0, sizeof(*pp));
+ 	while (i < n) {
+ 		int cmd = (int)p[i];
+ 		if (cmd == PLOTTER_PATH_MOVE && i + 2 < n) {
+-			if (!pts_subpath(&pp))
++			if (!pts_subpath(pp))
+ 				break;
+ 			path_xform(transform, p[i + 1], p[i + 2], &cx, &cy);
+-			pts_point(&pp, cx, cy);
++			pts_point(pp, cx, cy);
+ 			i += 3;
+ 		} else if (cmd == PLOTTER_PATH_LINE && i + 2 < n) {
+-			if (pp.nsub == 0 && !pts_subpath(&pp))
++			if (pp->nsub == 0 && !pts_subpath(pp))
+ 				break;
+ 			path_xform(transform, p[i + 1], p[i + 2], &cx, &cy);
+-			pts_point(&pp, cx, cy);
++			pts_point(pp, cx, cy);
+ 			i += 3;
+ 		} else if (cmd == PLOTTER_PATH_BEZIER && i + 6 < n) {
+ 			float x1, y1, x2, y2, x3, y3;
+ 			int s;
+-			if (pp.nsub == 0 && !pts_subpath(&pp))
++			if (pp->nsub == 0 && !pts_subpath(pp))
+ 				break;
+ 			path_xform(transform, p[i + 1], p[i + 2], &x1, &y1);
+ 			path_xform(transform, p[i + 3], p[i + 4], &x2, &y2);
+@@ -951,7 +1199,7 @@
+ 			for (s = 1; s <= VITA_BEZIER_SEGMENTS; s++) {
+ 				float t = (float)s / VITA_BEZIER_SEGMENTS;
+ 				float u = 1.0f - t;
+-				pts_point(&pp, u * u * u * cx + 3 * u * u * t * x1 +
++				pts_point(pp, u * u * u * cx + 3 * u * u * t * x1 +
+ 					  3 * u * t * t * x2 + t * t * t * x3,
+ 					  u * u * u * cy + 3 * u * u * t * y1 +
+ 					  3 * u * t * t * y2 + t * t * t * y3);
+@@ -960,46 +1208,46 @@
+ 			cy = y3;
+ 			i += 7;
+ 		} else if (cmd == PLOTTER_PATH_CLOSE) {
+-			if (pp.nsub > 0)
+-				pp.closed[pp.nsub - 1] = true;
++			if (pp->nsub > 0)
++				pp->closed[pp->nsub - 1] = true;
+ 			i += 1;
+ 		} else {
+ 			/* Malformed or truncated path: stop, keep what we have. */
+ 			break;
+ 		}
+ 	}
++}
++
++static nserror
++vita_plot_path(const struct redraw_context *ctx,
++	       const plot_style_t *pstyle,
++	       const float *p,
++	       unsigned int n,
++	       const float transform[6])
++{
++	struct path_pts pp;
++	int k;
++	/* VitaBrowser patch 315: the filler's spans and the strokes take
++	 * the style's opacity bucket (an inline SVG inside an opacity
++	 * group); the trace carries it only when non-solid. */
++	int bucket = vita_geom_opacity_bucket(pstyle);
++
++	(void)ctx;
++	if (bucket == VITA_BUCKET_SOLID)
++		trace("PATH VERTICIES %u WIDTH %f", n,
++		      plot_style_fixed_to_float(pstyle->stroke_width));
++	else
++		trace("PATH VERTICIES %u WIDTH %f OPAQUE %d ALPHA %d", n,
++		      plot_style_fixed_to_float(pstyle->stroke_width),
++		      vita_alpha_bucket(bucket), bucket);
++	path_points(&pp, p, n, transform);
+ 
+ 	if (pstyle->fill_type != PLOT_OP_TYPE_NONE && pp.n >= 3 &&
+-	    !vita_clip_empty) {
+-		struct span_merge m;
+-		struct path_aa aa;
+-		enum polyfill_rule rule = pstyle->fill_type ==
++	    !vita_clip_empty)
++		fill_polys(pp.xy, pp.counts, pp.nsub, pstyle->fill_type ==
+ 			PLOT_OP_TYPE_SOLID_EVENODD ? POLYFILL_EVENODD :
+-			POLYFILL_NONZERO;	/* unit 711 */
+-		m.n = 0;
+-		m.c = pstyle->fill_colour;
+-		m.bucket = bucket;
+-		memset(&aa, 0, sizeof(aa));
+-		aa.m = &m;
+-		vita_plot_calls++;
+-		if (bucket > 0 &&
+-		    polyfill_aa(pp.xy, pp.counts, pp.nsub, rule,
+-				vita_clip.x0, vita_clip.y0, vita_clip.x1,
+-				vita_clip.y1, path_aa_cov, &aa) != 0 &&
+-		    !aa.any) {
+-			/* No memory to start with: the aliased filler. (Out
+-			 * of memory part-way keeps the rows already made, so
+-			 * no pixel is blended twice.) */
+-			(void)polyfill(pp.xy, pp.counts, pp.nsub,
+-				       rule, vita_clip.x0,
+-				       vita_clip.y0, vita_clip.x1,
+-				       vita_clip.y1, span_cb, &m);
+-		}
+-		while (m.n > 0)
+-			span_flush_one(&m, 0);
+-		path_aa_flush(&aa, pstyle->fill_colour, bucket);
+-		free(aa.q);
+-	}
++			POLYFILL_NONZERO,	/* unit 711 */
++			&vita_clip, pstyle->fill_colour, bucket);
+ 	if (pstyle->stroke_type != PLOT_OP_TYPE_NONE &&
+ 	    plot_style_fixed_to_float(pstyle->stroke_width) > 0 &&
+ 	    !vita_clip_empty) {
+@@ -1029,19 +1277,17 @@
+ 					       (int)pstyle->stroke_join,
+ 					       miter);
+ 				if (!o.failed && o.npoly > 0)
+-					stroke_fill_polys(o.xy, o.counts,
+-							  o.npoly,
+-							  pstyle->stroke_colour,
+-							  bucket);
++					fill_polys(o.xy, o.counts, o.npoly,
++						   POLYFILL_NONZERO, &vita_clip,
++						   pstyle->stroke_colour,
++						   bucket);
+ 				free(o.xy);
+ 				free(o.counts);
+ 			}
+ 			at += (unsigned int)pp.counts[k];
+ 		}
+ 	}
+-	free(pp.xy);
+-	free(pp.counts);
+-	free(pp.closed);
++	pts_free(&pp);
+ 	return NSERROR_OK;
+ }
+ 
+@@ -1233,6 +1479,7 @@
+ /** vita2d plotter operations table */
+ static const struct plotter_table plotters = {
+ 	.clip = vita_plot_clip,
++	.clip_path = vita_plot_clip_path,	/* unit 808 */
+ 	.arc = vita_plot_arc,
+ 	.disc = vita_plot_disc,
+ 	.line = vita_plot_line_op,
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -194,6 +194,7 @@
+ 	uint16_t px;
+ 	uint8_t face;
+ 	uint8_t page;
++	uint8_t blur;	/**< unit 808 */
+ 	uint16_t x, y, w, h;
+ 	int16_t left, top;
+ 	bool valid;
+@@ -670,18 +671,115 @@
+ 	return false;
+ }
+ 
++/* Unit 808: the shadows of texts. A blurred glyph is kept in the atlas like any
++ * other, so that a shadow is drawn at the cost of a text. */
++
++/** The largest blur, in 1/PLOT_BLUR_SCALE px: 32 px, with 47 px of blur all
++ * round. A larger one is drawn as this. */
++#define BLUR_MAX (32 * PLOT_BLUR_SCALE)
++
++/** One row or column: three boxes in turn are much like a Gaussian (Filter
++ * Effects 1, <feGaussianBlur>); box[] has what is before and after a pixel. */
++static void blur_line(uint16_t *v, int n, int step, int box[3][2],
++		uint16_t *tmp)
++{
++	int pass, i;
++
++	for (pass = 0; pass < 3; pass++) {
++		int before = box[pass][0], after = box[pass][1];
++		uint32_t sum = 0, size = (uint32_t) (before + after + 1);
++
++		for (i = 0; i < n; i++)
++			tmp[i] = v[i * step];
++		for (i = 0; i < after && i < n; i++)
++			sum += tmp[i];
++		for (i = 0; i < n; i++) {
++			if (i + after < n)
++				sum += tmp[i + after];
++			v[i * step] = (uint16_t) (sum / size);
++			if (i - before >= 0)
++				sum -= tmp[i - before];
++		}
++	}
++}
++
++/** One of less than 1.6 px: a box would be one pixel. */
++static void blur_line_small(uint16_t *v, int n, int step, uint32_t side)
++{
++	uint32_t last = 0;
++	int i;
++
++	for (i = 0; i < n; i++) {
++		uint32_t is = v[i * step];
++		uint32_t next = i + 1 < n ? v[(i + 1) * step] : 0;
++
++		v[i * step] = (uint16_t) ((is * (256 - 2 * side) +
++				(last + next) * side) / 256);
++		last = is;
++	}
++}
++
++/** The coverage of a glyph, blurred; NULL: no memory.
++ * \param pad set to how much is added on each side */
++static uint16_t *blur_glyph(const FT_Bitmap *bm, int blur, int *pad)
++{
++	float dev = (float) blur / PLOT_BLUR_SCALE / 2;
++	int d = (int) (dev * 1.8799712f + 0.5f), w, h, x, y;
++	int box[3][2] = { { d / 2, d / 2 }, { d / 2, d / 2 }, { d / 2, d / 2 } };
++	uint16_t *v, *tmp;
++
++	if (d > 1 && d % 2 == 0) {
++		box[0][1]--;
++		box[1][0]--;
++	}
++	*pad = d < 2 ? 1 : 3 * (d / 2);
++	w = (int) bm->width + 2 * *pad;
++	h = (int) bm->rows + 2 * *pad;
++	v = calloc((size_t) w * h + (w > h ? w : h), sizeof(*v));
++	if (v == NULL)
++		return NULL;
++	tmp = v + (size_t) w * h;
++	for (y = 0; y < (int) bm->rows; y++) {
++		const unsigned char *src = bm->buffer + (bm->pitch >= 0 ?
++				y * bm->pitch :
++				((int) bm->rows - 1 - y) * -bm->pitch);
++
++		for (x = 0; x < (int) bm->width; x++)
++			v[(y + *pad) * w + *pad + x] = (uint16_t) (256 *
++				(bm->pixel_mode != FT_PIXEL_MODE_MONO ? src[x] :
++				 src[x >> 3] & (0x80 >> (x & 7)) ? 255 : 0));
++	}
++	for (y = 0; y < h; y++)
++		if (d < 2)
++			blur_line_small(v + y * w, w, 1,
++					(uint32_t) (dev * dev * 128));
++		else
++			blur_line(v + y * w, w, 1, box, tmp);
++	for (x = 0; x < w; x++)
++		if (d < 2)
++			blur_line_small(v + x, h, w,
++					(uint32_t) (dev * dev * 128));
++		else
++			blur_line(v + x, h, w, box, tmp);
++	return v;
++}
++
+ /** The atlas entry for a resolved glyph, rendering it on first use. */
+-static const struct glyph_entry *glyph_get(int face, uint32_t gi, int px)
++static const struct glyph_entry *glyph_get(int face, uint32_t gi, int px,
++		int blur)
+ {
+-	struct glyph_entry *g = &glyph_cache[hash3(gi, (uint32_t)px,
++	struct glyph_entry *g = &glyph_cache[hash3(gi, (uint32_t)(px | blur << 16),
+ 						   (uint32_t)face) % GLYPH_CACHE];
+ 	FT_Bitmap *bm;
+ 	FT_Face f;
+ 	int page, x, y, r, c;
+ 	unsigned char *dst;
+ 	unsigned int stride;
++	uint16_t *soft = NULL;
++	int pad = 0, w, h;
+ 
+-	if (g->valid && g->gi == gi && g->px == px && g->face == face) {
++	if (g->valid && g->gi == gi && g->px == px && g->face == face &&
++	    g->blur == blur) {
+ 		vita_text_stats.atlas_hits++;
+ 		return g;
+ 	}
+@@ -689,25 +787,42 @@
+ 	if (f == NULL || FT_Load_Glyph(f, gi, FT_LOAD_RENDER) != 0)
+ 		return NULL;
+ 	bm = &f->glyph->bitmap;
++	if (blur > 0 && bm->width > 0 && bm->rows > 0) {
++		/* (half of the atlas is for the texts themselves) */
++		if (page_cur >= ATLAS_PAGES / 2)
++			return NULL;
++		soft = blur_glyph(bm, blur, &pad);
++		if (soft == NULL)
++			return NULL;
++	}
++	w = (int)bm->width + 2 * pad;
++	h = (int)bm->rows + 2 * pad;
+ 	g->valid = false;
+ 	g->gi = gi;
+ 	g->px = (uint16_t)px;
+ 	g->face = (uint8_t)face;
+-	g->w = (uint16_t)bm->width;
+-	g->h = (uint16_t)bm->rows;
+-	g->left = (int16_t)f->glyph->bitmap_left;
+-	g->top = (int16_t)f->glyph->bitmap_top;
++	g->blur = (uint8_t)blur;
++	g->w = (uint16_t)w;
++	g->h = (uint16_t)h;
++	g->left = (int16_t)(f->glyph->bitmap_left - pad);
++	g->top = (int16_t)(f->glyph->bitmap_top + pad);
+ 	g->page = 0;
+ 	g->x = g->y = 0;
+ 	if (bm->width > 0 && bm->rows > 0) {
+-		if (!atlas_place((int)bm->width, (int)bm->rows, &page, &x, &y))
++		if (!atlas_place(w, h, &page, &x, &y)) {
++			free(soft);
+ 			return NULL;
++		}
+ 		g->page = (uint8_t)page;
+ 		g->x = (uint16_t)x;
+ 		g->y = (uint16_t)y;
+ 		dst = vita2d_texture_get_datap(pages[page].tex);
+ 		stride = vita2d_texture_get_stride(pages[page].tex);
+-		for (r = 0; r < (int)bm->rows; r++) {
++		for (r = 0; soft != NULL && r < h; r++)
++			for (c = 0; c < w; c++)
++				dst[(y + r) * stride + x + c] = (unsigned char)
++						(soft[r * w + c] >> 8);
++		for (r = 0; soft == NULL && r < (int)bm->rows; r++) {
+ 			const unsigned char *src = bm->buffer +
+ 				(bm->pitch >= 0 ? r * bm->pitch :
+ 				 ((int)bm->rows - 1 - r) * -bm->pitch);
+@@ -721,6 +836,7 @@
+ 			}
+ 		}
+ 	}
++	free(soft);
+ 	vita_text_stats.rasterised++;
+ 	g->valid = true;
+ 	return g;
+@@ -831,7 +947,7 @@
+ 
+ 		i = utf8_next(text, vlen, i);
+ 		if (e->cp >= 0x20 && e->cp != 0x20 && e->cp != 0xa0) {
+-			g = glyph_get(e->face, e->gi, e->px);
++			g = glyph_get(e->face, e->gi, e->px, style->blur);
+ 			if (g == NULL) {
+ 				vita_text_stats.dropped++;
+ 			} else if (g->w > 0 && g->h > 0 && unbatched()) {
+@@ -961,6 +1077,7 @@
+ 	style->word_spacing = 0;
+ 	style->weight = 400;
+ 	style->web = 0;
++	style->blur = 0;
+ }
+ 
+ /* unit 648: CSS weight distance from a face's weights */
+@@ -1050,6 +1167,9 @@
+ 	style->letter_spacing = fstyle->letter_spacing;
+ 	style->word_spacing = fstyle->word_spacing;
+ 	style->weight = fstyle->weight;
++	style->blur = fstyle->shadow_blur <= 0 ? 0 :	/* unit 808 */
++			fstyle->shadow_blur > BLUR_MAX ? BLUR_MAX :
++			fstyle->shadow_blur;
+ 	style->web = web_pick(fstyle, style->italic, fstyle->weight);
+ }
+ 
+diff --git a/frontends/vita/text.h b/frontends/vita/text.h
+--- a/frontends/vita/text.h
++++ b/frontends/vita/text.h
+@@ -63,6 +63,8 @@
+ 	int weight;		/**< unit 648: CSS weight, 100..900 */
+ 	int web;		/**< unit 648: 1 + the web face that stands for
+ 				 * the style's @font-face family, 0 = none */
++	int blur;		/**< unit 808: a shadow's radius, in
++				 * 1/PLOT_BLUR_SCALE px; not for measuring */
+ };
+ 
+ /** Counters since start-up, for the diagnostics. */
+diff --git a/include/netsurf/plot_style.h b/include/netsurf/plot_style.h
+--- a/include/netsurf/plot_style.h
++++ b/include/netsurf/plot_style.h
+@@ -171,6 +171,9 @@
+ /** Units of plot_font_style_t letter_spacing / word_spacing per pixel. */
+ #define PLOT_SPACING_SCALE 256
+ 
++/** Units of plot_font_style_t shadow_blur per pixel. */
++#define PLOT_BLUR_SCALE 4
++
+ /**
+  * Font style for plotting
+  */
+@@ -204,6 +207,9 @@
+ 	 * already in NetSurf BGR byte order (R in low byte). */
+ 	int shadow_x;
+ 	int shadow_y;
++	/* unit 808: the plotters look at this one only: the text is a shadow,
++	 * which html/redraw.c has moved, to be blurred: the CSS radius (twice the
++	 * deviation) in 1/PLOT_BLUR_SCALE px, 0 for none */
+ 	int shadow_blur;
+ 	colour shadow_color;
+ 	/* fixes71: -macsurf-transform packed value (same layout as
+diff --git a/include/netsurf/plotters.h b/include/netsurf/plotters.h
+--- a/include/netsurf/plotters.h
++++ b/include/netsurf/plotters.h
+@@ -327,6 +327,26 @@
+ 			size_t length);
+ 
+ 	/**
++	 * VitaBrowser unit 808: draw only what is inside a path as well, from
++	 * now on (and inside the shapes that are on already).
++	 *
++	 * optional, may be NULL. The clip rectangle goes on as before.
++	 *
++	 * \param ctx The current redraw context.
++	 * \param p The path, as for path above. NULL: take the last one off.
++	 * \param n number of elements in it
++	 * \param evenodd the rule for what is inside; else non-zero
++	 * \param transform A transform to apply to it.
++	 * \return NSERROR_OK; else there is no new shape to take off
++	 */
++	nserror (*clip_path)(
++			const struct redraw_context *ctx,
++			const float *p,
++			unsigned int n,
++			bool evenodd,
++			const float transform[6]);
++
++	/**
+ 	 * Start of a group of objects.
+ 	 *
+ 	 * optional, may be NULL. Used when plotter implements export

@@ -86,6 +86,17 @@ void vita2d_clear_screen(void) { vlogf("clear"); }
 void vita2d_swap_buffers(void) { vlogf("swap"); }
 void vita2d_set_clear_color(unsigned int c) { vlogf("clearcolor #%08x", c); }
 void vita2d_set_vblank_wait(int e) { (void)e; }
+SceGxmContext *vita2d_get_context(void) { return NULL; }
+void sceGxmSetFrontStencilFunc(SceGxmContext *context, SceGxmStencilFunc func,
+		SceGxmStencilOp stencilFail, SceGxmStencilOp depthFail,
+		SceGxmStencilOp depthPass, unsigned char compareMask,
+		unsigned char writeMask)
+{
+	(void)context; (void)depthFail; (void)depthPass; (void)compareMask;
+	(void)writeMask;
+	vlogf("stencil func %#x fail %u", (unsigned int)func,
+	      (unsigned int)stencilFail);
+}
 void vita2d_enable_clipping(void) { vlogf("clip-on"); }
 void vita2d_disable_clipping(void) { vlogf("clip-off"); }
 void vita2d_set_clip_rectangle(int a, int b, int c, int d)

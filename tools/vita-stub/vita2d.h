@@ -96,4 +96,26 @@ typedef struct vita2d_texture_vertex {
 
 void vita2d_draw_array_textured(const vita2d_texture *texture, SceGxmPrimitiveType mode, const vita2d_texture_vertex *vertices, size_t count, unsigned int color);
 
+/* psp2/gxm.h and vita2d_get_context(): the stencil, for shapes that cut (unit
+ * clip; frontends/vita/plot.c, shape_cut_stencil). */
+typedef struct SceGxmContext SceGxmContext;
+
+typedef enum SceGxmStencilFunc {
+	SCE_GXM_STENCIL_FUNC_NEVER       = 0x00000000u,
+	SCE_GXM_STENCIL_FUNC_EQUAL       = 0x04000000u,
+	SCE_GXM_STENCIL_FUNC_ALWAYS      = 0x0E000000u
+} SceGxmStencilFunc;
+
+typedef enum SceGxmStencilOp {
+	SCE_GXM_STENCIL_OP_KEEP      = 0x00000000u,
+	SCE_GXM_STENCIL_OP_ZERO      = 0x00000001u,
+	SCE_GXM_STENCIL_OP_REPLACE   = 0x00000002u
+} SceGxmStencilOp;
+
+SceGxmContext *vita2d_get_context(void);
+void sceGxmSetFrontStencilFunc(SceGxmContext *context, SceGxmStencilFunc func,
+		SceGxmStencilOp stencilFail, SceGxmStencilOp depthFail,
+		SceGxmStencilOp depthPass, unsigned char compareMask,
+		unsigned char writeMask);
+
 #endif

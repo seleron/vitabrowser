@@ -38059,3 +38059,23 @@ Memory-error build (ASan with libcss, leaks, UBSan) with units 806 and 807: 831 
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate807.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 808: clip-path and text-shadow
+
+**Problem.** `clip-path` was not known: everything was painted whole and could be tapped, and `@supports (clip-path: ...)` said no. `text-shadow` was read under another name and never drawn.
+
+**Fix (patch 808, libcss and netsurf).** `clip-path` with `inset()`, `rect()`, `xywh()`, `circle()`, `ellipse()`, `polygon()` cuts a box and all in it, and taps beside the shape miss. `path()` and `shape()` are refused, so that an older declaration goes on. Up to eight text shadows are drawn, with a real blur; a blurred glyph is kept in the glyph atlas, so a shadow costs as much as a text. Text directly in an absolutely placed box is now drawn in its turn, not after all else in that box.
+
+**Cost.** A rectangle costs nothing. A shape takes a few KB while it is on; a plain fill across its edge is 20 to 40 small draws for a 70x50 box, text and pictures across it write the stencil. GPU time is not known: the simulator has none.
+
+**Tests.** `CSS-808-clip`: 1955 of 1955 points as in Chromium (1206 before). `JS-808-clip`: 1085 of 1085 values and taps (419). `CSS-808-text-shadow`: 315 of 315 sharp points, 905 of 905 blurred ones within 14 of 255 (287, 723). `JS-808-text-shadow`: 39 of 39 (11). `CSS-supports-absent` asks for `mix-blend-mode` now, which is still missing.
+Taking out 51 parts one by one: 43 were noticed. Not noticed: two that only change speed or how smooth an edge is, and six guards (the clip rectangle after the box, an empty clip, shapes left over from a frame, blurs of about 1 px, the blur in the glyph cache's key, the half of the atlas kept for texts).
+
+Memory-error build (ASan with libcss, leaks, UBSan) with unit 809: 840 pages, no report. Two pages with hundreds of forced layouts (`HTML-806-quirks`, `HTML-806-margins`) pass only in part there: the build is about ten times slower and the limit on a script's extra layouts is reached, after which it reads old numbers. The normal build reaches no limit on them; the Vita, slower too, may.
+726 still pages against Chromium's picture, with unit 809: mean distance 0.926 before and after, none more than 0.07 farther.
+
+**Left.** To be looked at on the Vita first: `CSS-808-clip`, the pictures and texts under `circle()` and `polygon()`, since the stencil is used as libvita2d's code reads, and the simulator was written from the same reading. Plain inline elements are not cut. Under `opacity` a shadow shows through its text. An inherited shadow in `em` uses the child's font size. Underlines, buttons and fields have no shadow.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate808.log exit 0, on the stack through the unit before it.

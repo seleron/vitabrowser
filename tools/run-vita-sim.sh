@@ -973,6 +973,10 @@ JS-805-selectors file:///app0:/testpages/JS-805-selectors.html
 HTML-806-quirks file:///app0:/testpages/HTML-806-quirks.html
 HTML-806-margins file:///app0:/testpages/HTML-806-margins.html
 JS-807-left-open file:///app0:/testpages/JS-807-left-open.html
+JS-808-clip file:///app0:/testpages/JS-808-clip.html
+JS-808-text-shadow file:///app0:/testpages/JS-808-text-shadow.html
+CSS-808-clip file:///app0:/testpages/CSS-808-clip.html
+CSS-808-text-shadow file:///app0:/testpages/CSS-808-text-shadow.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4342,6 +4346,24 @@ cl807=$(pgseg JS-807-left-open | sed -n 's/.*\(CL807: [0-9]*\/[0-9]* passed\).*/
 echo "  JS-807-left-open: ${cl807:-no result} (CL807: 285/285 passed)"
 pgseg JS-807-left-open | grep -o '\[js\] CL807 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$cl807" = "CL807: 285/285 passed" ] || fail "values left open, calc() in scripts (JS-807-left-open)"
+# Unit 808: clip-path and text-shadow: values, taps, and points of the pictures (Chromium's; samples-808-*.txt).
+r808=$(pgseg JS-808-clip | sed -n 's/.*\(JSCLIP: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+t808=$(pgseg JS-808-text-shadow | sed -n 's/.*\(JSTSH: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+pts808() {	# PAGE SAMPLES TOLERANCE
+	pg808=$(ls "$OUT"/snaps/N-*-$1.png 2>/dev/null | head -1)
+	[ -n "$pg808" ] || return 0
+	python3 "$ROOT/tools/vita-sim/png-pixel.py" "$pg808" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/$2") | paste -d' ' - "$ROOT/tools/vita-sim/$2" | \
+		awk -v t=$3 '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > t || d < -t) bad = 1 }
+			if (!bad) n++; else if (b++ < 6) printf " %s=%s,%s,%s", $1, $2, $3, $4 } END { printf "|%d of %d", n, NR }'
+}
+p808=$(pts808 CSS-808-clip samples-808-clip.txt 3)
+s808=$(pts808 CSS-808-text-shadow samples-808-text-shadow.txt 3)
+b808=$(pts808 CSS-808-text-shadow samples-808-text-shadow-soft.txt 14)
+echo "  JS-808-clip: ${r808:-no result} (JSCLIP: 1085/1085 passed), JS-808-text-shadow: ${t808:-no result} (JSTSH: 39/39 passed)"
+echo "  CSS-808-clip: ${p808:-no picture} (1955 of 1955), CSS-808-text-shadow: ${s808:-no picture} (315 of 315), blurred ${b808:-no picture} (905 of 905)"
+{ pgseg JS-808-clip; pgseg JS-808-text-shadow; } | grep -o '\[js\] .*FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r808" = "JSCLIP: 1085/1085 passed" ] && [ "$t808" = "JSTSH: 39/39 passed" ] || fail "clip-path, text-shadow (JS-808-clip, JS-808-text-shadow)"
+[ "$p808" = "|1955 of 1955" ] && [ "$s808" = "|315 of 315" ] && [ "$b808" = "|905 of 905" ] || fail "clip-path, text-shadow: pictures (CSS-808-clip, CSS-808-text-shadow)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

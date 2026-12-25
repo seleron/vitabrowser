@@ -1,0 +1,672 @@
+# libcss: clip-path and text-shadow (patch 808)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 807)
+#
+#
+# - p_vb_background.c: both are checked and kept as text (vb_grid_str), like the lists of backgrounds. clip-path:
+#   inset(), rect(), xywh(), circle(), ellipse(), polygon(), boxes; path() and shape() are refused, so that an
+#   older declaration goes on. text-shadow is inherited and may have several shadows.
+diff --git a/include/libcss/computed.h b/include/libcss/computed.h
+--- a/include/libcss/computed.h
++++ b/include/libcss/computed.h
+@@ -642,6 +642,17 @@
+ int32_t css_computed_vb_own_line_clamp(const css_computed_style *style,
+ 		bool *vertical, bool *legacy_box);
+ 
++/* VitaBrowser unit 808: clip-path, NULL for none: `inset(1px 50% 0px 0px
++ * round 4px)`, `circle(closest-side at left top)`, `ellipse(..)`,
++ * `polygon(evenodd, 0px 0px, ..)`, any of them with a box after it, a box alone
++ * (`content-box`), or `url("..")`. Names are in small letters; lengths are as
++ * written, math functions too. Lifetime tied to the style. */
++lwc_string *css_computed_vb_clip_path(const css_computed_style *style);
++
++/* Unit 808: text-shadow, NULL for none: `1px 2em 0px #ff112233, ..`, always
++ * three lengths and a colour (AARRGGBB, or currentcolor). */
++lwc_string *css_computed_vb_text_shadow(const css_computed_style *style);
++
+ /* VitaBrowser unit 802: a css_text_wrap_style_e */
+ uint8_t css_computed_text_wrap_style(const css_computed_style *style);
+ 
+diff --git a/include/libcss/properties.h b/include/libcss/properties.h
+--- a/include/libcss/properties.h
++++ b/include/libcss/properties.h
+@@ -214,6 +214,8 @@
+ 	CSS_PROP_VB_LINE_CLAMP                  = 0x0c3, /* VitaBrowser 791 */
+ 	CSS_PROP_VB_BOX_ORIENT                  = 0x0c4,
+ 	CSS_PROP_VB_TEXT_WRAP_STYLE             = 0x0c5, /* VitaBrowser 802 */
++	CSS_PROP_VB_CLIP_PATH                   = 0x0c6, /* VitaBrowser clip */
++	CSS_PROP_VB_TEXT_SHADOW                 = 0x0c7,
+ 	CSS_N_PROPERTIES
+ };
+ 
+@@ -237,6 +239,12 @@
+ 	CSS_VB_BG_POSITION,
+ 	CSS_VB_BG_SIZE,
+ 	CSS_VB_BG_REPEAT,
++	/* unit 808: clip-path, checked, as p_vb_background.c writes it. NULL:
++	 * none; css_computed_vb_clip_path() */
++	CSS_VB_CLIP_PATH,
++	/* text-shadow, which is inherited: NULL is what the parent has, till the
++	 * style is composed; css_computed_vb_text_shadow() */
++	CSS_VB_TEXT_SHADOW,
+ 	CSS_VB_GRID_STRS
+ };
+ 
+diff --git a/src/parse/important.c b/src/parse/important.c
+--- a/src/parse/important.c
++++ b/src/parse/important.c
+@@ -525,6 +525,8 @@
+ 			case CSS_PROP_VB_BG_POSITION:
+ 			case CSS_PROP_VB_BG_SIZE:
+ 			case CSS_PROP_VB_BG_REPEAT:
++			case CSS_PROP_VB_CLIP_PATH:	/* VitaBrowser clip */
++			case CSS_PROP_VB_TEXT_SHADOW:
+ 				if (value == 0x0080)
+ 					offset++; /* one packed word */
+ 				break;
+diff --git a/src/parse/properties/p_vb_background.c b/src/parse/properties/p_vb_background.c
+--- a/src/parse/properties/p_vb_background.c
++++ b/src/parse/properties/p_vb_background.c
+@@ -1086,3 +1086,387 @@
+ 	(void) result;
+ 	return CSS_INVALID;
+ }
++
++/* ---- clip-path (unit 808) ------------------------------------------------ *
++ *
++ * One string (css_computed_vb_clip_path()), which html/clip_path.c reads. It is
++ * here because it is made of the same things. rect() and xywh() become the
++ * inset() that they are; path() and shape() are not taken, so that what an
++ * older declaration has goes on; url() is, as in browsers, and clips nothing.
++ */
++
++/* a length that is not less than 0 (what a calc() comes to is not known) */
++static bool put_size_length(struct text *t, const parserutils_vector *vector,
++		int32_t *ctx)
++{
++	size_t at = t->n;
++
++	if (!put_length(t, vector, ctx, false) || t->d[at] == '-')
++		return false;
++	consumeWhitespace(vector, ctx);
++	return true;
++}
++
++/* one to four lengths, all four written out */
++static bool put_four(struct text *t, const parserutils_vector *vector,
++		int32_t *ctx, bool sizes)
++{
++	struct text v[4];
++	int n, k;
++	bool ok = true;
++
++	memset(v, 0, sizeof(v));
++	for (n = 0; ok && n < 4; n++) {
++		const css_token *token = parserutils_vector_peek(vector, *ctx);
++
++		if (token == NULL || tokenIsChar(token, ')') ||
++				tokenIsChar(token, '/') ||
++				token->type == CSS_TOKEN_IDENT)
++			break;
++		ok = sizes ? put_size_length(&v[n], vector, ctx) :
++				put_length(&v[n], vector, ctx, false);
++		consumeWhitespace(vector, ctx);
++	}
++	ok = ok && n > 0;
++	for (k = 0; ok && k < 4; k++) {
++		put(t, k > 0 ? " " : "");
++		put(t, v[k < n ? k : k == 3 && n > 1 ? 1 : 0].d);
++	}
++	for (k = 0; k < 4; k++)
++		free(v[k].d);
++	return ok;
++}
++
++/* the end of inset(), rect() and xywh(): [round <border-radius>] */
++static bool put_round(struct text *t, const parserutils_vector *vector,
++		int32_t *ctx)
++{
++	int32_t at;
++
++	consumeWhitespace(vector, ctx);
++	if (!is_word(parserutils_vector_peek(vector, *ctx), "round"))
++		return true;
++	parserutils_vector_iterate(vector, ctx);
++	consumeWhitespace(vector, ctx);
++	put(t, " round ");
++	at = *ctx;
++	if (!put_four(t, vector, ctx, true))
++		return false;
++	put(t, " / ");
++	if (tokenIsChar(parserutils_vector_peek(vector, *ctx), '/')) {
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++		return put_four(t, vector, ctx, true);
++	}
++	return put_four(t, vector, &at, true);
++}
++
++/* rect(top right bottom left), xywh(x y width height) */
++static bool put_rect(struct text *t, const parserutils_vector *vector,
++		int32_t *ctx, bool xywh)
++{
++	struct text v[4];
++	bool ok = true, is_auto[4];
++	int n;
++
++	memset(v, 0, sizeof(v));
++	for (n = 0; ok && n < 4; n++) {
++		consumeWhitespace(vector, ctx);
++		is_auto[n] = !xywh && is_word(parserutils_vector_peek(vector,
++				*ctx), "auto");
++		if (is_auto[n]) {
++			parserutils_vector_iterate(vector, ctx);
++			continue;
++		}
++		ok = xywh && n > 1 ? put_size_length(&v[n], vector, ctx) :
++				put_length(&v[n], vector, ctx, false);
++	}
++	for (n = 0; ok && n < 4; n++) {
++		/* the inset of this side: top right bottom left */
++		static const int of[] = { 1, 2, 3, 0 }, at[] = { 0, 0, 1, 0 };
++		int k = xywh ? of[n] : n;
++
++		put(t, n > 0 ? " " : "");
++		if (is_auto[n]) {
++			put(t, "0%");
++			continue;
++		}
++		if (n == 1 || n == 2) {
++			put(t, "calc(100% - ");
++			if (xywh) {
++				put(t, v[at[n]].d);
++				put(t, " - ");
++			}
++		}
++		put(t, v[k].d);
++		put(t, n == 1 || n == 2 ? ")" : "");
++	}
++	for (n = 0; n < 4; n++)
++		free(v[n].d);
++	return ok && put_round(t, vector, ctx);
++}
++
++/* Is what put_position() has written a <position>? (A background's may have three
++ * values, and it does not look at the words.) */
++static bool is_position(const char *p)
++{
++	static const char *const good[] = { "h", "v", "c", "L", "hv", "vh",
++			"hc", "ch", "vc", "cv", "cc", "hL", "LL", "Lv", "cL",
++			"Lc", "hLvL", "vLhL", NULL };
++	char have[5];
++	int n = 0, i, deep;
++
++	while (*p != '\0' && n < 4) {
++		for (i = 0; sides[i] != NULL; i++)
++			if (strncasecmp(p, sides[i], strlen(sides[i])) == 0)
++				break;
++		have[n++] = "hhvvcL"[i];
++		for (deep = 0; *p != '\0' && (deep > 0 || *p != ' '); p++)
++			deep += (*p == '(') - (*p == ')');
++		p += *p == ' ';
++	}
++	have[n] = '\0';
++	for (i = 0; good[i] != NULL; i++)
++		if (strcmp(good[i], have) == 0)
++			return *p == '\0';
++	return false;
++}
++
++/* the radii of a circle or an ellipse, and [at <position>] */
++static bool put_round_shape(struct text *t, const parserutils_vector *vector,
++		int32_t *ctx, int radii)
++{
++	const css_token *token;
++	int n = 0;
++
++	for (;;) {
++		consumeWhitespace(vector, ctx);
++		token = parserutils_vector_peek(vector, *ctx);
++		if (token == NULL || tokenIsChar(token, ')') ||
++				is_word(token, "at"))
++			break;
++		if (n++ == radii)
++			return false;
++		put(t, n > 1 ? " " : "");
++		if (is_word(token, "closest-side") ||
++				is_word(token, "farthest-side")) {
++			put_token(t, token);
++			parserutils_vector_iterate(vector, ctx);
++		} else if (!put_size_length(t, vector, ctx)) {
++			return false;
++		}
++	}
++	if (n != 0 && n != radii)
++		return false;
++	if (is_word(token, "at")) {
++		size_t at;
++
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++		put(t, n > 0 ? " at " : "at ");
++		at = t->n;
++		return put_position(t, vector, ctx) && !t->failed &&
++				is_position(t->d + at);
++	}
++	return true;
++}
++
++static bool put_polygon(struct text *t, const parserutils_vector *vector,
++		int32_t *ctx)
++{
++	const css_token *token;
++
++	consumeWhitespace(vector, ctx);
++	token = parserutils_vector_peek(vector, *ctx);
++	if (is_word(token, "evenodd") || is_word(token, "nonzero")) {
++		put(t, is_word(token, "evenodd") ? "evenodd, " : "");
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++		if (!tokenIsChar(parserutils_vector_iterate(vector, ctx), ','))
++			return false;
++	}
++	for (;;) {
++		consumeWhitespace(vector, ctx);
++		if (!put_length(t, vector, ctx, false))
++			return false;
++		put(t, " ");
++		consumeWhitespace(vector, ctx);
++		if (!put_length(t, vector, ctx, false))
++			return false;
++		consumeWhitespace(vector, ctx);
++		if (!tokenIsChar(parserutils_vector_peek(vector, *ctx), ','))
++			return true;
++		parserutils_vector_iterate(vector, ctx);
++		put(t, ", ");
++	}
++}
++
++css_error css__parse_vb_clip_path(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	static const char *const boxes[] = { "border-box", "padding-box",
++			"content-box", "margin-box", "fill-box", "stroke-box",
++			"view-box", NULL };
++	static const char *const shapes[] = { "inset", "rect", "xywh",
++			"circle", "ellipse", "polygon" };
++	int32_t orig_ctx = *ctx;
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	struct text t = { NULL, 0, 0, false };
++	enum flag_value flag;
++	css_error error = CSS_INVALID;
++	const char *box = NULL;
++	bool shape = false;
++
++	if (token == NULL)
++		return CSS_INVALID;
++	flag = get_css_flag_value(c, token);
++	if (flag != FLAG_VALUE__NONE) {
++		parserutils_vector_iterate(vector, ctx);
++		return css_stylesheet_style_flag_value(result, flag,
++				CSS_PROP_VB_CLIP_PATH);
++	}
++	if (is_word(token, "none")) {
++		parserutils_vector_iterate(vector, ctx);
++		return css__stylesheet_style_appendOPV(result,
++				CSS_PROP_VB_CLIP_PATH, 0, 0);
++	}
++	if (token->type == CSS_TOKEN_URI) {
++		parserutils_vector_iterate(vector, ctx);
++		put(&t, "url(\"");
++		put_n(&t, lwc_string_data(token->idata),
++				lwc_string_length(token->idata));
++		put(&t, "\")");
++		consumeWhitespace(vector, ctx);
++		goto end;
++	}
++	while ((token = parserutils_vector_peek(vector, *ctx)) != NULL &&
++			!tokenIsChar(token, '!')) {
++		int k = is_one_of(token, boxes);
++		bool ok = false;
++
++		if (k > 0) {
++			if (box != NULL)
++				goto done;
++			box = boxes[k - 1];
++			parserutils_vector_iterate(vector, ctx);
++			consumeWhitespace(vector, ctx);
++			continue;
++		}
++		for (k = 0; k < 6 && !is_func(token, shapes[k]); k++)
++			;
++		if (shape || k == 6)
++			goto done;
++		shape = true;
++		put(&t, k < 3 ? shapes[0] : shapes[k]);
++		put(&t, "(");
++		parserutils_vector_iterate(vector, ctx);
++		consumeWhitespace(vector, ctx);
++		switch (k) {
++		case 0:
++			ok = put_four(&t, vector, ctx, false) &&
++					put_round(&t, vector, ctx);
++			break;
++		case 1:
++		case 2:
++			ok = put_rect(&t, vector, ctx, k == 2);
++			break;
++		case 3:
++		case 4:
++			ok = put_round_shape(&t, vector, ctx, k - 2);
++			break;
++		case 5:
++			ok = put_polygon(&t, vector, ctx);
++			break;
++		}
++		consumeWhitespace(vector, ctx);
++		if (!ok || !tokenIsChar(parserutils_vector_iterate(vector, ctx),
++				')'))
++			goto done;
++		put(&t, ")");
++		consumeWhitespace(vector, ctx);
++	}
++	if (box != NULL && !(shape && box == boxes[0])) {
++		put(&t, shape ? " " : "");
++		put(&t, box);
++	}
++end:
++	if (t.n > 0 && !t.failed && at_end(vector, *ctx))
++		error = emit_text(c, result, CSS_PROP_VB_CLIP_PATH, &t);
++done:
++	free(t.d);
++	if (error != CSS_OK)
++		*ctx = orig_ctx;
++	return error;
++}
++
++/* ---- text-shadow (unit 808) ---------------------------------------------- *
++ *
++ * A string too: three lengths and a colour for each of them.
++ */
++
++css_error css__parse_vb_text_shadow(css_language *c,
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result)
++{
++	int32_t orig_ctx = *ctx;
++	const css_token *token = parserutils_vector_peek(vector, *ctx);
++	struct text t = { NULL, 0, 0, false }, colour;
++	enum flag_value flag;
++	css_error error = CSS_INVALID;
++
++	if (token == NULL)
++		return CSS_INVALID;
++	flag = get_css_flag_value(c, token);
++	if (flag != FLAG_VALUE__NONE) {
++		parserutils_vector_iterate(vector, ctx);
++		return css_stylesheet_style_flag_value(result, flag,
++				CSS_PROP_VB_TEXT_SHADOW);
++	}
++	if (is_word(token, "none")) {
++		parserutils_vector_iterate(vector, ctx);
++		return css__stylesheet_style_appendOPV(result,
++				CSS_PROP_VB_TEXT_SHADOW, 0, 0);
++	}
++	for (;;) {
++		int n = 0;
++		bool ok;
++
++		memset(&colour, 0, sizeof(colour));
++		consumeWhitespace(vector, ctx);
++		/* the colour is before the lengths or after them */
++		(void) put_colour(c, &colour, vector, ctx);
++		consumeWhitespace(vector, ctx);
++		while (n >= 0 && n < 3 && (token = parserutils_vector_peek(
++				vector, *ctx)) != NULL && (is_math(token) ||
++				token->type == CSS_TOKEN_NUMBER ||
++				token->type == CSS_TOKEN_DIMENSION)) {
++			ok = n < 2 ? put_length(&t, vector, ctx, false) :
++					put_size_length(&t, vector, ctx);
++			put(&t, " ");
++			consumeWhitespace(vector, ctx);
++			n = ok ? n + 1 : -1;
++		}
++		put(&t, n == 2 ? "0px " : "");
++		if (colour.n == 0 && !put_colour(c, &colour, vector, ctx))
++			put(&colour, "currentcolor");
++		ok = n >= 2 && !colour.failed;
++		if (ok)
++			put(&t, colour.d);
++		free(colour.d);
++		if (!ok)
++			goto done;
++		consumeWhitespace(vector, ctx);
++		if (!tokenIsChar(parserutils_vector_peek(vector, *ctx), ','))
++			break;
++		parserutils_vector_iterate(vector, ctx);
++		put(&t, ", ");
++	}
++	if (!t.failed && at_end(vector, *ctx))
++		error = emit_text(c, result, CSS_PROP_VB_TEXT_SHADOW, &t);
++done:
++	free(t.d);
++	if (error != CSS_OK)
++		*ctx = orig_ctx;
++	return error;
++}
+diff --git a/src/parse/properties/properties.c b/src/parse/properties/properties.c
+--- a/src/parse/properties/properties.c
++++ b/src/parse/properties/properties.c
+@@ -240,6 +240,8 @@
+ 	css__parse_vb_box_orient,
+ 	css__parse_vb_text_wrap,	/* VitaBrowser 802 */
+ 	css__parse_vb_text_wrap_style,
++	css__parse_vb_clip_path,	/* VitaBrowser clip */
++	css__parse_vb_text_shadow,
+ };
+ 
+ /** Mapping from property bytecode index to bytecode unit class mask. */
+@@ -438,6 +440,8 @@
+ 	[CSS_PROP_VB_LINE_CLAMP]                = 0,	/* VitaBrowser 791 */
+ 	[CSS_PROP_VB_BOX_ORIENT]                = 0,
+ 	[CSS_PROP_VB_TEXT_WRAP_STYLE]           = 0,	/* VitaBrowser 802 */
++	[CSS_PROP_VB_CLIP_PATH]                 = 0,	/* VitaBrowser clip */
++	[CSS_PROP_VB_TEXT_SHADOW]               = 0,
+ };
+ 
+ /*
+@@ -474,6 +478,7 @@
+ 	{ "-webkit-mask", BACKGROUND, css__parse_background },
+ 	{ "-webkit-appearance", APPEARANCE, NULL },
+ 	{ "-webkit-filter", VB_FILTER, NULL },	/* unit 798 */
++	{ "-webkit-clip-path", VB_CLIP_PATH, NULL },	/* unit 808 */
+ 	/* VitaBrowser 363: the prefixed radius names, and the logical
+ 	 * corners as horizontal-tb, left-to-right sets them */
+ 	{ "-webkit-border-radius", BORDER_RADIUS, NULL },
+diff --git a/src/parse/properties/properties.h b/src/parse/properties/properties.h
+--- a/src/parse/properties/properties.h
++++ b/src/parse/properties/properties.h
+@@ -325,6 +325,12 @@
+ css_error css__parse_vb_background_origin(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result);
++css_error css__parse_vb_text_shadow(css_language *c,	/* VitaBrowser clip */
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
++css_error css__parse_vb_clip_path(css_language *c,	/* VitaBrowser clip */
++		const parserutils_vector *vector, int32_t *ctx,
++		css_style *result);
+ css_error css__parse_vb_bg(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result);
+diff --git a/src/parse/propstrings.c b/src/parse/propstrings.c
+--- a/src/parse/propstrings.c
++++ b/src/parse/propstrings.c
+@@ -309,6 +309,8 @@
+ 	SMAP("-webkit-box-orient"),
+ 	SMAP("text-wrap"),	/* VitaBrowser 802 */
+ 	SMAP("text-wrap-style"),
++	SMAP("clip-path"),	/* VitaBrowser clip */
++	SMAP("text-shadow"),
+ 	SMAP("inherit"),
+ 	SMAP("unset"),
+ 	SMAP("important"),
+diff --git a/src/parse/propstrings.h b/src/parse/propstrings.h
+--- a/src/parse/propstrings.h
++++ b/src/parse/propstrings.h
+@@ -137,8 +137,9 @@
+ 	VB_TRANSLATE, VB_ROTATE, VB_SCALE,	/* VitaBrowser 789 */
+ 	VB_LINE_CLAMP, VB_BOX_ORIENT,	/* VitaBrowser 791 */
+ 	VB_TEXT_WRAP, VB_TEXT_WRAP_STYLE,	/* VitaBrowser 802 */
++	VB_CLIP_PATH, VB_TEXT_SHADOW,	/* VitaBrowser clip */
+ 
+-	LAST_PROP = VB_TEXT_WRAP_STYLE,
++	LAST_PROP = VB_TEXT_SHADOW,
+ 	/* Other keywords */
+ 	INHERIT, UNSET, IMPORTANT, NONE, BOTH, FIXED, SCROLL, TRANSPARENT,
+ 	NO_REPEAT, REPEAT_X, REPEAT_Y, REPEAT, HIDDEN, DOTTED, DASHED,
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -1202,6 +1202,24 @@
+ 	return style->i.vb_line_clamp > 0 ? style->i.vb_line_clamp : 0;
+ }
+ 
++/* VitaBrowser unit 808 */
++lwc_string *css_computed_vb_clip_path(const css_computed_style *style)
++{
++	lwc_string *s = style->vb_grid_str[CSS_VB_CLIP_PATH];
++
++	/* (`inherit` on the root) */
++	return s != NULL && lwc_string_data(s)[0] == '=' ? NULL : s;
++}
++
++lwc_string *css_computed_vb_text_shadow(const css_computed_style *style)
++{
++	lwc_string *s = style->vb_grid_str[CSS_VB_TEXT_SHADOW];
++
++	/* (`none`, and `inherit` on the root) */
++	return s != NULL && (lwc_string_data(s)[0] == '=' ||
++			lwc_string_data(s)[0] == '!') ? NULL : s;
++}
++
+ /* VitaBrowser unit 802 */
+ uint8_t css_computed_text_wrap_style(const css_computed_style *style)
+ {
+diff --git a/src/select/dispatch.c b/src/select/dispatch.c
+--- a/src/select/dispatch.c
++++ b/src/select/dispatch.c
+@@ -826,4 +826,12 @@
+ 	        PROPERTY_FUNCS(vb_text_wrap_style),	/* VitaBrowser 802 */
+ 		1,
+ 	},
++	{
++	        PROPERTY_FUNCS(vb_clip_path),	/* VitaBrowser clip */
++		0,
++	},
++	{
++	        PROPERTY_FUNCS(vb_text_shadow),
++		1,
++	},
+ 	};
+diff --git a/src/select/properties/properties.h b/src/select/properties/properties.h
+--- a/src/select/properties/properties.h
++++ b/src/select/properties/properties.h
+@@ -86,6 +86,8 @@
+ PROPERTY_FUNCS(vb_bg_position);	/* VitaBrowser 781 */
+ PROPERTY_FUNCS(vb_bg_size);	/* VitaBrowser 781 */
+ PROPERTY_FUNCS(vb_bg_repeat);	/* VitaBrowser 781 */
++PROPERTY_FUNCS(vb_clip_path);	/* VitaBrowser clip (s_vb_grid_str.c) */
++PROPERTY_FUNCS(vb_text_shadow);
+ PROPERTY_FUNCS(vb_translate);	/* VitaBrowser 789 (s_macsurf_transform.c) */
+ PROPERTY_FUNCS(vb_rotate);
+ PROPERTY_FUNCS(vb_scale);
+diff --git a/src/select/properties/s_vb_grid_str.c b/src/select/properties/s_vb_grid_str.c
+--- a/src/select/properties/s_vb_grid_str.c
++++ b/src/select/properties/s_vb_grid_str.c
+@@ -37,6 +37,23 @@
+ 				*((css_code_t *) style->bytecode), &s);
+ 		advance_bytecode(style, sizeof(css_code_t));
+ 	}
++	/* unit 808: marked, till the style is composed */
++	if (which >= CSS_VB_CLIP_PATH && isInherit(opv) &&
++			css__outranks_existing(getOpcode(opv),
++				isImportant(opv), state, getFlagValue(opv))) {
++		if (lwc_intern_string("=", 1, &s) != lwc_error_ok)
++			return CSS_NOMEM;
++		vb_grid_str__set(state->computed, which, s);
++		lwc_string_unref(s);
++		return CSS_OK;
++	}
++	/* `none` is not nothing, which would inherit */
++	if (which == CSS_VB_TEXT_SHADOW && !hasFlagValue(opv) && s == NULL) {
++		if (css__outranks_existing(getOpcode(opv), isImportant(opv),
++				state, getFlagValue(opv)))
++			return css__initial_vb_text_shadow(state);
++		return CSS_OK;
++	}
+ 	if (css__outranks_existing(getOpcode(opv), isImportant(opv), state,
+ 			getFlagValue(opv)))
+ 		vb_grid_str__set(state->computed, which, s);
+@@ -54,6 +71,12 @@
+ 
+ 	if (which < CSS_VB_BG_IMAGE)
+ 		return child;
++	if (which == CSS_VB_TEXT_SHADOW && child->vb_grid_str[which] == NULL)
++		return parent;
++	if (which >= CSS_VB_CLIP_PATH)
++		return child->vb_grid_str[which] != NULL && lwc_string_data(
++				child->vb_grid_str[which])[0] == '=' ?
++				parent : child;
+ 	if (which == CSS_VB_BG_IMAGE && get_background_image(child, &url) ==
+ 			CSS_BACKGROUND_IMAGE_INHERIT)
+ 		return parent;
+@@ -67,6 +90,14 @@
+ }
+ 
+ #define VB_GRID_STR(name, which) \
++css_error css__initial_##name(css_select_state *state) \
++{ \
++	vb_grid_str__set(state->computed, which, NULL); \
++	return CSS_OK; \
++} \
++VB_GRID_STR_BUT_INITIAL(name, which)
++
++#define VB_GRID_STR_BUT_INITIAL(name, which) \
+ css_error css__cascade_##name(uint32_t opv, css_style *style, \
+ 		css_select_state *state) \
+ { \
+@@ -79,11 +110,6 @@
+ 	vb_grid_str__set(style, which, NULL); \
+ 	return CSS_OK; \
+ } \
+-css_error css__initial_##name(css_select_state *state) \
+-{ \
+-	vb_grid_str__set(state->computed, which, NULL); \
+-	return CSS_OK; \
+-} \
+ css_error css__copy_##name(const css_computed_style *from, \
+ 		css_computed_style *to) \
+ { \
+@@ -116,6 +142,20 @@
+ VB_GRID_STR(vb_bg_position, CSS_VB_BG_POSITION)
+ VB_GRID_STR(vb_bg_size, CSS_VB_BG_SIZE)
+ VB_GRID_STR(vb_bg_repeat, CSS_VB_BG_REPEAT)
++/* unit 808 */
++VB_GRID_STR(vb_clip_path, CSS_VB_CLIP_PATH)
++VB_GRID_STR_BUT_INITIAL(vb_text_shadow, CSS_VB_TEXT_SHADOW)
++
++css_error css__initial_vb_text_shadow(css_select_state *state)
++{
++	lwc_string *s;
++
++	if (lwc_intern_string("!", 1, &s) != lwc_error_ok)
++		return CSS_NOMEM;
++	vb_grid_str__set(state->computed, CSS_VB_TEXT_SHADOW, s);
++	lwc_string_unref(s);
++	return CSS_OK;
++}
+ 
+ /* An older background property that wins takes its list away (the parser puts
+  * the list after it) */

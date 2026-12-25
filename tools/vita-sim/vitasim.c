@@ -53,6 +53,12 @@ static uint32_t clear_color = 0xff000000;
 static unsigned int sim_failures;
 static int clip_on;
 static int cx0, cy0, cx1 = W, cy1 = H;
+/* Unit 808: what has been taken out of the stencil's rectangle since it was
+ * written (by draws that never pass, sceGxmSetFrontStencilFunc below). As in
+ * libvita2d, both setting the rectangle and switching clipping on write the
+ * stencil anew. */
+static unsigned char cut[W * H];
+static int cut_any, cutting;
 static unsigned int frames, calls;
 /* VitaBrowser unit 635: frames the frontend drew only for animation
  * frames (vitasim_frame_is_anim): shown, but not counted in `frames`, so
@@ -68,6 +74,12 @@ static void blend(int x, int y, uint32_t c, unsigned int cover)
 	unsigned int a, i, out = 0xff000000u;
 
 	if (x < 0 || y < 0 || x >= W || y >= H)
+		return;
+	if (cutting) {
+		cut[y * W + x] = 1;
+		return;
+	}
+	if (clip_on && cut[y * W + x])
 		return;
 	if (clip_on && (x < cx0 || y < cy0 || x >= cx1 || y >= cy1))
 		return;
@@ -108,7 +120,13 @@ int vita2d_fini(void) { return 0; }
 void vita2d_wait_rendering_done(void) { }
 void vita2d_set_vblank_wait(int e) { (void)e; }
 void vita2d_set_clear_color(unsigned int c) { clear_color = c; }
-void vita2d_start_drawing(void) { pool_used = 0; }
+static void stencil_new(void)
+{
+	if (cut_any)
+		memset(cut, 0, sizeof(cut));
+	cut_any = 0;
+}
+void vita2d_start_drawing(void) { pool_used = 0; stencil_new(); }
 void vita2d_end_drawing(void) { }
 void vita2d_clear_screen(void)
 {
@@ -126,11 +144,32 @@ void vita2d_swap_buffers(void)
 }
 /* The front buffer: what vita_diag_screenshot() reads. */
 void *vita2d_get_current_fb(void) { return shown; }
-void vita2d_enable_clipping(void) { clip_on = 1; }
-void vita2d_disable_clipping(void) { clip_on = 0; }
+void vita2d_enable_clipping(void) { clip_on = 1; cutting = 0; stencil_new(); }
+void vita2d_disable_clipping(void) { clip_on = 0; cutting = 0; }
 void vita2d_set_clip_rectangle(int x0, int y0, int x1, int y1)
 {
 	cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1;
+	cutting = 0;
+	stencil_new();
+}
+SceGxmContext *vita2d_get_context(void) { return NULL; }
+void sceGxmSetFrontStencilFunc(SceGxmContext *context, SceGxmStencilFunc func,
+		SceGxmStencilOp stencilFail, SceGxmStencilOp depthFail,
+		SceGxmStencilOp depthPass, unsigned char compareMask,
+		unsigned char writeMask)
+{
+	(void)context; (void)depthFail; (void)compareMask; (void)writeMask;
+	cutting = 0;
+	if (func == SCE_GXM_STENCIL_FUNC_NEVER &&
+	    stencilFail == SCE_GXM_STENCIL_OP_ZERO) {
+		cutting = cut_any = 1;
+	} else if (func == SCE_GXM_STENCIL_FUNC_EQUAL &&
+		   depthPass == SCE_GXM_STENCIL_OP_KEEP) {
+		clip_on = 1;
+	} else {
+		fprintf(stderr, "vitasim: a stencil test that is not modelled\n");
+		exit(6);
+	}
 }
 void *vita2d_pool_memalign(unsigned int size, unsigned int align)
 {
