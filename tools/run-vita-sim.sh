@@ -326,6 +326,8 @@ bg_forms() {
 	printf 'nav %s/FORM-703-reach.html\nsettle 3500\n' "$FB" >> "$FS/script.txt"
 	# Unit 833: taps on what is drawn in shadow trees
 	printf 'nav %s/JS-833-taps.html\nsettle 3000\ntap 250 65\nsettle 1000\ntap 250 165\nsettle 1000\ntap 250 265\nsettle 1000\ntap 250 365\nsettle 1500\n' "$FB" >> "$FS/script.txt"
+	# Unit 835: taps on the buttons of popovers and dialogs, beside them; back
+	printf 'nav %s/JS-835-taps.html\nsettle 2500\ntap 50 60\nsettle 250\ntap 90 235\nsettle 250\ntap 400 250\nsettle 250\ntap 50 60\nsettle 250\ntap 90 235\nsettle 250\ntap 600 450\nsettle 250\ntap 50 60\nsettle 250\ntap 90 285\nsettle 250\ntap 290 60\nsettle 250\ntap 170 60\nsettle 250\ntap 480 300\nsettle 250\ntap 300 60\nsettle 250\ntap 170 60\nsettle 250\ntap 400 240\nsettle 250\ntap 410 60\nsettle 250\ntap 530 60\nsettle 250\ntap 50 60\nsettle 250\ntap 50 60\nsettle 250\ntap 700 300\nsettle 250\ntap 170 60\nsettle 250\npress L\nsettle 250\ntap 50 60\nsettle 250\ntap 90 235\nsettle 250\npress L\nsettle 250\npress L\nsettle 250\nsettle 800\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -1024,6 +1026,11 @@ JS-834-focus-scroll file:///app0:/testpages/JS-834-focus-scroll.html
 JS-834-autofocus file:///app0:/testpages/JS-834-autofocus.html
 CSS-834-hidden-shadow file:///app0:/testpages/CSS-834-hidden-shadow.html
 CSS-834-focus-shadow file:///app0:/testpages/CSS-834-focus-shadow.html
+JS-835-dialog file:///app0:/testpages/JS-835-dialog.html
+JS-835-dialog-focus file:///app0:/testpages/JS-835-dialog-focus.html
+CSS-835-top-layer file:///app0:/testpages/CSS-835-top-layer.html
+CSS-835-backdrop file:///app0:/testpages/CSS-835-backdrop.html
+CSS-835-top-picture file:///app0:/testpages/CSS-835-top-picture.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4651,6 +4658,20 @@ fo834 JS-834-focus-scroll FS834 17
 fo834 JS-834-autofocus AF834 8
 fo834 CSS-834-hidden-shadow HS834 8
 fo834 CSS-834-focus-shadow CF834 20
+# Unit 835: dialogs, popovers, the top layer (values and points are Chromium's).
+dl835() {	# page, prefix, count
+	r835=$(pgseg $1 | sed -n "s/.*\($2: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $1: ${r835:-no result} ($2: $3/$3 passed)"
+	pgseg $1 | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+	[ "$r835" = "$2: $3/$3 passed" ] || fail "dialogs and popovers ($1)"
+}
+dl835 JS-835-dialog DP835 80
+dl835 JS-835-dialog-focus DF835 10
+dl835 CSS-835-top-layer TL835 8
+dl835 CSS-835-backdrop BD835 4
+p835=$(pts808 CSS-835-top-picture samples-835.txt 4)
+echo "  CSS-835-top-picture: ${p835:-no picture} (990 of 990)"
+[ "$p835" = "|990 of 990" ] || fail "the top layer is not drawn as in Chromium (CSS-835-top-picture)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -7323,6 +7344,10 @@ echo "  hit-test paint order: ${fhit:-no result} (Chromium: HITORDER ok a b c d 
 ftap=$(sed -n 's/.*gw title: \(TAPS833 .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  taps in shadow trees: ${ftap:-no result} (Chromium: TAPS833 4 of 4)"
 [ "$ftap" = "TAPS833 4 of 4" ] || fbad="$fbad shadow-taps"
+# Unit 835: what opens and closes popovers and dialogs by taps, and who has focus
+dtap=$(sed -n 's/.*gw title: \(TAPS835 .* of .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  taps on dialogs and popovers: ${dtap:-no result} (Chromium: TAPS835 25 of 25)"
+[ "$dtap" = "TAPS835 25 of 25" ] || fbad="$fbad dialog-taps"
 fwarn=$(grep -c 'gw status: Warning: \(form\|button\) can not be' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null || true)
 echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 [ "${fwarn:-0}" -eq 0 ] || fbad="$fbad form-warning"

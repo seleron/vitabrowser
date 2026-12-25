@@ -1,0 +1,1959 @@
+# netsurf: dialogs and popovers, and the top layer they are drawn in (patch 835)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 834)
+#
+#
+# - html/top_layer.c, .h (new): the list of what is in the top layer, in the order it was opened.
+# - redraw.c: draws it after the page, each on its ::backdrop; no box around it clips, moves or fades it.
+# - box_inspect.c, layout.c: it is placed by the viewport (absolute ones: by the page) and takes clicks first; under a
+#   modal dialog nothing else does, its backdrop is the dialog's.
+# - css_rewrite.c, select.c: :modal and :popover-open, as classes the elements in that state have.
+# - macsurf_qjs.c, interaction.c, form.c: __vbTopLayer(); a tapped button, <form method=dialog>, a changed popover
+#   attribute, an element taken out of the page, and the back button go to the script side.
+# - vita_polyfill.js: dialogs (show, showModal, close, requestClose, returnValue, closedBy) and popovers (showPopover,
+#   hidePopover, togglePopover, popover, popovertarget), commandfor, their events and focus, a tap beside them.
+# - default.css: their rules in HTML 15.3 and 15.5; [inert] takes no clicks.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -4617,6 +4617,49 @@
+ 		changed = 1;
+ 		i += FW_LEN;
+ 	}
++	/* unit 835: :modal and :popover-open go the same way */
++	for (k = 0; k < 2; k++) {
++	const char *TP = k == 0 ? ":modal" : ":popover-open";
++	const char *TP_REP = k == 0 ? ".-vb-m" : ".-vb-popovero";
++	const size_t TP_LEN = k == 0 ? 6 : 13;
++
++	i = macsurf__has_ascii_ci(out, in_size, TP) ? 0 : in_size;	/* unit 554 */
++	while (i + TP_LEN <= in_size) {
++		size_t m;
++		int match = 1;
++		char next;
++		if (out[i] != ':') {
++			/* unit 554: on to the next ':' */
++			const char *c = (const char *)memchr(out + i, ':',
++					in_size - i);
++			if (c == NULL)
++				break;
++			i = (size_t)(c - out);
++			continue;
++		}
++		for (m = 0; m < TP_LEN; m++) {
++			char a = out[i + m];
++			char b = TP[m];
++			if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
++			if (a != b) { match = 0; break; }
++		}
++		if (!match) { i++; continue; }
++		next = (i + TP_LEN < in_size) ? out[i + TP_LEN] : '\0';
++		/* unit 703: not an escaped ':' (.md\:focus-visible\:ring) */
++		if ((i > 0 && out[i - 1] == '\\') || (next >= 'a' && next <= 'z') ||
++				(next >= 'A' && next <= 'Z') ||
++				(next >= '0' && next <= '9') ||
++				next == '-' || next == '_') {
++			i++;
++			continue;
++		}
++		if (!macsurf__rw_cow(w, &out, in_size))
++			return false;
++		memcpy(*w + i, TP_REP, TP_LEN);
++		changed = 1;
++		i += TP_LEN;
++	}
++	}
+ 
+ 	/* Pass C - declaration drops: replace `name<ws>:<value>` with spaces,
+ 	 * keeping the terminator (`;` or `}`) intact. */
+@@ -5400,7 +5443,8 @@
+ 		"last-child", "only-child", "nth-child", "nth-last-child",
+ 		"first-of-type", "last-of-type", "only-of-type",
+ 		"nth-of-type", "nth-last-of-type", "before", "after",
+-		"slotted", "part", "host", "host-context", "placeholder"
++		"slotted", "part", "host", "host-context", "placeholder",
++		"modal", "popover-open", "backdrop"	/* unit 835 */
+ 	};
+ 
+ 	for (; s < e; s++) {
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -33,6 +33,7 @@
+ #include "css/hints.h"
+ #include "css/select.h"
+ #include "html/has_watch.h"
++#include "html/top_layer.h"
+ #include "html/container_query.h"
+ #include "dom/html/html_input_element.h"
+ #include "dom/html/html_button_element.h"
+@@ -110,7 +111,41 @@
+  * has neither nothing. */
+ #define FOCUS_VISIBLE 1u
+ #define FOCUS_WITHIN 2u
++/* Unit 835: and so go :modal, :popover-open and, for ::backdrop, being in the
++ * top layer */
++#define TOP_MODAL 4u
++#define TOP_POPOVER 8u
++#define TOP_ANY (TOP_MODAL | TOP_POPOVER)
+ static lwc_string *focus_vis_lwc, *focus_in_lwc;
++static lwc_string *top_modal_lwc, *top_popover_lwc, *top_lwc;
++
++static bool top_names(void)
++{
++	if (top_modal_lwc == NULL &&
++	    lwc_intern_string("-vb-m", 5, &top_modal_lwc) != lwc_error_ok)
++		top_modal_lwc = NULL;
++	if (top_popover_lwc == NULL &&
++	    lwc_intern_string("-vb-popovero", 12, &top_popover_lwc) !=
++			lwc_error_ok)
++		top_popover_lwc = NULL;
++	if (top_lwc == NULL &&
++	    lwc_intern_string("-vb-top", 7, &top_lwc) != lwc_error_ok)
++		top_lwc = NULL;
++	return top_modal_lwc != NULL && top_popover_lwc != NULL &&
++			top_lwc != NULL;
++}
++
++static unsigned int top_state(void *pw, void *node)
++{
++	nscss_select_ctx *ctx = (nscss_select_ctx *)pw;
++	int kind;
++
++	if (ctx == NULL || ctx->top == NULL || node == NULL || !top_names())
++		return 0;
++	kind = html_top_kind(ctx->top, node);
++	return kind == HTML_TOP_MODAL ? TOP_MODAL :
++			kind == HTML_TOP_POPOVER ? TOP_POPOVER : 0;
++}
+ 
+ static bool focus_names(void)
+ {
+@@ -649,17 +684,17 @@
+ 
+ 	/* Unit 703: and the classes :focus-visible and :focus-within were
+ 	 * rewritten to, on the elements in that state */
+-	f = focus_state(pw, node);
++	f = focus_state(pw, node) | top_state(pw, node);
+ 	if (f != 0) {
+ 		had = *n_classes;
+ 		next = (next + 1) % 8;
+-		if (ring[next].cap < had + 2) {
++		if (ring[next].cap < had + 4) {
+ 			lwc_string **v = realloc(ring[next].v,
+-					(had + 2) * sizeof(*v));
++					(had + 4) * sizeof(*v));
+ 			if (v == NULL)
+ 				return CSS_OK;	/* as if not in focus */
+ 			ring[next].v = v;
+-			ring[next].cap = had + 2;
++			ring[next].cap = had + 4;
+ 		}
+ 		for (i = 0; i < had; i++)
+ 			ring[next].v[i] = (*classes)[i];
+@@ -667,6 +702,12 @@
+ 			ring[next].v[had++] = lwc_string_ref(focus_vis_lwc);
+ 		if (f & FOCUS_WITHIN)
+ 			ring[next].v[had++] = lwc_string_ref(focus_in_lwc);
++		if (f & TOP_MODAL)
++			ring[next].v[had++] = lwc_string_ref(top_modal_lwc);
++		if (f & TOP_POPOVER)
++			ring[next].v[had++] = lwc_string_ref(top_popover_lwc);
++		if (f & TOP_ANY)
++			ring[next].v[had++] = lwc_string_ref(top_lwc);
+ 		*classes = ring[next].v;
+ 		*n_classes = had;
+ 	}
+@@ -1013,6 +1054,14 @@
+ 				FOCUS_VISIBLE : FOCUS_WITHIN)) != 0;
+ 		return CSS_OK;
+ 	}
++	/* unit 835 */
++	if (top_lwc != NULL && (name == top_modal_lwc ||
++			name == top_popover_lwc || name == top_lwc)) {
++		*match = (top_state(pw, node) & (name == top_modal_lwc ?
++				TOP_MODAL : name == top_popover_lwc ?
++				TOP_POPOVER : TOP_ANY)) != 0;
++		return CSS_OK;
++	}
+ 
+ 	err = dom_element_has_class(n, name, match);
+ 
+diff --git a/content/handlers/css/select.h b/content/handlers/css/select.h
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -64,6 +64,8 @@
+ 	void *dyn_focus_node;
+ 	bool dyn_focus_visible;	/* unit 703: it matches :focus-visible */
+ 	void *dyn_target_node;	/* unit 813 */
++	struct html_content *top;	/* unit 835: with something in the top
++					 * layer, or NULL */
+ 	struct html_content *has_content; /* unit 804: whose :has() tests are
+ 					 * kept (html/has_watch.h); NULL: not */
+ } nscss_select_ctx;
+diff --git a/content/handlers/html/Makefile b/content/handlers/html/Makefile
+--- a/content/handlers/html/Makefile
++++ b/content/handlers/html/Makefile
+@@ -10,6 +10,7 @@
+ 	css_fetcher.c		\
+ 	shadow_css.c		\
+ 	has_watch.c		\
++	top_layer.c		\
+ 	container_query.c	\
+ 	vb_webfont.c		\
+ 	dom_event.c		\
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -113,6 +113,8 @@
+ 					 * as available_width); the
+ 					 * fixes176 ancestor-width
+ 					 * rescue must not override it */
++	VB_TOP_LAYER = 1 << 25,	/* unit 835: a modal dialog or a popover:
++				 * drawn over the page, by the viewport */
+ 	VB_QUIRKS = 1 << 24,	/* unit 806: of a page in quirks mode */
+ 	VB_DEFINITE_HEIGHT = 1 << 17,	/* VitaBrowser: an absolutely
+ 					 * positioned box whose height comes
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -107,6 +107,7 @@
+ #include "html/box_manipulate.h"
+ #include "html/shadow_css.h"
+ #include "html/has_watch.h"
++#include "html/top_layer.h"
+ #include "html/box_construct.h"
+ #include "html/box_special.h"
+ #include "html/box_normalise.h"
+@@ -556,6 +557,7 @@
+ 	ctx.dyn_focus_node = c->dyn_focus_node;
+ 	ctx.dyn_focus_visible = c->dyn_focus_visible;	/* unit 703 */
+ 	ctx.dyn_target_node = c->dyn_target_node;	/* unit 813 */
++	ctx.top = c->top_n != 0 ? c : NULL;	/* unit 835 */
+ 	ctx.has_content = c;	/* unit 804 */
+ 	ctx.has_quirk_text = c->has_quirk_text;	/* unit 806 */
+ 	ctx.quirk_text = c->quirk_text;
+@@ -1898,6 +1900,8 @@
+ 	 * href. box_special sets it on the anchor's own box below. */
+ 	if (box != NULL && props.download)
+ 		box->flags |= LINK_DOWNLOAD;
++	if (box != NULL && html_top_kind(ctx->content, ctx->n) != 0)
++		box->flags |= VB_TOP_LAYER;	/* unit 835 */
+ 	if (box != NULL && ctx->content->quirks ==
+ 			DOM_DOCUMENT_QUIRKS_MODE_FULL)
+ 		box->flags |= VB_QUIRKS;	/* unit 806 */
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -42,6 +42,7 @@
+ #include "html/box_inspect.h"
+ #include "html/box_ink.h"	/* unit 783 */
+ #include "html/clip_path.h"
++#include "html/top_layer.h"	/* unit 835 */
+ 
+ /**
+  * Direction to move in a box-tree walk
+@@ -351,6 +352,17 @@
+ 			continue;
+ 		}
+ 		box_transform_points(b, x, y);
++		if (up != NULL && (b->flags & VB_TOP_LAYER)) {
++			/* unit 835: what it is in does not turn it */
++			int bx, by;
++
++			box_coords(b, &bx, &by);
++			for (i = 0; i < 4; i++) {
++				x[i] += bx;
++				y[i] += by;
++			}
++			break;
++		}
+ 		for (i = 0; i < 4; i++) {
+ 			x[i] += b->x;
+ 			y[i] += b->y;
+@@ -768,6 +780,8 @@
+ 			*x += dx;
+ 			*y += dy;
+ 		}
++		if (box->flags & VB_TOP_LAYER)
++			break;	/* unit 835 */
+ 		box = box_is_float(box) && box->float_container != NULL ?
+ 				box->float_container : box->parent;
+ 	}
+@@ -837,6 +851,8 @@
+ 	 * and lose the gadget (Patch 664). */
+ 	if (b->type == BOX_TEXT || b->type == BOX_INLINE_END)
+ 		return false;
++	if (b->flags & VB_TOP_LAYER)
++		return true;	/* unit 835 */
+ 	pos = css_computed_position(b->style);
+ 	if (pos == CSS_POSITION_STATIC)
+ 		return false;
+@@ -864,11 +880,16 @@
+ 	if (b->style == NULL ||
+ 	    css_computed_position(b->style) != CSS_POSITION_FIXED)
+ 		return false;
+-	for (p = b->parent; p != NULL; p = p->parent)
++	if (b->flags & VB_TOP_LAYER)
++		return true;	/* unit 835: whatever it is in */
++	for (p = b->parent; p != NULL; p = p->parent) {
+ 		if (p->style != NULL && (css_computed_position(p->style) ==
+ 				CSS_POSITION_FIXED ||
+ 				box_is_transformed(p)))	/* unit 783 */
+ 			return false;
++		if (p->flags & VB_TOP_LAYER)
++			break;	/* unit 835 */
++	}
+ 	return true;
+ }
+ 
+@@ -881,7 +902,7 @@
+ 
+ 	r->x0 = r->y0 = -(1 << 28);
+ 	r->x1 = r->y1 = 1 << 28;
+-	if (pos == CSS_POSITION_FIXED)
++	if (pos == CSS_POSITION_FIXED || (b->flags & VB_TOP_LAYER))
+ 		return;
+ 	for (p = b->parent; p != NULL && p != sc && p->parent != NULL;
+ 			p = p->parent) {
+@@ -991,21 +1012,26 @@
+  * at x_off / y_off: painted last = highest z, then last in tree order.
+  * Stacking contexts that are not hoisted (opacity, transform) are walked
+  * through; close enough for hit testing. */
++/* (only: look at this child, one in the top layer, and no other; what is there
++ * is not looked at in its place. Unit 835) */
+ static struct box *box_hoist_search(struct html_content *html, struct box *box,
+-		const struct box *sc, int dx, int dy, int x_off, int y_off,
++		struct box *only, const struct box *sc, int dx, int dy, int x_off, int y_off,
+ 		int x, int y, int depth, int32_t *best_z, int *hx, int *hy)
+ {
+ 	struct box *c, *best = NULL;
+ 
+ 	if (depth > 200)
+ 		return NULL;
+-	for (c = box->children; c; c = c->next) {
++	for (c = only != NULL ? only : box->children; c;
++			c = only != NULL ? NULL : c->next) {
+ 		int cx = x_off + c->x, cy = y_off + c->y, mx, my;
+ 		struct rect hc;
+ 		bool moved = box_shift(c, &mx, &my);	/* unit 783 */
+ 
+ 		if (box_transform_gone(c->style) && box_transformable(c))
+ 			continue;
++		if (only == NULL && (c->flags & VB_TOP_LAYER))
++			continue;
+ 
+ 		/* unit 808: (a hoisted one is moved first, below) */
+ 		if (!box_is_hoisted(c) && clip_path_misses(c,
+@@ -1057,7 +1083,7 @@
+ 			    !own) {
+ 				int32_t nz = INT32_MIN;
+ 				int nx, ny;
+-				struct box *n = box_hoist_search(html, c, c, bx, by,
++				struct box *n = box_hoist_search(html, c, NULL, c, bx, by,
+ 					cx - scrollbar_get_offset(c->scroll_x),
+ 					cy - scrollbar_get_offset(c->scroll_y),
+ 					x, y, depth + 1, &nz, &nx, &ny);
+@@ -1087,7 +1113,7 @@
+ 				*hx = cx;
+ 				*hy = cy;
+ 				/* something hoisted inside it paints above */
+-				n = box_hoist_search(html, c, c, bx, by,
++				n = box_hoist_search(html, c, NULL, c, bx, by,
+ 					cx - scrollbar_get_offset(c->scroll_x),
+ 					cy - scrollbar_get_offset(c->scroll_y),
+ 					x, y, depth + 1, &nz, &nx, &ny);
+@@ -1108,7 +1134,7 @@
+ 				cx += mx;
+ 				cy += my;
+ 			}
+-			n = box_hoist_search(html, c, sc, dx + mx, dy + my,
++			n = box_hoist_search(html, c, NULL, sc, dx + mx, dy + my,
+ 				cx - scrollbar_get_offset(c->scroll_x),
+ 				cy - scrollbar_get_offset(c->scroll_y),
+ 				x, y, depth + 1, &nz, &nx, &ny);
+@@ -1134,7 +1160,38 @@
+ 	if (root == NULL)
+ 		return NULL;
+ 	box_coords(root, &dx, &dy);
+-	return box_hoist_search(html, root, NULL, root_x - dx, root_y - dy,
++	if (html->top_n != 0) {		/* unit 835 */
++		struct box *modal = html_top_modal(html), *b, *h;
++		unsigned int i;
++
++		for (i = html->top_n; i-- > 0; ) {
++			int bx, by;
++
++			b = html_top_box(html, i);
++			if (b == NULL || (modal != NULL &&
++					!html_top_is_in(b, modal)))
++				continue;
++			box_coords(b, &bx, &by);
++			bx += root_x - dx - b->x;
++			by += root_y - dy - b->y;
++			h = box_hoist_search(html, b->parent, b, NULL,
++					root_x - dx, root_y - dy, bx, by,
++					x, y, 1, &z, hx, hy);
++			if (h != NULL)
++				return h;
++			if (b != modal)
++				continue;
++			/* its backdrop; the page under it is inert */
++			*hx = bx + b->x;
++			*hy = by + b->y;
++			if (box_is_outer_fixed(b)) {
++				*hx += vb_fixed_scroll_x;
++				*hy += vb_fixed_scroll_y;
++			}
++			return b;
++		}
++	}
++	return box_hoist_search(html, root, NULL, NULL, root_x - dx, root_y - dy,
+ 			root_x - scrollbar_get_offset(root->scroll_x),
+ 			root_y - scrollbar_get_offset(root->scroll_y),
+ 			x, y, 0, &z, hx, hy);
+diff --git a/content/handlers/html/form.c b/content/handlers/html/form.c
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -3334,6 +3334,16 @@
+ 	assert(form != NULL);
+ 
+ 	invalid = form_validate(form, &validation_msg);
++	if (invalid == NULL) {
++		/* unit 835: <form method=dialog> closes the dialog it is in */
++		extern bool macsurf_qjs_dialog_submit(void *form,
++				void *button);
++
++		if (macsurf_qjs_dialog_submit(form->node,
++				submit_button != NULL ?
++				submit_button->node : NULL))
++			return NSERROR_OK;
++	}
+ 	if (invalid != NULL) {
+ 		NSLOG(netsurf, INFO, "Form validation failed: %s",
+ 		      (validation_msg != NULL) ? validation_msg :
+diff --git a/content/handlers/html/has_watch.c b/content/handlers/html/has_watch.c
+--- a/content/handlers/html/has_watch.c
++++ b/content/handlers/html/has_watch.c
+@@ -245,6 +245,7 @@
+ 	ctx.dyn_focus_node = c->dyn_focus_node;
+ 	ctx.dyn_focus_visible = c->dyn_focus_visible;
+ 	ctx.dyn_target_node = c->dyn_target_node;	/* unit 813 */
++	ctx.top = c->top_n != 0 ? c : NULL;	/* unit 835 */
+ 
+ 	prune = w->n > w->looked * 2 + 64;
+ 	for (i = 0; i < w->n; i++) {
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -168,6 +168,7 @@
+ 
+ #include "html/shadow_css.h"
+ #include "html/has_watch.h"
++#include "html/top_layer.h"
+ #include "html/container_query.h"
+ #include "html/css.h"
+ 
+@@ -21626,6 +21627,7 @@
+ 	html->aborted = true;
+ 
+ 	html_focus_chain_free(html);	/* unit 703 */
++	html_top_free(html);	/* unit 835 */
+ 	if (html->dyn_target_node != NULL) {	/* unit 813 */
+ 		dom_node_unref(html->dyn_target_node);
+ 		html->dyn_target_node = NULL;
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -2566,6 +2566,13 @@
+ 			}
+ 			js_default_prevented = fire_generic_dom_event(
+ 				corestring_dom_click, mas.node, true, true) ? 0 : 1;
++			if (!js_default_prevented && mas.node != NULL) {
++				/* unit 835: a popover's or a dialog's button */
++				extern void macsurf_qjs_tap_invoke(
++						struct dom_node *node);
++
++				macsurf_qjs_tap_invoke(mas.node);
++			}
+ 			if (click_act != ACT_NONE &&
+ 			    macsurf_qjs_tap_activate(click_ctl, 1,
+ 					js_default_prevented) > 0) {
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -11736,7 +11736,8 @@
+ 			struct box *turned = NULL;	/* unit 783 */
+ 
+ 			if (css_computed_position(c->style) ==
+-					CSS_POSITION_FIXED)
++					CSS_POSITION_FIXED &&
++			    !(c->flags & VB_TOP_LAYER))	/* unit 835 */
+ 				for (turned = box; turned != NULL &&
+ 						!box_is_transformed(turned);
+ 						turned = turned->parent)
+@@ -11772,6 +11773,16 @@
+ 				box_coords(box, &ax, &ay);
+ 				if (!layout_absolute(c, &vp, ax, ay, content))
+ 					return false;
++			} else if (c->flags & VB_TOP_LAYER) {
++				/* unit 835: by the page, wherever it is */
++				int ax, ay;
++
++				box_coords(box, &ax, &ay);
++				if (!layout_absolute(c, content->layout,
++						ax - content->layout->x,
++						ay - content->layout->y,
++						content))
++					return false;
+ 			} else if (!layout_absolute(c, containing_block,
+ 					cx, cy, content))
+ 				return false;
+@@ -12649,6 +12660,8 @@
+ 
+ 	vb_viewport_w = width;
+ 	vb_viewport_h = height;
++	content->viewport_w = width;	/* unit 835 */
++	content->viewport_h = height;
+ 
+ 	/* fixes171 - capture the URL so the watchdog breadcrumb can
+ 	 * tag crash records with the page being laid out. */
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -387,6 +387,13 @@
+ 	bool dyn_focus_visible;
+ 	/* Unit 813: the element the address names (referenced) */
+ 	dom_node *dyn_target_node;
++	/* Unit 835: the top layer, what is on top last (referenced) */
++	struct html_top {
++		dom_node *node;
++		int kind;	/* HTML_TOP_* */
++	} *top;
++	unsigned int top_n;
++	int viewport_w, viewport_h;	/* of the last layout */
+ 	dom_node **dyn_focus_chain;
+ 	unsigned int dyn_focus_chain_n;
+ 
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -94,6 +94,7 @@
+ #include "html/bg_layers.h"	/* unit 781 */
+ #include "html/box_shadow.h"	/* unit 782 */
+ #include "html/box_ink.h"
++#include "html/top_layer.h"	/* unit 835 */
+ #include "html/macsurf_dom_compat.h"
+ #include "html/layout_safe.h"
+ 
+@@ -5582,6 +5583,8 @@
+ 
+ 	if (c->style == NULL)
+ 		return false;
++	if (c->flags & VB_TOP_LAYER)
++		return true;	/* unit 835 */
+ 	pos = css_computed_position(c->style);
+ 	if (pos == CSS_POSITION_STATIC)
+ 		return false;
+@@ -5606,6 +5609,8 @@
+ static void hrb_add(struct hrb_buckets *bk, struct box *c, int x, int y,
+ 		html_redraw_sc_class cls, int32_t z)
+ {
++	if (c->flags & VB_TOP_LAYER)
++		return;		/* unit 835: html_redraw_top() draws it */
+ 	if (bk->n == bk->size) {
+ 		int size = bk->size ? bk->size * 2 : 16;
+ 		struct hrb_entry *e = realloc(bk->e, size * sizeof(*e));
+@@ -5938,6 +5943,52 @@
+ }
+ 
+ /**
++ * Unit 835: draws the top layer, each on its backdrop. The window is at
++ * (x, y).
++ */
++static bool html_redraw_top(const html_content *html, int x, int y,
++		const struct rect *clip, float scale, colour background,
++		const struct redraw_context *ctx)
++{
++	unsigned int i;
++	bool ok = true;
++
++	for (i = 0; ok && i < html->top_n; i++) {
++		struct box *b = html_top_box(html, i), back;
++		int bx, by;
++
++		if (b == NULL)
++			continue;
++		if (b->styles != NULL && b->styles->styles[
++				CSS_PSEUDO_ELEMENT_BACKDROP] != NULL) {
++			memset(&back, 0, sizeof(back));
++			back.type = BOX_BLOCK;
++			back.style = b->styles->styles[
++					CSS_PSEUDO_ELEMENT_BACKDROP];
++			/* (a child of the root's gives it its background) */
++			back.parent = html->layout->children != NULL ?
++					html->layout->children : html->layout;
++			html_top_viewport(html, &back.width, &back.height);
++			back.descendant_x1 = back.width;
++			back.descendant_y1 = back.height;
++			if (css_computed_display(back.style, false) !=
++					CSS_DISPLAY_NONE)
++				ok = html_redraw_box(html, &back,
++					x + vb_fixed_scroll_x,
++					y + vb_fixed_scroll_y, clip, scale,
++					background, ctx);
++		}
++		box_coords(b, &bx, &by);
++		if (ok)
++			ok = html_redraw_box(html, b,
++				x + bx - b->x + hrb_fixed_dx(b),
++				y + by - b->y + hrb_fixed_dy(b), clip, scale,
++				background, ctx);
++	}
++	return ok;
++}
++
++/**
+  * Recursively draw a box.
+  *
+  * \param  html	     html content
+@@ -7796,6 +7847,9 @@
+ 				data->scale,
+ 				pstyle_fill_bg.fill_colour != NS_TRANSPARENT ?
+ 				pstyle_fill_bg.fill_colour : 0xFFFFFF, ctx);
++		if (html->top_n != 0)	/* unit 835 */
++			result &= html_redraw_top(html, data->x, data->y, clip,
++				data->scale, 0xFFFFFF, ctx);
+ 	}
+ 
+ 	if (select) {
+diff --git a/content/handlers/html/top_layer.c b/content/handlers/html/top_layer.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/top_layer.c
+@@ -0,0 +1,138 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 835: the list of what is in the top layer (top_layer.h).
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include <dom/dom.h>
++
++#include "netsurf/content.h"
++#include "content/content_protected.h"
++#include "html/private.h"
++#include "html/box.h"
++#include "html/box_construct.h"
++#include "html/has_watch.h"
++#include "html/top_layer.h"
++
++int html_top_kind(const struct html_content *c, const void *node)
++{
++	unsigned int i;
++
++	for (i = 0; i < c->top_n; i++)
++		if (c->top[i].node == node)
++			return c->top[i].kind;
++	return 0;
++}
++
++void html_top_set(struct content *base_c, void *el, int kind)
++{
++	html_content *c = (html_content *)base_c;
++	struct box *box;
++	unsigned int i;
++
++	if (c == NULL || base_c->handler == NULL ||
++	    base_c->handler->type() != CONTENT_HTML || el == NULL)
++		return;
++	for (i = 0; i < c->top_n && c->top[i].node != el; i++)
++		;
++	if (i == c->top_n) {
++		struct html_top *t;
++
++		if (kind == 0)
++			return;
++		t = realloc(c->top, (i + 1) * sizeof(*t));
++		if (t == NULL)
++			return;
++		c->top = t;
++		dom_node_ref((dom_node *) el);
++	} else {
++		c->top_n--;
++		memmove(&c->top[i], &c->top[i + 1],
++				(c->top_n - i) * sizeof(*c->top));
++	}
++	if (kind != 0) {
++		c->top[c->top_n].node = el;
++		c->top[c->top_n].kind = kind;
++		c->top_n++;
++	}
++	/* (its next box is made with the flag) */
++	box = box_for_node(el);
++	if (box != NULL && kind != 0)
++		box->flags |= VB_TOP_LAYER;
++	else if (box != NULL)
++		box->flags &= ~VB_TOP_LAYER;
++	html_has_dirty(base_c, false);
++	html_has_changed(base_c);
++	if (kind == 0)
++		dom_node_unref((dom_node *) el);
++}
++
++void html_top_leaving(struct content *base_c, void *el, int below)
++{
++	extern dom_node *vb_shadow_host_of_root(dom_node *n);
++	html_content *c = (html_content *)base_c;
++	unsigned int i;
++
++	if (base_c->handler == NULL || base_c->handler->type() != CONTENT_HTML)
++		return;
++	for (i = c->top_n; i-- > 0; ) {
++		dom_node *n = c->top[i].node, *up;
++
++		for (; n != NULL && n != el; n = up) {
++			up = vb_shadow_host_of_root(n);
++			if (up == NULL && dom_node_get_parent_node(n, &up) ==
++					DOM_NO_ERR && up != NULL)
++				dom_node_unref(up);	/* the tree holds it */
++		}
++		if (n != NULL && !(below && c->top[i].node == el))
++			html_top_set(base_c, c->top[i].node, 0);
++	}
++}
++
++void html_top_viewport(const struct html_content *c, int *w, int *h)
++{
++	*w = c->viewport_w;
++	*h = c->viewport_h;
++}
++
++struct box *html_top_box(const struct html_content *c, unsigned int i)
++{
++	struct box *b = box_for_node(c->top[i].node);
++
++	return b != NULL && b->style != NULL && b->parent != NULL &&
++			(b->flags & VB_TOP_LAYER) != 0 ? b : NULL;
++}
++
++struct box *html_top_modal(const struct html_content *c)
++{
++	unsigned int i;
++
++	for (i = c->top_n; i-- > 0; )
++		if (c->top[i].kind == HTML_TOP_MODAL &&
++		    html_top_box(c, i) != NULL)
++			return html_top_box(c, i);
++	return NULL;
++}
++
++bool html_top_is_in(const struct box *box, const struct box *in)
++{
++	for (; box != NULL; box = box->parent)
++		if (box == in)
++			return true;
++	return false;
++}
++
++void html_top_free(struct html_content *c)
++{
++	while (c->top_n > 0)
++		dom_node_unref(c->top[--c->top_n].node);
++	free(c->top);
++	c->top = NULL;
++}
+diff --git a/content/handlers/html/top_layer.h b/content/handlers/html/top_layer.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/html/top_layer.h
+@@ -0,0 +1,58 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ * Licensed under the GNU General Public License,
++ *                http://www.opensource.org/licenses/gpl-license.php
++ */
++
++/**
++ * \file
++ * VitaBrowser unit 835: the top layer (CSS Positioned Layout 4).
++ *
++ * Modal dialogs and popovers are drawn over the page, in the order they were
++ * opened, whatever box they are in: no ancestor clips, moves or fades them,
++ * and what they are placed by is the viewport. While a modal dialog is open
++ * nothing but what is in the last one takes a click.
++ *
++ * vita_polyfill.js says what is there (__vbTopLayer). The box of such an
++ * element has the flag VB_TOP_LAYER.
++ */
++
++#ifndef NETSURF_HTML_TOP_LAYER_H
++#define NETSURF_HTML_TOP_LAYER_H
++
++#include <stdbool.h>
++
++struct box;
++struct content;
++struct html_content;
++struct redraw_context;
++struct rect;
++
++#define HTML_TOP_MODAL 1	/* a dialog opened with showModal() */
++#define HTML_TOP_POPOVER 2
++
++/** 0, or which of the two node is */
++int html_top_kind(const struct html_content *c, const void *node);
++
++/** Puts an element on top of the top layer, or takes it out (kind 0) */
++void html_top_set(struct content *c, void *el, int kind);
++
++/** An element, or with below what is in it, is taken out of its place: so is
++ * what of the top layer is there */
++void html_top_leaving(struct content *c, void *el, int below);
++
++/** The viewport, in CSS pixels */
++void html_top_viewport(const struct html_content *c, int *w, int *h);
++
++/** The boxes there, the lowest first; NULL: this one has none */
++struct box *html_top_box(const struct html_content *c, unsigned int i);
++
++/** The box of the dialog that makes the rest of the page inert, or NULL */
++struct box *html_top_modal(const struct html_content *c);
++
++/** Is box in, or that of, in? */
++bool html_top_is_in(const struct box *box, const struct box *in);
++
++void html_top_free(struct html_content *c);
++
++#endif
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -1852,6 +1852,8 @@
+ 
+ /* Physical back/forward buttons (frontends/vita/input.c) reach the JS
+  * stack through the realm owner list: content -> ctx. */
++static bool qjs_top_call(JSContext *ctx, const char *name, dom_node *a,
++		dom_node *b, const char *text);	/* unit 835 */
+ bool macsurf_qjs_history_traverse(struct content *c, int delta)
+ {
+ 	struct qjs_realm_owner *o;
+@@ -1859,8 +1861,16 @@
+ 	if (c == NULL || (delta != -1 && delta != 1))
+ 		return false;
+ 	for (o = g_qjs_realm_owners; o != NULL; o = o->next) {
+-		if (o->content == c && o->ctx != NULL)
++		if (o->content == c && o->ctx != NULL) {
++			/* unit 835: back leaves a dialog or a popover first */
++			if (delta < 0 && c->handler != NULL &&
++			    c->handler->type() == CONTENT_HTML &&
++			    ((struct html_content *) c)->top_n != 0 &&
++			    qjs_top_call(o->ctx, "__vbCloseRequest", NULL,
++					NULL, NULL))
++				return true;
+ 			return qjs_history_traverse_step(o->ctx, delta);
++		}
+ 	}
+ 	return false;
+ }
+@@ -2018,6 +2028,7 @@
+ 	return JS_UNDEFINED;
+ }
+ 
++#include "html/top_layer.h"	/* unit 835 */
+ static dom_node *qjs_get_node(JSValueConst val);
+ /* Unit 813 - __setTarget(element | null): what :target matches */
+ static JSValue qjs_history_set_target(JSContext *ctx, JSValueConst this_val,
+@@ -7177,6 +7188,9 @@
+ 	}
+ 	/* fixes1015 - audit WHO sets WHAT to WHAT. */
+ 	qjs_mut_audit("setattr", (dom_node *)el, name_cstr, val_cstr);
++	if (strcasecmp(name_cstr, "popover") == 0)	/* unit 835 */
++		(void) qjs_top_call(ctx, "__vbPopoverAttr", (dom_node *) el,
++				NULL, val_cstr);
+ 	if (name_ds && val_ds) {
+ 		dom_exception gerr = macsurf_dom_element_get_attribute(el,
+ 				name_ds, &old_ds);
+@@ -9852,6 +9866,9 @@
+ 		rm_kind = MACOS9_DOMMUT_SETATTR_STYLE;
+ 	}
+ 	qjs_mut_audit("rmattr", (dom_node *)el, name_cstr, NULL); /* fixes1015 */
++	if (strcasecmp(name_cstr, "popover") == 0)	/* unit 835 */
++		(void) qjs_top_call(ctx, "__vbPopoverAttr", (dom_node *) el,
++				NULL, NULL);
+ 	if (name_ds) {
+ 		dom_exception gerr = macsurf_dom_element_get_attribute(el,
+ 				name_ds, &old_ds);
+@@ -11673,9 +11690,11 @@
+ {
+ 	extern struct dom_node *html_focus_in(struct content *base_c, void *n,
+ 			int below);
+-	struct content *c;
++	struct content *c = qjs_get_content_for_ctx(ctx);
+ 
+-	if (g_focus_ctx != ctx || (c = qjs_get_content_for_ctx(ctx)) == NULL ||
++	if (c != NULL)
++		html_top_leaving(c, n, below);	/* unit 835 */
++	if (g_focus_ctx != ctx || c == NULL ||
+ 	    html_focus_in(c, n, below) == NULL)
+ 		return;
+ 	qjs_focus_call("__vbFocusLeaving");
+@@ -11702,6 +11721,96 @@
+ 			NSERROR_OK;
+ }
+ 
++/* Unit 835 - __vbTopLayer(element[, kind]): what it is in the top layer
++ * (html/top_layer.h), or puts it there or, with 0, takes it out */
++static JSValue qjs_top_layer(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	dom_node *n = argc > 0 ? qjs_get_node(argv[0]) : NULL;
++	int kind = 0, was;
++
++	(void) this_val;
++	if (c == NULL || n == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML)
++		return JS_NewInt32(ctx, 0);
++	was = html_top_kind((struct html_content *) c, n);
++	if (argc < 2 || JS_ToInt32(ctx, &kind, argv[1]) != 0)
++		return JS_NewInt32(ctx, was);
++	html_top_set(c, n, kind);
++	/* as if the attribute it is in the sheets by had changed */
++	qjs_mark_dom_dirty_attr(ctx, n, MACOS9_DOMMUT_SETATTRIBUTE,
++			kind == HTML_TOP_MODAL || (kind == 0 &&
++			was == HTML_TOP_MODAL) ? "open" : "popover");
++	return JS_NewInt32(ctx, kind);
++}
++
++/* Unit 835: calls the page's name(a, b); is the answer true? */
++static bool qjs_top_call(JSContext *ctx, const char *name, dom_node *a,
++		dom_node *b, const char *text)
++{
++	JSValue global, fn, ret, arg[2] = { JS_NULL, JS_NULL };
++	bool r = false;
++
++	if (ctx == NULL)
++		return false;
++	global = JS_GetGlobalObject(ctx);
++	fn = JS_GetPropertyStr(ctx, global, name);
++	if (JS_IsFunction(ctx, fn)) {
++		if (a != NULL) {
++			macsurf_dom_node_ref(a);
++			arg[0] = qjs_wrap_any_node(ctx, a);
++		}
++		if (b != NULL) {
++			macsurf_dom_node_ref(b);
++			arg[1] = qjs_wrap_any_node(ctx, b);
++		} else if (text != NULL) {
++			arg[1] = JS_NewString(ctx, text);
++		}
++		ret = JS_Call(ctx, fn, global, 2, (JSValueConst *) arg);
++		if (JS_IsException(ret))
++			JS_FreeValue(ctx, JS_GetException(ctx));
++		else
++			r = JS_ToBool(ctx, ret) > 0;
++		JS_FreeValue(ctx, ret);
++		JS_FreeValue(ctx, arg[0]);
++		JS_FreeValue(ctx, arg[1]);
++	}
++	JS_FreeValue(ctx, fn);
++	JS_FreeValue(ctx, global);
++	return r;
++}
++
++/* Unit 835: a button for a popover or a dialog was tapped */
++void macsurf_qjs_tap_invoke(dom_node *node);
++void macsurf_qjs_tap_invoke(dom_node *node)
++{
++	(void) qjs_top_call(qjs_ctx_for_dom_node(node), "__vbTapInvoke", node,
++			NULL, NULL);
++}
++
++/* Unit 835: <form method=dialog> is submitted: true, it is no request */
++bool macsurf_qjs_dialog_submit(void *form, void *button);
++bool macsurf_qjs_dialog_submit(void *form, void *button)
++{
++	static dom_string *method;
++	dom_string *v = NULL;
++	bool r;
++
++	if (form == NULL || (method == NULL && dom_string_create_interned(
++			(const uint8_t *) "method", 6, &method) != DOM_NO_ERR))
++		return false;
++	if (dom_element_get_attribute((dom_element *) form, method, &v) !=
++			DOM_NO_ERR || v == NULL)
++		return false;
++	r = strcasecmp(dom_string_data(v), "dialog") == 0;
++	dom_string_unref(v);
++	if (r)
++		(void) qjs_top_call(qjs_ctx_for_dom_node(form),
++				"__vbDialogSubmit", form, button, NULL);
++	return r;
++}
++
+ /* Unit 703 - __vbFocusNode(element | null, visible): the focus model's
+  * element, for the :focus rules (html.c html_set_focus_node). */
+ static JSValue qjs_focus_node(JSContext *ctx, JSValueConst this_val,
+@@ -14364,7 +14473,9 @@
+ 				strcasecmp(p, "first-line") == 0 ?
+ 					CSS_PSEUDO_ELEMENT_FIRST_LINE :
+ 				strcasecmp(p, "first-letter") == 0 ?
+-					CSS_PSEUDO_ELEMENT_FIRST_LETTER : -1;
++					CSS_PSEUDO_ELEMENT_FIRST_LETTER :
++				strcasecmp(p, "backdrop") == 0 ? /* 835 */
++					CSS_PSEUDO_ELEMENT_BACKDROP : -1;
+ 		JS_FreeCString(ctx, s);
+ 	}
+ 	obj = JS_NewObjectClass(ctx, s_cs_class_id);
+@@ -20646,6 +20757,7 @@
+ 	qjs_set_func(ctx, global, "__vbRects", qjs_el_rects, 1); /* 761 */
+ 	qjs_set_func(ctx, global, "__vbElAt", qjs_el_at, 2); /* 721 */
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
++	qjs_set_func(ctx, global, "__vbTopLayer", qjs_top_layer, 2); /* 835 */
+ 	qjs_set_func(ctx, global, "__vbEventPath", qjs_vb_event_path, 1); /* 833 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+ 			qjs_canvas_measure_text_width, 2); /* fixes1245 */
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5110,6 +5110,8 @@
+ "\t\tcase 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.hasAttribute('href');\n"
+ "\t\tcase 'focus-visible': if (!PRIV.focusVisible || (PV(n).__vbShadow && !PRIV.focusSelf(n))) return false;\t/* unit 703; and: */ // falls through\n"
+ "\t\tcase 'focus': return !!PRIV.focusOn && PRIV.focusOn(n);\t/* unit 834 */\n"
++"\t\tcase 'modal': return !!g.__vbTopLayer && g.__vbTopLayer(n) === 1;\t/* unit 835 */\n"
++"\t\tcase 'popover-open': return !!g.__vbTopLayer && g.__vbTopLayer(n) === 2;\n"
+ "\t\tcase 'focus-within': return !!PRIV.focusIn && PRIV.focusIn(n);\n"
+ "\t\tcase 'target': return isTarget(n);\n"
+ "\t\tcase 'defined': return true;\n"
+@@ -5965,6 +5967,10 @@
+ "\t * form.submit(), requestSubmit() and button.click() did nothing --\n"
+ "\t * Cloudflare's challenge ends by clicking a hidden submit button. */\n"
+ "\tfn.nativeSubmit = function (form, submitter) {\n"
++"\t\tif (/^dialog$/i.test(form.getAttribute('method') || '')) {\t/* unit 835 */\n"
++"\t\t\tif (isFn(g.__vbDialogSubmit)) g.__vbDialogSubmit(form, submitter);\n"
++"\t\t\treturn;\n"
++"\t\t}\n"
+ "\t\tif (isFn(g.__vitaSubmitForm)) { g.__vitaSubmitForm(form, submitter); return; }\n"
+ "\t\tvar b = form.querySelector('button[type=submit],input[type=submit],button:not([type])');\n"
+ "\t\tif (!b) {\n"
+@@ -6021,6 +6027,7 @@
+ "\t\t\t\tthis.dispatchEvent(new Event('change', { bubbles: true }));\n"
+ "\t\t\t}\n"
+ "\t\t\tif (!go) return;\n"
++"\t\t\tif (PRIV.invoke && PRIV.invoke(this)) return;\t/* unit 835 */\n"
+ "\t\t\t/* unit 813: on a label it is its control's click, too */\n"
+ "\t\t\tif ((f = labelled(this))) { f.click(); return; }\n"
+ "\t\t\tif (isSubmitter(this)) {\n"
+@@ -9427,6 +9434,7 @@
+ "\tiface('ClipboardEvent', 'Event', { clipboardData: null });\n"
+ "\tiface('DragEvent', 'MouseEvent', { dataTransfer: null });\n"
+ "\tiface('ToggleEvent', 'Event', { oldState: '', newState: '', source: null });\n"
++"\tiface('CommandEvent', 'Event', { command: '', source: null });\n"
+ "\tiface('MediaQueryListEvent', 'Event', { media: '', matches: false });\n"
+ "\tiface('TrackEvent', 'Event', { track: null });\n"
+ "\tiface('IDBVersionChangeEvent', 'Event', { oldVersion: 0, newVersion: null });\n"
+@@ -9531,6 +9539,7 @@
+ "\t\t\treturn k === el;\n"
+ "\t\t}\n"
+ "\t\tif (NATIVE.test(t)) return true;\n"
++"\t\tif (t === 'DIALOG') return el.hasAttribute('open');\t/* unit 835 */\n"
+ "\t\tif ((t === 'VIDEO' || t === 'AUDIO') && el.hasAttribute('controls')) return true;\n"
+ "\t\tif ((t === 'A' || t === 'AREA') && el.hasAttribute('href')) return true;\n"
+ "\t\tvar ce = el.getAttribute('contenteditable');\n"
+@@ -9562,7 +9571,8 @@
+ "\tfunction shadowOf(el) { return PV(el).__vbShadow || PV(el).__vbSR || null; }\n"
+ "\t/* is it drawn, visible and not inert? */\n"
+ "\tfunction rendered(el) {\n"
+-"\t\tvar n, st;\n"
++"\t\tvar n, st, m = PRIV.modal && PRIV.modal();\t/* unit 835 */\n"
++"\t\tif (m && !PRIV.within(el, m)) return false;\n"
+ "\t\tfor (n = el; n && n.nodeType === 1; n = flatParent(n))\n"
+ "\t\t\tif (n.hasAttribute('inert')) return false;\n"
+ "\t\ttry {\n"
+@@ -9679,6 +9689,12 @@
+ "\t/* for :focus and :focus-within in script (el.matches) */\n"
+ "\tPRIV.focusOn = function (n) { return !!cur && activeIn(topOf(n)) === n; };\n"
+ "\tPRIV.focusSelf = function (n) { return cur === n; };\n"
++"\tPRIV.focused = function () { return cur && connected(cur) ? cur : null; };\t/* unit 835 */\n"
++"\tPRIV.setFocus = function (el) { setFocus(el); };\n"
++"\tPRIV.taker = takerOf;\n"
++"\tPRIV.shadowOf = shadowOf;\n"
++"\tPRIV.flatParent = flatParent;\n"
++"\tPRIV.topOf = topOf;\n"
+ "\tPRIV.focusIn = function (n) {\n"
+ "\t\tfor (var f = cur && connected(cur) ? cur : null; f; f = flatParent(f)) if (f === n) return true;\n"
+ "\t\treturn false;\n"
+@@ -9757,6 +9773,334 @@
+ "\t}, true);\n"
+ "})();\n"
+ "\n"
++"/* ---- unit 835: dialogs and popovers ---------------------------------------\n"
++" *\n"
++" * HTML 4.11.4 and 6.12. What is modal or a popover on show is in the engine's\n"
++" * top layer (__vbTopLayer; html/top_layer.h), which draws it over the page,\n"
++" * places it by the viewport and leaves clicks to it. Here is what opens and\n"
++" * closes them, their events, and who has focus then. */\n"
++"(function () {\n"
++"\tvar d = g.document, HP = g.HTMLElement && g.HTMLElement.prototype, DP = g.HTMLDialogElement && g.HTMLDialogElement.prototype;\n"
++"\tif (!d || !HP || !DP || typeof g.__vbTopLayer !== 'function') return;\n"
++"\tvar MODAL = 1, POPOVER = 2, autos = [], hints = [], modals = [];\n"
++"\tvar kind = g.__vbTopLayer;\t/* (el) what it is there, (el, kind) put it there */\n"
++"\tfunction live(l) {\t/* the engine drops what is taken out of the page */\n"
++"\t\tfor (var i = l.length; i-- > 0; ) if (!kind(l[i])) l.splice(i, 1);\n"
++"\t\treturn l;\n"
++"\t}\n"
++"\tfunction drop(l, el) { var i = l.indexOf(el); if (i >= 0) l.splice(i, 1); }\n"
++"\tfunction err(name, text) { return new g.DOMException(text, name); }\n"
++"\t/* beforetoggle now; false: cancelled */\n"
++"\tfunction before(el, open, source) {\n"
++"\t\treturn el.dispatchEvent(new g.ToggleEvent('beforetoggle', { cancelable: open,\n"
++"\t\t\toldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed', source: source || null }));\n"
++"\t}\n"
++"\t/* toggle soon, one for what happened until then */\n"
++"\tfunction toggled(el, open, source) {\n"
++"\t\tvar pv = PV(el), t = pv.__vbToggle, old = t ? t.old : open ? 'closed' : 'open';\n"
++"\t\tif (t) g.clearTimeout(t.id);\n"
++"\t\tt = pv.__vbToggle = { old: old };\n"
++"\t\tt.id = g.setTimeout(function () {\n"
++"\t\t\tpv.__vbToggle = null;\n"
++"\t\t\tel.dispatchEvent(new g.ToggleEvent('toggle', { oldState: old, newState: open ? 'open' : 'closed', source: source || null }));\n"
++"\t\t}, 0);\n"
++"\t}\n"
++"\tfunction within(n, el) { for (; n; n = PRIV.flatParent(n)) if (n === el) return true; return false; }\n"
++"\t/* the dialog that leaves the rest of the page inert */\n"
++"\tPRIV.modal = function () {\n"
++"\t\tfor (var l = live(modals), i = l.length; i-- > 0; ) if (kind(l[i]) === MODAL && l[i].hasAttribute('open')) return l[i];\n"
++"\t\treturn null;\n"
++"\t};\n"
++"\tPRIV.within = within;\n"
++"\t/* what takes focus in el, along slots: the first with autofocus, else,\n"
++"\t * in a dialog, the first there is */\n"
++"\tfunction target(el, any) {\n"
++"\t\tfunction walk(n, auto) {\n"
++"\t\t\tvar l = n.nodeName === 'SLOT' && n.assignedNodes ? n.assignedNodes() : [], sh = n !== el && PRIV.shadowOf(n), k, t;\n"
++"\t\t\tif (n !== el && n.nodeName === 'DIALOG' && !auto) return null;\n"
++"\t\t\tif (n !== el && n.nodeType === 1 && (!auto || n.hasAttribute('autofocus')) && (t = PRIV.taker(n))) return t;\n"
++"\t\t\tif (sh) l = [sh];\n"
++"\t\t\telse if (!l.length) l = n.childNodes;\n"
++"\t\t\tfor (k = 0; k < l.length; k++)\n"
++"\t\t\t\tif ((l[k].nodeType === 1 || l[k].nodeType === 11) && (t = walk(l[k], auto))) return t;\n"
++"\t\t\treturn null;\n"
++"\t\t}\n"
++"\t\treturn walk(el, true) || (any ? walk(el, false) : null);\n"
++"\t}\n"
++"\tfunction giveBack(el, was) {\n"
++"\t\tif (was && was.isConnected && (was = PRIV.taker(was))) PRIV.setFocus(was);\n"
++"\t}\n"
++"\n"
++"\t/* ---- dialogs ---- */\n"
++"\tfunction isDialog(el) { if (!el || el.nodeName !== 'DIALOG') throw new TypeError('Illegal invocation'); }\n"
++"\tfunction openDialog(el, modal, source) {\n"
++"\t\tvar pv;\n"
++"\t\tisDialog(el);\n"
++"\t\tif (el.hasAttribute('open')) {\n"
++"\t\t\tif ((kind(el) === MODAL) === modal) return;\n"
++"\t\t\tthrow err('InvalidStateError', \"Failed to execute '\" + (modal ? 'showModal' : 'show') + \"' on 'HTMLDialogElement': The dialog is already open as \" + (modal ? 'non-modal' : 'modal') + ', and therefore cannot be opened as ' + (modal ? 'modal.' : 'non-modal.'));\n"
++"\t\t}\n"
++"\t\tif (modal && !el.isConnected) throw err('InvalidStateError', \"Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.\");\n"
++"\t\tif (modal && kind(el) === POPOVER) throw err('InvalidStateError', \"Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open as a Popover, and therefore cannot be opened as modal.\");\n"
++"\t\tif (!before(el, true, source)) return;\n"
++"\t\tif (el.hasAttribute('open') || (modal && (!el.isConnected || kind(el) === POPOVER))) return;\n"
++"\t\ttoggled(el, true, source);\n"
++"\t\tel.setAttribute('open', '');\n"
++"\t\tif (modal) { kind(el, MODAL); drop(modals, el); modals.push(el); }\n"
++"\t\tpv = PV(el);\n"
++"\t\tpv.__vbBefore = PRIV.focused();\n"
++"\t\thideUntil(autos, popoverOf(el, autos), false);\n"
++"\t\thideUntil(hints, popoverOf(el, hints), false);\n"
++"\t\tPRIV.setFocus(target(el, true) || el);\n"
++"\t}\n"
++"\tfunction closeDialog(el, v, source) {\n"
++"\t\tvar modal, was, cur;\n"
++"\t\tif (!el.hasAttribute('open')) return;\n"
++"\t\tbefore(el, false, source);\n"
++"\t\tif (!el.hasAttribute('open')) return;\n"
++"\t\ttoggled(el, false, source);\n"
++"\t\tmodal = kind(el) === MODAL;\n"
++"\t\tel.removeAttribute('open');\n"
++"\t\tif (v !== undefined) PV(el).__vbReturnValue = v;\n"
++"\t\tif (modal) { kind(el, 0); drop(modals, el); }\n"
++"\t\twas = PV(el).__vbBefore;\n"
++"\t\tPV(el).__vbBefore = null;\n"
++"\t\tcur = PRIV.focused();\n"
++"\t\tif (modal || within(cur, el)) giveBack(el, was);\n"
++"\t\tg.setTimeout(function () { el.dispatchEvent(new g.Event('close')); }, 0);\n"
++"\t}\n"
++"\tfunction requestClose(el, v, source) {\n"
++"\t\tif (!el.hasAttribute('open')) return;\n"
++"\t\tif (el.dispatchEvent(new g.Event('cancel', { cancelable: true }))) closeDialog(el, v, source);\n"
++"\t}\n"
++"\tfunction closedBy(el) {\n"
++"\t\tvar v = String(el.getAttribute('closedby') || '').toLowerCase();\n"
++"\t\treturn /^(any|closerequest|none)$/.test(v) ? v : kind(el) === MODAL ? 'closerequest' : 'none';\n"
++"\t}\n"
++"\tfunction method(P, name, f) { Object.defineProperty(P, name, { value: f, configurable: true, writable: true, enumerable: true }); }\n"
++"\tfunction value(a) { return a.length && a[0] !== undefined ? String(a[0]) : undefined; }\n"
++"\tmethod(DP, 'show', { show() { openDialog(this, false); } }.show);\n"
++"\tmethod(DP, 'showModal', { showModal() { openDialog(this, true); } }.showModal);\n"
++"\tmethod(DP, 'close', { close() { isDialog(this); closeDialog(this, value(arguments)); } }.close);\n"
++"\tmethod(DP, 'requestClose', { requestClose() { isDialog(this); requestClose(this, value(arguments)); } }.requestClose);\n"
++"\tObject.defineProperty(DP, 'returnValue', { configurable: true, enumerable: true,\n"
++"\t\tget: function () { isDialog(this); return PV(this).__vbReturnValue || ''; },\n"
++"\t\tset: function (v) { isDialog(this); PV(this).__vbReturnValue = String(v); } });\n"
++"\tObject.defineProperty(DP, 'closedBy', { configurable: true, enumerable: true,\n"
++"\t\tget: function () { isDialog(this); return closedBy(this); },\n"
++"\t\tset: function (v) { this.setAttribute('closedby', String(v)); } });\n"
++"\t/* <form method=dialog> (form.c form_submit) */\n"
++"\tdefine(g, '__vbDialogSubmit', function (form, by) {\n"
++"\t\tvar el = form;\n"
++"\t\twhile (el && el.nodeName !== 'DIALOG') el = PRIV.flatParent(el);\n"
++"\t\tif (el && el.hasAttribute('open')) closeDialog(el, by && by.hasAttribute('value') ? by.getAttribute('value') : undefined);\n"
++"\t});\n"
++"\n"
++"\t/* ---- popovers ---- */\n"
++"\tfunction stateOf(el) {\n"
++"\t\tvar v = el.getAttribute('popover');\n"
++"\t\tif (v === null) return null;\n"
++"\t\tv = v.toLowerCase();\n"
++"\t\treturn v === '' || v === 'auto' ? 'auto' : v === 'hint' ? 'hint' : 'manual';\n"
++"\t}\n"
++"\tfunction shown(el) { return kind(el) === POPOVER; }\n"
++"\t/* the last of list that n is in, or a button in it opened */\n"
++"\tfunction popoverOf(n, list, source) {\n"
++"\t\tvar best = -1, k;\n"
++"\t\tlive(list);\n"
++"\t\tfunction up(x) {\n"
++"\t\t\tfor (; x; x = PRIV.flatParent(x)) {\n"
++"\t\t\t\tk = list.indexOf(x);\n"
++"\t\t\t\tif (k > best) best = k;\n"
++"\t\t\t}\n"
++"\t\t}\n"
++"\t\tup(n);\n"
++"\t\tif (source) up(source);\n"
++"\t\treturn best < 0 ? null : list[best];\n"
++"\t}\n"
++"\tfunction hideUntil(list, end, focus) {\n"
++"\t\tfor (var n = 0; live(list).length && list[list.length - 1] !== end && n < 1000; n++) {\n"
++"\t\t\tif (end && list.indexOf(end) < 0) end = null;\n"
++"\t\t\thide(list[list.length - 1], focus, true);\n"
++"\t\t}\n"
++"\t}\n"
++"\tfunction check(el, what) {\n"
++"\t\tif (stateOf(el) === null) throw err('NotSupportedError', \"Failed to execute '\" + what + \"' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.\");\n"
++"\t}\n"
++"\tfunction ready(el) {\n"
++"\t\tif (!el.isConnected) throw err('InvalidStateError', \"Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements.\");\n"
++"\t\tif (el.nodeName === 'DIALOG' && el.hasAttribute('open')) throw err('InvalidStateError', \"Failed to execute 'showPopover' on 'HTMLElement': The dialog is already open as modal, and therefore cannot be opened as a popover.\");\n"
++"\t}\n"
++"\tfunction show(el, source) {\n"
++"\t\tvar type, list, first = false, was, t;\n"
++"\t\tcheck(el, 'showPopover');\n"
++"\t\tif (shown(el)) return;\n"
++"\t\tready(el);\n"
++"\t\tif (!before(el, true, source)) return;\n"
++"\t\ttype = stateOf(el);\n"
++"\t\tif (type === null || shown(el)) return;\n"
++"\t\tready(el);\n"
++"\t\twas = PRIV.focused();\n"
++"\t\tif (type !== 'manual') {\n"
++"\t\t\tlist = type === 'auto' ? autos : hints;\n"
++"\t\t\tif (type === 'auto') hideUntil(hints, popoverOf(el, hints, source), false);\n"
++"\t\t\thideUntil(list, popoverOf(el, list, source), false);\n"
++"\t\t\tif (stateOf(el) !== type || shown(el)) return;\n"
++"\t\t\tready(el);\n"
++"\t\t\tfirst = !autos.length && !hints.length;\n"
++"\t\t\tlist.push(el);\n"
++"\t\t}\n"
++"\t\tPV(el).__vbBefore = null;\n"
++"\t\tPV(el).__vbSource = source || null;\n"
++"\t\tkind(el, POPOVER);\n"
++"\t\tif ((t = el.hasAttribute('autofocus') ? PRIV.taker(el) || target(el, false) : target(el, false))) PRIV.setFocus(t);\n"
++"\t\tif (first && shown(el)) PV(el).__vbBefore = was;\n"
++"\t\ttoggled(el, true, source);\n"
++"\t}\n"
++"\tfunction hide(el, focus, events, source) {\n"
++"\t\tvar was;\n"
++"\t\tif (!shown(el)) return;\n"
++"\t\tif (autos.indexOf(el) >= 0) { hideUntil(hints, null, focus); hideUntil(autos, el, focus); }\n"
++"\t\telse if (hints.indexOf(el) >= 0) hideUntil(hints, el, focus);\n"
++"\t\tif (!shown(el)) return;\n"
++"\t\tif (events) before(el, false, source);\n"
++"\t\tif (!shown(el)) return;\n"
++"\t\tdrop(autos, el);\n"
++"\t\tdrop(hints, el);\n"
++"\t\tkind(el, 0);\n"
++"\t\tif (events) toggled(el, false, source);\n"
++"\t\twas = PV(el).__vbBefore;\n"
++"\t\tPV(el).__vbBefore = PV(el).__vbSource = null;\n"
++"\t\tif (focus && was && within(PRIV.focused(), el)) giveBack(el, was);\n"
++"\t}\n"
++"\tmethod(HP, 'showPopover', { showPopover() { show(this, arguments[0] && arguments[0].source); } }.showPopover);\n"
++"\tmethod(HP, 'hidePopover', { hidePopover() { check(this, 'hidePopover'); hide(this, true, true); } }.hidePopover);\n"
++"\tmethod(HP, 'togglePopover', { togglePopover() {\n"
++"\t\tvar o = arguments[0], force = o && typeof o === 'object' ? o.force : o;\n"
++"\t\tcheck(this, 'togglePopover');\n"
++"\t\tif (shown(this)) { if (force === undefined || !force) hide(this, true, true); }\n"
++"\t\telse if (force === undefined || force) show(this, o && o.source);\n"
++"\t\treturn shown(this);\n"
++"\t} }.togglePopover);\n"
++"\tObject.defineProperty(HP, 'popover', { configurable: true, enumerable: true, get: function () { return stateOf(this); },\n"
++"\t\tset: function (v) { if (v === null || v === undefined) this.removeAttribute('popover'); else this.setAttribute('popover', String(v)); } });\n"
++"\t/* its popover attribute is about to change (macsurf_qjs.c) */\n"
++"\tdefine(g, '__vbPopoverAttr', function (el, v) {\n"
++"\t\tvar old = stateOf(el), now = v === null ? null : /^(auto)?$/i.test(v) ? 'auto' : /^hint$/i.test(v) ? 'hint' : 'manual';\n"
++"\t\tif (old !== now && shown(el)) hide(el, true, true);\n"
++"\t});\n"
++"\n"
++"\t/* ---- the buttons ---- */\n"
++"\tfunction named(el, attr) {\t/* (or an element of this page's the script set) */\n"
++"\t\tvar r = PV(el)['__vb_' + attr], v = el.getAttribute(attr), t;\n"
++"\t\tif (r) return r.isConnected ? r : null;\n"
++"\t\tif (v === null) return null;\n"
++"\t\tt = PRIV.topOf(el);\n"
++"\t\treturn t.getElementById ? t.getElementById(v) : d.getElementById(v);\n"
++"\t}\n"
++"\tfunction reference(P, prop, attr) {\n"
++"\t\tObject.defineProperty(P, prop, { configurable: true, enumerable: true, get: function () { return named(this, attr); },\n"
++"\t\t\tset: function (v) {\n"
++"\t\t\t\tif (v === null || v === undefined) { this.removeAttribute(attr); PV(this)['__vb_' + attr] = null; return; }\n"
++"\t\t\t\tthis.setAttribute(attr, '');\n"
++"\t\t\t\tPV(this)['__vb_' + attr] = v;\n"
++"\t\t\t} });\n"
++"\t}\n"
++"\t[g.HTMLButtonElement, g.HTMLInputElement].forEach(function (C) {\n"
++"\t\tif (!C) return;\n"
++"\t\treference(C.prototype, 'popoverTargetElement', 'popovertarget');\n"
++"\t\tObject.defineProperty(C.prototype, 'popoverTargetAction', { configurable: true, enumerable: true,\n"
++"\t\t\tget: function () { var v = String(this.getAttribute('popovertargetaction') || '').toLowerCase(); return v === 'show' || v === 'hide' ? v : 'toggle'; },\n"
++"\t\t\tset: function (v) { this.setAttribute('popovertargetaction', String(v)); } });\n"
++"\t});\n"
++"\tvar COMMANDS = /^(toggle-popover|show-popover|hide-popover|close|request-close|show-modal)$/;\n"
++"\tfunction commandOf(el) {\n"
++"\t\tvar v = el.getAttribute('command') || '';\n"
++"\t\treturn COMMANDS.test(v.toLowerCase()) ? v.toLowerCase() : v.slice(0, 2) === '--' ? v : '';\n"
++"\t}\n"
++"\tif (g.HTMLButtonElement) {\n"
++"\t\treference(g.HTMLButtonElement.prototype, 'commandForElement', 'commandfor');\n"
++"\t\tObject.defineProperty(g.HTMLButtonElement.prototype, 'command', { configurable: true, enumerable: true,\n"
++"\t\t\tget: function () { return commandOf(this); }, set: function (v) { this.setAttribute('command', String(v)); } });\n"
++"\t}\n"
++"\tfunction command(el, t) {\n"
++"\t\tvar c = commandOf(el), e, pop;\n"
++"\t\tif (!c) return;\n"
++"\t\tpop = /popover$/.test(c);\n"
++"\t\tif (c.slice(0, 2) !== '--' && !(pop ? stateOf(t) !== null : t.nodeName === 'DIALOG')) return;\n"
++"\t\te = new g.CommandEvent('command', { command: c, source: el, cancelable: true });\n"
++"\t\tif (!t.dispatchEvent(e) || c.slice(0, 2) === '--' || !t.isConnected) return;\n"
++"\t\tif (c === 'show-modal') { if (!t.hasAttribute('open')) openDialog(t, true, el); }\n"
++"\t\telse if (c === 'close') closeDialog(t, el.hasAttribute('value') ? el.getAttribute('value') : undefined, el);\n"
++"\t\telse if (c === 'request-close') requestClose(t, el.hasAttribute('value') ? el.getAttribute('value') : undefined, el);\n"
++"\t\telse press(t, c === 'show-popover' ? 'show' : c === 'hide-popover' ? 'hide' : 'toggle', el);\n"
++"\t}\n"
++"\tfunction press(t, how, el) {\n"
++"\t\tif (stateOf(t) === null) return;\n"
++"\t\tif (shown(t)) { if (how !== 'show') hide(t, true, true, el); }\n"
++"\t\telse if (how !== 'hide') show(t, el);\n"
++"\t}\n"
++"\t/* after a click on el that nobody cancelled; true: it was for this */\n"
++"\tPRIV.invoke = function (el) {\n"
++"\t\tvar t, type, form;\n"
++"\t\tif (el.nodeName !== 'BUTTON' && el.nodeName !== 'INPUT') return false;\n"
++"\t\ttype = String(el.getAttribute('type') || '').toLowerCase();\n"
++"\t\tform = el.form;\n"
++"\t\tif (el.nodeName === 'BUTTON' && el.hasAttribute('commandfor')) {\n"
++"\t\t\tif (form && (type === 'submit' || type === 'reset')) return false;\n"
++"\t\t\tif ((t = named(el, 'commandfor'))) command(el, t);\n"
++"\t\t\treturn true;\n"
++"\t\t}\n"
++"\t\tif (!el.hasAttribute('popovertarget') || (el.nodeName === 'INPUT' && !/^(button|submit|reset|image)$/.test(type))) return false;\n"
++"\t\tif (form && type !== 'button' && type !== 'reset') return false;\n"
++"\t\tif ((t = named(el, 'popovertarget'))) press(t, el.popoverTargetAction, el);\n"
++"\t\treturn true;\n"
++"\t};\n"
++"\tdefine(g, '__vbTapInvoke', function (n) {\n"
++"\t\tfor (; n && n.nodeType === 1; n = PRIV.flatParent(n))\n"
++"\t\t\tif (n.nodeName === 'BUTTON' || n.nodeName === 'INPUT') { if (!n.disabled) PRIV.invoke(n); return; }\n"
++"\t});\n"
++"\n"
++"\t/* ---- the user leaves them ---- */\n"
++"\t/* what is topmost goes: the console's back button; true: something was */\n"
++"\tdefine(g, '__vbCloseRequest', function () {\n"
++"\t\tvar m = PRIV.modal(), l = live(hints).length ? hints : live(autos), p = l[l.length - 1];\n"
++"\t\tif (p && (!m || within(p, m))) { hide(p, true, true); return true; }\n"
++"\t\tif (m) { if (closedBy(m) !== 'none') requestClose(m); return true; }\n"
++"\t\treturn false;\n"
++"\t});\n"
++"\tfunction outside(el, e) {\t/* on the backdrop */\n"
++"\t\tvar r = el.getBoundingClientRect();\n"
++"\t\treturn e.clientX < r.left || e.clientX >= r.right || e.clientY < r.top || e.clientY >= r.bottom;\n"
++"\t}\n"
++"\t/* a tap beside a popover closes it, and beside a dialog with closedby=any */\n"
++"\tfunction place(n) {\n"
++"\t\tvar el = popoverOf(n, autos), h = popoverOf(n, hints), b = n, t, k = el ? autos.indexOf(el) : -1;\n"
++"\t\tfor (; b && b.nodeType === 1; b = PRIV.flatParent(b)) {\n"
++"\t\t\tt = (b.nodeName === 'BUTTON' || b.nodeName === 'INPUT') && (named(b, 'popovertarget') || named(b, 'commandfor'));\n"
++"\t\t\tif (t && autos.indexOf(t) > k) { el = t; k = autos.indexOf(t); }\n"
++"\t\t\tif (t && hints.indexOf(t) >= 0) h = t;\n"
++"\t\t}\n"
++"\t\treturn { a: el, h: h };\n"
++"\t}\n"
++"\tvar down = null;\n"
++"\tfunction pointer(e) {\n"
++"\t\tvar n, p, m;\n"
++"\t\tif (!e.isTrusted || !(live(autos).length || live(hints).length || live(modals).length)) return;\n"
++"\t\tp = typeof __vbEventPath === 'function' ? __vbEventPath(e) : null;\n"
++"\t\tn = p && p[0] || e.target;\n"
++"\t\tm = PRIV.modal();\n"
++"\t\tp = place(n);\n"
++"\t\tp.d = m === n && closedBy(m) === 'any' && outside(m, e) ? m : null;\n"
++"\t\tif (e.type === 'pointerdown') { down = p; return; }\n"
++"\t\tif (down && down.a === p.a && down.h === p.h) { hideUntil(hints, p.h, false); hideUntil(autos, p.a, false); }\n"
++"\t\tif (down && p.d && down.d === p.d) requestClose(p.d);\n"
++"\t\tdown = null;\n"
++"\t}\n"
++"\tg.addEventListener('pointerdown', pointer, true);\n"
++"\tg.addEventListener('pointerup', pointer, true);\n"
++"})();\n"
++"\n"
+ "\n"
+ "/* ---- URL-shaped objects stringify to their URL ------------------------\n"
+ " * `new URL(location)`, `String(link)`, `'' + document.location` and\n"
+@@ -9948,9 +10292,7 @@
+ " * details element's summary toggles its open attribute (the activation\n"
+ " * behaviour, so a handler's preventDefault cancels it) and queues a\n"
+ " * non-bubbling `toggle` event. details.open and dialog.open reflect the\n"
+-" * attribute; dialog.show()/showModal() open it, close(v) closes it, sets\n"
+-" * returnValue and fires `close`. A modal dialog is not made inert or\n"
+-" * top-layered: it opens like show(). */\n"
++" * attribute. (The dialog's methods: unit 835.) */\n"
+ "(function () {\n"
+ "\tvar d = g.document;\n"
+ "\tif (!d || typeof d.createElement !== 'function') return;\n"
+@@ -9997,36 +10339,6 @@
+ "\t\t\t} catch (e) { /* */ }\n"
+ "\t\t});\n"
+ "\t})();\n"
+-"\tif (GP) {\n"
+-"\t\tvar def = function (name, fn) {\n"
+-"\t\t\tif (Object.prototype.hasOwnProperty.call(GP, name)) return;\n"
+-"\t\t\ttry { Object.defineProperty(GP, name, { value: fn, configurable: true, writable: true }); } catch (e) { /* */ }\n"
+-"\t\t};\n"
+-"\t\tdef('show', function () {\n"
+-"\t\t\tif (isTag(this, 'DIALOG') && !this.hasAttribute('open')) this.setAttribute('open', '');\n"
+-"\t\t});\n"
+-"\t\tdef('showModal', function () {\n"
+-"\t\t\tif (isTag(this, 'DIALOG') && !this.hasAttribute('open')) this.setAttribute('open', '');\n"
+-"\t\t});\n"
+-"\t\tdef('close', function (v) {\n"
+-"\t\t\tif (!isTag(this, 'DIALOG') || !this.hasAttribute('open')) return;\n"
+-"\t\t\tif (v !== undefined) this.returnValue = String(v);\n"
+-"\t\t\tthis.removeAttribute('open');\n"
+-"\t\t\tvar self = this;\n"
+-"\t\t\tlater(function () { fire(self, 'close'); });\n"
+-"\t\t});\n"
+-"\t\tif (!('returnValue' in GP)) {\n"
+-"\t\t\ttry { Object.defineProperty(GP, 'returnValue', { configurable: true, enumerable: true,\n"
+-"\t\t\t\tget: function () {\n"
+-"\t\t\t\t\tif (!isTag(this, 'DIALOG')) return expando(this, 'returnValue');\n"
+-"\t\t\t\t\treturn PV(this).__vbReturnValue === undefined ? '' : PV(this).__vbReturnValue;\n"
+-"\t\t\t\t},\n"
+-"\t\t\t\tset: function (v) {\n"
+-"\t\t\t\t\tif (!isTag(this, 'DIALOG')) { PV(this).__vbx_returnValue = v; return; }\n"
+-"\t\t\t\t\tPV(this).__vbReturnValue = String(v);\n"
+-"\t\t\t\t} }); } catch (e) { /* */ }\n"
+-"\t\t}\n"
+-"\t}\n"
+ "\t/* the summary that toggles: the first summary child of a details */\n"
+ "\tfunction toggler(t) {\n"
+ "\t\tfor (var el = t; el && el.nodeType === 1; el = el.parentNode) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5109,6 +5109,8 @@
+ 		case 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.hasAttribute('href');
+ 		case 'focus-visible': if (!PRIV.focusVisible || (PV(n).__vbShadow && !PRIV.focusSelf(n))) return false;	/* unit 703; and: */ // falls through
+ 		case 'focus': return !!PRIV.focusOn && PRIV.focusOn(n);	/* unit 834 */
++		case 'modal': return !!g.__vbTopLayer && g.__vbTopLayer(n) === 1;	/* unit 835 */
++		case 'popover-open': return !!g.__vbTopLayer && g.__vbTopLayer(n) === 2;
+ 		case 'focus-within': return !!PRIV.focusIn && PRIV.focusIn(n);
+ 		case 'target': return isTarget(n);
+ 		case 'defined': return true;
+@@ -5964,6 +5966,10 @@
+ 	 * form.submit(), requestSubmit() and button.click() did nothing --
+ 	 * Cloudflare's challenge ends by clicking a hidden submit button. */
+ 	fn.nativeSubmit = function (form, submitter) {
++		if (/^dialog$/i.test(form.getAttribute('method') || '')) {	/* unit 835 */
++			if (isFn(g.__vbDialogSubmit)) g.__vbDialogSubmit(form, submitter);
++			return;
++		}
+ 		if (isFn(g.__vitaSubmitForm)) { g.__vitaSubmitForm(form, submitter); return; }
+ 		var b = form.querySelector('button[type=submit],input[type=submit],button:not([type])');
+ 		if (!b) {
+@@ -6020,6 +6026,7 @@
+ 				this.dispatchEvent(new Event('change', { bubbles: true }));
+ 			}
+ 			if (!go) return;
++			if (PRIV.invoke && PRIV.invoke(this)) return;	/* unit 835 */
+ 			/* unit 813: on a label it is its control's click, too */
+ 			if ((f = labelled(this))) { f.click(); return; }
+ 			if (isSubmitter(this)) {
+@@ -9426,6 +9433,7 @@
+ 	iface('ClipboardEvent', 'Event', { clipboardData: null });
+ 	iface('DragEvent', 'MouseEvent', { dataTransfer: null });
+ 	iface('ToggleEvent', 'Event', { oldState: '', newState: '', source: null });
++	iface('CommandEvent', 'Event', { command: '', source: null });
+ 	iface('MediaQueryListEvent', 'Event', { media: '', matches: false });
+ 	iface('TrackEvent', 'Event', { track: null });
+ 	iface('IDBVersionChangeEvent', 'Event', { oldVersion: 0, newVersion: null });
+@@ -9530,6 +9538,7 @@
+ 			return k === el;
+ 		}
+ 		if (NATIVE.test(t)) return true;
++		if (t === 'DIALOG') return el.hasAttribute('open');	/* unit 835 */
+ 		if ((t === 'VIDEO' || t === 'AUDIO') && el.hasAttribute('controls')) return true;
+ 		if ((t === 'A' || t === 'AREA') && el.hasAttribute('href')) return true;
+ 		var ce = el.getAttribute('contenteditable');
+@@ -9561,7 +9570,8 @@
+ 	function shadowOf(el) { return PV(el).__vbShadow || PV(el).__vbSR || null; }
+ 	/* is it drawn, visible and not inert? */
+ 	function rendered(el) {
+-		var n, st;
++		var n, st, m = PRIV.modal && PRIV.modal();	/* unit 835 */
++		if (m && !PRIV.within(el, m)) return false;
+ 		for (n = el; n && n.nodeType === 1; n = flatParent(n))
+ 			if (n.hasAttribute('inert')) return false;
+ 		try {
+@@ -9678,6 +9688,12 @@
+ 	/* for :focus and :focus-within in script (el.matches) */
+ 	PRIV.focusOn = function (n) { return !!cur && activeIn(topOf(n)) === n; };
+ 	PRIV.focusSelf = function (n) { return cur === n; };
++	PRIV.focused = function () { return cur && connected(cur) ? cur : null; };	/* unit 835 */
++	PRIV.setFocus = function (el) { setFocus(el); };
++	PRIV.taker = takerOf;
++	PRIV.shadowOf = shadowOf;
++	PRIV.flatParent = flatParent;
++	PRIV.topOf = topOf;
+ 	PRIV.focusIn = function (n) {
+ 		for (var f = cur && connected(cur) ? cur : null; f; f = flatParent(f)) if (f === n) return true;
+ 		return false;
+@@ -9756,6 +9772,334 @@
+ 	}, true);
+ })();
+ 
++/* ---- unit 835: dialogs and popovers ---------------------------------------
++ *
++ * HTML 4.11.4 and 6.12. What is modal or a popover on show is in the engine's
++ * top layer (__vbTopLayer; html/top_layer.h), which draws it over the page,
++ * places it by the viewport and leaves clicks to it. Here is what opens and
++ * closes them, their events, and who has focus then. */
++(function () {
++	var d = g.document, HP = g.HTMLElement && g.HTMLElement.prototype, DP = g.HTMLDialogElement && g.HTMLDialogElement.prototype;
++	if (!d || !HP || !DP || typeof g.__vbTopLayer !== 'function') return;
++	var MODAL = 1, POPOVER = 2, autos = [], hints = [], modals = [];
++	var kind = g.__vbTopLayer;	/* (el) what it is there, (el, kind) put it there */
++	function live(l) {	/* the engine drops what is taken out of the page */
++		for (var i = l.length; i-- > 0; ) if (!kind(l[i])) l.splice(i, 1);
++		return l;
++	}
++	function drop(l, el) { var i = l.indexOf(el); if (i >= 0) l.splice(i, 1); }
++	function err(name, text) { return new g.DOMException(text, name); }
++	/* beforetoggle now; false: cancelled */
++	function before(el, open, source) {
++		return el.dispatchEvent(new g.ToggleEvent('beforetoggle', { cancelable: open,
++			oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed', source: source || null }));
++	}
++	/* toggle soon, one for what happened until then */
++	function toggled(el, open, source) {
++		var pv = PV(el), t = pv.__vbToggle, old = t ? t.old : open ? 'closed' : 'open';
++		if (t) g.clearTimeout(t.id);
++		t = pv.__vbToggle = { old: old };
++		t.id = g.setTimeout(function () {
++			pv.__vbToggle = null;
++			el.dispatchEvent(new g.ToggleEvent('toggle', { oldState: old, newState: open ? 'open' : 'closed', source: source || null }));
++		}, 0);
++	}
++	function within(n, el) { for (; n; n = PRIV.flatParent(n)) if (n === el) return true; return false; }
++	/* the dialog that leaves the rest of the page inert */
++	PRIV.modal = function () {
++		for (var l = live(modals), i = l.length; i-- > 0; ) if (kind(l[i]) === MODAL && l[i].hasAttribute('open')) return l[i];
++		return null;
++	};
++	PRIV.within = within;
++	/* what takes focus in el, along slots: the first with autofocus, else,
++	 * in a dialog, the first there is */
++	function target(el, any) {
++		function walk(n, auto) {
++			var l = n.nodeName === 'SLOT' && n.assignedNodes ? n.assignedNodes() : [], sh = n !== el && PRIV.shadowOf(n), k, t;
++			if (n !== el && n.nodeName === 'DIALOG' && !auto) return null;
++			if (n !== el && n.nodeType === 1 && (!auto || n.hasAttribute('autofocus')) && (t = PRIV.taker(n))) return t;
++			if (sh) l = [sh];
++			else if (!l.length) l = n.childNodes;
++			for (k = 0; k < l.length; k++)
++				if ((l[k].nodeType === 1 || l[k].nodeType === 11) && (t = walk(l[k], auto))) return t;
++			return null;
++		}
++		return walk(el, true) || (any ? walk(el, false) : null);
++	}
++	function giveBack(el, was) {
++		if (was && was.isConnected && (was = PRIV.taker(was))) PRIV.setFocus(was);
++	}
++
++	/* ---- dialogs ---- */
++	function isDialog(el) { if (!el || el.nodeName !== 'DIALOG') throw new TypeError('Illegal invocation'); }
++	function openDialog(el, modal, source) {
++		var pv;
++		isDialog(el);
++		if (el.hasAttribute('open')) {
++			if ((kind(el) === MODAL) === modal) return;
++			throw err('InvalidStateError', "Failed to execute '" + (modal ? 'showModal' : 'show') + "' on 'HTMLDialogElement': The dialog is already open as " + (modal ? 'non-modal' : 'modal') + ', and therefore cannot be opened as ' + (modal ? 'modal.' : 'non-modal.'));
++		}
++		if (modal && !el.isConnected) throw err('InvalidStateError', "Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.");
++		if (modal && kind(el) === POPOVER) throw err('InvalidStateError', "Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open as a Popover, and therefore cannot be opened as modal.");
++		if (!before(el, true, source)) return;
++		if (el.hasAttribute('open') || (modal && (!el.isConnected || kind(el) === POPOVER))) return;
++		toggled(el, true, source);
++		el.setAttribute('open', '');
++		if (modal) { kind(el, MODAL); drop(modals, el); modals.push(el); }
++		pv = PV(el);
++		pv.__vbBefore = PRIV.focused();
++		hideUntil(autos, popoverOf(el, autos), false);
++		hideUntil(hints, popoverOf(el, hints), false);
++		PRIV.setFocus(target(el, true) || el);
++	}
++	function closeDialog(el, v, source) {
++		var modal, was, cur;
++		if (!el.hasAttribute('open')) return;
++		before(el, false, source);
++		if (!el.hasAttribute('open')) return;
++		toggled(el, false, source);
++		modal = kind(el) === MODAL;
++		el.removeAttribute('open');
++		if (v !== undefined) PV(el).__vbReturnValue = v;
++		if (modal) { kind(el, 0); drop(modals, el); }
++		was = PV(el).__vbBefore;
++		PV(el).__vbBefore = null;
++		cur = PRIV.focused();
++		if (modal || within(cur, el)) giveBack(el, was);
++		g.setTimeout(function () { el.dispatchEvent(new g.Event('close')); }, 0);
++	}
++	function requestClose(el, v, source) {
++		if (!el.hasAttribute('open')) return;
++		if (el.dispatchEvent(new g.Event('cancel', { cancelable: true }))) closeDialog(el, v, source);
++	}
++	function closedBy(el) {
++		var v = String(el.getAttribute('closedby') || '').toLowerCase();
++		return /^(any|closerequest|none)$/.test(v) ? v : kind(el) === MODAL ? 'closerequest' : 'none';
++	}
++	function method(P, name, f) { Object.defineProperty(P, name, { value: f, configurable: true, writable: true, enumerable: true }); }
++	function value(a) { return a.length && a[0] !== undefined ? String(a[0]) : undefined; }
++	method(DP, 'show', { show() { openDialog(this, false); } }.show);
++	method(DP, 'showModal', { showModal() { openDialog(this, true); } }.showModal);
++	method(DP, 'close', { close() { isDialog(this); closeDialog(this, value(arguments)); } }.close);
++	method(DP, 'requestClose', { requestClose() { isDialog(this); requestClose(this, value(arguments)); } }.requestClose);
++	Object.defineProperty(DP, 'returnValue', { configurable: true, enumerable: true,
++		get: function () { isDialog(this); return PV(this).__vbReturnValue || ''; },
++		set: function (v) { isDialog(this); PV(this).__vbReturnValue = String(v); } });
++	Object.defineProperty(DP, 'closedBy', { configurable: true, enumerable: true,
++		get: function () { isDialog(this); return closedBy(this); },
++		set: function (v) { this.setAttribute('closedby', String(v)); } });
++	/* <form method=dialog> (form.c form_submit) */
++	define(g, '__vbDialogSubmit', function (form, by) {
++		var el = form;
++		while (el && el.nodeName !== 'DIALOG') el = PRIV.flatParent(el);
++		if (el && el.hasAttribute('open')) closeDialog(el, by && by.hasAttribute('value') ? by.getAttribute('value') : undefined);
++	});
++
++	/* ---- popovers ---- */
++	function stateOf(el) {
++		var v = el.getAttribute('popover');
++		if (v === null) return null;
++		v = v.toLowerCase();
++		return v === '' || v === 'auto' ? 'auto' : v === 'hint' ? 'hint' : 'manual';
++	}
++	function shown(el) { return kind(el) === POPOVER; }
++	/* the last of list that n is in, or a button in it opened */
++	function popoverOf(n, list, source) {
++		var best = -1, k;
++		live(list);
++		function up(x) {
++			for (; x; x = PRIV.flatParent(x)) {
++				k = list.indexOf(x);
++				if (k > best) best = k;
++			}
++		}
++		up(n);
++		if (source) up(source);
++		return best < 0 ? null : list[best];
++	}
++	function hideUntil(list, end, focus) {
++		for (var n = 0; live(list).length && list[list.length - 1] !== end && n < 1000; n++) {
++			if (end && list.indexOf(end) < 0) end = null;
++			hide(list[list.length - 1], focus, true);
++		}
++	}
++	function check(el, what) {
++		if (stateOf(el) === null) throw err('NotSupportedError', "Failed to execute '" + what + "' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.");
++	}
++	function ready(el) {
++		if (!el.isConnected) throw err('InvalidStateError', "Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements.");
++		if (el.nodeName === 'DIALOG' && el.hasAttribute('open')) throw err('InvalidStateError', "Failed to execute 'showPopover' on 'HTMLElement': The dialog is already open as modal, and therefore cannot be opened as a popover.");
++	}
++	function show(el, source) {
++		var type, list, first = false, was, t;
++		check(el, 'showPopover');
++		if (shown(el)) return;
++		ready(el);
++		if (!before(el, true, source)) return;
++		type = stateOf(el);
++		if (type === null || shown(el)) return;
++		ready(el);
++		was = PRIV.focused();
++		if (type !== 'manual') {
++			list = type === 'auto' ? autos : hints;
++			if (type === 'auto') hideUntil(hints, popoverOf(el, hints, source), false);
++			hideUntil(list, popoverOf(el, list, source), false);
++			if (stateOf(el) !== type || shown(el)) return;
++			ready(el);
++			first = !autos.length && !hints.length;
++			list.push(el);
++		}
++		PV(el).__vbBefore = null;
++		PV(el).__vbSource = source || null;
++		kind(el, POPOVER);
++		if ((t = el.hasAttribute('autofocus') ? PRIV.taker(el) || target(el, false) : target(el, false))) PRIV.setFocus(t);
++		if (first && shown(el)) PV(el).__vbBefore = was;
++		toggled(el, true, source);
++	}
++	function hide(el, focus, events, source) {
++		var was;
++		if (!shown(el)) return;
++		if (autos.indexOf(el) >= 0) { hideUntil(hints, null, focus); hideUntil(autos, el, focus); }
++		else if (hints.indexOf(el) >= 0) hideUntil(hints, el, focus);
++		if (!shown(el)) return;
++		if (events) before(el, false, source);
++		if (!shown(el)) return;
++		drop(autos, el);
++		drop(hints, el);
++		kind(el, 0);
++		if (events) toggled(el, false, source);
++		was = PV(el).__vbBefore;
++		PV(el).__vbBefore = PV(el).__vbSource = null;
++		if (focus && was && within(PRIV.focused(), el)) giveBack(el, was);
++	}
++	method(HP, 'showPopover', { showPopover() { show(this, arguments[0] && arguments[0].source); } }.showPopover);
++	method(HP, 'hidePopover', { hidePopover() { check(this, 'hidePopover'); hide(this, true, true); } }.hidePopover);
++	method(HP, 'togglePopover', { togglePopover() {
++		var o = arguments[0], force = o && typeof o === 'object' ? o.force : o;
++		check(this, 'togglePopover');
++		if (shown(this)) { if (force === undefined || !force) hide(this, true, true); }
++		else if (force === undefined || force) show(this, o && o.source);
++		return shown(this);
++	} }.togglePopover);
++	Object.defineProperty(HP, 'popover', { configurable: true, enumerable: true, get: function () { return stateOf(this); },
++		set: function (v) { if (v === null || v === undefined) this.removeAttribute('popover'); else this.setAttribute('popover', String(v)); } });
++	/* its popover attribute is about to change (macsurf_qjs.c) */
++	define(g, '__vbPopoverAttr', function (el, v) {
++		var old = stateOf(el), now = v === null ? null : /^(auto)?$/i.test(v) ? 'auto' : /^hint$/i.test(v) ? 'hint' : 'manual';
++		if (old !== now && shown(el)) hide(el, true, true);
++	});
++
++	/* ---- the buttons ---- */
++	function named(el, attr) {	/* (or an element of this page's the script set) */
++		var r = PV(el)['__vb_' + attr], v = el.getAttribute(attr), t;
++		if (r) return r.isConnected ? r : null;
++		if (v === null) return null;
++		t = PRIV.topOf(el);
++		return t.getElementById ? t.getElementById(v) : d.getElementById(v);
++	}
++	function reference(P, prop, attr) {
++		Object.defineProperty(P, prop, { configurable: true, enumerable: true, get: function () { return named(this, attr); },
++			set: function (v) {
++				if (v === null || v === undefined) { this.removeAttribute(attr); PV(this)['__vb_' + attr] = null; return; }
++				this.setAttribute(attr, '');
++				PV(this)['__vb_' + attr] = v;
++			} });
++	}
++	[g.HTMLButtonElement, g.HTMLInputElement].forEach(function (C) {
++		if (!C) return;
++		reference(C.prototype, 'popoverTargetElement', 'popovertarget');
++		Object.defineProperty(C.prototype, 'popoverTargetAction', { configurable: true, enumerable: true,
++			get: function () { var v = String(this.getAttribute('popovertargetaction') || '').toLowerCase(); return v === 'show' || v === 'hide' ? v : 'toggle'; },
++			set: function (v) { this.setAttribute('popovertargetaction', String(v)); } });
++	});
++	var COMMANDS = /^(toggle-popover|show-popover|hide-popover|close|request-close|show-modal)$/;
++	function commandOf(el) {
++		var v = el.getAttribute('command') || '';
++		return COMMANDS.test(v.toLowerCase()) ? v.toLowerCase() : v.slice(0, 2) === '--' ? v : '';
++	}
++	if (g.HTMLButtonElement) {
++		reference(g.HTMLButtonElement.prototype, 'commandForElement', 'commandfor');
++		Object.defineProperty(g.HTMLButtonElement.prototype, 'command', { configurable: true, enumerable: true,
++			get: function () { return commandOf(this); }, set: function (v) { this.setAttribute('command', String(v)); } });
++	}
++	function command(el, t) {
++		var c = commandOf(el), e, pop;
++		if (!c) return;
++		pop = /popover$/.test(c);
++		if (c.slice(0, 2) !== '--' && !(pop ? stateOf(t) !== null : t.nodeName === 'DIALOG')) return;
++		e = new g.CommandEvent('command', { command: c, source: el, cancelable: true });
++		if (!t.dispatchEvent(e) || c.slice(0, 2) === '--' || !t.isConnected) return;
++		if (c === 'show-modal') { if (!t.hasAttribute('open')) openDialog(t, true, el); }
++		else if (c === 'close') closeDialog(t, el.hasAttribute('value') ? el.getAttribute('value') : undefined, el);
++		else if (c === 'request-close') requestClose(t, el.hasAttribute('value') ? el.getAttribute('value') : undefined, el);
++		else press(t, c === 'show-popover' ? 'show' : c === 'hide-popover' ? 'hide' : 'toggle', el);
++	}
++	function press(t, how, el) {
++		if (stateOf(t) === null) return;
++		if (shown(t)) { if (how !== 'show') hide(t, true, true, el); }
++		else if (how !== 'hide') show(t, el);
++	}
++	/* after a click on el that nobody cancelled; true: it was for this */
++	PRIV.invoke = function (el) {
++		var t, type, form;
++		if (el.nodeName !== 'BUTTON' && el.nodeName !== 'INPUT') return false;
++		type = String(el.getAttribute('type') || '').toLowerCase();
++		form = el.form;
++		if (el.nodeName === 'BUTTON' && el.hasAttribute('commandfor')) {
++			if (form && (type === 'submit' || type === 'reset')) return false;
++			if ((t = named(el, 'commandfor'))) command(el, t);
++			return true;
++		}
++		if (!el.hasAttribute('popovertarget') || (el.nodeName === 'INPUT' && !/^(button|submit|reset|image)$/.test(type))) return false;
++		if (form && type !== 'button' && type !== 'reset') return false;
++		if ((t = named(el, 'popovertarget'))) press(t, el.popoverTargetAction, el);
++		return true;
++	};
++	define(g, '__vbTapInvoke', function (n) {
++		for (; n && n.nodeType === 1; n = PRIV.flatParent(n))
++			if (n.nodeName === 'BUTTON' || n.nodeName === 'INPUT') { if (!n.disabled) PRIV.invoke(n); return; }
++	});
++
++	/* ---- the user leaves them ---- */
++	/* what is topmost goes: the console's back button; true: something was */
++	define(g, '__vbCloseRequest', function () {
++		var m = PRIV.modal(), l = live(hints).length ? hints : live(autos), p = l[l.length - 1];
++		if (p && (!m || within(p, m))) { hide(p, true, true); return true; }
++		if (m) { if (closedBy(m) !== 'none') requestClose(m); return true; }
++		return false;
++	});
++	function outside(el, e) {	/* on the backdrop */
++		var r = el.getBoundingClientRect();
++		return e.clientX < r.left || e.clientX >= r.right || e.clientY < r.top || e.clientY >= r.bottom;
++	}
++	/* a tap beside a popover closes it, and beside a dialog with closedby=any */
++	function place(n) {
++		var el = popoverOf(n, autos), h = popoverOf(n, hints), b = n, t, k = el ? autos.indexOf(el) : -1;
++		for (; b && b.nodeType === 1; b = PRIV.flatParent(b)) {
++			t = (b.nodeName === 'BUTTON' || b.nodeName === 'INPUT') && (named(b, 'popovertarget') || named(b, 'commandfor'));
++			if (t && autos.indexOf(t) > k) { el = t; k = autos.indexOf(t); }
++			if (t && hints.indexOf(t) >= 0) h = t;
++		}
++		return { a: el, h: h };
++	}
++	var down = null;
++	function pointer(e) {
++		var n, p, m;
++		if (!e.isTrusted || !(live(autos).length || live(hints).length || live(modals).length)) return;
++		p = typeof __vbEventPath === 'function' ? __vbEventPath(e) : null;
++		n = p && p[0] || e.target;
++		m = PRIV.modal();
++		p = place(n);
++		p.d = m === n && closedBy(m) === 'any' && outside(m, e) ? m : null;
++		if (e.type === 'pointerdown') { down = p; return; }
++		if (down && down.a === p.a && down.h === p.h) { hideUntil(hints, p.h, false); hideUntil(autos, p.a, false); }
++		if (down && p.d && down.d === p.d) requestClose(p.d);
++		down = null;
++	}
++	g.addEventListener('pointerdown', pointer, true);
++	g.addEventListener('pointerup', pointer, true);
++})();
++
+ 
+ /* ---- URL-shaped objects stringify to their URL ------------------------
+  * `new URL(location)`, `String(link)`, `'' + document.location` and
+@@ -9947,9 +10291,7 @@
+  * details element's summary toggles its open attribute (the activation
+  * behaviour, so a handler's preventDefault cancels it) and queues a
+  * non-bubbling `toggle` event. details.open and dialog.open reflect the
+- * attribute; dialog.show()/showModal() open it, close(v) closes it, sets
+- * returnValue and fires `close`. A modal dialog is not made inert or
+- * top-layered: it opens like show(). */
++ * attribute. (The dialog's methods: unit 835.) */
+ (function () {
+ 	var d = g.document;
+ 	if (!d || typeof d.createElement !== 'function') return;
+@@ -9996,36 +10338,6 @@
+ 			} catch (e) { /* */ }
+ 		});
+ 	})();
+-	if (GP) {
+-		var def = function (name, fn) {
+-			if (Object.prototype.hasOwnProperty.call(GP, name)) return;
+-			try { Object.defineProperty(GP, name, { value: fn, configurable: true, writable: true }); } catch (e) { /* */ }
+-		};
+-		def('show', function () {
+-			if (isTag(this, 'DIALOG') && !this.hasAttribute('open')) this.setAttribute('open', '');
+-		});
+-		def('showModal', function () {
+-			if (isTag(this, 'DIALOG') && !this.hasAttribute('open')) this.setAttribute('open', '');
+-		});
+-		def('close', function (v) {
+-			if (!isTag(this, 'DIALOG') || !this.hasAttribute('open')) return;
+-			if (v !== undefined) this.returnValue = String(v);
+-			this.removeAttribute('open');
+-			var self = this;
+-			later(function () { fire(self, 'close'); });
+-		});
+-		if (!('returnValue' in GP)) {
+-			try { Object.defineProperty(GP, 'returnValue', { configurable: true, enumerable: true,
+-				get: function () {
+-					if (!isTag(this, 'DIALOG')) return expando(this, 'returnValue');
+-					return PV(this).__vbReturnValue === undefined ? '' : PV(this).__vbReturnValue;
+-				},
+-				set: function (v) {
+-					if (!isTag(this, 'DIALOG')) { PV(this).__vbx_returnValue = v; return; }
+-					PV(this).__vbReturnValue = String(v);
+-				} }); } catch (e) { /* */ }
+-		}
+-	}
+ 	/* the summary that toggles: the first summary child of a details */
+ 	function toggler(t) {
+ 		for (var el = t; el && el.nodeType === 1; el = el.parentNode) {
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -214,13 +214,24 @@
+ /* VitaBrowser (patch 203): the HTML rendering section's hiding rules.
+  * Without them every [hidden] element, closed <dialog>, <template> and
+  * closed <details> body was shown. */
+-[hidden], template, datalist, dialog, source, track, param, area { display: none; }
++[hidden], template, datalist, source, track, param, area { display: none; }
+ /* patch 488: a <slot> in a shadow tree draws what is assigned to it (or
+  * its fallback) and no box of its own, as in browsers */
+ slot { display: contents; }
+-dialog[open] { display: block; position: absolute; left: 0; right: 0;
++dialog:not([open]) { display: none; }
++dialog { display: block; position: absolute; left: 0; right: 0;
+ 	width: fit-content; height: fit-content; margin: auto; border: solid;
+ 	padding: 1em; background-color: white; color: black; }
++/* unit 835: HTML 15.3.3, 15.5.21 */
++dialog:modal { position: fixed; top: 0; bottom: 0; overflow: auto;
++	max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
++::backdrop { display: block; position: fixed; }
++dialog:modal::backdrop { background-color: rgba(0,0,0,0.1); }
++[popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0;
++	width: fit-content; height: fit-content; margin: auto; border: solid;
++	padding: 0.25em; overflow: auto; background-color: white; color: black; }
++[popover]:not(:popover-open):not(dialog[open]) { display: none; }
++[inert] { pointer-events: none !important; }
+ details, summary { display: block; }
+ 
+ /* patch 218: progress / meter bars (the fill is painted by redraw) */

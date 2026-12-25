@@ -38577,3 +38577,21 @@ Memory-error build (ASan, leaks, UBSan): 884 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate834.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 835: dialogs, popovers, the top layer
+
+**Problem.** `dialog.showModal()` set the `open` attribute and that was all. The dialog was drawn where its box was: under later boxes with a z-index, cut off by an `overflow: hidden`, shrunk by a transform. The page behind took taps, nothing got focus, and there was no backdrop. The popover API was missing, and elements with `popover` stood open in the page.
+
+**Fix (patch 835).** A top layer in the engine (`html/top_layer.c`): a list of elements in the order they were opened. After the page they are drawn from the root, each on its `::backdrop`, so nothing around them clips, moves or fades them. They are placed by the viewport and are asked first where a tap goes; under a modal dialog only what is in it can be tapped, and its backdrop counts as the dialog.
+`vita_polyfill.js` has the rest of HTML 4.11.4 and 6.12: the methods and their errors, `beforetoggle`, `toggle`, `cancel` and `close`, who gets focus and who gets it back, nested popovers, a tap beside them, `closedby`, `popovertarget`, `commandfor`/`command`, `<form method=dialog>`, a popover that is removed or loses its attribute. `:modal`, `:popover-open` and `::backdrop` work in style sheets, the first two in `matches()` too.
+On the console, L (back) closes the topmost popover or dialog before it goes back in the history, as the back button of a phone does.
+
+**Tests.** `JS-835-dialog` (80 rows: events, states, focus), `JS-835-dialog-focus` (10), `CSS-835-top-layer` (8 rows of rectangles and hits, for boxes in a small, moved, clipped one), `CSS-835-backdrop` (4), `CSS-835-top-picture` (990 points of Chromium's picture; the whole picture is the same). In the session with taps: `JS-835-taps`, 25 rows (19 are Chromium's, six the back button's).
+38 disarms, 37 noticed by these pages. The other one selects `::backdrop` for every element, which changes nothing but the time it takes.
+728 comparable pages against Chromium's first screens: only seven with a timer or a stream changed, as they do from run to run.
+Memory-error build (ASan, leaks, UBSan): 890 pages, no report.
+
+**Left.** Anchor positioning (`position-anchor`, `anchor()`). The ring around what has focus is not drawn, for any element. `:open`. `toggle` and `close` can come in the other order than in Chromium, where that varies too. `inert` works through `pointer-events: none`, so an element in an inert part with `pointer-events: auto` of its own still takes taps.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate835.log exit 0, on the stack through the unit before it.
