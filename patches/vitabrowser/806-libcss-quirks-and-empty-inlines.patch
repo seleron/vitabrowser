@@ -1,0 +1,252 @@
+# libcss: quirks mode: which properties have its quirks, and default margins (patch 806)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 805)
+#
+#
+# - language.c, utils.c: a colour with no # only in color, background-color and border-*-color, a length with no
+#   unit only in the properties the standard lists: `background: 123456` and `border: 3 solid` are nothing. A
+#   colour that begins with a digit is filled with zeros to six.
+# - CSS_UNIT_QEM, "__qem" in a margin: an em of the browser's own sheet, so that layout can tell a default margin.
+diff --git a/include/libcss/types.h b/include/libcss/types.h
+--- a/include/libcss/types.h
++++ b/include/libcss/types.h
+@@ -120,7 +120,11 @@
+ 	 * style packs units into 5 bits (max value 31), and 0x1e/0x1f are
+ 	 * the only free slots after CSS_UNIT_CALC.  0x12/0x13/0x14 are the
+ 	 * free middle slots (0x15 is PCT). */
+-	CSS_UNIT_CLAMP              = 0x12  /**< Un-resolved clamp() */
++	CSS_UNIT_CLAMP              = 0x12, /**< Un-resolved clamp() */
++
++	/* Unit 806: an em of a browser's own sheet, for the default margins
++	 * that quirks mode leaves out at the edges of a cell or the body */
++	CSS_UNIT_QEM                = 0x13
+ } css_unit;
+ 
+ /**
+diff --git a/src/bytecode/bytecode.h b/src/bytecode/bytecode.h
+--- a/src/bytecode/bytecode.h
++++ b/src/bytecode/bytecode.h
+@@ -91,6 +91,7 @@
+ 	UNIT_VMIN = (1u << 8) + 15,
+ 	UNIT_VMAX = (1u << 8) + 16,
+ 	UNIT_Q    = (1u << 8) + 17,
++	UNIT_QEM  = (1u << 8) + 18,	/* unit 806 */
+ 
+ 	UNIT_PCT = (1 << 9),
+ 
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -2748,6 +2748,45 @@
+ 	}
+ }
+ 
++/**
++ * Unit 806: which quirks a property has (the Quirks Mode standard, 3.1 and
++ * 3.2): a colour with no # in five properties, a length with no unit in those
++ * listed. The rest, `background: 123456` and `border: 3 solid` too, were
++ * taken as well, and are not in any browser.
++ */
++static void css__quirks_of(css_language *c, lwc_string *name)
++{
++	static const char *const lengths[] = { "background-position",
++		"border-spacing", "border-top-width", "border-right-width",
++		"border-bottom-width", "border-left-width", "border-width",
++		"bottom", "clip", "font-size", "height", "left",
++		"letter-spacing", "margin", "margin-top", "margin-right",
++		"margin-bottom", "margin-left", "max-height", "max-width",
++		"min-height", "min-width", "padding", "padding-top",
++		"padding-right", "padding-bottom", "padding-left", "right",
++		"text-indent", "top", "vertical-align", "width",
++		"word-spacing" };
++	static const char *const colours[] = { "color", "background-color",
++		"border-color", "border-top-color", "border-right-color",
++		"border-bottom-color", "border-left-color" };
++	const char *s = lwc_string_data(name);
++	size_t i, len = lwc_string_length(name);
++
++	c->is_margin = len >= 6 && strncasecmp(s, "margin", 6) == 0;
++	c->no_quirk_length = c->no_quirk_colour = false;
++	if (!c->sheet->quirks_allowed)
++		return;
++	c->no_quirk_length = c->no_quirk_colour = true;
++	for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++)
++		if (strlen(lengths[i]) == len &&
++				strncasecmp(lengths[i], s, len) == 0)
++			c->no_quirk_length = false;
++	for (i = 0; i < sizeof(colours) / sizeof(colours[0]); i++)
++		if (strlen(colours[i]) == len &&
++				strncasecmp(colours[i], s, len) == 0)
++			c->no_quirk_colour = false;
++}
++
+ css_error parseProperty(css_language *c, const css_token *property,
+ 		const parserutils_vector *vector, int32_t *ctx, css_rule *rule)
+ {
+@@ -2870,6 +2909,8 @@
+ 		}
+ 	}
+ 
++	css__quirks_of(c, property->idata);	/* unit 806 */
++
+ 	/* Find property index (the mask properties map to background ones) */
+ 	i = css__property_id(c, property->idata, &handler);
+ 	/* VitaBrowser unit 709: text-wrap-mode: nowrap is what white-space:
+diff --git a/src/parse/language.h b/src/parse/language.h
+--- a/src/parse/language.h
++++ b/src/parse/language.h
+@@ -58,6 +58,12 @@
+ 					 * :has(), */
+ 	bool in_has_arg;		/**< and in one of its selectors */
+ 
++	bool is_margin;			/**< unit 806: it is a margin property */
++	bool no_quirk_length;		/**< unit 806: the property takes no
++					 * length without a unit, or */
++	bool no_quirk_colour;		/**< no colour without a #, not even
++					 * in quirks mode */
++
+ 	uint16_t layer;			/**< patch 696: layer of the rules
+ 					 * being parsed (css_rule.layer) */
+ } css_language;
+diff --git a/src/parse/properties/utils.c b/src/parse/properties/utils.c
+--- a/src/parse/properties/utils.c
++++ b/src/parse/properties/utils.c
+@@ -1697,6 +1697,32 @@
+ 	return true;
+ }
+ 
++/* Unit 806: whether this property takes a colour with no # in quirks mode */
++static bool css__quirk_colours(const css_language *c)
++{
++	return c->sheet->quirks_allowed && !c->no_quirk_colour;
++}
++
++/* Unit 806: such a colour, when it begins with a digit: the zeros before it
++ * were lost with the number it was read as, so it is made six long */
++static css_error css__parse_quirk_colour(lwc_string *data, uint32_t *result)
++{
++	size_t len = lwc_string_length(data);
++	char six[6];
++	lwc_string *s;
++	css_error error;
++
++	if (len >= 6)
++		return css__parse_hash_colour(data, result);
++	memset(six, '0', sizeof(six));
++	memcpy(six + 6 - len, lwc_string_data(data), len);
++	if (lwc_intern_string(six, 6, &s) != lwc_error_ok)
++		return CSS_NOMEM;
++	error = css__parse_hash_colour(s, result);
++	lwc_string_unref(s);
++	return error;
++}
++
+ /**
+  * Parse a colour specifier
+  *
+@@ -1736,7 +1762,7 @@
+ 	if (token == NULL || (token->type != CSS_TOKEN_IDENT &&
+ 			token->type != CSS_TOKEN_HASH &&
+ 			token->type != CSS_TOKEN_FUNCTION)) {
+-		if (c->sheet->quirks_allowed == false ||
++		if (!css__quirk_colours(c) ||
+ 				token == NULL ||
+ 				(token->type != CSS_TOKEN_NUMBER &&
+ 				token->type != CSS_TOKEN_DIMENSION))
+@@ -1759,7 +1785,7 @@
+ 		}
+ 
+ 		error = css__parse_named_colour(c, token->idata, result);
+-		if (error != CSS_OK && c->sheet->quirks_allowed) {
++		if (error != CSS_OK && css__quirk_colours(c)) {
+ 			error = css__parse_hash_colour(token->idata, result);
+ 			if (error == CSS_OK)
+ 				c->sheet->quirks_used = true;
+@@ -1771,16 +1797,16 @@
+ 		error = css__parse_hash_colour(token->idata, result);
+ 		if (error != CSS_OK)
+ 			goto invalid;
+-	} else if (c->sheet->quirks_allowed &&
++	} else if (css__quirk_colours(c) &&
+ 			token->type == CSS_TOKEN_NUMBER) {
+-		error = css__parse_hash_colour(token->idata, result);
++		error = css__parse_quirk_colour(token->idata, result);
+ 		if (error == CSS_OK)
+ 			c->sheet->quirks_used = true;
+ 		else
+ 			goto invalid;
+-	} else if (c->sheet->quirks_allowed &&
++	} else if (css__quirk_colours(c) &&
+ 			token->type == CSS_TOKEN_DIMENSION) {
+-		error = css__parse_hash_colour(token->idata, result);
++		error = css__parse_quirk_colour(token->idata, result);
+ 		if (error == CSS_OK)
+ 			c->sheet->quirks_used = true;
+ 		else
+@@ -2185,11 +2211,17 @@
+ 			return error;
+ 		}
+ 
++		/* unit 806: for the margins of the browser's own sheets */
++		if (temp_unit == UNIT_QEM && !c->is_margin) {
++			*ctx = orig_ctx;
++			return CSS_INVALID;
++		}
++
+ 		*unit = temp_unit;
+ 	} else if (token->type == CSS_TOKEN_NUMBER) {
+ 		/* Non-zero values are permitted in quirks mode */
+ 		if (num != 0) {
+-			if (c->sheet->quirks_allowed) {
++			if (c->sheet->quirks_allowed && !c->no_quirk_length) {
+ 				c->sheet->quirks_used = true;
+ 			} else {
+ 				*ctx = orig_ctx;
+@@ -2199,7 +2231,7 @@
+ 
+ 		*unit = default_unit;
+ 
+-		if (c->sheet->quirks_allowed) {
++		if (c->sheet->quirks_allowed && !c->no_quirk_length) {
+ 			/* Also, in quirks mode, we need to cater for
+ 			 * dimensions separated from their units by whitespace
+ 			 * (e.g. "0 px")
+@@ -2339,6 +2371,8 @@
+ 			*unit = UNIT_VB;
+ 		else
+ 			return CSS_INVALID;
++	} else if (len == 5 && memcmp(ptr, "__qem", 5) == 0) {
++		*unit = UNIT_QEM;	/* unit 806 */
+ 	} else if (len == 1) {
+ 		if (strncasecmp(ptr, "s", 1) == 0)
+ 			*unit = UNIT_S;
+diff --git a/src/select/helpers.h b/src/select/helpers.h
+--- a/src/select/helpers.h
++++ b/src/select/helpers.h
+@@ -32,6 +32,7 @@
+ 	case UNIT_VMIN: return CSS_UNIT_VMIN;
+ 	case UNIT_VMAX: return CSS_UNIT_VMAX;
+ 	case UNIT_Q:    return CSS_UNIT_Q;
++	case UNIT_QEM:  return CSS_UNIT_QEM;
+ 	case UNIT_PCT:  return CSS_UNIT_PCT;
+ 	case UNIT_DEG:  return CSS_UNIT_DEG;
+ 	case UNIT_GRAD: return CSS_UNIT_GRAD;
+diff --git a/src/select/unit.c b/src/select/unit.c
+--- a/src/select/unit.c
++++ b/src/select/unit.c
+@@ -146,6 +146,7 @@
+ {
+ 	/* Length must not be relative */
+ 	assert(unit != CSS_UNIT_EM &&
++	       unit != CSS_UNIT_QEM &&
+ 	       unit != CSS_UNIT_EX &&
+ 	       unit != CSS_UNIT_CH &&
+ 	       unit != CSS_UNIT_REM);
+@@ -331,6 +332,7 @@
+ 			viewport_width,
+ 			unit)) {
+ 	case CSS_UNIT_EM:
++	case CSS_UNIT_QEM:
+ 		return css_unit__font_size_px(
+ 				ref_style,
+ 				font_size_default,

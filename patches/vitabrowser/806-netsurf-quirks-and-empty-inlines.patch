@@ -1,0 +1,1129 @@
+# netsurf: quirks mode for old pages, and margins past empty inlines (patch 806)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 805)
+#
+#
+# - layout.c: an inline with nothing in it and no edges makes no line, so margins collapse past it; an empty box is
+#   below its own top margin; a <br> always makes a line; a box with only a border has a height.
+# - layout.c, in quirks mode: a default margin (__qem) is nothing at the start of the body or a cell and at the
+#   end of a cell. layout_internal.h: percentage heights go up to the body.
+# - default.css, quirks.css, hints.c: which margins are defaults; what a table does not take from around it.
+# - css/select.c, macsurf_qjs.c, vita_polyfill.js: #ids and .classes have no case in quirks mode.
+diff --git a/content/handlers/css/dump.c b/content/handlers/css/dump.c
+--- a/content/handlers/css/dump.c
++++ b/content/handlers/css/dump.c
+@@ -142,6 +142,9 @@
+ 	case CSS_UNIT_VMAX:
+ 		fprintf(stream, "vmax");
+ 		break;
++	case CSS_UNIT_QEM:
++		fprintf(stream, "__qem");
++		break;
+ 	case CSS_UNIT_Q:
+ 		fprintf(stream, "q");
+ 		break;
+diff --git a/content/handlers/css/hints.c b/content/handlers/css/hints.c
+--- a/content/handlers/css/hints.c
++++ b/content/handlers/css/hints.c
+@@ -954,11 +954,30 @@
+ {
+ 	struct css_hint *hint = &hint_ctx.hints[hint_ctx.len];
+ 
++	if (ctx->quirks)	/* unit 806: quirks.css has it */
++		return;
++
+ 	hint->prop = CSS_PROP_TEXT_ALIGN;
+ 	hint->status = CSS_TEXT_ALIGN_INHERIT_IF_NON_MAGIC;
+ 	css_hint_advance(&hint);
+ }
+ 
++/* Unit 806: in quirks mode a table's text has the body's text colour (its
++ * attribute, or the colour the body has), and not that of what is around it */
++static void css_hint_table_color(
++		nscss_select_ctx *ctx,
++		dom_node *node)
++{
++	struct css_hint *hint = &hint_ctx.hints[hint_ctx.len];
++
++	if (!ctx->quirks || !ctx->has_quirk_text)
++		return;
++	hint->status = CSS_COLOR_COLOR;
++	hint->data.color = ctx->quirk_text;
++	hint->prop = CSS_PROP_COLOR;
++	css_hint_advance(&hint);
++}
++
+ static void css_hint_margin_hspace_vspace(
+ 		nscss_select_ctx *ctx,
+ 		dom_node *node)
+@@ -1841,6 +1860,7 @@
+ 		css_hint_text_align_special(pw, node);
+ 	} else if (dom_string_caseless_lwc_isequal(tag, corestring_lwc_table)) {
+ 		css_hint_text_align_table_special(pw, node);
++		css_hint_table_color(pw, node);
+ 		css_hint_table_spacing_border(pw, node);
+ 		css_hint_float(pw, node);
+ 		css_hint_margin_left_right_align_center(pw, node);
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -994,8 +994,6 @@
+ 		return CSS_OK;
+ 	}
+ 
+-	/** \todo: Ensure that libdom performs case-insensitive
+-	 * matching in quirks mode */
+ 	err = dom_element_has_class(n, name, match);
+ 
+ 	assert(err == DOM_NO_ERR);
+@@ -1029,7 +1027,10 @@
+ 		return CSS_OK;
+ 
+ 	if (attr != NULL) {
+-		*match = dom_string_lwc_isequal(attr, name);
++		/* unit 806: a and A are one in quirks mode */
++		*match = ((nscss_select_ctx *) pw)->quirks ?
++				dom_string_caseless_lwc_isequal(attr, name) :
++				dom_string_lwc_isequal(attr, name);
+ 
+ 		dom_string_unref(attr);
+ 	}
+diff --git a/content/handlers/css/select.h b/content/handlers/css/select.h
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -35,6 +35,8 @@
+ {
+ 	css_select_ctx *ctx;
+ 	bool quirks;
++	bool has_quirk_text;		/* unit 806: the colour of the body's */
++	css_color quirk_text;		/* text, for the tables */
+ 	struct nsurl *base_url;
+ 	lwc_string *universal;
+ 	const css_computed_style *root_style;
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -113,6 +113,7 @@
+ 					 * as available_width); the
+ 					 * fixes176 ancestor-width
+ 					 * rescue must not override it */
++	VB_QUIRKS = 1 << 24,	/* unit 806: of a page in quirks mode */
+ 	VB_DEFINITE_HEIGHT = 1 << 17,	/* VitaBrowser: an absolutely
+ 					 * positioned box whose height comes
+ 					 * from top + bottom: percentage
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -523,7 +523,8 @@
+ 				dom_string_byte_length(s),
+ 				c->encoding,
+ 				nsurl_access(c->base_url),
+-				c->quirks != DOM_DOCUMENT_QUIRKS_MODE_NONE);
++				/* unit 806: not in limited quirks mode */
++				c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL);
+ 
+ 		dom_string_unref(s);
+ 
+@@ -553,6 +554,8 @@
+ 	ctx.dyn_focus_node = c->dyn_focus_node;
+ 	ctx.dyn_focus_visible = c->dyn_focus_visible;	/* unit 703 */
+ 	ctx.has_content = c;	/* unit 804 */
++	ctx.has_quirk_text = c->has_quirk_text;	/* unit 806 */
++	ctx.quirk_text = c->quirk_text;
+ 
+ 	/* Select style for element. VitaBrowser: rem is relative to the
+ 	 * root element's font size, but the cascade ran with the unit
+@@ -582,6 +585,17 @@
+ 	if (inline_style != NULL)
+ 		css_stylesheet_destroy(inline_style);
+ 
++	/* unit 806: the tables in it have this colour */
++	if (ctx.quirks && styles != NULL &&
++			dom_element_get_tag_name(n, &s) == DOM_NO_ERR &&
++			s != NULL) {
++		if (dom_string_caseless_lwc_isequal(s, corestring_lwc_body))
++			c->has_quirk_text = css_computed_color(styles->styles[
++					CSS_PSEUDO_ELEMENT_NONE],
++					&c->quirk_text) == CSS_COLOR_COLOR;
++		dom_string_unref(s);
++	}
++
+ 	return styles;
+ }
+ 
+@@ -1824,6 +1838,9 @@
+ 	 * href. box_special sets it on the anchor's own box below. */
+ 	if (box != NULL && props.download)
+ 		box->flags |= LINK_DOWNLOAD;
++	if (box != NULL && ctx->content->quirks ==
++			DOM_DOCUMENT_QUIRKS_MODE_FULL)
++		box->flags |= VB_QUIRKS;	/* unit 806 */
+ 	if (box != NULL) {
+ 		box->custom_env = elem_custom_env;   /* ownership moves */
+ 		elem_custom_env = NULL;
+@@ -1848,6 +1865,9 @@
+ 		return false;
+ 	}
+ 
++	if (ctx->content->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL)
++		box->flags |= VB_QUIRKS;	/* unit 806 */
++
+ 	/* If this is the root box, add it to the context */
+ 	if (props.node_is_root)
+ 		ctx->root_box = box;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -396,6 +396,30 @@
+ 	[LEFT]   = css_computed_border_left_style,
+ };
+ 
++/** Unit 806: whether a style has a border or padding above or below. */
++static bool layout_has_edges(const css_computed_style *style)
++{
++	static const enum box_side sides[2] = { TOP, BOTTOM };
++	css_fixed value = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int i;
++
++	for (i = 0; style != NULL && i < 2; i++) {
++		if (padding_funcs[sides[i]](style, &value, &unit) ==
++				CSS_PADDING_SET && value != 0)
++			return true;
++		if (border_style_funcs[sides[i]](style) !=
++				CSS_BORDER_STYLE_NONE &&
++		    border_style_funcs[sides[i]](style) !=
++				CSS_BORDER_STYLE_HIDDEN) {
++			border_width_funcs[sides[i]](style, &value, &unit);
++			if (value != 0)
++				return true;
++		}
++	}
++	return false;
++}
++
+ /** Array of per-side access functions for computed style border colors. */
+ const css_border_color_func border_color_funcs[4] = {
+ 	[TOP]    = css_computed_border_top_color,
+@@ -1210,6 +1234,7 @@
+ 		NSLOG(layout, DEBUG, "%p: min %i, max %i", b, min, max);
+ 
+ 		if (b->type == BOX_BR) {
++			*line_has_height = true;	/* unit 806 */
+ 			b = b->next;
+ 			break;
+ 		}
+@@ -1294,7 +1319,14 @@
+ 				}
+ 				max += b->space;
+ 			}
+-			*line_has_height = true;
++			/* Unit 806: an inline with nothing in it and no edges
++			 * makes no line: margins go past it. An anchor before
++			 * a paragraph, or a <b> around one, kept them apart. */
++			b->flags &= ~HAS_HEIGHT;
++			if (fixed != 0 || frac != 0) {
++				b->flags |= HAS_HEIGHT;
++				*line_has_height = true;
++			}
+ 			if (0 < fixed)
+ 				word += fixed;	/* unit 734 */
+ 		} else if (b->type == BOX_INLINE_END) {
+@@ -1318,7 +1350,11 @@
+ 				max += b->space;
+ 			}
+ 
+-			*line_has_height = true;
++			b->flags &= ~HAS_HEIGHT;	/* unit 806 */
++			if (fixed != 0 || frac != 0) {
++				b->flags |= HAS_HEIGHT;
++				*line_has_height = true;
++			}
+ 			continue;
+ 		}
+ 
+@@ -2446,6 +2482,10 @@
+ 		}
+ 	}
+ 
++	/* unit 806: a rule, say, which has a border and nothing in it */
++	if (block->type == BOX_BLOCK && layout_has_edges(block->style))
++		block->flags |= HAS_HEIGHT;
++
+ 	if (htype == CSS_HEIGHT_SET && hunit != CSS_UNIT_PCT &&
+ 			height > INTTOFIX(0)) {
+ 		block->flags |= MAKE_HEIGHT;
+@@ -2586,14 +2626,21 @@
+ }
+ 
+ /** Unit 794: whether an inline container has only floats and boxes that are out
+- * of the flow, and so no line. */
++ * of the flow, and so no line. Unit 806: or inlines with nothing in them. */
+ static bool layout_no_line(const struct box *ic)
+ {
+ 	const struct box *b;
+ 
+ 	for (b = ic->children; b != NULL; b = b->next)
+ 		if (b->type != BOX_FLOAT_LEFT && b->type != BOX_FLOAT_RIGHT &&
+-				!(b->type == BOX_INLINE_BLOCK && layout_is_away(b)))
++				!(b->type == BOX_INLINE_BLOCK && layout_is_away(b)) &&
++				!((b->type == BOX_INLINE_END ||
++				   (b->type == BOX_INLINE && b->object == NULL &&
++				    b->gadget == NULL && b->text == NULL &&
++				    !(b->flags & (IFRAME | REPLACE_DIM |
++						IS_REPLACED)))) &&
++				  !(b->flags & HAS_HEIGHT)) &&
++				!(b->type == BOX_TEXT && b->length == 0))
+ 			return false;
+ 	return true;
+ }
+@@ -2634,6 +2681,8 @@
+  * \param  viewport_height  height of viewport in px
+  * \param  max_pos_margin  updated to to maximum positive margin encountered
+  * \param  max_neg_margin  updated to to maximum negative margin encountered
++ * \param  quirk  unit 806: which of these are defaults, in quirks mode
++ * \param  stop   box to go no further than, its top margin included, or NULL
+  * \return  next box that current margin collapses to, or NULL if none.
+  */
+ static void vb_legend_margins(struct box *box);
+@@ -2649,26 +2698,77 @@
+ 				CSS_POSITION_FIXED);
+ }
+ 
+-/* a box's bottom margin joins the margins that collapse */
+-static void box_bottom_margin(const struct box *box, int *pos, int *neg)
++/**
++ * Unit 806: margins and quirks mode (HTML 15.3.10, "margin collapsing
++ * quirks"). A default margin, of the browser's own sheet, is nothing at the
++ * start of a table cell or of the body and at the end of a cell, however deep
++ * the element is that has it.
++ */
++struct layout_quirk {
++	bool on;	/**< the document is in quirks mode */
++	bool start;	/**< no margin of these has been used, and they are at
++			 * the start of a cell or the body */
++	int solid;	/**< the largest of those that are no default */
++};
++
++/* whether a side's margin is a default one */
++static bool layout_margin_is_default(const struct box *box, enum box_side side)
++{
++	css_fixed value = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (box->style == NULL)
++		return false;
++	return (side == TOP ?
++			css_computed_margin_top(box->style, &value, &unit) :
++			css_computed_margin_bottom(box->style, &value, &unit))
++			== CSS_MARGIN_SET && unit == CSS_UNIT_QEM;
++}
++
++static bool layout_is_body(const struct box *box)
++{
++	return box->parent != NULL && box->parent->parent == NULL &&
++			box->type == BOX_BLOCK;
++}
++
++/* a margin joins the margins that collapse */
++static void layout_margin_joins(const struct box *box, enum box_side side,
++		int *pos, int *neg, struct layout_quirk *quirk)
+ {
+-	int m = box->margin[BOTTOM];
++	int m = box->margin[side];
+ 
+-	if (m == AUTO || box_out_of_flow(box))
++	if (m == AUTO)
+ 		return;
++	if (quirk->on && m > 0) {
++		if (!layout_margin_is_default(box, side))
++			quirk->solid = max(quirk->solid, m);
++		else if (quirk->start)
++			return;
++	}
+ 	if (*pos < m)
+ 		*pos = m;
+ 	else if (*neg < -m)
+ 		*neg = -m;
+ }
+ 
++/* a box's bottom margin joins the margins that collapse */
++static void box_bottom_margin(const struct box *box, int *pos, int *neg,
++		struct layout_quirk *quirk)
++{
++	if (box->margin[BOTTOM] == AUTO || box_out_of_flow(box))
++		return;
++	layout_margin_joins(box, BOTTOM, pos, neg, quirk);
++}
++
+ static struct box*
+ layout_next_margin_block(const css_unit_ctx *unit_len_ctx,
+ 			 struct box *box,
+ 			 struct box *block,
+ 			 int viewport_height,
+ 			 int *max_pos_margin,
+-			 int *max_neg_margin)
++			 int *max_neg_margin,
++			 struct layout_quirk *quirk,
++			 const struct box *stop)
+ {
+ 	assert(block != NULL);
+ 
+@@ -2693,11 +2793,12 @@
+ 				vb_legend_margins(box);	/* patch 228 */
+ 
+ 				/* Apply top margin */
+-				if (*max_pos_margin < box->margin[TOP])
+-					*max_pos_margin = box->margin[TOP];
+-				else if (box->margin[TOP] != AUTO &&
+-						*max_neg_margin < -box->margin[TOP])
+-					*max_neg_margin = -box->margin[TOP];
++				layout_margin_joins(box, TOP, max_pos_margin,
++						max_neg_margin, quirk);
++				if (quirk->on && layout_is_body(box))
++					quirk->start = true;
++				if (box == stop)
++					return box;
+ 			}
+ 
+ 			/* Check whether box is the box current margin collapses
+@@ -2757,7 +2858,7 @@
+ 				do {
+ 					/* Apply bottom margin */
+ 					box_bottom_margin(box, max_pos_margin,
+-							max_neg_margin);
++							max_neg_margin, quirk);
+ 
+ 					box = box->parent;
+ 					/* Unit 788: and no further than
+@@ -2777,7 +2878,7 @@
+ 
+ 			/* Apply bottom margin */
+ 			box_bottom_margin(box, max_pos_margin,
+-							max_neg_margin);
++							max_neg_margin, quirk);
+ 
+ 			/* To next sibling. */
+ 			box = box->next;
+@@ -4960,6 +5061,13 @@
+ 				 htype == CSS_HEIGHT_SET ||
+ 				 (containing_block->flags & VB_DEFINITE_HEIGHT)))
+ 			ref = containing_block->height;
++		else if (box->flags & VB_QUIRKS && htype != CSS_HEIGHT_SET &&
++				css_computed_position(box->style) !=
++					CSS_POSITION_ABSOLUTE &&
++				css_computed_position(box->style) !=
++					CSS_POSITION_FIXED)	/* unit 806 */
++			ref = layout_quirk_height(containing_block,
++					FIXTOINT(unit_len_ctx->viewport_height));
+ 
+ 		/* VitaBrowser: with box-sizing: border-box, min-/max-height
+ 		 * bound the border box -- box->height is the content box, so
+@@ -6411,6 +6519,16 @@
+ 	g->used = true;
+ }
+ 
++/* Unit 806: does the end of an inline element, which may be on a line of its
++ * own after a block in it, show? */
++static bool la_end_shows(const struct box *end)
++{
++	const struct box *b = end->inline_end;
++
++	return b != NULL && (b->margin[RIGHT] != 0 || b->padding[RIGHT] != 0 ||
++			b->border[RIGHT].width != 0);
++}
++
+ /* does an inline element's own box show without content? */
+ static bool la_inline_shows(const struct box *b)
+ {
+@@ -6453,6 +6571,8 @@
+ 			shows = true;
+ 		else if (d->type == BOX_INLINE && !lh__box_is_replace(d))
+ 			shows = la_inline_shows(d);
++		else if (d->type == BOX_INLINE_END && d->inline_end != NULL)
++			shows = la_end_shows(d);	/* unit 806 */
+ 		else if ((d->type == BOX_INLINE || d->type == BOX_INLINE_FLEX ||
+ 			  d->type == BOX_INLINE_GRID ||
+ 			  d->type == BOX_INLINE_BLOCK) &&
+@@ -6537,6 +6657,11 @@
+ 				continue;
+ 			}
+ 			if (d->type == BOX_INLINE_END) {
++				if (pass == 0 && shows && !std &&
++						la_end_shows(d))
++					la_add(&g[up->group],
++						up->above - up->shift,
++						up->below + up->shift);
+ 				if (pass == 1) {
+ 					by = up->group == 0 ? line_bl :
+ 						g[up->group].bottom ?
+@@ -8670,13 +8795,22 @@
+ 	struct box *box;
+ 	int cx, cy;  /**< current coordinates */
+ 	int max_pos_margin = 0;
+-	int out_pos = 0, out_neg = 0;		/* unit 794 */
++	int out_pos = 0, out_neg = 0, out_solid = 0;	/* unit 794 */
++	struct box *from = NULL;	/* unit 806: where the margins that
++					 * collapse begin, and what they were */
++	int from_pos = 0, from_neg = 0, empty_at = 0;
++	struct layout_quirk from_quirk = { false, false, 0 };
+ 	struct box *out_box = NULL;
+ 	int max_neg_margin = 0;
+ 	int y = 0;
+ 	int lm, rm;
+ 	struct box *margin_collapse = NULL;
+-	bool in_margin = false;
++	bool in_margin = false, empty;
++	bool at_top = false, from_top = false;	/* unit 806: in a box whose
++			 * margin above it is used, at its start */
++	struct layout_quirk quirk = { content->quirks ==
++			DOM_DOCUMENT_QUIRKS_MODE_FULL,
++			block->type == BOX_TABLE_CELL, 0 };
+ 	css_fixed gadget_size;
+ 	css_unit gadget_unit; /* Checkbox / radio buttons */
+ 	/* fixes161f - function-scope phase counters shared by all
+@@ -8952,10 +9086,17 @@
+ 		/* If we don't know which box the current margin collapses
+ 		 * through to, find out.  Update the pos/neg margin values. */
+ 		if (margin_collapse == NULL) {
++			from = box;	/* unit 806 */
++			from_pos = max_pos_margin;
++			from_neg = max_neg_margin;
++			from_quirk = quirk;
++			from_top = at_top;
++			at_top = false;
+ 			margin_collapse = layout_next_margin_block(
+ 					&content->unit_len_ctx, box, block,
+ 					viewport_height,
+-					&max_pos_margin, &max_neg_margin);
++					&max_pos_margin, &max_neg_margin,
++					&quirk, NULL);
+ 			/* We have a margin that has not yet been applied. */
+ 			in_margin = true;
+ 		}
+@@ -9065,6 +9206,28 @@
+ 			cy += box->border[TOP].width;
+ 		}
+ 
++		/* Unit 794: an empty box whose margins go past it is itself
++		 * below them. Unit 806: below those up to its own top margin,
++		 * wherever it is; the margins stay as they are. */
++		empty_at = 0;
++		empty = in_margin && margin_collapse != box &&
++				margin_collapse != NULL && from != NULL &&
++				box->type == BOX_BLOCK &&
++				box->children == NULL && !box->object &&
++				!(box->flags & (HAS_HEIGHT | IFRAME)) &&
++				!layout_box_is_flow_root(box) &&
++				overflow_x == CSS_OVERFLOW_VISIBLE &&
++				overflow_y == CSS_OVERFLOW_VISIBLE;
++		if (empty) {
++			layout_next_margin_block(&content->unit_len_ctx, from,
++					block, viewport_height, &from_pos,
++					&from_neg, &from_quirk, box);
++			empty_at = from_top ? 0 : from_pos - from_neg;
++			from = box;	/* the next one goes on from here */
++			cy += empty_at;
++			box->y += empty_at;
++		}
++
+ 		/* Vertical margin. Patch 669: a first child of a parent with
+ 		 * top padding or a top border also ends the pending group:
+ 		 * that padding stops the child's margin collapsing with the
+@@ -9072,7 +9235,8 @@
+ 		 * the child (the #siteNotice / .mw-body case: the 24px
+ 		 * margin went to the next sibling instead of inside
+ 		 * .mw-body, and the titlebar took it a second time). */
+-		if (((box->type == BOX_BLOCK && (box->flags & HAS_HEIGHT)) ||
++		if (!empty && ((box->type == BOX_BLOCK &&
++				(box->flags & HAS_HEIGHT)) ||
+ 		     box->type == BOX_FLEX ||
+ 		     box->type == BOX_GRID ||
+ 		     box->type == BOX_TABLE ||
+@@ -9091,6 +9255,7 @@
+ 					layout_no_line(box)) {
+ 				out_pos = max_pos_margin;
+ 				out_neg = max_neg_margin;
++				out_solid = quirk.solid;
+ 				out_box = box;
+ 			}
+ 
+@@ -9101,23 +9266,10 @@
+ 			/* Current margin has been applied. */
+ 			in_margin = false;
+ 			max_pos_margin = max_neg_margin = 0;
+-		} else if (in_margin && box->type == BOX_BLOCK &&
+-				box->children == NULL &&
+-				!layout_box_is_flow_root(box) &&
+-				overflow_x == CSS_OVERFLOW_VISIBLE &&
+-				overflow_y == CSS_OVERFLOW_VISIBLE &&
+-				box_is_first_child(box) &&
+-				(box->parent->padding[TOP] ||
+-				 box->parent->border[TOP].width)) {
+-			/* Unit 794: an empty box whose margins leave its
+-			 * parent at the end is still below them */
+-			out_pos = max_pos_margin;
+-			out_neg = max_neg_margin;
+-			out_box = box;
+-			cy += out_pos - out_neg;
+-			box->y += out_pos - out_neg;
+-			in_margin = false;
+-			max_pos_margin = max_neg_margin = 0;
++			/* unit 806: a body with a border starts within it */
++			quirk.start = quirk.on && margin_collapse == box &&
++					layout_is_body(box);
++			quirk.solid = 0;
+ 		}
+ 
+ 		/* Handle clearance */
+@@ -9285,8 +9437,17 @@
+ 				 * be laid out -- drop them, or the next find
+ 				 * re-applies the same margin inside this box. */
+ 				margin_collapse = NULL;
+-				if (!in_margin)
++				if (!in_margin) {
+ 					max_pos_margin = max_neg_margin = 0;
++					quirk.solid = 0;
++					/* unit 806: with those of the empty
++					 * boxes that it begins with */
++					at_top = box->padding[TOP] == 0 &&
++						box->border[TOP].width == 0 &&
++						box_overflow_y(box) ==
++						CSS_OVERFLOW_VISIBLE &&
++						!layout_box_is_flow_root(box);
++				}
+ 			}
+ 
+ 			y = box->padding[TOP];
+@@ -9334,10 +9495,15 @@
+ 			y += below;
+ 		}
+ 
++		cy -= empty_at;		/* unit 806 */
++		y -= empty_at;
++		empty_at = 0;
++
+ 		if (box == out_box) {	/* unit 794 */
+ 			cy -= out_pos - out_neg;
+ 			y -= out_pos - out_neg;
+ 			max_pos_margin = out_pos;
++			quirk.solid = out_solid;
+ 			max_neg_margin = out_neg;
+ 			margin_collapse = NULL;
+ 			out_box = NULL;
+@@ -9353,11 +9519,17 @@
+ 					/* Current margin collapsed though to
+ 					 * this box.  Unset margin_collapse. */
+ 					margin_collapse = NULL;
++					if (!in_margin) {	/* unit 806 */
++						max_pos_margin = 0;
++						max_neg_margin = 0;
++						quirk.solid = 0;
++						quirk.start = false;
++					}
+ 				}
+ 
+ 				/* Apply bottom margin */
+ 				box_bottom_margin(box, &max_pos_margin,
+-						&max_neg_margin);
++						&max_neg_margin, &quirk);
+ 
+ 				box = box->parent;
+ 				if (box == block)
+@@ -9374,6 +9546,8 @@
+ 					margin_collapse = NULL;
+ 					in_margin = false;
+ 					max_pos_margin = max_neg_margin = 0;
++					quirk.start = false;
++					quirk.solid = 0;
+ 				}
+ 
+ 				/* Unit 794: nor through its bottom padding or
+@@ -9395,6 +9569,8 @@
+ 					margin_collapse = NULL;
+ 					in_margin = false;
+ 					max_pos_margin = max_neg_margin = 0;
++					quirk.start = false;
++					quirk.solid = 0;
+ 				}
+ 
+ 				lh__grow_ratio_height(box,	/* unit 786 */
+@@ -9427,6 +9603,8 @@
+ 					margin_collapse = NULL;
+ 					in_margin = false;
+ 					max_pos_margin = max_neg_margin = 0;
++					quirk.start = false;
++					quirk.solid = 0;
+ 				}
+ 
+ 				cy += box->padding[BOTTOM] +
+@@ -9450,14 +9628,19 @@
+ 		}
+ 
+ 		box_bottom_margin(box, &max_pos_margin,
+-						&max_neg_margin);
++						&max_neg_margin, &quirk);
+ 
+ 		box = box->next;
+ 		box->y = y;
+ 	}
+ 
+-	/* Account for bottom margin of last contained block */
++	/* Account for bottom margin of last contained block; unit 806: a
++	 * cell's, not if it is a default */
++	if (quirk.on && block->type == BOX_TABLE_CELL)
++		max_pos_margin = quirk.solid;
+ 	cy += max_pos_margin - max_neg_margin;
++	if (block->parent == NULL)
++		content->root_margin = max_pos_margin - max_neg_margin;
+ 
+ 	/* Increase height to contain any floats inside (CSS 2.1 10.6.7). */
+ 	for (box = block->float_children; box; box = box->next_float) {
+@@ -11613,13 +11796,20 @@
+ 		 * was 44 px tall and drew a scrollbar; a short page could
+ 		 * be scrolled by a few pixels. */
+ 		if (doc->children && content->quirks ==
+-				DOM_DOCUMENT_QUIRKS_MODE_FULL)
+-			doc->children->height = doc->height -
+-					(doc->children->y +
+-					 doc->children->padding[TOP] +
+-					 doc->children->padding[BOTTOM] +
+-					 doc->children->border[BOTTOM].width +
+-					 doc->children->margin[BOTTOM]);
++				DOM_DOCUMENT_QUIRKS_MODE_FULL) {
++			struct box *body = doc->children;
++			int edge = body->y + body->padding[TOP] +
++					body->padding[BOTTOM] +
++					body->border[BOTTOM].width;
++			/* unit 806: less the margin after it, which may be
++			 * that of its last child */
++			int after = body->next == NULL ? content->root_margin :
++					body->margin[BOTTOM];
++
++			body->height = max(body->height, doc->height +
++					doc->padding[TOP] - edge -
++					max(after, 0));
++		}
+ 	}
+ 	macsurf_debug_log_writef(
+ 		"LAYOUTPHASE doc tail post-htmlbody doc_h=%d",
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -897,6 +897,49 @@
+ }
+ 
+ /**
++ * Unit 806: the height a percentage height is a part of in quirks mode (the
++ * Quirks Mode standard, 3.5), where a containing block whose height is auto
++ * leaves the question to the one around it, and the body is as high as the
++ * viewport less its own margins, borders and padding.
++ *
++ * \param  cb               containing block, of a box that is in the flow
++ * \param  viewport_height  height of viewport in pixels or -ve if unknown
++ * \return  the height, or -1 if there is none
++ */
++static inline int layout_quirk_height(const struct box *cb,
++		int viewport_height)
++{
++	for (; cb != NULL; cb = cb->parent) {
++		css_fixed value = 0;
++		css_unit unit = CSS_UNIT_PX;
++
++		if (cb->style == NULL || cb->type == BOX_INLINE_CONTAINER ||
++				cb->type == BOX_INLINE ||
++				cb->type == BOX_FLOAT_LEFT ||
++				cb->type == BOX_FLOAT_RIGHT)
++			continue;
++		if (cb->height != AUTO && (cb->flags & VB_DEFINITE_HEIGHT ||
++				css_computed_height(cb->style, &value,
++					&unit) == CSS_HEIGHT_SET))
++			return cb->height;
++		if (cb->type == BOX_BLOCK && cb->parent != NULL &&
++				cb->parent->parent == NULL)
++			return viewport_height < 0 ? -1 : max(0,
++				viewport_height - cb->margin[TOP] -
++				cb->margin[BOTTOM] - cb->padding[TOP] -
++				cb->padding[BOTTOM] - cb->border[TOP].width -
++				cb->border[BOTTOM].width);
++		if ((cb->type != BOX_BLOCK && cb->type != BOX_INLINE_BLOCK) ||
++				css_computed_position(cb->style) ==
++					CSS_POSITION_ABSOLUTE ||
++				css_computed_position(cb->style) ==
++					CSS_POSITION_FIXED)
++			return -1;
++	}
++	return -1;
++}
++
++/**
+  * Calculate width, height, and thickness of margins, paddings, and borders.
+  *
+  * \param  unit_len_ctx     Length conversion context
+@@ -1079,6 +1122,19 @@
+ 					 * specified height.
+ 					 * (CSS 2.1 Section 10.5) */
+ 					ref = containing_block->height;
++				} else if (containing_block != NULL &&
++						(box->flags & VB_QUIRKS) &&
++						css_computed_position(box->style) !=
++							CSS_POSITION_ABSOLUTE &&
++						css_computed_position(box->style) !=
++							CSS_POSITION_FIXED &&
++						box->type != BOX_TABLE_CELL &&
++						cbhtype != CSS_HEIGHT_SET) {
++					/* unit 806 */
++					ref = layout_quirk_height(
++							containing_block,
++							FIXTOINT(unit_len_ctx->
++							viewport_height));
+ 				} else if ((!box->parent ||
+ 						!box->parent->parent) &&
+ 						viewport_height >= 0) {
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -189,6 +189,8 @@
+ 	bool css_rules_new;	/**< unit 767: CSSOM edits not yet written into their <style> */
+ 	struct html_link_state *link_states;	/**< unit 768, html/css.c */
+ 	struct html_shadow_css *shadow_css;	/**< unit 769; NULL: no shadow root */
++	bool has_quirk_text;	/**< unit 806: in quirks mode, the colour of */
++	css_color quirk_text;	/**< the body's text, for its tables */
+ 	struct html_has_watch *has_watch;	/**< unit 804; NULL: no :has() tested */
+ 	struct html_link_event *link_events;
+ 	struct html_link_load *link_loads;
+@@ -224,6 +226,7 @@
+ 	 * viewport's height at that layout. The element is as high as its
+ 	 * content (html_root_fill). */
+ 	int root_fill;
++	int root_margin;	/**< unit 806: the margin after all that is in it */
+ 	int root_vh;
+ 
+ 	/** VitaBrowser unit 634: animation frames waiting to be painted --
+diff --git a/content/handlers/javascript/quickjs/computed_value.c b/content/handlers/javascript/quickjs/computed_value.c
+--- a/content/handlers/javascript/quickjs/computed_value.c
++++ b/content/handlers/javascript/quickjs/computed_value.c
+@@ -252,7 +252,7 @@
+ 	*err = CV_ERR;
+ 	if (unit == CSS_UNIT_PX)
+ 		return FIXTOFLT(len);
+-	if (unit == CSS_UNIT_EM) {	/* libcss rounds the font size */
++	if (unit == CSS_UNIT_EM || unit == CSS_UNIT_QEM) {	/* libcss rounds the font size */
+ 		*err = CV_ERR * (font_px(c) / 2 + 1);
+ 		return FIXTOFLT(len) * font_px(c);
+ 	}
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -15976,7 +15976,8 @@
+  * longer copied into a 512-byte buffer first, which dropped every class
+  * after byte 511 (long utility-class lists). A NUL ends the list, as it
+  * ended the copied string. */
+-static int qjs_class_has_n(const char *list, size_t len, const char *want)
++static int qjs_class_has(const char *list, size_t len, const char *want,
++		bool fold)
+ {
+ 	size_t wl, i = 0;
+ 
+@@ -15995,11 +15996,35 @@
+ 		       list[i] != '\f') {
+ 			i++;
+ 		}
+-		if (i - s == wl && memcmp(list + s, want, wl) == 0) return 1;
++		if (i - s == wl && (memcmp(list + s, want, wl) == 0 ||
++				(fold && strncasecmp(list + s, want, wl) == 0)))
++			return 1;
+ 	}
+ 	return 0;
+ }
+ 
++static int qjs_class_has_n(const char *list, size_t len, const char *want)
++{
++	return qjs_class_has(list, len, want, false);
++}
++
++/* Unit 806: is this element's document in quirks mode, where #ids and
++ * .classes have no case? */
++static bool qjs_quirks_node(dom_node *node)
++{
++	dom_document *doc = NULL;
++	dom_document_quirks_mode q = DOM_DOCUMENT_QUIRKS_MODE_NONE;
++	bool quirks;
++
++	if (dom_node_get_owner_document(node, &doc) != DOM_NO_ERR ||
++			doc == NULL)
++		return false;
++	quirks = dom_document_get_quirks_mode(doc, &q) == DOM_NO_ERR &&
++			q == DOM_DOCUMENT_QUIRKS_MODE_FULL;
++	dom_node_unref(doc);
++	return quirks;
++}
++
+ /* VitaBrowser patch 567: a dom_string's bytes up to its first NUL (what the
+  * old copy into a C buffer kept), without copying them. */
+ static const char *qjs_sel_ds_bytes(dom_string *ds, size_t *len)
+@@ -16463,7 +16488,9 @@
+ 				f->id_s = qjs_sel_ds_bytes(f->id, &f->id_l);
+ 		}
+ 		if (f->id == NULL) return 0;
+-		if (f->id_l != strlen(id) || memcmp(f->id_s, id, f->id_l) != 0)
++		if (f->id_l != strlen(id) || (memcmp(f->id_s, id, f->id_l) != 0 &&
++				(strncasecmp(f->id_s, id, f->id_l) != 0 ||
++				 !qjs_quirks_node(f->node))))
+ 			return 0;
+ 	}
+ 
+@@ -16476,7 +16503,10 @@
+ 		}
+ 		if (f->cls == NULL) return 0;
+ 		for (i = 0; i < ncls; i++) {
+-			if (!qjs_class_has_n(f->cls_s, f->cls_l, cls[i])) return 0;
++			if (!qjs_class_has_n(f->cls_s, f->cls_l, cls[i]) &&
++			    (!qjs_class_has(f->cls_s, f->cls_l, cls[i], true) ||
++			     !qjs_quirks_node(f->node)))
++				return 0;
+ 		}
+ 	}
+ 
+@@ -16985,6 +17015,7 @@
+ 	const char *sel;
+ 	dom_element *root = NULL;
+ 	dom_element *found = NULL;
++	bool id_only = false;
+ 
+ 	/* fixes1242 (#167) - `char tag_lc[64]; int i;` removed: dead locals,
+ 	 * same class of leftover fixes886 already found and removed from the
+@@ -17039,18 +17070,27 @@
+ 			macsurf_dom_document_get_element_by_id(qjs_document_for_ctx(ctx),
+ 					id_ds, &el);
+ 			macsurf_dom_string_unref(id_ds);
+-			if (el == NULL) return JS_NULL;
+-			if (!qjs_compound_match((dom_node *)el, &s.alt[0].c[0])) {
+-				macsurf_dom_node_unref((dom_node *)el);
+-				return JS_NULL;
++			if (el != NULL) {
++				if (!qjs_compound_match((dom_node *)el,
++						&s.alt[0].c[0])) {
++					macsurf_dom_node_unref((dom_node *)el);
++					return JS_NULL;
++				}
++				/* get_element_by_id hands back a ref; wrap
++				 * takes it. */
++				return qjs_wrap_element(ctx, el);
+ 			}
+-			/* get_element_by_id hands back a ref; wrap takes it. */
+-			return qjs_wrap_element(ctx, el);
++			/* unit 806: in quirks mode #A may be the id a */
++			id_only = true;
+ 		}
+ 
+ 		macsurf_dom_document_get_document_element(qjs_document_for_ctx(ctx),
+ 				&root);
+ 		if (root == NULL) return JS_NULL;
++		if (id_only && !qjs_quirks_node((dom_node *)root)) {
++			macsurf_dom_node_unref((dom_node *)root);
++			return JS_NULL;
++		}
+ 		qjs_sel_list_names(&s, 1);
+ 		found = qjs_find_first_by_sel_list((dom_node *)root, &s);
+ 		qjs_sel_list_names(&s, 0);
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5119,10 +5119,15 @@
+ "\t\t}\n"
+ "\t\treturn false;\n"
+ "\t}\n"
++"\t/* unit 806: in quirks mode #ids and .classes have no case */\n"
++"\tfunction quirky(n) { return (n.ownerDocument || document).compatMode === 'BackCompat'; }\n"
+ "\tfunction compoundOk(n, cp, ctx) {\n"
+ "\t\tif (cp.pel) return false;\n"
+ "\t\tif (cp.tag && (lname(n) !== (cp.low || (cp.low = cp.tag.toLowerCase())) || (n.localName !== cp.tag && xmlOf(n)))) return false;\n"
+-"\t\tif (cp.id !== null && n.getAttribute('id') !== cp.id) return false;\n"
++"\t\tif (cp.id !== null) {\n"
++"\t\t\tvar id = n.getAttribute('id');\n"
++"\t\t\tif (id !== cp.id && (!id || id.toLowerCase() !== cp.id.toLowerCase() || !quirky(n))) return false;\n"
++"\t\t}\n"
+ "\t\tif (cp.cls.length) {\n"
+ "\t\t\t/* 402: one query (jsQuery's ctx.cls) normalises a node's\n"
+ "\t\t\t * class string once, not once per selector tried on it */\n"
+@@ -5131,7 +5136,10 @@
+ "\t\t\t\tc = ' ' + String(n.getAttribute('class') || '').replace(/\\s+/g, ' ') + ' ';\n"
+ "\t\t\t\tif (ctx && ctx.cls) ctx.cls.set(n, c);\n"
+ "\t\t\t}\n"
+-"\t\t\tfor (var i = 0; i < cp.cls.length; i++) if (c.indexOf(' ' + cp.cls[i] + ' ') < 0) return false;\n"
++"\t\t\tfor (var i = 0; i < cp.cls.length; i++) {\n"
++"\t\t\t\tvar w = ' ' + cp.cls[i] + ' ';\n"
++"\t\t\t\tif (c.indexOf(w) < 0 && (c.toLowerCase().indexOf(w.toLowerCase()) < 0 || !quirky(n))) return false;\n"
++"\t\t\t}\n"
+ "\t\t}\n"
+ "\t\tfor (var j = 0; j < cp.attrs.length; j++) if (!attrOk(n, cp.attrs[j])) return false;\n"
+ "\t\tfor (var k = 0; k < cp.pseudo.length; k++) if (!pseudoOk(n, cp.pseudo[k], ctx)) return false;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5118,10 +5118,15 @@
+ 		}
+ 		return false;
+ 	}
++	/* unit 806: in quirks mode #ids and .classes have no case */
++	function quirky(n) { return (n.ownerDocument || document).compatMode === 'BackCompat'; }
+ 	function compoundOk(n, cp, ctx) {
+ 		if (cp.pel) return false;
+ 		if (cp.tag && (lname(n) !== (cp.low || (cp.low = cp.tag.toLowerCase())) || (n.localName !== cp.tag && xmlOf(n)))) return false;
+-		if (cp.id !== null && n.getAttribute('id') !== cp.id) return false;
++		if (cp.id !== null) {
++			var id = n.getAttribute('id');
++			if (id !== cp.id && (!id || id.toLowerCase() !== cp.id.toLowerCase() || !quirky(n))) return false;
++		}
+ 		if (cp.cls.length) {
+ 			/* 402: one query (jsQuery's ctx.cls) normalises a node's
+ 			 * class string once, not once per selector tried on it */
+@@ -5130,7 +5135,10 @@
+ 				c = ' ' + String(n.getAttribute('class') || '').replace(/\s+/g, ' ') + ' ';
+ 				if (ctx && ctx.cls) ctx.cls.set(n, c);
+ 			}
+-			for (var i = 0; i < cp.cls.length; i++) if (c.indexOf(' ' + cp.cls[i] + ' ') < 0) return false;
++			for (var i = 0; i < cp.cls.length; i++) {
++				var w = ' ' + cp.cls[i] + ' ';
++				if (c.indexOf(w) < 0 && (c.toLowerCase().indexOf(w.toLowerCase()) < 0 || !quirky(n))) return false;
++			}
+ 		}
+ 		for (var j = 0; j < cp.attrs.length; j++) if (!attrOk(n, cp.attrs[j])) return false;
+ 		for (var k = 0; k < cp.pseudo.length; k++) if (!pseudoOk(n, cp.pseudo[k], ctx)) return false;
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -14,13 +14,15 @@
+ 
+ /* Patch 698: the block margins of HTML's rendering section (what browsers
+  * use). These were CSS 2.1's sample sheet: p, ul, ol and h4 at 1.12em, h2
+- * .69em, h3 .83em, h5 1.5em, h6 1.67em; no top margin on pre; dl indented. */
+-h1 { display: block; font-size: 2em; font-weight: bold; margin: .67em 0; }
+-h2 { display: block; font-size: 1.5em; font-weight: bold; margin: .83em 0; }
+-h3 { display: block; font-size: 1.17em; font-weight: bold; margin: 1em 0; }
+-h4 { display: block; font-weight: bold; margin: 1.33em 0; }
+-h5 { display: block; font-size: .83em; font-weight: bold; margin: 1.67em 0; }
+-h6 { display: block; font-size: .67em; font-weight: bold; margin: 2.33em 0; }
++ * .69em, h3 .83em, h5 1.5em, h6 1.67em; no top margin on pre; dl indented.
++ * Unit 806: __qem is an em that is nothing at the edge of a cell or of the body
++ * in quirks mode; the sides that have it are those of browsers. */
++h1 { display: block; font-size: 2em; font-weight: bold; margin: .67__qem 0 .67em; }
++h2 { display: block; font-size: 1.5em; font-weight: bold; margin: .83__qem 0 .83em; }
++h3 { display: block; font-size: 1.17em; font-weight: bold; margin: 1__qem 0 1em; }
++h4 { display: block; font-weight: bold; margin: 1.33__qem 0 1.33em; }
++h5 { display: block; font-size: .83em; font-weight: bold; margin: 1.67__qem 0 1.67em; }
++h6 { display: block; font-size: .67em; font-weight: bold; margin: 2.33__qem 0 2.33em; }
+ 
+ address { display: block; font-style: italic; }
+ 
+@@ -35,14 +37,14 @@
+ abbr { font-variant: small-caps; }
+ acronym { font-variant: small-caps; }
+ 
+-blockquote { display: block; margin: 1em 40px;}
++blockquote { display: block; margin: 1__qem 40px 1em; }
+ 
+ q { font-style: italic; }
+ 
+ sub { vertical-align: sub; font-size: .83em; }
+ sup { vertical-align: super; font-size: .83em; }
+ 
+-p { display: block; margin: 1em 0; }
++p { display: block; margin: 1__qem 0; }
+ 
+ br[clear=left] { clear: left; }
+ br[clear=right] { clear: right; }
+@@ -52,14 +54,14 @@
+ [dir=rtl], [dir=RTL], [dir=Rtl] { direction: rtl; }
+ [dir=ltr], [dir=LTR], [dir=Ltr] { direction: ltr; }
+ 
+-pre { display: block; font-family: monospace; white-space: pre; margin: 1em 0; }
++pre { display: block; font-family: monospace; white-space: pre; margin: 1__qem 0; }
+ 
+ ins { color: green; text-decoration: underline; }
+ del { color: red; text-decoration: line-through; }
+ 
+-ul { display: block; padding-left: 40px; margin: 1em 0;
++ul { display: block; padding-left: 40px; margin: 1__qem 0 1em;
+ 	list-style-type: disc; }
+-ol { display: block; padding-left: 40px; margin: 1em 0;
++ol { display: block; padding-left: 40px; margin: 1__qem 0 1em;
+ 	list-style-type: decimal; }
+ li { display: list-item; }
+ 
+@@ -68,14 +70,15 @@
+ 
+ ol ul, ul ol, ul ul, ol ol { margin-top: 0; margin-bottom: 0; }
+ 
+-dl { display: block; margin: 1em 0; }
++dl { display: block; margin: 1__qem 0 1em; }
+ dt { display: block; }
+ dd { display: block; margin-left: 40px; }
+ 
+-dir { display: block; padding-left: 40px; margin: 1em 0; }
+-menu { display: block; padding-left: 40px; margin: 1em 0; }
++dir { display: block; padding-left: 40px; margin: 1__qem 0 1em; }
++menu { display: block; padding-left: 40px; margin: 1__qem 0 1em; }
+ 
+-table { display: table; border-spacing: 2px; box-sizing: border-box; }
++table { display: table; border-spacing: 2px; box-sizing: border-box;
++	text-indent: 0; }
+ 
+ table[border], table[border] td, table[border] tr { border-color: grey; }
+ 
+@@ -109,13 +112,14 @@
+ strike, s { text-decoration: line-through; }
+ u { text-decoration: underline; }
+ 
+-hr { display: block; margin: 0.5em auto; border: 1px inset #888; }
++hr { display: block; margin: 0.5em auto; border: 1px inset #888; color: gray; }
+ hr[noshade] { border-style: solid; }
+ 
+ noframes { display: none; }
+ 
+ /* patch 219: browsers' 300 x 150 and 2px inset border */
+ iframe { border: 2px inset #767676; }
++iframe[frameborder="0"], iframe[frameborder=no] { border: none; }	/* unit 806 */
+ /* patch 219: <video> keeps its box (canvas's width/height hints, else
+  * 300 x 150) with nothing inside drawn; silent <audio> takes no space */
+ video { display: inline-block; overflow: hidden; font-size: 0;
+@@ -174,6 +178,7 @@
+ 	border-color: rgba(118, 118, 118, 0.3); }
+ 
+ textarea { background-color: #fff; font-family: monospace; overflow: scroll;
++	white-space: pre-wrap;
+ 	border: 1px solid #767676; padding: 2px; }
+ textarea:disabled { background-color: rgba(239, 239, 239, 0.3);
+ 	color: #545454; border-color: rgba(118, 118, 118, 0.3); cursor: default; }
+diff --git a/resources/quirks.css b/resources/quirks.css
+--- a/resources/quirks.css
++++ b/resources/quirks.css
+@@ -1,14 +1,15 @@
+ /* Quirks mode stylesheet for NetSurf */
+ 
+-/**
+- * Netscape/IE 4 compatibility.
+- *
+- * See https://developer.mozilla.org/en/Fixing_Table_Inheritance_in_Quirks_Mode
+- */
+-table {
+-	/* Reset font properties (except family) */
+-	font-size: medium;
+-	font-style: normal;
+-	font-variant: normal;
+-	font-weight: normal;
+-}
++/* Unit 806: as browsers have it (HTML 15.3, "in quirks mode"). A table takes
++ * nothing of these from around it; its colour is css_hint_table_color()'s, its
++ * alignment css_hint_text_align_table_special()'s. */
++table { font-size: medium; font-style: normal; font-variant: normal;
++	font-weight: normal; line-height: normal; white-space: normal;
++	text-align: initial; }
++
++form { margin-bottom: 1em; }
++
++input:not([type=image]), textarea { box-sizing: border-box; }
++
++img[align=left i] { margin-right: 3px; }
++img[align=right i] { margin-left: 3px; }

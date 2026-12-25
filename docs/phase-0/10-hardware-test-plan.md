@@ -38021,3 +38021,23 @@ Memory-error build (ASan with libcss, leaks, UBSan) with units 804 and 805: 827 
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate805.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 806: quirks mode for old pages, and margins past empty inlines
+
+**Problem.** The scorecard's textfiles.com (no doctype) had its picture 17 px too high. Quirks mode meant only fonts in tables and what the parser does. Measuring that showed a fault of every page: an inline with nothing in it (`<a id=x></a>`, or the `<font>`, `<b>`, `<a>` around a block) counted as a line, so the margins before and after it were added up.
+
+**Fix, all pages.** Such an inline makes no line, and margins go on past it. An empty box is below its own top margin, not at the top of what holds it. A `<br>` alone in a line and a box that is only a border have a height. `<textarea>` is `pre-wrap`, a rule is grey, `<iframe frameborder=0>` has no border, a table takes no `text-indent`.
+
+**Fix, quirks mode.** Default margins are nothing at the start of the body and of a cell, and at the end of a cell; to tell them from a page's own `1em`, default.css has a unit for them, `__qem`. A table takes no colour (it has the body's), alignment, line height or `white-space` from around it. `form` has a margin, `img align=left` 3 px, text fields are border-box. Percentage heights go up to the body. `#ID` and `.CLASS` match without case, in scripts too. A colour without `#` and a length without a unit count only where the standard has them, and `color:123` is `#000123`. Inline styles have quirks in full quirks mode only.
+
+**Tests.** `HTML-806-quirks`: 604 of 604 as in Chromium (213 of the first 574 before). `HTML-806-margins`, the same random cases with a doctype: 504 of 504 (73 of the first 474 before). Both within 2 px, since the engine lays out in whole pixels.
+Taking out 28 parts one by one: all were noticed.
+
+Memory-error build (ASan with libcss, leaks, UBSan): 830 pages, no report. Its results found that an empty box at the start of one with a height was moved twice (`JS-788-margins`); the last form was checked with the 807 run.
+726 still pages against Chromium's picture: mean distance 0.937 to 0.926; 10 pages closer, up to 1.8 (one, `JS-mixed-siblings`, only because it was still running). Of the four farther, two change from run to run, `CSS-is-where` was edited in 804, and in `JS-731-window-names` the gaps are Chromium's now, but a box for a missing plugin that only Chromium has moves the rest.
+
+**Left.** A box that holds only empty inlines is still at the top of what holds it. A percentage height goes through a flex or grid container no further.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate806.log exit 0, on the stack through the unit before it.
