@@ -1,0 +1,140 @@
+# netsurf: pages that never finished loading (patch 816)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 815)
+#
+#
+# - css.c: a page that has boxes already (made for a script that measured) and whose last style sheet came while a
+#   script ran, or while a style element was marked, is taken on; nothing did that, and it stayed white.
+# - fetch.c: a new fetch no longer puts off the poll that is due. A script that adds a style element every few
+#   milliseconds kept the network from being read.
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -270,10 +270,15 @@
+  * the next ones waited a frame. */
+ #define POLL_ROUNDS 16
+ 
++/* Unit 816: fetcher_poll() is due within SCHEDULE_TIME */
++static bool poll_soon;
++static void fetcher_poll_soon(void);
++
+ static void fetcher_poll(void *unused)
+ {
+ 	int fetcherd, round, queued, before;
+ 
++	poll_soon = false;
+ 	for (round = 0; round < POLL_ROUNDS; round++) {
+ 		RING_GETSIZE(struct fetch, queue_ring, before);
+ 		if (!fetch_dispatch_jobs())
+@@ -293,7 +298,17 @@
+ 	}
+ 
+ 	/* schedule active fetchers to run again in 10ms */
+-	guit->misc->schedule(SCHEDULE_TIME, fetcher_poll, NULL);
++	fetcher_poll_soon();
++}
++
++/* Unit 816: a poll that is due already is not put off. Each fetch did that, so
++ * a script that made one every few ms (a <style> is fetched, too) kept the
++ * network's from being read for as long as it went on. */
++static void fetcher_poll_soon(void)
++{
++	if (!poll_soon)
++		poll_soon = guit->misc->schedule(SCHEDULE_TIME, fetcher_poll,
++				NULL) == NSERROR_OK;
+ }
+ 
+ /******************************************************************************
+@@ -410,7 +425,7 @@
+ 	/* As fetch_start() does after queueing: dispatch, and poll the
+ 	 * fetchers again if anything is now active. */
+ 	if (fetch_dispatch_jobs()) {
+-		guit->misc->schedule(SCHEDULE_TIME, fetcher_poll, NULL);
++		fetcher_poll_soon();
+ 	}
+ }
+ 
+@@ -577,6 +592,7 @@
+ 		 * select on. All the other fetchers continue to need
+ 		 * polling frequently.
+ 		 */
++		poll_soon = false;	/* later, from now on (816) */
+ 		guit->misc->schedule(FDSET_TIMEOUT, fetcher_poll, NULL);
+ 	}
+ 
+@@ -716,7 +732,7 @@
+ 	if (fetch_dispatch_jobs()) {
+ 		NSLOG(fetch, DEBUG, "scheduling poll");
+ 		/* schedule active fetchers to run again in 10ms */
+-		guit->misc->schedule(10, fetcher_poll, NULL);
++		fetcher_poll_soon();
+ 	}
+ 
+ 	*fetch_out = fetch;
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -638,6 +638,16 @@
+ }
+ 
+ 
++static void html_css_flushed_done(void *pw);
++
++/* Unit 816: the conversion has not begun, or it has and is not finished: with
++ * boxes made for a script (unit 771) it waits for the sheets once more. */
++static bool html_css_page_waits(html_content *c)
++{
++	return !c->conversion_begun || (c->early_boxes &&
++		content__get_status(&c->base) == CONTENT_STATUS_LOADING);
++}
++
+ /**
+  * process a stylesheet that has been modified.
+  */
+@@ -665,6 +675,13 @@
+ 	/* If we failed to process any sheet, schedule a retry */
+ 	if (all_done == false) {
+ 		guit->misc->schedule(1000, html_css_process_modified_styles, c);
++	} else if (!c->css_flushing && html_css_page_waits(c)) {
++		/* Unit 816: the page's last sheet may have come while a style
++		 * element was marked, so the page did not go on
++		 * (html_can_begin_conversion); if that element has left the
++		 * document since, nothing is fetched for it and no other
++		 * callback would take it on (theguardian.com, now and then) */
++		guit->misc->schedule(0, html_css_flushed_done, c);
+ 	}
+ }
+ 
+@@ -760,9 +777,12 @@
+ 	if (c->aborted)
+ 		return;
+ 	/* unit 774: nor begun, if all else of the page was in already */
+-	if (!c->conversion_begun) {
+-		if (html_can_begin_conversion(c))
++	if (html_css_page_waits(c)) {	/* (unit 816: or not finished) */
++		if (html_can_begin_conversion(c)) {
++			macsurf_debug_log_writef("LIFE sheets: the page "
++					"goes on after the last one");
+ 			html_begin_conversion(c);
++		}
+ 		return;
+ 	}
+ 	if (content__get_status(&c->base) == CONTENT_STATUS_READY &&
+@@ -816,7 +836,7 @@
+ 	c->css_waited = html_css_sheets_settled(c) ?
+ 			c->css_waited + (unsigned int) (now - t0) :
+ 			HTML_CSS_WAIT_MS;
+-	if (c->base.active == 0 && !c->conversion_begun)
++	if (html_css_page_waits(c))
+ 		guit->misc->schedule(0, html_css_flushed_done, c);
+ 	macsurf_debug_log_writef("LIFE sheets: a script waited %ld ms",
+ 			(long) (now - t0));
+@@ -889,7 +909,7 @@
+ 	}
+ 	c->css_flushing = false;
+ 	c->css_inline_new = waits;
+-	if (c->base.active == 0 && (!c->conversion_begun ||
++	if (html_css_page_waits(c) || (c->base.active == 0 &&
+ 	    content__get_status(&c->base) == CONTENT_STATUS_READY))
+ 		guit->misc->schedule(0, html_css_flushed_done, c);
+ }

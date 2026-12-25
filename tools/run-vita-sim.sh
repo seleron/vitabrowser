@@ -996,6 +996,7 @@ JS-815-events http://127.0.0.1:$HP/JS-815-events.html
 JS-815-nodes http://127.0.0.1:$HP/JS-815-nodes.html
 JS-815-reflect http://127.0.0.1:$HP/JS-815-reflect.html
 JS-815-gc http://127.0.0.1:$HP/JS-815-gc.html
+JS-816-sheet-race http://127.0.0.1:$HP/JS-816-sheet-race.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4482,6 +4483,10 @@ for p815 in events:39 nodes:99 reflect:3182 gc:6; do
 	[ "$r815" = "${p815#*:}/${p815#*:}" ] || { e815=1; pgseg JS-815-${p815%:*} | grep -o '\[js\] .*FAIL.*' | head -4 | cut -c1-300 | sed 's/^/  /' || true; }
 done
 [ -z "$e815" ] || fail "script errors (JS-815-events, -nodes, -reflect, -gc)"
+# Unit 816: a page whose last style sheet comes below a script that measures, and the network next to a stream of style elements.
+s816=$(pgseg JS-816-sheet-race | sed -n 's/.*\(SR816: [a-z ]*\).*/\1/p' | tail -1)
+echo "  JS-816-sheet-race: ${s816:-no result} (SR816: loaded in time)"
+[ "$s816" = "SR816: loaded in time" ] || fail "a page waits for ever (JS-816-sheet-race)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

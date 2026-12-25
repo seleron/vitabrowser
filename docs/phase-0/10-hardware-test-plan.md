@@ -38241,3 +38241,23 @@ Memory-error build (ASan with libdom, leaks, UBSan): 893 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate815.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 816: pages that never finished loading
+
+**Problem.** theguardian.com stayed white at "loading" now and then, idle, for as long as one waited (one of four loads on 2026-12-25). Two faults:
+- A script that measures before DOMContentLoaded gives the page boxes early (unit 771), and the page then waits for its last style sheets and scripts. When the last sheet came below a script that measured, taking the page on was left for later, and later it was asked for only if the conversion had not begun. The same for a sheet that came while another style element was marked.
+- Each new fetch set the poll of the network anew, 10 ms from then. A style element is fetched too, so a script that adds one every few milliseconds kept the network from being read for as long as it went on.
+
+**Fix (patch 816, netsurf).** `css.c`: a page that has begun and is not finished counts as waiting, at all three places. `fetch.c`: a poll that is due already stays where it is.
+
+**Tests.** `JS-816-sheet-race`: early boxes, a script that takes a second and measures, a style element every 30 ms until then. Loaded in time, as in Chromium; before it never loaded (nor on 814).
+6 disarms, 3 noticed: the poll put off again (loaded late), pages that have begun not counted, and both places in `css.c` out (each of the two alone is enough for the page). The one other is for a frontend that waits on file descriptors, which this one does not.
+726 comparable pages against Chromium's first screens: mean distance 0.92 before and after; the seven that differ depend on timing (three run alone gave the same verdicts on both builds).
+Memory-error build (ASan, leaks, UBSan): 894 pages, no report.
+Eight loads of theguardian.com with this build all finished; none of them came to the new path.
+
+**Left.** That these are the cause on theguardian.com is read from the log of the load that hung (its last sheet came below a script with nothing else outstanding); the hang itself was not made to happen there again.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate816.log exit 0, on the stack through the unit before it.
