@@ -972,6 +972,7 @@ CSS-804-has-drawn file:///app0:/testpages/CSS-804-has-drawn.html
 JS-805-selectors file:///app0:/testpages/JS-805-selectors.html
 HTML-806-quirks file:///app0:/testpages/HTML-806-quirks.html
 HTML-806-margins file:///app0:/testpages/HTML-806-margins.html
+JS-807-left-open file:///app0:/testpages/JS-807-left-open.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4336,6 +4337,11 @@ m806=$(pgseg HTML-806-margins | sed -n 's/.*\(M806: [0-9]*\/[0-9]* passed\).*/\1
 echo "  HTML-806-quirks: ${q806:-no result} (Q806: 604/604 passed); HTML-806-margins: ${m806:-no result} (M806: 504/504 passed)"
 { pgseg HTML-806-quirks; pgseg HTML-806-margins; } | grep -o '\[js\] [QM]806 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$q806" = "Q806: 604/604 passed" ] && [ "$m806" = "M806: 504/504 passed" ] || fail "quirks mode, margins (HTML-806-quirks, HTML-806-margins)"
+# Unit 807: what a value, a style attribute or a sheet leaves open ends with it; calc() in scripts.
+cl807=$(pgseg JS-807-left-open | sed -n 's/.*\(CL807: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-807-left-open: ${cl807:-no result} (CL807: 285/285 passed)"
+pgseg JS-807-left-open | grep -o '\[js\] CL807 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$cl807" = "CL807: 285/285 passed" ] || fail "values left open, calc() in scripts (JS-807-left-open)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

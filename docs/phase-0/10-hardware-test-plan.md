@@ -38041,3 +38041,21 @@ Memory-error build (ASan with libcss, leaks, UBSan): 830 pages, no report. Its r
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate806.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 807: values with a bracket left open, and calc() in scripts
+
+**Problem.** The Guardian's consent dialog had two narrow buttons where Chromium has two that share the width. Its script, used by many news sites, sets `width` to `"calc(100% - 0px"`, without the last bracket. CSS ends open strings and brackets at the end of the text; here the value was dropped, and in a sheet the rule with it. Also, scripts could set `calc(100% - NaNpx)` or `calc(1px + 1)`, which replaced a good value before.
+
+**Fix (patch 807, netsurf).** `macsurf_css_close()` ends what a text leaves open: sheets, `style` attributes, values that scripts set, `CSS.supports()`, `matchMedia()`, selectors in scripts. In script values `calc()`, `min()`, `max()` and `clamp()` are read: what mixes kinds or has a word in it is refused, the rest is added up and written as in Chromium (`calc(100% - (1px + 2px))` is `calc(100% - 3px)`). Comments in script values are taken out. `CSS.supports()` takes a declaration without brackets and knows the longhands of `transition` and `animation`.
+
+**Tests.** `JS-807-left-open`: 285 of 285 as in Chromium (90 before), 90 of them random sums. Widths may be 1 px off, since the engine lays out in whole pixels.
+Taking out 21 parts one by one: all were noticed. The kind check of a `calc()` inside another function was not at first; three cases were added for it.
+
+Memory-error build (ASan with libcss, leaks, UBSan) with units 806 and 807: 831 pages, no report. The two pages of unit 806 pass only in part there: the build is about ten times slower and the limit on a script's extra layouts is reached (the normal build does not reach it).
+726 still pages against Chromium's picture: mean distance 0.926 before and after; the seven that differ were still running or show times.
+
+**Left.** libcss still takes a plain number in a sheet's `width:calc(5)`. `var(--x` keeps its new bracket when a script reads it back. A page's scripts cannot measure what is in its frames (`contentWindow.getComputedStyle` is missing, `offsetWidth` is undefined).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate807.log exit 0, on the stack through the unit before it.
