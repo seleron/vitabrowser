@@ -1,0 +1,439 @@
+# netsurf: text in lines whose height has a fraction (patch 830)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 829)
+#
+#
+# - layout.c: heights and places on a line in 1/64 px, the rest goes to the next line, whatever is on it; half of what is left beside the text,
+#   rounded down, is above it. A line-height that is a number of hundredths is exact. Ascent and descent are those of the size asked for.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5968,6 +5968,31 @@
+ 
+ 
+ /**
++ * Unit 830: the font in the size a style asks for. Text is drawn no smaller than
++ * the smallest size, but takes no more room for it above and below than in a
++ * browser.
++ */
++static void layout_font_asked(const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style, plot_font_style_t *fs)
++{
++	font_plot_style_from_css(unit_len_ctx, style, fs);
++	fs->size = FIXTOINT(FMUL(css_unit_len2device_px(style, unit_len_ctx,
++			INTTOFIX(1), CSS_UNIT_EM), INTTOFIX(768)));
++}
++
++/** Its ascent, descent and line gap. */
++static void layout_font_extents(const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style, int *ascent, int *descent,
++		int *gap)
++{
++	plot_font_style_t fs;
++
++	layout_font_asked(unit_len_ctx, style, &fs);
++	font_plot_style_extents(&fs, ascent, descent, gap);
++}
++
++
++/**
+  * Calculate line height from a style, in device px as 22.10 fixed point.
+  *
+  * Patch 698: split out of line_height(), so layout_inline_container() can
+@@ -5995,33 +6020,55 @@
+ 		 * 19 + 5 = 24, where 1.164 em says 15.5 and 23.3. */
+ 		css_fixed em = css_unit_len2device_px(style, unit_len_ctx,
+ 				INTTOFIX(1), CSS_UNIT_EM);
+-		plot_font_style_t fstyle;
+ 		int ascent, descent, gap;
+ 
+ 		if (em <= 0)
+ 			return 0;
+-		/* Unit 718: a web font's own, its line gap too. The size is
+-		 * the style's, not raised to the smallest font drawn. */
+-		font_plot_style_from_css(unit_len_ctx, style, &fstyle);
+-		fstyle.size = FIXTOINT(FMUL(em, INTTOFIX(768)));
+-		font_plot_style_extents(&fstyle, &ascent, &descent, &gap);
++		/* Unit 718: a web font's own, its line gap too. */
++		layout_font_extents(unit_len_ctx, style, &ascent, &descent,
++				&gap);
+ 		return INTTOFIX(ascent + descent + gap);
+ 	}
+ 
+ 	if (lhtype == CSS_LINE_HEIGHT_NUMBER ||
+ 			lhunit == CSS_UNIT_PCT) {
+-		line_height = css_unit_len2device_px(style,
+-				unit_len_ctx, lhvalue,
+-				CSS_UNIT_EM);
++		/* Unit 830: 1.65 is 1.6504 in 22.10 fixed point, and five
++		 * lines of 14px text came out 1px too low. A number that is
++		 * within that of a hundredth is one; another one that gives
++		 * a whole number of px but for that gives it (17px / 13px).
++		 * For a number the font's size is in 1/64 px, for a
++		 * percentage it is not, as in Chromium. */
++		double n = lhvalue / 1024.0, r, em = css_unit_len2device_px(
++				style, unit_len_ctx, INTTOFIX(1),
++				CSS_UNIT_EM) / 1024.0;
+ 
+-		if (lhtype != CSS_LINE_HEIGHT_NUMBER)
+-			line_height = FDIV(line_height, F_100);
++		if (lhtype == CSS_LINE_HEIGHT_NUMBER)
++			em = floor(em * 64 + 0.5) / 64;
++		else
++			n /= 100;
++		r = floor(n * 100 + 0.5) / 100;
++		if (fabs(r - n) < 0.0006) {
++			n = r * em;
++		} else {
++			n *= em;
++			r = floor(n + 0.5);
++			if (fabs(r - n) <= 0.002 + em * 0.0006 &&
++					em == floor(em))
++				n = r;
++		}
++		line_height = n > 2000 ? INTTOFIX(2000) :
++				(css_fixed)floor(n * 1024 + 0.01);
+ 	} else {
+ 		assert(lhunit != CSS_UNIT_PCT);
+ 
+ 		line_height = css_unit_len2device_px(style, unit_len_ctx,
+ 				lhvalue, lhunit);
+ 	}
++	/* in 1/64 px, as browsers have it: a number's is cut off, a length
++	 * goes to the nearest */
++	if (lhtype != CSS_LINE_HEIGHT_NUMBER)
++		line_height += 8;
++	line_height = line_height / 16 * 16;
+ 
+ 	{
+ 		int lh_px = FIXTOINT(line_height);
+@@ -6057,18 +6104,29 @@
+ 
+ 
+ /**
++ * Unit 830: the same in 1/64 px, for the places on a line.
++ */
++static int line_height_64(
++		const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style)
++{
++	return line_height_fixed(unit_len_ctx, style) / 16;
++}
++
++
++/**
+  * Calculate line height from a style, in whole device px.
+  *
+- * Patch 698: rounded to the nearest px, not truncated. 13px x 1.30769
+- * (Stack Overflow's --lh-md) is 16.999 in 22.10 fixed point: truncated,
+- * every 17px line was 16px, and 14px x 1.4 = 19.6 was 19. The error
+- * always pointed the same way, so it added up down the page.
++ * Unit 830: without its fraction; a text box is this high, and its text is in
++ * the middle of that (font_plot_style_baseline()). The line's height keeps the
++ * fraction, and what is whole but for the fixed point is whole (patch 698 had
++ * to round it: 13px x 1.30769 was 16.999).
+  */
+ static int line_height(
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const css_computed_style *style)
+ {
+-	return FIXTOINT(line_height_fixed(unit_len_ctx, style) + F_0_5);
++	return FIXTOINT(line_height_fixed(unit_len_ctx, style));
+ }
+ 
+ 
+@@ -6094,13 +6152,11 @@
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const css_computed_style *style)
+ {
+-	plot_font_style_t fstyle;
+ 	int ascent, descent, gap;
+ 
+ 	if (style == NULL)
+ 		return -1;	/* unit 820: 0 is that of font-size: 0 */
+-	font_plot_style_from_css(unit_len_ctx, style, &fstyle);
+-	font_plot_style_extents(&fstyle, &ascent, &descent, &gap);
++	layout_font_extents(unit_len_ctx, style, &ascent, &descent, &gap);
+ 	return ascent + descent;
+ }
+ 
+@@ -6131,8 +6187,8 @@
+ 		const css_unit_ctx *unit_len_ctx,
+ 		const struct box *box)
+ {
+-	return vb_field_attr(box, corestring_dom_rows, 2) *
+-			line_height(unit_len_ctx, box->style);
++	return FIXTOINT(vb_field_attr(box, corestring_dom_rows, 2) *
++			line_height_fixed(unit_len_ctx, box->style) + F_0_5);
+ }
+ 
+ /** Unit 730: a control whose width does not come from what is in it. */
+@@ -6807,6 +6863,8 @@
+ 	struct box *b[LA_DEPTH];
+ 	int n;
+ 	int more;	/**< open ones beyond LA_DEPTH */
++	int carry;	/**< unit 830: the line's top is this many 1/64 px
++			 * below its whole px; at its end the next line's */
+ };
+ 
+ struct la_level {
+@@ -6942,18 +7000,22 @@
+ 	*above *= LA_ONE;
+ }
+ 
++/* Unit 830: height is in 1/64 px. Half of what is left beside the text goes
++ * above it, in whole px and rounded down: 19.6px around 16px of text have 1px
++ * there, 2.6px below. It was taken for 20, with 2px above. */
+ static void la_extents(html_content *content, const css_computed_style *style,
+ 		int height, struct la_level *l)
+ {
+-	plot_font_style_t fs;
+-	int gap;
++	int gap, lead;
+ 
+-	font_plot_style_from_css(&content->unit_len_ctx, style, &fs);
+-	font_plot_style_extents(&fs, &l->ascent, &l->descent, &gap);
++	layout_font_extents(&content->unit_len_ctx, style, &l->ascent,
++			&l->descent, &gap);
++	lead = (height >> 6) - l->ascent - l->descent;
++	lead = lead >= 0 ? lead / 2 : -((1 - lead) / 2);
+ 	l->ascent *= LA_ONE;
+ 	l->descent *= LA_ONE;
+-	l->above = font_plot_style_baseline(&fs, height) * LA_ONE;
+-	l->below = height * LA_ONE - l->above;
++	l->above = lead * LA_ONE + l->ascent;
++	l->below = height - l->above;
+ }
+ 
+ /* Where the baseline of a box stands: below that of the element around it.
+@@ -6984,7 +7046,7 @@
+ 	case CSS_VERTICAL_ALIGN_SUB:
+ 	case CSS_VERTICAL_ALIGN_SUPER:
+ 		/* a fifth of the font's size down, a third up, and 1 px */
+-		font_plot_style_from_css(&content->unit_len_ctx, up->style, &fs);
++		layout_font_asked(&content->unit_len_ctx, up->style, &fs);
+ 		px = (fs.size * 4 + 1) / 3 / (1024 / LA_ONE);
+ 		*shift = css_computed_vertical_align(style, &v, &u) ==
+ 				CSS_VERTICAL_ALIGN_SUB ?
+@@ -6992,7 +7054,7 @@
+ 		break;
+ 	case CSS_VERTICAL_ALIGN_MIDDLE:
+ 		/* its middle on half an x (a whole px) above the baseline */
+-		font_plot_style_from_css(&content->unit_len_ctx, up->style, &fs);
++		layout_font_asked(&content->unit_len_ctx, up->style, &fs);
+ 		px = (font_plot_style_xheight(&fs) + 512) >> 10;
+ 		*shift = (above - below - px * LA_ONE) / 2;
+ 		break;
+@@ -7094,7 +7156,7 @@
+ 		lv[0].style = root;
+ 		lv[0].shift = 0;
+ 		lv[0].group = 0;
+-		la_extents(content, root, line_height(&content->unit_len_ctx,
++		la_extents(content, root, line_height_64(&content->unit_len_ctx,
+ 				root), &lv[0]);
+ 		if (pass == 0 && shows &&
+ 		    (std || first->parent->parent->gadget != NULL ||
+@@ -7116,7 +7178,7 @@
+ 						&lv[n + 1] : &own;
+ 
+ 				l->style = d->style;
+-				la_extents(content, d->style, line_height(
++				la_extents(content, d->style, line_height_64(
+ 					&content->unit_len_ctx, d->style), l);
+ 				l->group = up->group;
+ 				if (la_shift(content, d->style, up, l->above,
+@@ -7141,7 +7203,7 @@
+ 						g[l->group].bottom ?
+ 						height - g[l->group].below :
+ 						g[l->group].above;
+-					d->y = y + LA_PX(by + l->shift -
++					d->y = y + LA_PX(start.carry + by + l->shift -
+ 							l->ascent) -
+ 							d->padding[TOP];
+ 					if (!shows) {	/* no line: no box */
+@@ -7168,7 +7230,8 @@
+ 						g[up->group].bottom ?
+ 						height - g[up->group].below :
+ 						g[up->group].above;
+-					d->y = !shows ? y : y + LA_PX(by +
++					d->y = !shows ? y : y + LA_PX(
++							start.carry + by +
+ 							up->shift - up->ascent) -
+ 							d->padding[TOP];
+ 				}
+@@ -7180,12 +7243,12 @@
+ 			}
+ 			if (d->type == BOX_TEXT || d->type == BOX_BR) {
+ 				/* on the baseline of the element it is in */
+-				int h = line_height(&content->unit_len_ctx,
++				int h = line_height_64(&content->unit_len_ctx,
+ 						d->style != NULL ? d->style :
+ 						root);
+ 
+-				if (d->type == BOX_TEXT)
+-					h = d->height;
++				if (d->type == BOX_TEXT && d->height != h >> 6)
++					h = d->height * LA_ONE;
+ 				la_extents(content, d->style != NULL ?
+ 						d->style : root, h, &own);
+ 				if (pass == 0) {
+@@ -7202,7 +7265,20 @@
+ 					g[up->group].bottom ?
+ 					height - g[up->group].below :
+ 					g[up->group].above;
+-				d->y = y + LA_PX(by + up->shift - own.above);
++				d->y = y + LA_PX(start.carry + by + up->shift);
++				if (d->type == BOX_TEXT) {
++					plot_font_style_t fs;
++
++					/* where redraw.c has its baseline */
++					font_plot_style_from_css(
++						&content->unit_len_ctx,
++						d->style != NULL ? d->style :
++						root, &fs);
++					d->y -= font_plot_style_baseline(&fs,
++							d->height);
++				} else {
++					d->y -= own.above / LA_ONE;
++				}
+ 				if (!shows) {
+ 					d->y = y;
+ 					d->height = 0;
+@@ -7245,7 +7321,8 @@
+ 					height - g[up->group].below :
+ 					g[up->group].above) + shift;
+ 			}
+-			d->y = y + LA_PX(by - above) + d->margin[TOP] +
++			d->y = y + LA_PX(start.carry + by - above) +
++					d->margin[TOP] +
+ 					d->border[TOP].width;
+ 		}
+ 
+@@ -7262,7 +7339,7 @@
+ 				g[0].below = top - g[0].above;
+ 			if (g[0].above + g[0].below < bottom)
+ 				g[0].above = bottom - g[0].below;
+-			height = LA_PX(g[0].above + g[0].below) * LA_ONE;
++			height = g[0].above + g[0].below;
+ 			if (height < 0)
+ 				height = 0;
+ 		}
+@@ -7284,8 +7361,12 @@
+ 				open->n--;
+ 		}
+ 	}
+-	*baseline = shows ? LA_PX(g[0].above) : -1;
+-	return height / LA_ONE;
++	*baseline = shows ? LA_PX(start.carry + g[0].above) : -1;
++	/* unit 830: what is not a whole px goes to the next line */
++	height += start.carry;
++	i = LA_PX(height);
++	open->carry = height - i * LA_ONE;
++	return i;
+ }
+ 
+ 
+@@ -8657,8 +8738,10 @@
+ 	if (br_box && css_computed_clear(br_box->style) != CSS_CLEAR_NONE) {
+ 		int clear_y = layout_clear(cont->float_children,
+ 				css_computed_clear(br_box->style));
+-		if (used_height < clear_y - cy)
++		if (used_height < clear_y - cy) {
+ 			used_height = clear_y - cy;
++			open->carry = 0;
++		}
+ 	}
+ 
+ 	if (move_y)
+@@ -8761,6 +8844,7 @@
+ 
+ 	open.n = 0;
+ 	open.more = 0;
++	open.carry = 0;
+ 	bal->line = 0;
+ 	bal->overfull = false;
+ 	do {
+@@ -9045,9 +9129,6 @@
+ 	struct box *c, *next;
+ 	int y = 0;
+ 	int curwidth,maxwidth = width;
+-	css_fixed lh_exact = 0;	/* patch 698: the block's line height */
+-	css_fixed lh_carry = 0;	/* ...and the fraction not yet laid out */
+-	int lh_px = 0;
+ 	struct layout_open_inlines open;	/* unit 726 */
+ 	int baseline;
+ 	struct layout_balance balance, *bal = NULL;
+@@ -9055,6 +9136,7 @@
+ 
+ 	open.n = 0;
+ 	open.more = 0;
++	open.carry = 0;
+ 	LINE_FIRST_BASELINE(inline_container) = -1;
+ 	LINE_LAST_BASELINE(inline_container) = -1;
+ 	layout_justify_widths(inline_container, false);	/* unit 821 */
+@@ -9088,13 +9170,6 @@
+ 			has_text_children = true;
+ 	}
+ 
+-	if (has_text_children && inline_container->parent != NULL &&
+-			inline_container->parent->style != NULL) {
+-		lh_exact = line_height_fixed(&content->unit_len_ctx,
+-				inline_container->parent->style);
+-		lh_px = FIXTOINT(lh_exact + F_0_5);
+-	}
+-
+ 	/** \todo fix wrapping so that a box with horizontal scrollbar will
+ 	 * shrink back to 'width' if no word is wider than 'width' (Or just set
+ 	 * curwidth = width and have the multiword lines wrap to the min width)
+@@ -9127,22 +9202,6 @@
+ 		if (bal != NULL && bal->ended)
+ 			bal = NULL;
+ 		first_line = false;
+-
+-		/* Patch 698: a plain line of text (as tall as the block's
+-		 * line height) advances by that height's fraction too, as
+-		 * browsers' sub-pixel lines do: three lines of 22.4px end at
+-		 * 67, not 66, and ten of 19.6px at 196, not 200. Lines made
+-		 * taller by their content keep their whole-px height. */
+-		if (lh_px > 0 && y - line_y == lh_px) {
+-			lh_carry += lh_exact - INTTOFIX(lh_px);
+-			if (lh_carry >= F_0_5) {
+-				lh_carry -= F_1;
+-				y++;
+-			} else if (lh_carry < -F_0_5) {
+-				lh_carry += F_1;
+-				y--;
+-			}
+-		}
+ 	}
+ 
+ 	inline_container->width = maxwidth;
+@@ -10776,24 +10835,15 @@
+ 						marker->height) / 2;
+ 			} else if (html_marker_is_shape(marker)) {
+ 				/* unit 829: Chromium's places and sizes */
+-				plot_font_style_t fs;
+ 				int asc, desc, line_gap, h;
+ 				/* half of the circle's line is outside */
+ 				int out = marker->text[1] == '\227' ? 1 : 0;
+ 
+-				font_plot_style_from_css(&content->unit_len_ctx,
+-						marker->style, &fs);
+-				/* as in line_height_fixed() */
+-				fs.size = FIXTOINT(FMUL(css_unit_len2device_px(
+-						marker->style,
+-						&content->unit_len_ctx,
+-						INTTOFIX(1), CSS_UNIT_EM),
+-						INTTOFIX(768)));
+-				font_plot_style_extents(&fs, &asc, &desc,
++				layout_font_extents(&content->unit_len_ctx,
++						marker->style, &asc, &desc,
+ 						&line_gap);
+-				h = FIXTOINT(line_height_fixed(
+-						&content->unit_len_ctx,
+-						marker->style)) - asc - desc;
++				h = line_height(&content->unit_len_ctx,
++						marker->style) - asc - desc;
+ 				marker->width = (asc * 2 / 3 + 1) / 2 + 2 * out;
+ 				marker->height = marker->width;
+ 				marker->x = -(asc * 2 / 3 + 7) - out;

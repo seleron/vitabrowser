@@ -1011,6 +1011,7 @@ JS-826-var-order file:///app0:/testpages/JS-826-var-order.html
 CSS-827-keywords file:///app0:/testpages/CSS-827-keywords.html
 CSS-828-lengths file:///app0:/testpages/CSS-828-lengths.html
 HTML-829-defaults file:///app0:/testpages/HTML-829-defaults.html
+CSS-830-lines file:///app0:/testpages/CSS-830-lines.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4598,6 +4599,11 @@ PY
 )
 echo "  its list markers: ${r829:-no picture} (33 of 33)"
 case "$r829" in "|33 of 33 "*) ;; *) fail "list markers are not drawn as in Chromium (HTML-829-defaults)";; esac
+# Unit 830: text in lines whose height has a fraction (values are Chromium's).
+s830=$(pgseg CSS-830-lines | sed -n 's/.*\(CI830: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-830-lines: ${s830:-no result} (CI830: 240/240 passed)"
+pgseg CSS-830-lines | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s830" = "CI830: 240/240 passed" ] || fail "text in lines whose height has a fraction (CSS-830-lines)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

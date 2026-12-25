@@ -38493,3 +38493,19 @@ Memory-error build (ASan, leaks, UBSan) with units 828 and 829: 874 pages, one r
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate829.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 830: text in lines whose height has a fraction
+
+**Problem.** Text stood 1px too low at every second combination of font size and line height: 14px in lines of 19.6px, 18px in 28.8. The line's height was rounded before half of what is left beside the text was put above it: 20 - 16 is 4 and 2px of it above, but it is 3.6 and, as browsers round it down, 1px. Lines with something else in them, a superscript or an icon, lost their fraction altogether, up to 2px a line. And 1.65 is 1.6504 in 22.10 fixed point, so that after a few lines a pixel was wrong.
+
+**Fix (patch 830, libcss and netsurf).** `layout.c`: `layout_line_align()` works in 1/64 px, as Chromium does, and hands on what is not a whole pixel to the next line; that replaces the sum patch 698 kept for lines of plain text. `line_height()` is without the fraction, which is the height a text box is given and by which its text is placed. Ascent, descent and x-height are those of the font size asked for: text under 11.33px is drawn larger, but its line is no longer higher for it. `line_height_fixed()`: a number within the fixed point's error of a hundredth is that hundredth. `unit.c`: the same for lengths and font sizes; `smaller` and `larger` are 5/6 and 6/5 exactly.
+
+**Tests.** `CSS-830-lines`: 240 blocks of up to 7 lines in 15 font sizes and 29 line heights, with `sup`, `sub`, `small`, `big`, inline-blocks and seven kinds of `vertical-align`: the top of each piece of text and the height of the block, 240 of 240 as in Chromium. Build 829 has 69.
+13 disarms, 11 noticed. Not noticed: the cut to 1/64 px, which is made again on the line, and the text's own place in a line that starts on a fraction (the page measures the elements around the text, not the text).
+728 comparable pages against Chromium's first screens: mean distance 0.880 before and 0.884 after; all of the difference is JS-struct-dir, whose picture is one of two, depending on the time it is taken. Real: CSS-flex-auto-min-max +0.45 (4px text drawn at 11px now stands on its right baseline, over its box), JS-storage +0.3, CSS-693-onetrust-font and CSS-archwiki-titlebar 0.1 closer.
+Memory-error build (ASan, leaks, UBSan) of this unit and 831 together: 875 pages, no report.
+
+**Left.** Blocks stand on whole pixels: in a list of 30 items with one line of 19.6px each, every item is 20px high, and the list 600px, not 588. A number such as 1.42857 is taken for 1.42857143.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate830.log exit 0, on the stack through the unit before it.
