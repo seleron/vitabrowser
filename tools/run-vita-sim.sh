@@ -1037,6 +1037,7 @@ JS-838-match-media file:///app0:/testpages/JS-838-match-media.html
 CSS-838-media file:///app0:/testpages/CSS-838-media.html
 JS-839-svg-dom file:///app0:/testpages/JS-839-svg-dom.html
 JS-840-levels file:///app0:/testpages/JS-840-levels.html
+JS-841-linked-sheets file:///app0:/testpages/JS-841-linked-sheets.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2950,11 +2951,13 @@ echo "  JS-big-strings: ${big573r:-no result} (BIGSTR: 7/7 passed); length guard
 # path in place; box_extract_link sizes for its spaces. The URLs must not
 # change: 4000 seeded random relative / absolute URLs (spaces, quotes, <>,
 # non-ASCII, %, dot segments, data:, up to 3000 characters) through
-# new URL() and a.href, checksummed. -984580591 on 573 and 574.
+# new URL() and a.href, checksummed. -984580591 from 573 to 840. Unit 841:
+# one of them is malformed (//']-...), and a.href gives it as it is written,
+# as Chromium does; it was "". The sum of all others is unchanged.
 urlf574seg=$(pgseg JS-url-fuzz)
 urlf574r=$(printf '%s\n' "$urlf574seg" | sed -n 's/.*\[js\] URLFUZZ: sum \(-*[0-9]*\).*/\1/p' | head -1)
-echo "  JS-url-fuzz: checksum ${urlf574r:-no result} (-984580591)"
-[ "$urlf574r" = "-984580591" ] || fail "URL normalisation changed (JS-url-fuzz)"
+echo "  JS-url-fuzz: checksum ${urlf574r:-no result} (1123170633)"
+[ "$urlf574r" = "1123170633" ] || fail "URL normalisation changed (JS-url-fuzz)"
 # Unit 575: an <img> with an empty / white-space src fetches nothing. It
 # joined to this page, which was fetched as an image, refused (text/html)
 # and aborted -- a snapshot of the whole page source each time. Five such
@@ -4707,6 +4710,11 @@ r840=$(pgseg JS-840-levels | sed -n "s/.*\(LV840: [0-9]*\/[0-9]* passed\).*/\1/p
 echo "  JS-840-levels: ${r840:-no result} (LV840: 195/195 passed)"
 pgseg JS-840-levels | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r840" = "LV840: 195/195 passed" ] || fail "every DOM member at its level"
+# Unit 841: the rules of a linked sheet (values are Chromium's).
+r841=$(pgseg JS-841-linked-sheets | sed -n "s/.*\(LS841: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-841-linked-sheets: ${r841:-no result} (LS841: 59/59 passed)"
+pgseg JS-841-linked-sheets | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r841" = "LS841: 59/59 passed" ] || fail "the rules of a linked sheet"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

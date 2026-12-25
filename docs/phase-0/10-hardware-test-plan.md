@@ -38686,3 +38686,26 @@ Memory-error build (ASan, leaks, UBSan): 896 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate840.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 841: the rules of a linked style sheet, and addresses as properties
+
+**Problem.** `document.styleSheets` listed every `<link>`'s sheet with no rules in it, and `insertRule()` on one did nothing. Theme switchers, print scripts and session recorders read them. `link.href`, `script.src`, `iframe.src`, `video.src`, `input.src` and others read as they are written in the page, not as full addresses; loaders compare them with full ones.
+
+**Fix (patch 841).** A linked sheet's text goes to scripts, and what they make of it goes back in its place (`__vitaLinkCss()`, `html_css_link_source()`, `html_css_link_change()`). The changes stay while the sheet is disabled or its media are not ours; not when the link gets another address or is put into the document again, which fetches it anew. A sheet from another origin without `crossorigin` throws `SecurityError`. A script that asks for a sheet while the page is being read waits for it, as browsers hold the script. The address properties stand on their own interfaces in the table of unit 815.
+Two older faults came up. A sheet that a script replaced or removed after its end, but before the page had heard of it, was counted as running for good: no load event. And the page was without styles for a moment when a script edited a sheet with an `@import`.
+
+**Tests.** `JS-841-linked-sheets`: 59 rows, all with Chromium's values.
+23 disarms. 19 noticed (four after rows were added). Not noticed: the base of an `@import` in an edited sheet (needs a second directory), the check of the origin (needs a second host; tried by hand, as Chromium), the text dropped at the prune (the insertion drops it as well), and the count of a removed sheet (needs a sheet that ends at that very moment).
+728 comparable pages against Chromium's first screens: only pages with a stream or a fetch changed, as they do from run to run.
+Memory-error build (ASan, leaks, UBSan): 897 pages, no report.
+
+The checksum of `JS-url-fuzz` changed: one of its 4000 addresses is malformed, and `a.href` gives it as it is written now, as in Chromium (it was empty). The sum of all the others is the same.
+
+**Left.**
+- A sheet whose media do not match is not fetched, so it has no rules (Chromium fetches it with a low priority).
+- `cssText` of a rule is the text of the file, not Chromium's canonical form.
+- `form.action` of a malformed address differs in a slash.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate841.log exit 0, on the stack through the unit before it.

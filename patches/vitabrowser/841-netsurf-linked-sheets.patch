@@ -1,0 +1,936 @@
+# netsurf: the rules of a linked style sheet, and addresses as properties (patch 841)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 840)
+#
+#
+# - css.c: html_css_link_source() gives a <link>'s sheet as text, html_css_link_change() takes the one a script has
+#   made of it; it stays while the sheet is disabled or its media are not ours. A script that asks for the sheet while
+#   the page is read waits for it. An edited sheet's @import is waited for (300 ms at most). The page counts a sheet as
+#   running until it is told of its end (html_stylesheet.counted): one replaced or removed between the two kept the
+#   page from its load event.
+# - macsurf_qjs.c: __vitaLinkCss().
+# - vita_polyfill.js: sheet.cssRules and its edits for <link>; SecurityError for a sheet from elsewhere; link.href,
+#   script.src, iframe.src and the like are absolute.
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -369,6 +369,7 @@
+ 		NSLOG(netsurf, INFO, "done stylesheet slot %d '%s'", i,
+ 		      nsurl_access(hlcache_handle_get_url(css)));
+ 		parent->base.active--;
++		s->counted = false;	/* unit 841 */
+ 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
+ 		html_css_sheet_ended(parent, s, true);	/* unit 768 */
+ 		if (s->shadow && !s->unused && s->node != NULL)
+@@ -384,6 +385,7 @@
+ 		hlcache_handle_release(css);
+ 		s->sheet = NULL;
+ 		parent->base.active--;
++		s->counted = false;	/* unit 841 */
+ 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
+ 		break;
+ 
+@@ -442,9 +444,14 @@
+ }
+ 
+ 
++/* unit 841: the text a script has given a <link>'s sheet (with a reference),
++ * or NULL */
++static dom_string *html_css_link_text(html_content *c, dom_node *node);
++
+ static nserror
+ html_stylesheet_from_domnode(html_content *c,
+ 			     dom_node *node,
++			     nsurl *link,
+ 			     hlcache_handle **sheet)
+ {
+ 	hlcache_child_context child;
+@@ -458,7 +465,12 @@
+ 	child.charset = c->encoding;
+ 	child.quirks = c->base.quirks;
+ 
+-	exc = dom_node_get_text_content(node, &style);
++	if (link != NULL) {
++		style = html_css_link_text(c, node);
++		exc = DOM_NO_ERR;
++	} else {
++		exc = dom_node_get_text_content(node, &style);
++	}
+ 	if (exc != DOM_NO_ERR) {
+ 		NSLOG(netsurf, INFO, "No text content");
+ 		return NSERROR_OK;
+@@ -471,7 +483,8 @@
+ 	    dom_string_create((const uint8_t *)"", 0, &style) != DOM_NO_ERR)
+ 		return NSERROR_NOMEM;
+ 
+-	error = html_css_fetcher_add_item(style, c->base_url, &key);
++	error = html_css_fetcher_add_item(style,
++			link != NULL ? link : c->base_url, &key);
+ 	if (error != NSERROR_OK) {
+ 		dom_string_unref(style);
+ 		return error;
+@@ -556,6 +569,7 @@
+ 	c->stylesheets[c->stylesheet_count].mark_pending = false;
+ 	c->stylesheets[c->stylesheet_count].adopted = 0;	/* unit 767 */
+ 	c->stylesheets[c->stylesheet_count].shadow = false;	/* unit 769 */
++	c->stylesheets[c->stylesheet_count].counted = false;	/* unit 841 */
+ 	c->stylesheets[c->stylesheet_count].link = NULL;	/* unit 768 */
+ 	c->stylesheets[c->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	c->stylesheets[c->stylesheet_count].reach_cur = NULL;
+@@ -585,6 +599,12 @@
+ 	hlcache_handle *sheet = NULL;
+ 	nserror error;
+ 
++	/* unit 841: a <link>'s own sheet is there, only not told yet */
++	if (s->counted && s->link != NULL && s->mod_count == 0 &&
++	    s->sheet != NULL &&
++	    content_get_status(s->sheet) == CONTENT_STATUS_DONE)
++		html_css_sheet_ended(c, s, true);
++
+ 	/* patch 318 (doc 23 piece A): every (re)process moves the entry's
+ 	 * counter, before the new sheet can finish and mark */
+ 	s->mod_count++;
+@@ -595,7 +615,7 @@
+ 	 * and the <style>'s DOM text is the new version's source. */
+ 	html_css_reach_capture(c, s);
+ 
+-	error = html_stylesheet_from_domnode(c, s->node, &sheet);
++	error = html_stylesheet_from_domnode(c, s->node, s->link, &sheet);
+ 	if (error != NSERROR_OK) {
+ 		NSLOG(netsurf, INFO, "Failed to update sheet");
+ 		content_broadcast_error(&c->base, error, NULL);
+@@ -620,6 +640,8 @@
+ 							c->select_ctx, old);
+ 					html_css_ctx_changed(c); /* 443 */
+ 				}
++				if (s->counted)	/* unit 841 */
++					c->base.active--;
+ 				break;
+ 			default:
+ 				hlcache_handle_abort(s->sheet);
+@@ -630,6 +652,7 @@
+ 			hlcache_handle_release(s->sheet);
+ 		}
+ 		s->sheet = sheet;
++		s->counted = true;
+ 	}
+ 
+ 	s->modified = false;
+@@ -842,6 +865,41 @@
+ 			(long) (now - t0));
+ }
+ 
++/* Unit 841: a script has edited a sheet that has an @import: that one is in the
++ * cache, but may have to be asked for again. Without it the edited sheet is not
++ * there, and the old one is gone: the script would measure without either. */
++static bool html_css_wait_imports(html_content *c, unsigned int i)
++{
++	hlcache_handle *h = c->stylesheets[i].sheet;
++	uint64_t t0, now;
++	uint32_t n = 0;
++
++	if (hlcache_handle_get_content(h) == NULL ||
++	    content_get_type(h) != CONTENT_CSS)
++		return false;
++	(void) nscss_get_imports(h, &n);
++	if (n == 0)
++		return false;
++	nsu_getmonotonic_ms(&t0);
++	now = t0;
++	while (now - t0 < 300 && c->css_waited + (now - t0) <
++			HTML_CSS_WAIT_MS) {
++		if (!fetch_run_wait(10))
++			break;
++		/* the handle can go away while its client is told */
++		h = c->stylesheets[i].sheet;
++		if (h == NULL)
++			break;
++		html_css_sheet_catch_up(h, 0);
++		h = c->stylesheets[i].sheet;
++		if (h == NULL || content_get_status(h) == CONTENT_STATUS_DONE)
++			break;
++		nsu_getmonotonic_ms(&now);
++	}
++	c->css_waited += (unsigned int) (now - t0);
++	return h == NULL || content_get_status(h) == CONTENT_STATUS_DONE;
++}
++
+ /* exported function documented in html/css.h */
+ void html_css_flush_styles(struct content *cc)
+ {
+@@ -902,7 +960,8 @@
+ 			     content_get_status(h) == CONTENT_STATUS_ERROR)))
+ 				break;
+ 			if (!hlcache_handle_catch_up(h) || tries == 3) {
+-				waits = true;
++				if (!html_css_wait_imports(c, i))
++					waits = true;
+ 				break;
+ 			}
+ 		}
+@@ -981,6 +1040,7 @@
+ 	htmlc->stylesheets[htmlc->stylesheet_count].mark_pending = false;
+ 	htmlc->stylesheets[htmlc->stylesheet_count].adopted = 0;	/* unit 767 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].shadow = false;	/* unit 769 */
++	htmlc->stylesheets[htmlc->stylesheet_count].counted = true;	/* 841 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].link = NULL;	/* unit 768 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_prev = NULL;	/* 321 */
+ 	htmlc->stylesheets[htmlc->stylesheet_count].reach_cur = NULL;
+@@ -1044,6 +1104,10 @@
+ 	bool on;		/* an alternate sheet that a script has enabled */
+ 	bool media;		/* has a media query */
+ 	bool matched;		/* its answer when last asked */
++	dom_string *text;	/* unit 841: a <link>'s sheet, as a script has
++				 * changed it, and the address of that one */
++	nsurl *text_url;
++	bool renew;		/* unit 841: put into the document again */
+ };
+ 
+ struct html_link_event {
+@@ -1084,11 +1148,21 @@
+ 	return 0;
+ }
+ 
++static void html_link_text_drop(struct html_link_state *st)
++{
++	if (st->text != NULL) {
++		dom_string_unref(st->text);
++		nsurl_unref(st->text_url);
++	}
++	st->text = NULL;
++}
++
+ static void html_link_state_free(struct html_link_state *st)
+ {
+ 	dom_node_unref(st->node);
+ 	if (st->told != NULL)
+ 		nsurl_unref(st->told);
++	html_link_text_drop(st);
+ 	free(st);
+ }
+ 
+@@ -1342,6 +1416,8 @@
+ /* the sheets have changed other than by one coming */
+ static void html_css_sheets_moved(html_content *c)
+ {
++	if (c->early_boxes && !c->conversion_begun)
++		c->parse_gen++;	/* unit 841: as html_css_update_style() */
+ 	if (!c->conversion_begun || c->aborted)
+ 		return;
+ 	html_css_refresh_selection_context(c);
+@@ -1357,7 +1433,7 @@
+ 	struct html_stylesheet *s = NULL;
+ 	struct html_link_state *st;
+ 	nsurl *url = NULL;
+-	bool sheet = false, tell = false, dropped = false, ok = true;
++	bool sheet = false, tell = false, dropped = false, ok = true, again;
+ 	unsigned int i;
+ 	int in;
+ 
+@@ -1392,6 +1468,10 @@
+ 			 * fetched: it is when it does */
+ 			tell = true;
+ 			st = html_css_link_state(c, node, false);
++			/* unit 841: disabled was the one from another address */
++			if (st != NULL && st->off && st->told != NULL &&
++			    !nsurl_compare(st->told, url, NSURL_COMPLETE))
++				st->off = false;
+ 			if (!html_css_sheet_wanted(c, node) ||
+ 			    (html_css_has_word(dom_string_data(rel),
+ 					"alternate") &&
+@@ -1405,7 +1485,11 @@
+ 	for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
+ 		if (c->stylesheets[i].node == node && !c->stylesheets[i].unused)
+ 			s = &c->stylesheets[i];
+-	if (s != NULL && (!sheet || s->link == NULL ||
++	st = html_css_link_state(c, node, false);
++	again = st != NULL && st->renew;
++	if (again)
++		st->renew = false;
++	if (s != NULL && (!sheet || s->link == NULL || again ||
+ 			!nsurl_compare(s->link, url, NSURL_COMPLETE))) {
+ 		html_css_drop_sheet(c, s);
+ 		dropped = true;
+@@ -1413,6 +1497,15 @@
+ 	}
+ 	if (sheet && s == NULL) {
+ 		ok = html_css_fetch_link(c, node, url);
++		/* unit 841: disabled for a while, or its media were not ours:
++		 * what scripts have changed in it stays; not in another one */
++		st = html_css_link_state(c, node, false);
++		if (st != NULL && st->text != NULL) {
++			if (!nsurl_compare(st->text_url, url, NSURL_COMPLETE))
++				html_link_text_drop(st);
++			else if (ok)
++				html_css_update_style(c, node);
++		}
+ 		if (in == 2 && ok)	/* unit 769 */
+ 			for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
+ 				if (c->stylesheets[i].node == node &&
+@@ -1445,7 +1538,8 @@
+ 	struct html_link_state *st;
+ 
+ 	if (s->unused || s->node == NULL || s->adopted != 0 ||
+-	    s->mod_count > 1)	/* a <style>'s first text only */
++	    s->mod_count > 1 ||	/* a <style>'s first text only */
++	    (s->mod_count != 0 && s->link != NULL))	/* 841: once */
+ 		return;
+ 	if (s->mod_count == 0) {
+ 		st = html_css_link_state(c, s->node, false);
+@@ -1478,6 +1572,70 @@
+ 	return h;
+ }
+ 
++static dom_string *html_css_link_text(html_content *c, dom_node *node)
++{
++	struct html_link_state *st = html_css_link_state(c, node, false);
++
++	return st == NULL || st->text == NULL ? NULL : dom_string_ref(st->text);
++}
++
++/* the entry of a <link>'s sheet that has come, or NULL */
++static struct html_stylesheet *
++html_css_link_entry(html_content *c, dom_node *node)
++{
++	unsigned int i;
++
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
++		if (c->stylesheets[i].node == node &&
++		    !c->stylesheets[i].unused &&
++		    c->stylesheets[i].link != NULL)
++			return c->stylesheets[i].sheet == NULL ? NULL :
++				&c->stylesheets[i];
++	return NULL;
++}
++
++/* exported function documented in html/css.h */
++const uint8_t *html_css_link_source(struct content *cc, dom_node *node,
++		size_t *len, nsurl **url, unsigned int *version)
++{
++	html_content *c = (html_content *) cc;
++	struct html_stylesheet *s = html_css_link_entry(c, node);
++	struct html_link_state *st;
++
++	*len = 0;
++	*url = NULL;
++	if (s == NULL)
++		return NULL;
++	*url = s->link;
++	*version = s->uid;
++	st = html_css_link_state(c, node, false);
++	if (st != NULL && st->text != NULL) {
++		*len = dom_string_byte_length(st->text);
++		return (const uint8_t *) dom_string_data(st->text);
++	}
++	if (content_get_status(s->sheet) != CONTENT_STATUS_DONE)
++		return NULL;
++	return content_get_source_data(s->sheet, len);
++}
++
++/* exported function documented in html/css.h */
++bool html_css_link_change(struct content *cc, dom_node *node,
++		const char *text, size_t len)
++{
++	html_content *c = (html_content *) cc;
++	struct html_stylesheet *s = html_css_link_entry(c, node);
++	struct html_link_state *st;
++	dom_string *t;
++
++	if (s == NULL || (st = html_css_link_state(c, node, true)) == NULL ||
++	    dom_string_create((const uint8_t *) text, len, &t) != DOM_NO_ERR)
++		return false;
++	html_link_text_drop(st);
++	st->text = t;
++	st->text_url = nsurl_ref(s->link);
++	return html_css_update_style(c, node);
++}
++
+ /* exported function documented in html/css.h */
+ int html_css_sheet_state(struct content *cc, dom_node *node, int set)
+ {
+@@ -1485,7 +1643,7 @@
+ 	dom_html_element_type tag;
+ 	struct html_link_state *st;
+ 	unsigned int i;
+-	bool link;
++	bool link, waited = false;
+ 
+ 	if (macsurf_html_element_get_tag_type(node, &tag) != DOM_NO_ERR)
+ 		return 0;
+@@ -1507,12 +1665,27 @@
+ 		else
+ 			html_css_style_changed(c, node, false);
+ 	}
+-	for (i = STYLESHEET_START; i < c->stylesheet_count; i++)
+-		if (c->stylesheets[i].node == node && !c->stylesheets[i].unused)
+-			return c->stylesheets[i].sheet != NULL &&
+-				(!link || content_get_status(
+-					c->stylesheets[i].sheet) ==
+-					CONTENT_STATUS_DONE) ? 2 : 1;
++again:
++	for (i = STYLESHEET_START; i < c->stylesheet_count; i++) {
++		if (c->stylesheets[i].node != node || c->stylesheets[i].unused)
++			continue;
++		if (c->stylesheets[i].sheet != NULL &&
++		    (!link || c->stylesheets[i].mod_count != 0 ||
++		     content_get_status(c->stylesheets[i].sheet) ==
++				CONTENT_STATUS_DONE))
++			return 2;
++		/* unit 841: while the page is read, its scripts come after the
++		 * sheets above them: one that asks waits for them here */
++		if (link && set == 0 && !waited && !c->conversion_begun &&
++		    c->stylesheets[i].sheet != NULL) {
++			waited = true;
++			html_css_catch_up(c);
++			if (!html_css_sheets_settled(c))
++				html_css_wait(c);
++			goto again;
++		}
++		return 1;
++	}
+ 	/* one that does not apply has been told loaded, though */
+ 	st = html_css_link_state(c, node, false);
+ 	return st != NULL && (link ? st->told != NULL : st->off || st->media) ?
+@@ -1559,6 +1732,14 @@
+ 		if (st->told != NULL)
+ 			nsurl_unref(st->told);
+ 		st->told = NULL;
++		html_link_text_drop(st);
++	}
++	/* unit 841: out of the document and in again in one go: a <link>'s
++	 * sheet comes anew, and is told loaded */
++	if (html_css_link_entry(c, node) != NULL) {
++		st = html_css_link_state(c, node, true);
++		if (st != NULL)
++			st->renew = true;
+ 	}
+ }
+ 
+@@ -1762,6 +1943,12 @@
+ 			if (!html_css_sheet_busy(hsheet)) {
+ 				hlcache_handle_release(hsheet->sheet);
+ 				hsheet->sheet = NULL;
++				if (hsheet->counted) {	/* unit 841 */
++					hsheet->counted = false;
++					c->base.active--;
++					guit->misc->schedule(0,
++						html_css_flushed_done, c);
++				}
+ 			}
+ 		}
+ 	}
+@@ -1841,6 +2028,12 @@
+ 		if (attached)
+ 			continue;
+ 
++		if (hsheet->link != NULL) {	/* unit 841 */
++			struct html_link_state *st = html_css_link_state(c,
++					hsheet->node, false);
++			if (st != NULL)
++				html_link_text_drop(st);
++		}
+ 		html_css_drop_sheet(c, hsheet);
+ 		n++;
+ 	}
+@@ -3074,7 +3267,7 @@
+ 	dom_string *text;
+ 	dom_exception exc;
+ 
+-	if (s->node == NULL || !html_css_reach_wanted(c)) {
++	if (s->node == NULL || s->link != NULL || !html_css_reach_wanted(c)) {
+ 		/* patch 532: not asked for -- no tables, no scans */
+ 		/* a <link> sheet: its next version is a fresh fetch, not
+ 		 * DOM text; its census reports no-source. */
+diff --git a/content/handlers/html/css.h b/content/handlers/html/css.h
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -188,6 +188,18 @@
+ int html_css_sheet_state(struct content *c, struct dom_node *node, int set);
+ 
+ /**
++ * Unit 841: the text of a <link>'s sheet that has come, and its address (both
++ * the document's), and a number that is another one when it has changed. NULL
++ * if there is none.
++ */
++const uint8_t *html_css_link_source(struct content *c, struct dom_node *node,
++		size_t *len, struct nsurl **url, unsigned int *version);
++
++/** Unit 841: a script changes that text (insertRule() ...). */
++bool html_css_link_change(struct content *c, struct dom_node *node,
++		const char *text, size_t len);
++
++/**
+  * Unit 768: does a media attribute say something else at the size of now?
+  * _recheck: see to it in the next round.
+  */
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -80,6 +80,9 @@
+ 	struct nsurl *link;
+ 	/* VitaBrowser unit 769: that <link> is in a shadow tree */
+ 	bool shadow;
++	/* VitaBrowser unit 841: counted in the page's running fetches until
++	 * the page is told of its end -- it can be done some time before */
++	bool counted;
+ 	/* VitaBrowser patch 541: this version's identity, unique in the
+ 	 * process (0: a base entry, which never changes) -- new at each
+ 	 * entry and each (re)process; with the index it names exactly the
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -20320,6 +20320,94 @@
+ 	return JS_NewInt32(ctx, html_css_sheet_state(c, n, set));
+ }
+ 
++/* well-formed UTF-8? */
++static bool qjs_utf8_valid(const uint8_t *s, size_t len)
++{
++	size_t i = 0, k;
++
++	while (i < len) {
++		k = s[i] < 0x80 ? 0 : s[i] >= 0xc2 && s[i] < 0xe0 ? 1 :
++				(s[i] & 0xf0) == 0xe0 ? 2 :
++				s[i] >= 0xf0 && s[i] < 0xf5 ? 3 : len;
++		if (k >= len - i)
++			return false;
++		for (i++; k > 0; k--)
++			if ((s[i++] & 0xc0) != 0x80)
++				return false;
++	}
++	return true;
++}
++
++/* Unit 841: __vitaLinkCss(link) -- [text, address, version] of its style sheet,
++ * or null; __vitaLinkCss(link, version) -- the same, or true if that is the
++ * version still; __vitaLinkCss(link, text) -- the text a script has made of it */
++static JSValue qjs_link_css(JSContext *ctx,
++	JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	extern const uint8_t *html_css_link_source(struct content *c,
++			dom_node *node, size_t *len, nsurl **url,
++			unsigned int *version);
++	extern bool html_css_link_change(struct content *c, dom_node *node,
++			const char *text, size_t len);
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	dom_node *n = argc > 0 && JS_IsObject(argv[0]) ?
++			qjs_get_node(argv[0]) : NULL;
++	const uint8_t *data;
++	char *wide;
++	nsurl *url;
++	size_t len, i, k;
++	unsigned int version = 0;
++	uint32_t had;
++	JSValue r;
++
++	(void)this_val;
++	if (n == NULL || c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML)
++		return JS_NULL;
++	if (argc > 1 && JS_IsString(argv[1])) {
++		const char *text = JS_ToCStringLen(ctx, &len, argv[1]);
++
++		if (text == NULL)
++			return JS_EXCEPTION;
++		r = JS_NewBool(ctx, html_css_link_change(c, n, text, len));
++		JS_FreeCString(ctx, text);
++		return r;
++	}
++	data = html_css_link_source(c, n, &len, &url, &version);
++	if (url == NULL)
++		return JS_NULL;
++	if (argc > 1 && JS_ToUint32(ctx, &had, argv[1]) == 0 &&
++	    had == version)
++		return JS_TRUE;
++	if (data == NULL)
++		len = 0;
++	if (len >= 3 && memcmp(data, "\xef\xbb\xbf", 3) == 0) {
++		data += 3;
++		len -= 3;
++	}
++	r = JS_NewArray(ctx);
++	if (len == 0 || qjs_utf8_valid(data, len)) {
++		JS_SetPropertyUint32(ctx, r, 0, JS_NewStringLen(ctx,
++				len == 0 ? "" : (const char *) data, len));
++	} else if ((wide = malloc(len * 2)) != NULL) {
++		/* in another encoding: taken for Latin-1, as only strings and
++		 * comments have letters beyond ASCII */
++		for (i = k = 0; i < len; i++) {
++			if (data[i] < 0x80) {
++				wide[k++] = (char) data[i];
++			} else {
++				wide[k++] = (char) (0xc0 | data[i] >> 6);
++				wide[k++] = (char) (0x80 | (data[i] & 0x3f));
++			}
++		}
++		JS_SetPropertyUint32(ctx, r, 0, JS_NewStringLen(ctx, wide, k));
++		free(wide);
++	}
++	JS_SetPropertyUint32(ctx, r, 1, JS_NewString(ctx, nsurl_access(url)));
++	JS_SetPropertyUint32(ctx, r, 2, JS_NewUint32(ctx, version));
++	return r;
++}
++
+ /* fixes1015 - __msLife: a LIFE-prefixed log line callable from the JS shims.
+  * console.error's WORK routing is compiled out of shipping builds, which is
+  * exactly how earlier shim diagnostics went dark. This one survives the
+@@ -20897,6 +20985,7 @@
+ 	qjs_set_func(ctx, global, "__attrNamesNative", qjs_attr_names_native, 1);
+ 	qjs_set_func(ctx, global, "__msLife",    qjs_ms_life, 1); /* fixes1015 */
+ 	qjs_set_func(ctx, global, "__vbMatchMedia", qjs_vb_match_media, 1);
++	qjs_set_func(ctx, global, "__vitaLinkCss", qjs_link_css, 2);	/* 841 */
+ 	qjs_set_func(ctx, global, "__vitaSheet", qjs_sheet_state, 2);	/* 768 */ /* unit 578 */
+ 	/* patch 317 (doc 21): the C MutationObserver record queue */
+ 	qjs_set_func(ctx, global, "__msQueueMutation", qjs_ms_queue_mutation, 6);
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -2316,6 +2316,7 @@
+ "\tfunction makeRule(prelude, s, b0, b1, sheet, parent, kf) {\n"
+ "\t\tvar r, at = /^@(-[a-z]+-)?([a-z-]+)\\s*/i.exec(prelude), name = at ? at[2].toLowerCase() : '',\n"
+ "\t\t\trest = at ? prelude.slice(at[0].length) : '';\n"
++"\t\tif (s === null && (kf || !at)) return null;\t/* '@@' */\n"
+ "\t\tif (kf) {\n"
+ "\t\t\tr = base(KeyframeRule, 8, sheet, parent);\n"
+ "\t\t\tdefine(r, '_key', keyOf(prelude));\n"
+@@ -2469,12 +2470,12 @@
+ "\t});\n"
+ "\tfunction parseOne(text, sheet, parent, kf) {\n"
+ "\t\tvar t = String(text), l = parseList(t, 0, t.length, sheet, parent, kf);\n"
+-"\t\tif (l.length !== 1) throw domErr(\"Failed to parse the rule '\" + t + \"'.\", 'SyntaxError');\n"
++"\t\tif (l.length !== 1) throw domErr((parent ? '' : \"Failed to execute 'insertRule' on 'CSSStyleSheet': \") + \"Failed to parse the rule '\" + t + \"'.\", 'SyntaxError');\n"
+ "\t\treturn l[0];\n"
+ "\t}\n"
+ "\tfunction insertInto(owner, list, text, index, sheet, kf) {\n"
+ "\t\tindex = index === undefined ? 0 : index >>> 0;\n"
+-"\t\tif (index > list.length) throw domErr('The index provided (' + index + ') is larger than the maximum index (' + list.length + ').', 'IndexSizeError');\n"
++"\t\tif (index > list.length) throw domErr((owner ? '' : \"Failed to execute 'insertRule' on 'CSSStyleSheet': \") + 'The index provided (' + index + ') is larger than the maximum index (' + list.length + ').', 'IndexSizeError');\n"
+ "\t\tvar r = parseOne(text, sheet, owner, kf);\n"
+ "\t\tlist.splice(index, 0, r);\n"
+ "\t\tif (owner) touch(owner); else if (sheet) schedule(sheet);\n"
+@@ -2508,10 +2509,21 @@
+ "\t\tdefine(sh, '_disabled', false);\n"
+ "\t}\n"
+ "\tfunction isStyle(n) { return String(n && (n.localName || n.tagName) || '').toLowerCase() === 'style'; }\n"
++"\t/* unit 841: the text of a <link>'s sheet; what comes from elsewhere is not\n"
++"\t * for scripts, without crossorigin */\n"
++"\tfunction linkText(sh, o) {\n"
++"\t\tvar r = typeof g.__vitaLinkCss === 'function' ? g.__vitaLinkCss(o, sh._version || 0) : null;\n"
++"\t\tif (r === true) return sh._src;\n"
++"\t\tif (!r) return sh._src || '';\n"
++"\t\tif (/^https?:/.test(r[1]) && !o.__vbHas('crossorigin') && new URL(r[1]).origin !== g.location.origin)\n"
++"\t\t\tthrow domErr(\"Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules\", 'SecurityError');\n"
++"\t\tsh._version = r[2];\n"
++"\t\treturn r[0] === undefined ? '' : r[0];\n"
++"\t}\n"
+ "\tfunction sync(sh) {\n"
+ "\t\tvar o = sh._owner;\n"
+-"\t\tif (!o || !isStyle(o) || sh._pending) return sh._rules;\n"
+-"\t\tvar t = String(o.textContent || '');\n"
++"\t\tif (!o || sh._pending) return sh._rules;\n"
++"\t\tvar t = isStyle(o) ? String(o.textContent || '') : linkText(sh, o);\n"
+ "\t\tif (t !== sh._src) { sh._src = t; sh._rules = parseList(t, 0, t.length, sh, null, false); }\n"
+ "\t\treturn sh._rules;\n"
+ "\t}\n"
+@@ -2616,8 +2628,16 @@
+ "\t\t\t});\n"
+ "\t\t\treturn;\n"
+ "\t\t}\n"
+-"\t\tif (sh._pending || !sh._owner || !isStyle(sh._owner)) return;\n"
++"\t\tif (sh._pending || !sh._owner) return;\n"
+ "\t\tsh._pending = true;\n"
++"\t\tif (!isStyle(sh._owner)) {\t/* unit 841 */\n"
++"\t\t\tjob(function () {\n"
++"\t\t\t\tsh._pending = false;\n"
++"\t\t\t\tvar t = sh._rules.map(ruleText).join('\\n');\n"
++"\t\t\t\tif (g.__vitaLinkCss(sh._owner, t)) sh._src = t;\n"
++"\t\t\t});\n"
++"\t\t\treturn;\n"
++"\t\t}\n"
+ "\t\t/* Patch 190: capture the element text at schedule time. If page\n"
+ "\t\t * JS rewrites textContent directly after a CSSOM edit, the\n"
+ "\t\t * flush must not clobber it: the direct edit wins and the\n"
+@@ -2638,7 +2658,7 @@
+ "\tgetter(StyleSheet.prototype, 'ownerNode', function () { return this._owner || null; });\n"
+ "\tgetter(StyleSheet.prototype, 'href', function () {\n"
+ "\t\tvar o = this._owner;\n"
+-"\t\treturn o && !isStyle(o) ? (o.href || o.__vbGet('href') || null) : null;\n"
++"\t\treturn o && !isStyle(o) ? (o.href || null) : null;\n"
+ "\t});\n"
+ "\tgetter(StyleSheet.prototype, 'title', function () {\n"
+ "\t\treturn this._owner && this._owner.__vbGet('title') || null;\n"
+@@ -2690,10 +2710,14 @@
+ "\t}\n"
+ "\t/* one sheet per owner, kept on the element (it points back at it) */\n"
+ "\tfunction sheetOf(n) {\n"
+-"\t\tvar sh = PV(n).__vbSheet;\n"
++"\t\tvar sh = PV(n).__vbSheet, at = isStyle(n) ? '' : n.href;\n"
++"\t\tif (sh && sh._at !== at) {\t/* unit 841: another address, another sheet */\n"
++"\t\t\tsh._owner = sh = null;\n"
++"\t\t}\n"
+ "\t\tif (!sh) {\n"
+ "\t\t\tsh = Object.create(CSSStyleSheet.prototype);\n"
+ "\t\t\tinitSheet(sh, n);\n"
++"\t\t\tdefine(sh, '_at', at);\n"
+ "\t\t\ttry { PV(n).__vbSheet = sh; } catch (e) { /* */ }\n"
+ "\t\t}\n"
+ "\t\treturn sh;\n"
+@@ -2983,7 +3007,7 @@
+ "\tacc('src', function () {\n"
+ "\t\t/* absolute, as browsers answer */\n"
+ "\t\tvar v = srcOf(this);\n"
+-"\t\tif (!v) return '';\n"
++"\t\tif (!v && !this.__vbHas('src')) return '';\n"
+ "\t\ttry { return new URL(v, d.baseURI || g.location.href).href; } catch (e) { return v; }\n"
+ "\t}, function (v, oset) {\n"
+ "\t\tif (oset) oset.call(this, v); else this.__vbSet('src', String(v));\n"
+@@ -8109,7 +8133,7 @@
+ "\tfunction hrefGet() {\n"
+ "\t\t\tif (isLink(this)) {\n"
+ "\t\t\t\tvar u = urlOf(this);\n"
+-"\t\t\t\treturn u ? u.href : '';\n"
++"\t\t\t\treturn u ? u.href : this.__vbGet('href') || '';\n"
+ "\t\t\t}\n"
+ "\t\t\tif (hrefDesc && hrefDesc.get) return hrefDesc.get.call(this);\n"
+ "\t\t\tvar a = this.getAttribute ? this.__vbGet('href') : null;\n"
+@@ -11907,6 +11931,7 @@
+ " *   b  is it there                 c  a count, 'default,least,most' behind ':'\n"
+ " *   i  a number, default behind ':'   p  one of 0 and up   q  one of 1 and up\n"
+ " *   u  its address                 U  the same, or without one the page's own\n"
++" *   B  the same, but <base> elements do not count (unit 841)\n"
+ " *   e  one of the words behind ':' (missing/invalid/word/word...; '~' is null)\n"
+ " * Left out are the names a page looks for to learn what the browser can do and\n"
+ " * this one cannot (popover, inert, editContext, attributeStyleMap, ...). */\n"
+@@ -11931,17 +11956,19 @@
+ "\t\tHTMLTableColElement: CELLS + '|c span:1,1,1000',\n"
+ "\t\tHTMLDivElement: 's align',\n"
+ "\t\tHTMLDListElement: 'b compact',\n"
+-"\t\tHTMLEmbedElement: 's align',\n"
++"\t\tHTMLBaseElement: 'B href',\n"
++"\t\tHTMLEmbedElement: 'u src|s align',\n"
++"\t\tHTMLFrameElement: 'u src',\n"
+ "\t\tHTMLFontElement: 'S color|s face size',\n"
+ "\t\tHTMLFormElement: 'U action|s acceptCharset=accept-charset|b noValidate|e method:get/get/get/post/dialog autocomplete:on/on/on/off',\n"
+ "\t\tHTMLHeadingElement: 's align',\n"
+ "\t\tHTMLHRElement: 's align color size|b noShade',\n"
+ "\t\tHTMLHtmlElement: 's version',\n"
+-"\t\tHTMLIFrameElement: REF + '|b allowFullscreen|s allow align scrolling frameBorder|S marginHeight marginWidth|u longDesc|e loading:auto/auto/eager/lazy/auto',\n"
++"\t\tHTMLIFrameElement: REF + '|u src|b allowFullscreen|s allow align scrolling frameBorder|S marginHeight marginWidth|u longDesc|e loading:auto/auto/eager/lazy/auto',\n"
+ "\t\tHTMLImageElement: CORS + '|' + REF + '|' + PRIO + '|s srcset sizes useMap align|S border|b isMap|p hspace:0 vspace:0|u longDesc lowsrc|e decoding:auto/auto/sync/async/auto loading:auto/auto/eager/lazy/auto',\n"
+-"\t\tHTMLInputElement: FORMTO + '|s accept dirName max min pattern step align useMap|i minLength:-1|q size:20|b webkitdirectory',\n"
++"\t\tHTMLInputElement: FORMTO + '|u src|s accept dirName max min pattern step align useMap|i minLength:-1|q size:20|b webkitdirectory',\n"
+ "\t\tHTMLLegendElement: 's align',\n"
+-"\t\tHTMLLinkElement: CORS + '|' + REF + '|' + PRIO + '|s hreflang imageSrcset imageSizes charset rev integrity|e as:///audio/document/embed/fetch/font/image/object/script/style/track/video/worker',\n"
++"\t\tHTMLLinkElement: CORS + '|' + REF + '|' + PRIO + '|u href|s hreflang imageSrcset imageSizes charset rev integrity|e as:///audio/document/embed/fetch/font/image/object/script/style/track/video/worker',\n"
+ "\t\tHTMLMenuElement: 'b compact',\n"
+ "\t\tHTMLMetaElement: 's httpEquiv=http-equiv content scheme',\n"
+ "\t\tHTMLObjectElement: 'u data codeBase|s useMap align archive code standby codeType|S border|b declare|p hspace:0 vspace:0',\n"
+@@ -11950,17 +11977,17 @@
+ "\t\tHTMLParagraphElement: 's align',\n"
+ "\t\tHTMLParamElement: 's valueType',\n"
+ "\t\tHTMLPreElement: 'i width:0',\n"
+-"\t\tHTMLScriptElement: CORS + '|' + REF + '|' + PRIO + '|b noModule defer|s charset event htmlFor=for integrity',\n"
+-"\t\tHTMLSourceElement: 's srcset sizes|p width:0 height:0',\n"
++"\t\tHTMLScriptElement: CORS + '|' + REF + '|' + PRIO + '|u src|b noModule defer|s charset event htmlFor=for integrity',\n"
++"\t\tHTMLSourceElement: 'u src|s srcset sizes|p width:0 height:0',\n"
+ "\t\tHTMLTableElement: 's align border frame rules summary|S bgColor cellPadding cellSpacing',\n"
+ "\t\tHTMLTableSectionElement: CELLS,\n"
+ "\t\tHTMLTableCellElement: CELLS + '|s headers axis abbr|S bgColor|b noWrap|c colSpan:1,1,1000 rowSpan:1,0,65534|e scope:///row/col/rowgroup/colgroup',\n"
+ "\t\tHTMLTableRowElement: CELLS + '|S bgColor',\n"
+ "\t\tHTMLTextAreaElement: 's dirName wrap|i minLength:-1|q cols:20 rows:2',\n"
+ "\t\tHTMLTimeElement: 's dateTime',\n"
+-"\t\tHTMLTrackElement: 's srclang label|b default|e kind:subtitles/metadata/subtitles/captions/descriptions/chapters/metadata',\n"
++"\t\tHTMLTrackElement: 'u src|s srclang label|b default|e kind:subtitles/metadata/subtitles/captions/descriptions/chapters/metadata',\n"
+ "\t\tHTMLUListElement: 'b compact',\n"
+-"\t\tHTMLMediaElement: 'b autoplay loop controls|e preload:metadata/metadata/auto/none/metadata/auto|' + CORS,\n"
++"\t\tHTMLMediaElement: 'u src|b autoplay loop controls|e preload:metadata/metadata/auto/none/metadata/auto|' + CORS,\n"
+ "\t\tHTMLVideoElement: 'p width:0 height:0|u poster|b playsInline'\n"
+ "\t};\n"
+ "\tvar ALL = 's accessKey|e enterKeyHint:///enter/done/go/next/previous/search/send inputMode:///none/text/decimal/numeric/tel/search/email/url';\n"
+@@ -11976,6 +12003,10 @@
+ "\tfunction getter(k, a, x) {\n"
+ "\t\tif (k === 's' || k === 'S') return function () { return this.__vbGet(a) || ''; };\n"
+ "\t\tif (k === 'b') return function () { return this.__vbHas(a); };\n"
++"\t\tif (k === 'B') return function () {\n"
++"\t\t\tvar h = this.ownerDocument.URL || g.location.href, v = this.__vbGet(a);\n"
++"\t\t\ttry { return new URL(v || '', h).href; } catch (e) { return v; }\n"
++"\t\t};\n"
+ "\t\tif (k === 'u' || k === 'U') return function () {\n"
+ "\t\t\tvar v = this.__vbGet(a);\n"
+ "\t\t\tif (!v && k === 'U') return this.ownerDocument.URL || g.location.href;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -2315,6 +2315,7 @@
+ 	function makeRule(prelude, s, b0, b1, sheet, parent, kf) {
+ 		var r, at = /^@(-[a-z]+-)?([a-z-]+)\s*/i.exec(prelude), name = at ? at[2].toLowerCase() : '',
+ 			rest = at ? prelude.slice(at[0].length) : '';
++		if (s === null && (kf || !at)) return null;	/* '@@' */
+ 		if (kf) {
+ 			r = base(KeyframeRule, 8, sheet, parent);
+ 			define(r, '_key', keyOf(prelude));
+@@ -2468,12 +2469,12 @@
+ 	});
+ 	function parseOne(text, sheet, parent, kf) {
+ 		var t = String(text), l = parseList(t, 0, t.length, sheet, parent, kf);
+-		if (l.length !== 1) throw domErr("Failed to parse the rule '" + t + "'.", 'SyntaxError');
++		if (l.length !== 1) throw domErr((parent ? '' : "Failed to execute 'insertRule' on 'CSSStyleSheet': ") + "Failed to parse the rule '" + t + "'.", 'SyntaxError');
+ 		return l[0];
+ 	}
+ 	function insertInto(owner, list, text, index, sheet, kf) {
+ 		index = index === undefined ? 0 : index >>> 0;
+-		if (index > list.length) throw domErr('The index provided (' + index + ') is larger than the maximum index (' + list.length + ').', 'IndexSizeError');
++		if (index > list.length) throw domErr((owner ? '' : "Failed to execute 'insertRule' on 'CSSStyleSheet': ") + 'The index provided (' + index + ') is larger than the maximum index (' + list.length + ').', 'IndexSizeError');
+ 		var r = parseOne(text, sheet, owner, kf);
+ 		list.splice(index, 0, r);
+ 		if (owner) touch(owner); else if (sheet) schedule(sheet);
+@@ -2507,10 +2508,21 @@
+ 		define(sh, '_disabled', false);
+ 	}
+ 	function isStyle(n) { return String(n && (n.localName || n.tagName) || '').toLowerCase() === 'style'; }
++	/* unit 841: the text of a <link>'s sheet; what comes from elsewhere is not
++	 * for scripts, without crossorigin */
++	function linkText(sh, o) {
++		var r = typeof g.__vitaLinkCss === 'function' ? g.__vitaLinkCss(o, sh._version || 0) : null;
++		if (r === true) return sh._src;
++		if (!r) return sh._src || '';
++		if (/^https?:/.test(r[1]) && !o.__vbHas('crossorigin') && new URL(r[1]).origin !== g.location.origin)
++			throw domErr("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules", 'SecurityError');
++		sh._version = r[2];
++		return r[0] === undefined ? '' : r[0];
++	}
+ 	function sync(sh) {
+ 		var o = sh._owner;
+-		if (!o || !isStyle(o) || sh._pending) return sh._rules;
+-		var t = String(o.textContent || '');
++		if (!o || sh._pending) return sh._rules;
++		var t = isStyle(o) ? String(o.textContent || '') : linkText(sh, o);
+ 		if (t !== sh._src) { sh._src = t; sh._rules = parseList(t, 0, t.length, sh, null, false); }
+ 		return sh._rules;
+ 	}
+@@ -2615,8 +2627,16 @@
+ 			});
+ 			return;
+ 		}
+-		if (sh._pending || !sh._owner || !isStyle(sh._owner)) return;
++		if (sh._pending || !sh._owner) return;
+ 		sh._pending = true;
++		if (!isStyle(sh._owner)) {	/* unit 841 */
++			job(function () {
++				sh._pending = false;
++				var t = sh._rules.map(ruleText).join('\n');
++				if (g.__vitaLinkCss(sh._owner, t)) sh._src = t;
++			});
++			return;
++		}
+ 		/* Patch 190: capture the element text at schedule time. If page
+ 		 * JS rewrites textContent directly after a CSSOM edit, the
+ 		 * flush must not clobber it: the direct edit wins and the
+@@ -2637,7 +2657,7 @@
+ 	getter(StyleSheet.prototype, 'ownerNode', function () { return this._owner || null; });
+ 	getter(StyleSheet.prototype, 'href', function () {
+ 		var o = this._owner;
+-		return o && !isStyle(o) ? (o.href || o.__vbGet('href') || null) : null;
++		return o && !isStyle(o) ? (o.href || null) : null;
+ 	});
+ 	getter(StyleSheet.prototype, 'title', function () {
+ 		return this._owner && this._owner.__vbGet('title') || null;
+@@ -2689,10 +2709,14 @@
+ 	}
+ 	/* one sheet per owner, kept on the element (it points back at it) */
+ 	function sheetOf(n) {
+-		var sh = PV(n).__vbSheet;
++		var sh = PV(n).__vbSheet, at = isStyle(n) ? '' : n.href;
++		if (sh && sh._at !== at) {	/* unit 841: another address, another sheet */
++			sh._owner = sh = null;
++		}
+ 		if (!sh) {
+ 			sh = Object.create(CSSStyleSheet.prototype);
+ 			initSheet(sh, n);
++			define(sh, '_at', at);
+ 			try { PV(n).__vbSheet = sh; } catch (e) { /* */ }
+ 		}
+ 		return sh;
+@@ -2982,7 +3006,7 @@
+ 	acc('src', function () {
+ 		/* absolute, as browsers answer */
+ 		var v = srcOf(this);
+-		if (!v) return '';
++		if (!v && !this.__vbHas('src')) return '';
+ 		try { return new URL(v, d.baseURI || g.location.href).href; } catch (e) { return v; }
+ 	}, function (v, oset) {
+ 		if (oset) oset.call(this, v); else this.__vbSet('src', String(v));
+@@ -8108,7 +8132,7 @@
+ 	function hrefGet() {
+ 			if (isLink(this)) {
+ 				var u = urlOf(this);
+-				return u ? u.href : '';
++				return u ? u.href : this.__vbGet('href') || '';
+ 			}
+ 			if (hrefDesc && hrefDesc.get) return hrefDesc.get.call(this);
+ 			var a = this.getAttribute ? this.__vbGet('href') : null;
+@@ -11906,6 +11930,7 @@
+  *   b  is it there                 c  a count, 'default,least,most' behind ':'
+  *   i  a number, default behind ':'   p  one of 0 and up   q  one of 1 and up
+  *   u  its address                 U  the same, or without one the page's own
++ *   B  the same, but <base> elements do not count (unit 841)
+  *   e  one of the words behind ':' (missing/invalid/word/word...; '~' is null)
+  * Left out are the names a page looks for to learn what the browser can do and
+  * this one cannot (popover, inert, editContext, attributeStyleMap, ...). */
+@@ -11930,17 +11955,19 @@
+ 		HTMLTableColElement: CELLS + '|c span:1,1,1000',
+ 		HTMLDivElement: 's align',
+ 		HTMLDListElement: 'b compact',
+-		HTMLEmbedElement: 's align',
++		HTMLBaseElement: 'B href',
++		HTMLEmbedElement: 'u src|s align',
++		HTMLFrameElement: 'u src',
+ 		HTMLFontElement: 'S color|s face size',
+ 		HTMLFormElement: 'U action|s acceptCharset=accept-charset|b noValidate|e method:get/get/get/post/dialog autocomplete:on/on/on/off',
+ 		HTMLHeadingElement: 's align',
+ 		HTMLHRElement: 's align color size|b noShade',
+ 		HTMLHtmlElement: 's version',
+-		HTMLIFrameElement: REF + '|b allowFullscreen|s allow align scrolling frameBorder|S marginHeight marginWidth|u longDesc|e loading:auto/auto/eager/lazy/auto',
++		HTMLIFrameElement: REF + '|u src|b allowFullscreen|s allow align scrolling frameBorder|S marginHeight marginWidth|u longDesc|e loading:auto/auto/eager/lazy/auto',
+ 		HTMLImageElement: CORS + '|' + REF + '|' + PRIO + '|s srcset sizes useMap align|S border|b isMap|p hspace:0 vspace:0|u longDesc lowsrc|e decoding:auto/auto/sync/async/auto loading:auto/auto/eager/lazy/auto',
+-		HTMLInputElement: FORMTO + '|s accept dirName max min pattern step align useMap|i minLength:-1|q size:20|b webkitdirectory',
++		HTMLInputElement: FORMTO + '|u src|s accept dirName max min pattern step align useMap|i minLength:-1|q size:20|b webkitdirectory',
+ 		HTMLLegendElement: 's align',
+-		HTMLLinkElement: CORS + '|' + REF + '|' + PRIO + '|s hreflang imageSrcset imageSizes charset rev integrity|e as:///audio/document/embed/fetch/font/image/object/script/style/track/video/worker',
++		HTMLLinkElement: CORS + '|' + REF + '|' + PRIO + '|u href|s hreflang imageSrcset imageSizes charset rev integrity|e as:///audio/document/embed/fetch/font/image/object/script/style/track/video/worker',
+ 		HTMLMenuElement: 'b compact',
+ 		HTMLMetaElement: 's httpEquiv=http-equiv content scheme',
+ 		HTMLObjectElement: 'u data codeBase|s useMap align archive code standby codeType|S border|b declare|p hspace:0 vspace:0',
+@@ -11949,17 +11976,17 @@
+ 		HTMLParagraphElement: 's align',
+ 		HTMLParamElement: 's valueType',
+ 		HTMLPreElement: 'i width:0',
+-		HTMLScriptElement: CORS + '|' + REF + '|' + PRIO + '|b noModule defer|s charset event htmlFor=for integrity',
+-		HTMLSourceElement: 's srcset sizes|p width:0 height:0',
++		HTMLScriptElement: CORS + '|' + REF + '|' + PRIO + '|u src|b noModule defer|s charset event htmlFor=for integrity',
++		HTMLSourceElement: 'u src|s srcset sizes|p width:0 height:0',
+ 		HTMLTableElement: 's align border frame rules summary|S bgColor cellPadding cellSpacing',
+ 		HTMLTableSectionElement: CELLS,
+ 		HTMLTableCellElement: CELLS + '|s headers axis abbr|S bgColor|b noWrap|c colSpan:1,1,1000 rowSpan:1,0,65534|e scope:///row/col/rowgroup/colgroup',
+ 		HTMLTableRowElement: CELLS + '|S bgColor',
+ 		HTMLTextAreaElement: 's dirName wrap|i minLength:-1|q cols:20 rows:2',
+ 		HTMLTimeElement: 's dateTime',
+-		HTMLTrackElement: 's srclang label|b default|e kind:subtitles/metadata/subtitles/captions/descriptions/chapters/metadata',
++		HTMLTrackElement: 'u src|s srclang label|b default|e kind:subtitles/metadata/subtitles/captions/descriptions/chapters/metadata',
+ 		HTMLUListElement: 'b compact',
+-		HTMLMediaElement: 'b autoplay loop controls|e preload:metadata/metadata/auto/none/metadata/auto|' + CORS,
++		HTMLMediaElement: 'u src|b autoplay loop controls|e preload:metadata/metadata/auto/none/metadata/auto|' + CORS,
+ 		HTMLVideoElement: 'p width:0 height:0|u poster|b playsInline'
+ 	};
+ 	var ALL = 's accessKey|e enterKeyHint:///enter/done/go/next/previous/search/send inputMode:///none/text/decimal/numeric/tel/search/email/url';
+@@ -11975,6 +12002,10 @@
+ 	function getter(k, a, x) {
+ 		if (k === 's' || k === 'S') return function () { return this.__vbGet(a) || ''; };
+ 		if (k === 'b') return function () { return this.__vbHas(a); };
++		if (k === 'B') return function () {
++			var h = this.ownerDocument.URL || g.location.href, v = this.__vbGet(a);
++			try { return new URL(v || '', h).href; } catch (e) { return v; }
++		};
+ 		if (k === 'u' || k === 'U') return function () {
+ 			var v = this.__vbGet(a);
+ 			if (!v && k === 'U') return this.ownerDocument.URL || g.location.href;
