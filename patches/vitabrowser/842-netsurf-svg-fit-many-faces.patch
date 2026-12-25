@@ -1,0 +1,468 @@
+# netsurf: object-fit of SVG images without a size, and more than 64 web font faces (patch 842)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 841)
+#
+#
+# - image/svg.c: the root element's preserveAspectRatio; svg_content_no_size(). A picture with a size and a viewBox
+#   keeps its shape in a box of another one.
+# - redraw.c: object-fit goes by the ratio of an SVG that has no size; it went by the size it was drawn at last.
+# - vb_webfont.c, vita/text.c: 512 faces (96 and 64); the face of a text is remembered by name, weight and style, and
+#   the glyph caches are emptied once, not at each face that goes.
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -245,6 +245,7 @@
+  * block where it knows it (layout_get_object_dimensions). */
+ struct hlcache_handle;
+ bool svg_content_ratio_only(struct hlcache_handle *h, float *rw, float *rh);
++bool svg_content_no_size(struct hlcache_handle *h);
+ 
+ static inline void lh__ratio_default(float rw, float rh, int *w, int *h)
+ {
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -602,6 +602,7 @@
+ 	int cell_x, cell_y;
+ 	int new_w, new_h;
+ 	int free_x, free_y;
++	float rw, rh;
+ 
+ 	if (box == NULL || box->style == NULL || box->object == NULL)
+ 		return;
+@@ -612,8 +613,23 @@
+ 		return;
+ 	}
+ 
+-	nat_w = content_get_width(box->object);
+-	nat_h = content_get_height(box->object);
++	if (svg_content_no_size(box->object))
++		return;		/* unit 842: it fills any box */
++	if (svg_content_ratio_only(box->object, &rw, &rh) &&
++	    rw > 0 && rh > 0) {
++		/* unit 842: an SVG with a ratio and no size: its content's is
++		 * what it was drawn at last (1 x 1 here, a dot). With `none`
++		 * it is as large as fits (CSS Images 3, 5.2) */
++		float f = 1000 / max(rw, rh);
++
++		nat_w = max(1, (int) (rw * f + 0.5f));
++		nat_h = max(1, (int) (rh * f + 0.5f));
++		if (fit != CSS_OBJECT_FIT_COVER)
++			fit = CSS_OBJECT_FIT_CONTAIN;
++	} else {
++		nat_w = content_get_width(box->object);
++		nat_h = content_get_height(box->object);
++	}
+ 	if (nat_w <= 0 || nat_h <= 0) {
+ 		return;
+ 	}
+diff --git a/content/handlers/html/vb_webfont.c b/content/handlers/html/vb_webfont.c
+--- a/content/handlers/html/vb_webfont.c
++++ b/content/handlers/html/vb_webfont.c
+@@ -51,7 +51,9 @@
+ extern void macsurf_debug_log_writef(const char *fmt, ...);
+ 
+ #define VBWF_NAMES 64		/**< family names asked about */
+-#define VBWF_FACES 96		/**< faces declared, every page together */
++#define VBWF_FACES 512		/**< faces declared, every page together (842:
++				 * was 96; Google Fonts splits each face into
++				 * some nine by script) */
+ #define VBWF_SRCS 4		/**< usable sources kept per face */
+ #define VBWF_FILE_MAX (4u * 1024 * 1024)	/**< one font file */
+ #define VBWF_TOTAL_MAX (12u * 1024 * 1024)	/**< every face loaded */
+@@ -263,7 +265,8 @@
+ 		nl = sizeof name - 1;
+ 	memcpy(name, lwc_string_data(family), nl);
+ 	name[nl] = '\0';
+-	macsurf_debug_log_writef("webfont: face %u declared: '%s' %s %d-%d, "
++	if (n_faces <= 96)
++		macsurf_debug_log_writef("webfont: face %u declared: '%s' %s %d-%d, "
+ 		"%u range(s), %u usable source(s)%s%s", f->id, name,
+ 		f->italic ? "italic" : "normal", f->wlo, f->whi,
+ 		(unsigned) n_ranges, f->n_src, ", first ",
+diff --git a/content/handlers/image/svg.c b/content/handlers/image/svg.c
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -53,6 +53,11 @@
+ 	/* unit 565: the root <svg>'s sizing, read once from the source */
+ 	bool root_scanned;
+ 	bool ratio_only;
++	bool no_size;	/* unit 842: neither a size nor a ratio */
++	/* unit 842: it has a size and a viewBox: in a box of another shape
++	 * the picture keeps its own, at 0 (start), 1 (middle) or 2 (end) */
++	bool keeps_shape;
++	int align_x, align_y;
+ 	float vb_w, vb_h;
+ } svg_content;
+ 
+@@ -115,6 +120,7 @@
+ 	size_t size;
+ 	const char *s, *end, *tag, *te, *v;
+ 	size_t len;
++	bool box = false, sized;
+ 
+ 	svg->root_scanned = true;
+ 	svg->ratio_only = false;
+@@ -135,11 +141,20 @@
+ 	for (te = tag + 4; te < end && *te != '>'; te++)
+ 		;
+ 	v = svg_root_attr(tag + 4, te, "width", &len);
+-	if (v != NULL && svg_len_absolute(v, len))
+-		return;
++	sized = v != NULL && svg_len_absolute(v, len);
+ 	v = svg_root_attr(tag + 4, te, "height", &len);
+-	if (v != NULL && svg_len_absolute(v, len))
+-		return;
++	sized = sized || (v != NULL && svg_len_absolute(v, len));
++	svg->no_size = !sized;
++	svg->align_x = svg->align_y = 1;
++	v = svg_root_attr(tag + 4, te, "preserveAspectRatio", &len);
++	if (v != NULL && len >= 4 && strncmp(v, "none", 4) == 0)
++		return;	/* it takes any shape: there is no ratio to keep */
++	if (v != NULL && len >= 8 && v[0] == 'x' && v[4] == 'Y') {
++		svg->align_x = v[3] == 'n' ? 0 : v[3] == 'x' ? 2 : 1;
++		svg->align_y = v[7] == 'n' ? 0 : v[7] == 'x' ? 2 : 1;
++	}
++	if (v != NULL && len >= 5 && strncmp(v + len - 5, "slice", 5) == 0)
++		box = true;	/* fills it: not done here */
+ 	v = svg_root_attr(tag + 4, te, "viewBox", &len);
+ 	if (v != NULL && len < 128) {
+ 		char buf[128];
+@@ -152,7 +167,9 @@
+ 		    w > 0 && h > 0) {
+ 			svg->vb_w = w;
+ 			svg->vb_h = h;
+-			svg->ratio_only = true;
++			svg->ratio_only = !sized;
++			svg->keeps_shape = sized && !box;
++			svg->no_size = false;
+ 		}
+ 	}
+ }
+@@ -179,6 +196,18 @@
+ 	return true;
+ }
+ 
++/* exported function documented in image/svg.h */
++bool svg_content_no_size(struct hlcache_handle *h)
++{
++	struct content *c = (h != NULL) ? hlcache_handle_get_content(h) : NULL;
++	float w, height;
++
++	if (c == NULL || c->handler != &svg_content_handler ||
++	    svg_content_ratio_only(h, &w, &height))
++		return false;
++	return ((svg_content *)c)->no_size;
++}
++
+ 
+ 
+ /* VitaBrowser unit 606: the parsed diagram of an SVG content (canvas
+@@ -417,6 +446,23 @@
+ 			(float) max(c->width, c->height))
+ 		svg_reformat(c, data->width, data->height);
+ 
++	/* unit 842: (the viewBox in the shape of the size, as nearly all are) */
++	if (svg->keeps_shape && !data->repeat_x && !data->repeat_y &&
++	    fabsf(svg->vb_w * c->height - svg->vb_h * c->width) <=
++			max(svg->vb_w, svg->vb_h)) {
++		float f = min((float) data->width / c->width,
++				(float) data->height / c->height);
++		int w = max(1, (int) (c->width * f + 0.5f));
++		int h = max(1, (int) (c->height * f + 0.5f));
++
++		if (data->width - w > 1 || data->height - h > 1)
++			return svg_paint(svg->diagram, data->x +
++				(data->width - w) * svg->align_x / 2, data->y +
++				(data->height - h) * svg->align_y / 2, w, h,
++				BITMAPF_OPACITY_FIXED(data->opacity),
++				svg_tint_on ? &svg_tint_colour : NULL, ctx);
++	}
++
+ 	if ((data->repeat_x == false) && (data->repeat_y == false)) {
+ 		/* Simple case: SVG is not tiled */
+ 		return svg_paint(svg->diagram, data->x, data->y,
+diff --git a/content/handlers/image/svg.h b/content/handlers/image/svg.h
+--- a/content/handlers/image/svg.h
++++ b/content/handlers/image/svg.h
+@@ -32,6 +32,10 @@
+  * containing block. rw / rh: the viewBox's width / height. */
+ bool svg_content_ratio_only(struct hlcache_handle *h, float *rw, float *rh);
+ 
++/** Unit 842: is it an SVG with neither a size nor a ratio (no viewBox, or
++ * preserveAspectRatio="none")? */
++bool svg_content_no_size(struct hlcache_handle *h);
++
+ /**
+  * VitaBrowser unit 627: while on, every SVG shape and text draws in
+  * `tint` (a CSS mask: the masked element's background colour painted
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -84,7 +84,7 @@
+  * the DejaVu faces. A face not loaded yet is asked for the first time a
+  * code point needs it, and the text is drawn with the others until it
+  * comes (the core then lays the page out again). */
+-#define WEB_MAX 64
++#define WEB_MAX 512	/* unit 842: VBWF_FACES; it was 64 */
+ #define FACE_WEB FACE_COUNT
+ #define WEB_NAMES 64
+ 
+@@ -124,6 +124,9 @@
+ };
+ 
+ static struct web_face web[WEB_MAX];
++static unsigned int web_gen;	/**< another number after each change of them */
++static bool adv_stale, glyph_stale;	/**< caches to be emptied before use */
++static int web_top;		/**< unit 842: no slot from here on is in use */
+ static lwc_string *web_asked[WEB_NAMES];	/**< names given to the core */
+ static unsigned int web_n_asked;
+ 
+@@ -187,9 +190,9 @@
+ struct adv_entry {
+ 	uint32_t cp;
+ 	uint16_t px;
+-	uint16_t slot;	/**< style slot the entry is for (unit 648: wider,
++	uint32_t slot;	/**< style slot the entry is for (unit 648: wider,
+ 			 * a web face's slots follow the DejaVu ones) */
+-	uint8_t face;	/**< face the code point resolved to */
++	uint16_t face;	/**< face the code point resolved to */
+ 	uint32_t gi;	/**< glyph index in that face (0 = missing) */
+ 	int16_t adv;
+ 	bool valid;
+@@ -200,7 +203,7 @@
+ struct glyph_entry {
+ 	uint32_t gi;
+ 	uint16_t px;
+-	uint8_t face;
++	uint16_t face;
+ 	uint8_t page;
+ 	uint8_t blur;	/**< unit 808 */
+ 	uint16_t x, y, w, h;
+@@ -237,7 +240,7 @@
+ 	int w = s->weight < 100 ? 1 : (s->weight > 900 ? 9 : s->weight / 100);
+ 
+ 	/* unit 649: and the weight, which picks a variable face's instance */
+-	return generic_slot(s) + (s->web > 0 ? 16 * (s->web + 65 * w) : 0);
++	return generic_slot(s) + (s->web > 0 ? 16 * (s->web + (WEB_MAX + 1) * w) : 0);
+ }
+ 
+ /* unit 649: the weight the style draws face j at: its CSS weight, within
+@@ -388,7 +391,7 @@
+ 
+ 	if (r < 0 || r >= WEB_MAX || web[r].state == WEB_FREE)
+ 		return -1;
+-	for (j = 0; j < WEB_MAX; j++) {
++	for (j = 0; j < web_top; j++) {
+ 		if (!web_same_group(r, j) || !web_covers(j, cp))
+ 			continue;
+ 		if (web[j].state == WEB_DECLARED) {
+@@ -511,14 +514,18 @@
+ 	FT_UInt gi = 0;
+ 	FT_Face f;
+ 
+-	if (e->valid && e->cp == cp && e->px == px && e->slot == slot)
++	if (adv_stale) {	/* unit 842 */
++		adv_stale = false;
++		memset(adv_cache, 0, sizeof(adv_cache));
++	}
++	if (e->valid && e->cp == cp && e->px == px && e->slot == (uint32_t)slot)
+ 		return e;
+ 
+ 	if (default_ignorable(cp)) {
+ 		memset(e, 0, sizeof(*e));
+ 		e->cp = cp;
+ 		e->px = (uint16_t)px;
+-		e->slot = (uint16_t)slot;
++		e->slot = (uint32_t)slot;
+ 		e->face = FACE_SANS;
+ 		e->unseen = e->valid = true;
+ 		return e;
+@@ -562,8 +569,8 @@
+ 
+ 	e->cp = cp;
+ 	e->px = (uint16_t)px;
+-	e->slot = (uint16_t)slot;
+-	e->face = (uint8_t)face;
++	e->slot = (uint32_t)slot;
++	e->face = (uint16_t)face;
+ 	e->gi = gi;
+ 	e->unseen = false;
+ 	e->made = 0;
+@@ -666,7 +673,7 @@
+ 	}
+ 	/* unit 648: a web face's own ascent and descent, once one is here */
+ 	if (r >= 0 && r < WEB_MAX && web[r].state != WEB_FREE)
+-		for (j = 0; j < WEB_MAX && f == NULL; j++)
++		for (j = 0; j < web_top && f == NULL; j++)
+ 			if (web_same_group(r, j) && web[j].state == WEB_LOADED)
+ 				f = face_at(web_instance(j, style->weight,
+ 						    style->px < 1 ? 1 : style->px),
+@@ -866,7 +873,7 @@
+ 		int blur, int made)
+ {
+ 	struct glyph_entry *g = &glyph_cache[hash3(gi, (uint32_t)(px | blur << 16),
+-						   (uint32_t)(face | made << 8)) %
++						   (uint32_t)(face | made << 12)) %
+ 						   GLYPH_CACHE];
+ 	FT_Bitmap *bm;
+ 	FT_Face f;
+@@ -876,6 +883,10 @@
+ 	uint16_t *soft = NULL;
+ 	int pad = 0, w, h;
+ 
++	if (glyph_stale) {	/* unit 842 */
++		glyph_stale = false;
++		memset(glyph_cache, 0, sizeof(glyph_cache));
++	}
+ 	if (g->valid && g->gi == gi && g->px == px && g->face == face &&
+ 	    g->blur == blur && g->made == made) {
+ 		vita_text_stats.atlas_hits++;
+@@ -898,7 +909,7 @@
+ 	g->valid = false;
+ 	g->gi = gi;
+ 	g->px = (uint16_t)px;
+-	g->face = (uint8_t)face;
++	g->face = (uint16_t)face;
+ 	g->blur = (uint8_t)blur;
+ 	g->made = (uint8_t)made;
+ 	g->w = (uint16_t)w;
+@@ -1196,6 +1207,16 @@
+ 	return w >= 400 ? 1000 + w - hi : w - hi;
+ }
+ 
++/* unit 842: web_pick()'s last answers for one name: it is asked for every
++ * piece of text, and there may be hundreds of faces */
++#define WEB_PICKED 64
++static struct web_picked {
++	lwc_string *name;	/* referenced */
++	int w, web;
++	bool italic;
++	unsigned int gen;
++} web_picked[WEB_PICKED];
++
+ /* unit 648: the declared face standing for the first font-family name
+  * that has any (CSS font matching, simply: the style's italic if the
+  * family has it, then the nearest weight); names without one go to the
+@@ -1210,8 +1231,17 @@
+ 	if (fstyle->families == NULL)
+ 		return 0;
+ 	for (fam = fstyle->families; *fam != NULL; fam++) {
++		struct web_picked *p = &web_picked[(((uintptr_t) *fam >> 4) +
++				(unsigned) w / 100 * 2 + italic) % WEB_PICKED];
++
++		if (p->name == *fam && p->w == w && p->italic == italic &&
++		    p->gen == web_gen) {
++			if (p->web == 0)	/* and its name was given */
++				continue;
++			return p->web;
++		}
+ 		has_style = false;
+-		for (j = 0; j < WEB_MAX; j++)
++		for (j = 0; j < web_top; j++)
+ 			if (web[j].state != WEB_FREE &&
+ 			    web[j].state != WEB_FAILED &&
+ 			    web[j].italic == italic &&
+@@ -1219,7 +1249,7 @@
+ 			     (lwc_string_caseless_isequal(web[j].family, *fam,
+ 				&match) == lwc_error_ok && match)))
+ 				has_style = true;
+-		for (j = 0; j < WEB_MAX; j++) {
++		for (j = 0; j < web_top; j++) {
+ 			int d;
+ 			if (web[j].state == WEB_FREE ||
+ 			    web[j].state == WEB_FAILED ||
+@@ -1235,6 +1265,14 @@
+ 				best_d = d;
+ 			}
+ 		}
++		lwc_string_ref(*fam);
++		if (p->name != NULL)
++			lwc_string_unref(p->name);
++		p->name = *fam;
++		p->w = w;
++		p->italic = italic;
++		p->gen = web_gen;
++		p->web = best + 1;
+ 		if (best >= 0)
+ 			return best + 1;
+ 		for (k = 0; k < web_n_asked; k++)
+@@ -1286,13 +1324,13 @@
+ {
+ 	int r, j;
+ 
+-	for (j = 0; j < WEB_MAX && web[j].state != WEB_LOADED; j++)
++	for (j = 0; j < web_top && web[j].state != WEB_LOADED; j++)
+ 		;
+-	if (j == WEB_MAX)
++	if (j == web_top)
+ 		return NULL;	/* most pages: none here */
+ 	r = web_pick(fstyle, (fstyle->flags & (FONTF_ITALIC | FONTF_OBLIQUE))
+ 			!= 0, fstyle->weight) - 1;
+-	for (j = 0; r >= 0 && j < WEB_MAX; j++) {
++	for (j = 0; r >= 0 && j < web_top; j++) {
+ 		FT_Face f = faces[FACE_WEB + j].ft;
+ 
+ 		if (web[j].state != WEB_LOADED || f == NULL ||
+@@ -1355,16 +1393,18 @@
+ /* unit 648: what was measured or drawn with the old set of faces */
+ static void web_caches_reset(bool glyphs)
+ {
+-	memset(adv_cache, 0, sizeof(adv_cache));
++	/* unit 842: done when they are next looked into -- a page that goes
++	 * takes hundreds of faces with it, one by one */
++	adv_stale = true;
+ 	if (glyphs)
+-		memset(glyph_cache, 0, sizeof(glyph_cache));
++		glyph_stale = true;
+ }
+ 
+ static int web_slot(unsigned int id)
+ {
+ 	int j;
+ 
+-	for (j = 0; j < WEB_MAX; j++)
++	for (j = 0; j < web_top; j++)
+ 		if (web[j].state != WEB_FREE && web[j].id == id)
+ 			return j;
+ 	return -1;
+@@ -1402,6 +1442,9 @@
+ 	web[j].wlo = wlo;
+ 	web[j].whi = whi;
+ 	web[j].state = WEB_DECLARED;
++	if (j >= web_top)
++		web_top = j + 1;
++	web_gen++;
+ 	web[j].data = NULL;
+ 	web[j].wght = -1;
+ 	web[j].opsz = -1;
+@@ -1470,6 +1513,7 @@
+ 
+ 	if (j >= 0) {
+ 		web[j].state = WEB_FAILED;
++		web_gen++;
+ 		web_caches_reset(false);
+ 	}
+ }
+@@ -1494,6 +1538,9 @@
+ 	lwc_string_unref(web[j].family);
+ 	web[j].family = NULL;
+ 	web[j].state = WEB_FREE;
++	while (web_top > 0 && web[web_top - 1].state == WEB_FREE)
++		web_top--;
++	web_gen++;
+ 	web_caches_reset(true);
+ }
+ 
+@@ -1547,6 +1594,11 @@
+ 	for (i = 0; i < WEB_MAX; i++)	/* unit 648 */
+ 		if (web[i].state != WEB_FREE)
+ 			vb_webfont_face_forget(web[i].id);
++	for (i = 0; i < WEB_PICKED; i++)
++		if (web_picked[i].name != NULL) {
++			lwc_string_unref(web_picked[i].name);
++			web_picked[i].name = NULL;
++		}
+ 	memset(adv_cache, 0, sizeof(adv_cache));
+ 	memset(glyph_cache, 0, sizeof(glyph_cache));
+ 	FT_Done_FreeType(ft_lib);

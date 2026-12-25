@@ -38709,3 +38709,20 @@ The checksum of `JS-url-fuzz` changed: one of its 4000 addresses is malformed, a
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate841.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 842: SVG pictures without a size, and pages with many web fonts
+
+**Problem.** The Register's logo was a dot: an SVG with a `viewBox` and no width or height, in a box with `object-fit: contain`, was fitted by the size it had been drawn at last. The headlines were in the default font: Google Fonts sends some nine faces for each weight, The Register asks for 96 and more, and only the first 64 (96 in the core) were used.
+
+**Fix (patch 842).** `object-fit` goes by the ratio of an SVG that has no size. One without a `viewBox`, or with `preserveAspectRatio="none"`, fills any box; one with a size and a `viewBox` keeps its shape in a box of another. There is room for 512 faces. The face found for a text is remembered, so the search is not done for each piece of text, and the glyph caches are emptied once for all faces that go.
+
+**Tests.** `CSS-842-svg-fit`: 50 pictures, 200 points, all with Chromium's colours. `JS-842-many-faces`: 463 faces, 5 rows, as in Chromium.
+14 disarms, 11 noticed. The other three change only how often a cache is missed (the two casts of the face's number) or need a font of weight 450 beside one of 400 (the remembered weight).
+728 comparable pages against Chromium's first screens (with 841 and 843 in the build): only pages with a stream or a fetch changed, as they do from run to run.
+Memory-error build (ASan, leaks, UBSan): 902 pages, no report (with 841 and 843).
+
+**Left.** `document.fonts.size` is 0.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate842.log exit 0, on the stack through the unit before it.

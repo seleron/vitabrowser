@@ -1038,6 +1038,8 @@ CSS-838-media file:///app0:/testpages/CSS-838-media.html
 JS-839-svg-dom file:///app0:/testpages/JS-839-svg-dom.html
 JS-840-levels file:///app0:/testpages/JS-840-levels.html
 JS-841-linked-sheets file:///app0:/testpages/JS-841-linked-sheets.html
+CSS-842-svg-fit file:///app0:/testpages/CSS-842-svg-fit.html
+JS-842-many-faces file:///app0:/testpages/JS-842-many-faces.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4715,6 +4717,19 @@ r841=$(pgseg JS-841-linked-sheets | sed -n "s/.*\(LS841: [0-9]*\/[0-9]* passed\)
 echo "  JS-841-linked-sheets: ${r841:-no result} (LS841: 59/59 passed)"
 pgseg JS-841-linked-sheets | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r841" = "LS841: 59/59 passed" ] || fail "the rules of a linked sheet"
+# Unit 842: object-fit of SVG images (the colours at 200 points are Chromium's), and many web font faces.
+s842=$(ls "$OUT"/snaps/N-*-CSS-842-svg-fit.png 2>/dev/null | head -1)
+v842=
+if [ -n "$s842" ]; then
+	v842=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s842" $(awk 'BEGIN { split("22,37 35,14 48,45 66,75", d, " "); for (r = 0; r < 5; r++) for (j = 0; j < 2; j++) for (i = 0; i < 5; i++) for (k = 1; k < 5; k++) { split(d[k], q, ","); print (i*90 + j*460 + q[1]) "," (r*90 + 40 + q[2]) } }') | awk '{c="?"; if ($2 > 150 && $3 < 60) c="R"; else if ($3 > 120 && $2 < 60) c="G"; else if ($4 > 240) c="b"; printf "%s", c}')
+fi
+w842=GbRbGbRbGGRRGbRbGbRbGbRbbbbRRRRRbbbRbbbRbGRbbGRbGGRRbGRbbGRbbGRbbbbRRRRRbbbRbbbRGbRbGbRbGGRRGbbbGbbbGbRbbbbRRRRRbbbRbbbRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRRGGRR
+echo "  CSS-842-svg-fit: $([ "$v842" = "$w842" ] && echo 200 points as in Chromium || echo "[$v842]")"
+[ "$v842" = "$w842" ] || fail "object-fit of SVG images"
+r842=$(pgseg JS-842-many-faces | sed -n "s/.*\(MF842: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-842-many-faces: ${r842:-no result} (MF842: 5/5 passed)"
+pgseg JS-842-many-faces | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r842" = "MF842: 5/5 passed" ] || fail "many web font faces"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
