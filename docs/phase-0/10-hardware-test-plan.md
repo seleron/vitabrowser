@@ -38393,3 +38393,20 @@ The first gate was red: the plotter's own test (`tools/test_vita_plotter.c`) ask
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate823.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 824: boxes beside floats
+
+**Problem.** Of the boxes that no float may be over, only blocks with `overflow` or `display: flow-root` were kept beside one. A flex or grid container lay under the float at full width, with its first item hidden or its text over the float; so did pictures, canvases and buttons that are blocks. A box with a width too large for the room stayed beside the float, over it, where browsers put it below. When the parent had padding, the room was too small by that.
+
+**Fix (patch 824).** `layout.c`: `layout_beside_floats()` finds the room at the height of the box, its width and margins in that room, and goes to the lower edge of the next float while the box does not fit. Tables go through it too (they had a rule of their own, 1 px too low, and wrong with margins and with a width in per cent).
+
+**Tests.** `HTML-824-beside-floats`: ten arrangements of floats, 16 widths and margins, 12 kinds of box, empty and with content: 2623 cases with Chromium's rectangles, 2623 of 2623. Build 823 has 1003.
+14 disarms, 13 noticed (not: floats beside the lower part of a table).
+726 comparable pages against Chromium's first screens: mean distance 0.916 before and after; only pages that depend on timing differ.
+Memory-error build (ASan, leaks, UBSan): 903 pages, no report
+
+**Left.** The room is looked for at the top of the box: a grid whose content is so tall that it reaches a wider float further down is not put below. A flex container beside a float that leaves no room at all gets the full width.
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate824.log exit 0, on the stack through the unit before it.

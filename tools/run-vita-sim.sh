@@ -1005,6 +1005,7 @@ HTML-820-font-size-zero file:///app0:/testpages/HTML-820-font-size-zero.html
 HTML-821-justify file:///app0:/testpages/HTML-821-justify.html
 HTML-822-nowrap-line file:///app0:/testpages/HTML-822-nowrap-line.html
 CSS-823-underline-gaps file:///app0:/testpages/CSS-823-underline-gaps.html
+HTML-824-beside-floats file:///app0:/testpages/HTML-824-beside-floats.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4529,6 +4530,11 @@ pgseg HTML-822-nowrap-line | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | 
 b823=$(pts808 CSS-823-underline-gaps samples-823.txt 3)
 echo "  CSS-823-underline-gaps: ${b823:-no picture} (2264 of 2264)"
 [ "$b823" = "|2264 of 2264" ] || fail "underlines (CSS-823-underline-gaps)"
+# Unit 824: boxes beside floats (rectangles are Chromium's).
+s824=$(pgseg HTML-824-beside-floats | sed -n 's/.*\(CI824: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  HTML-824-beside-floats: ${s824:-no result} (CI824: 2623/2623 passed)"
+pgseg HTML-824-beside-floats | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s824" = "CI824: 2623/2623 passed" ] || fail "boxes beside floats (HTML-824-beside-floats)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

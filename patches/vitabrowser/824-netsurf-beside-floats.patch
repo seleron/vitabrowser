@@ -1,0 +1,306 @@
+# netsurf: boxes beside floats (patch 824)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 823)
+#
+#
+# - layout.c: layout_beside_floats(): a flex or grid container, a table, a replaced box or one with a formatting context of
+#   its own has its place beside the floats, and below them where it does not fit. Flex and grid containers went under the
+#   floats, nothing with a width went below them, and a parent with padding made the room too small.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -9309,6 +9309,127 @@
+ 	return ret;
+ }
+ 
++/**
++ * Unit 824: find the size and the margins of a box that no float may be over: one
++ * with a formatting context of its own, a table, or a replaced one. It stands
++ * beside the floats; where it does not fit there, below them.
++ *
++ * \param block  box of the block formatting context, which has the floats
++ * \param box    the box
++ * \param cx     left padding edge of its parent, in block
++ * \param top    where its top border edge would be, in block
++ * \param y      place that it is to be below, or 0; or the lower edge of the
++ *               floats it has to be below
++ * \return false when out of memory
++ */
++static bool layout_beside_floats(html_content *content, struct box *block,
++		struct box *box, int viewport_height, int cx, int top, int *y)
++{
++	const css_unit_ctx *ctx = &content->unit_len_ctx;
++	const int avail = box->parent->width;
++	const int edge = cx + box->parent->padding[LEFT];
++	const bool table = box->type == BOX_TABLE;
++	css_fixed width = 0;
++	css_unit unit = CSS_UNIT_PX;
++	bool auto_width = box->style != NULL && css_computed_width(box->style,
++			&width, &unit) == CSS_WIDTH_AUTO;
++	const bool replaced = lh__box_is_replace(box) || box->gadget != NULL;
++	bool tall = false;
++	int laid_out = -1, margin[2] = { 0, 0 };	/* of a table */
++
++	for (;;) {
++		int x0 = edge, x1 = edge + avail, lm, rm, next, room, used;
++		struct box *left, *right;
++
++		find_sides(block->float_children, top, top +
++				(laid_out >= 0 || tall ? box->height : 0),
++				&x0, &x1,
++				&left, &right);
++		lm = x0 - edge;
++		rm = edge + avail - x1;
++		if (!table) {
++			layout_block_find_dimensions(ctx, avail,
++					viewport_height, lm, rm, box);
++			/* the height of a picture is known */
++			if (replaced && box->height != AUTO && box->height > 0 &&
++					!tall) {
++				tall = true;
++				continue;
++			}
++		} else {
++			if (laid_out < 0 || (auto_width &&
++					laid_out != avail - lm - rm)) {
++				int own[4], room_for = avail;
++
++				laid_out = avail - lm - rm;
++				/* a width in per cent is of all of it; the
++				 * table's margins may be under the floats */
++				if (auto_width && (lm > 0 || rm > 0)) {
++					layout_find_dimensions(ctx, avail,
++						viewport_height, box,
++						box->style, NULL, NULL, NULL,
++						NULL, NULL, NULL, own, NULL,
++						NULL);
++					if (own[LEFT] == AUTO || own[LEFT] < 0)
++						own[LEFT] = 0;
++					if (own[RIGHT] == AUTO ||
++							own[RIGHT] < 0)
++						own[RIGHT] = 0;
++					room_for = max(0, laid_out +
++							min(lm, own[LEFT]) +
++							min(rm, own[RIGHT]));
++				}
++				if (!layout_table(box, room_for, content))
++					return false;
++				margin[0] = box->margin[LEFT];
++				margin[1] = box->margin[RIGHT];
++				/* it may be beside more of them */
++				if (box->height > 0 &&
++						block->float_children != NULL) {
++					x0 = edge;
++					x1 = edge + avail;
++					find_sides(block->float_children, top,
++							top + box->height,
++							&x0, &x1,
++							&left, &right);
++					lm = x0 - edge;
++					rm = edge + avail - x1;
++				}
++			}
++			box->margin[LEFT] = margin[0];
++			box->margin[RIGHT] = margin[1];
++			layout_solve_width(box, avail, box->width, lm, rm,
++					-1, -1);
++		}
++		if (left == NULL && right == NULL)
++			return true;
++		/* no margin takes it out of the room there is */
++		box->margin[LEFT] = max(box->margin[LEFT], lm);
++		used = box->border[LEFT].width + box->padding[LEFT] +
++				box->padding[RIGHT] + box->border[RIGHT].width;
++		room = avail - rm - box->margin[LEFT] - used;
++		if (auto_width && !table && box->width > room &&
++				!replaced) {
++			int min_width = 0;
++
++			layout_find_dimensions(ctx, avail, viewport_height,
++					box, box->style, NULL, NULL, NULL,
++					&min_width, NULL, NULL, NULL, NULL,
++					NULL);
++			box->width = max(room, max(min_width, 0));
++		}
++		if (box->width <= room)
++			return true;
++		next = left == NULL ? right->y + right->height :
++				left->y + left->height;
++		if (right != NULL)
++			next = min(next, right->y + right->height);
++		if (next <= top)
++			return true;
++		top = *y = next;
++	}
++}
++
+ static bool layout_block_context_inner(
+ 		struct box *block,
+ 		int viewport_height,
+@@ -9328,7 +9449,7 @@
+ 	struct box *out_box = NULL;
+ 	int max_neg_margin = 0;
+ 	int y = 0;
+-	int lm, rm;
++	bool ok = true;
+ 	struct box *margin_collapse = NULL;
+ 	bool in_margin = false, empty;
+ 	bool at_top = false, from_top = false;	/* unit 806: in a box whose
+@@ -9648,76 +9769,32 @@
+ 			overflow_y = box_overflow_y(box);
+ 		}
+ 
+-		/* Blocks establishing a block formatting context get minimum
+-		 * left and right margins to avoid any floats. */
+-		lm = rm = 0;
+-
+ 		if (box->type == BOX_FLEX ||
+ 		    box->type == BOX_GRID ||
+ 		    box->type == BOX_BLOCK ||
+ 		    box->flags & IFRAME) {
+-			if (lh__box_is_object(box) == false &&
+-					box->style &&
++			/* unit 824: flex and grid containers too, and what is
++			 * replaced */
++			if (box->style != NULL &&
+ 					(overflow_x != CSS_OVERFLOW_VISIBLE ||
+ 					 overflow_y != CSS_OVERFLOW_VISIBLE ||
+-					 layout_box_is_flow_root(box))) {
+-				/* box establishes new block formatting context
+-				 * so available width may be diminished due to
+-				 * floats. */
+-				int x0, x1, top;
+-				struct box *left, *right;
+-				top = cy + max_pos_margin - max_neg_margin;
+-				top = (top > y) ? top : y;
+-				x0 = cx;
+-				x1 = cx + box->parent->width -
+-						box->parent->padding[LEFT] -
+-						box->parent->padding[RIGHT];
+-				find_sides(block->float_children, top, top,
+-						&x0, &x1, &left, &right);
+-				/* calculate min required left & right margins
+-				 * needed to avoid floats */
+-				lm = x0 - cx;
+-				rm = cx + box->parent->width -
+-						box->parent->padding[LEFT] -
+-						box->parent->padding[RIGHT] -
+-						x1;
+-			}
+-			layout_block_find_dimensions(&content->unit_len_ctx,
+-					box->parent->width,
+-					viewport_height, lm, rm, box);
++					 layout_box_is_flow_root(box) ||
++					 box->type != BOX_BLOCK ||
++					 (box->flags & IFRAME) ||
++					 box->gadget != NULL ||
++					 lh__box_is_replace(box)))
++				ok = layout_beside_floats(content, block, box,
++						viewport_height, cx,
++						max(cy + max_pos_margin -
++							max_neg_margin, y), &y);
++			else
++				layout_block_find_dimensions(
++						&content->unit_len_ctx,
++						box->parent->width,
++						viewport_height, 0, 0, box);
++			if (!ok)
++				return false;
+ 		} else if (box->type == BOX_TABLE) {
+-			if (box->style != NULL) {
+-				enum css_width_e wtype;
+-				css_fixed width = 0;
+-				css_unit unit = CSS_UNIT_PX;
+-
+-				wtype = css_computed_width(box->style, &width,
+-						&unit);
+-
+-				if (wtype == CSS_WIDTH_AUTO) {
+-					/* max available width may be
+-					 * diminished due to floats. */
+-					int x0, x1, top;
+-					struct box *left, *right;
+-					top = cy + max_pos_margin -
+-							max_neg_margin;
+-					top = (top > y) ? top : y;
+-					x0 = cx;
+-					x1 = cx + box->parent->width -
+-						box->parent->padding[LEFT] -
+-						box->parent->padding[RIGHT];
+-					find_sides(block->float_children,
+-						top, top, &x0, &x1,
+-						&left, &right);
+-					/* calculate min required left & right
+-					 * margins needed to avoid floats */
+-					lm = x0 - cx;
+-					rm = cx + box->parent->width -
+-						box->parent->padding[LEFT] -
+-						box->parent->padding[RIGHT] -
+-						x1;
+-				}
+-			}
+ 			/* Unit 809: an absolutely positioned inline table
+ 			 * without a place is an inline-block with this table in
+ 			 * it: that has the size */
+@@ -9729,12 +9806,12 @@
+ 				layout_table_given.width = box->parent->width;
+ 				layout_table_given.height = AUTO;
+ 			}
+-			if (!layout_table(box, box->parent->width - lm - rm,
+-					content))
++			if (!layout_beside_floats(content, block, box,
++					viewport_height, cx,
++					max(cy + max_pos_margin -
++						max_neg_margin, y), &y))
+ 				return false;
+ 			layout_table_given.table = NULL;
+-			layout_solve_width(box, box->parent->width, box->width,
+-					lm, rm, -1, -1);
+ 		}
+ 
+ 		/* Position box: horizontal. */
+@@ -9930,44 +10007,6 @@
+ 				return false;
+ 
+ 		} else if (box->type == BOX_TABLE) {
+-			/* Move down to avoid floats if necessary. */
+-			int x0, x1;
+-			struct box *left, *right;
+-			y = cy;
+-			while (1) {
+-				enum css_width_e wtype;
+-				css_fixed width = 0;
+-				css_unit unit = CSS_UNIT_PX;
+-
+-				wtype = css_computed_width(box->style,
+-						&width, &unit);
+-
+-				x0 = cx;
+-				x1 = cx + box->parent->width;
+-				find_sides(block->float_children, y,
+-						y + box->height,
+-						&x0, &x1, &left, &right);
+-				if (wtype == CSS_WIDTH_AUTO)
+-					break;
+-				if (box->width <= x1 - x0)
+-					break;
+-				if (!left && !right)
+-					break;
+-				else if (!left)
+-					y = right->y + right->height + 1;
+-				else if (!right)
+-					y = left->y + left->height + 1;
+-				else if (left->y + left->height <
+-						right->y + right->height)
+-					y = left->y + left->height + 1;
+-				else
+-					y = right->y + right->height + 1;
+-			}
+-			box->x += x0 - cx;
+-			cx = x0;
+-			box->y += y - cy;
+-			cy = y;
+-
+ 			/* patch 201: top captions sit between the
+ 			 * table's margin and its border box */
+ 			{
