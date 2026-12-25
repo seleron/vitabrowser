@@ -1,0 +1,278 @@
+# netsurf: underlines without gaps (patch 823)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 822)
+#
+#
+# - redraw.c: html_redraw_decorate_line() draws the line under, over or through the text of an element or a block: along the
+#   spaces between the boxes too, not under pictures, inline blocks and the padding of an element. It ends with the text
+#   (it was 1 px longer).
+# - plot.c (Vita): a horizontal or vertical line of 1 px is drawn as a rectangle; as a line it had holes.
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -3989,11 +3989,11 @@
+ 
+ 	switch (dstyle) {
+ 	case CSS_TEXT_DECORATION_STYLE_DOUBLE:
+-		r.x0 = x0; r.x1 = x1;
++		r.x0 = x0; r.x1 = x1 - 1;
+ 		res = ctx->plot->line(ctx, ps, &r);
+ 		if (res != NSERROR_OK) return false;
+ 		r.y0 = y0 + 2; r.y1 = y0 + 2;
+-		r.x0 = x0; r.x1 = x1;
++		r.x0 = x0; r.x1 = x1 - 1;
+ 		return ctx->plot->line(ctx, ps, &r) == NSERROR_OK;
+ 
+ 	case CSS_TEXT_DECORATION_STYLE_DOTTED:
+@@ -4028,7 +4028,7 @@
+ 
+ 	case CSS_TEXT_DECORATION_STYLE_SOLID:
+ 	default:
+-		r.x0 = x0; r.x1 = x1;
++		r.x0 = x0; r.x1 = x1 - 1;	/* it is on the line */
+ 		return ctx->plot->line(ctx, ps, &r) == NSERROR_OK;
+ 	}
+ }
+@@ -4071,6 +4071,117 @@
+ 	}
+ }
+ 
++/** Where a box on a line begins or ends, with its margins. */
++static int html_redraw_line_edge(const struct box *b, bool end)
++{
++	bool start = b->type == BOX_INLINE && b->inline_end != NULL;
++
++	if (b->type == BOX_TEXT)
++		return b->x + (end ? b->width : 0);
++	if (!end)
++		return b->type == BOX_INLINE_END ? b->x :
++				b->x - b->border[LEFT].width - b->margin[LEFT];
++	if (b->type == BOX_INLINE_END)
++		return b->x + b->padding[RIGHT] + b->border[RIGHT].width +
++				b->margin[RIGHT];
++	return b->x + b->padding[LEFT] + (start ? 0 : b->width +
++			b->padding[RIGHT] + b->border[RIGHT].width +
++			b->margin[RIGHT]);
++}
++
++/**
++ * Draw a line along the text of some boxes of an inline container.
++ *
++ * VitaBrowser unit 823: under the spaces between the boxes too, but not under
++ * pictures and the like, or the padding of an element. (Patch 689 made one line
++ * of texts beside each other; an element among them still left a gap.)
++ *
++ * \param from  first box
++ * \param stop  the box after the last, or NULL
++ * \param x,y   place of the inline container
++ */
++static bool html_redraw_decorate_line(const html_content *html,
++		struct box *from, struct box *stop, int x, int y, float scale,
++		unsigned int kind, uint8_t dstyle, float dthick,
++		plot_style_t *style, const struct redraw_context *ctx)
++{
++	struct box *b, *n, *text = NULL;	/* what the line's place is from */
++	int x0 = 0, x1 = 0;
++	bool open = false, done;
++
++	for (b = from; ; b = n) {
++		int part[2][2], i, parts = 0;
++
++		done = b == NULL || b == stop;
++		if (!done && (b->flags & NEW_LINE) && open)
++			done = true;	/* first draw what is there */
++		if (done) {
++			if (open && text != NULL && !html_redraw_decoration_run(
++					ctx, style, (x + x0) * scale,
++					html_redraw_decoration_y(html, text, y,
++						scale, kind, dthick),
++					(x + x1) * scale, dstyle, (int) dthick))
++				return false;
++			open = false;
++			text = NULL;
++			if (b == NULL || b == stop)
++				return true;
++		}
++		n = b->next;
++		if (b->type == BOX_FLOAT_LEFT || b->type == BOX_FLOAT_RIGHT ||
++		    b->type == BOX_BR || (b->type == BOX_INLINE_BLOCK &&
++		    b->style != NULL && (css_computed_position(b->style) ==
++				CSS_POSITION_ABSOLUTE ||
++			css_computed_position(b->style) == CSS_POSITION_FIXED)))
++			continue;
++		if (b->type == BOX_TEXT && b->width > 0) {
++			part[parts][0] = b->x;
++			part[parts++][1] = b->x + b->width;
++		}
++		if (b->space != 0) {
++			struct box *to = n;
++
++			while (to != NULL && to != stop &&
++					(to->type == BOX_FLOAT_LEFT ||
++					 to->type == BOX_FLOAT_RIGHT))
++				to = to->next;
++			if (to != NULL && to->type != BOX_BR &&
++					!(to->flags & NEW_LINE)) {
++				part[parts][0] = html_redraw_line_edge(b, true);
++				part[parts++][1] = html_redraw_line_edge(to,
++						false);
++			}
++		}
++		for (i = 0; i != parts; i++) {
++			bool here = i == 0 && b->type == BOX_TEXT &&
++					b->width > 0;
++
++			if (open && (part[i][0] > x1 + 1 || part[i][0] < x0 ||
++					(here && text != NULL &&
++					 text->y != b->y))) {
++				if (text != NULL && !html_redraw_decoration_run(
++						ctx, style, (x + x0) * scale,
++						html_redraw_decoration_y(html,
++							text, y, scale, kind,
++							dthick),
++						(x + x1) * scale, dstyle,
++						(int) dthick))
++					return false;
++				open = false;
++				/* a space goes with the text before it */
++				if (here)
++					text = NULL;
++			}
++			if (!open)
++				x0 = x1 = part[i][0];
++			open = true;
++			x1 = max(x1, part[i][1]);
++			if (here && text == NULL)
++				text = b;
++		}
++	}
++}
++
+ /**
+  * Plot text decoration for an inline box.
+  *
+@@ -4099,8 +4210,6 @@
+ 				   float dthick,
+ 				   const struct redraw_context *ctx)
+ {
+-	struct box *c;
+-	struct rect rect;
+ 	/* MacSurf: positional init (CW8 C89). plot_style_t order:
+ 	 * stroke_type, stroke_width, stroke_colour, fill_type, fill_colour. */
+ 	plot_style_t plot_style_box = {
+@@ -4127,36 +4236,8 @@
+ 	plot_style_box.stroke_colour = colour;
+ 	plot_style_box.opacity = opacity;	/* Patch 701 */
+ 
+-	/* Patch 689: one run per line, spanning first text box to last.
+-	 * Drawing per BOX_TEXT sibling left a gap at every word split
+-	 * ("patches needing testing" lost the space between "needing"
+-	 * and "testing"). Text boxes on the same y are one line; a
+-	 * change of y starts a new run. */
+-	for (c = box->next; c && c != box->inline_end; ) {
+-		struct box *first, *n;
+-		int run_y;
+-		if (c->type != BOX_TEXT) {
+-			c = c->next;
+-			continue;
+-		}
+-		first = c;
+-		run_y = c->y;
+-		rect.x0 = (x + c->x) * scale;
+-		rect.x1 = (x + c->x + c->width) * scale;
+-		for (n = c->next; n && n != box->inline_end &&
+-		     n->type == BOX_TEXT && n->y == run_y; n = n->next) {
+-			rect.x1 = (x + n->x + n->width) * scale;
+-		}
+-		rect.y0 = html_redraw_decoration_y(html, first, y, scale,
+-						   kind, dthick);
+-		if (!html_redraw_decoration_run(ctx, &plot_style_box,
+-				rect.x0, rect.y0, rect.x1, dstyle,
+-				(int)dthick)) {
+-			return false;
+-		}
+-		c = n; /* first box not in the run (may be the next line) */
+-	}
+-	return true;
++	return html_redraw_decorate_line(html, box->next, box->inline_end, x, y,
++			scale, kind, dstyle, dthick, &plot_style_box, ctx);
+ }
+ 
+ 
+@@ -4188,7 +4269,6 @@
+ 				  const struct redraw_context *ctx)
+ {
+ 	struct box *c;
+-	struct rect rect;
+ 	/* MacSurf: positional init (CW8 C89). plot_style_t order:
+ 	 * stroke_type, stroke_width, stroke_colour, fill_type, fill_colour. */
+ 	plot_style_t plot_style_box = {
+@@ -4215,40 +4295,18 @@
+ 	plot_style_box.stroke_colour = colour;
+ 	plot_style_box.opacity = opacity;	/* Patch 701 */
+ 
+-	/* Draw through text descendants. Patch 689: as in the inline
+-	 * case, consecutive text children on one line form a single run
+-	 * (first x to last x+width), so word splits do not gap; nested
+-	 * containers recurse and flush their own runs. */
+-	for (c = box->children; c; ) {
+-		if (c->type == BOX_TEXT) {
+-			struct box *first = c, *n;
+-			int run_y = c->y;
+-			rect.x0 = (x + c->x) * scale;
+-			rect.x1 = (x + c->x + c->width) * scale;
+-			for (n = c->next; n && n->type == BOX_TEXT &&
+-			     n->y == run_y; n = n->next) {
+-				rect.x1 = (x + n->x + n->width) * scale;
+-			}
+-			rect.y0 = html_redraw_decoration_y(html, first, y,
+-							   scale, kind, dthick);
+-			if (!html_redraw_decoration_run(ctx, &plot_style_box,
+-					rect.x0, rect.y0, rect.x1, dstyle,
+-					(int)dthick)) {
+-				return false;
+-			}
+-			c = n;
+-		} else if ((c->type == BOX_INLINE_CONTAINER) ||
+-			   (c->type == BOX_BLOCK)) {
+-			if (!html_redraw_text_decoration_block(html, c,
++	/* Draw through text descendants; nested containers recurse. */
++	if (box->type == BOX_INLINE_CONTAINER)
++		return html_redraw_decorate_line(html, box->children, NULL,
++				x, y, scale, kind, dstyle, dthick,
++				&plot_style_box, ctx);
++	for (c = box->children; c != NULL; c = c->next)
++		if ((c->type == BOX_INLINE_CONTAINER || c->type == BOX_BLOCK) &&
++				!html_redraw_text_decoration_block(html, c,
+ 					x + c->x, y + c->y,
+ 					scale, colour, opacity, kind, dstyle,
+ 					dthick, ctx))
+-				return false;
+-			c = c->next;
+-		} else {
+-			c = c->next;
+-		}
+-	}
++			return false;
+ 	return true;
+ }
+ 
+diff --git a/frontends/vita/plot.c b/frontends/vita/plot.c
+--- a/frontends/vita/plot.c
++++ b/frontends/vita/plot.c
+@@ -470,6 +470,15 @@
+ 		if (!clip_prepare(min(x0, x1), min(y0, y1),
+ 				  max(x0, x1) + 1, max(y0, y1) + 1))
+ 			return;
++		if (x0 == x1 || y0 == y1) {
++			/* unit 823: a rectangle, both ends in it. A line
++			 * between corners of pixels had holes: which ones
++			 * it covers is a matter of rounding. */
++			vita_plot_fill_rect(min(x0, x1), min(y0, y1),
++					max(x0, x1) + 1, max(y0, y1) + 1,
++					c, bucket);
++			return;
++		}
+ 		vita_plot_calls++;
+ 		vita2d_draw_line((float)x0, (float)y0, (float)x1, (float)y1,
+ 				 rgba);

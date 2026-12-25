@@ -683,7 +683,8 @@ static void test_backend(void)
 		      "text: weight 700 is bold:\n%s", vlog);
 	}
 
-	/* Lines: 1px -> draw_line; thick horizontal -> exact rect. */
+	/* Lines: exact rects. One of 1px has both its ends in it (unit 823;
+	 * vita2d_draw_line() left pixels out at some lengths). */
 	full_clip();
 	s = style0(); s.stroke_type = PLOT_OP_TYPE_SOLID; s.stroke_colour = 0x00ff00;
 	s.stroke_width = 1 << 10;
@@ -691,7 +692,7 @@ static void test_backend(void)
 	P->line(&ctx, &s, &r);
 	s.stroke_width = 4 << 10;
 	P->line(&ctx, &s, &r);
-	CHECK(has_line("line 0 5 100 5 #ff00ff00") && has_line("rect 0 3 100 4 #ff00ff00"),
+	CHECK(has_line("rect 0 5 101 1 #ff00ff00") && has_line("rect 0 3 100 4 #ff00ff00"),
 	      "lines:\n%s", vlog);
 
 	/* Polygon -> fan; disc -> fill_circle. */
@@ -871,6 +872,19 @@ static int replay_matches(const char *stream, const char *name)
 			if (cx1 > cx0 && cy1 > cy0 && bucket > 0 && ic > ia && id > ib)
 				elen += (size_t)snprintf(expect + elen, sizeof(expect) - elen,
 					"rect %d %d %d %d a%u\n", ia, ib, ic - ia, id - ib,
+					(vita_plot_rgba(0, bucket) >> 24));
+		} else if (sscanf(line, "PLOT LINE X0 %d Y0 %d X1 %d Y1 %d", &a, &b, &c, &d) == 4 &&
+			   (a == c || b == d)) {
+			/* unit 823: a rect with both ends, cut to the clip */
+			int x0 = a < c ? a : c, y0 = b < d ? b : d;
+			int x1 = (a < c ? c : a) + 1, y1 = (b < d ? d : b) + 1;
+			if (x0 < cx0) x0 = cx0;
+			if (y0 < cy0) y0 = cy0;
+			if (x1 > cx1) x1 = cx1;
+			if (y1 > cy1) y1 = cy1;
+			if (bucket > 0 && x1 > x0 && y1 > y0)
+				elen += (size_t)snprintf(expect + elen, sizeof(expect) - elen,
+					"rect %d %d %d %d a%u\n", x0, y0, x1 - x0, y1 - y0,
 					(vita_plot_rgba(0, bucket) >> 24));
 		} else if (strncmp(line, "PLOT POLY ", 10) == 0) {
 			int x[4], y[4];

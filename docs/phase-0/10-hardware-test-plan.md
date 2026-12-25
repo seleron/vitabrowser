@@ -38374,3 +38374,22 @@ Memory-error build (ASan, leaks, UBSan), together with unit 823: 902 pages, no r
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate822.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 823: underlines without gaps
+
+**Problem.** In an underlined block or link with elements in it ("one **two** three") the line had a gap at each space beside the element. Lines of 1 px had holes of 1 px at some lengths (146 px: three of them), and ended 1 px after the text.
+
+**Fix (patch 823).** `redraw.c`: `html_redraw_decorate_line()` goes along the boxes of a line for both cases (an element, a block) and draws one line from text to text, under the spaces between them too, but not under pictures, inline blocks and padding. `plot.c` of the Vita frontend: a horizontal or vertical line of 1 px is a rectangle, as thicker ones were.
+
+**Tests.** `CSS-823-underline-gaps`: 22 rows (elements, padding, pictures, justified and wrapped lines, overline, line-through); 2264 points of Chromium's picture, all the same. On build 822 1 of the 22 rows is as in Chromium.
+9 disarms, 6 noticed. Not noticed on this page: the space at the end of a line, the start of a new line and boxes placed elsewhere.
+726 comparable pages against Chromium's first screens: mean distance 0.918 before, 0.916 after; none is farther (the four that are closer depend on timing).
+Memory-error build (ASan, leaks, UBSan): 902 pages, no report
+
+The first gate was red: the plotter's own test (`tools/test_vita_plotter.c`) asked for a line call for 1 px. It asks for the rectangle over the same pixels now, both ends in it, and the check of the replayed pictures, which left lines out, compares where they are too.
+
+**Left.** A larger or raised text in an underlined block has a line of its own height; Chromium draws one line for all of it.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate823.log exit 0, on the stack through the unit before it.
