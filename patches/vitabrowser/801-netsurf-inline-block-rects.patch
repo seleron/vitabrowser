@@ -1,0 +1,235 @@
+# netsurf: the rectangle of an inline that has block boxes in it (patch 801)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 800)
+#
+#
+# - redraw.c, html_inline_fragments(): goes on past the blocks: the lines before, the blocks between two
+#   lines as one box as wide as their container, the lines after.
+# - macsurf_qjs.c: getBoundingClientRect(), offsetWidth, offsetHeight, getClientRects() and offsetX of a
+#   link around a card came out 0 or 10000 wide.
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -3024,51 +3024,112 @@
+ int html_inline_fragments(const css_unit_ctx *unit_len_ctx, struct box *box,
+ 		struct rect *out, int max)
+ {
+-	struct box *ib;
++	struct box *ib, *line, *cb;
+ 	struct rect b;
+ 	plot_font_style_t own, fs;
+-	int n = 0, ascent, high;
++	int n = 0, ascent, high, ox, oy, tall = box->height;
++	bool fresh = false;
+ 
+ 	if (box->type != BOX_INLINE || box->inline_end == NULL ||
+ 	    box->style == NULL)
+ 		return 0;
+ 	font_plot_style_from_css(unit_len_ctx, box->style, &own);
+-	ascent = font_plot_style_baseline(&own, box->height);
+-	high = box->border[TOP].width + box->padding[TOP] + box->height +
++	/* unit 801: with nothing on its first line, that is 0 high */
++	if (box->inline_end->parent != box->parent)
++		for (ib = box->inline_end; ib != NULL && tall == 0; ib = ib->prev)
++			tall = ib->height;
++	ascent = font_plot_style_baseline(&own, tall);
++	high = box->border[TOP].width + box->padding[TOP] + tall +
+ 			box->padding[BOTTOM] + box->border[BOTTOM].width;
+ 	b.x0 = -box->border[LEFT].width;
+ 	b.x1 = b.x0;
+ 	b.y0 = -box->border[TOP].width;
+ 	b.y1 = b.y0 + high;
+-	for (ib = box; ib != NULL; ib = ib->next) {
+-		if (ib->type == BOX_FLOAT_LEFT || ib->type == BOX_FLOAT_RIGHT)
+-			continue;
+-		if ((ib->flags & NEW_LINE) && ib != box) {
++	ox = box->x;
++	oy = box->y;
++	ib = box;
++	line = box->parent;
++	for (;;) {
++		for (; ib != NULL; ib = ib->next) {
++			if (ib->type == BOX_FLOAT_LEFT ||
++			    ib->type == BOX_FLOAT_RIGHT)
++				continue;
++			if (((ib->flags & NEW_LINE) || fresh) && ib != box) {
++				if (!fresh) {
++					if (n < max)
++						out[n] = b;
++					n++;
++				}
++				fresh = false;
++				b.x0 = ib->x - ox - ib->border[LEFT].width;
++				b.y0 = ib->y - oy;
++				if (ib->style != NULL) {
++					font_plot_style_from_css(unit_len_ctx,
++							ib->style, &fs);
++					b.y0 += font_plot_style_baseline(&fs,
++							ib->height) - ascent;
++					if (ib->type == BOX_INLINE ||
++					    ib->type == BOX_INLINE_END)
++						b.y0 += ib->padding[TOP];
++				}
++				b.y0 -= box->padding[TOP] +
++						box->border[TOP].width;
++				b.y1 = b.y0 + high;
++			}
++			b.x1 = ib->x - ox + ib->padding[LEFT] + ib->width;
++			if (ib != box)	/* those are at its end */
++				b.x1 += ib->padding[RIGHT] +
++						ib->border[RIGHT].width;
++			if (ib == box->inline_end)
++				break;
++		}
++		if (!fresh) {
++			if (b.x1 <= b.x0)	/* nothing on it: no line */
++				b.y1 = b.y0;
+ 			if (n < max)
+ 				out[n] = b;
+ 			n++;
+-			b.x0 = ib->x - box->x - ib->border[LEFT].width;
+-			b.y0 = ib->y - box->y;
+-			if (ib->style != NULL) {
+-				font_plot_style_from_css(unit_len_ctx,
+-						ib->style, &fs);
+-				b.y0 += font_plot_style_baseline(&fs,
+-						ib->height) - ascent;
+-				if (ib->type == BOX_INLINE ||
+-				    ib->type == BOX_INLINE_END)
+-					b.y0 += ib->padding[TOP];
++		}
++		if (ib != NULL || line == NULL || (cb = line->parent) == NULL ||
++		    box->inline_end->parent == box->parent)
++			break;
++
++		/* Unit 801: block boxes in the inline cut it. Those between two
++		 * lines are one box, as wide as what they are all in. */
++		ox = box->parent->x + box->x;
++		oy = box->parent->y + box->y;
++		fresh = true;
++		for (line = line->next; line != NULL &&
++				line->type != BOX_INLINE_CONTAINER;
++				line = line->next) {
++			if (line->style != NULL && (css_computed_position(
++					line->style) == CSS_POSITION_ABSOLUTE ||
++			    css_computed_position(line->style) ==
++					CSS_POSITION_FIXED))
++				continue;
++			if (fresh) {
++				b.x0 = cb->padding[LEFT] - ox;
++				b.x1 = b.x0 + cb->width;
++				b.y0 = line->y - line->border[TOP].width - oy;
++				fresh = false;
+ 			}
+-			b.y0 -= box->padding[TOP] + box->border[TOP].width;
+-			b.y1 = b.y0 + high;
++			b.y1 = line->y + line->padding[TOP] + line->height +
++					line->padding[BOTTOM] +
++					line->border[BOTTOM].width - oy;
++		}
++		if (!fresh) {
++			if (n < max)
++				out[n] = b;
++			n++;
+ 		}
+-		b.x1 = ib->x - box->x + ib->padding[LEFT] + ib->width +
+-				ib->padding[RIGHT] + ib->border[RIGHT].width;
+-		if (ib == box->inline_end)
++		if (line == NULL)
+ 			break;
++		fresh = true;
++		ib = line->children;
++		ox -= line->x;
++		oy -= line->y;
+ 	}
+-	if (n < max)
+-		out[n] = b;
+-	return n + 1;
++	return n;
+ }
+ 
+ /**
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -12154,11 +12154,52 @@
+  * that union is what getBoundingClientRect and offsetWidth/Height
+  * answer for an inline in every browser. Returns false when the box is
+  * not such an inline or the extent is not laid out yet. */
+-static bool qjs_inline_extent(const struct box *b, int *x0, int *y0,
++static bool qjs_inline_extent(JSContext *ctx, struct box *b, int *x0, int *y0,
+ 		int *x1, int *y1)
+ {
+ 	if (b->type != BOX_INLINE || b->inline_end == NULL)
+ 		return false;
++	if (b->inline_end->parent != b->parent) {
++		/* unit 801: with block boxes in it */
++		extern int html_inline_fragments(const css_unit_ctx *u,
++				struct box *box, struct rect *out, int max);
++		struct content *c = qjs_get_content_for_ctx(ctx);
++		struct rect small[16], *few = small;
++		int i, k, n = 0;
++
++		if (c == NULL || c->handler == NULL ||
++		    c->handler->type() != CONTENT_HTML ||
++		    !qjs_box_chain_ok(b))
++			return false;
++		k = html_inline_fragments(
++				&((struct html_content *) c)->unit_len_ctx,
++				b, few, 16);
++		if (k > 16) {
++			few = malloc((size_t) k * sizeof(*few));
++			if (few == NULL)
++				return false;
++			k = html_inline_fragments(&((struct html_content *)
++					c)->unit_len_ctx, b, few, k);
++		}
++		for (i = 0; i < k; i++) {
++			if (few[i].x1 <= few[i].x0 || few[i].y1 <= few[i].y0)
++				continue;
++			if (n == 0 || few[i].x0 < *x0)
++				*x0 = few[i].x0;
++			if (n == 0 || few[i].y0 < *y0)
++				*y0 = few[i].y0;
++			if (n == 0 || few[i].x1 > *x1)
++				*x1 = few[i].x1;
++			if (n == 0 || few[i].y1 > *y1)
++				*y1 = few[i].y1;
++			n++;
++		}
++		if (few != small)
++			free(few);
++		if (n == 0)
++			*x0 = *y0 = *x1 = *y1 = 0;
++		return true;
++	}
+ 	if (b->descendant_x1 < b->descendant_x0 ||
+ 	    b->descendant_y1 < b->descendant_y0 ||
+ 	    b->descendant_x0 <= -QJS_LAYOUT_SANE_MAX ||
+@@ -12508,7 +12549,7 @@
+ 				qjs_geom_prelayout_latch(tc);
+ 		}
+ 	}
+-	if (b != NULL && qjs_inline_extent(b, &ix0, &iy0, &ix1, &iy1)) {
++	if (b != NULL && qjs_inline_extent(ctx, b, &ix0, &iy0, &ix1, &iy1)) {
+ 		/* patch 202: an inline's rect is its fragments' union */
+ 		qjs_box_origin(b, &x, &y);
+ 		x += ix0 - macsurf_qjs_scroll_x();
+@@ -12838,7 +12879,7 @@
+ 	if (magic == QJS_M_OFFW || magic == QJS_M_OFFH) {
+ 		int ix0, iy0, ix1, iy1;
+ 
+-		if (qjs_inline_extent(b, &ix0, &iy0, &ix1, &iy1)) {
++		if (qjs_inline_extent(ctx, b, &ix0, &iy0, &ix1, &iy1)) {
+ 			v = (magic == QJS_M_OFFW) ? ix1 - ix0 : iy1 - iy0;
+ 			goto metric_done;
+ 		}
+@@ -14387,7 +14428,7 @@
+ 					    qjs_box_chain_ok(ev_b)) {
+ 						int bx = 0, by = 0, ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+ 						qjs_box_origin_drawn(ev_b, &bx, &by);
+-						if (qjs_inline_extent(ev_b, &ix0, &iy0, &ix1, &iy1)) {
++						if (qjs_inline_extent(ctx, ev_b, &ix0, &iy0, &ix1, &iy1)) {
+ 							/* Patch 681: the inline
+ 							 * extent is the border
+ 							 * box (descendant_x0 is

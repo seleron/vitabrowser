@@ -960,6 +960,7 @@ CSS-798-root file:///app0:/testpages/CSS-798-root.html
 JS-799-clearfix file:///app0:/testpages/JS-799-clearfix.html
 JS-799-below file:///app0:/testpages/JS-799-below.html
 JS-800-contents file:///app0:/testpages/JS-800-contents.html
+JS-801-inline-blocks file:///app0:/testpages/JS-801-inline-blocks.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4275,6 +4276,11 @@ r800=$(pgseg JS-800-contents | sed -n 's/.*\(DC800: [0-9]*\/[0-9]* passed\).*/\1
 echo "  JS-800-contents: ${r800:-no result} (DC800: 696/696 passed)"
 pgseg JS-800-contents | grep -o '\[js\] DC800 FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r800" = "DC800: 696/696 passed" ] || fail "children of display: contents (JS-800-contents)"
+# Unit 801: rectangles of inlines with block boxes in them.
+r801=$(pgseg JS-801-inline-blocks | sed -n 's/.*\(IB801: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-801-inline-blocks: ${r801:-no result} (IB801: 490/490 passed)"
+pgseg JS-801-inline-blocks | grep -o '\[js\] IB801 FAIL.*' | head -8 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r801" = "IB801: 490/490 passed" ] || fail "inlines around blocks (JS-801-inline-blocks)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

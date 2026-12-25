@@ -37921,3 +37921,21 @@ Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 page
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate800.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 801: the rectangle of an inline that has block boxes in it
+
+**Problem.** Seen on bbc.com/news while looking for unit 800: `<a><div>card</div></a>`, the usual link around a card, was 0 or 10000 px wide for scripts. The end of such an inline is in another line box than its start, with the blocks between them.
+
+**Fix (patch 801).** `html_inline_fragments()` (761) goes on past the blocks: the lines before, the blocks between two lines as one box as wide as their container, the lines after. `getBoundingClientRect()`, `offsetWidth`, `offsetHeight`, `getClientRects()` and an event's `offsetX`, `offsetY` use it.
+
+**Tests.** `JS-801-inline-blocks`: 490 of 490 numbers as Chromium's.
+Taking out six parts one by one: all noticed.
+
+Memory-error build (ASan, leaks, UBSan) with units 800 to 803 together: 823 pages, no report.
+726 still pages against Chromium's picture, units 800 to 803 together: mean distance 0.960 to 0.952, 14 pages closer by more than 0.1, two 0.2 farther that load in steps (24.949 and 24.954 when run alone).
+
+**Left.** A `position: relative` inline does not move the blocks in it. `offsetWidth` of an inline around an empty block is 0, not the container's width.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate801.log exit 0, on the stack through the unit before it.
