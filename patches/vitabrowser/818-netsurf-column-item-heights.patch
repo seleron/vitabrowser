@@ -1,0 +1,319 @@
+# netsurf: the heights of column items, and per cent heights in flex and grid items (patch 818)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 817)
+#
+#
+# - layout_flex.c: an item of a column is laid out again in the height flexing gave it, as a definite one, whatever its
+#   style says; also a set flex-basis in a column of no set height. A stretched block in a row is definite for per cents.
+# - layout_grid.c: per cent heights of items are of their area and auto until the rows are known (they were of the whole
+#   grid); a stretched block is definite for the per cents in it.
+# - layout_internal.h: lh__has_pct_height(): is there anything in a block for which that matters?
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -184,6 +184,7 @@
+ 	int content_main;
+ 	size_t line;
+ 
++	bool main_set;		/**< unit 818: the box has its flexed height */
+ 	bool freeze;
+ 	bool min_violation;
+ 	bool max_violation;
+@@ -564,6 +565,63 @@
+ 	return success;
+ }
+ 
++/** Unit 818: a flex container that is about to be laid out in a height its
++ * own container gave it, whatever its style says; -1 for none. */
++static const struct box *flex_used_box = NULL;
++static int flex_used_height = -1;
++
++/**
++ * Lay a column's item out in the height it has from flexing.
++ *
++ * VitaBrowser unit 818: that is its used height (CSS Flexbox 9.4.7), and a
++ * definite one (9.8). A nested flex or grid container read its style again
++ * and went back to the height of its content: a page made of a header and a
++ * `flex: 1` below it (gitlab.com) had everything in that at the top, centred
++ * in nothing, and a per cent height in a block was none.
++ *
++ * \param[in] ctx     Flex layout context, of a column
++ * \param[in] item    Item to lay out, with its flexed height
++ * \param[in] height  that height
++ * \return true on success false on failure
++ */
++static bool layout_flex__item_in_height(const struct flex_ctx *ctx,
++		const struct flex_item_data *item, int height)
++{
++	struct box *b = item->box;
++	bool flex = b->type == BOX_FLEX || b->type == BOX_INLINE_FLEX;
++	bool grid = b->type == BOX_GRID || b->type == BOX_INLINE_GRID;
++	bool definite = (b->flags & VB_DEFINITE_HEIGHT) != 0;
++	bool success;
++
++	if (b->type == BOX_TABLE || b->object != NULL)
++		return layout_flex_item(ctx, item, b->width);
++	if (!flex && !grid) {
++		/* what is in a block only sees it in a per cent height, and
++		 * then only one that is known before the layout */
++		if (ctx->available_main == AUTO || !lh__has_pct_height(b))
++			return layout_flex_item(ctx, item, b->width);
++		b->flex_layout_gen = macsurf_layout_pass_gen - 1;
++	}
++
++	b->height = height;
++	b->flags |= VB_DEFINITE_HEIGHT;
++	if (flex) {
++		flex_used_box = b;
++		flex_used_height = height;
++	}
++	if (grid)
++		grid = layout_grid_stretch_begin(b, height);
++	success = layout_flex_item(ctx, item, b->width);
++	if (grid)
++		layout_grid_stretch_end();
++	flex_used_box = NULL;	/* not used if the layout was skipped */
++	if (!definite)
++		b->flags &= ~VB_DEFINITE_HEIGHT;
++	if (success)
++		b->height = height;
++	return success;
++}
++
+ /**
+  * The height of what is in a column's item, for its automatic minimum size
+  * (CSS Flexbox 4.5: the smaller of this and a height that is set).
+@@ -1905,6 +1963,17 @@
+ 			if (h < 0)
+ 				h = 0;
+ 			b->height = h;
++			item->main_set = true;	/* unit 818 */
++		} else if (!ctx->horizontal && !lh__box_is_flex_out_of_flow(b) &&
++				ctx->available_main == AUTO &&
++				item->basis == CSS_FLEX_BASIS_SET &&
++				item->main_size >= 0 &&
++				item->main_size <= FLEX_SAFE_MAX) {
++			/* unit 818: nothing to share, but `flex: 0 0 70px` is
++			 * 70px high, and the container has room for that */
++			b->height = max(0, item->main_size -
++					lh__delta_outer_main(ctx->flex, b));
++			item->main_set = true;
+ 		}
+ 
+ 		box_size_main = lh__box_size_main(ctx->horizontal, b);
+@@ -2192,6 +2261,17 @@
+ 		align = lh__box_align_self(ctx->flex, b);
+ 		unstretched = *box_size_cross;
+ 
++		/* unit 818: what is stretched is laid out below */
++		if (item->main_set && (align != CSS_ALIGN_SELF_STRETCH ||
++				b->margin[cross_start] == AUTO ||
++				b->margin[cross_end] == AUTO ||
++				!lh__box_size_cross_is_auto(false, b))) {
++			int height = b->height;
++
++			(void) layout_flex__item_in_height(ctx, item, height);
++			b->height = height;
++		}
++
+ 		/* unit 749: margins of auto take the free space and leave
+ 		 * nothing to align; there is none to take when it is less
+ 		 * than nothing */
+@@ -2284,12 +2364,23 @@
+ 					 * already set, and clear only that bit
+ 					 * afterwards. */
+ 					bool had_definite = (b->flags & VB_DEFINITE_HEIGHT) != 0;
++					bool pct = ctx->horizontal &&
++						b->type == BOX_BLOCK &&
++						lh__has_pct_height(b);
+ 					bool hold = ctx->horizontal &&
+ 						(b->type == BOX_FLEX ||
+-						 b->type == BOX_INLINE_FLEX);
++						 b->type == BOX_INLINE_FLEX ||
++						 pct);	/* unit 818 */
++					if (pct)
++						b->flex_layout_gen =
++						macsurf_layout_pass_gen - 1;
+ 					if (hold && !had_definite)
+ 						b->flags |= VB_DEFINITE_HEIGHT;
+-					if (!layout_flex_item(ctx, item, b->width)) {
++					if (item->main_set ?
++						!layout_flex__item_in_height(
++							ctx, item, b->height) :
++						!layout_flex_item(ctx, item,
++							b->width)) {
+ 						if (hold && !had_definite)
+ 							b->flags &= ~VB_DEFINITE_HEIGHT;
+ 						if (gst)
+@@ -2733,6 +2824,12 @@
+ 				flex->height == AUTO && preset_h != AUTO)
+ 			flex->height = preset_h;
+ 	}
++	if (flex == flex_used_box) {	/* unit 818: min and max are in it */
++		flex->height = flex_used_height;
++		flex_used_box = NULL;
++		max_height = -1;
++		min_height = 0;
++	}
+ 
+ 	/* VitaBrowser unit 629: a definite height is clamped by min- and
+ 	 * max-height BEFORE its lines are placed, so align-items / content
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -434,6 +434,7 @@
+ 	/* contributions to the axis being sized, 1/64 px */
+ 	int c_auto, c_min, c_max;
+ 	int cell_w;		/* px, what it was laid out in */
++	bool pct_height;	/**< unit 818: its height is of its area's */
+ };
+ 
+ struct grid_layout {
+@@ -2552,6 +2553,16 @@
+ 		(void) layout_table_item(b, it->cell_w, b->width, height,
+ 				content);
+ 		return;
++	} else if (b->type == BOX_BLOCK && lh__has_pct_height(b) &&
++			(b->flags & VB_DEFINITE_HEIGHT) == 0 &&
++			grid_stretch_depth < GRID_STRETCH_DEPTH_MAX) {
++		/* unit 818: per cent heights in it are of the new one */
++		grid_stretch_depth++;
++		b->height = height;
++		b->flags |= VB_DEFINITE_HEIGHT;
++		(void) layout_block_context(b, -1, content);
++		b->flags &= ~VB_DEFINITE_HEIGHT;
++		grid_stretch_depth--;
+ 	}
+ 	b->height = height;
+ 	layout_center_control(b);	/* unit 730 */
+@@ -2664,7 +2675,8 @@
+ 	/* unit 616: a stretched item takes its stretched height as definite */
+ 	if (grid_stretch_box == grid) {
+ 		grid_stretch_box = NULL;
+-		if (grid->height == AUTO)
++		/* unit 818: whatever its style says, for an item of a column */
++		if (grid->height == AUTO || (grid->flags & VB_DEFINITE_HEIGHT))
+ 			grid->height = grid_stretch_h;
+ 	}
+ 
+@@ -2706,7 +2718,20 @@
+ 
+ 		it->cell_w = grid__px(from + grid__area(&g, it, 0)) -
+ 				grid__px(from);
+-		grid__lay_item(grid, it, content);
++		if (b->style != NULL && lh__is_pct_height(b->style)) {
++			/* unit 818: per cents are of the item's area, which
++			 * the rows are not there to give yet: auto until then
++			 * (CSS Grid 11.5, CSS Sizing 5.2.1). They were of the
++			 * whole grid, and each item as tall as all rows. */
++			int saved = grid->height;
++
++			it->pct_height = true;
++			grid->height = AUTO;
++			grid__lay_item(grid, it, content);
++			grid->height = saved;
++		} else {
++			grid__lay_item(grid, it, content);
++		}
+ 
+ 		it->c_min = it->c_max = it->c_auto =
+ 				grid__u(grid__outer_height(b, b->height));
+@@ -2719,8 +2744,8 @@
+ 			if ((css_computed_overflow_y(b->style) !=
+ 					CSS_OVERFLOW_VISIBLE ||
+ 			     !css_computed_min_height_is_auto(b->style)) &&
+-			    css_computed_height(b->style, &l, &u) !=
+-					CSS_HEIGHT_SET) {
++			    (css_computed_height(b->style, &l, &u) !=
++					CSS_HEIGHT_SET || u == CSS_UNIT_PCT)) {
+ 				int h = grid__least_height(b,
+ 						&content->unit_len_ctx);
+ 
+@@ -2795,8 +2820,22 @@
+ 		const int area_h = grid__area(&g, it, 1);
+ 		const int start = rtl ? RIGHT : LEFT;
+ 		int room, left, outer_w;
++		css_fixed len = 0;
++		css_unit unit = CSS_UNIT_PX;
+ 		uint8_t js, as = align_items;
+ 
++		if (it->pct_height) {	/* unit 818: now in its area */
++			int saved = grid->height;
++			bool definite = (grid->flags & VB_DEFINITE_HEIGHT) != 0;
++
++			grid->height = grid__px(from + area_h) - grid__px(from);
++			grid->flags |= VB_DEFINITE_HEIGHT;
++			grid__lay_item(grid, it, content);
++			if (!definite)
++				grid->flags &= ~VB_DEFINITE_HEIGHT;
++			grid->height = saved;
++		}
++
+ 		/* across: the column axis runs from the right in rtl */
+ 		js = layout_grid_justify_effective(grid, b);
+ 		outer_w = (b->width + lh__delta_outer_width(b)) * GRID_U;
+@@ -2834,7 +2873,14 @@
+ 				b->width = lh__ratio_other(b, b->height + grow,
+ 						false);
+ 			}
+-			if (grow != 0)
++			/* unit 818: or as high as its area already, which is
++			 * what per cent heights in it are of */
++			if (grow != 0 || (b->type == BOX_BLOCK &&
++					b->object == NULL && b->style != NULL &&
++					grid__px(from + area_h) - grid__px(from) ==
++					grid__outer_height(b, b->height) &&
++					css_computed_height(b->style, &len,
++						&unit) == CSS_HEIGHT_AUTO))
+ 				grid__stretch_item(grid, it, b->height + grow,
+ 						content);
+ 		}
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -790,6 +790,45 @@
+ 	return -1;
+ }
+ 
++/** Unit 818: does a style have a height, or a limit to it, in per cent? */
++static inline bool lh__is_pct_height(const css_computed_style *style)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	if (css_computed_height(style, &len, &unit) == CSS_HEIGHT_SET &&
++			(unit == CSS_UNIT_PCT || vb_unit_is_calc(unit)))
++		return true;
++	if (css_computed_max_height(style, &len, &unit) ==
++			CSS_MAX_HEIGHT_SET &&
++			(unit == CSS_UNIT_PCT || vb_unit_is_calc(unit)))
++		return true;
++	return css_computed_min_height(style, &len, &unit) ==
++			CSS_MIN_HEIGHT_SET &&
++			(unit == CSS_UNIT_PCT || vb_unit_is_calc(unit));
++}
++
++/**
++ * Unit 818: is there a per cent height among the boxes a block is the
++ * containing block of? They change when the block gets a definite height.
++ */
++static inline bool lh__has_pct_height(const struct box *b)
++{
++	const struct box *c;
++
++	for (c = b->children; c != NULL; c = c->next) {
++		if (c->type == BOX_INLINE_CONTAINER ||
++				c->type == BOX_FLOAT_LEFT ||
++				c->type == BOX_FLOAT_RIGHT) {
++			if (lh__has_pct_height(c))
++				return true;
++		} else if (c->style != NULL && lh__is_pct_height(c->style)) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /* ---- unit 786: aspect-ratio ----------------------------------------------- */
+ 
+ /** The size an iframe, a video or a canvas has when nothing says otherwise;

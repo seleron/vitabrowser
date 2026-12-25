@@ -999,6 +999,7 @@ JS-815-gc http://127.0.0.1:$HP/JS-815-gc.html
 JS-816-sheet-race http://127.0.0.1:$HP/JS-816-sheet-race.html
 JS-817-oom http://127.0.0.1:$HP/JS-817-oom.html
 JS-817-nav http://127.0.0.1:$HP/JS-817-nav.html
+HTML-818-column-items file:///app0:/testpages/HTML-818-column-items.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4494,6 +4495,11 @@ o817=$(pgseg JS-817-oom | sed -n 's/.*\(JS-817-oom: [0-9]*\/[0-9]* passed\).*/\1
 n817=$(pgseg JS-817-nav | sed -n 's/.*\(JS-817-nav: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  ${o817:-JS-817-oom: no result} (8/8); ${n817:-JS-817-nav: no result} (10/10)"
 [ "$o817" = "JS-817-oom: 8/8 passed" ] && [ "$n817" = "JS-817-nav: 10/10 passed" ] || fail "script memory runs out (JS-817-oom, JS-817-nav)"
+# Unit 818: items of a column, and per cent heights in flex and grid items (rectangles are Chromium's).
+s818=$(pgseg HTML-818-column-items | sed -n 's/.*\(CI818: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  HTML-818-column-items: ${s818:-no result} (CI818: 249/249 passed)"
+pgseg HTML-818-column-items | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s818" = "CI818: 249/249 passed" ] || fail "heights of column items (HTML-818-column-items)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

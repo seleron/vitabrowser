@@ -38281,3 +38281,24 @@ Memory-error build (ASan, leaks, UBSan; QuickJS with ASan too): 896 pages, no re
 Not run on the Vita (QuickJS and the files compile for it).
 
 **Gate.** gate817.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 818: what is in a column's items gets their height
+
+**Problem.** gitlab.com's project page was blank below its header. Its panel is a grid with `flex: 1` in a column; the item got its height (496 px), but the grid in that place was laid out in the height of its content, 58 px. Behind it several faults:
+- An item of a column that is a flex or grid container went back to the height of its content when it was laid out again: rows of `1fr`, `align-items: center` and `flex: 1` in it had no room to share. One with a height of its own that was shrunk kept what was in it at the old size.
+- A per cent height in a block that is a stretched item (of a row, a column or a grid) came to nothing.
+- A per cent height of a grid item was of the whole grid, not of the item's area: with two rows each item was as tall as both.
+- `flex: 1` gave a basis of 0px, not 0%; a scroller with it in a column of no set height was not counted in that height. `flex: 0 0 70px` was not 70px high there.
+
+**Fix (patch 818, netsurf and libcss).** `layout_flex.c`: such an item is laid out again in its flexed height, which counts as definite. `layout_grid.c`: per cent heights of items are auto until the rows are known and of the item's area then. `flex.c`: 0%.
+
+**Tests.** `HTML-818-column-items`: 249 cases with Chromium's rectangles (22 kinds of items in 8 kinds of columns, grids with 5 kinds of rows, per cents in inline-blocks, floats, limits and calc()), 249 of 249; 56 before.
+23 disarms, 22 noticed. The other is a precaution: the limits (min-height, max-height) of an item that is a flex container are not applied to its flexed height a second time.
+726 comparable pages against Chromium's first screens: the same before and after, but for five pages that depend on timing (three were run again alone on both builds and gave the same there).
+Memory-error build (ASan, leaks, UBSan): 897 pages, no report.
+
+**Left.** On gitlab.com: the search button is 115 px too wide, icons drawn with `<use>` are missing, and the row of the last commit cuts off "History".
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate818.log exit 0, on the stack through the unit before it.
