@@ -38669,3 +38669,20 @@ Memory-error build (ASan, leaks, UBSan): 895 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate839.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 840: every DOM member at its level of the prototype chain
+
+**Problem.** Found while testing SVG elements. The bridge's class prototype, between `HTMLDivElement.prototype` and `HTMLElement.prototype`, held some 180 members, with copies of them on `HTMLElement`, `Element` and `Node`. A script that replaced one of the copies had no effect on elements. zone.js (Angular) replaces `EventTarget.prototype.addEventListener`, consent managers and monitoring scripts replace methods of `Element` and `Node`.
+
+**Fix (patch 840).** The last pass of `vita_polyfill.js` moves every member to the one prototype that has it in browsers. The event methods are on `EventTarget.prototype` only. The function there calls the one of the object's kind (element, text, document, window, request). `MessagePort` and `FileReader` are real event targets now; a second `FileReader` listener used to replace the first. The bridge's own code uses private names for `getAttribute` and the like: a page's `getAttribute` that reads `this.id` would otherwise call itself for ever.
+
+**Tests.** `JS-840-levels`: 195 rows, all with Chromium's values: where 140 members are, what a replaced one reaches, listeners on 16 kinds of targets.
+24 disarms, all noticed but two: a guard for the document object (its methods stand on its prototype) and one for SVG style sheets before the pass has run.
+Speed, before and after (microseconds a call): `parentNode` 0.15 and 0.16, `getAttribute` 0.19 and 0.19, adding and removing a listener 4.7 and 6.0, a bubbling event 2.4 and 2.8.
+728 comparable pages against Chromium's first screens: only an animated GIF and pages with a stream or a fetch changed, as they do from run to run.
+Memory-error build (ASan, leaks, UBSan): 896 pages, no report.
+
+**Left.** Members of single elements (`src`, `checked`, `href` ...) still are on the class prototype, so `'src' in div` is true. No Angular site was tried. Handlers set with `onclick` run after the listeners, also if they were set first.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate840.log exit 0, on the stack through the unit before it.

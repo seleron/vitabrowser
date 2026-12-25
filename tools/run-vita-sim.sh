@@ -1036,6 +1036,7 @@ JS-837-no-body file:///app0:/testpages/JS-837-no-body.html
 JS-838-match-media file:///app0:/testpages/JS-838-match-media.html
 CSS-838-media file:///app0:/testpages/CSS-838-media.html
 JS-839-svg-dom file:///app0:/testpages/JS-839-svg-dom.html
+JS-840-levels file:///app0:/testpages/JS-840-levels.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4701,6 +4702,11 @@ r839=$(pgseg JS-839-svg-dom | sed -n "s/.*\(SD839: [0-9]*\/[0-9]* passed\).*/\1/
 echo "  JS-839-svg-dom: ${r839:-no result} (SD839: 163/163 passed)"
 pgseg JS-839-svg-dom | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r839" = "SD839: 163/163 passed" ] || fail "the interfaces of SVG elements"
+# Unit 840: every DOM member at its level (values are Chromium's).
+r840=$(pgseg JS-840-levels | sed -n "s/.*\(LV840: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-840-levels: ${r840:-no result} (LV840: 195/195 passed)"
+pgseg JS-840-levels | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r840" = "LV840: 195/195 passed" ] || fail "every DOM member at its level"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
