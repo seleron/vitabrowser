@@ -954,6 +954,9 @@ JS-795-generated file:///app0:/testpages/JS-795-generated.html
 CSS-795-painted file:///app0:/testpages/CSS-795-painted.html
 JS-796-table-padding file:///app0:/testpages/JS-796-table-padding.html
 JS-797-text-transform file:///app0:/testpages/JS-797-text-transform.html
+JS-798-filter file:///app0:/testpages/JS-798-filter.html
+CSS-798-filter file:///app0:/testpages/CSS-798-filter.html
+CSS-798-root file:///app0:/testpages/CSS-798-root.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3504,7 +3507,7 @@ echo "  JS-715-source-track: ${st715r:-no result} (ST715: 13/13 passed)"
 s691b=$(ls "$OUT"/snaps/N-*-CSS-691b-invert.png 2>/dev/null | head -1)
 s691bpx=
 [ -n "$s691b" ] && s691bpx=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s691b" 20,60 80,60 140,60 200,60 260,60 320,60 380,60 380,42 440,60 500,60 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
-s691bw="0,0,0 255,255,255 0,0,0 128,128,128 128,128,128 0,255,255 0,0,0 255,255,255 255,255,255 0,0,0 "
+s691bw="0,0,0 255,255,255 0,0,0 128,128,128 128,128,128 0,255,255 0,0,0 255,255,255 255,255,255 255,255,255 "
 echo "  CSS-691b-invert: ${s691bpx:-none} ($s691bw)"
 [ "$s691bpx" = "$s691bw" ] || fail "filter: invert() on an SVG background"
 # Unit 706 (scoped): text-align-last start/end are direction-relative
@@ -4234,6 +4237,25 @@ r797=$(pgseg JS-797-text-transform | sed -n 's/.*\(TT797: [0-9]*\/[0-9]* passed\
 echo "  JS-797-text-transform: ${r797:-no result} (TT797: 198/198 passed)"
 pgseg JS-797-text-transform | grep -o '\[js\] TT797 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r797" = "TT797: 198/198 passed" ] || fail "text-transform beyond ASCII (JS-797-text-transform)"
+# Unit 798: filter: the computed values, and points of a picture with filters over all that can be drawn
+# (tools/vita-sim/samples-798.txt, within 3 of Chromium's).
+r798=$(pgseg JS-798-filter | sed -n 's/.*\(FJ798: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+s798=$(ls "$OUT"/snaps/N-*-CSS-798-filter.png 2>/dev/null | head -1)
+p798=
+if [ -n "$s798" ]; then
+	p798=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s798" $(cut -d' ' -f1 "$ROOT/tools/vita-sim/samples-798.txt") | \
+		paste -d' ' - "$ROOT/tools/vita-sim/samples-798.txt" | \
+		awk '{ bad = 0; for (i = 2; i <= 4; i++) { d = $i - $(i + 4); if (d > 3 || d < -3) bad = 1 }
+			if (bad) printf " %s=%s,%s,%s", $1, $2, $3, $4; else n++ } END { printf "|%d of %d", n, NR }')
+fi
+r798s=$(ls "$OUT"/snaps/N-*-CSS-798-root.png 2>/dev/null | head -1)
+r798p=
+[ -z "$r798s" ] || r798p=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$r798s" 500,300 150,90 | awk '{ printf "%s,%s,%s ", $2, $3, $4 }')
+echo "  CSS-798-root: ${r798p:-none}(0,51,255 255,255,0)"
+[ "$r798p" = "0,51,255 255,255,0 " ] || fail "filter on the root (CSS-798-root)"
+echo "  JS-798-filter: ${r798:-no result} (FJ798: 57/57 passed); CSS-798-filter points ${p798##*|}${p798%%|*} (503 of 503)"
+pgseg JS-798-filter | grep -o '\[js\] FJ798 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r798" = "FJ798: 57/57 passed" ] && [ "$p798" = "|503 of 503" ] || fail "filter (JS-798-filter, CSS-798-filter)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

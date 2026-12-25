@@ -37862,3 +37862,21 @@ All 726 pages with a Chromium picture, with unit 796: the mean distance goes fro
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate797.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 798: `filter`
+
+**Problem.** Of `filter` only `invert()` alone on an SVG background worked. 14 of the 21 scorecard sites use the property: white icons made with `brightness(0) invert(1)`, grey logos, pictures that go lighter under the pointer, dark modes.
+
+**Fix (patch 798, libcss and netsurf).** `filter` is a property with a list of up to eight functions. `html_redraw_box()` draws a box that has one through a plotter table (`color_filter.c`) that changes each plot's colours: fills, borders, gradients, text, SVG. A bitmap keeps one changed copy till it is modified (`gui_bitmap_table.filtered`). The copy is asked for when the plot is made and not when it is drawn: `desktop/knockout.c` keeps plots for later. `opacity()` goes into the group's opacity. A box with a filter is a stacking context.
+
+**Tests.** `CSS-798-filter`: 31 filters over fills, a PNG, an SVG, a canvas, gradients, borders, text, a filter in a filter, and changes by a script: 503 of 503 points as Chromium's (within 1; the gate allows 3). `JS-798-filter`: 57 of 57 computed values.
+Taking out eleven parts one by one: ten were noticed; the guard for `inherit` on the root was not. `CSS-798-root`: the root's filter over the background of `body`.
+
+ASan and UBSan, with unit 799: 817 of 817 test pages without an ASan or leak report. UBSan has one, on `JS-796-table-padding`, older than this unit: an `auto` margin is negated in `layout.c`. Unit 799 fixes it.
+All 726 pages with a Chromium picture: the mean distance goes from 0.960 to 0.961; the pages that change are ones with timers, and `CSS-691b-invert`, which is closer.
+
+**Left.** `blur()` and `drop-shadow()` are read and not drawn, and `@supports` and `CSS.supports()` say so. `url()` is not taken. Where translucent things overlap, the colours are not exactly those of a filter over the finished picture. `backdrop-filter`. A filter on an inline element changes only its own text.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate798.log exit 0, on the stack through the unit before it.
