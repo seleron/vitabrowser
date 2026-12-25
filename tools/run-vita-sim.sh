@@ -989,6 +989,7 @@ CSS-811-svg-image file:///app0:/testpages/CSS-811-svg-image.html
 CSS-811-svg-page file:///app0:/testpages/CSS-811-svg-page.html
 JS-812-scroll-bars file:///app0:/testpages/JS-812-scroll-bars.html
 CSS-812-bars file:///app0:/testpages/CSS-812-bars.html
+JS-813-return-false file:///app0:/testpages/JS-813-return-false.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -1606,8 +1607,8 @@ done
 # History API Phase B (Patch 136): pushState/replaceState keep a real
 # same-document session stack; back()/forward()/go() walk it with popstate;
 # history.length/state are joint with the native history; location reflects
-# the shown URL; cross-origin pushState throws SecurityError. The page is
-# fully synchronous (pushState never navigates), checked over HTTP and HTTPS.
+# the shown URL; cross-origin pushState throws SecurityError. The page waits
+# for each popstate (unit 813; Chromium passes it too); over HTTP and HTTPS.
 echo "== history pushState phase B (JS-history) =="
 jh_bad=0
 for f in "$R"/*NET-js-history*.plot; do
@@ -4403,6 +4404,64 @@ b812=$(pts808 CSS-812-bars samples-812.txt 3)
 echo "  JS-812-scroll-bars: ${s812:-no result} (SB812: 1161/1161 passed); CSS-812-bars: ${b812:-no picture} (88 of 88)"
 pgseg JS-812-scroll-bars | grep -o '\[js\] SB812 FAIL.*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s812" = "SB812: 1161/1161 passed" ] && [ "$b812" = "|88 of 88" ] || fail "scroll bars (JS-812-scroll-bars, CSS-812-bars)"
+# Unit 813: what a handler returns; links and history within the page, by script and by taps.
+s813=$(pgseg JS-813-return-false | sed -n 's/.*\(RF813: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  JS-813-return-false: ${s813:-no result} (RF813: 148/148 passed)"
+pgseg JS-813-return-false | grep -o '\[js\] RF813 FAIL.*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s813" = "RF813: 148/148 passed" ] || fail "what handlers return (JS-813-return-false)"
+tap813() {	# CASE PORT PAGE SCRIPT
+	local d="$OUT/tap813/$1"
+	mkdir -p "$d/ux0:data/VitaBrowser"; cp -r "$OUT/run/app0:" "$d/"
+	echo off > "$d/ux0:data/VitaBrowser/netlog.cfg"
+	printf '%b\nquit\n' "$4" > "$d/script.txt"
+	( cd "$d" && VITA_SIM_SCRIPT="$d/script.txt" VITA_SIM_OUT="$d" VITA_SIM_REMOTE_PORT=$2 \
+		timeout 60 "$NS/nsvita-sim" "file:///app0:/testpages/$3" > "$d/stdout.log" 2>&1 ) || true
+}
+rm -rf "$OUT/tap813"; j813=
+p813=${TAP813_REMOTE_PORT:-31240}
+t813="settle 2600\ntap 60"
+tap813 parts $p813 JS-813-fragments.html 'settle 6500' & j813="$j813 $!"
+tap813 false $((p813 + 1)) JS-813-taps.html "$t813 20\nsettle 800" & j813="$j813 $!"
+tap813 part $((p813 + 2)) JS-813-taps.html "$t813 60\nsettle 800" & j813="$j813 $!"
+tap813 top $((p813 + 3)) JS-813-taps.html "$t813 100\nsettle 800" & j813="$j813 $!"
+tap813 query $((p813 + 4)) JS-813-taps.html "$t813 140\nsettle 2600" & j813="$j813 $!"
+tap813 both $((p813 + 5)) JS-813-taps.html "$t813 180\nsettle 800" & j813="$j813 $!"
+tap813 label $((p813 + 6)) JS-813-taps.html "$t813 220\nsettle 800" & j813="$j813 $!"
+tap813 back $((p813 + 7)) JS-813-taps.html "$t813 60\nsettle 800\npress L\nsettle 800" & j813="$j813 $!"
+tap813 typed $((p813 + 9)) JS-813-taps.html 'settle 2600\nnav file:///app0:/testpages/JS-813-taps.html#x\nsettle 800' & j813="$j813 $!"
+tap813 coded $((p813 + 10)) 'JS-813-taps.html#%C3%A9' 'settle 2600' & j813="$j813 $!"
+tap813 return $((p813 + 11)) JS-813-taps.html "$t813 60\nsettle 800\nnav file:///app0:/testpages/L1-layout-basics.html\nsettle 900\npress L\nsettle 900" & j813="$j813 $!"
+tap813 branch $((p813 + 12)) L1-layout-basics.html "settle 900\nnav file:///app0:/testpages/L4-flex.html\nsettle 900\npress L\nsettle 900\nnav file:///app0:/testpages/JS-813-taps.html\nsettle 2600" & j813="$j813 $!"
+tap813 stay $((p813 + 8)) 'JS-813-taps.html#x' 'settle 600\ndrag 480 200 480 500\nsettle 2600' & j813="$j813 $!"
+wait $j813 || true
+got813=$(grep -ao 'FR813: [0-9]*/[0-9]* passed' "$OUT/tap813/parts/ux0:data/VitaBrowser/netsurf.log" | tail -1 || true)
+echo "  JS-813-fragments: ${got813:-no result} (FR813: 30/30 passed)"
+grep -ao '\[js\] FR813 FAIL.*' "$OUT/tap813/parts/ux0:data/VitaBrowser/netsurf.log" | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$got813" = "FR813: 30/30 passed" ] || fail "links within the page (JS-813-fragments)"
+bad813=
+while IFS='|' read -r c want; do
+	l="$OUT/tap813/$c/ux0:data/VitaBrowser/netsurf.log"
+	got="$(grep -ac '\[js\] TP813 load ' "$l" || true) $(grep -ao '\[js\] TP813 .*' "$l" | tail -1 | cut -c12- || true)"
+	echo "  JS-813-taps $c: $got ($want)"
+	[ "$got" = "$want" ] || bad813="$bad813 $c"
+done <<'W813'
+false|1 after n1 [] y0 len1 - false false
+part|1 after n0 [#x] y1740 len2 x true false
+top|1 after n0 [#] y0 len2 - false false
+query|2 end n0 [?q=2#x] y1740 len2 x true false
+both|1 after n1 [#x] y1740 len2 x true false
+label|1 after n0 [] y0 len1 - false true
+back|1 hash n0 [] y0 len2 - false false
+typed|1 hash n0 [#x] y1740 len2 x true false
+coded|1 end n0 [#%C3%A9] y3280 len1 é false false
+return|2 load n0 [#x] y1740 len2 x true false
+branch|1 end n0 [] y0 len2 - false false
+stay|1 end n0 [#x] y1440 len1 x true false
+W813
+u813=$(grep -a 'gw url' "$OUT/tap813/part/ux0:data/VitaBrowser/log.txt" | tail -1 | sed 's/.*html//' || true)
+echo "  JS-813-taps part, the window's address: ${u813:-none} (#x)"
+[ "$u813" = "#x" ] || bad813="$bad813 address"
+[ -z "$bad813" ] || fail "taps on links within the page:$bad813"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -1,0 +1,1455 @@
+# netsurf: links to parts of the page, and what a handler returns (patch 813)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 812)
+#
+#
+# - macsurf_qjs.c: an on... handler that returns false cancels its event. Handlers in attributes are made when a
+#   script writes the attribute, too, and stay as they are when the element moves. preventDefault() only for events
+#   that can be cancelled. The history: a move within the page, by a link or by location, is an entry with popstate and
+#   hashchange; steps go at once and give back the scroll position.
+# - interaction.c, browser_window.c: a tapped link asks the page's script first; href="#" goes to the top and an address
+#   with a query to its part: both loaded the page again. The window scrolls to the address's part only while the page
+#   loads and nothing else has scrolled it.
+# - html.c, select.c: :target.
+# - js_platform.c: history.length counts the page that is being loaded, and not the branches the user has left.
+# - vita_polyfill.js: PopStateEvent, HashChangeEvent, event.returnValue, click() on a label.
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -2046,9 +2046,9 @@
+  */
+ css_error node_is_target(void *pw, void *node, bool *match)
+ {
+-	/** \todo Support target */
++	nscss_select_ctx *ctx = pw;	/* unit 813 */
+ 
+-	*match = false;
++	*match = ctx != NULL && node != NULL && ctx->dyn_target_node == node;
+ 
+ 	return CSS_OK;
+ }
+diff --git a/content/handlers/css/select.h b/content/handlers/css/select.h
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -63,6 +63,7 @@
+ 	void *dyn_active_node;
+ 	void *dyn_focus_node;
+ 	bool dyn_focus_visible;	/* unit 703: it matches :focus-visible */
++	void *dyn_target_node;	/* unit 813 */
+ 	struct html_content *has_content; /* unit 804: whose :has() tests are
+ 					 * kept (html/has_watch.h); NULL: not */
+ } nscss_select_ctx;
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -553,6 +553,7 @@
+ 	ctx.dyn_active_node = c->dyn_active_node;
+ 	ctx.dyn_focus_node = c->dyn_focus_node;
+ 	ctx.dyn_focus_visible = c->dyn_focus_visible;	/* unit 703 */
++	ctx.dyn_target_node = c->dyn_target_node;	/* unit 813 */
+ 	ctx.has_content = c;	/* unit 804 */
+ 	ctx.has_quirk_text = c->has_quirk_text;	/* unit 806 */
+ 	ctx.quirk_text = c->quirk_text;
+diff --git a/content/handlers/html/has_watch.c b/content/handlers/html/has_watch.c
+--- a/content/handlers/html/has_watch.c
++++ b/content/handlers/html/has_watch.c
+@@ -244,6 +244,7 @@
+ 	ctx.dyn_active_node = c->dyn_active_node;
+ 	ctx.dyn_focus_node = c->dyn_focus_node;
+ 	ctx.dyn_focus_visible = c->dyn_focus_visible;
++	ctx.dyn_target_node = c->dyn_target_node;	/* unit 813 */
+ 
+ 	prune = w->n > w->looked * 2 + 64;
+ 	for (i = 0; i < w->n; i++) {
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -8414,8 +8414,9 @@
+ #define HTML_RL_FOCUS 0
+ #define HTML_RL_FOCUS_VISIBLE 1
+ #define HTML_RL_FOCUS_WITHIN 2
++#define HTML_RL_TARGET 3	/* unit 813 */
+ static const char *const html_rl_focus_toks[] = {
+-	":focus", ":focus-visible", ":focus-within", NULL
++	":focus", ":focus-visible", ":focus-within", ":target", NULL
+ };
+ static void html_rl_struct_scan(const uint8_t *s, size_t len,
+ 		struct html_rl_struct_sheet *e, const char *const *toks)
+@@ -20246,7 +20247,7 @@
+ #define HTML_RL_REACH_SELF 1u
+ #define HTML_RL_REACH_BELOW 2u
+ #define HTML_RL_REACH_SIBLING 4u
+-#define HTML_RL_FOCUS_ALL 7u
++#define HTML_RL_FOCUS_ALL 15u
+ static unsigned int html_rl_focus_reach(html_content *c, dom_node *el,
+ 		unsigned int kinds)
+ {
+@@ -20431,6 +20432,30 @@
+ 	html_has_changed(base_c);
+ }
+ 
++/* Unit 813: el (NULL: none) is what the address names now: :target */
++void html_set_target_node(struct content *base_c, dom_node *el)
++{
++	extern void macos9_js_mark_focus(struct content *c, void *node);
++	html_content *c = (html_content *)base_c;
++	dom_node *old;
++
++	if (c == NULL || base_c->handler == NULL ||
++	    base_c->handler->type() != CONTENT_HTML ||
++	    (old = c->dyn_target_node) == el)
++		return;
++	c->dyn_target_node = el != NULL ? dom_node_ref(el) : NULL;
++	if (old != NULL && html_rl_focus_reach(c, old,
++			1u << HTML_RL_TARGET) != 0)
++		macos9_js_mark_focus(base_c, old);
++	if (el != NULL && html_rl_focus_reach(c, el,
++			1u << HTML_RL_TARGET) != 0)
++		macos9_js_mark_focus(base_c, el);
++	if (old != NULL)
++		dom_node_unref(old);
++	html_has_dirty(base_c, false);
++	html_has_changed(base_c);
++}
++
+ /* Before a batch of marks: a focused element that left the document has
+  * lost focus (document.activeElement is <body>, with no event, as in
+  * Chromium), and what held it is no longer :focus-within. */
+@@ -21591,6 +21616,10 @@
+ 	html->aborted = true;
+ 
+ 	html_focus_chain_free(html);	/* unit 703 */
++	if (html->dyn_target_node != NULL) {	/* unit 813 */
++		dom_node_unref(html->dyn_target_node);
++		html->dyn_target_node = NULL;
++	}
+ 	if (html->dyn_focus_node != NULL) {
+ 		dom_node_unref(html->dyn_focus_node);
+ 		html->dyn_focus_node = NULL;
+@@ -22566,6 +22595,27 @@
+ }
+ 
+ 
++/* Unit 813: the box a fragment names: as it stands, or without its "%C3%A9" */
++static struct box *html_fragment_box(struct box *layout, lwc_string *frag_id)
++{
++	struct box *pos = box_find_by_id(layout, frag_id);
++	lwc_string *id;
++	size_t len;
++	char *s;
++
++	if (pos != NULL || memchr(lwc_string_data(frag_id), '%',
++			lwc_string_length(frag_id)) == NULL ||
++	    url_unescape(lwc_string_data(frag_id), lwc_string_length(frag_id),
++			&len, &s) != NSERROR_OK)
++		return pos;
++	if (lwc_intern_string(s, len, &id) == lwc_error_ok) {
++		pos = box_find_by_id(layout, id);
++		lwc_string_unref(id);
++	}
++	free(s);
++	return pos;
++}
++
+ /**
+  * Retrieve layout coordinates of box with given id
+  *
+@@ -22591,13 +22641,26 @@
+ 	if (layout == NULL)
+ 		return false;
+ 
+-	if ((pos = box_find_by_id(layout, frag_id)) != 0) {
++	if ((pos = html_fragment_box(layout, frag_id)) != 0) {
+ 		box_coords_drawn(pos, x, y);
+ 		return true;
+ 	}
+ 	return false;
+ }
+ 
++/* exported interface documented in html/html.h */
++void html_first_target(hlcache_handle *h, lwc_string *frag_id)
++{
++	struct box *layout, *pos;
++
++	if (content_get_type(h) != CONTENT_HTML ||
++	    (layout = html_get_box_tree(h)) == NULL)
++		return;
++	pos = html_fragment_box(layout, frag_id);
++	if (pos != NULL && pos->node != NULL)
++		html_set_target_node(hlcache_handle_get_content(h), pos->node);
++}
++
+ bool html_exec(struct content *c, const char *src, size_t srclen)
+ {
+ 	html_content *htmlc = (html_content *)c;
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -386,6 +386,16 @@
+ 		int *x, int *y);
+ 
+ /**
++ * VitaBrowser unit 813: el, or no element, is what the address names (:target)
++ */
++void html_set_target_node(struct content *c, struct dom_node *el);
++
++/**
++ * VitaBrowser unit 813: the page is shown first, at an address with frag_id
++ */
++void html_first_target(struct hlcache_handle *h, lwc_string *frag_id);
++
++/**
+  * fixes1315 (#167) - "TAG#id.class" identity string for a DOM element node,
+  * truncated to `cap`. Lets a diagnostic outside html.c (e.g. layout_flex.c)
+  * report which real element a box is, instead of a bare pointer. Element
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -2096,6 +2096,46 @@
+ 
+ 
+ 
++/* Unit 813: does the link n is in go to a part of this page? Then the page's
++ * script has gone there. Else *url may be the URL to load. */
++static bool html_link_in_page(struct content *c, dom_node *n, nsurl **url)
++{
++	extern bool macsurf_qjs_link(struct content *c, const char *href,
++			char **url);
++	dom_node *cur = n != NULL ? dom_node_ref(n) : NULL, *up;
++	dom_string *href = NULL;
++	dom_node_type type;
++	dom_html_element_type tag;
++	char *to = NULL;
++	bool there;
++
++	while (cur != NULL && href == NULL) {
++		if (dom_node_get_node_type(cur, &type) == DOM_NO_ERR &&
++		    type == DOM_ELEMENT_NODE &&
++		    dom_html_element_get_tag_type((dom_html_element *) cur,
++				&tag) == DOM_NO_ERR &&
++		    tag == DOM_HTML_ELEMENT_TYPE_A &&
++		    dom_element_get_attribute(cur, corestring_dom_href,
++				&href) != DOM_NO_ERR)
++			href = NULL;
++		up = NULL;
++		if (dom_node_get_parent_node(cur, &up) != DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(cur);
++		cur = up;
++	}
++	if (cur != NULL)
++		dom_node_unref(cur);
++	if (href == NULL)
++		return false;
++	there = macsurf_qjs_link(c, dom_string_data(href), &to);
++	if (to != NULL && nsurl_create(to, url) != NSERROR_OK)
++		*url = NULL;
++	free(to);
++	dom_string_unref(href);
++	return there;
++}
++
+ /**
+  * fixes1064 (#114) - hand the next download the name from <a download="name">.
+  *
+@@ -2751,16 +2791,27 @@
+ 					NULL);
+ 			break;
+ 		}
+-		res = browser_window_navigate(
+-				browser_window_find_target(bw,
+-							   mas.link.target,
+-							   mouse),
+-				mas.link.url,
+-				content_get_url(c),
+-				BW_NAVIGATE_HISTORY,
+-				NULL,
+-				NULL,
+-				NULL);
++		{	/* Unit 813: within the page, by its own href, which
++			 * has "#" and is relative to what pushState shows */
++			struct browser_window *to = browser_window_find_target(
++					bw, mas.link.target, mouse);
++			nsurl *now = NULL;
++
++			if (!mas.link.is_imagemap && to == bw &&
++			    html_link_in_page(c, mas.node, &now)) {
++				res = NSERROR_OK;
++				break;
++			}
++			res = browser_window_navigate(to,
++					now != NULL ? now : mas.link.url,
++					content_get_url(c),
++					BW_NAVIGATE_HISTORY,
++					NULL,
++					NULL,
++					NULL);
++			if (now != NULL)
++				nsurl_unref(now);
++		}
+ 		break;
+ 
+ 	case ACTION_JS:
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -385,6 +385,8 @@
+ 	 * it took focus (referenced), for when it is removed. */
+ 	dom_node *dyn_focus_node;
+ 	bool dyn_focus_visible;
++	/* Unit 813: the element the address names (referenced) */
++	dom_node *dyn_target_node;
+ 	dom_node **dyn_focus_chain;
+ 	unsigned int dyn_focus_chain_n;
+ 
+diff --git a/content/handlers/javascript/quickjs/macos9.h b/content/handlers/javascript/quickjs/macos9.h
+--- a/content/handlers/javascript/quickjs/macos9.h
++++ b/content/handlers/javascript/quickjs/macos9.h
+@@ -131,6 +131,20 @@
+  * the caller falls back to native history navigation when false. */
+ bool macsurf_qjs_history_traverse(struct content *c, int delta);
+ 
++/** VitaBrowser unit 813: c's page goes to url, which is to be loaded unless it
++ * is another part of the same document: then the page's script has moved there
++ * (history entry, popstate, hashchange, scrolling) and the answer is true.
++ * replace: in place of the current entry. */
++bool macsurf_qjs_fragment(struct content *c, const char *url, bool replace);
++
++/** The same for a link with this href attribute. If false, *url is the URL to
++ * load, to be freed: relative to the address that pushState gave the page;
++ * NULL when there is no script side or it cannot say. */
++bool macsurf_qjs_link(struct content *c, const char *href, char **url);
++
++/** The window's address has u's fragment now (or none), if u is c's URL. */
++void macsurf_window_fragment(struct content *c, struct nsurl *u);
++
+ /** document.title was set. */
+ void macsurf_window_set_title(struct content *c, const char *title);
+ 
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -1819,7 +1819,7 @@
+ 	JSValue v;
+ 	int n = 0;
+ 
+-	if (ctx == NULL || (delta != -1 && delta != 1))
++	if (ctx == NULL || delta == 0)
+ 		return false;
+ 	snprintf(src, sizeof(src), "__vitaHistory.__traverse(%d)", delta);
+ 	v = JS_Eval(ctx, src, strlen(src), "<history>", JS_EVAL_TYPE_GLOBAL);
+@@ -1942,6 +1942,9 @@
+ 					qjs_get_content_for_ctx(ctx), 0);
+ 			} else {
+ 				int step = (delta < 0) ? -1 : 1;
++				/* unit 813: at once, if it is there */
++				if (qjs_history_traverse_step(ctx, delta))
++					return JS_UNDEFINED;
+ 				while (delta != 0 &&
+ 				       qjs_history_traverse_step(ctx, step))
+ 					delta -= step;
+@@ -2002,6 +2005,9 @@
+ 		    nsurl_create(s, &u) == NSERROR_OK) {
+ 			hc->js_url_moved = !nsurl_compare(u,
+ 				content_get_url(&hc->base), NSURL_COMPLETE);
++#ifdef MACSURF_WINDOW_SERVICES
++			macsurf_window_fragment(&hc->base, u);
++#endif
+ 			nsurl_unref(u);
+ 		}
+ 		if (s != NULL)
+@@ -2011,6 +2017,104 @@
+ 	return JS_UNDEFINED;
+ }
+ 
++static dom_node *qjs_get_node(JSValueConst val);
++/* Unit 813 - __setTarget(element | null): what :target matches */
++static JSValue qjs_history_set_target(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++
++	(void)this_val;
++	if (c != NULL && argc > 0)
++		html_set_target_node(c, JS_IsObject(argv[0]) ?
++				qjs_get_node(argv[0]) : NULL);
++	return JS_UNDEFINED;
++}
++
++/* Unit 813 - __isTarget(element) */
++static JSValue qjs_history_is_target(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	html_content *hc = (html_content *) qjs_get_content_for_ctx(ctx);
++	dom_node *n = argc > 0 && JS_IsObject(argv[0]) ?
++			qjs_get_node(argv[0]) : NULL;
++
++	(void)this_val;
++	return JS_NewBool(ctx, hc != NULL && n != NULL &&
++			hc->base.handler != NULL &&
++			hc->base.handler->type() == CONTENT_HTML &&
++			hc->dyn_target_node == n);
++}
++
++/* Unit 813: __vitaHistory[name](url, how) of c's page. The result, to be
++ * freed; undefined without a script side. */
++static JSValue qjs_history_ask(struct content *c, JSContext **pctx,
++		const char *name, const char *url, int how)
++{
++	struct qjs_realm_owner *o;
++	JSContext *ctx = NULL;
++	JSValue global, hooks, fn, r = JS_UNDEFINED, a[2];
++
++	for (o = g_qjs_realm_owners; o != NULL; o = o->next)
++		if (o->content == c && o->ctx != NULL) {
++			ctx = o->ctx;
++			break;
++		}
++	*pctx = ctx;
++	if (c == NULL || ctx == NULL)
++		return JS_UNDEFINED;
++	global = JS_GetGlobalObject(ctx);
++	hooks = JS_GetPropertyStr(ctx, global, "__vitaHistory");
++	fn = JS_IsObject(hooks) ? JS_GetPropertyStr(ctx, hooks, name) :
++			JS_UNDEFINED;
++	if (JS_IsFunction(ctx, fn)) {
++		a[0] = JS_NewString(ctx, url);
++		a[1] = JS_NewInt32(ctx, how);
++		r = JS_Call(ctx, fn, hooks, 2, (JSValueConst *) a);
++		JS_FreeValue(ctx, a[0]);
++	}
++	if (JS_IsException(r) || JS_IsException(fn) || JS_IsException(hooks)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		r = JS_UNDEFINED;
++	}
++	JS_FreeValue(ctx, fn);
++	JS_FreeValue(ctx, hooks);
++	JS_FreeValue(ctx, global);
++	return r;
++}
++
++/* exported function documented in macos9.h */
++bool macsurf_qjs_fragment(struct content *c, const char *url, bool replace)
++{
++	JSContext *ctx;
++	JSValue r = qjs_history_ask(c, &ctx, "__fragment", url, replace);
++	bool done = JS_IsBool(r) && JS_ToBool(ctx, r);
++
++	if (ctx != NULL)
++		JS_FreeValue(ctx, r);
++	return done;
++}
++
++/* exported function documented in macos9.h */
++bool macsurf_qjs_link(struct content *c, const char *href, char **url)
++{
++	JSContext *ctx;
++	JSValue r = qjs_history_ask(c, &ctx, "__link", href, 0);
++	bool done = JS_IsBool(r) && JS_ToBool(ctx, r);
++
++	*url = NULL;
++	if (JS_IsString(r)) {
++		const char *s = JS_ToCString(ctx, r);
++		if (s != NULL && *s != '\0')
++			*url = strdup(s);
++		if (s != NULL)
++			JS_FreeCString(ctx, s);
++	}
++	if (ctx != NULL)
++		JS_FreeValue(ctx, r);
++	return done;
++}
++
+ /* Phase B: native session-history entry count for the history.length
+  * getter (which adds the JS pushState entries to this). */
+ static JSValue qjs_history_native_length(JSContext *ctx, JSValueConst this_val,
+@@ -6886,6 +6990,9 @@
+  * reported -- to the page no attribute changed. */
+ static int qjs_ctl_property;
+ 
++static void qjs_inline_attr(JSContext *ctx, dom_node *node, const char *name,
++		dom_string *val);
++
+ /* The element is an <input> (1), an <option> (2), neither (0) */
+ static int qjs_ctl_kind(dom_node *n)
+ {
+@@ -7064,6 +7171,7 @@
+ 				name_ds, &old_ds);
+ 		macsurf_dom_element_set_attribute(el, name_ds, val_ds);
+ 		qjs_ctl_attr_default(el, name_cstr, val_ds);	/* unit 703 */
++		qjs_inline_attr(ctx, (dom_node *) el, name_cstr, val_ds);
+ 		qjs_iframe_attr(ctx, el, name_cstr);	/* unit 763 */
+ 		if (!qjs_ctl_property)
+ 			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+@@ -9706,6 +9814,8 @@
+ 		macsurf_dom_element_remove_attribute(el, name_ds);
+ 		qjs_ctl_attr_default(el, name_cstr, NULL);	/* unit 703 */
+ 		if (old_ds != NULL)
++			qjs_inline_attr(ctx, (dom_node *) el, name_cstr, NULL);
++		if (old_ds != NULL)
+ 			qjs_iframe_attr(ctx, el, name_cstr); /* unit 763 */
+ 		if (old_ds != NULL && !qjs_ctl_property) {
+ 			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+@@ -10776,7 +10886,9 @@
+ 		"if(ev&&ev.__msStopNow)return true;"
+ 		/* on* handlers are non-capture by definition, so they must never
+ 		 * run in the capturing phase. */
+-		"if(ph!==1&&__vitaP(this)._H&&__vitaP(this)._H[t]){try{__vitaP(this)._H[t].call(this,ev);}"
++		"if(ph!==1&&__vitaP(this)._H&&__vitaP(this)._H[t]){try{"
++		/* unit 813: "return false" cancels the event */
++		"if(__vitaP(this)._H[t].call(this,ev)===false&&ev&&ev.preventDefault)ev.preventDefault();}"
+ 		"catch(e){try{console.error('LIFE jsevent on'+t+' threw: '+"
+ 		"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}"
+ 		"try{if(typeof __vitaReport==='function')__vitaReport(e);}catch(_){}}}"
+@@ -11241,6 +11353,10 @@
+ 	int64_t p = 0;
+ 	(void)argc; (void)argv; (void)magic;
+ 	if (JS_ToInt64(ctx, &p, func_data[0]) == 0 && p != 0) {
++		bool can = true;	/* unit 813: not every event */
++		if (dom_event_get_cancelable((dom_event *)(size_t)p, &can) ==
++				DOM_NO_ERR && !can)
++			return JS_UNDEFINED;
+ 		dom_event_prevent_default((dom_event *)(size_t)p);
+ 	}
+ 	if (JS_IsObject(this_val)) {
+@@ -15367,129 +15483,169 @@
+  * The handler body is wrapped as a function of `event`, matching what browsers
+  * do; `this` is bound to the element by dispatchEvent's `.call(el, ev)`.
+  */
+-void macsurf_qjs_bind_inline_handlers(struct dom_node *node);
+-void macsurf_qjs_bind_inline_handlers(struct dom_node *node)
+-{
+-	static const char *const names[] = {
+-		"onclick", "onchange", "onsubmit", "oninput", "onfocus",
+-		"onblur", "onmouseover", "onmouseout", "onmousedown",
+-		"onmouseup", "onkeydown", "onkeyup", "onkeypress", "ondblclick",
+-		/* VitaBrowser patch 250: <img onload / onerror> (and
+-		 * <script>, <iframe>, <link>): their events fire now. On
+-		 * <body> / <frameset> they are the WINDOW's handlers. */
+-		"onload", "onerror"
+-	};
+-	bool body_like = false;
+-	const int n_names = (int)(sizeof(names) / sizeof(names[0]));
+-	JSContext *ctx;
+-	JSValue wrapper, H, fnv, src;
+-	dom_string *val = NULL;
+-	dom_string *nm = NULL;
+-	int i;
+-	int bound = 0;
++static const char *const qjs_inline_names[] = {
++	"onclick", "onchange", "onsubmit", "oninput", "onfocus",
++	"onblur", "onmouseover", "onmouseout", "onmousedown",
++	"onmouseup", "onkeydown", "onkeyup", "onkeypress", "ondblclick",
++	/* VitaBrowser patch 250: <img onload / onerror> (and
++	 * <script>, <iframe>, <link>): their events fire now. On
++	 * <body> / <frameset> they are the WINDOW's handlers. */
++	"onload", "onerror",
++	/* unit 813 */
++	"ontouchstart", "ontouchmove", "ontouchend", "onpointerdown",
++	"onpointerup", "onmousemove", "onmouseenter", "onmouseleave",
++	"oncontextmenu", "onscroll", "onwheel", "onreset", "oninvalid",
++	"onselect", "ontoggle", "onanimationend", "ontransitionend"
++};
++#define QJS_INLINE_N (sizeof(qjs_inline_names) / sizeof(qjs_inline_names[0]))
+ 
+-	ctx = qjs_ctx_for_dom_node(node);
+-	if (ctx == NULL) return;
+-	{
+-		dom_string *tn = NULL;
+-		if (dom_node_get_node_name(node, &tn) == DOM_NO_ERR && tn) {
+-			body_like = strcasecmp(dom_string_data(tn), "body") == 0 ||
+-				strcasecmp(dom_string_data(tn), "frameset") == 0;
+-			macsurf_dom_string_unref(tn);
+-		}
++/* Unit 813: element node's handler attribute name is val (NULL: gone). The
++ * text a handler was made of is kept: an element that is moved keeps the one a
++ * script has set since. */
++static bool qjs_inline_bind(JSContext *ctx, dom_node *node, const char *name,
++		dom_string *val, bool inserted)
++{
++	const char *type = name + 2;	/* "onclick" -> "click" */
++	JSValue wrapper, H, A, was, fnv = JS_NULL;
++	const char *b = val != NULL ? dom_string_data(val) : NULL;
++	size_t blen = val != NULL ? dom_string_byte_length(val) : 0;
++	bool same = false, body_like = false;
++	dom_string *tn = NULL;
++
++	if (dom_node_get_node_name(node, &tn) == DOM_NO_ERR && tn != NULL) {
++		body_like = strcasecmp(dom_string_data(tn), "body") == 0 ||
++			strcasecmp(dom_string_data(tn), "frameset") == 0;
++		macsurf_dom_string_unref(tn);
+ 	}
+ 
+-	for (i = 0; i < n_names; i++) {
+-		const char *type;
+-		char body_buf[16];
+-		int has = 0;
+-
+-		nm = qjs_make_domstr(names[i]);
+-		if (nm == NULL) continue;
+-		if (macsurf_dom_element_has_attribute((dom_element *)node,
+-				nm, &has) != DOM_NO_ERR || has == 0) {
+-			macsurf_dom_string_unref(nm);
+-			continue;
+-		}
+-		val = NULL;
+-		if (macsurf_dom_element_get_attribute((dom_element *)node,
+-				nm, &val) != DOM_NO_ERR || val == NULL) {
+-			macsurf_dom_string_unref(nm);
+-			continue;
+-		}
+-		macsurf_dom_string_unref(nm);
+-		(void)body_buf;
+-
+-		/* Compile: (function(event){ <attr value> }) */
+-		{
+-			const char *b = dom_string_data(val);
+-			size_t blen = (size_t)dom_string_length(val);
+-			size_t need = blen + 32;
+-			char *srcbuf = (char *)malloc(need);
+-			if (srcbuf == NULL) {
+-				macsurf_dom_string_unref(val);
+-				continue;
+-			}
+-			strcpy(srcbuf, "(function(event){");
++	/* Wrapper on demand: only elements that actually carry an on*
++	 * attribute get one, so this does not wrap the whole document. */
++	macsurf_dom_node_ref(node);
++	wrapper = qjs_wrap_element(ctx, (dom_element *)node);
++	if (!JS_IsObject(wrapper)) {
++		JS_FreeValue(ctx, wrapper);
++		return false;
++	}
++	A = qjs_priv_get(ctx, wrapper, "_HA");
++	if (!JS_IsObject(A)) {
++		JS_FreeValue(ctx, A);
++		A = JS_NewObject(ctx);
++		qjs_priv_set(ctx, wrapper, "_HA", JS_DupValue(ctx, A));
++	}
++	if (inserted) {
++		size_t wl;
++		const char *w;
++		was = JS_GetPropertyStr(ctx, A, type);
++		w = JS_IsString(was) ? JS_ToCStringLen(ctx, &wl, was) : NULL;
++		same = w != NULL && wl == blen && memcmp(w, b, wl) == 0;
++		if (w != NULL)
++			JS_FreeCString(ctx, w);
++		JS_FreeValue(ctx, was);
++	}
++	if (same) {
++		JS_FreeValue(ctx, A);
++		JS_FreeValue(ctx, wrapper);
++		return false;
++	}
++	JS_SetPropertyStr(ctx, A, type, val != NULL ?
++			JS_NewStringLen(ctx, b, blen) : JS_NULL);
++	JS_FreeValue(ctx, A);
++
++	if (val != NULL) {
++		/* Compile: (function(event){ <attr value> }) -- its last line
++		 * may be a comment */
++		char *srcbuf = malloc(blen + 32);
++		if (srcbuf != NULL) {
++			memcpy(srcbuf, "(function(event){", 17);
+ 			memcpy(srcbuf + 17, b, blen);
+-			strcpy(srcbuf + 17 + blen, "})");
+-			src = JS_Eval(ctx, srcbuf, 17 + blen + 2,
++			memcpy(srcbuf + 17 + blen, "\n})", 4);
++			fnv = JS_Eval(ctx, srcbuf, 17 + blen + 3,
+ 					"<inline-handler>", JS_EVAL_TYPE_GLOBAL);
+ 			free(srcbuf);
+ 		}
+-		macsurf_dom_string_unref(val);
+-		if (JS_IsException(src)) {
+-			JSValue ex = JS_GetException(ctx);
+-			JS_FreeValue(ctx, ex);
+-			JS_FreeValue(ctx, src);
+-			continue;
+-		}
+-		if (!JS_IsFunction(ctx, src)) {
+-			JS_FreeValue(ctx, src);
+-			continue;
+-		}
+-		fnv = src;
+-
+-		/* patch 250: <body onload> is window.onload (unless a script
+-		 * set one first) */
+-		if (body_like && (strcmp(names[i], "onload") == 0 ||
+-				  strcmp(names[i], "onerror") == 0)) {
+-			JSValue gl = JS_GetGlobalObject(ctx);
+-			JSValue cur = JS_GetPropertyStr(ctx, gl, names[i]);
+-			if (!JS_IsFunction(ctx, cur))
+-				JS_SetPropertyStr(ctx, gl, names[i],
+-						JS_DupValue(ctx, fnv));
+-			JS_FreeValue(ctx, cur);
+-			JS_FreeValue(ctx, gl);
++		if (JS_IsException(fnv))
++			JS_FreeValue(ctx, JS_GetException(ctx));
++		if (!JS_IsFunction(ctx, fnv)) {
+ 			JS_FreeValue(ctx, fnv);
+-			bound++;
+-			continue;
++			fnv = JS_NULL;
+ 		}
++	}
+ 
+-		/* Wrapper on demand: only elements that actually carry an on*
+-		 * attribute get one, so this does not wrap the whole document. */
+-		macsurf_dom_node_ref(node);
+-		wrapper = qjs_wrap_element(ctx, (dom_element *)node);
+-		if (!JS_IsObject(wrapper)) {
++	/* patch 250: <body onload> is window.onload (unless a script
++	 * set one first) */
++	if (body_like && (strcmp(name, "onload") == 0 ||
++			  strcmp(name, "onerror") == 0)) {
++		JSValue gl = JS_GetGlobalObject(ctx);
++		JSValue cur = JS_GetPropertyStr(ctx, gl, name);
++		if (!inserted || !JS_IsFunction(ctx, cur))
++			JS_SetPropertyStr(ctx, gl, name, fnv);
++		else
+ 			JS_FreeValue(ctx, fnv);
+-			JS_FreeValue(ctx, wrapper);
+-			continue;
+-		}
+-		H = qjs_priv_get(ctx, wrapper, "_H");
+-		if (!JS_IsObject(H)) {
+-			JS_FreeValue(ctx, H);
+-			H = JS_NewObject(ctx);
+-			qjs_priv_set(ctx, wrapper, "_H",
+-					JS_DupValue(ctx, H));
+-		}
+-		type = names[i] + 2;            /* "onclick" -> "click" */
+-		JS_SetPropertyStr(ctx, H, type, fnv);   /* takes fnv */
+-		JS_FreeValue(ctx, H);
++		JS_FreeValue(ctx, cur);
++		JS_FreeValue(ctx, gl);
+ 		JS_FreeValue(ctx, wrapper);
++		return true;
++	}
+ 
+-		/* Make a REAL event reach it (fixes996 - shared helper). */
++	H = qjs_priv_get(ctx, wrapper, "_H");
++	if (!JS_IsObject(H)) {
++		JS_FreeValue(ctx, H);
++		H = JS_NewObject(ctx);
++		qjs_priv_set(ctx, wrapper, "_H", JS_DupValue(ctx, H));
++	}
++	JS_SetPropertyStr(ctx, H, type, fnv);   /* takes fnv */
++	JS_FreeValue(ctx, H);
++	JS_FreeValue(ctx, wrapper);
++
++	/* Make a REAL event reach it (fixes996 - shared helper). */
++	if (val != NULL)
+ 		qjs_dom_register_listener(node, type, 0);
+-		bound++;
++	return true;
++}
++
++/* Unit 813: a script wrote or removed (val NULL) an attribute. It took a new
++ * insertion for a handler to be seen. */
++static void qjs_inline_attr(JSContext *ctx, dom_node *node, const char *name,
++		dom_string *val)
++{
++	size_t i;
++
++	if (strncasecmp(name, "on", 2) != 0 || qjs_ctl_property)
++		return;
++	for (i = 0; i < QJS_INLINE_N; i++)
++		if (strcasecmp(name, qjs_inline_names[i]) == 0) {
++			qjs_inline_bind(ctx, node, qjs_inline_names[i], val,
++					false);
++			return;
++		}
++}
++
++void macsurf_qjs_bind_inline_handlers(struct dom_node *node);
++void macsurf_qjs_bind_inline_handlers(struct dom_node *node)
++{
++	static dom_string *names[QJS_INLINE_N];
++	JSContext *ctx;
++	bool any = false;
++	size_t i;
++	int bound = 0;
++
++	if (dom_node_has_attributes(node, &any) != DOM_NO_ERR || !any)
++		return;
++	ctx = qjs_ctx_for_dom_node(node);
++	if (ctx == NULL) return;
++
++	for (i = 0; i < QJS_INLINE_N; i++) {
++		dom_string *val = NULL;
++
++		if (names[i] == NULL)
++			names[i] = qjs_make_domstr(qjs_inline_names[i]);
++		if (names[i] == NULL ||
++		    macsurf_dom_element_get_attribute((dom_element *)node,
++				names[i], &val) != DOM_NO_ERR || val == NULL)
++			continue;
++		if (qjs_inline_bind(ctx, node, qjs_inline_names[i], val, true))
++			bound++;
++		macsurf_dom_string_unref(val);
+ 	}
+ 	if (bound > 0) {
+ 		macsurf_debug_log_writef(
+@@ -20257,7 +20413,7 @@
+ 		"var p={protocol:'',host:'',hostname:'',port:'',"
+ 		"       pathname:'',search:'',hash:'',origin:''};"
+ 		"var hi=s.indexOf('#');"
+-		"if(hi>=0){p.hash=s.substring(hi);s=s.substring(0,hi);}"
++		"if(hi>=0){p.hash=hi+1<s.length?s.substring(hi):'';s=s.substring(0,hi);}"
+ 		"var qi=s.indexOf('?');"
+ 		"if(qi>=0){p.search=s.substring(qi);s=s.substring(0,qi);}"
+ 		"var ci=s.indexOf('://');"
+@@ -20278,22 +20434,15 @@
+ 		 * as in browsers. They were getters only: YouTube's search
+ 		 * button runs `location.hash = "searching"` and threw "no
+ 		 * setter for property" (swallowed by its wrapper), so the
+-		 * search never opened. A new fragment stays in the document:
+-		 * a pushState entry (the address, history and location read it
+-		 * at once), the element with that id scrolled into view, then
+-		 * hashchange. search and pathname load the new URL. */
++		 * search never opened. A new fragment stays in the document
++		 * (unit 813: __fragment, below). search and pathname load the
++		 * new URL. */
+ 		"function hashSet(v){"
+ 		"  v=String(v);if(v.charAt(0)==='#')v=v.substring(1);"
+ 		"  var cur=String(location.href),hi=cur.indexOf('#');"
+ 		"  var nu=(hi>=0?cur.substring(0,hi):cur)+'#'+v;"
+ 		"  if(nu===cur)return;"
+-		"  try{history.pushState(history.state,'',nu);}"
+-		"  catch(e){location.href=nu;return;}"
+-		"  try{var el=v&&document.getElementById(decodeURIComponent(v));"
+-		"    if(el&&el.scrollIntoView)el.scrollIntoView();}catch(e2){}"
+-		"  setTimeout(function(){try{var ev=new Event('hashchange');"
+-		"    ev.oldURL=cur;ev.newURL=nu;window.dispatchEvent(ev);}"
+-		"    catch(e3){}},0);"
++		"  __vitaHistory.__go(nu,0);"
+ 		"}"
+ 		"function partSet(k,v){"
+ 		"  var p=parse();v=String(v);"
+@@ -22097,6 +22246,8 @@
+ 		JSValue hp = JS_NewObject(ctx);
+ 		qjs_set_func(ctx, hp, "__setUrlDisplay", qjs_history_set_url_display, 1);
+ 		qjs_set_func(ctx, hp, "__nativeLength", qjs_history_native_length, 0);
++		qjs_set_func(ctx, hp, "__setTarget", qjs_history_set_target, 1);
++		qjs_set_func(ctx, hp, "__isTarget", qjs_history_is_target, 1);
+ 		JS_DefinePropertyValueStr(ctx, global, "__vitaHistory", hp,
+ 				JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+ 	}
+@@ -22127,6 +22278,10 @@
+ 		"  var _shownUrl=null;"
+ 		"  function _resolve(u){"
+ 		"    u=String(u);"
++		/* unit 813: as the document's address is now, with its <base> */
++		"    if(typeof URL==='function'&&document.baseURI){"
++		"      try{return new URL(u,document.baseURI).href;}catch(e){return null;}"
++		"    }"
+ 		"    var m=/^([A-Za-z][A-Za-z0-9+.-]*):/.exec(u);"
+ 		"    if(m)return u;"
+ 		"    var b=/^([A-Za-z][A-Za-z0-9+.-]*:\\/\\/[^\\/?#]*)([^?#]*)(\\?[^#]*)?/.exec(_docUrl);"
+@@ -22172,34 +22327,98 @@
+ 		"      if(_originOf(url)!==_originOf(_docUrl))throw _secErr('cross-origin');"
+ 		"    }"
+ 		"    if(isPush){"
++		"      _keep();"
+ 		"      _entries.length=_idx+1;"
+ 		"      _entries.push({state:s,url:url});"
+ 		"      _idx=_entries.length-1;"
+ 		"    }else{"
+-		"      _entries[_idx]={state:s,url:url};"
++		"      _entries[_idx]={state:s,url:url,pos:_entries[_idx].pos};"
+ 		"    }"
+ 		"    _shownUrl=url;"
+ 		"    try{__vitaHistory.__setUrlDisplay(url);}catch(e){}"
+ 		"  }"
+ 		"  function _firePop(e){"
+ 		"    var ev=null;"
+-		"    try{ev=new Event('popstate');}catch(err){return;}"
+-		"    try{ev.state=e.state;}catch(err2){}"
++		"    try{ev=new PopStateEvent('popstate',{state:e.state});}catch(err){return;}"
+ 		"    try{window.dispatchEvent(ev);}catch(err3){}"
+ 		"  }"
+-		"  function _show(e){"
+-		"    _shownUrl=e.url;"
+-		"    try{__vitaHistory.__setUrlDisplay(e.url);}catch(err){}"
+-		"    _firePop(e);"
++		/* Unit 813: a move to another part of this document. */
++		"  function _keep(){_entries[_idx].pos=[window.scrollX||0,window.scrollY||0];}"
++		"  function _bare(u){u=String(u);var i=u.indexOf('#');return i<0?u:u.slice(0,i);}"
++		"  function _frag(u){u=String(u);var i=u.indexOf('#');return i<0?null:u.slice(i+1);}"
++		"  function _fireHash(a,b){"
++		"    if(_bare(a)!==_bare(b)||_frag(a)===_frag(b))return;"
++		"    try{window.dispatchEvent(new HashChangeEvent('hashchange',{oldURL:a,newURL:b}));}catch(e){}"
++		"  }"
++		/* the part of the page fragment f names: null none, true the top */
++		"  function _part(f){"
++		"    var e,i,l,d=f;"
++		"    if(f===null)return null;"
++		"    if(f==='')return true;"
++		"    function find(n){"
++		"      if((e=document.getElementById(n)))return e;"
++		"      l=document.getElementsByName(n);"
++		"      for(i=0;i<l.length;i++)if(l[i].localName==='a')return l[i];"
++		"      return null;"
++		"    }"
++		"    if((e=find(f)))return e;"
++		"    try{d=decodeURIComponent(f);}catch(x){}"
++		"    if(d!==f&&(e=find(d)))return e;"
++		"    return d.toLowerCase()==='top'?true:null;"
+ 		"  }"
++		"  function _target(u,scroll){"
++		"    var p=null;"
++		"    try{p=_part(_frag(u));}catch(e){}"
++		"    try{__vitaHistory.__setTarget(p===true?null:p);}catch(e){}"
++		"    if(!scroll||p===null)return;"
++		"    try{if(p===true)window.scrollTo(0,0);else p.scrollIntoView();}catch(e){}"
++		"  }"
++		/* u: a whole URL. how: 0 a new entry, 1 in place of this one.
++		 * False: not in this document, so it is to be loaded. */
++		"  __vitaHistory.__fragment=function(u,how){"
++		"    var old=String(location.href),e;"
++		"    if(!/^about:/.test(u=String(u)))u=_resolve(u);"
++		"    if(u===null)return false;"
++		"    if(_frag(u)===null||_bare(u)!==_bare(old))return false;"
++		"    if(u===old)how=1;"
++		"    e={state:null,url:u};"
++		"    if(how)_entries[_idx]=e;"
++		"    else{_keep();_entries.length=_idx+1;_entries.push(e);_idx=_entries.length-1;}"
++		"    _shownUrl=u;"
++		"    try{__vitaHistory.__setUrlDisplay(u);}catch(x){}"
++		"    _target(u,true);"
++		"    _firePop(e);"
++		"    if(u!==old)setTimeout(function(){_fireHash(old,u);},0);"
++		"    return true;"
++		"  };"
++		/* A link with this href, taken: true here, else the URL to load */
++		"  __vitaHistory.__link=function(h){"
++		"    var u;"
++		/* a frame made of srcdoc has the page's base, not its address */
++		"    h=String(h).trim();"
++		"    if(h.charAt(0)==='#'&&/^about:/.test(location.href))u=_bare(location.href)+h;"
++		"    else u=_resolve(h);"
++		"    return u===null?'':__vitaHistory.__fragment(u,0)||u;"
++		"  };"
+ 		"  function _step(d){"
+-				"    var j=_idx+d;"
+-				"    if(j<0||j>=_entries.length)return 0;"
+-		"    _idx=j;"
+-		"    _show(_entries[_idx]);"
++		"    var j=_idx+d,old,e;"
++		"    if(j<0||j>=_entries.length)return 0;"
++		"    old=String(location.href);"
++		"    _keep();"
++		"    _idx=j;e=_entries[j];"
++		"    _shownUrl=e.url;"
++		"    try{__vitaHistory.__setUrlDisplay(e.url);}catch(err){}"
++		"    setTimeout(function(){"
++		"      if(_entries[_idx]!==e)return;"
++		"      if(_frag(old)!==_frag(e.url))_target(e.url,false);"
++		"      _firePop(e);"
++		"      if(_entries[_idx]===e&&e.pos&&history.scrollRestoration!=='manual')"
++		"        window.scrollTo(e.pos[0],e.pos[1]);"
++		"      _fireHash(old,e.url);"
++		"    },0);"
+ 		"    return 1;"
+ 		"  }"
+-		"  __vitaHistory.__traverse=function(d){return _step(d<0?-1:1);};"
++		"  __vitaHistory.__traverse=function(d){return _step(d);};"
+ 		"  __vitaHistory.__atForwardEnd=function(){return _idx===_entries.length-1;};"
+ 		"  __vitaHistory.__hasPushState=function(){return _entries.length>1;};"
+ 		"  history.pushState=function(s,t,u){_pushReplace(s,u,true);};"
+@@ -22207,12 +22426,20 @@
+ 		"  try{"
+ 		"    var _d=Object.getOwnPropertyDescriptor(location,'href');"
+ 		"    if(_d&&_d.get&&_d.configurable!==false){"
+-		"      var _hg=_d.get,_hs=_d.set;"
++		"      var _hg=_d.get,_hs=_d.set,_rp=location.replace;"
++		"      __vitaHistory.__go=function(v,how){"
++		"        var u=_resolve(v);"
++		"        if(u===null)u=String(v);"
++		"        else if(__vitaHistory.__fragment(u,how))return;"
++		"        if(how&&_rp)_rp.call(location,u);else _hs.call(location,u);"
++		"      };"
+ 		"      Object.defineProperty(location,'href',{"
+ 		"        get:function(){return _shownUrl!==null?_shownUrl:_hg.call(location);},"
+-		"        set:function(v){_shownUrl=null;_hs.call(location,String(v));},"
++		"        set:function(v){__vitaHistory.__go(String(v),0);},"
+ 		"        configurable:true"
+ 		"      });"
++		"      location.assign=function assign(u){__vitaHistory.__go(String(u),0);};"
++		"      location.replace=function replace(u){__vitaHistory.__go(String(u),1);};"
+ 		"    }"
+ 		"  }catch(e){}"
+ 		"  try{"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4930,6 +4930,7 @@
+ "\t\tp.i++;\n"
+ "\t\treturn a;\n"
+ "\t}\n"
++"\tvar isTarget = g.__vitaHistory.__isTarget;\t/* unit 813 */\n"
+ "\tvar LEGACY_PEL = /^(before|after|first-line|first-letter)$/;\n"
+ "\tvar SIMPLE = /^(root|scope|empty|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|checked|disabled|enabled|required|optional|read-only|read-write|link|any-link|visited|hover|active|focus|focus-within|focus-visible|target|defined|placeholder-shown|indeterminate|default|valid|invalid|in-range|out-of-range|autofill|-webkit-autofill|user-invalid|user-valid|modal|fullscreen|playing|paused|open|closed|popover-open|blank|target-within|local-link|current|past|future)$/;\n"
+ "\tfunction parsePseudo(p) {\n"
+@@ -5084,11 +5085,7 @@
+ "\t\t\tfor (var q = ae; q; q = q.parentNode) if (q === n) return true;\n"
+ "\t\t\treturn false;\n"
+ "\t\t}\n"
+-"\t\tcase 'target': {\n"
+-"\t\t\tvar h = '';\n"
+-"\t\t\ttry { h = decodeURIComponent(String(g.location.hash || '').slice(1)); } catch (x) { /* */ }\n"
+-"\t\t\treturn !!h && (n.getAttribute('id') === h || (lname(n) === 'a' && n.getAttribute('name') === h));\n"
+-"\t\t}\n"
++"\t\tcase 'target': return isTarget(n);\n"
+ "\t\tcase 'defined': return true;\n"
+ "\t\tcase 'lang': {\n"
+ "\t\t\tfor (var q2 = n; q2 && q2.nodeType === 1; q2 = q2.parentNode) {\n"
+@@ -5953,7 +5950,7 @@
+ "\t * requestSubmit (so the form's submit event fires first); a link\n"
+ "\t * follows its href (patch 292, through __vitaFollowLink). */\n"
+ "\t(function () {\n"
+-"\t\tvar o = d.createElement('button'), owner = null;\n"
++"\t\tvar o = d.createElement('button'), owner = null, inPage = g.__vitaHistory.__link;\t/* unit 813 */\n"
+ "\t\twhile (o && !owner) {\n"
+ "\t\t\tif (Object.prototype.hasOwnProperty.call(o, 'click')) owner = o;\n"
+ "\t\t\to = Object.getPrototypeOf(o);\n"
+@@ -5965,6 +5962,13 @@
+ "\t\t\tif (f && f.tagName && String(f.tagName).toUpperCase() === 'FORM') return f;\n"
+ "\t\t\ttry { return el.closest ? el.closest('form') : null; } catch (e) { return null; }\n"
+ "\t\t}\n"
++"\t\tfunction labelled(el) {\n"
++"\t\t\tvar l = el.closest('label,a[href],button,input,select,textarea'), c;\n"
++"\t\t\tif (!l || l.localName !== 'label') return null;\n"
++"\t\t\tif (l.hasAttribute('for')) c = d.getElementById(l.getAttribute('for'));\n"
++"\t\t\telse c = l.querySelector('button,input:not([type=hidden]),meter,output,progress,select,textarea');\n"
++"\t\t\treturn c && c !== el && isFn(c.click) ? c : null;\n"
++"\t\t}\n"
+ "\t\tfunction isSubmitter(el) {\n"
+ "\t\t\tvar tag = String(el.tagName || '').toUpperCase(), t;\n"
+ "\t\t\tif (el.hasAttribute && el.hasAttribute('disabled')) return false;\n"
+@@ -5989,6 +5993,8 @@
+ "\t\t\t\tthis.dispatchEvent(new Event('change', { bubbles: true }));\n"
+ "\t\t\t}\n"
+ "\t\t\tif (!go) return;\n"
++"\t\t\t/* unit 813: on a label it is its control's click, too */\n"
++"\t\t\tif ((f = labelled(this))) { f.click(); return; }\n"
+ "\t\t\tif (isSubmitter(this)) {\n"
+ "\t\t\t\tf = formOf(this);\n"
+ "\t\t\t\tif (f && isFn(f.requestSubmit)) f.requestSubmit(this);\n"
+@@ -5999,7 +6005,11 @@
+ "\t\t\t * href attribute is not a link and does nothing. */\n"
+ "\t\t\tif (String(this.tagName || '').toUpperCase() === 'A' &&\n"
+ "\t\t\t    this.getAttribute && this.getAttribute('href') !== null &&\n"
+-"\t\t\t    isFn(g.__vitaFollowLink)) g.__vitaFollowLink(this);\n"
++"\t\t\t    isFn(g.__vitaFollowLink) &&\n"
++"\t\t\t    /* unit 813: within the page it is there at once */\n"
++"\t\t\t    !(/^(_self)?$/i.test((this.getAttribute('target') || '').trim()) &&\n"
++"\t\t\t      !this.hasAttribute('download') &&\n"
++"\t\t\t      inPage(this.getAttribute('href')) === true)) g.__vitaFollowLink(this);\n"
+ "\t\t});\n"
+ "\t})();\n"
+ "\tacc(F, 'elements', function () { return this.querySelectorAll('input,select,textarea,button,fieldset,output,object'); });\n"
+@@ -6300,12 +6310,12 @@
+ "\tif (g.isSecureContext === undefined) g.isSecureContext = true;\n"
+ "\tif (g.origin === undefined) try { g.origin = g.location.origin; } catch (e) { /* */ }\n"
+ "\tfn(g, 'print', function () {});\n"
+-"\tfunction evtCtor(name, extra) {\n"
++"\tfunction evtCtor(name, extra, dflt) {\n"
+ "\t\tif (typeof g[name] === 'function') return;\n"
+ "\t\tvar C = function (type, init) {\n"
+ "\t\t\tvar e = new Event(type, init);\n"
+ "\t\t\tinit = init || {};\n"
+-"\t\t\t(extra || []).forEach(function (k) { if (k in init) try { e[k] = init[k]; } catch (x) { /* */ } });\n"
++"\t\t\t(extra || []).forEach(function (k, i) { if (k in init || dflt) try { e[k] = k in init ? init[k] : dflt[i]; } catch (x) { /* */ } });\n"
+ "\t\t\t/* unit 758: instanceof ErrorEvent */\n"
+ "\t\t\tObject.setPrototypeOf(e, new.target ? new.target.prototype : C.prototype);\n"
+ "\t\t\treturn e;\n"
+@@ -6317,6 +6327,13 @@
+ "\tevtCtor('TouchEvent', ['touches', 'targetTouches', 'changedTouches']);\n"
+ "\tevtCtor('ErrorEvent', ['message', 'filename', 'lineno', 'colno', 'error']);\n"
+ "\tevtCtor('PromiseRejectionEvent', ['promise', 'reason']);\n"
++"\t/* unit 813 */\n"
++"\tevtCtor('PopStateEvent', ['state', 'hasUAVisualTransition'], [null, false]);\n"
++"\tevtCtor('HashChangeEvent', ['oldURL', 'newURL'], ['', '']);\n"
++"\tif (!('returnValue' in Event.prototype))\n"
++"\t\tObject.defineProperty(Event.prototype, 'returnValue', { configurable: true, enumerable: true,\n"
++"\t\t\tget: function () { return !this.defaultPrevented; },\n"
++"\t\t\tset: function (v) { if (!v) this.preventDefault(); } });\n"
+ "\tif (typeof g.File !== 'function' && typeof g.Blob === 'function') {\n"
+ "\t\tg.File = function (parts, name, opts) {\n"
+ "\t\t\tvar b = new Blob(parts, opts);\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4929,6 +4929,7 @@
+ 		p.i++;
+ 		return a;
+ 	}
++	var isTarget = g.__vitaHistory.__isTarget;	/* unit 813 */
+ 	var LEGACY_PEL = /^(before|after|first-line|first-letter)$/;
+ 	var SIMPLE = /^(root|scope|empty|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type|checked|disabled|enabled|required|optional|read-only|read-write|link|any-link|visited|hover|active|focus|focus-within|focus-visible|target|defined|placeholder-shown|indeterminate|default|valid|invalid|in-range|out-of-range|autofill|-webkit-autofill|user-invalid|user-valid|modal|fullscreen|playing|paused|open|closed|popover-open|blank|target-within|local-link|current|past|future)$/;
+ 	function parsePseudo(p) {
+@@ -5083,11 +5084,7 @@
+ 			for (var q = ae; q; q = q.parentNode) if (q === n) return true;
+ 			return false;
+ 		}
+-		case 'target': {
+-			var h = '';
+-			try { h = decodeURIComponent(String(g.location.hash || '').slice(1)); } catch (x) { /* */ }
+-			return !!h && (n.getAttribute('id') === h || (lname(n) === 'a' && n.getAttribute('name') === h));
+-		}
++		case 'target': return isTarget(n);
+ 		case 'defined': return true;
+ 		case 'lang': {
+ 			for (var q2 = n; q2 && q2.nodeType === 1; q2 = q2.parentNode) {
+@@ -5952,7 +5949,7 @@
+ 	 * requestSubmit (so the form's submit event fires first); a link
+ 	 * follows its href (patch 292, through __vitaFollowLink). */
+ 	(function () {
+-		var o = d.createElement('button'), owner = null;
++		var o = d.createElement('button'), owner = null, inPage = g.__vitaHistory.__link;	/* unit 813 */
+ 		while (o && !owner) {
+ 			if (Object.prototype.hasOwnProperty.call(o, 'click')) owner = o;
+ 			o = Object.getPrototypeOf(o);
+@@ -5964,6 +5961,13 @@
+ 			if (f && f.tagName && String(f.tagName).toUpperCase() === 'FORM') return f;
+ 			try { return el.closest ? el.closest('form') : null; } catch (e) { return null; }
+ 		}
++		function labelled(el) {
++			var l = el.closest('label,a[href],button,input,select,textarea'), c;
++			if (!l || l.localName !== 'label') return null;
++			if (l.hasAttribute('for')) c = d.getElementById(l.getAttribute('for'));
++			else c = l.querySelector('button,input:not([type=hidden]),meter,output,progress,select,textarea');
++			return c && c !== el && isFn(c.click) ? c : null;
++		}
+ 		function isSubmitter(el) {
+ 			var tag = String(el.tagName || '').toUpperCase(), t;
+ 			if (el.hasAttribute && el.hasAttribute('disabled')) return false;
+@@ -5988,6 +5992,8 @@
+ 				this.dispatchEvent(new Event('change', { bubbles: true }));
+ 			}
+ 			if (!go) return;
++			/* unit 813: on a label it is its control's click, too */
++			if ((f = labelled(this))) { f.click(); return; }
+ 			if (isSubmitter(this)) {
+ 				f = formOf(this);
+ 				if (f && isFn(f.requestSubmit)) f.requestSubmit(this);
+@@ -5998,7 +6004,11 @@
+ 			 * href attribute is not a link and does nothing. */
+ 			if (String(this.tagName || '').toUpperCase() === 'A' &&
+ 			    this.getAttribute && this.getAttribute('href') !== null &&
+-			    isFn(g.__vitaFollowLink)) g.__vitaFollowLink(this);
++			    isFn(g.__vitaFollowLink) &&
++			    /* unit 813: within the page it is there at once */
++			    !(/^(_self)?$/i.test((this.getAttribute('target') || '').trim()) &&
++			      !this.hasAttribute('download') &&
++			      inPage(this.getAttribute('href')) === true)) g.__vitaFollowLink(this);
+ 		});
+ 	})();
+ 	acc(F, 'elements', function () { return this.querySelectorAll('input,select,textarea,button,fieldset,output,object'); });
+@@ -6299,12 +6309,12 @@
+ 	if (g.isSecureContext === undefined) g.isSecureContext = true;
+ 	if (g.origin === undefined) try { g.origin = g.location.origin; } catch (e) { /* */ }
+ 	fn(g, 'print', function () {});
+-	function evtCtor(name, extra) {
++	function evtCtor(name, extra, dflt) {
+ 		if (typeof g[name] === 'function') return;
+ 		var C = function (type, init) {
+ 			var e = new Event(type, init);
+ 			init = init || {};
+-			(extra || []).forEach(function (k) { if (k in init) try { e[k] = init[k]; } catch (x) { /* */ } });
++			(extra || []).forEach(function (k, i) { if (k in init || dflt) try { e[k] = k in init ? init[k] : dflt[i]; } catch (x) { /* */ } });
+ 			/* unit 758: instanceof ErrorEvent */
+ 			Object.setPrototypeOf(e, new.target ? new.target.prototype : C.prototype);
+ 			return e;
+@@ -6316,6 +6326,13 @@
+ 	evtCtor('TouchEvent', ['touches', 'targetTouches', 'changedTouches']);
+ 	evtCtor('ErrorEvent', ['message', 'filename', 'lineno', 'colno', 'error']);
+ 	evtCtor('PromiseRejectionEvent', ['promise', 'reason']);
++	/* unit 813 */
++	evtCtor('PopStateEvent', ['state', 'hasUAVisualTransition'], [null, false]);
++	evtCtor('HashChangeEvent', ['oldURL', 'newURL'], ['', '']);
++	if (!('returnValue' in Event.prototype))
++		Object.defineProperty(Event.prototype, 'returnValue', { configurable: true, enumerable: true,
++			get: function () { return !this.defaultPrevented; },
++			set: function (v) { if (!v) this.preventDefault(); } });
+ 	if (typeof g.File !== 'function' && typeof g.Blob === 'function') {
+ 		g.File = function (parts, name, opts) {
+ 			var b = new Blob(parts, opts);
+diff --git a/desktop/browser_private.h b/desktop/browser_private.h
+--- a/desktop/browser_private.h
++++ b/desktop/browser_private.h
+@@ -168,6 +168,11 @@
+ 	/** Fragment identifier for current_content. */
+ 	lwc_string *frag_id;
+ 
++	/** VitaBrowser unit 813: the page is still being scrolled to frag_id as
++	 * it loads. frag_x, frag_y: where that, and nothing else, left it. */
++	bool frag_wait;
++	int frag_x, frag_y;
++
+ 	/**
+ 	 * Current drag status.
+ 	 *
+diff --git a/desktop/browser_window.c b/desktop/browser_window.c
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -74,6 +74,8 @@
+ #endif
+ 
+ extern int macsurf_ptr_is_heap(const void *);
++extern bool macsurf_qjs_fragment(struct content *c, const char *url,
++		bool replace);	/* unit 813: quickjs/macos9.h */
+ 
+ /**
+  * smallest scale that can be applied to a browser window
+@@ -675,19 +677,47 @@
+ }
+ 
+ 
++/* unit 813: where the window is scrolled to */
++static void frag_where(struct browser_window *bw, int *x, int *y)
++{
++	*x = *y = 0;
++	if (bw->window != NULL) {
++		if (!guit->window->get_scroll(bw->window, x, y))
++			*x = *y = 0;
++	} else {
++		*x = scrollbar_get_offset(bw->scroll_x);
++		*y = scrollbar_get_offset(bw->scroll_y);
++	}
++}
++
+ /**
+  * scroll to a fragment if present
+  *
++ * Unit 813: again as the page loads and things move, until it is loaded or
++ * something else scrolls it. It was done again at every reformat for as long as
++ * the page was open.
++ *
+  * \param bw browser window
++ * \param first the page is shown for the first time
+  * \return true if the scroll was sucessful
+  */
+-static bool frag_scroll(struct browser_window *bw)
++static bool frag_scroll(struct browser_window *bw, bool first)
+ {
+ 	struct rect rect;
++	int x, y;
+ 
+-	if (bw->frag_id == NULL) {
++	if (bw->frag_id == NULL || !bw->frag_wait) {
+ 		return false;
+ 	}
++	if (first) {
++		html_first_target(bw->current_content, bw->frag_id);
++	} else {
++		frag_where(bw, &x, &y);
++		if (x != bw->frag_x || y != bw->frag_y) {
++			bw->frag_wait = false;
++			return false;
++		}
++	}
+ 
+ 	if (!html_get_id_offset(bw->current_content,
+ 				bw->frag_id,
+@@ -699,6 +729,7 @@
+ 	rect.x1 = rect.x0;
+ 	rect.y1 = rect.y0;
+ 	if (browser_window_set_scroll(bw, &rect) == NSERROR_OK) {
++		frag_where(bw, &bw->frag_x, &bw->frag_y);
+ 		if (bw->current_content != NULL &&
+ 		    bw->history != NULL &&
+ 		    bw->history->current != NULL) {
+@@ -739,10 +770,10 @@
+ 		browser_window_update_extent(bw);
+ 
+ 		/* if frag_id exists, then try to scroll to it */
+-		/** @todo don't do this if the user has scrolled */
+-		if (!frag_scroll(bw)) {
++		if (!frag_scroll(bw, scroll_to_top)) {
+ 			if (scroll_to_top) {
+ 				browser_window_set_scroll(bw, &zrect);
++				bw->frag_x = bw->frag_y = 0;
+ 			}
+ 		}
+ 
+@@ -759,11 +790,11 @@
+ 
+ 		if (scroll_to_top) {
+ 			browser_window_set_scroll(bw, &zrect);
++			bw->frag_x = bw->frag_y = 0;
+ 		}
+ 
+ 		/* if frag_id exists, then try to scroll to it */
+-		/** @todo don't do this if the user has scrolled */
+-		frag_scroll(bw);
++		frag_scroll(bw, scroll_to_top);
+ 
+ 		browser_window_invalidate_iframe(bw);
+ 
+@@ -776,11 +807,11 @@
+ 
+ 			if (scroll_to_top) {
+ 				browser_window_set_scroll(bw, &zrect);
++				bw->frag_x = bw->frag_y = 0;
+ 			}
+ 
+ 			/* if frag_id exists, then try to scroll to it */
+-			/** @todo don't do this if the user has scrolled */
+-			frag_scroll(bw);
++			frag_scroll(bw, scroll_to_top);
+ 
+ 			rect.x0 = scrollbar_get_offset(bw->scroll_x);
+ 			rect.y0 = scrollbar_get_offset(bw->scroll_y);
+@@ -1013,13 +1044,14 @@
+ 	}
+ 
+ 	browser_window_update(bw, false);
++	bw->frag_wait = false;	/* unit 813 */
+ 	browser_window_set_status(bw, content_get_status_message(bw->current_content));
+ 	browser_window_stop_throbber(bw);
+ 	browser_window_update_favicon(bw->current_content, bw, NULL);
+ 
+ 	if (browser_window_history_get_scroll(bw, &sx, &sy) == NSERROR_OK) {
+-		scrollx = (int)((float)content_get_width(bw->current_content) * sx);
+-		scrolly = (int)((float)content_get_height(bw->current_content) * sy);
++		scrollx = (int)((float)content_get_width(bw->current_content) * sx + 0.5f);
++		scrolly = (int)((float)content_get_height(bw->current_content) * sy + 0.5f);
+ 		rect.x0 = rect.x1 = scrollx;
+ 		rect.y0 = rect.y1 = scrolly;
+ 		if (browser_window_set_scroll(bw, &rect) != NSERROR_OK) {
+@@ -3522,6 +3554,20 @@
+ 		return error;
+ 	}
+ 
++	/* Unit 813: another part of this document. The page's script goes
++	 * there and has the history entry. */
++	if (nsurl_has_component(url, NSURL_FRAGMENT) && !fetch_is_post &&
++	    bw->current_content != NULL && bw->loading_content == NULL &&
++	    content_get_type(bw->current_content) == CONTENT_HTML &&
++	    macsurf_qjs_fragment(hlcache_handle_get_content(
++			bw->current_content), nsurl_access(url),
++			(flags & BW_NAVIGATE_HISTORY) == 0)) {
++		nsurl_unref(url);
++		if (referrer != NULL)
++			nsurl_unref(referrer);
++		return NSERROR_OK;
++	}
++
+ 	lwc_string_unref(bw->frag_id);
+ 	bw->frag_id = NULL;
+ 
+@@ -3529,6 +3575,7 @@
+ 		bool same_url = false;
+ 
+ 		bw->frag_id = nsurl_get_component(url, NSURL_FRAGMENT);
++		bw->frag_wait = true;
+ 
+ 		/* Compare new URL with existing one (ignoring fragments) */
+ 		if ((bw->current_content != NULL) &&
+@@ -3543,8 +3590,7 @@
+ 		 * don't bother to fetch, just update the window.
+ 		 */
+ 		if ((same_url) &&
+-		    (fetch_is_post == false) &&
+-		    (nsurl_has_component(url, NSURL_QUERY) == false)) {
++		    (fetch_is_post == false)) {	/* unit 813: a query, too */
+ 			nsurl_unref(url);
+ 
+ 			if (referrer != NULL) {
+@@ -3557,6 +3603,8 @@
+ 							   bw->frag_id);
+ 			}
+ 
++			frag_scroll(bw, true);
++			bw->frag_wait = false;
+ 			browser_window_update(bw, false);
+ 
+ 			if (bw->current_content != NULL) {
+diff --git a/frontends/vita/js_platform.c b/frontends/vita/js_platform.c
+--- a/frontends/vita/js_platform.c
++++ b/frontends/vita/js_platform.c
+@@ -576,6 +576,34 @@
+ }
+ 
+ /* exported interface documented in quickjs/macos9.h */
++void macsurf_window_fragment(struct content *c, struct nsurl *u)
++{
++	struct browser_window *bw = window_for(c);
++	lwc_string *frag;
++
++	/* while another page loads the fragment is that one's */
++	if (bw == NULL || bw->loading_content != NULL ||
++	    !nsurl_compare(u, content_get_url(c), NSURL_COMPLETE))
++		return;
++	frag = nsurl_get_component(u, NSURL_FRAGMENT);
++	if (bw->frag_id != NULL)
++		lwc_string_unref(bw->frag_id);
++	bw->frag_id = frag;
++	bw->frag_wait = false;
++	/* and for when the user comes back here from another page */
++	if (bw->history != NULL && bw->history->current != NULL &&
++	    nsurl_compare(u, bw->history->current->page.url,
++			NSURL_COMPLETE)) {
++		if (bw->history->current->page.frag_id != NULL)
++			lwc_string_unref(bw->history->current->page.frag_id);
++		bw->history->current->page.frag_id = frag != NULL ?
++				lwc_string_ref(frag) : NULL;
++	}
++	if (bw->window != NULL)
++		browser_window_refresh_url_bar(bw);
++}
++
++/* exported interface documented in quickjs/macos9.h */
+ void macsurf_window_navigate(struct content *c, const char *url, int replace)
+ {
+ 	nsurl *base = (c != NULL && c->llcache != NULL) ?
+@@ -607,30 +635,34 @@
+ 	js_nav_queue(c);
+ }
+ 
+-static bool history_length_cb(const struct browser_window *bw,
+-		int x0, int y0, int x1, int y1,
+-		const struct history_entry *entry, void *user_data)
+-{
+-	(void)bw; (void)x0; (void)y0; (void)x1; (void)y1; (void)entry;
+-	(*(int *)user_data)++;
+-	return true;
+-}
+-
+ /* exported interface documented in quickjs/macos9.h: native session-history
+  * entry count for the JS history.length getter (Patch 136). */
+ int macsurf_window_history_length(struct content *c)
+ {
+ 	struct browser_window *bw = window_for(c);
+ 	struct browser_window *root;
++	const struct history_entry *e;
+ 	int n = 0;
+ 
+ 	if (bw == NULL)
+ 		return 1;
+ 	root = browser_window_get_root(bw);
+-	if (root == NULL)
++	if (root == NULL || root->history == NULL ||
++	    root->history->current == NULL)
+ 		return 1;
+-	browser_window_history_enumerate(root, history_length_cb, &n);
+-	return (n > 0) ? n : 1;
++	/* unit 813: back from here and forward from here, not the branches
++	 * the user has left; and the page that is being loaded, which gets
++	 * its entry when it is ready, in the place of what is forward */
++	for (e = root->history->current; e != NULL; e = e->back)
++		n++;
++	if (root->history_add && !root->internal_nav &&
++	    root->loading_content != NULL &&
++	    hlcache_handle_get_content(root->loading_content) == c)
++		return n + 1;
++	for (e = root->history->current->forward_pref; e != NULL;
++	     e = e->forward_pref)
++		n++;
++	return n;
+ }
+ 
+ /* exported interface documented in vita/js_platform.h: the physical L/R

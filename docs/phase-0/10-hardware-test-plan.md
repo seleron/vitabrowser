@@ -38154,3 +38154,30 @@ Memory-error build (ASan with libcss and libsvgtiny, leaks, UBSan): 884 pages, n
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate812.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 813: links to parts of the page, and handlers that return false
+
+**Problem.** Two everyday things did not work. (1) What an `on...` handler returns was not looked at: `<a href="#" onclick="menu(); return false">` ran `menu()`, and then the link was followed. (2) A link to `#` alone, or to a part of a page whose address has a query, loaded the page again. Together, a menu button of that kind reloaded the page. A move within the page told the script nothing (no `popstate` or `hashchange`), going back did not return to the old place, `:target` never matched, and a page opened at a part jumped back to it at every new layout, also after the user had scrolled away.
+
+**Fix (patch 813, netsurf).**
+- A handler's `false` cancels the event. `preventDefault()` does nothing to an event that cannot be cancelled. `event.returnValue`.
+- Handlers in attributes are made when a script writes or removes the attribute (it took a new insertion), for 17 more events, and one that a script has set since is not overwritten when the element moves.
+- One function on the script's side makes every move within the page: links (tapped or by `click()`), `location`, `location.hash`, `assign()`, `replace()`. It adds the history entry, scrolls, and fires `popstate` at once and `hashchange` after. The engine asks it before it loads anything. Steps in the history go in one jump and give back the scroll position.
+- A link is relative to the address `pushState()` has given the page.
+- `:target` in style sheets (with the restyling of unit 703's `:focus`) and in queries.
+- The window scrolls to the address's part only while the page loads, and until something else scrolls it. A position in the history is rounded, not cut (it lost a pixel).
+- The window's address and its history entry know the part, so coming back from another page returns to it.
+- `history.length` counts the page that is being loaded, and no longer the branches left by going back and opening something else.
+- `click()` on a label reaches its control.
+
+**Tests.** `JS-813-return-false` (148 lines, Chromium's): 148; unit 812's build did not finish the page. `JS-813-fragments` (30 steps through links, location and history, Chromium's lines): 30; before, it loaded itself again and again. `JS-813-taps`: 12 runs with taps, the back button, typed addresses and a drag, each to its line.
+`JS-history` (unit 136's page) changed with it: it asked for `popstate` before `history.back()` returned and for two of them from `go(2)`, which is what we did, not what browsers do (Chromium: 15 of its 30 points). It now waits for each traversal and wants one `popstate` from `go(2)`; Chromium and this build: 30 of 30. The first gate of this unit was red on it; the second too, as the page now noticed that `history.length` was one too low until a page is ready.
+39 disarms, 37 noticed. The other two (the window stops scrolling to its part when the page is loaded; and when something else scrolled it) each do the other's work in the test.
+All 726 comparable pages against Chromium's first screens: mean distance 0.913 before, 0.909 after, none farther (four that looked so gave the same on both builds when run alone).
+Memory-error build (ASan with libcss and libsvgtiny, leaks, UBSan): 887 pages and the 12 tap runs, no report.
+
+**Left.** `history.state` and the address change when `back()` is called; in Chromium they change with the `popstate`. A handler's text does not see the form's and the document's names as variables. `dispatchEvent(new MouseEvent("click"))` on a link does not follow it. After another page, going back returns to the page and its position, but the entries within it are gone.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate813.log exit 0, on the stack through the unit before it.
