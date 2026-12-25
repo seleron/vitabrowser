@@ -1006,6 +1006,7 @@ HTML-821-justify file:///app0:/testpages/HTML-821-justify.html
 HTML-822-nowrap-line file:///app0:/testpages/HTML-822-nowrap-line.html
 CSS-823-underline-gaps file:///app0:/testpages/CSS-823-underline-gaps.html
 HTML-824-beside-floats file:///app0:/testpages/HTML-824-beside-floats.html
+HTML-825-unseen-letters file:///app0:/testpages/HTML-825-unseen-letters.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4535,6 +4536,24 @@ s824=$(pgseg HTML-824-beside-floats | sed -n 's/.*\(CI824: [0-9]*\/[0-9]* passed
 echo "  HTML-824-beside-floats: ${s824:-no result} (CI824: 2623/2623 passed)"
 pgseg HTML-824-beside-floats | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s824" = "CI824: 2623/2623 passed" ] || fail "boxes beside floats (HTML-824-beside-floats)"
+# Unit 825: characters that are not seen (rectangles are Chromium's).
+s825=$(pgseg HTML-825-unseen-letters | sed -n 's/.*\(CI825: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  HTML-825-unseen-letters: ${s825:-no result} (CI825: 982/982 passed)"
+pgseg HTML-825-unseen-letters | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s825" = "CI825: 982/982 passed" ] || fail "characters that are not seen (HTML-825-unseen-letters)"
+# ...and with such characters in it a line of text looks as it does without them (the next line of the page, 32 px further down)
+f825=$(ls "$OUT"/snaps/N-*-HTML-825-unseen-letters.png 2>/dev/null | head -1)
+r825=$(python3 - "$ROOT/tools/vita-sim/png-rows-diff.py" "$f825" 2>/dev/null <<'PY' | tail -1
+import importlib.util, sys
+m = importlib.util.spec_from_file_location("d", sys.argv[1]); d = importlib.util.module_from_spec(m)
+a, sys.argv = sys.argv[2], sys.argv[:1] + [sys.argv[2], sys.argv[2]]
+m.loader.exec_module(d)
+r = d.rows(a)
+print("|%d other rows, %d with text" % (sum(r[y] != r[y + 32] for y in range(26, 52)), sum(len(set(r[y][1:])) > 1 for y in range(26, 52))))
+PY
+)
+echo "  the same without them: ${r825:-no picture} (0 other rows)"
+case "$r825" in *"|0 other rows, "[1-9]*) ;; *) fail "characters that are not seen are drawn (HTML-825-unseen-letters)";; esac
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

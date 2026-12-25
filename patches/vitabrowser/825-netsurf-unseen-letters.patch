@@ -1,0 +1,294 @@
+# netsurf: characters that are not seen (patch 825)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 824)
+#
+#
+# - text.c (Vita): soft hyphens, bidi isolates, joiners, variation selectors and the like (Default_Ignorable_Code_Point) take
+#   no room and are not drawn, whatever the font has for them. The line and paragraph separators are spaces.
+# - layout.c (Vita): a line may end at a soft hyphen where its hyphen fits too, and is as wide as with it.
+# - layout.c, hyphens.c (html): the hyphen has no letter-spacing; hyphens: auto divides a first word with a space past the
+#   edge, and leaves words with a capital and those in front of a soft hyphen whole.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -444,6 +444,10 @@
+ 	 */
+ 	size_t length;
+ 
++	/** Unit 825: the letters of the same text in front of `text`, on
++	 * earlier lines */
++	size_t text_before;
++
+ 	/**
+ 	 * Width of space after current text (depends on font and size).
+ 	 */
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -261,6 +261,7 @@
+ 	box->byte_offset = 0;
+ 	box->text = NULL;
+ 	box->length = 0;
++	box->text_before = 0;
+ 	box->space = 0;
+ 	box->space_collapsed = false;	/* unit 736 */
+ 	box->space_expand = box->justify_width = 0;	/* unit 821 */
+diff --git a/content/handlers/html/hyphens.c b/content/handlers/html/hyphens.c
+--- a/content/handlers/html/hyphens.c
++++ b/content/handlers/html/hyphens.c
+@@ -452,10 +452,22 @@
+ 	fclose(f);
+ }
+ 
++/** Unit 825: as in Chrome, letters that begin with a capital are not divided,
++ * nor are those with a soft hyphen after them. */
++static bool vb_run_divides(const char *text, size_t length, size_t start,
++			   size_t end, size_t before)
++{
++	const char *first = text + start - before;
++
++	return !(*first >= 'A' && *first <= 'Z') &&
++		!(end + 1 < length && (unsigned char) text[end] == 0xC2 &&
++		  (unsigned char) text[end + 1] == 0xAD);
++}
++
+ bool vb_hyphen_break(const struct gui_layout_table *font_func,
+ 		     const plot_font_style_t *fstyle,
+ 		     bool is_english,
+-		     const char *text, size_t length,
++		     const char *text, size_t length, size_t before,
+ 		     int avail, size_t *out_offset, int *out_width)
+ {
+ 	size_t word_start = 0, i = 0;
+@@ -463,12 +475,15 @@
+ 	bool best = false;
+ 	size_t best_off = 0;
+ 	int best_w = 0;
++	plot_font_style_t plain;
+ 
+ 	if (fstyle->hyphens != CSS_HYPHENS_AUTO || !is_english)
+ 		return false;
++	plain = *fstyle;	/* the hyphen has no letter-spacing (unit 825) */
++	plain.letter_spacing = 0;
+ 	vb_table_load();
+ 	vb_hyph_selftest();
+-	if (font_func->width(fstyle, "-", 1, &hyphen_w) != NSERROR_OK)
++	if (font_func->width(&plain, "-", 1, &hyphen_w) != NSERROR_OK)
+ 		return false;
+ 
+ 	/* word_start: after the last space whose prefix fits in avail */
+@@ -499,6 +514,8 @@
+ 				run_end = utf8_next(text, length, run_end);
+ 			}
+ 			if (run_end > run_start &&
++			    vb_run_divides(text, length, run_start, run_end,
++					    run_start == 0 ? before : 0) &&
+ 			    vb_run_breaks(text + run_start,
+ 					  run_end - run_start, breaks, &nbreaks)) {
+ 						/* try each break, widest first */
+diff --git a/content/handlers/html/hyphens.h b/content/handlers/html/hyphens.h
+--- a/content/handlers/html/hyphens.h
++++ b/content/handlers/html/hyphens.h
+@@ -65,11 +65,14 @@
+  * remainder of the word and *out_width to the width of text up to
+  * that offset plus a hyphen glyph, for the widest such break that
+  * fits in `avail`; false when no break fits.
++ *
++ * Unit 825: before is the length of the text in front of `text` on earlier
++ * lines, all one word with its start.
+  */
+ bool vb_hyphen_break(const struct gui_layout_table *font_func,
+ 		     const plot_font_style_t *fstyle,
+ 		     bool is_english,
+-		     const char *text, size_t length,
++		     const char *text, size_t length, size_t before,
+ 		     int avail, size_t *out_offset, int *out_width);
+ 
+ #endif /* _NETSURF_HTML_HYPHENS_H */
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5659,6 +5659,7 @@
+ 
+ 	/* Set remaining text in c2 */
+ 	c2->text += used_length;
++	c2->text_before += used_length;	/* unit 825 */
+ 
+ 	/* Set c2 according to the remaining text */
+ 	c2->width -= new_width + space_width;
+@@ -6441,14 +6442,29 @@
+ 
+ 	font_plot_style_from_css(&content->unit_len_ctx, b->style, &fstyle);
+ 	content->font_func->width(&fstyle, b->text, off, &w);
+-	if (shy)
+-		content->font_func->width(&fstyle, "-", 1, &h);
++	if (shy) {	/* the hyphen has no letter-spacing (unit 825) */
++		plot_font_style_t plain = fstyle;
++
++		plain.letter_spacing = 0;
++		content->font_func->width(&plain, "-", 1, &h);
++	}
+ 	if (b->width == UNKNOWN_WIDTH)
+ 		content->font_func->width(&fstyle, b->text, b->length,
+ 				&b->width);
+ 	return layout_text_box_split(content, &fstyle, b, off, w + h, shy);
+ }
+ 
++/** Unit 825: how much of the word a text begins with is on earlier lines. */
++static size_t layout_word_begun(const struct box *b)
++{
++	size_t n = 0;
++
++	while (n < b->text_before && b->text[-1 - (ptrdiff_t) n] != ' ' &&
++			b->text[-1 - (ptrdiff_t) n] != '\xAD')
++		n++;
++	return n;
++}
++
+ /** The last (or first) place in a text where a line may end, 0 for none. */
+ static size_t layout_break_inside(const struct box *b, bool last)
+ {
+@@ -8177,8 +8193,10 @@
+ 						    is_english,
+ 						    split_box->text,
+ 						    split_box->length,
++						    layout_word_begun(split_box),
+ 						    avail, &hoff, &hw) &&
+-				    (split == 0 || split == split_box->length || hw > w)) {
++				    (split == 0 || split == split_box->length || hw > w ||
++				     w > avail)) {	/* unit 825: or a space past the end */
+ 					split = hoff;
+ 					w = hw;
+ 					hyphen_break = true;
+diff --git a/frontends/vita/layout.c b/frontends/vita/layout.c
+--- a/frontends/vita/layout.c
++++ b/frontends/vita/layout.c
+@@ -93,8 +93,11 @@
+ 	size_t last_space_idx = 0;
+ 	int last_shy_x = 0;
+ 	size_t last_shy_idx = 0;
++	int hyphen;
+ 
+ 	vita_text_style_from_plot(fstyle, &style);
++	/* no letter-spacing after that */
++	hyphen = vita_text_advance_q(&style, '-') - style.letter_spacing;
+ 	/* Same contract as the framebuffer frontend: break at the last space
+ 	 * before the width is exceeded; with no such space, don't break.
+ 	 * Patch 686: a soft hyphen (U+00AD) is also a break opportunity
+@@ -114,8 +117,12 @@
+ 			last_space_x = vita_text_px(pos);
+ 			last_space_idx = idx;
+ 		} else if (fstyle->hyphens != 1 &&
+-			   utf8_to_ucs4(string + idx, length - idx) == 0xAD) {
+-			last_shy_x = vita_text_px(pos);
++			   utf8_to_ucs4(string + idx, length - idx) == 0xAD &&
++			   /* unit 825: there with its '-', or no place at all
++			    * before it */
++			   (vita_text_px(pos + hyphen) <= x ||
++			    (last_space_idx == 0 && last_shy_idx == 0))) {
++			last_shy_x = vita_text_px(pos + hyphen);
+ 			last_shy_idx = idx;
+ 		}
+ 		pos += char_advance(&style, string, length, idx);
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -187,6 +187,7 @@
+ 	uint32_t gi;	/**< glyph index in that face (0 = missing) */
+ 	int16_t adv;
+ 	bool valid;
++	bool unseen;	/**< unit 825: takes no room and is not drawn */
+ };
+ 
+ struct glyph_entry {
+@@ -461,6 +462,28 @@
+ }
+ 
+ /**
++ * Unit 825: characters that only steer how the text around them is set (Unicode's
++ * Default_Ignorable_Code_Point). They take no room and are never drawn: the soft
++ * hyphen was a '-' in the middle of a word, others the box of a missing glyph.
++ */
++static bool default_ignorable(uint32_t cp)
++{
++	if (cp < 0xad)
++		return false;
++	if (cp < 0x2000)
++		return cp == 0xad || cp == 0x34f || cp == 0x61c ||
++			cp == 0x17b4 || cp == 0x17b5 ||
++			(cp >= 0x180b && cp <= 0x180f);
++	return (cp >= 0x200b && cp <= 0x200f) ||
++		(cp >= 0x202a && cp <= 0x202e) ||
++		(cp >= 0x2060 && cp <= 0x206f) ||
++		(cp >= 0xfe00 && cp <= 0xfe0f) || cp == 0xfeff ||
++		(cp >= 0x1bca0 && cp <= 0x1bca3) ||
++		(cp >= 0x1d173 && cp <= 0x1d17a) ||
++		(cp >= 0xe0000 && cp <= 0xe0fff);
++}
++
++/**
+  * Resolve a code point: the style's face, the regular sans, then the
+  * fallbacks. A code point nobody has resolves to the style's face with
+  * glyph 0, which draws its "missing glyph" box.
+@@ -471,7 +494,9 @@
+ 	int slot = style_slot(s);
+ 	int gslot = generic_slot(s);
+ 	int px = s->px < 0 ? 0 : (s->px > 1000 ? 1000 : s->px);
+-	struct adv_entry *e = &adv_cache[hash3(cp, (uint32_t)px,
++	/* unit 825: the line and paragraph separators are spaces here */
++	uint32_t as = cp == 0x2028 || cp == 0x2029 ? (cp = 0x20) : cp;
++	struct adv_entry *e = &adv_cache[hash3(as, (uint32_t)px,
+ 					       (uint32_t)slot) % ADV_CACHE];
+ 	int order[FACE_COUNT - FACE_FIRST_FALLBACK + 2];
+ 	int n = 0, i, face = -1;
+@@ -481,6 +506,16 @@
+ 	if (e->valid && e->cp == cp && e->px == px && e->slot == slot)
+ 		return e;
+ 
++	if (default_ignorable(cp)) {
++		memset(e, 0, sizeof(*e));
++		e->cp = cp;
++		e->px = (uint16_t)px;
++		e->slot = (uint16_t)slot;
++		e->face = FACE_SANS;
++		e->unseen = e->valid = true;
++		return e;
++	}
++
+ 	if (s->web > 0 && cp >= 0x20)
+ 		face = web_resolve(s, cp, &gi);	/* unit 648 */
+ 	order[n++] = gslot;
+@@ -522,6 +557,7 @@
+ 	e->slot = (uint16_t)slot;
+ 	e->face = (uint8_t)face;
+ 	e->gi = gi;
++	e->unseen = false;
+ 	e->adv = 0;
+ 	/* unit 820: text of size 0 takes no room, and none is drawn */
+ 	f = px > 0 ? face_at(face, px) : NULL;
+@@ -539,6 +575,8 @@
+  * every space (U+0020, U+00A0) */
+ static inline int spacing(const struct vita_text_style *style, uint32_t cp)
+ {
++	if (default_ignorable(cp))
++		return 0;	/* unit 825: nothing to space out */
+ 	return style->letter_spacing +
+ 		((cp == 0x20 || cp == 0xa0) ? style->word_spacing : 0);
+ }
+@@ -952,7 +990,7 @@
+ 
+ 		i = utf8_next(text, vlen, i);
+ 		if (e->cp >= 0x20 && e->cp != 0x20 && e->cp != 0xa0 &&
+-		    e->px > 0) {
++		    e->px > 0 && !e->unseen) {
+ 			g = glyph_get(e->face, e->gi, e->px, style->blur);
+ 			if (g == NULL) {
+ 				vita_text_stats.dropped++;
+@@ -1006,6 +1044,7 @@
+ 
+ 		i = utf8_next(text, vlen, i);
+ 		if (fn != NULL && e->cp > 0x20 && e->cp != 0xa0 && e->px > 0 &&
++		    !e->unseen &&
+ 		    (f = face_at(e->face, e->px)) != NULL &&
+ 		    FT_Load_Glyph(f, e->gi, FT_LOAD_RENDER) == 0) {
+ 			FT_Bitmap *bm = &f->glyph->bitmap;

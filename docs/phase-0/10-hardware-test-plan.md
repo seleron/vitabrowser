@@ -38410,3 +38410,20 @@ Memory-error build (ASan, leaks, UBSan): 903 pages, no report
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate824.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 825: characters that are not seen
+
+**Problem.** A soft hyphen where no line ends was drawn, a "-" in the middle of the word. Bidi isolates, variation tags and other characters that only steer the text (translated pages put isolates around names and numbers) were drawn as the box of a missing glyph, 10 px wide. The line breaker counted on the width of the soft hyphen to have room for the "-" at the end of a line. `hyphens: auto` did not divide a first word too long for its line when a space came after it.
+
+**Fix (patch 825).** `text.c` (Vita): characters that Unicode calls Default_Ignorable_Code_Point take no room, get no letter-spacing and are not drawn, whatever a font has for them. The line and paragraph separators are as wide as a space. `layout.c` (Vita): a line ends at a soft hyphen only where the "-" fits too, or where there is no place before it; its width includes the "-". `layout.c`, `hyphens.c`: the hyphen has no letter-spacing; the automatic hyphen is used where the first space is past the edge; as in Chromium a word with a capital is not divided, also not its rest on the next line (a box knows how much of its text is in front of it), nor are letters in front of a soft hyphen.
+
+**Tests.** `HTML-825-unseen-letters`: 42 characters in six fonts, and ten texts in up to 23 widths and three styles, with Chromium's sizes: 982 of 982; build 824 has 373. Two rows of the page, one with such characters in it and one without, must have the same pixels.
+14 disarms, 13 noticed; letters in front of a soft hyphen have no case of their own.
+726 comparable pages against Chromium's first screens, together with unit 826: mean distance 0.916 before and 0.931 after. Two pages that time long scripts were caught at another moment (12 each); without them it is 0.897. CSS-hyphens is 0.13 farther, nothing else is but moving pictures.
+Memory-error build (ASan, leaks, UBSan): 904 pages, no report, with the build before the rule about capitals; the final one is run with unit 826.
+
+**Left.** "super" with a soft hyphen after it is divided by the patterns once it is on a line of its own, Chromium leaves it (CSS-hyphens; follows with the next units). Where not even the first automatic hyphen fits, Chromium uses it all the same. `lang` on an inline element does not count for `hyphens: auto`. Chromium divides fewer words in the middle of a line.
+The first gate was red in `HTML-806-quirks` and `HTML-806-margins`, not from this patch: each asks for some 600 layouts in one script run, which the browser gives 125 ms (unit 708), and other builds ran beside the gate. Both pages go in steps of 20 now; cases and values are the same.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate825.log exit 0, on the stack through the unit before it.
