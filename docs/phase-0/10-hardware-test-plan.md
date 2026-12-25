@@ -38357,3 +38357,20 @@ Memory-error build (ASan, leaks, UBSan): 900 pages, no report
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate821.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 822: lines longer than their box
+
+**Problem.** On a line with `white-space: nowrap` whatever began past the edge of its box had no height, no room for the space before it, and no padding (rows of tabs and links to scroll sideways, menus): `getBoundingClientRect()` gave a height of 0 there. An element with nothing in it ended such a line, and the rest went on the next one.
+
+**Fix (patch 822).** `layout.c`: the text on a line that may not end is kept through both passes of `layout_line()`, as was done for lines with a picture on them (unit 793, `layout_line_held()`). Where a word goes on past the edge (`layout_line_after_overfull()`), its boxes get edges, height and the space before them. An empty element, which has no end box, is no place to end a line.
+
+**Tests.** `HTML-822-nowrap-line`: 244 cases with Chromium's rectangles, each laid out twice: 488 of 488; build 821 has 331.
+9 disarms, 4 noticed: which lines are held, the empty element, the first space and the edges of what goes on. Not noticed on this page: the height of the rest of a word and the spaces further on in it, which the held lines already have, and two rules on the space of an empty element.
+726 comparable pages against Chromium's first screens: mean distance 0.917 before and 0.918 after; the difference is IMG-gif-loop, a moving picture; nothing else is farther.
+Memory-error build (ASan, leaks, UBSan), together with unit 823: 902 pages, no report
+
+**Left.** A box with a formatting context of its own that has no room beside a float from an earlier block is drawn over it, not below it. `Range.getBoundingClientRect()` gives the start of a text whatever the offset. After text that wraps, Chromium also ends a line at the space of an element with `nowrap`; the specification does not.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate822.log exit 0, on the stack through the unit before it.

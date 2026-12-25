@@ -1,0 +1,129 @@
+# netsurf: lines longer than their box (patch 822)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 821)
+#
+#
+# - layout.c: layout_line_held(): a line that may not end is one line for text too, not only with a picture on it; both
+#   passes of layout_line() go through all of it.
+# - layout.c: layout_line_after_overfull(): the rest of a word gets its height and edges, and the space before it.
+# - layout.c: layout_break_before(): an element with nothing in it is no place to end a line.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -6393,10 +6393,12 @@
+ 			continue;
+ 		if (p->type == BOX_INLINE_BLOCK && layout_is_away(p))
+ 			continue;
+-		if (layout_is_tag(p)) {
+-			/* the space after an end is its parent's */
++		if (layout_is_tag(p) || layout_is_empty_inline(p)) {
++			/* the space after an end is its parent's (and so is
++			 * that after an element with nothing in it, which has
++			 * no end: unit 822) */
+ 			if (p->space != 0) {
+-				if (p->type == BOX_INLINE ?
++				if (p->type == BOX_INLINE && layout_is_tag(p) ?
+ 						layout_text_wraps(p) :
+ 						layout_space_wraps(p))
+ 					return LAYOUT_BREAK;
+@@ -6540,7 +6542,6 @@
+ static struct box *layout_line_held(struct box *first)
+ {
+ 	struct box *b, *to, *last = NULL;
+-	bool atomic = false;
+ 	int n = 0;
+ 
+ 	for (b = first; b != NULL && b->type != BOX_BR; b = b->next) {
+@@ -6553,15 +6554,13 @@
+ 		if (n > 0 && layout_break_before(first, b, &to) !=
+ 				LAYOUT_NO_BREAK)
+ 			break;
+-		if (layout_is_atomic(b))
+-			atomic = true;
+-		else if (layout_text_shatters(b, false) ||
+-				layout_break_inside(b, false) != 0)
++		if (!layout_is_atomic(b) && (layout_text_shatters(b, false) ||
++				layout_break_inside(b, false) != 0))
+ 			break;
+ 		last = b;
+ 		n++;
+ 	}
+-	return atomic && n > 1 ? last : NULL;
++	return n > 1 ? last : NULL;
+ }
+ 
+ /** The width of the left edges of the inline elements a text starts. */
+@@ -6615,6 +6614,38 @@
+ 	return first == b;
+ }
+ 
++/** Unit 822: what the first pass of layout_line() finds for a box, for one that
++ * it did not come to: edges, height and space. */
++static void layout_rest_of_line(html_content *content, struct box *b, int width)
++{
++	const css_unit_ctx *ctx = &content->unit_len_ctx;
++	plot_font_style_t fstyle;
++	int i;
++
++	if (layout_is_atomic(b) || b->style == NULL)
++		return;
++	if (b->type == BOX_INLINE) {
++		layout_find_dimensions(ctx, width, -1, b, b->style,
++				0, 0, 0, 0, 0, 0,
++				b->margin, b->padding, b->border);
++		for (i = 0; i != 4; i++)
++			if (b->margin[i] == AUTO)
++				b->margin[i] = 0;
++		if (b->inline_end != NULL) {
++			b->inline_end->margin[RIGHT] = b->margin[RIGHT];
++			b->inline_end->padding[RIGHT] = b->padding[RIGHT];
++			b->inline_end->border[RIGHT] = b->border[RIGHT];
++		}
++		b->height = layout_inline_content_height(ctx, b->style);
++	} else if (b->type == BOX_TEXT) {
++		b->height = line_height(ctx, b->style);
++	}
++	if (b->space == UNKNOWN_WIDTH) {
++		font_plot_style_from_css(ctx, b->style, &fstyle);
++		layout_measure_space(content->font_func, &fstyle, b);
++	}
++}
++
+ /**
+  * Unit 733: what follows something wider than its line. The ends of the inline
+  * elements it is in, white space and the <br> that ends it are no place to
+@@ -6650,18 +6681,22 @@
+ 		size_t off;
+ 
+ 		while (n != NULL && (layout_is_tag(n) ||
++				layout_is_empty_inline(n) ||
+ 				(n->type == BOX_INLINE_BLOCK && layout_is_away(n))))
+ 			n = n->next;
+ 		if (n == NULL || n->type != BOX_TEXT || n->text == NULL ||
+ 		    n->object != NULL || layout_text_shatters(n, false) ||
+ 		    layout_break_before(NULL, n, &to) != LAYOUT_NO_BREAK)
+ 			break;
++		/* unit 822: a space comes after its box, that after the last
++		 * one too */
++		layout_rest_of_line(content, over, width);
++		*x += layout_space_room(over);
+ 		for (; b != n; b = b->next) {
+ 			b->x = *x;
+ 			if (b->type == BOX_INLINE_BLOCK)
+ 				continue;
+-			*x += b->space > 0 ? b->space : 0;
+-			b->x = *x;
++			layout_rest_of_line(content, b, width);
+ 			if (b->type == BOX_INLINE) {
+ 				b->x += b->margin[LEFT] + b->border[LEFT].width;
+ 				*x = b->x + b->padding[LEFT];
+@@ -6672,7 +6707,9 @@
+ 						b->margin[RIGHT];
+ 			}
+ 			b->width = 0;
++			*x += layout_space_room(b);
+ 		}
++		layout_rest_of_line(content, n, width);
+ 		off = layout_break_inside(n, false);
+ 		if (off != 0) {
+ 			if (!layout_break_at(content, n, off))
