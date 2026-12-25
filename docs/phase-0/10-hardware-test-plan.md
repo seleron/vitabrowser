@@ -38461,3 +38461,19 @@ Memory-error build (ASan, leaks, UBSan): 871 pages, no report. After it only a n
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate827.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 828: lengths in em, scale3d()
+
+**Problem.** On StackOverflow every button was 1 to 2px too low and what is below them too high. libcss has numbers with ten bits for the fraction: `.6em` of 15px is 8.99 there, and layout cut that to 8. A padding of 10.4px above and below counted as 20 where Chromium has 20.8. 1em of a 13.33px font was taken as 13, and 1em of a 10px font as 11.33, the smallest size text is drawn in. And `scale3d()` was not known at all, nor `scale(50%)`.
+
+**Fix (patch 828, libcss and netsurf).** `unit.c`: a length in em, rem or lh is multiplied by the font's size as the style has it, with its fraction and not raised to the smallest size drawn, and a result that differs from a whole number only by what the fixed point cannot hold is that number. `layout_internal.h`: margins above and below are rounded; the padding above and the one below are rounded together, so the box is as high as in Chromium to the pixel. Left and right each is rounded. `p_macsurf_transform.c`: `scale3d()`, `rotateZ()`, percentages in `scale()`.
+
+**Tests.** `CSS-828-lengths`: 420 boxes in 16 font sizes with lengths, paddings and margins in em, rem and other units, and 19 transforms: 439 of 439 as in Chromium, rounded. Build 827 has 215.
+11 disarms, 11 noticed.
+728 comparable pages against Chromium's first screens, together with unit 829: mean distance 0.897 before and 0.880 after; 23 pages closer (by up to 5), 4 farther (by up to 0.9).
+Memory-error build (ASan, leaks, UBSan) with units 828 and 829: 874 pages, one report, on CSS-727-drops, in QuickJS's bytecode writer, which runs the same on every page. The address was inside a live block and its shadow bytes said so; 14 repeats were clean. It is taken for a fault of the test computer, whose CPU logs errors, not of the program.
+
+**Left.** Rows of a height with a fraction (16.3px) are a whole number of pixels high, so a long list ends a little lower or higher than in Chromium.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate828.log exit 0, on the stack through the unit before it.

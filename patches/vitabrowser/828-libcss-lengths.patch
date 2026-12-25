@@ -1,0 +1,276 @@
+# libcss: lengths in em, scale3d() (patch 828)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 827)
+#
+#
+# - unit.c, unit.h: em, rem and lh are the size a style asks for, with its fraction; a length that is whole but for the fixed point is
+#   whole. New: css_unit_len2device_ref(), with the fraction.
+# - p_macsurf_transform.c: scale3d(), rotateZ(), and percentages in scale().
+diff --git a/include/libcss/unit.h b/include/libcss/unit.h
+--- a/include/libcss/unit.h
++++ b/include/libcss/unit.h
+@@ -172,6 +172,15 @@
+ 		int ref_px,
+ 		int *px);
+ 
++/** css_unit_len2device_px_ref() with the fraction of a pixel (unit 828). */
++bool css_unit_len2device_ref(
++		const css_computed_style *style,
++		const css_unit_ctx *ctx,
++		const css_fixed length,
++		const css_unit unit,
++		int ref_px,
++		css_fixed *px);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/parse/properties/p_macsurf_transform.c b/src/parse/properties/p_macsurf_transform.c
+--- a/src/parse/properties/p_macsurf_transform.c
++++ b/src/parse/properties/p_macsurf_transform.c
+@@ -42,6 +42,20 @@
+ #include "parse/properties/properties.h"
+ #include "parse/properties/utils.h"
+ 
++/* Unit 828: a factor of scale(): a number, or a percentage. */
++static bool scale_number(const css_token *t, css_fixed *v)
++{
++	size_t consumed = 0;
++
++	if (t == NULL || t->idata == NULL || (t->type != CSS_TOKEN_NUMBER &&
++			t->type != CSS_TOKEN_PERCENTAGE))
++		return false;
++	*v = css__number_from_lwc_string(t->idata, false, &consumed);
++	if (t->type == CSS_TOKEN_PERCENTAGE)
++		*v = FDIV(*v, INTTOFIX(100));
++	return true;
++}
++
+ /* Skip the contents of an unrecognised function - read past matching
+  * parenthesis pair so the outer loop can continue with the next
+  * function in the transform list. */
+@@ -268,6 +282,9 @@
+ 		if (strncasecmp(fname, "rotate", 6) == 0 &&
+ 				(fname[6] == '(' || fname[6] == '\0')) {
+ 			is_rotate = true;
++		} else if (strncasecmp(fname, "rotateZ", 7) == 0 &&
++				(fname[7] == '(' || fname[7] == '\0')) {
++			is_rotate = true;	/* unit 828 */
+ 		} else if (strncasecmp(fname, "translateX", 10) == 0 &&
+ 				(fname[10] == '(' || fname[10] == '\0')) {
+ 			is_translate = true; translate_axis_x = true;
+@@ -291,6 +308,10 @@
+ 		} else if (strncasecmp(fname, "scale", 5) == 0 &&
+ 				(fname[5] == '(' || fname[5] == '\0')) {
+ 			is_scale = true;
++		} else if (strncasecmp(fname, "scale3d", 7) == 0 &&
++				(fname[7] == '(' || fname[7] == '\0')) {
++			/* unit 828: the third number is not drawn */
++			is_scale = true;
+ 		}
+ 		/* translateX/Y, skew*, matrix → silently ignored
+ 		 * for V3. Consume tokens up to the matching ')'. */
+@@ -382,13 +403,9 @@
+ 			 * directly via css__number_from_lwc_string. */
+ 			css_fixed sv1 = (css_fixed)(1 << 10);  /* default 1.0 Q22.10 */
+ 			css_fixed sv2 = (css_fixed)(1 << 10);
+-			size_t consumed = 0;
+ 			consumeWhitespace(vector, ctx);
+ 			token = parserutils_vector_iterate(vector, ctx);
+-			if (token != NULL && token->type == CSS_TOKEN_NUMBER &&
+-					token->idata != NULL) {
+-				sv1 = css__number_from_lwc_string(token->idata,
+-						false, &consumed);
++			if (scale_number(token, &sv1)) {
+ 				sv2 = sv1;
+ 				consumeWhitespace(vector, ctx);
+ 				token = parserutils_vector_peek(vector, *ctx);
+@@ -399,13 +416,7 @@
+ 						parserutils_vector_iterate(vector, ctx);
+ 						consumeWhitespace(vector, ctx);
+ 						token = parserutils_vector_iterate(vector, ctx);
+-						if (token != NULL &&
+-								token->type == CSS_TOKEN_NUMBER &&
+-								token->idata != NULL) {
+-							sv2 = css__number_from_lwc_string(
+-								token->idata, false,
+-								&consumed);
+-						}
++						scale_number(token, &sv2);
+ 					}
+ 				}
+ 				/* fixes201: compose multiple scale() calls by
+diff --git a/src/select/unit.c b/src/select/unit.c
+--- a/src/select/unit.c
++++ b/src/select/unit.c
+@@ -90,6 +90,25 @@
+ }
+ 
+ /**
++ * Unit 828: a length times the size of its unit. 22.10 fixed point has not the
++ * exact .6 or 13.33: 15px x .6em came out as 8.99 and was used as 8. What is a
++ * whole number but for that is one.
++ */
++static inline css_fixed css_unit__times(const css_fixed length,
++		const css_fixed px_per_unit)
++{
++	int64_t off = ((int64_t) (length < 0 ? -length : length) +
++			(px_per_unit < 0 ? -px_per_unit : px_per_unit)) / 2048;
++	css_fixed px = FMUL(length, px_per_unit);
++	css_fixed whole = TRUNCATEFIX(px + F_0_5);
++
++	off += 2;
++	if (off > 64)		/* a sixteenth */
++		off = 64;
++	return px - whole <= off && whole - px <= off ? whole : px;
++}
++
++/**
+  * VitaBrowser patch 327: length x px-per-unit for an exact-scale unit, in
+  * CSS pixels. Viewport and pt/pc/in lengths are computed as length x size
+  * / divisor in one step: 9.6 (1vw at 960) is not exact in 22.10 fixed
+@@ -124,7 +143,14 @@
+ 	default:
+ 		break;
+ 	}
+-	return FMUL(length, px_per_unit);
++	return css_unit__times(length, px_per_unit);
++}
++
++/** Is this one of the units that are a font's size? */
++static inline bool css_unit__font_scale(const css_unit unit)
++{
++	return unit == CSS_UNIT_EM || unit == CSS_UNIT_QEM ||
++			unit == CSS_UNIT_REM || unit == CSS_UNIT_LH;
+ }
+ 
+ /**
+@@ -331,6 +357,10 @@
+ 		const css_unit_ctx *ctx,
+ 		void *pw)
+ {
++	/* Unit 828: lengths are of the size the style asks for. Only the text
++	 * itself is not drawn smaller than the smallest size. */
++	const css_fixed as_asked = 0;
++
+ 	switch (css_unit__map_viewport_units(
+ 			ref_style,
+ 			viewport_height,
+@@ -341,7 +371,7 @@
+ 		return css_unit__font_size_px(
+ 				ref_style,
+ 				font_size_default,
+-				font_size_minimum,
++				as_asked,
+ 				viewport_height,
+ 				viewport_width,
+ 				ctx);
+@@ -353,7 +383,7 @@
+ 		return FMUL(css_unit__font_size_px(
+ 				ref_style,
+ 				font_size_default,
+-				font_size_minimum,
++				as_asked,
+ 				viewport_height,
+ 				viewport_width,
+ 				ctx), FLTTOFIX(0.6));
+@@ -369,7 +399,7 @@
+ 		return FMUL(css_unit__font_size_px(
+ 				ref_style,
+ 				font_size_default,
+-				font_size_minimum,
++				as_asked,
+ 				viewport_height,
+ 				viewport_width,
+ 				ctx), FLTTOFIX(0.5));
+@@ -399,7 +429,7 @@
+ 		return css_unit__font_size_px(
+ 				root_style,
+ 				font_size_default,
+-				font_size_minimum,
++				as_asked,
+ 				viewport_height,
+ 				viewport_width,
+ 				ctx);
+@@ -418,7 +448,7 @@
+ 		 * cannot itself be in lh (that would refer to the parent's,
+ 		 * and it is not worth the recursion). */
+ 		css_fixed fs = css_unit__font_size_px(ref_style,
+-				font_size_default, font_size_minimum,
++				font_size_default, as_asked,
+ 				viewport_height, viewport_width, ctx);
+ 		css_fixed lh = 0;
+ 		css_unit lhu = CSS_UNIT_PX;
+@@ -528,6 +558,9 @@
+ 				ctx->viewport_width, length, unit, px_per_unit);
+ 	}
+ 
++	if (css_unit__font_scale(unit))		/* unit 828 */
++		return css_unit__times(length, px_per_unit);
++
+ 	/* Ensure we round px_per_unit to the nearest whole number of pixels:
+ 	 * the use of FIXTOINT() below will truncate. */
+ 	px_per_unit += F_0_5;
+@@ -569,6 +602,9 @@
+ 				ctx->viewport_width, length, unit, px_per_unit);
+ 	}
+ 
++	if (css_unit__font_scale(unit))		/* unit 828 */
++		return css_unit__times(length, px_per_unit);
++
+ 	/* Ensure we round px_per_unit to the nearest whole number of pixels:
+ 	 * the use of FIXTOINT() below will truncate. */
+ 	px_per_unit += F_0_5;
+@@ -613,6 +649,9 @@
+ 
+ 	px_per_unit = css_unit_css2device_px(px_per_unit, ctx->device_dpi);
+ 
++	if (css_unit__font_scale(unit))		/* unit 828 */
++		return css_unit__times(length, px_per_unit);
++
+ 	/* Ensure we round px_per_unit to the nearest whole number of pixels:
+ 	 * the use of FIXTOINT() below will truncate. */
+ 	px_per_unit += F_0_5;
+@@ -630,11 +669,27 @@
+ 		int ref_px,
+ 		int *px)
+ {
++	css_fixed v = 0;
++
++	if (!css_unit_len2device_ref(style, ctx, length, unit, ref_px, &v))
++		return false;
++	*px = FIXTOINT(v);
++	return true;
++}
++
++/* Exported function, documented in libcss/unit.h. */
++bool css_unit_len2device_ref(
++		const css_computed_style *style,
++		const css_unit_ctx *ctx,
++		const css_fixed length,
++		const css_unit unit,
++		int ref_px,
++		css_fixed *px)
++{
+ 	if (unit == CSS_UNIT_PCT) {
+ 		if (ref_px < 0)
+ 			return false;
+-		*px = FIXTOINT(FDIV(FMUL(length, INTTOFIX(ref_px)),
+-				INTTOFIX(100)));
++		*px = FDIV(FMUL(length, INTTOFIX(ref_px)), INTTOFIX(100));
+ 		return true;
+ 	}
+ 	if (unit == CSS_UNIT_CALC || unit == CSS_UNIT_MIN ||
+@@ -656,10 +711,10 @@
+ 		if (css_calculator_calculate(style->calc, ctx, ref_px,
+ 				expr, style, &u, &v) != CSS_OK)
+ 			return false;
+-		*px = FIXTOINT(v);
++		*px = v;
+ 		return true;
+ 	}
+-	*px = FIXTOINT(css_unit_len2device_px(style, ctx, length, unit));
++	*px = css_unit_len2device_px(style, ctx, length, unit);
+ 	return true;
+ }
+ 

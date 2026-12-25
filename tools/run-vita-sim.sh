@@ -1009,6 +1009,7 @@ HTML-824-beside-floats file:///app0:/testpages/HTML-824-beside-floats.html
 HTML-825-unseen-letters file:///app0:/testpages/HTML-825-unseen-letters.html
 JS-826-var-order file:///app0:/testpages/JS-826-var-order.html
 CSS-827-keywords file:///app0:/testpages/CSS-827-keywords.html
+CSS-828-lengths file:///app0:/testpages/CSS-828-lengths.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4566,6 +4567,11 @@ s827=$(pgseg CSS-827-keywords | sed -n 's/.*\(CI827: [0-9]*\/[0-9]* passed\).*/\
 echo "  CSS-827-keywords: ${s827:-no result} (CI827: 501/501 passed)"
 pgseg CSS-827-keywords | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s827" = "CI827: 501/501 passed" ] || fail "border keywords, link colours, hsl(), @supports (CSS-827-keywords)"
+# Unit 828: lengths in em, fractions above and below, scale3d() (values are Chromium's).
+s828=$(pgseg CSS-828-lengths | sed -n 's/.*\(CI828: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  CSS-828-lengths: ${s828:-no result} (CI828: 439/439 passed)"
+pgseg CSS-828-lengths | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s828" = "CI828: 439/439 passed" ] || fail "lengths in em, fractions above and below, scale3d() (CSS-828-lengths)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
