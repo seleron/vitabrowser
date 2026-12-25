@@ -38079,3 +38079,22 @@ Memory-error build (ASan with libcss, leaks, UBSan) with unit 809: 840 pages, no
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate808.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 809: inline tables, tables as items, margins at cleared boxes
+
+**Problem.** `display: inline-table` stood on a line of its own. A table in a flex or grid container did not take the size it was given. A relatively placed inline with blocks in it did not take them along. The top margin of a box with `clear` pulled the float before it, and the box around both, down with it. A script that changed a floated field before the first layout ended the browser (an assertion; cppreference.com did this on every load).
+
+**Fix (patch 809, netsurf).** An inline table gets an anonymous inline-block around it, and stands on the baseline of its first row. Tables as items are laid out in the size the container gives. The blocks in a relative inline, its later lines, its rectangles and taps move with it. A cleared box has the room above it in place of its margin (`layout_go_below()`), and what follows an empty one keeps that box's own margins. A float that was never laid out is taken to be where its parent is.
+
+**Tests.** All numbers are Chromium's. `JS-809-inline`: 11986 of 11986 in 340 cases (8976 before). `JS-809-inline-local` (partial layouts, a late picture): 184 of 184 (116). `JS-809-clear`: 222 of 222 (162). `JS-799-clearfix` has its five left-out cases back: 1455 of 1455. `JS-809-early-float` (the browser ended before). `CSS-809-inline-painted` is for the eye: 4849 pixels unlike Chromium, 59436 before.
+Taking out 56 parts of the first half one by one: 54 were noticed (not: the download flag of an inline table, and a refusal of partial layouts nothing reaches). Of 11 parts of the second half 7 were noticed; two that did nothing were taken out, and `margins after an empty box at the end` and `quirk margins` stay without a test.
+
+726 still pages against Chromium's picture, with unit 808: mean distance 0.926 before and after, none more than 0.07 farther.
+Memory-error build (ASan with libcss, leaks, UBSan) with unit 808: 840 pages, no report.
+cppreference.com was a crash; its first screen is now nearly the same as Chromium's.
+
+**Left.** 18 of 240 cases with an empty cleared box whose upper and lower margins differ are still off by some pixels; `JS-809-clear` has them as null. `z-index` on a relative inline does nothing for the blocks in it. The background of an inline is not drawn on its lines after a block. `align-items: baseline` in a flex row is done as centre. `getBoundingClientRect()` of a fixed box is wrong by the scroll when the page is scrolled.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate809.log exit 0, on the stack through the unit before it.

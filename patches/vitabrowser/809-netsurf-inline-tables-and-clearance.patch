@@ -1,0 +1,1556 @@
+# netsurf: inline tables, tables as items, margins at cleared boxes (patch 809)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 808)
+#
+#
+# - box_construct.c: a display: inline-table gets an anonymous inline-block round it; a lone caption gets a table.
+# - layout.c: layout_inline_table() sizes it; layout_table_item() lays a table out in the size a flex or grid
+#   container gives; layout_shift_cut_inlines() moves blocks in a relative inline with it.
+# - layout.c: the margin of a box below a float is not one with those before the float, so the float stays where it
+#   is; layout_go_below() places the box.
+# - box_inspect.c: a float that was never laid out has no place yet; asking for it ended the browser.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -168,6 +168,12 @@
+ 	int width;
+ 
+ 	/**
++	 * Unit 809: what the padding and border of its cell add to a
++	 * PERCENT width in a table with table-layout: fixed.
++	 */
++	int edges;
++
++	/**
+ 	 * Minimum width of content.
+ 	 */
+ 	int min;
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -1536,6 +1536,9 @@
+ 				type != BOX_INLINE_GRID) {
+ 			/** \todo a block in an inline element parts its line */
+ 			type = BOX_INLINE_BLOCK;
++		} else if (type == BOX_TABLE && !away &&
++				display == CSS_DISPLAY_INLINE_TABLE) {
++			type = BOX_INLINE_BLOCK;	/* unit 809 */
+ 		}
+ 		gen_trim(style, &gc);
+ 		gen = gen_box(ctx, NULL, style, box, type);
+@@ -1715,6 +1718,60 @@
+ }
+ 
+ /**
++ * Unit 809: is this display: inline-table to stand in a line? Not as the
++ * item of a flex or grid container; a float or a positioned one computes to
++ * table.
++ */
++static bool box_construct_is_inline_table(const struct box *box,
++		const struct box_construct_props *props)
++{
++	return box->type == BOX_TABLE && !props->node_is_root &&
++		props->containing_block != NULL &&
++		ns_computed_display(box->style, false) ==
++			CSS_DISPLAY_INLINE_TABLE &&
++		!box__is_flex(props->containing_block) &&
++		props->containing_block->type != BOX_GRID &&
++		props->containing_block->type != BOX_INLINE_GRID;
++}
++
++/**
++ * Unit 809: put an inline table in its line, in an anonymous inline-block
++ * (as a float is in a box of its own): the element's box stays a table, and
++ * the layout of lines knows it by lh__inline_table().
++ */
++static bool box_construct_add_inline_table(struct box_construct_ctx *ctx,
++		const struct box_construct_props *props, struct box *table)
++{
++	html_content *c = ctx->content;
++	nscss_select_ctx sc;
++	css_computed_style *style;
++	struct box *outer;
++
++	memset(&sc, 0, sizeof(sc));
++	sc.root_style = ctx->root_box->style;
++	sc.ctx = c->select_ctx;
++	sc.quirks = (c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL);
++	sc.base_url = c->base_url;
++	sc.universal = c->universal;
++	style = nscss_get_blank_style(&sc, &c->unit_len_ctx,
++			props->parent_style);
++	if (style == NULL)
++		return false;
++	outer = box_create(NULL, style, true, props->href, props->target,
++			props->title, NULL, ctx->bctx);
++	if (outer == NULL) {
++		css_computed_style_destroy(style);
++		return false;
++	}
++	if (props->download)
++		outer->flags |= LINK_DOWNLOAD;
++	outer->type = BOX_INLINE_BLOCK;
++	box_add_child(props->inline_container, outer);
++	box_add_child(outer, table);
++	return true;
++}
++
++/**
+  * Construct the box tree for an XML element.
+  *
+  * \param ctx               Tree construction context
+@@ -2140,6 +2197,7 @@
+ 			 box->type == BOX_INLINE_BLOCK ||
+ 			 box->type == BOX_INLINE_FLEX ||
+ 			 box->type == BOX_INLINE_GRID ||
++			 box_construct_is_inline_table(box, &props) ||
+ 			 (box__style_is_float(box) &&
+ 			  !box__containing_block_is_flex(&props))) &&
+ 			props.node_is_root == false) {
+@@ -2295,6 +2353,9 @@
+ 				box_construct_generate(ctx, ctx->n, ctx->content, box,
+ 					box->styles->styles[CSS_PSEUDO_ELEMENT_BEFORE]);
+ 			}
++		} else if (box_construct_is_inline_table(box, &props)) {
++			if (!box_construct_add_inline_table(ctx, &props, box))
++				return false;
+ 		} else {
+ 			if (ns_computed_display(box->style, props.node_is_root) ==
+ 					CSS_DISPLAY_LIST_ITEM) {
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -744,8 +744,9 @@
+ 	*x = box->x;
+ 	*y = box->y;
+ 	while (box->parent) {
+-		if (box_is_float(box)) {
+-			assert(box->float_container);
++		/* Unit 809: a script may ask before the first layout, which
++		 * says where a float is */
++		if (box_is_float(box) && box->float_container != NULL) {
+ 			box = box->float_container;
+ 		} else {
+ 			box = box->parent;
+@@ -767,7 +768,8 @@
+ 			*x += dx;
+ 			*y += dy;
+ 		}
+-		box = box_is_float(box) ? box->float_container : box->parent;
++		box = box_is_float(box) && box->float_container != NULL ?
++				box->float_container : box->parent;
+ 	}
+ }
+ 
+diff --git a/content/handlers/html/box_normalise.c b/content/handlers/html/box_normalise.c
+--- a/content/handlers/html/box_normalise.c
++++ b/content/handlers/html/box_normalise.c
+@@ -1163,6 +1163,15 @@
+ 	return true;
+ }
+ 
++/** Unit 809: a display: table-caption that is in no table. */
++static bool box_is_lone_caption(const struct box *b)
++{
++	return b->type == BOX_BLOCK && b->style != NULL &&
++			css_computed_display(b->style, false) ==
++				CSS_DISPLAY_TABLE_CAPTION &&
++			!box_is_table_caption(b);
++}
++
+ /* Exported function documented in html/box_normalise.h */
+ bool
+ box_normalise_block(struct box *block, const struct box *root, html_content *c)
+@@ -1193,7 +1202,9 @@
+ 
+ 		next_child = child->next;	/* child may be destroyed */
+ 
+-		switch (child->type) {
++		/* unit 809: a caption needs a table around it, as a cell */
++		switch (box_is_lone_caption(child) ? BOX_TABLE_ROW_GROUP :
++				child->type) {
+ 		case BOX_FLEX:
+ 		case BOX_GRID:
+ 		case BOX_INLINE_GRID:
+@@ -1260,7 +1271,8 @@
+ 			while (child != NULL && (
+ 					child->type == BOX_TABLE_ROW_GROUP ||
+ 					child->type == BOX_TABLE_ROW ||
+-					child->type == BOX_TABLE_CELL)) {
++					child->type == BOX_TABLE_CELL ||
++					box_is_lone_caption(child))) {
+ 				box_add_child(table, child);
+ 
+ 				next_child = child->next;
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -72,6 +72,7 @@
+ #include "html/private.h"
+ #include "html/imagemap.h"
+ #include "html/interaction.h"
++#include "html/layout.h"	/* unit 809 */
+ #include "html/html.h"		/* html_get_caret_colour proto (#252) */
+ #include <libcss/unit.h>	/* css_unit_len2device_px (fixes656) */
+ #include <libcss/fpmath.h>	/* FIXTOINT (fixes656) */
+@@ -663,11 +664,19 @@
+  */
+ static struct dom_node *text_box_element(const struct box *box)
+ {
+-	const struct box *b = box->prev;
++	const struct box *b = box->prev, *line = box->parent;
+ 
+-	while (b != NULL) {
++	for (;;) {
++		/* unit 809: or it began before a block box in it */
++		while (b == NULL && line != NULL &&
++				(line = line->prev) != NULL)
++			if (line->type == BOX_INLINE_CONTAINER)
++				b = line->last;
++		if (b == NULL)
++			break;
+ 		if (b->type == BOX_INLINE_END && b->inline_end != NULL) {
+ 			b = b->inline_end;	/* closed before the text */
++			line = b->parent;
+ 		} else if (b->type == BOX_INLINE && b->inline_end != NULL &&
+ 				b->node != NULL) {
+ 			return b->node;
+@@ -677,6 +686,90 @@
+ 	return NULL;
+ }
+ 
++/** Unit 809: the inline element that this one is in, or NULL. */
++static struct box *cut_inline_parent(struct box *b)
++{
++	struct box *line = b->parent;
++	int closed = 0;
++
++	for (b = b->prev; line != NULL; ) {
++		for (; b != NULL; b = b->prev) {
++			if (b->type == BOX_INLINE_END)
++				closed++;
++			else if (b->type == BOX_INLINE &&
++					b->inline_end != NULL && closed-- <= 0)
++				return b;
++		}
++		line = line->prev;
++		if (line != NULL && line->type == BOX_INLINE_CONTAINER)
++			b = line->last;
++	}
++	return NULL;
++}
++
++/**
++ * Unit 809: the inline element with block boxes in it that a point beside
++ * those blocks (in their margins) belongs to, or NULL.
++ *
++ * \param  block  what the inline element is in
++ * \param  x      of the point, against what is in block
++ * \param  y      as x
++ */
++static struct dom_node *cut_inline_at(const css_unit_ctx *unit_len_ctx,
++		const struct box *block, int x, int y)
++{
++	struct dom_node *node = NULL;
++	struct box *line, *b, *cut;
++	int closed, sx = 0, sy = 0, rx, ry, top = 0;
++
++	for (line = block->children, cut = NULL; line != NULL;
++			line = line->next) {
++		if (line->type == BOX_INLINE_CONTAINER) {
++			/* the innermost that goes on after this line; when it
++			 * began before it: the one that was open, unless that
++			 * ends here */
++			closed = 0;
++			for (b = line->last; b != NULL; b = b->prev) {
++				if (b->type == BOX_INLINE_END)
++					closed++;
++				else if (b->type == BOX_INLINE &&
++						b->inline_end != NULL &&
++						closed-- <= 0)
++					break;
++			}
++			if (b != NULL)
++				cut = b;
++			else
++				while (closed-- > 0 && cut != NULL)
++					cut = cut_inline_parent(cut);
++			top = INT_MIN;
++			continue;
++		}
++		if (cut == NULL || line->style == NULL ||
++		    css_computed_position(line->style) ==
++				CSS_POSITION_ABSOLUTE ||
++		    css_computed_position(line->style) == CSS_POSITION_FIXED)
++			continue;
++		layout_relative_offset(unit_len_ctx, line, &rx, &ry);
++		if (top == INT_MIN) {
++			layout_inline_shift(unit_len_ctx, line, &sx, &sy);
++			top = line->y - ry - line->border[TOP].width;
++		}
++		if (x >= block->padding[LEFT] + sx &&
++		    x < block->padding[LEFT] + sx + block->width &&
++		    y >= top && y < line->y - ry + line->padding[TOP] +
++				line->height + line->padding[BOTTOM] +
++				line->border[BOTTOM].width &&
++		    cut->node != NULL && cut->style != NULL &&
++		    css_computed_visibility(cut->style) !=
++				CSS_VISIBILITY_HIDDEN &&
++		    css_computed_pointer_events(cut->style) !=
++				CSS_POINTER_EVENTS_NONE)
++			node = cut->node;
++	}
++	return node;
++}
++
+ /**
+  * iterate the box tree for deepest node at coordinates
+  *
+@@ -1011,6 +1104,8 @@
+ 		      struct mouse_action_state *man)
+ {
+ 	struct box *box, *over = NULL;
++	struct box *at = NULL;		/* unit 809: man->node is this one */
++	int at_x = 0, at_y = 0;
+ 	int box_x = 0;
+ 	int box_y = 0;
+ 
+@@ -1113,11 +1208,15 @@
+ 
+ 		if (box->node != NULL) {
+ 			man->node = box->node;
++			at = box;
++			at_x = x - box_x;
++			at_y = y - box_y;
+ 		} else if (box->type == BOX_TEXT) {
+ 			struct dom_node *n = text_box_element(box);
+ 
+ 			if (n != NULL)
+ 				man->node = n;
++			at = NULL;
+ 		}
+ 
+ 		if (box->object) {
+@@ -1233,6 +1332,13 @@
+ 		box = box_at_point(&html->unit_len_ctx, box, x, y, &box_x, &box_y);
+ 	} while (box != NULL);
+ 	box_walk_end();
++	if (at != NULL) {	/* unit 809 */
++		struct dom_node *n = cut_inline_at(&html->unit_len_ctx, at,
++				at_x, at_y);
++
++		if (n != NULL)
++			man->node = n;
++	}
+ 
+ 	/* use of box_x, box_y, or content below this point is probably a
+ 	 * mistake; they will refer to the last box returned by box_at_point */
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -714,7 +714,7 @@
+ 	unsigned int i;
+ 	int width;
+ 	int border_spacing_h = 0;
+-	int table_min = 0, table_max = 0;
++	int table_min = 0, table_max = 0, set_least = 0;
+ 	int extra_fixed = 0;
+ 	float extra_frac = 0;
+ 	struct column *col;
+@@ -748,10 +748,7 @@
+ 	 * bloats the sidebar and, when the table is later handed a narrower
+ 	 * available width, pushes table_min past it and collapses the layout.
+ 	 * fixes184 fixed column TYPING for fixed layout but left this bump. */
+-	if (table->style != NULL &&
+-			css_computed_table_layout(table->style) ==
+-				CSS_TABLE_LAYOUT_FIXED)
+-		tl_fixed = true;
++	tl_fixed = table_is_fixed(table);
+ 
+ 	/* start with 0 except for fixed-width columns */
+ 	for (i = 0; i != table->columns; i++) {
+@@ -866,6 +863,20 @@
+ 			table_max = need;
+ 	}
+ 
++	/* unit 809: min-width and max-width, if they are no per cents */
++	{
++		const int edges_s = (int) (table->columns + 1) * border_spacing_h;
++		int least = 0, most = -1;
++
++		layout_find_dimensions(&content->unit_len_ctx, -1, -1, table,
++				table->style, NULL, NULL, &most, &least,
++				NULL, NULL, NULL, NULL, NULL);
++		set_least = least - edges_s;
++		if (most >= 0)
++			table_max = max(min(table_max, most - edges_s),
++					table_min);
++	}
++
+ 	/* fixed width takes priority, unless it is too narrow */
+ 	if (css_computed_width_px(table->style, &content->unit_len_ctx,
+ 			-1, &width) == CSS_WIDTH_SET) {
+@@ -885,11 +896,14 @@
+ 					&edges, &edges_frac);
+ 			width -= edges;
+ 		}
+-		if (table_min < width)
++		/* unit 809: an item of a flex container shrinks */
++		if (table_min < width && !lh__box_is_flex_item(table))
+ 			table_min = width;
+ 		if (table_max < width)
+ 			table_max = width;
+ 	}
++	table_min = max(table_min, set_least);
++	table_max = max(table_max, set_least);
+ 
+ 	/* add margins, border, padding to min, max widths */
+ 	calculate_mbp_width(&content->unit_len_ctx,
+@@ -1289,7 +1303,9 @@
+ 				max += vb_atomic_space(b, font_func,
+ 						content);
+ 
+-			if (b->flags & HAS_HEIGHT && !layout_is_away(b))
++			/* unit 809: also when nothing is in it, or it has no
++			 * height, it is on a line (CSS 2.1 9.4.2) */
++			if (!layout_is_away(b))
+ 				*line_has_height = true;	/* unit 788 */
+ 			continue;
+ 		}
+@@ -2674,6 +2690,40 @@
+ }
+ 
+ /**
++ * Unit 809: which sides the floats of an inline container are on.
++ *
++ * \param  ic  box to look at, of any type
++ * \return  1 for left, 2 for right, added up
++ */
++static int layout_float_sides(const struct box *ic)
++{
++	const struct box *b;
++	int sides = 0;
++
++	if (ic->type != BOX_INLINE_CONTAINER)
++		return 0;
++	for (b = ic->children; b != NULL; b = b->next)
++		sides |= b->type == BOX_FLOAT_LEFT ? 1 :
++				b->type == BOX_FLOAT_RIGHT ? 2 : 0;
++	return sides;
++}
++
++/** Unit 809: the last layout_next_margin_block() ended at a box that goes below
++ * a float it had passed; that box's margins are not in the result. */
++static bool layout_walk_cleared;
++
++/** Unit 809: does a box go below floats on these sides? */
++static bool layout_clears(const struct box *box, int sides)
++{
++	uint8_t clear = box->style == NULL || sides == 0 ? CSS_CLEAR_NONE :
++			css_computed_clear(box->style);
++
++	return clear == CSS_CLEAR_BOTH ||
++			(clear == CSS_CLEAR_LEFT && sides & 1) ||
++			(clear == CSS_CLEAR_RIGHT && sides & 2);
++}
++
++/**
+  * Find next block that current margin collapses to.
+  *
+  * \param  unit_len_ctx  Length conversion context
+@@ -2771,9 +2821,19 @@
+ 			 struct layout_quirk *quirk,
+ 			 const struct box *stop)
+ {
++	int sides = 0;	/* unit 809: of the floats that were passed */
++
+ 	assert(block != NULL);
++	layout_walk_cleared = false;
+ 
+ 	while (box != NULL) {
++		/* Unit 809: the margin of a box below a float is not one with
++		 * those before the float: the float would go down with it */
++		if (layout_clears(box, sides)) {
++			layout_walk_cleared = true;
++			return box;
++		}
++		sides |= layout_float_sides(box);
+ 
+ 		if (box->type == BOX_INLINE_CONTAINER || (box->style &&
+ 				(css_computed_position(box->style) !=
+@@ -3964,6 +4024,13 @@
+ 
+ static int layout_children_baseline(const struct box *b, bool last, bool items);
+ 
++/** Unit 809: the size that the next layout of this table is to have. */
++static struct {
++	const struct box *table;
++	int width;
++	int height;
++} layout_table_given;
++
+ /* fixes171 - Watchdog wrapper for layout_table. */
+ static bool layout_table_inner(struct box *table, int available_width,
+ 		html_content *content);
+@@ -4143,6 +4210,8 @@
+ 	css_unit unit = CSS_UNIT_PX;
+ 	int y;
+ 
++	if (cell->children == NULL)
++		return -1;	/* unit 809: nothing to align it by */
+ 	switch (css_computed_vertical_align(cell->style, &value, &unit)) {
+ 	case CSS_VERTICAL_ALIGN_TOP:
+ 	case CSS_VERTICAL_ALIGN_MIDDLE:
+@@ -4161,10 +4230,34 @@
+ static int layout_table_cell_need(const struct box *cell, int ascent)
+ {
+ 	int baseline = layout_table_cell_baseline(cell);
++	int height = cell->height;
+ 
+-	return cell->border[TOP].width + cell->padding[TOP] + cell->height +
+-			cell->padding[BOTTOM] + cell->border[BOTTOM].width +
+-			(baseline >= 0 ? ascent - baseline : 0);
++	/* unit 809: a height that is set has the way down in it */
++	if (baseline >= 0)
++		height = max(height, cell->descendant_y0 + ascent - baseline);
++	return cell->border[TOP].width + cell->padding[TOP] + height +
++			cell->padding[BOTTOM] + cell->border[BOTTOM].width;
++}
++
++/**
++ * Unit 809: the baseline of a row whose cells have their sizes, but not
++ * their places yet: that of the cells aligned by it, or where the content of
++ * the others may reach at most. -1: there are none.
++ */
++static int layout_table_row_baseline(const struct box *row, int height,
++		int ascent)
++{
++	const struct box *c;
++	int foot = -1;
++
++	for (c = row->children; c != NULL; c = c->next) {
++		if (layout_table_cell_baseline(c) >= 0)
++			return ascent;
++		if (c->node != NULL || c->children != NULL)
++			foot = max(foot, c->padding[BOTTOM] +
++					c->border[BOTTOM].width);
++	}
++	return foot < 0 ? -1 : max(height - foot, 0);
+ }
+ 
+ /**
+@@ -4360,11 +4453,37 @@
+ 	return ret;
+ }
+ 
++bool layout_table_item(struct box *table, int available_width, int width,
++		int height, html_content *content)
++{
++	bool ok;
++
++	layout_table_given.table = table;
++	layout_table_given.width = width;
++	layout_table_given.height = height;
++	table->float_container = table->parent;
++	ok = layout_table(table, available_width, content);
++	table->float_container = NULL;
++	layout_table_given.table = NULL;	/* it may not have been taken */
++	layout_table_captions_in_margins(table);	/* unit 803 */
++	return ok;
++}
++
++void layout_table_edges(const css_unit_ctx *unit_len_ctx, struct box *table)
++{
++	if (css_computed_border_collapse(table->style) !=
++			CSS_BORDER_COLLAPSE_SEPARATE)
++		memset(table->padding, 0, sizeof(table->padding)); /* 796 */
++	table_find_borders(unit_len_ctx, table);
++}
++
+ static bool layout_table_inner(
+ 		struct box *table,
+ 		int available_width,
+ 		html_content *content)
+ {
++	int given_w = AUTO, given_h = AUTO;	/* unit 809 */
++	int least_w = 0, most_w = -1, least_h = 0;
+ 	unsigned int columns = table->columns;  /* total columns */
+ 	unsigned int i;
+ 	unsigned int row_count = 0;
+@@ -4377,6 +4496,7 @@
+ 	int min_height = 0;
+ 	int *xs;  /* array of column x positions */
+ 	int pct_width;	/* unit 794 */
++	int pct_need = 0;
+ 	int auto_width;
+ 	int spare_width;
+ 	int relative_sum = 0;
+@@ -4437,12 +4557,23 @@
+ 		col[i].percent = false;
+ 
+ 	/* find margins, paddings, and borders for table and cells */
++	if (layout_table_given.table == table) {
++		given_w = max(layout_table_given.width, 0);
++		given_h = layout_table_given.height;
++		layout_table_given.table = NULL;
++	}
+ 	layout_find_dimensions(&content->unit_len_ctx, available_width, -1, table,
+ 			style, 0, 0, 0, 0, 0, 0, table->margin, table->padding,
+ 			table->border);
+-	if (css_computed_border_collapse(style) != CSS_BORDER_COLLAPSE_SEPARATE)
+-		memset(table->padding, 0, sizeof(table->padding)); /* 796 */
+-	table_find_borders(&content->unit_len_ctx, table);
++	layout_table_edges(&content->unit_len_ctx, table);
++	/* unit 809: min-width and max-width (which are the container's to
++	 * see to when the table is its item) */
++	if (given_w == AUTO)
++		layout_find_dimensions(&content->unit_len_ctx, available_width,
++				-1, table, style, 0, 0, &most_w, &least_w,
++				0, 0, 0, 0, 0);
++	layout_find_dimensions(&content->unit_len_ctx, available_width, -1,
++			table, style, 0, 0, 0, 0, 0, &least_h, 0, 0, 0);
+ 	for (row_group = box_table_row_groups(table); row_group;
+ 			row_group = row_group->next) {
+ 		for (row = row_group->children; row; row = row->next) {
+@@ -4488,7 +4619,9 @@
+ 	}
+ 
+ 	/* find specified table width, or available width if auto-width */
+-	if (css_computed_width_px(style, &content->unit_len_ctx,
++	if (given_w != AUTO) {
++		table_width = auto_width = given_w;
++	} else if (css_computed_width_px(style, &content->unit_len_ctx,
+ 			available_width, &table_width) == CSS_WIDTH_SET) {
+ 		/* specified width includes border and padding, if it is of
+ 		 * the border box, as a <table>'s is (unit 796) */
+@@ -4513,6 +4646,12 @@
+ 						table->margin[RIGHT]));
+ 	}
+ 
++	if (most_w >= 0) {
++		auto_width = min(auto_width, most_w);
++		if (table_width != AUTO)
++			table_width = min(table_width, most_w);
++	}
++
+ 	/* Find any table height specified within CSS/HTML */
+ 	htype = css_computed_height(style, &value, &unit);
+ 	if (htype == CSS_HEIGHT_SET) {
+@@ -4536,6 +4675,11 @@
+ 						table->parent->parent->parent);
+ 				containing_block =
+ 						table->parent->parent->parent;
++			} else if (table->parent != NULL &&
++					lh__inline_table(table->parent) != NULL) {
++				/* unit 809: of what its line is in */
++				containing_block =
++						table->parent->parent->parent;
+ 			} else if (table->parent && table->parent->type !=
+ 					BOX_INLINE_CONTAINER) {
+ 				/* Table is a block level element */
+@@ -4630,6 +4774,7 @@
+ 		cap_min = max(cap_min, c->min_width);
+ 	cap_min -= table->border[LEFT].width + table->padding[LEFT] +
+ 			table->padding[RIGHT] + table->border[RIGHT].width;
++	cap_min = max(cap_min, least_w);
+ 	auto_width = max(auto_width, cap_min);
+ 	if (table_width != AUTO)
+ 		table_width = max(table_width, cap_min);
+@@ -4639,9 +4784,11 @@
+ 	if (table_width == AUTO) {
+ 		int need = layout_table_percent_width(col, columns);
+ 
+-		if (need >= 0)
++		if (need >= 0) {
+ 			auto_width = min(auto_width, need + ((int) columns + 1) *
+ 					border_spacing_h);
++			pct_need = auto_width;	/* unit 809 */
++		}
+ 	}
+ 	pct_width = max(auto_width - ((int) columns + 1) * border_spacing_h, 0);
+ 
+@@ -4674,7 +4821,8 @@
+ 				col[i].min = col[i].max = col[i].width;
+ 			required_width += col[i].width;
+ 		} else if (col[i].type == COLUMN_WIDTH_PERCENT) {
+-			int width = col[i].width * pct_width / 100;
++			int width = col[i].width * pct_width / 100 +
++					col[i].edges;
+ 			required_width += col[i].min < width ? width :
+ 					col[i].min;
+ 		} else
+@@ -4696,7 +4844,8 @@
+ 			if (col[i].type == COLUMN_WIDTH_RELATIVE)
+ 				continue;
+ 			if (col[i].type == COLUMN_WIDTH_PERCENT) {
+-				col[i].max = pct_width * col[i].width / 100;
++				col[i].max = pct_width * col[i].width / 100 +
++						col[i].edges;
+ 				if (col[i].max < col[i].min)
+ 					col[i].max = col[i].min;
+ 			}
+@@ -4709,7 +4858,8 @@
+ 			if (col[i].type == COLUMN_WIDTH_RELATIVE)
+ 				continue;
+ 			if (col[i].type == COLUMN_WIDTH_PERCENT) {
+-				int width = pct_width * col[i].width / 100;
++				int width = pct_width * col[i].width / 100 +
++						col[i].edges;
+ 				if (width < col[i].min)
+ 					width = col[i].min;
+ 				col[i].min = col[i].width = col[i].max = width;
+@@ -4755,9 +4905,7 @@
+ 	 * expanding.  Non-fixed, non-percent columns contribute 0 to
+ 	 * min/max so the auto_width >= min_width distribution path fires
+ 	 * and fills exactly the declared table_width. */
+-	if (table_width != AUTO &&
+-			css_computed_table_layout(style) ==
+-			CSS_TABLE_LAYOUT_FIXED) {
++	if (table_width != AUTO && table_is_fixed(table)) {
+ 		min_width = 0;
+ 		max_width = 0;
+ 		for (i = 0; i != columns; i++) {
+@@ -4822,8 +4970,9 @@
+ 		}
+ 	}
+ 
+-	if (table_width == AUTO && max_width < cap_min)
+-		table_width = cap_min;		/* unit 803 */
++	/* unit 809: and as wide as the per cents need */
++	if (table_width == AUTO && max_width < max(cap_min, pct_need))
++		table_width = max(cap_min, pct_need);	/* unit 803 */
+ 
+ 	if (auto_width <= min_width) {
+ 		/* not enough space: minimise column widths */
+@@ -4933,6 +5082,9 @@
+ 		if (min_height > 0 && css_computed_box_sizing(style) ==
+ 				CSS_BOX_SIZING_BORDER_BOX)	/* unit 796 */
+ 			min_height = (min_height > mbp) ? min_height - mbp : 0;
++		if (given_h != AUTO)
++			min_height = max(min_height, given_h);
++		min_height = max(min_height, least_h);	/* unit 809 */
+ 
+ 		/* VitaBrowser unit 581: the spare height goes to the rows,
+ 		 * so the cells grow and vertical-align places their content
+@@ -4968,6 +5120,11 @@
+ 				row->height = rows[i].height;
+ 				row_group->height = row->y + row->height;
+ 				y += row->height + border_spacing_v;
++				/* warning: a row's descendant_y0 is its
++				 * baseline until the layout is done, see
++				 * layout_table_baseline() */
++				row->descendant_y0 = layout_table_row_baseline(
++						row, row->height, rows[i].ascent);
+ 				for (c = row->children; c; c = c->next)
+ 					layout_table_place_cell(c,
+ 						layout_table_rows_height(
+@@ -5433,6 +5590,41 @@
+ }
+ 
+ 
++static bool layout_float(struct box *b, int width, html_content *content);
++
++/**
++ * Unit 809: lay out a display: inline-table. The anonymous inline-block it
++ * is in (lh__inline_table) takes its margins, and is as large as the table with
++ * its captions; per cents are of the width of the block the line is in.
++ */
++static bool layout_inline_table(struct box *b, int width, html_content *content)
++{
++	struct box *t = b->children;
++	int above, below, i;
++
++	t->float_children = NULL;
++	t->cached_place_below_level = 0;
++	if (!layout_float(t, width, content))
++		return false;
++	/* they are in its margins now */
++	box_table_caption_extent(t, &above, &below);
++	t->margin[TOP] -= above;
++	t->margin[BOTTOM] -= below;
++	for (i = 0; i != 4; i++) {
++		b->margin[i] = t->margin[i];
++		b->padding[i] = 0;
++		b->border[i].width = 0;
++	}
++	t->x = t->border[LEFT].width;
++	t->y = above + t->border[TOP].width;
++	b->width = t->border[LEFT].width + t->padding[LEFT] + t->width +
++			t->padding[RIGHT] + t->border[RIGHT].width;
++	b->height = t->y + t->padding[TOP] + t->height + t->padding[BOTTOM] +
++			t->border[BOTTOM].width + below;
++	return true;
++}
++
++
+ /**
+  * Layout the contents of a float or inline block.
+  *
+@@ -5453,6 +5645,8 @@
+ 		b->height = 0;
+ 		return true;
+ 	}
++	if (lh__inline_table(b) != NULL)
++		return layout_inline_table(b, width, content);
+ 	layout_float_find_dimensions(&content->unit_len_ctx, width, b->style, b);
+ 	/* VitaBrowser: a FLOATED flex or grid container (BOX_FLEX /
+ 	 * BOX_GRID) gets its own layout too; layout_block_context asserted
+@@ -6377,14 +6571,33 @@
+ 	return -1;
+ }
+ 
++/**
++ * Unit 809: the baseline of a table that was just laid out: that of its
++ * first row; -1 if it has none.
++ */
++static int layout_table_baseline(const struct box *table)
++{
++	const struct box *group, *row;
++
++	for (group = box_table_row_groups((struct box *) table); group != NULL &&
++			group->children == NULL; group = group->next)
++		;
++	if (group == NULL)
++		return -1;
++	row = group->children;
++	return row->descendant_y0 < 0 ? -1 :
++			group->y + row->y + row->descendant_y0;
++}
++
+ static int layout_block_baseline(const struct box *b, bool last)
+ {
+ 	switch (b->type) {
+ 	case BOX_INLINE_CONTAINER:
+ 		return last ? LINE_LAST_BASELINE(b) : LINE_FIRST_BASELINE(b);
+ 	case BOX_TABLE:
+-	case BOX_TABLE_ROW_GROUP:
+ 		/* an inline-block's search passes over a table, as browsers' */
++		return last ? -1 : layout_table_baseline(b);
++	case BOX_TABLE_ROW_GROUP:
+ 		return last ? -1 : layout_children_baseline(b, false, false);
+ 	case BOX_TABLE_ROW:
+ 		return layout_children_baseline(b, false, false);
+@@ -6413,7 +6626,12 @@
+ 			d->border[BOTTOM].width + d->margin[BOTTOM];
+ 	int bl = -1;
+ 
+-	if (d->type != BOX_INLINE && !lh__box_is_object(d) &&
++	/* unit 809: a table in the line stands on its first row's */
++	if (lh__inline_table(d) != NULL) {
++		bl = layout_block_baseline(d->children, false);
++		if (bl >= 0)
++			bl += d->children->y;
++	} else if (d->type != BOX_INLINE && !lh__box_is_object(d) &&
+ 	    !(d->type == BOX_INLINE_BLOCK && d->gadget == NULL &&
+ 	      d->style != NULL &&
+ 	      (box_overflow_x(d) != CSS_OVERFLOW_VISIBLE ||
+@@ -6722,8 +6940,10 @@
+ 			}
+ 
+ 			la_atomic_extents(d, &above, &below);
+-			if (la_shift(content, d->style, up, above, below,
+-					&shift, &low)) {
++			/* unit 809: a table's vertical-align */
++			if (la_shift(content, lh__inline_table(d) != NULL ?
++					d->children->style : d->style, up,
++					above, below, &shift, &low)) {
+ 				if (pass == 0) {
+ 					int *m = low ? &bottom : &top;
+ 					if (*m < above + below)
+@@ -8737,6 +8957,75 @@
+ }
+ 
+ /**
++ * Unit 809: put a box with clear below the floats, if it is not there yet.
++ *
++ * \param  content  the page
++ * \param  block    box of the block formatting context
++ * \param  box      box with clear; its place is that without its margins
++ * \param  viewport_height  height of viewport in px
++ * \param  y        lower edge of the floats, in block
++ * \param  passed   the margins in pos and neg are those before a float that
++ *		    the box is to go below, without its own
++ * \param  from     box that they start at
++ * \param  cy       place in block that goes with the box's, below its border
++ * \param  pos      margins that are to come, updated
++ * \param  neg      the same, of the negative ones
++ * \param  quirk    the same, for quirks mode
++ * \param  to       box that they are above, updated
++ * \param  through  set if they are after the box, which has its place
++ * \param  back     what is to come off the place after it then
++ */
++static void layout_go_below(html_content *content, struct box *block,
++		struct box *box, int viewport_height, int y, bool passed,
++		const struct box *from, int *cy, int *pos, int *neg,
++		struct layout_quirk *quirk, struct box **to,
++		bool *through, int *back)
++{
++	const css_unit_ctx *ctx = &content->unit_len_ctx;
++	const int top = *cy - box->border[TOP].width;
++	struct layout_quirk q = *quirk;
++	struct box *end = *to;
++	int p = *pos, n = *neg, own_p = 0, own_n = 0;
++
++	if (passed)
++		end = layout_next_margin_block(ctx, box, block,
++				viewport_height, &p, &n, &q, NULL);
++	/* the floats went where the margins before them end: no more goes
++	 * above them if that is the start of the box around */
++	if (!(passed && from != NULL && from->parent != box->parent) &&
++			top + p - n >= y) {
++		*pos = p;
++		*neg = n;
++		*quirk = q;
++		*to = end;
++		return;
++	}
++
++	quirk->solid = 0;
++	q = *quirk;
++	layout_margin_joins(box, TOP, &own_p, &own_n, &q);
++	p = n = 0;
++	end = layout_next_margin_block(ctx, box, block, viewport_height,
++			&p, &n, quirk, NULL);
++	box->y += y - top;
++	*cy += y - top;
++	*to = end;
++	if (layout_margin_stays_in(end, box)) {
++		*pos = *neg = 0;
++	} else if (box->children == NULL &&
++			layout_margin_stays_in(end, box->parent)) {
++		*pos = p;
++		*neg = n;
++		*through = true;
++		*back = own_p - own_n;
++	} else {
++		*pos = max(0, p - n - (own_p - own_n));
++		*neg = 0;
++		*through = box->children == NULL;
++	}
++}
++
++/**
+  * Unit 791: a box with -webkit-line-clamp ends after so many lines.
+  */
+ static void layout_clamp(struct box *block)
+@@ -8800,6 +9089,9 @@
+ 	struct box *from = NULL;	/* unit 806: where the margins that
+ 					 * collapse begin, and what they were */
+ 	int from_pos = 0, from_neg = 0, empty_at = 0;
++	struct box *clears_at = NULL;	/* unit 809 */
++	bool through = false;
++	int through_at = 0;
+ 	struct layout_quirk from_quirk = { false, false, 0 };
+ 	struct box *out_box = NULL;
+ 	int max_neg_margin = 0;
+@@ -9098,6 +9390,14 @@
+ 					viewport_height,
+ 					&max_pos_margin, &max_neg_margin,
+ 					&quirk, NULL);
++			clears_at = margin_collapse != box &&
++					margin_collapse != block &&
++					margin_collapse != NULL &&
++					margin_collapse->style != NULL &&
++					css_computed_clear(margin_collapse->
++						style) != CSS_CLEAR_NONE &&
++					layout_walk_cleared ?
++					margin_collapse : NULL;	/* unit 809 */
+ 			/* We have a margin that has not yet been applied. */
+ 			in_margin = true;
+ 		}
+@@ -9189,9 +9489,21 @@
+ 						x1;
+ 				}
+ 			}
++			/* Unit 809: an absolutely positioned inline table
++			 * without a place is an inline-block with this table in
++			 * it: that has the size */
++			if (box->node == NULL && box->parent->node != NULL &&
++			    box->parent->type == BOX_INLINE_BLOCK &&
++			    css_computed_display_static(box->parent->style) ==
++					CSS_DISPLAY_INLINE_TABLE) {
++				layout_table_given.table = box;
++				layout_table_given.width = box->parent->width;
++				layout_table_given.height = AUTO;
++			}
+ 			if (!layout_table(box, box->parent->width - lm - rm,
+ 					content))
+ 				return false;
++			layout_table_given.table = NULL;
+ 			layout_solve_width(box, box->parent->width, box->width,
+ 					lm, rm, -1, -1);
+ 		}
+@@ -9207,11 +9519,27 @@
+ 			cy += box->border[TOP].width;
+ 		}
+ 
++		/* Unit 809: a box that goes below a float has that room above
++		 * it in place of its margin, which is not one with margins
++		 * before it; what goes on after an empty one is its own */
++		through = false;
++		through_at = 0;
++		if (box->type != BOX_INLINE_CONTAINER && (clears_at == box ||
++				(in_margin && y > 0))) {
++			layout_go_below(content, block, box, viewport_height,
++					y, clears_at == box, from, &cy,
++					&max_pos_margin, &max_neg_margin,
++					&quirk, &margin_collapse,
++					&through, &through_at);
++			in_margin = true;
++			clears_at = NULL;
++		}
++
+ 		/* Unit 794: an empty box whose margins go past it is itself
+ 		 * below them. Unit 806: below those up to its own top margin,
+ 		 * wherever it is; the margins stay as they are. */
+-		empty_at = 0;
+-		empty = in_margin && margin_collapse != box &&
++		empty_at = through_at;
++		empty = !through && in_margin && margin_collapse != box &&
+ 				margin_collapse != NULL && from != NULL &&
+ 				box->type == BOX_BLOCK &&
+ 				box->children == NULL && !box->object &&
+@@ -9273,10 +9601,12 @@
+ 			quirk.solid = 0;
+ 		}
+ 
+-		/* Handle clearance */
++		/* Handle clearance (unit 809: its border is below the
++		 * float, not only what is in the border) */
+ 		if (box->type != BOX_INLINE_CONTAINER &&
+-				(y > 0) && (cy < y)) {
++				(y > 0) && (cy - box->border[TOP].width < y)) {
+ 			/* box clears something*/
++			y += box->border[TOP].width;
+ 			box->y += y - cy;
+ 			cy = y;
+ 		}
+@@ -11144,6 +11474,119 @@
+ }
+ 
+ 
++/* exported interface documented in html/layout.h */
++void layout_relative_offset(const css_unit_ctx *unit_len_ctx, struct box *box,
++		int *x, int *y)
++{
++	*x = *y = 0;
++	if (box->style != NULL && box->parent != NULL &&
++			css_computed_position(box->style) ==
++				CSS_POSITION_RELATIVE)
++		layout_compute_relative_offset(unit_len_ctx, box, x, y);
++}
++
++/** Unit 809: does this inline element go on after the block boxes that
++ * follow its line? */
++static bool layout_inline_is_cut(const struct box *b)
++{
++	return b->type == BOX_INLINE && b->inline_end != NULL &&
++			b->inline_end->parent != b->parent;
++}
++
++/** Unit 809: is there a relative inline in b that has block boxes in it?
++ * Those are moved with it, which a partial layout does not do. */
++static bool layout_moves_blocks(const struct box *b)
++{
++	const struct box *line, *i;
++
++	for (line = b->children; line != NULL; line = line->next) {
++		if (line->type != BOX_INLINE_CONTAINER)
++			continue;
++		for (i = line->children; i != NULL; i = i->next)
++			if (layout_inline_is_cut(i) && i->style != NULL &&
++					css_computed_position(i->style) ==
++						CSS_POSITION_RELATIVE)
++				return true;
++	}
++	return false;
++}
++
++/* exported interface documented in html/layout.h */
++void layout_inline_shift(const css_unit_ctx *unit_len_ctx, struct box *box,
++		int *x, int *y)
++{
++	struct box *line = box, *b = NULL;
++	int closed = 0, ox, oy;
++
++	*x = *y = 0;
++	if (box->parent != NULL && box->parent->type == BOX_INLINE_CONTAINER) {
++		line = box->parent;
++		b = box;
++	}
++	while (line != NULL) {
++		for (; b != NULL; b = b->prev) {
++			if (b->type == BOX_INLINE_END && b != box->inline_end) {
++				closed++;
++			} else if (b->type == BOX_INLINE &&
++					b->inline_end != NULL) {
++				if (closed > 0) {
++					closed--;
++					continue;
++				}
++				layout_relative_offset(unit_len_ctx, b, &ox,
++						&oy);
++				*x += ox;
++				*y += oy;
++			}
++		}
++		do
++			line = line->prev;
++		while (line != NULL && line->type != BOX_INLINE_CONTAINER);
++		if (line != NULL)
++			b = line->last;
++	}
++}
++
++/**
++ * Unit 809: an inline element with block boxes in it is cut by them: they
++ * are siblings of its lines. If it is relatively positioned, that moves them and
++ * its later lines too (CSS 2.1 9.2.1.1).
++ *
++ * \param  line  inline container
++ * \param  x     how far the inlines that are open move what is in them; those
++ * \param  y     that begin and end in this line are taken into account
++ */
++static void layout_shift_cut_inlines(const css_unit_ctx *unit_len_ctx,
++		struct box *line, int *x, int *y)
++{
++	struct box *b;
++	int ox, oy;
++
++	for (b = line->children; b != NULL; b = b->next) {
++		/* (an end has its element's style and moves by itself) */
++		if (b->type == BOX_INLINE_END && b->inline_end != NULL &&
++				b->inline_end->parent != line) {
++			layout_relative_offset(unit_len_ctx, b->inline_end,
++					&ox, &oy);
++			*x -= ox;
++			*y -= oy;
++		}
++		/* (what is fixed is not in it) */
++		if (b->style == NULL || css_computed_position(b->style) !=
++				CSS_POSITION_FIXED) {
++			b->x += *x;
++			b->y += *y;
++		}
++	}
++	/* (in their own line layout_position_relative() did it) */
++	for (b = line->children; b != NULL; b = b->next)
++		if (layout_inline_is_cut(b)) {
++			layout_relative_offset(unit_len_ctx, b, &ox, &oy);
++			*x += ox;
++			*y += oy;
++		}
++}
++
+ /**
+  * Adjust positions of relatively positioned boxes.
+  *
+@@ -11174,6 +11617,8 @@
+ 	int x, y;	 /* for the offsets resulting from any relative
+ 			  * positioning on the current block */
+ 	int fnx, fny;    /* for affsets which apply to flat children of "box" */
++	int cut_x = 0, cut_y = 0;	/* unit 809: of the relative inlines
++					 * that "box" is in, but no child of */
+ 
+ 	/**\todo ensure containing box is large enough after moving boxes */
+ 
+@@ -11192,6 +11637,14 @@
+ 					unit_len_ctx, box, &x, &y);
+ 		else
+ 			x = y = 0;
++		if ((cut_x != 0 || cut_y != 0) &&
++				box->type != BOX_INLINE_CONTAINER &&
++				(box->style == NULL ||
++				 css_computed_position(box->style) !=
++					CSS_POSITION_FIXED)) {
++			x += cut_x;
++			y += cut_y;
++		}
+ 
+ 		/* Adjust float coordinates.
+ 		 * (note float x and y are relative to their block formatting
+@@ -11227,10 +11680,12 @@
+ 		/* recurse first */
+ 		layout_position_relative(unit_len_ctx, box, fn, fnx, fny);
+ 
++		if (box->type == BOX_INLINE_CONTAINER)
++			layout_shift_cut_inlines(unit_len_ctx, box,
++					&cut_x, &cut_y);
++
+ 		/* Ignore things we're not interested in. */
+-		if (!box->style || (box->style &&
+-				css_computed_position(box->style) !=
+-				CSS_POSITION_RELATIVE))
++		if (x == 0 && y == 0)
+ 			continue;
+ 
+ 		box->x += x;
+@@ -11243,6 +11698,9 @@
+ 			struct box *b;
+ 			for (b = box->next; b && b != box->inline_end;
+ 					b = b->next) {
++				if (b->style != NULL && css_computed_position(
++						b->style) == CSS_POSITION_FIXED)
++					continue;	/* unit 809 */
+ 				b->x += x;
+ 				b->y += y;
+ 			}
+@@ -12239,6 +12697,8 @@
+ 	}
+ 	if (chain[n - 1] != doc)
+ 		LR_NO("not in the document");
++	if (n > 1 && layout_moves_blocks(chain[1]))
++		LR_NO("relative inline with blocks in it");
+ 
+ 	/* 3. what moves: every later sibling of every chain box */
+ 	for (i = 0; i + 1 < n; i++)
+@@ -12407,6 +12867,8 @@
+ 	}
+ 	if (chain[n - 1] != doc)
+ 		LR_NO("not in the document");
++	if (layout_moves_blocks(parent))
++		LR_NO("relative inline with blocks in it");
+ 
+ 	/* what moves */
+ 	for (c = next; c != NULL; c = c->next)
+diff --git a/content/handlers/html/layout.h b/content/handlers/html/layout.h
+--- a/content/handlers/html/layout.h
++++ b/content/handlers/html/layout.h
+@@ -107,6 +107,16 @@
+ 		struct box *prev, struct box *nb, struct box *next,
+ 		const struct layout_removed_block *removed, int *delta_out);
+ 
++/** Unit 809: how far position: relative moves this box by itself; 0, 0 for
++ * other boxes. */
++void layout_relative_offset(const css_unit_ctx *unit_len_ctx, struct box *box,
++		int *x, int *y);
++
++/** Unit 809: how far a box is moved by position: relative of the inline
++ * elements that it is in; for an inline element with its own. */
++void layout_inline_shift(const css_unit_ctx *unit_len_ctx, struct box *box,
++		int *x, int *y);
++
+ unsigned int layout_multicol_segment_count(const struct box *box);
+ bool layout_multicol_segment_bounds(const struct box *box,
+ 		unsigned int index, int *top, int *bottom);
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -509,11 +509,18 @@
+ 		success = layout_block_context(b, -1, ctx->content);
+ 		break;
+ 	case BOX_TABLE:
+-		b->float_container = b->parent;
+-		success = layout_table(b, available_width, ctx->content);
+-		layout_table_captions_in_margins(b);	/* unit 803 */
+-		b->float_container = NULL;
++	{
++		/* unit 809: as wide, and as high, as the item is to be; its
++		 * per cents are of the container's width */
++		int avail = ctx->horizontal ? ctx->available_main :
++				ctx->available_cross;
++
++		if (avail == AUTO || avail < 0 || avail > FLEX_SAFE_MAX)
++			avail = max(available_width, 0);
++		success = layout_table_item(b, avail, available_width,
++				b->height, ctx->content);
+ 		break;
++	}
+ 	case BOX_FLEX:
+ 	case BOX_INLINE_FLEX:
+ 		b->float_container = b->parent;
+@@ -803,6 +810,8 @@
+ 			 * container. */
+ 			b->height = 0;
+ 		}
++		if (b->type == BOX_TABLE)	/* unit 809: with captions */
++			delta_outer_main = lh__delta_outer_main(ctx->flex, b);
+ 		item->content_main = layout_flex__content_height(b) +
+ 				delta_outer_main;
+ 	}
+@@ -972,6 +981,8 @@
+ 				horizontal ? &item->min_cross : &item->min_main,
+ 				b->margin, b->padding, b->border);
+ 		b->float_container = NULL;
++		if (b->type == BOX_TABLE)	/* unit 809 */
++			layout_table_edges(ctx->unit_len_ctx, b);
+ 
+ 		/* fixes123: CSS Sizing 3 - for replaced elements where one
+ 		 * dimension is auto and the other is concrete, fill in the
+@@ -2772,6 +2783,10 @@
+ 			 * no in-flow content); honour it instead of the
+ 			 * ancestor rescue below. */
+ 			available_width = flex->width;
++		} else if (flex->type == BOX_INLINE_FLEX && flex->width == 0 &&
++				flex->max_width == 0) {
++			/* unit 809: nothing in it is wider */
++			available_width = 0;
+ 		} else if (paired <= 0) {
+ 			struct box *anc = flex->parent;
+ 			int depth = 0;
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -224,6 +224,8 @@
+ 				&dummy_max_h, &dummy_min_h,
+ 				item->margin, item->padding, item->border);
+ 		item->float_container = NULL;
++		if (item->type == BOX_TABLE)	/* unit 809 */
++			layout_table_edges(&content->unit_len_ctx, item);
+ 	}
+ 	if (item->parent != NULL) {
+ 		effective_justify = layout_grid_justify_effective(
+@@ -296,10 +298,9 @@
+ 		success = layout_block_context(item, -1, content);
+ 		break;
+ 	case BOX_TABLE:
+-		item->float_container = item->parent;
+-		success = layout_table(item, cell_width, content);
+-		layout_table_captions_in_margins(item);	/* unit 803 */
+-		item->float_container = NULL;
++		/* unit 809: as wide as its area, or as it was found to be */
++		success = layout_table_item(item, cell_width, item->width,
++				AUTO, content);
+ 		break;
+ 	case BOX_FLEX:
+ 	case BOX_INLINE_FLEX:
+@@ -2547,6 +2548,10 @@
+ 		b->flags &= ~VB_DEFINITE_HEIGHT;
+ 		grid->width = saved;
+ 		grid_stretch_depth--;
++	} else if (b->type == BOX_TABLE) {	/* unit 809: its rows too */
++		(void) layout_table_item(b, it->cell_w, b->width, height,
++				content);
++		return;
+ 	}
+ 	b->height = height;
+ 	layout_center_control(b);	/* unit 730 */
+@@ -2614,7 +2619,7 @@
+ 	enum css_align_content_e ac;
+ 	enum css_justify_content_e jc, how;
+ 	uint8_t align_items;
+-	bool rtl, by_pct = false;
++	bool rtl, by_pct = false, empty;
+ 
+ 	if (grid == NULL)
+ 		return false;
+@@ -2650,6 +2655,9 @@
+ 		if (shrink && css_computed_width(grid->style, &wl, &wu) ==
+ 				CSS_WIDTH_AUTO)
+ 			grid->width = stf;
++		/* unit 809: nothing in it is wider */
++		empty = grid->type == BOX_INLINE_GRID && stf == 0 &&
++				grid->max_width == 0;
+ 	}
+ 
+ 	/* unit 616: a stretched item takes its stretched height as definite */
+@@ -2659,7 +2667,7 @@
+ 			grid->height = grid_stretch_h;
+ 	}
+ 
+-	if (grid->width <= 0)
++	if (grid->width <= 0 && !empty)
+ 		grid->width = available_width;
+ 	if (layout_dim_is_auto_or_bad(grid->width))	/* fixes168a */
+ 		grid->width = layout_dim_sanitize_width(available_width,
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -72,6 +72,26 @@
+ 		html_content *content);
+ 
+ /**
++ * Unit 809: lay out a table that is the item of a flex or grid container, in
++ * the size that gives it. It is no smaller than its content needs, and its
++ * captions are in its margins afterwards.
++ *
++ * \param  available_width  width of the container, for per cents
++ * \param  width            of the table's content box
++ * \param  height           of its content box, or AUTO
++ */
++bool layout_table_item(
++		struct box *table,
++		int available_width,
++		int width,
++		int height,
++		html_content *content);
++
++/** Unit 809: a table whose borders collapse has no padding, and half of the
++ * borders of its cells: put that in what layout_find_dimensions() found. */
++void layout_table_edges(const css_unit_ctx *unit_len_ctx, struct box *table);
++
++/**
+  * Layout a flex container.
+  *
+  * \param[in] flex             table to layout
+@@ -161,6 +181,20 @@
+ 	       b->type == BOX_FLOAT_RIGHT;
+ }
+ 
++/** Unit 809: the table of an anonymous inline-block that box_construct made
++ * to hold a display: inline-table in its line, or NULL for any other box. */
++static inline struct box *lh__inline_table(const struct box *b)
++{
++	struct box *t = b->children;
++
++	if (b->type != BOX_INLINE_BLOCK || b->node != NULL ||
++	    b->styles != NULL || t == NULL || t->type != BOX_TABLE ||
++	    t->next != NULL || t->style == NULL ||
++	    css_computed_display_static(t->style) != CSS_DISPLAY_INLINE_TABLE)
++		return NULL;
++	return t;
++}
++
+ /** Layout helper: Check whether box takes part in inline flow. */
+ static inline bool lh__box_is_inline_flow(const struct box *b)
+ {
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -3183,6 +3183,7 @@
+ 	struct rect b;
+ 	plot_font_style_t own, fs;
+ 	int n = 0, ascent, high, ox, oy, tall = box->height;
++	int sx, sy, tx, ty, rx, ry;
+ 	bool fresh = false;
+ 
+ 	if (box->type != BOX_INLINE || box->inline_end == NULL ||
+@@ -3254,6 +3255,7 @@
+ 		ox = box->parent->x + box->x;
+ 		oy = box->parent->y + box->y;
+ 		fresh = true;
++		layout_inline_shift(unit_len_ctx, box, &sx, &sy);
+ 		for (line = line->next; line != NULL &&
+ 				line->type != BOX_INLINE_CONTAINER;
+ 				line = line->next) {
+@@ -3262,13 +3264,19 @@
+ 			    css_computed_position(line->style) ==
+ 					CSS_POSITION_FIXED))
+ 				continue;
++			/* unit 809: moved with it, but not as they are
++			 * moved themselves */
++			layout_relative_offset(unit_len_ctx, line, &rx, &ry);
++			layout_inline_shift(unit_len_ctx, line, &tx, &ty);
++			ry += ty - sy;
+ 			if (fresh) {
+-				b.x0 = cb->padding[LEFT] - ox;
++				b.x0 = cb->padding[LEFT] - ox + sx;
+ 				b.x1 = b.x0 + cb->width;
+-				b.y0 = line->y - line->border[TOP].width - oy;
++				b.y0 = line->y - line->border[TOP].width - oy -
++						ry;
+ 				fresh = false;
+ 			}
+-			b.y1 = line->y + line->padding[TOP] + line->height +
++			b.y1 = line->y - ry + line->padding[TOP] + line->height +
+ 					line->padding[BOTTOM] +
+ 					line->border[BOTTOM].width - oy;
+ 		}
+diff --git a/content/handlers/html/table.c b/content/handlers/html/table.c
+--- a/content/handlers/html/table.c
++++ b/content/handlers/html/table.c
+@@ -841,24 +841,34 @@
+ 	return type;
+ }
+ 
++/** The padding and border of a cell, left and right. */
++static int table_cell_edges(const css_unit_ctx *unit_len_ctx,
++		const struct box *cell)
++{
++	int edges = cell->border[LEFT].width + cell->border[RIGHT].width;
++	float frac = 0;
++
++	calculate_mbp_width(unit_len_ctx, cell->style, LEFT, false, false,
++			true, &edges, &frac);
++	calculate_mbp_width(unit_len_ctx, cell->style, RIGHT, false, false,
++			true, &edges, &frac);
++	return edges;
++}
++
+ /* exported interface documented in html/table.h */
+ int table_cell_set_width(const css_unit_ctx *unit_len_ctx,
+ 		const struct box *cell)
+ {
+ 	css_fixed value = 0;
+ 	css_unit unit = CSS_UNIT_PX;
+-	int width, edges = cell->border[LEFT].width + cell->border[RIGHT].width;
+-	float frac = 0;
++	int width, edges;
+ 
+ 	if (table_cell_width(cell->style, unit_len_ctx, &value, &unit) !=
+ 			CSS_WIDTH_SET || unit == CSS_UNIT_PCT)
+ 		return -1;
+ 	width = max(FIXTOINT(css_unit_len2device_px(cell->style, unit_len_ctx,
+ 			value, unit)), 0);
+-	calculate_mbp_width(unit_len_ctx, cell->style, LEFT, false, false,
+-			true, &edges, &frac);
+-	calculate_mbp_width(unit_len_ctx, cell->style, RIGHT, false, false,
+-			true, &edges, &frac);
++	edges = table_cell_edges(unit_len_ctx, cell);
+ 	return css_computed_box_sizing(cell->style) ==
+ 			CSS_BOX_SIZING_BORDER_BOX ? max(width, edges) :
+ 			width + edges;
+@@ -884,13 +894,14 @@
+ 	for (i = 0; i != table->columns; i++) {
+ 		col[i].type = COLUMN_WIDTH_UNKNOWN;
+ 		col[i].width = 0;
++		col[i].edges = 0;
+ 		col[i].positioned = true;
+ 	}
+ 
+ 	/* fixes184: table-layout: fixed - column widths set by the first row
+ 	 * (and any <col> elements) only. Later rows do not influence widths. */
+ 	if (table->style != NULL &&
+-	    css_computed_table_layout(table->style) == CSS_TABLE_LAYOUT_FIXED) {
++	    table_is_fixed(table)) {
+ 		tl_fixed = true;
+ 	}
+ 
+@@ -941,6 +952,12 @@
+ 					col[i].width = FIXTOINT(value);
+ 					if (col[i].width < 0)
+ 						col[i].width = 0;
++					/* unit 809: it is of the content */
++					if (tl_fixed && css_computed_box_sizing(
++							cell->style) !=
++						    CSS_BOX_SIZING_BORDER_BOX)
++						col[i].edges = table_cell_edges(
++							unit_len_ctx, cell);
+ 				} else if (type == CSS_WIDTH_AUTO) {
+ 					col[i].type = COLUMN_WIDTH_AUTO;
+ 				}
+@@ -1073,6 +1090,20 @@
+ }
+ 
+ 
++/* exported interface documented in html/table.h */
++bool table_is_fixed(const struct box *table)
++{
++	css_fixed width = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	return table->style != NULL &&
++		css_computed_table_layout(table->style) ==
++			CSS_TABLE_LAYOUT_FIXED &&
++		(css_computed_width(table->style, &width, &unit) !=
++			CSS_WIDTH_AUTO || vb_unit_is_calc(unit));
++}
++
++
+ /* exported interface documented in html/table.h */
+ void table_used_border_for_cell(const css_unit_ctx *unit_len_ctx, struct box *cell)
+ {
+diff --git a/content/handlers/html/table.h b/content/handlers/html/table.h
+--- a/content/handlers/html/table.h
++++ b/content/handlers/html/table.h
+@@ -73,4 +73,10 @@
+  */
+ void table_find_borders(const css_unit_ctx *unit_len_ctx, struct box *table);
+ 
++/**
++ * Unit 809: does table-layout: fixed apply to a table? Not without a width
++ * (CSS 2.1 17.5.2), which a calc() is said to be, with its unit.
++ */
++bool table_is_fixed(const struct box *table);
++
+ #endif

@@ -977,6 +977,11 @@ JS-808-clip file:///app0:/testpages/JS-808-clip.html
 JS-808-text-shadow file:///app0:/testpages/JS-808-text-shadow.html
 CSS-808-clip file:///app0:/testpages/CSS-808-clip.html
 CSS-808-text-shadow file:///app0:/testpages/CSS-808-text-shadow.html
+JS-809-inline file:///app0:/testpages/JS-809-inline.html
+JS-809-inline-local file:///app0:/testpages/JS-809-inline-local.html
+JS-809-clear file:///app0:/testpages/JS-809-clear.html
+JS-809-early-float file:///app0:/testpages/JS-809-early-float.html
+CSS-809-inline-painted file:///app0:/testpages/CSS-809-inline-painted.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4283,10 +4288,10 @@ s799=$(ls "$OUT"/snaps/N-*-JS-799-below.png 2>/dev/null | head -1)
 p799=
 [ -z "$s799" ] || p799=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s799" 600,55 325,125 | awk '{ printf "%s,%s,%s ", $2, $3, $4 }')
 f799=$(grep -al REDRAWFAIL "$OUT"/pageseg/* 2>/dev/null | wc -l)
-echo "  JS-799-clearfix: ${r799:-no result} (CX799: 1430/1430 passed); JS-799-below ${p799:-none}(0,170,0 221,0,0); pages with a redraw that failed: $f799 (0)"
+echo "  JS-799-clearfix: ${r799:-no result} (CX799: 1455/1455 passed); JS-799-below ${p799:-none}(0,170,0 221,0,0); pages with a redraw that failed: $f799 (0)"
 pgseg JS-799-clearfix | grep -o '\[js\] CX799 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$f799" = 0 ] || grep -a REDRAWFAIL "$OUT"/pageseg/* | head -5 | cut -c1-250
-[ "$r799" = "CX799: 1430/1430 passed" ] && [ "$p799" = "0,170,0 221,0,0 " ] && [ "$f799" = 0 ] || fail "lost content (JS-799-clearfix, JS-799-below, REDRAWFAIL)"
+[ "$r799" = "CX799: 1455/1455 passed" ] && [ "$p799" = "0,170,0 221,0,0 " ] && [ "$f799" = 0 ] || fail "lost content (JS-799-clearfix, JS-799-below, REDRAWFAIL)"
 # Unit 800: the children of nested display: contents boxes in grid and flex containers.
 r800=$(pgseg JS-800-contents | sed -n 's/.*\(DC800: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  JS-800-contents: ${r800:-no result} (DC800: 696/696 passed)"
@@ -4364,6 +4369,15 @@ echo "  CSS-808-clip: ${p808:-no picture} (1955 of 1955), CSS-808-text-shadow: $
 { pgseg JS-808-clip; pgseg JS-808-text-shadow; } | grep -o '\[js\] .*FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r808" = "JSCLIP: 1085/1085 passed" ] && [ "$t808" = "JSTSH: 39/39 passed" ] || fail "clip-path, text-shadow (JS-808-clip, JS-808-text-shadow)"
 [ "$p808" = "|1955 of 1955" ] && [ "$s808" = "|315 of 315" ] && [ "$b808" = "|905 of 905" ] || fail "clip-path, text-shadow: pictures (CSS-808-clip, CSS-808-text-shadow)"
+# Unit 809: inline tables, tables as items, relative inlines round blocks, margins at cleared boxes, a float before the
+# first layout.
+a809=$(pgseg JS-809-inline | sed -n 's/.*\(IL: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+l809=$(pgseg JS-809-inline-local | sed -n 's/.*\(ILL: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+c809=$(pgseg JS-809-clear | sed -n 's/.*\(CL809: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+e809=$(pgseg JS-809-early-float | grep -c 'EF809: ok' || true)
+echo "  JS-809-inline: ${a809:-no result} (IL: 11986/11986 passed), -local: ${l809:-no result} (ILL: 184/184 passed); JS-809-clear: ${c809:-no result} (CL809: 222/222 passed); JS-809-early-float: $e809 (1 or more)"
+{ pgseg JS-809-inline; pgseg JS-809-inline-local; pgseg JS-809-clear; } | grep -E -o '\[js\] (IL|ILL|CL809) FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$a809" = "IL: 11986/11986 passed" ] && [ "$l809" = "ILL: 184/184 passed" ] && [ "$c809" = "CL809: 222/222 passed" ] && [ "$e809" -ge 1 ] || fail "inline tables, cleared boxes (JS-809-inline, JS-809-inline-local, JS-809-clear, JS-809-early-float)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
