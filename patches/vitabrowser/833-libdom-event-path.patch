@@ -1,0 +1,680 @@
+# libdom: events go through shadow trees (patch 833)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 832)
+#
+#
+# - core/node.c: _dom_node_dispatch_event() builds the path of the DOM standard (a node's assigned slot, a shadow root's
+#   host if the event is composed) with target and relatedTarget for each step; one pass in, one pass out; a host is a
+#   target. vb_dom_event_path() lists it for composedPath().
+# - events/event.c, event.h: composed, relatedTarget and the client's pointer on an event; hooks through which the
+#   browser tells what a node's slot or a root's host is.
+# - events/event_target.c: which listeners run is up to the pass, not to the phase they are told.
+diff --git a/src/core/node.c b/src/core/node.c
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -2697,38 +2697,6 @@
+ }
+ 
+ 
+-/** Helper for allocating/expanding array of event targets */
+-static inline dom_exception _dom_event_targets_expand(
+-		uint32_t *ntargets_allocated,
+-		dom_event_target ***targets)
+-{
+-	dom_event_target **t = *targets;
+-	uint32_t size = *ntargets_allocated;
+-
+-	if (t == NULL) {
+-		/* Create the event target list */
+-		size = 64;
+-		t = calloc(size, sizeof(*t));
+-		if (t == NULL) {
+-			return DOM_NO_MEM_ERR;
+-		}
+-	} else {
+-		/* Extend events target list */
+-		dom_event_target **tmp = realloc(t, size * 2 * sizeof(*t));
+-		if (tmp == NULL) {
+-			return DOM_NO_MEM_ERR;
+-		}
+-		memset(tmp + size, 0, size * sizeof(*tmp));
+-		t = tmp;
+-		size *= 2;
+-	}
+-
+-	*ntargets_allocated = size;
+-	*targets = t;
+-
+-	return DOM_NO_ERR;
+-}
+-
+ /* Helper to determine if an event is a mutation event */
+ static bool _event_is_mutation(dom_document *doc, struct dom_event *evt)
+ {
+@@ -2744,6 +2712,211 @@
+ 		dom_string_isequal(evt->type, doc->_memo_domsubtreemodified);
+ }
+ 
++/* VitaBrowser unit 833: one step of an event's path */
++struct vb_event_step {
++	dom_node_internal *node;	/**< whose listeners run */
++	dom_event_target *target;	/**< event.target there */
++	dom_event_target *related;	/**< event.relatedTarget there */
++	bool at_target;
++};
++
++static dom_node_internal *vb_event_root(dom_node_internal *n)
++{
++	while (n != NULL && n->parent != NULL)
++		n = n->parent;
++	return n;
++}
++
++/* the host of a shadow root, NULL for anything else */
++static dom_node_internal *vb_event_host(dom_node_internal *root)
++{
++	int how = 0;
++	dom_node *h;
++
++	if (root == NULL || vb_dom_event_hooks.next == NULL)
++		return NULL;
++	h = vb_dom_event_hooks.next((dom_node *) root, &how);
++	return how == 2 ? (dom_node_internal *) h : NULL;
++}
++
++/* a as the tree of b sees it: a itself, or the host of a shadow tree that b is
++ * not in (DOM "retarget") */
++static dom_node_internal *vb_event_retarget(dom_node_internal *a,
++		dom_node_internal *b)
++{
++	int depth;
++
++	for (depth = 0; a != NULL && depth < 256; depth++) {
++		dom_node_internal *root = vb_event_root(a);
++		dom_node_internal *host = vb_event_host(root), *up;
++
++		if (host == NULL)
++			return a;
++		for (up = vb_event_root(b); up != NULL && up != root; )
++			up = vb_event_root(vb_event_host(up));
++		if (up == root)
++			return a;
++		a = host;
++	}
++	return a;
++}
++
++/* events of the user's that a script did not make leave shadow trees */
++static bool vb_event_is_composed(dom_string *type)
++{
++	static const char *const starts[] = { "mouse", "pointer", "key",
++		"touch", "focus", "composition", "drag" };
++	static const char *const names[] = { "blur", "click", "dblclick",
++		"contextmenu", "auxclick", "input", "beforeinput", "wheel",
++		"drop", "copy", "cut", "paste" };
++	const char *t = dom_string_data(type);
++	size_t n = dom_string_byte_length(type), i;
++
++	for (i = 0; i < sizeof(starts) / sizeof(starts[0]); i++)
++		if (n >= strlen(starts[i]) &&
++				memcmp(t, starts[i], strlen(starts[i])) == 0)
++			return true;
++	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
++		if (n == strlen(names[i]) && memcmp(t, names[i], n) == 0)
++			return true;
++	return false;
++}
++
++/**
++ * The path of an event (DOM "dispatch", step 5): from the node it is
++ * dispatched at through parents, the slots nodes are assigned to and the
++ * hosts of shadow roots.
++ *
++ * \param evt    The event
++ * \param et     The node it is dispatched at
++ * \param all    Every step; otherwise those that listen for the event
++ * \param plain  Parents only
++ * \param out    Updated to the steps, to be freed; nodes referenced
++ * \param last   Updated to the target of the last step (borrowed)
++ * \return the number of steps, or -1 if there is no memory
++ */
++static int vb_event_path(struct dom_event *evt, dom_event_target *et,
++		bool all, bool plain, struct vb_event_step **out,
++		dom_node_internal **last)
++{
++	dom_node_internal *cur = (dom_node_internal *) et, *target = cur;
++	dom_node_internal *given = (dom_node_internal *) evt->related;
++	dom_node_internal *related, *home = NULL;
++	struct vb_event_step *path = NULL;
++	int n = 0, room = 0;
++	bool at = true;
++
++	*out = NULL;
++	*last = target;
++	if (vb_dom_event_hooks.next == NULL)
++		plain = true;
++	related = plain ? given : vb_event_retarget(given, cur);
++	if (related == cur && given != NULL && given != cur) {
++		*last = NULL;
++		return 0;	/* it did not leave the element */
++	}
++	if (!plain)
++		home = vb_event_root(cur);
++
++	while (cur != NULL) {
++		dom_node_internal *next = NULL;
++		struct listener_entry *le = cur->eti.listeners;
++		bool listens = all;
++		int how = 0;
++
++		if (le != NULL && !listens) {
++			do {
++				if (dom_string_isequal(le->type, evt->type)) {
++					listens = true;
++					break;
++				}
++				le = (struct listener_entry *) le->list.next;
++			} while (le != cur->eti.listeners);
++		}
++		if (listens) {
++			if (n == room) {
++				struct vb_event_step *more;
++
++				room = room == 0 ? 16 : room * 2;
++				more = realloc(path, room * sizeof(*path));
++				if (more == NULL) {
++					while (n-- > 0) {
++						dom_node_unref(path[n].node);
++						dom_node_unref(path[n].target);
++						if (path[n].related != NULL)
++							dom_node_unref(
++							    path[n].related);
++					}
++					free(path);
++					return -1;
++				}
++				path = more;
++			}
++			path[n].node = cur;
++			path[n].target = (dom_event_target *) target;
++			path[n].related = (dom_event_target *) related;
++			path[n].at_target = at;
++			dom_node_ref(cur);
++			dom_node_ref(target);
++			if (related != NULL)
++				dom_node_ref(related);
++			n++;
++		}
++
++		at = false;
++		if (!plain)
++			next = (dom_node_internal *) vb_dom_event_hooks.next(
++					(dom_node *) cur, &how);
++		if (how == 0)
++			next = cur->parent;
++		if (how == 2) {
++			if (!evt->composed && cur == home)
++				break;	/* it stays in the shadow tree */
++			if (given != NULL)
++				related = vb_event_retarget(given, next);
++			if (vb_event_root(target) == cur) {
++				if (next == related)
++					break;
++				target = next;
++				at = true;
++				*last = target;
++			}
++		} else if (how == 1 && given != NULL) {
++			related = vb_event_retarget(given, next);
++		}
++		cur = next;
++	}
++	*out = path;
++	return n;
++}
++
++/**
++ * VitaBrowser unit 833: the nodes on the path of an event that is being
++ * dispatched, for event.composedPath().
++ */
++void vb_dom_event_path(dom_event *evt, void (*each)(void *pw, dom_node *node),
++		void *pw);
++void vb_dom_event_path(dom_event *evt, void (*each)(void *pw, dom_node *node),
++		void *pw)
++{
++	struct vb_event_step *path;
++	dom_node_internal *last;
++	int i, n;
++
++	if (evt->origin == NULL)
++		return;
++	n = vb_event_path(evt, evt->origin, true, false, &path, &last);
++	for (i = 0; i < n; i++) {
++		each(pw, (dom_node *) path[i].node);
++		dom_node_unref(path[i].node);
++		dom_node_unref(path[i].target);
++		if (path[i].related != NULL)
++			dom_node_unref(path[i].related);
++	}
++	if (n >= 0)
++		free(path);
++}
++
+ /**
+  * Dispatch an event into the implementation's event model
+  *
+@@ -2766,11 +2939,12 @@
+ 		struct dom_event *evt, bool *success)
+ {
+ 	dom_exception err, ret = DOM_NO_ERR;
+-	dom_node_internal *target = (dom_node_internal *) et;
+ 	dom_document *doc;
+ 	dom_document_event_internal *dei = NULL;
+-	dom_event_target **targets;
+-	uint32_t ntargets, ntargets_allocated, targetnr;
++	struct vb_event_step *path = NULL;
++	dom_node_internal *last = NULL;
++	int npath = 0, step;
++	bool mutation;
+ 	void *pw;
+ 
+ 	assert(et != NULL);
+@@ -2795,56 +2969,29 @@
+ 	}
+ 
+ 	/* Increment semaphore if mutation event (c.f. _dom_node_readonly) */
+-	if (_event_is_mutation(doc, evt)) {
++	mutation = _event_is_mutation(doc, evt);
++	if (mutation) {
+ 		doc->dispatching_mutation++;
+ 	}
+ 
+ 	*success = true;
+ 
+-	/* Initialise array of targets for capture/bubbling phases */
+-	targets = NULL;
+-	ntargets_allocated = 0;
+-	ntargets = 0;
+-
+-	/* Add interested event listeners to array */
+-	for (; target != NULL; target = target->parent) {
+-		struct listener_entry *le = target->eti.listeners;
+-		bool target_has_listener = false;
+-
+-		if (le == NULL) {
+-			/* This event target isn't listening to anything */
+-			continue;
+-		}
+-
+-		/* Check whether the event target is listening for this
+-		 * event type */
+-		do {
+-			if (dom_string_isequal(le->type, evt->type)) {
+-				target_has_listener = true;
+-				break;
+-			}
+-			le = (struct listener_entry *) le->list.next;
+-		} while (le != target->eti.listeners);
+-
+-		if (target_has_listener == false) {
+-			continue;
+-		}
+-
+-		/* The event target is listening for this event type,
+-		 * so add it to the array. */
+-		if (ntargets == ntargets_allocated) {
+-			err = _dom_event_targets_expand(&ntargets_allocated,
+-					&targets);
+-			if (err != DOM_NO_ERR) {
+-				ret = err;
+-				goto cleanup;
+-			}
+-		}
+-		targets[ntargets++] = (dom_event_target *)dom_node_ref(target);
++	if (!evt->path_set)
++		evt->composed = !mutation && vb_event_is_composed(evt->type);
++	npath = vb_event_path(evt, et, false, mutation, &path, &last);
++	if (npath < 0) {
++		npath = 0;
++		ret = DOM_NO_MEM_ERR;
++		dom_node_ref(last);
++		goto cleanup;
+ 	}
++	if (last != NULL)
++		dom_node_ref(last);
+ 
+ 	/* Fill the target of the event */
+ 	evt->target = et;
++	evt->origin = et;
++	evt->related_now = evt->related;
+ 	evt->phase = DOM_CAPTURING_PHASE;
+ 
+ 	/* The started callback of default action */
+@@ -2858,13 +3005,19 @@
+ 		}
+ 	}
+ 
+-	/* The capture phase */
+-	for (targetnr = ntargets; targetnr > 0; --targetnr) {
+-		dom_node_internal *node =
+-			(dom_node_internal *) targets[targetnr - 1];
+-
+-		err = _dom_event_target_dispatch(targets[targetnr - 1],
+-				&node->eti, evt, DOM_CAPTURING_PHASE, success);
++	/* On the way in: from the outermost step to the node itself, the
++	 * listeners for the capturing phase. Unit 833: a host is a target of
++	 * what happens in its shadow tree, and what it is told about is
++	 * itself. */
++	for (step = npath; step-- > 0; ) {
++		evt->phase = path[step].at_target ? DOM_AT_TARGET :
++				DOM_CAPTURING_PHASE;
++		evt->target = path[step].target;
++		evt->related_now = path[step].related;
++		err = _dom_event_target_dispatch(
++				(dom_event_target *) path[step].node,
++				&path[step].node->eti, evt,
++				DOM_CAPTURING_PHASE, success);
+ 		if (err != DOM_NO_ERR) {
+ 			ret = err;
+ 			goto cleanup;
+@@ -2875,30 +3028,22 @@
+ 			goto cleanup;
+ 	}
+ 
+-	/* Target phase */
+-	evt->phase = DOM_AT_TARGET;
+-	evt->current = et;
+-	err = _dom_event_target_dispatch(et, &((dom_node_internal *) et)->eti,
+-			evt, DOM_AT_TARGET, success);
+-	if (err != DOM_NO_ERR) {
+-		ret = err;
+-		goto cleanup;
+-	}
+-	if (evt->stop_now == true || evt->stop == true)
+-		goto cleanup;
+-
+-	/* Bubbling phase -- only for an event that bubbles (DOM
+-	 * "dispatch", step 5.13: "if event's bubbles attribute is true").
+-	 * VitaBrowser: every event bubbled, so a non-bubbling `load` at an
+-	 * image or script reached the document's and window's `load`
+-	 * listeners, and `new Event(t)` bubbled like `{bubbles: true}`. */
+-	evt->phase = DOM_BUBBLING_PHASE;
+-
+-	for (targetnr = 0; evt->bubble && targetnr < ntargets; ++targetnr) {
+-		dom_node_internal *node =
+-			(dom_node_internal *) targets[targetnr];
+-		err = _dom_event_target_dispatch(targets[targetnr],
+-				&node->eti, evt, DOM_BUBBLING_PHASE, success);
++	/* On the way out: the other listeners, beyond the targets only of an
++	 * event that bubbles (DOM "dispatch", step 5.13). VitaBrowser: every
++	 * event bubbled, so a non-bubbling `load` at an image or script
++	 * reached the document's and window's `load` listeners, and `new
++	 * Event(t)` bubbled like `{bubbles: true}`. */
++	for (step = 0; step < npath; step++) {
++		if (!path[step].at_target && !evt->bubble)
++			continue;
++		evt->phase = path[step].at_target ? DOM_AT_TARGET :
++				DOM_BUBBLING_PHASE;
++		evt->target = path[step].target;
++		evt->related_now = path[step].related;
++		err = _dom_event_target_dispatch(
++				(dom_event_target *) path[step].node,
++				&path[step].node->eti, evt,
++				DOM_BUBBLING_PHASE, success);
+ 		if (err != DOM_NO_ERR) {
+ 			ret = err;
+ 			goto cleanup;
+@@ -2909,6 +3054,7 @@
+ 			goto cleanup;
+ 	}
+ 
++	evt->target = et;
+ 	if (dei->actions == NULL)
+ 		goto cleanup;
+ 
+@@ -2924,20 +3070,22 @@
+ 	}
+ 
+ cleanup:
+-	if (_event_is_mutation(doc, evt)) {
++	if (mutation) {
+ 		doc->dispatching_mutation--;
+ 	}
+ 
+ 	if (evt->prevent_default == true) {
+ 		*success = false;
+ 	}
++	evt->target = et;
+ 
+-	while (ntargets--) {
+-		dom_node_unref(targets[ntargets]);
+-	}
+-	if (targets != NULL) {
+-		free(targets);
++	while (npath-- > 0) {
++		dom_node_unref(path[npath].node);
++		dom_node_unref(path[npath].target);
++		if (path[npath].related != NULL)
++			dom_node_unref(path[npath].related);
+ 	}
++	free(path);
+ 
+ 	if (dei != NULL && dei->actions != NULL) {
+ 		dom_default_action_callback cb = dei->actions(evt->type,
+@@ -2947,6 +3095,25 @@
+ 		}
+ 	}
+ 
++	/* Unit 833: what a script that keeps the event sees afterwards: the
++	 * outermost target, or none if that is in a shadow tree */
++	evt->target = (dom_event_target *) last;
++	evt->related_now = evt->related;
++	if (last == NULL) {
++		evt->target = NULL;	/* it was not dispatched */
++	} else if (!mutation && vb_event_host(vb_event_root(last)) != NULL) {
++		evt->target = NULL;
++		evt->related_now = NULL;
++	} else if (!mutation && evt->related != NULL) {
++		evt->related_now = (dom_event_target *) vb_event_retarget(
++				(dom_node_internal *) evt->related, last);
++	}
++	evt->origin = NULL;
++	if (last != NULL)
++		dom_node_unref(last);
++	if (evt->client != NULL && vb_dom_event_hooks.done != NULL)
++		vb_dom_event_hooks.done(evt);
++
+ 	return ret;
+ }
+ 
+diff --git a/src/events/event.c b/src/events/event.c
+--- a/src/events/event.c
++++ b/src/events/event.c
+@@ -60,9 +60,15 @@
+ 	return DOM_NO_ERR;
+ }
+ 
++/* VitaBrowser unit 833 */
++struct vb_dom_event_hooks vb_dom_event_hooks;
++
+ /* Finalise function */
+ void _dom_event_finalise(dom_event *evt)
+ {
++	if (evt->related != NULL)
++		dom_node_unref((dom_node *) evt->related);
++	evt->related = NULL;
+ 	if (evt->type != NULL)
+ 		dom_string_unref(evt->type);
+ 	if (evt->namespace != NULL)
+@@ -138,7 +144,8 @@
+ dom_exception _dom_event_get_target(dom_event *evt, dom_event_target **target)
+ {
+ 	*target = evt->target;
+-	dom_node_ref(*target);
++	if (*target != NULL)
++		dom_node_ref(*target);
+ 
+ 	return DOM_NO_ERR;
+ }
+@@ -394,3 +401,56 @@
+ 
+ 	return DOM_NO_ERR;
+ }
++
++/**
++ * VitaBrowser unit 833: how far the event goes and what it is related to.
++ *
++ * \param evt       The event
++ * \param composed  Whether it leaves the shadow tree it is dispatched in
++ * \param related   Its relatedTarget, or NULL
++ */
++void vb_dom_event_set_path(dom_event *evt, bool composed, dom_node *related);
++void vb_dom_event_set_path(dom_event *evt, bool composed, dom_node *related)
++{
++	if (related != NULL)
++		dom_node_ref(related);
++	if (evt->related != NULL)
++		dom_node_unref((dom_node *) evt->related);
++	evt->related = (dom_event_target *) related;
++	evt->composed = composed;
++	evt->path_set = true;
++}
++
++/** Unit 833: relatedTarget as the current target sees it. Borrowed. */
++dom_node *vb_dom_event_related(dom_event *evt);
++dom_node *vb_dom_event_related(dom_event *evt)
++{
++	return (dom_node *) evt->related_now;
++}
++
++/** Unit 833: whether the event leaves shadow trees (set once dispatched). */
++bool vb_dom_event_composed(dom_event *evt);
++bool vb_dom_event_composed(dom_event *evt)
++{
++	return evt->composed;
++}
++
++/** Unit 833: a pointer of the client's, for as long as the event is
++ * dispatched. */
++void **vb_dom_event_client(dom_event *evt);
++void **vb_dom_event_client(dom_event *evt)
++{
++	return &evt->client;
++}
++
++/** Unit 833: the hooks */
++void vb_dom_event_set_hooks(dom_node *(*next)(dom_node *n, int *how),
++		void (*done)(dom_event *evt));
++void vb_dom_event_set_hooks(dom_node *(*next)(dom_node *n, int *how),
++		void (*done)(dom_event *evt))
++{
++	if (next != NULL)
++		vb_dom_event_hooks.next = next;
++	if (done != NULL)
++		vb_dom_event_hooks.done = done;
++}
+diff --git a/src/events/event.h b/src/events/event.h
+--- a/src/events/event.h
++++ b/src/events/event.h
+@@ -50,7 +50,26 @@
+ 	bool in_dispatch;	/**< Whether this event is in dispatch */
+ 	bool is_initialised;	/**< Whether this event is initialised */
+ 	bool is_trusted;	/**< Whether this event is trusted */
++
++	/* VitaBrowser unit 833: the path through shadow trees */
++	bool path_set;		/**< composed and related are the maker's */
++	bool composed;		/**< Whether it leaves the shadow tree */
++	dom_event_target *related;	/**< relatedTarget, as given */
++	dom_event_target *related_now;	/**< ...as the current target sees it */
++	dom_event_target *origin;	/**< the node it was dispatched at */
++	void *client;		/**< for the client, see vb_dom_event_hooks */
++};
++
++/** VitaBrowser unit 833: what libdom does not know about a node */
++struct vb_dom_event_hooks {
++	/** The node an event goes to from n when that is not its parent: the
++	 * slot an element is assigned to (*how = 1) or the host of a shadow
++	 * root (*how = 2); otherwise NULL. Borrowed. */
++	struct dom_node *(*next)(struct dom_node *n, int *how);
++	/** evt, whose client field is set, has been dispatched. */
++	void (*done)(struct dom_event *evt);
+ };
++extern struct vb_dom_event_hooks vb_dom_event_hooks;
+ 
+ /* Destructor */
+ void _dom_event_destroy(dom_event *evt);
+diff --git a/src/events/event_target.c b/src/events/event_target.c
+--- a/src/events/event_target.c
++++ b/src/events/event_target.c
+@@ -227,63 +227,14 @@
+ 			if (dom_string_isequal(le->type, evt->type)) {
+ 				assert(le->listener->handler != NULL);
+ 
+-				/* ==== MACSURF LOCAL PATCH (fixes1005) ============
+-				 * grep MACSURF LOCAL PATCH before updating vendored
+-				 * libdom -- this is not upstream and a vendor bump
+-				 * will silently revert it.
+-				 *
+-				 * THE TARGET WAS VISITED TWICE, IN BOTH DIRECTIONS.
+-				 *
+-				 * node.c's path walk builds targets[] starting AT the
+-				 * target (`for (; target != NULL; target =
+-				 * target->parent)`), so targets[0] IS the target. The
+-				 * capture loop then runs targets[ntargets-1]..targets[0]
+-				 * and the bubble loop runs targets[0]..targets[ntargets-1]
+-				 * -- both include the target -- and the AT_TARGET call
+-				 * visits it a third time. Net effect before this patch:
+-				 *   non-capture listener on target: AT_TARGET + BUBBLING
+-				 *   capture     listener on target: CAPTURING + AT_TARGET
+-				 * i.e. EVERY listener on the target fired exactly twice.
+-				 *
+-				 * Per DOM spec the capture and bubble passes cover
+-				 * ANCESTORS ONLY; the target is visited exactly once, in
+-				 * AT_TARGET, where capture and non-capture listeners both
+-				 * run in registration order. So both the capture and the
+-				 * bubble clause gain `evt->target != evt->current`. It is
+-				 * deliberately fixed HERE rather than by trimming
+-				 * targets[] in node.c: the capture pass legitimately needs
+-				 * the target in the array (a descendant's dispatch must
+-				 * still see it as an ancestor), and the phase filter is
+-				 * the single place that decides what a phase means.
+-				 *
+-				 * Why MacSurf and not upstream: nothing in this tree ever
+-				 * called dom_event_target_add_event_listener until
+-				 * fixes989 wired JS addEventListener to libdom, so the
+-				 * double-visit was inert for the whole life of the port.
+-				 * Since fixes989 it has been live on hardware -- double
+-				 * form submits, double toggles, double counters, on every
+-				 * click, submit and keydown (interaction.c:1785/1857/2024).
+-				 *
+-				 * Found by harness Test 38, the Phase 0 control, which is
+-				 * also its regression test (parts 1b/1c/1d). Every prior
+-				 * event test dispatched through el.dispatchEvent -- the
+-				 * JS-local path -- and asserted a boolean, so none of them
+-				 * could observe a count of 2.
+-				 *
+-				 * NOT YET reported upstream to NetSurf -- it is a
+-				 * genuine spec bug in their tree and worth one message
+-				 * to netsurf-dev / bugs.netsurf-browser.org. If they
+-				 * take it, this patch can be dropped on the next vendor
+-				 * bump instead of being carried forever.
+-				 * ================================================= */
+-				if ((le->capture &&
+-						phase == DOM_CAPTURING_PHASE &&
+-						evt->target != evt->current) ||
+-				    (le->capture == false &&
+-						phase == DOM_BUBBLING_PHASE &&
+-						evt->target != evt->current) ||
+-				    (evt->target == evt->current &&
+-						phase == DOM_AT_TARGET)) {
++				/* MACSURF LOCAL PATCH (fixes1005), VitaBrowser
++				 * unit 833: phase is the pass over the path, not
++				 * what the listener is told (evt->phase): on the
++				 * way in listeners for the capturing phase run, on
++				 * the way out the others, at targets too. Each runs
++				 * once. */
++				if ((le->capture != 0) ==
++						(phase == DOM_CAPTURING_PHASE)) {
+ 					le->listener->handler(evt, 
+ 							le->listener->pw);
+ 					/* If the handler called

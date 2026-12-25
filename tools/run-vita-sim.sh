@@ -324,6 +324,8 @@ bg_forms() {
 	printf 'nav %s/FORM-703-reset.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-more.html\nsettle 3000\ntap 100 420\nsettle 900\ntap 340 420\nsettle 900\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-reach.html\nsettle 3500\n' "$FB" >> "$FS/script.txt"
+	# Unit 833: taps on what is drawn in shadow trees
+	printf 'nav %s/JS-833-taps.html\nsettle 3000\ntap 250 65\nsettle 1000\ntap 250 165\nsettle 1000\ntap 250 265\nsettle 1000\ntap 250 365\nsettle 1500\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -1014,6 +1016,8 @@ HTML-829-defaults file:///app0:/testpages/HTML-829-defaults.html
 CSS-830-lines file:///app0:/testpages/CSS-830-lines.html
 CSS-831-stacks file:///app0:/testpages/CSS-831-stacks.html
 CSS-832-synthetic file:///app0:/testpages/CSS-832-synthetic.html
+JS-833-event-path file:///app0:/testpages/JS-833-event-path.html
+JS-833-listeners file:///app0:/testpages/JS-833-listeners.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4619,6 +4623,15 @@ pgseg CSS-832-synthetic | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed
 p832=$(pts808 CSS-832-synthetic samples-832.txt 40)
 echo "  its letters: ${p832:-no picture} (5034 of 5034)"
 [ "$p832" = "|5034 of 5034" ] || fail "bold and slanted letters are not as in Chromium (CSS-832-synthetic)"
+# Unit 833: the path of events through shadow trees, and what addEventListener promises (values are Chromium's).
+ev833() {	# page, prefix, count
+	r833=$(pgseg $1 | sed -n "s/.*\($2: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $1: ${r833:-no result} ($2: $3/$3 passed)"
+	pgseg $1 | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+	[ "$r833" = "$2: $3/$3 passed" ] || fail "events and their listeners ($1)"
+}
+ev833 JS-833-event-path EP833 121
+ev833 JS-833-listeners LS833 13
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -7286,6 +7299,11 @@ echo "  event coordinates: ${fec:-no result} (want EVCOORDS ok client=250,240 pa
 fhit=$(sed -n 's/.*gw title: \(HITORDER .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  hit-test paint order: ${fhit:-no result} (Chromium: HITORDER ok a b c d e)"
 [ "$fhit" = "HITORDER ok a b c d e" ] || fbad="$fbad hit-order"
+# Unit 833: each listener on the way through a shadow tree gets the same event,
+# with the target its own tree may see
+ftap=$(sed -n 's/.*gw title: \(TAPS833 .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  taps in shadow trees: ${ftap:-no result} (Chromium: TAPS833 4 of 4)"
+[ "$ftap" = "TAPS833 4 of 4" ] || fbad="$fbad shadow-taps"
 fwarn=$(grep -c 'gw status: Warning: \(form\|button\) can not be' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null || true)
 echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 [ "${fwarn:-0}" -eq 0 ] || fbad="$fbad form-warning"

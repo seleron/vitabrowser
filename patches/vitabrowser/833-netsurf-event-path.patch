@@ -1,0 +1,1196 @@
+# netsurf: events go through shadow trees; listeners as addEventListener promises (patch 833)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 832)
+#
+#
+# - box_construct.c: vb_event_next(): the slot a host's child is assigned to, the host of a shadow root.
+# - macsurf_qjs.c: one event object for all listeners of an event of the engine's; target, relatedTarget and
+#   composedPath() as the listener's tree sees them, no phase or current target afterwards. addEventListener() and
+#   dispatchEvent() of fragments, shadow roots and text are the ones of elements. EventTarget: capture, errors, target and
+#   phase; XMLHttpRequest and AbortSignal dispatch real events.
+# - vita_polyfill.js: patch 481's copies of events for shadow trees are gone. Listeners are kept once per target, type and
+#   phase; once, signal and removal go through that list. click(), focus and input events are composed.
+# - layout.c: the copy of a line's text that ends in a hyphen has the text before it, too: how much of a word is on
+#   earlier lines (unit 825) was read from in front of it.
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -120,6 +120,8 @@
+ dom_node *vb_shadow_root_of(dom_node *n);
+ dom_node *vb_shadow_host_of_root(dom_node *n);
+ void *vb_shadow_host_for(void *node);
++dom_node *vb_event_next(dom_node *n, int *how);	/* unit 833 */
++dom_node *vb_assigned_slot(dom_node *sr, dom_node *c);
+ static dom_exception vb_composed_first_child(dom_node *n, dom_node **out);
+ static dom_exception vb_composed_next_sibling(dom_node *n, dom_node **out);
+ static dom_exception vb_composed_parent(dom_node *n, dom_node **out);
+@@ -3938,6 +3940,28 @@
+ 	return NULL;
+ }
+ 
++/* Unit 833: where an event goes to from n when that is not its parent (libdom's
++ * vb_dom_event_hooks): the host of a shadow root, or the slot a host's child
++ * is assigned to. Borrowed. */
++dom_node *vb_event_next(dom_node *n, int *how)
++{
++	dom_node *p = NULL, *next = vb_shadow_host_of_root(n);
++
++	if (next != NULL) {
++		*how = 2;
++		return next;
++	}
++	if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR || p == NULL)
++		return NULL;
++	next = vb_shadow_root_of(p);
++	if (next != NULL)
++		next = vb_assigned_slot(next, n);
++	dom_node_unref(p);
++	if (next != NULL)
++		*how = 1;
++	return next;
++}
++
+ /* the document node a change inside shadow trees shows on: the outermost
+  * host, climbing out of nested shadow roots (NULL: n is in no shadow
+  * root). Borrowed. */
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5683,10 +5683,13 @@
+ 	 * text ending in '-' (c2 keeps the original buffer, which is
+ 	 * why this comes after c2->text was advanced). */
+ 	if (hyphen_break) {
+-		char *hyph = talloc_memdup(content->bctx, split_box->text,
+-					   new_length + 2);
++		/* unit 833: with what is before it (text_before) */
++		char *hyph = talloc_memdup(content->bctx, split_box->text -
++				split_box->text_before,
++				split_box->text_before + new_length + 2);
+ 		if (hyph == NULL)
+ 			return false;
++		hyph += split_box->text_before;
+ 		hyph[new_length] = '-';
+ 		hyph[new_length + 1] = '\0';
+ 		split_box->text = hyph;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -4661,6 +4661,16 @@
+  * deleted), the root names its host (weak, cleared then). The host is
+  * marked for a rebuild -- its light children are no longer what draws. */
+ dom_node *vb_shadow_root_of(dom_node *n);
++dom_node *vb_event_next(dom_node *n, int *how);	/* unit 833 */
++extern void vb_dom_event_set_hooks(dom_node *(*next)(dom_node *n, int *how),
++		void (*done)(dom_event *evt));
++extern void vb_dom_event_set_path(dom_event *evt, bool composed,
++		dom_node *related);
++extern dom_node *vb_dom_event_related(dom_event *evt);
++extern bool vb_dom_event_composed(dom_event *evt);
++extern void **vb_dom_event_client(dom_event *evt);
++extern void vb_dom_event_path(dom_event *evt,
++		void (*each)(void *pw, dom_node *node), void *pw);
+ static void qjs_mark_dom_dirty(JSContext *ctx, void *node, int kind);
+ static void qjs_vb_shadow_root_ud(dom_node_operation op, dom_string *key,
+ 		void *data, struct dom_node *src, struct dom_node *dst)
+@@ -4695,6 +4705,8 @@
+ 	}
+ 	(void)dom_node_set_user_data(root, corestring_dom___vb_shadow_host,
+ 			host, NULL, &old);
++	/* unit 833: from now on events go through shadow trees */
++	vb_dom_event_set_hooks(vb_event_next, NULL);
+ 	c = qjs_get_content_for_ctx(ctx);
+ 	if (c != NULL && c->handler != NULL &&
+ 	    c->handler->type() == CONTENT_HTML)
+@@ -10888,9 +10900,11 @@
+ 		 * UI fan-out all reach us that way -- and there the pre-existing
+ 		 * fire-everything behaviour is the correct one. AT_TARGET runs both
+ 		 * kinds in registration order, matching event_target.c:285-286. */
+-		"P.__msFireLocal=function(ev){"
++		/* unit 833: pass (1: on the way in, 3: on the way out) says which
++		 * listeners run, not the phase: a target is visited in both */
++		"P.__msFireLocal=function(ev,pass){"
+ 		"var t=ev&&ev.type||'';"
+-		"var ph=(ev&&ev.eventPhase)||0;"
++		"var ph=pass||(ev&&ev.eventPhase)||0;"
+ 		"if(__vitaP(this)._L&&__vitaP(this)._L[t]){"
+ 		"var a=__vitaP(this)._L[t].slice();"
+ 		"var c=(__vitaP(this)._LC&&__vitaP(this)._LC[t])?__vitaP(this)._LC[t].slice():null;"
+@@ -10903,6 +10917,8 @@
+ 		"var cap=c?!!c[i]:false;"
+ 		"if(ph===1?!cap:cap)continue;"
+ 		"}"
++		/* unit 833: one that a listener before it took away */
++		"if((__vitaP(this)._L[t]||[]).indexOf(a[i])<0)continue;"
+ 		"try{a[i].call(this,ev);}"
+ 		"catch(e){try{console.error('LIFE jsevent listener threw ['+t+']: '+"
+ 		"((e&&e.name)?(e.name+': '):'')+((e&&e.message)||e)+(e&&e.stack?(' STACK: '+e.stack):''));}catch(_){}"
+@@ -11081,7 +11097,7 @@
+ 		/* VitaBrowser: a click bubbles and can be cancelled (it
+ 		 * relied on dispatchEvent's old always-bubble default) */
+ 		"if(this.dispatchEvent)this.dispatchEvent({type:'click',"
+-		"bubbles:true,cancelable:true,"
++		"bubbles:true,cancelable:true,composed:true,"
+ 		"target:this,currentTarget:this,"
+ 		"preventDefault:function(){},stopPropagation:function(){}});};"
+ 		/* fixes878 - the node-oriented traversal surface used to be hardcoded
+@@ -14323,10 +14339,10 @@
+  * catch is how "site loads, does nothing, no log" happens. `what` names the
+  * target in the log line. */
+ static void qjs_fire_dispatch(JSContext *ctx, JSValueConst obj,
+-		JSValue evobj, const char *what)
++		JSValue evobj, const char *what, int pass)
+ {
+ 	JSValue fn, ret;
+-	JSValue argv[1];
++	JSValue argv[2];
+ 
+ 	if (JS_IsUndefined(obj) || JS_IsNull(obj)) return;
+ 	/* fixes1008 (1e) - __msFireLocal FIRST. Elements now have a NATIVE
+@@ -14342,8 +14358,10 @@
+ 	}
+ 	if (JS_IsFunction(ctx, fn)) {
+ 		argv[0] = evobj;
++		argv[1] = JS_NewInt32(ctx, pass);
+ 		qjs_task_push(MACSURF_JS_TASK_EVENT);
+-		ret = JS_Call(ctx, fn, obj, 1, (JSValueConst *)argv);
++		ret = JS_Call(ctx, fn, obj, pass != 0 ? 2 : 1,
++				(JSValueConst *)argv);
+ 		qjs_task_pop();
+ 		if (JS_IsException(ret)) {
+ 			JSValue ex = JS_GetException(ctx);
+@@ -14364,6 +14382,98 @@
+ };
+ static struct qjs_synth_ev_slot *g_synth_ev_stack = NULL;
+ 
++/* Unit 833: the event object of one of the engine's own events, the same for
++ * every listener on its path. Kept in the event's client field. */
++struct qjs_native_ev {
++	JSContext *ctx;
++	JSRuntime *rt;
++	JSValue jsev;
++};
++
++static void qjs_native_ev_done(dom_event *evt)
++{
++	struct qjs_native_ev *ne = *vb_dom_event_client(evt);
++
++	*vb_dom_event_client(evt) = NULL;
++	if (ne == NULL)
++		return;
++	if (qjs_ctx_for_runtime(ne->rt) == ne->ctx) {
++		dom_event_target *t = NULL;
++
++		/* at rest, as in browsers: no phase, no current target */
++		JS_SetPropertyStr(ne->ctx, ne->jsev, "eventPhase",
++				JS_NewInt32(ne->ctx, 0));
++		JS_SetPropertyStr(ne->ctx, ne->jsev, "currentTarget", JS_NULL);
++		if (dom_event_get_target(evt, &t) == DOM_NO_ERR && t == NULL)
++			JS_SetPropertyStr(ne->ctx, ne->jsev, "target", JS_NULL);
++		if (t != NULL)
++			macsurf_dom_node_unref((dom_node *) t);
++		JS_FreeValue(ne->ctx, ne->jsev);
++	}
++	free(ne);
++}
++
++/* node's wrapper, made if it has none; the node stays the caller's */
++static JSValue qjs_wrap_borrowed(JSContext *ctx, dom_node *node)
++{
++	struct qjs_wrap_entry *e;
++
++	if (node == NULL)
++		return JS_NULL;
++	e = qjs_wrap_lookup(JS_GetRuntime(ctx), node);
++	if (e != NULL)
++		return JS_DupValue(ctx, e->val);
++	macsurf_dom_node_ref(node);
++	return qjs_wrap_any_node(ctx, node);
++}
++
++struct qjs_ev_path {
++	JSContext *ctx;
++	JSValue list;
++	uint32_t n;
++};
++
++static void qjs_ev_path_step(void *pw, dom_node *node)
++{
++	struct qjs_ev_path *p = pw;
++
++	JS_SetPropertyUint32(p->ctx, p->list, p->n++,
++			qjs_wrap_borrowed(p->ctx, node));
++}
++
++/* the event whose listeners are running now, innermost first */
++static dom_event *g_ev_now;
++
++/* Unit 833: __vbEventPath(ev): the nodes on the path of the event whose
++ * listener is running, if ev is that one; else undefined */
++static JSValue qjs_vb_event_path(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct qjs_ev_path p;
++	struct qjs_synth_ev_slot *s;
++	struct qjs_native_ev *ne;
++	dom_event *evt = NULL;
++
++	(void) this_val;
++	if (argc < 1 || !JS_IsObject(argv[0]))
++		return JS_UNDEFINED;
++	for (s = g_synth_ev_stack; s != NULL && evt == NULL; s = s->prev)
++		if (JS_VALUE_GET_PTR(s->jsev) == JS_VALUE_GET_PTR(argv[0]))
++			evt = s->evt;
++	if (evt == NULL && g_ev_now != NULL &&
++			(ne = *vb_dom_event_client(g_ev_now)) != NULL &&
++			ne->ctx == ctx && JS_VALUE_GET_PTR(ne->jsev) ==
++			JS_VALUE_GET_PTR(argv[0]))
++		evt = g_ev_now;
++	if (evt == NULL)
++		return JS_UNDEFINED;
++	p.ctx = ctx;
++	p.list = JS_NewArray(ctx);
++	p.n = 0;
++	vb_dom_event_path(evt, qjs_ev_path_step, &p);
++	return p.list;
++}
++
+ 
+ /* VitaBrowser: which event interface a native event of this type gets. */
+ static const char *qjs_event_iface(const char *t, size_t n)
+@@ -14399,6 +14509,8 @@
+ 	dom_string *type_ds = NULL;
+ 	JSValue evobj, disp, ret, pd;
+ 	bool synth;	/* a script made the event */
++	struct qjs_native_ev *ne = NULL;	/* unit 833 */
++	dom_event *ev_before;
+ 	JSValue callargv[1];
+ 
+ 	/* #265 - a libdom-originated dispatch (fire_generic_dom_event from
+@@ -14450,33 +14562,15 @@
+ 		}
+ 	}
+ 
+-	/* VitaBrowser patch 291 - AT_TARGET fires ONCE per node, not once
+-	 * per libdom registration.
+-	 *
+-	 * libdom invokes every matching entry on the target itself: its
+-	 * dispatch filter's third clause (target == current, phase
+-	 * AT_TARGET) does not distinguish capture from non-capture entries,
+-	 * per the DOM model where each registration is a distinct listener.
+-	 * Here both entries are the SAME callback (pw apart), and the
+-	 * callback fires the node's whole JS listener list -- capture,
+-	 * bubble and on* handlers together, fixes1040 filtering by phase --
+-	 * so a target with both registrations ran its entire list twice:
+-	 * a capture listener on the target fired twice, and so did every
+-	 * bubble listener beside it.
+-	 *
+-	 * Rule: at AT_TARGET the CAPTURE registration's invocation fires
+-	 * the list; the non-capture invocation returns early when a
+-	 * capture registration exists for this (node, type). pw tells the
+-	 * invocations apart (patch 291's second listener object). When
+-	 * only a non-capture registration exists it fires as before, and
+-	 * ancestor visits are untouched -- capture and bubble entries
+-	 * invoke in different phases there. removeEventListener leaves
+-	 * libdom registrations in place (see qjs_el_remove_event_listener_
+-	 * data), so "a capture registration exists" in the registry is
+-	 * exactly "the capture entry will be invoked on this node". */
++	/* Unit 833: libdom comes twice, on the way in with the registration for
++	 * capturing listeners (pw set) and on the way out with the other one,
++	 * at targets too; __msFireLocal runs the listeners of that kind. The
++	 * document's own dispatchEvent runs all of a target's at once, so
++	 * there the second visit is left out (patch 291). */
+ 	{
+ 		dom_event_flow_phase ph = 0;
+ 		if (pw == NULL &&
++		    node == (dom_node *) qjs_document_for_ctx(ctx) &&
+ 		    dom_event_get_event_phase(evt, &ph) == DOM_NO_ERR &&
+ 		    ph == DOM_AT_TARGET &&
+ 		    qjs_reg_exists(node, dom_string_data(type_ds), 1)) {
+@@ -14505,6 +14599,9 @@
+ 	synth = g_synth_ev_stack != NULL && g_synth_ev_stack->evt == evt;
+ 	if (synth) {
+ 		evobj = JS_DupValue(ctx, g_synth_ev_stack->jsev);
++	} else if ((ne = *vb_dom_event_client(evt)) != NULL && ne->ctx == ctx) {
++		/* unit 833: what a listener left on it is there for the next */
++		evobj = JS_DupValue(ctx, ne->jsev);
+ 	} else {
+ 		JSValue global = JS_GetGlobalObject(ctx);
+ 		/* VitaBrowser: the event interface the type calls for, not
+@@ -14535,6 +14632,13 @@
+ 		JS_FreeValue(ctx, ctor);
+ 		JS_FreeValue(ctx, global);
+ 		if (JS_IsUndefined(evobj)) evobj = JS_NewObject(ctx);
++		if (ne == NULL && (ne = malloc(sizeof(*ne))) != NULL) {
++			ne->ctx = ctx;
++			ne->rt = JS_GetRuntime(ctx);
++			ne->jsev = JS_DupValue(ctx, evobj);
++			*vb_dom_event_client(evt) = ne;
++			vb_dom_event_set_hooks(NULL, qjs_native_ev_done);
++		}
+ 	}
+ 	JS_SetPropertyStr(ctx, evobj, "type",
+ 		JS_NewStringLen(ctx, dom_string_data(type_ds),
+@@ -14830,6 +14934,12 @@
+ 			JS_FreeValue(ctx, tv);
+ 		}
+ 	}
++	/* unit 833: as the tree of this listener sees it */
++	if (vb_dom_event_related(evt) != NULL)
++		JS_SetPropertyStr(ctx, evobj, "relatedTarget",
++			qjs_wrap_borrowed(ctx, vb_dom_event_related(evt)));
++	JS_SetPropertyStr(ctx, evobj, "composed",
++			JS_NewBool(ctx, vb_dom_event_composed(evt)));
+ 	pd = JS_NewInt64(ctx, (long long)(size_t)evt);
+ 	JS_SetPropertyStr(ctx, evobj, "preventDefault",
+ 		JS_NewCFunctionData(ctx, qjs_ev_prevent_default2_data,
+@@ -14883,16 +14993,20 @@
+ 		to_window = is_doc &&
+ 			!dom_string_isequal(type_ds, corestring_dom_load);
+ 
++		ev_before = g_ev_now;	/* unit 833 */
++		g_ev_now = evt;
+ 		if (to_window && capturing) {
+-			qjs_fire_dispatch(ctx, global, evobj, "window");
++			qjs_fire_dispatch(ctx, global, evobj, "window", 0);
+ 		}
+ 
+ 		qjs_fire_dispatch(ctx, hit->val, evobj,
+-				is_doc ? "document" : "element");
++				is_doc ? "document" : "element",
++				is_doc ? 0 : pw != NULL ? 1 : 3);
+ 
+ 		if (to_window && !capturing) {
+-			qjs_fire_dispatch(ctx, global, evobj, "window");
++			qjs_fire_dispatch(ctx, global, evobj, "window", 0);
+ 		}
++		g_ev_now = ev_before;
+ 		if (is_doc) JS_FreeValue(ctx, global);
+ 	}
+ 	JS_FreeValue(ctx, evobj);
+@@ -15246,6 +15360,7 @@
+ 	/* VitaBrowser: the spec's defaults (new Event(t) neither bubbles
+ 	 * nor cancels); true here made every non-bubbling event bubble. */
+ 	bool bubbles = false, cancelable = false;
++	bool related = false;
+ 	struct qjs_synth_ev_slot slot;
+ 	(void)this_val; (void)magic;
+ 
+@@ -15297,6 +15412,18 @@
+ 	}
+ 	macsurf_dom_string_unref(tds);
+ 
++	/* unit 833: how far it goes, and what it is related to */
++	{
++		JSValue c = JS_GetPropertyStr(ctx, argv[0], "composed");
++		JSValue r = JS_GetPropertyStr(ctx, argv[0], "relatedTarget");
++
++		related = JS_IsObject(r) && qjs_get_node(r) != NULL;
++		vb_dom_event_set_path(evt, JS_ToBool(ctx, c) > 0,
++				related ? qjs_get_node(r) : NULL);
++		JS_FreeValue(ctx, c);
++		JS_FreeValue(ctx, r);
++	}
++
+ 	slot.evt = evt;
+ 	slot.jsev = argv[0];
+ 	slot.prev = g_synth_ev_stack;
+@@ -15315,6 +15442,25 @@
+ 		JS_SetPropertyStr(ctx, argv[0], "eventPhase",
+ 				JS_NewInt32(ctx, 0));
+ 		JS_SetPropertyStr(ctx, argv[0], "currentTarget", JS_NULL);
++		/* unit 833: and with the target its outermost listener saw,
++		 * without one if that is in a shadow tree */
++		{
++			dom_event_target *t = NULL;
++			JSValue tv = JS_NULL;
++
++			if (dom_event_get_target(evt, &t) == DOM_NO_ERR &&
++					t != NULL) {
++				tv = qjs_wrap_borrowed(ctx, (dom_node *) t);
++				macsurf_dom_node_unref((dom_node *) t);
++			}
++			JS_SetPropertyStr(ctx, argv[0], "srcElement",
++					JS_DupValue(ctx, tv));
++			JS_SetPropertyStr(ctx, argv[0], "target", tv);
++			if (related)
++				JS_SetPropertyStr(ctx, argv[0], "relatedTarget",
++					qjs_wrap_borrowed(ctx,
++						vb_dom_event_related(evt)));
++		}
+ 	}
+ 
+ 	g_synth_ev_stack = slot.prev;
+@@ -18643,6 +18789,31 @@
+ 						"appendChild", 1),
+ 				JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE |
+ 				JS_PROP_ENUMERABLE);
++		/* unit 833: shadow roots, fragments and text hear events too,
++		 * on the path an event takes; they had EventTarget's own list,
++		 * which only an event dispatched at the very node reached */
++		for (i = 0; i < 2; i++) {
++			JSValueConst p = i == 0 ? fp : cp;
++			int flags = JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE;
++
++			if (!JS_IsObject(p))
++				continue;
++			JS_DefinePropertyValueStr(ctx, p, "addEventListener",
++				JS_NewCFunctionData(ctx,
++					qjs_el_add_event_listener_data,
++					3, 0, 0, NULL), flags);
++			JS_DefinePropertyValueStr(ctx, p, "removeEventListener",
++				JS_NewCFunctionData(ctx,
++					qjs_el_remove_event_listener_data,
++					2, 0, 0, NULL), flags);
++			JS_DefinePropertyValueStr(ctx, p, "dispatchEvent",
++				JS_NewCFunctionData(ctx,
++					qjs_el_dispatch_event_data,
++					1, 0, 0, NULL), flags);
++			JS_DefinePropertyValueStr(ctx, p, "__msFireLocal",
++				JS_GetPropertyStr(ctx, proto, "__msFireLocal"),
++				flags);
++		}
+ 		JS_FreeValue(ctx, ep);
+ 		JS_FreeValue(ctx, fp);
+ 		JS_FreeValue(ctx, cp);
+@@ -20380,6 +20551,7 @@
+ 	qjs_set_func(ctx, global, "__vbRects", qjs_el_rects, 1); /* 761 */
+ 	qjs_set_func(ctx, global, "__vbElAt", qjs_el_at, 2); /* 721 */
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
++	qjs_set_func(ctx, global, "__vbEventPath", qjs_vb_event_path, 1); /* 833 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+ 			qjs_canvas_measure_text_width, 2); /* fixes1245 */
+ 
+@@ -20584,10 +20756,20 @@
+ 		 * listener callback installs on the event object. */
+ 		"Event.prototype.stopPropagation=function(){this.__msStopProp=true;};"
+ 		"Event.prototype.stopImmediatePropagation=function(){this.__msStopNow=true;};"
++		/* unit 833: the engine's path, without what is in closed shadow
++		 * trees the current target is not in; nothing at rest */
+ 		"Event.prototype.composedPath=function(){"
+-			"var p=[];var n=this.target||this.srcElement;"
+-			"while(n){p.push(n);n=n.parentNode;}"
+-			"if(p.length>0&&p[p.length-1]===document&&typeof window!=='undefined'){p.push(window);}"
++			"if(!this.eventPhase)return [];"
++			"var p=__vbEventPath(this),c=this.currentTarget;"
++			"if(!p){p=[];var n=this.target||this.srcElement;"
++			"while(n){p.push(n);n=n.parentNode;}}"
++			"function top(n){while(n&&n.parentNode)n=n.parentNode;return n;}"
++			"function sees(r){for(var n=top(c),k=0;n&&k<256;k++){"
++				"if(n===r)return true;n=top(n.host);}return false;}"
++			"p=p.filter(function(n){for(var r=top(n),k=0;r&&r.host&&k<256;k++){"
++				"if(r.mode==='closed'&&!sees(r))return false;r=top(r.host);}"
++				"return true;});"
++			"if(this.type!=='load'&&p.length>0&&p[p.length-1]===document&&typeof window!=='undefined'){p.push(window);}"
+ 			"return p;"
+ 		"};"
+ 		"this.Event=Event;"
+@@ -21034,7 +21216,7 @@
+ 						 * stopImmediatePropagation sets __msStopNow;
+ 						 * it ends this node's list, as __msFireLocal's
+ 						 * does. */
+-						"if(ev.__msStopNow)return;"
++						"if(ev.__msStopNow||L.indexOf(f)<0)return;"
+ 						"try{f.call(document,ev);}catch(e){"
+ 							"try{if(typeof __msLife==='function')"
+ 								"__msLife('docevt THREW type='+t+': '+"
+@@ -21430,6 +21612,7 @@
+ 			"try{if(ev)ev.currentTarget=W;}catch(_){}"
+ 			"if(arr)arr.slice().forEach(function(f,i){"
+ 			"if((ph===1&&!C[i])||(ph===3&&C[i]))return;"
++			"if((ev&&ev.__msStopNow)||arr.indexOf(f)<0)return;"	/* 833 */
+ 			"try{f.call(W,ev);}catch(e){"
+ 				"try{if(typeof __msLife==='function')"
+ 					"__msLife('winevt THREW type='+t+': '+"
+@@ -21802,7 +21985,6 @@
+ 		"XMLHttpRequest.prototype._fire=function(type,loaded){"
+ 			"var t='on'+type,x=this,ev;"
+ 			"try{ev=new (type==='readystatechange'||typeof ProgressEvent!=='function'?Event:ProgressEvent)(type);}catch(e){ev={type:type,preventDefault:function(){},stopPropagation:function(){}};}"
+-			"try{ev.target=x;ev.currentTarget=x;ev.srcElement=x;}catch(e){}"
+ 			"var got=loaded;if(got===undefined){got=0;try{got=(typeof x.responseText==='string'&&x.responseText.length)||0;}catch(e){}}"
+ 			/* Patch 131: total is the Content-Length (0 when the body
+ 			 * is chunked or close-delimited), and lengthComputable
+@@ -21810,9 +21992,20 @@
+ 			 * progress bar it knew the size of a stream. */
+ 			"var tot=0;try{var cl=x.getResponseHeader('content-length');if(cl!==null&&/^\\d+$/.test(cl))tot=+cl;}catch(e){}"
+ 			"try{ev.lengthComputable=tot>0;ev.loaded=got;ev.total=tot;}catch(e){}"
+-			"if(typeof x[t]==='function'){try{x[t].call(x,ev);}catch(e){}}"
+-			"var a=x._listeners[type];"
+-			"if(a){a=a.slice();for(var i=0;i<a.length;i++){try{a[i].call(x,ev);}catch(e){}}}"
++			"try{ev.isTrusted=true;}catch(e){}"
++			"x.dispatchEvent(ev);"
++		"};"
++		/* unit 833: a script's own events too, and an error in a listener
++		 * is reported (it went nowhere) */
++		"XMLHttpRequest.prototype.dispatchEvent=function(ev){"
++			"var x=this,type=ev.type,h=x['on'+type],a=(x._listeners||{})[type],i,c;"
++			"function call(f){try{f.call(x,ev);}catch(e){"
++				"if(typeof __vitaReport==='function')__vitaReport(e);}}"
++			"try{ev.target=x;ev.currentTarget=x;ev.srcElement=x;ev.eventPhase=2;}catch(e){}"
++			"if(typeof h==='function')call(h);"
++			"if(a){c=a.slice();for(i=0;i<c.length;i++)if(!ev.__msStopNow&&a.indexOf(c[i])>=0)call(c[i]);}"
++			"try{ev.currentTarget=null;ev.eventPhase=0;}catch(e){}"
++			"return !ev.defaultPrevented;"
+ 		"};"
+ 		"XMLHttpRequest.prototype.__onNativeComplete=function(){"
+ 			"var ok=this.status>=200&&this.status<300;"
+@@ -22091,24 +22284,22 @@
+ 			"e.name='AbortError';return e;}"
+ 		"function AbortSignal(){"
+ 			"this.aborted=false;this.reason=undefined;"
+-			"this.onabort=null;this._listeners=[];}"
+-		"AbortSignal.prototype.addEventListener=function(t,fn){"
+-			"if(t==='abort'&&typeof fn==='function')"
+-				"this._listeners.push(fn);};"
+-		"AbortSignal.prototype.removeEventListener=function(t,fn){"
+-			"if(t!=='abort')return;"
+-			"var i=this._listeners.indexOf(fn);"
+-			"if(i>=0)this._listeners.splice(i,1);};"
++			"this.onabort=null;}"
++		/* unit 833: listeners are EventTarget's, which its prototype is
++		 * given below; the event is one */
++		"AbortSignal.prototype.dispatchEvent=function(ev){"
++			"var h=this['on'+(ev&&ev.type)];"
++			"if(typeof h==='function'){"
++				"try{ev.target=ev.currentTarget=this;h.call(this,ev);}"
++				"catch(e){if(typeof __vitaReport==='function')__vitaReport(e);}}"
++			"return g.EventTarget.prototype.dispatchEvent.call(this,ev);};"
+ 		"AbortSignal.prototype.throwIfAborted=function(){"
+ 			"if(this.aborted)throw this.reason;};"
+ 		"AbortSignal.prototype._doAbort=function(reason){"
+ 			"if(this.aborted)return;"
+ 			"this.aborted=true;this.reason=mkAbortErr(reason);"
+-			"var ev={type:'abort',target:this};"
+-			"if(typeof this.onabort==='function'){"
+-				"try{this.onabort(ev);}catch(e){}}"
+-			"var L=this._listeners.slice(),i;"
+-			"for(i=0;i<L.length;i++){try{L[i](ev);}catch(e){}}};"
++			"var ev=new Event('abort');ev.isTrusted=true;"
++			"this.dispatchEvent(ev);};"
+ 		"AbortSignal.abort=function(reason){"
+ 			"var s=new AbortSignal();"
+ 			"s.aborted=true;s.reason=mkAbortErr(reason);return s;};"
+@@ -22894,17 +23085,26 @@
+ 		"if(typeof g.EventTarget==='undefined'){"
+ 		"var L=new WeakMap();"
+ 		"g.EventTarget=function EventTarget(){};"
+-		"g.EventTarget.prototype.addEventListener=function(t,fn){"
++		/* unit 833: those for the capturing phase have a list of their own */
++		"function K(t,o){return (o===true||(o&&typeof o==='object'&&o.capture)?'c':'b')+t;}"
++		"g.EventTarget.prototype.addEventListener=function(t,fn,o){"
+ 		"if(typeof fn!=='function')return;"
+-		"var k=String(t),m=L.get(this),a;if(!m)L.set(this,m={});a=m[k]||(m[k]=[]);"
++		"var k=K(t,o),m=L.get(this),a;if(!m)L.set(this,m={});a=m[k]||(m[k]=[]);"
+ 		"if(a.indexOf(fn)<0)a.push(fn);};"
+-		"g.EventTarget.prototype.removeEventListener=function(t,fn){"
+-		"var m=L.get(this),a=m&&m[String(t)],i;if(!a)return;"
+-		"for(i=a.length-1;i>=0;i--)if(a[i]===fn)a.splice(i,1);};"
++		"g.EventTarget.prototype.removeEventListener=function(t,fn,o){"
++		"var m=L.get(this),a=m&&m[K(t,o)],i=a?a.indexOf(fn):-1;"
++		"if(i>=0)a.splice(i,1);};"
++		/* unit 833: with target, currentTarget and phase, over what is
++		 * still registered, and an error in one is reported, no more */
+ 		"g.EventTarget.prototype.dispatchEvent=function(ev){"
+-		"var t=ev&&ev.type,m=L.get(this),a=t&&m&&m[String(t)],i,copy;"
+-		"if(!a)return true;copy=a.slice();"
+-		"for(i=0;i<copy.length;i++)copy[i].call(this,ev);"
++		"var t=ev&&ev.type,m=L.get(this)||{},a,i,k,copy;"
++		"try{ev.target=ev.srcElement=ev.currentTarget=this;ev.eventPhase=2;}catch(e){}"
++		"for(k=0;k<2;k++){a=m[(k?'b':'c')+t];if(!a||(k&&ev.__msStopProp))continue;copy=a.slice();"
++		"for(i=0;i<copy.length;i++){if(ev.__msStopNow)break;"
++		"if(a.indexOf(copy[i])<0)continue;"
++		"try{copy[i].call(this,ev);}catch(e){"
++		"if(typeof __vitaReport==='function')__vitaReport(e);}}}"
++		"try{ev.currentTarget=null;ev.eventPhase=0;}catch(e){}"
+ 		"return !(ev&&ev.defaultPrevented);};"
+ 		"}"
+ 		"var names=['Node','Element','CharacterData','Text','Comment','DocumentFragment',"
+@@ -23025,6 +23225,7 @@
+ 		"}"
+ 		"if(g.XMLHttpRequest&&g.XMLHttpRequest.prototype&&g.EventTarget&&g.EventTarget.prototype){"
+ 		"try{Object.setPrototypeOf(g.XMLHttpRequest.prototype,g.EventTarget.prototype);}catch(e){}"
++		"try{Object.setPrototypeOf(g.AbortSignal.prototype,g.EventTarget.prototype);}catch(e){}"	/* 833 */
+ 		"}"
+ 		"})(this);");
+ 
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6010,7 +6010,7 @@
+ "\t\t}\n"
+ "\t\tdefine(owner, 'click', function click() {\n"
+ "\t\t\tvar ev, f;\n"
+-"\t\t\ttry { ev = new g.MouseEvent('click', { bubbles: true, cancelable: true, view: g }); }\n"
++"\t\t\ttry { ev = new g.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: g }); }\n"
+ "\t\t\tcatch (e) { ev = new Event('click', { bubbles: true, cancelable: true }); }\n"
+ "\t\t\t/* unit 703: a checkbox or radio changes before the event,\n"
+ "\t\t\t * and input and change follow it; a reset button resets\n"
+@@ -6020,7 +6020,7 @@
+ "\t\t\tvar go = this.dispatchEvent ? this.dispatchEvent(ev) : true;\n"
+ "\t\t\tgo = !(go === false || ev.defaultPrevented);\n"
+ "\t\t\tif (act && act.end(!go)) {\n"
+-"\t\t\t\tthis.dispatchEvent(new Event('input', { bubbles: true }));\n"
++"\t\t\t\tthis.dispatchEvent(new Event('input', { bubbles: true, composed: true }));\n"
+ "\t\t\t\tthis.dispatchEvent(new Event('change', { bubbles: true }));\n"
+ "\t\t\t}\n"
+ "\t\t\tif (!go) return;\n"
+@@ -7157,7 +7157,7 @@
+ " * finds it), and once / signal are honoured the same way everywhere. */\n"
+ "\n"
+ "(function () {\n"
+-"\tvar objFn = new WeakMap(), onceFn = new WeakMap();\n"
++"\tvar objFn = new WeakMap();\n"
+ "\tfunction key(type, capture) { return type + (capture ? '|c' : '|b'); }\n"
+ "\tfunction listenerFn(l) {\n"
+ "\t\tif (typeof l === 'function') return l;\n"
+@@ -7179,41 +7179,49 @@
+ "\t\tif (!t) return;\n"
+ "\t\tvar add = t.addEventListener, rem = t.removeEventListener;\n"
+ "\t\tif (typeof add !== 'function' || add.__vitaWrapped) return;\n"
+-"\t\tvar nadd = function (type, l, o) {\n"
+-"\t\t\tvar f = listenerFn(l), self = this;\n"
++"\t\t/* unit 833: a target's listeners of one type and phase, each once:\n"
++"\t\t * [listener, the function that is registered for it, ...] */\n"
++"\t\tfunction listOf(target, type, cap) {\n"
++"\t\t\tvar pv = PV(target), all = pv.__vbLst || (pv.__vbLst = {}), k = key(type, cap);\n"
++"\t\t\treturn all[k] || (all[k] = []);\n"
++"\t\t}\n"
++"\t\tfunction take(list, f) {\n"
++"\t\t\tfor (var i = 0; i < list.length; i += 2)\n"
++"\t\t\t\tif (list[i] === f) return list.splice(i, 2)[1];\n"
++"\t\t\treturn null;\n"
++"\t\t}\n"
++"\t\tfunction check(l, what) {\n"
++"\t\t\tif (l !== null && l !== undefined && typeof l !== 'object' && typeof l !== 'function')\n"
++"\t\t\t\tthrow new TypeError(\"Failed to execute '\" + what + \"' on 'EventTarget': parameter 2 is not of type 'Object'.\");\n"
++"\t\t}\n"
++"\t\tvar nadd = function addEventListener(type, l, o) {\n"
++"\t\t\tcheck(l, 'addEventListener');\n"
++"\t\t\tvar f = listenerFn(l), self = this === undefined || this === null ? g : this;\n"
+ "\t\t\tif (!f) return;\n"
+-"\t\t\tvar cap = capOf(o), k = key(String(type), cap);\n"
+-"\t\t\tif (o && typeof o === 'object') {\n"
+-"\t\t\t\tif (o.signal && o.signal.aborted) return;\n"
+-"\t\t\t\tif (o.once) {\n"
+-"\t\t\t\t\tvar m = onceFn.get(f);\n"
+-"\t\t\t\t\tif (!m) { m = {}; onceFn.set(f, m); }\n"
+-"\t\t\t\t\tif (!m[k]) {\n"
+-"\t\t\t\t\t\tvar orig = f;\n"
+-"\t\t\t\t\t\tvar g = function (e) {\n"
+-"\t\t\t\t\t\t\ttry { rem.call(self, type, g, cap); } catch (x) { /* */ }\n"
+-"\t\t\t\t\t\t\tdelete m[k];\n"
+-"\t\t\t\t\t\t\treturn orig.call(this, e);\n"
+-"\t\t\t\t\t\t};\n"
+-"\t\t\t\t\t\tm[k] = g;\n"
+-"\t\t\t\t\t}\n"
+-"\t\t\t\t\tf = m[k];\n"
+-"\t\t\t\t}\n"
+-"\t\t\t\tif (o.signal && typeof o.signal.addEventListener === 'function') {\n"
+-"\t\t\t\t\tvar fin = f;\n"
+-"\t\t\t\t\to.signal.addEventListener('abort', function () {\n"
+-"\t\t\t\t\t\ttry { rem.call(self, type, fin, cap); } catch (x) { /* */ }\n"
+-"\t\t\t\t\t});\n"
+-"\t\t\t\t}\n"
+-"\t\t\t}\n"
+-"\t\t\treturn add.call(this, type, f, o);\n"
++"\t\t\ttype = String(type);\n"
++"\t\t\tvar cap = capOf(o), list = listOf(self, type, cap), i, run = f;\n"
++"\t\t\tvar sig = o && typeof o === 'object' ? o.signal : null;\n"
++"\t\t\tif (sig && sig.aborted) return;\n"
++"\t\t\tfor (i = 0; i < list.length; i += 2) if (list[i] === f) return;\n"
++"\t\t\tif (o && typeof o === 'object' && o.once)\n"
++"\t\t\t\trun = function (e) {\n"
++"\t\t\t\t\tif (take(list, f)) rem.call(self, type, run, cap);\n"
++"\t\t\t\t\treturn f.call(this, e);\n"
++"\t\t\t\t};\n"
++"\t\t\tlist.push(f, run);\n"
++"\t\t\tif (sig && typeof sig.addEventListener === 'function')\n"
++"\t\t\t\tsig.addEventListener('abort', function () {\n"
++"\t\t\t\t\tfor (var i = 0; i < list.length; i += 2)\n"
++"\t\t\t\t\t\tif (list[i + 1] === run) { list.splice(i, 2); rem.call(self, type, run, cap); return; }\n"
++"\t\t\t\t});\n"
++"\t\t\treturn add.call(self, type, run, o);\n"
+ "\t\t};\n"
+-"\t\tvar nrem = function (type, l, o) {\n"
+-"\t\t\tvar f = listenerFn(l);\n"
++"\t\tvar nrem = function removeEventListener(type, l, o) {\n"
++"\t\t\tcheck(l, 'removeEventListener');\n"
++"\t\t\tvar f = listenerFn(l), self = this === undefined || this === null ? g : this;\n"
+ "\t\t\tif (!f) return;\n"
+-"\t\t\tvar m = onceFn.get(f), k = key(String(type), capOf(o));\n"
+-"\t\t\tif (m && m[k]) { var g = m[k]; delete m[k]; rem.call(this, type, g, o); }\n"
+-"\t\t\treturn rem.call(this, type, f, o);\n"
++"\t\t\ttype = String(type);\n"
++"\t\t\treturn rem.call(self, type, take(listOf(self, type, capOf(o)), f) || f, o);\n"
+ "\t\t};\n"
+ "\t\tnadd.__vitaWrapped = true;\n"
+ "\t\ttry {\n"
+@@ -7233,6 +7241,9 @@
+ "\t\tvar tx = d && d.createTextNode('');\n"
+ "\t\tfor (p = tx && Object.getPrototypeOf(tx); p; p = Object.getPrototypeOf(p))\n"
+ "\t\t\tif (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) targets.push(p);\n"
++"\t\tvar fr = d && d.createDocumentFragment();\t/* unit 833 */\n"
++"\t\tfor (p = fr && Object.getPrototypeOf(fr); p; p = Object.getPrototypeOf(p))\n"
++"\t\t\tif (Object.prototype.hasOwnProperty.call(p, 'addEventListener') && targets.indexOf(p) < 0) targets.push(p);\n"
+ "\t\tfor (p = d && Object.getPrototypeOf(d); p; p = Object.getPrototypeOf(p))\n"
+ "\t\t\tif (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) targets.push(p);\n"
+ "\t} catch (e) { /* */ }\n"
+@@ -7401,102 +7412,14 @@
+ "\t} catch (x) { /* */ }\n"
+ "})();\n"
+ "\n"
+-"/* ---- patch 481: events into shadow trees --------------------------------\n"
+-" * Patch 242's shadow root is a document fragment the engine never draws,\n"
+-" * and the engine's event path is the light tree: a tap on a component's\n"
+-" * slotted text bubbled light child -> host and never entered the shadow\n"
+-" * tree, where the component's handler usually listens (old.reddit.com's\n"
+-" * login options: <auth-flow-link>'s shadow <a>; device run 43, 8 taps,\n"
+-" * nothing). Per the DOM's composed path, an event from a host's light child\n"
+-" * passes that child's assigned <slot>, the slot's shadow ancestors and the\n"
+-" * shadow root before it reaches the host.\n"
+-" *\n"
+-" * A relay on the host does that: when an event from a light descendant\n"
+-" * reaches the host, a copy of it is dispatched on the assigned slot -- it\n"
+-" * bubbles slot -> shadow ancestors -> shadow root -- and its\n"
+-" * preventDefault / stopPropagation carry back to the original. Relays for\n"
+-" * the tap events are added when the shadow is attached (usually the first\n"
+-" * thing a component does, so they run before the host's own listeners, as\n"
+-" * in a browser); any other type the first time something inside a shadow\n"
+-" * tree listens for it. A host inside another shadow tree gets the outer\n"
+-" * host's relay too, so nested components chain. Not yet: events that\n"
+-" * START inside a shadow tree (it is not drawn, so a tap cannot), and\n"
+-" * retargeting (inside the shadow the copy's target is the slot). */\n"
++"/* ---- shadow roots and the engine -----------------------------------------\n"
++" * Every attachShadow hands its root to the engine, which draws it (patch 488)\n"
++" * and upgrades the custom elements in it (patch 487). Unit 833: patch 481's\n"
++" * relay of events into shadow trees is gone: libdom takes them along slots,\n"
++" * shadow roots and hosts itself (core/node.c). */\n"
+ "(function () {\n"
+ "\tvar d = g.document, EP = g.Element && g.Element.prototype;\n"
+ "\tif (!d || !EP || typeof EP.attachShadow !== 'function') return;\n"
+-"\tvar TAP = ['click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup',\n"
+-"\t\t'touchstart', 'touchend'];\n"
+-"\tvar INIT = ['bubbles', 'cancelable', 'composed', 'detail', 'view',\n"
+-"\t\t'screenX', 'screenY', 'clientX', 'clientY', 'button', 'buttons',\n"
+-"\t\t'ctrlKey', 'shiftKey', 'altKey', 'metaKey', 'relatedTarget',\n"
+-"\t\t'pointerId', 'pointerType', 'isPrimary', 'width', 'height',\n"
+-"\t\t'pressure', 'key', 'code', 'location', 'repeat', 'touches',\n"
+-"\t\t'targetTouches', 'changedTouches', 'inputType', 'data'];\n"
+-"\t/* the shadow root a node is in, or null */\n"
+-"\tfunction rootOf(n) {\n"
+-"\t\tfor (var k = 0; n && k < 4096; k++) {\n"
+-"\t\t\tvar p = n.parentNode;\n"
+-"\t\t\tif (!p) return (n.nodeType === 11 && n.host) ? n : null;\n"
+-"\t\t\tn = p;\n"
+-"\t\t}\n"
+-"\t\treturn null;\n"
+-"\t}\n"
+-"\t/* the slot a host's child is assigned to: the first slot in the shadow\n"
+-"\t * tree whose name is the child's slot attribute ('' = the default) */\n"
+-"\tfunction slotFor(sr, c) {\n"
+-"\t\tvar name = (c.nodeType === 1 && c.getAttribute) ? (c.getAttribute('slot') || '') : '';\n"
+-"\t\tvar l, i;\n"
+-"\t\ttry { l = sr.querySelectorAll('slot'); } catch (x) { return null; }\n"
+-"\t\tfor (i = 0; i < l.length; i++)\n"
+-"\t\t\tif ((l[i].getAttribute('name') || '') === name) return l[i];\n"
+-"\t\treturn null;\n"
+-"\t}\n"
+-"\tfunction copyOf(e) {\n"
+-"\t\tvar o = {}, i, k, v, C = e.constructor;\n"
+-"\t\tfor (i = 0; i < INIT.length; i++) {\n"
+-"\t\t\tk = INIT[i];\n"
+-"\t\t\ttry { v = e[k]; if (v !== undefined) o[k] = v; } catch (x) { /* */ }\n"
+-"\t\t}\n"
+-"\t\ttry { if (typeof C === 'function') return new C(e.type, o); } catch (x) { /* */ }\n"
+-"\t\ttry { return new g.Event(e.type, { bubbles: !!e.bubbles, cancelable: !!e.cancelable }); } catch (x) { return null; }\n"
+-"\t}\n"
+-"\t/* the host's shadow root: the one attachShadow returned (kept below,\n"
+-"\t * closed roots too), patch 242's, or an open one */\n"
+-"\tfunction rootFor(host) {\n"
+-"\t\tvar st = PV(host);\n"
+-"\t\tif (st.__vbSR) return st.__vbSR;\n"
+-"\t\tif (st.__vbShadow) return st.__vbShadow;\n"
+-"\t\ttry { return host.shadowRoot || null; } catch (x) { return null; }\n"
+-"\t}\n"
+-"\tfunction relay(host, e) {\n"
+-"\t\tvar sr = rootFor(host), t = e.target, c, k = 0;\n"
+-"\t\tif (!sr || !t || t === host) return;\n"
+-"\t\t/* the host's child the event came through; nothing if it came from\n"
+-"\t\t * inside the shadow tree (a copy this relay sent, or a nested one) */\n"
+-"\t\tfor (c = t; c && c.parentNode !== host && k < 4096; k++) {\n"
+-"\t\t\tif (c === sr) return;\n"
+-"\t\t\tc = c.parentNode;\n"
+-"\t\t}\n"
+-"\t\tif (!c || c.parentNode !== host) return;\n"
+-"\t\tvar slot = slotFor(sr, c);\n"
+-"\t\tif (!slot) return;\n"
+-"\t\tvar ev = copyOf(e);\n"
+-"\t\tif (!ev) return;\n"
+-"\t\ttry { slot.dispatchEvent(ev); } catch (x) { /* a listener threw */ }\n"
+-"\t\tif (ev.defaultPrevented) { try { e.preventDefault(); } catch (x) { /* */ } }\n"
+-"\t\t/* the bridge's per-dispatch stopPropagation / stopImmediate leave\n"
+-"\t\t * __msStopProp / __msStopNow on the event (macsurf_qjs.c) */\n"
+-"\t\tif (ev.__msStopProp || ev.__msStopNow || ev.cancelBubble === true) {\n"
+-"\t\t\ttry { e.stopImmediatePropagation(); } catch (x) { /* */ }\n"
+-"\t\t}\n"
+-"\t}\n"
+-"\tfunction ensure(host, type) {\n"
+-"\t\tvar st = PV(host), m = st.__vbRelay || (st.__vbRelay = {});\n"
+-"\t\tif (m[type]) return;\n"
+-"\t\tm[type] = function (e) { relay(host, e); };\n"
+-"\t\ttry { host.addEventListener(type, m[type], false); } catch (x) { /* */ }\n"
+-"\t}\n"
+ "\t/* attachShadow is the bridge's own on the Element prototype in an\n"
+ "\t * element's chain -- not g.Element.prototype, a different object -- so\n"
+ "\t * every prototype that owns one is wrapped */\n"
+@@ -7506,7 +7429,6 @@
+ "\t\tvar na = function attachShadow(init) {\n"
+ "\t\t\tvar r = oa.apply(this, arguments), h = this;\n"
+ "\t\t\tif (r && typeof r === 'object') PV(h).__vbSR = r;\n"
+-"\t\t\tTAP.forEach(function (t) { ensure(h, t); });\n"
+ "\t\t\t/* patch 487: custom elements in the root are upgraded */\n"
+ "\t\t\tif (r && g.__vbCustomEl && typeof g.__vbCustomEl.observeRoot === 'function') {\n"
+ "\t\t\t\ttry { g.__vbCustomEl.observeRoot(r); } catch (x) { /* */ }\n"
+@@ -7528,34 +7450,6 @@
+ "\t\t\tif (Object.prototype.hasOwnProperty.call(t, 'attachShadow')) wrapAttach(t);\n"
+ "\t\t});\n"
+ "\t} catch (x) { /* */ }\n"
+-"\t/* a listener added inside a shadow tree: its host relays that type */\n"
+-"\tfunction hook(t) {\n"
+-"\t\tvar add = t.addEventListener;\n"
+-"\t\tif (typeof add !== 'function' || PV(add).__vbShadowHook) return;\n"
+-"\t\tvar nadd = function (type, l, o) {\n"
+-"\t\t\tvar r = add.apply(this, arguments);\n"
+-"\t\t\ttry {\n"
+-"\t\t\t\tif (this && this.nodeType && this.nodeType !== 9) {\n"
+-"\t\t\t\t\tvar sr = rootOf(this);\n"
+-"\t\t\t\t\tif (sr && sr.host) ensure(sr.host, String(type));\n"
+-"\t\t\t\t}\n"
+-"\t\t\t} catch (x) { /* */ }\n"
+-"\t\t\treturn r;\n"
+-"\t\t};\n"
+-"\t\tPV(nadd).__vbShadowHook = true;\n"
+-"\t\tnadd.__vitaWrapped = true;\t/* the wrapper above: already done */\n"
+-"\t\ttry {\n"
+-"\t\t\tObject.defineProperty(t, 'addEventListener', { value: nadd, writable: true, configurable: true });\n"
+-"\t\t} catch (x) { /* */ }\n"
+-"\t}\n"
+-"\ttry {\n"
+-"\t\tvar el = d.createElement('section'), p;\n"
+-"\t\tfor (p = Object.getPrototypeOf(el); p; p = Object.getPrototypeOf(p))\n"
+-"\t\t\tif (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) hook(p);\n"
+-"\t\tvar tx = d.createTextNode('');\n"
+-"\t\tfor (p = Object.getPrototypeOf(tx); p; p = Object.getPrototypeOf(p))\n"
+-"\t\t\tif (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) hook(p);\n"
+-"\t} catch (x) { /* */ }\n"
+ "})();\n"
+ "\n"
+ "/* ---- DocumentFragment: the ParentNode queries ---------------------------\n"
+@@ -9634,7 +9528,7 @@
+ "\t}\n"
+ "\tfunction fire(el, type, bubbles, related) {\n"
+ "\t\tvar e;\n"
+-"\t\ttry { e = new g.FocusEvent(type, { bubbles: bubbles, relatedTarget: related || null }); }\n"
++"\t\ttry { e = new g.FocusEvent(type, { bubbles: bubbles, composed: true, relatedTarget: related || null }); }\n"
+ "\t\tcatch (x) { e = new g.Event(type, { bubbles: bubbles }); }\n"
+ "\t\ttry { el.dispatchEvent(e); } catch (x) { /* a handler threw: the next one still runs */ }\n"
+ "\t}\n"
+@@ -9729,7 +9623,7 @@
+ "\t\t\tif (tagOf(c) === 'INPUT' && (t === 'checkbox' || t === 'radio')) {\n"
+ "\t\t\t\tsetFocus(c, true);\n"
+ "\t\t\t\tvar a = PRIV.activation && PRIV.activation(c), go = true;\t/* unit 703 */\n"
+-"\t\t\t\ttry { go = c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true })) !== false; } catch (x) { /* */ }\n"
++"\t\t\t\ttry { go = c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true, composed: true })) !== false; } catch (x) { /* */ }\n"
+ "\t\t\t\tif (a && a.end(!go)) { fireSimple(c, 'input'); fireSimple(c, 'change'); }\n"
+ "\t\t\t\treturn;\n"
+ "\t\t\t}\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6009,7 +6009,7 @@
+ 		}
+ 		define(owner, 'click', function click() {
+ 			var ev, f;
+-			try { ev = new g.MouseEvent('click', { bubbles: true, cancelable: true, view: g }); }
++			try { ev = new g.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: g }); }
+ 			catch (e) { ev = new Event('click', { bubbles: true, cancelable: true }); }
+ 			/* unit 703: a checkbox or radio changes before the event,
+ 			 * and input and change follow it; a reset button resets
+@@ -6019,7 +6019,7 @@
+ 			var go = this.dispatchEvent ? this.dispatchEvent(ev) : true;
+ 			go = !(go === false || ev.defaultPrevented);
+ 			if (act && act.end(!go)) {
+-				this.dispatchEvent(new Event('input', { bubbles: true }));
++				this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+ 				this.dispatchEvent(new Event('change', { bubbles: true }));
+ 			}
+ 			if (!go) return;
+@@ -7156,7 +7156,7 @@
+  * finds it), and once / signal are honoured the same way everywhere. */
+ 
+ (function () {
+-	var objFn = new WeakMap(), onceFn = new WeakMap();
++	var objFn = new WeakMap();
+ 	function key(type, capture) { return type + (capture ? '|c' : '|b'); }
+ 	function listenerFn(l) {
+ 		if (typeof l === 'function') return l;
+@@ -7178,41 +7178,49 @@
+ 		if (!t) return;
+ 		var add = t.addEventListener, rem = t.removeEventListener;
+ 		if (typeof add !== 'function' || add.__vitaWrapped) return;
+-		var nadd = function (type, l, o) {
+-			var f = listenerFn(l), self = this;
++		/* unit 833: a target's listeners of one type and phase, each once:
++		 * [listener, the function that is registered for it, ...] */
++		function listOf(target, type, cap) {
++			var pv = PV(target), all = pv.__vbLst || (pv.__vbLst = {}), k = key(type, cap);
++			return all[k] || (all[k] = []);
++		}
++		function take(list, f) {
++			for (var i = 0; i < list.length; i += 2)
++				if (list[i] === f) return list.splice(i, 2)[1];
++			return null;
++		}
++		function check(l, what) {
++			if (l !== null && l !== undefined && typeof l !== 'object' && typeof l !== 'function')
++				throw new TypeError("Failed to execute '" + what + "' on 'EventTarget': parameter 2 is not of type 'Object'.");
++		}
++		var nadd = function addEventListener(type, l, o) {
++			check(l, 'addEventListener');
++			var f = listenerFn(l), self = this === undefined || this === null ? g : this;
+ 			if (!f) return;
+-			var cap = capOf(o), k = key(String(type), cap);
+-			if (o && typeof o === 'object') {
+-				if (o.signal && o.signal.aborted) return;
+-				if (o.once) {
+-					var m = onceFn.get(f);
+-					if (!m) { m = {}; onceFn.set(f, m); }
+-					if (!m[k]) {
+-						var orig = f;
+-						var g = function (e) {
+-							try { rem.call(self, type, g, cap); } catch (x) { /* */ }
+-							delete m[k];
+-							return orig.call(this, e);
+-						};
+-						m[k] = g;
+-					}
+-					f = m[k];
+-				}
+-				if (o.signal && typeof o.signal.addEventListener === 'function') {
+-					var fin = f;
+-					o.signal.addEventListener('abort', function () {
+-						try { rem.call(self, type, fin, cap); } catch (x) { /* */ }
+-					});
+-				}
+-			}
+-			return add.call(this, type, f, o);
++			type = String(type);
++			var cap = capOf(o), list = listOf(self, type, cap), i, run = f;
++			var sig = o && typeof o === 'object' ? o.signal : null;
++			if (sig && sig.aborted) return;
++			for (i = 0; i < list.length; i += 2) if (list[i] === f) return;
++			if (o && typeof o === 'object' && o.once)
++				run = function (e) {
++					if (take(list, f)) rem.call(self, type, run, cap);
++					return f.call(this, e);
++				};
++			list.push(f, run);
++			if (sig && typeof sig.addEventListener === 'function')
++				sig.addEventListener('abort', function () {
++					for (var i = 0; i < list.length; i += 2)
++						if (list[i + 1] === run) { list.splice(i, 2); rem.call(self, type, run, cap); return; }
++				});
++			return add.call(self, type, run, o);
+ 		};
+-		var nrem = function (type, l, o) {
+-			var f = listenerFn(l);
++		var nrem = function removeEventListener(type, l, o) {
++			check(l, 'removeEventListener');
++			var f = listenerFn(l), self = this === undefined || this === null ? g : this;
+ 			if (!f) return;
+-			var m = onceFn.get(f), k = key(String(type), capOf(o));
+-			if (m && m[k]) { var g = m[k]; delete m[k]; rem.call(this, type, g, o); }
+-			return rem.call(this, type, f, o);
++			type = String(type);
++			return rem.call(self, type, take(listOf(self, type, capOf(o)), f) || f, o);
+ 		};
+ 		nadd.__vitaWrapped = true;
+ 		try {
+@@ -7232,6 +7240,9 @@
+ 		var tx = d && d.createTextNode('');
+ 		for (p = tx && Object.getPrototypeOf(tx); p; p = Object.getPrototypeOf(p))
+ 			if (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) targets.push(p);
++		var fr = d && d.createDocumentFragment();	/* unit 833 */
++		for (p = fr && Object.getPrototypeOf(fr); p; p = Object.getPrototypeOf(p))
++			if (Object.prototype.hasOwnProperty.call(p, 'addEventListener') && targets.indexOf(p) < 0) targets.push(p);
+ 		for (p = d && Object.getPrototypeOf(d); p; p = Object.getPrototypeOf(p))
+ 			if (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) targets.push(p);
+ 	} catch (e) { /* */ }
+@@ -7400,102 +7411,14 @@
+ 	} catch (x) { /* */ }
+ })();
+ 
+-/* ---- patch 481: events into shadow trees --------------------------------
+- * Patch 242's shadow root is a document fragment the engine never draws,
+- * and the engine's event path is the light tree: a tap on a component's
+- * slotted text bubbled light child -> host and never entered the shadow
+- * tree, where the component's handler usually listens (old.reddit.com's
+- * login options: <auth-flow-link>'s shadow <a>; device run 43, 8 taps,
+- * nothing). Per the DOM's composed path, an event from a host's light child
+- * passes that child's assigned <slot>, the slot's shadow ancestors and the
+- * shadow root before it reaches the host.
+- *
+- * A relay on the host does that: when an event from a light descendant
+- * reaches the host, a copy of it is dispatched on the assigned slot -- it
+- * bubbles slot -> shadow ancestors -> shadow root -- and its
+- * preventDefault / stopPropagation carry back to the original. Relays for
+- * the tap events are added when the shadow is attached (usually the first
+- * thing a component does, so they run before the host's own listeners, as
+- * in a browser); any other type the first time something inside a shadow
+- * tree listens for it. A host inside another shadow tree gets the outer
+- * host's relay too, so nested components chain. Not yet: events that
+- * START inside a shadow tree (it is not drawn, so a tap cannot), and
+- * retargeting (inside the shadow the copy's target is the slot). */
++/* ---- shadow roots and the engine -----------------------------------------
++ * Every attachShadow hands its root to the engine, which draws it (patch 488)
++ * and upgrades the custom elements in it (patch 487). Unit 833: patch 481's
++ * relay of events into shadow trees is gone: libdom takes them along slots,
++ * shadow roots and hosts itself (core/node.c). */
+ (function () {
+ 	var d = g.document, EP = g.Element && g.Element.prototype;
+ 	if (!d || !EP || typeof EP.attachShadow !== 'function') return;
+-	var TAP = ['click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup',
+-		'touchstart', 'touchend'];
+-	var INIT = ['bubbles', 'cancelable', 'composed', 'detail', 'view',
+-		'screenX', 'screenY', 'clientX', 'clientY', 'button', 'buttons',
+-		'ctrlKey', 'shiftKey', 'altKey', 'metaKey', 'relatedTarget',
+-		'pointerId', 'pointerType', 'isPrimary', 'width', 'height',
+-		'pressure', 'key', 'code', 'location', 'repeat', 'touches',
+-		'targetTouches', 'changedTouches', 'inputType', 'data'];
+-	/* the shadow root a node is in, or null */
+-	function rootOf(n) {
+-		for (var k = 0; n && k < 4096; k++) {
+-			var p = n.parentNode;
+-			if (!p) return (n.nodeType === 11 && n.host) ? n : null;
+-			n = p;
+-		}
+-		return null;
+-	}
+-	/* the slot a host's child is assigned to: the first slot in the shadow
+-	 * tree whose name is the child's slot attribute ('' = the default) */
+-	function slotFor(sr, c) {
+-		var name = (c.nodeType === 1 && c.getAttribute) ? (c.getAttribute('slot') || '') : '';
+-		var l, i;
+-		try { l = sr.querySelectorAll('slot'); } catch (x) { return null; }
+-		for (i = 0; i < l.length; i++)
+-			if ((l[i].getAttribute('name') || '') === name) return l[i];
+-		return null;
+-	}
+-	function copyOf(e) {
+-		var o = {}, i, k, v, C = e.constructor;
+-		for (i = 0; i < INIT.length; i++) {
+-			k = INIT[i];
+-			try { v = e[k]; if (v !== undefined) o[k] = v; } catch (x) { /* */ }
+-		}
+-		try { if (typeof C === 'function') return new C(e.type, o); } catch (x) { /* */ }
+-		try { return new g.Event(e.type, { bubbles: !!e.bubbles, cancelable: !!e.cancelable }); } catch (x) { return null; }
+-	}
+-	/* the host's shadow root: the one attachShadow returned (kept below,
+-	 * closed roots too), patch 242's, or an open one */
+-	function rootFor(host) {
+-		var st = PV(host);
+-		if (st.__vbSR) return st.__vbSR;
+-		if (st.__vbShadow) return st.__vbShadow;
+-		try { return host.shadowRoot || null; } catch (x) { return null; }
+-	}
+-	function relay(host, e) {
+-		var sr = rootFor(host), t = e.target, c, k = 0;
+-		if (!sr || !t || t === host) return;
+-		/* the host's child the event came through; nothing if it came from
+-		 * inside the shadow tree (a copy this relay sent, or a nested one) */
+-		for (c = t; c && c.parentNode !== host && k < 4096; k++) {
+-			if (c === sr) return;
+-			c = c.parentNode;
+-		}
+-		if (!c || c.parentNode !== host) return;
+-		var slot = slotFor(sr, c);
+-		if (!slot) return;
+-		var ev = copyOf(e);
+-		if (!ev) return;
+-		try { slot.dispatchEvent(ev); } catch (x) { /* a listener threw */ }
+-		if (ev.defaultPrevented) { try { e.preventDefault(); } catch (x) { /* */ } }
+-		/* the bridge's per-dispatch stopPropagation / stopImmediate leave
+-		 * __msStopProp / __msStopNow on the event (macsurf_qjs.c) */
+-		if (ev.__msStopProp || ev.__msStopNow || ev.cancelBubble === true) {
+-			try { e.stopImmediatePropagation(); } catch (x) { /* */ }
+-		}
+-	}
+-	function ensure(host, type) {
+-		var st = PV(host), m = st.__vbRelay || (st.__vbRelay = {});
+-		if (m[type]) return;
+-		m[type] = function (e) { relay(host, e); };
+-		try { host.addEventListener(type, m[type], false); } catch (x) { /* */ }
+-	}
+ 	/* attachShadow is the bridge's own on the Element prototype in an
+ 	 * element's chain -- not g.Element.prototype, a different object -- so
+ 	 * every prototype that owns one is wrapped */
+@@ -7505,7 +7428,6 @@
+ 		var na = function attachShadow(init) {
+ 			var r = oa.apply(this, arguments), h = this;
+ 			if (r && typeof r === 'object') PV(h).__vbSR = r;
+-			TAP.forEach(function (t) { ensure(h, t); });
+ 			/* patch 487: custom elements in the root are upgraded */
+ 			if (r && g.__vbCustomEl && typeof g.__vbCustomEl.observeRoot === 'function') {
+ 				try { g.__vbCustomEl.observeRoot(r); } catch (x) { /* */ }
+@@ -7527,34 +7449,6 @@
+ 			if (Object.prototype.hasOwnProperty.call(t, 'attachShadow')) wrapAttach(t);
+ 		});
+ 	} catch (x) { /* */ }
+-	/* a listener added inside a shadow tree: its host relays that type */
+-	function hook(t) {
+-		var add = t.addEventListener;
+-		if (typeof add !== 'function' || PV(add).__vbShadowHook) return;
+-		var nadd = function (type, l, o) {
+-			var r = add.apply(this, arguments);
+-			try {
+-				if (this && this.nodeType && this.nodeType !== 9) {
+-					var sr = rootOf(this);
+-					if (sr && sr.host) ensure(sr.host, String(type));
+-				}
+-			} catch (x) { /* */ }
+-			return r;
+-		};
+-		PV(nadd).__vbShadowHook = true;
+-		nadd.__vitaWrapped = true;	/* the wrapper above: already done */
+-		try {
+-			Object.defineProperty(t, 'addEventListener', { value: nadd, writable: true, configurable: true });
+-		} catch (x) { /* */ }
+-	}
+-	try {
+-		var el = d.createElement('section'), p;
+-		for (p = Object.getPrototypeOf(el); p; p = Object.getPrototypeOf(p))
+-			if (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) hook(p);
+-		var tx = d.createTextNode('');
+-		for (p = Object.getPrototypeOf(tx); p; p = Object.getPrototypeOf(p))
+-			if (Object.prototype.hasOwnProperty.call(p, 'addEventListener')) hook(p);
+-	} catch (x) { /* */ }
+ })();
+ 
+ /* ---- DocumentFragment: the ParentNode queries ---------------------------
+@@ -9633,7 +9527,7 @@
+ 	}
+ 	function fire(el, type, bubbles, related) {
+ 		var e;
+-		try { e = new g.FocusEvent(type, { bubbles: bubbles, relatedTarget: related || null }); }
++		try { e = new g.FocusEvent(type, { bubbles: bubbles, composed: true, relatedTarget: related || null }); }
+ 		catch (x) { e = new g.Event(type, { bubbles: bubbles }); }
+ 		try { el.dispatchEvent(e); } catch (x) { /* a handler threw: the next one still runs */ }
+ 	}
+@@ -9728,7 +9622,7 @@
+ 			if (tagOf(c) === 'INPUT' && (t === 'checkbox' || t === 'radio')) {
+ 				setFocus(c, true);
+ 				var a = PRIV.activation && PRIV.activation(c), go = true;	/* unit 703 */
+-				try { go = c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true })) !== false; } catch (x) { /* */ }
++				try { go = c.dispatchEvent(new g.MouseEvent('click', { bubbles: true, cancelable: true, composed: true })) !== false; } catch (x) { /* */ }
+ 				if (a && a.end(!go)) { fireSimple(c, 'input'); fireSimple(c, 'change'); }
+ 				return;
+ 			}

@@ -38542,3 +38542,21 @@ Memory-error build (ASan, leaks, UBSan) of this unit and 833 together: 879 pages
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate832.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 833: events go through shadow trees; what addEventListener promises
+
+**Problem.** What happened inside a web component stayed there: an event from its shadow tree ended at the shadow root, so `focusin`, `click` or a component's own composed event never reached the host or the page. The other way round, a listener in the shadow tree heard copies that a script made for the types it knew (patch 481), with the slot as target. `relatedTarget` was the inner element, `composedPath()` a walk over parents. Listeners on a shadow root or a text node heard only what was dispatched at that very node.
+A listener that was registered twice ran twice; `once` lost its mark when one function listened on two targets; a listener that an earlier one had removed still ran; an error in a listener of an `EventTarget` stopped the rest and threw out of `dispatchEvent()`; an `AbortSignal`'s event was no event.
+
+**Fix (patch 833).** libdom's dispatch builds the path of the DOM standard: from a host's child to its assigned slot, from a shadow root to the host if the event is composed, with target and relatedTarget for each step; hosts are targets; each listener runs once, capturing ones on the way in also at the target. The bridge gives all listeners of an engine event the same object, and it is at rest afterwards. `composedPath()` leaves out closed trees the listener is not in. Listeners are kept once per target, type and phase in one list, which `once`, `signal` and removal use. Patch 481's copies are gone.
+Also: a hyphenated line's text was copied without what stood before it, and unit 825 read in front of the copy (found by the memory-error build in `CSS-hyphens`).
+
+**Tests.** `JS-833-event-path`: 121 dispatches through open, closed and nested shadow trees, with slots and related targets; `JS-833-listeners`: 13 rows on seven kinds of target; `JS-833-taps`: four taps on what shadow trees draw. All values are Chromium's.
+29 disarms, 28 noticed by the two pages, the last ("one object") only by the page with taps.
+728 comparable pages against Chromium's first screens: no page changed but for those with a timer, a stream or a frame that had or had not come yet.
+Memory-error build (ASan, leaks, UBSan), units 832 and 833 together: 879 pages; one report, the one above, and none after it was mended.
+
+**Left.** Events of the page's windows and frames do not go through the frame element. Focus knows nothing of shadow trees yet (next unit).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate833.log exit 0, on the stack through the unit before it.
