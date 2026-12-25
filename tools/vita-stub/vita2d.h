@@ -48,6 +48,7 @@ typedef struct vita2d_texture {
 	unsigned int w, h, stride;
 	unsigned char *data;
 	int alpha8;
+	int smooth;	/* filtered (vita2d_texture_set_filters) */
 } vita2d_texture;
 
 int vita2d_init(void);

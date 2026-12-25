@@ -37,6 +37,7 @@
 #include "netsurf/plotters.h"
 #include "vita/plot_geom.h"
 #include "vita/plot.h"
+#include "vita/turn.h"
 #include "vita/replay.h"
 #include "vita/diag.h"
 #include "vita/text.h"
@@ -156,6 +157,14 @@ vita2d_texture *vita2d_create_empty_texture(unsigned int w, unsigned int h)
 	t->data = calloc(t->stride, h);
 	return t;
 }
+void vita2d_draw_array_textured(const vita2d_texture *t,
+		SceGxmPrimitiveType mode, const vita2d_texture_vertex *v,
+		size_t count, unsigned int c)
+{
+	(void) mode;
+	vlogf("texarray %ux%u %zu %g,%g #%08x", t->w, t->h, count,
+	      count ? v[0].x : 0, count ? v[0].y : 0, c);
+}
 void vita2d_free_texture(vita2d_texture *t)
 {
 	if (t) {
@@ -175,6 +184,7 @@ void vita2d_draw_texture_scale(const vita2d_texture *t, float x, float y,
 /* The text engine (vita/text.c) is FreeType and fonts, and has its own
  * test (tools/test_vita_text.c); here it logs what plot.c asks of it. A
  * glyph is 10 px wide, ascent 0.8 em, descent 0.2 em. */
+void vita_text_clip(const struct rect *clip) { (void)clip; }
 nserror vita_text_init(const char *dir) { (void)dir; return NSERROR_OK; }
 void vita_text_fini(void) { }
 void vita_text_style_default(struct vita_text_style *s, int px)
@@ -1107,6 +1117,52 @@ static void test_ink_clip(const char *root)
 	free(s);
 }
 
+/* unit 849: what is cut and turned on its way to the screen */
+static void test_turn(void)
+{
+	static const float quarter[6] = { 0, 1, -1, 0, 100, 0 };
+	static const float mirror[6] = { -1, 0, 0, 1, 50, 0 };
+	static const struct rect all = { 0, 0, 960, 544 };
+	static const struct rect small = { 0, 0, 20, 10 };
+	struct vita_turn_point p[VITA_TURN_POINTS] = {
+		{ 0, 0, 0, 0 }, { 40, 0, 1, 0 }, { 40, 10, 1, 1 },
+		{ 0, 10, 0, 1 }
+	};
+	struct vita_turn_point q[VITA_TURN_POINTS];
+	const float xy[] = { 0, 0, 40, 0, 40, 10, 0, 10 };
+	const int counts[] = { 4 };
+	float x = 10, y = 0, *out;
+	int *ocounts, n;
+
+	memcpy(q, p, sizeof(q));
+	CHECK(vita_turn == NULL && vita_turn_convex(q, 4, &small) == 4 &&
+	      q[1].x == 20 && q[1].u == 0.5f, "turn: cut without a transform");
+	CHECK(vita_turn_push(quarter, &all) == NSERROR_OK &&
+	      vita_turn_push(mirror, &all) == NSERROR_OK, "turn: two are on");
+	vita_turn_xy(&x, &y);
+	CHECK(x == 100 && y == 40, "turn: mirrored, then turned: %g %g", x, y);
+	memcpy(q, p, sizeof(q));
+	n = vita_turn_convex(q, 4, &small);
+	CHECK(n == 4 && q[0].x == 100 && q[0].y == 50 && q[1].x == 100 &&
+	      q[1].y == 30 && q[2].x == 90 && q[2].y == 30,
+	      "turn: cut where it is, then turned");
+	vita_turn_shape(xy, counts, 1, &small, &out, &ocounts);
+	CHECK(out != NULL && ocounts != NULL && ocounts[0] == 4 &&
+	      out[0] == 100 && out[1] == 50, "turn: an outline");
+	free(out);
+	free(ocounts);
+	vita_turn_pop();
+	CHECK(vita_turn_push(mirror, NULL) == NSERROR_OK, "turn: nothing seen");
+	memcpy(q, p, sizeof(q));
+	CHECK(vita_turn_convex(q, 4, &small) == 0, "turn: in an empty clip");
+	vita_turn_shape(xy, counts, 1, &small, &out, &ocounts);
+	CHECK(out == NULL && ocounts == NULL, "turn: an outline in one");
+	vita_turn_pop();
+	vita_turn_pop();
+	vita_turn_pop();
+	CHECK(vita_turn == NULL, "turn: all taken off");
+}
+
 int main(int argc, char **argv)
 {
 	const char *root = argc > 1 ? argv[1] : ".";
@@ -1121,6 +1177,7 @@ int main(int argc, char **argv)
 	replay_dir(dir, &files);
 	CHECK(files >= 9, "expected >= 9 stream files, replayed %u", files);
 	test_ink_clip(root);
+	test_turn();
 
 	printf("\n%d/%d checks passed\n", run - failed, run);
 	return failed ? 1 : 0;

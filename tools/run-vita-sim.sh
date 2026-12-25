@@ -1048,6 +1048,10 @@ JS-847-line-over file:///app0:/testpages/JS-847-line-over.html
 JS-848-font-face file:///app0:/testpages/JS-848-font-face.html
 JS-848-font-set file:///app0:/testpages/JS-848-font-set.html
 JS-848-other-page file:///app0:/testpages/JS-848-other-page.html
+JS-849-turned-rects file:///app0:/testpages/JS-849-turned-rects.html
+JS-849-skewed file:///app0:/testpages/JS-849-skewed.html
+CSS-849-turned file:///app0:/testpages/CSS-849-turned.html
+JS-849-turned-hits file:///app0:/testpages/JS-849-turned-hits.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3239,20 +3243,22 @@ fi
 # hanging on the baseline, not straight and not top-aligned
 # (y 20..30): y 25..35 as in Chromium, .9 px of it from the translateY
 # (.0625em was no move before unit 742). Grey is rgb(89,99,110).
+# Unit 849: the slanted ones have smooth edges, as in Chromium, a little lighter
+# (114,122,132 and 177,182,187 there).
 sep674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator.png 2>/dev/null | head -1)
 sep674v=
 if [ -n "$sep674s" ]; then
 	sep674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sep674s" 80,25 77,35 80,34 77,25 279,24 279,34 280,29 279,22 279,36 80,22 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  CSS-674-separator: [${sep674v}] ([89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 ])"
-[ "$sep674v" = "89,99,110 89,99,110 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "breadcrumb separator: rotated border, baseline-aligned, 11px tall"
+echo "  CSS-674-separator: [${sep674v}] ([168,173,179 208,211,214 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 ])"
+[ "$sep674v" = "168,173,179 208,211,214 255,255,255 255,255,255 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "breadcrumb separator: rotated border, baseline-aligned, 11px tall"
 sepib674s=$(ls "$OUT"/snaps/N-*-CSS-674-separator-ib.png 2>/dev/null | head -1)
 sepib674v=
 if [ -n "$sepib674s" ]; then
 	sepib674v=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sepib674s" 80,25 77,35 280,25 277,35 278,25 280,34 279,22 279,36 80,22 77,24 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  CSS-674-separator-ib: [${sepib674v}] ([89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 ])"
-[ "$sepib674v" = "89,99,110 89,99,110 89,99,110 89,99,110 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "inline-block separator: rotated border, baseline-aligned, 11px tall"
+echo "  CSS-674-separator-ib: [${sepib674v}] ([168,173,179 208,211,214 168,173,179 208,211,214 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 ])"
+[ "$sepib674v" = "168,173,179 208,211,214 168,173,179 208,211,214 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 255,255,255 " ] || fail "inline-block separator: rotated border, baseline-aligned, 11px tall"
 # Unit 674: currentColor in inline SVG resolves from the CSS colour
 # (header icons are not dim by colour -- they were misplaced). Five
 # white forms, one orange control (255,136,0).
@@ -4779,6 +4785,27 @@ r848c=$(pgseg JS-848-other-page | sed -n "s/.*\(OP848: [0-9]*\/[0-9]* passed\).*
 echo "  JS-848-other-page: ${r848c:-no result} (OP848: 4/4 passed)"
 pgseg JS-848-other-page | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r848c" = "OP848: 4/4 passed" ] || fail "one page's fonts on the next"
+# Unit 849: what is turned, mirrored, skewed or scaled unevenly, with all that is in it (values are Chromium's).
+r849a=$(pgseg JS-849-turned-rects | sed -n "s/.*\(TR849: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-849-turned-rects: ${r849a:-no result} (TR849: 70/70 passed)"
+pgseg JS-849-turned-rects | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r849a" = "TR849: 70/70 passed" ] || fail "where turned boxes are"
+r849b=$(pgseg JS-849-skewed | sed -n "s/.*\(SK849: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-849-skewed: ${r849b:-no result} (SK849: 43/43 passed)"
+pgseg JS-849-skewed | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r849b" = "SK849: 43/43 passed" ] || fail "where skewed boxes are"
+r849c=$(pgseg JS-849-turned-hits | sed -n "s/.*\(TH849: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-849-turned-hits: ${r849c:-no result} (TH849: 62/62 passed)"
+pgseg JS-849-turned-hits | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r849c" = "TH849: 62/62 passed" ] || fail "what is in turned boxes"
+s849=$(ls "$OUT"/snaps/N-*-CSS-849-turned.png 2>/dev/null | head -1)
+w849="0,170,0 170,0,0 0,170,0 170,0,0 0,170,0 170,0,0 0,170,0 170,0,0 0,170,0 170,0,0 0,170,0 170,0,0 0,170,0 170,0,0 0,170,0 170,0,0 0,170,0 170,0,0 170,0,0 0,170,0 170,0,0 0,170,0 0,170,0 170,0,0 204,204,204 0,0,170 170,0,0 204,204,204 238,238,238 0,0,170 238,238,238 0,170,0 170,0,0 0,0,170 170,0,0 0,170,0 0,0,170 170,0,0 0,170,0 0,0,170 170,0,0 0,0,170 126,126,212 170,0,0 238,238,238 0,0,170 170,0,0 0,0,170 170,0,0 238,238,238 170,0,0 204,204,204 204,204,204 170,0,0 204,204,204 170,0,0 204,204,204 170,0,0 204,204,204 170,0,0 204,204,204 170,0,0 204,204,204 170,0,0 204,204,204 170,0,0 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20 20,20,20"
+v849="no picture"
+# (the last 15 are in letters, which are as dark as in Chromium or not)
+[ -n "$s849" ] && v849=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s849" 27,24 45,24 103,34 109,24 177,52 215,24 265,34 255,42 337,52 375,24 425,34 415,42 497,52 535,24 581,36 609,24 659,44 697,40 745,24 747,48 809,32 823,44 897,50 935,42 185,107 263,107 297,101 271,121 347,107 347,153 419,129 507,93 525,93 505,123 583,103 577,113 599,135 659,107 665,99 659,121 747,99 753,139 903,117 33,173 19,187 115,167 187,201 199,205 267,197 267,219 347,183 345,199 427,183 427,197 507,197 505,217 593,203 603,191 665,213 685,183 755,209 775,177 807,199 835,193 905,217 925,213 16,261 53,258 87,254 213,264 238,256 260,259 415,268 443,266 473,258 605,266 608,308 612,277 712,253 747,260 789,258 | awk -v w="$w849" 'BEGIN { split(w, e, " ") }
+	{ split(e[NR], c, ","); for (k = 1; k < 4; k++) { d = $(k + 1) - c[k]; m = NR > 66 ? 70 : 6; if (d > m || d < -m) { printf "%s is %s,%s,%s not %s; ", $1, $2, $3, $4, e[NR]; break } } }')
+echo "  CSS-849-turned: ${v849:-as in Chromium}"
+[ -z "$v849" ] || fail "what is drawn turned"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

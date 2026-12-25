@@ -212,6 +212,41 @@ static int top_left(float ax, float ay, float bx, float by)
 	return dy < 0 || (dy == 0 && dx > 0);
 }
 
+/* Unit 849: the four texels around a place, by how near they are. Clamped at the
+ * texture's edges, as frontends/vita/bitmap.c asks for. */
+static void sample_smooth(const vita2d_texture *t, float x, float y,
+		float out[4])
+{
+	int k, c, x0, y0;
+	float fx, fy;
+
+	x -= 0.5f;
+	y -= 0.5f;
+	x0 = (int)floorf(x);
+	y0 = (int)floorf(y);
+	fx = x - x0;
+	fy = y - y0;
+	for (c = 0; c < 4; c++)
+		out[c] = 0;
+	for (k = 0; k < 4; k++) {
+		int tx = x0 + (k & 1), ty = y0 + (k >> 1);
+		float w = ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fy : 1 - fy);
+		const unsigned char *p;
+
+		tx = tx < 0 ? 0 : tx >= (int)t->w ? (int)t->w - 1 : tx;
+		ty = ty < 0 ? 0 : ty >= (int)t->h ? (int)t->h - 1 : ty;
+		if (t->alpha8) {
+			out[3] += w * t->data[(unsigned int)ty * t->stride +
+					(unsigned int)tx];
+			continue;
+		}
+		p = t->data + (unsigned int)ty * t->stride +
+				(unsigned int)tx * 4;
+		for (c = 0; c < 4; c++)
+			out[c] += w * p[c];
+	}
+}
+
 /* vita2d_draw_array_textured (frontends/vita/text.c batches glyphs with
  * it): triangles, texture coordinates interpolated at pixel centres,
  * point sampled, alpha = coverage, tinted with one colour -- the same
@@ -254,6 +289,27 @@ static void textured_triangle(const vita2d_texture *t,
 				continue;
 			u = (w0 * a->u + w1 * b->u + w2 * c->u) / area;
 			v = (w0 * a->v + w1 * b->v + w2 * c->v) / area;
+			if (t->smooth || !t->alpha8) {
+				float s[4];
+				uint32_t m = 0;
+				int k;
+
+				if (!t->smooth) {	/* (the middle of one) */
+					u = (floorf(u * t->w) + 0.5f) / t->w;
+					v = (floorf(v * t->h) + 0.5f) / t->h;
+				}
+				sample_smooth(t, u * t->w, v * t->h, s);
+				if (t->alpha8) {
+					blend(i, j, color,
+						(unsigned int)(s[3] + 0.5f));
+					continue;
+				}
+				for (k = 0; k < 4; k++)
+					m |= (uint32_t)(s[k] * (color >> (k * 8)
+						& 0xff) / 255 + 0.5f) << (k * 8);
+				blend(i, j, m, 255);
+				continue;
+			}
 			tu = (unsigned int)floorf(u * (float)t->w);
 			tv = (unsigned int)floorf(v * (float)t->h);
 			if (tu >= t->w || tv >= t->h)
@@ -438,7 +494,10 @@ vita2d_texture *vita2d_create_empty_texture_format(unsigned int w,
 void vita2d_texture_set_filters(vita2d_texture *t, SceGxmTextureFilter min,
 				SceGxmTextureFilter mag)
 {
-	(void)t; (void)min; (void)mag;	/* sampling here is always exact */
+	/* Unit 849: vita2d_draw_array_textured() alone samples between texels;
+	 * all else that is drawn here is not turned, and exact. */
+	(void)min;
+	t->smooth = mag == SCE_GXM_TEXTURE_FILTER_LINEAR;
 }
 
 void vita2d_draw_texture_tint_part(const vita2d_texture *t, float x, float y,

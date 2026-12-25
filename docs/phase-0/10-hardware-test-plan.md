@@ -38825,3 +38825,21 @@ ASan (with the units 848 to 852 in one build): 918 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate848.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 849: transforms turn all of a box
+
+**Problem.** `rotate()` turned a box's background, borders and shadow; the text, pictures and boxes in it stayed upright. Mirror images (`scaleX(-1)`, `rotateY(180deg)`: arrows, chevrons, flipped cards), `skew()`, uneven scales after a turn and `rotate3d()` were not drawn, or drawn as something else. A click went to where the box had been.
+
+**Fix (patch 849).** The transform functions, and `translate`, `rotate` and `scale`, come to one matrix in libcss, kept whole. The plotters have a new operation that sets a matrix; the Vita's plotter cuts triangles, outlines, pictures and glyphs to the clips under each matrix and sends them through it to the GPU (`frontends/vita/turn.c`). A box with a transform is drawn as if it had none, through its matrix, with everything in it: borders, corners, shadows, `clip-path`, `overflow: hidden`, inline SVG, other transforms. An even scale without a turn goes the way it did, so its text stays sharp. The turning animations use the same way.
+Hit testing goes backwards through the matrices. `getBoundingClientRect()` gives fractions for turned and scaled boxes. How far a box can be scrolled counts what is in a turned box where it is drawn.
+
+**Tests.** `CSS-849-turned`: 36 boxes and five words turned, at 81 points; `JS-849-turned-rects`: 70 rows; `JS-849-skewed`: 43 rows; `JS-849-turned-hits`: what is at 682 points in and around nine turned boxes. All values are Chromium's.
+18 disarms, 16 noticed (one only after `JS-849-turned-hits` was added). Not noticed: the sign of a mirrored scale in one of the two ways a computed matrix is put together (the matrix of these pages goes the other way), and that shapes drawn in a turned box are cut before they are drawn (what is cut lies outside the picture).
+The first gate was red: a box at the address of a turned one that was gone took over its offset in the search for what is at a point (`CSS-835-top-layer`), which is mended; and the slanted separators of unit 674 and two points of unit 789 had the values from before the smooth edges.
+Wide run (728 pages, together with unit 848): distance 0.891 before and after; nothing farther but pages whose picture depends on when it is taken.
+ASan (with the units 848 to 852 in one build): 918 pages, no report.
+
+**Left.** Perspective is not drawn: what is turned about the x or y axis is seen from far away, and `backface-visibility` does nothing. Turned glyphs are the upright ones put through the GPU's filter, a little softer than Chromium's. Four numbers differ from Chromium's by 0.1 px where two scales with a turn between them are multiplied (libcss keeps 10 bits after the point). `overflow: hidden` with round corners still does not cut what is in it (unit 850).
+Not run on the Vita (the files compile for it); the simulator draws the turned pictures and glyphs with its own filter.
+
+**Gate.** gate849.log exit 0, on the stack through the unit before it.

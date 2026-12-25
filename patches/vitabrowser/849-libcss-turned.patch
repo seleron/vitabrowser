@@ -1,0 +1,917 @@
+# libcss: transform keeps a whole 2D matrix (patch 849)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 848)
+#
+#
+# - p_macsurf_transform.c: the functions come to one matrix, kept as a skew, scales (that of x less than 0 for a mirror
+#   image) and a turn. skew(), matrix() with a skew, rotate3d(), rotateX(), rotateY() and matrix3d() are no longer dropped,
+#   or drawn as what they are not. rotate(45), without a unit, is an error.
+# - s_macsurf_transform.c: translate, rotate, scale and transform are multiplied exactly.
+# - computed.h: CSS_VB_MOVES numbers with a translation, the last four of them the matrix.
+diff --git a/include/libcss/computed.h b/include/libcss/computed.h
+--- a/include/libcss/computed.h
++++ b/include/libcss/computed.h
+@@ -344,7 +344,17 @@
+ 
+ /* VitaBrowser unit 783: the transform's translation: px x, px y, per cent of
+  * the border box's width, of its height, em x, em y; NULL if there is none. The packed
+- * transform has bit 31 set when there is one, and no numbers of it. */
++ * transform has bit 31 set when there is one, and no numbers of it.
++ * Unit 849: then x in per cent of its height and y in per cent of its width (of
++ * a translation that was turned), the skew that comes before the scales and the
++ * turn (x gets this much of y, scaled as it is), and the angle and the two
++ * scales as in the packed numbers, more exactly. All of it is there too if those
++ * are not exact. */
++#define CSS_VB_MOVES 12
++#define CSS_VB_SHEAR 8
++#define CSS_VB_TURN 9
++#define CSS_VB_SCALE_X 10
++#define CSS_VB_SCALE_Y 11
+ /* VitaBrowser unit 789: transform (css_computed_macsurf_transform and _b,
+  * _translate) is what the properties translate, rotate, scale and transform
+  * come to together. Each by itself: v gets the translation as from
+@@ -362,7 +372,7 @@
+ };
+ enum css_vb_transform_e css_computed_vb_transform(
+ 		const css_computed_style *style,
+-		enum css_vb_transform_part_e part, css_fixed v[6]);
++		enum css_vb_transform_part_e part, css_fixed v[CSS_VB_MOVES]);
+ int32_t css_computed_vb_own_transform(const css_computed_style *style,
+ 		int32_t *packed_b);
+ 
+diff --git a/src/parse/properties/p_macsurf_transform.c b/src/parse/properties/p_macsurf_transform.c
+--- a/src/parse/properties/p_macsurf_transform.c
++++ b/src/parse/properties/p_macsurf_transform.c
+@@ -15,22 +15,11 @@
+  * <angle> is a number followed by "deg"; bare numbers treated as deg.
+  * <x>, <y> are integer pixel values (negative allowed).
+  *
+- * V1 storage (compact int32_t in plot_style_t):
+- *   bits 31..16: rotation angle in Q10.6 fixed-point degrees
+- *                (range ±512°, 1/64° precision, treated mod 360)
+- *   bits 15..8:  translate-x signed int8 (-128..127 px)
+- *   bits 7..0:   translate-y signed int8 (-128..127 px)
++ * Unit 849: the functions come to one matrix, kept as a skew, scales and a turn
++ * (css__transform_split), and a translation in px, per cent and em.
+  *
+- * scale(), skew(), matrix(), translateX/Y, scaleX/Y, skewX/Y, and
+- * non-multiple-of-90 rotations are accepted at the parser but
+- * silently ignored (their tokens are consumed; the storage stays
+- * at identity for those components).  V2 will add full matrix
+- * composition.
+- *
+- * Bytecode payload after appendOPV(SET):
+- *   - css_fixed rotation_deg (Q22.10 internal)
+- *   - css_fixed translate_x_px
+- *   - css_fixed translate_y_px
++ * Bytecode after appendOPV(SET), all css_fixed: the turn in degrees, the scales
++ * of x and y; with 0x0081 the CSS_VB_MOVES numbers of the translation.
+  */
+ 
+ #include <assert.h>
+@@ -42,20 +31,6 @@
+ #include "parse/properties/properties.h"
+ #include "parse/properties/utils.h"
+ 
+-/* Unit 828: a factor of scale(): a number, or a percentage. */
+-static bool scale_number(const css_token *t, css_fixed *v)
+-{
+-	size_t consumed = 0;
+-
+-	if (t == NULL || t->idata == NULL || (t->type != CSS_TOKEN_NUMBER &&
+-			t->type != CSS_TOKEN_PERCENTAGE))
+-		return false;
+-	*v = css__number_from_lwc_string(t->idata, false, &consumed);
+-	if (t->type == CSS_TOKEN_PERCENTAGE)
+-		*v = FDIV(*v, INTTOFIX(100));
+-	return true;
+-}
+-
+ /* Skip the contents of an unrecognised function - read past matching
+  * parenthesis pair so the outer loop can continue with the next
+  * function in the transform list. */
+@@ -67,6 +42,8 @@
+ 	while (depth > 0) {
+ 		t = parserutils_vector_iterate(vector, ctx);
+ 		if (t == NULL) return;
++		if (t->type == CSS_TOKEN_FUNCTION)
++			depth++;	/* unit 849: calc( in it */
+ 		if (t->type == CSS_TOKEN_CHAR && t->idata != NULL) {
+ 			const char *s = lwc_string_data(t->idata);
+ 			if (s != NULL) {
+@@ -157,31 +134,116 @@
+ 	return true;
+ }
+ 
++/** Unit 849: m, and in it t: a matrix's first two columns, as in matrix(). */
++void css__transform_mul(double m[4], const double t[4])
++{
++	double r[4] = {
++		m[0] * t[0] + m[2] * t[1], m[1] * t[0] + m[3] * t[1],
++		m[0] * t[2] + m[2] * t[3], m[1] * t[2] + m[3] * t[3]
++	};
++
++	memcpy(m, r, sizeof(r));
++}
++
+ /** VitaBrowser unit 783: add a translation to those before it. After a scale()
+- * or a rotate() it goes along the turned and scaled axes. */
+-void css__transform_move_by(css_fixed move[6], const css_fixed by[6],
+-		css_fixed rotation, css_fixed scale_x, css_fixed scale_y)
++ * or a rotate() it goes along the turned and scaled axes. (Unit 849: m is all
++ * of these.) */
++void css__transform_move_by(css_fixed move[CSS_VB_MOVES],
++		const css_fixed by[CSS_VB_MOVES], const double m[4])
+ {
+-	double r = FIXTOFLT(rotation) * 3.14159265358979 / 180.0;
++	/* px, em, per cent of the width, and of the height */
++	static const int x[4] = { 0, 4, 2, 6 }, y[4] = { 1, 5, 7, 3 };
+ 	int i;
+ 
+-	for (i = 0; i < 6; i += 2) {
+-		double x = FIXTOFLT(by[i]) * FIXTOFLT(scale_x);
+-		double y = FIXTOFLT(by[i + 1]) * FIXTOFLT(scale_y);
+-
+-		/* (per cent of the width along y cannot be kept: as if not
+-		 * turned) */
+-		if (rotation != 0 && i != 2) {
+-			double t = x * cos(r) - y * sin(r);
++	for (i = 0; i < 4; i++) {
++		double bx = FIXTOFLT(by[x[i]]), by_ = FIXTOFLT(by[y[i]]);
+ 
+-			y = x * sin(r) + y * cos(r);
+-			x = t;
+-		}
+-		move[i] = css_add_fixed(move[i], FLTTOFIX(x));
+-		move[i + 1] = css_add_fixed(move[i + 1], FLTTOFIX(y));
++		move[x[i]] = css_add_fixed(move[x[i]], (css_fixed)
++				lround((m[0] * bx + m[2] * by_) * 1024));
++		move[y[i]] = css_add_fixed(move[y[i]], (css_fixed)
++				lround((m[1] * bx + m[3] * by_) * 1024));
+ 	}
+ }
+ 
++static css_fixed fixed_near(double v)
++{
++	return (css_fixed) lround((v > 255 ? 255 : v < -255 ? -255 : v) * 1024);
++}
++
++/** Unit 849: a matrix as what is kept of it: a skew (x' = x + shear y), after it
++ * the scales, of which only that of x is less than 0 (a mirror image), and then
++ * a turn, in degrees.
++ *
++ * \param move  with the translation; updated
++ * \return false if the angle and the scales are all, and exact as packed
++ */
++bool css__transform_split(const double m[4], css_fixed move[CSS_VB_MOVES])
++{
++	css_fixed *turn = &move[CSS_VB_TURN], *shear = &move[CSS_VB_SHEAR];
++	css_fixed *sx = &move[CSS_VB_SCALE_X], *sy = &move[CSS_VB_SCALE_Y];
++	int i;
++
++	double x = sqrt(m[0] * m[0] + m[1] * m[1]);
++	double det = m[0] * m[3] - m[1] * m[2], a, y, k;
++
++	if (x < 1e-9) {		/* nothing is left of it */
++		*turn = *sx = *shear = 0;
++		*sy = fixed_near(sqrt(m[2] * m[2] + m[3] * m[3]));
++		return true;
++	}
++	a = atan2(m[1], m[0]) * 180.0 / 3.14159265358979323846;
++	y = det / x;
++	k = (m[0] * m[2] + m[1] * m[3]) / x;
++	if (y < 0) {
++		a += a > 0 ? -180 : 180;
++		x = -x;
++		y = -y;
++		k = -k;
++	}
++	*turn = (css_fixed) lround(a * 1024);
++	*sx = fixed_near(x);
++	*sy = fixed_near(y);
++	*shear = fixed_near(k);
++	for (i = 0; i <= CSS_VB_SHEAR; i++)
++		if (move[i] != 0)
++			return true;
++	return *turn % 16 != 0 || *sx % 4 != 0 || *sy % 4 != 0;
++}
++
++/** Unit 849: and back. */
++void css__transform_join(double turn, double sx, double sy, double shear,
++		double m[4])
++{
++	double a = turn * 3.14159265358979323846 / 180.0;
++	double c = cos(a), s = sin(a);
++
++	m[0] = c * sx;
++	m[1] = s * sx;
++	m[2] = c * shear - s * sy;
++	m[3] = s * shear + c * sy;
++}
++
++/** Unit 849: rotate(), rotateX(), rotateY() and rotate3d(), seen from far away:
++ * about the x or y axis it is less high or wide, and from behind a mirror
++ * image. */
++static void turn_about(double x, double y, double z, double deg, double t[4])
++{
++	double a = deg * 3.14159265358979323846 / 180.0;
++	double n = sqrt(x * x + y * y + z * z), s = sin(a), v = 1 - cos(a);
++
++	t[0] = t[3] = 1;
++	t[1] = t[2] = 0;
++	if (n < 1e-9)
++		return;
++	x /= n;
++	y /= n;
++	z /= n;
++	t[0] = 1 + v * (x * x - 1);
++	t[1] = z * s + x * y * v;
++	t[2] = x * y * v - z * s;
++	t[3] = 1 + v * (y * y - 1);
++}
++
+ /** VitaBrowser unit 783: the numbers of matrix() or matrix3d(), which end at
+  * the ')'. \return how many */
+ static int matrix_numbers(const parserutils_vector *vector, int32_t *ctx,
+@@ -203,6 +265,39 @@
+ 	return n;
+ }
+ 
++/** Unit 849: the numbers, percentages (of 1) and angles (in degrees) of a
++ * function. \return how many; 0: it has something else
++ *
++ * \param angles  updated to how many are angles (or 0) */
++static int function_numbers(const parserutils_vector *vector, int32_t *ctx,
++		double v[16], int *angles)
++{
++	const css_token *t;
++	int n = 0;
++
++	*angles = 0;
++
++	while ((t = parserutils_vector_iterate(vector, ctx)) != NULL &&
++			!tokenIsChar(t, ')')) {
++		struct css_math_value a;
++
++		if (t->type == CSS_TOKEN_S || tokenIsChar(t, ','))
++			continue;
++		if (n == 4 || !css__math_token(t, &a))
++			return 0;
++		if (strcmp(a.unit, "%") == 0)
++			a.v /= 100;
++		else if (a.unit[0] == '\0')
++			*angles += a.v == 0;
++		else if (angle_deg(&a))
++			++*angles;
++		else
++			return 0;
++		v[n++] = a.v > 1e5 ? 1e5 : a.v < -1e5 ? -1e5 : a.v;
++	}
++	return n;
++}
++
+ css_error css__parse_macsurf_transform(css_language *c,
+ 		const parserutils_vector *vector, int32_t *ctx,
+ 		css_style *result)
+@@ -211,14 +306,10 @@
+ 	css_error error;
+ 	const css_token *token;
+ 	enum flag_value flag_value;
+-	css_fixed rotation = 0;     /* Q22.10 deg */
+-	css_fixed move[6] = { 0, 0, 0, 0, 0, 0 };	/* unit 783: px, %, em */
+-	/* fixes73: scale defaults to 1.0 (identity). Stored in Q22.10
+-	 * for consistency with the other css_fixed values; cascade
+-	 * packs both into the macsurf_transform_b storage slot. */
+-	css_fixed scale_x = (css_fixed)(1 << 10);  /* 1.0 in Q22.10 */
+-	css_fixed scale_y = (css_fixed)(1 << 10);
+-	int got_any = 0;
++	css_fixed move[CSS_VB_MOVES] = { 0 };	/* unit 783: px, %, em */
++	double m[4] = { 1, 0, 0, 1 };
++	bool got_any = false, moved;
++	int i;
+ 
+ 	token = parserutils_vector_peek(vector, *ctx);
+ 	if (token == NULL) return CSS_INVALID;
+@@ -254,259 +345,121 @@
+ 		return CSS_INVALID;
+ 	}
+ 
+-	/* One or more transform functions. Walk them; recognise rotate,
+-	 * translate, scale, plus the X/Y variants. skew/matrix are V4+. */
+-	while (1) {
+-		const char *fname;
+-		bool is_rotate = false;
+-		bool is_translate = false;
+-		bool is_scale = false;     /* fixes73 */
+-		bool scale_axis_x = false; /* scaleX only */
+-		bool scale_axis_y = false; /* scaleY only */
+-		bool translate_axis_x = false; /* fixes610: translateX only */
+-		bool translate_axis_y = false; /* fixes610: translateY only */
++	/* One or more transform functions. Unit 849: they come to one matrix.
++	 * What is not known is passed over. */
++	while ((token = parserutils_vector_peek(vector, *ctx)) != NULL) {
++		double t[4] = { 1, 0, 0, 1 }, v[16];
++		int32_t arg_ctx;
++		const char *f;
++		size_t len;
++		int n, angles;
+ 
+-		consumeWhitespace(vector, ctx);
+-
+-		token = parserutils_vector_peek(vector, *ctx);
+-		if (token == NULL) break;
+-		if (token->type != CSS_TOKEN_FUNCTION) break;
+-		if (token->idata == NULL) break;
+-
+-		fname = lwc_string_data(token->idata);
+-		if (fname == NULL) break;
+-
+-		/* Identify the function by case-insensitive name. The token
+-		 * idata includes the trailing `(` per libcss convention, so
+-		 * compare without the paren. */
+-		if (strncasecmp(fname, "rotate", 6) == 0 &&
+-				(fname[6] == '(' || fname[6] == '\0')) {
+-			is_rotate = true;
+-		} else if (strncasecmp(fname, "rotateZ", 7) == 0 &&
+-				(fname[7] == '(' || fname[7] == '\0')) {
+-			is_rotate = true;	/* unit 828 */
+-		} else if (strncasecmp(fname, "translateX", 10) == 0 &&
+-				(fname[10] == '(' || fname[10] == '\0')) {
+-			is_translate = true; translate_axis_x = true;
+-		} else if (strncasecmp(fname, "translateY", 10) == 0 &&
+-				(fname[10] == '(' || fname[10] == '\0')) {
+-			is_translate = true; translate_axis_y = true;
+-		} else if (strncasecmp(fname, "translate", 9) == 0 &&
+-				(fname[9] == '(' || fname[9] == '\0')) {
+-			is_translate = true;
+-		} else if (strncasecmp(fname, "translate3d", 11) == 0 &&
+-				(fname[11] == '(' || fname[11] == '\0')) {
+-			/* unit 742: the rewriter turns most into
+-			 * translate(); the third length is not drawn */
+-			is_translate = true;
+-		} else if (strncasecmp(fname, "scaleX", 6) == 0 &&
+-				(fname[6] == '(' || fname[6] == '\0')) {
+-			is_scale = true; scale_axis_x = true;
+-		} else if (strncasecmp(fname, "scaleY", 6) == 0 &&
+-				(fname[6] == '(' || fname[6] == '\0')) {
+-			is_scale = true; scale_axis_y = true;
+-		} else if (strncasecmp(fname, "scale", 5) == 0 &&
+-				(fname[5] == '(' || fname[5] == '\0')) {
+-			is_scale = true;
+-		} else if (strncasecmp(fname, "scale3d", 7) == 0 &&
+-				(fname[7] == '(' || fname[7] == '\0')) {
+-			/* unit 828: the third number is not drawn */
+-			is_scale = true;
++		if (token->type == CSS_TOKEN_S) {
++			parserutils_vector_iterate(vector, ctx);
++			continue;
+ 		}
+-		/* translateX/Y, skew*, matrix → silently ignored
+-		 * for V3. Consume tokens up to the matching ')'. */
++		if (token->type != CSS_TOKEN_FUNCTION || token->idata == NULL)
++			break;
++		f = lwc_string_data(token->idata);
++		len = lwc_string_length(token->idata);
++		if (len > 0 && f[len - 1] == '(')
++			len--;
++#define IS(name) (len == sizeof(name) - 1 && \
++		strncasecmp(f, name, sizeof(name) - 1) == 0)
++		parserutils_vector_iterate(vector, ctx);
++		arg_ctx = *ctx;
++		got_any = true;
+ 
+-		parserutils_vector_iterate(vector, ctx);  /* eat function token */
++		if (IS("translate") || IS("translateX") || IS("translateY") ||
++				IS("translate3d")) {
++			css_fixed by[CSS_VB_MOVES] = { 0 };
++			bool y = IS("translateY"), one = y || IS("translateX");
++			bool got;
+ 
+-		if (is_rotate) {
+-			css_fixed angle = 0;
+-			struct css_math_value v;
+-			consumeWhitespace(vector, ctx);
+-			/* unit 742: every unit; `.25turn` and rad were
+-			 * read as degrees or dropped */
+-			if (css__math_token(parserutils_vector_peek(vector,
+-					*ctx), &v) && (v.unit[0] == '\0' ?
+-						v.v == 0.0 : angle_deg(&v))) {
+-				angle = FLTTOFIX(v.v);
+-				parserutils_vector_iterate(vector, ctx);
+-				/* fixes201: compose multiple rotate() calls
+-				 * by summing the angles. Two rotate(30deg)
+-				 * in one declaration now total 60deg
+-				 * instead of the previous overwrite-last
+-				 * behaviour. Angle stays Q22.10 degrees. */
+-				rotation += angle;
+-				got_any = 1;
+-			}
+-			/* skip until ')' */
+-			consumeWhitespace(vector, ctx);
+-			token = parserutils_vector_iterate(vector, ctx);
+-			while (token != NULL) {
+-				if (token->type == CSS_TOKEN_CHAR &&
+-						token->idata != NULL) {
+-					const char *s = lwc_string_data(token->idata);
+-					if (s != NULL && s[0] == ')') break;
+-				}
+-				token = parserutils_vector_iterate(vector, ctx);
+-			}
+-		} else if (is_translate) {
+-			int32_t arg_ctx = *ctx;
+-			bool got = true;
+-			css_fixed by[6] = { 0, 0, 0, 0, 0, 0 };
+-
+-			/* fixes201/610: compose by accumulating; respect the
+-			 * axis. translateY(v) sets Y; translate() and
+-			 * translateX() set X (translate() also takes a 2nd Y
+-			 * arg after a comma). Unit 742: px and percent apart,
+-			 * `translate(8px, -50%)` moved by 8% of the width. */
+-			consumeWhitespace(vector, ctx);
+-			if (translate_axis_y) {
+-				got = translate_part(c, vector, ctx,
+-						&by[1], &by[3], &by[5]);
+-			} else {
+-				got = translate_part(c, vector, ctx,
+-						&by[0], &by[2], &by[4]);
+-				consumeWhitespace(vector, ctx);
+-				if (got && !translate_axis_x && tokenIsChar(
+-						parserutils_vector_peek(vector,
+-							*ctx), ',')) {
+-					parserutils_vector_iterate(vector, ctx);
+-					consumeWhitespace(vector, ctx);
+-					got = translate_part(c, vector, ctx,
+-							&by[1], &by[3], &by[5]);
+-				}
+-			}
+-			got_any = 1;
+-			if (!got) {
+-				/* as an unknown function: past its own ')' */
+-				*ctx = arg_ctx;
+-				skip_function_args(vector, ctx);
+-				continue;
+-			}
+-			css__transform_move_by(move, by, rotation, scale_x, scale_y);
+-			/* skip until ')' */
++			/* unit 742: px and per cent apart; the third length of
++			 * translate3d() is not drawn */
+ 			consumeWhitespace(vector, ctx);
+-			token = parserutils_vector_iterate(vector, ctx);
+-			while (token != NULL) {
+-				if (token->type == CSS_TOKEN_CHAR &&
+-						token->idata != NULL) {
+-					const char *s = lwc_string_data(token->idata);
+-					if (s != NULL && s[0] == ')') break;
+-				}
+-				token = parserutils_vector_iterate(vector, ctx);
+-			}
+-		} else if (is_scale) {
+-			/* fixes73c: scale() arguments are bare CSS numbers, not
+-			 * lengths or percentages. css__parse_unit_specifier with
+-			 * UNIT_PCT was treating them as percentages and dividing
+-			 * by 100 - turning scale(1.5) into scale(0.015) which
+-			 * collapsed everything to ~0. Read the NUMBER token
+-			 * directly via css__number_from_lwc_string. */
+-			css_fixed sv1 = (css_fixed)(1 << 10);  /* default 1.0 Q22.10 */
+-			css_fixed sv2 = (css_fixed)(1 << 10);
++			got = translate_part(c, vector, ctx, &by[y], &by[2 + y],
++					&by[4 + y]);
+ 			consumeWhitespace(vector, ctx);
+-			token = parserutils_vector_iterate(vector, ctx);
+-			if (scale_number(token, &sv1)) {
+-				sv2 = sv1;
++			if (got && !one && tokenIsChar(parserutils_vector_peek(
++					vector, *ctx), ',')) {
++				parserutils_vector_iterate(vector, ctx);
+ 				consumeWhitespace(vector, ctx);
+-				token = parserutils_vector_peek(vector, *ctx);
+-				if (token != NULL && token->type == CSS_TOKEN_CHAR &&
+-						token->idata != NULL) {
+-					const char *s = lwc_string_data(token->idata);
+-					if (s != NULL && s[0] == ',') {
+-						parserutils_vector_iterate(vector, ctx);
+-						consumeWhitespace(vector, ctx);
+-						token = parserutils_vector_iterate(vector, ctx);
+-						scale_number(token, &sv2);
+-					}
+-				}
+-				/* fixes201: compose multiple scale() calls by
+-				 * multiplying. Scale is multiplicative in
+-				 * fixed-point Q22.10: new = (old * v) >> 10.
+-				 * Initial scale_x/scale_y default to 1.0
+-				 * (1 << 10), so the first scale() multiplies
+-				 * 1.0 * v == v as expected. Subsequent
+-				 * scale() compounds.
+-				 *
+-				 * CW8 PPC int64_t multiply codegen is unsafe
+-				 * (CLAUDE.md gotcha). For typical scale
+-				 * values 0.01..10.0 in Q22.10 (10..10240),
+-				 * the product fits within int32_t (max
+-				 * ~1.05e8 << INT32_MAX), so straight int32
+-				 * arithmetic is sound. Defensive clamp keeps
+-				 * unreasonable input out of the overflow
+-				 * zone. */
+-				/* VitaBrowser unit 619: a negative factor
+-				 * (scaleX(-1), a mirror, not drawn) keeps its
+-				 * magnitude and a zero stays zero. Both were
+-				 * clamped to 1/1024, which the Q8.8 pack
+-				 * rounds to 0: a mirrored icon read as
+-				 * scale(0), and scale(0) as the plotter's
+-				 * identity. */
+-				if (sv1 < 0) sv1 = -sv1;
+-				if (sv1 > 32768) sv1 = 32768;
+-				if (sv2 < 0) sv2 = -sv2;
+-				if (sv2 > 32768) sv2 = 32768;
+-				if (scale_axis_x) {
+-					scale_x = (scale_x * sv1) >> 10;
+-				} else if (scale_axis_y) {
+-					scale_y = (scale_y * sv1) >> 10;
+-				} else {
+-					scale_x = (scale_x * sv1) >> 10;
+-					scale_y = (scale_y * sv2) >> 10;
+-				}
+-				got_any = 1;
+-			}
+-			/* skip until ')' */
+-			consumeWhitespace(vector, ctx);
+-			token = parserutils_vector_iterate(vector, ctx);
+-			while (token != NULL) {
+-				if (token->type == CSS_TOKEN_CHAR &&
+-						token->idata != NULL) {
+-					const char *s = lwc_string_data(token->idata);
+-					if (s != NULL && s[0] == ')') break;
+-				}
+-				token = parserutils_vector_iterate(vector, ctx);
++				got = translate_part(c, vector, ctx, &by[1],
++						&by[3], &by[5]);
+ 			}
+-		} else if (strncasecmp(fname, "matrix", 6) == 0) {
+-			/* unit 783: what a rotation, a scale and a move make
+-			 * of it; it may not be skewed */
+-			int32_t arg_ctx = *ctx;
+-			double m[16];
+-			int n = matrix_numbers(vector, ctx, m);
+-			int col = n == 16 ? 4 : 2;	/* of the y axis */
++			if (got)
++				css__transform_move_by(move, by, m);
++			*ctx = arg_ctx;
++			skip_function_args(vector, ctx);
++			continue;
++		}
++		if (IS("matrix") || IS("matrix3d")) {
++			int col;	/* of the y axis */
+ 
++			n = matrix_numbers(vector, ctx, v);
++			col = n == 16 ? 4 : 2;
+ 			if (n == 6 || n == 16) {
+-				double *e = n == 16 ? m + 12 : m + 4;
+-				css_fixed by[6] = { 0, 0, 0, 0, 0, 0 };
+-				double sx = sqrt(m[0] * m[0] + m[1] * m[1]);
+-				double sy = sqrt(m[col] * m[col] +
+-						m[col + 1] * m[col + 1]);
+-
+-				if (fabs(e[0]) > 1e6 || fabs(e[1]) > 1e6 ||
+-						sx > 32 || sy > 32) {
+-					*ctx = orig_ctx;
+-					return CSS_INVALID;
+-				}
++				css_fixed by[CSS_VB_MOVES] = { 0 };
++				const double *e = n == 16 ? v + 12 : v + 4;
++				int i;
++
++				for (i = 0; i < 2; i++)
++					if (fabs(e[i]) > 1e6 || fabs(v[i]) >
++							255 || fabs(v[col + i])
++							> 255) {
++						*ctx = orig_ctx;
++						return CSS_INVALID;
++					}
+ 				by[0] = FLTTOFIX(e[0]);
+ 				by[1] = FLTTOFIX(e[1]);
+-				css__transform_move_by(move, by, rotation, scale_x, scale_y);
+-				if (sx > 0)
+-					rotation += FLTTOFIX(atan2(m[1], m[0]) *
+-						180.0 / 3.14159265358979);
+-				scale_x = css_multiply_fixed(scale_x,
+-						FLTTOFIX(sx));
+-				scale_y = css_multiply_fixed(scale_y,
+-						FLTTOFIX(sy));
++				css__transform_move_by(move, by, m);
++				t[0] = v[0];
++				t[1] = v[1];
++				t[2] = v[col];
++				t[3] = v[col + 1];
++				css__transform_mul(m, t);
+ 			} else {
+ 				*ctx = arg_ctx;
+ 				skip_function_args(vector, ctx);
+ 			}
+-			got_any = 1;
+-		} else {
+-			/* Unknown / unsupported function - consume to ')' */
+-			skip_function_args(vector, ctx);
+-			got_any = 1;  /* still counts as a valid transform decl */
++			continue;
+ 		}
++		n = function_numbers(vector, ctx, v, &angles);
++		*ctx = arg_ctx;
++		skip_function_args(vector, ctx);
++		if (n == 0)
++			continue;
++		if ((IS("rotate") || IS("rotateX") || IS("rotateY") ||
++				IS("rotateZ") || IS("skew") || IS("skewX") ||
++				IS("skewY")) && angles != n) {
++			*ctx = orig_ctx;	/* rotate(45) */
++			return CSS_INVALID;
++		}
++		if (IS("rotate") || IS("rotateZ"))
++			turn_about(0, 0, 1, v[0], t);
++		else if (IS("rotateX"))
++			turn_about(1, 0, 0, v[0], t);
++		else if (IS("rotateY"))
++			turn_about(0, 1, 0, v[0], t);
++		else if (IS("rotate3d") && n == 4)
++			turn_about(v[0], v[1], v[2], v[3], t);
++		else if (IS("scale") || IS("scale3d")) {
++			t[0] = v[0];
++			t[3] = v[n > 1];
++		} else if (IS("scaleX"))
++			t[0] = v[0];
++		else if (IS("scaleY"))
++			t[3] = v[0];
++		else if (IS("skew") || IS("skewX")) {
++			t[2] = tan(v[0] * 3.14159265358979323846 / 180);
++			if (n > 1)
++				t[1] = tan(v[1] * 3.14159265358979323846 / 180);
++		} else if (IS("skewY"))
++			t[1] = tan(v[0] * 3.14159265358979323846 / 180);
++#undef IS
++		css__transform_mul(m, t);
+ 	}
+ 
+ 	if (!got_any) {
+@@ -515,22 +468,16 @@
+ 	}
+ 
+ 	/* 0x0081: with a translation (unit 783: its px and per cent) */
+-	if (move[0] == 0 && move[1] == 0 && move[2] == 0 && move[3] == 0 &&
+-			move[4] == 0 && move[5] == 0) {
+-		error = css__stylesheet_style_appendOPV(result,
+-				CSS_PROP_MACSURF_TRANSFORM, 0, 0x0080);
+-		if (error != CSS_OK)
+-			return error;
+-		return css__stylesheet_style_vappend(result, 3, rotation,
+-				scale_x, scale_y);
+-	}
++	moved = css__transform_split(m, move);
+ 	error = css__stylesheet_style_appendOPV(result,
+-			CSS_PROP_MACSURF_TRANSFORM, 0, 0x0081);
+-	if (error != CSS_OK)
+-		return error;
+-	return css__stylesheet_style_vappend(result, 9, rotation, scale_x,
+-			scale_y, move[0], move[1], move[2], move[3], move[4],
+-			move[5]);
++			CSS_PROP_MACSURF_TRANSFORM, 0, moved ? 0x0081 : 0x0080);
++	if (error == CSS_OK)
++		error = css__stylesheet_style_vappend(result, 3,
++				move[CSS_VB_TURN], move[CSS_VB_SCALE_X],
++				move[CSS_VB_SCALE_Y]);
++	for (i = 0; moved && error == CSS_OK && i < CSS_VB_MOVES; i++)
++		error = css__stylesheet_style_append(result, move[i]);
++	return error;
+ }
+ 
+ /** VitaBrowser unit 789: what is the same for the properties translate, rotate
+@@ -703,9 +650,8 @@
+ 			}
+ 			if (v.unit[0] != '\0')
+ 				v.v /= 100;
+-			/* (a mirror is not drawn, unit 619) */
+-			v.v = fabs(v.v);
+-			s[n++] = FLTTOFIX(v.v > 32 ? 32 : v.v);
++			s[n++] = FLTTOFIX(v.v > 32 ? 32 : v.v < -32 ? -32 :
++					v.v);	/* (unit 849: or a mirror) */
+ 		}
+ 		parserutils_vector_iterate(vector, ctx);
+ 	}
+diff --git a/src/parse/properties/utils.h b/src/parse/properties/utils.h
+--- a/src/parse/properties/utils.h
++++ b/src/parse/properties/utils.h
+@@ -17,6 +17,7 @@
+ 
+ #include "bytecode/bytecode.h"
+ #include "stylesheet.h"
++#include <libcss/computed.h>
+ #include "parse/language.h"
+ 
+ static inline bool is_css_inherit(css_language *c, const css_token *token)
+@@ -341,7 +342,12 @@
+ 		enum css_calc_func_e func);
+ /** VitaBrowser unit 783: add a translation to those before it (px, per cent and
+  * em, each of x and y); in p_macsurf_transform.c */
+-void css__transform_move_by(css_fixed move[6], const css_fixed by[6],
+-		css_fixed rotation, css_fixed scale_x, css_fixed scale_y);
++void css__transform_move_by(css_fixed move[CSS_VB_MOVES],
++		const css_fixed by[CSS_VB_MOVES], const double m[4]);
++/** Unit 849: transforms as matrices; in p_macsurf_transform.c */
++void css__transform_mul(double m[4], const double t[4]);
++bool css__transform_split(const double m[4], css_fixed move[CSS_VB_MOVES]);
++void css__transform_join(double turn, double sx, double sy, double shear,
++		double m[4]);
+ 
+ #endif
+diff --git a/src/select/autogenerated_computed.h b/src/select/autogenerated_computed.h
+--- a/src/select/autogenerated_computed.h
++++ b/src/select/autogenerated_computed.h
+@@ -287,7 +287,7 @@
+ 	/* VitaBrowser unit 783: the translation: px x, px y, per cent of the
+ 	 * box's width, of its height, em x, em y. Bit 31 of the transform:
+ 	 * there is one. */
+-	css_fixed macsurf_translate[6];
++	css_fixed macsurf_translate[CSS_VB_MOVES];
+ 	/* fixes75: -macsurf-grid: cols (bits 31..16) and rows (bits 15..0).
+ 	 * rows == 0 means auto-rows. */
+ 	int32_t macsurf_grid;
+@@ -521,7 +521,7 @@
+ 	css_fixed vb_tr_scale[2];
+ 	int32_t vb_all_transform;	/* as macsurf_transform */
+ 	int32_t vb_all_transform_b;
+-	css_fixed vb_all_translate[6];
++	css_fixed vb_all_translate[CSS_VB_MOVES];
+ 	/* VitaBrowser unit 791: -webkit-line-clamp (0 inherit, -1 none),
+ 	 * -webkit-box-orient (0 inherit, 1 horizontal, 2 vertical); is display
+ 	 * -webkit-box or -webkit-inline-box (goes with display) */
+diff --git a/src/select/computed.c b/src/select/computed.c
+--- a/src/select/computed.c
++++ b/src/select/computed.c
+@@ -675,7 +675,7 @@
+ 
+ enum css_vb_transform_e css_computed_vb_transform(
+ 		const css_computed_style *style,
+-		enum css_vb_transform_part_e part, css_fixed v[6])
++		enum css_vb_transform_part_e part, css_fixed v[CSS_VB_MOVES])
+ {
+ 	if (part == CSS_VB_TRANSFORM_OWN) {
+ 		int32_t packed = 0;
+@@ -683,7 +683,8 @@
+ 		if (get_macsurf_transform(style, &packed) !=
+ 				CSS_MACSURF_TRANSFORM_SET)
+ 			return CSS_VB_TRANSFORM_NONE;
+-		memcpy(v, style->i.macsurf_translate, 6 * sizeof(v[0]));
++		memcpy(v, style->i.macsurf_translate,
++				sizeof(style->i.macsurf_translate));
+ 		return CSS_VB_TRANSFORM_SET;
+ 	}
+ 	if (part == CSS_VB_TRANSFORM_TRANSLATE)
+diff --git a/src/select/properties/s_macsurf_transform.c b/src/select/properties/s_macsurf_transform.c
+--- a/src/select/properties/s_macsurf_transform.c
++++ b/src/select/properties/s_macsurf_transform.c
+@@ -26,16 +26,11 @@
+  * to land in Q8.8. */
+ static int32_t macsurf_transform_b_pack(css_fixed scale_x, css_fixed scale_y)
+ {
+-	int32_t sx = (int32_t)(scale_x >> 2);
+-	int32_t sy = (int32_t)(scale_y >> 2);
++	int32_t sx = (int32_t)(abs(scale_x) + 2) >> 2;
++	int32_t sy = (int32_t)(abs(scale_y) + 2) >> 2;
+ 	uint32_t out;
+-	/* VitaBrowser unit 619: a negative scale (scaleX(-1), a mirrored
+-	 * icon) keeps its magnitude -- the mirror is not drawn, as before,
+-	 * but the element stays visible. Clamped to 0 it read as scale(0),
+-	 * which redraw now paints as nothing. Only a zero scale is 0. */
+-	if (sx < 0) sx = -sx;
++	/* Unit 849: the sign of it is in macsurf_transform_pack() */
+ 	if (sx > 0xffff) sx = 0xffff;
+-	if (sy < 0) sy = -sy;
+ 	if (sy > 0xffff) sy = 0xffff;
+ 	out = (((uint32_t)sx) << 16) | (uint32_t)sy;
+ 	return (int32_t)out;
+@@ -44,22 +39,28 @@
+ /* fixes71 -- pack the rotation into one int32_t storage slot.
+  *   bit  31     there is a translation (unit 783: macsurf_translate[])
+  *   bits 30..16 rotation angle Q10.6 deg (signed, in (-180, 180])
+- *   bits 15..0  not used
++ *   bits 15..1  not used
++ *   bit  0      it is mirrored first: scaleX(-1) (unit 849)
+  *
+  * Rotation conversion: bytecode rotation arrives as Q22.10 degrees
+  * (the libcss native unit format). Shift right by 4 to land in Q10.6
+  * (one degree = 64 ticks). */
+-static int32_t macsurf_transform_pack(css_fixed rotation, bool translated)
++static int32_t macsurf_transform_pack(css_fixed rotation, bool translated,
++		css_fixed scale_x, css_fixed scale_y)
+ {
+-	int32_t rot_q106 = (int32_t)(rotation >> 4);
++	int32_t rot_q106 = (int32_t)((rotation + 8) >> 4);
+ 	int32_t half = 180 * 64;  /* 180deg in Q10.6 */
+ 	int32_t full = 360 * 64;  /* 360deg in Q10.6 */
+ 
++	/* upside down is a half turn of the mirror image */
++	if (scale_y < 0)
++		rot_q106 += half;
+ 	rot_q106 %= full;
+ 	if (rot_q106 <= -half) rot_q106 += full;
+ 	if (rot_q106 >   half) rot_q106 -= full;
+ 
+ 	return (int32_t) ((translated ? 1u << 31 : 0u) |
++			((scale_x < 0) != (scale_y < 0) ? 1u : 0u) |
+ 			((uint32_t) (rot_q106 & 0x7fff)) << 16);
+ }
+ 
+@@ -68,7 +69,7 @@
+ {
+ 	uint16_t value = CSS_MACSURF_TRANSFORM_INHERIT;
+ 	css_fixed rotation = 0;
+-	css_fixed move[6] = { 0, 0, 0, 0, 0, 0 };	/* unit 783 */
++	css_fixed move[CSS_VB_MOVES] = { 0 };	/* unit 783 */
+ 	css_fixed scale_x = (css_fixed)(1 << 10);  /* identity 1.0 in Q22.10 */
+ 	css_fixed scale_y = (css_fixed)(1 << 10);
+ 	int32_t packed = 0;
+@@ -91,14 +92,15 @@
+ 			scale_y = *((css_fixed *) style->bytecode);
+ 			advance_bytecode(style, sizeof(css_fixed));
+ 			if (getValue(opv) == 0x0081)
+-				for (i = 0; i < 6; i++) {
++				for (i = 0; i < CSS_VB_MOVES; i++) {
+ 					move[i] = *((css_fixed *)
+ 							style->bytecode);
+ 					advance_bytecode(style,
+ 							sizeof(css_fixed));
+ 				}
+ 			packed = macsurf_transform_pack(rotation,
+-					getValue(opv) == 0x0081);
++					getValue(opv) == 0x0081, scale_x,
++					scale_y);
+ 			packed_b = macsurf_transform_b_pack(scale_x, scale_y);
+ 			break;
+ 		}
+@@ -268,14 +270,14 @@
+ VB_TR(vb_scale, CSS_VB_TRANSFORM_SCALE, 2)
+ 
+ /* First translate, then rotate, then scale, then transform (CSS Transforms 2,
+- * 6). As within transform, a turn after an uneven scale is not skewed. */
++ * 6). */
+ void css__combine_transforms(css_computed_style *style)
+ {
+-	css_fixed move[6] = { 0, 0, 0, 0, 0, 0 };
++	css_fixed move[CSS_VB_MOVES] = { 0 };
+ 	css_fixed angle = 0, sx = INTTOFIX(1), sy = INTTOFIX(1);
++	double m[4];
+ 	int32_t own = 0;
+-	bool moved = false;
+-	int i;
++	bool moved;
+ 
+ 	style->i.vb_all_transform = 0;
+ 	style->i.vb_all_transform_b = 0;
+@@ -285,28 +287,40 @@
+ 			style->i.vb_tr_type[2] != CSS_VB_TRANSFORM_SET)
+ 		return;
+ 	if (style->i.vb_tr_type[0] == CSS_VB_TRANSFORM_SET)
+-		memcpy(move, style->i.vb_tr_move, sizeof(move));
++		memcpy(move, style->i.vb_tr_move,
++				sizeof(style->i.vb_tr_move));
+ 	if (style->i.vb_tr_type[1] == CSS_VB_TRANSFORM_SET)
+ 		angle = style->i.vb_tr_angle;
+ 	if (style->i.vb_tr_type[2] == CSS_VB_TRANSFORM_SET) {
+ 		sx = style->i.vb_tr_scale[0];
+ 		sy = style->i.vb_tr_scale[1];
+ 	}
++	css__transform_join(FIXTOFLT(angle), FIXTOFLT(sx), FIXTOFLT(sy), 0, m);
+ 	if (get_macsurf_transform(style, &own) == CSS_MACSURF_TRANSFORM_SET) {
++		const css_fixed *with = style->i.macsurf_translate;
+ 		uint32_t b = (uint32_t) get_macsurf_transform_b_raw(style);
+ 		int32_t turn = (own >> 16) & 0x7fff;
++		double t[4];
+ 
+ 		if (turn & 0x4000)
+ 			turn -= 0x8000;
+-		css__transform_move_by(move, style->i.macsurf_translate,
+-				angle, sx, sy);
+-		angle += turn * 16;	/* Q10.6 to Q22.10 */
+-		sx = css_multiply_fixed(sx, (css_fixed) ((b >> 16) * 4));
+-		sy = css_multiply_fixed(sy, (css_fixed) ((b & 0xffff) * 4));
++		if (own < 0) {
++			css__transform_move_by(move, with, m);
++			css__transform_join(FIXTOFLT(with[CSS_VB_TURN]),
++					FIXTOFLT(with[CSS_VB_SCALE_X]),
++					FIXTOFLT(with[CSS_VB_SCALE_Y]),
++					FIXTOFLT(with[CSS_VB_SHEAR]), t);
++		} else {
++			css__transform_join(turn / 64.0, (own & 1 ? -1 : 1) *
++					(double) (b >> 16) / 256,
++					(b & 0xffff) / 256.0, 0, t);
++		}
++		css__transform_mul(m, t);
+ 	}
+-	for (i = 0; i < 6; i++)
+-		moved = moved || move[i] != 0;
++	moved = css__transform_split(m, move);
+ 	memcpy(style->i.vb_all_translate, move, sizeof(move));
+-	style->i.vb_all_transform = macsurf_transform_pack(angle, moved);
+-	style->i.vb_all_transform_b = macsurf_transform_b_pack(sx, sy);
++	style->i.vb_all_transform = macsurf_transform_pack(move[CSS_VB_TURN],
++			moved, move[CSS_VB_SCALE_X], move[CSS_VB_SCALE_Y]);
++	style->i.vb_all_transform_b = macsurf_transform_b_pack(
++			move[CSS_VB_SCALE_X], move[CSS_VB_SCALE_Y]);
+ }
