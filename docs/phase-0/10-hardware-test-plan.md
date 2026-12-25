@@ -38477,3 +38477,19 @@ Memory-error build (ASan, leaks, UBSan) with units 828 and 829: 874 pages, one r
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate828.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 829: what elements look like without a style
+
+**Problem.** On python.org the bullets of a list were twice as large as in Chromium, "Success Stories" had two lines because the button's negative margin did not count for its width, and on nodejs.org the code sample was divided in the middle of words: `overflow-wrap: break-word` was obeyed in a `<pre>`, whose lines never end. A comparison of 75 elements without a style found more: `<q>` had no quotes, `<small>`, `<big>`, `<sub>` and `<sup>` had other sizes, `<figure>`, nested lists and `<dl>` other margins, a table with `border` got a grey line.
+
+**Fix (patch 829, netsurf).** `default.css`: Chromium's values. `layout.c`, `redraw.c`: disc, circle and square are shapes, not letters of the font: their size comes from the font's ascent, as in Chromium. `layout_text_shatters()` leaves text alone that does not wrap. `layout_internal.h`: a width less than 0 for margins, borders and paddings together is no longer taken for 0; the paddings left and right are rounded together, 22.5px twice is 45.
+
+**Tests.** `HTML-829-defaults`: 75 elements' styles, 9 kinds of text that must not or must be divided, 96 floats, inline-blocks and tables with margins of -60px to 6px and paddings with a fraction (221 of 221 as in Chromium), and a picture with 33 list markers in 11 font sizes and 4 line heights, each where Chromium has it to the pixel. Build 828 has 161 of the 221.. `CSS-list-markers` (unit 582) expected letters for bullets; it expects shapes now.
+10 disarms, 10 noticed.
+728 comparable pages against Chromium's first screens, together with unit 828: mean distance 0.897 before and 0.880 after. Closest gains: VT-text and CSS-grid-uniform-placement.
+Memory-error build (ASan, leaks, UBSan) with units 828 and 829: 874 pages, one report, on CSS-727-drops, in QuickJS's bytecode writer, which runs the same on every page. The address was inside a live block and its shadow bytes said so; 14 repeats were clean. It is taken for a fault of the test computer, whose CPU logs errors, not of the program. The place of a list marker in a line with a fraction and the sizes `smaller` and `larger` in `default.css` came after it.
+
+**Left.** `<optgroup>` and `<option>` outside a `<select>`, `<video>`, `<marquee>` and `<ruby>` have other values than in Chromium. `disclosure-open` and the numbers of lists are still text.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate829.log exit 0, on the stack through the unit before it.

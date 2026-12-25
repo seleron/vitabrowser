@@ -1010,6 +1010,7 @@ HTML-825-unseen-letters file:///app0:/testpages/HTML-825-unseen-letters.html
 JS-826-var-order file:///app0:/testpages/JS-826-var-order.html
 CSS-827-keywords file:///app0:/testpages/CSS-827-keywords.html
 CSS-828-lengths file:///app0:/testpages/CSS-828-lengths.html
+HTML-829-defaults file:///app0:/testpages/HTML-829-defaults.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4572,6 +4573,31 @@ s828=$(pgseg CSS-828-lengths | sed -n 's/.*\(CI828: [0-9]*\/[0-9]* passed\).*/\1
 echo "  CSS-828-lengths: ${s828:-no result} (CI828: 439/439 passed)"
 pgseg CSS-828-lengths | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s828" = "CI828: 439/439 passed" ] || fail "lengths in em, fractions above and below, scale3d() (CSS-828-lengths)"
+# Unit 829: elements without a style, text whose lines never end, negative margins (values are Chromium's).
+s829=$(pgseg HTML-829-defaults | sed -n 's/.*\(CI829: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  HTML-829-defaults: ${s829:-no result} (CI829: 221/221 passed)"
+pgseg HTML-829-defaults | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s829" = "CI829: 221/221 passed" ] || fail "elements without a style (HTML-829-defaults)"
+# ...and the page's 33 list markers are where Chromium draws them, in its sizes (left,top,width,height in cells of 80x60)
+f829=$(ls "$OUT"/snaps/N-*-HTML-829-defaults.png 2>/dev/null | head -1)
+r829=$(python3 - "$ROOT/tools/vita-sim/png-rows-diff.py" "$f829" 2>/dev/null <<'PY' | tail -1
+import importlib.util, sys
+m = importlib.util.spec_from_file_location("d", sys.argv[1]); d = importlib.util.module_from_spec(m)
+a, sys.argv = sys.argv[2], sys.argv[:1] + [sys.argv[2], sys.argv[2]]
+m.loader.exec_module(d)
+r = d.rows(a); b = (len(r[0]) - 1) // 960
+W = "27,4,3,3 27,4,3,3 26,3,5,5 26,8,4,4 26,8,4,4 25,7,6,6 25,20,4,4 25,20,4,4 24,19,6,6 25,4,4,4 25,4,4,4 24,3,6,6 23,7,5,5 23,7,5,5 22,6,7,7 22,12,6,6 22,12,6,6 21,11,8,8 21,20,6,6 21,20,6,6 20,19,8,8 19,7,7,7 19,7,7,7 18,6,9,9 16,13,9,9 16,13,9,9 15,12,11,11 13,21,10,10 13,21,10,10 12,20,12,12 9,18,12,12 9,18,12,12 8,17,14,14".split()
+def box(x0, y0):
+    p = [(x, y) for y in range(60) for x in range(80) if sum(r[y0 + y][1 + b * (x0 + x):][:3]) < 735]
+    if not p: return "none"
+    x, y = [q[0] for q in p], [q[1] for q in p]
+    return "%d,%d,%d,%d" % (min(x), min(y), max(x) - min(x) + 1, max(y) - min(y) + 1)
+G = [box(20 + i * 80, 320 + k * 60) for i in range(11) for k in range(3)]
+print("|%d of 33 %s" % (sum(g == w for g, w in zip(G, W)), " ".join(g + "!" + w for g, w in zip(G, W) if g != w)[:200]))
+PY
+)
+echo "  its list markers: ${r829:-no picture} (33 of 33)"
+case "$r829" in "|33 of 33 "*) ;; *) fail "list markers are not drawn as in Chromium (HTML-829-defaults)";; esac
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -4697,24 +4723,16 @@ ib674r=$(printf '%s\n' "$ib674seg" | sed -n 's/.*\[js\] \(IB674: [0-9]*\/[0-9]* 
 echo "  CSS-674-tallest-ib: ${ib674r:-no result} (IB674: 8/8 passed)"
 [ -n "$ib674seg" ] && printf '%s\n' "$ib674seg" | grep -o '\[js\] IB674 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$ib674r" = "IB674: 8/8 passed" ] || fail "childless inline-block that sets the line height stays at the line top"
-# Unit 582: list markers -- disc U+2022 (was U+00B7), circle U+25E6 (was
-# U+25CB), square U+25AA; the gap a space in the marker's font (was 4 px):
-# the 32px item's marker ends further from its text than the 16px one's.
-# Each marker is drawn after its item's text: the next TEXT line.
+# Unit 582: list markers. Since unit 829 disc, circle and square are drawn as
+# shapes: the first thing drawn after each item's text (HTML-829-defaults has
+# their places and sizes).
 lm582p=$(ls "$R"/*-CSS-list-markers.plot 2>/dev/null | head -1)
-lm582m() {	# the marker run of the item whose text starts with $1: "X glyph"
-	awk -v w="$1" '/^PLOT TEXT X/ { if (hit) { print $4, $8; exit } if ($0 ~ ("STR " w)) hit = 1 }' "$lm582p" 2>/dev/null
+lm582m() {	# what is drawn after the item whose text starts with $1
+	awk -v w="$1" '/^PLOT / && !/^PLOT CLIP/ { if (hit) { print $2; exit } if ($0 ~ ("STR " w)) hit = 1 }' "$lm582p" 2>/dev/null
 }
-lm582tx() { sed -n "s/^PLOT TEXT X \([0-9-]*\) Y [0-9-]* STR $1.*/\1/p" "$lm582p" 2>/dev/null | head -1; }
-lm582d=$(lm582m LMDISC); lm582b=$(lm582m LMBIG); lm582c=$(lm582m LMCIRCLE); lm582s=$(lm582m LMSQUARE)
-echo "  CSS-list-markers: disc [$lm582d] big [$lm582b] circle [$lm582c] square [$lm582s] (glyphs U+2022 U+2022 U+25E6 U+25AA)"
-lm582ok=no
-if [ "${lm582d#* }" = "$(printf '\342\200\242')" ] && [ "${lm582b#* }" = "$(printf '\342\200\242')" ] && \
-   [ "${lm582c#* }" = "$(printf '\342\227\246')" ] && [ "${lm582s#* }" = "$(printf '\342\226\252')" ] && \
-   [ -n "$(lm582tx LMDISC)" ] && [ -n "$(lm582tx LMBIG)" ] && \
-   [ $(( $(lm582tx LMBIG) - ${lm582b%% *} )) -gt $(( $(lm582tx LMDISC) - ${lm582d%% *} )) ]; then lm582ok=yes; fi
-echo "  CSS-list-markers: glyphs and a size-scaled gap ${lm582ok} (yes)"
-[ "$lm582ok" = yes ] || fail "list marker glyphs / gap"
+lm582="$(lm582m LMDISC) $(lm582m LMBIG) $(lm582m LMCIRCLE) $(lm582m LMSQUARE) $(lm582m LMNUM)"
+echo "  CSS-list-markers: disc, big, circle, square, number: $lm582 (PATH PATH PATH RECT TEXT)"
+[ "$lm582" = "PATH PATH PATH RECT TEXT" ] || fail "list markers are not drawn as shapes"
 # Unit 583: a float inside a hoisted stacking context (relative + z-index)
 # whose float container is outside it paints with that stacking context:
 # its yellow content shows over the row's blue (582: blue). Controls: no

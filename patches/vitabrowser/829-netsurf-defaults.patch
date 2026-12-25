@@ -1,0 +1,420 @@
+# netsurf: what elements look like without a style, list markers (patch 829)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 828)
+#
+#
+# - default.css: Chromium's values for abbr, big, del, dfn, dl, fieldset, figure, hr, ins, kbd, nested lists, optgroup, q, rp, small, sub, sup, xmp
+#   and others.
+# - layout.c, private.h: disc, circle and square have Chromium's places and sizes;
+#   no text is divided that does not wrap; widths of floats count negative margins.
+# - layout_internal.h: the paddings left and right are rounded together; a negative margin counts for the smallest and largest width.
+# - redraw.c: draws disc, circle and square as shapes.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -5794,8 +5794,9 @@
+ 					true, true, true, &fixed, &frac);
+ 			calculate_mbp_width(unit_len_ctx, box->style, RIGHT,
+ 					true, true, true, &fixed, &frac);
+-			if (fixed < 0)
+-				fixed = 0;
++			/* unit 829: less than 0 with a negative margin; it
++			 * was taken for 0, and python.org's "Success Stories"
++			 * had 5px too little and two lines */
+ 			if (lh__is_dropdown(box))	/* unit 730 */
+ 				fixed += SELECT_LEFT + SELECT_RIGHT;
+ 
+@@ -6325,7 +6326,8 @@
+ {
+ 	enum css_overflow_wrap_e ow;
+ 
+-	if (layout_is_atomic(b))
++	/* unit 829: not where no line ends at all */
++	if (layout_is_atomic(b) || !layout_text_wraps(b))
+ 		return false;
+ 	if (css_computed_word_break(b->style) == CSS_WORD_BREAK_BREAK_ALL)
+ 		return true;
+@@ -10705,6 +10707,16 @@
+ 	}
+ }
+ 
++/* exported interface documented in html/private.h */
++bool html_marker_is_shape(const struct box *m)
++{
++	return m->object == NULL && m->text != NULL && m->length == 3 &&
++			m->style != NULL &&
++			(memcmp(m->text, "\342\200\242", 3) == 0 ||
++			 memcmp(m->text, "\342\227\246", 3) == 0 ||
++			 memcmp(m->text, "\342\226\252", 3) == 0);
++}
++
+ /**
+  * Layout list markers.
+  *
+@@ -10743,6 +10755,8 @@
+ 	for (child = box->children; child; child = child->next) {
+ 		struct box *marker = child->list_marker;
+ 		if (marker != NULL && marker->style != NULL) {
++			bool spaced = true;
++
+ 			if (child->style != NULL &&
+ 					layout__list_item_is_numerical(child)) {
+ 				if (marker->text == NULL) {
+@@ -10760,6 +10774,32 @@
+ 						&content->unit_len_ctx,
+ 						marker->style) -
+ 						marker->height) / 2;
++			} else if (html_marker_is_shape(marker)) {
++				/* unit 829: Chromium's places and sizes */
++				plot_font_style_t fs;
++				int asc, desc, line_gap, h;
++				/* half of the circle's line is outside */
++				int out = marker->text[1] == '\227' ? 1 : 0;
++
++				font_plot_style_from_css(&content->unit_len_ctx,
++						marker->style, &fs);
++				/* as in line_height_fixed() */
++				fs.size = FIXTOINT(FMUL(css_unit_len2device_px(
++						marker->style,
++						&content->unit_len_ctx,
++						INTTOFIX(1), CSS_UNIT_EM),
++						INTTOFIX(768)));
++				font_plot_style_extents(&fs, &asc, &desc,
++						&line_gap);
++				h = FIXTOINT(line_height_fixed(
++						&content->unit_len_ctx,
++						marker->style)) - asc - desc;
++				marker->width = (asc * 2 / 3 + 1) / 2 + 2 * out;
++				marker->height = marker->width;
++				marker->x = -(asc * 2 / 3 + 7) - out;
++				marker->y = 3 * (asc - asc * 2 / 3) / 2 +
++						(h < 0 ? h - 1 : h) / 2 - out;
++				spaced = false;
+ 			} else if (marker->text) {
+ 				if (marker->width == UNKNOWN_WIDTH) {
+ 					plot_font_style_t fstyle;
+@@ -10788,7 +10828,7 @@
+ 			 * a space in the marker's font, as browsers write the
+ 			 * marker ("\u2022 ", "1. ") -- it was 4 px at any
+ 			 * size */
+-			{
++			if (spaced) {
+ 				int gap = 4;
+ 				if (marker->style != NULL) {
+ 					plot_font_style_t gfs;
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -552,6 +552,33 @@
+ }
+ 
+ /**
++ * VitaBrowser unit 829: the padding of one side, no percentage, in device px.
++ * That of the right and of the bottom is rounded together with the one opposite:
++ * 22.5px twice is 45, not 46.
++ */
++static inline int lh__padding_px(const css_unit_ctx *unit_len_ctx,
++		const css_computed_style *style, unsigned int side,
++		css_fixed value, css_unit unit, int ref)
++{
++	css_fixed v = lh__side_fixed(unit_len_ctx, style, value, unit, ref);
++	css_fixed first = 0;
++
++	if (v < 0)		/* a calc() */
++		v = 0;
++	if (side == RIGHT || side == BOTTOM) {
++		value = 0;
++		unit = CSS_UNIT_PX;
++		padding_funcs[side == RIGHT ? LEFT : TOP](style, &value, &unit);
++		if (unit != CSS_UNIT_PCT)
++			first = lh__side_fixed(unit_len_ctx, style, value,
++					unit, ref);
++		if (first < 0)
++			first = 0;
++	}
++	return FIXTOINT(first + v + F_0_5) - FIXTOINT(first + F_0_5);
++}
++
++/**
+  * VitaBrowser unit 742: a gap in device px. A percentage is of the
+  * container's content box, and of nothing (AUTO) counts as 0.
+  */
+@@ -625,13 +652,8 @@
+ 		if (unit == CSS_UNIT_PCT) {
+ 			*frac += FIXTOFLT(FDIV(value, F_100));
+ 		} else {
+-			/* VitaBrowser patch 338: padding is never negative
+-			 * (a calc() result is clamped at computed-value
+-			 * time) */
+-			int pad = lh__side_px(unit_len_ctx, style,
++			*fixed += lh__padding_px(unit_len_ctx, style, side,
+ 					value, unit, ref);
+-			if (pad > 0)
+-				*fixed += pad;
+ 		}
+ 	}
+ }
+@@ -1087,7 +1109,6 @@
+ {
+ 	struct box *containing_block = NULL;
+ 	unsigned int i;
+-	css_fixed pad_top = 0;	/* unit 828 */
+ 
+ 	if (height != NULL && box->ratio_height) {	/* unit 786 */
+ 		struct box *b = (struct box *) box;
+@@ -1157,8 +1178,6 @@
+ 					true, true, true, &fixed, &frac);
+ 			calculate_mbp_width(unit_len_ctx, style, RIGHT,
+ 					true, true, true, &fixed, &frac);
+-			if (fixed < 0)
+-				fixed = 0;
+ 			*width -= fixed;
+ 		} else {
+ 			*width = AUTO;
+@@ -1349,8 +1368,6 @@
+ 					true, true, true, &fixed, &frac);
+ 			calculate_mbp_width(unit_len_ctx, style, RIGHT,
+ 					true, true, true, &fixed, &frac);
+-			if (fixed < 0)
+-				fixed = 0;
+ 			*max_width -= fixed;
+ 			if (*max_width < 0)
+ 				*max_width = 0;
+@@ -1423,8 +1440,6 @@
+ 					true, true, true, &fixed, &frac);
+ 			calculate_mbp_width(unit_len_ctx, style, RIGHT,
+ 					true, true, true, &fixed, &frac);
+-			if (fixed < 0)
+-				fixed = 0;
+ 			*min_width -= fixed;
+ 			if (*min_width < 0)
+ 				*min_width = 0;
+@@ -1556,23 +1571,8 @@
+ 				padding[i] = FPCT_OF_INT_TOINT(value,
+ 						available_width);
+ 			} else {
+-				padding[i] = lh__side_px(unit_len_ctx, style,
+-						value, unit, available_width);
+-			}
+-			/* unit 828: above and below, the two together are
+-			 * rounded: 10.4px twice is 21, not 20 */
+-			if (i == TOP || i == BOTTOM) {
+-				css_fixed v = lh__side_fixed(unit_len_ctx,
+-						style, value, unit,
+-						available_width);
+-
+-				if (v < 0)
+-					v = 0;
+-				padding[i] = i == TOP ? FIXTOINT(v + F_0_5) :
+-					FIXTOINT(pad_top + v + F_0_5) -
+-					padding[TOP];
+-				if (i == TOP)
+-					pad_top = v;
++				padding[i] = lh__padding_px(unit_len_ctx, style,
++						i, value, unit, available_width);
+ 			}
+ 			/* VitaBrowser patch 338: padding is never negative.
+ 			 * MDN pads its page grid with max(1rem, calc(50vw -
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -555,6 +555,9 @@
+ bool html_redraw_corner_radii(const struct box *box,
+ 		const css_unit_ctx *unit_len_ctx, float scale, float bw,
+ 		float bh, float rx[4], float ry[4]);
++/** VitaBrowser unit 829: is a list marker the disc, circle or square of
++ * box_construct_marker()? They are drawn as shapes, in the sizes browsers have. */
++bool html_marker_is_shape(const struct box *m);
+ /* Fill a rounded rectangle, or with inner != NULL the ring between it
+  * and an inner one (inner = x0 y0 x1 y1, radii irx/iry). */
+ nserror html_redraw_rounded_shape(const struct redraw_context *ctx,
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -1412,6 +1412,49 @@
+ 	return ctx->plot->rectangle(ctx, &st, &rc) == NSERROR_OK;
+ }
+ 
++/** Unit 829: the disc, circle or square of a list item. */
++static bool vb_redraw_marker(const struct redraw_context *ctx,
++		const struct box *m, float x, float y, float scale)
++{
++	const float w = m->width * scale;
++	css_color c = 0;
++	plot_style_t st;
++	struct rect rc;
++
++	if (css_computed_visibility(m->style) != CSS_VISIBILITY_VISIBLE ||
++			m->width <= 0)
++		return true;
++	css_computed_color(m->style, &c);
++	memset(&st, 0, sizeof(st));
++	st.fill_type = PLOT_OP_TYPE_SOLID;
++	st.fill_colour = nscss_color_to_ns(c);
++	if ((c >> 24) != 0xff || g_group_opacity <
++			(plot_style_fixed) PLOT_STYLE_SCALE) {
++		st.opacity = g_group_opacity * (float) (c >> 24) / 255.0f;
++		if (st.opacity <= 0)
++			return true;
++	}
++	if (m->text[1] != '\226') {
++		/* the circle is a line of 1px around the disc's edge, half a
++		 * pixel inside of its box */
++		bool ring = m->text[1] == '\227';
++		float h = ring ? 0.5f * scale : 0, l = h + scale;
++		float r = w / 2 - h, q = w / 2 - l;
++		const float outer[4] = { x + h, y + h, x + w - h, y + w - h };
++		const float inner[4] = { x + l, y + l, x + w - l, y + w - l };
++		const float ro[4] = { r, r, r, r }, ri[4] = { q, q, q, q };
++
++		if (html_redraw_rounded_shape(ctx, &st, NULL, outer, ro, ro,
++				ring ? inner : NULL, ri, ri) == NSERROR_OK)
++			return true;
++	}
++	rc.x0 = x;
++	rc.y0 = y;
++	rc.x1 = x + w;
++	rc.y1 = y + w;
++	return ctx->plot->rectangle(ctx, &st, &rc) == NSERROR_OK;
++}
++
+ /** Unit 730: two joined strokes: a drop-down's arrow, a box's tick. */
+ static bool vb_control_strokes(const struct redraw_context *ctx,
+ 		const float p[6], float width, colour c)
+@@ -7588,7 +7631,15 @@
+ 			return false;
+ 
+ 	/* list marker */
+-	if (box->list_marker) {
++	if (box->list_marker && html_marker_is_shape(box->list_marker)) {
++		if (!vb_redraw_marker(ctx, box->list_marker,
++				(x_parent + box->x + box->list_marker->x -
++				 scrollbar_get_offset(box->scroll_x)) * scale,
++				(y_parent + box->y + box->list_marker->y -
++				 scrollbar_get_offset(box->scroll_y)) * scale,
++				scale))
++			return false;
++	} else if (box->list_marker) {
+ 		if (!html_redraw_box(html, box->list_marker,
+ 				x_parent + box->x -
+ 				scrollbar_get_offset(box->scroll_x),
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -4,7 +4,7 @@
+ 
+ /* Elements ordered as in the HTML 4.01 specification. */
+ 
+-html { display: block; }
++html { display: block; quotes: "\201C" "\201D" "\2018" "\2019"; }
+ 
+ head { display: none; }
+ 
+@@ -28,21 +28,21 @@
+ 
+ em { font-style: italic; }
+ strong { font-weight: bold; }
+-dfn { font-style: italic; text-decoration: underline; }
++dfn { font-style: italic; }
+ code { font-family: monospace; }
+ samp { font-family: monospace; }
+-kbd { font-family: monospace; font-weight: bold; }
++kbd { font-family: monospace; }
+ var { font-style: italic; }
+ cite { font-style: italic; }
+-abbr { font-variant: small-caps; }
+-acronym { font-variant: small-caps; }
++abbr[title], acronym[title] { text-decoration: dotted underline; }	/* unit 829 */
+ 
+ blockquote { display: block; margin: 1__qem 40px 1em; }
+ 
+-q { font-style: italic; }
++q::before { content: open-quote; }	/* unit 829 */
++q::after { content: close-quote; }
+ 
+-sub { vertical-align: sub; font-size: .83em; }
+-sup { vertical-align: super; font-size: .83em; }
++sub { vertical-align: sub; font-size: smaller; }
++sup { vertical-align: super; font-size: smaller; }
+ 
+ p { display: block; margin: 1__qem 0; }
+ 
+@@ -54,10 +54,11 @@
+ [dir=rtl], [dir=RTL], [dir=Rtl] { direction: rtl; }
+ [dir=ltr], [dir=LTR], [dir=Ltr] { direction: ltr; }
+ 
+-pre { display: block; font-family: monospace; white-space: pre; margin: 1__qem 0; }
++pre, listing, plaintext, xmp { display: block; font-family: monospace;
++	white-space: pre; margin: 1__qem 0; }
+ 
+-ins { color: green; text-decoration: underline; }
+-del { color: red; text-decoration: line-through; }
++ins { text-decoration: underline; }
++del { text-decoration: line-through; }
+ 
+ ul { display: block; padding-left: 40px; margin: 1__qem 0 1em;
+ 	list-style-type: disc; }
+@@ -65,10 +66,11 @@
+ 	list-style-type: decimal; }
+ li { display: list-item; }
+ 
+-ul ul { list-style-type: circle; }
+-ul ul ul { list-style-type: square; }
++ul ul, ol ul { list-style-type: circle; }
++ul ul ul, ul ol ul, ol ul ul, ol ol ul { list-style-type: square; }
+ 
+-ol ul, ul ol, ul ul, ol ol { margin-top: 0; margin-bottom: 0; }
++ol ul, ul ol, ul ul, ol ol, dl dl, ul dl, ol dl, dl ul, dl ol {
++	margin-top: 0; margin-bottom: 0; }
+ 
+ dl { display: block; margin: 1__qem 0 1em; }
+ dt { display: block; }
+@@ -80,8 +82,6 @@
+ table { display: table; border-spacing: 2px; box-sizing: border-box;
+ 	text-indent: 0; }
+ 
+-table[border], table[border] td, table[border] tr { border-color: grey; }
+-
+ caption { display: table-caption; text-align: center; }
+ 
+ thead { display: table-header-group; vertical-align: middle; }
+@@ -107,12 +107,12 @@
+ tt { font-family: monospace; }
+ i { font-style: italic; }
+ b { font-weight: bold; }
+-big { font-size: 1.17em; }
+-small { font-size: .83em; }
++big { font-size: larger; }
++small { font-size: smaller; }
+ strike, s { text-decoration: line-through; }
+ u { text-decoration: underline; }
+ 
+-hr { display: block; margin: 0.5em auto; border: 1px inset #888; color: gray; }
++hr { display: block; margin: 0.5em auto; border: 1px inset #808080; color: gray; }
+ hr[noshade] { border-style: solid; }
+ 
+ noframes { display: none; }
+@@ -190,7 +190,7 @@
+  * shrink-to-fit block lifted onto the top border (layout.c,
+  * vb_legend_margins, patch 228), and redraw runs the top border through
+  * the legend's middle with a gap for it. */
+-fieldset { display: block; margin: 0 2px; border: 2px groove #c0c0c0;
++fieldset { display: block; margin: 0 2px; border: 2px groove #efefef;
+ 	padding: 0.35em 0.75em 0.625em; min-width: min-content; }
+ legend { display: block; padding: 0 2px; }
+ fieldset > legend { width: fit-content; }
+@@ -198,9 +198,13 @@
+ noembed, script, style, title { display: none; }
+ 
+ /* HTML5 elements */
+-article, aside, figcaption, figure, footer, header, main, nav, section {
++article, aside, figcaption, figure, footer, header, hgroup, main, nav, search,
++section {
+ 	display: block;
+ }
++figure { margin: 1em 40px; }	/* unit 829 */
++rp { display: none; }
++optgroup { display: block; font-weight: bold; }
+ 
+ mark {
+ 	background: yellow;
