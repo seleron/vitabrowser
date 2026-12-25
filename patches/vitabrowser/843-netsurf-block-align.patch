@@ -1,0 +1,195 @@
+# netsurf: align-content of blocks and table cells; hyphens of an earlier layout (patch 843)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 842)
+#
+#
+# - layout.c: layout_block_align(): align-content other than normal places what is in a block, inline-block or cell, and
+#   makes a block a formatting context of its own (CSS Align 3). layout_center_control() does it, as for buttons.
+#   A cell's floats go down with the rest of it.
+# - layout.c: layout_hyphens_undo(): the pieces of a word that was broken at a hyphen are one again before a new layout.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -126,19 +126,61 @@
+ 			b->gadget->type != GADGET_RADIO;
+ }
+ 
++/**
++ * Unit 843: align-content of a block container, in halves of the room that its
++ * content leaves (CSS Align 3, 6.2); -1: normal. Any but normal makes it a
++ * formatting context of its own.
++ */
++static int layout_block_align(const struct box *b)
++{
++	if (b->style == NULL || b->gadget != NULL || b->object != NULL ||
++	    (b->type != BOX_BLOCK && b->type != BOX_INLINE_BLOCK &&
++	     b->type != BOX_TABLE_CELL))
++		return -1;
++	switch (css_computed_align_content(b->style)) {
++	case CSS_ALIGN_CONTENT_FLEX_START:
++	case CSS_ALIGN_CONTENT_SPACE_BETWEEN:
++		return 0;
++	case CSS_ALIGN_CONTENT_CENTER:
++	case CSS_ALIGN_CONTENT_SPACE_AROUND:
++	case CSS_ALIGN_CONTENT_SPACE_EVENLY:
++		return 1;
++	case CSS_ALIGN_CONTENT_FLEX_END:
++		return 2;
++	default:
++		return -1;
++	}
++}
++
++static void layout_move_children(struct box *box, int x, int y);
++
+ /* unit 730, exported in layout_internal.h */
+ void layout_center_control(struct box *b)
+ {
+ 	struct box *c;
+ 	int top = INT_MAX, bottom = INT_MIN, d;
++	int part = b->type == BOX_TABLE_CELL ? -1 :
++			layout_block_align(b);	/* unit 843 */
+ 
+-	if (b->gadget == NULL || b->height == AUTO || b->style == NULL ||
++	if (b->height == AUTO || b->style == NULL)
++		return;
++	if (part < 0 && (b->gadget == NULL ||
+ 	    (b->type != BOX_BLOCK && b->type != BOX_INLINE_BLOCK) ||
+ 	    (b->gadget->type != GADGET_SUBMIT &&
+ 	     b->gadget->type != GADGET_RESET &&
+ 	     b->gadget->type != GADGET_BUTTON &&
+-	     !lh__is_dropdown(b)))
++	     !lh__is_dropdown(b))))
+ 		return;
++	/* a formatting context has its floats in it */
++	for (c = part < 0 ? NULL : b->float_children; c != NULL;
++			c = c->next_float) {
++		top = min(top, c->y - c->border[TOP].width -
++				(c->margin[TOP] == AUTO ? 0 : c->margin[TOP]));
++		bottom = max(bottom, c->y + c->padding[TOP] + c->height +
++				c->padding[BOTTOM] + c->border[BOTTOM].width +
++				(c->margin[BOTTOM] == AUTO ? 0 :
++				 c->margin[BOTTOM]));
++	}
+ 	for (c = b->children; c != NULL; c = c->next) {
+ 		int above, below;
+ 
+@@ -159,7 +201,16 @@
+ 	}
+ 	if (top > bottom)
+ 		return;
+-	d = b->padding[TOP] + max(0, b->height - (bottom - top)) / 2 - top;
++	d = b->padding[TOP] + max(0, b->height - (bottom - top)) *
++			(part < 0 ? 1 : part) / 2 - top;
++	if (part >= 0) {
++		if (d == 0)
++			return;
++		layout_move_children(b, 0, d);
++		for (c = b->float_children; c != NULL; c = c->next_float)
++			c->y += d;	/* they are placed in b */
++		return;
++	}
+ 	for (c = b->children; d != 0 && c != NULL; c = c->next)
+ 		if (c->style == NULL || (css_computed_position(c->style) !=
+ 				CSS_POSITION_ABSOLUTE &&
+@@ -1949,6 +2000,40 @@
+ }
+ 
+ /**
++ * Unit 843: undo the line breaks of an earlier layout at hyphens. The piece
++ * before one has a text of its own that ends in '-': set in one line with the
++ * rest again, in a wider box or another font, it kept that ("de-livery").
++ */
++static void layout_hyphens_undo(struct box *inline_container)
++{
++	struct box *b, *n, *prev;
++	char *text;
++
++	for (b = inline_container->last; b != NULL; b = prev) {
++		prev = b->prev;
++		n = b->next;
++		if (b->type != BOX_TEXT || b->text == NULL || n == NULL ||
++		    !(n->flags & CLONE) || n->type != BOX_TEXT ||
++		    n->text == NULL)
++			continue;
++		/* the pieces after it still have the box's first text */
++		text = n->text - n->text_before + b->text_before;
++		if (b->text == text)
++			continue;
++		b->text = text;
++		b->length = n->text + n->length - text;
++		b->space = n->space;
++		b->width = UNKNOWN_WIDTH;
++		b->flags &= ~MEASURED;
++		b->next = n->next;
++		if (b->next != NULL)
++			b->next->prev = b;
++		else
++			inline_container->last = b;
++	}
++}
++
++/**
+  * Calculate minimum and maximum width of an inline container.
+  *
+  * \param inline_container  box of type INLINE_CONTAINER
+@@ -1978,6 +2063,7 @@
+ 	*has_height = false;
+ 
+ 	layout_justify_widths(inline_container, false);	/* unit 821 */
++	layout_hyphens_undo(inline_container);
+ 	layout_collapse_spaces(inline_container, font_func, content);
+ 
+ 	for (child = inline_container->children; child; ) {
+@@ -2939,6 +3025,8 @@
+ 		return true;
+ 	if (lh__contained(box) != 0)	/* Unit 814 */
+ 		return true;
++	if (box->type == BOX_BLOCK && layout_block_align(box) >= 0)
++		return true;	/* unit 843 */
+ 	/* unit 788: columns are one too (as at MULTICOL_HINT) */
+ 	return box->type == BOX_BLOCK &&
+ 			((css_computed_column_count(box->style, &count) ==
+@@ -4499,7 +4587,7 @@
+ 	css_unit unit = CSS_UNIT_PX;
+ 	int y;
+ 
+-	if (cell->children == NULL)
++	if (cell->children == NULL || layout_block_align(cell) >= 0)
+ 		return -1;	/* unit 809: nothing to align it by */
+ 	switch (css_computed_vertical_align(cell->style, &value, &unit)) {
+ 	case CSS_VERTICAL_ALIGN_TOP:
+@@ -4705,6 +4793,7 @@
+ 	css_fixed value = 0;
+ 	css_unit unit = CSS_UNIT_PX;
+ 	int content = cell->descendant_y0, down = 0;
++	struct box *f;
+ 	int all = height - cell->border[TOP].width - cell->padding[TOP] -
+ 			cell->border[BOTTOM].width;
+ 	/* beyond its content and its own padding */
+@@ -4713,6 +4802,8 @@
+ 	cell->padding[BOTTOM] = all - cell->height;
+ 	if (baseline >= 0)
+ 		down = ascent - baseline;
++	else if (layout_block_align(cell) >= 0)	/* unit 843: instead of it */
++		down = max(0, spare) * layout_block_align(cell) / 2;
+ 	else if (css_computed_vertical_align(cell->style, &value, &unit) ==
+ 			CSS_VERTICAL_ALIGN_MIDDLE)
+ 		down = spare / 2;
+@@ -4724,6 +4815,8 @@
+ 	cell->padding[TOP] += down;
+ 	cell->padding[BOTTOM] -= down;
+ 	layout_move_children(cell, 0, down);
++	for (f = cell->float_children; f != NULL; f = f->next_float)
++		f->y += down;	/* unit 843 */
+ }
+ 
+ bool layout_table(
+@@ -9161,6 +9254,7 @@
+ 	LINE_FIRST_BASELINE(inline_container) = -1;
+ 	LINE_LAST_BASELINE(inline_container) = -1;
+ 	layout_justify_widths(inline_container, false);	/* unit 821 */
++	layout_hyphens_undo(inline_container);
+ 
+ 	NSLOG(layout, DEBUG,
+ 	      "inline_container %p, width %i, cont %p, cx %i, cy %i",

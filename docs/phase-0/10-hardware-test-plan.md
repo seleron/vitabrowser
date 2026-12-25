@@ -38726,3 +38726,20 @@ Memory-error build (ASan, leaks, UBSan): 902 pages, no report (with 841 and 843)
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate842.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 843: align-content of blocks, and hyphens that stayed
+
+**Problem.** `align-content` did nothing in a normal block (CSS Align 3; browsers have it since 2024), so what is centred with it was at the top. And The Register had "de-livery" in the middle of a line: a word broken at a soft hyphen kept the hyphen when a new layout, with a wider box or the web font, had room for all of it.
+
+**Fix (patch 843).** `layout_block_align()` for blocks, inline-blocks and table cells: a value other than `normal` makes the block a formatting context and moves what is in it, with its floats, by the code that centres a button's content. In a cell it goes before `vertical-align`. `layout_hyphens_undo()` joins the pieces of a broken word before each new layout.
+A cell with `vertical-align: middle` or `bottom` moved its text but not its floats; it moves both now.
+
+**Tests.** `JS-843-block-align`: 52 rows, all with Chromium's values.
+12 disarms, 10 noticed (two only after rows were added). Not noticed: the undoing before the width of a float is measured (that width is not measured again on a change of width), and the line's pointer to its last piece.
+728 comparable pages and the memory-error build as in unit 842: no change, no report.
+
+**Left.** A paragraph after a float with `max-width: 100%` in a narrow box is put beside it, not below (found with a row of this page).
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate843.log exit 0, on the stack through the unit before it.

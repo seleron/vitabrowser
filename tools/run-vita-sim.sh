@@ -1040,6 +1040,7 @@ JS-840-levels file:///app0:/testpages/JS-840-levels.html
 JS-841-linked-sheets file:///app0:/testpages/JS-841-linked-sheets.html
 CSS-842-svg-fit file:///app0:/testpages/CSS-842-svg-fit.html
 JS-842-many-faces file:///app0:/testpages/JS-842-many-faces.html
+JS-843-block-align file:///app0:/testpages/JS-843-block-align.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4730,6 +4731,11 @@ r842=$(pgseg JS-842-many-faces | sed -n "s/.*\(MF842: [0-9]*\/[0-9]* passed\).*/
 echo "  JS-842-many-faces: ${r842:-no result} (MF842: 5/5 passed)"
 pgseg JS-842-many-faces | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r842" = "MF842: 5/5 passed" ] || fail "many web font faces"
+# Unit 843: align-content of blocks, stale hyphens (values are Chromium's).
+r843=$(pgseg JS-843-block-align | sed -n "s/.*\(BA843: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-843-block-align: ${r843:-no result} (BA843: 52/52 passed)"
+pgseg JS-843-block-align | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r843" = "BA843: 52/52 passed" ] || fail "align-content of blocks"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
