@@ -1000,6 +1000,7 @@ JS-816-sheet-race http://127.0.0.1:$HP/JS-816-sheet-race.html
 JS-817-oom http://127.0.0.1:$HP/JS-817-oom.html
 JS-817-nav http://127.0.0.1:$HP/JS-817-nav.html
 HTML-818-column-items file:///app0:/testpages/HTML-818-column-items.html
+HTML-819-flex-content-width file:///app0:/testpages/HTML-819-flex-content-width.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4500,6 +4501,11 @@ s818=$(pgseg HTML-818-column-items | sed -n 's/.*\(CI818: [0-9]*\/[0-9]* passed\
 echo "  HTML-818-column-items: ${s818:-no result} (CI818: 249/249 passed)"
 pgseg HTML-818-column-items | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s818" = "CI818: 249/249 passed" ] || fail "heights of column items (HTML-818-column-items)"
+# Unit 819: the width of a flex container for its content (sizes are Chromium's).
+s819=$(pgseg HTML-819-flex-content-width | sed -n 's/.*\(CI819: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  HTML-819-flex-content-width: ${s819:-no result} (CI819: 838/838 passed)"
+pgseg HTML-819-flex-content-width | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s819" = "CI819: 838/838 passed" ] || fail "content widths of flex containers (HTML-819-flex-content-width)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

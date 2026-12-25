@@ -38302,3 +38302,24 @@ Memory-error build (ASan, leaks, UBSan): 897 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate818.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 819: how wide a flex container is for its content
+
+**Problem.** The search button in gitlab.com's header was 440 px wide instead of 325. It is a flex container in an auto column of a grid, so as wide as its content, and that is a `width: 40vw; max-width: 28vw`. A flex container that takes its width from its content (inline-flex, a float, an auto column, an item of another flex container) added up what is in its items:
+- max-width and min-width of the items did not count, nor did flex-basis;
+- for the min-content width a `width` did not count either: a row of items with set widths could be squeezed to nothing.
+
+Three more came up beside it: an item of a column with a set width went past its own max-width (`width: 300px; max-width: 200px` was 300 px); a loaded picture with a set width did so in a row as well; `flex: 1` on an item with a height, in a column of no set height, was that height instead of the content's.
+
+**Fix (patch 819, netsurf).** `layout.c`: `layout_minmax_flex_item()` finds what an item adds to its container by CSS Flexbox 9.9.3: its width, or in a row its basis (the most of an item that cannot grow, the least of one that cannot shrink), within its limits. A picture keeps the width the flex container found for it. `layout_flex.c`: the limits of a column's item, and the content basis.
+
+**Tests.** `HTML-819-flex-content-width`: 838 cases (33 kinds of items in 11 kinds of containers, and pictures) with Chromium's sizes, 838 of 838; 290 before.
+19 disarms, 16 noticed. Not noticed: a cap by the basis below what the content needs (the last clamp mends it), the width next to a basis that caps it anyway, and the cap on the automatic minimum (unit 749's, unchanged).
+726 comparable pages against Chromium's first screens: the same before and after, but for six pages that depend on timing (JS-module-dedupe, 4/5 in the wide run, gave 5/5 in three runs alone on each build).
+Memory-error build (ASan, leaks, UBSan): 898 pages, no report.
+
+**Left.** An item with `overflow: hidden` and no width still adds 0 to the min-content width of its container (its automatic minimum is 0, its min-content width is not; one value serves for both). At `font-size: 0` a line of inline-blocks is 13 px high instead of theirs. Pictures after the tenth have no size before they are scrolled to (by design).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate819.log exit 0, on the stack through the unit before it.

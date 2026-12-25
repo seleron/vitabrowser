@@ -1,0 +1,253 @@
+# netsurf: how wide a flex container is for its content (patch 819)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 818)
+#
+#
+# - layout.c: layout_minmax_flex_item(): what an item adds to the min- and max-content widths of its container: its width,
+#   its flex-basis in a row, within its min-width and max-width. They were those of what is in the item.
+# - layout_flex.c: an item of a column with a set width keeps to its min-width and max-width.
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -1962,6 +1962,115 @@
+ 	box_minmax_invalidate_tree(box);
+ }
+ 
++/** A min-width or max-width in px, edges as asked; -1 where it says nothing
++ * that is known without the container. */
++static int layout_item_limit(const struct box *item,
++		const css_unit_ctx *unit_len_ctx, bool most)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	int px;
++
++	if (most ? css_computed_max_width(item->style, &len, &unit) !=
++				CSS_MAX_WIDTH_SET :
++			css_computed_min_width(item->style, &len, &unit) !=
++				CSS_MIN_WIDTH_SET)
++		return -1;
++	if (unit == CSS_UNIT_PCT || !css_unit_len2device_px_ref(item->style,
++			unit_len_ctx, len, unit, -1, &px))
++		return -1;
++	return px > 0 ? px : 0;
++}
++
++/**
++ * What an item adds to the min- and max-content widths of its flex container
++ * (CSS Flexbox 9.9.3).
++ *
++ * VitaBrowser unit 819: its own min_width and max_width are of its content:
++ * the flex layout takes them for the automatic minimum and applies the
++ * item's width and limits itself. The container has to count with those:
++ * gitlab.com's search button holds a `width: 40vw; max-width: 28vw` and was
++ * 40vw wide, and a `width: 120px` counted nothing in a min-content width.
++ *
++ * \param[in]  item    an item in flow
++ * \param[in]  row     its container is a row, where flex-basis counts too
++ * \param[out] min     what it adds to the min-content width
++ * \param[out] max     and to the max-content width
++ */
++static void layout_minmax_flex_item(const struct box *item, bool row,
++		const css_unit_ctx *unit_len_ctx, int *min, int *max)
++{
++	int inner = 0, outer = 0, least, most, width = -1;
++	bool sized;
++	float frac = 0;
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++	bool border_box;
++
++	*min = item->min_width;
++	*max = item->max_width;
++	if (item->style == NULL)
++		return;
++
++	/* what lies between the box a width is of, and the margins */
++	border_box = css_computed_box_sizing(item->style) ==
++			CSS_BOX_SIZING_BORDER_BOX;
++	calculate_mbp_width(unit_len_ctx, item->style, LEFT, false, true, true,
++			&inner, &frac);
++	calculate_mbp_width(unit_len_ctx, item->style, RIGHT, false, true,
++			true, &inner, &frac);
++	calculate_mbp_width(unit_len_ctx, item->style, LEFT, true, false,
++			false, &outer, &frac);
++	calculate_mbp_width(unit_len_ctx, item->style, RIGHT, true, false,
++			false, &outer, &frac);
++#define OUTER(px) ((border_box ? max(px, inner) : (px) + inner) + outer)
++
++	sized = item->type != BOX_TABLE && css_computed_width_px(item->style,
++			unit_len_ctx, -1, &width) == CSS_WIDTH_SET &&
++			width >= 0;
++
++	if (row && css_computed_flex_basis(item->style, &len, &unit) ==
++			CSS_FLEX_BASIS_SET) {
++		/* it replaces the width: the least of an item that cannot
++		 * shrink, the most of one that cannot grow, but not less than
++		 * the content needs */
++		css_fixed grow = 0, shrink = INTTOFIX(1);
++
++		if (sized)	/* patch 334 made max_width of the width */
++			*max = *min;
++		if (unit != CSS_UNIT_PCT && css_unit_len2device_px_ref(
++				item->style, unit_len_ctx, len, unit, -1,
++				&width) && width >= 0) {
++			(void) css_computed_flex_shrink(item->style, &shrink);
++			(void) css_computed_flex_grow(item->style, &grow);
++			if (grow == 0)
++				*max = max(*min, min(*max, OUTER(width)));
++			if (shrink == 0) {
++				*min = max(*min, OUTER(width));
++				*max = max(*max, OUTER(width));
++			}
++		}
++	} else if (sized) {
++		*min = *max = OUTER(width);
++	}
++
++	most = layout_item_limit(item, unit_len_ctx, true);
++	if (most >= 0) {
++		*min = min(*min, OUTER(most));
++		*max = min(*max, OUTER(most));
++	}
++	least = layout_item_limit(item, unit_len_ctx, false);
++	if (least >= 0) {
++		*min = max(*min, OUTER(least));
++		*max = max(*max, OUTER(least));
++	}
++#undef OUTER
++	if (*min < 0)
++		*min = 0;
++	if (*max < *min)
++		*max = *min;
++}
++
+ static void layout_minmax_block_inner(
+ 		struct box *block,
+ 		const struct gui_layout_table *font_func,
+@@ -2215,16 +2324,32 @@
+ 			if (lh__box_is_flex_container(block) &&
+ 			    lh__flex_main_is_horizontal(block)) {
+ 				flex_n++;	/* unit 621 */
++				int cmin, cmax, plain;
++
++				layout_minmax_flex_item(child, true,
++						&content->unit_len_ctx,
++						&cmin, &cmax);
+ 				if (block->style != NULL &&
+ 				    css_computed_flex_wrap(block->style) ==
+ 						CSS_FLEX_WRAP_NOWRAP) {
+-					min += child->min_width;
+-				} else {
+-					if (min < child->min_width)
+-						min = child->min_width;
++					min += cmin;
++				} else {	/* its widest item */
++					layout_minmax_flex_item(child, false,
++							&content->unit_len_ctx,
++							&cmin, &plain);
++					if (min < cmin)
++						min = cmin;
+ 				}
+-				max += child->max_width;
++				max += cmax;
+ 
++			} else if (lh__box_is_flex_container(block)) {
++				int cmin, cmax;		/* a column: unit 819 */
++
++				layout_minmax_flex_item(child, false,
++						&content->unit_len_ctx,
++						&cmin, &cmax);
++				min = max(min, cmin);
++				max = max(max, cmax);
+ 			} else {
+ 				if (min < child->min_width)
+ 					min = child->min_width;
+@@ -2275,10 +2400,8 @@
+ 		}
+ 	}
+ 
+-	if (max < min) {
+-		box_dump(stderr, block, 0, true);
+-		assert(0);
+-	}
++	if (max < min)
++		max = min;	/* unit 819: a basis less than the width */
+ 
+ 	/* fixes622: CSS overflow - a box whose overflow-x is other than
+ 	 * `visible` (hidden / scroll / auto) has an automatic minimum
+@@ -9111,11 +9234,12 @@
+ 		 * it: an <img style="max-width:100%"> in a 24 px flex button
+ 		 * stayed 80 x 80 (www.rte.ie's search and menu icons) where
+ 		 * browsers draw it 24 x 24. Unit 787: a larger one is kept
+-		 * too: a picture that grows, or is stretched in a column. */
++		 * too: a picture that grows, or is stretched in a column.
++		 * Unit 819: and one with a width of its own, which the flex
++		 * container has within its limits. */
+ 		int vb_flex_w = (block->parent != NULL &&
+ 				(block->parent->type == BOX_FLEX ||
+ 				 block->parent->type == BOX_INLINE_FLEX) &&
+-				css_w_type != CSS_WIDTH_SET &&
+ 				block->width > 0) ? block->width : -1;
+ 		if (!layout_block_object(block))
+ 			return false;
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -628,10 +628,11 @@
+  *
+  * VitaBrowser unit 749
+  *
+- * \param[in] b  The item, laid out
++ * \param[in] b      The item, laid out
++ * \param[in] least  for that minimum: no more than the height the style sets
+  * \return content height, or the item's own where it is not the sum of blocks
+  */
+-static int layout_flex__content_height(const struct box *b)
++static int layout_flex__content_height(const struct box *b, bool least)
+ {
+ 	css_fixed len = 0;
+ 	css_unit unit = CSS_UNIT_PX;
+@@ -659,7 +660,7 @@
+ 			height = bottom;
+ 	}
+ 
+-	return height < b->height ? height : b->height;
++	return least && b->height < height ? b->height : height;
+ }
+ 
+ /**
+@@ -859,6 +860,13 @@
+ 				target_width = 0;
+ 			}
+ 			b->width = target_width;
++		} else {
++			/* unit 819: its limits are for a set width too; a
++			 * `width: 300px; max-width: 200px` was 300px wide */
++			if (item->max_cross >= 0 && b->width > item->max_cross)
++				b->width = item->max_cross;
++			if (b->width < item->min_cross)
++				b->width = item->min_cross;
+ 		}
+ 
+ 		if (!layout_flex_item(ctx, item, b->width)) {
+@@ -870,13 +878,17 @@
+ 		}
+ 		if (b->type == BOX_TABLE)	/* unit 809: with captions */
+ 			delta_outer_main = lh__delta_outer_main(ctx->flex, b);
+-		item->content_main = layout_flex__content_height(b) +
++		item->content_main = layout_flex__content_height(b, true) +
+ 				delta_outer_main;
+ 	}
+ 
+ 	if (item->base_size == AUTO) {
+ 		if (ctx->horizontal == false) {
+-			item->base_size = b->height;
++			/* unit 819: `content`, or a per cent of no known
++			 * height, is not the height the style sets */
++			item->base_size = item->basis == CSS_FLEX_BASIS_AUTO ?
++					b->height :
++					layout_flex__content_height(b, false);
+ 		} else {
+ 			item->base_size = content_max_width -
+ 					lh__shrink_mbp(ctx->unit_len_ctx, b,
