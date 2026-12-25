@@ -1044,6 +1044,7 @@ JS-843-block-align file:///app0:/testpages/JS-843-block-align.html
 JS-844-position-axes file:///app0:/testpages/JS-844-position-axes.html
 CSS-845-svg-paint file:///app0:/testpages/CSS-845-svg-paint.html
 JS-846-early-floats file:///app0:/testpages/JS-846-early-floats.html
+JS-847-line-over file:///app0:/testpages/JS-847-line-over.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4757,6 +4758,11 @@ r846=$(pgseg JS-846-early-floats | sed -n "s/.*\(EF846: [0-9]*\/[0-9]* passed\).
 echo "  JS-846-early-floats: ${r846:-no result} (EF846: 27/27 passed)"
 pgseg JS-846-early-floats | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r846" = "EF846: 27/27 passed" ] || fail "floats at the start of a line"
+# Unit 847: text goes on after an absolute block (values are Chromium's).
+r847=$(pgseg JS-847-line-over | sed -n "s/.*\(LO847: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-847-line-over: ${r847:-no result} (LO847: 54/54 passed)"
+pgseg JS-847-line-over | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r847" = "LO847: 54/54 passed" ] || fail "a line over an absolute block"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

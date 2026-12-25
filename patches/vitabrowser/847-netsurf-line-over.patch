@@ -1,0 +1,364 @@
+# netsurf: text goes on in its line after an absolutely positioned block (patch 847)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 846)
+#
+#
+# - box_construct.c: inline content after such a box is added to the line container before it (box_out_of_flow()).
+# - box.h, html.c: VB_LINE_OVER: a block with such a line is built again whole when its children change; so is the
+#   parent of an element that goes into the flow or out of it.
+# - layout.c: layout_place_beside_line(): where such a block is without top and bottom: by the line it comes in
+#   (box.h: after_out, set in box_add_child()); layout_inline_parents_shift(): it moves with relatively positioned inline
+#   elements that it is in, by the document.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -113,6 +113,9 @@
+ 					 * as available_width); the
+ 					 * fixes176 ancestor-width
+ 					 * rescue must not override it */
++	VB_LINE_OVER = 1 << 26,	/* unit 847: text of this block goes on in a
++				 * line container before absolutely positioned
++				 * boxes that it comes after */
+ 	VB_TOP_LAYER = 1 << 25,	/* unit 835: a modal dialog or a popover:
+ 				 * drawn over the page, by the viewport */
+ 	VB_QUIRKS = 1 << 24,	/* unit 806: of a page in quirks mode */
+@@ -472,6 +475,11 @@
+ 	 * it is not drawn */
+ 	bool line_cut;
+ 
++	/** VitaBrowser unit 847: of a box in a line that goes on after
++	 * absolutely positioned blocks: how many of the blocks that follow the
++	 * line container it comes after (255: or more) */
++	unsigned char after_out;
++
+ 	/** VitaBrowser unit 831: the box's top, and what comes after it, are
+ 	 * this many 1/64 px below the whole px y and height say (-32 to 31).
+ 	 * Of blocks and line containers in the flow of a block */
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -324,6 +324,25 @@
+ }
+ 
+ /**
++ * Unit 847: is this child of a block absolutely positioned? (In a flex or grid
++ * container it stands between two runs of text, which are items of their own.)
++ */
++static bool box_out_of_flow(const struct box *parent, const struct box *b)
++{
++	uint8_t position;
++
++	if (b->style == NULL || b->type == BOX_INLINE_CONTAINER ||
++			parent->type == BOX_FLEX ||
++			parent->type == BOX_INLINE_FLEX ||
++			parent->type == BOX_GRID ||
++			parent->type == BOX_INLINE_GRID)
++		return false;
++	position = css_computed_position(b->style);
++	return position == CSS_POSITION_ABSOLUTE ||
++			position == CSS_POSITION_FIXED;
++}
++
++/**
+  * Extract transient construction properties
+  *
+  * \param n      Current DOM node to convert
+@@ -412,12 +431,20 @@
+ 		}
+ 	}
+ 
+-	/* Compute current inline container, if any */
+-	if (props->containing_block != NULL &&
+-			props->containing_block->last != NULL &&
+-			props->containing_block->last->type ==
+-				BOX_INLINE_CONTAINER)
+-		props->inline_container = props->containing_block->last;
++	/* Compute current inline container, if any. Unit 847: absolutely
++	 * positioned blocks after it are not in the flow, so the text goes on
++	 * in it; a new one began a new line after each of them. */
++	if (props->containing_block != NULL) {
++		struct box *b = props->containing_block->last;
++
++		while (b != NULL && box_out_of_flow(props->containing_block, b))
++			b = b->prev;
++		if (b != NULL && b->type == BOX_INLINE_CONTAINER) {
++			props->inline_container = b;
++			if (b->next != NULL)
++				props->containing_block->flags |= VB_LINE_OVER;
++		}
++	}
+ }
+ 
+ 
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -315,6 +315,15 @@
+ 
+ 	parent->last = child;
+ 	child->parent = parent;
++
++	if (parent->type == BOX_INLINE_CONTAINER && parent->parent != NULL &&
++			(parent->parent->flags & VB_LINE_OVER) != 0) {
++		const struct box *b;	/* unit 847 */
++
++		for (b = parent->next; b != NULL && child->after_out < 255;
++				b = b->next)
++			child->after_out++;
++	}
+ }
+ 
+ 
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -13263,6 +13263,48 @@
+ 	return 0;
+ }
+ 
++/* Unit 847: is it absolutely positioned? */
++static bool html_rl_box_absolute(const struct box *b)
++{
++	uint8_t p = b == NULL || b->style == NULL ? CSS_POSITION_STATIC :
++			css_computed_position(b->style);
++
++	return p == CSS_POSITION_ABSOLUTE || p == CSS_POSITION_FIXED;
++}
++
++/* Unit 847: a child box that is absolutely positioned and whose element is in
++ * an inline one in pnode */
++static bool html_rl_abs_of_inline(dom_node *pnode, struct box *pbox)
++{
++	struct box *b;
++
++	for (b = pbox->children; b != NULL; b = b->next) {
++		dom_node *up = NULL, *over;
++		bool in = false;
++
++		if (b->node == NULL || !html_rl_box_absolute(b) ||
++		    dom_node_get_parent_node(b->node, &up) != DOM_NO_ERR)
++			continue;
++		if (up == pnode) {
++			dom_node_unref(up);
++			continue;
++		}
++		while (up != NULL && !in) {
++			over = NULL;
++			if (dom_node_get_parent_node(up, &over) != DOM_NO_ERR)
++				over = NULL;
++			dom_node_unref(up);
++			up = over;
++			in = up == pnode;
++		}
++		if (up != NULL)
++			dom_node_unref(up);
++		if (in)
++			return true;
++	}
++	return false;
++}
++
+ static int html_rl_block_change(html_content *c, dom_node *pnode,
+ 		struct box *pbox, double t0)
+ {
+@@ -13334,6 +13376,19 @@
+ 		why = "blocks in a table cell";
+ 	}
+ 
++	/* Unit 847: text goes on in a line before an absolutely positioned
++	 * box, or that box belongs to an inline element: the boxes are not
++	 * where their elements are, so all of it is built again */
++	if ((pbox->flags & VB_LINE_OVER) != 0 ||
++	    html_rl_abs_of_inline(pnode, pbox)) {
++		if (!html_rl_noop_only && pbox->type == BOX_BLOCK &&
++		    pbox->parent != NULL && pbox->object == NULL &&
++		    !HTML_RL_FRAME(pbox))
++			return html_rl_block_whole(c, pnode, pbox, t0,
++					"a line over an absolute box");
++		RL_BNO("a line over an absolute box");
++	}
++
+ 	/* the boxes: blocks only; which ones lost their element */
+ 	for (b = pbox->children; b != NULL; b = b->next) {
+ 		dom_node *parent = NULL;
+@@ -18481,8 +18536,22 @@
+ 		macsurf_debug_log_writef("LIFE rebuild local: restyled block's "
+ 			"parent holds more than blocks, the block built again "
+ 			"whole");
+-		return html_rl_flex_restyle(c, el, ob, t0, old_class, true,
+-				"restyle block, parent holds more than blocks");
++		{
++			/* unit 847: in the flow or out of it: the line before
++			 * it and the one after are one, or two */
++			bool out = html_rl_box_absolute(ob);
++			int r = html_rl_flex_restyle(c, el, ob, t0, old_class,
++				true, "restyle block, parent holds more than "
++				"blocks");
++
++			ob = box_for_node(el);
++			if (r == 0 && ob != NULL &&
++			    html_rl_box_absolute(ob) != out)
++				(void) html_rl_parent_whole(c, el,
++					"an element in or out of the flow: "
++					"the parent");
++			return r;
++		}
+ 	}
+ 	if (!html_rl_block_tag(el) || !html_rl_inline_subtree(el)) {
+ 		/* Patch 376: a block that holds more than text -- child
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -72,6 +72,7 @@
+ #include "html/font.h"
+ #include "html/form_internal.h"
+ #include "html/layout.h"
++#include "html/box_construct.h"
+ #include "html/box_ink.h"
+ #include "html/text_shadow.h"
+ #include "html/layout_internal.h"
+@@ -9539,6 +9540,71 @@
+ 	return ret;
+ }
+ 
++/** Unit 847: is there anything to see of this box in its line? */
++static bool layout_shown_in_line(const struct box *b)
++{
++	switch (b->type) {
++	case BOX_TEXT:
++		return b->width > 0;
++	case BOX_INLINE:
++		return lh__box_is_replace((struct box *) b);
++	case BOX_BR:
++		return true;
++	case BOX_INLINE_BLOCK:
++	case BOX_INLINE_FLEX:
++	case BOX_INLINE_GRID:
++		return b->style == NULL || (css_computed_position(b->style) !=
++					CSS_POSITION_ABSOLUTE &&
++				css_computed_position(b->style) !=
++					CSS_POSITION_FIXED);
++	default:
++		return false;
++	}
++}
++
++/**
++ * Unit 847: text can go on in the line before an absolutely positioned block.
++ * Where such a block is when nothing else says it: below the line that it
++ * comes in, or at the top of that when nothing is before it there.
++ */
++static void layout_place_beside_line(struct box *box)
++{
++	const struct box *line = box, *b, *first;
++	int nth = 0;
++
++	while (line != NULL && line->type != BOX_INLINE_CONTAINER) {
++		if (line->style == NULL || (css_computed_position(line->style)
++				!= CSS_POSITION_ABSOLUTE &&
++				css_computed_position(line->style) !=
++				CSS_POSITION_FIXED))
++			return;
++		line = line->prev;
++		nth++;
++	}
++	if (line == NULL)
++		return;
++	for (b = line->children; b != NULL && b->after_out < min(nth, 255);
++			b = b->next)
++		;
++	if (b == NULL)
++		return;		/* below all of it */
++	first = b;
++	while (!(first->flags & NEW_LINE) && first->prev != NULL)
++		first = first->prev;
++	while (first != b && !layout_shown_in_line(first))
++		first = first->next;
++	if (first == b) {
++		while (!(first->flags & NEW_LINE) && first->prev != NULL)
++			first = first->prev;
++		box->y = line->y + first->line_y;
++		return;
++	}
++	for (b = b->next; b != NULL && !(b->flags & NEW_LINE); b = b->next)
++		;
++	if (b != NULL)
++		box->y = line->y + b->line_y;
++}
++
+ /**
+  * Unit 824: find the size and the margins of a box that no float may be over: one
+  * with a formatting context of its own, a table, or a replaced one. It stands
+@@ -9960,6 +10026,8 @@
+ 				 css_computed_position(box->style) ==
+ 					CSS_POSITION_FIXED)) {
+ 			box->x = box->parent->padding[LEFT];
++			if ((box->parent->flags & VB_LINE_OVER) != 0)
++				layout_place_beside_line(box);
+ 			/* absolute positioned; this element will establish
+ 			 * its own block context when it gets laid out later,
+ 			 * so no need to look at its children now. */
+@@ -12058,6 +12126,8 @@
+ {
+ 	const struct box *line, *i;
+ 
++	if ((b->flags & VB_LINE_OVER) != 0)	/* unit 847 */
++		return true;
+ 	for (line = b->children; line != NULL; line = line->next) {
+ 		if (line->type != BOX_INLINE_CONTAINER)
+ 			continue;
+@@ -12147,6 +12217,40 @@
+ }
+ 
+ /**
++ * Unit 847: how far the inline elements that an absolutely positioned block is
++ * in move it. Text goes on in the line before it, so where those begin and end
++ * there does not tell.
++ */
++static void layout_inline_parents_shift(const css_unit_ctx *unit_len_ctx,
++		const struct box *box, int *x, int *y)
++{
++	dom_node *n = NULL, *up;
++	int ox, oy;
++
++	*x = *y = 0;
++	if (box->node == NULL || box->parent == NULL ||
++			dom_node_get_parent_node(box->node, &n) != DOM_NO_ERR)
++		return;
++	while (n != NULL && n != box->parent->node) {
++		struct box *b = box_for_node(n);
++
++		if (b != NULL && b->type == BOX_INLINE &&
++				b->inline_end != NULL) {
++			layout_relative_offset(unit_len_ctx, b, &ox, &oy);
++			*x += ox;
++			*y += oy;
++		}
++		up = NULL;
++		if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(n);
++		n = up;
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++}
++
++/**
+  * Adjust positions of relatively positioned boxes.
+  *
+  * \param  unit_len_ctx  Length conversion context
+@@ -12196,7 +12300,12 @@
+ 					unit_len_ctx, box, &x, &y);
+ 		else
+ 			x = y = 0;
+-		if ((cut_x != 0 || cut_y != 0) &&
++		if (root->type == BOX_BLOCK && box->style != NULL &&
++				box->type != BOX_INLINE_CONTAINER &&
++				css_computed_position(box->style) ==
++					CSS_POSITION_ABSOLUTE)
++			layout_inline_parents_shift(unit_len_ctx, box, &x, &y);
++		else if ((cut_x != 0 || cut_y != 0) &&
+ 				box->type != BOX_INLINE_CONTAINER &&
+ 				(box->style == NULL ||
+ 				 css_computed_position(box->style) !=

@@ -38792,3 +38792,18 @@ The wide comparison and the memory-error build as in unit 845.
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate846.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 847: text goes on after an absolutely positioned block
+
+**Problem.** `<span>a</span><div style="position:absolute">..</div><span>b</span>` had `b` in a line of its own. Labels for screen readers, menus and tooltips stand like that; the search box in python.org's head was in two lines.
+
+**Fix (patch 847).** What comes after such a block is added to the line container before it, except in flex and grid containers. Where that happened, a change of the children builds the block again whole, and an element that goes into the flow or out of it has its parent built again. An absolutely positioned block in a relatively positioned inline element is moved with it; which inline elements it is in is now asked of the document.
+Without `top` or `bottom`, such a block is below the line it comes in, or at its top when nothing is before it there; it was below all lines up to the next block.
+
+**Tests.** `JS-847-line-over`: 54 rows, all with Chromium's values.
+11 disarms, 9 noticed. Not noticed: that the items of a flex container are left out (the container's own layout undoes it), and the rebuild of an absolute block in an inline element.
+The wide comparison and the memory-error build as in unit 845.
+
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate847.log exit 0, on the stack through the unit before it.
