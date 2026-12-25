@@ -38115,3 +38115,24 @@ Memory-error build (ASan with libcss, leaks, UBSan): 842 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate810.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 811: SVG pictures with gradients, patterns, masks, opacity and text
+
+**Problem.** libsvgtiny gave the page nothing but flat shapes. A gradient was drawn in its last colour (a radial one not at all), and `mask`, `clip-path`, group `opacity`, colours with alpha, `stroke-dasharray`, round corners, `pattern`, a `symbol` with a viewBox and all `<text>` were missing or wrong: logos of debian.org, nodejs.org and many icon sets.
+
+**Fix (patches 811, libsvgtiny and netsurf).** The element code of libsvgtiny is written again (`svgtiny.c`; the gradient file is gone). Its list now has groups, clips, masks and tiles, and a table of gradients and patterns. A diagram with any of that is drawn once by the canvas's rasteriser (`macsurf_canvas_svg()`) into a bitmap that `svg_paint.c` keeps while it is in use, 8 MB at most, and no larger than two screens each. Plain shapes go to the path plotter as before. `drawImage()` of an SVG uses the same code.
+For `<svg>` elements, paints, clips and masks may be in another svg of the page, and the page's CSS counts for `opacity`, `visibility`, `color` and fonts. An SVG with only a viewBox keeps its ratio as an image of any size, a background or a mask.
+
+**Tests.** Points of Chromium's pictures. `CSS-811-svg-inline` and `CSS-811-svg-image` (139 cases, as elements and as images): 2224 of 2224 each. `CSS-811-svg-page` (39 cases with the page's CSS): 640 of 640. With unit 810's build an earlier cut of the same pages (132 cases) had 1244 and 1168 of 2112, and 356 of 640.
+Of 34 parts taken out one by one 31 were noticed. Not noticed: a tile drawn at another scale (only a picture larger than two screens has one), and two short cuts that change no pixel.
+The parser had 780,000 mutated files under ASan and UBSan without a report, after two were mended: arcs with a radius of 1e39 and a viewBox beyond a float. The renderer had 720 more in four pages.
+
+726 still pages against Chromium's picture: mean distance 0.945 -> 0.915, none farther that was not down to loading.
+Memory-error build (ASan with libcss and libsvgtiny, leaks, UBSan): 881 pages, no report.
+
+**Left.** `filter`, `<image>`, `foreignObject`, `marker` and `textPath` are not drawn. Rotated text stays upright. A nested svg or symbol does not cut what hangs out of it. Text with a gradient has its last colour. `fill: url()` from the page's own style sheet is not known to libcss. The `mask` shorthand still loses the background colour.
+The check of `SVG-683-varfill` had the old colour of a gradient drawn flat (219,104,67); it has the right one now (218,115,82; Chromium 217,115,81).
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate811.log exit 0, on the stack through the unit before it.

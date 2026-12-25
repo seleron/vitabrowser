@@ -984,6 +984,9 @@ JS-809-early-float file:///app0:/testpages/JS-809-early-float.html
 CSS-809-inline-painted file:///app0:/testpages/CSS-809-inline-painted.html
 JS-810-items file:///app0:/testpages/JS-810-items.html
 CSS-810-floats file:///app0:/testpages/CSS-810-floats.html
+CSS-811-svg-inline file:///app0:/testpages/CSS-811-svg-inline.html
+CSS-811-svg-image file:///app0:/testpages/CSS-811-svg-image.html
+CSS-811-svg-page file:///app0:/testpages/CSS-811-svg-page.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4386,6 +4389,12 @@ f810=$(pts808 CSS-810-floats samples-810.txt 3)
 echo "  JS-810-items: ${i810:-no result} (IT810: 366/366 passed); CSS-810-floats: ${f810##*|} (1525 of 1525)$(echo "${f810%%|*}" | cut -c1-200)"
 pgseg JS-810-items | grep -o '\[js\] IT810 FAIL.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$i810" = "IT810: 366/366 passed" ] && [ "${f810##*|}" = "1525 of 1525" ] || fail "floats in stacking contexts, white space between items (JS-810-items, CSS-810-floats)"
+# Unit 811: SVG pictures: points of Chromium's, in svg elements, in images, and with the page's CSS around them.
+a811=$(pts808 CSS-811-svg-inline samples-811-inline.txt 6)
+b811=$(pts808 CSS-811-svg-image samples-811-image.txt 6)
+c811=$(pts808 CSS-811-svg-page samples-811-page.txt 6)
+echo "  CSS-811-svg-inline: ${a811:-no picture} (2224 of 2224), CSS-811-svg-image: ${b811:-no picture} (2224 of 2224), CSS-811-svg-page: ${c811:-no picture} (640 of 640)"
+[ "$a811" = "|2224 of 2224" ] && [ "$b811" = "|2224 of 2224" ] && [ "$c811" = "|640 of 640" ] || fail "SVG pictures (CSS-811-svg-inline, CSS-811-svg-image, CSS-811-svg-page)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -4410,16 +4419,17 @@ echo "  SVG-683-varfill: ${sg683r:-no result} (SG683: 4/4 passed)"
 # logo2 undefined (fallback), logo3 defined as #00ff00 in a wrapper
 # (GAP, unit 683 Review 2: no public libcss custom-property accessor,
 # so the literal fallback paints, not green -- see
-# notes/libcss-accessor.md), app icon url(#gradient) flat second
-# stop, centre white rect.
+# notes/libcss-accessor.md), app icon url(#gradient), centre white
+# rect. Unit 811: the gradient is one now (Chromium: 217,115,81); it was
+# painted flat in its second stop, 219,104,67.
 sg683s=$(ls "$OUT"/snaps/N-*-SVG-683-varfill.png 2>/dev/null | head -1)
 sg683px=
 if [ -n "$sg683s" ]; then
 	sg683px=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$sg683s" \
 		24,24 24,72 24,120 8,152 16,160 | awk '{printf "%s,%s,%s ", $2, $3, $4}')
 fi
-echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 217,119,87 219,104,67 250,249,245)"
-[ "$sg683px" = "217,119,87 217,119,87 217,119,87 219,104,67 250,249,245 " ] || fail "inline SVG var() fill paints literal fallback (defined-property gap: notes/libcss-accessor.md), url() gradient paints"
+echo "  SVG-683-varfill pixels: ${sg683px:-none} (217,119,87 217,119,87 217,119,87 218,115,82 250,249,245)"
+[ "$sg683px" = "217,119,87 217,119,87 217,119,87 218,115,82 250,249,245 " ] || fail "inline SVG var() fill paints literal fallback (defined-property gap: notes/libcss-accessor.md), url() gradient paints"
 # Unit 689 (make.wordpress.org): the "Hide welcome box" chevron is a
 # ::after with overflow:auto on a shrink-to-fit inline-block; the
 # scrollbar reserve must not shrink its content area (one line, h 25).

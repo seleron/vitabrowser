@@ -1,0 +1,1855 @@
+# netsurf: SVG pictures: gradients, patterns, masks, clip-path, opacity, dashes and text (patch 811)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 810)
+#
+#
+# - macsurf_canvas.c: macsurf_canvas_svg() draws a libsvgtiny diagram with the canvas's rasteriser: gradients with
+#   their spread, patterns, groups with an opacity, clip-path and mask, dashes, caps and joins, text runs.
+# - svg_paint.c (new): puts a diagram on the page. Plain shapes go to the path plotter as before; what has more
+#   than that is drawn once into a bitmap, kept while it is in use (8 MB at most).
+# - svg.c, vb_inline_svg.c: both draw through it. An SVG image with only a ratio keeps it in a box of any height.
+# - vb_inline_svg.c: paints, clips and masks from another svg of the page, the page's CSS for opacity, visibility,
+#   color and fonts, preserveAspectRatio, and the svg's own style elements.
+# - redraw.c: a background or mask SVG with only a ratio is sized by its viewBox.
+# - main.c: the gate's list of pages may be 1024 long, it reached 769.
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -2180,6 +2180,29 @@
+ 	if (*tile_h < 1) *tile_h = 1;
+ }
+ 
++/**
++ * Unit 811: the natural size of a background image. An SVG with a viewBox and
++ * no size has a ratio only (its content's size is what it was last drawn at):
++ * without a background-size it is as large as fits into the area.
++ */
++static void html_redraw_bg_natural(struct hlcache_handle *image,
++		const css_computed_style *style, int area_w, int area_h,
++		int *nat_w, int *nat_h)
++{
++	float rw, rh, f;
++
++	*nat_w = content_get_width(image);
++	*nat_h = content_get_height(image);
++	if (!svg_content_ratio_only(image, &rw, &rh))
++		return;
++	if (style != NULL && css_computed_background_size(style) != 0)
++		f = 1000 / max(rw, rh);
++	else
++		f = min(area_w / rw, area_h / rh);
++	*nat_w = max(1, (int) (rw * f + 0.5f));
++	*nat_h = max(1, (int) (rh * f + 0.5f));
++}
++
+ /* VitaBrowser unit 627: is s's background image a CSS mask? libcss marks
+  * mask-image's URL with the fragment `#vb-mask` (css__parse_mask_image). */
+ static bool html_redraw_bg_is_mask(const css_computed_style *s)
+@@ -2202,6 +2225,7 @@
+ {
+ 	int bg_tile_w = 0;   /* fixes1048 - resolved ONCE, used by both the */
+ 	int bg_tile_h = 0;   /* background-position math and the plot call. */
++	int nat_w, nat_h;
+ 	bool repeat_x = false;
+ 	bool repeat_y = false;
+ 	bool plot_colour = true;
+@@ -2756,9 +2780,10 @@
+ 		 *
+ 		 * `width`/`height` are still the positioning area here; they are
+ 		 * overwritten with the image's own size further down. */
+-		html_redraw_bg_tile_size(background->style,
+-				content_get_width(background->background),
+-				content_get_height(background->background),
++		html_redraw_bg_natural(background->background,
++				background->style, width, height,
++				&nat_w, &nat_h);	/* unit 811 */
++		html_redraw_bg_tile_size(background->style, nat_w, nat_h,
+ 				(int)ceilf(width * scale),
+ 				(int)ceilf(height * scale),
+ 				scale, &bg_tile_w, &bg_tile_h);
+diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_inline_svg.c
+--- a/content/handlers/html/vb_inline_svg.c
++++ b/content/handlers/html/vb_inline_svg.c
+@@ -56,6 +56,7 @@
+ #include "html/private.h"
+ #include "html/box.h"
+ #include "html/vb_inline_svg.h"
++#include "image/svg_paint.h"
+ #include "html/box_construct.h"	/* patch 357: html_svg_get_style */
+ 
+ extern unsigned long macsurf_reconvert_seq;
+@@ -129,7 +130,6 @@
+ 	const html_content *html;
+ 	const css_computed_style *style;	/* the current parent's */
+ 	char *refs[16];		/* ids that <use> elements point at */
+-	float vb_w, vb_h;	/* the root's viewBox size, 0 if none */
+ 	int nrefs;
+ 	int nodes;
+ };
+@@ -162,6 +162,34 @@
+ 		z->nrefs++;
+ }
+ 
++/* unit 811: what url(#id) names in a fill, a clip-path or a style attribute:
++ * it may be in another <svg> of the page */
++static void note_urls(struct ser *z, const char *p, size_t n)
++{
++	const char *end = p + n, *q;
++
++	while (p < end && (p = memchr(p, 'u', end - p)) != NULL) {
++		dom_string *id = NULL;
++
++		if (end - p < 6 || strncasecmp(p, "url(", 4) != 0) {
++			p++;
++			continue;
++		}
++		for (p += 4; p < end && (isspace((unsigned char)*p) ||
++				*p == '"' || *p == '\''); p++)
++			;
++		for (q = p; q < end && *q != ')' && *q != '"' && *q != '\'' &&
++				!isspace((unsigned char)*q); q++)
++			;
++		if (q > p && *p == '#' && dom_string_create(
++				(const uint8_t *)p, q - p, &id) == DOM_NO_ERR) {
++			note_ref(z, id);
++			dom_string_unref(id);
++		}
++		p = q;
++	}
++}
++
+ /* VitaBrowser patch 344: libsvgtiny (generate_path_sbcurveto) adds the
+  * current point to a RELATIVE smooth quadratic's reflected control point,
+  * which is already absolute, so every `t` after a curve overshoots:
+@@ -586,6 +614,110 @@
+ 	return false;
+ }
+ 
++static float css_opacity(const css_computed_style *s)
++{
++	css_fixed o = INTTOFIX(1);
++
++	css_computed_opacity(s, &o);
++	return FIXTOFLT(o);
++}
++
++static bool has_attr(dom_node *n, const char *name)
++{
++	dom_string *k = NULL;
++	bool has = false;
++
++	if (dom_string_create((const uint8_t *)name, strlen(name), &k) !=
++			DOM_NO_ERR)
++		return false;
++	if (dom_element_has_attribute((dom_element *)n, k, &has) != DOM_NO_ERR)
++		has = false;
++	dom_string_unref(k);
++	return has;
++}
++
++static int css_font_px(const struct ser *z, const css_computed_style *s)
++{
++	css_fixed len = 0;
++	css_unit unit = CSS_UNIT_PX;
++
++	css_computed_font_size(s, &len, &unit);
++	return FIXTOINT(css_unit_font_size_len2pt(s, &z->html->unit_len_ctx,
++			len, unit) * 4 / 3 +
++			FLTTOFIX(0.5));
++}
++
++static bool css_bold(const css_computed_style *s)
++{
++	uint8_t w = css_computed_font_weight(s);
++
++	return w == CSS_FONT_WEIGHT_BOLD || w == CSS_FONT_WEIGHT_600 ||
++			w == CSS_FONT_WEIGHT_700 || w == CSS_FONT_WEIGHT_800 ||
++			w == CSS_FONT_WEIGHT_900;
++}
++
++static uint8_t css_family(const css_computed_style *s)
++{
++	lwc_string **names;
++
++	return css_computed_font_family(s, &names);
++}
++
++/* unit 811: the page's CSS for opacity, visibility and fonts, where it is not
++ * that of the parent. On the root the box has the opacity. */
++static void ser_css(struct ser *z, dom_node *n, const css_computed_style *own,
++		const css_computed_style *up, bool root)
++{
++	const css_computed_style *me = root ? z->style : own;
++	char tmp[48];
++	uint8_t f;
++
++	if (me == NULL || z->html == NULL)
++		return;
++	if (!root) {
++		int o = (int)(css_opacity(me) * 1000 + 0.5f);
++		uint8_t v = css_computed_visibility(me);
++
++		css_color c = 0, d = 0;
++
++		css_computed_color(me, &c);
++		css_computed_color(up, &d);
++		if (c != d && !has_attr(n, "color")) {
++			snprintf(tmp, sizeof(tmp), " color=\"#%02x%02x%02x\"",
++				 (unsigned int)((c >> 16) & 0xff),
++				 (unsigned int)((c >> 8) & 0xff),
++				 (unsigned int)(c & 0xff));
++			sb_str(&z->out, tmp);
++		}
++		if (o < 1000) {
++			snprintf(tmp, sizeof(tmp), " opacity=\"0.%03d\"", o);
++			sb_str(&z->out, tmp);
++		}
++		if (v != css_computed_visibility(up) &&
++				!has_attr(n, "visibility"))
++			sb_str(&z->out, v == CSS_VISIBILITY_VISIBLE ?
++					" visibility=\"visible\"" :
++					" visibility=\"hidden\"");
++	}
++	if ((root || css_font_px(z, me) != css_font_px(z, up)) &&
++			!has_attr(n, "font-size")) {
++		snprintf(tmp, sizeof(tmp), " font-size=\"%d\"",
++				css_font_px(z, me));
++		sb_str(&z->out, tmp);
++	}
++	if ((root || css_bold(me) != css_bold(up)) &&
++			!has_attr(n, "font-weight"))
++		sb_str(&z->out, css_bold(me) ? " font-weight=\"bold\"" :
++				" font-weight=\"normal\"");
++	f = css_family(me);
++	if ((root || f != css_family(up)) && !has_attr(n, "font-family"))
++		sb_str(&z->out, f == CSS_FONT_FAMILY_SERIF ?
++				" font-family=\"serif\"" :
++				f == CSS_FONT_FAMILY_MONOSPACE ?
++				" font-family=\"monospace\"" :
++				" font-family=\"sans-serif\"");
++}
++
+ static void ser_node(struct ser *z, dom_node *n, int depth, bool root)
+ {
+ 	dom_node_type type;
+@@ -603,7 +735,7 @@
+ 	char css_stroke[8];			/* patch 358 */
+ 	bool attr_fill = false, attr_stroke = false, attr_sw = false;
+ 	bool css_stroke_set = false, css_sw_set = false, has_stroke = false;
+-	bool has_sw = false;
++	bool has_sw = false, has_color = false;
+ 	float css_sw = 1;
+ 
+ 	if (depth > 64 || ++z->nodes > 20000 || z->out.oom)
+@@ -638,8 +770,10 @@
+ 		sel = html_svg_get_style(z->html, n, z->style, NULL, NULL);
+ 		if (sel != NULL && sel->styles[CSS_PSEUDO_ELEMENT_NONE] != NULL) {
+ 			own = sel->styles[CSS_PSEUDO_ELEMENT_NONE];
++			/* unit 811: a style element is not shown, but read */
+ 			if (css_computed_display(own, false) ==
+-					CSS_DISPLAY_NONE) {
++					CSS_DISPLAY_NONE &&
++					!dstr_eq(name, "style")) {
+ 				css_select_results_destroy(sel);
+ 				dom_string_unref(name);
+ 				return;
+@@ -779,6 +913,9 @@
+ 			if (dstr_eq(an, "stroke") ||
+ 			    dstr_eq(an, "stroke-width")) {	/* patch 358 */
+ 				bool sw = dstr_eq(an, "stroke-width");
++				if (!sw && vn >= 4 && strncasecmp(vp, "url(",
++						4) == 0)	/* unit 811 */
++					css_stroke_set = false;
+ 				if (sw)
+ 					has_sw = true;
+ 				else
+@@ -804,21 +941,17 @@
+ 			}
+ 			if (dstr_eq(an, "href") || dstr_eq(an, "xlink:href"))
+ 				note_ref(z, av);
+-			if (root && dstr_eq(an, "viewBox") && av != NULL) {
+-				float a0, a1, a2, a3;
+-				char tmp[80];
+-				size_t tn = vn < sizeof(tmp) - 1 ? vn : sizeof(tmp) - 1;
+-				size_t q;
+-				memcpy(tmp, vp, tn);
+-				tmp[tn] = '\0';
+-				for (q = 0; q < tn; q++)
+-					if (tmp[q] == ',')
+-						tmp[q] = ' ';
+-				if (sscanf(tmp, "%f %f %f %f", &a0, &a1, &a2,
+-						&a3) == 4 && a2 > 0 && a3 > 0) {
+-					z->vb_w = a2;
+-					z->vb_h = a3;
+-				}
++			else if (!dstr_eq(an, "d"))
++				note_urls(z, vp, vn);
++			if (dstr_eq(an, "color"))
++				has_color = true;
++			if (dstr_eq(an, "opacity") && own != NULL &&
++			    css_opacity(own) < 1) {	/* below */
++				dom_string_unref(an);
++				if (av != NULL)
++					dom_string_unref(av);
++				dom_node_unref(a);
++				continue;
+ 			}
+ 			sb_str(&z->out, " ");
+ 			/* patch 725: the attribute has its written name now;
+@@ -869,7 +1002,13 @@
+ 			 c / 100, c % 100);
+ 		sb_str(&z->out, sw);
+ 	}
++	ser_css(z, n, own, saved, root);	/* unit 811 */
+ 	if (root) {
++		if (!has_color) {	/* for currentColor in style */
++			sb_str(&z->out, " color=\"");
++			sb_str(&z->out, z->color);
++			sb_str(&z->out, "\"");
++		}
+ 		if (!has_xmlns)
+ 			sb_str(&z->out, " xmlns=\"http://www.w3.org/2000/svg\""
+ 			       " xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+@@ -930,12 +1069,11 @@
+ 	unsigned long seq;
+ 	unsigned long used;
+ 	struct svgtiny_diagram *d;	/* NULL: parse failed, don't retry */
+-	int dx, dy;			/* where the drawing sits in the box */
+ } cache[VB_SVG_CACHE];
+ static unsigned long cache_clock;
+ 
+ static struct svgtiny_diagram *diagram_for(struct box *box, int w, int h,
+-		const html_content *html, int *dx, int *dy)
++		const html_content *html)
+ {
+ 	struct vb_svg_entry *e, *victim = &cache[0];
+ 	struct ser z;
+@@ -948,8 +1086,6 @@
+ 		    e->h == h && e->seq == macsurf_reconvert_seq &&
+ 		    e->used != 0) {
+ 			e->used = ++cache_clock;
+-			*dx = e->dx;
+-			*dy = e->dy;
+ 			return e->d;
+ 		}
+ 		if (e->used < victim->used)
+@@ -993,6 +1129,7 @@
+ 	for (i = 0; i < z.nrefs; i++)
+ 		free(z.refs[i]);
+ 
++	svg_paint_forget(victim->d);
+ 	if (victim->d != NULL)
+ 		svgtiny_free(victim->d);
+ 	victim->box = box;
+@@ -1003,31 +1140,13 @@
+ 	victim->used = ++cache_clock;
+ 	victim->d = NULL;
+ 
+-	/* preserveAspectRatio's default, xMidYMid meet: the viewBox scaled
+-	 * to fit the box and centred, not stretched to fill it (the
+-	 * claude.ai wordmark and Google's G came out distorted) */
+-	victim->dx = victim->dy = 0;
+-	if (z.vb_w > 0 && z.vb_h > 0) {
+-		float sc = (float)w / z.vb_w;
+-		if ((float)h / z.vb_h < sc)
+-			sc = (float)h / z.vb_h;
+-		if (sc > 0) {
+-			int nw = (int)(z.vb_w * sc + 0.5f);
+-			int nh = (int)(z.vb_h * sc + 0.5f);
+-			if (nw > 0 && nh > 0) {
+-				victim->dx = (w - nw) / 2;
+-				victim->dy = (h - nh) / 2;
+-				w = nw;
+-				h = nh;
+-			}
+-		}
+-	}
+-	*dx = victim->dx;
+-	*dy = victim->dy;
+ 	if (!z.out.oom && z.out.s != NULL) {
+ 		struct svgtiny_diagram *d = svgtiny_create();
+ 		if (d != NULL) {
+-			svgtiny_code code = svgtiny_parse(d, z.out.s, z.out.n,
++			svgtiny_code code;
++
++			d->in_page = 1;		/* unit 811 */
++			code = svgtiny_parse(d, z.out.s, z.out.n,
+ 				nsurl_access(html->base_url), w, h);
+ 			if (code == svgtiny_OK)
+ 				victim->d = d;
+@@ -1190,80 +1309,14 @@
+ 		const html_content *html)
+ {
+ 	struct svgtiny_diagram *d;
+-	float transform[6];
+-	unsigned int i;
+-	plot_style_fixed group = html_redraw_group_opacity();	/* patch 315 */
+ 
+ 	if (box == NULL || box->node == NULL || width <= 0 || height <= 0 ||
+ 	    width > 4096 || height > 4096)
+ 		return true;
+-	{
+-		int dx = 0, dy = 0;
+-		d = diagram_for(box, width, height, html, &dx, &dy);
+-		if (d == NULL || d->width <= 0 || d->height <= 0)
+-			return true;
+-		/* the diagram was parsed at its drawn size */
+-		transform[0] = 1;
+-		transform[1] = 0;
+-		transform[2] = 0;
+-		transform[3] = 1;
+-		transform[4] = x + dx;
+-		transform[5] = y + dy;
+-	}
+-
+-#define BGR(c) (((svgtiny_RED((c))) | (svgtiny_GREEN((c)) << 8) | \
+-		 (svgtiny_BLUE((c)) << 16)))
+-	for (i = 0; i != d->shape_count; i++) {
+-		plot_style_t ps;
+-
+-		if (d->shape[i].path == NULL)
+-			continue;	/* text: not drawn */
+-		memset(&ps, 0, sizeof(ps));
+-		if (d->shape[i].stroke == svgtiny_TRANSPARENT) {
+-			ps.stroke_type = PLOT_OP_TYPE_NONE;
+-			ps.stroke_colour = NS_TRANSPARENT;
+-		} else {
+-			ps.stroke_type = PLOT_OP_TYPE_SOLID;
+-			ps.stroke_colour = BGR(d->shape[i].stroke);
+-		}
+-		/* unit 707: the shape's width is already in diagram
+-		 * px (scaled by the transform); keep its fraction,
+-		 * and pass cap / join / miter limit through to the
+-		 * path plotter. */
+-		ps.stroke_width = (plot_style_fixed)(
+-	/* QC 753: page-controlled; the cast overflowed (UB)
+-	 * for stroke-width="1e9" or a huge transform */
+-	d->shape[i].stroke_width > 0 ?
+-	(d->shape[i].stroke_width < 100000.0f ?
+-	d->shape[i].stroke_width : 100000.0f) *
+-	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+-		ps.stroke_cap = d->shape[i].stroke_cap;
+-		ps.stroke_join = d->shape[i].stroke_join;
+-		ps.stroke_miterlimit = (plot_style_fixed)(
+-	d->shape[i].stroke_miterlimit > 0 ?
+-	(d->shape[i].stroke_miterlimit < 100000.0f ?
+-	d->shape[i].stroke_miterlimit : 100000.0f) *
+-	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+-		if (d->shape[i].fill == svgtiny_TRANSPARENT) {
+-			ps.fill_type = PLOT_OP_TYPE_NONE;
+-			ps.fill_colour = NS_TRANSPARENT;
+-		} else {
+-			ps.fill_type = d->shape[i].fill_evenodd ?
+-				PLOT_OP_TYPE_SOLID_EVENODD :	/* 711 */
+-				PLOT_OP_TYPE_SOLID;
+-			ps.fill_colour = BGR(d->shape[i].fill);
+-		}
+-		/* VitaBrowser patch 315: the shapes paint at the composed
+-		 * group opacity (0 = unset = solid when the group is full). */
+-		if (group < (plot_style_fixed)PLOT_STYLE_SCALE)
+-			ps.opacity = group;
+-		if (ctx->plot->path(ctx, &ps, d->shape[i].path,
+-				d->shape[i].path_length, transform) !=
+-				NSERROR_OK)
+-			return false;
+-	}
+-#undef BGR
+-	return true;
++	d = diagram_for(box, width, height, html);
++	return d == NULL || svg_paint(d, x, y, width, height,
++			html_redraw_group_opacity(),	/* patch 315 */
++			NULL, ctx);
+ }
+ 
+ /* exported interface documented in html/vb_inline_svg.h */
+@@ -1272,6 +1325,7 @@
+ 	int i;
+ 
+ 	for (i = 0; i < VB_SVG_CACHE; i++) {
++		svg_paint_forget(cache[i].d);
+ 		if (cache[i].d != NULL)
+ 			svgtiny_free(cache[i].d);
+ 		memset(&cache[i], 0, sizeof(cache[i]));
+diff --git a/content/handlers/image/Makefile b/content/handlers/image/Makefile
+--- a/content/handlers/image/Makefile
++++ b/content/handlers/image/Makefile
+@@ -10,7 +10,7 @@
+ S_IMAGE_$(NETSURF_USE_JPEGXL) += jpegxl.c
+ S_IMAGE_$(NETSURF_USE_ROSPRITE) += nssprite.c
+ S_IMAGE_$(NETSURF_USE_PNG) += png.c
+-S_IMAGE_$(NETSURF_USE_NSSVG) += svg.c
++S_IMAGE_$(NETSURF_USE_NSSVG) += svg.c svg_paint.c
+ S_IMAGE_$(NETSURF_USE_RSVG) += rsvg$(RSVG_API).c
+ S_IMAGE_$(NETSURF_USE_VIDEO) += video.c
+ S_IMAGE_$(NETSURF_USE_WEBP) += webp.c
+diff --git a/content/handlers/image/svg.c b/content/handlers/image/svg.c
+--- a/content/handlers/image/svg.c
++++ b/content/handlers/image/svg.c
+@@ -23,6 +23,7 @@
+ 
+ #include <assert.h>
+ #include <limits.h>
++#include <math.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>	/* unit 565: sscanf */
+@@ -39,6 +40,7 @@
+ #include "content/hlcache.h"	/* unit 565 */
+ 
+ #include "image/svg.h"
++#include "image/svg_paint.h"
+ 
+ typedef struct svg_content {
+ 	struct content base;
+@@ -302,6 +304,7 @@
+ 		if (svg->current_width != INT_MAX) {
+ 			struct svgtiny_diagram *fresh = svgtiny_create();
+ 			if (fresh != NULL) {
++				svg_paint_forget(svg->diagram);
+ 				svgtiny_free(svg->diagram);
+ 				svg->diagram = fresh;
+ 			}
+@@ -339,133 +342,6 @@
+ }
+ 
+ static bool
+-svg_redraw_internal(svg_content *svg,
+-		    int x,
+-		    int y,
+-		    int width,
+-		    int height,
+-		    const struct rect *clip,
+-		    const struct redraw_context *ctx,
+-		    float scale,
+-		    colour background_colour,
+-		    unsigned char opacity)
+-{
+-	float transform[6];
+-	struct svgtiny_diagram *diagram = svg->diagram;
+-	int px, py;
+-	unsigned int i;
+-	plot_font_style_t fstyle = *plot_style_font;
+-	plot_style_t pstyle;
+-	nserror res;
+-
+-	assert(diagram);
+-
+-	/* VitaBrowser patch 319 (doc 24 stage 2): an SVG image (<img> or
+-	 * background) paints at the composed group opacity it was given in
+-	 * content_redraw_data. pstyle was a stack value whose opacity,
+-	 * radius and shadow fields were never set -- the vita path op reads
+-	 * the opacity since patch 315 -- so it is zeroed here. */
+-	memset(&pstyle, 0, sizeof(pstyle));
+-	pstyle.opacity = BITMAPF_OPACITY_FIXED(opacity);
+-	fstyle.opacity = BITMAPF_OPACITY_FIXED(opacity);
+-
+-	transform[0] = (float) width / (float) svg->base.width;
+-	transform[1] = 0;
+-	transform[2] = 0;
+-	transform[3] = (float) height / (float) svg->base.height;
+-	transform[4] = x;
+-	transform[5] = y;
+-
+-#define BGR(c) (((svgtiny_RED((c))) |					\
+-		 (svgtiny_GREEN((c)) << 8) |				\
+-		 (svgtiny_BLUE((c)) << 16)))
+-
+-	for (i = 0; i != diagram->shape_count; i++) {
+-		if (diagram->shape[i].path) {
+-			/* stroke style */
+-			if (diagram->shape[i].stroke == svgtiny_TRANSPARENT) {
+-				pstyle.stroke_type = PLOT_OP_TYPE_NONE;
+-				pstyle.stroke_colour = NS_TRANSPARENT;
+-			} else {
+-				pstyle.stroke_type = PLOT_OP_TYPE_SOLID;
+-				pstyle.stroke_colour = svg_tint_on ?
+-					svg_tint_colour :
+-					BGR(diagram->shape[i].stroke);
+-			}
+-			/* unit 707: the shape's width is already in
+-			 * diagram px (scaled by the transform); keep
+-			 * its fraction, and pass cap / join / miter
+-			 * limit through to the path plotter. */
+-			pstyle.stroke_width = (plot_style_fixed)(
+-	/* QC 753: page-controlled; the cast overflowed (UB)
+-	 * for stroke-width="1e9" or a huge transform */
+-	diagram->shape[i].stroke_width > 0 ?
+-	(diagram->shape[i].stroke_width < 100000.0f ?
+-	diagram->shape[i].stroke_width : 100000.0f) *
+-	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+-			pstyle.stroke_cap = diagram->shape[i].stroke_cap;
+-			pstyle.stroke_join = diagram->shape[i].stroke_join;
+-			pstyle.stroke_miterlimit = (plot_style_fixed)(
+-	diagram->shape[i].stroke_miterlimit > 0 ?
+-	(diagram->shape[i].stroke_miterlimit < 100000.0f ?
+-	diagram->shape[i].stroke_miterlimit : 100000.0f) *
+-	(float)PLOT_STYLE_SCALE + 0.5f : 0);
+-
+-			/* fill style */
+-			if (diagram->shape[i].fill == svgtiny_TRANSPARENT) {
+-				pstyle.fill_type = PLOT_OP_TYPE_NONE;
+-				pstyle.fill_colour = NS_TRANSPARENT;
+-			} else {
+-				pstyle.fill_type = diagram->shape[i].fill_evenodd ?
+-					PLOT_OP_TYPE_SOLID_EVENODD :	/* 711 */
+-					PLOT_OP_TYPE_SOLID;
+-				pstyle.fill_colour = svg_tint_on ?
+-					svg_tint_colour :
+-					BGR(diagram->shape[i].fill);
+-			}
+-
+-			/* draw the path */
+-			res = ctx->plot->path(ctx,
+-					&pstyle,
+-					diagram->shape[i].path,
+-					diagram->shape[i].path_length,
+-					transform);
+-			if (res != NSERROR_OK) {
+-				return false;
+-			}
+-
+-		} else if (diagram->shape[i].text) {
+-			px = transform[0] * diagram->shape[i].text_x +
+-				transform[2] * diagram->shape[i].text_y +
+-				transform[4];
+-			py = transform[1] * diagram->shape[i].text_x +
+-				transform[3] * diagram->shape[i].text_y +
+-				transform[5];
+-
+-			fstyle.background = 0xffffff;
+-			fstyle.foreground = svg_tint_on ?
+-				svg_tint_colour :
+-				0x000000;	/* unit 627, 691b */
+-			fstyle.size = (8 * PLOT_STYLE_SCALE) * scale;
+-
+-			res = ctx->plot->text(ctx,
+-					      &fstyle,
+-					      px, py,
+-					      diagram->shape[i].text,
+-					      strlen(diagram->shape[i].text));
+-			if (res != NSERROR_OK) {
+-				return false;
+-			}
+-		}
+-	}
+-
+-#undef BGR
+-
+-	return true;
+-}
+-
+-
+-static bool
+ svg_redraw_tiled_internal(svg_content *svg,
+ 			  struct content_redraw_data *data,
+ 			  const struct rect *clip,
+@@ -495,13 +371,12 @@
+ 	/* Repeatedly plot the SVG across the area */
+ 	for (y = y0; y < y1; y += data->height) {
+ 		for (x = x0; x < x1; x += data->width) {
+-			if (!svg_redraw_internal(svg, x, y,
+-						 data->width, data->height,
+-						 clip, ctx, data->scale,
+-						 data->background_colour,
+-						 data->opacity)) {
++			if (!svg_paint(svg->diagram, x, y,
++					data->width, data->height,
++					BITMAPF_OPACITY_FIXED(data->opacity),
++					svg_tint_on ? &svg_tint_colour : NULL,
++					ctx))
+ 				return false;
+-			}
+ 		}
+ 	}
+ 
+@@ -531,13 +406,23 @@
+ 	if (c->width <= 0 || c->height <= 0)
+ 		return true;
+ 
++	/* unit 811: one with only a ratio fills what it is shown in, in that
++	 * ratio. Layout asks for a new width only: with another height it was
++	 * stretched. */
++	if (!svg->root_scanned)
++		svg_scan_root(svg);
++	if (svg->ratio_only && data->width > 0 && data->height > 0 &&
++			fabsf((float) data->width * c->height -
++			(float) data->height * c->width) >
++			(float) max(c->width, c->height))
++		svg_reformat(c, data->width, data->height);
++
+ 	if ((data->repeat_x == false) && (data->repeat_y == false)) {
+ 		/* Simple case: SVG is not tiled */
+-		return svg_redraw_internal(svg, data->x, data->y,
++		return svg_paint(svg->diagram, data->x, data->y,
+ 				data->width, data->height,
+-				clip, ctx, data->scale,
+-				data->background_colour,
+-				data->opacity);
++				BITMAPF_OPACITY_FIXED(data->opacity),
++				svg_tint_on ? &svg_tint_colour : NULL, ctx);
+ 	}
+ 
+ 	return svg_redraw_tiled_internal(svg, data, clip, ctx);
+@@ -552,6 +437,7 @@
+ {
+ 	svg_content *svg = (svg_content *) c;
+ 
++	svg_paint_forget(svg->diagram);
+ 	if (svg->diagram != NULL)
+ 		svgtiny_free(svg->diagram);
+ }
+diff --git a/content/handlers/image/svg_paint.c b/content/handlers/image/svg_paint.c
+--- /dev/null
++++ b/content/handlers/image/svg_paint.c
+@@ -0,0 +1,279 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ */
++
++/** \file
++ * A libsvgtiny diagram on the page (unit 811). See svg_paint.h.
++ */
++
++#include <math.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <svgtiny.h>
++
++#include "utils/utils.h"
++#include "netsurf/bitmap.h"
++#include "netsurf/plotters.h"
++#include "desktop/gui_internal.h"
++#include "desktop/gui_table.h"
++
++#ifdef WITH_QUICKJS
++#include "javascript/quickjs/macsurf_canvas.h"
++#endif
++
++#include "image/svg_paint.h"
++
++#define BGR(c) (svgtiny_RED(c) | (svgtiny_GREEN(c) << 8) | \
++		(svgtiny_BLUE(c) << 16))
++
++/* ---- pictures ------------------------------------------------------------ */
++
++#define KEEP_PICTURES 48
++#define KEEP_BYTES (8 * 1024 * 1024)
++/** A larger one is drawn at this size and made larger: two screens */
++#define PICTURE_PIXELS (2 * 960 * 544)
++
++static struct picture {
++	const struct svgtiny_diagram *d;
++	int w, h;			/* as wanted; the bitmap may be less */
++	bool tinted;			/* all of it in one colour */
++	colour tint;
++	struct bitmap *bm;		/* NULL: could not be drawn */
++	size_t bytes;
++	unsigned int used;		/* 0: free */
++} kept[KEEP_PICTURES];
++static size_t kept_bytes;
++static unsigned int kept_clock;
++
++static void drop(struct picture *p)
++{
++	if (p->bm != NULL)
++		guit->bitmap->destroy(p->bm);
++	kept_bytes -= p->bytes;
++	memset(p, 0, sizeof(*p));
++}
++
++/* exported interface documented in image/svg_paint.h */
++void svg_paint_forget(const struct svgtiny_diagram *d)
++{
++	int i;
++
++	for (i = 0; i < KEEP_PICTURES; i++)
++		if (d != NULL && kept[i].d == d)
++			drop(&kept[i]);
++}
++
++#ifdef WITH_QUICKJS
++static struct bitmap *draw(const struct svgtiny_diagram *d, int w, int h,
++		const colour *tint, size_t *bytes)
++{
++	struct bitmap *bm;
++	uint8_t *px, *to;
++	const uint8_t *s;
++	uint8_t one[3] = { 0, 0, 0 };
++	size_t stride;
++	int x, y;
++
++	if (tint != NULL) {
++		one[0] = *tint & 0xff;
++		one[1] = *tint >> 8 & 0xff;
++		one[2] = *tint >> 16 & 0xff;
++	}
++
++	if ((float) w * h > PICTURE_PIXELS) {
++		float f = sqrtf(PICTURE_PIXELS / ((float) w * h));
++
++		w = max(1, (int) (w * f));
++		h = max(1, (int) (h * f));
++	}
++	px = macsurf_canvas_svg(d, w, h);
++	if (px == NULL)
++		return NULL;
++	bm = guit->bitmap->create(w, h, BITMAP_NONE);
++	to = bm != NULL ? guit->bitmap->get_buffer(bm) : NULL;
++	if (to == NULL) {
++		if (bm != NULL)
++			guit->bitmap->destroy(bm);
++		free(px);
++		return NULL;
++	}
++	stride = guit->bitmap->get_rowstride(bm);
++	for (y = 0, s = px; y < h; y++, to += stride)
++		for (x = 0; x < w; x++, s += 4) {
++			unsigned int a = s[3], k;
++
++			for (k = 0; k < 3; k++)
++				to[x * 4 + k] = tint != NULL ? one[k] :
++						a == 0 ? 0 : a == 255 ? s[k] :
++						(uint8_t) min(255u, (s[k] *
++						255u + a / 2) / a);
++			to[x * 4 + 3] = (uint8_t) a;
++		}
++	free(px);
++	guit->bitmap->set_opaque(bm, false);
++	guit->bitmap->modified(bm);
++	*bytes = (size_t) w * h * 4;
++	return bm;
++}
++#else
++static struct bitmap *draw(const struct svgtiny_diagram *d, int w, int h,
++		const colour *tint, size_t *bytes)
++{
++	return NULL;		/* the rasteriser is the canvas's */
++}
++#endif
++
++/** The picture of a diagram; NULL if there can be none */
++static struct bitmap *picture(const struct svgtiny_diagram *d, int w, int h,
++		const colour *tint)
++{
++	struct picture *p, *old;
++	struct bitmap *bm;
++	size_t bytes = 0;
++	int i;
++
++	for (i = 0; i < KEEP_PICTURES; i++)
++		if (kept[i].d == d && kept[i].w == w && kept[i].h == h &&
++				kept[i].tinted == (tint != NULL) &&
++				(tint == NULL || kept[i].tint == *tint)) {
++			kept[i].used = ++kept_clock;
++			return kept[i].bm;
++		}
++	bm = draw(d, w, h, tint, &bytes);
++	for (;;) {
++		p = old = NULL;
++		for (i = 0; i < KEEP_PICTURES; i++) {
++			if (kept[i].used == 0)
++				p = &kept[i];
++			else if (old == NULL || kept[i].used < old->used)
++				old = &kept[i];
++		}
++		if (old == NULL || (p != NULL &&
++				kept_bytes + bytes <= KEEP_BYTES))
++			break;
++		drop(old);
++	}
++	p->d = d;
++	p->w = w;
++	p->h = h;
++	p->tinted = tint != NULL;
++	p->tint = tint != NULL ? *tint : 0;
++	p->bm = bm;
++	p->bytes = bytes;
++	p->used = ++kept_clock;
++	kept_bytes += bytes;
++	return bm;
++}
++
++/* ---- shapes -------------------------------------------------------------- */
++
++/** A length as the plotter has it; a page can say anything */
++static plot_style_fixed fixed(float f)
++{
++	/* QC 753: the cast of a large one overflowed */
++	return (plot_style_fixed) (f > 0 ? (f < 100000.0f ? f : 100000.0f) *
++			(float) PLOT_STYLE_SCALE + 0.5f : 0);
++}
++
++/** An opacity for a style, where 0 is none given */
++static plot_style_fixed style_opacity(float share, plot_style_fixed group)
++{
++	float f = share * (group > 0 ? group / (float) PLOT_STYLE_SCALE : 1);
++
++	return f >= 1 ? 0 : max((plot_style_fixed) (f * PLOT_STYLE_SCALE), 1);
++}
++
++static bool shapes(const struct svgtiny_diagram *d, const float transform[6],
++		plot_style_fixed opacity, const colour *tint,
++		const struct redraw_context *ctx)
++{
++	unsigned int i;
++	int in = 0;
++
++	for (i = 0; i != d->shape_count; i++) {
++		const struct svgtiny_shape *shape = &d->shape[i];
++		bool fill = shape->fill != svgtiny_TRANSPARENT;
++		bool stroke = shape->stroke != svgtiny_TRANSPARENT;
++		bool apart = fill && stroke &&
++				shape->fill_opacity != shape->stroke_opacity;
++		plot_style_t ps;
++		int part;
++
++		/* what cuts or tiles is not drawn itself */
++		if (shape->op == svgtiny_OP_CLIP ||
++				shape->op == svgtiny_OP_MASK ||
++				shape->op == svgtiny_OP_TILE)
++			in++;
++		else if (shape->op == svgtiny_OP_END)
++			in--;
++		if (shape->op != svgtiny_OP_SHAPE || in > 0 ||
++				shape->path == NULL)
++			continue;
++		for (part = 0; part < (apart ? 2 : 1); part++) {
++			bool f = fill && part == 0;
++			bool s = stroke && (part == 1 || !apart);
++
++			memset(&ps, 0, sizeof(ps));
++			ps.opacity = style_opacity(f ? shape->fill_opacity :
++					shape->stroke_opacity, opacity);
++			ps.stroke_type = s ? PLOT_OP_TYPE_SOLID :
++					PLOT_OP_TYPE_NONE;
++			ps.stroke_colour = !s ? NS_TRANSPARENT :
++					tint != NULL ? *tint :
++					BGR(shape->stroke);
++			ps.stroke_width = fixed(shape->stroke_width);
++			ps.stroke_cap = shape->stroke_cap;
++			ps.stroke_join = shape->stroke_join;
++			ps.stroke_miterlimit = fixed(shape->stroke_miterlimit);
++			ps.fill_type = !f ? PLOT_OP_TYPE_NONE :
++					shape->fill_evenodd ?
++					PLOT_OP_TYPE_SOLID_EVENODD :	/* 711 */
++					PLOT_OP_TYPE_SOLID;
++			ps.fill_colour = !f ? NS_TRANSPARENT :
++					tint != NULL ? *tint : BGR(shape->fill);
++			if (ctx->plot->path(ctx, &ps, shape->path,
++					shape->path_length, transform) !=
++					NSERROR_OK)
++				return false;
++		}
++	}
++	return true;
++}
++
++/* exported interface documented in image/svg_paint.h */
++bool svg_paint(const struct svgtiny_diagram *d, int x, int y, int width,
++		int height, plot_style_fixed opacity, const colour *tint,
++		const struct redraw_context *ctx)
++{
++	float transform[6] = { 1, 0, 0, 1, x, y };
++
++	if (width <= 0 || height <= 0 || d->width <= 0 || d->height <= 0)
++		return true;
++	/* with an opacity, shapes over each other would show through */
++	if (d->layered || (d->shape_count > 1 && opacity > 0 &&
++			opacity < PLOT_STYLE_SCALE)) {
++		struct bitmap *bm = picture(d, width, height, tint);
++
++		if (bm != NULL) {
++			bitmap_flags_t flags = BITMAPF_NONE;
++
++			if (opacity > 0 && opacity < PLOT_STYLE_SCALE)
++				flags |= BITMAPF_OPACITY(max(1, (opacity * 255 +
++						PLOT_STYLE_SCALE / 2) /
++						PLOT_STYLE_SCALE));
++			return ctx->plot->bitmap(ctx, bm, x, y, width, height,
++					0xffffff, flags) == NSERROR_OK;
++		}
++	}
++	transform[0] = width / (float) d->width;
++	transform[3] = height / (float) d->height;
++	return shapes(d, transform, opacity, tint, ctx);
++}
+diff --git a/content/handlers/image/svg_paint.h b/content/handlers/image/svg_paint.h
+--- /dev/null
++++ b/content/handlers/image/svg_paint.h
+@@ -0,0 +1,46 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ */
++
++/** \file
++ * A libsvgtiny diagram on the page (unit 811): of an image and of an <svg>
++ * element.
++ *
++ * Shapes in plain colours go to the path plotter. A diagram with more than
++ * that (gradients, masks, groups with an opacity, dashes, text) is drawn once
++ * into a bitmap, which is kept while it is in use.
++ */
++
++#ifndef NETSURF_IMAGE_SVG_PAINT_H
++#define NETSURF_IMAGE_SVG_PAINT_H
++
++#include <stdbool.h>
++
++#include "netsurf/types.h"
++
++struct svgtiny_diagram;
++struct redraw_context;
++
++/**
++ * Draw a diagram.
++ *
++ * \param d        the diagram
++ * \param x, y, width, height  where to; its size is made to be this
++ * \param opacity  as in plot_style_t: 0 is not set
++ * \param tint     draw all of it in this colour, or NULL
++ * \return false only if a plotter failed
++ */
++bool svg_paint(const struct svgtiny_diagram *d, int x, int y, int width,
++		int height, plot_style_fixed opacity, const colour *tint,
++		const struct redraw_context *ctx);
++
++/** Forget a diagram's bitmaps, before it is freed. NULL: nothing. */
++void svg_paint_forget(const struct svgtiny_diagram *d);
++
++#endif
+diff --git a/content/handlers/javascript/quickjs/macsurf_canvas.c b/content/handlers/javascript/quickjs/macsurf_canvas.c
+--- a/content/handlers/javascript/quickjs/macsurf_canvas.c
++++ b/content/handlers/javascript/quickjs/macsurf_canvas.c
+@@ -89,6 +89,7 @@
+ 	double ix, iy;		/**< paint-space position of img's pixel 0,0 */
+ 	bool rep_x, rep_y, smooth;
+ 	bool none;		/**< paints nothing (a degenerate gradient) */
++	int spread;		/**< enum svgtiny_spread, of a gradient */
+ };
+ 
+ struct drawop {
+@@ -570,6 +571,15 @@
+ static inline uint32_t lut_at(const struct paint *p, double t)
+ {
+ 	int i;
++	if (p->spread != svgtiny_SPREAD_PAD && t > -CV_FAR && t < CV_FAR) {
++		/* unit 811: again and again, or there and back */
++		if (p->spread == svgtiny_SPREAD_REPEAT) {
++			t -= floor(t);
++		} else {
++			t = fabs(t - 2 * floor(t / 2));
++			t = t > 1 ? 2 - t : t;
++		}
++	}
+ 	if (!(t > 0)) t = 0;	/* NaN too */
+ 	if (t > 1) t = 1;
+ 	i = (int)(t * 255.0 + 0.5);
+@@ -853,6 +863,15 @@
+ 	cv_dirty(cv, x0, y, x1, y + 1);
+ }
+ 
++static void glyph_cb(void *pw, const unsigned char *cov, int stride, int x,
++		int y, int w, int h)
++{
++	struct drawop *dop = pw;
++	int r;
++	for (r = 0; r < h; r++)
++		comp_row(dop, y + r, x, x + w, cov + (size_t)r * stride);
++}
++
+ /* ---- strokes ----------------------------------------------------------- */
+ 
+ struct polys {
+@@ -1158,14 +1177,11 @@
+ 
+ /** Copy a source's pixels (premultiplied) for an image paint: a canvas
+  * handle or an <img> element; the integer rectangle covering sx..sw. */
+-/* ---- VitaBrowser unit 606: an SVG <img> as an image source ------------
+- * An SVG content has no bitmap (it is drawn as vectors), so drawImage of
+- * an <img> showing one drew nothing. Its parsed diagram (libsvgtiny:
+- * paths of move / line / cubic / close in diagram pixels, a fill, a
+- * stroke and its width) is rasterised here, at the image's natural size,
+- * with this file's own rasteriser: fills by the nonzero rule, strokes as
+- * stroke_path pieces (butt caps, miter joins -- SVG's defaults). Text
+- * shapes are not drawn. */
++/* ---- VitaBrowser units 606, 811: an SVG as a picture -------------------
++ * The shapes of a libsvgtiny diagram, drawn with this file's own rasteriser:
++ * for drawImage() of an <img> that shows one, and for svg_paint.c, which puts
++ * what the plotters cannot do (gradients, masks, groups) on the page as one
++ * bitmap. */
+ 
+ struct svgr_path {
+ 	double *pts;
+@@ -1174,6 +1190,23 @@
+ 	int npts, nsub, cap_pts, cap_sub;
+ };
+ 
++/** Layers within each other; deeper ones are drawn without theirs */
++#define SVGR_LAYERS 6
++#define SVGR_TILES 3
++#define SVGR_MAX_TILE 1024
++
++struct svgr {
++	const struct svgtiny_diagram *d;
++	double sx, sy;			/**< diagram px to those of cv */
++	int w, h;
++	uint8_t *layer[SVGR_LAYERS];	/**< clear when not in use */
++	int layers;
++	int tiles;
++	double pen_x, pen_y;		/**< the end of the last text */
++};
++
++static void svgr_list(struct svgr *r, unsigned int *i, struct cv *cv);
++
+ static bool svgr_sub(struct svgr_path *sp)
+ {
+ 	if (sp->nsub + 1 > sp->cap_sub) {
+@@ -1211,133 +1244,569 @@
+ 	return true;
+ }
+ 
+-static void svgr_paint(struct paint *p, svgtiny_colour c)
++static void svgr_path_free(struct svgr_path *sp)
+ {
++	free(sp->pts);
++	free(sp->counts);
++	free(sp->closed);
++}
++
++/** The path of a shape as lines, in px of the picture */
++static bool svgr_flatten(const struct svgr *r, const struct svgtiny_shape *sh,
++		struct svgr_path *sp)
++{
++	const double sx = r->sx, sy = r->sy;
++	double cx = 0, cy = 0, mx = 0, my = 0;
++	unsigned int j = 0;
++	bool ok = true;
++
++	while (j < sh->path_length && ok) {
++		int cmd = (int)sh->path[j];
++		if (cmd == svgtiny_PATH_MOVE && j + 2 < sh->path_length) {
++			cx = mx = sh->path[j + 1] * sx;
++			cy = my = sh->path[j + 2] * sy;
++			ok = svgr_sub(sp) && svgr_pt(sp, cx, cy);
++			j += 3;
++		} else if (cmd == svgtiny_PATH_LINE &&
++			   j + 2 < sh->path_length) {
++			cx = sh->path[j + 1] * sx;
++			cy = sh->path[j + 2] * sy;
++			ok = svgr_pt(sp, cx, cy);
++			j += 3;
++		} else if (cmd == svgtiny_PATH_BEZIER &&
++			   j + 6 < sh->path_length) {
++			double x1 = sh->path[j + 1] * sx;
++			double y1 = sh->path[j + 2] * sy;
++			double x2 = sh->path[j + 3] * sx;
++			double y2 = sh->path[j + 4] * sy;
++			double x3 = sh->path[j + 5] * sx;
++			double y3 = sh->path[j + 6] * sy;
++			/* more pieces for a longer one */
++			double len = fabs(x1 - cx) + fabs(y1 - cy) +
++				fabs(x2 - x1) + fabs(y2 - y1) +
++				fabs(x3 - x2) + fabs(y3 - y2);
++			int n = len < 1e4 ? 4 + (int)(2 * sqrt(len)) : 64, k;
++			if (n > 64)
++				n = 64;
++			for (k = 1; k <= n && ok; k++) {
++				double u = k / (double)n, v = 1 - u;
++				double a = v * v * v, b = 3 * v * v * u;
++				double c = 3 * v * u * u, e = u * u * u;
++				ok = svgr_pt(sp,
++					a * cx + b * x1 + c * x2 + e * x3,
++					a * cy + b * y1 + c * y2 + e * y3);
++			}
++			cx = x3;
++			cy = y3;
++			j += 7;
++		} else if (cmd == svgtiny_PATH_CLOSE) {
++			if (sp->nsub > 0)
++				sp->closed[sp->nsub - 1] = 1;
++			cx = mx;
++			cy = my;
++			j += 1;
++			/* what goes on without a move starts there */
++			if (j < sh->path_length &&
++			    (int)sh->path[j] != svgtiny_PATH_MOVE &&
++			    (int)sh->path[j] != svgtiny_PATH_CLOSE)
++				ok = svgr_sub(sp) && svgr_pt(sp, cx, cy);
++		} else {
++			break;	/* malformed: draw what we have */
++		}
++	}
++	return ok && sp->npts > 1;
++}
++
++/** The dashes of the lines in from, as lines of their own */
++static bool svgr_dash(const struct svgr_path *from,
++		const struct svgtiny_shape *sh, double scale,
++		struct svgr_path *to)
++{
++	double sum = 0, off;
++	unsigned int k;
++	int s, at = 0;
++
++	for (k = 0; k < sh->dash_count; k++)
++		sum += sh->dash[k] * scale;
++	/* shorter than can be seen, or without end: a line */
++	if (!(sum > 0.1) || !isfinite(sum))
++		return false;
++	off = fmod(sh->dash_offset * scale, sum);
++	if (off < 0)
++		off += sum;
++	for (s = 0; s < from->nsub; at += from->counts[s], s++) {
++		const double *p = from->pts + 2 * at;
++		int n = from->counts[s], i;
++		int lines = from->closed[s] ? n : n - 1;
++		double left, start = off;
++
++		for (k = 0; start > 0 && start >= sh->dash[k] * scale &&
++				k + 1 < sh->dash_count; k++)
++			start -= sh->dash[k] * scale;
++		left = sh->dash[k] * scale - start;
++		if (k % 2 == 0 && n > 0 && !(svgr_sub(to) &&
++				svgr_pt(to, p[0], p[1])))
++			return false;
++		for (i = 0; i < lines; i++) {
++			const double *a = p + 2 * i, *b = p + 2 * ((i + 1) % n);
++			double dx = b[0] - a[0], dy = b[1] - a[1];
++			double len = sqrt(dx * dx + dy * dy), done = 0;
++
++			while (len - done > left) {
++				double x, y;
++
++				done += left;
++				x = a[0] + dx * done / len;
++				y = a[1] + dy * done / len;
++				if (k % 2 == 0 && !svgr_pt(to, x, y))
++					return false;
++				k = (k + 1) % sh->dash_count;
++				left = sh->dash[k] * scale;
++				if (k % 2 == 0 && !(svgr_sub(to) &&
++						svgr_pt(to, x, y)))
++					return false;
++				if (to->nsub > 20000)
++					return false;
++			}
++			left -= len - done;
++			if (k % 2 == 0 && !svgr_pt(to, b[0], b[1]))
++				return false;
++		}
++	}
++	return true;
++}
++
++/** A pattern's tile as the image that p repeats */
++static bool svgr_tile(struct svgr *r, const struct svgtiny_paint *from,
++		struct paint *p)
++{
++	struct svgr t;
++	struct cv cv;
++	double w = ceil(from->tile_w * r->sx), h = ceil(from->tile_h * r->sy);
++	unsigned int i = from->tile + 1;
++	int k;
++
++	if (r->tiles >= SVGR_TILES || !(w >= 1) || !(h >= 1) ||
++	    from->tile >= r->d->shape_count)
++		return false;
++	memset(&t, 0, sizeof(t));
++	t.d = r->d;
++	t.tiles = r->tiles + 1;
++	t.w = w > SVGR_MAX_TILE ? SVGR_MAX_TILE : (int)w;
++	t.h = h > SVGR_MAX_TILE ? SVGR_MAX_TILE : (int)h;
++	t.sx = t.w / (double)from->tile_w;
++	t.sy = t.h / (double)from->tile_h;
++	memset(&cv, 0, sizeof(cv));
++	cv.w = t.w;
++	cv.h = t.h;
++	cv.px = calloc((size_t)t.w * t.h, 4);
++	if (cv.px == NULL)
++		return false;
++	svgr_list(&t, &i, &cv);
++	for (k = 0; k < SVGR_LAYERS; k++)
++		free(t.layer[k]);
++	p->type = 4;
++	p->img = p->img_owned = cv.px;
++	p->iw = t.w;
++	p->ih = t.h;
++	p->rep_x = p->rep_y = p->smooth = true;
++	for (k = 0; k < 6; k += 2) {
++		p->inv[k] *= t.sx;
++		p->inv[k + 1] *= t.sy;
++	}
++	return true;
++}
++
++/** What to fill with: a colour, or a paint of the diagram */
++static void svgr_paint(struct svgr *r, struct paint *p, svgtiny_colour c,
++		int index)
++{
++	const struct svgtiny_paint *from;
++	unsigned int i;
++	int k;
++
+ 	memset(p, 0, sizeof(*p));
+-	p->type = 0;
+ 	p->rgba[0] = (uint8_t)svgtiny_RED(c);
+ 	p->rgba[1] = (uint8_t)svgtiny_GREEN(c);
+ 	p->rgba[2] = (uint8_t)svgtiny_BLUE(c);
+ 	p->rgba[3] = 255;
++	if (index < 0 || (unsigned int)index >= r->d->paint_count)
++		return;
++	from = &r->d->paint[index];
++	for (k = 0; k < 6; k++)
++		p->inv[k] = from->m[k] / (k < 2 ? r->sx : k < 4 ? r->sy : 1);
++	if (from->type == svgtiny_PAINT_PATTERN) {
++		if (!svgr_tile(r, from, p))
++			p->none = true;
++		return;
++	}
++	{
++		double *st = malloc(from->stop_count * 5 * sizeof(double));
++
++		if (st == NULL)
++			return;
++		for (i = 0; i < from->stop_count; i++) {
++			const struct svgtiny_stop *s = &from->stop[i];
++
++			st[5 * i] = s->offset;
++			st[5 * i + 1] = svgtiny_RED(s->color);
++			st[5 * i + 2] = svgtiny_GREEN(s->color);
++			st[5 * i + 3] = svgtiny_BLUE(s->color);
++			st[5 * i + 4] = s->opacity;
++		}
++		build_lut(p, st, (int)from->stop_count);
++		free(st);
++	}
++	p->spread = from->spread;
++	if (from->type == svgtiny_PAINT_LINEAR) {
++		p->type = 1;
++		p->g[2] = p->g[4] = 1;
++	} else {
++		p->type = 2;
++		p->g[0] = from->fx;
++		p->g[1] = from->fy;
++		p->g[5] = 1;
++	}
+ }
+ 
+-static bool image_source_buf(JSContext *ctx, JSValueConst src, double sx,
+-		double sy, double sw, double sh, struct paint *p,
+-		uint8_t **svgbuf);
++/** Ready to draw with p; false: there is nothing to see */
++static bool svgr_begin(struct drawop *dop, struct cv *cv, struct paint *p,
++		float opacity)
++{
++	dop->cv = cv;
++	dop->paint = p;
++	dop->ga = (int)((opacity > 1 ? 1 : opacity > 0 ? opacity : 0) * 255 +
++			0.5);
++	dop->op = OP_SOURCE_OVER;
++	dop->row = NULL;
++	if (p->none || dop->ga == 0)
++		return false;
++	if (p->type != 0) {
++		dop->row = malloc((size_t)cv->w * 4);
++		if (dop->row == NULL)
++			return false;
++	}
++	return true;
++}
+ 
+-static uint8_t *svg_raster(const struct svgtiny_diagram *d, int w, int h)
++static void svgr_end(struct drawop *dop)
+ {
+-	struct cv tmp;
+-	uint8_t *px;
+-	double sx, sy;
+-	unsigned int i;
++	free(dop->row);
++	paint_free(dop->paint);
++}
+ 
+-	if (d == NULL || w <= 0 || h <= 0 || w > CV_MAX_DIM ||
+-	    h > CV_MAX_DIM || (long)w * h > CV_MAX_AREA ||
+-	    d->width <= 0 || d->height <= 0)
+-		return NULL;
+-	px = calloc((size_t)w * h, 4);
+-	if (px == NULL)
++static int svgr_text_px(const struct svgr *r, const struct svgtiny_shape *sh)
++{
++	return clampi(dtoi(floor(sh->text_size * (r->sx + r->sy) / 2 + 0.5)),
++			1, 512);
++}
++
++static void svgr_text(struct svgr *r, unsigned int i, struct cv *cv)
++{
++	const struct svgtiny_shape *sh = &r->d->shape[i];
++	struct paint p;
++	struct drawop dop;
++	bool seen;
++
++	if (sh->text_goes_on) {
++		r->pen_x += sh->text_x * r->sx;
++		r->pen_y += sh->text_y * r->sy;
++	} else {
++		r->pen_x = sh->text_x * r->sx;
++		r->pen_y = sh->text_y * r->sy;
++	}
++	if (!sh->text_goes_on && sh->text_anchor != svgtiny_ANCHOR_START) {
++		/* with all that goes on from it */
++		double w = 0;
++		unsigned int k;
++
++		for (k = i; k < r->d->shape_count; k++) {
++			const struct svgtiny_shape *t = &r->d->shape[k];
++
++			if (t->op != svgtiny_OP_SHAPE || t->text == NULL ||
++			    (k > i && !t->text_goes_on))
++				break;
++			if (k > i)
++				w += t->text_x * r->sx;
++			w += macsurf_canvas_glyphs(svgr_text_px(r, t),
++				t->text_family, t->text_bold, t->text_italic,
++				t->text, strlen(t->text), 0, 0, NULL, NULL);
++		}
++		r->pen_x -= sh->text_anchor == svgtiny_ANCHOR_END ? w : w / 2;
++	}
++	svgr_paint(r, &p, sh->fill, sh->fill_paint);
++	seen = sh->text_size > 0 && svgr_begin(&dop, cv, &p, sh->fill_opacity);
++	r->pen_x += macsurf_canvas_glyphs(svgr_text_px(r, sh), sh->text_family,
++		sh->text_bold, sh->text_italic, sh->text, strlen(sh->text),
++		(int)floor(clampd(r->pen_x, -1e6, 1e6) + 0.5),
++		(int)floor(clampd(r->pen_y, -1e6, 1e6) + 0.5),
++		seen ? glyph_cb : NULL, seen ? &dop : NULL);
++	if (seen)
++		svgr_end(&dop);
++	else
++		paint_free(&p);
++}
++
++static void svgr_shape(struct svgr *r, const struct svgtiny_shape *sh,
++		struct cv *cv)
++{
++	struct svgr_path sp, dashed;
++	struct paint p;
++	struct drawop dop;
++
++	if (sh->path == NULL || sh->path_length == 0)
++		return;
++	memset(&sp, 0, sizeof(sp));
++	if (!svgr_flatten(r, sh, &sp)) {
++		svgr_path_free(&sp);
++		return;
++	}
++	if (sh->fill != svgtiny_TRANSPARENT) {
++		svgr_paint(r, &p, sh->fill, sh->fill_paint);
++		if (svgr_begin(&dop, cv, &p, sh->fill_opacity)) {
++			raster(sp.pts, sp.counts, sp.nsub, sh->fill_evenodd,
++			       0, 0, cv->w, cv->h, false, comp_row, &dop);
++			svgr_end(&dop);
++		} else {
++			paint_free(&p);
++		}
++	}
++	if (sh->stroke != svgtiny_TRANSPARENT && sh->stroke_width > 0) {
++		const struct svgr_path *line = &sp;
++		double scale = (r->sx + r->sy) / 2;
++
++		memset(&dashed, 0, sizeof(dashed));
++		if (sh->dash_count > 0 && svgr_dash(&sp, sh, scale, &dashed))
++			line = &dashed;
++		svgr_paint(r, &p, sh->stroke, sh->stroke_paint);
++		if (svgr_begin(&dop, cv, &p, sh->stroke_opacity)) {
++			struct polys pl;
++
++			memset(&pl, 0, sizeof(pl));
++			if (stroke_path(&pl, line->pts, line->counts,
++					line->closed, line->nsub,
++					sh->stroke_width * scale / 2,
++					sh->stroke_cap == svgtiny_CAP_ROUND ? 1 :
++					sh->stroke_cap == svgtiny_CAP_SQUARE ? 2
++					: 0,
++					sh->stroke_join == svgtiny_JOIN_ROUND ? 1
++					: sh->stroke_join == svgtiny_JOIN_BEVEL ?
++					2 : 0, sh->stroke_miterlimit))
++				raster(pl.pts, pl.counts, pl.nsub, false, 0, 0,
++				       cv->w, cv->h, false, comp_row, &dop);
++			free(pl.pts);
++			free(pl.counts);
++			svgr_end(&dop);
++		} else {
++			paint_free(&p);
++		}
++		svgr_path_free(&dashed);
++	}
++	svgr_path_free(&sp);
++}
++
++/** An empty layer as large as the picture. false: none is left */
++static bool svgr_layer(struct svgr *r, struct cv *cv)
++{
++	memset(cv, 0, sizeof(*cv));
++	if (r->layers >= SVGR_LAYERS)
++		return false;
++	if (r->layer[r->layers] == NULL)
++		r->layer[r->layers] = calloc((size_t)r->w * r->h, 4);
++	if (r->layer[r->layers] == NULL)
++		return false;
++	cv->w = r->w;
++	cv->h = r->h;
++	cv->px = r->layer[r->layers++];
++	return true;
++}
++
++/** Give a layer back; what is in it is taken out */
++static void svgr_layer_done(struct svgr *r, struct cv *cv)
++{
++	int y;
++
++	for (y = cv->dy0; y < cv->dy1; y++)
++		memset(cv->px + ((size_t)y * cv->w + cv->dx0) * 4, 0,
++		       (size_t)(cv->dx1 - cv->dx0) * 4);
++	r->layers--;
++}
++
++/** Past a clip, mask or tile */
++static void svgr_skip(const struct svgtiny_diagram *d, unsigned int *i)
++{
++	int in = 0;
++
++	for (; *i < d->shape_count; ++*i) {
++		int op = d->shape[*i].op;
++
++		if (op == svgtiny_OP_CLIP || op == svgtiny_OP_MASK ||
++		    op == svgtiny_OP_TILE)
++			in++;
++		else if (op == svgtiny_OP_END && --in == 0) {
++			++*i;
++			return;
++		}
++	}
++}
++
++/** The coverage of a clip or mask that starts at i, times that of with */
++static uint8_t *svgr_coverage(struct svgr *r, unsigned int *i,
++		const uint8_t *with)
++{
++	const struct svgtiny_shape *sh = &r->d->shape[*i];
++	bool alpha = sh->op == svgtiny_OP_CLIP || sh->mask_alpha;
++	uint8_t *mask;
++	struct cv cv;
++	int x, y;
++
++	if (!svgr_layer(r, &cv)) {
++		svgr_skip(r->d, i);
+ 		return NULL;
+-	memset(&tmp, 0, sizeof(tmp));
+-	tmp.w = w;
+-	tmp.h = h;
+-	tmp.px = px;
+-	sx = (double)w / d->width;
+-	sy = (double)h / d->height;
+-	for (i = 0; i < d->shape_count; i++) {
+-		const struct svgtiny_shape *sh = &d->shape[i];
+-		struct svgr_path sp;
+-		struct paint pt;
+-		struct drawop dop;
+-		double cx = 0, cy = 0, mx = 0, my = 0;
+-		unsigned int j = 0;
+-		bool ok = true;
++	}
++	++*i;
++	svgr_list(r, i, &cv);
++	mask = calloc((size_t)r->w * r->h, 1);
++	for (y = cv.dy0; y < cv.dy1 && mask != NULL; y++) {
++		size_t at = (size_t)y * r->w + cv.dx0;
++		const uint8_t *s = cv.px + at * 4;
+ 
+-		if (sh->path == NULL || sh->path_length == 0)
+-			continue;
+-		if (sh->fill == svgtiny_TRANSPARENT &&
+-		    (sh->stroke == svgtiny_TRANSPARENT ||
+-		     sh->stroke_width <= 0))
+-			continue;
+-		memset(&sp, 0, sizeof(sp));
+-		while (j < sh->path_length && ok) {
+-			int cmd = (int)sh->path[j];
+-			if (cmd == svgtiny_PATH_MOVE &&
+-			    j + 2 < sh->path_length) {
+-				cx = mx = sh->path[j + 1] * sx;
+-				cy = my = sh->path[j + 2] * sy;
+-				ok = svgr_sub(&sp) && svgr_pt(&sp, cx, cy);
+-				j += 3;
+-			} else if (cmd == svgtiny_PATH_LINE &&
+-				   j + 2 < sh->path_length) {
+-				cx = sh->path[j + 1] * sx;
+-				cy = sh->path[j + 2] * sy;
+-				ok = svgr_pt(&sp, cx, cy);
+-				j += 3;
+-			} else if (cmd == svgtiny_PATH_BEZIER &&
+-				   j + 6 < sh->path_length) {
+-				double x1 = sh->path[j + 1] * sx;
+-				double y1 = sh->path[j + 2] * sy;
+-				double x2 = sh->path[j + 3] * sx;
+-				double y2 = sh->path[j + 4] * sy;
+-				double x3 = sh->path[j + 5] * sx;
+-				double y3 = sh->path[j + 6] * sy;
+-				int k;
+-				for (k = 1; k <= 12 && ok; k++) {
+-					double u = k / 12.0, v = 1 - u;
+-					double a = v * v * v, b = 3 * v * v * u;
+-					double c = 3 * v * u * u, e = u * u * u;
+-					ok = svgr_pt(&sp,
+-						a * cx + b * x1 + c * x2 + e * x3,
+-						a * cy + b * y1 + c * y2 + e * y3);
+-				}
+-				cx = x3;
+-				cy = y3;
+-				j += 7;
+-			} else if (cmd == svgtiny_PATH_CLOSE) {
+-				if (sp.nsub > 0)
+-					sp.closed[sp.nsub - 1] = 1;
+-				cx = mx;
+-				cy = my;
+-				j += 1;
+-			} else {
+-				break;	/* malformed: draw what we have */
+-			}
++		for (x = cv.dx0; x < cv.dx1; x++, s += 4, at++) {
++			/* the colours have the alpha in them already */
++			int c = alpha ? s[3] : (s[0] * 54 + s[1] * 183 +
++					s[2] * 19 + 128) >> 8;
++
++			mask[at] = (uint8_t)(with != NULL ?
++					DIV255(c * with[at]) : c);
+ 		}
+-		if (ok && sp.npts > 1) {
+-			dop.cv = &tmp;
+-			dop.paint = &pt;
+-			dop.ga = 255;
+-			dop.op = OP_SOURCE_OVER;
+-			dop.row = NULL;
+-			if (sh->fill != svgtiny_TRANSPARENT) {
+-				svgr_paint(&pt, sh->fill);
+-				raster(sp.pts, sp.counts, sp.nsub, false, 0, 0,
+-				       w, h, false, comp_row, &dop);
++	}
++	svgr_layer_done(r, &cv);
++	return mask;
++}
++
++/** What is between a PUSH and its POP */
++static void svgr_group(struct svgr *r, unsigned int *i, struct cv *cv)
++{
++	const float opacity = r->d->shape[*i].opacity;
++	uint8_t *mask = NULL, *old = cv->clip;
++	bool masked = false;
++	struct cv layer;
++
++	for (++*i; *i < r->d->shape_count; ) {
++		int op = r->d->shape[*i].op;
++
++		if (op == svgtiny_OP_CLIP || op == svgtiny_OP_MASK) {
++			uint8_t *m = svgr_coverage(r, i, mask != NULL ? mask :
++					old);
++
++			masked = masked || op == svgtiny_OP_MASK;
++			if (m != NULL) {
++				free(mask);
++				mask = m;
+ 			}
+-			if (sh->stroke != svgtiny_TRANSPARENT &&
+-			    sh->stroke_width > 0) {
+-				struct polys pl;
+-				double hw = sh->stroke_width * (sx + sy) / 4;
+-				memset(&pl, 0, sizeof(pl));
+-				svgr_paint(&pt, sh->stroke);
+-				if (stroke_path(&pl, sp.pts, sp.counts,
+-						sp.closed, sp.nsub, hw, 0, 0, 4))
+-					raster(pl.pts, pl.counts, pl.nsub,
+-					       false, 0, 0, w, h, false,
+-					       comp_row, &dop);
+-				free(pl.pts);
+-				free(pl.counts);
++		} else if (op == svgtiny_OP_TILE) {
++			svgr_skip(r->d, i);
++		} else {
++			break;
++		}
++	}
++	if (mask != NULL)
++		cv->clip = mask;
++	if ((opacity >= 1 && !masked) || !svgr_layer(r, &layer)) {
++		svgr_list(r, i, cv);
++	} else {
++		int a = (int)((opacity > 0 ? opacity : 0) * 255 + 0.5), x, y, k;
++
++		svgr_list(r, i, &layer);
++		for (y = layer.dy0; y < layer.dy1; y++) {
++			size_t at = (size_t)y * cv->w + layer.dx0;
++			const uint8_t *s = layer.px + at * 4;
++			uint8_t *d = cv->px + at * 4;
++
++			for (x = layer.dx0; x < layer.dx1;
++					x++, at++, s += 4, d += 4) {
++				int f = cv->clip != NULL ?
++						DIV255(cv->clip[at] * a) : a;
++				int ia = 255 - DIV255(s[3] * f);
++
++				if (f == 0 || s[3] == 0)
++					continue;
++				for (k = 0; k < 4; k++) {
++					int v = DIV255(s[k] * f) +
++							DIV255(d[k] * ia);
++
++					d[k] = (uint8_t)(v > 255 ? 255 : v);
++				}
+ 			}
+ 		}
+-		free(sp.pts);
+-		free(sp.counts);
+-		free(sp.closed);
++		cv_dirty(cv, layer.dx0, layer.dy0, layer.dx1, layer.dy1);
++		svgr_layer_done(r, &layer);
++	}
++	cv->clip = old;
++	free(mask);
++}
++
++/** Draw from i up to the END or POP that closes it, and go past that */
++static void svgr_list(struct svgr *r, unsigned int *i, struct cv *cv)
++{
++	while (*i < r->d->shape_count) {
++		const struct svgtiny_shape *sh = &r->d->shape[*i];
++
++		switch (sh->op) {
++		case svgtiny_OP_SHAPE:
++			if (sh->text != NULL)
++				svgr_text(r, *i, cv);
++			else
++				svgr_shape(r, sh, cv);
++			++*i;
++			break;
++		case svgtiny_OP_PUSH:
++			svgr_group(r, i, cv);
++			break;
++		case svgtiny_OP_POP:
++		case svgtiny_OP_END:
++			++*i;
++			return;
++		default:
++			svgr_skip(r->d, i);
++			break;
++		}
+ 	}
+-	return px;
+ }
+ 
++/* exported interface documented in quickjs/macsurf_canvas.h */
++uint8_t *macsurf_canvas_svg(const struct svgtiny_diagram *d, int w, int h)
++{
++	struct svgr r;
++	struct cv cv;
++	unsigned int i = 0;
++	int k;
++
++	if (d == NULL || w <= 0 || h <= 0 || w > CV_MAX_DIM ||
++	    h > CV_MAX_DIM || (long)w * h > CV_MAX_AREA ||
++	    d->width <= 0 || d->height <= 0)
++		return NULL;
++	memset(&r, 0, sizeof(r));
++	memset(&cv, 0, sizeof(cv));
++	r.d = d;
++	r.w = cv.w = w;
++	r.h = cv.h = h;
++	r.sx = (double)w / d->width;
++	r.sy = (double)h / d->height;
++	cv.px = calloc((size_t)w * h, 4);
++	if (cv.px == NULL)
++		return NULL;
++	while (i < d->shape_count)
++		svgr_list(&r, &i, &cv);
++	for (k = 0; k < SVGR_LAYERS; k++)
++		free(r.layer[k]);
++	return cv.px;
++}
++
++static bool image_source_buf(JSContext *ctx, JSValueConst src, double sx,
++		double sy, double sw, double sh, struct paint *p,
++		uint8_t **svgbuf);
++
+ static bool image_source(JSContext *ctx, JSValueConst src, double sx,
+ 		double sy, double sw, double sh, struct paint *p)
+ {
+@@ -1376,7 +1845,7 @@
+ 			const struct svgtiny_diagram *d =
+ 				s_ops->img_svg(ctx, n, &nw, &nh);
+ 			if (d != NULL)
+-				*svgbuf = svg_raster(d, nw, nh);
++				*svgbuf = macsurf_canvas_svg(d, nw, nh);
+ 			if (*svgbuf == NULL)
+ 				return false;
+ 			buf = *svgbuf;
+@@ -1756,15 +2225,6 @@
+ 	return JS_UNDEFINED;
+ }
+ 
+-static void glyph_cb(void *pw, const unsigned char *cov, int stride, int x,
+-		int y, int w, int h)
+-{
+-	struct drawop *dop = pw;
+-	int r;
+-	for (r = 0; r < h; r++)
+-		comp_row(dop, y + r, x, x + w, cov + (size_t)r * stride);
+-}
+-
+ static void font_args(JSContext *ctx, int argc, JSValueConst *argv, int at,
+ 		int *px, int *fam, int *bold, int *italic)
+ {
+diff --git a/content/handlers/javascript/quickjs/macsurf_canvas.h b/content/handlers/javascript/quickjs/macsurf_canvas.h
+--- a/content/handlers/javascript/quickjs/macsurf_canvas.h
++++ b/content/handlers/javascript/quickjs/macsurf_canvas.h
+@@ -39,6 +39,14 @@
+ void macsurf_canvas_install(JSContext *ctx, JSValueConst global,
+ 		const struct macsurf_canvas_ops *ops);
+ 
++/**
++ * VitaBrowser unit 811: an SVG drawn at w x h px.
++ *
++ * \return premultiplied RGBA to free, or NULL if it is too large or memory
++ *         ran out
++ */
++uint8_t *macsurf_canvas_svg(const struct svgtiny_diagram *d, int w, int h);
++
+ #endif
+ 
+ #endif
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -169,8 +169,9 @@
+  * 384 (patch 410): it reached 255 of 256 with patch 407's pair.
+  * 512 (patch 505): it passed 384 with patch 505's pair (385).
+  * 768 (unit 611): it passed 512 with unit 611's page (513).
+- * 768 x (48 + 256) bytes of static tables (~228 KiB). */
+-#define VITA_NET_PAGES_MAX 768
++ * 1024 (unit 811): it passed 768 with unit 811's pages (769).
++ * 1024 x (48 + 256) bytes of static tables (304 KiB). */
++#define VITA_NET_PAGES_MAX 1024
+ static const char *const vita_net_defaults[][2] = {
+ 	{ "NET-http-example", "http://example.com/" },
+ 	{ "NET-https-example", "https://example.com/" },
