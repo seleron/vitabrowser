@@ -38323,3 +38323,20 @@ Memory-error build (ASan, leaks, UBSan): 898 pages, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate819.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-25 -- unit 820: text of size 0
+
+**Problem.** `font-size: 0` on a row takes out the room of the spaces between its inline blocks, an old and common trick. The smallest font size (8.5pt, 11.3 px) was applied to 0 as well: such a line was 13 px high at least, its boxes sat 5 px down, text in it was drawn, and `1em` was 11 px.
+
+**Fix (patch 820, netsurf and libcss).** `font.c` and libcss `unit.c`: sizes below 3 px are not raised. From 3 px on they are, as before: that is for reading on the small screen (decided here: 9px text stays 11.3 px). `text.c` of the Vita frontend: a character of size 0 has no width and is not drawn. `layout.c`: an inline box with a content height of 0 no longer takes the line's height, and a space that takes no room has a mark of its own (0 meant that there is none, and a line did not end there).
+
+**Tests.** `HTML-820-font-size-zero`: 195 cases (27 kinds of content with line heights, alignment, 0.25px and 2px) with Chromium's rectangles, 195 of 195; 34 before.
+14 disarms, 9 noticed. Not noticed on this page: calc(0px), the mark of a space after or inside small text (three), and the height of such text within an inline element; for the first four there are cases in unit 821's page.
+726 comparable pages against Chromium's first screens: mean distance 0.923 before, 0.917 after; none farther but one that depends on timing (JS-frame-local, 0.16 or 0.33 on both builds); CSS-line-height-zero, CSS-inline-block-space-font and PROBE-review are closer.
+Memory-error build (ASan, leaks, UBSan): 899 pages, no report
+
+**Left.** Justified text: only the spaces inside each run of text are spread, and what follows on the line does not move (unit 821). In a line that does not wrap, what begins past the edge of the box has no height and stands a space too far left.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate820.log exit 0, on the stack through the unit before it.

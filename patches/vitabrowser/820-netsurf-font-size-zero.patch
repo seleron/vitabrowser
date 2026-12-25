@@ -1,0 +1,343 @@
+# netsurf: text of size 0 (patch 820)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 819)
+#
+#
+# - font.c: the smallest font size is not for sizes below 3 px, 0 above all; metrics of size 0 are 0.
+# - text.c (Vita): a character of size 0 has no width and is not drawn.
+# - layout.c: an inline box's content height may be 0; it was the line's then. A space that takes no room is still a space:
+#   a line may end there.
+diff --git a/content/handlers/html/font.c b/content/handlers/html/font.c
+--- a/content/handlers/html/font.c
++++ b/content/handlers/html/font.c
+@@ -152,8 +152,13 @@
+ 				      unit_len_ctx, length, unit),
+ 				      INTTOFIX(PLOT_STYLE_SCALE)));
+ 
+-	/* Clamp font size to configured minimum */
+-	if (fstyle->size < (nsoption_int(font_min_size) * PLOT_STYLE_SCALE) / 10)
++	/* Clamp font size to configured minimum. VitaBrowser unit 820: that is
++	 * for text someone is to read. Below 3 px nobody is: font-size: 0
++	 * takes the room out of the spaces between inline blocks, and 1px
++	 * hides text. The lines were 13 px high and the text was drawn. */
++	if (fstyle->size < 0)
++		fstyle->size = 0;
++	if (fstyle->size >= 3 * PLOT_STYLE_SCALE * 72 / 96 && fstyle->size < (nsoption_int(font_min_size) * PLOT_STYLE_SCALE) / 10)
+ 		fstyle->size = (nsoption_int(font_min_size) * PLOT_STYLE_SCALE) / 10;
+ 
+ 	fstyle->weight = plot_font_weight(css_computed_font_weight(css));
+@@ -220,8 +225,9 @@
+ 	long long px = 12 * 1024;
+ 
+ 	if (fstyle != NULL) {
+-		if (fstyle->size > 0)	/* points to device px, 96/72 */
+-			px = ((long long)fstyle->size * 4 + 1) / 3;
++		/* points to device px, 96/72 (unit 820: 0 is 0) */
++		px = fstyle->size <= 0 ? 0 :
++				((long long)fstyle->size * 4 + 1) / 3;
+ 		(void) vb_webfont_extents(fstyle, &a, &d, &g);
+ 	}
+ 	*ascent = (int)((px * a + 1024 * 1024) >> 21);
+@@ -237,8 +243,8 @@
+ 
+ 	if (fstyle != NULL) {
+ 		int wx = vb_webfont_xheight(fstyle);
+-		if (fstyle->size > 0)
+-			px = ((long long)fstyle->size * 4 + 1) / 3;
++		px = fstyle->size <= 0 ? 0 :
++				((long long)fstyle->size * 4 + 1) / 3;
+ 		if (wx > 0)
+ 			x = wx;
+ 		else if (fstyle->family == PLOT_FONT_FAMILY_SERIF)
+@@ -257,8 +263,8 @@
+ 	if (fstyle != NULL) {
+ 		bool bold = fstyle->weight >= 600;
+ 
+-		if (fstyle->size > 0)
+-			px = ((long long)fstyle->size * 4 + 1) / 3;
++		px = fstyle->size <= 0 ? 0 :
++				((long long)fstyle->size * 4 + 1) / 3;
+ 		if (!vb_webfont_char_widths(fstyle, &a, &w)) {
+ 			if (fstyle->family == PLOT_FONT_FAMILY_MONOSPACE) {
+ 				a = 1233;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -976,6 +976,27 @@
+ 					CSS_WIDTH_SET);
+ }
+ 
++/** Unit 820: the space after a box takes no room, at font-size: 0 say. It is
++ * there all the same, and a line may end at it; 0 is no space. */
++#define SPACE_NO_ROOM (-1)
++
++/** The room the space after a box takes, once that is measured. */
++static inline int layout_space_room(const struct box *b)
++{
++	return b->space == SPACE_NO_ROOM ? 0 : b->space;
++}
++
++/** Measure the space after a box. */
++static void layout_measure_space(const struct gui_layout_table *font_func,
++		const plot_font_style_t *fstyle, struct box *b)
++{
++	int w = 0;
++
++	if (font_func->width(fstyle, " ", 1, &w) != NSERROR_OK)
++		w = 0;
++	b->space = w == 0 ? SPACE_NO_ROOM : w;
++}
++
+ /**
+  * patch 221: the width of the collapsed space after an atomic inline (an
+  * inline-block, inline-flex / -grid, or a replaced box such as an image or
+@@ -1006,13 +1027,13 @@
+ 		if (fs == 0) {
+ 			/* font-size: 0 -- font_plot_style_from_css would
+ 			 * clamp it up to the minimum font size */
+-			b->space = 0;
++			b->space = SPACE_NO_ROOM;
+ 			return 0;
+ 		}
+ 		font_plot_style_from_css(&content->unit_len_ctx, st, &fstyle);
+-		font_func->width(&fstyle, " ", 1, &b->space);
++		layout_measure_space(font_func, &fstyle, b);
+ 	}
+-	return b->space;
++	return layout_space_room(b);
+ }
+ 
+ /**
+@@ -1331,10 +1352,9 @@
+ 			 * (box_construct_text); see layout_line. */
+ 			if (b->space != 0 && b->next) {
+ 				if (b->space == UNKNOWN_WIDTH) {
+-					font_func->width(&fstyle, " ", 1,
+-							 &b->space);
++					layout_measure_space(font_func, &fstyle, b);
+ 				}
+-				max += b->space;
++				max += layout_space_room(b);
+ 			}
+ 			/* Unit 806: an inline with nothing in it and no edges
+ 			 * makes no line: margins go past it. An anchor before
+@@ -1361,10 +1381,9 @@
+ 
+ 			if (b->next) {
+ 				if (b->space == UNKNOWN_WIDTH) {
+-					font_func->width(&fstyle, " ", 1,
+-							 &b->space);
++					layout_measure_space(font_func, &fstyle, b);
+ 				}
+-				max += b->space;
++				max += layout_space_room(b);
+ 			}
+ 
+ 			b->flags &= ~HAS_HEIGHT;	/* unit 806 */
+@@ -1423,10 +1442,9 @@
+ 			max += b->width;
+ 			if (b->next) {
+ 				if (b->space == UNKNOWN_WIDTH) {
+-					font_func->width(&fstyle, " ", 1,
+-							 &b->space);
++					layout_measure_space(font_func, &fstyle, b);
+ 				}
+-				max += b->space;
++				max += layout_space_room(b);
+ 			}
+ 
+ 			if (no_wrap_box) {
+@@ -5414,7 +5432,8 @@
+ 		      int new_width,
+ 		      bool hyphen_break)
+ {
+-	int space_width = split_box->space;
++	int space_width = split_box->space == SPACE_NO_ROOM ? 0 :
++			split_box->space;
+ 	struct box *c2;
+ 	const struct gui_layout_table *font_func = content->font_func;
+ 	bool space = (split_box->text[new_length] == ' ');
+@@ -5438,7 +5457,8 @@
+ 	}
+ 
+ 	if (split_box->space == UNKNOWN_WIDTH)
+-		split_box->space = space_width;
++		split_box->space = space_width == 0 ? SPACE_NO_ROOM :
++				space_width;
+ 	if (!space)
+ 		space_width = 0;
+ 
+@@ -5473,7 +5493,8 @@
+ 	split_box->width = new_width;
+ 	split_box->flags |= MEASURED;
+ 	split_box->length = hyphen_break ? new_length + 1 : new_length;
+-	split_box->space = space_width;
++	split_box->space = space && space_width == 0 ? SPACE_NO_ROOM :
++			space_width;	/* unit 820 */
+ 
+ 	/* Insert c2 into box list */
+ 	c2->next = split_box->next;
+@@ -5886,10 +5907,8 @@
+ 	int ascent, descent, gap;
+ 
+ 	if (style == NULL)
+-		return 0;
++		return -1;	/* unit 820: 0 is that of font-size: 0 */
+ 	font_plot_style_from_css(unit_len_ctx, style, &fstyle);
+-	if (fstyle.size <= 0)
+-		return 0;
+ 	font_plot_style_extents(&fstyle, &ascent, &descent, &gap);
+ 	return ascent + descent;
+ }
+@@ -7373,10 +7392,10 @@
+ 		} else if (b->type == BOX_INLINE_END) {
+ 			b->width = 0;
+ 			if (b->space == UNKNOWN_WIDTH) {
+-				font_func->width(&fstyle, " ", 1, &b->space);
++				layout_measure_space(font_func, &fstyle, b);
+ 				/** \todo handle errors */
+ 			}
+-			space_after = b->space;
++			space_after = layout_space_room(b);
+ 
+ 			x += b->padding[RIGHT] + b->border[RIGHT].width +
+ 					b->margin[RIGHT];
+@@ -7404,7 +7423,7 @@
+ 					&content->unit_len_ctx,
+ 					b->style ? b->style :
+ 							b->parent->parent->style);
+-				b->height = ch > 0 ? ch : lh;
++				b->height = ch >= 0 ? ch : lh;
+ 			} else {
+ 				b->height = lh;
+ 			}
+@@ -7420,9 +7439,8 @@
+ 				if (b->type == BOX_INLINE && b->space != 0 &&
+ 				    vb_lc1) {	/* unit 580: not at line start */
+ 					if (b->space == UNKNOWN_WIDTH)
+-						font_func->width(&fstyle, " ", 1,
+-								 &b->space);
+-					space_after = b->space;
++						layout_measure_space(font_func, &fstyle, b);
++					space_after = layout_space_room(b);
+ 				}
+ 				continue;
+ 			}
+@@ -7476,10 +7494,10 @@
+ 			if (b->length > 0)
+ 				vb_lc1 = true;	/* unit 580 */
+ 			if (b->space == UNKNOWN_WIDTH) {
+-				font_func->width(&fstyle, " ", 1, &b->space);
++				layout_measure_space(font_func, &fstyle, b);
+ 				/** \todo handle errors */
+ 			}
+-			space_after = b->space;
++			space_after = layout_space_room(b);
+ 			continue;
+ 		}
+ 
+@@ -7702,10 +7720,9 @@
+ 							&content->unit_len_ctx,
+ 							b->style, &fstyle);
+ 					/** \todo handle errors */
+-					font_func->width(&fstyle, " ", 1,
+-							 &b->space);
++					layout_measure_space(font_func, &fstyle, b);
+ 				}
+-				space_after = b->space;
++				space_after = layout_space_room(b);
+ 			} else {
+ 				space_after = 0;
+ 			}
+@@ -8144,8 +8161,7 @@
+ 							font_plot_style_from_css(
+ 								&content->unit_len_ctx,
+ 								b->style, &fstyle);
+-							font_func->width(&fstyle, " ", 1,
+-								&b->space);
++							layout_measure_space(font_func, &fstyle, b);
+ 						}
+ 						b->x = x;
+ 						x += b->padding[RIGHT] +
+@@ -11932,7 +11948,7 @@
+ 	    child->style != NULL) {
+ 		int ch = layout_inline_content_height(unit_len_ctx,
+ 							child->style);
+-		if (ch > 0) {
++		if (ch >= 0) {
+ 			plot_font_style_t tfstyle;
+ 			/* A TEXT fragment's y/height are its line-height
+ 			 * box: content top sits half-leading below y.
+diff --git a/content/handlers/html/textselection.c b/content/handlers/html/textselection.c
+--- a/content/handlers/html/textselection.c
++++ b/content/handlers/html/textselection.c
+@@ -173,7 +173,7 @@
+ 			height = box->padding[TOP] + box->height + box->padding[BOTTOM];
+ 
+ 			if ((box->type == BOX_TEXT) &&
+-			    (box->space != 0)) {
++			    (box->space > 0)) {
+ 				width += box->space;
+ 			}
+ 
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -470,7 +470,7 @@
+ {
+ 	int slot = style_slot(s);
+ 	int gslot = generic_slot(s);
+-	int px = s->px < 1 ? 1 : (s->px > 1000 ? 1000 : s->px);
++	int px = s->px < 0 ? 0 : (s->px > 1000 ? 1000 : s->px);
+ 	struct adv_entry *e = &adv_cache[hash3(cp, (uint32_t)px,
+ 					       (uint32_t)slot) % ADV_CACHE];
+ 	int order[FACE_COUNT - FACE_FIRST_FALLBACK + 2];
+@@ -523,7 +523,8 @@
+ 	e->face = (uint8_t)face;
+ 	e->gi = gi;
+ 	e->adv = 0;
+-	f = face_at(face, px);
++	/* unit 820: text of size 0 takes no room, and none is drawn */
++	f = px > 0 ? face_at(face, px) : NULL;
+ 	if (f != NULL && FT_Load_Glyph(f, gi, FT_LOAD_DEFAULT) == 0)
+ 		e->adv = (int16_t)((f->glyph->advance.x + 32) >> 6);
+ 	/* Control characters take no room, whatever the font says. */
+@@ -603,6 +604,10 @@
+ 	FT_Face f = NULL;
+ 	int r = style->web - 1, j;
+ 
++	if (style->px <= 0) {	/* unit 820 */
++		*ascent = *descent = 0;
++		return;
++	}
+ 	/* unit 648: a web face's own ascent and descent, once one is here */
+ 	if (r >= 0 && r < WEB_MAX && web[r].state != WEB_FREE)
+ 		for (j = 0; j < WEB_MAX && f == NULL; j++)
+@@ -946,7 +951,8 @@
+ 		const struct glyph_entry *g;
+ 
+ 		i = utf8_next(text, vlen, i);
+-		if (e->cp >= 0x20 && e->cp != 0x20 && e->cp != 0xa0) {
++		if (e->cp >= 0x20 && e->cp != 0x20 && e->cp != 0xa0 &&
++		    e->px > 0) {
+ 			g = glyph_get(e->face, e->gi, e->px, style->blur);
+ 			if (g == NULL) {
+ 				vita_text_stats.dropped++;
+@@ -999,7 +1005,7 @@
+ 		FT_Face f;
+ 
+ 		i = utf8_next(text, vlen, i);
+-		if (fn != NULL && e->cp > 0x20 && e->cp != 0xa0 &&
++		if (fn != NULL && e->cp > 0x20 && e->cp != 0xa0 && e->px > 0 &&
+ 		    (f = face_at(e->face, e->px)) != NULL &&
+ 		    FT_Load_Glyph(f, e->gi, FT_LOAD_RENDER) == 0) {
+ 			FT_Bitmap *bm = &f->glyph->bitmap;
+@@ -1149,7 +1155,7 @@
+ 	int px = (int)((fstyle->size * 96 / 72 + PLOT_STYLE_SCALE / 2) /
+ 		       PLOT_STYLE_SCALE);
+ 
+-	style->px = px < 1 ? 1 : px;
++	style->px = px < 0 ? 0 : px;	/* unit 820: 0 is 0 */
+ 	switch (fstyle->family) {
+ 	case PLOT_FONT_FAMILY_SERIF:
+ 		style->family = VITA_FAMILY_SERIF;

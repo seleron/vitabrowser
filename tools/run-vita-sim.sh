@@ -1001,6 +1001,7 @@ JS-817-oom http://127.0.0.1:$HP/JS-817-oom.html
 JS-817-nav http://127.0.0.1:$HP/JS-817-nav.html
 HTML-818-column-items file:///app0:/testpages/HTML-818-column-items.html
 HTML-819-flex-content-width file:///app0:/testpages/HTML-819-flex-content-width.html
+HTML-820-font-size-zero file:///app0:/testpages/HTML-820-font-size-zero.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4506,6 +4507,11 @@ s819=$(pgseg HTML-819-flex-content-width | sed -n 's/.*\(CI819: [0-9]*\/[0-9]* p
 echo "  HTML-819-flex-content-width: ${s819:-no result} (CI819: 838/838 passed)"
 pgseg HTML-819-flex-content-width | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s819" = "CI819: 838/838 passed" ] || fail "content widths of flex containers (HTML-819-flex-content-width)"
+# Unit 820: text of size 0 (rectangles are Chromium's).
+s820=$(pgseg HTML-820-font-size-zero | sed -n 's/.*\(CI820: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  HTML-820-font-size-zero: ${s820:-no result} (CI820: 195/195 passed)"
+pgseg HTML-820-font-size-zero | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+[ "$s820" = "CI820: 195/195 passed" ] || fail "text of size 0 (HTML-820-font-size-zero)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
