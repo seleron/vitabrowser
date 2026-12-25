@@ -1,0 +1,1175 @@
+# netsurf: focus as in browsers, in shadow trees too (patch 834)
+# Generated 2026-12-25
+# Base: seleron/vitabrowser (patch stack through 833)
+#
+#
+# - vita_polyfill.js: which elements take focus (shown, visible, not inert, no disabled fieldset, the summary that opens),
+#   autofocus, scrolling to what takes focus, activeElement of the document and of shadow roots, delegatesFocus, taps on
+#   what is slotted; what has focus loses it when it is removed, moved, hidden or disabled.
+# - macsurf_qjs.c: tells the focus model before a node is taken from its place, and soon after a restyle or a changed
+#   attribute. getBoundingClientRect(), getClientRects() and offsetX/Y in a fixed box do not move with the page's scroll
+#   position. Computed styles of what has no box are inherited from the slot or the host.
+# - box_construct.c: vb_flat_parent(), vb_focus_state(). select.c: a host has :focus when its shadow tree has it,
+#   :focus-within goes along slots and hosts. html.c, shadow_css.c: those are styled again, by the sheets of the page and
+#   of shadow trees.
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -128,8 +128,8 @@
+ /* Which of FOCUS_* hold for node: the focused element itself is within, too */
+ static unsigned int focus_state(void *pw, void *node)
+ {
++	extern unsigned int vb_focus_state(dom_node *focus, dom_node *node);
+ 	nscss_select_ctx *ctx = (nscss_select_ctx *)pw;
+-	dom_node *n, *p;
+ 
+ 	if (ctx == NULL || ctx->dyn_focus_node == NULL || node == NULL ||
+ 	    !focus_names())
+@@ -137,19 +137,9 @@
+ 	if (node == ctx->dyn_focus_node)
+ 		return FOCUS_WITHIN |
+ 			(ctx->dyn_focus_visible ? FOCUS_VISIBLE : 0);
+-	/* is node an ancestor of it? */
+-	n = dom_node_ref((dom_node *)ctx->dyn_focus_node);
+-	while (n != NULL && n != (dom_node *)node) {
+-		p = NULL;
+-		if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR)
+-			p = NULL;
+-		dom_node_unref(n);
+-		n = p;
+-	}
+-	if (n == NULL)
+-		return 0;
+-	dom_node_unref(n);
+-	return FOCUS_WITHIN;
++	/* unit 834: through slots and hosts */
++	return (vb_focus_state(ctx->dyn_focus_node, node) & 2) != 0 ?
++			FOCUS_WITHIN : 0;
+ }
+ 
+ /**
+@@ -1931,7 +1921,11 @@
+ 	 * dyn_focus_node then) */
+ 	nscss_select_ctx *ctx = (nscss_select_ctx *)pw;
+ 
+-	*match = ctx != NULL && node != NULL && ctx->dyn_focus_node == node;
++	extern unsigned int vb_focus_state(dom_node *focus, dom_node *node);
++
++	/* unit 834: or in the shadow tree of node */
++	*match = ctx != NULL && node != NULL &&
++		(vb_focus_state(ctx->dyn_focus_node, node) & 1) != 0;
+ 	return CSS_OK;
+ }
+ 
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -3962,6 +3962,61 @@
+ 	return next;
+ }
+ 
++/* The same with the parent where it is that (how 0). Borrowed. */
++dom_node *vb_flat_parent(dom_node *n, int *how);
++dom_node *vb_flat_parent(dom_node *n, int *how)
++{
++	dom_node *next;
++
++	*how = 0;
++	next = vb_event_next(n, how);
++	if (*how == 0) {
++		next = NULL;
++		if (dom_node_get_parent_node(n, &next) != DOM_NO_ERR)
++			next = NULL;
++		if (next != NULL)
++			dom_node_unref(next);	/* the tree holds it */
++	}
++	return next;
++}
++
++/* Unit 834: what node is to the focused element: 1, it has focus (it or
++ * something in its shadow tree); 2, focus is within it, along slots and hosts
++ * as things are drawn. */
++unsigned int vb_focus_state(dom_node *focus, dom_node *node);
++unsigned int vb_focus_state(dom_node *focus, dom_node *node)
++{
++	dom_node *n = focus, *next;
++	unsigned int r = 0;
++	int how, steps = 0;
++
++	if (focus == NULL || node == NULL)
++		return 0;
++	if (focus == node)
++		return 3;
++	while (n != NULL && steps++ < 100000) {
++		next = vb_flat_parent(n, &how);
++		if (next == node) {
++			r = 2;
++			break;
++		}
++		n = next;
++	}
++	if (vb_shadow_root_of(node) == NULL)
++		return r;
++	/* a host has focus when its shadow tree has it */
++	for (n = focus; n != NULL && steps++ < 100000; n = next) {
++		next = vb_shadow_host_of_root(n);
++		if (next == node)
++			return r | 1;
++		if (next == NULL &&
++		    dom_node_get_parent_node(n, &next) == DOM_NO_ERR &&
++		    next != NULL)
++			dom_node_unref(next);	/* the tree holds it */
++	}
++	return r;
++}
++
+ /* the document node a change inside shadow trees shows on: the outermost
+  * host, climbing out of nested shadow roots (NULL: n is in no shadow
+  * root). Borrowed. */
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -20335,18 +20335,32 @@
+ 	c->dyn_focus_chain_n = 0;
+ }
+ 
++/* Unit 834: n's match of the pseudo-classes in kinds moved: mark it if a sheet
++ * asks, the page's or one of a shadow tree */
++static void html_focus_mark(html_content *c, dom_node *n, unsigned int kinds)
++{
++	extern void macos9_js_mark_focus(struct content *c, void *node);
++	extern void macos9_js_mark_restyle(struct content *c, void *node);
++
++	if (html_shadow_focus_matters(c, n))
++		macos9_js_mark_restyle((struct content *)c, n);
++	else if (html_rl_focus_reach(c, n, kinds) != 0)
++		macos9_js_mark_focus((struct content *)c, n);
++}
++
+ /* The focused element is another one (NULL: none), or :focus-visible of it
+  * changed: called by the page's focus model, before the focus events. */
+ void html_set_focus_node(struct content *base_c, void *vnode, int visible);
+ void html_set_focus_node(struct content *base_c, void *vnode, int visible)
+ {
+-	extern void macos9_js_mark_focus(struct content *c, void *node);
+-	extern int html_rl_is_within(void *anc, void *node);
++	extern dom_node *vb_flat_parent(dom_node *n, int *how);
++	extern dom_node *vb_shadow_root_of(dom_node *n);
+ 	html_content *c = (html_content *)base_c;
+-	dom_node *old, *now = vnode, *n, *p;
+-	dom_node **chain = NULL;
+-	unsigned int i, n_chain = 0, cap = 0;
++	dom_node *old, *now = vnode, *n;
++	dom_node **chain = NULL, **old_chain;
++	unsigned int i, k, n_old, n_chain = 0, cap = 0;
+ 	bool old_vis;
++	int how;
+ 
+ 	if (c == NULL || base_c->handler == NULL ||
+ 	    base_c->handler->type() != CONTENT_HTML)
+@@ -20359,39 +20373,27 @@
+ 	c->dyn_focus_visible = now != NULL && visible != 0;
+ 
+ 	/* the two elements themselves */
+-	if (old != NULL && old != now &&
+-	    html_rl_focus_reach(c, old, 1u << HTML_RL_FOCUS |
+-			(old_vis ? 1u << HTML_RL_FOCUS_VISIBLE : 0)) != 0)
+-		macos9_js_mark_focus(base_c, old);
+-	if (now != NULL && html_rl_focus_reach(c, now, (old != now ?
++	if (old != NULL && old != now)
++		html_focus_mark(c, old, 1u << HTML_RL_FOCUS |
++			(old_vis ? 1u << HTML_RL_FOCUS_VISIBLE : 0));
++	if (now != NULL)
++		html_focus_mark(c, now, (old != now ?
+ 			1u << HTML_RL_FOCUS : 0) | (old == now || visible ?
+-			1u << HTML_RL_FOCUS_VISIBLE : 0)) != 0)
+-		macos9_js_mark_focus(base_c, now);
++			1u << HTML_RL_FOCUS_VISIBLE : 0));
+ 	if (old == now) {
+ 		dom_node_unref(old);
+ 		html_has_dirty(base_c, false);	/* unit 804 */
+ 		html_has_changed(base_c);
+ 		return;
+ 	}
+-	/* :focus-within: what holds one of them and not the other */
+-	for (i = 0; i < c->dyn_focus_chain_n; i++) {
+-		n = c->dyn_focus_chain[i];
+-		if ((now == NULL || !html_rl_is_within(n, now)) &&
+-		    html_rl_focus_reach(c, n, 1u << HTML_RL_FOCUS_WITHIN) != 0)
+-			macos9_js_mark_focus(base_c, n);
+-	}
+-	n = now != NULL ? dom_node_ref(now) : NULL;
+-	while (n != NULL) {
++	/* :focus-within, and :focus of a host: what holds one of them and not
++	 * the other, along slots and hosts (unit 834) */
++	for (n = now; n != NULL; n = vb_flat_parent(n, &how)) {
+ 		dom_node_type type;
++
+ 		if (dom_node_get_node_type(n, &type) != DOM_NO_ERR ||
+ 		    type != DOM_ELEMENT_NODE)
+-			break;
+-		for (i = 0; i < c->dyn_focus_chain_n; i++)
+-			if (c->dyn_focus_chain[i] == n)
+-				break;
+-		if (i == c->dyn_focus_chain_n &&
+-		    html_rl_focus_reach(c, n, 1u << HTML_RL_FOCUS_WITHIN) != 0)
+-			macos9_js_mark_focus(base_c, n);
++			continue;
+ 		if (n_chain == cap) {
+ 			dom_node **nc = realloc(chain, (cap + 32) *
+ 					sizeof(*chain));
+@@ -20400,14 +20402,27 @@
+ 			chain = nc;
+ 			cap += 32;
+ 		}
+-		p = NULL;
+-		if (dom_node_get_parent_node(n, &p) != DOM_NO_ERR)
+-			p = NULL;
+-		chain[n_chain++] = n;	/* and its reference */
+-		n = p;
++		chain[n_chain++] = dom_node_ref(n);
++	}
++	old_chain = c->dyn_focus_chain;
++	n_old = c->dyn_focus_chain_n;
++	for (k = 0; k < 2; k++) {
++		dom_node **these = k == 0 ? old_chain : chain;
++		dom_node **others = k == 0 ? chain : old_chain;
++		unsigned int nt = k == 0 ? n_old : n_chain;
++		unsigned int no = k == 0 ? n_chain : n_old, j;
++
++		for (i = 0; i < nt; i++) {
++			bool host = vb_shadow_root_of(these[i]) != NULL;
++
++			for (j = 0; j < no && others[j] != these[i]; j++)
++				;
++			if (j == no || host)
++				html_focus_mark(c, these[i],
++					1u << HTML_RL_FOCUS_WITHIN | (host ?
++					1u << HTML_RL_FOCUS : 0));
++		}
+ 	}
+-	if (n != NULL)
+-		dom_node_unref(n);
+ 	html_focus_chain_free(c);
+ 	c->dyn_focus_chain = chain;
+ 	c->dyn_focus_chain_n = n_chain;
+@@ -20417,6 +20432,32 @@
+ 	html_has_changed(base_c);
+ }
+ 
++/* Unit 834: the focused element if it is in n, or, with below, under it */
++struct dom_node *html_focus_in(struct content *base_c, void *n, int below);
++struct dom_node *html_focus_in(struct content *base_c, void *n, int below)
++{
++	extern dom_node *vb_shadow_host_of_root(dom_node *n);
++	html_content *c = (html_content *)base_c;
++	dom_node *f, *up;
++	bool root = false;	/* n is the host of the tree walked last */
++
++	if (c == NULL || base_c->handler == NULL ||
++	    base_c->handler->type() != CONTENT_HTML ||
++	    c->dyn_focus_node == NULL)
++		return NULL;
++	for (f = c->dyn_focus_node; f != NULL; f = up) {
++		if (f == n)
++			return below && (root || f == c->dyn_focus_node) ?
++					NULL : c->dyn_focus_node;
++		up = vb_shadow_host_of_root(f);
++		root = up != NULL;
++		if (up == NULL && dom_node_get_parent_node(f, &up) ==
++				DOM_NO_ERR && up != NULL)
++			dom_node_unref(up);	/* the tree holds it */
++	}
++	return NULL;
++}
++
+ /* Unit 813: el (NULL: none) is what the address names now: :target */
+ void html_set_target_node(struct content *base_c, dom_node *el)
+ {
+@@ -20448,9 +20489,11 @@
+ void html_focus_removed(struct content *base_c);
+ void html_focus_removed(struct content *base_c)
+ {
++	extern void *vb_shadow_host_for(void *node);
+ 	html_content *c = (html_content *)base_c;
+ 
+ 	if (c != NULL && c->dyn_focus_node != NULL &&
++	    vb_shadow_host_for(c->dyn_focus_node) == NULL &&
+ 	    !html_rl_in_document(c->dyn_focus_node))
+ 		html_set_focus_node(base_c, NULL, 0);
+ }
+diff --git a/content/handlers/html/shadow_css.c b/content/handlers/html/shadow_css.c
+--- a/content/handlers/html/shadow_css.c
++++ b/content/handlers/html/shadow_css.c
+@@ -727,6 +727,27 @@
+ }
+ 
+ /* exported function documented in html/shadow_css.h */
++bool html_shadow_focus_matters(html_content *c, dom_node *n)
++{
++	dom_node *root = n, *up;
++	int steps = 0;
++
++	if (c->shadow_css == NULL)
++		return false;
++	while (root != NULL && vb_shadow_host_of_root(root) == NULL &&
++			steps++ < 100000) {
++		up = NULL;
++		if (dom_node_get_parent_node(root, &up) != DOM_NO_ERR)
++			up = NULL;
++		if (up != NULL)
++			dom_node_unref(up);	/* the tree holds it */
++		root = up;
++	}
++	return shadow_names(root, ":focus", ":focus") ||
++			html_shadow_attr_matters(c, n, ":focus");
++}
++
++/* exported function documented in html/shadow_css.h */
+ void html_shadow_free(html_content *c)
+ {
+ 	struct html_shadow_css *sc = c->shadow_css;
+diff --git a/content/handlers/html/shadow_css.h b/content/handlers/html/shadow_css.h
+--- a/content/handlers/html/shadow_css.h
++++ b/content/handlers/html/shadow_css.h
+@@ -67,6 +67,9 @@
+ bool html_shadow_attr_matters(struct html_content *c, struct dom_node *n,
+ 		const char *name);
+ 
++/** Unit 834: may a shadow tree's rules see whether n has focus? */
++bool html_shadow_focus_matters(struct html_content *c, struct dom_node *n);
++
+ /** The page goes */
+ void html_shadow_free(struct html_content *c);
+ 
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -2250,10 +2250,13 @@
+ static void
+ macos9_reconvert_cb(void *p)
+ {
++	extern void macsurf_qjs_focus_check(void);
++
+ 	vb_phase_enter(VB_PH_REBUILD);	/* unit 644 */
+ 	macos9_reconvert_cb_inner(p);
+ 	html_container_settle();
+ 	vb_phase_leave(VB_PH_REBUILD);
++	macsurf_qjs_focus_check();	/* unit 834 */
+ }
+ 
+ static void
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -5631,6 +5631,7 @@
+ 			in;
+ }
+ 
++void macsurf_qjs_focus_check(void);	/* unit 834 */
+ static void qjs_mark_dom_dirty3(JSContext *ctx, void *node, int kind,
+ 		const char *old_class, const char *attr_name)
+ {
+@@ -5712,6 +5713,7 @@
+ 		const char *attr_name)
+ {
+ 	qjs_mark_dom_dirty3(ctx, node, kind, NULL, attr_name);
++	macsurf_qjs_focus_check();	/* unit 834 */
+ }
+ 
+ /* ---- QuickJS class for element wrappers ---- */
+@@ -7328,6 +7330,7 @@
+ static JSValue qjs_wrap_any_node(JSContext *ctx, dom_node *node);
+ 
+ /* ---- textContent read ---- */
++static void qjs_focus_leaving(JSContext *ctx, dom_node *n, int below);
+ static JSValue qjs_el_get_text_content_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+@@ -7366,6 +7369,7 @@
+ 		qjs_audit_copy(vb, (int)sizeof vb, s);
+ 		macsurf_debug_log_writef("LIFE tc %s <- \"%s\"", pb, vb);
+ 	}
++	qjs_focus_leaving(ctx, (dom_node *)el, 1);	/* 834 */
+ 	/* fixes1031 - textContent = "" MUST LEAVE NO TEXT NODE BEHIND.
+ 	 *
+ 	 * DOM says: "Let node be null. If the given value is not the empty
+@@ -7623,6 +7627,7 @@
+ 	 * they have been detached. The matching post-move snapshot below supplies
+ 	 * every parsed child as addedNodes. Without these records, a framework
+ 	 * observing a mount point sees DOM it did not create and never hydrates. */
++	qjs_focus_leaving(ctx, (dom_node *)el, 1);	/* 834 */
+ 	observed_removed = JS_GetPropertyStr(ctx, this_val, "childNodes");
+ 	if (JS_IsException(observed_removed)) {
+ 		JS_FreeValue(ctx, JS_GetException(ctx));
+@@ -9302,6 +9307,7 @@
+ 	}
+ 	qjs_dom_mut_trace("append", ctx, this_val, argv[0], JS_NULL,
+ 			(dom_node *)el, (dom_node *)child_el, NULL);
++	qjs_focus_leaving(ctx, (dom_node *)child_el, 0);	/* 834 */
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+ 	from = qjs_move_from((dom_node *)child_el, (dom_node *)el, &from_next);
+ 	html_scripts_hold();	/* unit 757 */
+@@ -9351,6 +9357,7 @@
+ 	}
+ 	qjs_dom_mut_trace("remove", ctx, this_val, argv[0], JS_NULL,
+ 			(dom_node *)el, (dom_node *)child_el, NULL);
++	qjs_focus_leaving(ctx, (dom_node *)child_el, 0);	/* 834 */
+ 	/* Patch 380 - where the child is: its next element sibling (the
+ 	 * structural check needs the position; NULL = the last) */
+ 	rm_next_el = qjs_next_element((dom_node *)child_el);
+@@ -9789,6 +9796,7 @@
+ 	qjs_dom_mut_trace("insert", ctx, this_val, argv[0],
+ 			argc >= 2 ? argv[1] : JS_NULL, (dom_node *)el,
+ 			(dom_node *)new_el, (dom_node *)ref_el);
++	qjs_focus_leaving(ctx, (dom_node *)new_el, 0);	/* 834 */
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+ 	from = qjs_move_from((dom_node *)new_el, (dom_node *)el, &from_next);
+ 	html_scripts_hold();	/* unit 757 */
+@@ -11635,6 +11643,65 @@
+ 	JS_FreeValue(ctx, global);
+ }
+ 
++/* Unit 834: call the focus model's name(), in the realm whose element has
++ * focus. The JS runs handlers of the page's. */
++static JSContext *g_focus_ctx;
++static JSRuntime *g_focus_rt;
++
++static void qjs_focus_call(const char *name)
++{
++	JSContext *ctx = g_focus_ctx;
++	JSValue global, fn, ret;
++
++	if (ctx == NULL || qjs_ctx_for_runtime(g_focus_rt) != ctx)
++		return;
++	global = JS_GetGlobalObject(ctx);
++	fn = JS_GetPropertyStr(ctx, global, name);
++	if (JS_IsFunction(ctx, fn)) {
++		ret = JS_Call(ctx, fn, global, 0, NULL);
++		if (JS_IsException(ret))
++			JS_FreeValue(ctx, JS_GetException(ctx));
++		JS_FreeValue(ctx, ret);
++	}
++	JS_FreeValue(ctx, fn);
++	JS_FreeValue(ctx, global);
++}
++
++/* n, or with below what is in it, is about to be taken from its place: what
++ * has focus there loses it, while its listeners can still be reached */
++static void qjs_focus_leaving(JSContext *ctx, dom_node *n, int below)
++{
++	extern struct dom_node *html_focus_in(struct content *base_c, void *n,
++			int below);
++	struct content *c;
++
++	if (g_focus_ctx != ctx || (c = qjs_get_content_for_ctx(ctx)) == NULL ||
++	    html_focus_in(c, n, below) == NULL)
++		return;
++	qjs_focus_call("__vbFocusLeaving");
++}
++
++/* The document was styled again, or an attribute changed: what has focus may
++ * have been hidden or disabled (HTML: "focus fixup"). Looked at soon, however
++ * often that happens. */
++static bool g_focus_due;
++
++static void qjs_focus_check_cb(void *p)
++{
++	(void) p;
++	g_focus_due = false;
++	qjs_focus_call("__vbFocusCheck");
++}
++
++void macsurf_qjs_focus_check(void);
++void macsurf_qjs_focus_check(void)
++{
++	if (g_focus_ctx == NULL || g_focus_due)
++		return;
++	g_focus_due = macos9_schedule(50, qjs_focus_check_cb, NULL) ==
++			NSERROR_OK;
++}
++
+ /* Unit 703 - __vbFocusNode(element | null, visible): the focus model's
+  * element, for the :focus rules (html.c html_set_focus_node). */
+ static JSValue qjs_focus_node(JSContext *ctx, JSValueConst this_val,
+@@ -11645,6 +11712,12 @@
+ 	struct content *content = qjs_get_content_for_ctx(ctx);
+ 
+ 	(void)this_val;
++	if (argc > 0 && JS_IsObject(argv[0])) {	/* unit 834 */
++		g_focus_ctx = ctx;
++		g_focus_rt = JS_GetRuntime(ctx);
++	} else if (g_focus_ctx == ctx) {
++		g_focus_ctx = NULL;
++	}
+ 	if (content != NULL && argc > 1)
+ 		html_set_focus_node(content, JS_IsObject(argv[0]) ?
+ 				(void *)qjs_get_node(argv[0]) : NULL,
+@@ -12431,6 +12504,21 @@
+ 		box_coords_drawn(b, ox, oy);
+ }
+ 
++/* Unit 834: how far the window is scrolled for box b: not at all in what is
++ * drawn at a fixed place in it (redraw.c hrb_fixed_dx). */
++static void qjs_box_scroll(struct box *b, int *sx, int *sy)
++{
++	*sx = macsurf_qjs_scroll_x();
++	*sy = macsurf_qjs_scroll_y();
++	if ((*sx == 0 && *sy == 0) || !qjs_box_chain_ok(b))
++		return;
++	for (; b != NULL; b = b->parent)
++		if (box_is_outer_fixed(b)) {
++			*sx = *sy = 0;
++			return;
++		}
++}
++
+ /* VitaBrowser patch 234: is n an element named tag? */
+ static int qjs_node_is_tag(dom_node *n, const char *tag)
+ {
+@@ -12680,6 +12768,7 @@
+ 	struct box *b;
+ 	JSValue r;
+ 	int x = 0, y = 0, w = 0, h = 0;
++	int sx = 0, sy = 0;
+ 	int ix0, iy0, ix1, iy1;
+ 	(void)this_val; (void)argc; (void)argv; (void)magic;
+ 
+@@ -12730,11 +12819,13 @@
+ 				qjs_geom_prelayout_latch(tc);
+ 		}
+ 	}
++	if (b != NULL)
++		qjs_box_scroll(b, &sx, &sy);	/* unit 834 */
+ 	if (b != NULL && qjs_inline_extent(ctx, b, &ix0, &iy0, &ix1, &iy1)) {
+ 		/* patch 202: an inline's rect is its fragments' union */
+ 		qjs_box_origin(b, &x, &y);
+-		x += ix0 - macsurf_qjs_scroll_x();
+-		y += iy0 - macsurf_qjs_scroll_y();
++		x += ix0 - sx;
++		y += iy0 - sy;
+ 		w = ix1 - ix0;
+ 		h = iy1 - iy0;
+ 	} else if (b != NULL) {
+@@ -12770,16 +12861,16 @@
+ 			h += above + below;
+ 		}
+ 		/* Viewport coordinates: document position minus scroll. */
+-		x -= macsurf_qjs_scroll_x();
+-		y -= macsurf_qjs_scroll_y();
++		x -= sx;
++		y -= sy;
+ 		{	/* unit 721: where position: sticky has it */
+ 			struct content *c = qjs_get_content_for_ctx(ctx);
+-			int sx, sy;
++			int mx, my;
+ 			if (c != NULL) {
+ 				html_sticky_total((html_content *) c, b,
+-						&sx, &sy);
+-				x += sx;
+-				y += sy;
++						&mx, &my);
++				x += mx;
++				y += my;
+ 			}
+ 		}
+ 	}
+@@ -12789,15 +12880,15 @@
+ 		float x0, y0, x1, y1;
+ 
+ 		qjs_box_origin(b, &bx, &by);
+-		bx -= macsurf_qjs_scroll_x();
+-		by -= macsurf_qjs_scroll_y();
++		bx -= sx;
++		by -= sy;
+ 		x0 = x - bx;
+ 		y0 = y - by;
+ 		x1 = x0 + w;
+ 		y1 = y0 + h;
+ 		box_rect_drawn(b, &x0, &y0, &x1, &y1);
+-		x = (int) lroundf(x0) - macsurf_qjs_scroll_x();
+-		y = (int) lroundf(y0) - macsurf_qjs_scroll_y();
++		x = (int) lroundf(x0) - sx;
++		y = (int) lroundf(y0) - sy;
+ 		w = (int) lroundf(x1 - x0);
+ 		h = (int) lroundf(y1 - y0);
+ 	}
+@@ -12839,7 +12930,7 @@
+ 	dom_node *n;
+ 	struct box *b;
+ 	JSValue r;
+-	int i, k, x = 0, y = 0;
++	int i, k, x = 0, y = 0, sx, sy;
+ 
+ 	(void) this_val;
+ 	n = argc > 0 ? qjs_get_node(argv[0]) : NULL;
+@@ -12875,8 +12966,9 @@
+ 				b, all, k);
+ 	}
+ 	qjs_box_origin_drawn(b, &x, &y);
+-	x -= macsurf_qjs_scroll_x();
+-	y -= macsurf_qjs_scroll_y();
++	qjs_box_scroll(b, &sx, &sy);
++	x -= sx;
++	y -= sy;
+ 	r = JS_NewArray(ctx);
+ 	for (i = 0; i < k; i++) {
+ 		JS_SetPropertyUint32(ctx, r, i * 4,
+@@ -13288,11 +13380,20 @@
+ 	dom_node_type t = 0;
+ 	css_select_results *pr = NULL, *r;
+ 	const css_computed_style *ps = NULL;
++	extern dom_node *vb_flat_parent(dom_node *n, int *how);
++	extern dom_node *vb_shadow_host_of_root(dom_node *n);
++	int how;
+ 
+ 	*env = NULL;
+-	if (html == NULL || sctx == NULL || depth > 64)
++	if (html == NULL || sctx == NULL || depth > 256)
+ 		return NULL;
+-	macsurf_dom_node_get_parent_node(n, &p);
++	/* unit 834: its slot, or the host of the shadow tree it is in: styles
++	 * are inherited as things are drawn */
++	p = vb_flat_parent(n, &how);
++	if (p != NULL && vb_shadow_host_of_root(p) != NULL)
++		p = vb_shadow_host_of_root(p);
++	if (p != NULL)
++		macsurf_dom_node_ref(p);
+ 	if (p != NULL && macsurf_dom_node_get_node_type(p, &t) == DOM_NO_ERR &&
+ 	    t == 1) {
+ 		struct box *pb = use_boxes ? box_for_node(p) : NULL;
+@@ -13381,32 +13482,23 @@
+ 
+ extern dom_node *vb_shadow_host_of_root(dom_node *n); /* box_construct.c */
+ 
+-/* Is n in a document, through the hosts of its shadow roots? */
++/* Is n in a document, through the hosts of its shadow roots, and drawn there
++ * if its parent is? A host's child without a slot is not (unit 834). */
+ static int qjs_cs_connected(dom_node *n)
+ {
+-	dom_node *cur = n;
++	extern dom_node *vb_flat_parent(dom_node *n, int *how);
++	extern dom_node *vb_shadow_root_of(dom_node *n);
++	dom_node *up;
+ 	dom_node_type t = 0;
++	int how;
+ 
+-	macsurf_dom_node_ref(cur);
+-	for (;;) {
+-		dom_node *up = NULL;
+-
+-		if (macsurf_dom_node_get_parent_node(cur, &up) != DOM_NO_ERR)
+-			up = NULL;
+-		if (up == NULL) {
+-			up = vb_shadow_host_of_root(cur);
+-			if (up != NULL)
+-				macsurf_dom_node_ref(up);
+-		}
+-		if (up == NULL)
+-			break;
+-		macsurf_dom_node_unref(cur);
+-		cur = up;
++	while ((up = vb_flat_parent(n, &how)) != NULL) {
++		if (how == 0 && vb_shadow_root_of(up) != NULL)
++			return 0;
++		n = up;
+ 	}
+-	if (macsurf_dom_node_get_node_type(cur, &t) != DOM_NO_ERR)
+-		t = 0;
+-	macsurf_dom_node_unref(cur);
+-	return t == DOM_DOCUMENT_NODE;
++	return macsurf_dom_node_get_node_type(n, &t) == DOM_NO_ERR &&
++			t == DOM_DOCUMENT_NODE;
+ }
+ 
+ /* The cascade for an element without a box (patch 235). */
+@@ -14768,6 +14860,9 @@
+ 					    qjs_box_chain_ok(ev_b)) {
+ 						int bx = 0, by = 0, ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+ 						qjs_box_origin_drawn(ev_b, &bx, &by);
++						qjs_box_scroll(ev_b, &ix0, &iy0);	/* 834 */
++						bx += macsurf_qjs_scroll_x() - ix0;
++						by += macsurf_qjs_scroll_y() - iy0;
+ 						if (qjs_inline_extent(ctx, ev_b, &ix0, &iy0, &ix1, &iy1)) {
+ 							/* Patch 681: the inline
+ 							 * extent is the border
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5108,14 +5108,9 @@
+ "\t\tcase 'read-only': return !((textInput(n) && !n.hasAttribute('readonly') && !disabled(n)) || n.isContentEditable === true);\n"
+ "\t\tcase 'placeholder-shown': return textInput(n) && n.hasAttribute('placeholder') && String(n.value || '') === '';\n"
+ "\t\tcase 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.hasAttribute('href');\n"
+-"\t\tcase 'focus-visible': if (!PRIV.focusVisible) return false;\t/* unit 703; and: */ // falls through\n"
+-"\t\tcase 'focus': return d.activeElement === n && n !== d.body;\n"
+-"\t\tcase 'focus-within': {\n"
+-"\t\t\tvar ae = d.activeElement;\n"
+-"\t\t\tif (!ae || ae === d.body) return false;\n"
+-"\t\t\tfor (var q = ae; q; q = q.parentNode) if (q === n) return true;\n"
+-"\t\t\treturn false;\n"
+-"\t\t}\n"
++"\t\tcase 'focus-visible': if (!PRIV.focusVisible || (PV(n).__vbShadow && !PRIV.focusSelf(n))) return false;\t/* unit 703; and: */ // falls through\n"
++"\t\tcase 'focus': return !!PRIV.focusOn && PRIV.focusOn(n);\t/* unit 834 */\n"
++"\t\tcase 'focus-within': return !!PRIV.focusIn && PRIV.focusIn(n);\n"
+ "\t\tcase 'target': return isTarget(n);\n"
+ "\t\tcase 'defined': return true;\n"
+ "\t\tcase 'lang': {\n"
+@@ -5673,16 +5668,18 @@
+ "\t\tif (how === 'end') return e1 - p1;\n"
+ "\t\tif (how === 'center') return Math.round((e0 + e1 - p0 - p1) / 2);\n"
+ "\t\tif ((e0 >= p0 && e1 <= p1) || (e0 <= p0 && e1 >= p1)) return 0;\n"
+-"\t\tif (how === 'needed') return Math.round((e0 + e1 - p0 - p1) / 2);\n"
++"\t\t/* unit 834: what took focus and is out of sight */\n"
++"\t\tif (how === 'needed' || (how === 'focus' && (e1 <= p0 || e0 >= p1))) return Math.round((e0 + e1 - p0 - p1) / 2);\n"
+ "\t\treturn (e0 < p0) === (e1 - e0 <= p1 - p0) ? e0 - p0 : e1 - p1;\n"
+ "\t}\n"
++"\tfunction above(e) { return e.parentElement || (e.parentNode && e.parentNode.host) || null; }\n"
+ "\tfn(E, 'scrollIntoViewIfNeeded', function (c) { var h = c === false ? 'nearest' : 'needed'; this.scrollIntoView({ block: h, inline: h }); });\n"
+ "\tfn(E, 'scrollIntoView', function (o) {\n"
+ "\t\tvar v = 'start', h = 'nearest', p, r, q, s;\n"
+ "\t\tif (!this.getClientRects().length) return;\n"
+ "\t\tif (o === false) v = 'end';\n"
+ "\t\telse if (o && typeof o === 'object') { v = o.block || v; h = o.inline || h; }\n"
+-"\t\tfor (p = this.parentElement; p; p = p.parentElement) {\n"
++"\t\tfor (p = above(this); p; p = above(p)) {\n"
+ "\t\t\tif (pageEl(p) || !(s = g.__vbElScroll(p))) continue;\n"
+ "\t\t\tr = this.getBoundingClientRect(); q = p.getBoundingClientRect();\n"
+ "\t\t\tvar t = q.top + p.clientTop, l = q.left + p.clientLeft;\n"
+@@ -9510,17 +9507,92 @@
+ "\tvar DISABLES = /^(INPUT|SELECT|TEXTAREA|BUTTON)$/;\n"
+ "\tfunction tagOf(el) { return el && el.tagName ? String(el.tagName).toUpperCase() : ''; }\n"
+ "\tfunction inputType(el) { return String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase(); }\n"
++"\t/* unit 834: by a <fieldset> around it, too, but in its legend */\n"
++"\tfunction disabled(el) {\n"
++"\t\tvar n, c;\n"
++"\t\tif (el.hasAttribute('disabled')) return true;\n"
++"\t\tfor (n = el; n.parentNode && n.parentNode.nodeType === 1; n = n.parentNode) {\n"
++"\t\t\tvar p = n.parentNode;\n"
++"\t\t\tif (tagOf(p) !== 'FIELDSET' || !p.hasAttribute('disabled')) continue;\n"
++"\t\t\tfor (c = p.firstElementChild; c && tagOf(c) !== 'LEGEND'; ) c = c.nextElementSibling;\n"
++"\t\t\tif (c !== n) return true;\n"
++"\t\t}\n"
++"\t\treturn false;\n"
++"\t}\n"
+ "\tfunction focusable(el) {\n"
+ "\t\tif (!el || el.nodeType !== 1 || !el.getAttribute) return false;\n"
+ "\t\tvar t = tagOf(el);\n"
+-"\t\tif (DISABLES.test(t) && el.hasAttribute('disabled')) return false;\n"
++"\t\tif (DISABLES.test(t) && disabled(el)) return false;\n"
+ "\t\tif (t === 'INPUT' && inputType(el) === 'hidden') return false;\n"
+-"\t\tif (el.hasAttribute('tabindex') || NATIVE.test(t)) return true;\n"
++"\t\tif (/^\\s*[-+]?\\d/.test(el.getAttribute('tabindex') || '')) return true;\n"
++"\t\tif (t === 'SUMMARY') {\t/* the one that opens it */\n"
++"\t\t\tvar de = el.parentNode, k = de && tagOf(de) === 'DETAILS' ? de.firstElementChild : null;\n"
++"\t\t\twhile (k && tagOf(k) !== 'SUMMARY') k = k.nextElementSibling;\n"
++"\t\t\treturn k === el;\n"
++"\t\t}\n"
++"\t\tif (NATIVE.test(t)) return true;\n"
++"\t\tif ((t === 'VIDEO' || t === 'AUDIO') && el.hasAttribute('controls')) return true;\n"
+ "\t\tif ((t === 'A' || t === 'AREA') && el.hasAttribute('href')) return true;\n"
+ "\t\tvar ce = el.getAttribute('contenteditable');\n"
+ "\t\treturn ce !== null && String(ce).toLowerCase() !== 'false';\n"
+ "\t}\n"
+ "\tfunction connected(el) { return !!el && el.isConnected !== false; }\n"
++"\t/* ---- unit 834: focus and shadow trees ---- */\n"
++"\tfunction topOf(n) { while (n.parentNode) n = n.parentNode; return n; }\n"
++"\t/* el, or the host el is in the shadow tree of, in the tree of root */\n"
++"\tfunction inTree(el, root) {\n"
++"\t\tfor (var r, k = 0; el && k < 256; k++) {\n"
++"\t\t\tr = topOf(el);\n"
++"\t\t\tif (r === root) return el;\n"
++"\t\t\tel = r.nodeType === 11 ? r.host : null;\n"
++"\t\t}\n"
++"\t\treturn null;\n"
++"\t}\n"
++"\tfunction activeIn(root) { return cur && connected(cur) ? inTree(cur, root) : null; }\n"
++"\t/* where things are drawn: in its slot, below its host */\n"
++"\tfunction flatParent(n) {\n"
++"\t\tvar p = n.parentNode, r = p && p.nodeType === 1 ? shadowOf(p) : null, s;\n"
++"\t\tif (r) {\n"
++"\t\t\tvar name = n.getAttribute && n.getAttribute('slot') || '', l = r.querySelectorAll('slot');\n"
++"\t\t\tfor (s = 0; s < l.length; s++)\n"
++"\t\t\t\tif ((l[s].getAttribute('name') || '') === name) return l[s];\n"
++"\t\t}\n"
++"\t\treturn p && p.nodeType === 11 && p.host ? p.host : p;\n"
++"\t}\n"
++"\tfunction shadowOf(el) { return PV(el).__vbShadow || PV(el).__vbSR || null; }\n"
++"\t/* is it drawn, visible and not inert? */\n"
++"\tfunction rendered(el) {\n"
++"\t\tvar n, st;\n"
++"\t\tfor (n = el; n && n.nodeType === 1; n = flatParent(n))\n"
++"\t\t\tif (n.hasAttribute('inert')) return false;\n"
++"\t\ttry {\n"
++"\t\t\tif (!el.getClientRects().length)\n"
++"\t\t\t\tfor (n = el; n && n.nodeType === 1; n = flatParent(n))\n"
++"\t\t\t\t\tif (g.getComputedStyle(n).display === 'none') return false;\n"
++"\t\t\tst = g.getComputedStyle(el).visibility;\n"
++"\t\t} catch (x) { return true; }\n"
++"\t\treturn st !== 'hidden' && st !== 'collapse';\n"
++"\t}\n"
++"\t/* what takes focus in the shadow tree of a host that delegates it: the\n"
++"\t * first with autofocus, else the first in the tree */\n"
++"\tfunction delegateOf(root) {\n"
++"\t\tfunction first(l) {\n"
++"\t\t\tfor (var i = 0, r; i < l.length; i++) {\n"
++"\t\t\t\tif (focusable(l[i]) && rendered(l[i])) return l[i];\n"
++"\t\t\t\tr = shadowOf(l[i]);\n"
++"\t\t\t\tif (r && r.delegatesFocus && (r = delegateOf(r))) return r;\n"
++"\t\t\t}\n"
++"\t\t\treturn null;\n"
++"\t\t}\n"
++"\t\treturn first(root.querySelectorAll('[autofocus]')) || first(root.querySelectorAll('*'));\n"
++"\t}\n"
++"\t/* the element that takes focus for el: null, none; el itself, or what a\n"
++"\t * host hands it to (cur: it is there already) */\n"
++"\tfunction takerOf(el) {\n"
++"\t\tvar r = shadowOf(el);\n"
++"\t\tif (r && r.delegatesFocus) return activeIn(topOf(el)) === el ? cur : rendered(el) ? delegateOf(r) : null;\n"
++"\t\treturn focusable(el) && rendered(el) ? el : null;\n"
++"\t}\n"
+ "\tfunction isTextField(el) {\n"
+ "\t\tvar t = tagOf(el);\n"
+ "\t\tif (t === 'TEXTAREA') return true;\n"
+@@ -9567,7 +9639,7 @@
+ "\t\t\tPV(prev).__vbFocusValue = undefined;\n"
+ "\t\t\tPV(prev).__vbEdited = false;\n"
+ "\t\t\tfire(prev, 'blur', false, el);\n"
+-"\t\t\tfire(prev, 'focusout', true, el);\n"
++"\t\t\tfire(prev, 'focusout', true, my === seq ? el : null);\n"
+ "\t\t}\n"
+ "\t\t/* a blur handler may have moved focus elsewhere already */\n"
+ "\t\tif (el && my === seq && connected(el)) {\n"
+@@ -9580,8 +9652,37 @@
+ "\t\t}\n"
+ "\t\tdepth--;\n"
+ "\t}\n"
+-"\tfunction focusFn() { if (focusable(this) && connected(this)) setFocus(this); }\n"
+-"\tfunction blurFn() { if (cur === this) setFocus(null); }\n"
++"\tfunction focusFn(o) {\n"
++"\t\tvar t = connected(this) ? takerOf(this) : null;\n"
++"\t\tif (!t || t === cur) return;\n"
++"\t\tsetFocus(t);\n"
++"\t\tif (cur === t && !(o && o.preventScroll)) t.scrollIntoView({ block: 'focus', inline: 'focus' });\n"
++"\t}\n"
++"\tfunction blurFn() { if (cur && activeIn(topOf(this)) === this) setFocus(null); }\n"
++"\t/* unit 834: what has focus goes (macsurf_qjs.c, before it is taken from\n"
++"\t * its place); it may have been hidden or disabled (after a restyle) */\n"
++"\tdefine(g, '__vbFocusLeaving', function () { if (cur && connected(cur)) setFocus(null); });\n"
++"\tdefine(g, '__vbFocusCheck', function () {\n"
++"\t\tif (cur && connected(cur) && !(focusable(cur) && rendered(cur))) setFocus(null);\n"
++"\t});\n"
++"\t/* unit 834: the first element with autofocus takes it, if nothing has\n"
++"\t * it when the page is there; in Chromium with the first frame */\n"
++"\tfunction auto() {\n"
++"\t\tvar l, i, t;\n"
++"\t\tif (cur || PRIV.autofocused) return;\n"
++"\t\tl = d.querySelectorAll('[autofocus]');\n"
++"\t\tfor (i = 0; i < l.length && !t; i++) t = takerOf(l[i]);\n"
++"\t\tif (t) { PRIV.autofocused = true; setFocus(t); }\n"
++"\t}\n"
++"\tif (d.addEventListener) d.addEventListener('DOMContentLoaded', function () { setTimeout(auto, 0); });\n"
++"\tif (g.addEventListener) g.addEventListener('load', function () { setTimeout(auto, 0); });\n"
++"\t/* for :focus and :focus-within in script (el.matches) */\n"
++"\tPRIV.focusOn = function (n) { return !!cur && activeIn(topOf(n)) === n; };\n"
++"\tPRIV.focusSelf = function (n) { return cur === n; };\n"
++"\tPRIV.focusIn = function (n) {\n"
++"\t\tfor (var f = cur && connected(cur) ? cur : null; f; f = flatParent(f)) if (f === n) return true;\n"
++"\t\treturn false;\n"
++"\t};\n"
+ "\tif (!cur) tell(null, false);\n"
+ "\tvar seen = [], hit = false;\n"
+ "\t['section', 'div', 'span', 'input', 'textarea', 'select', 'button', 'a', 'iframe'].forEach(function (t) {\n"
+@@ -9597,12 +9698,17 @@
+ "\tif (!hit && seen.length) { define(seen[0], 'focus', focusFn); define(seen[0], 'blur', blurFn); }\n"
+ "\ttry {\n"
+ "\t\tObject.defineProperty(d, 'activeElement', { configurable: true,\n"
+-"\t\t\tget: function () { return cur && connected(cur) ? cur : (d.body || null); } });\n"
++"\t\t\tget: function () { return activeIn(d) || d.body || null; } });\n"
++"\t\tif (g.ShadowRoot) Object.defineProperty(g.ShadowRoot.prototype, 'activeElement', { configurable: true,\n"
++"\t\t\tenumerable: true, get: function () { return activeIn(this); } });\n"
+ "\t} catch (x) { /* */ }\n"
+ "\n"
+ "\tfunction labelControl(label) {\n"
+ "\t\tvar f = label.getAttribute('for');\n"
+-"\t\tif (f) return d.getElementById(f);\n"
++"\t\tif (f) {\n"
++"\t\t\tvar r = topOf(label);\n"
++"\t\t\treturn r.getElementById ? r.getElementById(f) : d.getElementById(f);\n"
++"\t\t}\n"
+ "\t\tvar c = label.querySelector && label.querySelector('input,select,textarea,button');\n"
+ "\t\treturn c || null;\n"
+ "\t}\n"
+@@ -9613,8 +9719,12 @@
+ "\tdefine(g, '__vbTapFocus', function (n) {\n"
+ "\t\tvar el, label = null;\n"
+ "\t\tpointer = true;\t/* unit 703 */\n"
+-"\t\tfor (el = n; el && el.nodeType === 1; el = el.parentNode) {\n"
+-"\t\t\tif (focusable(el)) { setFocus(el, true); return; }\n"
++"\t\tfor (el = n; el && el.nodeType === 1; el = flatParent(el)) {\n"
++"\t\t\tvar r = shadowOf(el);\n"
++"\t\t\tif (focusable(el) || (r && r.delegatesFocus)) {\n"
++"\t\t\t\tvar t = takerOf(el);\n"
++"\t\t\t\tif (t) { setFocus(t, true); return; }\n"
++"\t\t\t}\n"
+ "\t\t\tif (!label && tagOf(el) === 'LABEL') label = el;\n"
+ "\t\t}\n"
+ "\t\tvar c = label && labelControl(label);\n"
+@@ -9637,6 +9747,8 @@
+ "\t * another way) takes focus before its first input event is handled. */\n"
+ "\tif (d.addEventListener) d.addEventListener('input', function (e) {\n"
+ "\t\tvar t = e && e.target;\n"
++"\t\tvar p = typeof __vbEventPath === 'function' ? __vbEventPath(e) : null;\n"
++"\t\tif (p && p[0]) t = p[0];\t/* unit 834: in a shadow tree */\n"
+ "\t\tif (e.isTrusted && t && t !== cur && focusable(t)) setFocus(t);\n"
+ "\t\tif (e.isTrusted && t) {\t/* unit 703: an edit of the user's, with keys */\n"
+ "\t\t\tPV(t).__vbEdited = true;\n"
+@@ -9931,7 +10043,8 @@
+ "\tif (!target.addEventListener) return;\n"
+ "\ttarget.addEventListener('click', function (e) {\n"
+ "\t\tif (!e || e.defaultPrevented || PV(e).__vbToggled) return;\n"
+-"\t\tvar det = toggler(e.target);\n"
++"\t\tvar path = typeof __vbEventPath === 'function' ? __vbEventPath(e) : null;\t/* unit 834 */\n"
++"\t\tvar det = toggler(path && path[0] || e.target);\n"
+ "\t\tif (!det) return;\n"
+ "\t\t/* once per click: the listener can see one event twice here\n"
+ "\t\t * (window listeners are also reached through the document) */\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5107,14 +5107,9 @@
+ 		case 'read-only': return !((textInput(n) && !n.hasAttribute('readonly') && !disabled(n)) || n.isContentEditable === true);
+ 		case 'placeholder-shown': return textInput(n) && n.hasAttribute('placeholder') && String(n.value || '') === '';
+ 		case 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.hasAttribute('href');
+-		case 'focus-visible': if (!PRIV.focusVisible) return false;	/* unit 703; and: */ // falls through
+-		case 'focus': return d.activeElement === n && n !== d.body;
+-		case 'focus-within': {
+-			var ae = d.activeElement;
+-			if (!ae || ae === d.body) return false;
+-			for (var q = ae; q; q = q.parentNode) if (q === n) return true;
+-			return false;
+-		}
++		case 'focus-visible': if (!PRIV.focusVisible || (PV(n).__vbShadow && !PRIV.focusSelf(n))) return false;	/* unit 703; and: */ // falls through
++		case 'focus': return !!PRIV.focusOn && PRIV.focusOn(n);	/* unit 834 */
++		case 'focus-within': return !!PRIV.focusIn && PRIV.focusIn(n);
+ 		case 'target': return isTarget(n);
+ 		case 'defined': return true;
+ 		case 'lang': {
+@@ -5672,16 +5667,18 @@
+ 		if (how === 'end') return e1 - p1;
+ 		if (how === 'center') return Math.round((e0 + e1 - p0 - p1) / 2);
+ 		if ((e0 >= p0 && e1 <= p1) || (e0 <= p0 && e1 >= p1)) return 0;
+-		if (how === 'needed') return Math.round((e0 + e1 - p0 - p1) / 2);
++		/* unit 834: what took focus and is out of sight */
++		if (how === 'needed' || (how === 'focus' && (e1 <= p0 || e0 >= p1))) return Math.round((e0 + e1 - p0 - p1) / 2);
+ 		return (e0 < p0) === (e1 - e0 <= p1 - p0) ? e0 - p0 : e1 - p1;
+ 	}
++	function above(e) { return e.parentElement || (e.parentNode && e.parentNode.host) || null; }
+ 	fn(E, 'scrollIntoViewIfNeeded', function (c) { var h = c === false ? 'nearest' : 'needed'; this.scrollIntoView({ block: h, inline: h }); });
+ 	fn(E, 'scrollIntoView', function (o) {
+ 		var v = 'start', h = 'nearest', p, r, q, s;
+ 		if (!this.getClientRects().length) return;
+ 		if (o === false) v = 'end';
+ 		else if (o && typeof o === 'object') { v = o.block || v; h = o.inline || h; }
+-		for (p = this.parentElement; p; p = p.parentElement) {
++		for (p = above(this); p; p = above(p)) {
+ 			if (pageEl(p) || !(s = g.__vbElScroll(p))) continue;
+ 			r = this.getBoundingClientRect(); q = p.getBoundingClientRect();
+ 			var t = q.top + p.clientTop, l = q.left + p.clientLeft;
+@@ -9509,17 +9506,92 @@
+ 	var DISABLES = /^(INPUT|SELECT|TEXTAREA|BUTTON)$/;
+ 	function tagOf(el) { return el && el.tagName ? String(el.tagName).toUpperCase() : ''; }
+ 	function inputType(el) { return String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase(); }
++	/* unit 834: by a <fieldset> around it, too, but in its legend */
++	function disabled(el) {
++		var n, c;
++		if (el.hasAttribute('disabled')) return true;
++		for (n = el; n.parentNode && n.parentNode.nodeType === 1; n = n.parentNode) {
++			var p = n.parentNode;
++			if (tagOf(p) !== 'FIELDSET' || !p.hasAttribute('disabled')) continue;
++			for (c = p.firstElementChild; c && tagOf(c) !== 'LEGEND'; ) c = c.nextElementSibling;
++			if (c !== n) return true;
++		}
++		return false;
++	}
+ 	function focusable(el) {
+ 		if (!el || el.nodeType !== 1 || !el.getAttribute) return false;
+ 		var t = tagOf(el);
+-		if (DISABLES.test(t) && el.hasAttribute('disabled')) return false;
++		if (DISABLES.test(t) && disabled(el)) return false;
+ 		if (t === 'INPUT' && inputType(el) === 'hidden') return false;
+-		if (el.hasAttribute('tabindex') || NATIVE.test(t)) return true;
++		if (/^\s*[-+]?\d/.test(el.getAttribute('tabindex') || '')) return true;
++		if (t === 'SUMMARY') {	/* the one that opens it */
++			var de = el.parentNode, k = de && tagOf(de) === 'DETAILS' ? de.firstElementChild : null;
++			while (k && tagOf(k) !== 'SUMMARY') k = k.nextElementSibling;
++			return k === el;
++		}
++		if (NATIVE.test(t)) return true;
++		if ((t === 'VIDEO' || t === 'AUDIO') && el.hasAttribute('controls')) return true;
+ 		if ((t === 'A' || t === 'AREA') && el.hasAttribute('href')) return true;
+ 		var ce = el.getAttribute('contenteditable');
+ 		return ce !== null && String(ce).toLowerCase() !== 'false';
+ 	}
+ 	function connected(el) { return !!el && el.isConnected !== false; }
++	/* ---- unit 834: focus and shadow trees ---- */
++	function topOf(n) { while (n.parentNode) n = n.parentNode; return n; }
++	/* el, or the host el is in the shadow tree of, in the tree of root */
++	function inTree(el, root) {
++		for (var r, k = 0; el && k < 256; k++) {
++			r = topOf(el);
++			if (r === root) return el;
++			el = r.nodeType === 11 ? r.host : null;
++		}
++		return null;
++	}
++	function activeIn(root) { return cur && connected(cur) ? inTree(cur, root) : null; }
++	/* where things are drawn: in its slot, below its host */
++	function flatParent(n) {
++		var p = n.parentNode, r = p && p.nodeType === 1 ? shadowOf(p) : null, s;
++		if (r) {
++			var name = n.getAttribute && n.getAttribute('slot') || '', l = r.querySelectorAll('slot');
++			for (s = 0; s < l.length; s++)
++				if ((l[s].getAttribute('name') || '') === name) return l[s];
++		}
++		return p && p.nodeType === 11 && p.host ? p.host : p;
++	}
++	function shadowOf(el) { return PV(el).__vbShadow || PV(el).__vbSR || null; }
++	/* is it drawn, visible and not inert? */
++	function rendered(el) {
++		var n, st;
++		for (n = el; n && n.nodeType === 1; n = flatParent(n))
++			if (n.hasAttribute('inert')) return false;
++		try {
++			if (!el.getClientRects().length)
++				for (n = el; n && n.nodeType === 1; n = flatParent(n))
++					if (g.getComputedStyle(n).display === 'none') return false;
++			st = g.getComputedStyle(el).visibility;
++		} catch (x) { return true; }
++		return st !== 'hidden' && st !== 'collapse';
++	}
++	/* what takes focus in the shadow tree of a host that delegates it: the
++	 * first with autofocus, else the first in the tree */
++	function delegateOf(root) {
++		function first(l) {
++			for (var i = 0, r; i < l.length; i++) {
++				if (focusable(l[i]) && rendered(l[i])) return l[i];
++				r = shadowOf(l[i]);
++				if (r && r.delegatesFocus && (r = delegateOf(r))) return r;
++			}
++			return null;
++		}
++		return first(root.querySelectorAll('[autofocus]')) || first(root.querySelectorAll('*'));
++	}
++	/* the element that takes focus for el: null, none; el itself, or what a
++	 * host hands it to (cur: it is there already) */
++	function takerOf(el) {
++		var r = shadowOf(el);
++		if (r && r.delegatesFocus) return activeIn(topOf(el)) === el ? cur : rendered(el) ? delegateOf(r) : null;
++		return focusable(el) && rendered(el) ? el : null;
++	}
+ 	function isTextField(el) {
+ 		var t = tagOf(el);
+ 		if (t === 'TEXTAREA') return true;
+@@ -9566,7 +9638,7 @@
+ 			PV(prev).__vbFocusValue = undefined;
+ 			PV(prev).__vbEdited = false;
+ 			fire(prev, 'blur', false, el);
+-			fire(prev, 'focusout', true, el);
++			fire(prev, 'focusout', true, my === seq ? el : null);
+ 		}
+ 		/* a blur handler may have moved focus elsewhere already */
+ 		if (el && my === seq && connected(el)) {
+@@ -9579,8 +9651,37 @@
+ 		}
+ 		depth--;
+ 	}
+-	function focusFn() { if (focusable(this) && connected(this)) setFocus(this); }
+-	function blurFn() { if (cur === this) setFocus(null); }
++	function focusFn(o) {
++		var t = connected(this) ? takerOf(this) : null;
++		if (!t || t === cur) return;
++		setFocus(t);
++		if (cur === t && !(o && o.preventScroll)) t.scrollIntoView({ block: 'focus', inline: 'focus' });
++	}
++	function blurFn() { if (cur && activeIn(topOf(this)) === this) setFocus(null); }
++	/* unit 834: what has focus goes (macsurf_qjs.c, before it is taken from
++	 * its place); it may have been hidden or disabled (after a restyle) */
++	define(g, '__vbFocusLeaving', function () { if (cur && connected(cur)) setFocus(null); });
++	define(g, '__vbFocusCheck', function () {
++		if (cur && connected(cur) && !(focusable(cur) && rendered(cur))) setFocus(null);
++	});
++	/* unit 834: the first element with autofocus takes it, if nothing has
++	 * it when the page is there; in Chromium with the first frame */
++	function auto() {
++		var l, i, t;
++		if (cur || PRIV.autofocused) return;
++		l = d.querySelectorAll('[autofocus]');
++		for (i = 0; i < l.length && !t; i++) t = takerOf(l[i]);
++		if (t) { PRIV.autofocused = true; setFocus(t); }
++	}
++	if (d.addEventListener) d.addEventListener('DOMContentLoaded', function () { setTimeout(auto, 0); });
++	if (g.addEventListener) g.addEventListener('load', function () { setTimeout(auto, 0); });
++	/* for :focus and :focus-within in script (el.matches) */
++	PRIV.focusOn = function (n) { return !!cur && activeIn(topOf(n)) === n; };
++	PRIV.focusSelf = function (n) { return cur === n; };
++	PRIV.focusIn = function (n) {
++		for (var f = cur && connected(cur) ? cur : null; f; f = flatParent(f)) if (f === n) return true;
++		return false;
++	};
+ 	if (!cur) tell(null, false);
+ 	var seen = [], hit = false;
+ 	['section', 'div', 'span', 'input', 'textarea', 'select', 'button', 'a', 'iframe'].forEach(function (t) {
+@@ -9596,12 +9697,17 @@
+ 	if (!hit && seen.length) { define(seen[0], 'focus', focusFn); define(seen[0], 'blur', blurFn); }
+ 	try {
+ 		Object.defineProperty(d, 'activeElement', { configurable: true,
+-			get: function () { return cur && connected(cur) ? cur : (d.body || null); } });
++			get: function () { return activeIn(d) || d.body || null; } });
++		if (g.ShadowRoot) Object.defineProperty(g.ShadowRoot.prototype, 'activeElement', { configurable: true,
++			enumerable: true, get: function () { return activeIn(this); } });
+ 	} catch (x) { /* */ }
+ 
+ 	function labelControl(label) {
+ 		var f = label.getAttribute('for');
+-		if (f) return d.getElementById(f);
++		if (f) {
++			var r = topOf(label);
++			return r.getElementById ? r.getElementById(f) : d.getElementById(f);
++		}
+ 		var c = label.querySelector && label.querySelector('input,select,textarea,button');
+ 		return c || null;
+ 	}
+@@ -9612,8 +9718,12 @@
+ 	define(g, '__vbTapFocus', function (n) {
+ 		var el, label = null;
+ 		pointer = true;	/* unit 703 */
+-		for (el = n; el && el.nodeType === 1; el = el.parentNode) {
+-			if (focusable(el)) { setFocus(el, true); return; }
++		for (el = n; el && el.nodeType === 1; el = flatParent(el)) {
++			var r = shadowOf(el);
++			if (focusable(el) || (r && r.delegatesFocus)) {
++				var t = takerOf(el);
++				if (t) { setFocus(t, true); return; }
++			}
+ 			if (!label && tagOf(el) === 'LABEL') label = el;
+ 		}
+ 		var c = label && labelControl(label);
+@@ -9636,6 +9746,8 @@
+ 	 * another way) takes focus before its first input event is handled. */
+ 	if (d.addEventListener) d.addEventListener('input', function (e) {
+ 		var t = e && e.target;
++		var p = typeof __vbEventPath === 'function' ? __vbEventPath(e) : null;
++		if (p && p[0]) t = p[0];	/* unit 834: in a shadow tree */
+ 		if (e.isTrusted && t && t !== cur && focusable(t)) setFocus(t);
+ 		if (e.isTrusted && t) {	/* unit 703: an edit of the user's, with keys */
+ 			PV(t).__vbEdited = true;
+@@ -9930,7 +10042,8 @@
+ 	if (!target.addEventListener) return;
+ 	target.addEventListener('click', function (e) {
+ 		if (!e || e.defaultPrevented || PV(e).__vbToggled) return;
+-		var det = toggler(e.target);
++		var path = typeof __vbEventPath === 'function' ? __vbEventPath(e) : null;	/* unit 834 */
++		var det = toggler(path && path[0] || e.target);
+ 		if (!det) return;
+ 		/* once per click: the listener can see one event twice here
+ 		 * (window listeners are also reached through the document) */

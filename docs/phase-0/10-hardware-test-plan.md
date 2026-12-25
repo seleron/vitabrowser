@@ -38560,3 +38560,20 @@ Memory-error build (ASan, leaks, UBSan), units 832 and 833 together: 879 pages; 
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate833.log exit 0, on the stack through the unit before it.
+
+## 2026-12-25 -- unit 834: focus, in shadow trees too
+
+**Problem.** `focus()` took anything with the right tag: hidden and invisible fields, those in an inert part or a disabled fieldset. Nothing took focus away from an element that was hidden, disabled or removed, and pages heard nothing of it. `autofocus` did nothing, and an element below the fold was focused where nobody saw it. In a component `document.activeElement` was the inner element, `shadowRoot.activeElement` did not exist, a host that delegates focus did not take it, and no `:focus` or `:focus-within` rule reached a host.
+Found on the way: `getBoundingClientRect()` of what is in a `position: fixed` box was off by the scroll position, and `getComputedStyle()` of an element in the shadow tree of something hidden had empty values (97 of 530 elements on Reddit's login page).
+
+**Fix (patch 834).** The focus model in `vita_polyfill.js` follows the HTML standard: the focusable area, the delegate of a host, the fixup after a change (within 50 ms; browsers do it with the next frame, or when a script asks for a size). The engine tells it before a node is taken out of its place, so that `blur` and `focusout` still reach the document. Selection asks along slots and hosts. Rectangles know what is fixed; styles without a box are inherited along the flat tree.
+
+**Tests.** `JS-834-focus` (50 rows: 16 kinds of element, the events of each change, moves within handlers, removal, hiding), `JS-834-focus-css` (17), `JS-834-focus-scroll` (17), `JS-834-autofocus` (8), `CSS-834-hidden-shadow` (8), `CSS-834-focus-shadow` (20: the cascade as focus moves). All values are Chromium's.
+32 disarms, 31 noticed. The other one is the check soon after a changed attribute: the restyle that follows makes the same check.
+728 comparable pages against Chromium's first screens: none changed but for those with a timer or a stream.
+Memory-error build (ASan, leaks, UBSan): 884 pages, no report.
+
+**Left.** Dialogs and popovers do not move focus (next unit). The elements of a frame's document cannot be focused from outside. Reddit's login page still moves focus back and forth when its consent dialog is open: two scripts of its own both insist on it.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate834.log exit 0, on the stack through the unit before it.

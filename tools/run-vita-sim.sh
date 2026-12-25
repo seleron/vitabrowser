@@ -1018,6 +1018,12 @@ CSS-831-stacks file:///app0:/testpages/CSS-831-stacks.html
 CSS-832-synthetic file:///app0:/testpages/CSS-832-synthetic.html
 JS-833-event-path file:///app0:/testpages/JS-833-event-path.html
 JS-833-listeners file:///app0:/testpages/JS-833-listeners.html
+JS-834-focus file:///app0:/testpages/JS-834-focus.html
+JS-834-focus-css file:///app0:/testpages/JS-834-focus-css.html
+JS-834-focus-scroll file:///app0:/testpages/JS-834-focus-scroll.html
+JS-834-autofocus file:///app0:/testpages/JS-834-autofocus.html
+CSS-834-hidden-shadow file:///app0:/testpages/CSS-834-hidden-shadow.html
+CSS-834-focus-shadow file:///app0:/testpages/CSS-834-focus-shadow.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4632,6 +4638,19 @@ ev833() {	# page, prefix, count
 }
 ev833 JS-833-event-path EP833 121
 ev833 JS-833-listeners LS833 13
+# Unit 834: focus and shadow trees (values are Chromium's).
+fo834() {	# page, prefix, count
+	r834=$(pgseg $1 | sed -n "s/.*\($2: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+	echo "  $1: ${r834:-no result} ($2: $3/$3 passed)"
+	pgseg $1 | grep -o '\[js\] FAIL .*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
+	[ "$r834" = "$2: $3/$3 passed" ] || fail "focus ($1)"
+}
+fo834 JS-834-focus FO834 50
+fo834 JS-834-focus-css FC834 17
+fo834 JS-834-focus-scroll FS834 17
+fo834 JS-834-autofocus AF834 8
+fo834 CSS-834-hidden-shadow HS834 8
+fo834 CSS-834-focus-shadow CF834 20
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
