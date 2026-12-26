@@ -1,0 +1,163 @@
+# netsurf: A connection attempt without an answer is made again after 3 s (patch 873)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 872)
+#
+#
+# When the first packet of a connection is lost, TCP sends it again after 1, 3, 7
+# and 15 s, and curl waits 30 s for it. One of some hundreds of attempts got no
+# answer in all that time, though the next one did at once; the page waited.
+# Now a fetch without a connection after 3 s is started again, and after 6 s once
+# more; the third attempt may take curl's 30 s. Nothing has been sent by then.
+diff --git a/content/fetchers/curl.c b/content/fetchers/curl.c
+--- a/content/fetchers/curl.c
++++ b/content/fetchers/curl.c
+@@ -270,6 +270,10 @@
+ 	bool h2_asks;	/**< ... and is the one that finds out */
+ 	bool refused;	/**< ... was turned away there: ask over HTTP/1.1 */
+ 
++	uint64_t opened;	/**< unit 873: when its socket was made, ms */
++	unsigned char tries;	/**< ... attempts that were given up */
++	bool late;		/**< ... no answer at the last look either */
++
+ 	uint64_t last_progress_update;	/**< Time of last progress update */
+ 	int cert_depth; /**< deepest certificate in use */
+ 	struct cert_info cert_data[MAX_CERT_DEPTH]; /**< HTTPS certificate data */
+@@ -311,6 +315,8 @@
+ static CURLSH *fetch_curl_share;
+ 
+ static void h2_forget_all(void);	/* unit 869 */
++static void connect_watch(struct curl_fetch_info *f);	/* unit 873 */
++static void connect_unwatch(const struct curl_fetch_info *f);
+ static void fetch_sets_abandon(void);
+ static bool fetch_sets_done(CURL *handle, CURLcode result);
+ static void fetch_sets_reap(void);
+@@ -1673,6 +1679,7 @@
+ 
+ 	SETOPT(CURLOPT_URL, nsurl_access(f->url));
+ 	SETOPT(CURLOPT_PRIVATE, f);
++	SETOPT(CURLOPT_OPENSOCKETDATA, f);	/* unit 873 */
+ 	code = h2_set_options(f);	/* unit 869 */
+ 	if (code != CURLE_OK)
+ 		return code;
+@@ -1975,6 +1982,7 @@
+ 	NSLOG(netsurf, INFO, "fetch %p, url '%s'", f, nsurl_access(f->url));
+ 
+ 	h2_unasked(f);
++	connect_unwatch(f);
+ 	if (f->curl_handle) {
+ 		/* remove from curl multi handle */
+ 		codem = curl_multi_remove_handle(fetch_curl_multi,
+@@ -2263,6 +2271,93 @@
+  *
+  * Must be called regularly to make progress on fetches.
+  */
++/* Unit 873: a connection attempt that nobody answers.
++ *
++ * When its first packet is lost, TCP sends it again after 1, 3, 7, 15 s. One
++ * attempt in some hundreds got no answer for all of curl's 30 s, though the
++ * next one did at once, and the page waited for it. So there is a new attempt
++ * after CONNECT_MS, one more after twice that, and the third may take what
++ * curl allows. Nothing has been sent by then, so this suits every request. */
++#define CONNECTS 16
++#define CONNECT_MS 3000
++
++static struct curl_fetch_info *connects[CONNECTS];
++
++/** A socket is made for a fetch. */
++static void connect_watch(struct curl_fetch_info *f)
++{
++	unsigned int i, at = CONNECTS;
++
++	for (i = 0; i < CONNECTS; i++) {
++		if (connects[i] == f)
++			return;
++		if (connects[i] == NULL)
++			at = i;
++	}
++	if (at < CONNECTS && f->tries < 2) {
++		nsu_getmonotonic_ms(&f->opened);
++		f->late = false;
++		connects[at] = f;
++	}
++}
++
++static void connect_unwatch(const struct curl_fetch_info *f)
++{
++	unsigned int i;
++
++	for (i = 0; i < CONNECTS; i++)
++		if (connects[i] == f)
++			connects[i] = NULL;
++}
++
++/** After curl has worked: who still has no connection? */
++static void connects_look(void)
++{
++	unsigned int i;
++	uint64_t now;
++
++	nsu_getmonotonic_ms(&now);
++	for (i = 0; i < CONNECTS; i++) {
++		struct curl_fetch_info *f = connects[i];
++		curl_off_t t = 0;
++
++		if (f == NULL)
++			continue;
++		if (curl_easy_getinfo(f->curl_handle, CURLINFO_CONNECT_TIME_T,
++				&t) != CURLE_OK || t > 0) {
++			connects[i] = NULL;
++			continue;
++		}
++		if (now - f->opened < (uint64_t) CONNECT_MS << f->tries)
++			continue;
++		if (!f->late) {
++			/* a script may have run all the while: curl gets
++			 * another chance to see the answer */
++			f->late = true;
++			continue;
++		}
++		connects[i] = NULL;
++		f->tries++;
++		NSLOG(netsurf, INFO, "no connection in %d ms, attempt %d: %s",
++				(int) (now - f->opened), f->tries + 1,
++				nsurl_access(f->url));
++		h2_unasked(f);
++		curl_multi_remove_handle(fetch_curl_multi, f->curl_handle);
++		free(f->cookie_string);
++		f->cookie_string = NULL;
++		if (!fetch_curl_initiate_fetch(f, f->curl_handle)) {
++			fetch_msg msg;
++
++			fetch_curl_stop(f);
++			msg.type = FETCH_ERROR;
++			msg.data.error = curl_easy_strerror(
++					CURLE_COULDNT_CONNECT);
++			fetch_send_callback(&msg, f->fetch_handle);
++			fetch_free(f->fetch_handle);
++		}
++	}
++}
++
+ /* exported interface documented in content/fetch.h */
+ bool fetch_curl_wait(int ms)
+ {
+@@ -2359,6 +2454,7 @@
+ 		}
+ 		curl_msg = curl_multi_info_read(fetch_curl_multi, &queue);
+ 	}
++	connects_look();
+ 	inside_curl = false;
+ 	fetch_sets_reap();
+ }
+@@ -2444,9 +2540,10 @@
+ static curl_socket_t fetch_curl_socket_open(void *clientp,
+ 		curlsocktype purpose, struct curl_sockaddr *address)
+ {
+-	(void) clientp;
+ 	(void) purpose;
+ 
++	if (clientp != NULL)
++		connect_watch(clientp);
+ 	return (curl_socket_t) guit->fetch->socket_open(
+ 			address->family, address->socktype,
+ 			address->protocol);

@@ -1073,6 +1073,7 @@ CSS-871-far-ref file:///app0:/testpages/CSS-871-far-ref.html
 JS-871-full file:///app0:/testpages/JS-871-full.html
 JS-870-ids file:///app0:/testpages/JS-870-ids.html
 JS-872-select file:///app0:/testpages/JS-872-select.html
+JS-873-late file:///app0:/testpages/JS-873-late.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2796,14 +2797,15 @@ echo "  JS-attr-index: rows $air (0); indexes built ${aix} (4), full ${aif} (0);
 # seeded "*", every element tested in JS each call. Every answer agrees
 # with the polyfill's matcher over every element (no seed); the page logs
 # 50 calls of an absent attribute over 50 of an absent class -- 545 arm
-# 4.24, 546 0.87. Under 2.
+# 4.24, 546 0.87. Unit 872 made both faster, the class more (0.9 over 0.5 ms:
+# 1.6 to 2.0; every element in JS would be 12 over 0.5). Under 4.
 asp=$(ls "$R"/*-JS-attr-seed.plot 2>/dev/null | head -1)
 ass=$(sed -n 's/.*STR \(ATTRSEED: [0-9]*\/[0-9]* passed\).*/\1/p' "$asp" 2>/dev/null | tail -1)
 asr2=$(fl_rows JS-attr-seed CSS-attr-seed-ref)
 asseg2=$(pgseg JS-attr-seed)
 asq2=$(printf '%s\n' "$asseg2" | sed -n 's/.*ATTRSEED ratio \([0-9.]*\).*/\1/p' | head -1)
-echo "  JS-attr-seed: ${ass:-no summary (script did not run?)}, rows $asr2 (0); absent attribute / absent class time ${asq2:-none} (under 2)"
-[ "$ass" = "ATTRSEED: 8/8 passed" ] && [ "$asr2" = 0 ] && [ -n "$asq2" ] && awk -v q="$asq2" 'BEGIN { exit !(q < 2) }' || fail "attribute presence in jsQuery's seed"
+echo "  JS-attr-seed: ${ass:-no summary (script did not run?)}, rows $asr2 (0); absent attribute / absent class time ${asq2:-none} (under 4)"
+[ "$ass" = "ATTRSEED: 8/8 passed" ] && [ "$asr2" = 0 ] && [ -n "$asq2" ] && awk -v q="$asq2" 'BEGIN { exit !(q < 4) }' || fail "attribute presence in jsQuery's seed"
 # Unit 547 (libcss): a finalised custom-property environment drops its own
 # bindings that equal what the parent chain gives, and trims its arrays
 # (stackoverflow 45 -> 7 MB). Rows: copies of the root's values, the same
@@ -5022,6 +5024,15 @@ r872=$(pgseg JS-872-select | grep -o 'gw title: QSA872.*' | tail -1)
 echo "  JS-872-select: ${r872:-no result} (gw title: QSA872: 119/119, 400 questions in time); $(pgseg JS-872-select | grep -o 'QSA872 took.*' | tail -1)"
 pgseg JS-872-select | grep -o '\[js\] QSA872 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r872" = "gw title: QSA872: 119/119, 400 questions in time" ] || fail "querySelectorAll"
+# Unit 873: a connection attempt without an answer for 7.5 s: a new one after 3 s comes through at 8 s (the first one would at 11 s)
+q873="$OUT/late-873"; rm -rf "$q873"; mkdir -p "$q873/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q873/app0:"; echo off > "$q873/ux0:data/VitaBrowser/netlog.cfg"; p873=${P873:-31340}
+python3 "$ROOT/tools/vita-sim/lateconn.py" $p873 7.5 "$ROOT/testpages/pages/JS-873-late.html" > "$q873/server.log" 2>&1 & l873=$!; sleep 0.7
+printf 'wait 100\ndone 15000\nquit\n' > "$q873/script.txt"
+( cd "$q873" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$q873/script.txt" VITA_SIM_OUT="$q873" VITA_SIM_REMOTE_PORT=$((p873 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p873/" > "$q873/out" 2>&1 ) || true
+kill $l873 2>/dev/null || true
+t873=$(grep -ao 'title: C873.*' "$q873/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); a873=$(sed -n 's/^asked after \([0-9]*\).*/\1/p' "$q873/server.log" | head -1)
+echo "  JS-873-late: ${t873:-no title}, asked after ${a873:-?} s (C873: the page is here, 7 to 9 s)"
+[ "$t873" = "title: C873: the page is here" ] && [ "${a873:-99}" -ge 7 ] && [ "$a873" -le 9 ] || fail "a connection attempt without an answer"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

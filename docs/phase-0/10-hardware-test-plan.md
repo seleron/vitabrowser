@@ -39219,3 +39219,15 @@ The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the co
 **Test.** `JS-872-select`: 119 cases, the values are Chromium's; and the 400 questions in under 330 ms.
 
 **Gate.** gate872.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 873: a connection attempt that nobody answers is made again
+
+**Seen** while HTTP/2 was measured (unit 869): one picture of `bbc.com/news` waited 30 s for its connection and then failed, while other connections to the same host were made at once. When the first packet is lost, TCP sends it again after 1, 3, 7 and 15 s, in the same connection; whatever swallowed it may swallow those too.
+
+**Now** a fetch that has no connection after 3 s is started again with a new one, and after 6 s more once again. The third attempt may take curl's 30 s. The time counts only if curl has looked twice, so a long script does not make an attempt look late. Nothing has been sent by then, so it is safe for forms too. The log says `no connection in ... ms, attempt 2`.
+
+**Test.** `tools/vita-sim/lateconn.py`, a server that lets attempts go unanswered for 7.5 s: the page is asked for after 8.0 s; before, 11.2 s. (The simulator's Linux sends the first packet again each second at first; elsewhere the difference is larger.) The wide run (927 pages): no page changed. ASan (244 pages): no report.
+
+**Not this:** one load of arstechnica.com waited 51 s for the page itself. That connection was made; the server took that long.
+
+**Gate.** gate873.log exit 0, on the stack through the unit before it.
