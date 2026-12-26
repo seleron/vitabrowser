@@ -1,0 +1,203 @@
+# netsurf: hyphens: auto -- a line looks at its own words, and patterns by two letters (patch 859)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 858)
+#
+# Problem: to find the word that goes over the end of a line,
+# vb_hyphen_break() measured the text up to each space of all that was left of
+# the paragraph, at each line: the square of its length. A paragraph of 3,200
+# words took 1.4 s to lay out in the simulator; theregister.com spent two
+# thirds of its layout there. And each word was then held against all patterns
+# with its first letter (400 or so), decoded from UTF-8, for each letter, the
+# result being kept for one word.
+# Fix: the search ends at the first word that does not fit; the patterns are
+# found by two letters; the breaks of 256 words are kept.
+diff --git a/content/handlers/html/hyphens.c b/content/handlers/html/hyphens.c
+--- a/content/handlers/html/hyphens.c
++++ b/content/handlers/html/hyphens.c
+@@ -110,6 +110,13 @@
+  * b (patterns are sorted by letter sequence); VB_HYPH_EN_N if none.
+  * Built lazily on the first hyphenation attempt. */
+ static uint32_t vb_first[256];
++/* Unit 859: and the first and one after the last pattern that starts with two letters
++ * (a to z, or the '.' at a word's edges); the patterns of one letter come before
++ * them. */
++#define VB_PAIR(c) ((c) == '.' ? 0 : (c) - 'a' + 1)
++#define VB_PAIRED(c) ((c) == '.' || ((c) >= 'a' && (c) <= 'z'))
++static uint16_t vb_pair_first[27][27], vb_pair_end[27][27];
++static uint16_t vb_single_end[27];
+ static bool vb_table_loaded;
+ 
+ static void vb_table_load(void)
+@@ -130,6 +137,26 @@
+ 		}
+ 		if (vb_first[c] == VB_HYPH_EN_N)
+ 			vb_first[c] = i;
++		if (VB_PAIRED(c)) {	/* unit 859 */
++			unsigned char d = (unsigned char)
++					vb_hyph_en_blob[p + 1];
++
++			while (d >= '0' && d <= '9') {
++				p++;
++				d = (unsigned char) vb_hyph_en_blob[p + 1];
++			}
++			if (d == '\0') {
++				vb_single_end[VB_PAIR(c)] = (uint16_t) (i + 1);
++			} else if (VB_PAIRED(d)) {
++				uint16_t *e = &vb_pair_end[VB_PAIR(c)]
++						[VB_PAIR(d)];
++
++				if (*e == 0)
++					vb_pair_first[VB_PAIR(c)][VB_PAIR(d)] =
++							(uint16_t) i;
++				*e = (uint16_t) (i + 1);
++			}
++		}
+ 	}
+ 	vb_table_loaded = true;
+ 	NSLOG(layout, INFO,
+@@ -186,8 +213,9 @@
+ 
+ 	/* s: padded index where a pattern may start */
+ 	for (s = 0; s <= nletters; s++) {
+-		uint32_t idx;
++		uint32_t idx, end = VB_HYPH_EN_N;
+ 		uint32_t first = vb_first[(unsigned char) pcp[s] & 0xff];
++		uint32_t jump = 0, from = 0;
+ 		/* first-byte index is keyed on the UTF-8 lead byte;
+ 		 * for non-ASCII code points find the pattern whose
+ 		 * first key byte equals that lead byte by scanning
+@@ -202,8 +230,24 @@
+ 				 0xF0 | (pcp[s] >> 18));
+ 			idx = vb_first[lead];
+ 		}
+-		for (; idx < VB_HYPH_EN_N; idx++) {
+-			uint32_t p = vb_hyph_en_off[idx];
++		if (VB_PAIRED(pcp[s]) && VB_PAIRED(pcp[s + 1])) {
++			/* unit 859: those of this one letter, then those of the
++			 * two: not all that start with it (some 400) */
++			int a = VB_PAIR(pcp[s]), b = VB_PAIR(pcp[s + 1]);
++
++			jump = vb_single_end[a] != 0 ? vb_single_end[a] : idx;
++			from = vb_pair_first[a][b];
++			end = vb_pair_end[a][b];
++			if (jump == idx)
++				idx = from;
++			else if (end == 0)
++				end = jump;
++		}
++		for (; idx < end; idx++) {
++			uint32_t p;
++			if (jump != 0 && idx == jump && from > idx)
++				idx = from;
++			p = vb_hyph_en_off[idx];
+ 			const char *pat = vb_hyph_en_blob + p;
+ 			size_t pi = 0;
+ 			int letter_no = 0;	/* letters matched so far */
+@@ -237,7 +281,10 @@
+ 					dead = true;
+ 					break;
+ 				}
+-				lcp = cp_at(pat, strlen(pat), &pi);
++				if ((unsigned char) pat[pi] < 0x80)
++					lcp = (unsigned char) pat[pi++];
++				else
++					lcp = cp_at(pat, strlen(pat), &pi);
+ 				if (lcp != pcp[s + letter_no]) {
+ 					dead = true;
+ 					/* pattern letter < word letter:
+@@ -290,15 +337,14 @@
+ /* ---- word cache ------------------------------------------------------ */
+ 
+ #define VB_HYPH_CACHE_MAX 96
+-/* Patch 696: the cache bound is on letters, but the word is copied
+- * by bytes and vb_is_letter accepts every code point >= 0x80, so a
+- * 50-letter two-byte word overflowed this 97-byte buffer. Size it
+- * for the worst case, 4 bytes per letter. */
+-static char vb_cache_word[VB_HYPH_CACHE_MAX * 4 + 1];
+-static size_t vb_cache_len;
+-static uint8_t vb_cache_breaks[VB_HYPH_CACHE_MAX + 1]; /* by letter index */
+-static int vb_cache_nletters;
+-static bool vb_cache_valid;
++/* Unit 859: the last word of each of 256 places, by its letters, up to 23 bytes long:
++ * the same words are asked for at each layout. (Was: the last word of all.) */
++#define VB_HYPH_CACHE_BYTES 23
++static struct vb_hyph_word {
++	char word[VB_HYPH_CACHE_BYTES];
++	uint8_t len;		/* 0: none */
++	uint32_t breaks;	/* bit n: after n letters */
++} vb_cache[256];
+ 
+ /* Compute break letter-indices for a letter-only run. Returns false
+  * when the run is too short or has no admissible break. */
+@@ -307,6 +353,7 @@
+ {
+ 	uint8_t mark[VB_HYPH_CACHE_MAX + 1];
+ 	int nletters = 0, nb = 0, b;
++	struct vb_hyph_word *held = NULL;
+ 	size_t i = 0;
+ 
+ 	memset(mark, 0, sizeof(mark));
+@@ -317,14 +364,21 @@
+ 	}
+ 	if (nletters < 5 || nletters > VB_HYPH_CACHE_MAX)
+ 		return false;
+-	if (vb_cache_valid && vb_cache_len == len && vb_cache_nletters == nletters &&
+-	    memcmp(vb_cache_word, word, len) == 0) {
+-		memcpy(breaks, vb_cache_breaks, (size_t) nletters + 1);
+-		for (b = 0; b <= nletters; b++)
+-			if (vb_cache_breaks[b] > 0)
+-				nb++;
+-		*nbreaks = nb;
+-		return nb > 0;
++	if (len <= VB_HYPH_CACHE_BYTES) {
++		uint32_t h = 2166136261u;
++
++		for (i = 0; i < len; i++)
++			h = (h ^ (unsigned char) word[i]) * 16777619u;
++		held = &vb_cache[(h ^ (h >> 16)) & 255];
++		if (held->len == len && memcmp(held->word, word, len) == 0) {
++			for (b = 2; b <= nletters; b++)
++				if ((held->breaks >> b) & 1) {
++					breaks[b] = 1;
++					nb++;
++				}
++			*nbreaks = nb;
++			return nb > 0;
++		}
+ 	}
+ 	vb_mark_word(word, len, mark, nletters);
+ 	/* Liang: only ODD maxima allow a break; an even maximum
+@@ -335,13 +389,14 @@
+ 			breaks[b] = 1;
+ 	else
+ 		breaks[b] = 0;
+-	/* store cache */
+-	memcpy(vb_cache_word, word, len);
+-	vb_cache_word[len] = '\0';
+-	vb_cache_len = len;
+-	vb_cache_nletters = nletters;
+-	memcpy(vb_cache_breaks, breaks, (size_t) nletters + 1);
+-	vb_cache_valid = true;
++	if (held != NULL) {
++		memcpy(held->word, word, len);
++		held->len = (uint8_t) len;
++		held->breaks = 0;
++		for (b = 2; b <= nletters; b++)
++			if (breaks[b])
++				held->breaks |= (uint32_t) 1 << b;
++	}
+ 	for (b = 0; b <= nletters; b++)
+ 		if (breaks[b] > 0)
+ 			nb++;
+@@ -496,6 +551,11 @@
+ 			if (font_func->width(fstyle, text, i, &w) == NSERROR_OK &&
+ 			    w <= avail)
+ 				word_start = i + 1;
++			else if (fstyle->letter_spacing >= 0 &&
++					fstyle->word_spacing >= 0)
++				break;	/* unit 859: nor does what is longer. It
++					 * went on to the paragraph's end, at each
++					 * line: theregister.com, 0.7 of 1 s */
+ 		}
+ 		i++;
+ 	}

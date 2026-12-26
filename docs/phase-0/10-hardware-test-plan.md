@@ -38938,3 +38938,26 @@ ASan and UBSan: 227 pages of this kind, no report.
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate858.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 859: automatic hyphens in a time that grows with the text
+
+**Measured.** theregister.com was laid out 33 times a load, 85 ms each in the simulator, the slowest layouts of all 45 scorecard sites. The sampling profile: 465 of 702 samples of the layout were in `vb_hyphen_break()` (686).
+- To find the word that goes over the end of a line, it measured the text from the line's start up to each space, and went on to the end of the paragraph, at each line: the square of the paragraph's length.
+- The word was then held against every pattern with the same first letter, some 400 of the 11,125, for each of its letters, each decoded from UTF-8. The result was kept for one word.
+
+**Fix (patch 859).** The search ends at the first word that does not fit (not with a negative letter or word spacing, where a longer text can be narrower). The patterns are found by their first two letters. The breaks of 256 words are kept (8 KB).
+
+| simulator | before | after |
+|---|---|---|
+| a paragraph of 3,200 words, one layout | 1394 ms | 1 ms |
+| theregister.com, layouts of a load | 2803 ms | 1017 ms |
+| theregister.com, done after | 4.0 s | 2.4 s |
+
+**Tests.** The breaks of 204,368 words (the patterns' own letters with endings, all words of the test pages, 150,000 made of random letters) are the same as before, one by one; without the 256 kept ones that takes 0.45 s instead of 20.9. `JS-859-hyphens`: a paragraph eight times as long is eight times as high and is laid out in less than 600 ms. 686's own checks (2,628 words against pyphen) stay. With a kept word taken for any other of its length, 7,607 of the 204,368 come out wrong.
+The wide run (927 pages, 285 with counts of their own) is as before: the same nine pages with failed rows, all known.
+ASan and UBSan: 227 pages of this kind, no report.
+
+**Left.** The language of a paragraph is looked for at each line, up to the root.
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate859.log exit 0, on the stack through the unit before it.

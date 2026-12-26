@@ -1058,6 +1058,7 @@ JS-855-queries file:///app0:/testpages/JS-855-queries.html
 JS-856-table-rows file:///app0:/testpages/JS-856-table-rows.html
 JS-857-moved file:///app0:/testpages/JS-857-moved.html
 JS-858-repeats file:///app0:/testpages/JS-858-repeats.html
+JS-859-hyphens file:///app0:/testpages/JS-859-hyphens.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4841,6 +4842,10 @@ h858=$(grep -c 'most are held back now' "$e858" 2>/dev/null || true); c858=$(gre
 k858=$(( $(cat "$e858" "$g858" 2>/dev/null | wc -c) / 1024 ))
 echo "  JS-858-repeats: ${t858:-no result} (gw title: LR858: 3000 moves); logged: $m858 moves (300 to 310), $s858 things said (2900 to 3010), $h858 times that lines are held back (4 or more), $c858 steps of the cache (0), $k858 KiB (400 or less)"
 [ "$t858" = "gw title: LR858: 3000 moves" ] && [ "${m858:-0}" -ge 300 ] && [ "$m858" -le 310 ] && [ "${s858:-0}" -ge 2900 ] && [ "$s858" -le 3010 ] && [ "${h858:-0}" -ge 4 ] && [ "$c858" = 0 ] && [ "$k858" -le 400 ] || fail "the logs of a page that repeats itself"
+# Unit 859: a long paragraph with automatic hyphens (1.4 s before; the breaks of 2,628 words are checked at CSS-hyphens).
+t859=$(pgseg JS-859-hyphens | sed -n 's/.*\[js\] \(HY859: .*\) ([0-9.]* ms, \([0-9.]* ms\)).*/\1; \2/p' | tail -1)
+echo "  JS-859-hyphens: ${t859:-no result} (HY859: heights as they should be, 3200 words laid out in less than 600 ms)"
+case "$t859" in "HY859: heights as they should be, 3200 words laid out in less than 600 ms;"*) ;; *) fail "a long paragraph with hyphens" ;; esac
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
