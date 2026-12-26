@@ -128,6 +128,11 @@ WORK="$WORK" VITA_PREFIX="$VP" VITASDK="$VITASDK" "$ROOT/tools/build-quickjs.sh"
 WORK="$WORK" VITA_PREFIX="$VP" VITASDK="$VITASDK" "$ROOT/tools/build-vita-freetype.sh" \
 	|| exit 1
 
+# Unit 869: curl with HTTP/2, vitaSDK's options otherwise; the frontend links
+# it ahead of the SDK's libcurl.a
+WORK="$WORK" VITA_PREFIX="$VP" VITASDK="$VITASDK" "$ROOT/tools/build-vita-curl.sh" \
+	|| exit 1
+
 echo "== netsurf TARGET=vita =="
 export CFLAGS="-I$VP/include/libutf8proc -I$ROOT/compat \
 -include macsurf_core_decls.h -Wno-error=unused-variable -Wno-error=comment \

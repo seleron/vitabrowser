@@ -1,0 +1,806 @@
+# netsurf: netsurf -- HTTP/2 for what a page is made of (patch 869)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 868)
+#
+# Every host had up to five connections, and each costs the Vita 543 ms of CPU
+# for its handshake (github.com's front page of a repository: 11 of them).
+# - content/fetchers/curl.c: scripts, sheets, pictures and fonts of an https host
+#   go over one HTTP/2 connection when it has HTTP/2. The first part asks, the
+#   others of the host wait for what the handshake says, two seconds at most.
+#   Pages themselves stay with HTTP/1.1. A 403 or an error over HTTP/2 is asked
+#   again over HTTP/1.1, and the host keeps to that.
+# - Module graphs are fetched on the same connections, no more on their own.
+# - "off" in ux0:data/VitaBrowser/http2.cfg switches it off.
+# Needs a curl with nghttp2: tools/build-nghttp2.sh, tools/build-vita-curl.sh,
+# tools/build-host-curl.sh. With one that has none all is as before.
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -187,7 +187,8 @@
+ 		int countbyhost;
+ 		RING_COUNTBYLWCHOST(struct fetch, fetch_ring, countbyhost,
+ 				    queueitem->host);
+-		if (countbyhost < nsoption_int(max_fetchers_per_host)) {
++		if (countbyhost < fetch_curl_host_limit(queueitem->url,
++				queueitem->host, queueitem->verifiable)) {
+ 			/* We can dispatch this item in theory */
+ 			return fetch_dispatch_job(queueitem);
+ 		}
+@@ -339,6 +340,19 @@
+ 	return false;
+ }
+ 
++bool fetch_curl_busy(void)
++{
++	return false;
++}
++
++int fetch_curl_host_limit(nsurl *url, lwc_string *host, bool verifiable)
++{
++	(void)url;
++	(void)host;
++	(void)verifiable;
++	return nsoption_int(max_fetchers_per_host);
++}
++
+ /* no transfers without curl: every body fails at once */
+ struct fetch_get_set {
+ 	unsigned int n;
+@@ -422,7 +436,7 @@
+ /* exported interface documented in content/fetch.h */
+ bool fetch_idle(int ms)
+ {
+-	return fetch_ring != NULL && fetch_curl_wait(ms);
++	return (fetch_ring != NULL || fetch_curl_busy()) && fetch_curl_wait(ms);
+ }
+ 
+ /* exported interface documented in content/fetch.h */
+diff --git a/content/fetch.h b/content/fetch.h
+--- a/content/fetch.h
++++ b/content/fetch.h
+@@ -230,6 +230,15 @@
+ /** its waiting (curl.c) */
+ bool fetch_curl_wait(int ms);
+ 
++/** Unit 869: are transfers of a fetch_get_set under way? */
++bool fetch_curl_busy(void);
++
++/**
++ * Unit 869: how many fetches one host may have under way: more where they
++ * share one HTTP/2 connection, none while it is being asked for one.
++ */
++int fetch_curl_host_limit(nsurl *url, lwc_string *host, bool verifiable);
++
+ /**
+  * Unit 864: for a main loop with nothing to do: wait for traffic, up to ms
+  * milliseconds. fetch_pump() is to follow.
+diff --git a/content/fetchers/curl.c b/content/fetchers/curl.c
+--- a/content/fetchers/curl.c
++++ b/content/fetchers/curl.c
+@@ -266,6 +266,9 @@
+ 	NSCURL_POSTDATA_T *curl_postdata; /**< POST data in curl representation */
+ 
+ 	long http_code; /**< HTTP result code from cURL. */
++	bool http2;	/**< unit 869: may be answered over HTTP/2 */
++	bool h2_asks;	/**< ... and is the one that finds out */
++	bool refused;	/**< ... was turned away there: ask over HTTP/1.1 */
+ 
+ 	uint64_t last_progress_update;	/**< Time of last progress update */
+ 	int cert_depth; /**< deepest certificate in use */
+@@ -307,6 +310,11 @@
+  * lock callbacks. */
+ static CURLSH *fetch_curl_share;
+ 
++static void h2_forget_all(void);	/* unit 869 */
++static void fetch_sets_abandon(void);
++static bool fetch_sets_done(CURL *handle, CURLcode result);
++static void fetch_sets_reap(void);
++
+ #ifdef WITH_MBEDTLS
+ /** VitaBrowser patch 477: the CA store, parsed once. curl's mbedTLS
+  * backend parses CURLOPT_CAINFO (and CAPATH) into a fresh chain for every
+@@ -389,6 +397,8 @@
+ 		/* All the fetchers have been finalised. */
+ 		NSLOG(netsurf, INFO,
+ 		      "All cURL fetchers finalised, closing down cURL");
++		h2_forget_all();	/* unit 869 */
++		fetch_sets_abandon();
+ 
+ 		curl_easy_cleanup(fetch_blank_curl);
+ 
+@@ -531,6 +541,9 @@
+ 	fetch->location = NULL;
+ 	fetch->content_length = 0;
+ 	fetch->http_code = 0;
++	fetch->http2 = false;
++	fetch->h2_asks = false;
++	fetch->refused = false;
+ 	fetch->cookie_string = NULL;
+ 	fetch->realm = NULL;
+ 	fetch->last_progress_update = 0;
+@@ -1437,6 +1450,209 @@
+ 	return code;
+ }
+ 
++/* Unit 869: what is known of the hosts' HTTP/2.
++ *
++ * One connection carries all of a host's files at once: no five handshakes
++ * (543 ms of the Vita's CPU each) and no waiting for a free one. The first
++ * of a page's parts asks for it, on a connection of its own; the others of
++ * the host wait for what the handshake says; when it says nothing for
++ * H2_ASK_MS the next one asks. (Left to itself curl takes the
++ * page's own HTTP/1.1 connection for a sign that the server has no HTTP/2.)
++ * Pages are asked for over HTTP/1.1: Cloudflare turns curl's way of speaking
++ * HTTP/2 away there (docs/phase-0/11-real-sites.md, 10). */
++#define H2_HOSTS 48
++#define H2_ASK_MS 2000
++
++enum h2_state {
++	H2_UNKNOWN,
++	H2_ASKED,		/**< a handshake is under way */
++	H2_YES,
++	H2_NO
++};
++
++static struct h2_host {
++	lwc_string *host;
++	int port;
++	enum h2_state state;
++	uint64_t asked;		/**< when, ms */
++} h2_hosts[H2_HOSTS];
++static unsigned int h2_next;
++static bool h2_built_in;	/**< this curl speaks HTTP/2 */
++
++static int h2_port(nsurl *url)
++{
++	lwc_string *s = nsurl_get_component(url, NSURL_PORT);
++	int port = 443;
++
++	if (s != NULL) {
++		port = atoi(lwc_string_data(s));
++		lwc_string_unref(s);
++	}
++	return port;
++}
++
++static struct h2_host *h2_find(nsurl *url, lwc_string *host)
++{
++	unsigned int i;
++	int port = h2_port(url);
++	bool same;
++
++	for (i = 0; i < H2_HOSTS; i++) {
++		if (h2_hosts[i].host != NULL && h2_hosts[i].port == port &&
++		    lwc_string_caseless_isequal(h2_hosts[i].host, host,
++				&same) == lwc_error_ok && same)
++			return &h2_hosts[i];
++	}
++	return NULL;
++}
++
++/** The handshake is under way, or it takes too long to wait for. */
++static bool h2_waits(const struct h2_host *h)
++{
++	uint64_t now;
++
++	nsu_getmonotonic_ms(&now);
++	return h->state == H2_ASKED && now - h->asked < H2_ASK_MS;
++}
++
++/** No answer: the host's other fetches may go. */
++static void h2_ask_again(void *p)
++{
++	const struct h2_host *h = p;
++
++	if (h->host != NULL && h->state == H2_ASKED)
++		fetch_kick(NULL);
++}
++
++/** Remember what a host has. */
++static void h2_note(nsurl *url, lwc_string *host, enum h2_state state)
++{
++	struct h2_host *h = h2_find(url, host);
++
++	if (h == NULL) {
++		h = &h2_hosts[h2_next];
++		h2_next = (h2_next + 1) % H2_HOSTS;
++		if (h->host != NULL)
++			lwc_string_unref(h->host);
++		h->host = lwc_string_ref(host);
++		h->port = h2_port(url);
++	}
++	h->state = state;
++	if (state == H2_ASKED) {
++		nsu_getmonotonic_ms(&h->asked);
++		guit->misc->schedule(H2_ASK_MS + 10, h2_ask_again, h);
++	}
++}
++
++static void h2_forget_all(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < H2_HOSTS; i++) {
++		if (h2_hosts[i].host != NULL)
++			lwc_string_unref(h2_hosts[i].host);
++		h2_hosts[i].host = NULL;
++		guit->misc->schedule(-1, h2_ask_again, &h2_hosts[i]);
++	}
++}
++
++static bool h2_url(nsurl *url)
++{
++	return h2_built_in && curl_with_mbedtls && nsoption_bool(http2) &&
++		nsurl_get_scheme_type(url) == NSURL_SCHEME_HTTPS;
++}
++
++/* exported interface documented in content/fetch.h */
++int fetch_curl_host_limit(nsurl *url, lwc_string *host, bool verifiable)
++{
++	const struct h2_host *h;
++
++	if (!verifiable && host != NULL && h2_url(url) &&
++			(h = h2_find(url, host)) != NULL) {
++		if (h2_waits(h))
++			return 0;
++		if (h->state == H2_YES)
++			return nsoption_int(max_fetchers);
++	}
++	return nsoption_int(max_fetchers_per_host);
++}
++
++#ifdef WITH_MBEDTLS
++/** The connection is made, the request not sent: which HTTP is it? */
++static int h2_connected(void *p, char *to, char *from, int to_port,
++		int from_port)
++{
++	struct curl_fetch_info *f = p;
++	const struct curl_tlssessioninfo *tls = NULL;
++
++	(void)to;
++	(void)from;
++	(void)to_port;
++	(void)from_port;
++	if (f->h2_asks && curl_easy_getinfo(f->curl_handle,
++			CURLINFO_TLS_SSL_PTR, &tls) == CURLE_OK &&
++			tls != NULL && tls->internals != NULL &&
++			tls->backend == CURLSSLBACKEND_MBEDTLS) {
++		const char *a = mbedtls_ssl_get_alpn_protocol(tls->internals);
++
++		f->h2_asks = false;
++		h2_note(f->url, f->host, a != NULL && strcmp(a, "h2") == 0 ?
++				H2_YES : H2_NO);
++		guit->misc->schedule(0, fetch_kick, NULL);
++	}
++	return CURL_PREREQFUNC_OK;
++}
++#endif
++
++/** The fetch that asked ends without an answer. */
++static void h2_unasked(struct curl_fetch_info *f)
++{
++	if (f->h2_asks) {
++		const struct h2_host *h = h2_find(f->url, f->host);
++
++		f->h2_asks = false;
++		if (h != NULL && h->state == H2_ASKED)
++			h2_note(f->url, f->host, H2_UNKNOWN);
++	}
++}
++
++/** Choose a fetch's HTTP. */
++static CURLcode h2_set_options(struct curl_fetch_info *f)
++{
++	const struct h2_host *h;
++	enum h2_state state = H2_NO;
++	CURLcode code;
++
++	if (h2_url(f->url) && !f->refused && !f->downgrade_tls &&
++			!fetch_get_verifiable(f->fetch_handle)) {
++		h = h2_find(f->url, f->host);
++		state = h == NULL || (h->state == H2_ASKED && !h2_waits(h)) ?
++				H2_UNKNOWN : h->state;
++	}
++	f->http2 = state != H2_NO;
++	f->h2_asks = state == H2_UNKNOWN;
++	if (f->h2_asks)
++		h2_note(f->url, f->host, H2_ASKED);
++	code = curl_easy_setopt(f->curl_handle, CURLOPT_HTTP_VERSION,
++		state == H2_NO ? (long)CURL_HTTP_VERSION_1_1 :
++		state == H2_YES ? (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE :
++		(long)CURL_HTTP_VERSION_2TLS);
++	if (code == CURLE_OK)
++		code = curl_easy_setopt(f->curl_handle, CURLOPT_PIPEWAIT,
++				state == H2_YES ? 1L : 0L);
++	if (code == CURLE_OK)
++		code = curl_easy_setopt(f->curl_handle, CURLOPT_FRESH_CONNECT,
++				f->h2_asks ? 1L : 0L);
++#ifdef WITH_MBEDTLS
++	if (code == CURLE_OK)
++		code = curl_easy_setopt(f->curl_handle,
++				CURLOPT_PREREQFUNCTION, h2_connected);
++	if (code == CURLE_OK)
++		code = curl_easy_setopt(f->curl_handle, CURLOPT_PREREQDATA, f);
++#endif
++	return code;
++}
++
+ /**
+  * Set options specific for a fetch.
+  *
+@@ -1457,6 +1673,9 @@
+ 
+ 	SETOPT(CURLOPT_URL, nsurl_access(f->url));
+ 	SETOPT(CURLOPT_PRIVATE, f);
++	code = h2_set_options(f);	/* unit 869 */
++	if (code != CURLE_OK)
++		return code;
+ #ifdef WITH_CURL_ASYNC_RESOLVE
+ 	/* The address the frontend looked up (curl_resolve.h); a duplicated
+ 	 * blank handle carries no list, so NULL clears any old one. */
+@@ -1755,6 +1974,7 @@
+ 	assert(f);
+ 	NSLOG(netsurf, INFO, "fetch %p, url '%s'", f, nsurl_access(f->url));
+ 
++	h2_unasked(f);
+ 	if (f->curl_handle) {
+ 		/* remove from curl multi handle */
+ 		codem = curl_multi_remove_handle(fetch_curl_multi,
+@@ -1804,6 +2024,7 @@
+ 	struct curl_fetch_info *f = (struct curl_fetch_info *)vf;
+ 	int i;
+ 
++	h2_unasked(f);
+ 	if (f->curl_handle) {
+ 		curl_easy_cleanup(f->curl_handle);
+ 	}
+@@ -1930,6 +2151,27 @@
+ 	abort_fetch = f->abort;
+ 	NSLOG(netsurf, INFO, "done %s", nsurl_access(f->url));
+ 
++	if (!abort_fetch && f->http2 && (f->refused ||
++			result == CURLE_HTTP2 || result == CURLE_HTTP2_STREAM ||
++			(!f->h2_asks && result == CURLE_SSL_CONNECT_ERROR))
++			&& f->http_code == 0 && f->postdata->type ==
++			FETCH_POSTDATA_NONE) {
++		/* unit 869: ask again, over HTTP/1.1 */
++		NSLOG(netsurf, INFO, "HTTP/2 refused (%d): %s", result,
++				nsurl_access(f->url));
++		f->refused = true;
++		h2_unasked(f);
++		h2_note(f->url, f->host, H2_NO);
++		curl_multi_remove_handle(fetch_curl_multi, curl_handle);
++		free(f->cookie_string);
++		f->cookie_string = NULL;
++		if (fetch_curl_initiate_fetch(f, curl_handle)) {
++			f->refused = false;
++			return;
++		}
++		error = true;
++	}
++
+ 	if ((abort_fetch == false) &&
+ 	    (result == CURLE_OK ||
+ 	     ((result == CURLE_WRITE_ERROR) && (f->stopped == false)))) {
+@@ -2096,6 +2338,8 @@
+ 			NSLOG(netsurf, WARNING,
+ 			      "curl_multi_perform: %i %s",
+ 			      codem, curl_multi_strerror(codem));
++			/* unit 869: left on, no fetch was started again */
++			inside_curl = false;
+ 			return;
+ 		}
+ 	} while (codem == CURLM_CALL_MULTI_PERFORM);
+@@ -2105,8 +2349,10 @@
+ 	while (curl_msg) {
+ 		switch (curl_msg->msg) {
+ 			case CURLMSG_DONE:
+-				fetch_curl_done(curl_msg->easy_handle,
+-						curl_msg->data.result);
++				if (!fetch_sets_done(curl_msg->easy_handle,
++						curl_msg->data.result))
++					fetch_curl_done(curl_msg->easy_handle,
++							curl_msg->data.result);
+ 				break;
+ 			default:
+ 				break;
+@@ -2114,6 +2360,7 @@
+ 		curl_msg = curl_multi_info_read(fetch_curl_multi, &queue);
+ 	}
+ 	inside_curl = false;
++	fetch_sets_reap();
+ }
+ 
+ 
+@@ -2221,6 +2468,9 @@
+ 	CURLcode code;
+ 	fetch_msg msg;
+ 
++	if (f->refused && !f->abort)
++		return size * nmemb;	/* unit 869 */
++
+ 	/* ensure we only have to get this information once */
+ 	if (!f->http_code) {
+ 		code = curl_easy_getinfo(f->curl_handle, CURLINFO_HTTP_CODE,
+@@ -2275,6 +2525,18 @@
+ 		return 0;
+ 	}
+ 
++	if (size > 5 && strncmp(data, "HTTP/", 5) == 0) {
++		bool h2 = data[5] == '2';
++
++		/* unit 869: a server that lets no HTTP/2 in, but may let
++		 * HTTP/1.1; nothing of this answer is told */
++		f->refused = h2 && size > 10 && f->postdata->type ==
++				FETCH_POSTDATA_NONE &&
++				strncmp(data + 7, "403", 3) == 0;
++	}
++	if (f->refused)
++		return size;
++
+ 	if (f->sent_ssl_chain == false) {
+ 		fetch_curl_report_certs_upstream(f);
+ 	}
+@@ -2463,7 +2725,7 @@
+ 		SETOPT(CURLOPT_VERBOSE, 1L);
+ 	}
+ 
+-	/* Currently we explode if curl uses HTTP2, so force 1.1. */
++	/* unless fetch_curl_set_options() says otherwise */
+ 	SETOPT(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+ 
+ 	SETOPT(CURLOPT_WRITEFUNCTION, fetch_curl_data);
+@@ -2525,6 +2787,8 @@
+ 		curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
+ 		curl_with_mbedtls = vi != NULL && vi->ssl_version != NULL &&
+ 			strncmp(vi->ssl_version, "mbedTLS", 7) == 0;
++		h2_built_in = vi != NULL &&
++			(vi->features & CURL_VERSION_HTTP2) != 0;
+ 		NSLOG(netsurf, INFO, "cURL TLS %s: certificate chain %s",
+ 		      (vi && vi->ssl_version) ? vi->ssl_version : "?",
+ 		      curl_with_mbedtls ? "recorded (mbedTLS)" : "not recorded");
+@@ -2666,6 +2930,7 @@
+ 	lwc_string *host, *port_s;
+ 	long port;
+ 	enum fetch_curl_resolve_result r;
++	bool h2 = false;
+ 
+ 	if (nsurl_create(url, &nu) != NSERROR_OK)
+ 		return -1;
+@@ -2674,6 +2939,16 @@
+ 		nsurl_unref(nu);
+ 		return -1;
+ 	}
++	if (multi == fetch_curl_multi && h2_url(nu)) {	/* unit 869 */
++		const struct h2_host *h = h2_find(nu, host);
++
++		if (h != NULL && h->state == H2_ASKED) {
++			lwc_string_unref(host);
++			nsurl_unref(nu);
++			return 0;	/* that will say how to ask */
++		}
++		h2 = h == NULL || h->state != H2_NO;
++	}
+ 	r = fetch_curl_resolve(lwc_string_data(host), addr, sizeof(addr));
+ 	if (r == FETCH_CURL_RESOLVE_READY && addr[0] != '\0') {
+ 		port_s = nsurl_get_component(nu, NSURL_PORT);
+@@ -2717,6 +2992,13 @@
+ 	curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 1L);
+ 	curl_easy_setopt(e, CURLOPT_MAXREDIRS, 5L);
+ 	curl_easy_setopt(e, CURLOPT_TIMEOUT, (long)BLOCKING_TIMEOUT_S);
++#ifdef WITH_CURL_ASYNC_RESOLVE
++	if (h2) {
++		curl_easy_setopt(e, CURLOPT_HTTP_VERSION,
++				(long)CURL_HTTP_VERSION_2TLS);
++		curl_easy_setopt(e, CURLOPT_PIPEWAIT, 1L);
++	}
++#endif
+ 	if (referer != NULL)
+ 		curl_easy_setopt(e, CURLOPT_REFERER, referer);
+ 	if (*resolve != NULL)
+@@ -2771,9 +3053,16 @@
+ 
+ /** Transfers one set runs at once (several sets may run together). */
+ #define SET_PARALLEL 8
++/** ... and where they share a connection (unit 869). */
++#define SET_PARALLEL_H2 24
+ 
++/* Unit 869: the transfers of the sets are the fetcher's (fetch_curl_multi),
++ * not a multi's of their own: they share its HTTP/2 connections, and the
++ * main loop's wait for the network ends for them, too. */
+ struct fetch_get_set {
+-	CURLM *multi;
++	struct fetch_get_set *next;	/**< in fetch_sets */
++	bool freed;		/**< freed while curl was running */
++	bool http2;		/**< the last one came over HTTP/2 */
+ 	unsigned int n, active, left;
+ 	char **urls;
+ 	char *referer;
+@@ -2784,18 +3073,67 @@
+ 	uint64_t t0;
+ };
+ 
++static struct fetch_get_set *fetch_sets;
++
++/** Do the sets have transfers under way? */
++static bool fetch_sets_active(void)
++{
++	const struct fetch_get_set *set;
++
++	for (set = fetch_sets; set != NULL; set = set->next) {
++		if (set->active > 0)
++			return true;
++	}
++	return false;
++}
++
+ /* exported interface documented in content/fetch.h */
+-void fetch_get_set_free(struct fetch_get_set *set)
++bool fetch_curl_busy(void)
+ {
+-	unsigned int i;
++	return fetch_sets_active();
++}
+ 
+-	if (set == NULL)
++/** The fetchers' poll stops with the last fetch: the sets have their own. */
++static void fetch_sets_poll(void *unused)
++{
++	(void)unused;
++	if (!fetch_sets_active())
+ 		return;
++	if (!inside_curl)
++		fetch_curl_poll(NULL);
++	guit->misc->schedule(10, fetch_sets_poll, NULL);
++}
++
++/** Take a set's transfers from curl. */
++static void fetch_set_drop(struct fetch_get_set *set)
++{
++	unsigned int i;
++
+ 	for (i = 0; i < set->n; i++) {
+ 		if (set->handle != NULL && set->handle[i] != NULL) {
+-			curl_multi_remove_handle(set->multi, set->handle[i]);
++			curl_multi_remove_handle(fetch_curl_multi,
++					set->handle[i]);
+ 			curl_easy_cleanup(set->handle[i]);
++			set->handle[i] = NULL;
+ 		}
++	}
++	set->active = 0;
++}
++
++/** fetch_get_set_free(), when curl is not running. */
++static void fetch_set_destroy(struct fetch_get_set *set)
++{
++	struct fetch_get_set **p;
++	unsigned int i;
++
++	for (p = &fetch_sets; *p != NULL; p = &(*p)->next) {
++		if (*p == set) {
++			*p = set->next;
++			break;
++		}
++	}
++	fetch_set_drop(set);
++	for (i = 0; i < set->n; i++) {
+ 		if (set->resolve != NULL && set->resolve[i] != NULL)
+ 			curl_slist_free_all(set->resolve[i]);
+ 		if (set->res != NULL)
+@@ -2803,8 +3141,6 @@
+ 		if (set->urls != NULL)
+ 			free(set->urls[i]);
+ 	}
+-	if (set->multi != NULL)
+-		curl_multi_cleanup(set->multi);
+ 	free(set->urls);
+ 	free(set->referer);
+ 	free(set->resolve);
+@@ -2814,6 +3150,75 @@
+ 	free(set);
+ }
+ 
++/** Free the sets that were freed while curl was running. */
++static void fetch_sets_reap(void)
++{
++	struct fetch_get_set *set, *next;
++
++	for (set = fetch_sets; set != NULL; set = next) {
++		next = set->next;
++		if (set->freed)
++			fetch_set_destroy(set);
++	}
++}
++
++/** The fetcher ends: what is under way does, too. */
++static void fetch_sets_abandon(void)
++{
++	struct fetch_get_set *set;
++
++	for (set = fetch_sets; set != NULL; set = set->next) {
++		fetch_set_drop(set);
++		set->left = 0;
++	}
++}
++
++/**
++ * A transfer has ended: is it a set's?
++ */
++static bool fetch_sets_done(CURL *handle, CURLcode result)
++{
++	struct fetch_get_set *set;
++	unsigned int i;
++	long version = 0;
++
++	for (set = fetch_sets; set != NULL; set = set->next) {
++		for (i = 0; i < set->n && set->handle[i] != handle; i++)
++			;
++		if (i < set->n)
++			break;
++	}
++	if (set == NULL)
++		return false;
++	if (result == CURLE_OK) {
++		curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE,
++				&set->res[i].status);
++		curl_easy_getinfo(handle, CURLINFO_HTTP_VERSION, &version);
++		set->http2 = version == CURL_HTTP_VERSION_2_0;
++	} else {
++		NSLOG(netsurf, INFO, "%s: %s", set->urls[i],
++		      curl_easy_strerror(result));
++	}
++	curl_multi_remove_handle(fetch_curl_multi, handle);
++	curl_easy_cleanup(handle);
++	set->handle[i] = NULL;
++	set->state[i] = 2;
++	set->active--;
++	set->left--;
++	return true;
++}
++
++/* exported interface documented in content/fetch.h */
++void fetch_get_set_free(struct fetch_get_set *set)
++{
++	if (set == NULL)
++		return;
++	if (inside_curl)
++		set->freed = true;
++	else
++		fetch_set_destroy(set);
++}
++
+ /* exported interface documented in content/fetch.h */
+ struct fetch_get_set *fetch_get_set_start(const char *const *urls,
+ 		unsigned int n, const char *referer)
+@@ -2825,14 +3230,15 @@
+ 		return NULL;
+ 	set->n = n;
+ 	set->left = n;
+-	set->multi = curl_multi_init();
++	set->next = fetch_sets;
++	fetch_sets = set;
+ 	set->urls = calloc(n + 1, sizeof(*set->urls));
+ 	set->resolve = calloc(n + 1, sizeof(*set->resolve));
+ 	set->handle = calloc(n + 1, sizeof(*set->handle));
+ 	set->state = calloc(n + 1, 1);
+ 	set->res = calloc(n + 1, sizeof(*set->res));
+ 	set->referer = referer != NULL ? strdup(referer) : NULL;
+-	if (set->multi == NULL || set->urls == NULL || set->resolve == NULL ||
++	if (fetch_curl_multi == NULL || set->urls == NULL || set->resolve == NULL ||
+ 	    set->handle == NULL || set->state == NULL || set->res == NULL) {
+ 		fetch_get_set_free(set);
+ 		return NULL;
+@@ -2851,14 +3257,15 @@
+ /* exported interface documented in content/fetch.h */
+ bool fetch_get_set_step(struct fetch_get_set *set)
+ {
+-	unsigned int i;
+-	int running, queued;
+-	CURLMsg *msg;
++	unsigned int i, started = 0;
+ 	uint64_t now;
+ 
+ 	if (set == NULL || set->left == 0)
+ 		return true;
+-	for (i = 0; i < set->n && set->active < SET_PARALLEL; i++) {
++	if (inside_curl)
++		return false;
++	for (i = 0; i < set->n && set->active < (set->http2 ?
++			SET_PARALLEL_H2 : SET_PARALLEL); i++) {
+ 		int r;
+ 		if (set->state[i] != 0)
+ 			continue;
+@@ -2867,49 +3274,26 @@
+ 			set->left--;
+ 			continue;
+ 		}
+-		r = fetch_blocking_start(set->multi, set->urls[i],
++		r = fetch_blocking_start(fetch_curl_multi, set->urls[i],
+ 				set->referer, set->res, i, &set->resolve[i],
+ 				&set->handle[i]);
+ 		if (r == 1) {
+ 			set->state[i] = 1;
+ 			set->active++;
++			started++;
+ 		} else if (r < 0) {
+ 			set->state[i] = 2;
+ 			set->left--;
+ 		}
+ 	}
+-	curl_multi_perform(set->multi, &running);
+-	while ((msg = curl_multi_info_read(set->multi, &queued)) != NULL) {
+-		void *priv = NULL;
+-		if (msg->msg != CURLMSG_DONE)
+-			continue;
+-		curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &priv);
+-		i = (unsigned int)(uintptr_t)priv;
+-		if (msg->data.result == CURLE_OK)
+-			curl_easy_getinfo(msg->easy_handle,
+-					CURLINFO_RESPONSE_CODE,
+-					&set->res[i].status);
+-		else
+-			NSLOG(netsurf, INFO, "%s: %s", set->urls[i],
+-			      curl_easy_strerror(msg->data.result));
+-		curl_multi_remove_handle(set->multi, msg->easy_handle);
+-		curl_easy_cleanup(msg->easy_handle);
+-		set->handle[i] = NULL;
+-		set->state[i] = 2;
+-		set->active--;
+-		set->left--;
+-	}
++	if (started > 0)
++		guit->misc->schedule(0, fetch_sets_poll, NULL);
+ 	nsu_getmonotonic_ms(&now);
+ 	if (set->left > 0 && now - set->t0 > BLOCKING_TIMEOUT_S * 1000) {
+ 		NSLOG(netsurf, WARNING, "gave up on %u of %u", set->left,
+ 		      set->n);
++		fetch_set_drop(set);
+ 		for (i = 0; i < set->n; i++) {
+-			if (set->handle[i] != NULL) {
+-				curl_multi_remove_handle(set->multi,
+-						set->handle[i]);
+-				curl_easy_cleanup(set->handle[i]);
+-				set->handle[i] = NULL;
+-			}
+ 			if (set->state[i] != 2) {
+ 				free(set->res[i].data);
+ 				set->res[i].data = NULL;
+diff --git a/desktop/options.h b/desktop/options.h
+--- a/desktop/options.h
++++ b/desktop/options.h
+@@ -234,6 +234,9 @@
+  */
+ NSOPTION_INTEGER(max_fetchers_per_host, 5)
+ 
++/** Unit 869: use HTTP/2 for what a page is made of, where the server has it. */
++NSOPTION_BOOL(http2, true)
++
+ /** Maximum number of inactive fetchers cached.  The total number of
+  * handles netsurf will therefore have open is this plus
+  * option_max_fetchers.
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1903,6 +1903,21 @@
+ 	/* JavaScript: QuickJS-ng with MacSurf's DOM bridge (NetSurf's default
+ 	 * is off). */
+ 	nsoption_set_bool(enable_javascript, true);
++	{
++		/* unit 869: HTTP/2 can be switched off without a new build:
++		 * "off" in http2.cfg, next to enginelog.cfg */
++		FILE *cfg = fopen(VITA_DIAG_DIR "http2.cfg", "r");
++		char word[8] = "";
++
++		if (cfg != NULL) {
++			if (fgets(word, sizeof word, cfg) != NULL &&
++			    strncmp(word, "off", 3) == 0)
++				nsoption_set_bool(http2, false);
++			fclose(cfg);
++		}
++		vita_diag_log("init: HTTP/2 %s",
++			nsoption_bool(http2) ? "on" : "off");
++	}
+ 	/* VitaBrowser patch 490: the low-level cache's budget scales with the
+ 	 * heap -- an eighth of it: 24 MiB on the default VPK (192 MiB heap),
+ 	 * 36 MiB on the extended one (288, patch 489). NetSurf's default was

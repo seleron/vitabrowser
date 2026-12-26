@@ -11,6 +11,9 @@
 # host build is the pristine source with the same config.py settings.
 # Tarball checksums are the ones pinned in those VITABUILDs.
 #
+# Unit 869: plus nghttp2 (tools/build-nghttp2.sh), for HTTP/2, which vitaSDK's
+# package lacks; the Vita's curl is built with it by tools/build-vita-curl.sh.
+#
 # Userspace only: installs into $WORK/host-curl.
 # Usage: WORK=<WORK>/vitabrowser-work tools/build-host-curl.sh   (no-op once built)
 set -e
@@ -23,9 +26,9 @@ CURL=8.22.0
 CURL_SHA=f7ef3ae8a22e521f289803fe93543eb64c329b58aa73a9e224dfd915a2a5f4f7
 
 # .ca-path-none: built with no default CA path, as the Vita's (patch 477);
-# a build without the marker is rebuilt once
+# a build without the marker is rebuilt once; .http2: with nghttp2 (869)
 if [ -f "$PREFIX/lib/libcurl.a" ] && [ -f "$PREFIX/lib/libmbedtls.a" ] && \
-   [ -f "$PREFIX/.ca-path-none" ] && \
+   [ -f "$PREFIX/.ca-path-none" ] && [ -f "$PREFIX/.http2" ] && \
    grep -q "\"$CURL\"" "$PREFIX/include/curl/curlver.h" 2>/dev/null; then
 	echo "== host curl $CURL + mbedTLS $MBED: installed in $PREFIX =="
 	exit 0
@@ -59,7 +62,8 @@ tar -xjf "$SRC/mbedtls-$MBED.tar.bz2" -C "$SRC"
     -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON && \
   make -j4 && make install ) >> "$LOG" 2>&1 || { echo "  FAILED (see $LOG)"; exit 1; }
 
-echo "== host curl $CURL (mbedTLS) -> $PREFIX =="
+WORK="$WORK" PREFIX="$PREFIX" sh "$(dirname "$0")/build-nghttp2.sh" host
+echo "== host curl $CURL (mbedTLS, HTTP/2) -> $PREFIX =="
 rm -rf "$SRC/curl-$CURL"
 tar -xJf "$SRC/curl-$CURL.tar.xz" -C "$SRC"
 # vitaSDK's options, less the Vita-only ones (toolchain, fcntl, pipe2, the
@@ -73,11 +77,13 @@ tar -xJf "$SRC/curl-$CURL.tar.xz" -C "$SRC"
     -DCMAKE_PREFIX_PATH="$PREFIX" -DMBEDTLS_INCLUDE_DIR="$PREFIX/include" \
     -DBUILD_CURL_EXE=OFF -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
     -DENABLE_IPV6=OFF -DENABLE_THREADED_RESOLVER=OFF -DCURL_USE_LIBPSL=OFF \
-    -DCURL_ZSTD=OFF -DCURL_BROTLI=OFF -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF \
+    -DCURL_ZSTD=OFF -DCURL_BROTLI=OFF -DUSE_NGHTTP2=ON \
+    -DNGHTTP2_INCLUDE_DIR="$PREFIX/include" -DNGHTTP2_LIBRARY="$PREFIX/lib/libnghttp2.a" \
+    -DCMAKE_C_FLAGS=-DNGHTTP2_STATICLIB -DUSE_LIBIDN2=OFF \
     -DCURL_USE_LIBSSH2=OFF -DCURL_USE_GSSAPI=OFF -DCURL_DISABLE_LDAP=ON \
     -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF \
     -DCURL_USE_MBEDTLS=ON -DCURL_USE_OPENSSL=OFF -DCURL_CA_PATH=none \
     -DCMAKE_DISABLE_FIND_PACKAGE_Threads=ON && \
   make -j4 && make install ) >> "$LOG" 2>&1 || { echo "  FAILED (see $LOG)"; exit 1; }
-touch "$PREFIX/.ca-path-none"
+touch "$PREFIX/.ca-path-none" "$PREFIX/.http2"
 echo "  ok"

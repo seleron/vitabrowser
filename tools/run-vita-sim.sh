@@ -1067,6 +1067,7 @@ JS-864-once file:///app0:/testpages/JS-864-once.html
 JS-865-maps file:///app0:/testpages/JS-865-maps.html
 JS-867-siblings file:///app0:/testpages/JS-867-siblings.html
 JS-868-late-sheet file:///app0:/testpages/JS-868-late-sheet.html
+JS-869-h2 file:///app0:/testpages/JS-869-h2.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4992,6 +4993,15 @@ kill $s868 2>/dev/null || true
 t868=$(grep -ao 'title: LS868.*' "$l868/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  JS-868-late-sheet: ends with $c868, ${t868:-no title} (LS868: 5/5 passed)"
 [ "$c868" = 0 ] && [ "${t868%% }" = "title: LS868: 5/5 passed" ] || fail "measuring while a style sheet is on its way"
+# Unit 869: HTTP/2: the parts of a page and its modules on one connection; servers without it, and one that turns it away; one whose first connection is not answered
+q869="$OUT/h2-869"; rm -rf "$q869"; mkdir -p "$q869/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q869/app0:"; echo off > "$q869/ux0:data/VitaBrowser/netlog.cfg"; p869=${P869:-31320}
+node "$ROOT/tools/vita-sim/h2d.js" $p869 "$T/leaf.pem" "$T/leaf.key" "$ROOT/testpages/pages/JS-869-h2.html" > "$q869/server.log" 2>&1 & l869=$!; sleep 0.7
+printf 'wait 100\ndone 15000\nseen 1 12000 silent\nshot a\nquit\n' > "$q869/script.txt"
+( cd "$q869" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$q869/script.txt" VITA_SIM_OUT="$q869" VITA_SIM_REMOTE_PORT=$((p869 + 3)) timeout 60 "$NS/nsvita-sim" "https://127.0.0.1:$p869/" > "$q869/out" 2>&1 ) || true
+kill $l869 2>/dev/null || true
+t869=$(grep -ao 'title: H869.*' "$q869/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w869='title: H869: 24 scripts, 13 modules, 36 pictures, 3000000 bytes; HTTP/2: nearly all in 2 connections; without: 0 and 6; refused: asked again, 6; silent: 5 in time'
+echo "  JS-869-h2: ${t869:-no title} (${w869#title: })"
+[ "$t869" = "$w869" ] || fail "HTTP/2"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

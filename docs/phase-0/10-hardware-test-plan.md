@@ -39130,3 +39130,34 @@ Real pages do not get slower by it: on eight sites (Wikipedia, the Guardian, Git
 **Left.** A `<style>` that a script adds while a `<link>` is still loading does not count until the `<link>` is here (the context is only made anew when all sheets are in). Browsers use it at once. Seen while the test was written; not changed here.
 
 **Gate.** gate868.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 869: HTTP/2 for what a page is made of
+
+**Measured first.** A page opened up to five connections to each host, plus those of the module loader: `github.com/torvalds/linux` 34, `bbc.com/news` 26, `wordpress.org` 22 (connections to port 443, simulator). Each full handshake costs the Vita 543 ms of CPU (probe, patch 85), and while it lasts nothing else runs.
+
+**Now** scripts, sheets, pictures, fonts and modules of a host that has HTTP/2 come over one connection: github 7, bbc 10, wordpress 9.
+
+- The first part of a page asks on a connection of its own; the host's others wait for what the handshake says, two seconds at most, then the next one asks. (Without that limit one connection attempt that never got an answer held all pictures of bbc.com for 30 s. Seen once, and in the test since.)
+- Pages themselves stay with HTTP/1.1: Cloudflare turns curl's way of speaking HTTP/2 away there (`11-real-sites.md`, 10).
+- A 403 or an error over HTTP/2 is asked again over HTTP/1.1, and the host keeps to that.
+- Module graphs used a curl multi of their own, with connections of their own. They are in the common one now.
+- **To switch it off:** a file `ux0:data/VitaBrowser/http2.cfg` with `off` in it. The log says `init: HTTP/2 on` or `off`.
+
+**What it gives.** On the PC itself nothing: a handshake costs 2 ms there. So a test build waited 543 ms in each full handshake, as the Vita does, and each page was loaded with HTTP/2 off and on in turn:
+
+| ms until Done, medians of five loads | off | on | full handshakes |
+|---|---|---|---|
+| github.com/torvalds/linux | 11 484 | 5 026 | 11 -> 5 |
+| bbc.com/news | 13 501 | 8 984 | 24 or 16 -> 11 |
+| arstechnica.com | 10 633 | 7 562 | 14 -> 9 |
+| wordpress.org | 10 291 | 7 574 | 11 -> 5 |
+| docs.python.org/3 | 3 016 | 1 962 | 5 -> 3 |
+| archive.org | 4 809 | 4 560 | 4 -> 3 or 4 |
+
+Not tried on a Vita: this is what the handshakes alone would give, the rest runs at the PC's speed. One connection also has a weak side: when a packet is lost, all files on it wait. In earlier rounds some loads were slow with it, archive.org 9 to 10 s and github 13 and 22 s, and the traces show the files' bytes coming late, not a window that was closed. In the last round one load of arstechnica.com took 58 s: 51 s of that was the page itself, over HTTP/1.1, on a connection that did not answer. That is a unit of its own.
+
+**Built** with nghttp2 1.71.0 (MIT; `tools/build-nghttp2.sh`, checksum pinned). `tools/build-vita-curl.sh` makes the Vita's libcurl with vitaSDK's version and options plus HTTP/2; `tools/build-vita.sh` calls it. Its functions are the SDK's plus those of HTTP/2, a test program links, 131 KB larger. No VPK was made.
+
+**Test.** `JS-869-h2`, from four servers (`tools/vita-sim/h2d.js`): scripts, modules, pictures and 3 MB over HTTP/2 in 2 connections (one is the page's); a server without HTTP/2; one that answers 403 to it; one that never answers its first connection. Build 865 fails it. The wide run (927 pages) and ASan (239 pages, no report) cover units 867 to 869 together: no page changed.
+
+**Gate.** gate869.log exit 0, on the stack through the unit before it.
