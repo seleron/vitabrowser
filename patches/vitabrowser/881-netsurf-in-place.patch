@@ -1,0 +1,205 @@
+# netsurf: What a script changes shows, and where a new page would have it (patch 881)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 880)
+#
+#
+# Four mistakes of pages that are changed in place, found by random trials against
+# a copy built anew. A change inside a child of a block (the text of a <button> or
+# a <b>) with an element without a box beside it: that one was taken for the
+# change, and the new text never showed. A block that lost its text kept its
+# HAS_HEIGHT and MAKE_HEIGHT, and so its margins apart. NEED_MIN was never taken
+# back either, and the widths found under it stayed: table columns were wrong.
+# An absolute box in no positioned one was placed by the page's height, not the
+# viewport's.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10879,6 +10879,35 @@
+  * SETATTRIBUTE / REMOVEATTRIBUTE that patch 310's gate let through), else
+  * NULL */
+ static dom_node *html_rl_attr_mark_node;
++
++/* Unit 881: the change is inside a child of the block that has a box: blocks
++ * that came or went beside it are no answer to it */
++static bool html_rl_change_inside;
++
++/** Whether node is in a child of element that has a box. */
++static bool html_rl_in_boxed_child(dom_node *element, dom_node *node)
++{
++	dom_node *n = node, *up;
++	bool boxed = false;
++
++	if (node == element)
++		return false;
++	dom_node_ref(n);
++	while (n != NULL) {
++		up = NULL;
++		if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		if (up == element)
++			boxed = box_for_node(n) != NULL;
++		dom_node_unref(n);
++		n = up;
++		if (n == element) {
++			dom_node_unref(n);
++			break;
++		}
++	}
++	return boxed;
++}
+ /* Patch 684: the attribute name (lowercased) of an attribute change
+  * answered as a class change, empty when the change is a class or a
+  * style change: the class-change sibling gates see only "class", and
+@@ -13734,6 +13763,24 @@
+ 		dom_node_unref(n);
+ 		n = next;
+ 	}
++	/* Unit 881: the text of a <button> or a <b> among the blocks changed,
++	 * and an element without a box beside it -- a hidden one, or one that
++	 * came at the same time -- was taken for the change: it was built, and
++	 * the new text never showed */
++	if (html_rl_change_inside && (nadd > 0 || nrem > 0)) {
++		if (html_rl_noop_only || pbox->type != BOX_BLOCK ||
++		    pbox->parent == NULL || pbox->object != NULL ||
++		    HTML_RL_FRAME(pbox))
++			RL_BNO("a change inside a child, and children in or "
++				"out");
++		html_rl_struct_hits_release(shits, &nshits);
++		for (i = 0; i < nadd; i++)
++			dom_node_unref(added[i]);
++		for (i = 0; i < nskip; i++)
++			dom_node_unref(skipped[i]);
++		return html_rl_block_whole(c, pnode, pbox, t0,
++				"a change inside a child of the block");
++	}
+ 	/* Patch 378: a child-list change on this very parent that added or
+ 	 * removed no element with a box (a <script> appended to <html> or
+ 	 * <body>, a <link> or <style> element moved -- its sheet marks for
+@@ -21387,7 +21434,12 @@
+ 	     * inline content first, as in many a <body>) */
+ 	    html_rl_has_block_child(block)) &&
+ 	    block->object == NULL && block->gadget == NULL) {
+-		int r = html_rl_block_change(c, element, block, t0);
++		int r;
++
++		html_rl_change_inside = html_rl_in_boxed_child(element,
++				(dom_node *) vnode);	/* unit 881 */
++		r = html_rl_block_change(c, element, block, t0);
++		html_rl_change_inside = false;
+ 		dom_node_unref(element);
+ 		return r;
+ 	}
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -2406,8 +2406,10 @@
+ 	assert(inline_container->type == BOX_INLINE_CONTAINER);
+ 
+ 	/* check if the widths have already been calculated */
+-	if (inline_container->max_width != UNKNOWN_MAX_WIDTH)
+-		return;
++	if (inline_container->max_width != UNKNOWN_MAX_WIDTH) {
++		*has_height = (inline_container->flags & HAS_HEIGHT) != 0;
++		return;		/* (unit 881) */
++	}
+ 	layout_memo_measured(inline_container);
+ 
+ 	*has_height = false;
+@@ -2734,11 +2736,14 @@
+ 	bool using_max_border_box = false;
+ 	bool child_has_height = false;
+ 	bool own_border = true;	/* unit 803 */
++	box_flags need_min;
+ 
+ 	/* check if the widths have already been calculated */
+ 	if (block->max_width != UNKNOWN_MAX_WIDTH)
+ 		return;
+ 	layout_memo_measured(block);
++	/* unit 881: found out again too: its text may be gone */
++	block->flags &= ~(HAS_HEIGHT | MAKE_HEIGHT);
+ 
+ 	if (block->style != NULL) {
+ 		wtype = css_computed_width(block->style, &width, &wunit);
+@@ -2747,6 +2752,9 @@
+ 	}
+ 
+ 	/* set whether the minimum width is of any interest for this box */
++	need_min = block->flags & NEED_MIN;
++	if (!box_is_table_caption(block))	/* (its table wants it) */
++		block->flags &= ~NEED_MIN;
+ 	if (((block->parent && lh__box_is_float_box(block->parent)) ||
+ 			block->type == BOX_INLINE_BLOCK ||
+ 			block->type == BOX_INLINE_FLEX ||
+@@ -2813,6 +2821,11 @@
+ 		}
+ 	}
+ 
++	/* Unit 881: the minimum of what is in it was found for the other case */
++	if ((block->flags & NEED_MIN) != need_min)
++		for (child = block->children; child; child = child->next)
++			child->max_width = UNKNOWN_MAX_WIDTH;
++
+ 	/* Unit 730: a text field is as wide as its size or cols attribute
+ 	 * says, whatever is in it. fixes470: text and password fields give
+ 	 * that width to a flex or grid container even with another width. */
+@@ -2930,12 +2943,15 @@
+ 					child_has_height = true;
+ 				break;
+ 			case BOX_INLINE_CONTAINER:
+-				if (block->flags & NEED_MIN)
+-					child->flags |= NEED_MIN;
++				child->flags &= ~NEED_MIN;
++				child->flags |= block->flags & NEED_MIN;
+ 
+ 				layout_minmax_inline_container(child,
+ 						&child_has_height, font_func,
+ 						content);
++				child->flags &= ~(HAS_HEIGHT | MAKE_HEIGHT);
++				if (child_has_height)	/* unit 881 */
++					child->flags |= HAS_HEIGHT;
+ 				if (child_has_height &&
+ 						child ==
+ 						child->parent->children) {
+@@ -12273,6 +12289,15 @@
+ /* VitaBrowser: the viewport, for position: fixed (layout_position_absolute) */
+ static int vb_viewport_w, vb_viewport_h;
+ 
++/** Unit 881: whether the root element is no containing block itself. */
++static bool layout_root_is_static(const html_content *content)
++{
++	const struct box *root = content->layout;
++
++	return root->style == NULL || (css_computed_position(root->style) ==
++			CSS_POSITION_STATIC && !box_is_transformed(root));
++}
++
+ /**
+  * Recursively layout and position absolutely positioned boxes.
+  *
+@@ -12328,16 +12353,22 @@
+ 				if (!layout_absolute(c, turned, ax - bx,
+ 						ay - by, content))
+ 					return false;
+-			} else if (css_computed_position(c->style) ==
+-					CSS_POSITION_FIXED && vb_viewport_w > 0 &&
+-					vb_viewport_h > 0) {
++			} else if (vb_viewport_w > 0 && vb_viewport_h > 0 &&
++					(css_computed_position(c->style) ==
++						CSS_POSITION_FIXED ||
++					(containing_block == content->layout &&
++					!(c->flags & VB_TOP_LAYER) &&
++					layout_root_is_static(content)))) {
+ 				/* VitaBrowser: a fixed box's containing
+ 				 * block is the viewport, not the nearest
+ 				 * positioned ancestor (YouTube fixes <body>
+ 				 * while its consent dialog is up, and the
+ 				 * dialog sized itself to the 891 px body).
+ 				 * The viewport sits at the document origin;
+-				 * redraw and hit testing add the scroll. */
++				 * redraw and hit testing add the scroll.
++				 * Unit 881: and so, without the scroll, is that
++				 * of an absolute one that is in no positioned
++				 * box: not the page, whose height changes. */
+ 				struct box vp;
+ 				int ax = 0, ay = 0;
+ 

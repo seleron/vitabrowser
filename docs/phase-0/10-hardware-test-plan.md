@@ -39357,3 +39357,20 @@ The sites are live and one load differs from the next; for theregister.com three
 **Left.** In four of the 600 trials a box ends up in another place than in a page built anew: the next unit.
 
 **Gate.** gate880.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 881: what a script changes shows, and where a new page would have it
+
+**Found** by the random trials of unit 879 (`JS-879-kept?from=N`): a tree of all kinds of boxes is changed at random, and every place compared with a copy that is built anew. Some 1 in 150 trials came out differently, with builds from before 879 as well. Four causes:
+
+1. **A new text was not shown.** A script sets the text of a `<button>`, a `<b>` or an inline-block that stands among blocks, and beside it is an element without a box: a closed menu with `display: none`, say. That one was taken for a newly added element; it was built, to nothing, and the change was done with. The button kept its old text. The same with an element that really was new. A change inside a child that has a box now has the block built again.
+2. **A paragraph that lost its text kept its margins apart** (14 px too many for each). The flags that say a block has height were set when it was measured but never taken back; they are found out anew each time.
+3. **Table columns kept their widths** when a width inside a cell changed. The flag that says a minimum width is wanted was never taken back either, and what is inside had been measured for the other case.
+4. **`position: absolute` with `bottom` and no positioned ancestor** went to the bottom of the page. It belongs at the bottom of the first screen, wherever the page ends.
+
+**Test.** `JS-881-in-place`: 50 changes one at a time, each compared with a copy built anew and each with a box at the bottom of the first screen: 14 of 100 before, now 100, and 100 in Chromium. Random trials: 600 of 600 (a px is allowed now: lines that are only moved start on the whole px, unit 831).
+
+The 927 screens of the wide run are as before, run with ASan this time: nothing found there, nor over 251 pages with leaks looked for.
+
+**Left.** An empty list item with a marker has a line's height in Chromium and none here.
+
+**Gate.** gate881.log exit 0, on the stack through the unit before it.
