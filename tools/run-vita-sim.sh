@@ -1062,6 +1062,7 @@ JS-859-hyphens file:///app0:/testpages/JS-859-hyphens.html
 JS-860-card file:///app0:/testpages/JS-860-card.html
 JS-861-full file:///app0:/testpages/JS-861-full.html
 JS-862-natives file:///app0:/testpages/JS-862-natives.html
+JS-863-dataset file:///app0:/testpages/JS-863-dataset.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4921,6 +4922,11 @@ for i862 in 1 2 3 4 5 6 7 8 9 10 11 12; do run862 $i862 & p862="${p862:-} $!"; d
 e862=$(cat "$d862"/*/rc | grep -c '^ended 0$' || true); t862=$(cat "$d862"/*/ux0:data/VitaBrowser/log.txt | grep -ac 'title: NM862: [0-9]* calls, [0-9]* wrong, some threw' || true)
 echo "  JS-862-natives: allocations refused: $e862 of 12 runs ended as they should (12), $t862 pages came to their end all the same (4 or more)"
 [ "$e862" = 12 ] && [ "${t862:-0}" -ge 4 ] || fail "the engine's functions when a script gets no memory"
+# Unit 863: dataset, all of it (values are Chromium's).
+r863=$(pgseg JS-863-dataset | sed -n "s/.*\(DS863: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-863-dataset: ${r863:-no result} (DS863: 27/27 passed)"
+pgseg JS-863-dataset | grep -o '\[js\] DS863 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r863" = "DS863: 27/27 passed" ] || fail "dataset"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

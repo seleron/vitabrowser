@@ -39039,3 +39039,14 @@ What does end the browser is the other thing found: an object still held when a 
 **On the Vita:** the files compile for it, QuickJS too, not run.
 
 **Gate.** gate862.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 863: dataset
+
+**Found** while the test page of unit 862 was written: `Object.keys(element.dataset)` is empty. Of 27 rows checked against Chromium 16 were wrong: the names (`Object.keys`, `for..in`, spreading, `JSON.stringify`), `in`, `hasOwnProperty` (it threw), `delete` (the attribute stayed), `data-x=""` (undefined instead of ""), an attribute set later, names with a dash, the class.
+No script error in the scorecard's logs points here: code that finds no names just does nothing.
+
+**Fix (patch 863).** One proxy handler for all elements, over the attributes themselves; before, two functions were made for each element whose `dataset` was read.
+
+**Tests.** `JS-863-dataset`: 27 of 27, as in Chromium. The wide run (927 pages) is as before, the same nine pages with failed rows, all known. ASan and UBSan: 233 pages, no report.
+
+**Gate.** gate863.log exit 0, on the stack through the unit before it.
