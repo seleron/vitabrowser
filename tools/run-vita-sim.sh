@@ -1094,9 +1094,9 @@ JS-888-inherit file:///app0:/testpages/JS-888-inherit.html
 JS-888-random file:///app0:/testpages/JS-888-random.html
 JS-890-empty file:///app0:/testpages/JS-890-empty.html
 JS-891-modules file:///app0:/testpages/JS-891-modules.html
-JS-892-parse file:///app0:/testpages/JS-892-parse.html
-JS-892-of-type file:///app0:/testpages/JS-892-of-type.html
-JS-892-empty-style file:///app0:/testpages/JS-892-empty-style.html
+JS-893-parse file:///app0:/testpages/JS-893-parse.html
+JS-893-of-type file:///app0:/testpages/JS-893-of-type.html
+JS-893-empty-style file:///app0:/testpages/JS-893-empty-style.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2886,7 +2886,7 @@ echo "  JS-img-scratch: rows $isr (0); image URLs resolved ${isn} (20 or more); 
 # Unit 552: the sheet rewrite cache takes sheets up to 2 MB (was 512 KB),
 # within a 3 MB budget. CSS-big-inline's ~570 KB inline sheet (changed by
 # the rewrite: an @layer block) is processed twice; the second must come
-# from the cache (551: rewritten both times, 18 + 19 ms). Unit 892: the
+# from the cache (551: rewritten both times, 18 + 19 ms). Unit 893: the
 # boxes stay when little comes after them, so the page may now process
 # the big sheet only once -- that is better, and also passes.
 bir=$(fl_rows CSS-big-inline CSS-big-inline-ref)
@@ -5179,14 +5179,14 @@ r891=$(echo "$seg891" | grep -o 'gw title: M891:.*' | tail -1)
 walks891=$(echo "$seg891" | grep -c 'LIFE module memory:')
 echo "  JS-891-modules: ${r891:-no result} (gw title: M891: 30/30); the heap was walked $walks891 times (1 to 10, for 31 modules)"
 [ "$r891" = "gw title: M891: 30/30" ] && [ "$walks891" -ge 1 ] && [ "$walks891" -le 10 ] || fail "walks over the heap after module scripts"
-# Unit 892: boxes made while the page is parsed stay, if little comes after them
-seg892=$(pgseg JS-892-parse)
-r892=$(echo "$seg892" | grep -o 'gw title: P892:.*' | tail -1)
-o892=$(pgseg JS-892-of-type | grep -o 'gw title: O892:.*' | tail -1)
-s892=$(pgseg JS-892-empty-style | grep -o 'gw title: S892:.*' | tail -1)
-stay892=$(echo "$seg892" | grep -c 'LIFE early boxes: they stay')
-echo "  JS-892-parse: ${r892:-no result} (gw title: P892: 21/21); the boxes stayed $stay892 times (at least 10); JS-892-of-type: ${o892:-no result} (gw title: O892: 5/5); JS-892-empty-style: ${s892:-no result} (gw title: S892: 20/20)"
-[ "$r892" = "gw title: P892: 21/21" ] && [ "$o892" = "gw title: O892: 5/5" ] && [ "$s892" = "gw title: S892: 20/20" ] && [ "$stay892" -ge 10 ] || fail "boxes made during the parse"
+# Unit 893: boxes made while the page is parsed stay, if little comes after them
+seg893=$(pgseg JS-893-parse)
+r893=$(echo "$seg893" | grep -o 'gw title: P893:.*' | tail -1)
+o893=$(pgseg JS-893-of-type | grep -o 'gw title: O893:.*' | tail -1)
+s893=$(pgseg JS-893-empty-style | grep -o 'gw title: S893:.*' | tail -1)
+stay893=$(echo "$seg893" | grep -c 'LIFE early boxes: they stay')
+echo "  JS-893-parse: ${r893:-no result} (gw title: P893: 21/21); the boxes stayed $stay893 times (at least 10); JS-893-of-type: ${o893:-no result} (gw title: O893: 5/5); JS-893-empty-style: ${s893:-no result} (gw title: S893: 21/21)"
+[ "$r893" = "gw title: P893: 21/21" ] && [ "$o893" = "gw title: O893: 5/5" ] && [ "$s893" = "gw title: S893: 21/21" ] && [ "$stay893" -ge 10 ] || fail "boxes made during the parse"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
