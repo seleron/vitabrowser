@@ -1083,6 +1083,7 @@ JS-880-marker file:///app0:/testpages/JS-880-marker.html
 JS-881-in-place file:///app0:/testpages/JS-881-in-place.html
 JS-882-changes file:///app0:/testpages/JS-882-changes.html
 JS-882-random file:///app0:/testpages/JS-882-random.html
+JS-883-observed file:///app0:/testpages/JS-883-observed.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5115,6 +5116,10 @@ echo "  JS-882-changes: ${r882:-no result} (gw title: C882: 25/25)"
 r882b=$(pgseg JS-882-random | grep -o 'gw title: R882:.*' | tail -1)
 echo "  JS-882-random: ${r882b:-no result} (gw title: R882: 90/90)"
 [ "$r882b" = "gw title: R882: 90/90" ] || fail "random changes to all kinds of boxes"
+# Unit 883: what is observed is measured once, together
+seg883=$(pgseg JS-883-observed); r883=$(echo "$seg883" | grep -o 'gw title: O883:.*' | tail -1); l883=$(echo "$seg883" | grep -c 'LIFE reformat #')
+echo "  JS-883-observed: ${r883:-no result}, $l883 layouts (gw title: O883: 404/404, at most 12)"
+[ "$r883" = "gw title: O883: 404/404" ] && [ "$l883" -le 12 ] || fail "observers measure together"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

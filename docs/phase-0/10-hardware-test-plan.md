@@ -39402,3 +39402,26 @@ The 927 screens of the wide run are as before; 253 pages with ASan: nothing foun
 **Left.** Three kinds of difference in those 400 trials (a paragraph beside a float after `display` changes, a block's height after its content is replaced, a height after an insertion). An unlucky page can still ask for a full rebuild where a small one would do.
 
 **Gate.** gate882.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 883: observers measure together
+
+**Found** in the sweep over the 44 sites after unit 882: gitlab took 11 s of work instead of 1.6, with the build before as well. When the list of files is there before the page is done, 100 rows are each given to an `IntersectionObserver` of their own. Ours set a timer for each element, measured it there and called back; the callback puts a row's commit into the table; the next timer measured, and for that the table was built and laid out again. 100 times, 60 to 110 ms each, and longer each time.
+
+**Now** all that is newly observed is measured in one go, before the first callback, and each observer is called once with a list of its entries (it was called once for each). The same for `ResizeObserver`. An exception in a callback leaves a line in the log; it was swallowed.
+
+| | before | now |
+|---|---|---|
+| gitlab, CPU time of a load (simulator) | 10.3 to 18.5 s | 3.5 s |
+| `JS-883-observed`, layouts | 202 | 4 |
+| 44 sites, layout | 2182 ms | 1041 ms |
+| 44 sites, style | 8656 ms | 4374 ms |
+
+Not all of the last two rows is this unit's: what the sites send differs from run to run. guardian's style time went from 2359 to 750 ms.
+
+**Test.** `JS-883-observed`: 100 rows with an observer each, whose callbacks change the page; every row is where it was before the first change, one list for two elements, nothing for one that was taken back. 404 of 404, in Chromium too (the build before: 403 of 405), and the gate counts the layouts.
+
+The 927 screens of the wide run are as before; 255 pages with ASan: nothing found.
+
+**Left.** `IntersectionObserver` still says of everything that it is in view, once: what a page keeps for later is all loaded at the start. The first measurement of each task is still laid out whatever it costs.
+
+**Gate.** gate883.log exit 0, on the stack through the unit before it.
