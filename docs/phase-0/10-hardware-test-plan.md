@@ -39524,3 +39524,39 @@ Found with pages of random rules, random trees and random changes, which at the 
 **Test.** `JS-888-inherit`: 18 of 18, in Chromium too (the build before passes it as well). `JS-888-random` is `JS-887-random` with seed 1187: 1 value wrong before, none now. 500 of 500 random pages (seeds 1001 to 1500) are right; of the first 200, the build before had two wrong. The wide run and ASan are those of unit 887, made with both.
 
 **Gate.** gate888.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 890: an empty inline element is not 10000 px wide
+
+Landed solo (Claude weekly-limited; recovered from Claude's sandbox
+`pi/b754/base889` -> `base890`). Drawing wrote its own clip numbers into the
+box: an empty `<b>` was 10000 px wide for the page's scripts from its first
+drawing on. The numbers are the drawing's own now; what is drawn is the same.
+
+**Test.** `JS-890-empty`: 9 of 9, in Chromium too.
+
+**Gate.** gate890.log exit 0. Commit 44b67cf (push pending).
+
+## 2026-12-26 -- unit 891: the heap is not walked after every module script
+
+Landed solo (Claude weekly-limited; recovered from Claude's sandbox
+`pi/b754/base890` -> `base891`). For a line in the log ("module memory")
+each module script was followed by a walk over every object of the page:
+28 times on discourse, 14 ms the last ones in the simulator. Now one is not
+done before fifty times as long as the last one took has gone by.
+
+**Test.** `JS-891-modules`: 30 of 30; the heap was walked 1 time for 31
+modules.
+
+**Gate.** gate891.log exit 0. Commit 9495517 (push pending).
+
+## 2026-12-26 -- unit 889 NOT landed (reverted before commit)
+
+Recovered from Claude's sandbox (`base889`), gated as gate889.log: exit 1.
+Two failures on the 888 stack: (1) `JS-889-empty-style` 19/20 -- the
+`disabled` subcheck got `20 20 13`, not `13 20 13`: disabling an empty
+`<style>` element did not take effect; (2) `CSS-big-inline` (unit 552)
+found the 570 KB sheet rewritten once, never from the cache, because the
+known-sheet path skips the second adoption. P889 21/21 and O889 5/5 passed.
+Reverted cleanly (patch, pages, gate wiring removed; applytest restored to
+888). The unit needs the `disabled` fix and a 552-check decision before it
+can land; next free number stays 892.
