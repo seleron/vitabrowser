@@ -1,0 +1,377 @@
+# netsurf: a box a script moves, turns, fades or colours is painted again, not laid out (patch 857)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 856)
+#
+# Problem: each change of a style attribute laid the page out, also one of
+# transform alone. startpage.com moves a line of text at every frame: 2,288
+# layouts and paints of the whole page in 20 s, and it never came to rest.
+# Fix: when the two styles differ only in the opacity, the transform, translate,
+# rotate, scale and the colours of the background, borders and outline, the box
+# takes the new style, what its ancestors reach over is worked out again
+# (layout_box_moved()) and what it covered and covers is painted. The page is
+# laid out as before when it gets larger or smaller for it, for floats, for
+# boxes with frames in them, and when a transform is begun or ended.
+# Unit 857 also takes html_reconvert_fast_style() out: with the comparison mended
+# (libcss) it began to work, left children with a freed style and did not see
+# custom properties.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -230,6 +230,7 @@
+ #include "html/box_manipulate.h"
+ #include "html/box_normalise.h"
+ #include "html/box_inspect.h"
++#include "html/box_ink.h"
+ #include "html/form_internal.h"
+ #include "html/imagemap.h"
+ #include "html/layout.h"
+@@ -4223,69 +4224,6 @@
+ 	}
+ }
+ 
+-int html_reconvert_fast_style(struct content *base_c, void *vnode)
+-{
+-	html_content *c = (html_content *)base_c;
+-	dom_node *node = vnode;
+-	struct box *box;
+-	css_select_results *new_styles;
+-	css_custom_env *new_env = NULL;
+-	css_custom_env *use_parent_env = NULL;
+-	const css_computed_style *use_parent = NULL;
+-	const css_computed_style *use_root = NULL;
+-	css_color border_color;
+-
+-	if (node == NULL || c == NULL) return -1;
+-	if (c->select_ctx == NULL) return -1;
+-	
+-	if (macos9_paint_gw != NULL || macsurf_reconvert_in_progress != 0 || base_c->active != 0) return -1;
+-
+-	box = box_for_node(node);
+-	if (box == NULL || box->styles == NULL || box->style == NULL) return -1;
+-
+-	if (box->type == BOX_CONTENTS) return -1;
+-
+-	nscss_reset_node_data(node);
+-
+-	if (box->parent != NULL) {
+-		use_parent = (box->parent == c->layout) ? NULL : box->parent->style;
+-		use_parent_env = (box->parent == c->layout) ? NULL : box->parent->custom_env;
+-	}
+-	use_root = (box == c->layout) ? NULL : c->layout->style;
+-
+-	new_styles = box_get_style((html_content *)c, use_parent, use_root, node, use_parent_env, &new_env);
+-	if (new_styles == NULL) return -1;
+-
+-	if (css_computed_style_is_paint_only_diff(box->style, new_styles->styles[CSS_PSEUDO_ELEMENT_NONE])) {
+-		if (box->custom_env != NULL && !(box->flags & CLONE))
+-			css_custom_env_unref(box->custom_env);
+-		if (!(box->flags & CLONE)) box->custom_env = new_env;
+-		else if (new_env != NULL) css_custom_env_unref(new_env);
+-
+-		if (box->styles != NULL && !(box->flags & CLONE)) css_select_results_destroy(box->styles);
+-		
+-		box->styles = new_styles;
+-		box->style = new_styles->styles[CSS_PSEUDO_ELEMENT_NONE];
+-		/* Border painting uses the layout-time cache on the box.  Keep
+-		 * that cache in sync while geometry remains unchanged. */
+-		css_computed_border_top_color(box->style, &border_color);
+-		box->border[TOP].c = border_color;
+-		css_computed_border_right_color(box->style, &border_color);
+-		box->border[RIGHT].c = border_color;
+-		css_computed_border_bottom_color(box->style, &border_color);
+-		box->border[BOTTOM].c = border_color;
+-		css_computed_border_left_color(box->style, &border_color);
+-		box->border[LEFT].c = border_color;
+-		
+-		html__redraw_a_box(c, box);
+-		return 0;
+-	}
+-
+-	css_select_results_destroy(new_styles);
+-	if (new_env != NULL) css_custom_env_unref(new_env);
+-	return -1;
+-}
+-
+ /* Candidate state for the inherited-colour mutation path.  Nothing in this
+  * array is published to a box until every affected box has passed the libcss
+  * semantic classifier. */
+@@ -11068,7 +11006,7 @@
+ /* Patch 406: a matching child whose box has no children (an <iframe>,
+  * an <img>: youtube's flips are a bare :last-child on the previous
+  * <iframe>) is restyled where it is -- a new computed style on the same
+- * box, as html_reconvert_fast_style does, then the page laid out whole.
++ * box, then the page laid out whole.
+  * Nothing is freed: a frame's box (never freed, patch 371) and its
+  * window stay. Declined -- into the full rebuild -- when the new style
+  * changes what construction decided (display, float, position), brings
+@@ -13001,7 +12939,7 @@
+ 	}
+ 	/* Patch 459: the root's box takes its new style in place, before
+ 	 * the hits' restyles (they read c->layout->style as the root's), as
+-	 * html_reconvert_fast_style swaps a box's styles; rem units read it
++	 * a restyle in place swaps a box's styles; rem units read it
+ 	 * through unit_len_ctx.root_style */
+ 	if (root_ns != NULL && root_box != NULL) {
+ 		css_select_results *old = root_box->styles;
+@@ -17036,7 +16974,7 @@
+ 	if (pb == NULL || pb->style == NULL)
+ 		return false;
+ 	/* the node's cached selection would answer with the old style
+-	 * (as html_rl_leaf_restyle and html_reconvert_fast_style reset it) */
++	 * (as html_rl_leaf_restyle resets it) */
+ 	nscss_reset_node_data(n);
+ 	ns = box_get_style(c, pb == c->layout ? NULL : pb->style,
+ 			c->layout->style, n, pb == c->layout ? NULL :
+@@ -19863,6 +19801,35 @@
+  * box, and so its text widget, caret and keyboard, stay -- and what a control
+  * with no element inside inherits to is its own text. A change of colours
+  * only is painted, not laid out. */
++/* Unit 857: whether a box is turned, or in one that is: what it covers is not told by
++ * its corner and its size */
++static bool html_rl_turned(const struct box *b)
++{
++	float m[4];
++
++	for (; b != NULL; b = b->parent)
++		if (b->style != NULL && box_transform_matrix(b->style, m))
++			return true;
++	return false;
++}
++
++/* Unit 857: draw again what a box and all that is in it cover */
++static void html_rl_redraw_all_of(html_content *c, struct box *b)
++{
++	int x, y;
++
++	if (html_rl_turned(b)) {
++		content__request_redraw(&c->base, 0, 0, c->base.width,
++				c->base.height);
++		return;
++	}
++	box_coords_drawn(b, &x, &y);
++	content__request_redraw(&c->base, x + b->descendant_x0 - 1,
++			y + b->descendant_y0 - 1,
++			b->descendant_x1 - b->descendant_x0 + 2,
++			b->descendant_y1 - b->descendant_y0 + 2);
++}
++
+ static int html_rl_style_in_place(html_content *c, dom_node *el, bool focus)
+ {
+ 	struct box *b = box_for_node(el), *pb;
+@@ -19876,7 +19843,7 @@
+ 	uint8_t ka, kb;
+ 	double t0 = macos9_micros();
+ 	int k, nch = 0;
+-	bool paint_only;
++	bool paint_only, moved_only, was_moved;
+ 
+ 	if (b == NULL && focus)
+ 		return -1;
+@@ -20010,6 +19977,18 @@
+ 	/* in place: the box and the boxes sharing its styles take the new */
+ 	html_rl_repoint_styles(b->children, b->styles, ns);
+ 	paint_only = focus && css_computed_style_is_paint_only_diff(os, nst);
++	/* Unit 857: a script that moves, turns or fades a box, or changes its
++	 * colours (startpage.com: a line of text moved at each frame, 2,600
++	 * layouts in 20 s) */
++	moved_only = !focus && !html_rl_layout_pending &&
++			c->had_initial_layout && b->object == NULL &&
++			(c->base.status == CONTENT_STATUS_READY ||
++			 c->base.status == CONTENT_STATUS_DONE) &&
++			css_computed_style_same_layout(os, nst) &&
++			!html_rl_subtree_frames(b);
++	was_moved = box_is_transformed(b);
++	if (moved_only)
++		html_rl_redraw_all_of(c, b);
+ 	{
+ 		css_select_results *old = b->styles;
+ 		b->styles = ns;
+@@ -20020,7 +19999,10 @@
+ 			css_custom_env_unref(env);
+ 		env = NULL;
+ 	}
+-	if (paint_only) {
++	if (moved_only && (box_is_transformed(b) != was_moved ||
++			!layout_box_moved(c, b)))
++		moved_only = false;
++	if (paint_only || moved_only) {
+ 		/* the colours layout keeps on the box */
+ 		css_color bc;
+ 		css_computed_border_top_color(nst, &bc);
+@@ -20031,10 +20013,14 @@
+ 		b->border[BOTTOM].c = bc;
+ 		css_computed_border_left_color(nst, &bc);
+ 		b->border[LEFT].c = bc;
+-		html__redraw_a_box(c, b);
+-		macsurf_debug_log_writef("LIFE rebuild local: focus: the box "
+-			"repainted in place in %ld us",
+-			(long)(macos9_micros() - t0));
++		if (moved_only)
++			html_rl_redraw_all_of(c, b);
++		else
++			html__redraw_a_box(c, b);
++		macsurf_debug_log_writef("LIFE rebuild local: %s in %ld us",
++			focus ? "focus: the box repainted in place" :
++			"style attribute change, the box restyled in place, "
++			"only painted", (long)(macos9_micros() - t0));
+ 		return 0;
+ 	}
+ 	html_rl_invalidate(b);
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -406,7 +406,6 @@
+  */
+ void html_pagemap_brief(struct dom_node *n, char *out, int cap);
+ 
+-extern int html_reconvert_fast_style(struct content *c, void *node);
+ extern int html_reconvert_fast_inherited_color(struct content *c, void *node);
+ 
+ #endif
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -13252,6 +13252,58 @@
+ 	}
+ }
+ 
++/* Unit 857: layout_calculate_descendant_bboxes for one box, from what its children
++ * have; only the boxes of a line, of which one can span others, are looked into. */
++static void layout_bbox_again(const css_unit_ctx *unit_len_ctx, struct box *box)
++{
++	struct box *c;
++
++	if (box->type == BOX_INLINE_CONTAINER) {
++		for (c = box->children; c != NULL; c = c->next)
++			if (c->type == BOX_INLINE && c->iframe == NULL)
++				layout_calculate_descendant_bboxes(
++						unit_len_ctx, c);
++		for (c = box->children; c != NULL; c = c->next)
++			if (c->type == BOX_INLINE_END)
++				layout_calculate_descendant_bboxes(
++						unit_len_ctx, c);
++	}
++	lr_descendant_bbox_shallow(unit_len_ctx, box);
++	for (c = box->float_children; c != NULL; c = c->next_float)
++		layout_update_descendant_bbox(unit_len_ctx, box, c, 0, 0);
++	if (box->list_marker != NULL)
++		layout_update_descendant_bbox(unit_len_ctx, box,
++				box->list_marker, 0, 0);
++}
++
++/* exported interface documented in html/layout.h */
++bool layout_box_moved(html_content *content, struct box *box)
++{
++	const css_unit_ctx *u = &content->unit_len_ctx;
++	struct box *b, *doc = content->layout;
++	int x = doc->overflow_x1, y = doc->overflow_y1;
++
++	for (b = box; b != NULL; b = b->parent)
++		if (b->type == BOX_FLOAT_LEFT || b->type == BOX_FLOAT_RIGHT ||
++				b->object != NULL || b->iframe != NULL ||
++				(b->flags & REPLACE_DIM) != 0)
++			return false;
++	for (b = box; b != NULL; b = b->parent) {
++		int x0 = b->descendant_x0, y0 = b->descendant_y0;
++		int x1 = b->descendant_x1, y1 = b->descendant_y1;
++		int ox = b->overflow_x1, oy = b->overflow_y1;
++
++		layout_bbox_again(u, b);
++		if (b != box && b->descendant_x0 == x0 &&
++				b->descendant_y0 == y0 &&
++				b->descendant_x1 == x1 &&
++				b->descendant_y1 == y1 &&
++				b->overflow_x1 == ox && b->overflow_y1 == oy)
++			break;
++	}
++	return doc->overflow_x1 == x && doc->overflow_y1 == y;
++}
++
+ #define LR_MAX_DEPTH 256
+ 
+ /* VitaBrowser unit 773: a page shorter than the window. Its root box fills
+diff --git a/content/handlers/html/layout.h b/content/handlers/html/layout.h
+--- a/content/handlers/html/layout.h
++++ b/content/handlers/html/layout.h
+@@ -121,4 +121,13 @@
+ bool layout_multicol_segment_bounds(const struct box *box,
+ 		unsigned int index, int *top, int *bottom);
+ 
++/**
++ * Unit 857: only the transform or the opacity of a box has changed, nothing is laid
++ * out: what its ancestors and it reach over is worked out again.
++ *
++ * \return false if the page is larger or smaller for it, or it cannot tell: the page
++ *         is to be laid out
++ */
++bool layout_box_moved(struct html_content *content, struct box *box);
++
+ #endif
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -348,9 +348,6 @@
+ static unsigned long g_mut_counts[MACOS9_DOMMUT_SETATTR_STYLE + 1];
+ static unsigned long g_mut_total = 0;
+ 
+-static long g_style_fast_attempt = 0;
+-static long g_style_fast_commit = 0;
+-static long g_style_fast_fallback = 0;
+ static long g_inherited_color_attempt = 0;
+ static long g_inherited_color_commit = 0;
+ static long g_inherited_color_fallback = 0;
+@@ -396,13 +393,6 @@
+ 		(long) g_mut_counts[MACOS9_DOMMUT_UNKNOWN],
+ 		(long) g_mut_counts[MACOS9_DOMMUT_SETATTR_CLASS],
+ 		(long) g_mut_counts[MACOS9_DOMMUT_SETATTR_STYLE]);
+-	if (g_style_fast_attempt > 0) {
+-		macsurf_debug_log_writef("LIFE STYLEFAST attempt=%ld commit=%ld fallback=%ld",
+-			g_style_fast_attempt, g_style_fast_commit, g_style_fast_fallback);
+-		g_style_fast_attempt = 0;
+-		g_style_fast_commit = 0;
+-		g_style_fast_fallback = 0;
+-	}
+ 	memset(g_mut_counts, 0, sizeof(g_mut_counts));
+ 	g_mut_total = 0;
+ }
+@@ -2273,7 +2263,6 @@
+ 	struct ms_diag_provenance prov;
+ 	struct ms_diag_render_scope render_scope;
+ 	int have_render_scope;
+-	extern int html_reconvert_fast_style(struct content *c, void *node);
+ 	extern int html_reconvert_fast_inherited_color(struct content *c,
+ 			void *node);
+ 
+@@ -2347,26 +2336,13 @@
+ 
+ 		if (g_pending[i].multi == 0 && g_pending[i].kind == MACOS9_DOMMUT_SETATTR_STYLE && g_pending[i].node != NULL) {
+ 			if (c->status == CONTENT_STATUS_READY || c->status == CONTENT_STATUS_DONE) {
+-				g_style_fast_attempt++;
+-				if (have_render_scope) ms_diag_render_stage(MS_STAGE_STYLEFAST,
+-					MS_SRES_FALLBACK, MS_SREASON_NONE, 0, 0, 0, "attempt", 0);
+-				if (html_reconvert_fast_style(c, g_pending[i].node) == 0) {
+-					g_style_fast_commit++;
+-					if (have_render_scope) ms_diag_render_stage(MS_STAGE_STYLEFAST,
+-						MS_SRES_COMMIT, MS_SREASON_NONE, 0, 0, 0, "commit", 0);
+-					if (have_render_scope) ms_diag_render_leave(&render_scope,
+-						MS_RRES_DONE, MS_SREASON_NONE);
+-					macos9_reconvert_slot_clear(i);
+-					g_mut_counts[MACOS9_DOMMUT_SETATTR_STYLE]--;
+-					g_mut_total--;
+-					continue;
+-				}
+-				g_style_fast_fallback++;
+-				if (have_render_scope) ms_diag_render_stage(MS_STAGE_STYLEFAST,
+-					MS_SRES_FALLBACK, MS_SREASON_NONE, 0, 0, 0, "fallback", 0);
++				/* Unit 857: a try of the one box alone was here. It
++				 * never took anything, for a comparison that was always
++				 * false; it left the children with the old style and did
++				 * not see custom properties. html_rl_style_in_place()
++				 * does it now. */
+ 				/* A parent foreground colour can change every inheriting
+-				 * descendant.  Only try this after the existing single-box
+-				 * background/border/outline path declined, and never when the
++				 * descendant.  Never when the
+ 				 * batch also contains a structural mutation. */
+ 				if (!macos9_reconvert_batch_has_structural_mutation()) {
+ 					g_inherited_color_attempt++;

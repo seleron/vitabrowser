@@ -1054,6 +1054,7 @@ CSS-849-turned file:///app0:/testpages/CSS-849-turned.html
 JS-849-turned-hits file:///app0:/testpages/JS-849-turned-hits.html
 JS-855-queries file:///app0:/testpages/JS-855-queries.html
 JS-856-table-rows file:///app0:/testpages/JS-856-table-rows.html
+JS-857-moved file:///app0:/testpages/JS-857-moved.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4819,6 +4820,12 @@ f856=$(pgseg JS-856-table-rows | grep -c 'LIFE BATCHCAUSE' || true)
 echo "  JS-856-table-rows: ${r856:-no result} (TR856: 30/30 passed), $f856 full rebuilds (1 or fewer)"
 pgseg JS-856-table-rows | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r856" = "TR856: 30/30 passed" ] && [ "$f856" -le 1 ] || fail "tables changed by script"
+# Unit 857: boxes moved, turned, faded and coloured by their style attribute (values are Chromium's), without a layout each time.
+r857=$(pgseg JS-857-moved | sed -n "s/.*\(MV857: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+p857=$(pgseg JS-857-moved | grep -c 'the box restyled in place, only painted' || true)
+echo "  JS-857-moved: ${r857:-no result} (MV857: 27/27 passed), $p857 only painted (45 or more)"
+pgseg JS-857-moved | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r857" = "MV857: 27/27 passed" ] && [ "$p857" -ge 45 ] || fail "boxes moved by a script"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

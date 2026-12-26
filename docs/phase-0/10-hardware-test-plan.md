@@ -38890,3 +38890,26 @@ Five parts of the change taken out one at a time: three bring back 4 to 13 rebui
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate856.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 857: what a script moves or fades is painted, not laid out
+
+**Measured.** startpage.com never came to rest in the scorecard ("timeout"). A script writes `transform: translateX(...)` into a style attribute at each frame, as in Chromium, where only the compositor has to do with it. Here each of them laid the whole page out and painted it: 2,288 layouts in 20 s, and 14 MB of log.
+
+**Fix (patch 857).** The styles before and after are compared without opacity, transform, translate, rotate, scale and the colours of background, borders and outline. If nothing else differs, the box takes the new style, what it and its ancestors reach over is worked out again up to the first one it makes no difference to, and what the box covered and covers is painted. The page is laid out as before if it gets larger or smaller for it, if a transform begins or ends (it holds what is positioned in it), for floats and for boxes with frames in them.
+On the way: `css_computed_style_is_paint_only_diff()` said "different" for each element with a border that has no colour of its own, that is, nearly always. A focused box takes the quick way now that it is right. An older quick way for style attributes (`html_reconvert_fast_style()`, from MacSurf) had never taken anything for that reason, and it was wrong: it did not see custom properties and left the children of the box with a style that had been freed. ASan and the wide run showed both as soon as the comparison worked; it is taken out.
+
+| startpage.com, 20 s | before | after |
+|---|---|---|
+| layouts | 2288 | 73 |
+| boxes only painted | 0 | 2124 |
+| log written | 14 MB | 5 MB |
+
+**Tests.** `JS-857-moved`: 26 changes in cut boxes, scrollers, lines and floats, each followed by where ten elements are, what is scrolled over and what five points hit, as in Chromium; 45 or more of the 65 changes must be painted only.
+The wide run (927 pages, 285 with counts of their own) is as before: the same nine pages with failed rows, all known.
+ASan and UBSan: 227 pages of this kind, no report. The first run had found a style used after it was freed, by the old quick way named above.
+Taken out one by one: painting only (67 layouts, not 17), the comparison's colours of none (67) and opacity (19) show in the count; the reach of the ancestors (21 of 27), the reach of the box itself (21) and the layout when the page gets larger (25) in the rows. Without the rule for a transform that begins or ends all rows still pass, with 10 layouts for 17: no row has a positioned element in such a box. No row sees the reach of a line's inline elements, nor the wait for a layout that is due already.
+
+**Left.** The same for a class (a menu that fades in), and for a background position. Floats could be moved too.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate857.log exit 0, on the stack through the unit before it.
