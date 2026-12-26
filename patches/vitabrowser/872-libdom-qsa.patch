@@ -1,0 +1,268 @@
+# libdom: dom_look_next(): the elements that may match a selector; class names (patch 872)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 871)
+#
+#
+# querySelector() and its like took a reference on every node of the document and
+# asked each for its type, name and class. dom_look_next() walks in here without
+# references and lets pass only what has the tag name, class or attribute that is
+# looked for (compared by the pointers of interned strings, without case); for an
+# id that no element has (unit 870) there is nothing to walk for.
+#
+# Names in a class attribute were parted by spaces only: class="a<newline>b" was
+# one name to the style sheets. Now by all of HTML's white space.
+diff --git a/include/dom/core/element.h b/include/dom/core/element.h
+--- a/include/dom/core/element.h
++++ b/include/dom/core/element.h
+@@ -357,4 +357,29 @@
+ dom_exception dom_element_parent_node(dom_element *element,
+ 		dom_element **parent);
+ 
++/* VitaBrowser unit 872: the elements below a node that MAY match a selector,
++ * in document order, without references. What can be told at a glance is: a tag
++ * name, a class, that there is an attribute, or that no element has an id. It
++ * may let pass what does not match (case, prefixes), never the other way. */
++typedef enum {
++	DOM_LOOK_ANY,			/**< every element */
++	DOM_LOOK_NONE,			/**< no element */
++	DOM_LOOK_TAG, DOM_LOOK_CLASS, DOM_LOOK_ATTR, DOM_LOOK_ID
++} dom_look_kind;
++
++typedef struct dom_look {
++	dom_look_kind kind;
++	lwc_string *str;		/**< the name, ours */
++	lwc_string *folded;		/**< without case, str's */
++} dom_look;
++
++/** \return false: no memory; every element passes then. To be dom_look_done(). */
++bool dom_look_make(dom_look *k, dom_look_kind kind, const char *s);
++void dom_look_done(dom_look *k);
++
++/** The next element after ::at (::top itself first) below ::top that one of the
++ * ::n looks lets pass; no reference is taken. NULL: no more. */
++dom_element *dom_look_next(dom_node *top, dom_node *at,
++		const dom_look *k, unsigned int n);
++
+ #endif
+diff --git a/src/core/element.c b/src/core/element.c
+--- a/src/core/element.c
++++ b/src/core/element.c
+@@ -26,6 +26,7 @@
+ #include "core/document.h"
+ #include "core/element.h"
+ #include "core/node.h"
++#include "core/string.h"
+ #include "core/namednodemap.h"
+ #include "utils/validate.h"
+ #include "utils/namespace.h"
+@@ -83,6 +84,13 @@
+ }
+ 
+ 
++/** What parts the names of a class attribute (VitaBrowser unit 872: only the
++ * space did, so that class="a<newline>b" was one name to the style sheets). */
++static inline bool class_space(char c)
++{
++	return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f';
++}
++
+ /**
+  * Create element's class cache from class attribute value
+  *
+@@ -103,12 +111,12 @@
+ 
+ 	/* Count number of classes */
+ 	for (pos = value; *pos != '\0'; ) {
+-		if (*pos != ' ') {
+-			while (*pos != ' ' && *pos != '\0')
++		if (!class_space(*pos)) {
++			while (!class_space(*pos) && *pos != '\0')
+ 				pos++;
+ 			n_classes++;
+ 		} else {
+-			while (*pos == ' ')
++			while (class_space(*pos))
+ 				pos++;
+ 		}
+ 	}
+@@ -121,16 +129,16 @@
+ 
+ 		for (pos = value, n_classes = 0;
+ 				*pos != '\0'; ) {
+-			if (*pos != ' ') {
++			if (!class_space(*pos)) {
+ 				const char *s = pos;
+-				while (*pos != ' ' && *pos != '\0')
++				while (!class_space(*pos) && *pos != '\0')
+ 					pos++;
+ 				if (lwc_intern_string(s, pos - s, 
+ 						&classes[n_classes++]) !=
+ 						lwc_error_ok)
+ 					goto error;
+ 			} else {
+-				while (*pos == ' ')
++				while (class_space(*pos))
+ 					pos++;
+ 			}
+ 		}
+@@ -2552,3 +2560,129 @@
+ }
+ /*------------------ End of namednodemap functions -----------------------*/
+ 
++/* VitaBrowser unit 872: querySelector() and its like asked every node of the
++ * document for its type, its name and more, each with a reference taken and
++ * given back. Nearly all are turned away by one look at what they are. */
++
++/** The string without case, for comparing pointers; NULL: no memory. */
++static inline lwc_string *look_folded(lwc_string *s)
++{
++	bool same;
++
++	if (s->insensitive == NULL &&
++	    lwc_string_caseless_isequal(s, s, &same) != lwc_error_ok)
++		return NULL;
++	return s->insensitive;
++}
++
++static inline bool look_same(const dom_string *s, const dom_look *k)
++{
++	lwc_string *l = _dom_string_lwc(s);
++
++	return l != NULL ? look_folded(l) == k->folded :
++			dom_string_caseless_lwc_isequal(s, k->str);
++}
++
++static bool look_at(const dom_node_internal *n, const dom_look *k)
++{
++	const dom_element *e = (const dom_element *) n;
++	const dom_attr_list *a;
++	uint32_t i;
++
++	switch (k->kind) {
++	case DOM_LOOK_NONE:
++		return false;
++	case DOM_LOOK_TAG:
++		/* a prefix: its own field, or in the name when XML's */
++		return look_same(n->name, k) || n->prefix != NULL ||
++			(n->namespace != dom_namespaces[DOM_NAMESPACE_HTML] &&
++			 memchr(dom_string_data(n->name), ':',
++				dom_string_byte_length(n->name)) != NULL);
++	case DOM_LOOK_CLASS:
++		for (i = 0; i < e->n_classes; i++)
++			if (e->classes[i] == k->str ||
++			    look_folded(e->classes[i]) == k->folded)
++				return true;
++		return false;
++	case DOM_LOOK_ATTR:
++		if (e->attributes == NULL)
++			return false;
++		a = e->attributes;
++		do {
++			if (a->namespace != NULL || look_same(a->name, k))
++				return true;
++			a = _dom_element_attr_list_next(a);
++		} while (a != e->attributes);
++		return false;
++	default:
++		return true;
++	}
++}
++
++bool dom_look_make(dom_look *k, dom_look_kind kind, const char *s)
++{
++	k->kind = DOM_LOOK_ANY;
++	k->str = k->folded = NULL;
++	if (kind == DOM_LOOK_ID) {
++		dom_string *id;
++		struct dom_element *e;
++
++		if (dom_string_create((const uint8_t *) s, strlen(s), &id) !=
++				DOM_NO_ERR)
++			return false;
++		if (_dom_id_known(id, &e) == DOM_ID_NONE) {
++			k->kind = DOM_LOOK_NONE;
++			dom_string_unref(id);
++			return true;
++		}
++		dom_string_unref(id);
++		kind = DOM_LOOK_ATTR;
++		s = "id";
++	}
++	if (kind == DOM_LOOK_ANY || kind == DOM_LOOK_NONE) {
++		k->kind = kind;
++		return true;
++	}
++	if (lwc_intern_string(s, strlen(s), &k->str) != lwc_error_ok) {
++		k->str = NULL;
++		return false;
++	}
++	k->folded = look_folded(k->str);
++	if (k->folded == NULL)
++		return false;
++	k->kind = kind;
++	return true;
++}
++
++void dom_look_done(dom_look *k)
++{
++	if (k->str != NULL)
++		lwc_string_unref(k->str);
++	k->str = k->folded = NULL;
++	k->kind = DOM_LOOK_NONE;
++}
++
++dom_element *dom_look_next(dom_node *top, dom_node *at,
++		const dom_look *k, unsigned int n)
++{
++	const dom_node_internal *root = (const dom_node_internal *) top;
++	const dom_node_internal *p = (const dom_node_internal *) at;
++	unsigned int i;
++
++	for (;;) {
++		if (p->first_child != NULL) {
++			p = p->first_child;
++		} else {
++			while (p != root && p != NULL && p->next == NULL)
++				p = p->parent;
++			if (p == root || p == NULL)
++				return NULL;
++			p = p->next;
++		}
++		if (p->type != DOM_ELEMENT_NODE)
++			continue;
++		for (i = 0; i < n; i++)
++			if (look_at(p, &k[i]))
++				return (dom_element *) p;
++	}
++}
+diff --git a/src/core/string.c b/src/core/string.c
+--- a/src/core/string.c
++++ b/src/core/string.c
+@@ -360,6 +360,15 @@
+ }
+ 
+ 
++/* VitaBrowser unit 872: the interned string itself, no reference; NULL: it is
++ * not interned */
++lwc_string *_dom_string_lwc(const dom_string *str)
++{
++	const dom_string_internal *istr = (const dom_string_internal *) str;
++
++	return istr->type == DOM_STRING_INTERNED ? istr->data.intern : NULL;
++}
++
+ /**
+  * Case insensitively compare DOM string with lwc_string
+  *
+diff --git a/src/core/string.h b/src/core/string.h
+--- a/src/core/string.h
++++ b/src/core/string.h
+@@ -37,5 +37,8 @@
+ dom_exception dom_string_whitespace_op(dom_string *s,
+ 		enum dom_whitespace_op op, dom_string **ret);
+ 
++/* unit 872: the interned string itself, no reference; NULL: not interned */
++lwc_string *_dom_string_lwc(const dom_string *str);
++
+ #endif
+ 

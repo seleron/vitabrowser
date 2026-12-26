@@ -39200,3 +39200,22 @@ The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the co
 **Left.** `document.createAttribute()`, `setAttributeNode()` and `removeAttributeNode()` do not exist here; seen while the test was written. `querySelectorAll()` still walks: 13% of that load.
 
 **Gate.** gate870.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 872: querySelectorAll looks closely at few elements; class names parted by newlines
+
+**Measured.** 13% of the samples while `https://en.wikipedia.org/wiki/Moon` loads: 211 questions, 543 ms. The dearest were `button,fieldset,input,object,...` (36 times) and `.frb` (18 times). Each took a reference on every node of the article, text too, and read its type, its name and its class.
+
+**Now** libdom walks by itself (`dom_look_next()`) and hands over only elements that have the tag name, the class or the attribute of the selector's last part. The matcher then decides as before. For an id that no element has, there is no walk (unit 870).
+
+| | before | now |
+|---|---|---|
+| Moon, scripts while it loads (3 like pairs) | 1882, 1923, 2201 ms | 1482, 1544, 1547 ms |
+| 400 questions about 20 000 elements | 545 ms | 150 ms |
+
+**Found on the way: class names.** `class="a<newline>b"` was one name to the style sheets, `a<newline>b`: libdom parted the names at spaces only, and neither `.a` nor `.b` applied. Tabs likewise. Now at all of HTML's white space.
+
+**Checked** with a build that did the old walk too: 35 066 questions on the 926 pages of the wide run, not one answer differs; 268 887 of 6.9 million nodes (4%) were looked at closely. No page changed. ASan (244 pages): no report.
+
+**Test.** `JS-872-select`: 119 cases, the values are Chromium's; and the 400 questions in under 330 ms.
+
+**Gate.** gate872.log exit 0, on the stack through the unit before it.

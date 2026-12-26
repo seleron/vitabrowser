@@ -1072,6 +1072,7 @@ JS-871-far file:///app0:/testpages/JS-871-far.html
 CSS-871-far-ref file:///app0:/testpages/CSS-871-far-ref.html
 JS-871-full file:///app0:/testpages/JS-871-full.html
 JS-870-ids file:///app0:/testpages/JS-870-ids.html
+JS-872-select file:///app0:/testpages/JS-872-select.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5016,6 +5017,11 @@ r870=$(pgseg JS-870-ids | grep -o 'gw title: ID870.*' | tail -1)
 echo "  JS-870-ids: ${r870:-no result} (gw title: ID870: 38/38, 12000 lookups in time); $(pgseg JS-870-ids | grep -o 'ID870 took.*' | tail -1)"
 pgseg JS-870-ids | grep -o '\[js\] ID870 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r870" = "gw title: ID870: 38/38, 12000 lookups in time" ] || fail "getElementById"
+# Unit 872: querySelector(All), 119 cases (values are Chromium's); 400 questions about 20000 elements: 150 ms, 545 before
+r872=$(pgseg JS-872-select | grep -o 'gw title: QSA872.*' | tail -1)
+echo "  JS-872-select: ${r872:-no result} (gw title: QSA872: 119/119, 400 questions in time); $(pgseg JS-872-select | grep -o 'QSA872 took.*' | tail -1)"
+pgseg JS-872-select | grep -o '\[js\] QSA872 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r872" = "gw title: QSA872: 119/119, 400 questions in time" ] || fail "querySelectorAll"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
