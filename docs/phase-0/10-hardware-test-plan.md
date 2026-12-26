@@ -39161,3 +39161,17 @@ Not tried on a Vita: this is what the handshakes alone would give, the rest runs
 **Test.** `JS-869-h2`, from four servers (`tools/vita-sim/h2d.js`): scripts, modules, pictures and 3 MB over HTTP/2 in 2 connections (one is the page's); a server without HTTP/2; one that answers 403 to it; one that never answers its first connection. Build 865 fails it. The wide run (927 pages) and ASan (239 pages, no report) cover units 867 to 869 together: no page changed.
 
 **Gate.** gate869.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 871: a full frame, small tiles, and what is far away
+
+**Found** by the test page of unit 867, 16000 rows in a box 60 px high: the simulator stopped with `frame pool exhausted`. Behind it were three faults, all old.
+
+1. **A full frame ends the browser.** Everything drawn takes its corners from vita2d's pool of the frame (4 MB). `vita2d_draw_rectangle()`, `vita2d_draw_texture_scale()` and the clip rectangle do not look whether there was any left; they write to address 0 (read in the SDK's library). The simulator did not count what these take, so it never showed. Now it does, and nothing more of a page is drawn when less than 128 KB are left: things are missing from the picture, the browser goes on, its bars are drawn, and the log says so once a page.
+2. **Small background tiles.** A pattern of 2 by 2 pixels, as many older sites have, was drawn once per tile: 130 562 times for one screen, some 13 MB of corners. On the Vita that is the crash above. A small tile is now put together to one of up to 256 by 256 pixels, which is kept with the picture: 14 draws, the same pixels.
+3. **Far away boxes.** A guard against garbage in the layout set each position beyond 200 000 px down or 10 000 px to the right to 0, for good. So a longer page was blank from there or lay on its first screen, and the pictures of a wide strip were missing after the twentieth. The limit is now 10 000 000.
+
+**Test.** `JS-871-far` against `CSS-871-far-ref`: rows at 450 000 px, pictures at 15 000 px, three patterns; the same pixels, fewer than 200 draws (19 466 before, and both boxes were blank). `JS-871-full`: 90 000 letters on one screen; something is left out and the browser goes on. The wide run (927 pages): no page changed. ASan (243 pages): no report.
+
+Not tried on a Vita; that the crash happens there is read from the library's code.
+
+**Gate.** gate871.log exit 0, on the stack through the unit before it.

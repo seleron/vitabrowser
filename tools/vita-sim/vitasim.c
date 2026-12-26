@@ -146,10 +146,13 @@ void vita2d_swap_buffers(void)
 void *vita2d_get_current_fb(void) { return shown; }
 void vita2d_enable_clipping(void) { clip_on = 1; cutting = 0; stencil_new(); }
 void vita2d_disable_clipping(void) { clip_on = 0; cutting = 0; }
+static void pool_takes(unsigned int corners, unsigned int size);
 void vita2d_set_clip_rectangle(int x0, int y0, int x1, int y1)
 {
 	cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1;
 	cutting = 0;
+	pool_takes(4, 16);
+	pool_takes(4, 16);
 	stencil_new();
 }
 SceGxmContext *vita2d_get_context(void) { return NULL; }
@@ -174,12 +177,20 @@ void sceGxmSetFrontStencilFunc(SceGxmContext *context, SceGxmStencilFunc func,
 void *vita2d_pool_memalign(unsigned int size, unsigned int align)
 {
 	size_t at = (pool_used + align - 1) / align * align;
-	if (at + size > sizeof(pool)) {
+	if (at + size > pool_limit)
+		return NULL;	/* as vita2d; the caller looks */
+	pool_used = at + size;
+	return pool + at;
+}
+/* What vita2d's own drawing functions take from it, corners and their
+ * numbers. They do not look: on the Vita this is a write to address 0. */
+static void pool_takes(unsigned int corners, unsigned int size)
+{
+	if (vita2d_pool_memalign(corners * size, size) == NULL ||
+	    vita2d_pool_memalign(corners * 2, 2) == NULL) {
 		fprintf(stderr, "vitasim: frame pool exhausted\n");
 		exit(3);
 	}
-	pool_used = at + size;
-	return pool + at;
 }
 void vita2d_pool_reset(void) { pool_used = 0; }
 unsigned int vita2d_pool_free_space(void)
@@ -192,6 +203,7 @@ void vita2d_draw_rectangle(float x, float y, float w, float h, unsigned int c)
 {
 	int i, j;
 	calls++;
+	pool_takes(4, 16);
 	for (j = first_px(y); j < first_px(y + h); j++)
 		for (i = first_px(x); i < first_px(x + w); i++)
 			blend(i, j, c, 255);
@@ -399,6 +411,7 @@ void vita2d_draw_line(float x0, float y0, float x1, float y1, unsigned int c)
 	float dx = x1 - x0, dy = y1 - y0;
 	int n = (int)fmaxf(fabsf(dx), fabsf(dy)), k;
 	calls++;
+	pool_takes(2, 16);
 	for (k = 0; k <= n; k++) {
 		float t = n ? (float)k / n : 0;
 		blend((int)floorf(x0 + dx * t), (int)floorf(y0 + dy * t), c, 255);
@@ -409,6 +422,7 @@ void vita2d_draw_fill_circle(float x, float y, float r, unsigned int c)
 {
 	int i, j;
 	calls++;
+	pool_takes(102, 16);
 	for (j = first_px(y - r); j < first_px(y + r); j++)
 		for (i = first_px(x - r); i < first_px(x + r); i++) {
 			float dx = i + 0.5f - x, dy = j + 0.5f - y;
@@ -448,6 +462,7 @@ void vita2d_draw_texture_scale(const vita2d_texture *t, float x, float y,
 {
 	int i, j;
 	calls++;
+	pool_takes(4, 20);
 	for (j = first_px(y); j < first_px(y + t->h * sy); j++)
 		for (i = first_px(x); i < first_px(x + t->w * sx); i++) {
 			unsigned int u = (unsigned int)((i + 0.5f - x) / sx);
@@ -507,6 +522,7 @@ void vita2d_draw_texture_tint_part(const vita2d_texture *t, float x, float y,
 	int i, j;
 
 	calls++;
+	pool_takes(4, 20);
 	for (j = 0; j < (int)th; j++)
 		for (i = 0; i < (int)tw; i++) {
 			unsigned int u = (unsigned int)tx + (unsigned int)i;

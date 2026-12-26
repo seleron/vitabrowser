@@ -113,11 +113,12 @@ void *vita2d_pool_memalign(unsigned int size, unsigned int align)
 	return pool + at;
 }
 void vita2d_pool_reset(void) { pool_used = 0; }
-/* Patch 359: the pool this test has is far below the path plotter's
- * reserve, so antialiased path edges take their pool-short fallback. */
+/* Patch 359: what is left of the pool is below the path plotter's reserve, so
+ * antialiased path edges take their pool-short fallback. */
+static unsigned int pool_left = 512 * 1024;
 unsigned int vita2d_pool_free_space(void)
 {
-	return (unsigned int)(sizeof(pool) - pool_used);
+	return pool_left;
 }
 void vita2d_draw_line(float x0, float y0, float x1, float y1, unsigned int c)
 {
@@ -252,6 +253,14 @@ struct vita2d_texture *vita_bitmap_texture(struct bitmap *b)
  * the alpha asked for is recorded. */
 static vita2d_texture *fade_tex;
 static unsigned int fade_alpha_asked;
+/* unit 871: no larger tile, so that each is drawn by itself */
+struct bitmap *vita_bitmap_tiled(struct bitmap *b, bool across, bool down,
+		int *nx, int *ny)
+{
+	(void)b; (void)across; (void)down; (void)nx; (void)ny;
+	return NULL;
+}
+
 struct vita2d_texture *vita_bitmap_faded_texture(struct bitmap *b,
 						 unsigned int alpha)
 {
@@ -714,6 +723,24 @@ static void test_backend(void)
 		P->disc(&ctx, &s, 50, 60, 7);
 		CHECK(has_line("fan 3 0,0 10,0 5,8 #ff000000") &&
 		      has_line("circle 50 60 7 #ff000000"), "polygon/disc:\n%s", vlog);
+	}
+
+	/* Unit 871: a frame's memory nearly used up: a page's things are left
+	 * out, and there is still room for the browser's own bars. */
+	{
+		full_clip();
+		s = style0(); s.fill_colour = 0x000000;
+		r = (struct rect){ 10, 10, 30, 30 };
+		pool_left = 64 * 1024;
+		vita_plot_clip_stats.no_room = 0;
+		P->rectangle(&ctx, &s, &r);
+		CHECK(vcalls == 0 && vita_plot_clip_stats.no_room == 1,
+		      "no room, page:\n%s", vlog);
+		vita_plot_bars_begin();
+		P->rectangle(&ctx, &s, &r);
+		CHECK(vcalls == 1, "no room, bars:\n%s", vlog);
+		pool_left = 512 * 1024;
+		vita_plot_frame_begin();
 	}
 
 	/* Bitmap: scaled to the target box; X-repeat tiles across the clip. */

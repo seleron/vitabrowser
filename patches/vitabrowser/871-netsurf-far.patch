@@ -1,0 +1,333 @@
+# netsurf: netsurf -- a full frame, small tiles, and what is far away (patch 871)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 869)
+#
+# - Everything drawn takes its corners from vita2d's pool of the frame, 4 MB.
+#   vita2d's own functions do not look whether there was any left and write to
+#   address 0. A background of 2 by 2 pixels was drawn 130 000 times for one
+#   screen, some 13 MB. frontends/vita/plot.c: nothing more of a page is drawn
+#   when less than 128 KB are left; the bars still are.
+# - frontends/vita/bitmap.c: a small tile is put together to one of up to 256 by
+#   256 pixels, and that is drawn: 14 times.
+# - redraw.c: a box further down than 200000 px, or more than 10000 px to the
+#   right, was moved to 0 for good.
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -57,6 +57,7 @@
+ 
+ /* Report-then-clamp. Preserves the original semantics exactly; the only
+  * change is that the garbage value is logged before being overwritten. */
++#define REDRAW_FAR 10000000	/* unit 871 */
+ #define MSURF_CLAMP(f, lo, hi, fb) \
+ 	do { \
+ 		if ((f) < (lo) || (f) > (hi)) { \
+@@ -6681,12 +6682,16 @@
+ 	 * heights/y-coords clamped at ±200000 (catches the -39845888 garbage
+ 	 * with 4 orders of magnitude headroom, allows up to 200000 px tall
+ 	 * real content); x-coords / widths stay at ±10000 (no real page goes
+-	 * wider). */
++	 * wider).
++	 * Unit 871: they do. What was further down than 200000 px was set to 0,
++	 * for good: a longer page was blank, the rows of a longer list all lay on
++	 * its first one, and so did the pictures of a strip after 10000 px. Now
++	 * the limit is the one layout has for what it takes for garbage. */
+ 	{
+-		MSURF_CLAMP(box->x, -10000, 10000, 0);
+-		MSURF_CLAMP(box->y, -200000, 200000, 0);
+-		MSURF_CLAMP(box->width, 0, 10000, 0);
+-		MSURF_CLAMP(box->height, 0, 200000, 0);
++		MSURF_CLAMP(box->x, -REDRAW_FAR, REDRAW_FAR, 0);
++		MSURF_CLAMP(box->y, -REDRAW_FAR, REDRAW_FAR, 0);
++		MSURF_CLAMP(box->width, 0, REDRAW_FAR, 0);
++		MSURF_CLAMP(box->height, 0, REDRAW_FAR, 0);
+ 		MSURF_CLAMP(box->padding[LEFT], 0, 10000, 0);
+ 		MSURF_CLAMP(box->padding[TOP], 0, 10000, 0);
+ 		MSURF_CLAMP(box->padding[RIGHT], 0, 10000, 0);
+@@ -6701,10 +6706,12 @@
+ 		MSURF_CLAMP(box->border[TOP].width, 0, 1000, 0);
+ 		MSURF_CLAMP(box->border[RIGHT].width, 0, 1000, 0);
+ 		MSURF_CLAMP(box->border[BOTTOM].width, 0, 1000, 0);
+-		MSURF_CLAMP(box->descendant_x0, -10000, 10000, 0);
+-		MSURF_CLAMP(box->descendant_y0, -200000, 200000, 0);
+-		MSURF_CLAMP(box->descendant_x1, -10000, 10000, box->width);
+-		MSURF_CLAMP(box->descendant_y1, -200000, 200000, box->height);
++		MSURF_CLAMP(box->descendant_x0, -REDRAW_FAR, REDRAW_FAR, 0);
++		MSURF_CLAMP(box->descendant_y0, -REDRAW_FAR, REDRAW_FAR, 0);
++		MSURF_CLAMP(box->descendant_x1, -REDRAW_FAR, REDRAW_FAR,
++				box->width);
++		MSURF_CLAMP(box->descendant_y1, -REDRAW_FAR, REDRAW_FAR,
++				box->height);
+ 		/* Expand descendants if collapsed - happens when layout hasn't
+ 		 * fully run but the box has real text children. Skip this for
+ 		 * boxes that can carry an element scrollbar (overflow auto/scroll):
+diff --git a/frontends/vita/bitmap.c b/frontends/vita/bitmap.c
+--- a/frontends/vita/bitmap.c
++++ b/frontends/vita/bitmap.c
+@@ -58,6 +58,7 @@
+ 
+ #define ARENA_SIZE (8u * 1024 * 1024)
+ #define POOL_ALIGN 1024u
++#define TILED_SIZE 256		/* unit 871: small tiles are put together to this */
+ 
+ struct bitmap {
+ 	vita2d_texture *tex;
+@@ -68,6 +69,8 @@
+ 	struct bitmap *next_dead;
+ 	struct bitmap *filtered;	/* unit 798: bitmap_filtered */
+ 	unsigned int filtered_id;	/* by which filters */
++	struct bitmap *tiled;		/* unit 871: vita_bitmap_tiled */
++	int tiled_x, tiled_y;		/* how many times */
+ };
+ 
+ static struct texpool *pool;
+@@ -228,6 +231,8 @@
+ 		return;
+ 	bitmap_destroy(bm->filtered);
+ 	bm->filtered = NULL;
++	bitmap_destroy(bm->tiled);
++	bm->tiled = NULL;
+ 	/* The GPU may still be sampling it from the frame in flight: the
+ 	 * memory goes back at vita_bitmap_frame_retired. */
+ 	bm->next_dead = dead;
+@@ -327,6 +332,51 @@
+ }
+ 
+ /* exported interface documented in vita/bitmap.h */
++struct bitmap *vita_bitmap_tiled(struct bitmap *src, bool across, bool down,
++		int *nx, int *ny)
++{
++	struct bitmap *cp;
++	size_t stride, to, line;
++	int row, k;
++
++	*nx = *ny = 1;
++	if (src == NULL || src->pixels == NULL)
++		return src;
++	if (across && src->width <= TILED_SIZE / 2)
++		*nx = TILED_SIZE / src->width;
++	if (down && src->height <= TILED_SIZE / 2)
++		*ny = TILED_SIZE / src->height;
++	if (*nx * *ny == 1)
++		return src;
++	if (src->tiled != NULL && src->tiled_x == *nx && src->tiled_y == *ny)
++		return src->tiled;
++	bitmap_destroy(src->tiled);
++	src->tiled = NULL;
++	cp = bitmap_create(src->width * *nx, src->height * *ny, BITMAP_NONE);
++	if (cp == NULL) {
++		*nx = *ny = 1;
++		return src;
++	}
++	cp->opaque = src->opaque;
++	stride = (((size_t)src->width + 7) & ~(size_t)7) * 4;
++	to = (((size_t)cp->width + 7) & ~(size_t)7) * 4;
++	line = (size_t)src->width * 4;
++	for (row = 0; row < cp->height; row++) {
++		unsigned char *d = (unsigned char *)cp->pixels +
++				(size_t)row * to;
++		const unsigned char *s = (const unsigned char *)src->pixels +
++				(size_t)(row % src->height) * stride;
++
++		for (k = 0; k < *nx; k++)
++			memcpy(d + (size_t)k * line, s, line);
++	}
++	src->tiled = cp;
++	src->tiled_x = *nx;
++	src->tiled_y = *ny;
++	return cp;
++}
++
++/* exported interface documented in vita/bitmap.h */
+ void vita_bitmap_fade_stats(unsigned int *made, unsigned int *declined,
+ 			    unsigned int *kb)
+ {
+@@ -396,6 +446,10 @@
+ 		bitmap_destroy(bm->filtered);
+ 		bm->filtered = NULL;
+ 	}
++	if (bm != NULL && bm->tiled != NULL) {
++		bitmap_destroy(bm->tiled);
++		bm->tiled = NULL;
++	}
+ }
+ 
+ static nserror bitmap_render(struct bitmap *bitmap,
+diff --git a/frontends/vita/bitmap.h b/frontends/vita/bitmap.h
+--- a/frontends/vita/bitmap.h
++++ b/frontends/vita/bitmap.h
+@@ -50,6 +50,19 @@
+ struct vita2d_texture *vita_bitmap_faded_texture(struct bitmap *bitmap,
+ 						 unsigned int alpha);
+ 
++/**
++ * Unit 871: a small bitmap that is drawn many times, side by side, as one of
++ * up to 256 by 256 pixels. Kept until the bitmap changes or goes.
++ *
++ * \param across  it repeats from left to right
++ * \param down    it repeats from top to bottom
++ * \param nx      how many times the result has it across
++ * \param ny      and down
++ * \return the bitmap to draw, \a bitmap itself if nothing is gained
++ */
++struct bitmap *vita_bitmap_tiled(struct bitmap *bitmap, bool across, bool down,
++		int *nx, int *ny);
++
+ /** Faded copies made, refused, and KB copied, since start. */
+ void vita_bitmap_fade_stats(unsigned int *made, unsigned int *declined,
+ 			    unsigned int *kb);
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1404,6 +1404,7 @@
+  */
+ static void draw_frame(struct gui_window *gw, bool dump, const char *snap)
+ {
++	static unsigned int pool_full_told = (unsigned int)-1;		/* unit 871: once a page */
+ 	unsigned int t0, t1, t2;
+ 	char name[96];
+ 
+@@ -1434,6 +1435,13 @@
+ #else
+ 	(void)snap;
+ #endif
++	if (vita_plot_clip_stats.no_room > 0 && pool_full_told != vita_page) {
++		pool_full_told = vita_page;
++		vita_diag_log("frame: %s has more to draw than fits: %u things "
++				"left out", page_name(vita_page),
++				vita_plot_clip_stats.no_room);
++	}
++	vita_plot_bars_begin();
+ 	draw_overlay();
+ 	vita_overlay_dirty = false;
+ 	vita_plot_frame_end();
+diff --git a/frontends/vita/plot.c b/frontends/vita/plot.c
+--- a/frontends/vita/plot.c
++++ b/frontends/vita/plot.c
+@@ -245,6 +245,21 @@
+ 	vita_plot_clip_stats.stencil_writes++;
+ }
+ 
++/* VitaBrowser unit 871: everything drawn takes its corners from vita2d's pool
++ * of the frame (4 MB). vita2d itself does not look whether there was any left
++ * -- vita2d_draw_rectangle() and its like write to address 0 then, and the
++ * browser ends. So nothing more of a page is drawn when less than this is left,
++ * which is enough for the bars (their part of the frame may use most of it). */
++#define POOL_KEEP_PAGE (128 * 1024)
++#define POOL_KEEP_BARS (8 * 1024)
++static unsigned int pool_keep = POOL_KEEP_PAGE;
++
++/* exported interface documented in vita/plot.h */
++void vita_plot_bars_begin(void)
++{
++	pool_keep = POOL_KEEP_BARS;
++}
++
+ static bool rect_inside(int x0, int y0, int x1, int y1, const struct rect *r)
+ {
+ 	return x0 >= r->x0 && y0 >= r->y0 && x1 <= r->x1 && y1 <= r->y1;
+@@ -262,6 +277,10 @@
+ 
+ 	if (vita_clip_empty)
+ 		return false;
++	if (vita2d_pool_free_space() < pool_keep) {	/* unit 871 */
++		vita_plot_clip_stats.no_room++;
++		return false;
++	}
+ 	if (vita_turn != NULL)
+ 		return true;	/* unit 849: cut and tested as it is drawn */
+ 	if (vita_plot_clip_mode == VITA_CLIP_STENCIL)
+@@ -324,6 +343,7 @@
+ void vita_plot_frame_begin(void)
+ {
+ 	memset(&vita_plot_clip_stats, 0, sizeof(vita_plot_clip_stats));
++	pool_keep = POOL_KEEP_PAGE;
+ 	stencil_valid = false;
+ 	stencil_shape = 0;
+ 	while (vita_shape != NULL)	/* (none is left on) */
+@@ -1546,6 +1566,20 @@
+ 			(((unsigned int)PLOT_STYLE_SCALE * b) / 255));
+ }
+ 
++/** Unit 871: how often a tile is drawn to fill the clip rectangle. */
++#define TILES_DRAWN 24
++
++static int bitmap_repeats(bitmap_flags_t flags, int width, int height)
++{
++	int n = 1;
++
++	if (flags & BITMAPF_REPEAT_X)
++		n = (vita_clip.x1 - vita_clip.x0) / width + 1;
++	if (flags & BITMAPF_REPEAT_Y)
++		n *= (vita_clip.y1 - vita_clip.y0) / height + 1;
++	return n;
++}
++
+ static nserror
+ vita_plot_bitmap(const struct redraw_context *ctx,
+ 		 struct bitmap *bitmap,
+@@ -1561,6 +1595,7 @@
+ 	int bucket = vita_bitmap_opacity_bucket(flags);
+ 	bool tint = false, fade = false, draw;
+ 	unsigned int tex_w = 0, tex_h = 0;
++	int trace_w, trace_h;
+ 
+ 	/* VitaBrowser patch 315 (doc 24 stage 1): a bitmap inside an
+ 	 * opacity group arrives with the composed opacity in its flags.
+@@ -1578,6 +1613,21 @@
+ 	 * The trace carries " OPAQUE <bucket>" only for a draw that is
+ 	 * actually faded (or skipped), so solid pages' dumps are
+ 	 * byte-identical and a refused copy (drawn solid) reads as solid. */
++	/* unit 871: a pattern of two by two pixels was drawn 130 000 times
++	 * for one screen: more than there is room for in the frame */
++	trace_w = width;
++	trace_h = height;
++	if ((flags & (BITMAPF_REPEAT_X | BITMAPF_REPEAT_Y)) != 0 &&
++	    !vita_clip_empty && width > 0 && height > 0 &&
++	    bitmap_repeats(flags, width, height) > TILES_DRAWN) {
++		int nx, ny;
++
++		bitmap = vita_bitmap_tiled(bitmap,
++				(flags & BITMAPF_REPEAT_X) != 0,
++				(flags & BITMAPF_REPEAT_Y) != 0, &nx, &ny);
++		width *= nx;
++		height *= ny;
++	}
+ 	tex = vita_bitmap_texture(bitmap);
+ 	if (tex != NULL) {
+ 		tex_w = vita2d_texture_get_width(tex);
+@@ -1610,10 +1660,11 @@
+ 	}
+ 	if (tint || fade)
+ 		trace("BITMAP X %d Y %d WIDTH %d HEIGHT %d OPAQUE %d ALPHA %d",
+-		      x, y, width, height, vita_alpha_bucket(bucket), bucket);
++		      x, y, trace_w, trace_h, vita_alpha_bucket(bucket),
++		      bucket);
+ 	else
+ 		trace("BITMAP X %d Y %d WIDTH %d HEIGHT %d",
+-		      x, y, width, height);
++		      x, y, trace_w, trace_h);
+ 	if (!draw)
+ 		return NSERROR_OK;
+ 	sx = (float)width / (float)tex_w;
+diff --git a/frontends/vita/plot.h b/frontends/vita/plot.h
+--- a/frontends/vita/plot.h
++++ b/frontends/vita/plot.h
+@@ -94,6 +94,7 @@
+ 	unsigned int culled;		/**< primitives skipped, all outside */
+ 	unsigned int cut;		/**< fills intersected on the CPU */
+ 	unsigned int gpu_clipped;	/**< primitives the stencil clipped */
++	unsigned int no_room;		/**< unit 871: skipped, pool used up */
+ };
+ extern struct vita_plot_clip_stats vita_plot_clip_stats;
+ 
+@@ -102,6 +103,9 @@
+ 
+ /** Call before vita2d_end_drawing(): leaves vita2d's clipping off. */
+ void vita_plot_frame_end(void);
++/** Unit 871: the page is drawn, what comes now are the browser's bars: they may
++ * use what is left of the frame's memory. */
++void vita_plot_bars_begin(void);
+ 
+ /** vita2d draw calls issued; the diagnostics reset and read it per frame. */
+ extern unsigned int vita_plot_calls;

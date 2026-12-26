@@ -1068,6 +1068,9 @@ JS-865-maps file:///app0:/testpages/JS-865-maps.html
 JS-867-siblings file:///app0:/testpages/JS-867-siblings.html
 JS-868-late-sheet file:///app0:/testpages/JS-868-late-sheet.html
 JS-869-h2 file:///app0:/testpages/JS-869-h2.html
+JS-871-far file:///app0:/testpages/JS-871-far.html
+CSS-871-far-ref file:///app0:/testpages/CSS-871-far-ref.html
+JS-871-full file:///app0:/testpages/JS-871-full.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5002,6 +5005,11 @@ kill $l869 2>/dev/null || true
 t869=$(grep -ao 'title: H869.*' "$q869/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w869='title: H869: 24 scripts, 13 modules, 36 pictures, 3000000 bytes; HTTP/2: nearly all in 2 connections; without: 0 and 6; refused: asked again, 6; silent: 5 in time'
 echo "  JS-869-h2: ${t869:-no title} (${w869#title: })"
 [ "$t869" = "$w869" ] || fail "HTTP/2"
+# Unit 871: far down, far to the right, small tiles; and more on a screen than the frame has memory for
+r871=$(fl_rows JS-871-far CSS-871-far-ref); n871=$(pgseg JS-871-far | grep -o 'JS-871-far: cpu [0-9]* ms, gpu [0-9]* ms, [0-9]* calls' | grep -o '[0-9]* calls' | sort -n | tail -1)
+f871=$(pgseg JS-871-full | grep -c 'JS-871-full has more to draw than fits' || true)
+echo "  JS-871-far: rows $r871 (0), at most ${n871:-no} (fewer than 200 calls); JS-871-full: left something out $f871 times (1)"
+[ "$r871" = 0 ] && n871=${n871% calls} && [ "${n871:-999}" -lt 200 ] && [ "$f871" = 1 ] || fail "a full frame, small tiles or far away boxes"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
