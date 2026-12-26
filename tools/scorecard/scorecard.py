@@ -302,6 +302,8 @@ def run_sim(outdir, name, url, slot, settle, timeout, sim=None,
         f.write("settle %d\n%seval %s\nsettle 1500\nshot first\nquit\n"
                 % (settle, ready, evaljs))
     env = dict(os.environ, VITA_SIM_SCRIPT=script, VITA_CSSGAP="1",
+               # unit 858: every line; relstat, speedstat and profile count them
+               VITA_ENGINE_LOG=os.environ.get("VITA_ENGINE_LOG", "full"),
                VITA_SIM_OUT=os.path.join(d, "shots"),
                VITA_SIM_REMOTE_PORT=str(remote_port_base() + slot))
     if env_extra:           # profile.py: LD_PRELOAD=sprof.so, SPROF_OUT

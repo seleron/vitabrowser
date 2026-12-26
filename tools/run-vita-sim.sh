@@ -45,6 +45,8 @@ trap 'kill $HTTPD $RX $BG_JOBS $(cat "$OUT"/*.pids 2>/dev/null) 2>/dev/null || t
 # The Vita's LAN listener (vita/remote.c) takes 8080 on the device; here
 # that port may be taken, so the simulator's listener moves.
 export VITA_SIM_REMOTE_PORT="${REMOTE_PORT:-31790}"
+# Unit 858: the checks count lines of the engine log: all of them, none held back.
+export VITA_ENGINE_LOG="${VITA_ENGINE_LOG:-full}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK="${WORK:-$HOME/vitabrowser-work}"
 NS="$WORK/applytest/upstream/netsurf"
@@ -1055,6 +1057,7 @@ JS-849-turned-hits file:///app0:/testpages/JS-849-turned-hits.html
 JS-855-queries file:///app0:/testpages/JS-855-queries.html
 JS-856-table-rows file:///app0:/testpages/JS-856-table-rows.html
 JS-857-moved file:///app0:/testpages/JS-857-moved.html
+JS-858-repeats file:///app0:/testpages/JS-858-repeats.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4826,6 +4829,18 @@ p857=$(pgseg JS-857-moved | grep -c 'the box restyled in place, only painted' ||
 echo "  JS-857-moved: ${r857:-no result} (MV857: 27/27 passed), $p857 only painted (45 or more)"
 pgseg JS-857-moved | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r857" = "MV857: 27/27 passed" ] && [ "$p857" -ge 45 ] || fail "boxes moved by a script"
+# Unit 858: a page that moves a box 3,000 times, says 5,000 things and sets its title 200 times, with the log as it is on the console.
+d858="$OUT/log858"; rm -rf "$d858"; mkdir -p "$d858/ux0:data/VitaBrowser"; cp -r "$OUT/run/app0:" "$d858/"
+echo off > "$d858/ux0:data/VitaBrowser/netlog.cfg"; printf 'settle 1500\nquit\n' > "$d858/script.txt"
+( cd "$d858" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d858/script.txt" VITA_SIM_OUT="$d858" VITA_SIM_REMOTE_PORT=31236 \
+	timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/JS-858-repeats.html > "$d858/stdout.log" 2>&1 ) || true
+e858="$d858/ux0:data/VitaBrowser/netsurf.log"; g858="$d858/ux0:data/VitaBrowser/log.txt"
+t858=$(grep -o 'gw title: LR858.*' "$g858" 2>/dev/null | tail -1)
+m858=$(grep -c 'in place, only painted' "$e858" 2>/dev/null || true); s858=$(grep -c '\[js\] said ' "$e858" 2>/dev/null || true)
+h858=$(grep -c 'most are held back now' "$e858" 2>/dev/null || true); c858=$(grep -c 'content/llcache.c' "$e858" 2>/dev/null || true)
+k858=$(( $(cat "$e858" "$g858" 2>/dev/null | wc -c) / 1024 ))
+echo "  JS-858-repeats: ${t858:-no result} (gw title: LR858: 3000 moves); logged: $m858 moves (300 to 310), $s858 things said (2900 to 3010), $h858 times that lines are held back (4 or more), $c858 steps of the cache (0), $k858 KiB (400 or less)"
+[ "$t858" = "gw title: LR858: 3000 moves" ] && [ "${m858:-0}" -ge 300 ] && [ "$m858" -le 310 ] && [ "${s858:-0}" -ge 2900 ] && [ "$s858" -le 3010 ] && [ "${h858:-0}" -ge 4 ] && [ "$c858" = 0 ] && [ "$k858" -le 400 ] || fail "the logs of a page that repeats itself"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

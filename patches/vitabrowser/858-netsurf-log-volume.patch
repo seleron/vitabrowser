@@ -1,0 +1,247 @@
+# netsurf: the logs keep to what is of use, and count what repeats (patch 858)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 857)
+#
+# Problem: netsurf.log takes 1 to 2.5 MB and 12,000 to 27,000 lines a page, each
+# formatted and written to the memory card while the page loads; two thirds is
+# a trace of each step of the fetch cache. A page that repeats itself has no
+# end: startpage.com wrote 18 MB, and a line of log.txt, flushed at once, for
+# each of its 2,600 layouts.
+# Fix: the trace of the cache and the contents, and that of the boxes, is
+# written with the word "full" in enginelog.cfg (VITA_ENGINE_LOG=full in the
+# simulator) only. A kind of line is written 300 times a page (what the page
+# itself says: 3,000 lines), then once each time its count has doubled, with the
+# count. log.txt has a title once and 20 new extents a page.
+diff --git a/frontends/vita/diag.c b/frontends/vita/diag.c
+--- a/frontends/vita/diag.c
++++ b/frontends/vita/diag.c
+@@ -125,6 +125,9 @@
+ #define ENGINE_TAIL_STEP (64 * 1024)
+ #define ENGINE_NET_CAP (4 * 1024 * 1024)
+ 
++/** Unit 858: the engine log with all there is ("full" in enginelog.cfg). */
++static bool engine_full;
++
+ /** log.txt, open for the whole run; NULL if it could not be opened. */
+ static FILE *diag_fp;
+ /** errno of the failed log.txt open, 0 if none. */
+@@ -759,6 +762,9 @@
+ 			vita_diag_log("engine log: off (enginelog.cfg)");
+ 			return;
+ 		}
++		/* unit 858: "full": every step, and no line held back */
++		engine_full = strncmp(word, "full", 4) == 0;
++		nslog_every_step = engine_full;
+ 	}
+ 
+ 	{
+@@ -947,10 +953,61 @@
+ static bool engine_allow_capped[
+ 	sizeof(engine_allow) / sizeof(engine_allow[0])];
+ 
++/* Unit 858: what is only of use to someone who works on that part, half of what was
++ * left; with "full" only. */
++static const char *const engine_detail[] = {
++	"LIFE pagemap", "LIFE fixes1204 gridjs", "UNJ ", "UNI ", "TBLCOL",
++	"LIFE DOMQJS", "LIFE DOMMUT", "LIFE DOMMAKE", "box_free: freed list",
++	"content_broadcast: RE", "LIFE SPIPE", "LIFE FLEXITEM", "LIFE FLEXLINE",
++	"LIFE FBGAP", "LIFE TALLBOX", "WORK scr showed_up", "DEAD CONTENT in",
++	"hlcache: clean destroy", "llcache: user_remove"
++};
++
++/* Unit 858: a line a page repeats is written this often in full, then each time the
++ * count has doubled: startpage.com wrote 18 MB, in lines of four kinds. Told by the
++ * address of its format; two that share a slot only share the count. */
++#define ENGINE_REPEAT 300
++#define ENGINE_REPEAT_PAGE 3000	/* what the page itself writes, all in all */
++#define ENGINE_REPEAT_SLOTS 1024
++static unsigned int engine_seen[ENGINE_REPEAT_SLOTS];
++
++/** Whether a line is held back; *nth: which one of its kind this is, if it says how many
++ * there have been */
++static bool engine_held(const char *fmt, unsigned int most, unsigned int *nth)
++{
++	unsigned int n = ++engine_seen[(((uintptr_t) fmt >> 2) * 2654435761u >> 7) %
++			ENGINE_REPEAT_SLOTS];
++
++	*nth = 0;
++	if (engine_full || n < most)
++		return false;
++	if (n != most && (n & (n - 1)) != 0)
++		return true;
++	*nth = n;
++	return false;
++}
++
++/* exported interface documented in vita/diag.h */
++void vita_diag_new_page(void)
++{
++	memset(engine_seen, 0, sizeof(engine_seen));
++}
++
++/* exported interface documented in vita/diag.h */
++bool vita_diag_full(void)
++{
++	return engine_full;
++}
++
+ static bool engine_is_noise(const char *s)
+ {
+ 	size_t i;
+ 
++	for (i = 0; !engine_full && i < sizeof(engine_detail) /
++			sizeof(engine_detail[0]); i++)
++		if (strncmp(s, engine_detail[i], strlen(engine_detail[i])) == 0)
++			return true;
++
+ 	for (i = 0; i < sizeof(engine_allow) / sizeof(engine_allow[0]); i++)
+ 		if (strncmp(s, engine_allow[i], strlen(engine_allow[i])) == 0) {
+ 			if (engine_allow_seen[i] < ENGINE_NOISE_ALLOW) {
+@@ -976,18 +1033,28 @@
+ {
+ 	/* MacSurf's MS_LOG: bridge traces and the page's console.log. The
+ 	 * compat fallback wrote to stderr, which the Vita discards. */
++	unsigned int nth;
++
+ 	if (engine_log == NULL || !verbose_log || msg == NULL ||
+-	    engine_is_noise(msg))
++	    engine_is_noise(msg) || engine_held("", ENGINE_REPEAT_PAGE, &nth))
+ 		return;
++	if (nth != 0)
++		fprintf(engine_log, "MS (%u lines of this page and its scripts so far, "
++				"most are held back now)\n", nth);
+ 	fprintf(engine_log, "MS %s\n", msg);
+ }
+ 
+ void macsurf_debug_log_writef(const char *fmt, ...)
+ {
+ 	va_list ap;
++	unsigned int nth;
+ 
+-	if (engine_log == NULL || !verbose_log || engine_is_noise(fmt))
++	if (engine_log == NULL || !verbose_log || engine_is_noise(fmt) ||
++			engine_held(fmt, ENGINE_REPEAT, &nth))
+ 		return;
++	if (nth != 0)
++		fprintf(engine_log, "MS (%u lines like the next one so far, most are "
++				"held back now)\n", nth);
+ 	fputs("MS ", engine_log);
+ 	va_start(ap, fmt);
+ 	{
+diff --git a/frontends/vita/diag.h b/frontends/vita/diag.h
+--- a/frontends/vita/diag.h
++++ b/frontends/vita/diag.h
+@@ -124,6 +124,12 @@
+  */
+ void vita_diag_engine_log_init(void);
+ 
++/** Unit 858: another page is shown: lines a page repeats are counted anew. */
++void vita_diag_new_page(void);
++
++/** Unit 858: whether the logs are to have all there is (enginelog.cfg: "full"). */
++bool vita_diag_full(void);
++
+ /** Flush the engine log to the card; stops logging past its size cap. */
+ void vita_diag_engine_flush(void);
+ 
+diff --git a/frontends/vita/window.c b/frontends/vita/window.c
+--- a/frontends/vita/window.c
++++ b/frontends/vita/window.c
+@@ -75,6 +75,8 @@
+ 	struct gui_window *below;	/**< the window this one covers */
+ 	struct rect revealed;		/**< last area set_scroll showed */
+ 	bool has_revealed;		/**< revealed is set */
++	unsigned int extents;		/**< unit 858: new extents of this page */
++	bool title_logged;		/**< and that its title is in the log */
+ };
+ 
+ /* The windows form a stack: a new one (window.open, a link opened "in a
+@@ -232,8 +234,17 @@
+ static nserror vita_window_event(struct gui_window *gw,
+ 				 enum gui_window_event event)
+ {
+-	/* Hardware test: the page lifecycle, as the core reports it. */
+-	vita_diag_log("gw event %d", (int)event);
++	/* Hardware test: the page lifecycle, as the core reports it. Unit 858: not the
++	 * new extent of each layout (2,600 on startpage.com, each written to the card at
++	 * once). */
++	if (event == GW_EVENT_NEW_CONTENT) {
++		vita_diag_new_page();
++		gw->extents = 0;
++		gw->title_logged = false;
++	}
++	if (event != GW_EVENT_UPDATE_EXTENT || vita_diag_full() ||
++			++gw->extents <= 20)
++		vita_diag_log("gw event %d", (int)event);
+ 	switch (event) {
+ 	case GW_EVENT_NEW_CONTENT:
+ 		gw->new_content++;
+@@ -267,7 +278,11 @@
+ 
+ static void vita_window_set_title(struct gui_window *gw, const char *title)
+ {
+-	vita_diag_log("gw title: %s", title);
++	if (!gw->title_logged || vita_diag_full() ||
++			strncmp(gw->title, title ? title : "",
++				sizeof(gw->title) - 1) != 0)
++		vita_diag_log("gw title: %s", title ? title : "");
++	gw->title_logged = true;
+ 	snprintf(gw->title, sizeof(gw->title), "%s", title ? title : "");
+ 	{ gw->dirty = true; gw->dirty_anim_only = false; }	/* the HUD shows it */
+ }
+diff --git a/utils/log.c b/utils/log.c
+--- a/utils/log.c
++++ b/utils/log.c
+@@ -30,6 +30,27 @@
+ 
+ /** flag to enable verbose logging */
+ bool verbose_log = false;
++bool nslog_every_step = true;	/* unit 858; the Vita's frontend clears it */
++
++/** Unit 858: the calls without a function's name in these files are upstream's DEBUG
++ * level, which the MacSurf core writes whatever the level is. */
++static bool nslog_is_step(const char *file, const char *func)
++{
++	static const char *const files[] = {
++		"content/llcache.c", "content/content.c", "content/hlcache.c",
++		"desktop/netsurf.c"
++	};
++	size_t i, n = strlen(file), k;
++
++	if (func[0] != '\0')
++		return false;
++	for (i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
++		k = strlen(files[i]);
++		if (n >= k && strcmp(file + n - k, files[i]) == 0)
++			return true;
++	}
++	return false;
++}
+ 
+ /** The stream to which logging is sent */
+ static FILE *logfile;
+@@ -213,7 +234,7 @@
+ {
+ 	va_list ap;
+ 
+-	if (verbose_log) {
++	if (verbose_log && (nslog_every_step || !nslog_is_step(file, func))) {
+ 		fprintf(logfile,
+ 			"%s %s:%i %s: ",
+ 			nslog_gettime(),
+diff --git a/utils/log.h b/utils/log.h
+--- a/utils/log.h
++++ b/utils/log.h
+@@ -29,6 +29,12 @@
+ extern bool verbose_log;
+ 
+ /**
++ * VitaBrowser unit 858: whether what each step of a fetch and each message of a content
++ * writes is logged too (some 15,000 lines a page).
++ */
++extern bool nslog_every_step;
++
++/**
+  * Ensures the FILE handle is available to write logging to.
+  *
+  * This is provided by the frontends if required

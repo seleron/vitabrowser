@@ -38913,3 +38913,28 @@ Taken out one by one: painting only (67 layouts, not 17), the comparison's colou
 Not run on the Vita (the files compile for it).
 
 **Gate.** gate857.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 858: the logs keep to what is of use
+
+**Measured.** The engine log is on by default on the console. It took 0.9 to 2.5 MB a page on the scorecard's sites, 12,000 to 27,000 lines, all formatted and written to the memory card while the page loads. 45 to 70% of it is the fetch cache's and the contents' trace, lines that upstream has at DEBUG level and the MacSurf core writes always. The rest had a trace of the page's structure, of grids and of painting. A page that never rests has no end to it: startpage.com wrote 18 MB in the scorecard, and log.txt, flushed at each line, got one for each of 2,600 layouts.
+In the simulator the log is 1 to 3% of the processor time. What it costs on the console, with a slow processor and a card, has not been measured. A card has died here (752), whose cause is not known; writing less to one is right anyway.
+
+**Fix (patch 858).** Those traces are written only if `enginelog.cfg` says `full`. A line of one kind is written 300 times a page, then once each time its count has doubled, with the count before it; what the page itself says has 3,000 lines. log.txt has a title once and 20 changes of the page's extent. The gate and the scorecard run with `full`, for they count lines.
+
+| both logs, 14 s after the start | before | after |
+|---|---|---|
+| theguardian.com | 2.29 MB, 25,754 lines | 0.60 MB, 6,719 lines |
+| en.wikipedia.org | 2.49 MB, 26,650 | 0.49 MB, 6,208 |
+| developer.mozilla.org | 0.92 MB, 11,790 | 0.21 MB, 3,323 |
+| startpage.com | 6.82 MB, 85,100 | 0.78 MB, 10,219 |
+
+**For a device run that is to be looked into:** put `full` into `ux0:data/VitaBrowser/enginelog.cfg` first. `off` works as before.
+
+**Tests.** A run of its own with the log as on the console: `JS-858-repeats` moves a box 3,000 times, says 5,000 things and sets its title 200 times; the check wants 300 to 310 moves and about 3,000 things said in the log, the counts of the others, no step of the cache, and 400 KiB at most.
+The wide run (927 pages, 285 with counts of their own) is as before: the same nine pages with failed rows, all known.
+ASan and UBSan: 227 pages of this kind, no report.
+
+**Left.** log.txt is still flushed at each line, on purpose: its last line says where a crash was.
+Not run on the Vita (the files compile for it).
+
+**Gate.** gate858.log exit 0, on the stack through the unit before it.
