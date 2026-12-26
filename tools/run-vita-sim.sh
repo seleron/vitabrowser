@@ -1087,6 +1087,8 @@ JS-883-observed file:///app0:/testpages/JS-883-observed.html
 JS-884-in-view file:///app0:/testpages/JS-884-in-view.html
 JS-885-prompt file:///app0:/testpages/JS-885-prompt.html
 JS-886-root-style file:///app0:/testpages/JS-886-root-style.html
+JS-887-torn file:///app0:/testpages/JS-887-torn.html
+JS-887-random file:///app0:/testpages/JS-887-random.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5139,6 +5141,11 @@ own886=$(echo "$seg886" | grep -c 'root change: the root restyled in place')
 var886=$(echo "$seg886" | grep -c 'root change: custom properties, scoped to')
 echo "  JS-886-root-style: ${r886:-no result} (gw title: S886: 42/42); the root alone $own886 times (at least 10), by variables $var886 times (at least 5)"
 [ "$r886" = "gw title: S886: 42/42" ] && [ "$own886" -ge 10 ] && [ "$var886" -ge 5 ] || fail "a change of the style of <html>"
+# Unit 887: changes of one turn, one of them given up half way; a rebuilt block with a new list item
+r887=$(pgseg JS-887-torn | grep -o 'gw title: T887:.*' | tail -1)
+s887=$(pgseg JS-887-random | grep -o 'gw title: R887:.*' | tail -1)
+echo "  JS-887-torn: ${r887:-no result} (gw title: T887: 27/27); JS-887-random: ${s887:-no result} (gw title: R887: 0 wrong)"
+[ "$r887" = "gw title: T887: 27/27" ] && [ "$s887" = "gw title: R887: 0 wrong" ] || fail "a tree changed half way"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -39495,3 +39495,22 @@ The 927 screens of the wide run are as before; 257 pages with ASan: nothing foun
 **Left.** Other attributes of the root (`data-*`) still walk every element, 12 to 20 ms on aljazeera and gitlab. `display: none` on `<html>` does not hide the page.
 
 **Gate.** gate886.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 887: two crashes after changes by a script
+
+Found with pages of random rules, random trees and random changes, which at the end build themselves anew and compare every value.
+
+**Boxes used after they were freed.** The changes of one turn are answered one after the other in place. An answer that gave up half way had already taken boxes out or freed them; the next change was still answered on that tree. And an element that became `display: contents` was freed while its children, which hang in its parent, still used its style. One random page (seed 172) did this on every run; 10 of 200 runs of it crashed, while laying out or painting.
+
+- A tree changed half way is marked, at each of the eight places that give up there. Nothing is answered on it any more, and its rebuild is not put off.
+- The box of a `display: contents` element is kept, and its parent put in order.
+
+**A list item that was never measured.** A changed block is built again and placed alone, without the layout of the page. If something in it had become a list item, its marker had no size: an assertion stopped the browser in the simulator (seed 1299, every run). The Vita's build script keeps assertions too, so it would have stopped there as well. A new block is placed alone now only if it holds no list item, and no box moved from its place or positioned: those are for the layout of the whole page.
+
+**Test.** `JS-887-torn`: 24 rounds of changes in one turn, each compared with the same markup built anew, and blocks that gain list items or moved boxes: 27 of 27, in Chromium too (the builds before pass it as well; it guards the fix). `JS-887-random`, seed 1299: the build before stops at the assertion. With units 887 and 888 together, 500 of 500 random pages are the same as built anew, and 451 under ASan have nothing to report; nor have the 261 pages of the ASan list. The 931 screens of the wide run are as before.
+
+**Left.** A variable that a `::before` rule declares is seen by the element itself; Chromium does not do that.
+
+**The gate's first run** was red for `JS-804-has-sheets`: it waits 650 ms in silence several times, and the autotest leaves a page after 700. It has something that changes on the screen meanwhile now, like `JS-768-links`; no check was changed.
+
+**Gate.** gate887.log exit 0, on the stack through the unit before it.

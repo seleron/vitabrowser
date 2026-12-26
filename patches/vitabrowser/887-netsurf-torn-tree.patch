@@ -1,0 +1,316 @@
+# netsurf: no freed box is drawn, and no unmeasured one, after a change (patch 887)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 886)
+#
+#
+# A change answered in place that has to give up half way had already moved or
+# freed boxes; the next change of the same turn was still answered on that tree,
+# and an element that became "display: contents" had its style freed while its
+# children in the parent still used it. A tree changed half way is marked now:
+# nothing is answered on it, or drawn from it, until it is built again.
+# And a new block is only placed alone if it holds no list item and no box moved
+# from its place: those are measured and placed by the layout of the whole page.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -4791,6 +4791,8 @@
+ 	content_status saved_status;
+ 
+ 	c->box_conversion_context = NULL;
++	if (success)
++		c->rl_torn = false;	/* unit 887 */
+ 	/* patch 443: a whole tree built with one context generation */
+ 	c->rl_boxes_gen = (success && c->rl_build_gen != 0 &&
+ 			   c->rl_build_gen == c->rl_ctx_gen) ?
+@@ -10551,6 +10553,13 @@
+  * on `vnode` be answered by html_reconvert_local? 1 yes, 0 decline (the
+  * caller takes the full reconvert, exactly as before this patch). See
+  * the block comment above for the equivalence argument. */
++/* Unit 887: may no change be answered locally any more? */
++int html_rl_is_torn(struct content *base_c);
++int html_rl_is_torn(struct content *base_c)
++{
++	return base_c != NULL && ((html_content *) base_c)->rl_torn ? 1 : 0;
++}
++
+ int html_rl_attr_local_ok(struct content *base_c, void *vnode,
+ 		const char *attr_name)
+ {
+@@ -12789,6 +12798,8 @@
+ 
+ static int html_rl_doc_noop(html_content *c, const char *what)
+ {
++	if (c != NULL && c->rl_torn)
++		return -1;	/* unit 887 */
+ 	extern double macos9_micros(void);
+ 	struct content *base_c = &c->base;
+ 	css_select_ctx *ctx = NULL;
+@@ -14519,6 +14530,7 @@
+ 		if (flexok && nb->parent != pbox) {
+ 			for (; i < nadd; i++)
+ 				dom_node_unref(added[i]);
++			c->rl_torn = true;
+ 			macsurf_debug_log_writef("LIFE rebuild local: flex item "
+ 				"built where it cannot be placed, full reconvert");
+ 			{ html_rl_struct_hits_release(shits, &nshits); return -1; }
+@@ -14585,6 +14597,7 @@
+ 					box_free(flt);
+ 					for (i++; i < nadd; i++)
+ 						dom_node_unref(added[i]);
++					c->rl_torn = true;
+ 					macsurf_debug_log_writef("LIFE rebuild "
+ 						"local: no memory for a float's "
+ 						"container, full reconvert");
+@@ -14597,6 +14610,7 @@
+ 			if (!html_rl_normalise_new(nb, c)) {	/* 377 */
+ 				for (i++; i < nadd; i++)
+ 					dom_node_unref(added[i]);
++				c->rl_torn = true;
+ 				macsurf_debug_log_writef("LIFE rebuild local: "
+ 					"new box did not normalise (type %d), "
+ 					"full reconvert", (int)nb->type);
+@@ -14633,6 +14647,7 @@
+ 			     nb->next->type == BOX_INLINE_END)) {
+ 				for (i++; i < nadd; i++)
+ 					dom_node_unref(added[i]);
++				c->rl_torn = true;
+ 				macsurf_debug_log_writef("LIFE rebuild local: "
+ 					"leaf element built where it cannot be "
+ 					"moved, full reconvert");
+@@ -14690,6 +14705,7 @@
+ 		if (!html_rl_normalise_new(nb, c)) {	/* patch 377 */
+ 			for (i++; i < nadd; i++)
+ 				dom_node_unref(added[i]);
++			c->rl_torn = true;
+ 			macsurf_debug_log_writef("LIFE rebuild local: new box "
+ 				"did not normalise (type %d), full reconvert",
+ 				(int)nb->type);
+@@ -18353,8 +18369,36 @@
+ static void html_rl_drop_new(html_content *c, struct box *nb,
+ 		unsigned int objects_before)
+ {
++	c->rl_torn = true;	/* unit 887 */
+ 	if (nb == NULL)
+ 		return;
++	/* Unit 887: display: contents: its box is not in the tree, what is in
++	 * it hangs in its parent and has its style from it (freed alone, the
++	 * layout owed to the batch's earlier changes read a freed style). Kept
++	 * as a full build keeps it, and the parent put in order. */
++	if (nb->type == BOX_CONTENTS && nb->parent == NULL) {
++		dom_node *n = nb->node, *up;
++		struct box *pb = NULL;
++
++		if (n == NULL || dom_node_get_parent_node(n, &n) != DOM_NO_ERR)
++			n = NULL;
++		while (n != NULL && ((pb = box_for_node(n)) == NULL ||
++				pb->type == BOX_CONTENTS)) {
++			if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++				up = NULL;
++			dom_node_unref(n);
++			n = up;
++			pb = NULL;
++		}
++		if (n != NULL)
++			dom_node_unref(n);
++		macsurf_debug_log_writef("LIFE rebuild local: the new boxes "
++			"are in their parent (display: contents), kept for "
++			"the full reconvert");
++		if (pb != NULL)
++			html_rl_kept_normalise(c, pb);
++		return;
++	}
+ 	if (c->num_objects != objects_before) {
+ 		macsurf_debug_log_writef("LIFE rebuild local: the new boxes "
+ 			"fetched objects, kept for the full reconvert");
+@@ -18452,6 +18496,8 @@
+ static int html_rl_table_restyle(html_content *c, struct box *in,
+ 		double t0)
+ {
++	if (c != NULL && c->rl_torn)
++		return -1;	/* unit 887 */
+ 	struct content *base_c = &c->base;
+ 	struct box *tb = in;
+ 	struct box *pbox, *prev, *nb;
+@@ -18528,6 +18574,7 @@
+ 	if (!box_normalise_table_ext(nb, c->layout, c)) {
+ 		/* the tree is whole, but not as a full build makes it: the
+ 		 * full reconvert starts from the DOM */
++		c->rl_torn = true;
+ 		macsurf_debug_log_writef("LIFE rebuild local: restyled table "
+ 			"did not normalise, full reconvert");
+ 		return -1;
+@@ -18643,6 +18690,8 @@
+ 		struct box *ob, double t0, const char *old_class,
+ 		bool is_block, const char *reason)
+ {
++	if (c != NULL && c->rl_torn)
++		return -1;	/* unit 887 */
+ 	if (!html_rl_flex_reason_seen(c, reason))
+ 		macsurf_debug_log_writef(
+ 			"LIFE rebuild local: flex_restyle: %s",
+@@ -18770,6 +18819,7 @@
+ 	dom_node_unref(el);
+ 	/* patch 471: a counting box gone (display: none) changes counting */
+ 	if (counts && nb == NULL) {
++		c->rl_torn = true;
+ 		macsurf_debug_log_writef("LIFE rebuild local: restyled box's "
+ 			"counting changed, full reconvert");
+ 		return -1;
+@@ -18901,6 +18951,8 @@
+ static int html_rl_block_restyle(html_content *c, dom_node *el,
+ 		struct box *ob, double t0, const char *old_class)
+ {
++	if (c != NULL && c->rl_torn)
++		return -1;	/* unit 887 */
+ 	extern double macos9_micros(void);
+ 	extern const char *layout_relayout_why;
+ 	struct content *base_c = &c->base;
+@@ -21338,6 +21390,8 @@
+ int html_rl_subtree_rebuild(struct content *base_c, void *vnode);
+ int html_rl_subtree_rebuild(struct content *base_c, void *vnode)
+ {
++	if (base_c != NULL && ((html_content *) base_c)->rl_torn)
++		return -1;	/* unit 887 */
+ 	extern double macos9_micros(void);
+ 	html_content *c = (html_content *)base_c;
+ 	dom_node *n, *p;
+@@ -21432,6 +21486,8 @@
+ static int html_reconvert_local_change(struct content *base_c, void *vnode,
+ 		bool class_change, const char *old_class)
+ {
++	if (base_c != NULL && ((html_content *) base_c)->rl_torn)
++		return -1;	/* unit 887 */
+ 	extern double macos9_micros(void);
+ 	extern const char *layout_relayout_why;
+ 	html_content *c = (html_content *) base_c;
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -14270,6 +14270,43 @@
+ 	return true;
+ }
+ 
++/* unit 889: does a new block hold what only the whole page's layout places --
++ * a list marker (layout_lists), a box that is moved from its place
++ * (layout_position_relative, layout_position_absolute)? */
++static const char *lr_new_needs_page(const struct box *b)
++{
++	for (; b != NULL; b = b->next) {
++		const char *why;
++
++		if (b->list_marker != NULL)
++			return "new block holds a list item";
++		if (b->style != NULL && b->node != NULL) {
++			css_fixed len = 0;
++			css_unit unit = CSS_UNIT_PX;
++
++			switch (css_computed_position(b->style)) {
++			case CSS_POSITION_ABSOLUTE:
++			case CSS_POSITION_FIXED:
++				return "new block holds a positioned box";
++			case CSS_POSITION_RELATIVE:
++				if (lr_position_offset(b) ||
++				    css_computed_left(b->style, &len, &unit) !=
++						CSS_LEFT_AUTO ||
++				    css_computed_right(b->style, &len, &unit) !=
++						CSS_RIGHT_AUTO)
++					return "new block holds a moved box";
++				break;
++			default:
++				break;
++			}
++		}
++		why = lr_new_needs_page(b->children);
++		if (why != NULL)
++			return why;
++	}
++	return NULL;
++}
++
+ /* exported function documented in html/layout.h */
+ static bool layout_relayout_block_in(html_content *content, struct box *parent,
+ 		struct box *prev, struct box *nb, struct box *next,
+@@ -14330,6 +14367,10 @@
+ 	if (nb != NULL) {
+ 		if (!lr_margin_block(nb))
+ 			LR_NO("new block not plain");
++		if (nb->list_marker != NULL)
++			LR_NO("new block is a list item");
++		if (lr_new_needs_page(nb->children) != NULL)
++			LR_NO(lr_new_needs_page(nb->children));
+ 		one_line = nb->children != NULL &&
+ 			   nb->children->next == NULL &&
+ 			   nb->children->type == BOX_INLINE_CONTAINER;
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -290,6 +290,10 @@
+ 	unsigned int rl_ctx_gen;
+ 	unsigned int rl_build_gen;
+ 	unsigned int rl_boxes_gen;
++	/** Unit 887: a local rebuild gave up when it had changed the boxes:
++	 * they can be shown until the full rebuild, but nothing more may be
++	 * answered by changing them */
++	bool rl_torn;
+ 	/* VitaBrowser patch 541: which stylesheet entries (index, uid) each
+ 	 * of the last selection context generations held, taken at
+ 	 * html_css_ctx_changed -- what a later sheet change added or took
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1495,6 +1495,8 @@
+  * appended, inserted or removed, all on one element -- is first offered to
+  * html_reconvert_local, which rebuilds and lays out just the block that
+  * holds it. 1 = done (the slot is answered), 0 = do the full rebuild. */
++extern int html_rl_is_torn(struct content *base_c);	/* html.c, unit 887 */
++
+ static int macos9_reconvert_try_local_one(struct content *c, void *node,
+ 		int kind, const char *old_class, const char *attr_name,
+ 		int rm_state, void *rm_next)
+@@ -1530,6 +1532,9 @@
+ 	 * sibling check. Patch 308 - reset the decline classifier; the
+ 	 * sites below set it before returning 0. */
+ 	g_one_fail_kind = 0;
++	/* Unit 887: a change before it gave up half done: the full rebuild */
++	if (html_rl_is_torn(c))
++		return 0;
+ 	/* Unit 703: a :focus state that came or went (macos9_js_mark_focus) */
+ 	if (attr_name != NULL && attr_name[0] == ':') {
+ 		extern int html_reconvert_local_focus(struct content *c,
+@@ -1738,8 +1743,17 @@
+ 	int r;
+ 
+ 	html_focus_removed(c);	/* its marks join this batch */
++	if (html_rl_is_torn(c)) {	/* unit 887 */
++		g_defer_unsettled = 0;
++		g_fc_reason = 2;
++		return 0;
++	}
+ 	html_rl_batch_begin();
+ 	r = macos9_reconvert_try_local_batch(i, c);
++	if (html_rl_is_torn(c)) {
++		r = 0;
++		g_defer_unsettled = 0;
++	}
+ 	html_rl_batch_end(c);
+ 	return r;
+ }
+@@ -2355,7 +2369,8 @@
+ 				/* A parent foreground colour can change every inheriting
+ 				 * descendant.  Never when the
+ 				 * batch also contains a structural mutation. */
+-				if (!macos9_reconvert_batch_has_structural_mutation()) {
++				if (!macos9_reconvert_batch_has_structural_mutation() &&
++				    !html_rl_is_torn(c)) {
+ 					g_inherited_color_attempt++;
+ 					if (have_render_scope) ms_diag_render_stage(MS_STAGE_INHERITED_COLOR,
+ 						MS_SRES_FALLBACK, MS_SREASON_NONE, 0, 0, 0, "attempt", 0);
+@@ -2517,7 +2532,7 @@
+ 				RECONVERT_COSMETIC_DEFER_MS * 60UL / 1000UL;
+ 			unsigned long since = now - g_last_reconvert_tick;
+ 
+-			if (g_pending[i].multi == 0 &&
++			if (g_pending[i].multi == 0 && !html_rl_is_torn(c) &&
+ 			    g_pending[i].kind == MACOS9_DOMMUT_SETATTR_CLASS &&
+ 			    !macos9_reconvert_census_structural() &&
+ 			    g_consecutive_cosmetic >=
