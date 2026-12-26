@@ -39094,3 +39094,23 @@ Five faults, all old:
 **Tests.** `JS-865-maps`: laid out again four times, then six taps. The build before does not load it; without the unknown shape it ends with an assertion. Wikipedia's Moon loads. The wide run and ASan (236 pages, no report) are shared with unit 864.
 
 **Gate.** gate865.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 867: long lists whose rows have a class each
+
+**Measured** (simulator on the PC, ms of style selection for N siblings, each with a class of its own):
+
+| N | before | now |
+|---|---|---|
+| 4000 | 710 | 262 |
+| 16000 | 7867 | 775 |
+| 32000 | 32721 | 1433 |
+
+**Cause.** An element without an id takes the style of an earlier sibling with the same name and classes, if there is one. To find it, all earlier siblings were asked, one after the other: by the square of the length. Selecting a style costs about as much as asking twenty.
+
+**Now** the nearest 24 are asked.
+
+Real pages do not get slower by it: on eight sites (Wikipedia, the Guardian, GitHub, BBC, Hacker News, old Reddit, Ars Technica, the Python docs) not one of 130 000 selections found a sibling to share with, before or after, as unit 609 had seen: some rule about `:hover`, `:first-child` or an attribute always speaks against it.
+
+**Test.** `JS-867-siblings`: 16000 rows, laid out in under 2 s (0.7 s; about 3 s before), and seven of them have the colours they should.
+
+**Gate.** gate867.log exit 0, on the stack through the unit before it.

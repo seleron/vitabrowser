@@ -1065,6 +1065,7 @@ JS-862-natives file:///app0:/testpages/JS-862-natives.html
 JS-863-dataset file:///app0:/testpages/JS-863-dataset.html
 JS-864-once file:///app0:/testpages/JS-864-once.html
 JS-865-maps file:///app0:/testpages/JS-865-maps.html
+JS-867-siblings file:///app0:/testpages/JS-867-siblings.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4977,6 +4978,10 @@ c865=0; ( cd "$m865" && VITA_SIM_SCRIPT="$m865/script.txt" VITA_SIM_OUT="$m865" 
 t865=$(grep -ao 'title: MAPS865.*' "$m865/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w865='title: MAPS865: rect circle poly star rest, 4 rebuilds, 90,90,10,10'
 echo "  JS-865-maps: ends with $c865, ${t865:-no title} (${w865#title: })"
 [ "$c865" = 0 ] && [ "$t865" = "$w865" ] || fail "image maps"
+# Unit 867: 16000 rows with a class each: laid out in time by their number, not its square
+r867=$(pgseg JS-867-siblings | grep -o 'gw title: SB867.*' | tail -1)
+echo "  JS-867-siblings: ${r867:-no result} (gw title: SB867: 7/7 colours, laid out in time); $(pgseg JS-867-siblings | grep -o 'SB867 took.*' | tail -1)"
+[ "$r867" = "gw title: SB867: 7/7 colours, laid out in time" ] || fail "a long list of rows with a class each"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
