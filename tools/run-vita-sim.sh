@@ -892,6 +892,7 @@ CSS-737-float-restyle-ref file:///app0:/testpages/CSS-737-float-restyle-ref.html
 NET-js-737-moves http://127.0.0.1:$HP/JS-737-moves.html
 NET-css-737-moves-ref http://127.0.0.1:$HP/CSS-737-moves-ref.html
 QC-753-followups file:///app0:/testpages/QC-753-followups.html
+QC-889-followups file:///app0:/testpages/QC-889-followups.html
 CSS-732-computed-style file:///app0:/testpages/CSS-732-computed-style.html
 JS-732-computed-object file:///app0:/testpages/JS-732-computed-object.html
 JS-731-window-names file:///app0:/testpages/JS-731-window-names.html
@@ -3724,6 +3725,14 @@ qc753inv=
 [ -n "$qc753s" ] && qc753inv=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$qc753s" 320,420 | awk '{printf "%s,%s,%s", $2, $3, $4}')
 echo "  QC-753 invert(-1) pixel: ${qc753inv:-none} (0,0,0)"
 [ "$qc753inv" = "0,0,0" ] || fail "filter: invert(-1) dropped"
+
+# QC 889: follow-ups for units 732-888 (recursion caps, outline
+# thin/thick, imagemap overflow, shadow-cycle dispatch, paint caps).
+qc889seg=$(pgseg QC-889-followups)
+qc889r=$(printf '%s\n' "$qc889seg" | sed -n 's/.*\[js\] \(QC889: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
+echo "  QC-889-followups: ${qc889r:-no result} (QC889: 14/14 passed)"
+[ -n "$qc889seg" ] && printf '%s\n' "$qc889seg" | grep -o '\[js\] QC889 [0-9]* FAIL.*' | sed 's/^/  /'
+[ "$qc889r" = "QC889: 14/14 passed" ] || fail "QC 889 follow-ups for units 732-888"
 
 # Unit 716: values written to controls outside a form, and to one without a box.
 un716seg=$(pgseg FORM-716-unowned)

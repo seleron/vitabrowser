@@ -1,0 +1,480 @@
+# netsurf: QC follow-ups for units 732-888 (patch 889)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser b0e3d9a (patch stack through 888)
+#
+# Daily QC of 61fa779..e0ca8cc (130 commits; the 25 Dec run died
+# after its baseline and never advanced the watermark). Baseline:
+# clean e0ca8cc did not build -- patch 811 did not apply (fixed in
+# that patch file) and nsmonkey failed on unit 869's unguarded
+# curl_with_mbedtls; gate GATE_EXIT:1, 862 pages, mirror 35/35,
+# interaction 59/59, 2 failures (813 taps label/coded timing,
+# 872 querySelectorAll 424ms over its 330ms bound, both under
+# review load). Fixes here: 869 curl_with_mbedtls declared in
+# every build; 807 nested min()/max()/clamp() reset the calc depth
+# and recursed without limit; 780 declared-style write_parts the
+# same for nested functions; 845 nested var() fallbacks the same;
+# 861 the memory guard stopped the error page's own parser (whole
+# word tested, not the parser bit); 865 image-map circle squares
+# overflowed int; 878 module jobs grew by 8 (quadratic copying);
+# 884 IntersectionObserver callbacks could loop in one task and
+# 885's loading deferral had no cap and no retry; 860 the bytecode
+# queue held every script while the user kept touching; 756
+# __vitaDocWrite() read argv[0] unchecked; 779 grid breadth NaN
+# reached an int cast; 781 gradient corner bitmaps uncapped
+# (~100MB); 782 shadow flat sides escaped the pixel cap; 783 huge
+# translations overflowed lroundf's cast; 808 clip-path margin-box
+# negated AUTO (INT_MIN), text-shadow 1e30px reached casts; 812
+# scrollbar_redraw_over had no liveness guard; 871 tiled bitmaps
+# capped only the repeating side (10000x256 copy).
+diff --git a/content/fetchers/curl.c b/content/fetchers/curl.c
+--- a/content/fetchers/curl.c
++++ b/content/fetchers/curl.c
+@@ -352,9 +352,9 @@
+ 
+ /** Flag for runtime detection of openssl usage */
+ static bool curl_with_openssl;
+-#ifdef WITH_MBEDTLS
+-static bool curl_with_mbedtls;	/**< curl's TLS is mbedTLS (patch 237) */
+-#endif
++static bool curl_with_mbedtls;	/**< curl's TLS is mbedTLS (patch 237);
++					 * always declared: unit 869's h2_url() reads
++					 * it in builds without WITH_MBEDTLS (QC 889) */
+ 
+ /** Error buffer for cURL. */
+ static char fetch_error_buffer[CURL_ERROR_SIZE];
+diff --git a/content/handlers/css/hints.c b/content/handlers/css/hints.c
+--- a/content/handlers/css/hints.c
++++ b/content/handlers/css/hints.c
+@@ -1389,9 +1389,8 @@
+ 	return css_hint_resolve_vars(env, args + comma + 1, n - comma - 1);
+ }
+ 
+-/* exported interface documented in css/hints.h */
+-char *css_hint_resolve_vars(const css_custom_env *env, const char *text,
+-		size_t n)
++static char *css_hint_resolve_vars_inner(const css_custom_env *env,
++		const char *text, size_t n)
+ {
+ 	size_t i = 0, len = 0, room = n + 1, from, k;
+ 	char *out = malloc(room), *value, *more;
+@@ -1435,6 +1434,21 @@
+ 	return out;
+ }
+ 
++/* QC 889: nested var() fallbacks recursed without limit (unit 845) */
++char *css_hint_resolve_vars(const css_custom_env *env, const char *text,
++		size_t n)
++{
++	static int depth;
++	char *r;
++
++	if (depth >= 32)
++		return NULL;
++	depth++;
++	r = css_hint_resolve_vars_inner(env, text, n);
++	depth--;
++	return r;
++}
++
+ /* exported interface documented in css/hints.h */
+ enum css_hint_paint css_hint_svg_paint(const char *text, css_color *colour)
+ {
+diff --git a/content/handlers/html/bg_layers.c b/content/handlers/html/bg_layers.c
+--- a/content/handlers/html/bg_layers.c
++++ b/content/handlers/html/bg_layers.c
+@@ -1302,6 +1302,11 @@
+ 	key.part = 1 + k;
+ 	key.bw = area->x1 - area->x0;
+ 	key.bh = area->y1 - area->y0;
++	/* QC 889: uncapped, a huge radius on a huge box made a
++	 * ~100 MB corner bitmap even when 1px showed (unit 781);
++	 * the tile path caps at SMOOTH_PIXELS the same way */
++	if ((double) key.bw * key.bh > SMOOTH_PIXELS)
++		return true;
+ 	key.px = d->t.x - area->x0;
+ 	key.py = d->t.y - area->y0;
+ 	key.flags = (d->t.repeat_x ? 1 : 0) | (d->t.repeat_y ? 2 : 0);
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -3374,7 +3374,8 @@
+ 
+ 		{
+ 			extern int vb_mem_stop;	/* vita/memguard.h */
+-			bool bce_ok = vb_mem_stop == 0 &&	/* unit 861 */
++			bool bce_ok = (vb_mem_stop & 2) == 0 &&	/* unit 861;
++								 * parser bit only, QC 889 */
+ 				box_construct_element(ctx, &convert_children);
+ 			/* fixes547: box_construct_element yields internally
+ 			 * (convert_special_elements / ::before generate / background
+diff --git a/content/handlers/html/box_inspect.c b/content/handlers/html/box_inspect.c
+--- a/content/handlers/html/box_inspect.c
++++ b/content/handlers/html/box_inspect.c
+@@ -256,8 +256,11 @@
+ 		return false;
+ 	box_border_size(b, &w, &h);
+ 	box_transform_move(b->style, w, h, &x, &y);
+-	*dx = (int) lroundf(x);
+-	*dy = (int) lroundf(y);
++	/* QC 889: huge % translations overflowed the cast (unit 783) */
++	*dx = (int) lroundf(x > 1000000 ? 1000000 :
++			x < -1000000 ? -1000000 : x);
++	*dy = (int) lroundf(y > 1000000 ? 1000000 :
++			y < -1000000 ? -1000000 : y);
+ 	return *dx != 0 || *dy != 0;
+ }
+ 
+diff --git a/content/handlers/html/box_shadow.c b/content/handlers/html/box_shadow.c
+--- a/content/handlers/html/box_shadow.c
++++ b/content/handlers/html/box_shadow.c
+@@ -308,6 +308,20 @@
+ 
+ 	if (!meets(&r, clip, &seen))
+ 		return true;
++	/* QC 889: draw only the part that can be seen. A huge blur
++	 * made the part hundreds of thousands of pixels across and
++	 * the plot scaled the capped bitmap over all of it, clip
++	 * or no clip -- the page hung (unit 782). The seen offset
++	 * and size go in the key: the bitmap is sampled there. */
++	x0 = seen.x0 - s->box.x0;
++	y0 = seen.y0 - s->box.y0;
++	x1 = seen.x1 - s->box.x0;
++	y1 = seen.y1 - s->box.y0;
++	r = seen;
++	key.x += x0;
++	key.y += y0;
++	key.w = x1 - x0;
++	key.h = y1 - y0;
+ 	key.part = part;
+ 	bm = find(&key);
+ 	if (bm == NULL) {
+@@ -319,6 +333,15 @@
+ 
+ 			bw = ceilf(bw / f);
+ 			bh = ceilf(bh / f);
++			/* QC 889: a flat side (bw or bh 1) cannot shrink
++			 * by scaling both; clamp the long side so the
++			 * product truly fits (unit 782) */
++			if (bw * bh > MOST_PIXELS) {
++				if (bw > bh)
++					bw = MOST_PIXELS / bh;
++				else
++					bh = MOST_PIXELS / bw;
++			}
+ 		}
+ 		bm = make(d, &key, x0, y0, x1, y1, (int) bw, (int) bh, mask);
+ 		if (bm == NULL)
+diff --git a/content/handlers/html/clip_path.c b/content/handlers/html/clip_path.c
+--- a/content/handlers/html/clip_path.c
++++ b/content/handlers/html/clip_path.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include <ctype.h>
++#include <limits.h>	/* QC 889: AUTO is INT_MIN */
+ #include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -209,7 +210,10 @@
+ 				name[0] == 'v')
+ 			d = 0;
+ 		else if (name[0] == 'm')
+-			d = -b->margin[side];
++			/* QC 889: margin can be AUTO (INT_MIN); negating
++			 * it was UB (unit 808) */
++			d = b->margin[side] == INT_MIN ? 0 :
++					-(float) b->margin[side];
+ 		else
+ 			d = b->border[side].width + (name[0] == 'p' ? 0 :
+ 					b->padding[side]);
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -2662,7 +2662,9 @@
+ 	do {
+ 		unsigned int n = size > part ? part : size;
+ 
+-		if (vb_mem_stop != 0)
++		if ((vb_mem_stop & 2) != 0)	/* VB_MEM_PARSER only (QC 889:
++						 * the error page parses while
++						 * scripts stay stopped, unit 861) */
+ 			break;
+ 		r = html_process_data_inner(c, data, n);
+ 		data += n;
+diff --git a/content/handlers/html/imagemap.c b/content/handlers/html/imagemap.c
+--- a/content/handlers/html/imagemap.c
++++ b/content/handlers/html/imagemap.c
+@@ -778,10 +778,11 @@
+ 		case IMAGEMAP_CIRCLE:
+ 			cx = x + entry->bounds.circle.x - click_x;
+ 			cy = y + entry->bounds.circle.y - click_y;
++			/* QC 889: r up to 100000, int squares overflowed */
+ 			if (entry->bounds.circle.r > 0 &&
+-				(cx * cx + cy * cy) <=
+-				(unsigned long) (entry->bounds.circle.r *
+-					entry->bounds.circle.r)) {
++				((long long) cx * cx + (long long) cy * cy) <=
++				(long long) entry->bounds.circle.r *
++					entry->bounds.circle.r) {
+ 				if (target)
+ 					*target = entry->target;
+ 				return entry->url;
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -1503,15 +1503,17 @@
+ 	if (end != s && strncasecmp(end, "fr", 2) == 0) {
+ 		x->p = end + 2;
+ 		grid__skip(x);
+-		*size = v < 0 ? 0 : v > 10000 ? 2560000 : (int)(v * 256 + 0.5);
++		*size = !(v >= 0) ? 0 : v > 10000 ? 2560000 :
++				(int)(v * 256 + 0.5);
+ 		return GRID_FLEX;
+ 	}
+ 	x->pct = false;
+ 	v = grid__value(x, 0);
+ 	if (x->pct)
+ 		return GRID_AUTO;
+-	*size = v <= 0 ? 0 : v > LAYOUT_SAFE_MAX ? LAYOUT_SAFE_MAX * GRID_U :
+-			(int)(v * GRID_U + 0.5);
++	/* QC 889: NaN (calc inf-inf) fell through to the cast (UB) */
++	*size = !(v > 0) ? 0 : v > LAYOUT_SAFE_MAX ?
++			LAYOUT_SAFE_MAX * GRID_U : (int)(v * GRID_U + 0.5);
+ 	return GRID_FIXED;
+ }
+ 
+diff --git a/content/handlers/html/text_shadow.c b/content/handlers/html/text_shadow.c
+--- a/content/handlers/html/text_shadow.c
++++ b/content/handlers/html/text_shadow.c
+@@ -36,6 +36,13 @@
+ 		s[n].blur = (float) html_css_length(&p, style, units, scale, 0);
+ 		if (s[n].blur < 0)
+ 			s[n].blur = 0;
++		/* QC 889: 1e30px reached float->int casts downstream */
++		if (!(s[n].x >= -100000))
++			s[n].x = s[n].x < 0 ? -100000 : 100000;
++		if (!(s[n].y >= -100000))
++			s[n].y = s[n].y < 0 ? -100000 : 100000;
++		if (s[n].blur > 100000)
++			s[n].blur = 100000;
+ 		if (*p == '#') {
+ 			s[n].colour = (css_color) strtoul(p + 1, &end, 16);
+ 			p = end;
+diff --git a/content/handlers/javascript/quickjs/declared_style.c b/content/handlers/javascript/quickjs/declared_style.c
+--- a/content/handlers/javascript/quickjs/declared_style.c
++++ b/content/handlers/javascript/quickjs/declared_style.c
+@@ -376,8 +376,11 @@
+ 
+ static bool write_part(const struct part *p, int form, struct cv_buf *out);
+ 
+-/* what stands within brackets, or a whole value of no known syntax */
+ static bool write_parts(const char *s, const char *end, int form,
++		struct cv_buf *out);
++
++/* what stands within brackets, or a whole value of no known syntax */
++static bool write_parts_inner(const char *s, const char *end, int form,
+ 		struct cv_buf *out)
+ {
+ 	struct part p, was = { .kind = PART_COMMA };
+@@ -449,6 +452,22 @@
+ 	return !first;
+ }
+ 
++/* QC 889: nested functions/brackets recursed without limit (unit 780);
++ * past this depth the value is left as it is */
++static bool write_parts(const char *s, const char *end, int form,
++		struct cv_buf *out)
++{
++	static int depth;
++	bool ok;
++
++	if (depth >= 64)
++		return false;
++	depth++;
++	ok = write_parts_inner(s, end, form, out);
++	depth--;
++	return ok;
++}
++
+ /* ---- calc() -------------------------------------------------------------- */
+ 
+ /* Unit 807: a calc() as a sum: one amount for each unit in it. */
+@@ -509,7 +528,7 @@
+ 
+ static enum sum_is sum_read(const char **ps, const char *end, int depth,
+ 		struct sum *out);
+-static bool sum_of_best(const struct part *p, struct sum *out);
++static bool sum_of_best(const struct part *p, struct sum *out, int depth);
+ 
+ /* a number with its unit, brackets, or a function */
+ static enum sum_is sum_atom(const char **ps, const char *end, int depth,
+@@ -582,7 +601,10 @@
+ 					SUM_OPEN : SUM_BAD;
+ 		case PART_FUNCTION:
+ 			if (is_function(&p, "min max clamp"))
+-				return sum_of_best(&p, out) ? SUM_OK : SUM_OPEN;
++				/* QC 889: depth was reset here, so nested
++				 * min(min(...)) recursed without limit */
++				return sum_of_best(&p, out, depth) ?
++					SUM_OK : SUM_OPEN;
+ 			if (!is_function(&p, "calc"))
+ 				return SUM_OPEN;
+ 			in = p.s + function_name(&p) + 1;
+@@ -695,7 +717,7 @@
+ 
+ /* min(), max(), clamp() of amounts in one unit that is the same everywhere:
+  * the answer is known */
+-static bool sum_of_best(const struct part *p, struct sum *out)
++static bool sum_of_best(const struct part *p, struct sum *out, int depth)
+ {
+ 	const char *s = p->s + function_name(p) + 1, *end = p->s + p->n - 1;
+ 	struct sum a;
+@@ -703,7 +725,7 @@
+ 	int n = 0;
+ 
+ 	do {
+-		if (sum_read(&s, end, 1, &a) != SUM_OK || a.n != 1 ||
++		if (sum_read(&s, end, depth + 1, &a) != SUM_OK || a.n != 1 ||
+ 				!word_in("px s deg dppx", a.t[0].unit,
+ 				strlen(a.t[0].unit)) ||
+ 				(n > 0 && strcmp(a.t[0].unit,
+@@ -764,7 +786,7 @@
+ 	struct sum a[8];
+ 	int n = 0, i;
+ 
+-	if (!calc && sum_of_best(p, &a[0])) {
++	if (!calc && sum_of_best(p, &a[0], 0)) {
+ 		n = 1;
+ 		calc = true;
+ 	} else do {
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -5152,7 +5152,9 @@
+ 	size_t len;
+ 	bool done;
+ 
+-	(void)this_val; (void)argc;
++	(void)this_val;
++	if (argc < 1)	/* QC 889: page-visible, argv[0] was unchecked */
++		return JS_FALSE;
+ 	if (c == NULL || c->handler == NULL ||
+ 			c->handler->type() != CONTENT_HTML)
+ 		return JS_FALSE;
+@@ -11817,6 +11819,7 @@
+ 	struct qjs_realm_owner *o;
+ 	double t0 = macos9_micros(), took;
+ 	bool more = false;
++	int looks = 0;	/* QC 889 */
+ 
+ 	(void) p;
+ 	qjs_seen_sched = false;
+@@ -11830,9 +11833,21 @@
+ 		/* the first layout says so; what a script has had laid out of
+ 		 * a page that is still loading would be built again to measure
+ 		 * (unit 885) */
+-		if (((html_content *) o->content)->layout == NULL ||
+-		    o->content->status == CONTENT_STATUS_LOADING)
++		if (((html_content *) o->content)->layout == NULL) {
++			more = true;	/* QC 889: was dropped, never retried */
+ 			continue;
++		}
++		if (o->content->status == CONTENT_STATUS_LOADING) {
++			/* QC 889: wait, but not for the whole load (unit
++			 * 885): a slow subresource held lazy content back,
++			 * and with no later layout nothing fired at all */
++			if (o->seen_since == 0)
++				o->seen_since = t0;
++			if (t0 - o->seen_since < 2000000.0) {
++				more = true;
++				continue;
++			}
++		}
+ 		if (o->seen_since == 0)
+ 			o->seen_since = t0;
+ 		if (macsurf_reconvert_in_progress ||
+@@ -11841,6 +11856,13 @@
+ 			more = true;
+ 			continue;
+ 		}
++		/* QC 889: observe() in a callback set seen_due again and
++		 * the loop never left this task (unit 884); a few looks,
++		 * then the throttle timer takes over */
++		if (++looks > 8) {
++			more = true;
++			break;
++		}
+ 		o->seen_due = false;
+ 		o->seen_since = 0;
+ 		qjs_geom_settle_begin();
+@@ -27513,7 +27535,16 @@
+ static void qjs_sc_add(JSContext *ctx, const char *url, size_t len,
+ 		uint64_t hash, JSValueConst fn)
+ {
+-	struct qjs_sc_item *it = calloc(1, sizeof(*it));
++	struct qjs_sc_item *it, *q;
++	size_t queued = 0;
++
++	/* QC 889: while the user kept touching the screen the queue
++	 * never drained and held every script (unit 860) */
++	for (q = qjs_sc_queue; q != NULL; q = q->next)
++		queued += q->srclen;
++	if (queued > 16u * 1024u * 1024u)
++		return;
++	it = calloc(1, sizeof(*it));
+ 
+ 	if (it != NULL)
+ 		it->url = strdup(url);
+@@ -28326,13 +28357,15 @@
+ 	}
+ 	free(url);
+ 	if (m->njobs == m->maxjobs) {	/* unit 878: it was 8 at most */
++		/* QC 889: +8 each time was quadratic copying */
++		int room = m->maxjobs > 0 ? m->maxjobs * 2 : 8;
+ 		struct qjs_modload_job *j = realloc(m->jobs,
+-				(m->maxjobs + 8) * sizeof(*j));
++				room * sizeof(*j));
+ 
+ 		if (j == NULL)
+ 			return 0;
+ 		m->jobs = j;
+-		m->maxjobs += 8;
++		m->maxjobs = room;
+ 	}
+ 	m->jobs[m->njobs].job = job;
+ 	m->jobs[m->njobs].argc = argc;
+diff --git a/desktop/scrollbar.c b/desktop/scrollbar.c
+--- a/desktop/scrollbar.c
++++ b/desktop/scrollbar.c
+@@ -609,7 +609,13 @@
+ 	};
+ 	int well = s->length - 2 * SCROLLBAR_OVER_GAP -
+ 			(pair ? SCROLLBAR_OVER_WIDTH : 0);
+-	int range = s->full_size - s->visible_size;
++	int range;
++
++	/* QC 889: stale box->scroll_x pointers have crashed on hardware;
++	 * every other entry point checks liveness (unit 812) */
++	if (s == NULL || !scrollbar_is_live(s))
++		return NSERROR_OK;
++	range = s->full_size - s->visible_size;
+ 	int len, pos;
+ 	struct rect r;
+ 
+diff --git a/frontends/vita/bitmap.c b/frontends/vita/bitmap.c
+--- a/frontends/vita/bitmap.c
++++ b/frontends/vita/bitmap.c
+@@ -348,6 +348,13 @@
+ 		*ny = TILED_SIZE / src->height;
+ 	if (*nx * *ny == 1)
+ 		return src;
++	/* QC 889: only the repeating side was capped; a 10000x2 tile
++	 * repeating down made a 10000x256 copy (unit 871) */
++	if ((double) src->width * *nx * src->height * *ny >
++			(double) TILED_SIZE * TILED_SIZE) {
++		*nx = *ny = 1;
++		return src;
++	}
+ 	if (src->tiled != NULL && src->tiled_x == *nx && src->tiled_y == *ny)
+ 		return src->tiled;
+ 	bitmap_destroy(src->tiled);
