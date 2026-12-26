@@ -39114,3 +39114,19 @@ Real pages do not get slower by it: on eight sites (Wikipedia, the Guardian, Git
 **Test.** `JS-867-siblings`: 16000 rows, laid out in under 2 s (0.7 s; about 3 s before), and seven of them have the colours they should.
 
 **Gate.** gate867.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 868: measuring while a style sheet is on its way
+
+**Found** while loads were timed: `https://www.bbc.com/news` ended the browser now and then (once in 8 loads in one series, not at all in 37 others), with builds 865 and later ones alike:
+
+`css.c:931: nscss_get_stylesheet: Assertion 'c != NULL' failed`
+
+**Cause.** The page is parsed. A module (or a deferred script) adds `<link rel=stylesheet>` and asks for a size at once. The browser then makes the boxes at once (unit 771), with a selection context from all style sheets there are, and took the new one too, of which not a byte had come. Whether it happens depends on how fast the server is, so it looked random.
+
+**Now** such a sheet is left out. It joins when it is here, as late sheets do.
+
+**Test.** `JS-868-late-sheet`: a module adds a sheet that takes a second and measures: 5 rows, the values are Chromium's. The build before ends with the assertion every time; in the gate it has its own run, from a slow server, and must end with 0.
+
+**Left.** A `<style>` that a script adds while a `<link>` is still loading does not count until the `<link>` is here (the context is only made anew when all sheets are in). Browsers use it at once. Seen while the test was written; not changed here.
+
+**Gate.** gate868.log exit 0, on the stack through the unit before it.

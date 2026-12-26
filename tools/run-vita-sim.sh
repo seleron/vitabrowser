@@ -1066,6 +1066,7 @@ JS-863-dataset file:///app0:/testpages/JS-863-dataset.html
 JS-864-once file:///app0:/testpages/JS-864-once.html
 JS-865-maps file:///app0:/testpages/JS-865-maps.html
 JS-867-siblings file:///app0:/testpages/JS-867-siblings.html
+JS-868-late-sheet file:///app0:/testpages/JS-868-late-sheet.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4982,6 +4983,15 @@ echo "  JS-865-maps: ends with $c865, ${t865:-no title} (${w865#title: })"
 r867=$(pgseg JS-867-siblings | grep -o 'gw title: SB867.*' | tail -1)
 echo "  JS-867-siblings: ${r867:-no result} (gw title: SB867: 7/7 colours, laid out in time); $(pgseg JS-867-siblings | grep -o 'SB867 took.*' | tail -1)"
 [ "$r867" = "gw title: SB867: 7/7 colours, laid out in time" ] || fail "a long list of rows with a class each"
+# Unit 868: a script adds a style sheet that takes a second and measures at once, when the page is parsed: the browser ended
+l868="$OUT/late868"; rm -rf "$l868"; mkdir -p "$l868/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$l868/app0:"; echo off > "$l868/ux0:data/VitaBrowser/netlog.cfg"; p868=${P868:-31310}
+python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" --http $p868 > "$l868/server.log" 2>&1 & s868=$!; sleep 0.7
+printf 'wait 100\ndone 10000\nseen 1 8000 passed\nquit\n' > "$l868/script.txt"
+c868=0; ( cd "$l868" && VITA_SIM_SCRIPT="$l868/script.txt" VITA_SIM_OUT="$l868" VITA_SIM_REMOTE_PORT=$((p868 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p868/JS-868-late-sheet.html" > "$l868/out" 2>&1 ) || c868=$?
+kill $s868 2>/dev/null || true
+t868=$(grep -ao 'title: LS868.*' "$l868/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  JS-868-late-sheet: ends with $c868, ${t868:-no title} (LS868: 5/5 passed)"
+[ "$c868" = 0 ] && [ "${t868%% }" = "title: LS868: 5/5 passed" ] || fail "measuring while a style sheet is on its way"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
