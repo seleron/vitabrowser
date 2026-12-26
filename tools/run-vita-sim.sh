@@ -1078,6 +1078,7 @@ JS-874-late-charset file:///app0:/testpages/JS-874-late-charset.html
 JS-875-shape file:///app0:/testpages/JS-875-shape.html
 JS-877-names file:///app0:/testpages/JS-877-names.html
 JS-878-imports file:///app0:/testpages/JS-878-imports.html
+JS-879-kept file:///app0:/testpages/JS-879-kept.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5082,6 +5083,19 @@ t878=$(grep -aho 'title: I878.*' "$q878/ux0:data/VitaBrowser/log.txt" "$q878/ux0
 w878=$(grep -ac 'LIFE module graph: \|LIFE module fetched with the page waiting' "$q878/ux0:data/VitaBrowser/netsurf.log" || true); g878=${t878##*pause }; g878=${g878% ms}
 echo "  JS-878-imports: ${t878:-no title} (all there, under 400); ${n878:-?} connections for 61 modules (8 or fewer); loads with the page waiting ${w878:-?} (0)"
 [ "${t878%%,*}" = "title: I878: all there" ] && [ "${n878:-99}" -le 8 ] && [ "${w878:-1}" = 0 ] && [ "$g878" -lt 400 ] || fail "many import()s at once"
+# Unit 879: layouts that are kept. A tree of all kinds of boxes, changed at random, is laid out as a copy that is built anew;
+# and in a start of its own every layout is made again without what was kept, and must be the same.
+r879=$(pgseg JS-879-kept | grep -o 'gw title: K879.*' | tail -1)
+echo "  JS-879-kept: ${r879:-no result} (gw title: K879: 72/72); $(pgseg JS-879-kept | grep -o 'K879 10 changes.*' | tail -1)"
+[ "$r879" = "gw title: K879: 72/72" ] || fail "places after changes to a page whose layouts are kept"
+q879="$OUT/check-879"; rm -rf "$q879"; mkdir -p "$q879/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q879/app0:"; echo off > "$q879/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 3000\nquit\n' > "$q879/s"
+( cd "$q879" && VITA_LAYOUT_CHECK=1 VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q879/s" VITA_SIM_OUT="$q879" VITA_SIM_REMOTE_PORT=${P879:-31346} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-879-kept.html" > "$q879/out" 2>&1 ) || true
+l879="$q879/ux0:data/VitaBrowser/netsurf.log"
+n879=$(grep -c 'LIFE layout checked' "$l879" || true); s879=$(grep -c 'LIFE layout checked.*the same' "$l879" || true)
+k879=$(sed -n 's/.*LIFE layout checked: \([0-9]*\) boxes, [0-9]* layouts kept with \([0-9]*\) boxes.*/\1 \2/p' "$l879" | awk '{n += $1; k += $2} END {print n ? int(100 * k / n) : 0}')
+echo "  JS-879-kept, each layout made again in full: $n879 (100 or more), the same $s879; $k879 % of the boxes kept (40 or more)"
+[ "$n879" -ge 100 ] && [ "$s879" = "$n879" ] && [ "$k879" -ge 40 ] || fail "layouts that are kept"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

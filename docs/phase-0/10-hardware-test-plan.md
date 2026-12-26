@@ -39320,3 +39320,26 @@ Part of these pages' scripts runs after "done" now, as in other browsers: an `im
 **Left.** More than 256 at once still load on the spot.
 
 **Gate.** gate878.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 879: what has not changed is not laid out again
+
+**Measured.** theregister.com is laid out 18 times while it loads, 26,000 px each time: scripts change one block and measure another, pictures arrive. Nearly all of the page comes out as it was.
+
+**Now** the parts that are laid out by themselves -- what is in a flex or grid item, a table, a float, an inline-block, a block with overflow, and lines without floats beside them -- keep what they were laid out for (sizes, margins, heights around them that a percentage may be of, viewport, web fonts) and what came out. Asked for the same again with nothing in them changed, they are done. Up to four results are kept for a box, only for boxes with three or more in them.
+
+| PC, 44 sites, one load each | before | now |
+|---|---|---|
+| layout, all sites | 2768 ms | 1227 ms |
+| layout, theregister.com | 1052 ms | 240 ms |
+| layout, aljazeera.com | 60 ms | under 40 ms |
+| ten changes to a page of 932 elements, each measured | 26 ms | 8 ms |
+
+The sites are live and one load differs from the next; for theregister.com three pairs before this one said the same (some 670 against 270 to 330 ms).
+
+**How it is known to be right.** With `VITA_LAYOUT_CHECK=1` the simulator makes every layout a second time in full and compares every box: some 8,900 layouts of the 927 pages of the wide run, 811 layouts of the 44 sites and 2,200 of random changes. What differed: three of the test pages, by themselves (they differ as much with nothing kept), and on the sites a hyphen of theregister.com, texts of missing pictures of wordpress.org and, now and then, one pixel in what a box of gitlab.com covers. This run found eight pages that stopped on an assertion: a picture or frame added to a line did not have the line's widths worked out again. Linking and unlinking boxes sees to that itself now, not each caller.
+
+**Test.** `JS-879-kept`: trees of all kinds of boxes, changed at random in 22 ways, every place compared with a copy built anew; and a second start of it in which every layout is made again in full. Two mistakes put in on purpose (restore nothing; do not look whether something has changed) are both found. The 927 screens are as before; ASan over 249 pages found nothing.
+
+**Left.** The random trials crash or go wrong now and then with a longer run, before this unit as well: the next units.
+
+**Gate.** gate879.log exit 0, on the stack through the unit before it.

@@ -1,0 +1,938 @@
+# netsurf: Layouts that are kept (patch 879)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 878)
+#
+#
+# A script that changes a block and then measures another has the whole page laid
+# out again, and so has every picture that arrives. The parts that are laid out by
+# themselves (flex and grid items, tables, floats, inline-blocks, blocks with
+# overflow, lines without floats) keep what they were laid out for and what came
+# out; asked for the same again with nothing in them changed, they are done.
+# Linking a box into the tree, or out of it, has the widths of those it is in
+# worked out again. In the simulator VITA_LAYOUT_CHECK=1 makes every layout again
+# in full and compares.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -614,6 +614,15 @@
+ 	 * generation bump (macsurf_layout_pass_gen), so no walk to clear.
+ 	 */
+ 	unsigned flex_layout_gen;
++
++	/** Unit 879: what its layout came to, kept for the next one; when its
++	 * minimum and maximum widths were last worked out, which is after any
++	 * change in it; and where its layout put it, before relative and
++	 * absolute positions move it. See layout_memo_get(). */
++	struct layout_memo *memo;
++	unsigned measured;
++	int laid_x, laid_y;
++
+ 	int flex_layout_width;
+ 	int flex_layout_height;
+ 
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -299,6 +299,17 @@
+ }
+ 
+ 
++/* Unit 879: a box that has been measured gets another child: its widths, and
++ * those of all it is in, are to be worked out again */
++static void box_unmeasure(struct box *box)
++{
++	if (box == NULL || box->max_width == UNKNOWN_MAX_WIDTH)
++		return;
++	for (; box != NULL; box = box->parent)
++		box->max_width = UNKNOWN_MAX_WIDTH;
++}
++
++
+ /* Exported function documented in html/box.h */
+ void box_add_child(struct box *parent, struct box *child)
+ {
+@@ -315,6 +326,7 @@
+ 
+ 	parent->last = child;
+ 	child->parent = parent;
++	box_unmeasure(parent);
+ 
+ 	if (parent->type == BOX_INLINE_CONTAINER && parent->parent != NULL &&
+ 			(parent->parent->flags & VB_LINE_OVER) != 0) {
+@@ -338,6 +350,7 @@
+ 		new_box->next->prev = new_box;
+ 	else if (new_box->parent)
+ 		new_box->parent->last = new_box;
++	box_unmeasure(new_box->parent);
+ }
+ 
+ 
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -7799,6 +7799,7 @@
+ 				newbox->background = o->content;
+ 			} else {
+ 				newbox->object = o->content;
++				layout_memo_forget(newbox);	/* 879 */
+ 				if (newbox->type == BOX_TABLE)
+ 					newbox->type = BOX_BLOCK;
+ 				if (!(newbox->flags & REPLACE_DIM))
+@@ -7918,10 +7919,18 @@
+ 	return space;
+ }
+ 
++static void html_rl_invalidate(struct box *b)
++{
++	for (; b != NULL; b = b->parent)
++		b->max_width = UNKNOWN_MAX_WIDTH;
++}
++
+ static void html_rl_unlink(struct box *b)
+ {
+ 	struct box *parent = b->parent;
+ 
++	html_rl_invalidate(parent);	/* unit 879 */
++
+ 	if (parent != NULL) {
+ 		if (parent->children == b)
+ 			parent->children = b->next;
+@@ -7951,12 +7960,7 @@
+ 	else
+ 		parent->last = b;
+ 	parent->children = b;
+-}
+-
+-static void html_rl_invalidate(struct box *b)
+-{
+-	for (; b != NULL; b = b->parent)
+-		b->max_width = UNKNOWN_MAX_WIDTH;
++	html_rl_invalidate(parent);	/* unit 879 */
+ }
+ 
+ #define HTML_RL_MAX_CHANGES 16
+@@ -11106,6 +11110,7 @@
+ 	css_select_results_destroy(box->styles);
+ 	box->styles = ns;
+ 	box->style = st;
++	html_rl_invalidate(box);	/* unit 879: also the line it is in */
+ 	return 0;
+ }
+ 
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -211,6 +211,7 @@
+ 		layout_move_children(b, 0, d);
+ 		for (c = b->float_children; c != NULL; c = c->next_float)
+ 			c->y += d;	/* they are placed in b */
++		layout_memo_moved(b);
+ 		return;
+ 	}
+ 	for (c = b->children; d != 0 && c != NULL; c = c->next)
+@@ -370,6 +371,351 @@
+ 	return data;
+ }
+ 
++/* ---- Unit 879: layouts that are kept ------------------------------------
++ *
++ * A script that changes one block and then measures another has the page laid
++ * out again (theregister.com: 18 times while it loads, 26,000 px each), and
++ * so has each picture that arrives. Nearly all of the page comes out as it
++ * was. The parts that are laid out by themselves -- what is in a flex or grid
++ * item, a table, a float, an inline-block, a block with overflow, and lines
++ * without floats beside them -- keep what they were laid out for (a hash of
++ * it) and what came out for the box itself; what is in it stays in the tree.
++ * Asked for the same again, with nothing in it changed, they are done.
++ *
++ * What changes in a box takes its minimum and maximum widths and those of all
++ * it is in away (max_width), so they are worked out again before the next
++ * layout: a box measured after its layout has changed. What is asked for: the
++ * sizes, margins, borders and paddings the container gave it, the heights
++ * around it that a percentage may be of, the viewport, the web fonts there.
++ *
++ * Containers lay their items out up to three times in a layout, in different
++ * sizes: a few results are kept for a box, each with a hash of where it put
++ * what is in the box. Only one that left things as they are now will do.
++ */
++#define LAYOUT_MEMO_MAX 4	/* results for one box */
++#define LAYOUT_MEMO_LEAST 3	/* boxes in it, for keeping to be worth it */
++
++struct layout_memo_rec {
++	uint64_t key;		/* what it depends on */
++	uint64_t state;		/* where it put things */
++	struct box *floats;
++	unsigned at;		/* when */
++	int width, height, flow_frac;
++	int margin[4];
++	short padding[4], border[4];
++	box_flags flags;
++	signed char frac_top, frac_end;
++	bool ratio_height;
++};
++
++struct layout_memo {
++	uint64_t state;		/* of what is in the box now; 0: not known */
++	unsigned pass;		/* the last one it was good in */
++	unsigned n_boxes;
++	unsigned char n, next;
++	struct layout_memo_rec rec[];
++};
++
++static unsigned layout_memo_clock = 1;
++#ifdef VITA_HOST_SIM
++static bool layout_memo_off;	/* VITA_LAYOUT_CHECK */
++static unsigned long layout_memo_hits, layout_memo_boxes;
++#endif
++
++static inline uint64_t lm_mix(uint64_t h, uint32_t v)
++{
++	h = (h ^ v) * 0x9E3779B97F4A7C15ull;
++	return h ^ (h >> 29);
++}
++
++static inline uint64_t lm_mix2(uint64_t h, int a, int b)
++{
++	h = (h ^ (((uint64_t) (uint32_t) a << 32) | (uint32_t) b)) *
++			0x9E3779B97F4A7C15ull;
++	return h ^ (h >> 29);
++}
++
++static inline bool lm_out_of_flow(const struct box *b)
++{
++	uint8_t p;
++
++	if (b->style == NULL || b->type == BOX_TEXT)
++		return false;
++	p = css_computed_position(b->style);
++	return p == CSS_POSITION_ABSOLUTE || p == CSS_POSITION_FIXED;
++}
++
++/** Note where the layout put what is in a box, and make a hash of it. What is
++ * out of the flow has only its static position from it. */
++static uint64_t lm_keep(struct box *b, uint64_t h, unsigned *n)
++{
++	struct box *c;
++
++	for (c = b->children; c != NULL; c = c->next) {
++		c->laid_x = c->x;
++		c->laid_y = c->y;
++		++*n;
++		h = lm_mix2(h, c->x, c->y);
++		if (lm_out_of_flow(c))
++			continue;
++		h = lm_mix2(h, c->width, c->height);
++		h = lm_mix2(h, (int) c->length, c->space);
++		h = lm_mix2(h, c->padding[TOP], c->padding[LEFT]);
++		h = lm_mix2(h, c->space_expand, c->justify_width);
++		if (c->type == BOX_TEXT)
++			continue;
++		if (c->type == BOX_TABLE_CELL || c->type == BOX_TABLE_ROW) {
++			/* the height of its content, or its baseline: later
++			 * this is what it is everywhere else */
++			c->flex_layout_height = c->descendant_y0;
++			h = lm_mix(h, c->descendant_y0);
++		}
++		if (macsurf_multicol_entries != NULL &&
++				layout_multicol_data_for_box(c) != NULL)
++			*n = 1u << 30;	/* its columns are not in the tree */
++		if (c->memo != NULL && c->memo->state != 0 &&
++				c->memo->pass == macsurf_layout_pass_gen) {
++			h = lm_mix2(h, (int) (c->memo->state >> 32),
++					(int) c->memo->state);
++			*n += c->memo->n_boxes;
++		} else {
++			h = lm_keep(c, h, n);
++		}
++	}
++	return lm_mix(h, 0x79);
++}
++
++/** Put what is in a box back where its layout had it. */
++static void lm_restore(struct box *b)
++{
++	struct box *c;
++
++	for (c = b->children; c != NULL; c = c->next) {
++		c->x = c->laid_x;
++		c->y = c->laid_y;
++		if (c->type == BOX_TABLE_CELL || c->type == BOX_TABLE_ROW)
++			c->descendant_y0 = c->flex_layout_height;
++		if (c->children != NULL && !lm_out_of_flow(c))
++			lm_restore(c);
++	}
++}
++
++/** The heights around a box that a percentage in it may be of. */
++static uint64_t lm_around(const struct box *b, uint64_t h)
++{
++	const struct box *a;
++
++	if (b->float_container != NULL)
++		h = lm_mix2(h, b->float_container->height,
++				b->float_container->width);
++	for (a = b->parent; a != NULL; a = a->parent) {
++		css_fixed len = 0;
++		css_unit unit = CSS_UNIT_PX;
++		bool set;
++
++		if (a->style == NULL)
++			continue;
++		set = css_computed_height(a->style, &len, &unit) ==
++				CSS_HEIGHT_SET;
++		if (set || (a->flags & VB_DEFINITE_HEIGHT) != 0) {
++			h = lm_mix(h, a->height);
++			if (set && unit != CSS_UNIT_PCT && a->height != AUTO)
++				break;
++		}
++		if (a->parent != NULL && a->parent->parent == NULL)
++			h = lm_mix2(h, a->margin[TOP] + a->padding[TOP] +
++					a->border[TOP].width,
++					a->margin[BOTTOM] + a->padding[BOTTOM] +
++					a->border[BOTTOM].width);
++	}
++	return h;
++}
++
++static uint64_t lm_key(const html_content *content, const struct box *b,
++		enum layout_memo_kind kind, int avail, int given)
++{
++	const css_unit_ctx *u = &content->unit_len_ctx;
++	uint64_t h = lm_mix2(kind + 1, avail, given);
++	int i;
++
++	h = lm_mix2(h, content->viewport_w, content->viewport_h);
++	h = lm_mix2(h, u->viewport_width, u->viewport_height);
++	h = lm_mix2(h, b->width, (int) b->flags);
++	h = lm_mix2(h, content->flow_frac, layout_grid_stretch_level());
++	h = lm_mix(h, vb_webfont_changes);
++	h = lm_mix2(h, u->font_size_default, u->device_dpi);
++	if (u->root_style != NULL) {
++		css_fixed size = 0;
++		css_unit unit = CSS_UNIT_PX;
++
++		css_computed_font_size(u->root_style, &size, &unit);
++		h = lm_mix2(h, size, unit);
++	}
++	if (kind == LAYOUT_MEMO_LINES) {
++		h = lm_mix(h, b->frac_top);
++	} else {
++		h = lm_mix(h, b->height);
++		for (i = 0; i < 4; i++) {
++			h = lm_mix2(h, b->margin[i], b->padding[i]);
++			h = lm_mix(h, b->border[i].width);
++		}
++	}
++	h = lm_around(b, h);
++	return h != 0 ? h : 1;
++}
++
++/* documented in layout_internal.h */
++bool layout_memo_get(html_content *content, struct box *b,
++		enum layout_memo_kind kind, int avail, int given, uint64_t *key)
++{
++	struct layout_memo *m = b->memo;
++	struct layout_memo_rec *r;
++	const struct box *p;
++	int i;
++
++	*key = 0;
++	/* (a table moves what is in its cells) */
++	if (b->children == NULL || b->type == BOX_TABLE_CELL ||
++	    b->max_width == UNKNOWN_MAX_WIDTH || b->width < 0 ||
++	    (kind != LAYOUT_MEMO_LINES && b->width == 0) ||
++	    (kind == LAYOUT_MEMO_BLOCK && (b->object != NULL ||
++				(b->flags & REPLACE_DIM) != 0)))
++		return false;
++	/* (overflow-x: clip alone: layout_next_margin_block() goes in there and
++	 * reads the margins again) */
++	if (kind == LAYOUT_MEMO_BLOCK && b->type == BOX_BLOCK &&
++	    b->style != NULL && box_overflow_x(b) != CSS_OVERFLOW_VISIBLE &&
++	    box_overflow_y(b) == CSS_OVERFLOW_VISIBLE)
++		return false;
++	*key = lm_key(content, b, kind, avail, given);
++	if (m == NULL)
++		return false;
++#ifdef VITA_HOST_SIM
++	if (layout_memo_off)
++		m->state = 0;
++#endif
++	for (i = 0, r = m->rec; i < m->n; i++, r++)
++		if (r->key == *key && r->state == m->state)
++			break;
++	if (i == m->n || m->state == 0)
++		return false;
++	/* anything in it changed since? A box without an element has the style
++	 * of the one it is in. */
++	if ((int) (b->measured - r->at) > 0)
++		return false;
++	for (p = b; p->node == NULL && p->parent != NULL; ) {
++		p = p->parent;
++		if ((int) (p->measured - r->at) > 0)
++			return false;
++	}
++
++	lm_restore(b);
++	m->pass = macsurf_layout_pass_gen;
++	b->width = r->width;
++	b->height = r->height;
++	for (i = 0; i < 4 && kind != LAYOUT_MEMO_LINES; i++) {
++		b->margin[i] = r->margin[i];
++		b->padding[i] = r->padding[i];
++		b->border[i].width = r->border[i];
++	}
++	b->flags = r->flags;
++	b->frac_top = r->frac_top;
++	b->frac_end = r->frac_end;
++	b->ratio_height = r->ratio_height;
++	if (kind != LAYOUT_MEMO_LINES)
++		b->float_children = r->floats;
++	content->flow_frac = r->flow_frac;
++#ifdef VITA_HOST_SIM
++	layout_memo_hits++;
++	layout_memo_boxes += m->n_boxes;
++#endif
++	return true;
++}
++
++/* documented in layout_internal.h */
++void layout_memo_put(html_content *content, struct box *b, uint64_t key)
++{
++	struct layout_memo *m = b->memo;
++	struct layout_memo_rec *r;
++	unsigned n = 0;
++	uint64_t state;
++	int i;
++
++	if (m != NULL)
++		m->state = 0;
++	if (key == 0 || macsurf_layout_aborted)
++		return;
++	state = lm_keep(b, 1, &n);
++	if (n < LAYOUT_MEMO_LEAST || n >= 1u << 30)
++		return;
++	for (i = 0; i < 4; i++)
++		if (b->padding[i] != (short) b->padding[i] ||
++		    b->border[i].width != (short) b->border[i].width)
++			return;
++	for (i = 0; m != NULL && i < m->n; i++)
++		if (m->rec[i].key == key)
++			break;
++	if (m == NULL || (i == m->n && m->n < LAYOUT_MEMO_MAX)) {
++		m = talloc_realloc_size(b, m, sizeof *m + (i + 1) *
++				sizeof m->rec[0]);
++		if (m == NULL)
++			return;		/* (the old one is still there) */
++		if (b->memo == NULL)
++			memset(m, 0, sizeof *m);
++		b->memo = m;
++		m->n++;
++	} else if (i == m->n) {
++		i = m->next;
++		m->next = (m->next + 1) % LAYOUT_MEMO_MAX;
++	}
++	m->state = state != 0 ? state : 1;
++	m->n_boxes = n;
++	m->pass = macsurf_layout_pass_gen;
++	r = &m->rec[i];
++	r->key = key;
++	r->state = m->state;
++	r->at = ++layout_memo_clock;
++	r->floats = b->float_children;
++	r->width = b->width;
++	r->height = b->height;
++	r->flow_frac = content->flow_frac;
++	for (i = 0; i < 4; i++) {
++		r->margin[i] = b->margin[i];
++		r->padding[i] = b->padding[i];
++		r->border[i] = b->border[i].width;
++	}
++	r->flags = b->flags;
++	r->frac_top = b->frac_top;
++	r->frac_end = b->frac_end;
++	r->ratio_height = b->ratio_height;
++}
++
++/* documented in layout_internal.h */
++void layout_memo_moved(struct box *b)
++{
++	unsigned n = 0;
++
++	if (b->memo != NULL && b->memo->state != 0) {
++		b->memo->state = lm_keep(b, 1, &n);
++		if (b->memo->state == 0)
++			b->memo->state = 1;
++	}
++}
++
++/* exported interface documented in html/layout.h */
++void layout_memo_forget(struct box *box)
++{
++	layout_memo_clock++;
++	for (; box != NULL; box = box->parent)
++		box->measured = layout_memo_clock;
++}
++
++/** Its widths are being worked out: something in it has changed. */
++static inline void layout_memo_measured(struct box *b)
++{
++	b->measured = ++layout_memo_clock;
++}
++
+ void macsurf_layout_watchdog_reset(void)
+ {
+ 	macsurf_layout_depth = 0;
+@@ -780,6 +1126,7 @@
+ 	/* check if the widths have already been calculated */
+ 	if (table->max_width != UNKNOWN_MAX_WIDTH)
+ 		return;
++	layout_memo_measured(table);
+ 
+ 	table_find_borders(&content->unit_len_ctx, table);
+ 	if (table_calculate_column_types(&content->unit_len_ctx, table) == false) {
+@@ -2061,6 +2408,7 @@
+ 	/* check if the widths have already been calculated */
+ 	if (inline_container->max_width != UNKNOWN_MAX_WIDTH)
+ 		return;
++	layout_memo_measured(inline_container);
+ 
+ 	*has_height = false;
+ 
+@@ -2390,6 +2738,7 @@
+ 	/* check if the widths have already been calculated */
+ 	if (block->max_width != UNKNOWN_MAX_WIDTH)
+ 		return;
++	layout_memo_measured(block);
+ 
+ 	if (block->style != NULL) {
+ 		wtype = css_computed_width(block->style, &width, &wunit);
+@@ -4826,13 +5175,25 @@
+ 		int available_width,
+ 		html_content *content)
+ {
+-	bool ret;
++	bool ret, given;
++	uint64_t key;
+ 	if (table == NULL) return false;
+ 	if (layout_watchdog_enter(table)) {
+ 		table->height = 0;
+ 		return true;
+ 	}
++	given = layout_table_given.table == table;
++	if (layout_memo_get(content, table, LAYOUT_MEMO_TABLE,
++			available_width, given ? (int) lm_mix2(1,
++				layout_table_given.width,
++				layout_table_given.height) : AUTO, &key)) {
++		if (given)
++			layout_table_given.table = NULL;
++		layout_watchdog_exit();
++		return true;
++	}
+ 	ret = layout_table_inner(table, available_width, content);
++	layout_memo_put(content, table, ret ? key : 0);
+ 	layout_watchdog_exit();
+ 	return ret;
+ }
+@@ -5763,6 +6124,7 @@
+ 	c2 = talloc_memdup(content->bctx, split_box, sizeof *c2);
+ 	if (!c2)
+ 		return false;
++	c2->memo = NULL;
+ 	c2->flags |= CLONE;
+ 
+ 	/* Set remaining text in c2 */
+@@ -9254,7 +9616,8 @@
+ static bool layout_inline_container(struct box *inline_container, int width,
+ 		struct box *cont, int cx, int cy, html_content *content)
+ {
+-	bool ret;
++	bool ret, alone;
++	uint64_t key;
+ 	if (inline_container == NULL) return false;
+ 	if (inline_container->type != BOX_INLINE_CONTAINER) {
+ 		/* Old code: assert(). New behaviour: degrade. */
+@@ -9265,8 +9628,17 @@
+ 		inline_container->height = 0;
+ 		return true;
+ 	}
++	/* (with a float in them or beside them, lines are not by themselves) */
++	alone = cont->float_children == NULL;
++	if (alone && layout_memo_get(content, inline_container,
++			LAYOUT_MEMO_LINES, width, AUTO, &key)) {
++		layout_watchdog_exit();
++		return true;
++	}
+ 	ret = layout_inline_container_inner(inline_container, width,
+ 			cont, cx, cy, content);
++	layout_memo_put(content, inline_container, ret && alone &&
++			cont->float_children == NULL ? key : 0);
+ 	layout_watchdog_exit();
+ 	return ret;
+ }
+@@ -9525,6 +9897,7 @@
+ 		html_content *content)
+ {
+ 	bool ret;
++	uint64_t key;
+ 	/* Watchdog gate. If depth/iteration cap is blown, degrade THIS
+ 	 * subtree to zero-height and return success. Document tail
+ 	 * still runs, the rest of the page still renders, and the
+@@ -9534,9 +9907,15 @@
+ 		block->height = 0;
+ 		return true;
+ 	}
++	if (layout_memo_get(content, block, LAYOUT_MEMO_BLOCK, viewport_height,
++			AUTO, &key)) {
++		layout_watchdog_exit();
++		return true;
++	}
+ 	if (!lh__ratio_replaced(block))
+ 		lh__take_ratio_height(block);	/* unit 786 */
+ 	ret = layout_block_context_inner(block, viewport_height, content);
++	layout_memo_put(content, block, ret ? key : 0);
+ 	layout_watchdog_exit();
+ 	return ret;
+ }
+@@ -12920,8 +13299,111 @@
+ 	}
+ }
+ 
++#ifdef VITA_HOST_SIM
++/* Unit 879, simulator only: with VITA_LAYOUT_CHECK=1 every layout of a page is
++ * made again without the ones that were kept, and what differs is logged. (With
++ * 2 the first one is without them too: what differs then is no fault of
++ * theirs.) */
++struct lm_was {
++	const struct box *box;
++	int v[14];
++};
++
++static void lm_look(const struct box *b, struct lm_was **was, size_t *n,
++		size_t *size)
++{
++	for (; b != NULL; b = b->next) {
++		struct lm_was *w;
++
++		if (*n == *size) {
++			*size = *size * 2 + 1024;
++			*was = realloc(*was, *size * sizeof **was);
++			assert(*was != NULL);
++		}
++		w = &(*was)[(*n)++];
++		w->box = b;
++		w->v[0] = b->type;
++		w->v[1] = b->x;
++		w->v[2] = b->y;
++		w->v[3] = b->width;
++		w->v[4] = b->height;
++		w->v[5] = (int) b->length;
++		w->v[6] = b->descendant_x0;
++		w->v[7] = b->descendant_y0;
++		w->v[8] = b->descendant_x1;
++		w->v[9] = b->descendant_y1;
++		w->v[10] = b->padding[TOP];
++		w->v[11] = b->padding[BOTTOM];
++		w->v[12] = b->margin[TOP];
++		w->v[13] = b->space;
++		if (b->list_marker != NULL)
++			lm_look(b->list_marker, was, n, size);
++		lm_look(b->children, was, n, size);
++	}
++}
++
++static bool layout_document_once(html_content *content, int width, int height);
++
++bool layout_document(html_content *content, int width, int height)
++{
++	static const char *const name[14] = { "type", "x", "y", "width",
++		"height", "length", "bbox x0", "bbox y0", "bbox x1", "bbox y1",
++		"padding top", "padding bottom", "margin top", "space" };
++	static int check = -1;
++	struct lm_was *a = NULL, *b = NULL;
++	size_t na = 0, nb = 0, sa = 0, sb = 0, i;
++	int j, said = 0;
++	bool ret;
++
++	if (check < 0)
++		check = getenv("VITA_LAYOUT_CHECK") != NULL ?
++				atoi(getenv("VITA_LAYOUT_CHECK")) : 0;
++	layout_memo_hits = layout_memo_boxes = 0;
++	layout_memo_off = check == 2;
++	ret = layout_document_once(content, width, height);
++	if (check <= 0)
++		return ret;
++	lm_look(content->layout, &a, &na, &sa);
++	layout_memo_off = true;
++	ret = layout_document_once(content, width, height);
++	layout_memo_off = false;
++	lm_look(content->layout, &b, &nb, &sb);
++	for (i = 0; i < na && i < nb && said < 6; i++)
++		for (j = 0; j < 14 && said < 6; j++)
++			if (a[i].v[j] != b[i].v[j]) {
++				const struct box *p = b[i].box;
++				dom_string *s = NULL;
++
++				while (p->node == NULL && p->parent != NULL)
++					p = p->parent;
++				if (p->node != NULL)
++					(void) dom_node_get_node_name(p->node,
++							&s);
++				macsurf_debug_log_writef("LIFE layout check: "
++					"box %u of %u, type %d in <%s>: %s %d, "
++					"in full %d", (unsigned) i,
++					(unsigned) nb, b[i].v[0], s != NULL ?
++					dom_string_data(s) : "?", name[j],
++					a[i].v[j], b[i].v[j]);
++				if (s != NULL)
++					dom_string_unref(s);
++				said++;
++				break;
++			}
++	macsurf_debug_log_writef("LIFE layout checked: %u boxes, %lu layouts "
++			"kept with %lu boxes, %s", (unsigned) nb,
++			layout_memo_hits, layout_memo_boxes, na != nb ?
++			"NOT AS MANY" : said > 0 ? "DIFFERS" : "the same");
++	free(a);
++	free(b);
++	return ret;
++}
++
++static bool layout_document_once(html_content *content, int width, int height)
++#else
+ /* exported function documented in html/layout.h */
+ bool layout_document(html_content *content, int width, int height)
++#endif
+ {
+ 	bool ret;
+ 	struct box *doc = content->layout;
+diff --git a/content/handlers/html/layout.h b/content/handlers/html/layout.h
+--- a/content/handlers/html/layout.h
++++ b/content/handlers/html/layout.h
+@@ -50,6 +50,13 @@
+ void html_minmax_invalidate_tree(struct box *box);
+ 
+ /**
++ * Unit 879: something in a box has changed that leaves its widths as they
++ * were (a picture of a known size is there): no layout kept for it or for what
++ * it is in is good any more.
++ */
++void layout_memo_forget(struct box *box);
++
++/**
+  * VitaBrowser: lay out again only what an object box's new size changes --
+  * its inline container's lines -- and move everything after it by the
+  * change in height. For an image that arrives after the page's layout.
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -2760,12 +2760,20 @@
+ 		html_content *content)
+ {
+ 	bool ret;
++	uint64_t key;
+ 	if (flex == NULL) return false;
+ 	if (layout_watchdog_enter(flex)) {
+ 		flex->height = 0;
+ 		return true;
+ 	}
++	if (layout_memo_get(content, flex, LAYOUT_MEMO_FLEX, available_width,
++			flex == flex_used_box ? flex_used_height : AUTO,
++			&key)) {
++		layout_watchdog_exit();
++		return true;
++	}
+ 	ret = layout_flex_inner(flex, available_width, content);
++	layout_memo_put(content, flex, ret ? key : 0);
+ 	layout_watchdog_exit();
+ 	return ret;
+ }
+diff --git a/content/handlers/html/layout_grid.c b/content/handlers/html/layout_grid.c
+--- a/content/handlers/html/layout_grid.c
++++ b/content/handlers/html/layout_grid.c
+@@ -344,6 +344,12 @@
+ 	return true;
+ }
+ 
++/* documented in layout_internal.h */
++int layout_grid_stretch_level(void)
++{
++	return grid_stretch_depth;
++}
++
+ void layout_grid_stretch_end(void)
+ {
+ 	grid_stretch_box = NULL;	/* unused if the layout was skipped */
+@@ -2433,12 +2439,21 @@
+ 	struct box *c, **all = NULL, *prev = NULL;
+ 	size_t n = 0, i;
+ 	bool any_abs = false;
++	uint64_t key;
+ 
+ 	if (grid == NULL) return false;
+ 	if (layout_watchdog_enter(grid)) {
+ 		grid->height = 0;
+ 		return true;
+ 	}
++	if (layout_memo_get(content, grid, LAYOUT_MEMO_GRID, available_width,
++			grid == grid_stretch_box ? grid_stretch_h : AUTO,
++			&key)) {
++		if (grid == grid_stretch_box)
++			grid_stretch_box = NULL;
++		layout_watchdog_exit();
++		return true;
++	}
+ 	for (c = grid->children; c != NULL; c = c->next) {
+ 		n++;
+ 		if (lg__out_of_flow(c))
+@@ -2494,6 +2509,7 @@
+ 		grid->last = prev;
+ 		free(all);
+ 	}
++	layout_memo_put(content, grid, ret ? key : 0);
+ 	layout_watchdog_exit();
+ 	return ret;
+ }
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -39,6 +39,40 @@
+  */
+ void layout_center_control(struct box *b);
+ 
++/** Unit 879: what is laid out, for layout_memo_get(). */
++enum layout_memo_kind {
++	LAYOUT_MEMO_BLOCK,
++	LAYOUT_MEMO_LINES,
++	LAYOUT_MEMO_TABLE,
++	LAYOUT_MEMO_FLEX,
++	LAYOUT_MEMO_GRID
++};
++
++/**
++ * Unit 879: is the layout a box has the one it would get now?
++ *
++ * \param content  the page
++ * \param b        the box
++ * \param kind     what is to be laid out
++ * \param avail    the width or height its layout function is called with
++ * \param given    a size its container set for this one layout, or AUTO
++ * \param key      updated to what the layout depends on, for
++ *                 layout_memo_put(); 0 if nothing is to be kept
++ * \return true if it has it: nothing is left to do
++ */
++bool layout_memo_get(html_content *content, struct box *b,
++		enum layout_memo_kind kind, int avail, int given,
++		uint64_t *key);
++
++/** Unit 879: keep the layout a box has just got; key from layout_memo_get(). */
++void layout_memo_put(html_content *content, struct box *b, uint64_t key);
++
++/** Unit 879: what is in a box was moved after its layout. */
++void layout_memo_moved(struct box *b);
++
++/** Unit 879: how deep in stretched grid items this is. */
++int layout_grid_stretch_level(void);
++
+ /** Unit 730: a control that fills its grid cell, as any box does. */
+ bool layout_control_stretches(const struct box *b);
+ 
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -177,6 +177,7 @@
+ 	}
+ 
+ 	box->flags &= ~IS_REPLACED;
++	layout_memo_forget(box);	/* unit 879 */
+ 
+ 	/* mirror html_object_done's invalidation walk so the next
+ 	 * reformat picks up the post-failure flag state cleanly. */
+@@ -350,6 +351,7 @@
+ 	}
+ 
+ 	box->object = object;
++	layout_memo_forget(box);	/* unit 879 */
+ 	g_img_obj_set++; /* fixes934 - link half of the LIFE img ledger */
+ 
+ 	/* fixes929 - remember this URL's intrinsic size, and stamp it on the
+@@ -734,6 +736,7 @@
+ 		 * freed memory and get_mouse_action_node crashes dereferencing it. */
+ 		if (!o->background && box != NULL && box->object == object) {
+ 			box->object = NULL;
++			layout_memo_forget(box);	/* unit 879 */
+ 			g_img_obj_nulled++; /* fixes934 - error unlink */
+ 		}
+ 
+@@ -1162,6 +1165,7 @@
+ 		safe_hlcache_handle_release(&object->content); /* fixes515 */
+ 
+ 		object->box->object = NULL;
++		layout_memo_forget(object->box);
+ 		g_img_obj_nulled++; /* fixes934 - replace unlink */
+ 	}
+ 
+diff --git a/content/handlers/html/vb_webfont.h b/content/handlers/html/vb_webfont.h
+--- a/content/handlers/html/vb_webfont.h
++++ b/content/handlers/html/vb_webfont.h
+@@ -108,6 +108,10 @@
+  */
+ extern const void *vb_webfont_page;
+ 
++/** Unit 879: how often the faces for text have changed: one more is known, or
++ * there, or not to be used. Text measured before may be another width now. */
++extern unsigned int vb_webfont_changes;
++
+ /**
+  * A face of vb_webfont_page is known. italic: the face is italic or oblique.
+  * wlo..whi: its weights, 100..900 (equal for one weight). ranges: n first/last code
+diff --git a/frontends/vita/text.c b/frontends/vita/text.c
+--- a/frontends/vita/text.c
++++ b/frontends/vita/text.c
+@@ -1507,12 +1507,15 @@
+ }
+ 
+ /* exported interface documented in html/vb_webfont.h */
++unsigned int vb_webfont_changes;	/* unit 879 */
++
+ void vb_webfont_face_declare(unsigned int id, const char *family,
+ 		bool italic, int wlo, int whi, const uint32_t *ranges,
+ 		unsigned int n)
+ {
+ 	int j;
+ 
++	vb_webfont_changes++;
+ 	for (j = 0; j < WEB_MAX && web[j].state != WEB_FREE; j++)
+ 		;
+ 	if (j == WEB_MAX) {
+@@ -1559,6 +1562,7 @@
+ 	int j = web_slot(id);
+ 	FT_Error err;
+ 
++	vb_webfont_changes++;
+ 	if (j < 0)
+ 		return false;
+ 	err = FT_New_Memory_Face(ft_lib, data, (FT_Long) len, 0,
+@@ -1609,6 +1613,7 @@
+ {
+ 	int j = web_slot(id);
+ 
++	vb_webfont_changes++;
+ 	if (j >= 0) {
+ 		web[j].state = WEB_FAILED;
+ 		web_gen++;
+@@ -1621,6 +1626,7 @@
+ {
+ 	int j = web_slot(id);
+ 
++	vb_webfont_changes++;
+ 	if (j >= 0 && web[j].hidden != hide) {
+ 		web[j].hidden = hide;
+ 		web_gen++;
+@@ -1633,6 +1639,7 @@
+ {
+ 	int j = web_slot(id);
+ 
++	vb_webfont_changes++;
+ 	if (j < 0)
+ 		return;
+ 	web_instances_drop(j);	/* unit 649 */
