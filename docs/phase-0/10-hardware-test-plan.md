@@ -39243,3 +39243,22 @@ The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the co
 **Test.** `JS-874-late-charset`, 11 cases, the values are Chromium's; the build before has 8. The wide run (927 pages): no page changed. ASan (246 pages): no report.
 
 **Gate.** gate874.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 875: 2600 fewer functions made for every page and frame
+
+**Measured.** Each page and each frame gets a new JavaScript realm, and our own polyfill (16 500 lines) runs in it. Kept as bytecode it is not compiled again, but it ran for 32 ms of the 62 ms that a small page takes to open on the PC. Timed by section, half of that was one: the pass that makes our functions look like a browser's. It put a stand-in in front of 2637 functions, since those written in JavaScript have a `prototype` property and could be called with `new`.
+
+**Now** the functions themselves are changed. QuickJS got one function for it (`patches/quickjs/17`): it exchanges a plain function's shape for a method's. The pass is in C, and eleven stand-ins are left, where one function serves two properties. It is at the end of the polyfill, so it covers what later sections define as well (`form.submit`, `ariaLabel`, `event.x`: those looked home-made until now). Each use of such an accessor is one call instead of two.
+
+| PC | before | now |
+|---|---|---|
+| the polyfill in a new realm | 32 ms | 16 ms |
+| a small page, the first after the start | 109 ms | 93 ms |
+| a small page, later ones | 62 ms | 45 ms |
+| memory in use with it open | 30.6 MB | 29.7 MB |
+
+**Test.** `JS-875-shape`, 25 cases, the values are Chromium's; and fewer than 60 stand-ins. The wide run (927 pages): 285 with counts, all as before. ASan (246 pages): no report.
+
+**Left.** Of the 16 ms, 3.4 read the bytecode (650 KB); the rest is spread over 60 sections, the largest 1.2 ms.
+
+**Gate.** gate875.log exit 0, on the stack through the unit before it.

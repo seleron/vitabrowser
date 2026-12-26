@@ -1075,6 +1075,7 @@ JS-870-ids file:///app0:/testpages/JS-870-ids.html
 JS-872-select file:///app0:/testpages/JS-872-select.html
 JS-873-late file:///app0:/testpages/JS-873-late.html
 JS-874-late-charset file:///app0:/testpages/JS-874-late-charset.html
+JS-875-shape file:///app0:/testpages/JS-875-shape.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5040,6 +5041,11 @@ echo "  JS-874-late-charset: ${r874:-no result} (gw title: C874: 11/11)"
 pgseg JS-874-late-charset | grep -o '\[js\] C874 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r874" = "gw title: C874: 11/11" ] || fail "a page that starts over"
 ! pgseg JS-874-late-charset | grep -a 'qjs vita_polyfill: ' || fail "the polyfill over itself"
+# Unit 875: built-in functions: no prototype, no constructor, named, 25 cases (values are Chromium's); few stand-ins
+r875=$(pgseg JS-875-shape | grep -o 'gw title: F875.*' | tail -1); s875=$(pgseg JS-875-shape | grep -ao 'functions shaped, [0-9]* stand-ins' | grep -o '[0-9]*' | sort -n | tail -1)
+echo "  JS-875-shape: ${r875:-no result} (gw title: F875: 25/25); ${s875:-?} stand-ins (fewer than 60)"
+pgseg JS-875-shape | grep -o '\[js\] F875 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r875" = "gw title: F875: 25/25" ] && [ "${s875:-99}" -lt 60 ] || fail "the shape of built-in functions"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

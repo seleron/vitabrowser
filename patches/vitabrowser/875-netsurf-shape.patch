@@ -1,0 +1,731 @@
+# netsurf: Built-in functions are made to look it where they are, not by stand-ins (patch 875)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 874)
+#
+#
+# The polyfill's passes of patches 275 and 280 put a stand-in in front of 2600
+# functions in every realm: a third of the time a small page takes to open. The
+# pass is in C now (js_vita_shape) and changes the functions themselves
+# (JS_SetFunctionMethodLike, patches/quickjs/17); 11 stand-ins are left, where one
+# function serves two properties. It runs at the end of the polyfill, so that
+# what later sections define is covered too.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -25628,20 +25628,246 @@
+ #include "vita_polyfill.inc"
+ 	;
+ 
++/* Unit 875: the polyfill's pass that makes built-in functions look it.
++ *
++ * It looks at some 4000 properties of the interfaces, and there are 2600
++ * functions written in JavaScript among them, which have a prototype
++ * property and the wrong name. Each got a stand-in function in front of it,
++ * in every realm: a third of what a small page takes to open. The functions
++ * themselves are changed now. */
++static struct {
++	JSValue *fn;		/* those that have their name, references;
++				 * open addressing by address */
++	uint32_t size, n;
++	unsigned int stand_ins;
++	JSAtom name, prototype;
++} qjs_shape;
++
++static void qjs_shape_begin(JSContext *ctx)
++{
++	memset(&qjs_shape, 0, sizeof(qjs_shape));
++	qjs_shape.name = JS_NewAtom(ctx, "name");
++	qjs_shape.prototype = JS_NewAtom(ctx, "prototype");
++}
++
++static void qjs_shape_end(JSContext *ctx)
++{
++	uint32_t i;
++
++	for (i = 0; i < qjs_shape.size; i++)
++		JS_FreeValue(ctx, qjs_shape.fn[i]);
++	free(qjs_shape.fn);
++	JS_FreeAtom(ctx, qjs_shape.name);
++	JS_FreeAtom(ctx, qjs_shape.prototype);
++	memset(&qjs_shape, 0, sizeof(qjs_shape));
++}
++
++/** The slot of a function, or the free one for it. */
++static JSValue *qjs_shape_slot(JSValue *t, uint32_t size, JSValueConst f)
++{
++	uint32_t i = (uint32_t) ((uintptr_t) JS_VALUE_GET_PTR(f) >> 4) *
++			2654435761u >> 7 & (size - 1);
++
++	while (!JS_IsUndefined(t[i]) &&
++	       JS_VALUE_GET_PTR(t[i]) != JS_VALUE_GET_PTR(f))
++		i = (i + 1) & (size - 1);
++	return &t[i];
++}
++
++/** Remember that a function has its name. false: it is known, or no memory */
++static bool qjs_shape_note(JSContext *ctx, JSValueConst f)
++{
++	JSValue *e;
++	uint32_t i;
++
++	if (qjs_shape.n * 2 >= qjs_shape.size) {
++		uint32_t size = qjs_shape.size != 0 ? qjs_shape.size * 2 : 2048;
++		JSValue *t = malloc(size * sizeof(*t));
++
++		if (t == NULL)
++			return false;
++		for (i = 0; i < size; i++)
++			t[i] = JS_UNDEFINED;
++		for (i = 0; i < qjs_shape.size; i++)
++			if (!JS_IsUndefined(qjs_shape.fn[i]))
++				*qjs_shape_slot(t, size, qjs_shape.fn[i]) =
++						qjs_shape.fn[i];
++		free(qjs_shape.fn);
++		qjs_shape.fn = t;
++		qjs_shape.size = size;
++	}
++	e = qjs_shape_slot(qjs_shape.fn, qjs_shape.size, f);
++	if (!JS_IsUndefined(*e))
++		return false;
++	*e = JS_DupValue(ctx, f);
++	qjs_shape.n++;
++	return true;
++}
++
++/** A function shall be called pre + k. false: another property's name for it
++ * stays, or it has none of its own to change; this one needs a stand-in */
++static bool qjs_shape_name(JSContext *ctx, JSValueConst f, const char *pre,
++		const char *k, bool method, JSValueConst like)
++{
++	char want[128];
++	const char *have;
++	JSValue v;
++	bool same, proto;
++
++	if ((size_t) snprintf(want, sizeof(want), "%s%s", pre, k) >=
++			sizeof(want))
++		return false;
++	v = JS_GetProperty(ctx, f, qjs_shape.name);
++	have = JS_ToCString(ctx, v);
++	same = have != NULL && strcmp(have, want) == 0;
++	JS_FreeCString(ctx, have);
++	JS_FreeValue(ctx, v);
++	if (same && !method) {
++		qjs_shape_note(ctx, f);
++		return true;
++	}
++	proto = JS_GetOwnProperty(ctx, NULL, f, qjs_shape.prototype) > 0;
++	if (proto && !JS_SetFunctionMethodLike(ctx, f, like))
++		return false;
++	if (same) {
++		qjs_shape_note(ctx, f);
++		return true;
++	}
++	return qjs_shape_note(ctx, f) && JS_DefinePropertyValue(ctx, f,
++			qjs_shape.name, JS_NewString(ctx, want),
++			JS_PROP_CONFIGURABLE) > 0;
++}
++
++static bool qjs_is_upper(const char *s)
++{
++	return s[0] >= 'A' && s[0] <= 'Z';
++}
++
++/** An interface object: a capital name, and its prototype's constructor */
++static bool qjs_shape_iface(JSContext *ctx, JSValueConst f)
++{
++	JSValue v = JS_GetProperty(ctx, f, qjs_shape.name), p;
++	const char *s = JS_ToCString(ctx, v);
++	bool is = s != NULL && qjs_is_upper(s);
++
++	JS_FreeCString(ctx, s);
++	JS_FreeValue(ctx, v);
++	if (!is)
++		return false;
++	p = JS_GetProperty(ctx, f, qjs_shape.prototype);
++	v = JS_IsObject(p) ? JS_GetPropertyStr(ctx, p, "constructor") :
++			JS_UNDEFINED;
++	is = JS_IsObject(v) && JS_VALUE_GET_PTR(v) == JS_VALUE_GET_PTR(f);
++	JS_FreeValue(ctx, v);
++	JS_FreeValue(ctx, p);
++	return is;
++}
++
++/**
++ * __vitaShape(object, like, standIn, idl): the functions among an object's own
++ * properties become built-in ones: named for the property, no prototype, no
++ * constructor (JS_SetFunctionMethodLike(), as the method `like'). What cannot
++ * be changed is left to standIn(object, name, idl). With idl every property is
++ * made enumerable, and the bridge's C functions are named too.
++ */
++static JSValue js_vita_shape(JSContext *ctx, JSValueConst this_val, int argc,
++		JSValueConst *argv)
++{
++	JSPropertyEnum *tab = NULL;
++	uint32_t n = 0, i;
++	JSValueConst o = argc > 0 ? argv[0] : JS_UNDEFINED;
++	bool idl = argc > 3 && JS_ToBool(ctx, argv[3]) > 0;
++
++	(void)this_val;
++	if (argc < 3 || !JS_IsObject(o) || JS_GetOwnPropertyNames(ctx, &tab,
++			&n, o, JS_GPN_STRING_MASK) < 0) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return JS_UNDEFINED;
++	}
++	for (i = 0; i < n; i++) {
++		JSPropertyDescriptor d;
++		const char *k = JS_AtomToCString(ctx, tab[i].atom);
++		bool ok = true;
++
++		if (k == NULL || k[0] == '_' || strcmp(k, "constructor") == 0 ||
++		    strcmp(k, "prototype") == 0 ||
++		    JS_GetOwnProperty(ctx, &d, o, tab[i].atom) <= 0) {
++			JS_FreeCString(ctx, k);
++			JS_FreeValue(ctx, JS_GetException(ctx));
++			continue;
++		}
++		if ((d.flags & JS_PROP_CONFIGURABLE) == 0) {
++			;
++		} else if ((d.flags & JS_PROP_GETSET) != 0) {
++			if (JS_IsFunction(ctx, d.getter))
++				ok = qjs_shape_name(ctx, d.getter, "get ", k,
++						false, argv[1]);
++			if (JS_IsFunction(ctx, d.setter))
++				ok = qjs_shape_name(ctx, d.setter, "set ", k,
++						false, argv[1]) && ok;
++		} else if (JS_IsFunction(ctx, d.value) && !qjs_is_upper(k)) {
++			bool proto = JS_GetOwnProperty(ctx, NULL, d.value,
++					qjs_shape.prototype) > 0;
++
++			if (!proto || !qjs_shape_iface(ctx, d.value))
++				ok = !(proto || idl) || qjs_shape_name(ctx,
++						d.value, "", k, proto, argv[1]);
++		}
++		if (!ok) {
++			JSValue a[3], r;
++
++			qjs_shape.stand_ins++;
++			a[0] = JS_DupValue(ctx, o);
++			a[1] = JS_AtomToString(ctx, tab[i].atom);
++			a[2] = JS_NewBool(ctx, idl);
++			r = JS_Call(ctx, argv[2], JS_UNDEFINED, 3,
++					(JSValueConst *) a);
++			JS_FreeValue(ctx, r);
++			JS_FreeValue(ctx, a[0]);
++			JS_FreeValue(ctx, a[1]);
++		} else if (idl && (d.flags & JS_PROP_CONFIGURABLE) != 0 &&
++				(d.flags & JS_PROP_ENUMERABLE) == 0) {
++			JS_DefineProperty(ctx, o, tab[i].atom, JS_UNDEFINED,
++					JS_UNDEFINED, JS_UNDEFINED,
++					JS_PROP_HAS_ENUMERABLE |
++					JS_PROP_ENUMERABLE);
++		}
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		JS_FreeValue(ctx, d.getter);
++		JS_FreeValue(ctx, d.setter);
++		JS_FreeValue(ctx, d.value);
++		JS_FreeCString(ctx, k);
++	}
++	JS_FreePropertyEnum(ctx, tab, n);
++	return JS_UNDEFINED;
++}
++
+ static void qjs_vita_polyfill(JSContext *ctx)
+ {
+ 	extern double macos9_micros(void);
+ 	double t0 = macos9_micros();
+-	JSValue v = qjs_eval_cached(ctx, qjs_vita_polyfill_src,
++	JSValue g = JS_GetGlobalObject(ctx);
++	JSValue v;
++	unsigned int named, stand_ins;
++
++	qjs_shape_begin(ctx);
++	JS_DefinePropertyValueStr(ctx, g, "__vitaShape", JS_NewCFunction(ctx,
++			js_vita_shape, "__vitaShape", 4), JS_PROP_CONFIGURABLE);
++	JS_FreeValue(ctx, g);
++	v = qjs_eval_cached(ctx, qjs_vita_polyfill_src,
+ 		sizeof(qjs_vita_polyfill_src) - 1, "<vita_polyfill>");
++	named = qjs_shape.n;
++	stand_ins = qjs_shape.stand_ins;
++	qjs_shape_end(ctx);
+ 	if (JS_IsException(v)) {
+ 		JSValue exc = JS_GetException(ctx);
+ 		qjs_log_exc(ctx, exc, "vita_polyfill", "<vita_polyfill>");
+ 		JS_FreeValue(ctx, exc);
+ 	}
+ 	JS_FreeValue(ctx, v);
+-	macsurf_debug_log_writef("LIFE vita_polyfill: %ld us",
+-			(long)(macos9_micros() - t0));
++	macsurf_debug_log_writef("LIFE vita_polyfill: %ld us, %u functions "
++			"shaped, %u stand-ins", (long)(macos9_micros() - t0),
++			named, stand_ins);
+ }
+ 
+ /* VitaBrowser, simulator only: VITA_SIM_INJECT=<file> evaluates that
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -16,6 +16,8 @@
+ "\tPRIV = {};\n"
+ "\tObject.defineProperty(g, '__vitaPriv', { value: PRIV });\n"
+ "}\n"
++"var SHAPE = g.__vitaShape;\t/* unit 875 */\n"
++"delete g.__vitaShape;\n"
+ "/* this file's marks and per-object state (__vbCD, __vbNat, an element's\n"
+ " * selection, ...) in a record per object that no page can see -- they\n"
+ " * were properties of the functions and elements themselves */\n"
+@@ -13845,102 +13847,42 @@
+ " * only get their accessor names. Interface objects stay constructors. Also\n"
+ " * gone: QuickJS's Function.prototype.fileName / lineNumber / columnNumber,\n"
+ " * which no browser has. */\n"
+-"(function () {\n"
+-"\tvar hasOwn = Object.prototype.hasOwnProperty;\n"
+-"\t/* one native function can serve several attributes (textContent,\n"
+-"\t * nodeValue, data): the first keeps it, the others get a stand-in */\n"
+-"\tvar named = new WeakMap();\n"
+-"\tfunction rename(f, n) {\n"
+-"\t\tvar had = named.get(f);\n"
+-"\t\tif (had !== undefined && had !== n) return false;\n"
+-"\t\tnamed.set(f, n);\n"
+-"\t\tif (f.name !== n) try { Object.defineProperty(f, 'name', { value: n, configurable: true }); } catch (e) { /* */ }\n"
+-"\t\treturn true;\n"
+-"\t}\n"
+-"\t/* the stand-in carries what this file marks its wrappers with\n"
+-"\t * (__vbCD, __vbNat, ...): a later pass that checks a mark before\n"
+-"\t * wrapping again must still find it (a characterData setter wrapped\n"
+-"\t * twice queued every record twice) */\n"
+-"\tfunction marks(f, w) {\n"
+-"\t\t/* the marks live in the original's private record (patch 276) */\n"
+-"\t\tvar rec = PRIV.pv && PRIV.pv.get(f);\n"
+-"\t\tif (rec) PRIV.pv.set(w, rec);\n"
+-"\t\tObject.getOwnPropertyNames(f).forEach(function (k) {\n"
+-"\t\t\tif (k === 'length' || k === 'name' || k === 'prototype') return;\n"
+-"\t\t\ttry { Object.defineProperty(w, k, Object.getOwnPropertyDescriptor(f, k)); } catch (e) { /* */ }\n"
+-"\t\t});\n"
+-"\t\treturn w;\n"
+-"\t}\n"
+-"\tfunction method(f, n) {\n"
+-"\t\tvar w = ({ [n]() { return f.apply(this, arguments); } })[n];\n"
+-"\t\ttry { Object.defineProperty(w, 'length', { value: f.length, configurable: true }); } catch (e) { /* */ }\n"
+-"\t\treturn marks(f, w);\n"
+-"\t}\n"
+-"\tfunction getter(f, n) { return marks(f, Object.getOwnPropertyDescriptor({ get [n]() { return f.call(this); } }, n).get); }\n"
+-"\tfunction setter(f, n) { return marks(f, Object.getOwnPropertyDescriptor({ set [n](v) { f.call(this, v); } }, n).set); }\n"
+-"\tfunction iface(f) {\n"
+-"\t\tvar p = f.prototype;\n"
+-"\t\treturn p && typeof p === 'object' && p.constructor === f && /^[A-Z]/.test(f.name || '');\n"
+-"\t}\n"
+-"\tfunction shape(o, skipIfaces) {\n"
+-"\t\tif (!o || (typeof o !== 'object' && typeof o !== 'function')) return;\n"
+-"\t\t/* caller / arguments are %ThrowTypeError% there, nameless in V8 too */\n"
+-"\t\tif (o === Function.prototype) return;\n"
+-"\t\tObject.getOwnPropertyNames(o).forEach(function (k) {\n"
+-"\t\t\tif (k === 'constructor' || k === 'prototype' || k.charAt(0) === '_') return;\n"
+-"\t\t\tvar d;\n"
+-"\t\t\ttry { d = Object.getOwnPropertyDescriptor(o, k); } catch (e) { return; }\n"
+-"\t\t\tif (!d || !d.configurable) return;\n"
+-"\t\t\tvar ch = false;\n"
+-"\t\t\tif ('value' in d) {\n"
+-"\t\t\t\tvar f = d.value;\n"
+-"\t\t\t\tif (typeof f !== 'function' || /^[A-Z]/.test(k) || (skipIfaces && iface(f))) return;\n"
+-"\t\t\t\tif (hasOwn.call(f, 'prototype')) { d.value = method(f, k); ch = true; }\n"
+-"\t\t\t} else {\n"
+-"\t\t\t\tif (d.get && d.get.name !== 'get ' + k) {\n"
+-"\t\t\t\t\tif (hasOwn.call(d.get, 'prototype') || !rename(d.get, 'get ' + k)) { d.get = getter(d.get, k); ch = true; }\n"
+-"\t\t\t\t}\n"
+-"\t\t\t\tif (d.set && d.set.name !== 'set ' + k) {\n"
+-"\t\t\t\t\tif (hasOwn.call(d.set, 'prototype') || !rename(d.set, 'set ' + k)) { d.set = setter(d.set, k); ch = true; }\n"
+-"\t\t\t\t}\n"
+-"\t\t\t}\n"
+-"\t\t\tif (ch) try { Object.defineProperty(o, k, d); } catch (e) { /* */ }\n"
+-"\t\t});\n"
+-"\t}\n"
+-"\tObject.getOwnPropertyNames(g).forEach(function (k) {\n"
+-"\t\tif (!/^[A-Z]/.test(k)) return;\n"
+-"\t\tvar f;\n"
+-"\t\ttry { f = g[k]; } catch (e) { return; }\n"
+-"\t\tif (typeof f !== 'function' || !iface(f)) return;\n"
+-"\t\t/* every interface prototype names itself (patch 269 tagged only\n"
+-"\t\t * those that printed [object Object]: a DOM interface inherited\n"
+-"\t\t * EventTarget's tag, so String(document.body) was\n"
+-"\t\t * \"[object EventTarget]\") -- not the ECMAScript ones */\n"
+-"\t\tif (!hasOwn.call(f.prototype, Symbol.toStringTag) && !/^(Object|Function|Array|Number|Boolean|String|Symbol|Date|RegExp|Error|\\w+Error|Promise|Proxy|Map|Set|WeakMap|WeakSet|WeakRef|FinalizationRegistry|ArrayBuffer|SharedArrayBuffer|DataView|\\w+Array|BigInt|Iterator|DisposableStack|AsyncDisposableStack)$/.test(k))\n"
+-"\t\t\ttry { Object.defineProperty(f.prototype, Symbol.toStringTag, { value: k, configurable: true }); } catch (e) { /* */ }\n"
+-"\t\tshape(f.prototype, true);\n"
+-"\t\tshape(f, true);\n"
+-"\t});\n"
+-"\tshape(g, true);\n"
+-"\t/* the bridge's own layers in a node's chain (its wrapper class and\n"
+-"\t * per-node prototypes) carry members too */\n"
+-"\tvar d = g.document, samples = [d];\n"
+-"\ttry { samples.push(d.documentElement, d.body, d.head, d.createElement('div'), d.createElement('span'),\n"
+-"\t\td.createElement('a'), d.createElement('input'), d.createTextNode(''), d.createComment(''),\n"
+-"\t\td.createDocumentFragment()); } catch (e) { /* */ }\n"
+-"\tsamples.forEach(function (o) {\n"
+-"\t\tfor (var p = o && Object.getPrototypeOf(o); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) shape(p, true);\n"
+-"\t});\n"
+-"\t['navigator', 'document', 'screen', 'performance', 'history', 'location', 'crypto',\n"
+-"\t 'console', 'CSS', 'localStorage', 'sessionStorage', 'customElements'].forEach(function (k) {\n"
+-"\t\tvar o;\n"
+-"\t\ttry { o = g[k]; } catch (e) { return; }\n"
+-"\t\tshape(o, true);\n"
+-"\t});\n"
+-"\t['fileName', 'lineNumber', 'columnNumber'].forEach(function (k) {\n"
+-"\t\ttry { delete Function.prototype[k]; } catch (e) { /* */ }\n"
++"/* Unit 875: the pass is in C (macsurf_qjs.c, js_vita_shape) and changes the\n"
++" * functions themselves; a stand-in is only made where one function serves two\n"
++" * properties: the first keeps it. */\n"
++"function likeMethod(f, n) {\n"
++"\tvar w = ({ [n]() { return f.apply(this, arguments); } })[n];\n"
++"\ttry { Object.defineProperty(w, 'length', { value: f.length, configurable: true }); } catch (e) { /* */ }\n"
++"\treturn sameMarks(f, w);\n"
++"}\n"
++"/* the stand-in carries what this file marks its wrappers with (__vbCD,\n"
++" * __vbNat, ...): a later pass that checks a mark before wrapping again must\n"
++" * still find it (a characterData setter wrapped twice queued every record\n"
++" * twice). The marks live in the original's private record (patch 276) */\n"
++"function sameMarks(f, w) {\n"
++"\tvar rec = PRIV.pv && PRIV.pv.get(f);\n"
++"\tif (rec) PRIV.pv.set(w, rec);\n"
++"\tObject.getOwnPropertyNames(f).forEach(function (k) {\n"
++"\t\tif (k === 'length' || k === 'name' || k === 'prototype') return;\n"
++"\t\ttry { Object.defineProperty(w, k, Object.getOwnPropertyDescriptor(f, k)); } catch (e) { /* */ }\n"
+ "\t});\n"
+-"})();\n"
++"\treturn w;\n"
++"}\n"
++"function standIn(o, k, idl) {\n"
++"\tvar d = Object.getOwnPropertyDescriptor(o, k), G = Object.getOwnPropertyDescriptor;\n"
++"\tif ('value' in d) {\n"
++"\t\td.value = likeMethod(d.value, k);\n"
++"\t} else {\n"
++"\t\tvar f = d.get, h = d.set;\n"
++"\t\tif (f && f.name !== 'get ' + k) d.get = sameMarks(f, G({ get [k]() { return f.call(this); } }, k).get);\n"
++"\t\tif (h && h.name !== 'set ' + k) d.set = sameMarks(h, G({ set [k](v) { h.call(this, v); } }, k).set);\n"
++"\t}\n"
++"\tif (idl) d.enumerable = true;\n"
++"\tObject.defineProperty(o, k, d);\n"
++"}\n"
++"var METHOD = ({ m() {} }).m;\n"
++"function shapeAll(o, idl) { SHAPE(o, METHOD, standIn, idl); }\n"
++"/* It is done at the end of this file, when all there is has been made. */\n"
+ "/* ---- the APIs live on the interface prototypes (patch 276) ---------------\n"
+ " * In a browser navigator, screen, performance, crypto, history and\n"
+ " * screen.orientation have no own properties at all (Reflect.ownKeys\n"
+@@ -14258,24 +14200,7 @@
+ "\t\t}\n"
+ "\t\treturn method(f, k);\n"
+ "\t}\n"
+-"\t/* A */\n"
+-"\tfunction webidl(P) {\n"
+-"\t\tObject.getOwnPropertyNames(P).forEach(function (k) {\n"
+-"\t\t\tif (k === 'constructor' || k.charAt(0) === '_') return;\n"
+-"\t\t\tvar d = G(P, k);\n"
+-"\t\t\tif (!d || !d.configurable) return;\n"
+-"\t\t\tvar ch = !d.enumerable;\n"
+-"\t\t\td.enumerable = true;\n"
+-"\t\t\tif ('value' in d && typeof d.value === 'function' && !/^[A-Z]/.test(k) && d.value.name !== k) { d.value = nameFn(d.value, k); ch = true; }\n"
+-"\t\t\tif (ch) try { D(P, k, d); } catch (e) { /* */ }\n"
+-"\t\t});\n"
+-"\t}\n"
+-"\tObject.getOwnPropertyNames(g).forEach(function (k) {\n"
+-"\t\tif (!/^[A-Z]/.test(k) || ES.test(k)) return;\n"
+-"\t\tvar F;\n"
+-"\t\ttry { F = g[k]; } catch (e) { return; }\n"
+-"\t\tif (typeof F === 'function' && F.prototype && F.prototype.constructor === F) webidl(F.prototype);\n"
+-"\t});\n"
++"\t/* A: at the end of this file, with patch 275's pass */\n"
+ "\t/* B */\n"
+ "\tif (g.Intl) Object.getOwnPropertyNames(g.Intl).forEach(function (k) {\n"
+ "\t\tvar F = g.Intl[k];\n"
+@@ -16499,5 +16424,57 @@
+ "\t\treturn f;\n"
+ "\t}\n"
+ "})();\n"
++"/* ---- built-ins are shaped as built-ins: the pass (patches 275 and 280) ---- */\n"
++"(function () {\n"
++"\tvar hasOwn = Object.prototype.hasOwnProperty;\n"
++"\tvar ES = /^(Object|Function|Array|Number|Boolean|String|Symbol|Date|RegExp|Promise|Math|JSON|Reflect|Proxy|Intl|Atomics|Map|Set|WeakMap|WeakSet|WeakRef|BigInt|DataView|ArrayBuffer|SharedArrayBuffer|Iterator|FinalizationRegistry|DisposableStack|AsyncDisposableStack|WebAssembly|\\w*Error|\\w*Array)$/;\n"
++"\tfunction iface(f) {\n"
++"\t\tvar p = f.prototype;\n"
++"\t\treturn p && typeof p === 'object' && p.constructor === f && /^[A-Z]/.test(f.name || '');\n"
++"\t}\n"
++"\tvar shaped = new Set();\t/* the samples below share most of their chains */\n"
++"\tfunction shape(o, idl) {\n"
++"\t\tif (!o || (typeof o !== 'object' && typeof o !== 'function')) return;\n"
++"\t\t/* caller / arguments are %ThrowTypeError% there, nameless in V8 too */\n"
++"\t\tif (o === Function.prototype || shaped.has(o)) return;\n"
++"\t\tshaped.add(o);\n"
++"\t\tshapeAll(o, idl);\n"
++"\t}\n"
++"\tObject.getOwnPropertyNames(g).forEach(function (k) {\n"
++"\t\tif (!/^[A-Z]/.test(k)) return;\n"
++"\t\tvar f;\n"
++"\t\ttry { f = g[k]; } catch (e) { return; }\n"
++"\t\tif (typeof f !== 'function' || !iface(f)) return;\n"
++"\t\t/* every interface prototype names itself (patch 269 tagged only\n"
++"\t\t * those that printed [object Object]: a DOM interface inherited\n"
++"\t\t * EventTarget's tag, so String(document.body) was\n"
++"\t\t * \"[object EventTarget]\") -- not the ECMAScript ones */\n"
++"\t\tif (!hasOwn.call(f.prototype, Symbol.toStringTag) && !ES.test(k))\n"
++"\t\t\ttry { Object.defineProperty(f.prototype, Symbol.toStringTag, { value: k, configurable: true }); } catch (e) { /* */ }\n"
++"\t\t/* WebIDL's operations and attributes are enumerable, and named for\n"
++"\t\t * their property (patch 280, A); ECMAScript's are not */\n"
++"\t\tshape(f.prototype, !ES.test(k));\n"
++"\t\tshape(f);\n"
++"\t});\n"
++"\tshape(g);\n"
++"\t/* the bridge's own layers in a node's chain (its wrapper class and\n"
++"\t * per-node prototypes) carry members too */\n"
++"\tvar d = g.document, samples = [d];\n"
++"\ttry { samples.push(d.documentElement, d.body, d.head, d.createElement('div'), d.createElement('span'),\n"
++"\t\td.createElement('a'), d.createElement('input'), d.createTextNode(''), d.createComment(''),\n"
++"\t\td.createDocumentFragment()); } catch (e) { /* */ }\n"
++"\tsamples.forEach(function (o) {\n"
++"\t\tfor (var p = o && Object.getPrototypeOf(o); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) shape(p);\n"
++"\t});\n"
++"\t['navigator', 'document', 'screen', 'performance', 'history', 'location', 'crypto',\n"
++"\t 'console', 'CSS', 'localStorage', 'sessionStorage', 'customElements'].forEach(function (k) {\n"
++"\t\tvar o;\n"
++"\t\ttry { o = g[k]; } catch (e) { return; }\n"
++"\t\tshape(o);\n"
++"\t});\n"
++"\t['fileName', 'lineNumber', 'columnNumber'].forEach(function (k) {\n"
++"\t\ttry { delete Function.prototype[k]; } catch (e) { /* */ }\n"
++"\t});\n"
++"})();\n"
+ "})(this);\n"
+ "\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -15,6 +15,8 @@
+ 	PRIV = {};
+ 	Object.defineProperty(g, '__vitaPriv', { value: PRIV });
+ }
++var SHAPE = g.__vitaShape;	/* unit 875 */
++delete g.__vitaShape;
+ /* this file's marks and per-object state (__vbCD, __vbNat, an element's
+  * selection, ...) in a record per object that no page can see -- they
+  * were properties of the functions and elements themselves */
+@@ -13844,102 +13846,42 @@
+  * only get their accessor names. Interface objects stay constructors. Also
+  * gone: QuickJS's Function.prototype.fileName / lineNumber / columnNumber,
+  * which no browser has. */
+-(function () {
+-	var hasOwn = Object.prototype.hasOwnProperty;
+-	/* one native function can serve several attributes (textContent,
+-	 * nodeValue, data): the first keeps it, the others get a stand-in */
+-	var named = new WeakMap();
+-	function rename(f, n) {
+-		var had = named.get(f);
+-		if (had !== undefined && had !== n) return false;
+-		named.set(f, n);
+-		if (f.name !== n) try { Object.defineProperty(f, 'name', { value: n, configurable: true }); } catch (e) { /* */ }
+-		return true;
+-	}
+-	/* the stand-in carries what this file marks its wrappers with
+-	 * (__vbCD, __vbNat, ...): a later pass that checks a mark before
+-	 * wrapping again must still find it (a characterData setter wrapped
+-	 * twice queued every record twice) */
+-	function marks(f, w) {
+-		/* the marks live in the original's private record (patch 276) */
+-		var rec = PRIV.pv && PRIV.pv.get(f);
+-		if (rec) PRIV.pv.set(w, rec);
+-		Object.getOwnPropertyNames(f).forEach(function (k) {
+-			if (k === 'length' || k === 'name' || k === 'prototype') return;
+-			try { Object.defineProperty(w, k, Object.getOwnPropertyDescriptor(f, k)); } catch (e) { /* */ }
+-		});
+-		return w;
+-	}
+-	function method(f, n) {
+-		var w = ({ [n]() { return f.apply(this, arguments); } })[n];
+-		try { Object.defineProperty(w, 'length', { value: f.length, configurable: true }); } catch (e) { /* */ }
+-		return marks(f, w);
+-	}
+-	function getter(f, n) { return marks(f, Object.getOwnPropertyDescriptor({ get [n]() { return f.call(this); } }, n).get); }
+-	function setter(f, n) { return marks(f, Object.getOwnPropertyDescriptor({ set [n](v) { f.call(this, v); } }, n).set); }
+-	function iface(f) {
+-		var p = f.prototype;
+-		return p && typeof p === 'object' && p.constructor === f && /^[A-Z]/.test(f.name || '');
+-	}
+-	function shape(o, skipIfaces) {
+-		if (!o || (typeof o !== 'object' && typeof o !== 'function')) return;
+-		/* caller / arguments are %ThrowTypeError% there, nameless in V8 too */
+-		if (o === Function.prototype) return;
+-		Object.getOwnPropertyNames(o).forEach(function (k) {
+-			if (k === 'constructor' || k === 'prototype' || k.charAt(0) === '_') return;
+-			var d;
+-			try { d = Object.getOwnPropertyDescriptor(o, k); } catch (e) { return; }
+-			if (!d || !d.configurable) return;
+-			var ch = false;
+-			if ('value' in d) {
+-				var f = d.value;
+-				if (typeof f !== 'function' || /^[A-Z]/.test(k) || (skipIfaces && iface(f))) return;
+-				if (hasOwn.call(f, 'prototype')) { d.value = method(f, k); ch = true; }
+-			} else {
+-				if (d.get && d.get.name !== 'get ' + k) {
+-					if (hasOwn.call(d.get, 'prototype') || !rename(d.get, 'get ' + k)) { d.get = getter(d.get, k); ch = true; }
+-				}
+-				if (d.set && d.set.name !== 'set ' + k) {
+-					if (hasOwn.call(d.set, 'prototype') || !rename(d.set, 'set ' + k)) { d.set = setter(d.set, k); ch = true; }
+-				}
+-			}
+-			if (ch) try { Object.defineProperty(o, k, d); } catch (e) { /* */ }
+-		});
+-	}
+-	Object.getOwnPropertyNames(g).forEach(function (k) {
+-		if (!/^[A-Z]/.test(k)) return;
+-		var f;
+-		try { f = g[k]; } catch (e) { return; }
+-		if (typeof f !== 'function' || !iface(f)) return;
+-		/* every interface prototype names itself (patch 269 tagged only
+-		 * those that printed [object Object]: a DOM interface inherited
+-		 * EventTarget's tag, so String(document.body) was
+-		 * "[object EventTarget]") -- not the ECMAScript ones */
+-		if (!hasOwn.call(f.prototype, Symbol.toStringTag) && !/^(Object|Function|Array|Number|Boolean|String|Symbol|Date|RegExp|Error|\w+Error|Promise|Proxy|Map|Set|WeakMap|WeakSet|WeakRef|FinalizationRegistry|ArrayBuffer|SharedArrayBuffer|DataView|\w+Array|BigInt|Iterator|DisposableStack|AsyncDisposableStack)$/.test(k))
+-			try { Object.defineProperty(f.prototype, Symbol.toStringTag, { value: k, configurable: true }); } catch (e) { /* */ }
+-		shape(f.prototype, true);
+-		shape(f, true);
+-	});
+-	shape(g, true);
+-	/* the bridge's own layers in a node's chain (its wrapper class and
+-	 * per-node prototypes) carry members too */
+-	var d = g.document, samples = [d];
+-	try { samples.push(d.documentElement, d.body, d.head, d.createElement('div'), d.createElement('span'),
+-		d.createElement('a'), d.createElement('input'), d.createTextNode(''), d.createComment(''),
+-		d.createDocumentFragment()); } catch (e) { /* */ }
+-	samples.forEach(function (o) {
+-		for (var p = o && Object.getPrototypeOf(o); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) shape(p, true);
+-	});
+-	['navigator', 'document', 'screen', 'performance', 'history', 'location', 'crypto',
+-	 'console', 'CSS', 'localStorage', 'sessionStorage', 'customElements'].forEach(function (k) {
+-		var o;
+-		try { o = g[k]; } catch (e) { return; }
+-		shape(o, true);
+-	});
+-	['fileName', 'lineNumber', 'columnNumber'].forEach(function (k) {
+-		try { delete Function.prototype[k]; } catch (e) { /* */ }
++/* Unit 875: the pass is in C (macsurf_qjs.c, js_vita_shape) and changes the
++ * functions themselves; a stand-in is only made where one function serves two
++ * properties: the first keeps it. */
++function likeMethod(f, n) {
++	var w = ({ [n]() { return f.apply(this, arguments); } })[n];
++	try { Object.defineProperty(w, 'length', { value: f.length, configurable: true }); } catch (e) { /* */ }
++	return sameMarks(f, w);
++}
++/* the stand-in carries what this file marks its wrappers with (__vbCD,
++ * __vbNat, ...): a later pass that checks a mark before wrapping again must
++ * still find it (a characterData setter wrapped twice queued every record
++ * twice). The marks live in the original's private record (patch 276) */
++function sameMarks(f, w) {
++	var rec = PRIV.pv && PRIV.pv.get(f);
++	if (rec) PRIV.pv.set(w, rec);
++	Object.getOwnPropertyNames(f).forEach(function (k) {
++		if (k === 'length' || k === 'name' || k === 'prototype') return;
++		try { Object.defineProperty(w, k, Object.getOwnPropertyDescriptor(f, k)); } catch (e) { /* */ }
+ 	});
+-})();
++	return w;
++}
++function standIn(o, k, idl) {
++	var d = Object.getOwnPropertyDescriptor(o, k), G = Object.getOwnPropertyDescriptor;
++	if ('value' in d) {
++		d.value = likeMethod(d.value, k);
++	} else {
++		var f = d.get, h = d.set;
++		if (f && f.name !== 'get ' + k) d.get = sameMarks(f, G({ get [k]() { return f.call(this); } }, k).get);
++		if (h && h.name !== 'set ' + k) d.set = sameMarks(h, G({ set [k](v) { h.call(this, v); } }, k).set);
++	}
++	if (idl) d.enumerable = true;
++	Object.defineProperty(o, k, d);
++}
++var METHOD = ({ m() {} }).m;
++function shapeAll(o, idl) { SHAPE(o, METHOD, standIn, idl); }
++/* It is done at the end of this file, when all there is has been made. */
+ /* ---- the APIs live on the interface prototypes (patch 276) ---------------
+  * In a browser navigator, screen, performance, crypto, history and
+  * screen.orientation have no own properties at all (Reflect.ownKeys
+@@ -14257,24 +14199,7 @@
+ 		}
+ 		return method(f, k);
+ 	}
+-	/* A */
+-	function webidl(P) {
+-		Object.getOwnPropertyNames(P).forEach(function (k) {
+-			if (k === 'constructor' || k.charAt(0) === '_') return;
+-			var d = G(P, k);
+-			if (!d || !d.configurable) return;
+-			var ch = !d.enumerable;
+-			d.enumerable = true;
+-			if ('value' in d && typeof d.value === 'function' && !/^[A-Z]/.test(k) && d.value.name !== k) { d.value = nameFn(d.value, k); ch = true; }
+-			if (ch) try { D(P, k, d); } catch (e) { /* */ }
+-		});
+-	}
+-	Object.getOwnPropertyNames(g).forEach(function (k) {
+-		if (!/^[A-Z]/.test(k) || ES.test(k)) return;
+-		var F;
+-		try { F = g[k]; } catch (e) { return; }
+-		if (typeof F === 'function' && F.prototype && F.prototype.constructor === F) webidl(F.prototype);
+-	});
++	/* A: at the end of this file, with patch 275's pass */
+ 	/* B */
+ 	if (g.Intl) Object.getOwnPropertyNames(g.Intl).forEach(function (k) {
+ 		var F = g.Intl[k];
+@@ -16498,4 +16423,56 @@
+ 		return f;
+ 	}
+ })();
++/* ---- built-ins are shaped as built-ins: the pass (patches 275 and 280) ---- */
++(function () {
++	var hasOwn = Object.prototype.hasOwnProperty;
++	var ES = /^(Object|Function|Array|Number|Boolean|String|Symbol|Date|RegExp|Promise|Math|JSON|Reflect|Proxy|Intl|Atomics|Map|Set|WeakMap|WeakSet|WeakRef|BigInt|DataView|ArrayBuffer|SharedArrayBuffer|Iterator|FinalizationRegistry|DisposableStack|AsyncDisposableStack|WebAssembly|\w*Error|\w*Array)$/;
++	function iface(f) {
++		var p = f.prototype;
++		return p && typeof p === 'object' && p.constructor === f && /^[A-Z]/.test(f.name || '');
++	}
++	var shaped = new Set();	/* the samples below share most of their chains */
++	function shape(o, idl) {
++		if (!o || (typeof o !== 'object' && typeof o !== 'function')) return;
++		/* caller / arguments are %ThrowTypeError% there, nameless in V8 too */
++		if (o === Function.prototype || shaped.has(o)) return;
++		shaped.add(o);
++		shapeAll(o, idl);
++	}
++	Object.getOwnPropertyNames(g).forEach(function (k) {
++		if (!/^[A-Z]/.test(k)) return;
++		var f;
++		try { f = g[k]; } catch (e) { return; }
++		if (typeof f !== 'function' || !iface(f)) return;
++		/* every interface prototype names itself (patch 269 tagged only
++		 * those that printed [object Object]: a DOM interface inherited
++		 * EventTarget's tag, so String(document.body) was
++		 * "[object EventTarget]") -- not the ECMAScript ones */
++		if (!hasOwn.call(f.prototype, Symbol.toStringTag) && !ES.test(k))
++			try { Object.defineProperty(f.prototype, Symbol.toStringTag, { value: k, configurable: true }); } catch (e) { /* */ }
++		/* WebIDL's operations and attributes are enumerable, and named for
++		 * their property (patch 280, A); ECMAScript's are not */
++		shape(f.prototype, !ES.test(k));
++		shape(f);
++	});
++	shape(g);
++	/* the bridge's own layers in a node's chain (its wrapper class and
++	 * per-node prototypes) carry members too */
++	var d = g.document, samples = [d];
++	try { samples.push(d.documentElement, d.body, d.head, d.createElement('div'), d.createElement('span'),
++		d.createElement('a'), d.createElement('input'), d.createTextNode(''), d.createComment(''),
++		d.createDocumentFragment()); } catch (e) { /* */ }
++	samples.forEach(function (o) {
++		for (var p = o && Object.getPrototypeOf(o); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) shape(p);
++	});
++	['navigator', 'document', 'screen', 'performance', 'history', 'location', 'crypto',
++	 'console', 'CSS', 'localStorage', 'sessionStorage', 'customElements'].forEach(function (k) {
++		var o;
++		try { o = g[k]; } catch (e) { return; }
++		shape(o);
++	});
++	['fileName', 'lineNumber', 'columnNumber'].forEach(function (k) {
++		try { delete Function.prototype[k]; } catch (e) { /* */ }
++	});
++})();
+ })(this);
