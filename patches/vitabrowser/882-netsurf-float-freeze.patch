@@ -1,0 +1,326 @@
+# netsurf: No freeze on a word around a float, no crash on grids in tables, no lost changes (patch 882)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 881)
+#
+#
+# Found by random trials of a second kind against a copy built anew.
+# Freezes: a line that ended before a float it had placed left that in the
+# block's float list; placed again on the next line it made a ring of the list.
+# And a word that had to go below a float took the line back to its first box, the
+# float with it, each time a line further down.
+# Crashes: display:grid on a table's cell, row or body; an inline-block after a
+# picture as wide as the line and a space; a floated box freed by one change of a
+# batch while the next one asked for a full rebuild, which walked the float list.
+# Lost: a class, style or text changed while the element was out of the page, and
+# :empty after an element's last text went.
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -1710,9 +1710,18 @@
+ 			return CSS_BADPARM;
+ 		}
+ 
+-		if (ntype == DOM_ELEMENT_NODE ||
+-		    ntype == DOM_TEXT_NODE) {
++		if (ntype == DOM_TEXT_NODE) {	/* unit 882: one with text */
++			dom_string *data = NULL;
++
++			if (dom_characterdata_get_data(n, &data) ==
++					DOM_NO_ERR && data != NULL) {
++				*match = dom_string_byte_length(data) == 0;
++				dom_string_unref(data);
++			}
++		} else if (ntype == DOM_ELEMENT_NODE) {
+ 			*match = false;
++		}
++		if (*match == false) {
+ 			dom_node_unref(n);
+ 			break;
+ 		}
+diff --git a/content/handlers/html/box_normalise.c b/content/handlers/html/box_normalise.c
+--- a/content/handlers/html/box_normalise.c
++++ b/content/handlers/html/box_normalise.c
+@@ -215,6 +215,7 @@
+ 
+ 			while (child != NULL && (
+ 					child->type == BOX_FLEX ||
++					child->type == BOX_GRID ||
+ 					child->type == BOX_BLOCK ||
+ 					child->type == BOX_INLINE_CONTAINER ||
+ 					child->type == BOX_TABLE ||
+@@ -357,6 +358,7 @@
+ 
+ 			while (child != NULL && (
+ 					child->type == BOX_FLEX ||
++					child->type == BOX_GRID ||
+ 					child->type == BOX_BLOCK ||
+ 					child->type == BOX_INLINE_CONTAINER ||
+ 					child->type == BOX_TABLE ||
+@@ -747,6 +749,7 @@
+ 
+ 			while (child != NULL && (
+ 					child->type == BOX_FLEX ||
++					child->type == BOX_GRID ||
+ 					child->type == BOX_BLOCK ||
+ 					child->type == BOX_INLINE_CONTAINER ||
+ 					child->type == BOX_TABLE ||
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -7966,10 +7966,36 @@
+ 		b->max_width = UNKNOWN_MAX_WIDTH;
+ }
+ 
++/**
++ * Unit 882: boxes are about to go. The block their floats are laid out in has
++ * those in a list, until its next layout; if a later change of the batch asks
++ * for a full rebuild, there is none, and that walked the freed boxes.
++ *
++ * \param  a  the innermost box that stays
++ * \param  b  the box that goes, with all in it
++ */
++static void html_rl_forget_floats(struct box *a, const struct box *b)
++{
++	const struct box *p;
++	struct box **at;
++
++	for (; a != NULL; a = a->parent) {
++		for (at = &a->float_children; *at != NULL; ) {
++			for (p = *at; p != NULL && p != b; p = p->parent)
++				;
++			if (p != NULL)
++				*at = (*at)->next_float;
++			else
++				at = &(*at)->next_float;
++		}
++	}
++}
++
+ static void html_rl_unlink(struct box *b)
+ {
+ 	struct box *parent = b->parent;
+ 
++	html_rl_forget_floats(parent, b);
+ 	html_rl_invalidate(parent);	/* unit 879 */
+ 
+ 	if (parent != NULL) {
+@@ -18133,6 +18159,7 @@
+ 	/* patch 375: the old table's objects to the new one (the page is
+ 	 * laid out whole below) */
+ 	html_rl_relink_subtree(c, tb);
++	html_rl_forget_floats(nb, tb);
+ 	box_free(tb);
+ 	table_n++;
+ 	macsurf_debug_log_writef("LIFE rebuild local: table restyled, full "
+@@ -18727,6 +18754,7 @@
+ 		ok = box_normalise_block(nb, c->layout, c);
+ 		/* patch 375: the old box's objects to the new one */
+ 		html_rl_relink_subtree(c, ob);
++		html_rl_forget_floats(pbox, ob);
+ 		box_free(ob);
+ 		ob = NULL;
+ 		if (!ok) {
+@@ -18749,6 +18777,7 @@
+ 
+ 	if (ob != NULL) {	/* display: none -- its objects retired */
+ 		html_rl_relink_subtree(c, ob);
++		html_rl_forget_floats(pbox, ob);
+ 		box_free(ob);
+ 	}
+ 	restyle_n++;
+@@ -21015,6 +21044,7 @@
+ 	html_content *c = (html_content *) base_c;
+ 	dom_node *element = NULL, *n;
+ 	struct box *block, *old_ic, *new_ic, *b, *next, *layout;
++	bool emptied;
+ 	unsigned int objects_before, old_flags;
+ 	int old_x, old_y, old_h, delta = 0;
+ 	bool local;
+@@ -21423,10 +21453,14 @@
+ 	}
+ 	block = box_for_node(element);
+ 	old_ic = block->children;
++	/* Unit 882: a block that lost all it had is styled anew too: it may
++	 * match :empty now. It was only laid out. */
++	emptied = old_ic != NULL && block->type == BOX_BLOCK &&
++			html_rl_node_empty(element);
+ 
+ 	/* blocks inserted or removed among blocks (a paragraph added to a
+ 	 * list of paragraphs) */
+-	if (old_ic != NULL && (old_ic->type == BOX_BLOCK ||
++	if (old_ic != NULL && !emptied && (old_ic->type == BOX_BLOCK ||
+ 	    /* patch 365: a float carrier first (a float before the
+ 	     * first block) */
+ 	    html_rl_float_carrier(old_ic) ||
+@@ -21453,7 +21487,7 @@
+ 	if (block->type == BOX_BLOCK && block->styles != NULL &&
+ 	    block->object == NULL && block->gadget == NULL &&
+ 	    !HTML_RL_FRAME(block) &&
+-	    (old_ic == NULL ||
++	    (old_ic == NULL || emptied ||
+ 	     block->styles->styles[CSS_PSEUDO_ELEMENT_BEFORE] != NULL ||
+ 	     block->styles->styles[CSS_PSEUDO_ELEMENT_AFTER] != NULL)) {
+ 		bool gen = block->styles->styles[CSS_PSEUDO_ELEMENT_BEFORE] !=
+@@ -21491,7 +21525,8 @@
+ 		}
+ 		macsurf_debug_log_writef("LIFE rebuild local: %s, the block "
+ 			"built again", old_ic == NULL ? "content in an empty "
+-			"block" : "a block with generated content");
++			"block" : emptied ? "a block that lost its content" :
++			"a block with generated content");
+ 		/* the current class as the "old" one: no class changed */
+ 		r = html_rl_block_restyle(c, element, block, t0, cs);
+ 		free(cs);
+@@ -21687,6 +21722,7 @@
+ 			/* as below: a cell's float list holds the old floats */
+ 			if (block->type == BOX_TABLE_CELL)
+ 				block->float_children = NULL;
++			html_rl_forget_floats(block, old_ic);
+ 			box_free(old_ic);
+ 			macsurf_debug_log_writef("LIFE rebuild local: the new "
+ 				"boxes fetched objects, kept for the full "
+@@ -21714,6 +21750,7 @@
+ 		cell_floats = true;
+ 		block->float_children = NULL;
+ 	}
++	html_rl_forget_floats(block, old_ic);	/* unit 882 */
+ 	box_free(old_ic);	/* backlinks only where they are still its */
+ 
+ 	/* lay out just the new lines if we can, else the page (the tree is
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -6086,6 +6086,35 @@
+ 
+ 
+ /**
++ * Unit 882: a line ends before floats it has placed: the text before them goes
++ * to the next line, and they are placed again there. In the container's list
++ * twice, they made a ring of it, and the layout never came to an end.
++ *
++ * \param  cont  its list
++ * \param  next  the first box of the next line
++ * \param  last  the last float this line has placed
++ */
++static void layout_floats_go_on(struct box *cont, struct box *next,
++		const struct box *last)
++{
++	const struct box *b;
++	struct box **at;
++
++	for (b = next; b != NULL && b != last; b = b->next)
++		;
++	if (b == NULL)
++		return;		/* they are before it */
++	for (b = next; b != last->next; b = b->next) {
++		if (b->type != BOX_FLOAT_LEFT && b->type != BOX_FLOAT_RIGHT)
++			continue;
++		for (at = &cont->float_children; *at != NULL && *at != b; )
++			at = &(*at)->next_float;
++		if (*at != NULL)
++			*at = b->next_float;
++	}
++}
++
++/**
+  * Split a text box.
+  *
+  * \param  content     memory pool for any new boxes
+@@ -8026,6 +8055,7 @@
+ 	int x1 = *width;
+ 	int x, h, x_previous;
+ 	struct box *late[NOF_LATE];	/* unit 846: floats below the line */
++	struct box *last_float = NULL;	/* unit 882 */
+ 	unsigned int nlate = 0;
+ 	int fy = cy;
+ 	struct box *held = layout_line_held(first);	/* unit 793 */
+@@ -8493,6 +8523,15 @@
+ 			b->x = x + space_after;
+ 
+ 		} else if (lh__box_is_inline_flow(b)) {
++			/* Unit 882: the line was full before pass 1 came to
++			 * this one (an inline-block after a picture as wide as
++			 * the line, and a space): it is not sized yet, and
++			 * starts the next line. It was an assertion. */
++			if (b->width == UNKNOWN_WIDTH && b != first) {
++				b = layout_678_rewind_inline_starts(first, b);
++				move_y = true;
++				break;
++			}
+ 			assert(b->width != UNKNOWN_WIDTH);
+ 
+ 			x_previous = x;
+@@ -8696,6 +8735,7 @@
+ 					right = b;
+ 			}
+ 			add_float_to_container(cont, b);
++			last_float = b;
+ 
+ 			split_box = 0;
+ 		}
+@@ -8962,7 +9002,11 @@
+ 			if (right)
+ 				used_height = max(used_height,
+ 						right->y + right->height - cy);
+-			b = first;
++			/* unit 882: a float before it has its place. With it
++			 * the word met it again, a line further down, for ever */
++			for (d = b = first; d != split_box; d = d->next)
++				if (lh__box_is_float_box(d))
++					b = d->next;
+ 
+ 		} else if ((split == 0 || x1 - x0 < x + space_before + w) &&
+ 				((!left && !right) || stays) &&
+@@ -9275,6 +9319,10 @@
+ 
+ 	if (move_y)
+ 		*y += used_height;
++	if (last_float != NULL && b == first)
++		b = last_float->next;	/* never the same line again */
++	else if (last_float != NULL)
++		layout_floats_go_on(cont, b, last_float);
+ 	*next_box = b;
+ 	*width = x; /* return actual width */
+ 	return true;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -5833,6 +5833,29 @@
+ 			in;
+ }
+ 
++/**
++ * Unit 882: whether a node that is in no document still has the boxes of the
++ * place it was taken from, itself or by what it is in: scripts take an element
++ * out, change it and put it back, and its boxes are only gone at the next
++ * rebuild.
++ */
++static bool qjs_node_has_old_box(dom_node *node)
++{
++	dom_node *n = node, *up;
++	bool boxed = false;
++
++	dom_node_ref(n);
++	while (n != NULL) {
++		up = NULL;
++		boxed = boxed || box_for_node(n) != NULL;
++		if (boxed || dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(n);
++		n = up;
++	}
++	return boxed;
++}
++
+ void macsurf_qjs_focus_check(void);	/* unit 834 */
+ static void qjs_mark_dom_dirty3(JSContext *ctx, void *node, int kind,
+ 		const char *old_class, const char *attr_name)
+@@ -5859,7 +5882,7 @@
+ 				in_doc = qjs_shadow_in_doc(content, doc, node);
+ 			dom_node_unref(doc);
+ 		}
+-		if (!in_doc)
++		if (!in_doc && !qjs_node_has_old_box(node))
+ 			return;
+ 	}
+ 	if (attr_name != NULL)

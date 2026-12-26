@@ -39374,3 +39374,31 @@ The 927 screens of the wide run are as before, run with ASan this time: nothing 
 **Left.** An empty list item with a marker has a line's height in Chromium and none here.
 
 **Gate.** gate881.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 882: a page could freeze the browser with a float in the middle of a word
+
+**Found** by a second random generator (`JS-882-random?from=N&n=M`): every kind of box (flex, grid, tables, floats, lists, inline-blocks, `:has`, counters, variables), 36 kinds of change, up to three between two layouts, and after each the page compared with a copy that is built anew. The first 500 trials aborted about one in twelve.
+
+**Two layouts that never ended.** The device would have stopped answering:
+
+1. A line placed a float and then ended before it. The next line placed the float again, and as it still was in the block's list of floats, that list became a ring. What a line gives back now leaves the list.
+2. A word that has to go below a float went there from the first box of its line on, which is the float itself if that comes first in the same inline element. Each line placed it again, 20 px further down. The next line now starts after the float; and no line that has placed a float can start again with its own first box, whatever the reason.
+
+**Four aborts and a use of freed memory:**
+
+- `display: grid` (or `flex`) on a table's cell, row or body: the table was put right as if a grid were text. Three places.
+- An inline-block after a picture as wide as the line, and a space: the first pass over the line stops before it, the second went on to it and found it without a width. It starts the next line.
+- A change that takes floats out of the page frees their boxes; if the next change of the same batch asks for a full rebuild, that walked the block's list of floats, with the freed ones in it. They leave all lists first, in one place for all kinds of changes.
+
+**Changes that were lost:**
+
+- An element taken out of the page, changed (class, style, text) and put back was shown as before: a change outside the page was dropped, though the element still had its old boxes.
+- `:empty` did not follow when an element lost its last text, and a text node without text counted as content.
+
+**Test.** `JS-882-changes`: 25 cases, 25 in Chromium. The build before: 11 of them wrong, 4 abort, 1 does not end. `JS-882-random`: nine of the trials that found all this, 90 of 90 comparisons. Random trials 501 to 900: 397 of 400 as built anew, no abort.
+
+The 927 screens of the wide run are as before; 253 pages with ASan: nothing found, nor in 100 random trials.
+
+**Left.** Three kinds of difference in those 400 trials (a paragraph beside a float after `display` changes, a block's height after its content is replaced, a height after an insertion). An unlucky page can still ask for a full rebuild where a small one would do.
+
+**Gate.** gate882.log exit 0, on the stack through the unit before it.

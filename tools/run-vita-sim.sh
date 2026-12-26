@@ -1081,6 +1081,8 @@ JS-878-imports file:///app0:/testpages/JS-878-imports.html
 JS-879-kept file:///app0:/testpages/JS-879-kept.html
 JS-880-marker file:///app0:/testpages/JS-880-marker.html
 JS-881-in-place file:///app0:/testpages/JS-881-in-place.html
+JS-882-changes file:///app0:/testpages/JS-882-changes.html
+JS-882-random file:///app0:/testpages/JS-882-random.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5106,6 +5108,13 @@ echo "  JS-880-marker: ${r880:-no result} (gw title: K880: 60/60)"
 r881=$(pgseg JS-881-in-place | grep -o 'gw title: K881:.*' | tail -1)
 echo "  JS-881-in-place: ${r881:-no result} (gw title: K881: 100/100)"
 [ "$r881" = "gw title: K881: 100/100" ] || fail "boxes changed in place"
+# Unit 882: changed while not in the page, :empty, grids in tables, lines with floats that never ended
+r882=$(pgseg JS-882-changes | grep -o 'gw title: C882:.*' | tail -1)
+echo "  JS-882-changes: ${r882:-no result} (gw title: C882: 25/25)"
+[ "$r882" = "gw title: C882: 25/25" ] || fail "changes to what is not in the page"
+r882b=$(pgseg JS-882-random | grep -o 'gw title: R882:.*' | tail -1)
+echo "  JS-882-random: ${r882b:-no result} (gw title: R882: 90/90)"
+[ "$r882b" = "gw title: R882: 90/90" ] || fail "random changes to all kinds of boxes"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
