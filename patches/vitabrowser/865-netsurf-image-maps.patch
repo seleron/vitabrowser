@@ -1,0 +1,298 @@
+# netsurf: netsurf -- image maps: a crash after a rebuild, a crash on a tap (patch 865)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 864)
+#
+# Problem: en.wikipedia.org/wiki/Moon ended the browser: when a script has the
+# page laid out again the table of image maps is freed, and the new maps went
+# into the freed table. A tap on a map with a polygon without points ended it
+# too; an area with an unknown shape failed the page; reading coords cut the
+# attribute at its first comma, so after a rebuild areas had one number.
+# Fix: the pointer goes with the table; coords are read as HTML says, and
+# left alone; what makes no shape has no inside.
+diff --git a/content/handlers/html/imagemap.c b/content/handlers/html/imagemap.c
+--- a/content/handlers/html/imagemap.c
++++ b/content/handlers/html/imagemap.c
+@@ -25,12 +25,14 @@
+ 
+ #include <assert.h>
+ #include <stdbool.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
+ 
+ #include <dom/dom.h>
+ 
+ #include "utils/log.h"
++#include "utils/utils.h"
+ #include "utils/corestrings.h"
+ #include "content/content_protected.h"
+ #include "content/hlcache.h"
+@@ -170,8 +172,6 @@
+ {
+ 	struct mapentry *entry, *prev;
+ 
+-	assert(list != NULL);
+-
+ 	entry = list;
+ 
+ 	while (entry != NULL) {
+@@ -220,7 +220,9 @@
+ 		}
+ 	}
+ 
++	/* Unit 865: a rebuild makes them again: they went into this table */
+ 	free(c->imagemaps);
++	c->imagemaps = NULL;
+ }
+ 
+ /**
+@@ -289,6 +291,90 @@
+ 	}
+ }
+ 
++/* Unit 865: the most numbers an area's shape takes */
++#define COORDS_MAX 4096
++
++/**
++ * The next number of a coords attribute, which stays as it is.
++ *
++ * \param s   Where to read on; moved past the number
++ * \param v   Updated to its whole part
++ * \return false at the end
++ */
++static bool imagemap_number(const char **s, int *v)
++{
++	const char *p = *s;
++	char *end;
++	double d;
++
++	while (*p != '\0' && strchr("0123456789.-", *p) == NULL)
++		p++;
++	if (*p == '\0')
++		return false;
++	d = strtod(p, &end);
++	if (end == p) {		/* a lone "-" or "." */
++		d = 0;
++		end = (char *)p + 1;
++	}
++	*v = d > 100000 ? 100000 : d < -100000 ? -100000 : (int)d;
++	/* what follows it up to the next separator is not a number's */
++	*s = end + strcspn(end, " \t\r\n\f,;");
++	return true;
++}
++
++/**
++ * Read an area's shape.
++ *
++ * \return false on memory exhaustion; a shape its numbers do not make has no
++ *	   inside
++ */
++static bool imagemap_shape(struct mapentry *e, const char *s)
++{
++	int v[4] = { 0, 0, 0, 0 }, n = 0, x, y;
++
++	if (e->type == IMAGEMAP_POLY) {
++		int room = 0;
++
++		for (; n < COORDS_MAX && imagemap_number(&s, &x) &&
++				imagemap_number(&s, &y); n++) {
++			if (n == room) {
++				float *xs, *ys;
++
++				room = room * 2 + 8;
++				xs = realloc(e->bounds.poly.xcoords,
++						room * sizeof(float));
++				if (xs == NULL)
++					return false;
++				e->bounds.poly.xcoords = xs;
++				ys = realloc(e->bounds.poly.ycoords,
++						room * sizeof(float));
++				if (ys == NULL)
++					return false;
++				e->bounds.poly.ycoords = ys;
++			}
++			e->bounds.poly.xcoords[n] = x;
++			e->bounds.poly.ycoords[n] = y;
++		}
++		e->bounds.poly.num = n < 3 ? 0 : n;
++		return true;
++	}
++	while (n < 4 && imagemap_number(&s, &v[n]))
++		n++;
++	if (e->type == IMAGEMAP_CIRCLE) {
++		e->bounds.circle.x = v[0];
++		e->bounds.circle.y = v[1];
++		e->bounds.circle.r = n < 3 ? 0 : v[2];
++	} else {
++		bool none = n < 4;
++
++		e->bounds.rect.x0 = none ? 1 : min(v[0], v[2]);
++		e->bounds.rect.y0 = none ? 1 : min(v[1], v[3]);
++		e->bounds.rect.x1 = none ? 0 : max(v[0], v[2]);
++		e->bounds.rect.y1 = none ? 0 : max(v[1], v[3]);
++	}
++	return true;
++}
++
+ /**
+  * Adds an imagemap entry to the list
+  *
+@@ -355,18 +441,17 @@
+ 		goto bad_out;
+ 	}
+ 
+-	if (dom_string_caseless_lwc_isequal(shape, corestring_lwc_rect) ||
+-	    dom_string_caseless_lwc_isequal(shape, corestring_lwc_rectangle))
+-		new_map->type = IMAGEMAP_RECT;
+-	else if (dom_string_caseless_lwc_isequal(shape, corestring_lwc_circle))
++	if (dom_string_caseless_lwc_isequal(shape, corestring_lwc_circle) ||
++			strcasecmp(dom_string_data(shape), "circ") == 0)
+ 		new_map->type = IMAGEMAP_CIRCLE;
+ 	else if (dom_string_caseless_lwc_isequal(shape, corestring_lwc_poly) ||
+ 		 dom_string_caseless_lwc_isequal(shape, corestring_lwc_polygon))
+ 		new_map->type = IMAGEMAP_POLY;
+ 	else if (dom_string_caseless_lwc_isequal(shape, corestring_lwc_default))
+ 		new_map->type = IMAGEMAP_DEFAULT;
+-	else
+-		goto bad_out;
++	else	/* the word is not known (unit 865: the page failed): a
++		 * rectangle */
++		new_map->type = IMAGEMAP_RECT;
+ 
+ 	if (box_extract_link(c, href, base_url, &new_map->url) == false)
+ 		goto bad_out;
+@@ -389,96 +474,9 @@
+ 		new_map->target[dom_string_byte_length(target)] = 0;
+ 	}
+ 
+-	if (new_map->type != IMAGEMAP_DEFAULT) {
+-		int x, y;
+-		float *xcoords, *ycoords;
+-		/* coordinates are a comma-separated list of values */
+-		char *val = strtok((char *)dom_string_data(coords), ",");
+-		int num = 1;
+-
+-		switch (new_map->type) {
+-		case IMAGEMAP_RECT:
+-			/* (left, top, right, bottom) */
+-			while (val != NULL && num <= 4) {
+-				switch (num) {
+-				case 1:
+-					new_map->bounds.rect.x0 = atoi(val);
+-					break;
+-				case 2:
+-					new_map->bounds.rect.y0 = atoi(val);
+-					break;
+-				case 3:
+-					new_map->bounds.rect.x1 = atoi(val);
+-					break;
+-				case 4:
+-					new_map->bounds.rect.y1 = atoi(val);
+-					break;
+-				}
+-
+-				num++;
+-				val = strtok(NULL, ",");
+-			}
+-			break;
+-		case IMAGEMAP_CIRCLE:
+-			/* (x, y, radius ) */
+-			while (val != NULL && num <= 3) {
+-				switch (num) {
+-				case 1:
+-					new_map->bounds.circle.x = atoi(val);
+-					break;
+-				case 2:
+-					new_map->bounds.circle.y = atoi(val);
+-					break;
+-				case 3:
+-					new_map->bounds.circle.r = atoi(val);
+-					break;
+-				}
+-
+-				num++;
+-				val = strtok(NULL, ",");
+-			}
+-			break;
+-		case IMAGEMAP_POLY:
+-			new_map->bounds.poly.xcoords = NULL;
+-			new_map->bounds.poly.ycoords = NULL;
+-
+-			while (val != NULL) {
+-				x = atoi(val);
+-
+-				val = strtok(NULL, ",");
+-				if (val == NULL)
+-					break;
+-
+-				y = atoi(val);
+-
+-				xcoords = realloc(new_map->bounds.poly.xcoords,
+-						num * sizeof(float));
+-				if (xcoords == NULL) {
+-					goto bad_out;
+-				}
+-				new_map->bounds.poly.xcoords = xcoords;
+-
+-				ycoords = realloc(new_map->bounds.poly.ycoords,
+-					num * sizeof(float));
+-				if (ycoords == NULL) {
+-					goto bad_out;
+-				}
+-				new_map->bounds.poly.ycoords = ycoords;
+-
+-				new_map->bounds.poly.xcoords[num - 1] = x;
+-				new_map->bounds.poly.ycoords[num - 1] = y;
+-
+-				num++;
+-				val = strtok(NULL, ",");
+-			}
+-
+-			new_map->bounds.poly.num = num - 1;
+-
+-			break;
+-		default:
+-			break;
+-		}
+-	}
++	if (new_map->type != IMAGEMAP_DEFAULT &&
++			!imagemap_shape(new_map, dom_string_data(coords)))
++		goto bad_out;
+ 
+ 	new_map->next = NULL;
+ 
+@@ -708,9 +706,6 @@
+ {
+ 	int i, j, c = 0;
+ 
+-	assert(xpt != NULL);
+-	assert(ypt != NULL);
+-
+ 	for (i = 0, j = num - 1; i < num; j = i++) {
+ 		if ((((ypt[i] + y <= click_y) && (click_y < ypt[j] + y)) ||
+ 		     ((ypt[j] + y <= click_y) && (click_y < ypt[i] + y))) &&
+@@ -771,10 +766,10 @@
+ 			return entry->url;
+ 			break;
+ 		case IMAGEMAP_RECT:
+-			if (click_x >= x + entry->bounds.rect.x0 &&
+-				    click_x <= x + entry->bounds.rect.x1 &&
+-				    click_y >= y + entry->bounds.rect.y0 &&
+-				    click_y <= y + entry->bounds.rect.y1) {
++			if ((long)(click_x - x) >= entry->bounds.rect.x0 &&
++			    (long)(click_x - x) <= entry->bounds.rect.x1 &&
++			    (long)(click_y - y) >= entry->bounds.rect.y0 &&
++			    (long)(click_y - y) <= entry->bounds.rect.y1) {
+ 				if (target)
+ 					*target = entry->target;
+ 				return entry->url;
+@@ -783,7 +778,8 @@
+ 		case IMAGEMAP_CIRCLE:
+ 			cx = x + entry->bounds.circle.x - click_x;
+ 			cy = y + entry->bounds.circle.y - click_y;
+-			if ((cx * cx + cy * cy) <=
++			if (entry->bounds.circle.r > 0 &&
++				(cx * cx + cy * cy) <=
+ 				(unsigned long) (entry->bounds.circle.r *
+ 					entry->bounds.circle.r)) {
+ 				if (target)

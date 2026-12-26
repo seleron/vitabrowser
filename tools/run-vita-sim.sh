@@ -1064,6 +1064,7 @@ JS-861-full file:///app0:/testpages/JS-861-full.html
 JS-862-natives file:///app0:/testpages/JS-862-natives.html
 JS-863-dataset file:///app0:/testpages/JS-863-dataset.html
 JS-864-once file:///app0:/testpages/JS-864-once.html
+JS-865-maps file:///app0:/testpages/JS-865-maps.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4969,6 +4970,13 @@ echo "  JS-864-once: ${t864:-no result} (${w864#title: }); $(grep -ao 'ON864 60 
 [ "$t864" = "$w864" ] || fail "a page's files fetched once, without naps"
 e864=$(grep -ao 'title: .*' "$f864/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); echo "  a page that fails: ${e864:-no title}"
 [ "$e864" = "title: Error occurred fetching page" ] || fail "the error page after a page that failed"
+# Unit 865: image maps: tapped after the page was laid out again four times (each time the table of maps was used after it was freed)
+m865="$OUT/maps865"; rm -rf "$m865"; mkdir -p "$m865/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$m865/app0:"; echo off > "$m865/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 1200\ntap 50 90\nsettle 300\ntap 150 90\nsettle 300\ntap 80 180\nsettle 300\ntap 150 190\nsettle 300\ntap 320 140\nsettle 300\ntap 540 140\nsettle 300\nshot a\nquit\n' > "$m865/script.txt"
+c865=0; ( cd "$m865" && VITA_SIM_SCRIPT="$m865/script.txt" VITA_SIM_OUT="$m865" VITA_SIM_REMOTE_PORT=${P865:-31280} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-865-maps.html" > "$m865/out" 2>&1 ) || c865=$?
+t865=$(grep -ao 'title: MAPS865.*' "$m865/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w865='title: MAPS865: rect circle poly star rest, 4 rebuilds, 90,90,10,10'
+echo "  JS-865-maps: ends with $c865, ${t865:-no title} (${w865#title: })"
+[ "$c865" = 0 ] && [ "$t865" = "$w865" ] || fail "image maps"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

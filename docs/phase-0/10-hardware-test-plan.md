@@ -39078,3 +39078,19 @@ No script error in the scorecard's logs points here: code that finds no names ju
 The first gate failed in the check of unit 861, which gave each page that fills the heap 4.5 s: too little when the machine is busy, with the build before as well. The simulator's scripts can now wait for a line of the log (`seen N MAX_MS TEXT`), and that check does.
 
 **Gate.** gate864.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 865: image maps
+
+**Found** while unit 864 was measured: `https://en.wikipedia.org/wiki/Moon` ended the browser, every time, with an assertion in `imagemap.c`. Not new: builds 862 and 863 do it too.
+
+Five faults, all old:
+
+1. **Use after free.** When a script changes the page and it is laid out again, the table of image maps is freed and the maps are read again, into the freed table, since the pointer stayed. Any page with a usable image map and a script could end the browser.
+2. A tap (or the pointer) on a map with a polygon without points: an assertion, the browser ends.
+3. An area with an unknown `shape`: the whole page failed to load. It is a rectangle.
+4. Reading `coords` cut the attribute itself at its first comma. Scripts saw `90` for `90,90,10,10`, and after the next layout the area had one number.
+5. A shape with too few numbers took zeros for the others; now it has no inside. Rectangles with their corners the other way round work.
+
+**Tests.** `JS-865-maps`: laid out again four times, then six taps. The build before does not load it; without the unknown shape it ends with an assertion. Wikipedia's Moon loads. The wide run and ASan (236 pages, no report) are shared with unit 864.
+
+**Gate.** gate865.log exit 0, on the stack through the unit before it.
