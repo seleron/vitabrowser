@@ -1086,6 +1086,7 @@ JS-882-random file:///app0:/testpages/JS-882-random.html
 JS-883-observed file:///app0:/testpages/JS-883-observed.html
 JS-884-in-view file:///app0:/testpages/JS-884-in-view.html
 JS-885-prompt file:///app0:/testpages/JS-885-prompt.html
+JS-886-root-style file:///app0:/testpages/JS-886-root-style.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5131,6 +5132,13 @@ seg885=$(pgseg JS-885-prompt)
 r885=$(echo "$seg885" | sed -n 's/.*DIAG \[ *\([0-9.]*\)\] gw title: P885: \(step 12\|12\/12\) *$/\1 \2/p' | awk '/step 12/ && !a {a = $1} /12\/12/ && !b {b = $1} END {if (a && b) printf "%d", (b - a) * 1000}')
 echo "  JS-885-prompt: the last change drawn ${r885:-?} ms after the one before (200 by the script, at most 600; it was 1000)"
 [ -n "$r885" ] && [ "$r885" -le 600 ] || fail "a change after a measurement shows late"
+# Unit 886: a style attribute on <html> restyles only who can see it
+seg886=$(pgseg JS-886-root-style)
+r886=$(echo "$seg886" | grep -o 'gw title: S886:.*' | tail -1)
+own886=$(echo "$seg886" | grep -c 'root change: the root restyled in place')
+var886=$(echo "$seg886" | grep -c 'root change: custom properties, scoped to')
+echo "  JS-886-root-style: ${r886:-no result} (gw title: S886: 42/42); the root alone $own886 times (at least 10), by variables $var886 times (at least 5)"
+[ "$r886" = "gw title: S886: 42/42" ] && [ "$own886" -ge 10 ] && [ "$var886" -ge 5 ] || fail "a change of the style of <html>"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

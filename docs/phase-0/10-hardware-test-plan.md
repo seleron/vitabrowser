@@ -39471,3 +39471,27 @@ The 927 screens of the wide run are as before; 257 pages with ASan: nothing foun
 `JS-768-links` waits twice for 1.5 s for events that must not come. Until now a late redraw kept the test run from leaving it meanwhile; it draws something itself now.
 
 **Gate.** gate885.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 886: a change on `<html>` restyles only who can see it
+
+**Before**, a script that set anything in the style attribute of `<html>` -- a custom property for the height of the window, `overflow` for a menu -- had every element of the page styled again.
+
+**Now** the root is styled alone first, and what changed in it decides:
+
+- Only properties of its own (background, overflow, margins): nothing below is touched, but for elements that say `inherit`.
+- Custom properties: the sheets are searched for rules that read one of the changed names through `var()`; only elements such rules can reach are styled again. All others get the new environment, without a selection (libcss: compare two environments, hang one under another parent).
+- Everything else (inherited properties, `rem`, a `[style...]` test that can be the root's, `@import`, shadow trees, names with escapes): all are walked, as before.
+
+| simulator | before | now |
+|---|---|---|
+| one change on theregister | 293 ms | 2.6 ms |
+| theregister, CPU time of the load | 2.01 s | 1.15 s |
+| one change on aljazeera | 11 ms | 0.9 to 1.3 ms |
+
+**An older mistake**, found with it: a sheet that a script adds, with a rule nested in a rule, did not reach the nested rule's elements. It does now.
+
+**Test.** `JS-886-root-style`: 42 of 42, in Chromium too. 400 pages of random rules and random changes give the same as the build before; six of them were compared with Chromium, value by value: equal. The wide run (927 screens) and ASan (260 pages, nothing found) were made with units 886 and 887 together.
+
+**Left.** Other attributes of the root (`data-*`) still walk every element, 12 to 20 ms on aljazeera and gitlab. `display: none` on `<html>` does not hide the page.
+
+**Gate.** gate886.log exit 0, on the stack through the unit before it.

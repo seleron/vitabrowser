@@ -1,0 +1,166 @@
+# libcss: custom property environments can be compared, and hung under a new parent (patch 886)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 885)
+#
+#
+# For a change on <html> that only sets custom properties: which names differ
+# between two environments, and the same environment of an element below with
+# another parent's, without selecting its style again.
+diff --git a/include/libcss/select.h b/include/libcss/select.h
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -400,6 +400,36 @@
+ bool css_custom_env_equal(const css_custom_env *a, const css_custom_env *b);
+ 
+ /**
++ * VitaBrowser unit 886: do they hold the same own bindings, whatever they
++ * inherit? (NULL holds none.)
++ */
++bool css_custom_env_own_equal(const css_custom_env *a,
++		const css_custom_env *b);
++
++/**
++ * VitaBrowser unit 886: the names whose value differs between two
++ * environments. The names are theirs: no references are taken.
++ *
++ * \param a      an environment, may be NULL
++ * \param b      another, may be NULL
++ * \param names  room for \a max names
++ * \return how many, -1 if more than \a max
++ */
++int css_custom_env_changed(const css_custom_env *a, const css_custom_env *b,
++		lwc_string **names, int max);
++
++/**
++ * VitaBrowser unit 886: an element's parent has another environment now, and
++ * the element's own definitions stay as they are.
++ *
++ * \param env         the element's, updated (in place, for all who hold it)
++ * \param old_parent  what the parent had
++ * \param parent      what it has
++ */
++css_error css_custom_env_reparent(css_custom_env **env,
++		const css_custom_env *old_parent, css_custom_env *parent);
++
++/**
+  * VitaBrowser unit 826: the computed value of a custom property as text.
+  *
+  * \param env   the environment of the element, may be NULL
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -4231,8 +4231,6 @@
+ static bool css__custom_env_equal_depth(const css_custom_env *a,
+ 		const css_custom_env *b, int depth)
+ {
+-	uint32_t i, k;
+-
+ 	if (a == b)
+ 		return true;
+ 	if (a == NULL || b == NULL || depth > 64)
+@@ -4243,21 +4241,98 @@
+ 	    !css__custom_env_equal_depth(a->inherited, b->inherited,
+ 			depth + 1))
+ 		return false;
+-	for (i = 0; i < a->used; i++) {
++	return css_custom_env_own_equal(a, b);
++}
++
++/* VitaBrowser unit 886: the same value? */
++static bool css__cp_entry_same(const css_cp_entry *x, const css_cp_entry *y)
++{
++	uint32_t k;
++
++	if (x->n_tokens != y->n_tokens)
++		return false;
++	for (k = 0; k < x->n_tokens; k++)
++		if (x->tokens[k].type != y->tokens[k].type ||
++		    x->tokens[k].idata != y->tokens[k].idata)
++			return false;
++	return true;
++}
++
++/* VitaBrowser unit 886: see select.h */
++bool css_custom_env_own_equal(const css_custom_env *a, const css_custom_env *b)
++{
++	uint32_t i, na = a != NULL ? a->used : 0, nb = b != NULL ? b->used : 0;
++
++	if (na != nb)
++		return false;
++	for (i = 0; i < na; i++) {
+ 		const css_cp_binding *x = &a->items[i], *y = &b->items[i];
+ 		if (x->entry.name != y->entry.name ||
+ 		    x->invalid != y->invalid ||
+-		    x->entry.n_tokens != y->entry.n_tokens)
++		    !css__cp_entry_same(&x->entry, &y->entry))
+ 			return false;
+-		for (k = 0; k < x->entry.n_tokens; k++)
+-			if (x->entry.tokens[k].type != y->entry.tokens[k].type ||
+-			    x->entry.tokens[k].idata !=
+-					y->entry.tokens[k].idata)
+-				return false;
+ 	}
+ 	return true;
+ }
+ 
++/* VitaBrowser unit 886: see select.h */
++int css_custom_env_changed(const css_custom_env *a, const css_custom_env *b,
++		lwc_string **names, int max)
++{
++	const css_custom_env *e;
++	uint32_t i;
++	int side, k, n = 0;
++
++	for (side = 0; side < 2; side++) {
++		for (e = side == 0 ? a : b; e != NULL; e = e->inherited) {
++			for (i = 0; i < e->used; i++) {
++				lwc_string *name = e->items[i].entry.name;
++				const css_cp_entry *x, *y;
++
++				x = css__cp_env_find(a, name);
++				y = css__cp_env_find(b, name);
++				if (x == y || (x != NULL && y != NULL &&
++						css__cp_entry_same(x, y)))
++					continue;
++				for (k = 0; k < n && names[k] != name; k++)
++					;
++				if (k < n)
++					continue;
++				if (n == max)
++					return -1;
++				names[n++] = name;
++			}
++		}
++	}
++	return n;
++}
++
++/* VitaBrowser unit 886: see select.h */
++css_error css_custom_env_reparent(css_custom_env **env,
++		const css_custom_env *old_parent, css_custom_env *parent)
++{
++	css_custom_env *old = *env;
++
++	if (old == parent)
++		return CSS_OK;
++	if (old == NULL || old == old_parent) {
++		/* none of its own: the parent's */
++		*env = css__cp_env_ref(parent);
++		if (old != NULL)
++			css__cp_env_unref(old);
++		return CSS_OK;
++	}
++	if (parent == NULL) {
++		if (old->inherited != NULL)
++			css__cp_env_unref(old->inherited);
++		old->inherited = NULL;
++		return CSS_OK;
++	}
++	if (old->inherited == parent)
++		return CSS_OK;
++	return css__cp_env_set_inherited(env, parent);
++}
++
+ bool css_custom_env_equal(const css_custom_env *a, const css_custom_env *b)
+ {
+ 	return css__custom_env_equal_depth(a, b, 0);

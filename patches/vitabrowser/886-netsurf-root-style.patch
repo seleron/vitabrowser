@@ -1,0 +1,551 @@
+# netsurf: a style attribute on <html> restyles only who can see it (patch 886)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 885)
+#
+#
+# Scripts set variables and overflow on <html> all the time, and each time every
+# element was styled again: 293 ms for one change on theregister. Now the root is
+# styled alone. If only properties of its own change, that is all. If custom
+# properties change, the elements are styled again that a rule reaches which
+# reads one of them; the rest get the new environment. Where a [style...] test
+# can be the root's, or something inherited changes, all are walked, as before.
+# Also a sheet added later with a rule nested in a rule reaches its elements.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -11324,12 +11324,15 @@
+ 	dom_node *n;
+ 	const css_computed_style *ps;
+ 	css_custom_env *pe;
++	const css_custom_env *po;	/* unit 886: pe, before */
+ };
+ 
+ /* Patch 419: the same walk for a change on the root element (a class or
+  * attribute on <html>: no parent box, so every one was the full rebuild);
+  * `what` names the change in the log. */
+ static int html_rl_doc_noop(html_content *c, const char *what);
++static bool html_rl_blank_same(html_content *c, const css_computed_style *a,
++		const css_computed_style *b);	/* unit 886 */
+ int html_rl_sheet_batch_noop(struct content *base_c);
+ static void html_rl_rootscope_clear(void);	/* patch 538 */
+ int html_rl_sheet_batch_noop(struct content *base_c)
+@@ -11679,11 +11682,13 @@
+  * root itself could match (its custom properties reach every element),
+  * too many subjects, or the root's own style changing in the walk. */
+ #define HTML_RL_ROOTSCOPE_MAX 256
++#define HTML_RL_VARS_MAX 16	/* unit 886 */
+ static struct html_rl_struct_cp html_rl_rootscope_cps[HTML_RL_ROOTSCOPE_MAX];
+ static int html_rl_rootscope_n = -1;	/* -1: no scope, walk all */
+ /* patch 541: 1 root class change (538: skipped elements' libcss data
+  * reset, the boxes must hold this context's generation), 2 sheets added
+- * (the DOM is unchanged: no reset; the baseline is 541's diff) */
++ * (the DOM is unchanged: no reset; the baseline is 541's diff), 3 sheets
++ * gone, 4 the root's style attribute (886: no subjects) */
+ static int html_rl_scope_kind;
+ 
+ static void html_rl_rootscope_clear(void)
+@@ -11702,7 +11707,83 @@
+  * escape, an unreadable or universal subject, too many. Blocks: an
+  * at-rule holding rules (@media, @supports, ...) is read inside;
+  * @keyframes' steps are no selectors; declarations are skipped. */
+-static bool html_rl_ss_sheet(const uint8_t *s, size_t len)
++/* Unit 886: only the rules whose declarations read one of these custom
++ * properties (n < 0: every rule) */
++struct html_rl_vars {
++	lwc_string *name[HTML_RL_VARS_MAX];
++	int n;
++};
++
++/* Unit 886: does s[0, len) hold one of the names, as a whole one? */
++static bool html_rl_vars_in(const struct html_rl_vars *v, const uint8_t *s,
++		size_t len)
++{
++	const uint8_t *at = s, *end = s + len;
++	int k;
++
++	while ((at = memchr(at, '-', (size_t) (end - at))) != NULL) {
++		size_t n = 0;
++
++		if (end - at < 3)
++			return false;
++		if (at[1] != '-') {
++			at++;
++			continue;
++		}
++		while (at + n < end && (at[n] == '-' || at[n] == '_' ||
++				at[n] >= 0x80 || isalnum(at[n])))
++			n++;
++		for (k = 0; k < v->n; k++)
++			if (lwc_string_length(v->name[k]) == n &&
++			    memcmp(lwc_string_data(v->name[k]), at, n) == 0)
++				return true;
++		at += n;
++	}
++	return false;
++}
++
++/* Unit 886: do the declarations from s[i] on, up to the block's end, read one
++ * of them? 1 yes, 0 no, -1 yes but one in a block nested in them (whose
++ * subject is another). *to: the end. */
++static int html_rl_vars_block(const struct html_rl_vars *v, const uint8_t *s,
++		size_t len, size_t i, size_t *to)
++{
++	size_t k;
++	int depth = 0;
++	bool nested = false;
++	uint8_t q = 0;
++
++	for (k = i; k < len; k++) {
++		uint8_t ch = s[k];
++		if (ch == '\\') {
++			k++;
++		} else if (q != 0) {
++			if (ch == q)
++				q = 0;
++		} else if (ch == '/' && k + 1 < len && s[k + 1] == '*') {
++			for (k += 2; k + 1 < len && !(s[k] == '*' &&
++					s[k + 1] == '/'); k++)
++				;
++			k++;
++		} else if (ch == '"' || ch == '\'') {
++			q = ch;
++		} else if (ch == '{') {
++			depth++;
++			nested = true;
++		} else if (ch == '}' && depth-- == 0) {
++			break;
++		}
++	}
++	if (k > len)
++		k = len;
++	*to = k;
++	if (!html_rl_vars_in(v, s + i, k - i))
++		return 0;
++	return nested ? -1 : 1;
++}
++
++static bool html_rl_ss_sheet(const uint8_t *s, size_t len,
++		const struct html_rl_vars *vars)
+ {
+ 	/* per open block: 0 declarations, 1 rules, 2 keyframe steps */
+ 	int kind[64];
+@@ -11735,7 +11816,9 @@
+ 		if (depth > 0 && kind[depth - 1] != 1) {
+ 			/* declarations, or keyframe steps: blocks only */
+ 			if (ch == '{') {
+-				if (depth >= 64)
++				/* (unit 886: a rule nested in a rule: its
++				 * subject was left out) */
++				if (depth >= 64 || kind[depth - 1] == 0)
+ 					return false;
+ 				kind[depth++] = 0;
+ 			} else if (ch == '}') {
+@@ -11794,6 +11877,18 @@
+ 				continue;
+ 			}
+ 			/* a style rule: each selector of [a, i) */
++			if (vars != NULL) {	/* unit 886 */
++				size_t to;
++				int u = html_rl_vars_block(vars, s, len, i + 1,
++						&to);
++				if (u < 0)
++					return false;
++				if (u == 0) {
++					i = to;
++					sel = i + 1;
++					continue;
++				}
++			}
+ 			kind[depth++] = 0;
+ 			for (st = a; st < i; st = e + 1) {
+ 				int pd = 0;
+@@ -11857,7 +11952,7 @@
+ 		size_t size = 0;
+ 		data = content_get_source_data(c->stylesheets[added[k]].sheet,
+ 				&size);
+-		ok = data != NULL && html_rl_ss_sheet(data, size);
++		ok = data != NULL && html_rl_ss_sheet(data, size, NULL);
+ 	}
+ 	/* a subject the root matches: its style reaches every element */
+ 	memset(&rel, 0, sizeof(rel));
+@@ -11878,6 +11973,145 @@
+ 	return ok;
+ }
+ 
++/* Unit 886: the attribute test at st[at], where another element is its
++ * selector's subject: may it be the root it tests? Not if what stands before
++ * it in its compound is not the root's (body[style] .x), nor in :has(), which
++ * looks at what is below. */
++static bool html_rl_attr_on_root(const uint8_t *st, size_t len, size_t at,
++		const struct html_rl_struct_el *root)
++{
++	int hops;
++
++	for (hops = 0; hops < 16; hops++) {
++		struct html_rl_struct_cp cp;
++		size_t p, n, k;
++		int depth = 0;
++		bool may;
++
++		memset(&cp, 0, sizeof(cp));
++		html_rl_struct_parse_cp(st, html_rl_struct_back(st, at), at,
++				&cp);
++		may = html_rl_struct_cp_matches(&cp, root);
++		html_rl_struct_cp_free(&cp);
++		if (!may)
++			return false;
++		p = html_rl_attr_enclosing_paren(st, at);
++		if (p == HTML_RL_UNSURE || p == HTML_RL_TOP)
++			return true;
++		n = p;
++		while (n > 0 && html_rl310_is_namech(st[n - 1]))
++			n--;
++		if (n == 0 || st[n - 1] != ':')
++			return true;
++		if (p - n == 3 && html_rl310_cieq(st + n, "has", 3))
++			return false;
++		/* the function's own element, if its argument ends here */
++		for (k = at; k < len; k++) {
++			uint8_t ch = st[k];
++			if (ch == '[' || ch == '(')
++				depth++;
++			else if (depth == 0 && (ch == ')' || ch == ','))
++				break;
++			else if (ch == ']' || ch == ')')
++				depth--;
++			else if (depth == 0 && (html_rl310_is_ws(ch) ||
++					ch == '>' || ch == '+' || ch == '~' ||
++					ch == '{' || ch == '}'))
++				return true;
++		}
++		at = n - 1;
++	}
++	return true;
++}
++
++/* Unit 886: can a style attribute on the root make another element match? */
++static bool html_rl_root_style_selects(html_content *c, dom_node *root)
++{
++	struct html_rl_struct_el rel;
++	unsigned int si;
++	bool r = false;
++
++	memset(&rel, 0, sizeof(rel));
++	rel.tag = html_rl_struct_tag(root);
++	rel.id = html_rl_struct_attr(root, corestring_dom_id);
++	rel.cls = html_rl_struct_attr(root, corestring_dom_class);
++	rel.node = root;
++	for (si = STYLESHEET_START; !r && si < c->stylesheet_count; si++) {
++		struct hlcache_handle *sh = c->stylesheets[si].sheet;
++		const uint8_t *s, *at;
++		size_t size = 0;
++		if (sh == NULL || c->stylesheets[si].unused)
++			continue;
++		s = content_get_source_data(sh, &size);
++		if (s == NULL || size == 0) {
++			r = content_get_status(sh) != CONTENT_STATUS_DONE;
++			continue;
++		}
++		for (at = s; !r && (at = memchr(at, '[', size -
++				(size_t) (at - s))) != NULL; at++) {
++			size_t i = (size_t) (at - s), j = i + 1;
++			while (j < size && (html_rl310_is_ws(s[j]) ||
++					s[j] == '*' || s[j] == '|'))
++				j++;
++			r = html_rl_attr_name_at(s, size, j, "style", 5) &&
++				!html_rl_attr_compound_subject(s, size, i) &&
++				html_rl_attr_on_root(s, size, i, &rel);
++		}
++	}
++	free(rel.tag);
++	free(rel.id);
++	free(rel.cls);
++	return r;
++}
++
++/* Unit 886: the scope for a change of the root's custom properties, was ->
++ * now: the subjects of the rules that read one that changed. (An element with
++ * var() in its style attribute is for the walk to see.) false: none. */
++static bool html_rl_varscope_build(html_content *c, const css_custom_env *was,
++		const css_custom_env *now)
++{
++	struct html_rl_vars v;
++	unsigned int si;
++	bool ok;
++	int k;
++
++	html_rl_rootscope_clear();
++	v.n = css_custom_env_changed(was, now, v.name, HTML_RL_VARS_MAX);
++	ok = v.n >= 0 && c->shadow_css == NULL;
++	for (k = 0; ok && k < v.n; k++) {
++		const char *d = lwc_string_data(v.name[k]);
++		size_t i, l = lwc_string_length(v.name[k]);
++		for (i = 0; ok && i < l; i++)	/* no name that needs escapes */
++			ok = d[i] == '-' || d[i] == '_' ||
++				(uint8_t) d[i] >= 0x80 ||
++				isalnum((uint8_t) d[i]);
++	}
++	html_rl_rootscope_n = 0;
++	for (si = STYLESHEET_START; ok && si < c->stylesheet_count; si++) {
++		struct hlcache_handle *sh = c->stylesheets[si].sheet;
++		const uint8_t *data, *at;
++		size_t size = 0;
++		if (sh == NULL || c->stylesheets[si].unused)
++			continue;
++		data = content_get_source_data(sh, &size);
++		if ((data == NULL || size == 0) &&
++		    content_get_status(sh) == CONTENT_STATUS_DONE)
++			continue;
++		ok = data != NULL && size != 0;
++		for (at = data; ok && (at = memchr(at, '@', size -
++				(size_t) (at - data))) != NULL; at++)
++			ok = size - (size_t) (at - data) < 7 ||
++				!html_rl_rs_ieq(at, "@import", 7);
++		if (ok && html_rl_vars_in(&v, data, size))
++			ok = html_rl_ss_sheet(data, size, &v);
++	}
++	if (!ok)
++		html_rl_rootscope_clear();
++	else
++		html_rl_scope_kind = 4;
++	return ok;
++}
++
+ /* Patch 542 (unit 655): the scope for sheets pruned from the cascade --
+  * the subjects of every selector in a sheet whose element has left the
+  * document and whose content is DONE (prune frees those, so the scan
+@@ -11937,7 +12171,7 @@
+ 			html_rl_rootscope_clear();
+ 			return false;
+ 		}
+-		if (!html_rl_ss_sheet(data, size)) {
++		if (!html_rl_ss_sheet(data, size, NULL)) {
+ 			macsurf_debug_log_writef("LIFE rebuild local: "
+ 				"sheet removal: a removed selector cannot "
+ 				"be scoped, walking all");
+@@ -12486,6 +12720,73 @@
+ 	return true;
+ }
+ 
++/* Unit 886: may el read a custom property of the root's that changed: is it a
++ * subject of the scope's, has it var() in its style attribute; or has it no
++ * box, but a child of its has (display: contents)? */
++static bool html_rl_env_user(dom_node *el)
++{
++	dom_string *s = NULL;
++	dom_node *ch = NULL, *nx;
++	bool hit = false;
++
++	if (html_rl_rootscope_n > 0 && !html_rl_rootscope_skips(el))
++		return true;
++	if (dom_element_get_attribute((dom_element *) el, corestring_dom_style,
++			&s) == DOM_NO_ERR && s != NULL) {
++		const char *d = dom_string_data(s);
++		size_t i, n = dom_string_byte_length(s);
++		for (i = 0; !hit && i + 4 <= n; i++)
++			hit = strncasecmp(d + i, "var(", 4) == 0;
++		dom_string_unref(s);
++	}
++	if (hit || box_for_node(el) != NULL)
++		return hit;
++	if (dom_node_get_first_child(el, &ch) != DOM_NO_ERR)
++		return true;
++	while (ch != NULL) {
++		dom_node_type type;
++		if (dom_node_get_node_type(ch, &type) == DOM_NO_ERR &&
++		    type == DOM_ELEMENT_NODE && box_for_node(ch) != NULL)
++			hit = true;
++		nx = NULL;
++		if (hit || dom_node_get_next_sibling(ch, &nx) != DOM_NO_ERR)
++			nx = NULL;
++		dom_node_unref(ch);
++		ch = nx;
++	}
++	return hit;
++}
++
++/* Unit 886: ch, whose reference it takes, and its siblings onto the walk's
++ * stack. NULL, or why not. */
++static const char *html_rl_noop_push(struct html_rl_noop_frame **st, int *nst,
++		int *cst, dom_node *ch, const css_computed_style *ps,
++		css_custom_env *pe, const css_custom_env *po)
++{
++	while (ch != NULL) {
++		dom_node *nx = NULL;
++		if (*nst == *cst) {
++			struct html_rl_noop_frame *a = realloc(*st,
++					sizeof(**st) * *cst * 2);
++			if (a == NULL) {
++				dom_node_unref(ch);
++				return "no memory";
++			}
++			*st = a;
++			*cst *= 2;
++		}
++		(*st)[*nst].n = ch;
++		(*st)[*nst].ps = ps;
++		(*st)[*nst].pe = pe;
++		(*st)[*nst].po = po;
++		(*nst)++;
++		if (dom_node_get_next_sibling(ch, &nx) != DOM_NO_ERR)
++			nx = NULL;
++		ch = nx;
++	}
++	return NULL;
++}
++
+ static int html_rl_doc_noop(html_content *c, const char *what)
+ {
+ 	extern double macos9_micros(void);
+@@ -12500,6 +12801,7 @@
+ 	bool skip_walk = false;	/* patch 541 */
+ 	bool rem_scope = false;	/* patch 542: detached DONE sheets scanned */
+ 	bool rem_kept = false;	/* patch 542: removal scope stood on the diff */
++	bool env_walk = false;	/* unit 886: every environment hung over */
+ 	/* Patch 447: the elements whose style the sheet change changes.
+ 	 * Patch 451: for a sheet removal and a root change too -- they run
+ 	 * inside a local change whose mark state is saved and cleared around
+@@ -12626,7 +12928,8 @@
+ 	/* Patch 538: a scope takes styles as the boxes hold them -- only
+ 	 * when they hold this context's cascade (no sheet in flight, the
+ 	 * tree built with this generation) */
+-	if (html_rl_rootscope_n >= 0 && html_rl_scope_kind == 1 &&
++	if (html_rl_rootscope_n >= 0 &&
++	    (html_rl_scope_kind == 1 || html_rl_scope_kind == 4) &&
+ 	    (use_live || c->rl_boxes_gen == 0 ||
+ 	     c->rl_boxes_gen != c->rl_ctx_gen)) {
+ 		html_rl_rootscope_clear();
+@@ -12737,6 +13040,7 @@
+ 		st[nst].n = root;	/* the reference moves into the stack */
+ 		st[nst].ps = NULL;
+ 		st[nst].pe = NULL;
++		st[nst].po = NULL;
+ 		nst++;
+ 	}
+ 	while (nst > 0 && why == NULL) {
+@@ -12747,6 +13051,7 @@
+ 		dom_node *ch = NULL;
+ 		dom_node_type type;
+ 		bool walk = true;
++		const css_custom_env *old_env = NULL;	/* unit 886 */
+ 
+ 		if (dom_node_get_node_type(f.n, &type) != DOM_NO_ERR ||
+ 		    type != DOM_ELEMENT_NODE) {
+@@ -12757,6 +13062,35 @@
+ 		 * the box holds (its children cascaded against it); no box:
+ 		 * nothing under it is rendered or changes */
+ 		if (f.n != root && html_rl_rootscope_n >= 0 &&
++		    html_rl_scope_kind == 4 && f.ps != root_new &&
++		    (!env_walk || !html_rl_env_user(f.n))) {
++			/* Unit 886: the root's style attribute: the root's
++			 * children are as they were, and this one reads no
++			 * custom property that changed. It keeps its style, and
++			 * its own custom properties hang from what its parent
++			 * has now. */
++			struct box *sb = env_walk ? box_for_node(f.n) : NULL;
++			if (sb != NULL && sb->styles == NULL)
++				why = "a box without its own styles";
++			if (sb != NULL && why == NULL) {
++				old_env = sb->custom_env;
++				if (css_custom_env_reparent(&sb->custom_env,
++						f.po, f.pe) != CSS_OK)
++					why = "no memory";
++				env_swaps++;
++			}
++			if (sb != NULL && why == NULL &&
++			    !(sb->flags & IS_REPLACED) && sb->object == NULL &&
++			    dom_node_get_first_child(f.n, &ch) == DOM_NO_ERR)
++				why = html_rl_noop_push(&st, &nst, &cst, ch,
++						sb->styles->styles[
++						CSS_PSEUDO_ELEMENT_NONE],
++						sb->custom_env, old_env);
++			dom_node_unref(f.n);
++			continue;
++		}
++		if (f.n != root && html_rl_rootscope_n >= 0 &&
++		    html_rl_scope_kind != 4 &&
+ 		    html_rl_rootscope_skips(f.n)) {
+ 			extern int nscss_reset_node_data(dom_node *node);
+ 			struct box *sb = box_for_node(f.n);
+@@ -12791,6 +13125,7 @@
+ 					st[nst].ps = sb->styles->styles[
+ 						CSS_PSEUDO_ELEMENT_NONE];
+ 					st[nst].pe = sb->custom_env;
++					st[nst].po = NULL;
+ 					nst++;
+ 					dom_node_get_next_sibling(ch, &nx);
+ 					ch = nx;
+@@ -12900,6 +13235,25 @@
+ 			why = "a box without its own styles";
+ 		} else {
+ 			why = html_rl_noop_diff(box, box->styles, ns);
++			old_env = box->custom_env;	/* unit 886 */
++			if (f.n == root && html_rl_scope_kind == 4 &&
++			    html_rl_rootscope_n >= 0 &&
++			    !css_custom_env_equal(old_env, env)) {
++				/* Unit 886: its custom properties too: who
++				 * reads one is styled again */
++				env_walk = html_rl_varscope_build(c, old_env,
++						env);
++				if (env_walk)
++					macsurf_debug_log_writef("LIFE rebuild "
++						"local: %s: custom properties, "
++						"scoped to %d selector "
++						"subject(s)", what,
++						html_rl_rootscope_n);
++				else
++					macsurf_debug_log_writef("LIFE rebuild "
++						"local: %s: custom properties, "
++						"every element walked", what);
++			}
+ 			/* Patch 539: a custom property is no computed style --
+ 			 * html.vx { --v: blue } changes the root's environment
+ 			 * and not its style. A box whose style stays takes the
+@@ -12909,7 +13263,9 @@
+ 			if (why == NULL &&
+ 			    !css_custom_env_equal(box->custom_env, env)) {
+ 				if (html_rl_rootscope_n >= 0 &&
+-				    f.n != root) {
++				    f.n != root &&
++				    !(env_walk && css_custom_env_own_equal(
++						box->custom_env, env))) {
+ 					/* Patch 541: a scoped walk skips
+ 					 * the elements below -- the var()
+ 					 * users this environment reaches:
+@@ -12960,7 +13316,10 @@
+ 				root_box = box;
+ 				why = NULL;
+ 				/* patch 538: everything inherits from it */
+-				if (html_rl_rootscope_n >= 0) {
++				if (html_rl_rootscope_n >= 0 &&
++				    (html_rl_scope_kind != 4 ||
++				     !html_rl_blank_same(c, box->style,
++						root_new))) {
+ 					html_rl_rootscope_clear();
+ 					macsurf_debug_log_writef("LIFE rebuild "
+ 						"local: %s: the root's style "
+@@ -13015,6 +13374,7 @@
+ 				st[nst].ps =
+ 					ns->styles[CSS_PSEUDO_ELEMENT_NONE];
+ 				st[nst].pe = env;
++				st[nst].po = old_env;
+ 				nst++;
+ 				dom_node_get_next_sibling(ch, &nx);
+ 				ch = nx;
+@@ -18572,6 +18932,16 @@
+ 			macsurf_debug_log_writef("LIFE rebuild local: root "
+ 				"change: scoped to %d selector subject(s)",
+ 				html_rl_rootscope_n);
++		else if (html_rl_style_as_class && html_rl_style_change &&
++			 c->shadow_css == NULL &&
++			 !html_rl_root_style_selects(c, el)) {
++			/* Unit 886: its style attribute, and no sheet selects
++			 * another element by one: it reaches them by what they
++			 * inherit only (the walk sees to that) */
++			html_rl_rootscope_clear();
++			html_rl_rootscope_n = 0;
++			html_rl_scope_kind = 4;
++		}
+ 		r = html_rl_doc_noop(c, "root change");
+ 		html_rl_rootscope_clear();
+ 		if (r == 0)
