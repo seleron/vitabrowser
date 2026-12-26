@@ -39549,7 +39549,24 @@ modules.
 
 **Gate.** gate891.log exit 0. Commit 9495517 (push pending).
 
-## 2026-12-26 -- unit 889 NOT landed (reverted before commit)
+## 2026-12-26 -- unit 893: boxes made while the page is parsed stay (renumbered from 892)
+
+Landed solo. QC took 892 for its follow-ups to 890-891 (bafe021); the
+parse-boxes unit is 893. Regenerated against the QC-889 base, so
+html.c no longer re-applies the QC 889 hunk. Solo fixes: `off_dropped`
+gates the off-clear on a text change, so a CSSOM flush queued before a
+disable cannot re-enable the sheet; a disable that finds no entry
+under the JS node drops every same-text entry left under the
+pre-rebuild node. New check: disable after `replaceWith` (the entry
+is filed under the old node).
+
+**Test.** `JS-893-parse`: 21 of 21. `JS-893-of-type`: 5 of 5.
+`JS-893-empty-style`: 21 of 21 (new: disable after replace).
+`CSS-big-inline` passes on a single rewrite.
+
+**Gate.** gate893.log exit 0. Commit e495067.
+
+## 2026-12-26 -- unit 892 NOT landed (reverted before commit)
 
 Recovered from Claude's sandbox (`base889`), gated as gate889.log: exit 1.
 Two failures on the 888 stack: (1) `JS-889-empty-style` 19/20 -- the
