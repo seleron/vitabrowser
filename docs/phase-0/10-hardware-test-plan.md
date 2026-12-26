@@ -39425,3 +39425,31 @@ The 927 screens of the wide run are as before; 255 pages with ASan: nothing foun
 **Left.** `IntersectionObserver` still says of everything that it is in view, once: what a page keeps for later is all loaded at the start. The first measurement of each task is still laid out whatever it costs.
 
 **Gate.** gate883.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 884: only what comes into view is loaded
+
+**Before**, `IntersectionObserver` told every page, once, that every element is in view. What a page keeps for later -- pictures, comments, adverts, "more" lists -- was all loaded at the start, and nothing came when the page was scrolled.
+
+**Now** it goes by the places:
+
+- The window or a `root` of its own, `rootMargin` (px and %), `threshold`, and what scrollers and `overflow: hidden` around the element cut off. The entries have their rects, ratio and root.
+- Each element is reported once at first, in view or not, and again when that or a threshold changes: after a layout, after any answered change, after a scroll of the page or of an element.
+- All observers are looked at together. The look asks for no layout of its own (with changes waiting it waits for theirs, half a second at most) and takes a fifth of the time at most, so a slow page scrolls as before.
+
+**A block that stayed where it was.** Found with the test page: a script takes a block out and puts it in elsewhere under the same parent, and a sibling is hidden (`display: none`). The hidden one has no box, was taken for the new one, and the move was not seen: the block stayed at its old place. (The same mistake as unit 881's first.) The order of the boxes is checked now when anything came or went, and the parent built again if it is another. (The check counted from the first box for every child; it takes one walk now, a list of thousands of children is no slower than before.)
+
+| two loads each, side by side (simulator) | before | now |
+|---|---|---|
+| guardian, CPU time | 3.1 and 4.0 s | 1.1 and 1.4 s |
+| guardian, fetches | 114 and 119 | 90 and 96 |
+| bbc, CPU time | 2.4 and 2.7 s | 1.9 and 2.5 s |
+| bbc, fetches | 111 and 112 | 94 and 101 |
+| rte | no difference | |
+
+**Test.** `JS-884-in-view`: 46 of 46, in Chromium too. The 927 screens of the wide run are as before; 256 pages with ASan: nothing found.
+
+**Left.** `ResizeObserver` still reports each element once and never again. An observer in an `<iframe>` goes by the frame's own window. The elements observed are kept as long as the observer watches them, also when they have left the page.
+
+**The gate's check.** The three stall pages end 6.8 s after their load and are left after 7: in one run the last was left before its result. Such a page is now measured once more, alone, with 15 s to end in, and must pass whole; no bound was moved.
+
+**Gate.** gate884.log exit 0, on the stack through the unit before it.

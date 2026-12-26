@@ -1084,6 +1084,7 @@ JS-881-in-place file:///app0:/testpages/JS-881-in-place.html
 JS-882-changes file:///app0:/testpages/JS-882-changes.html
 JS-882-random file:///app0:/testpages/JS-882-random.html
 JS-883-observed file:///app0:/testpages/JS-883-observed.html
+JS-884-in-view file:///app0:/testpages/JS-884-in-view.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5120,6 +5121,10 @@ echo "  JS-882-random: ${r882b:-no result} (gw title: R882: 90/90)"
 seg883=$(pgseg JS-883-observed); r883=$(echo "$seg883" | grep -o 'gw title: O883:.*' | tail -1); l883=$(echo "$seg883" | grep -c 'LIFE reformat #')
 echo "  JS-883-observed: ${r883:-no result}, $l883 layouts (gw title: O883: 404/404, at most 12)"
 [ "$r883" = "gw title: O883: 404/404" ] && [ "$l883" -le 12 ] || fail "observers measure together"
+# Unit 884: IntersectionObserver tells what is in view, again when that changes
+r884=$(pgseg JS-884-in-view | grep -o 'gw title: V884:.*' | tail -1)
+echo "  JS-884-in-view: ${r884:-no result} (gw title: V884: 46/46)"
+[ "$r884" = "gw title: V884: 46/46" ] || fail "IntersectionObserver"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -7484,17 +7489,24 @@ soft_pass() {
 # 119-128 in three runs of 2026-12-22 whose engine time was the same. When
 # that row is the only one that fails, the page is measured ONCE more, alone in
 # a fresh simulator after those jobs have ended, and must pass whole; the
-# bound does not move, so a real slowdown fails twice.
+# bound does not move, so a real slowdown fails twice. So is a page that was
+# left before its result (gate 884: they end 6.8 s after their load, with a
+# pause of a second before that, and are left after 7), with 15 s to end in.
 # timing_again RESULT NAME PLOTS ROW PAGE-ID PAGE: prints the result to judge
 timing_again() {
+	ta_x=${VITA_SETTLE_EXTRA_MS:-7000}
 	ta_n=${3:+$(grep -h -o 'STR [0-9] [^"]*FAIL' $3 2>/dev/null | sort -u)}
 	ta_t=${1#*/}; ta_t=${ta_t%% *}
-	if [ "$1" != "$2: $((ta_t - 1))/$ta_t passed" ] 2>/dev/null || \
+	if [ -z "$1" ]; then
+		ta_x=15000
+		echo "  $2: left before its result -- measuring once more, alone" >&2
+	elif [ "$1" != "$2: $((ta_t - 1))/$ta_t passed" ] 2>/dev/null || \
 	   [ "$(printf '%s\n' "$ta_n" | grep -c .)" -ne 1 ] || \
 	   ! printf '%s\n' "$ta_n" | grep -q "^STR $4 .*gap"; then
 		echo "$1"; return 0
+	else
+		echo "  $2: only timing row $4 failed (${ta_n#STR }) -- measuring once more, alone" >&2
 	fi
-	echo "  $2: only timing row $4 failed (${ta_n#STR }) -- measuring once more, alone" >&2
 	while kill -0 "${FORMS_JOB:-0x}" 2>/dev/null || kill -0 "${SLOW_JOB:-0x}" 2>/dev/null; do sleep 1; done
 	ta_d="$OUT/timing-again"
 	rm -rf "$ta_d"; mkdir -p "$ta_d/ux0:data/VitaBrowser"
@@ -7506,7 +7518,7 @@ timing_again() {
 	ta_h=$!
 	sleep 1
 	( cd "$ta_d" && VITA_SIM_AUTOTEST=1 \
-		VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
+		VITA_SETTLE_EXTRA_MS="$ta_x" \
 		timeout 900 "$NS/nsvita-sim" > "$ta_d/stdout.log" 2>&1 ) || true
 	kill $ta_h 2>/dev/null || true
 	ta_p=$(find "$ta_d" -name "*$5*.plot" 2>/dev/null)

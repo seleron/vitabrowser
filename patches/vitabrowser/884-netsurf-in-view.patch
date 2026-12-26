@@ -1,0 +1,476 @@
+# netsurf: IntersectionObserver says what is in view, and says it again when that changes (patch 884)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 883)
+#
+#
+# It said of everything, once, that it is in view: all that a page keeps for later
+# was loaded at the start. Now it goes by the places: the window or a root of its
+# own, rootMargin, thresholds, and what scrollers around the element cut off. It
+# is looked at after a layout, an answered change or a scroll, all observers
+# together, in a fifth of the time at most, and asks for no layout itself.
+# And a block that a script moves beside a hidden one goes where it was put: the
+# hidden one was taken for the change.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -4764,6 +4764,13 @@
+  * code here rather than something to silence. */
+ 
+ 
++/** Unit 884: the script side looks at what is observed (macsurf_qjs.c). */
++void vb_js_laid_out(struct content *c);
++__attribute__((weak)) void vb_js_laid_out(struct content *c)
++{
++	(void) c;
++}
++
+ static void html_reformat(struct content *c, int width, int height);
+ 
+ /* VitaBrowser unit 760: lay the document out again at the size it has. While
+@@ -6878,6 +6885,7 @@
+ 	}
+ #endif
+ 
++	vb_js_laid_out(c);	/* unit 884 */
+ 	macsurf_debug_log_writef("LIFE reformat #%ld: layout %ld ms (%dx%d)",
+ 		macos9_html_reformat_seq, (long)(ms_after - ms_before),
+ 		c->width, c->height);
+@@ -11106,7 +11114,8 @@
+ 		double t0, const char *what);
+ static int html_rl_block_whole(html_content *c, dom_node *el, struct box *b,
+ 		double t0, const char *what);	/* patch 440 (444: what) */
+-static bool html_rl_boxes_in_order(dom_node *pnode, struct box *pbox);
++static bool html_rl_boxes_in_order(dom_node *pnode, struct box *pbox,
++		bool strict);
+ 
+ /* Patch 404: a child-list change whose structural check found a rule that
+  * reaches the parent's children ("a structural rule matches a sibling":
+@@ -13793,19 +13802,27 @@
+ 	 * and an element without a box beside it -- a hidden one, or one that
+ 	 * came at the same time -- was taken for the change: it was built, and
+ 	 * the new text never showed */
+-	if (html_rl_change_inside && (nadd > 0 || nrem > 0)) {
++	bool inside = html_rl_change_inside;
++
++	/* Unit 884: or a block has another place among them, beside a hidden
++	 * one that was taken for the change (patch 440 below asks only if there
++	 * is none): it stayed where it was */
++	if ((nadd > 0 || nrem > 0) && (inside ||
++	    (pnode == html_rl_childlist_parent && !skip_over &&
++	     !html_rl_boxes_in_order(pnode, pbox, false)))) {
+ 		if (html_rl_noop_only || pbox->type != BOX_BLOCK ||
+ 		    pbox->parent == NULL || pbox->object != NULL ||
+ 		    HTML_RL_FRAME(pbox))
+-			RL_BNO("a change inside a child, and children in or "
+-				"out");
++			RL_BNO("a change inside a child or a move, and "
++				"children in or out");
+ 		html_rl_struct_hits_release(shits, &nshits);
+ 		for (i = 0; i < nadd; i++)
+ 			dom_node_unref(added[i]);
+ 		for (i = 0; i < nskip; i++)
+ 			dom_node_unref(skipped[i]);
+-		return html_rl_block_whole(c, pnode, pbox, t0,
+-				"a change inside a child of the block");
++		return html_rl_block_whole(c, pnode, pbox, t0, inside ?
++				"a change inside a child of the block" :
++				"a block moved beside one in or out");
+ 	}
+ 	/* Patch 378: a child-list change on this very parent that added or
+ 	 * removed no element with a box (a <script> appended to <html> or
+@@ -13822,7 +13839,7 @@
+ 	 * rebuild" painted them there. The parent is built again whole (a
+ 	 * flex box: 439's fallback below). */
+ 	if (nadd == 0 && nrem == 0 && pnode == html_rl_childlist_parent &&
+-	    !skip_over && !html_rl_boxes_in_order(pnode, pbox)) {
++	    !skip_over && !html_rl_boxes_in_order(pnode, pbox, true)) {
+ 		if (!html_rl_noop_only && pbox->type == BOX_BLOCK &&
+ 		    pbox->parent != NULL && pbox->object == NULL &&
+ 		    !HTML_RL_FRAME(pbox)) {
+@@ -19402,14 +19419,17 @@
+ }
+ 
+ /* Patch 440: are the boxes of pnode's element children, where they sit
+- * directly in pbox or in a line directly in it, in the DOM's order? (A
++ * directly in pbox or in a line directly in it, in the DOM's order? (strict: a
+  * child whose box sits anywhere else -- a float carrier, a deeper level --
+- * answers no: the caller rebuilds, which is right either way.) */
+-static bool html_rl_boxes_in_order(dom_node *pnode, struct box *pbox)
++ * answers no: the caller rebuilds, which is right either way.) Unit 884: each
++ * is looked for from the one before on, so a long list takes one walk; and if
++ * not strict floats are looked at as well and boxes elsewhere left out. */
++static bool html_rl_boxes_in_order(dom_node *pnode, struct box *pbox,
++		bool strict)
+ {
+ 	dom_node *ch = NULL, *nx;
+-	unsigned long last = 0;
+-	bool first = true, ok = true;
++	struct box *at = NULL, *in = NULL;	/* the one before, and in it */
++	bool ok = true;
+ 
+ 	if (dom_node_get_first_child(pnode, &ch) != DOM_NO_ERR)
+ 		return false;
+@@ -19419,26 +19439,29 @@
+ 		if (dom_node_get_node_type(ch, &type) == DOM_NO_ERR &&
+ 		    type == DOM_ELEMENT_NODE &&
+ 		    (b = box_for_node(ch)) != NULL) {
+-			unsigned long ti = 0, ii = 0, pos;
++			if (!strict && b->parent != NULL &&
++			    (b->parent->type == BOX_FLOAT_LEFT ||
++			     b->parent->type == BOX_FLOAT_RIGHT))
++				b = b->parent;
+ 			top = b->parent == pbox ? b :
+ 				(b->parent != NULL &&
+ 				 b->parent->parent == pbox) ? b->parent : NULL;
+ 			if (top == NULL) {
+-				ok = false;
+-				break;
++				ok = !strict;
++			} else if (top == at) {
++				/* after the one before in the same line */
++				for (q = in; q != NULL && q != b; q = q->next)
++					;
++				ok = q != NULL && q != in;
++				in = b;
++			} else {
++				for (q = at != NULL ? at : pbox->children;
++				     q != NULL && q != top; q = q->next)
++					;
++				ok = q != NULL;
++				at = top;
++				in = top != b ? b : NULL;
+ 			}
+-			for (q = pbox->children; q != NULL && q != top;
+-			     q = q->next)
+-				ti++;
+-			if (top != b)
+-				for (q = top->children; q != NULL && q != b;
+-				     q = q->next)
+-					ii++;
+-			pos = (ti << 16) | (ii & 0xffff);
+-			if (!first && pos <= last)
+-				ok = false;
+-			last = pos;
+-			first = false;
+ 		}
+ 		nx = NULL;
+ 		if (dom_node_get_next_sibling(ch, &nx) != DOM_NO_ERR)
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -450,6 +450,11 @@
+ static void
+ macos9_reconvert_slot_clear(int i)
+ {
++	extern void vb_js_laid_out(struct content *c);
++
++	/* unit 884: also what was answered without a layout of the page (it
++	 * only compares the pointer) */
++	vb_js_laid_out(g_pending[i].c);
+ 	macos9_reconvert_slot_drop_node(i);
+ 	g_pending[i].c = NULL;
+ 	g_pending[i].token = 0;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -245,6 +245,11 @@
+ 	 * JS_NewContextRaw on: the polyfill observes during the realm's
+ 	 * build, before heap->ctx and its generation are assigned. */
+ 	int mo_watch;
++	/* unit 884: the same for IntersectionObserver; seen_due: the page has
++	 * been laid out or scrolled since its elements were looked at, or a new
++	 * one is observed; seen_since: when it first was due and could not be */
++	bool seen_watch, seen_due;
++	double seen_since;
+ 	/* unit 643: when the window's load event was fired (0: not yet) */
+ 	double t_loaded;
+ 	struct qjs_realm_owner *next;
+@@ -11759,6 +11764,7 @@
+ 	qjs_scrolled_schedule();
+ }
+ 
++void vb_js_laid_out(struct content *c);		/* unit 884 */
+ void vb_js_scrolled(struct content *c, dom_node *node);
+ void vb_js_scrolled(struct content *c, dom_node *node)
+ {
+@@ -11768,6 +11774,7 @@
+ 
+ 	if (c == NULL || c->handler == NULL || c->handler->type() != CONTENT_HTML)
+ 		return;
++	vb_js_laid_out(c);
+ 	if (page)
+ 		node = (dom_node *) ((html_content *) c)->document;
+ 	if (node == NULL || !macsurf_qjs_event_type_live("scroll"))
+@@ -11782,6 +11789,132 @@
+ 	qjs_scrolled_schedule();
+ }
+ 
++/* Unit 884: what an IntersectionObserver watches is looked at when the page has
++ * been laid out or has scrolled, from the event loop and not more often than a
++ * fifth of the time allows. The look asks for no layout of its own: with
++ * changes waiting it waits for theirs, half a second at most. */
++static bool qjs_seen_sched;
++static double qjs_seen_next;
++
++static void qjs_seen_cb(void *p);
++
++static void qjs_seen_schedule(void)
++{
++	double wait;
++
++	if (qjs_seen_sched)
++		return;
++	wait = qjs_seen_next - macos9_micros();
++	qjs_seen_sched = macos9_schedule(wait <= 1000.0 ? 1 :
++			wait >= 2e6 ? 2000 : (int)(wait / 1000.0),
++			qjs_seen_cb, NULL) == NSERROR_OK;
++}
++
++static void qjs_seen_cb(void *p)
++{
++	extern int macos9_reconvert_pending_for(void *cv);
++	extern int macsurf_reconvert_in_progress;
++	struct qjs_realm_owner *o;
++	double t0 = macos9_micros(), took;
++	bool more = false;
++
++	(void) p;
++	qjs_seen_sched = false;
++	if (vb_mem_stop & 1)
++		return;
++again:
++	for (o = g_qjs_realm_owners; o != NULL; o = o->next) {
++		if (!o->seen_watch || !o->seen_due || o->ctx == NULL ||
++		    o->content == NULL)
++			continue;
++		if (((html_content *) o->content)->layout == NULL)
++			continue;	/* the first layout says so */
++		if (o->seen_since == 0)
++			o->seen_since = t0;
++		if (macsurf_reconvert_in_progress ||
++		    (macos9_reconvert_pending_for(o->content) &&
++		     t0 - o->seen_since < 500000.0)) {
++			more = true;
++			continue;
++		}
++		o->seen_due = false;
++		o->seen_since = 0;
++		qjs_geom_settle_begin();
++		qjs_task_push(MACSURF_JS_TASK_INTERNAL_NOTIFICATION);
++		macsurf_qjs__safe_eval(o->ctx, "if(typeof __vbLook=="
++				"='function')__vbLook();");
++		qjs_task_pop();
++		goto again;	/* the list may be another now */
++	}
++	took = macos9_micros() - t0;
++	qjs_seen_next = t0 + took + (took > 4000.0 ? 4.0 * took : 16000.0);
++	if (more)
++		qjs_seen_schedule();
++}
++
++/** The page has been laid out, or something in it has scrolled. */
++void vb_js_laid_out(struct content *c);
++void vb_js_laid_out(struct content *c)
++{
++	struct qjs_realm_owner *o;
++
++	for (o = g_qjs_realm_owners; o != NULL; o = o->next)
++		if (o->content == c && o->seen_watch) {
++			o->seen_due = true;
++			qjs_seen_schedule();
++		}
++}
++
++/* __vbLookSoon(): an element is observed */
++static JSValue qjs_look_soon(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct qjs_realm_owner *o = qjs_owner_for_ctx(ctx);
++
++	(void) this_val; (void) argc; (void) argv;
++	if (o != NULL) {
++		o->seen_watch = o->seen_due = true;
++		qjs_seen_schedule();
++	}
++	return JS_UNDEFINED;
++}
++
++/* __vbClips(element, root): the elements around it, up to the root, that show
++ * only what is inside them; undefined if it is not under the root */
++static JSValue qjs_look_clips(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	dom_node *n = argc > 0 ? qjs_get_node(argv[0]) : NULL;
++	dom_node *root = argc > 1 ? qjs_get_node(argv[1]) : NULL;
++	struct box *b = n != NULL ? box_for_node(n) : NULL;
++	JSValue out = JS_UNDEFINED;
++	uint32_t i = 0;
++
++	(void) this_val;
++	for (b = b != NULL ? b->parent : NULL; b != NULL; b = b->parent) {
++		if (b->node == NULL || b->style == NULL || b->parent == NULL ||
++		    b->type == BOX_INLINE)
++			continue;
++		if (b->node == root)
++			return JS_IsUndefined(out) ? JS_NewArray(ctx) : out;
++		if (css_computed_overflow_x(b->style) == CSS_OVERFLOW_VISIBLE &&
++		    css_computed_overflow_y(b->style) == CSS_OVERFLOW_VISIBLE)
++			continue;
++		if (b->parent->parent == NULL)
++			continue;	/* the body's is the window's */
++		if (JS_IsUndefined(out))
++			out = JS_NewArray(ctx);
++		macsurf_dom_node_ref(b->node);
++		JS_SetPropertyUint32(ctx, out, i++,
++				qjs_wrap_any_node(ctx, b->node));
++	}
++	if (root != NULL) {
++		JS_FreeValue(ctx, out);
++		return JS_UNDEFINED;
++	}
++	return JS_IsUndefined(out) ? JS_NewArray(ctx) : out;
++}
++
+ /* fixes1013 - SCROLL AND RESIZE, dispatched at last.
+  *
+  * These were the one part of the 1f fan-out with no libdom path: they do not
+@@ -21263,6 +21396,8 @@
+ 	/* patch 317 (doc 21): the C MutationObserver record queue */
+ 	qjs_set_func(ctx, global, "__msQueueMutation", qjs_ms_queue_mutation, 6);
+ 	qjs_set_func(ctx, global, "__msMutWatch", qjs_ms_mut_watch, 0);
++	qjs_set_func(ctx, global, "__vbLookSoon", qjs_look_soon, 0);
++	qjs_set_func(ctx, global, "__vbClips", qjs_look_clips, 2);
+ 	qjs_set_func(ctx, global, "__msMutHits", qjs_ms_mut_hits, 2); /* patch 524 */
+ 	qjs_set_func(ctx, global, "__msMutClock", qjs_ms_mut_clock, 0);
+ 	qjs_set_func(ctx, global, "__msDocTree", qjs_ms_doc_tree, 3); /* patch 525 */
+@@ -22189,34 +22324,102 @@
+ 		"};"
+ 		"ResizeObserver.prototype.disconnect=function(){this._targets=[];};"
+ 		"G.ResizeObserver=ResizeObserver;"
+-		"var seen=together(function(el){"
+-				"var r=(el.getBoundingClientRect&&el.getBoundingClientRect())||"
+-					"{top:0,left:0,bottom:0,right:0,width:0,height:0,x:0,y:0};"
+-				"return {target:el,isIntersecting:true,"
+-					"intersectionRatio:1,boundingClientRect:r,"
+-					"intersectionRect:r,rootBounds:null,"
+-					"time:(typeof performance!=='undefined'&&performance.now)?"
+-						"performance.now():0};"
+-		"});"
+-		"function IntersectionObserver(cb,opts){"
+-			"this._cb=cb;this._opts=opts||{};this._targets=[];"
+-			"this.root=(opts&&opts.root)||null;"
+-			"this.rootMargin=(opts&&opts.rootMargin)||'0px';"
+-			"this.thresholds=[0];"
+-		"}"
+-		"IntersectionObserver.prototype.observe=function(el){"
+-			"if(!el)return;"
+-			"try{__msLife('WANT IntersectionObserver.observe '"
+-			"+((el.id||el.tagName)||'?')+' (always intersecting)');}"
+-			"catch(_){}"
+-			"if(this._targets.indexOf(el)<0)this._targets.push(el);"
+-			"seen(this,el);"
+-		"};"
+-		"IntersectionObserver.prototype.unobserve=function(el){"
+-			"var i=this._targets.indexOf(el);if(i>=0)this._targets.splice(i,1);"
+-		"};"
+-		"IntersectionObserver.prototype.disconnect=function(){this._targets=[];};"
+-		"IntersectionObserver.prototype.takeRecords=function(){return [];};"
++		/* Unit 884: watched holds the observers with something to watch, the
++		 * oldest first; __vbLook is called by qjs_seen_cb */
++		"var watched=[],soon=__vbLookSoon,clips=__vbClips;\n"
++		"function rect(e){return e.getBoundingClientRect()||{top:0,left"
++		":0,bottom:0,right:0,width:0,height:0,x:0,y:0};}\n"
++		"function box(l,t,r,b){return new DOMRect(l,t,r-l,b-t);}\n"
++		"function margins(s){\n"
++		"var p=String(s===undefined||s===null||s===''?'0px':s).trim().s"
++		"plit(/\\s+/).map(function(v){\n"
++		"var m=/^([-+]?(?:\\d+\\.?\\d*|\\.\\d+))(px|%)$/.exec(v)||(/^[-"
++		"+]?0+$/.test(v)?[0,0,'px']:null);\n"
++		"if(!m)throw new DOMException(\"Failed to construct 'Intersecti"
++		"onObserver': rootMargin must be specified in pixels or percent"
++		".\",'SyntaxError');\n"
++		"return [+m[1],m[2]];});\n"
++		"if(p.length>4)throw new DOMException(\"Failed to construct 'In"
++		"tersectionObserver': Extra text found at the end of rootMargin"
++		".\",'SyntaxError');\n"
++		"return [p[0],p[1]||p[0],p[2]||p[0],p[3]||p[1]||p[0]];}\n"
++		"function IntersectionObserver(cb,opts){\n"
++		"if(typeof cb!=='function')throw new TypeError(\"Failed to cons"
++		"truct 'IntersectionObserver': parameter 1 is not of type 'Func"
++		"tion'.\");\n"
++		"opts=opts||{};\n"
++		"var m=margins(opts.rootMargin),h=opts.threshold;\n"
++		"h=h===undefined||h===null?[0]:typeof h==='object'?Array.protot"
++		"ype.map.call(h,Number):[+h];\n"
++		"if(!h.length)h=[0];\n"
++		"h.forEach(function(v){if(v!==v)throw new TypeError(\"Failed to"
++		" construct 'IntersectionObserver': The provided double value i"
++		"s non-finite.\");if(v<0||v>1)throw new RangeError(\"Failed to "
++		"construct 'IntersectionObserver': Threshold values must be num"
++		"bers between 0 and 1\");});\n"
++		"h.sort(function(a,b){return a-b;});\n"
++		"Object.defineProperty(this,'_o',{value:{cb:cb,m:m,t:[]}});\n"
++		"this.root=opts.root||null;\n"
++		"this.rootMargin=m.map(function(v){return v[0]+v[1];}).join(' '"
++		");\n"
++		"this.thresholds=Object.freeze(h);}\n"
++		"IntersectionObserver.prototype.observe=function(el){\n"
++		"if(!el||el.nodeType!==1)throw new TypeError(\"Failed to execut"
++		"e 'observe' on 'IntersectionObserver': parameter 1 is not of t"
++		"ype 'Element'.\");\n"
++		"var t=this._o.t,i;\n"
++		"for(i=0;i<t.length;i++)if(t[i].el===el)return;\n"
++		"t.push({el:el,at:-1,seen:false});\n"
++		"if(watched.indexOf(this)<0)watched.push(this);\n"
++		"soon();};\n"
++		"function gone(o){var i=watched.indexOf(o);if(i>=0)watched.spli"
++		"ce(i,1);}\n"
++		"IntersectionObserver.prototype.unobserve=function(el){\n"
++		"var t=this._o.t,i;\n"
++		"for(i=0;i<t.length;i++)if(t[i].el===el){t.splice(i,1);break;}\n"
++		"if(!t.length)gone(this);};\n"
++		"IntersectionObserver.prototype.disconnect=function(){this._o.t"
++		".length=0;gone(this);};\n"
++		"IntersectionObserver.prototype.takeRecords=function(){return ["
++		"];};\n"
++		"function look(){\n"
++		"var now=performance.now(),calls=[],w=innerWidth,h=innerHeight,"
++		"ce=[],cr=[];\n"
++		"watched.forEach(function(o){\n"
++		"var d=o.root&&o.root.nodeType===1?o.root:null,q=d?rect(d):{lef"
++		"t:0,top:0,right:w,bottom:h},m=o._o.m,list=[],\n"
++		"qw=q.right-q.left,qh=q.bottom-q.top;\n"
++		"function by(v,of){return v[1]==='%'?v[0]*of/100:v[0];}\n"
++		"var L=q.left-by(m[3],qw),T=q.top-by(m[0],qh),R=q.right+by(m[1]"
++		",qw),B=q.bottom+by(m[2],qh);\n"
++		"o._o.t.forEach(function(t){\n"
++		"var r,c,i,k,x,l=0,u=0,g=0,b=0,hit=false,part=0,at=0;\n"
++		"if(t.el.isConnected){\n"
++		"r=rect(t.el);c=r.width||r.height||r.left||r.top?clips(t.el,d):"
++		"undefined;\n"
++		"if(c){\n"
++		"l=r.left;u=r.top;g=r.right;b=r.bottom;hit=true;\n"
++		"for(i=0;i<c.length&&hit;i++){\n"
++		"k=ce.indexOf(c[i]);if(k<0){k=ce.length;ce.push(c[i]);cr.push(r"
++		"ect(c[i]));}\n"
++		"x=cr[k];l=Math.max(l,x.left);u=Math.max(u,x.top);g=Math.min(g,"
++		"x.right);b=Math.min(b,x.bottom);hit=l<=g&&u<=b;}\n"
++		"l=Math.max(l,L);u=Math.max(u,T);g=Math.min(g,R);b=Math.min(b,B"
++		");hit=hit&&l<=g&&u<=b;}}\n"
++		"if(hit){k=r.width*r.height;part=k?Math.min(1,(g-l)*(b-u)/k):1;\n"
++		"while(at<o.thresholds.length&&o.thresholds[at]<=part)at++;}\n"
++		"if(at===t.at&&hit===t.seen)return;\n"
++		"t.at=at;t.seen=hit;\n"
++		"list.push({target:t.el,isIntersecting:hit,intersectionRatio:pa"
++		"rt,boundingClientRect:r||box(0,0,0,0),\n"
++		"intersectionRect:hit?box(l,u,g,b):box(0,0,0,0),rootBounds:box("
++		"L,T,R,B),time:now});});\n"
++		"if(list.length)calls.push(o,list);});\n"
++		"for(var i=0;i<calls.length;i+=2)\n"
++		"try{calls[i]._o.cb.call(calls[i],calls[i+1],calls[i]);}\n"
++		"catch(x){try{__msLife('observer callback THREW '+((x&&x.messag"
++		"e)||x));}catch(_){}}}\n"
++		"Object.defineProperty(G,'__vbLook',{value:look});\n"
+ 		"G.IntersectionObserver=IntersectionObserver;"
+ 		"})(this);");
+ 
