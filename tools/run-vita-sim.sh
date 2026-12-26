@@ -1060,6 +1060,7 @@ JS-857-moved file:///app0:/testpages/JS-857-moved.html
 JS-858-repeats file:///app0:/testpages/JS-858-repeats.html
 JS-859-hyphens file:///app0:/testpages/JS-859-hyphens.html
 JS-860-card file:///app0:/testpages/JS-860-card.html
+JS-861-full file:///app0:/testpages/JS-861-full.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4873,6 +4874,41 @@ short: $s860, 0 from the card, 0 written, 0 damaged
 anew: $s860, 0 from the card, 1 written, 0 damaged
 changed: 32 things, 478e5a39, 0 from the card, 0 written, 0 damaged
 EOT
+# Unit 861: pages that need more memory than there is, one after the other in a heap of 160 MiB, then an ordinary one; and pages left while they load.
+d861="$OUT/full861"; rm -rf "$d861"; mkdir -p "$d861/ux0:data/VitaBrowser" "$d861/www"; ln -s "$OUT/run/app0:" "$d861/app0:"
+echo off > "$d861/ux0:data/VitaBrowser/netlog.cfg"; p861=${P861:-31238}
+gcc -shared -fPIC -O2 -o "$d861/memcap.so" "$ROOT/tools/vita-sim/memcap.c" -ldl
+for m861 in objects elements inner canvases loop; do cp "$ROOT/testpages/pages/JS-861-full.html" "$d861/www/JS-861-full-$m861.html"; done
+python3 - "$d861/www" "$((p861 + 1))" <<'PY'
+import sys
+w, port = sys.argv[1:]
+row = '<div class=c%d><b>row %d</b> <i>text</i></div>\n'
+body = ''.join(row % (i % 200, i) for i in range(30000))
+open(w + '/big.html', 'w').write('<!DOCTYPE html><title>FM861: big</title><body>' + body * 20)
+for i in range(4):	# its script never comes: it is left while it loads
+	open(w + '/left%d.html' % i, 'w').write('<!DOCTYPE html><title>left</title><body>' + body +
+		'<script src="http://127.0.0.1:%s/never%d.js"></script>' % (port, i))
+for i in range(2):
+	open(w + '/small%d.html' % i, 'w').write('<!DOCTYPE html><title>small</title><body><p>small<script>document.title = "FM861: small " + (6 * 13)</script>')
+PY
+python3 -c 'import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(64); time.sleep(90)' "$((p861 + 1))" & l861=$!
+run861() { # name, MiB of heap, first page; the script on stdin
+	mkdir -p "$d861/$1"; cat > "$d861/$1/script.txt"; ln -sfn "$d861/app0:" "$d861/$1/app0:"; cp -r "$d861/ux0:data" "$d861/$1/"
+	( cd "$d861/$1" && LD_PRELOAD="$d861/memcap.so" VITA_SIM_HEAP_MB=$2 VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d861/$1/script.txt" VITA_SIM_OUT="$d861/$1" \
+		VITA_SIM_REMOTE_PORT=$4 timeout 60 "$NS/nsvita-sim" "file://$d861/www/$3" > "$d861/$1/out" 2>&1; echo "ended $?" > "$d861/$1/rc" ) || true
+}
+w861="file://$d861/www"
+{ for m861 in elements inner canvases loop big; do echo "wait 4500"; case $m861 in big) echo "nav $w861/big.html";; *) echo "nav $w861/JS-861-full-$m861.html";; esac; done
+  printf 'wait 4500\nnav %s/small0.html\nwait 300\ndone 5000\nsettle 100\nquit\n' "$w861"; } | run861 full 160 JS-861-full-objects.html $p861 &
+{ for m861 in 1 2 3; do printf 'wait 1200\nnav %s/left%s.html\n' "$w861" $m861; done; printf 'wait 1200\nnav %s/small0.html\nwait 700\ndone 5000\nwait 600\nnav %s/small1.html\nwait 300\ndone 5000\nquit\n' "$w861" "$w861"; } | run861 left 2000 left0.html $((p861 + 2)) &
+wait %% 2>/dev/null || true; wait $! 2>/dev/null || true
+while kill -0 $l861 2>/dev/null && ! { [ -s "$d861/full/rc" ] && [ -s "$d861/left/rc" ]; }; do sleep 0.2; done; kill $l861 2>/dev/null || true
+f861="$d861/full/ux0:data/VitaBrowser/log.txt"; e861="$d861/left/ux0:data/VitaBrowser/log.txt"
+c861=$(grep -ac 'the page is closed for the error page -> 0' "$f861" 2>/dev/null || true); b861=$(grep -ac 'the page is gone, reserve back' "$f861" 2>/dev/null || true)
+t861=$(grep -ao 'title: FM861.*' "$f861" 2>/dev/null | tail -1); k861=$(grep -a 'mem\[page done\]' "$e861" 2>/dev/null | tail -1 | sed 's/.*heap in use \([0-9]*\) KiB.*/\1/')
+echo "  JS-861-full: six pages that fill the heap: $c861 closed for an error page (6), the memory back $b861 times (6), then \"${t861:-nothing}\" (title: FM861: small 78), $(cat "$d861/full/rc" 2>/dev/null) (ended 0); four pages left while they load: ${k861:-?} KiB in use after them (45000 or less)"
+[ "$c861" = 6 ] && [ "$b861" = 6 ] && [ "$t861" = "title: FM861: small 78" ] && [ "$(cat "$d861/full/rc")" = "ended 0" ] && [ "${k861:-99999}" -le 45000 ] || fail "pages that need more memory than there is"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

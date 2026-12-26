@@ -38990,3 +38990,34 @@ Taken out one by one: the file's hash (the damaged one is read; it happened to g
 **On the Vita:** the files compile for it, not run. To look at: `LIFE script cache:` in netsurf.log on the second visit of a site, against `JSPHASE ... compile=` of the first.
 
 **Gate.** gate860.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 861: a page that fills the memory is closed, not the browser
+
+**Measured** (`tools/vita-sim/memcap.c`, new: the simulator with a heap that ends, as the console's does at 192 MiB). Seven pages that go on until the heap is full, then an ordinary page:
+- Buffers and strings end at the limit QuickJS has, and the next page opens.
+- Script objects, elements, canvases, `innerHTML` and a document of 30 MB: the heap is full, and the next page never opens, five of five. One of them crashed.
+
+And without any such page: the document of a page left while it loads stayed until the browser was closed (its state remains "loading", the cache took it for one that is still wanted), that of any other page for up to 20 s. Eight pages of 1.2 to 5 MB opened one after the other, four of them left while they loaded: 410 MiB in use at the end.
+
+**Fix (patch 861).**
+- `vita/memguard.c`: `malloc` and its like are wrapped at the link. 5 MiB are held back. The first request of 256 KB or less that fails gets them; larger ones fail, as before: a picture that does not fit is no reason to close a page.
+- Once a third of that is used, the page's scripts, its parser and its boxes stop where they are.
+- The main loop then collects the scripts' garbage and empties the caches. If the reserve and as much again fits, the page stays, up to three times in a minute. If not, the error page takes its place: "This page needs more memory than there is. It was closed so that the browser can go on." Another 1 MiB is held back for the way there.
+- A document goes 300 ms after its page was left, an abandoned one too. Sheets and pictures stay for the next page of the site, as before.
+- The scheduler wrote through NULL when it got no memory; it has 64 entries of its own for that case now.
+
+| simulator | before | now |
+|---|---|---|
+| pages that fill the heap, after which the next page opens | 0 of 5 | 5 of 5 |
+| in use after eight large pages, four left while they load | 410 MiB | 36 MiB |
+| the most in use, seven live pages in a row (one run each) | 240 MiB | 193 MiB |
+
+**Tests.** `JS-861-full`: as a page it fills a little of everything, none of it refused. The check opens six pages in a heap of 160 MiB, one after the other, that fill it (objects, elements, `innerHTML`, canvases, a loop that never lets go, a document of 27 MB), and then an ordinary one: six error pages, the reserve back each time, and the last page's script runs. In a second run four pages are left while they load: 36 MiB in use afterwards, 345 before this patch.
+The wide run (927 pages) is as before: the same nine pages with failed rows, all known. One picture differs, `JS-list-nested-stall`, whose result comes about when the picture is taken; the build before gives both pictures, too.
+ASan and UBSan: 230 pages, no report. With ASan refusing memory past a limit it found the scheduler's NULL and a selection that was not there (both mended), and one that is left, below.
+Taken out one by one: the error page (no page after it opens), the parser's stop (the large document is not closed), the mark on abandoned pages and the 300 ms (349 MiB in use) are seen. Not seen: stopping the scripts and the boxes (a script ends by itself when it is given no memory; both only save the reserve), the caches emptied once more on the way, and the scheduler's own entries (seen with ASan refusing memory, which is how they came about).
+
+**Left.** Some of the engine's functions for scripts go on after QuickJS could not make an array for them (`childNodes`): a crash when a page is at its script limit at that moment; next unit. A page that only just does not fit may stay, cut off where it was stopped, without a word about it.
+**On the Vita:** the files compile for it, not run. To look at: `memory:` lines in log.txt.
+
+**Gate.** gate861.log exit 0, on the stack through the unit before it.

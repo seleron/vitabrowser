@@ -1,0 +1,855 @@
+# netsurf: vita -- a page that fills the heap is closed for an error page; left pages go (patch 861)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 860)
+#
+# Problem: the heap has a fixed size (192 MiB). A page that filled it stayed,
+# and with it every allocation of the next page failed: in the simulator with
+# a capped heap five of five such pages left a browser that opened nothing any
+# more, one crashed. And pages kept their documents: one left while it loaded
+# until the browser was closed (its state stays "loading", the cache took it
+# for wanted), any other for up to 20 s.
+# Fix: malloc and its like are wrapped (vita/memguard.c). 5 MiB are held back;
+# the first small request that fails gets them, the scripts, the parser and the
+# boxes of the page stop once a third is used, and the main loop empties the
+# caches. If that is not enough (or helps for the third time in a minute) the
+# page is replaced by the error page. Large requests just fail, as before.
+# A document goes 300 ms after its page was left, an abandoned one as well.
+# The scheduler no longer writes through NULL when it gets no memory.
+diff --git a/content/content.c b/content/content.c
+--- a/content/content.c
++++ b/content/content.c
+@@ -2293,6 +2293,9 @@
+ 
+ 	nslog_log(__FILE__, "", __LINE__, "Aborting %p", c);
+ 
++	if (c->status == CONTENT_STATUS_LOADING)
++		c->abandoned = true;	/* unit 861 */
++
+ 	if (c->handler->stop != NULL)
+ 		c->handler->stop(c);
+ 
+diff --git a/content/content_protected.h b/content/content_protected.h
+--- a/content/content_protected.h
++++ b/content/content_protected.h
+@@ -301,6 +301,12 @@
+ 	bool locked;
+ 
+ 	/**
++	 * VitaBrowser unit 861: stopped while it was loading. It stays in that
++	 * state for good; the cache lets go of it once nobody uses it.
++	 */
++	bool abandoned;
++
++	/**
+ 	 * Reentrancy state for content_broadcast (fixes500/515).
+ 	 *
+ 	 * broadcast_in_progress is set while this content's own user-callback
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -3373,7 +3373,9 @@
+ 		}
+ 
+ 		{
+-			bool bce_ok = box_construct_element(ctx, &convert_children);
++			extern int vb_mem_stop;	/* vita/memguard.h */
++			bool bce_ok = vb_mem_stop == 0 &&	/* unit 861 */
++				box_construct_element(ctx, &convert_children);
+ 			/* fixes547: box_construct_element yields internally
+ 			 * (convert_special_elements / ::before generate / background
+ 			 * fetch / marker -> html_fetch_object -> OT).  A content_destroy
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -96,6 +96,8 @@
+ 
+ static nserror html_process_encoding_change(struct content *c,
+ 		const char *data, unsigned int size);	/* unit 775 */
++/* unit 861: how often a document was parsed anew in another encoding */
++static unsigned int html_parsed_anew;
+ /* Patch 309 - forward: per-content last-full-conversion cost, defined with
+  * the RECONVPHASE instrumentation below; seeded in html_box_convert_done. */
+ static void html_note_full_us(struct content *c, double us);
+@@ -2380,6 +2382,7 @@
+ 		return NSERROR_NOMEM;
+ 	}
+ 	html_early_boxes_drop(html);	/* unit 774 */
++	html_parsed_anew++;		/* unit 861 */
+ 
+ 	if (html->encoding != NULL) {
+ 		free(html->encoding);
+@@ -2647,10 +2650,23 @@
+ static bool
+ html_process_data(struct content *c, const char *data, unsigned int size)
+ {
+-	bool r;
+-
++	extern int vb_mem_stop;		/* vita/memguard.h */
++	const unsigned int part = 65536, was = html_parsed_anew;
++	bool r = true;
++
++	/* Unit 861: in parts, as from the network: a file or a page from the
++	 * cache comes as one, and nothing could stop it when it did not fit
++	 * into the heap. A change of encoding has parsed all of it. */
+ 	vb_phase_enter(VB_PH_PARSE);
+-	r = html_process_data_inner(c, data, size);
++	do {
++		unsigned int n = size > part ? part : size;
++
++		if (vb_mem_stop != 0)
++			break;
++		r = html_process_data_inner(c, data, n);
++		data += n;
++		size -= n;
++	} while (r && size > 0 && was == html_parsed_anew);
+ 	vb_phase_leave(VB_PH_PARSE);
+ 	return r;
+ }
+@@ -21974,7 +21990,8 @@
+ 		htmlc->box_conversion_context = NULL;
+ 	}
+ 
+-	selection_clear(htmlc->sel, false);
++	if (htmlc->sel != NULL)	/* unit 861: there was no memory for one */
++		selection_clear(htmlc->sel, false);
+ 
+ 	/* clear the html content reference to the browser window */
+ 	htmlc->bw = NULL;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -867,6 +867,8 @@
+ 	JS_FreeAtom(ctx, a);
+ }
+ 
++extern int vb_mem_stop;		/* unit 861: vita/memguard.h */
++
+ static int qjs_interrupt_handler(JSRuntime *rt, void *opaque)
+ {
+ 	static double hb_last = 0.0;
+@@ -896,6 +898,8 @@
+ 		}
+ 	}
+ 
++	if (vb_mem_stop & 1)	/* unit 861: there is no memory left for it */
++		return 1;
+ 	/* Deadline check runs EVERY invocation (cheap): a runaway script is
+ 	 * still bounded to the ~20s eval timeout regardless of the WNE throttle. */
+ 	if (g_qjs_script_deadline != 0.0 &&
+@@ -26130,6 +26134,19 @@
+ 			(unsigned long) (g_qjs_gc_at / 1024));
+ }
+ 
++/* Unit 861: every heap's garbage, now (the console's heap is full). */
++void macsurf_qjs_collect(void);
++void macsurf_qjs_collect(void)
++{
++	struct jsheap *h;
++
++	for (h = g_heap_list; h != NULL; h = h->next)
++		if (h->rt != NULL) {
++			JS_RunGC(h->rt);
++			JS_SetGCThreshold(h->rt, QJS_HEAP_LIMIT / 8 * 7);
++		}
++}
++
+ static void *qjs_safe_malloc(void *opaque, size_t size)
+ {
+ 	qjs_alloc_header *base;
+@@ -28629,6 +28646,9 @@
+ 		 * by the "LIFE js src" line and the FBCR __d wrapper so both
+ 		 * can be diffed nav-by-nav. */
+ 		g_qjs_nav_seq++;
++		if (win_priv != NULL &&
++				((struct browser_window *) win_priv)->parent == NULL)
++			vb_mem_stop = 0;	/* unit 861: that page is over */
+ 		html_content_set_diag_context((struct content *)htmlc,
+ 			(unsigned long)g_qjs_nav_seq, win_priv);
+ 		qjs_flush_timers(heap->ctx);
+@@ -30333,6 +30353,9 @@
+ 	struct jsheap *h = g_heap_list;
+ 	static int s_last_heaps = -1;
+ 	int heaps = 0;
++
++	if (vb_mem_stop & 1)
++		return;		/* unit 861: the page is being closed */
+ 	/* #265 - settle-once geometry: JS has just yielded to the event loop,
+ 	 * so the next burst (timer, microtask, event, script) starts fresh and
+ 	 * its first read gets a real flush. MUST precede the reconvert-freeze
+diff --git a/content/hlcache.c b/content/hlcache.c
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -214,13 +214,18 @@
+ }
+ 
+ 
++/** Unit 861: how long after a page was left its document goes, in ms. */
++#define HLCACHE_PAGE_LEFT_TIME 300
++
+ /**
+- * Attempt to clean the cache
++ * Let go of the contents nobody uses.
++ *
++ * \param force_clean  of those that load, too
++ * \param pages        unit 861: of HTML documents only
+  */
+-static void hlcache_clean(void *force_clean_flag)
++static void hlcache_clean_contents(bool force_clean, bool pages)
+ {
+ 	hlcache_entry *entry, *next;
+-	bool force_clean = (force_clean_flag != NULL);
+ 
+ 	for (entry = hlcache->content_list; entry != NULL; entry = next) {
+ 		next = entry->next;
+@@ -231,7 +236,21 @@
+ 		if (content_count_users(entry->content) != 0)
+ 			continue;
+ 
+-		if (content__get_status(entry->content) == CONTENT_STATUS_LOADING) {
++		if (pages && (entry->content->handler == NULL ||
++				entry->content->handler->type() !=
++						CONTENT_HTML))
++			continue;
++
++		if (content__get_status(entry->content) ==
++				CONTENT_STATUS_LOADING &&
++				entry->content->abandoned) {
++			/* Unit 861: a page left while it loaded stays "loading"
++			 * for ever. It was taken for one that somebody still
++			 * wants: its document stayed, 45 MiB for a page of
++			 * 3 MB, until the browser was closed. */
++			content_set_error(entry->content);
++		} else if (content__get_status(entry->content) ==
++				CONTENT_STATUS_LOADING) {
+ 			if (force_clean == false)
+ 				continue;
+ 			NSLOG(netsurf, DEBUG, "Forcing content cleanup during shutdown");
+@@ -301,6 +320,14 @@
+ 		 * gated on its content's pending continuations) */
+ 		hlcache_entry_deferred_free(entry);
+ 	}
++}
++
++/**
++ * Attempt to clean the cache
++ */
++static void hlcache_clean(void *force_clean_flag)
++{
++	hlcache_clean_contents(force_clean_flag != NULL, false);
+ 
+ 	/* Attempt to clean the llcache */
+ 	llcache_clean(false);
+@@ -309,6 +336,26 @@
+ 	guit->misc->schedule(hlcache->params.bg_clean_time, hlcache_clean, NULL);
+ }
+ 
++/* Unit 861: a page has just been left. No other page can use its document,
++ * the largest thing there is; it waited up to 20 s for hlcache_clean(), as
++ * did the one before it. Its sheets and pictures still do: the next page of
++ * a site has the same. */
++static void hlcache_clean_pages(void *p)
++{
++	(void) p;
++	if (hlcache != NULL)
++		hlcache_clean_contents(false, true);
++}
++
++/* exported interface documented in content/hlcache.h */
++void hlcache_purge(void)
++{
++	if (hlcache == NULL)
++		return;
++	hlcache_clean(NULL);
++	llcache_clean(true);
++}
++
+ /**
+  * Determine if the specified MIME type is acceptable
+  *
+@@ -395,7 +442,8 @@
+ 			continue;
+ 
+ 		/* Ignore contents in the error state */
+-		if (content_get_status(&entry_handle) == CONTENT_STATUS_ERROR)
++		if (content_get_status(&entry_handle) == CONTENT_STATUS_ERROR ||
++				entry->content->abandoned)	/* unit 861 */
+ 			continue;
+ 
+ 		/* Ensure that content is shareable */
+@@ -804,6 +852,7 @@
+ {
+ 	/* Remove the hlcache_clean schedule */
+ 	guit->misc->schedule(-1, hlcache_clean, NULL);
++	guit->misc->schedule(-1, hlcache_clean_pages, NULL);	/* unit 861 */
+ }
+ 
+ /* See hlcache.h for documentation */
+@@ -896,6 +945,7 @@
+ 		      hlcache->miss_count);
+ 
+ 	/* De-schedule ourselves */
++	guit->misc->schedule(-1, hlcache_clean_pages, NULL);	/* unit 861 */
+ 	guit->misc->schedule(-1, hlcache_clean, NULL);
+ 	/* fixes515: drop any pending broadcast catch-up pass too */
+ 	guit->misc->schedule(-1, hlcache_broadcast_catchup, NULL);
+@@ -1051,8 +1101,14 @@
+ 		}
+ 
+ 		if (entry_live) {
+-			content_remove_user(handle->entry->content,
+-					hlcache_content_callback, handle);
++			struct content *c = handle->entry->content;
++
++			content_remove_user(c, hlcache_content_callback,
++					handle);
++			if (content_count_users(c) == 0 && c->handler != NULL &&
++					c->handler->type() == CONTENT_HTML)
++				guit->misc->schedule(HLCACHE_PAGE_LEFT_TIME,
++						hlcache_clean_pages, NULL);
+ 		} else {
+ 			macsurf_debug_log_writef(
+ 				"hlcache_release: STALE entry=%p handle=%p (reaped, skip)",
+diff --git a/content/hlcache.h b/content/hlcache.h
+--- a/content/hlcache.h
++++ b/content/hlcache.h
+@@ -227,4 +227,10 @@
+  */
+ bool hlcache_handle_catch_up(hlcache_handle *handle);
+ 
++/**
++ * VitaBrowser unit 861: let go of every content nobody uses, and of every
++ * source in the low-level cache, whatever its size limit.
++ */
++void hlcache_purge(void);
++
+ #endif
+diff --git a/desktop/browser_window.c b/desktop/browser_window.c
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -1475,6 +1475,38 @@
+ }
+ 
+ 
++/* exported interface documented in netsurf/browser_window.h */
++nserror browser_window_show_error(struct browser_window *bw, const char *reason)
++{
++	nsurl *url = bw->loading_content != NULL ?
++			hlcache_handle_get_url(bw->loading_content) :
++			browser_window_access_url(bw);
++	nserror err;
++
++	if (url == NULL || nsurl_compare(url,
++			corestring_nsurl_about_query_fetcherror, NSURL_COMPLETE))
++		return NSERROR_BAD_URL;
++	nsurl_ref(url);
++	browser_window_stop(bw);
++	if (bw->loading_parameters.url == NULL) {
++		/* the page was there: "Try Again" loads it anew */
++		browser_window__free_fetch_parameters(&bw->loading_parameters);
++		bw->loading_parameters.url = nsurl_ref(url);
++		bw->loading_parameters.flags = BW_NAVIGATE_NONE;
++	}
++	err = browser_window__handle_fetcherror(bw, reason, url);
++	nsurl_unref(url);
++	if (err != NSERROR_OK && bw->current_content != NULL) {
++		/* not even room for that: the page goes first, the window is
++		 * empty until the caller tries again */
++		browser_window_remove_caret(bw, false);
++		content_close(bw->current_content);
++		safe_hlcache_handle_release(&bw->current_content);
++	}
++	return err;
++}
++
++
+ /**
+  * Handle errors during content fetch
+  */
+diff --git a/frontends/vita/Makefile b/frontends/vita/Makefile
+--- a/frontends/vita/Makefile
++++ b/frontends/vita/Makefile
+@@ -48,6 +48,9 @@
+ # which stops all writing at the first failed save.
+ LDFLAGS += -Wl,--wrap=fopen,--wrap=fclose,--wrap=mkdir
+ LDFLAGS += -Wl,--wrap=remove,--wrap=rename
++# Unit 861: the end of the heap (vita/memguard.c)
++LDFLAGS += -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign
++LDFLAGS += -Wl,--wrap=strdup,--wrap=strndup
+ 
+ ifeq ($(VITA_HOST_SIM),YES)
+ LDFLAGS += -Wl,--wrap=fopen64
+@@ -96,7 +99,8 @@
+ S_FRONTEND := main.c window.c schedule.c fetch.c file.c layout.c bitmap.c \
+ 	plot.c plot_geom.c pathstroke.c turn.c replay.c diag.c text.c netlog.c net.c jsprobe.c \
+ 	qjs_hooks.c js_platform.c netprobe.c resolve.c input.c chrome.c \
+-	remote.c interact.c texpool.c pathfill.c download.c find.c card.c
++	remote.c interact.c texpool.c pathfill.c download.c find.c card.c \
++	memguard.c
+ 
+ # This is the final source build list
+ # Note this is deliberately *not* expanded here as common and image
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -66,6 +66,7 @@
+ 
+ #include "vita/bitmap.h"
+ #include "vita/card.h"
++#include "vita/memguard.h"
+ #include "vita/diag.h"
+ #include "vita/net.h"
+ #include "vita/netlog.h"
+@@ -1646,6 +1647,7 @@
+ 		vb_phase_enter(VB_PH_SCHED);	/* unit 644 */
+ 		macsurf_qjs_pump_all();
+ 		vb_phase_leave(VB_PH_SCHED);
++		vita_mem_poll(bw);	/* unit 861 */
+ 		/* Name lookups finished off the main thread (vita/resolve.c):
+ 		 * log them here, where logging is safe. */
+ 		vita_resolve_poll();
+@@ -1912,6 +1914,7 @@
+ 	/* plot.c converts font points back to pixels at the same dpi. */
+ 	browser_set_dpi(96);
+ 	vita_diag_memory("after init");
++	vita_mem_start();	/* unit 861 */
+ 	apply_run_profile();
+ 
+ 	/* The visited pages and the cookie jar from the last run (the
+diff --git a/frontends/vita/memguard.c b/frontends/vita/memguard.c
+new file mode 100644
+--- /dev/null
++++ b/frontends/vita/memguard.c
+@@ -0,0 +1,290 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ *
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * Vita frontend: the end of the heap (see vita/memguard.h). The link wraps
++ * malloc and its like (Makefile), so the engine's libraries are in it too.
++ */
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "utils/errors.h"
++#include "utils/nsurl.h"
++#include "netsurf/browser_window.h"
++#include "content/hlcache.h"
++
++#include "vita/diag.h"
++#include "vita/memguard.h"
++
++/** What is kept back: 5 MiB on the Vita, twice that in the simulator, whose
++ * pointers are twice as long. An error page needs some 3 of them. */
++#define MEM_RESERVE ((size_t) 1280 * 1024 * sizeof(void *))
++/** And 1 MiB more, for the way to the error page only: what ran when the
++ * heap was full may have used the reserve up before it could be stopped. */
++#define MEM_LAST ((size_t) 256 * 1024 * sizeof(void *))
++/** Who asks for more than this at once gets NULL: a picture, a canvas or a
++ * buffer that does not fit is no reason to close the page. */
++#define MEM_SMALL ((size_t) 256 * 1024)
++/** How often the caches may save a page within MEM_AGAIN_MS. */
++#define MEM_SAVES 3
++#define MEM_AGAIN_MS 60000u
++/** How long the error page may take. */
++#define MEM_LEAVE_MS 15000u
++
++int vb_mem_stop;
++
++static void *mem_reserve, *mem_last;
++static bool mem_on;
++static int mem_hit;		/* the reserve was needed */
++static int mem_big;		/* something large was refused */
++static size_t mem_spent;	/* asked for since the reserve went */
++static bool mem_leaving;	/* the error page is on its way */
++static unsigned int mem_left_at, mem_purged_at, mem_tried_at;
++static unsigned int mem_saved_at, mem_saves;
++static nserror mem_err;		/* why there is no error page yet */
++
++void *__real_malloc(size_t n);
++void *__real_calloc(size_t a, size_t n);
++void *__real_realloc(void *p, size_t n);
++void *__real_memalign(size_t a, size_t n);
++void *__wrap_malloc(size_t n);
++void *__wrap_calloc(size_t a, size_t n);
++void *__wrap_realloc(void *p, size_t n);
++void *__wrap_memalign(size_t a, size_t n);
++char *__wrap_strdup(const char *s);
++char *__wrap_strndup(const char *s, size_t n);
++
++/** n bytes were refused: is there anything now that was not before? (Fetches
++ * resolve names on another thread: the reserve is given once.) */
++static bool mem_refused(size_t n)
++{
++	void *r;
++
++	if (!mem_on || n == 0)
++		return false;
++	if (n > MEM_SMALL) {
++		mem_big = 1;
++		return false;
++	}
++	r = __atomic_exchange_n(&mem_reserve, NULL, __ATOMIC_ACQ_REL);
++	if (r == NULL)
++		return false;
++	free(r);
++	mem_spent = 0;
++	mem_hit = 1;
++	return true;
++}
++
++/** Since the reserve went: a third of it in one go, and the page's scripts
++ * and its parser are stopped where they are. */
++static inline void mem_count(size_t n)
++{
++	if (__builtin_expect(mem_hit, 0) && !mem_leaving) {
++		mem_spent += n;
++		if (mem_spent > MEM_RESERVE / 3)
++			vb_mem_stop = VB_MEM_SCRIPTS | VB_MEM_PARSER;
++	}
++}
++
++void *__wrap_malloc(size_t n)
++{
++	void *p = __real_malloc(n);
++
++	mem_count(n);
++	if (p == NULL && mem_refused(n))
++		p = __real_malloc(n);
++	return p;
++}
++
++void *__wrap_calloc(size_t a, size_t n)
++{
++	void *p = __real_calloc(a, n);
++	size_t all;
++
++	if (__builtin_mul_overflow(a, n, &all))
++		return p;
++	mem_count(all);
++	if (p == NULL && mem_refused(all))
++		p = __real_calloc(a, n);
++	return p;
++}
++
++void *__wrap_realloc(void *p, size_t n)
++{
++	void *q = __real_realloc(p, n);
++
++	mem_count(n);
++	if (q == NULL && mem_refused(n))
++		q = __real_realloc(p, n);
++	return q;
++}
++
++void *__wrap_memalign(size_t a, size_t n)
++{
++	void *p = __real_memalign(a, n);
++
++	mem_count(n);
++	if (p == NULL && mem_refused(n))
++		p = __real_memalign(a, n);
++	return p;
++}
++
++/* the C library's own go past the wrapped malloc */
++char *__wrap_strdup(const char *s)
++{
++	size_t n = strlen(s) + 1;
++	char *p = __wrap_malloc(n);
++
++	return p != NULL ? memcpy(p, s, n) : NULL;
++}
++
++char *__wrap_strndup(const char *s, size_t max)
++{
++	size_t n = strnlen(s, max);
++	char *p = __wrap_malloc(n + 1);
++
++	if (p == NULL)
++		return NULL;
++	p[n] = '\0';
++	return memcpy(p, s, n);
++}
++
++/** Put the reserve back, if as much again would be left. */
++static bool mem_back(void)
++{
++	void *a, *b;
++
++	if (mem_last == NULL)
++		mem_last = __real_malloc(MEM_LAST);
++	if (mem_reserve != NULL)
++		return true;
++	a = __real_malloc(MEM_RESERVE);
++	b = a != NULL ? __real_malloc(MEM_RESERVE) : NULL;
++	free(b);
++	if (b == NULL) {
++		free(a);
++		return false;
++	}
++	mem_hit = 0;
++	mem_spent = 0;
++	__atomic_store_n(&mem_reserve, a, __ATOMIC_RELEASE);
++	return true;
++}
++
++/** What nobody is using goes: pages and pictures left behind, the sources in
++ * the cache, scripts' garbage. */
++static void mem_purge(void)
++{
++	extern void macsurf_qjs_collect(void);
++
++	mem_purged_at = vita_diag_ms();
++	macsurf_qjs_collect();
++	hlcache_purge();
++}
++
++/** The error page in place of what the window shows. */
++static void mem_show(struct browser_window *bw)
++{
++	vb_mem_stop = VB_MEM_SCRIPTS | VB_MEM_PARSER;
++	mem_err = bw != NULL ? browser_window_show_error(bw,
++			"This page needs more memory than there is. It was "
++			"closed so that the browser can go on.") :
++			NSERROR_BAD_PARAMETER;
++	vb_mem_stop &= ~VB_MEM_PARSER;	/* the error page has one, too */
++}
++
++/* exported interface documented in vita/memguard.h */
++void vita_mem_start(void)
++{
++	mem_reserve = __real_malloc(MEM_RESERVE);
++	mem_last = __real_malloc(MEM_LAST);
++	mem_on = true;
++}
++
++/* exported interface documented in vita/memguard.h */
++void vita_mem_poll(struct browser_window *bw)
++{
++	unsigned int now;
++	nsurl *u;
++
++	if (!mem_hit && !mem_big && !mem_leaving && mem_reserve != NULL)
++		return;
++	now = vita_diag_ms();
++	if (mem_leaving) {
++		u = bw != NULL ? browser_window_access_url(bw) : NULL;
++		if ((u == NULL || strncmp(nsurl_access(u), "about:query/", 12)
++				!= 0) && now - mem_left_at < MEM_LEAVE_MS) {
++			if (mem_err == NSERROR_NOMEM &&
++					now - mem_purged_at > 300) {
++				mem_purge();
++				mem_show(bw);
++			}
++			return;
++		}
++		/* twice: what a page held is let go of in steps */
++		if (mem_purged_at < mem_left_at || now - mem_purged_at > 300)
++			mem_purge();
++		if (!mem_back() && now - mem_left_at < 2 * MEM_LEAVE_MS)
++			return;
++		vita_diag_log("memory: the page is gone, reserve %s",
++				mem_reserve != NULL ? "back" : "still used up");
++		mem_leaving = false;
++		mem_hit = mem_big = 0;
++		vb_mem_stop = 0;
++		return;
++	}
++	if (mem_hit == 0 && mem_reserve == NULL) {
++		/* it did not come back: try now and then */
++		if (now - mem_tried_at > 1000) {
++			mem_tried_at = now;
++			(void) mem_back();
++		}
++		return;
++	}
++	if (mem_hit == 0) {	/* only something large */
++		mem_big = 0;
++		if (now - mem_purged_at > 10000) {
++			mem_purge();
++			vita_diag_log("memory: something large did not fit, "
++					"the caches are emptied");
++		}
++		return;
++	}
++
++	mem_purge();
++	if (now - mem_saved_at > MEM_AGAIN_MS)
++		mem_saves = 0;
++	mem_saved_at = now;
++	if (++mem_saves <= MEM_SAVES && mem_back()) {
++		vita_diag_log("memory: full, the caches were emptied%s",
++				vb_mem_stop != 0 ?
++				", what ran was stopped" : "");
++		vb_mem_stop = 0;
++		return;
++	}
++	mem_saves = 0;
++	mem_leaving = true;
++	mem_left_at = now;
++	free(mem_last);
++	mem_last = NULL;
++	mem_show(bw);
++	vita_diag_log("memory: full, the page is closed for the error page "
++			"-> %d", (int) mem_err);
++}
+diff --git a/frontends/vita/memguard.h b/frontends/vita/memguard.h
+new file mode 100644
+--- /dev/null
++++ b/frontends/vita/memguard.h
+@@ -0,0 +1,50 @@
++/*
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ *
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * Vita frontend: the end of the heap (vita/memguard.c, unit 861).
++ *
++ * The heap has a fixed size. When it was full every allocation of every page
++ * failed, that of the next page too: the browser had to be closed. Now a
++ * block is kept in reserve behind malloc. The first small allocation that
++ * fails gets it; the main loop then empties the caches, and if that is not
++ * enough the page is closed for an error page that says so.
++ */
++
++#ifndef NETSURF_VITA_MEMGUARD_H
++#define NETSURF_VITA_MEMGUARD_H
++
++struct browser_window;
++
++/** Set while the page is to be stopped for want of memory: its scripts
++ * (VB_MEM_SCRIPTS) and its parser and boxes (VB_MEM_PARSER). Read by the
++ * engine (html.c, box_construct.c, macsurf_qjs.c). */
++extern int vb_mem_stop;
++#define VB_MEM_SCRIPTS 1
++#define VB_MEM_PARSER 2
++
++/** Take the reserve; before this malloc is as ever. */
++void vita_mem_start(void);
++
++/**
++ * Once a pass of the main loop.
++ *
++ * \param bw  the window's browser window
++ */
++void vita_mem_poll(struct browser_window *bw);
++
++#endif
+diff --git a/frontends/vita/schedule.c b/frontends/vita/schedule.c
+--- a/frontends/vita/schedule.c
++++ b/frontends/vita/schedule.c
+@@ -54,6 +54,34 @@
+ 	void *p;
+ };
+ 
++/* Unit 861: entries for when the heap is full: a callback that is lost is a
++ * page that never goes on, or a cache nobody empties any more. */
++#define NSCB_SPARE 64
++static struct nscallback nscb_spare[NSCB_SPARE];
++static bool nscb_spare_used[NSCB_SPARE];
++
++static struct nscallback *nscb_new(void)
++{
++	struct nscallback *nscb = calloc(1, sizeof(struct nscallback));
++	int i;
++
++	for (i = 0; nscb == NULL && i < NSCB_SPARE; i++) {
++		if (!nscb_spare_used[i]) {
++			nscb_spare_used[i] = true;
++			nscb = &nscb_spare[i];
++		}
++	}
++	return nscb;
++}
++
++static void nscb_free(struct nscallback *nscb)
++{
++	if (nscb >= nscb_spare && nscb < nscb_spare + NSCB_SPARE)
++		nscb_spare_used[nscb - nscb_spare] = false;
++	else
++		free(nscb);
++}
++
+ /**
+  * Unschedule a callback.
+  *
+@@ -98,7 +126,7 @@
+ 			} else {
+ 				prev_nscb->next = cur_nscb;
+ 			}
+-			free (unlnk_nscb);
++			nscb_free(unlnk_nscb);
+ 			removed = true;
+ 		} else {
+ 			/* move to next element */
+@@ -131,7 +159,9 @@
+ 	tv.tv_sec = tival / 1000; /* miliseconds to seconds */
+ 	tv.tv_usec = (tival % 1000) * 1000; /* remainder to microseconds */
+ 
+-	nscb = calloc(1, sizeof(struct nscallback));
++	nscb = nscb_new();
++	if (nscb == NULL)
++		return NSERROR_NOMEM;
+ 
+ 	mono_tv(&nscb->tv);
+ 	timeradd(&nscb->tv, &tv, &nscb->tv);
+@@ -215,7 +245,7 @@
+ 			vita_schedule_fired++;
+ 			unlnk_nscb->callback(unlnk_nscb->p);
+ 
+-			free(unlnk_nscb);
++			nscb_free(unlnk_nscb);
+ 
+ 			/* need to deal with callback modifying the list. */
+ 			if (schedule_list == NULL)
+diff --git a/include/netsurf/browser_window.h b/include/netsurf/browser_window.h
+--- a/include/netsurf/browser_window.h
++++ b/include/netsurf/browser_window.h
+@@ -223,6 +223,17 @@
+ 			     struct hlcache_handle *parent);
+ 
+ /**
++ * VitaBrowser unit 861: stop the page in a window, or the one it is loading,
++ * and show the error page for it.
++ *
++ * \param bw      the browser window
++ * \param reason  why, for the person who reads it
++ * \return NSERROR_OK, or why there is no error page
++ */
++nserror browser_window_show_error(struct browser_window *bw,
++		const char *reason);
++
++/**
+  * Return true if a browser window can navigate upwards.
+  *
+  * \param bw the browser window to test.
