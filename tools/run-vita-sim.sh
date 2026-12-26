@@ -1061,6 +1061,7 @@ JS-858-repeats file:///app0:/testpages/JS-858-repeats.html
 JS-859-hyphens file:///app0:/testpages/JS-859-hyphens.html
 JS-860-card file:///app0:/testpages/JS-860-card.html
 JS-861-full file:///app0:/testpages/JS-861-full.html
+JS-862-natives file:///app0:/testpages/JS-862-natives.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4909,6 +4910,17 @@ c861=$(grep -ac 'the page is closed for the error page -> 0' "$f861" 2>/dev/null
 t861=$(grep -ao 'title: FM861.*' "$f861" 2>/dev/null | tail -1); k861=$(grep -a 'mem\[page done\]' "$e861" 2>/dev/null | tail -1 | sed 's/.*heap in use \([0-9]*\) KiB.*/\1/')
 echo "  JS-861-full: six pages that fill the heap: $c861 closed for an error page (6), the memory back $b861 times (6), then \"${t861:-nothing}\" (title: FM861: small 78), $(cat "$d861/full/rc" 2>/dev/null) (ended 0); four pages left while they load: ${k861:-?} KiB in use after them (45000 or less)"
 [ "$c861" = 6 ] && [ "$b861" = 6 ] && [ "$t861" = "title: FM861: small 78" ] && [ "$(cat "$d861/full/rc")" = "ended 0" ] && [ "${k861:-99999}" -le 45000 ] || fail "pages that need more memory than there is"
+# Unit 862: the engine's functions when a script gets no memory: twelve times with other allocations refused, one in 150 to one in 1000.
+d862="$OUT/fail862"; rm -rf "$d862"; mkdir -p "$d862"
+run862() { # number
+	w="$d862/$1"; mkdir -p "$w/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$w/app0:"; echo off > "$w/ux0:data/VitaBrowser/netlog.cfg"; printf 'settle 200\nquit\n' > "$w/script.txt"
+	( cd "$w" && VITA_QJS_FAIL=$((150 + $1 % 4 * 280)):$1 VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$w/script.txt" VITA_SIM_OUT="$w" VITA_SIM_REMOTE_PORT=$((${P862:-31250} + $1)) \
+		timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/JS-862-natives.html > "$w/out" 2>&1; echo "ended $?" > "$w/rc" ) || true
+}
+for i862 in 1 2 3 4 5 6 7 8 9 10 11 12; do run862 $i862 & p862="${p862:-} $!"; done; wait $p862
+e862=$(cat "$d862"/*/rc | grep -c '^ended 0$' || true); t862=$(cat "$d862"/*/ux0:data/VitaBrowser/log.txt | grep -ac 'title: NM862: [0-9]* calls, [0-9]* wrong, some threw' || true)
+echo "  JS-862-natives: allocations refused: $e862 of 12 runs ended as they should (12), $t862 pages came to their end all the same (4 or more)"
+[ "$e862" = 12 ] && [ "${t862:-0}" -ge 4 ] || fail "the engine's functions when a script gets no memory"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -39021,3 +39021,21 @@ Taken out one by one: the error page (no page after it opens), the parser's stop
 **On the Vita:** the files compile for it, not run. To look at: `memory:` lines in log.txt.
 
 **Gate.** gate861.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 862: scripts that get no memory
+
+**Measured.** New in the simulator: `VITA_QJS_FAIL=N:SEED` refuses one in N of the scripts' allocations. 411 of the test pages at one in 2,000 and one in 150, under ASan: six crashes, all the same: the engine's functions fill an array or an object they never got (`getBoundingClientRect`, `querySelectorAll`, `childNodes`, inline handlers ...; 269 places).
+Without ASan the simulator survives these, and so should the Vita: QuickJS reads through a pointer whose value C does not define, and it happens to be NULL there. So this was a trap, not a crash anybody has seen.
+What does end the browser is the other thing found: an object still held when a frame or a tab goes makes QuickJS abort (gitlab.com did so before unit 817).
+
+**Fix (patch 862, `patches/quickjs/16`).**
+- The setters of QuickJS that the engine calls do nothing with an object or a value that could not be made. The value was kept before, and threw when it was read, with no exception to catch.
+- On the console QuickJS leaves objects that are still held where they are: that costs their memory, not the browser. The simulator still aborts, to find them.
+
+**Tests.** `JS-862-natives`: 30 of the engine's functions, 12 times each, 360 calls right. The check opens it 12 times with one in 150 to one in 990 allocations refused: every run must end as it should, and pages come to their end all the same. The engine before passes this check too (see above): it guards against new ones.
+411 pages at one in 2,000, 300 and 40 under ASan: no report but one, below. Without refusals: the wide run (927 pages) and ASan (230 pages) as before.
+
+**Left.** With one in 300 refused, about one run in 120 of `JS-mo-delivery` still leaves a function behind.
+**On the Vita:** the files compile for it, QuickJS too, not run.
+
+**Gate.** gate862.log exit 0, on the stack through the unit before it.

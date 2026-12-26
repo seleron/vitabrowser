@@ -1,0 +1,89 @@
+# quickjs: a setter given an object or a value that could not be made does nothing; a leak costs the console memory, not the browser
+#
+# VitaBrowser unit 862. The engine's functions for scripts (269 calls of JS_SetPropertyStr / Uint32 in macsurf_qjs.c) make an
+# array or an object and fill it without asking whether there was memory for it. JS_SetPropertyInternal2 took JS_EXCEPTION for
+# a primitive and looked for its prototype through JS_NULL's pointer, whose upper half is not defined on 64 bits. And a value
+# that could not be made was kept as the property's value: reading it later throws, with no exception to catch.
+# Only the setters the embedder calls look (js_set_failed), the interpreter's own ways do not.
+# JS_FreeRuntime's assertion that no object is left stays for the simulator, which finds leaks with it; on the console the
+# objects are left where they are.
+# Checked: 411 pages at three rates of refused allocations (VITA_QJS_FAIL, simulator) under AddressSanitizer.
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2408,10 +2408,15 @@
+         }
+         if (count != 0)
+             printf("Secondary object leaks: %d\n", count);
++        fflush(stdout);     /* the assertion below does not */
+     }
+ #endif
+ 
++    /* VitaBrowser unit 862: a value the embedder kept too long costs its
++       memory; on the console it does not cost the browser as well */
++#ifndef __vita__
+     assert(list_empty(&rt->gc_obj_list));
++#endif
+ 
+     /* free the classes */
+     for(i = 0; i < rt->class_count; i++) {
+@@ -10495,8 +10500,24 @@
+     return JS_SetPropertyInternal2(ctx, obj, prop, val, obj, flags);
+ }
+ 
++/* VitaBrowser unit 862: for the setters the embedder calls. An object or a
++   value that could not be made (JS_EXCEPTION, its exception is pending) is
++   not written to and not kept: the first was taken for a primitive without a
++   prototype and read through NULL, the second threw nothing when it was read
++   later. */
++static inline bool js_set_failed(JSContext *ctx, JSValueConst obj, JSValue val)
++{
++    if (likely(JS_VALUE_GET_TAG(obj) != JS_TAG_EXCEPTION &&
++               JS_VALUE_GET_TAG(val) != JS_TAG_EXCEPTION))
++        return false;
++    JS_FreeValue(ctx, val);
++    return true;
++}
++
+ int JS_SetProperty(JSContext *ctx, JSValueConst this_obj, JSAtom prop, JSValue val)
+ {
++    if (js_set_failed(ctx, this_obj, val))
++        return -1;
+     return JS_SetPropertyInternal(ctx, this_obj, prop, val, JS_PROP_THROW);
+ }
+ 
+@@ -10658,6 +10679,8 @@
+ int JS_SetPropertyUint32(JSContext *ctx, JSValueConst this_obj,
+                          uint32_t idx, JSValue val)
+ {
++    if (js_set_failed(ctx, this_obj, val))
++        return -1;
+     return JS_SetPropertyValue(ctx, this_obj, js_uint32(idx), val,
+                                JS_PROP_THROW);
+ }
+@@ -10668,6 +10691,8 @@
+     JSAtom prop;
+     int res;
+ 
++    if (js_set_failed(ctx, this_obj, val))
++        return -1;
+     if ((uint64_t)idx <= INT32_MAX) {
+         /* fast path for fast arrays */
+         return JS_SetPropertyValue(ctx, this_obj, js_int32(idx), val,
+@@ -10689,6 +10714,8 @@
+ {
+     JSAtom atom;
+     int ret;
++    if (js_set_failed(ctx, this_obj, val))
++        return -1;
+     atom = JS_NewAtom(ctx, prop);
+     if (atom == JS_ATOM_NULL) {
+         JS_FreeValue(ctx, val);
+@@ -11211,6 +11238,8 @@
+                            JSAtom prop, JSValue val, int flags)
+ {
+     int ret;
++    if (js_set_failed(ctx, this_obj, val))
++        return -1;
+     ret = JS_DefinePropertyValueConst(ctx, this_obj, prop, val, flags);
+     JS_FreeValue(ctx, val);
+     return ret;
