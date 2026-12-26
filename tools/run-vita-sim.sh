@@ -1063,6 +1063,7 @@ JS-860-card file:///app0:/testpages/JS-860-card.html
 JS-861-full file:///app0:/testpages/JS-861-full.html
 JS-862-natives file:///app0:/testpages/JS-862-natives.html
 JS-863-dataset file:///app0:/testpages/JS-863-dataset.html
+JS-864-once file:///app0:/testpages/JS-864-once.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4894,15 +4895,15 @@ for i in range(2):
 	open(w + '/small%d.html' % i, 'w').write('<!DOCTYPE html><title>small</title><body><p>small<script>document.title = "FM861: small " + (6 * 13)</script>')
 PY
 python3 -c 'import socket, sys, time
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(64); time.sleep(90)' "$((p861 + 1))" & l861=$!
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(64); time.sleep(180)' "$((p861 + 1))" & l861=$!
 run861() { # name, MiB of heap, first page; the script on stdin
 	mkdir -p "$d861/$1"; cat > "$d861/$1/script.txt"; ln -sfn "$d861/app0:" "$d861/$1/app0:"; cp -r "$d861/ux0:data" "$d861/$1/"
 	( cd "$d861/$1" && LD_PRELOAD="$d861/memcap.so" VITA_SIM_HEAP_MB=$2 VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d861/$1/script.txt" VITA_SIM_OUT="$d861/$1" \
-		VITA_SIM_REMOTE_PORT=$4 timeout 60 "$NS/nsvita-sim" "file://$d861/www/$3" > "$d861/$1/out" 2>&1; echo "ended $?" > "$d861/$1/rc" ) || true
+		VITA_SIM_REMOTE_PORT=$4 timeout 150 "$NS/nsvita-sim" "file://$d861/www/$3" > "$d861/$1/out" 2>&1; echo "ended $?" > "$d861/$1/rc" ) || true
 }
 w861="file://$d861/www"
-{ for m861 in elements inner canvases loop big; do echo "wait 4500"; case $m861 in big) echo "nav $w861/big.html";; *) echo "nav $w861/JS-861-full-$m861.html";; esac; done
-  printf 'wait 4500\nnav %s/small0.html\nwait 300\ndone 5000\nsettle 100\nquit\n' "$w861"; } | run861 full 160 JS-861-full-objects.html $p861 &
+{ n861=0; for m861 in elements inner canvases loop big; do n861=$((n861 + 1)); echo "seen $n861 45000 the page is gone, reserve back"; case $m861 in big) echo "nav $w861/big.html";; *) echo "nav $w861/JS-861-full-$m861.html";; esac; done
+  printf 'seen 6 45000 the page is gone, reserve back\nnav %s/small0.html\nwait 300\ndone 5000\nsettle 100\nquit\n' "$w861"; } | run861 full 160 JS-861-full-objects.html $p861 &
 { for m861 in 1 2 3; do printf 'wait 1200\nnav %s/left%s.html\n' "$w861" $m861; done; printf 'wait 1200\nnav %s/small0.html\nwait 700\ndone 5000\nwait 600\nnav %s/small1.html\nwait 300\ndone 5000\nquit\n' "$w861" "$w861"; } | run861 left 2000 left0.html $((p861 + 2)) &
 wait %% 2>/dev/null || true; wait $! 2>/dev/null || true
 while kill -0 $l861 2>/dev/null && ! { [ -s "$d861/full/rc" ] && [ -s "$d861/left/rc" ]; }; do sleep 0.2; done; kill $l861 2>/dev/null || true
@@ -4927,6 +4928,47 @@ r863=$(pgseg JS-863-dataset | sed -n "s/.*\(DS863: [0-9]*\/[0-9]* passed\).*/\1/
 echo "  JS-863-dataset: ${r863:-no result} (DS863: 27/27 passed)"
 pgseg JS-863-dataset | grep -o '\[js\] DS863 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r863" = "DS863: 27/27 passed" ] || fail "dataset"
+# Unit 864: a page whose files are stale when they arrive fetches each once; 60 small fetches one after the other do not wait for a clock.
+d864="$OUT/once864"; rm -rf "$d864"; mkdir -p "$d864/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$d864/app0:"; echo off > "$d864/ux0:data/VitaBrowser/netlog.cfg"; p864=${P864:-31270}
+cat > "$d864/server.py" <<'PY'
+import collections, email.utils, http.server, json, sys, time
+page = open(sys.argv[2], 'rb').read(); count = collections.Counter()
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+    def log_message(self, *a): pass
+    def do_GET(self):
+        n = self.path.split('?')[0].split('/')[-1]; h = {}
+        if n == 'JS-864-once.html': b, t = page, 'text/html'
+        elif '/864/' not in self.path: b, t = b'', 'text/plain'
+        elif n == 'counts': b, t = json.dumps(count).encode(), 'application/json'
+        else:
+            count[n] += 1; b, t = b'x', 'text/plain'
+            if n.endswith('.js'): b, t = b'window.ran = (window.ran || 0) + 1;', 'text/javascript'
+            if n.endswith('.css'): b, t = b'h1 { color: rgb(1, 2, 3) }', 'text/css'
+            if n.endswith('.svg'): b, t = b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>', 'image/svg+xml'
+            if n == 'there.svg': b, t = b'<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>', 'image/svg+xml'
+            if n == 'nocache.js': h = {'Cache-Control': 'no-cache'}
+            elif n != 'ping': h = {'Age': '5000', 'Last-Modified': email.utils.formatdate(time.time() - 10800, usegmt=True)}
+        self.send_response(302 if n == 'moved' else 200)
+        if n == 'moved': self.send_header('Location', 'there.svg')
+        for k, v in dict(h, **{'Content-Type': t, 'Content-Length': str(len(b))}).items(): self.send_header(k, v)
+        self.end_headers(); self.wfile.write(b)
+class S(http.server.ThreadingHTTPServer): daemon_threads = True
+S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+PY
+timeout 80 python3 "$d864/server.py" $p864 "$ROOT/testpages/pages/JS-864-once.html" > "$d864/server.log" 2>&1 & l864=$!; sleep 0.7
+printf 'wait 100\ndone 10000\nsettle 1500\nquit\n' > "$d864/script.txt"
+( cd "$d864" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d864/script.txt" VITA_SIM_OUT="$d864" VITA_SIM_REMOTE_PORT=$((p864 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p864/JS-864-once.html" > "$d864/out" 2>&1 ) || true
+# ... and a page that fails while it loads is followed by the error page, whose style sheets it has just used
+f864="$d864/fail"; mkdir -p "$f864/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$f864/app0:"; echo off > "$f864/ux0:data/VitaBrowser/netlog.cfg"
+( cd "$f864" && VITA_SIM_SCRIPT="$d864/script.txt" VITA_SIM_OUT="$f864" VITA_SIM_REMOTE_PORT=$((p864 + 2)) timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/CSS-select-fail.html" > "$f864/out" 2>&1 ) || true
+kill $l864 2>/dev/null || true
+t864=$(grep -ao 'title: ON864.*' "$d864/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w864='title: ON864: 5 scripts ran, 10 files, 2 moved pictures, each fetched once, 60 answers in time'
+echo "  JS-864-once: ${t864:-no result} (${w864#title: }); $(grep -ao 'ON864 60 fetches took.*' "$d864/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | tail -1)"
+[ "$t864" = "$w864" ] || fail "a page's files fetched once, without naps"
+e864=$(grep -ao 'title: .*' "$f864/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); echo "  a page that fails: ${e864:-no title}"
+[ "$e864" = "title: Error occurred fetching page" ] || fail "the error page after a page that failed"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

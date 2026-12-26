@@ -1,0 +1,266 @@
+# netsurf: netsurf -- waiting for the network, not for a clock; a file once per page (patch 864)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 863)
+#
+# Problem: with nothing to do the main loop slept, and looked at the network
+# when it woke: a page that fetches one thing after another lost ms each time.
+# And a file that was stale when it arrived (Age, no max-age), or "no-cache",
+# was fetched again for the same page: scripts were preloaded for nothing.
+# Fix: it waits on the sockets (fetch_idle). While a page loads, what was
+# fetched whole for it is used again; the first use takes a preloaded file.
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -420,6 +420,12 @@
+ }
+ 
+ /* exported interface documented in content/fetch.h */
++bool fetch_idle(int ms)
++{
++	return fetch_ring != NULL && fetch_curl_wait(ms);
++}
++
++/* exported interface documented in content/fetch.h */
+ void fetch_kick(void *unused)
+ {
+ 	/* As fetch_start() does after queueing: dispatch, and poll the
+diff --git a/content/fetch.h b/content/fetch.h
+--- a/content/fetch.h
++++ b/content/fetch.h
+@@ -230,6 +230,14 @@
+ /** its waiting (curl.c) */
+ bool fetch_curl_wait(int ms);
+ 
++/**
++ * Unit 864: for a main loop with nothing to do: wait for traffic, up to ms
++ * milliseconds. fetch_pump() is to follow.
++ *
++ * \return false if nothing is on its way: the caller may just sleep
++ */
++bool fetch_idle(int ms);
++
+ 
+ /**
+  * Check if a URL's scheme can be fetched.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -2569,6 +2569,7 @@
+ 		if (llcache_handle_retrieve(u, 0, base, NULL,
+ 				html_preload_cb, NULL, &h) == NSERROR_OK) {
+ 			html->preload_n++;
++			llcache_handle_preloaded(h);	/* unit 864 */
+ 			NSLOG(netsurf, INFO, "preload %s", s);
+ 		}
+ 	}
+diff --git a/content/llcache.c b/content/llcache.c
+--- a/content/llcache.c
++++ b/content/llcache.c
+@@ -234,6 +234,10 @@
+ 	 * calloc at allocation guarantees both start false. */
+ 	bool notify_in_progress; /**< notify walk active for this object */
+ 	bool notify_pending;     /**< reentrant call arrived; re-run after walk */
++
++	unsigned int page;	/**< unit 864: the page load it was fetched for */
++	bool preloaded;		/**< ... ahead of its use, not used yet */
++	bool whole;		/**< ... and is all here: no error, no redirect */
+ 	/* fixes573: on the Stage-1 death row (deferred free). calloc starts it
+ 	 * false; idempotent so a double-destroy can never double-free. */
+ 	bool dr_queued;
+@@ -1551,6 +1555,45 @@
+ 		 (object->fetch.state != LLCACHE_FETCH_COMPLETE)));
+ }
+ 
++/* Unit 864: page loads are counted; 0: none is going on. */
++static unsigned int llcache_page_count, llcache_page_now;
++
++/**
++ * May an object be used again because the page that loads has fetched it?
++ *
++ * As browsers do: while a page loads the same file is fetched once for it,
++ * whatever its age. A file that is some hours old when it arrives (Age, no
++ * max-age) was stale at once: docs.python.org's scripts were preloaded, and
++ * fetched again one after the other.
++ */
++static bool llcache_object_is_this_pages(const llcache_object *object,
++		uint32_t flags, const llcache_post_data *post)
++{
++	if (object->fetch.state == LLCACHE_FETCH_COMPLETE && !object->whole)
++		return false;
++	if (llcache_page_now == 0 || object->page != llcache_page_now ||
++			post != NULL || (flags & (LLCACHE_RETRIEVE_VERIFIABLE |
++			LLCACHE_RETRIEVE_FORCE_FETCH)) != 0)
++		return false;
++	return object->preloaded ||
++			object->cache.no_cache == LLCACHE_VALIDATE_FRESH;
++}
++
++/* exported interface documented in content/llcache.h */
++void llcache_handle_preloaded(llcache_handle *handle)
++{
++	llcache_object *object = handle->object;
++
++	if (llcache_page_now != 0 && object->page == llcache_page_now)
++		object->preloaded = true;
++}
++
++/* exported interface documented in content/llcache.h */
++void llcache_page_loaded(void)
++{
++	llcache_page_now = 0;
++}
++
+ /**
+  * Clone an object's cache data
+  *
+@@ -2286,6 +2329,12 @@
+ 		      referer==NULL?"":nsurl_access(referer),
+ 		      post);
+ 
++	if ((flags & LLCACHE_RETRIEVE_VERIFIABLE) != 0) {	/* unit 864 */
++		if (++llcache_page_count == 0)
++			llcache_page_count = 1;
++		llcache_page_now = llcache_page_count;
++	}
++
+ 	/* Search for the most recently fetched matching object */
+ 	for (obj = llcache->cached_objects; obj != NULL; obj = obj->next) {
+ 
+@@ -2326,8 +2375,10 @@
+ 		 */
+ 	}
+ 
+-	if ((newest != NULL) && (llcache_object_is_fresh(newest))) {
++	if ((newest != NULL) && (llcache_object_is_fresh(newest) ||
++			llcache_object_is_this_pages(newest, flags, post))) {
+ 		g_llc_fresh++;   /* fixes979 ledger */
++		newest->preloaded = false;	/* unit 864 */
+ 		/* Found a suitable object, and it's still fresh */
+ 		nslog_log(__FILE__, "", __LINE__, "Found fresh %p", newest);
+ 
+@@ -2395,6 +2446,7 @@
+ 			}
+ 
+ 			/* Add new object to cache */
++			obj->page = llcache_page_now;	/* unit 864 */
+ 			llcache_object_add_to_list(obj, &llcache->cached_objects);
+ 
+ 			*result = obj;
+@@ -2428,6 +2480,7 @@
+ 	}
+ 
+ 	/* Add new object to cache */
++	obj->page = llcache_page_now;	/* unit 864 */
+ 	llcache_object_add_to_list(obj, &llcache->cached_objects);
+ 
+ 	*result = obj;
+@@ -2903,6 +2956,10 @@
+ 				LLCACHE_VALIDATE_FRESH;
+ 		}
+ 
++		object->candidate->page = object->page;	/* unit 864 */
++		object->candidate->preloaded = object->preloaded;
++		object->candidate->whole = true;
++
+ 		/* Candidate is now our object */
+ 		*replacement = object->candidate;
+ 		object->candidate = NULL;
+@@ -3693,6 +3750,7 @@
+ 		/* If source_len is 0, then temp may be NULL */
+ 		if (temp != NULL || object->source_len == 0) {
+ 			object->source_data = temp;
++			object->whole = true;	/* unit 864 */
+ 			object->source_alloc = object->source_len;
+ 		}
+ 
+diff --git a/content/llcache.h b/content/llcache.h
+--- a/content/llcache.h
++++ b/content/llcache.h
+@@ -242,6 +242,18 @@
+ bool llcache_handle_is_shared(const llcache_handle *handle);
+ 
+ /**
++ * VitaBrowser unit 864: this one was fetched ahead of its use: its first use
++ * takes it whatever its age, and though it says "no-cache".
++ */
++void llcache_handle_preloaded(llcache_handle *handle);
++
++/**
++ * Unit 864: the page has loaded; until the next one is asked for what is in
++ * the cache is judged by its age again.
++ */
++void llcache_page_loaded(void);
++
++/**
+  * Force a low-level cache handle into streaming mode
+  *
+  * \param handle  Handle to stream
+diff --git a/desktop/browser_window.c b/desktop/browser_window.c
+--- a/desktop/browser_window.c
++++ b/desktop/browser_window.c
+@@ -1668,6 +1668,8 @@
+ 
+ 	case CONTENT_MSG_DONE:
+ 		assert(bw->current_content == c);
++		if (bw->parent == NULL)
++			llcache_page_loaded();	/* unit 864 */
+ 		{
+ 			nsurl *du = hlcache_handle_get_url(c);
+ 			macsurf_debug_log_writef("NAV: DONE url=%s",
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1491,6 +1491,31 @@
+ 	return (unsigned int)(ms * 1000.0);
+ }
+ 
++/* Unit 864: the main loop has nothing to do. While something is fetched it
++ * waits for that, too: it slept 10 ms before each look at the network, and a
++ * connection takes some seven of them (its handshake comes in steps), each
++ * answer two or three. */
++static void vita_idle(void)
++{
++	static unsigned int soon;	/* waits in a row that ended at once */
++	unsigned int us = vita_idle_us();
++	uint64_t was = vita_mono_us();
++	bool net;
++
++	vb_phase_enter(VB_PH_IDLE);	/* unit 644 */
++	/* rounded up: a wait that is too short is one more for nothing */
++	net = fetch_idle((int) ((us + 999) / 1000));
++	if (!net)
++		sceKernelDelayThread(us);
++	else if (vita_mono_us() - was > 500)
++		soon = 0;
++	else if (++soon > 32)	/* a socket that is always ready */
++		sceKernelDelayThread(1000);
++	vb_phase_leave(VB_PH_IDLE);
++	if (net)
++		fetch_pump();
++}
++
+ int macsurf_wasm_slice(unsigned int ms)
+ {
+ 	struct gui_window *gw = vita_window_current();
+@@ -1656,9 +1681,7 @@
+ 			vita_diag_engine_flush();
+ 		}
+ 		if (gw == NULL) {
+-			vb_phase_enter(VB_PH_IDLE);	/* unit 644 */
+-			sceKernelDelayThread(vita_idle_us());
+-			vb_phase_leave(VB_PH_IDLE);
++			vita_idle();	/* unit 864 */
+ 			continue;
+ 		}
+ 		watch_load(gw);
+@@ -1784,9 +1807,7 @@
+ 			/* Nothing to paint: yield for about a frame -- or until
+ 			 * a JavaScript timer is due (patch 281: a 4 ms timer
+ 			 * waited 16, and HTML clamps chained ones to 4). */
+-			vb_phase_enter(VB_PH_IDLE);	/* unit 644 */
+-			sceKernelDelayThread(vita_idle_us());
+-			vb_phase_leave(VB_PH_IDLE);
++			vita_idle();	/* unit 864 */
+ 		}
+ 	}
+ 	vita_diag_log("quit requested");

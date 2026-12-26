@@ -614,6 +614,7 @@ static void write_png(const char *path, const uint32_t *px)
  *                     ~1 s, or MAX_MS (default 60000) has passed
  *   done MAX_MS       wait until the page is loaded (DONE), or MAX_MS have passed
  *   wait MS           wall-clock wait
+ *   seen N MAX_MS TEXT  wait until log.txt says TEXT for the Nth time
  *   tap X Y           finger down and up at screen X,Y (a click)
  *   drag X0 Y0 X1 Y1  finger drag (a scroll)
  *   press B [B ...]   hold buttons for one pass (CROSS CIRCLE SQUARE
@@ -765,6 +766,34 @@ static int script_step(SceCtrlData *pad)
 		    now_ms() - t0 >= atol(arg)) {
 			printf("vitasim: script: done after %ld ms\n",
 			       now_ms() - t0);
+			fflush(stdout);
+			have = 0;
+		}
+		return 1;
+	}
+	if (strncmp(line, "seen ", 5) == 0) {
+		/* unit 864: a check that gave a page 4.5 s failed when the
+		 * machine was busy; looked at every 50 ms */
+		static long looked;
+		int want = 0, skip = 0, n = 0;
+		long max = 0;
+
+		if (now_ms() - looked < 50)
+			return 1;
+		looked = now_ms();
+		sscanf(arg, "%d %ld %n", &want, &max, &skip);
+		if (skip > 0) {
+			FILE *lf = fopen("ux0:data/VitaBrowser/log.txt", "r");
+			static char l[2000];
+
+			while (lf != NULL && fgets(l, sizeof(l), lf) != NULL)
+				n += strstr(l, arg + skip) != NULL;
+			if (lf != NULL)
+				fclose(lf);
+		}
+		if (n >= want || now_ms() - t0 >= max) {
+			printf("vitasim: script: seen %d of %d after %ld ms\n",
+			       n, want, now_ms() - t0);
 			fflush(stdout);
 			have = 0;
 		}

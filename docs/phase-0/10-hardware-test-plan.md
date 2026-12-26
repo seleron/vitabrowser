@@ -39050,3 +39050,31 @@ No script error in the scorecard's logs points here: code that finds no names ju
 **Tests.** `JS-863-dataset`: 27 of 27, as in Chromium. The wide run (927 pages) is as before, the same nine pages with failed rows, all known. ASan and UBSan: 233 pages, no report.
 
 **Gate.** gate863.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 864: waiting for the network, a file once per page
+
+**Measured.** In the scorecard's logs slow loads are mostly idle: wpblog 11.9 of 14.3 s, archiveorg 8.4 of 8.7, wikihome 6.8 of 7.3, hackernews 4.7 of 4.9. Two causes were ours:
+
+- With nothing to do the main loop slept up to 10 ms and looked at the network when it woke. A connection takes some seven such looks, each answer two or three. Sixty small fetches, each waiting for the one before, took 1214 ms from a server on the same machine.
+- Files that were stale when they arrived (`Age` from a cache in front of the server, no `max-age`), and those marked `no-cache`, were fetched again for the same page: the preloaded scripts of docs.python.org came twice, the second time one after the other. In the 45 sites' logs 25 of 1639 files were fetched again, on 10 sites.
+
+**Fix (patch 864).**
+
+- The idle loop waits on the sockets of the fetches under way (`fetch_idle`), as long as it would have slept.
+- While a page loads, what was fetched whole for it is used again whatever its age; a preloaded file is taken by its first use even if it is `no-cache`. When the page has loaded, age counts as before. Redirects, errors, posts and pages themselves are never taken this way.
+
+| ms to Done, before and after | |
+|---|---|
+| docs.python.org/3/tutorial | 314 363 312 -> 219 219 221 |
+| news.ycombinator.com | 1513 1230 1411 1239 -> 1242 1204 1198 1121 |
+| 60 small fetches in turn | 1214 -> 123 |
+
+(docs.python.org also has runs of 1.6 to 1.8 s, one in four with either build: whole connections wait for the server or the line. Plain curl, over HTTP/1.1 and HTTP/2, has them too: 3 of 32 runs, up to 6.6 s.)
+
+**Found on the way.** The first version took the empty remains of a redirect for the file: a picture behind a redirect showed once, not twice, and the error page after a page that failed had no style sheet and never came. Both are in the check now. It also woke twice where once was enough (a wait rounded down to whole ms).
+
+**Tests.** `JS-864-once` and its check: a server that counts, stale and `no-cache` files, a redirect, 60 fetches against a limit of 450 ms, a page that fails; the build before fails it. The wide run (927 pages) is as before, the same nine pages with failed rows, all known. ASan and UBSan: 236 pages, no report. Not measured on the Vita.
+
+The first gate failed in the check of unit 861, which gave each page that fills the heap 4.5 s: too little when the machine is busy, with the build before as well. The simulator's scripts can now wait for a line of the log (`seen N MAX_MS TEXT`), and that check does.
+
+**Gate.** gate864.log exit 0, on the stack through the unit before it.
