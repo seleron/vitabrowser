@@ -1085,6 +1085,7 @@ JS-882-changes file:///app0:/testpages/JS-882-changes.html
 JS-882-random file:///app0:/testpages/JS-882-random.html
 JS-883-observed file:///app0:/testpages/JS-883-observed.html
 JS-884-in-view file:///app0:/testpages/JS-884-in-view.html
+JS-885-prompt file:///app0:/testpages/JS-885-prompt.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5125,6 +5126,11 @@ echo "  JS-883-observed: ${r883:-no result}, $l883 layouts (gw title: O883: 404/
 r884=$(pgseg JS-884-in-view | grep -o 'gw title: V884:.*' | tail -1)
 echo "  JS-884-in-view: ${r884:-no result} (gw title: V884: 46/46)"
 [ "$r884" = "gw title: V884: 46/46" ] || fail "IntersectionObserver"
+# Unit 885: what a script changes after it has measured shows at once
+seg885=$(pgseg JS-885-prompt)
+r885=$(echo "$seg885" | sed -n 's/.*DIAG \[ *\([0-9.]*\)\] gw title: P885: \(step 12\|12\/12\) *$/\1 \2/p' | awk '/step 12/ && !a {a = $1} /12\/12/ && !b {b = $1} END {if (a && b) printf "%d", (b - a) * 1000}')
+echo "  JS-885-prompt: the last change drawn ${r885:-?} ms after the one before (200 by the script, at most 600; it was 1000)"
+[ -n "$r885" ] && [ "$r885" -le 600 ] || fail "a change after a measurement shows late"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -39453,3 +39453,21 @@ The 927 screens of the wide run are as before; 255 pages with ASan: nothing foun
 **The gate's check.** The three stall pages end 6.8 s after their load and are left after 7: in one run the last was left before its result. Such a page is now measured once more, alone, with 15 s to end in, and must pass whole; no bound was moved.
 
 **Gate.** gate884.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 885: what a script changes after it has measured shows at once
+
+**Found** with unit 884's test page: a change was not answered for 150 ms and more, with nothing else going on.
+
+Full rebuilds of the page keep 600 ms between them, so that a page that changes all the time leaves time for other things. A forced layout -- a script changes something and asks for a size -- set the same clock, also when a small local rebuild had answered it in a fraction of a millisecond. What the script changed after that waited 400 ms, and another 400 if the 600 were not over then. Menus, tooltips, carousels and most components measure and then place something: their last step came late.
+
+**Now** only a full rebuild sets the clock, and what has to wait waits for the rest of the 600 ms.
+
+**Also** (left over from unit 884): what a page observes with `IntersectionObserver` is looked at once the page has loaded. If a script had a page laid out that was still loading, the look had the whole page built again only to measure. theregister, two loads side by side: 2.1 and 2.3 s of CPU time, 2.5 and 2.6 before.
+
+**Test.** `JS-885-prompt` measures and then changes its title; the log has when it is drawn. The last one came 1000 ms after the one before, now 200, which is what the script asks for. The gate allows 600.
+
+The 927 screens of the wide run are as before; 257 pages with ASan: nothing found.
+
+`JS-768-links` waits twice for 1.5 s for events that must not come. Until now a late redraw kept the test run from leaving it meanwhile; it draws something itself now.
+
+**Gate.** gate885.log exit 0, on the stack through the unit before it.
