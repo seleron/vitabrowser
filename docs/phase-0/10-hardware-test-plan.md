@@ -39343,3 +39343,17 @@ The sites are live and one load differs from the next; for theregister.com three
 **Left.** The random trials crash or go wrong now and then with a longer run, before this unit as well: the next units.
 
 **Gate.** gate879.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 880: no crash after a list item is restyled in place
+
+**Found** by the random trials of unit 879 (`JS-879-kept?from=N`): 4 of 200 ended in a crash, in builds from before 879 as well.
+
+**Cause.** When a script changes the style of one element, its box often takes the new style without being built again, and the old one is freed. A list marker has no style of its own but a pointer to its list item's; it kept the old one, and the next layout read freed memory. `li.style.width = "100px"` was enough. The same went for list items restyled because a sibling came or went, or because an inherited colour changed; in that last case also for the text that `::before` and `::after` generate.
+
+**Now** one function changes a box's styles in all four places and gives every box that points into the old ones the new ones before they are freed. A change of an inherited colour that also changes what `::before` or `::after` generate has the boxes built again.
+
+**Test.** `JS-880-marker`: 60 changes to a list, the freed memory used again after each. The build before crashes at the first changes, with ASan "heap-use-after-free"; now 60 of 60, and nothing with ASan. Of 600 random trials none crashes. The 927 screens of the wide run are as before; ASan over 250 pages found nothing.
+
+**Left.** In four of the 600 trials a box ends up in another place than in a page built anew: the next unit.
+
+**Gate.** gate880.log exit 0, on the stack through the unit before it.

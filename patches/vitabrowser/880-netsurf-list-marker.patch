@@ -1,0 +1,129 @@
+# netsurf: A box restyled in place takes its list marker along (patch 880)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 879)
+#
+#
+# A box whose styles are changed in place frees the old ones. Its list marker,
+# and what ::before and ::after generate, have no styles of their own but pointers
+# into those: the marker kept its old one, and the next layout read freed memory.
+# All four places that change a box's styles do it in one function now.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -4241,6 +4241,28 @@
+ 	}
+ }
+ 
++static void html_rl_repoint_styles(struct box *b,
++		const css_select_results *o, const css_select_results *nw);
++
++/**
++ * Unit 880: a box takes new styles, and the old ones are freed. Boxes without
++ * styles of their own have pointers into them: its list marker, text, lines,
++ * what ::before and ::after generate. They get the new ones first.
++ */
++static void html_box_take_styles(struct box *box, css_select_results *styles)
++{
++	css_select_results *old = box->styles;
++
++	if (old != NULL)
++		html_rl_repoint_styles(box->children, old, styles);
++	box->styles = styles;
++	box->style = styles->styles[CSS_PSEUDO_ELEMENT_NONE];
++	if (box->list_marker != NULL)
++		box->list_marker->style = box->style;
++	if (old != NULL)
++		css_select_results_destroy(old);
++}
++
+ /* Candidate state for the inherited-colour mutation path.  Nothing in this
+  * array is published to a box until every affected box has passed the libcss
+  * semantic classifier. */
+@@ -4443,6 +4465,27 @@
+ 				goto done;
+ 			}
+ 
++			/* unit 880: what ::before and ::after generate stays */
++			for (i = CSS_PSEUDO_ELEMENT_NONE + 1;
++					i < CSS_PSEUDO_ELEMENT_COUNT; i++) {
++				const css_computed_style *po =
++						box->styles->styles[i];
++				const css_computed_style *pn =
++						styles->styles[i];
++
++				if (po != pn && (po == NULL || pn == NULL ||
++				    css_computed_style_diff(po, pn) ==
++						CSS_COMPUTED_STYLE_OTHER_DIFF))
++					break;
++			}
++			if (i < CSS_PSEUDO_ELEMENT_COUNT) {
++				decline = "pseudo_element";
++				css_select_results_destroy(styles);
++				if (env != NULL)
++					css_custom_env_unref(env);
++				goto done;
++			}
++
+ 			candidate[candidate_count].box = box;
+ 			candidate[candidate_count].styles = styles;
+ 			candidate[candidate_count].custom_env = env;
+@@ -4519,9 +4562,7 @@
+ 			if (box->custom_env != NULL)
+ 				css_custom_env_unref(box->custom_env);
+ 			box->custom_env = candidate[i].custom_env;
+-			if (box->styles != NULL)
+-				css_select_results_destroy(box->styles);
+-			box->styles = candidate[i].styles;
++			html_box_take_styles(box, candidate[i].styles);
+ 		}
+ 		box->style = candidate[i].style;
+ 		candidate[i].custom_env = NULL;
+@@ -11107,9 +11148,7 @@
+ 	if (box->custom_env != NULL)
+ 		css_custom_env_unref(box->custom_env);
+ 	box->custom_env = new_env;
+-	css_select_results_destroy(box->styles);
+-	box->styles = ns;
+-	box->style = st;
++	html_box_take_styles(box, ns);
+ 	html_rl_invalidate(box);	/* unit 879: also the line it is in */
+ 	return 0;
+ }
+@@ -12964,14 +13003,11 @@
+ 	 * a restyle in place swaps a box's styles; rem units read it
+ 	 * through unit_len_ctx.root_style */
+ 	if (root_ns != NULL && root_box != NULL) {
+-		css_select_results *old = root_box->styles;
+ 		if (root_box->custom_env != NULL)
+ 			css_custom_env_unref(root_box->custom_env);
+ 		root_box->custom_env = root_env;
+-		root_box->styles = root_ns;
+-		root_box->style = root_ns->styles[CSS_PSEUDO_ELEMENT_NONE];
++		html_box_take_styles(root_box, root_ns);
+ 		c->unit_len_ctx.root_style = root_box->style;
+-		css_select_results_destroy(old);
+ 		root_ns = NULL;
+ 		root_env = NULL;
+ 		macsurf_debug_log_writef("LIFE rebuild local: %s: the root "
+@@ -19996,8 +20032,6 @@
+ 		dom_node_unref(ch);
+ 	if (why != NULL)
+ 		goto out;
+-	/* in place: the box and the boxes sharing its styles take the new */
+-	html_rl_repoint_styles(b->children, b->styles, ns);
+ 	paint_only = focus && css_computed_style_is_paint_only_diff(os, nst);
+ 	/* Unit 857: a script that moves, turns or fades a box, or changes its
+ 	 * colours (startpage.com: a line of text moved at each frame, 2,600
+@@ -20012,10 +20046,8 @@
+ 	if (moved_only)
+ 		html_rl_redraw_all_of(c, b);
+ 	{
+-		css_select_results *old = b->styles;
+-		b->styles = ns;
+-		b->style = nst;
+-		css_select_results_destroy(old);
++		/* the box and the boxes sharing its styles take the new */
++		html_box_take_styles(b, ns);
+ 		ns = NULL;
+ 		if (env != NULL)	/* equal to its own, which it keeps */
+ 			css_custom_env_unref(env);

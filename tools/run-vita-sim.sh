@@ -1079,6 +1079,7 @@ JS-875-shape file:///app0:/testpages/JS-875-shape.html
 JS-877-names file:///app0:/testpages/JS-877-names.html
 JS-878-imports file:///app0:/testpages/JS-878-imports.html
 JS-879-kept file:///app0:/testpages/JS-879-kept.html
+JS-880-marker file:///app0:/testpages/JS-880-marker.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5096,6 +5097,10 @@ n879=$(grep -c 'LIFE layout checked' "$l879" || true); s879=$(grep -c 'LIFE layo
 k879=$(sed -n 's/.*LIFE layout checked: \([0-9]*\) boxes, [0-9]* layouts kept with \([0-9]*\) boxes.*/\1 \2/p' "$l879" | awk '{n += $1; k += $2} END {print n ? int(100 * k / n) : 0}')
 echo "  JS-879-kept, each layout made again in full: $n879 (100 or more), the same $s879; $k879 % of the boxes kept (40 or more)"
 [ "$n879" -ge 100 ] && [ "$s879" = "$n879" ] && [ "$k879" -ge 40 ] || fail "layouts that are kept"
+# Unit 880: list items restyled in place, the freed memory used again: their markers have the new style
+r880=$(pgseg JS-880-marker | grep -o 'gw title: K880.*' | tail -1)
+echo "  JS-880-marker: ${r880:-no result} (gw title: K880: 60/60)"
+[ "$r880" = "gw title: K880: 60/60" ] || fail "list items restyled in place"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
