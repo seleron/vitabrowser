@@ -1092,6 +1092,7 @@ JS-887-torn file:///app0:/testpages/JS-887-torn.html
 JS-887-random file:///app0:/testpages/JS-887-random.html
 JS-888-inherit file:///app0:/testpages/JS-888-inherit.html
 JS-888-random file:///app0:/testpages/JS-888-random.html
+JS-890-empty file:///app0:/testpages/JS-890-empty.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5162,6 +5163,10 @@ r888=$(pgseg JS-888-inherit | grep -o 'gw title: I888:.*' | tail -1)
 s888=$(pgseg JS-888-random | grep -o 'gw title: R887:.*' | tail -1)
 echo "  JS-888-inherit: ${r888:-no result} (gw title: I888: 18/18); JS-888-random: ${s888:-no result} (gw title: R887: 0 wrong)"
 [ "$r888" = "gw title: I888: 18/18" ] && [ "$s888" = "gw title: R887: 0 wrong" ] || fail "custom properties after a style attribute"
+# Unit 890: an empty inline element keeps its size when it is drawn
+r890=$(pgseg JS-890-empty | grep -o 'gw title: E890:.*' | tail -1)
+echo "  JS-890-empty: ${r890:-no result} (gw title: E890: 9/9)"
+[ "$r890" = "gw title: E890: 9/9" ] || fail "the size of an empty inline element"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
