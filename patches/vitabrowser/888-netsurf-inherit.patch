@@ -1,0 +1,471 @@
+# netsurf: the second way of taking an inherited colour is gone (patch 888)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 887)
+#
+#
+# It ran first for every change of a style attribute, selected a whole subtree
+# in
+# a selection context of its own, and gave up if anything but colours differed.
+# The loads of 44 sites did not reach it once. Where it did take one, below
+# <html> and in lines of
+# text, it selected without the parent's custom properties: the elements lost
+# them until the next full rebuild. The ways after it do the same change right.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -4263,348 +4263,6 @@
+ 		css_select_results_destroy(old);
+ }
+ 
+-/* Candidate state for the inherited-colour mutation path.  Nothing in this
+- * array is published to a box until every affected box has passed the libcss
+- * semantic classifier. */
+-struct inherited_color_candidate {
+-	struct box *box;
+-	css_select_results *styles;
+-	css_custom_env *custom_env;
+-	css_computed_style *style;
+-	struct box *clone_owner;
+-};
+-
+-struct inherited_color_frame {
+-	struct box *box;
+-	css_computed_style *parent_style;	/* parent's post-recascade style */
+-	css_computed_style *parent_style_old;	/* pointer children currently borrow */
+-	css_custom_env *parent_env;
+-};
+-
+-static void
+-html_inherited_color_discard(struct inherited_color_candidate *candidate,
+-		int count)
+-{
+-	int i;
+-
+-	for (i = 0; i < count; i++) {
+-		if (candidate[i].styles != NULL)
+-			css_select_results_destroy(candidate[i].styles);
+-		if (candidate[i].custom_env != NULL)
+-			css_custom_env_unref(candidate[i].custom_env);
+-	}
+-}
+-
+-/* Re-cascade just one already-built element-box subtree.  This is deliberately
+- * more conservative than html_recascade_tree: boxes that fail to select cause
+- * a full reconvert, because candidate ownership must remain wholly private
+- * until the transaction commits. */
+-int
+-html_reconvert_fast_inherited_color(struct content *base_c, void *vnode)
+-{
+-	html_content *c = (html_content *)base_c;
+-	dom_node *node = vnode;
+-	struct box *root;
+-	struct inherited_color_candidate *candidate = NULL;
+-	struct inherited_color_frame *stack = NULL;
+-	css_select_ctx *candidate_select_ctx = NULL;
+-	int candidate_count = 0, candidate_cap = 0;
+-	int stack_count = 0, stack_cap = 0;
+-	int i;
+-	int ok = 0;
+-	const char *decline = "commit";
+-	int decline_detail = 0;
+-	char decline_tag[40];
+-
+-	decline_tag[0] = '\0';
+-
+-	if (c == NULL || node == NULL || c->select_ctx == NULL ||
+-		c->layout == NULL || macos9_paint_gw != NULL ||
+-		macsurf_reconvert_in_progress != 0 || base_c->active != 0)
+-		return -1;
+-
+-	root = box_for_node(node);
+-	if (root == NULL || root->styles == NULL || root->style == NULL ||
+-		root->type == BOX_CONTENTS)
+-		return -1;
+-	if (html_css_new_selection_context(c, &candidate_select_ctx) !=
+-		NSERROR_OK || candidate_select_ctx == NULL) {
+-		decline = "new_select_ctx";
+-		goto done;
+-	}
+-
+-	stack_cap = 32;
+-	stack = malloc(sizeof(*stack) * stack_cap);
+-	candidate_cap = 32;
+-	candidate = malloc(sizeof(*candidate) * candidate_cap);
+-	if (stack == NULL || candidate == NULL) {
+-		decline = "alloc";
+-		goto done;
+-	}
+-
+-	stack[stack_count].box = root;
+-	stack[stack_count].parent_style = (root->parent == NULL ||
+-		root->parent == c->layout) ? NULL : root->parent->style;
+-	/* root's parent is not part of this transaction, so old == new */
+-	stack[stack_count].parent_style_old = stack[stack_count].parent_style;
+-	stack[stack_count].parent_env = (root->parent == NULL ||
+-		root->parent == c->layout) ? NULL : root->parent->custom_env;
+-	stack_count++;
+-
+-	while (stack_count > 0) {
+-		struct inherited_color_frame frame;
+-		struct box *box;
+-		css_computed_style *style_for_children;
+-		css_computed_style *style_for_children_old;
+-		css_custom_env *env_for_children;
+-		struct box *child;
+-
+-		frame = stack[--stack_count];
+-		box = frame.box;
+-		if (box == NULL)
+-			continue;
+-
+-		/* Descendant boxes with no style of their own borrow this
+-		 * pointer; track it so the anonymous-borrow test below compares
+-		 * against what the child actually holds, not the recascaded
+-		 * replacement. */
+-		style_for_children_old = box->style;
+-		style_for_children = box->style;
+-		env_for_children = box->custom_env;
+-		if (box->flags & CLONE) {
+-			struct box *owner = box->prev;
+-
+-			/* Continuations borrow their original box's result.  Defer the
+-			 * pointer update until the owner has committed; independently
+-			 * selecting a clone can observe an implementation-only difference. */
+-			while (owner != NULL && owner->node != box->node)
+-				owner = owner->prev;
+-			if (owner == NULL) {
+-				decline = "clone_no_owner";
+-				goto done;
+-			}
+-			if (candidate_count == candidate_cap) {
+-				struct inherited_color_candidate *p;
+-				candidate_cap *= 2;
+-				p = realloc(candidate, sizeof(*candidate) * candidate_cap);
+-				if (p == NULL) {
+-					decline = "realloc";
+-					goto done;
+-				}
+-				candidate = p;
+-			}
+-			candidate[candidate_count].box = box;
+-			candidate[candidate_count].styles = NULL;
+-			candidate[candidate_count].custom_env = NULL;
+-			candidate[candidate_count].style = NULL;
+-			candidate[candidate_count].clone_owner = owner;
+-			candidate_count++;
+-		} else if (box->node != NULL && box->styles != NULL) {
+-			css_select_results *styles;
+-			css_custom_env *env = NULL;
+-			const css_computed_style *use_root;
+-			const css_computed_style *use_parent;
+-			css_custom_env *use_parent_env;
+-			enum css_computed_style_diff diff;
+-			/* Compare this box's OWN previous cascade result against
+-			 * its fresh one.  box->style itself is not a valid
+-			 * baseline: an empty inline box (a zero-width <span>
+-			 * whose text is a sibling, not a child) keeps box->style
+-			 * pointing at its parent, while box->styles still holds
+-			 * the box's own selection - comparing the two reports a
+-			 * border/width difference that is purely that mismatch. */
+-			const css_computed_style *own_old =
+-				box->styles->styles[CSS_PSEUDO_ELEMENT_NONE];
+-
+-			if (candidate_count == candidate_cap) {
+-				struct inherited_color_candidate *p;
+-				candidate_cap *= 2;
+-				p = realloc(candidate, sizeof(*candidate) * candidate_cap);
+-				if (p == NULL) {
+-					decline = "realloc";
+-					goto done;
+-				}
+-				candidate = p;
+-			}
+-
+-			use_root = (box == c->layout) ? NULL : c->layout->style;
+-			use_parent = (box == c->layout) ? NULL : frame.parent_style;
+-			use_parent_env = (box == c->layout) ? NULL : frame.parent_env;
+-			styles = box_get_style_with_select_ctx(c, candidate_select_ctx,
+-					use_parent, use_root, box->node, use_parent_env, &env);
+-			if (styles == NULL) {
+-				decline = "styles_null";
+-				goto done;
+-			}
+-
+-			diff = css_computed_style_diff(own_old,
+-					styles->styles[CSS_PSEUDO_ELEMENT_NONE]);
+-			if (diff == CSS_COMPUTED_STYLE_OTHER_DIFF) {
+-				dom_string *dnm = NULL;
+-				const css_computed_style *ns =
+-					styles->styles[CSS_PSEUDO_ELEMENT_NONE];
+-				char b0[48];
+-				decline = "classifier_other";
+-				decline_detail = css_computed_style_color_diff_detail(
+-					own_old, ns);
+-				if (box->node != NULL &&
+-					dom_node_get_node_name(box->node, &dnm) == DOM_NO_ERR &&
+-					dnm != NULL) {
+-					strncpy(decline_tag, dom_string_data(dnm),
+-						sizeof(decline_tag) - 1);
+-					decline_tag[sizeof(decline_tag) - 1] = '\0';
+-					dom_string_unref(dnm);
+-				}
+-				sprintf(b0, "%08lX/%08lX",
+-					css_computed_style_debug_bits0(own_old),
+-					css_computed_style_debug_bits0(ns));
+-				macsurf_debug_log_writef(
+-					"LIFE INHERITEDCOLOR classifier bits0=%s", b0);
+-				css_select_results_destroy(styles);
+-				if (env != NULL) css_custom_env_unref(env);
+-				goto done;
+-			}
+-
+-			/* unit 880: what ::before and ::after generate stays */
+-			for (i = CSS_PSEUDO_ELEMENT_NONE + 1;
+-					i < CSS_PSEUDO_ELEMENT_COUNT; i++) {
+-				const css_computed_style *po =
+-						box->styles->styles[i];
+-				const css_computed_style *pn =
+-						styles->styles[i];
+-
+-				if (po != pn && (po == NULL || pn == NULL ||
+-				    css_computed_style_diff(po, pn) ==
+-						CSS_COMPUTED_STYLE_OTHER_DIFF))
+-					break;
+-			}
+-			if (i < CSS_PSEUDO_ELEMENT_COUNT) {
+-				decline = "pseudo_element";
+-				css_select_results_destroy(styles);
+-				if (env != NULL)
+-					css_custom_env_unref(env);
+-				goto done;
+-			}
+-
+-			candidate[candidate_count].box = box;
+-			candidate[candidate_count].styles = styles;
+-			candidate[candidate_count].custom_env = env;
+-			candidate[candidate_count].style =
+-				styles->styles[CSS_PSEUDO_ELEMENT_NONE];
+-			candidate[candidate_count].clone_owner = NULL;
+-			candidate_count++;
+-			style_for_children = styles->styles[CSS_PSEUDO_ELEMENT_NONE];
+-			env_for_children = env;
+-		} else if (box->style == frame.parent_style_old) {
+-			/* Anonymous/text boxes borrow their parent's computed style. Keep
+-			 * their pointer change in the candidate set as well: text boxes
+-			 * otherwise continue to paint the old inherited foreground.
+-			 * Match against the pointer the child actually holds (the
+-			 * parent's pre-recascade style), not the replacement. */
+-			if (candidate_count == candidate_cap) {
+-				struct inherited_color_candidate *p;
+-				candidate_cap *= 2;
+-				p = realloc(candidate, sizeof(*candidate) * candidate_cap);
+-				if (p == NULL)
+-					goto done;
+-				candidate = p;
+-			}
+-			candidate[candidate_count].box = box;
+-			candidate[candidate_count].styles = NULL;
+-			candidate[candidate_count].custom_env = NULL;
+-			candidate[candidate_count].style = frame.parent_style;
+-			candidate[candidate_count].clone_owner = NULL;
+-			candidate_count++;
+-			style_for_children = frame.parent_style;
+-		}
+-
+-		for (child = box->children; child != NULL; child = child->next) {
+-			if (stack_count == stack_cap) {
+-				struct inherited_color_frame *p;
+-				stack_cap *= 2;
+-				p = realloc(stack, sizeof(*stack) * stack_cap);
+-				if (p == NULL) {
+-					decline = "realloc";
+-					goto done;
+-				}
+-				stack = p;
+-			}
+-			stack[stack_count].box = child;
+-			stack[stack_count].parent_style = style_for_children;
+-			stack[stack_count].parent_style_old = style_for_children_old;
+-			stack[stack_count].parent_env = env_for_children;
+-			stack_count++;
+-		}
+-	}
+-
+-	/* Every deferred clone must name an owner selected in this transaction. */
+-	for (i = 0; i < candidate_count; i++) {
+-		int j;
+-		if (candidate[i].clone_owner == NULL)
+-			continue;
+-		for (j = 0; j < candidate_count; j++) {
+-			if (candidate[j].box == candidate[i].clone_owner &&
+-				candidate[j].styles != NULL)
+-				break;
+-		}
+-		if (j == candidate_count) {
+-			decline = "clone_unresolved";
+-			goto done;
+-		}
+-	}
+-
+-	/* Commit phase: this is the first point live box style pointers move. */
+-	for (i = 0; i < candidate_count; i++) {
+-		struct box *box = candidate[i].box;
+-		if (candidate[i].clone_owner != NULL)
+-			continue;
+-		if (candidate[i].styles != NULL) {
+-			if (box->custom_env != NULL)
+-				css_custom_env_unref(box->custom_env);
+-			box->custom_env = candidate[i].custom_env;
+-			html_box_take_styles(box, candidate[i].styles);
+-		}
+-		box->style = candidate[i].style;
+-		candidate[i].custom_env = NULL;
+-		candidate[i].styles = NULL;
+-	}
+-	for (i = 0; i < candidate_count; i++) {
+-		int j;
+-		if (candidate[i].clone_owner == NULL)
+-			continue;
+-		for (j = 0; candidate[j].box != candidate[i].clone_owner; j++)
+-			;
+-		candidate[i].box->custom_env = candidate[j].box->custom_env;
+-		candidate[i].box->styles = candidate[j].box->styles;
+-		candidate[i].box->style = candidate[j].box->style;
+-	}
+-
+-	/* Geometry is proven unchanged.  Redraw the whole affected subtree without
+-	 * conversion or layout so descendant text gets repainted too. */
+-	for (i = 0; i < candidate_count; i++)
+-		html__redraw_a_box(c, candidate[i].box);
+-	ok = 1;
+-
+-done:
+-	if (!ok) {
+-		macsurf_debug_log_writef(
+-			"LIFE INHERITEDCOLOR decline stage=%s tag=%s detail=%d "
+-			"cand=%d",
+-			decline, decline_tag[0] != '\0' ? decline_tag : "-",
+-			decline_detail, candidate_count);
+-		html_inherited_color_discard(candidate, candidate_count);
+-	}
+-	if (candidate_select_ctx != NULL)
+-		css_select_ctx_destroy(candidate_select_ctx);
+-	/* patch 443: committed styles came from a fresh context, not
+-	 * c->select_ctx -- the tree's generation is unknown */
+-	if (ok)
+-		c->rl_boxes_gen = 0;
+-	free(candidate);
+-	free(stack);
+-	return ok ? 0 : -1;
+-}
+-
+ static void html_reconvert_free_old(void)
+ {
+ 	unsigned long before;
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -406,6 +406,4 @@
+  */
+ void html_pagemap_brief(struct dom_node *n, char *out, int cap);
+ 
+-extern int html_reconvert_fast_inherited_color(struct content *c, void *node);
+-
+ #endif
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -348,25 +348,6 @@
+ static unsigned long g_mut_counts[MACOS9_DOMMUT_SETATTR_STYLE + 1];
+ static unsigned long g_mut_total = 0;
+ 
+-static long g_inherited_color_attempt = 0;
+-static long g_inherited_color_commit = 0;
+-static long g_inherited_color_fallback = 0;
+-
+-static int
+-macos9_reconvert_batch_has_structural_mutation(void)
+-{
+-	int kind;
+-	for (kind = 0; kind <= MACOS9_DOMMUT_SETATTR_STYLE; kind++) {
+-		if (kind == MACOS9_DOMMUT_INNERHTML ||
+-			kind == MACOS9_DOMMUT_APPENDCHILD ||
+-			kind == MACOS9_DOMMUT_REMOVECHILD ||
+-			kind == MACOS9_DOMMUT_INSERTBEFORE)
+-			if (g_mut_counts[kind] != 0)
+-			return 1;
+-	}
+-	return 0;
+-}
+-
+ static void macos9_reconvert_census_dump(void)
+ {
+ 	if (g_mut_total == 0) {
+@@ -1391,17 +1372,6 @@
+ void
+ macos9_reconvert_sync_reset(void)
+ {
+-	/* Navigation summary: unlike the mutation census (per batch), these
+-	 * counters are intentionally accumulated until the JS navigation reset. */
+-	if (g_inherited_color_attempt != 0) {
+-		macsurf_debug_log_writef(
+-			"LIFE INHERITEDCOLOR attempt=%ld commit=%ld fallback=%ld",
+-			g_inherited_color_attempt, g_inherited_color_commit,
+-			g_inherited_color_fallback);
+-	}
+-	g_inherited_color_attempt = 0;
+-	g_inherited_color_commit = 0;
+-	g_inherited_color_fallback = 0;
+ 	/* Patch 308 - doc-20 stage 0: name the full-reconvert causes seen
+ 	 * since the last navigation, beside the sync-reason counters. */
+ 	if (g_fc_total != 0) {
+@@ -2286,8 +2256,6 @@
+ 	struct ms_diag_provenance prov;
+ 	struct ms_diag_render_scope render_scope;
+ 	int have_render_scope;
+-	extern int html_reconvert_fast_inherited_color(struct content *c,
+-			void *node);
+ 
+ 	(void) p;	/* dedup key only - value is never dereferenced */
+ 
+@@ -2359,40 +2327,6 @@
+ 			continue;
+ 		}
+ 
+-		if (g_pending[i].multi == 0 && g_pending[i].kind == MACOS9_DOMMUT_SETATTR_STYLE && g_pending[i].node != NULL) {
+-			if (c->status == CONTENT_STATUS_READY || c->status == CONTENT_STATUS_DONE) {
+-				/* Unit 857: a try of the one box alone was here. It
+-				 * never took anything, for a comparison that was always
+-				 * false; it left the children with the old style and did
+-				 * not see custom properties. html_rl_style_in_place()
+-				 * does it now. */
+-				/* A parent foreground colour can change every inheriting
+-				 * descendant.  Never when the
+-				 * batch also contains a structural mutation. */
+-				if (!macos9_reconvert_batch_has_structural_mutation() &&
+-				    !html_rl_is_torn(c)) {
+-					g_inherited_color_attempt++;
+-					if (have_render_scope) ms_diag_render_stage(MS_STAGE_INHERITED_COLOR,
+-						MS_SRES_FALLBACK, MS_SREASON_NONE, 0, 0, 0, "attempt", 0);
+-					if (html_reconvert_fast_inherited_color(c,
+-							g_pending[i].node) == 0) {
+-						g_inherited_color_commit++;
+-						if (have_render_scope) ms_diag_render_stage(MS_STAGE_INHERITED_COLOR,
+-							MS_SRES_COMMIT, MS_SREASON_NONE, 0, 0, 0, "commit", 0);
+-						if (have_render_scope) ms_diag_render_leave(&render_scope,
+-							MS_RRES_DONE, MS_SREASON_NONE);
+-						macos9_reconvert_slot_clear(i);
+-						g_mut_counts[MACOS9_DOMMUT_SETATTR_STYLE]--;
+-						g_mut_total--;
+-						continue;
+-					}
+-					g_inherited_color_fallback++;
+-					if (have_render_scope) ms_diag_render_stage(MS_STAGE_INHERITED_COLOR,
+-						MS_SRES_FALLBACK, MS_SREASON_NONE, 0, 0, 0, "fallback", 0);
+-				}
+-			}
+-		}
+-
+ 		action = g_pending[i].multi ?
+ 			(macsurf_render_mask_is_structural(g_pending[i].kind_mask) ?
+ 			 MACSURF_RENDER_FULL : MACSURF_RENDER_NONE) :

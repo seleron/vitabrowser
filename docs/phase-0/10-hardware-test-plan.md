@@ -39514,3 +39514,13 @@ Found with pages of random rules, random trees and random changes, which at the 
 **The gate's first run** was red for `JS-804-has-sheets`: it waits 650 ms in silence several times, and the autotest leaves a page after 700. It has something that changes on the screen meanwhile now, like `JS-768-links`; no check was changed.
 
 **Gate.** gate887.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 888: custom properties are not lost after a change of a style attribute
+
+**Before**, every change of a style attribute was first tried as "only an inherited colour changes": the element and all below it were selected again in a selection context of their own, and if nothing but colours differed, they were taken over. For an element directly below `<html>`, or one in a line of text, that selection was made without the parent's custom properties: `var()` and `getPropertyValue()` gave nothing there until the next full rebuild.
+
+**Now** it is gone. The ways after it (the element's box in place, the root alone, a block or subtree built again) do the same changes, with the parent's properties. In a run over 44 sites, with a line in the log for each try, the old one was not tried once.
+
+**Test.** `JS-888-inherit`: 18 of 18, in Chromium too (the build before passes it as well). `JS-888-random` is `JS-887-random` with seed 1187: 1 value wrong before, none now. 500 of 500 random pages (seeds 1001 to 1500) are right; of the first 200, the build before had two wrong. The wide run and ASan are those of unit 887, made with both.
+
+**Gate.** gate888.log exit 0, on the stack through the unit before it.
