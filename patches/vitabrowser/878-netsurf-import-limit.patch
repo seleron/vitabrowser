@@ -1,0 +1,89 @@
+# netsurf: Any number of import()s load without holding the browser up (patch 878)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 876)
+#
+#
+# An import() loads its modules while the browser goes on, but only 16 at once
+# and 8 for one module: the others were loaded on the spot, the whole browser
+# waiting. github.com asks for some 30 at once, discourse for 70. The limit is 256
+# now, the jobs of a module are a growing array, and a load that does hold the
+# browser up says so in the log, with its reason.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -27813,12 +27813,14 @@
+ {
+ 	struct module_registry *reg = (struct module_registry *)opaque;
+ 	struct module_entry *e;
++	const char *why = "not known";
+ 
+ 	if (reg == NULL || module_name == NULL)
+ 		return NULL;
+ 	qjs_module_registry_for_nav(reg);
+ 	e = qjs_module_find(reg, module_name);
+ 	if (e != NULL && e->compiled) {
++		why = "compiled in an earlier realm";
+ 		/* Compiled in an earlier realm: fetch it again. */
+ 		struct module_entry **pp = &reg->head;
+ 		while (*pp != e) pp = &(*pp)->next;
+@@ -27832,6 +27834,9 @@
+ 			e->bc == NULL)) {
+ 		/* A dynamic import(), or one the scan missed (or needed now,
+ 		 * while the page's own fetch of it is still on its way). */
++		macsurf_debug_log_writef("LIFE module fetched with the page "
++			"waiting (%s): %s", e != NULL ?
++			"the page's fetch is not in" : why, module_name);
+ 		qjs_module_crawl_from(reg, module_name);
+ 		e = qjs_module_find(reg, module_name);
+ 	}
+@@ -27855,8 +27860,7 @@
+  *   READY    re-queue the kept jobs; they now find the graph loaded.
+  * The import()'s promise stays pending meanwhile; the page keeps painting
+  * and taking input between steps. */
+-#define QJS_MODLOAD_MAX 16
+-#define QJS_MODLOAD_JOBS 8
++#define QJS_MODLOAD_MAX 256
+ #define QJS_MODLOAD_SLICE_MS 12.0
+ #define QJS_MODLOAD_STEP_MS 4.0
+ /* A pipeline that makes no progress for this long is wedged: the waits
+@@ -27894,11 +27898,12 @@
+ 				 * levels, when progress_t was taken */
+ 	double progress_t;		/* when progress last changed */
+ 	int njobs;
+-	struct {
++	int maxjobs;
++	struct qjs_modload_job {
+ 		JSJobFunc *job;
+ 		int argc;
+ 		JSValue argv[6];
+-	} jobs[QJS_MODLOAD_JOBS];
++	} *jobs;			/* maxjobs of them */
+ };
+ static struct qjs_modload *g_modloads = NULL;
+ 
+@@ -27921,6 +27926,7 @@
+ 		for (j = 0; j < m->njobs; j++)
+ 			for (k = 0; k < m->jobs[j].argc; k++)
+ 				JS_FreeValue(m->ctx, m->jobs[j].argv[k]);
++	free(m->jobs);
+ 	free(m->shared_h);
+ 	free(m->root);
+ 	free(m);
+@@ -28067,8 +28073,15 @@
+ 		}
+ 	}
+ 	free(url);
+-	if (m->njobs >= QJS_MODLOAD_JOBS)
+-		return 0;
++	if (m->njobs == m->maxjobs) {	/* unit 878: it was 8 at most */
++		struct qjs_modload_job *j = realloc(m->jobs,
++				(m->maxjobs + 8) * sizeof(*j));
++
++		if (j == NULL)
++			return 0;
++		m->jobs = j;
++		m->maxjobs += 8;
++	}
+ 	m->jobs[m->njobs].job = job;
+ 	m->jobs[m->njobs].argc = argc;
+ 	for (k = 0; k < argc; k++)

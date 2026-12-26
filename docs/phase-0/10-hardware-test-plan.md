@@ -39299,3 +39299,24 @@ The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the co
 **Left.** The rest is spread thin: the scanner 7 %, memory allocation 15 %. Functions that never run are compiled as well; other browsers put that off. Found on the way: `import()` of a `blob:` address fails.
 
 **Gate.** gate877.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 878: no freeze when a page asks for many modules at once
+
+**Measured.** The profile of github.com showed two gaps of 1.9 s without any work: the browser waiting for the network inside a script. `import()` loads its modules while the browser goes on, but only 16 loads could be under way at once; each further one was fetched on the spot, one after another, with everything standing still. discourse did that 53 times, github.com 16, developer.mozilla.org 7, claude.ai 4.
+
+**Now** the limit is 256 loads, and any number of `import()`s of one module wait together (it was 8). A load that still holds the browser up says so in the log, with its reason; none of the 44 sites has one.
+
+| PC, two loads each | before | now |
+|---|---|---|
+| github.com, done | 3.5 and 5.5 s | 1.5 and 1.3 s |
+| of it standing still | 2.0 and 4.0 s | 0 |
+| meta.discourse.org, done | 5.8 and 5.7 s | 1.7 and 3.6 s |
+| of it standing still | 3.8 and 3.7 s | 0 |
+
+Part of these pages' scripts runs after "done" now, as in other browsers: an `import()` does not hold up the page's `load`.
+
+**Test.** `JS-878-imports` with a small server (`tools/vita-sim/modsrv.py`): 60 `import()`s at once, each module 100 ms away, one of them 20 times more. The longest pause was 6.7 s, now 11 ms. The 927 screens of the wide run are as before; ASan over 247 pages found nothing.
+
+**Left.** More than 256 at once still load on the spot.
+
+**Gate.** gate878.log exit 0, on the stack through the unit before it.

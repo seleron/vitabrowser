@@ -1077,6 +1077,7 @@ JS-873-late file:///app0:/testpages/JS-873-late.html
 JS-874-late-charset file:///app0:/testpages/JS-874-late-charset.html
 JS-875-shape file:///app0:/testpages/JS-875-shape.html
 JS-877-names file:///app0:/testpages/JS-877-names.html
+JS-878-imports file:///app0:/testpages/JS-878-imports.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5071,6 +5072,16 @@ r877=$(pgseg JS-877-names | grep -o 'gw title: N877.*' | tail -1)
 echo "  JS-877-names: ${r877:-no result} (gw title: N877: 79/79)"
 pgseg JS-877-names | grep -o '\[js\] N877 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r877" = "gw title: N877: 79/79" ] || fail "names in scripts with many of them"
+# Unit 878: sixty import()s at once, each module 100 ms away: the browser goes on meanwhile
+q878="$OUT/imports-878"; rm -rf "$q878"; mkdir -p "$q878/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q878/app0:"; echo off > "$q878/ux0:data/VitaBrowser/netlog.cfg"; p878=${P878:-31344}
+python3 "$ROOT/tools/vita-sim/modsrv.py" $p878 100 "$ROOT/testpages/pages/JS-878-imports.html" > "$q878/server.log" 2>&1 & l878=$!; sleep 0.7
+printf 'wait 100\ndone 15000\nsettle 4000\nquit\n' > "$q878/script.txt"
+( cd "$q878" && VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q878/script.txt" VITA_SIM_OUT="$q878" VITA_SIM_REMOTE_PORT=$((p878 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p878/" > "$q878/out" 2>&1 ) || true
+kill $l878 2>/dev/null || true; wait $l878 2>/dev/null || true
+t878=$(grep -aho 'title: I878.*' "$q878/ux0:data/VitaBrowser/log.txt" "$q878/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | tail -1); n878=$(sed -n 's/^\([0-9]*\) connections, 61 modules$/\1/p' "$q878/server.log")
+w878=$(grep -ac 'LIFE module graph: \|LIFE module fetched with the page waiting' "$q878/ux0:data/VitaBrowser/netsurf.log" || true); g878=${t878##*pause }; g878=${g878% ms}
+echo "  JS-878-imports: ${t878:-no title} (all there, under 400); ${n878:-?} connections for 61 modules (8 or fewer); loads with the page waiting ${w878:-?} (0)"
+[ "${t878%%,*}" = "title: I878: all there" ] && [ "${n878:-99}" -le 8 ] && [ "${w878:-1}" = 0 ] && [ "$g878" -lt 400 ] || fail "many import()s at once"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
