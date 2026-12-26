@@ -1,0 +1,333 @@
+# netsurf: The setup scripts' bytecode is kept on the memory card (patch 876)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 875)
+#
+#
+# The bridge's scripts and vita_polyfill.js were compiled at the first page
+# after each start. The table that keeps their bytecode in memory is written to
+# jscache/builtin.qbc once the browser has come to rest, and read at the next
+# start. The stamp of these files covers the engine now, too. And the time a
+# script waits for the network goes into the books as idle, not as js.
+diff --git a/content/fetch.c b/content/fetch.c
+--- a/content/fetch.c
++++ b/content/fetch.c
+@@ -53,6 +53,7 @@
+ #include "content/fetch.h"
+ #include "content/fetchers.h"
+ #include "content/fetchers/resource.h"
++#include "content/handlers/html/vb_phase.h"
+ #include "content/fetchers/about/about.h"
+ #ifdef WITH_CURL
+ #include "content/fetchers/curl.h"
+@@ -427,9 +428,18 @@
+ /* exported interface documented in content/fetch.h */
+ bool fetch_run_wait(int ms)
+ {
+-	if (!fetch_curl_wait(ms))
++	bool waited;
++
++	/* Unit 876: a script waits here (for a style sheet, a synchronous
++	 * request): the network's time in the books, not the script's */
++	vb_phase_enter(VB_PH_IDLE);
++	waited = fetch_curl_wait(ms);
++	vb_phase_leave(VB_PH_IDLE);
++	if (!waited)
+ 		return false;
++	vb_phase_enter(VB_PH_SCHED);
+ 	fetch_pump();
++	vb_phase_leave(VB_PH_SCHED);
+ 	return true;
+ }
+ 
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -1017,23 +1017,36 @@
+  * dispatch snippets built per call -- are evaluated as before. */
+ #define QJS_BC_CACHE_SLOTS 96
+ #define QJS_BC_CACHE_MIN 256
+-static struct {
+-	uint32_t hash;
+-	size_t len;
++static struct qjs_bc_entry {
++	uint64_t hash;
++	uint32_t len;
++	uint32_t bc_len;
+ 	uint8_t *bc;
+-	size_t bc_len;
+ } qjs_bc_cache[QJS_BC_CACHE_SLOTS];
+ static unsigned int qjs_bc_cache_n;
++#ifdef MACSURF_JSCACHE_DIR
++static void qjs_bc_cache_read(void);
++extern double macos9_micros(void);
++/* unit 876: bytecode in the table that the file on the card has not, and
++ * when the last of it was made */
++static size_t qjs_bc_new;
++static double qjs_bc_new_at;
++#endif
+ 
+-static uint32_t qjs_bc_hash(const char *s, size_t n)
++static uint64_t qjs_hash64(const void *data, size_t n)
+ {
+-	uint32_t h = 2166136261u;	/* FNV-1a */
+-	size_t i;
+-	for (i = 0; i < n; i++) {
+-		h ^= (unsigned char)s[i];
+-		h *= 16777619u;
++	const uint8_t *p = data;
++	uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
++
++	for (; n >= 8; n -= 8, p += 8) {
++		memcpy(&w, p, 8);
++		h = (h ^ w) * 0xff51afd7ed558ccdull;
++		h ^= h >> 32;
+ 	}
+-	return h;
++	w = 0;
++	memcpy(&w, p, n);
++	h = (h ^ w) * 0xff51afd7ed558ccdull;
++	return h ^ (h >> 29);
+ }
+ 
+ /* VitaBrowser patch 269: the browser's own functions are built-in
+@@ -1056,7 +1069,7 @@
+ static JSValue qjs_eval_cached(JSContext *ctx, const char *src, size_t len,
+ 		const char *name)
+ {
+-	uint32_t h;
++	uint64_t h;
+ 	unsigned int i;
+ 	JSValue fn;
+ 	uint8_t *bc;
+@@ -1064,7 +1077,11 @@
+ 
+ 	if (len < QJS_BC_CACHE_MIN)
+ 		return qjs_eval_builtin(ctx, src, len, name, JS_EVAL_TYPE_GLOBAL);
+-	h = qjs_bc_hash(src, len);
++#ifdef MACSURF_JSCACHE_DIR
++	if (qjs_bc_cache_n == 0)
++		qjs_bc_cache_read();	/* unit 876 */
++#endif
++	h = qjs_hash64(src, len);
+ 	for (i = 0; i < qjs_bc_cache_n; i++) {
+ 		if (qjs_bc_cache[i].hash == h && qjs_bc_cache[i].len == len) {
+ 			fn = JS_ReadObject(ctx, qjs_bc_cache[i].bc,
+@@ -1093,6 +1110,10 @@
+ 				qjs_bc_cache[qjs_bc_cache_n].bc = keep;
+ 				qjs_bc_cache[qjs_bc_cache_n].bc_len = bc_len;
+ 				qjs_bc_cache_n++;
++#ifdef MACSURF_JSCACHE_DIR
++				qjs_bc_new += bc_len;
++				qjs_bc_new_at = macos9_micros();
++#endif
+ 			}
+ 			js_free(ctx, bc);
+ 		}
+@@ -26909,7 +26930,22 @@
+ 
+ #ifdef MACSURF_JSCACHE_DIR
+ #define QJS_JSCACHE_MAX (96ul * 1024ul * 1024ul)
+-static const char qjs_jscache_stamp[32] = "VBQ3 " __DATE__ " " __TIME__;
++
++/* The build whose bytecode it is: this file's and, unit 876, the engine's */
++static const char *qjs_jscache_stamp(void)
++{
++	static char stamp[32];
++
++	if (stamp[0] == '\0') {
++		char t[96];
++		int n = snprintf(t, sizeof(t), "%s %s %s", __DATE__, __TIME__,
++				JS_GetBuildStamp());
++
++		snprintf(stamp, sizeof(stamp), "VBQ4 %016llx",
++			(unsigned long long) qjs_hash64(t, (size_t) n));
++	}
++	return stamp;
++}
+ 
+ extern double macos9_micros(void);
+ 
+@@ -26924,22 +26960,6 @@
+ 	uint64_t srchash64;	/* a classic script's text, 0 for a module */
+ };
+ 
+-static uint64_t qjs_hash64(const void *data, size_t n)
+-{
+-	const uint8_t *p = data;
+-	uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
+-
+-	for (; n >= 8; n -= 8, p += 8) {
+-		memcpy(&w, p, 8);
+-		h = (h ^ w) * 0xff51afd7ed558ccdull;
+-		h ^= h >> 32;
+-	}
+-	w = 0;
+-	memcpy(&w, p, n);
+-	h = (h ^ w) * 0xff51afd7ed558ccdull;
+-	return h ^ (h >> 29);
+-}
+-
+ static uint32_t qjs_fnv32(const char *s, size_t n)
+ {
+ 	uint32_t h = 2166136261u;
+@@ -27002,7 +27022,7 @@
+ 	if (fp == NULL)
+ 		return false;
+ 	ok = fread(stamp, 1, 32, fp) == 32 &&
+-		memcmp(stamp, qjs_jscache_stamp, 32) == 0 &&
++		memcmp(stamp, qjs_jscache_stamp(), 32) == 0 &&
+ 		fread(h, sizeof(*h), 1, fp) == 1 &&
+ 		(want == NULL || (h->srclen == want->srclen &&
+ 				h->srchash64 == want->srchash64)) &&
+@@ -27129,7 +27149,7 @@
+ 	fp = fopen(path, "wb");
+ 	if (fp == NULL)
+ 		return NULL;
+-	if (fwrite(qjs_jscache_stamp, 1, 32, fp) != 32 ||
++	if (fwrite(qjs_jscache_stamp(), 1, 32, fp) != 32 ||
+ 			fwrite(h, sizeof(*h), 1, fp) != 1 ||
+ 			fwrite(imports, 1, h->imports_len, fp) !=
+ 					h->imports_len) {
+@@ -27187,7 +27207,7 @@
+ };
+ static struct qjs_sc_item *qjs_sc_queue, **qjs_sc_tail = &qjs_sc_queue;
+ static struct {
+-	JSContext *ctx;		/* whose memory bc is */
++	JSContext *ctx;		/* whose memory bc is; NULL: malloc's */
+ 	uint8_t *bc;
+ 	size_t len, off;
+ 	FILE *fp;
+@@ -27260,14 +27280,97 @@
+ 	qjs_sc_tail = &it->next;
+ }
+ 
++/* ---- Unit 876: the setup scripts' bytecode, too -----------------------
++ * The bridge's scripts and vita_polyfill.js are compiled at the first page
++ * after each start (qjs_bc_cache): 60 ms of the first page's 95 on a desktop.
++ * The table is kept in one file, written as the scripts' are: the number of
++ * entries, the entries, their bytecode. Which text an entry is for its hash
++ * says, as in memory. */
++#define QJS_BC_FILE MACSURF_JSCACHE_DIR "builtin.qbc"
++/* It is written again for this much that it has not, once a session. */
++#define QJS_BC_FILE_MIN (32u * 1024u)
++
++struct qjs_bc_rec {
++	uint64_t hash;
++	uint32_t len, bc_len;
++};
++
++static void qjs_bc_cache_read(void)
++{
++	static bool done;
++	struct qjs_jscache_hdr h;
++	struct qjs_bc_rec r;
++	double t0 = macos9_micros();
++	char *none;
++	uint8_t *all, *bc;
++	size_t at;
++	uint32_t n, i;
++
++	if (done)
++		return;
++	done = true;
++	if (!qjs_jscache_read(QJS_BC_FILE, &h, NULL, &none, &all))
++		return;
++	free(none);
++	memcpy(&n, all, h.bclen < 4 ? 0 : 4);
++	if (h.bclen < 4 || n > QJS_BC_CACHE_SLOTS ||
++			(at = 4 + n * sizeof(r)) > h.bclen)
++		n = 0;
++	for (i = 0; i < n; i++) {
++		memcpy(&r, all + 4 + i * sizeof(r), sizeof(r));
++		if (r.bc_len > h.bclen - at || (bc = malloc(r.bc_len)) == NULL)
++			break;
++		memcpy(bc, all + at, r.bc_len);
++		at += r.bc_len;
++		qjs_bc_cache[i].hash = r.hash;
++		qjs_bc_cache[i].len = r.len;
++		qjs_bc_cache[i].bc_len = r.bc_len;
++		qjs_bc_cache[i].bc = bc;
++		qjs_bc_cache_n = i + 1;
++	}
++	free(all);
++	macsurf_debug_log_writef("LIFE script cache: %u setup scripts, "
++			"%lu KiB, read in %ld us", qjs_bc_cache_n,
++			(unsigned long) h.bclen / 1024,
++			(long) (macos9_micros() - t0));
++}
++
++/* the table as the file has it, malloc'd */
++static uint8_t *qjs_bc_cache_pack(size_t *len)
++{
++	uint32_t n = qjs_bc_cache_n, i;
++	size_t at = 4 + n * sizeof(struct qjs_bc_rec), total = at;
++	struct qjs_bc_rec r;
++	uint8_t *all;
++
++	for (i = 0; i < n; i++)
++		total += qjs_bc_cache[i].bc_len;
++	all = malloc(total);
++	if (all == NULL)
++		return NULL;
++	memcpy(all, &n, 4);
++	for (i = 0; i < n; i++) {
++		r.hash = qjs_bc_cache[i].hash;
++		r.len = qjs_bc_cache[i].len;
++		r.bc_len = qjs_bc_cache[i].bc_len;
++		memcpy(all + 4 + i * sizeof(r), &r, sizeof(r));
++		memcpy(all + at, qjs_bc_cache[i].bc, r.bc_len);
++		at += r.bc_len;
++	}
++	*len = total;
++	return all;
++}
++
+ /* the file being written is closed; not whole, it goes */
+ static void qjs_sc_close(bool whole)
+ {
+ 	if (qjs_sc_out.fp != NULL &&
+ 			(fclose(qjs_sc_out.fp) != 0 || !whole))
+ 		remove(qjs_sc_out.path);
+-	if (qjs_sc_out.bc != NULL)
++	if (qjs_sc_out.ctx != NULL)
+ 		js_free(qjs_sc_out.ctx, qjs_sc_out.bc);
++	else
++		free(qjs_sc_out.bc);
+ 	memset(&qjs_sc_out, 0, sizeof(qjs_sc_out));
+ }
+ 
+@@ -27298,8 +27401,10 @@
+ 	struct qjs_jscache_hdr h;
+ 	double now;
+ 	size_t n;
++	static bool wrote;
+ 
+-	if (it == NULL && qjs_sc_out.bc == NULL)
++	if (it == NULL && qjs_sc_out.bc == NULL &&
++			(wrote || qjs_bc_new < QJS_BC_FILE_MIN))
+ 		return;
+ 	now = macos9_micros();
+ 	if ((now - qjs_sc_last < QJS_SC_REST_US &&
+@@ -27324,6 +27429,22 @@
+ 		}
+ 		return;
+ 	}
++	if (it == NULL) {	/* the setup scripts, last */
++		if (now - qjs_bc_new_at < QJS_SC_REST_US)
++			return;
++		wrote = true;
++		qjs_sc_out.bc = qjs_bc_cache_pack(&qjs_sc_out.len);
++		if (qjs_sc_out.bc == NULL)
++			return;
++		memset(&h, 0, sizeof(h));
++		h.bclen = (uint32_t) qjs_sc_out.len;
++		h.bchash = qjs_hash64(qjs_sc_out.bc, qjs_sc_out.len);
++		strcpy(qjs_sc_out.path, QJS_BC_FILE);
++		qjs_sc_out.fp = qjs_jscache_create(qjs_sc_out.path, &h, "");
++		if (qjs_sc_out.fp == NULL)
++			qjs_sc_close(false);
++		return;
++	}
+ 	qjs_sc_queue = it->next;
+ 	if (qjs_sc_queue == NULL)
+ 		qjs_sc_tail = &qjs_sc_queue;

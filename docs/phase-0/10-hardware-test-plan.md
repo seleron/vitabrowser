@@ -39262,3 +39262,22 @@ The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the co
 **Left.** Of the 16 ms, 3.4 read the bytecode (650 KB); the rest is spread over 60 sections, the largest 1.2 ms.
 
 **Gate.** gate875.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 876: the first page after a start is ready in half the time
+
+**Measured.** The bridge's 32 setup scripts, `vita_polyfill.js` above all, were compiled at the first page after each start: 46 ms of that page's 91 on the PC.
+
+**Now** the bytecode goes to `jscache/builtin.qbc` (720 KB) once the browser has been at rest for 2.5 seconds, and the next start reads it. The file's hash is checked: a damaged one is not used and is written again.
+
+| first page after a start, PC | ms |
+|---|---|
+| before, and at the very first start | 91 |
+| now | 45 |
+
+**The stamp.** These files, and the cached scripts of unit 860, were good for one build of the bridge, but the engine's own build did not count: after a patch to QuickJS alone, old bytecode would have been run. The engine's stamp is included now (`patches/quickjs/18`).
+
+**The books.** The time a script waits for a style sheet or a synchronous request counted as `js` in the `phases load` line (wordpress.org: 2.2 s of `js`, nearly all of it the network). It is `idle` now.
+
+**Test.** Three starts with one card: written; read, and faster; damaged, reported and not used. The wide run (927 pages): 285 with counts, all as before. ASan (247 pages): no report.
+
+**Gate.** gate876.log exit 0, on the stack through the unit before it.

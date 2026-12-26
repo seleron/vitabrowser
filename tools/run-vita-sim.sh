@@ -4864,17 +4864,17 @@ echo "  JS-858-repeats: ${t858:-no result} (gw title: LR858: 3000 moves); logged
 t859=$(pgseg JS-859-hyphens | sed -n 's/.*\[js\] \(HY859: .*\) ([0-9.]* ms, \([0-9.]* ms\)).*/\1; \2/p' | tail -1)
 echo "  JS-859-hyphens: ${t859:-no result} (HY859: heights as they should be, 3200 words laid out in less than 600 ms)"
 case "$t859" in "HY859: heights as they should be, 3200 words laid out in less than 600 ms;"*) ;; *) fail "a long paragraph with hyphens" ;; esac
-# Unit 860: a script from the card, compiled: the page opened with an empty card, again, with the kept file damaged, cut short, and with the script changed.
+# Unit 860: a script from the card, compiled: the page opened with an empty card, again, with the kept file damaged, cut short, and with the script changed. Not counted: the setup scripts of unit 876, some hundred KiB.
 d860="$OUT/card860"; rm -rf "$d860"; mkdir -p "$d860/ux0:data/VitaBrowser" "$d860/www"; ln -s "$OUT/run/app0:" "$d860/app0:"; cp "$ROOT"/testpages/pages/JS-860-* "$d860/www/"
 echo off > "$d860/ux0:data/VitaBrowser/netlog.cfg"; j860="$d860/ux0:data/VitaBrowser/jscache"
 run860() { # name, ms to wait
 	printf 'settle %s\nquit\n' "$2" > "$d860/script.txt"
 	( cd "$d860" && VITA_SIM_SCRIPT="$d860/script.txt" VITA_SIM_OUT="$d860" VITA_SIM_REMOTE_PORT=${P860:-31237} timeout 60 "$NS/nsvita-sim" "file://$d860/www/JS-860-card.html" > "$d860/$1.out" 2>&1 ) || true
 	mv "$d860/ux0:data/VitaBrowser/netsurf.log" "$d860/$1.log" 2>/dev/null || true
-	echo "$1: $(grep -o 'title: SC860.*' "$d860/$1.log" | tail -1 | cut -c15-), $(grep -c 'script cache: 1 scripts' "$d860/$1.log" || true) from the card, $(grep -c 'script cache: written' "$d860/$1.log" || true) written, $(grep -c 'is damaged' "$d860/$1.log" || true) damaged"
+	echo "$1: $(grep -o 'title: SC860.*' "$d860/$1.log" | tail -1 | cut -c15-), $(grep -c 'script cache: 1 scripts' "$d860/$1.log" || true) from the card, $(grep 'script cache: written' "$d860/$1.log" | grep -vc 'written, [0-9][0-9][0-9] KiB' || true) written, $(grep -c 'is damaged' "$d860/$1.log" || true) damaged"
 }
 { run860 first 3400; run860 again 600
-  f860=$(ls "$j860"/*.qbc 2>/dev/null | head -1); python3 - "$f860" <<'PY'
+  f860=$(ls "$j860"/*.qbc 2>/dev/null | grep -v 'builtin.qbc' | head -1); python3 - "$f860" <<'PY'
 import sys
 b=bytearray(open(sys.argv[1],'rb').read()); b[len(b)//2]^=0x55; open(sys.argv[1],'wb').write(b)
 PY
@@ -5046,6 +5046,25 @@ r875=$(pgseg JS-875-shape | grep -o 'gw title: F875.*' | tail -1); s875=$(pgseg 
 echo "  JS-875-shape: ${r875:-no result} (gw title: F875: 25/25); ${s875:-?} stand-ins (fewer than 60)"
 pgseg JS-875-shape | grep -o '\[js\] F875 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r875" = "gw title: F875: 25/25" ] && [ "${s875:-99}" -lt 60 ] || fail "the shape of built-in functions"
+# Unit 876: the setup scripts' bytecode is kept on the card. Three starts with one card: the first writes it, the second
+# reads it, the third finds it damaged, says so and compiles. The page is the same each time.
+q876="$OUT/setup-876"; rm -rf "$q876"; mkdir -p "$q876/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q876/app0:"; echo off > "$q876/ux0:data/VitaBrowser/netlog.cfg"
+printf '%s\n' 'settle 900' 'settle 3500' 'wait 200' 'quit' > "$q876/s1"; printf '%s\n' 'settle 900' 'quit' > "$q876/s2"
+start876() {
+	rm -f "$q876/ux0:data/VitaBrowser/netsurf.log" "$q876/ux0:data/VitaBrowser/log.txt"
+	( cd "$q876" && VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q876/$1" VITA_SIM_OUT="$q876" VITA_SIM_REMOTE_PORT=${P876:-31342} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-875-shape.html" > "$q876/out" 2>&1 ) || true
+	l876="$q876/ux0:data/VitaBrowser/netsurf.log"; r876="$(grep -aho 'gw title: F875: [0-9].*' "$q876/ux0:data/VitaBrowser/"*.log "$q876/out" | tail -1), $(grep -ao 'LIFE script cache: .*' "$l876" | sed 's/^LIFE script cache: //; s/ in [0-9]* us//; s/ux0:.*\///; s/[0-9]* KiB/n KiB/; s/^[0-9]* setup/n setup/' | tr '\n' ';')"
+	u876=$(sed -n 's/.*LIFE vita_polyfill: \([0-9]*\) us.*/\1/p' "$l876" | head -1)
+}
+b876="$q876/ux0:data/VitaBrowser/jscache/builtin.qbc"
+start876 s1; r876a=$r876 u876a=$u876
+start876 s2; r876b=$r876 u876b=$u876
+[ ! -f "$b876" ] || printf 'XXXX' | dd of="$b876" bs=1 seek=400000 conv=notrunc 2>/dev/null
+start876 s2
+echo "  setup scripts: first start: $r876a polyfill ${u876a:-?} us; second: $r876b ${u876b:-?} us; damaged file: $r876"
+k876="gw title: F875: 25/25"
+[ "$r876a" = "$k876, written, n KiB;" ] && [ "$r876b" = "$k876, n setup scripts, n KiB, read;" ] && [ "$r876" = "$k876, builtin.qbc is damaged, not used;" ] || fail "the setup scripts' bytecode on the card"
+[ "${u876b:-99999999}" -lt "${u876a:-0}" ] || fail "setup scripts read from the card are no faster than compiled"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
