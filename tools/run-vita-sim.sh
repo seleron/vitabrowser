@@ -1074,6 +1074,7 @@ JS-871-full file:///app0:/testpages/JS-871-full.html
 JS-870-ids file:///app0:/testpages/JS-870-ids.html
 JS-872-select file:///app0:/testpages/JS-872-select.html
 JS-873-late file:///app0:/testpages/JS-873-late.html
+JS-874-late-charset file:///app0:/testpages/JS-874-late-charset.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5033,6 +5034,12 @@ kill $l873 2>/dev/null || true
 t873=$(grep -ao 'title: C873.*' "$q873/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); a873=$(sed -n 's/^asked after \([0-9]*\).*/\1/p' "$q873/server.log" | head -1)
 echo "  JS-873-late: ${t873:-no title}, asked after ${a873:-?} s (C873: the page is here, 7 to 9 s)"
 [ "$t873" = "title: C873: the page is here" ] && [ "${a873:-99}" -ge 7 ] && [ "$a873" -le 9 ] || fail "a connection attempt without an answer"
+# Unit 874: <meta charset> after 1024 bytes: the page starts over in a new realm
+r874=$(pgseg JS-874-late-charset | grep -o 'gw title: C874.*' | tail -1)
+echo "  JS-874-late-charset: ${r874:-no result} (gw title: C874: 11/11)"
+pgseg JS-874-late-charset | grep -o '\[js\] C874 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r874" = "gw title: C874: 11/11" ] || fail "a page that starts over"
+! pgseg JS-874-late-charset | grep -a 'qjs vita_polyfill: ' || fail "the polyfill over itself"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

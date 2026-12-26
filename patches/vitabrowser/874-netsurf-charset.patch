@@ -1,0 +1,366 @@
+# netsurf: A page that starts over gets a new realm (patch 874)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 873)
+#
+#
+# A <meta charset> past the first 1024 bytes makes the parser start over with a
+# new document. The realm was kept and wired to it: what the scripts had made in
+# the first run was still there in the second (`const x' of an early script:
+# "redeclaration of x"), and our own polyfill, run over itself, ended half way
+# with "property is not configurable". Seen at claude.ai. Now there is a new
+# realm, as for a new page (js_newthread's code, in qjs_realm_fresh()), unless a
+# script is running.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -28628,12 +28628,165 @@
+ 	free(heap);
+ }
+ 
++/**
++ * A new realm for a document, in the place of the heap's old one.
++ *
++ * fixes532: each navigation gets a FRESH realm/global so a page's
++ * top-level let/const/class (e.g. XenForo preamble.min.js declaring XF)
++ * does not collide with the previous page's lexical bindings in the
++ * persistent heap (SyntaxError: redeclaration of 'XF' on the 2nd load).
++ * Tear the old context down and build a clean one on the SAME runtime.
++ * Only for a real document thread (doc_priv != NULL); the bare init
++ * thread keeps the heap's context.  Order is load-bearing: flush the old
++ * page's timers (frees their duped callback JSValues against the OLD
++ * context) BEFORE freeing it, or those refs dangle and run_timers
++ * JS_Calls into freed heap.
++ *
++ * \return false: no memory for it, the old realm goes on
++ */
++static bool qjs_realm_fresh(struct jsheap *heap, void *win_priv,
++		html_content *htmlc)
++{
++	bool fresh_built;	/* unit 544 */
++	JSContext *fresh;
++	/* fixes1312 (#167, A3) - one real navigation, one nav_seq. Read
++	 * by the "LIFE js src" line and the FBCR __d wrapper so both
++	 * can be diffed nav-by-nav. */
++	g_qjs_nav_seq++;
++	if (win_priv != NULL &&
++			((struct browser_window *) win_priv)->parent == NULL)
++		vb_mem_stop = 0;	/* unit 861: that page is over */
++	html_content_set_diag_context((struct content *)htmlc,
++		(unsigned long)g_qjs_nav_seq, win_priv);
++	qjs_flush_timers(heap->ctx);
++	qjs_modload_drop_ctx(heap->ctx);
++#ifdef MACSURF_JSCACHE_DIR
++	qjs_sc_drop_ctx(heap->ctx);	/* unit 860 */
++#endif
++	/* fixes846 (#167 S3) - same load-bearing ordering as the timer
++	 * flush above: abort every in-flight XHR and free its dup'd
++	 * JSValue against the OLD context before it's freed, or a
++	 * response that arrives after navigation would JS_Call into
++	 * freed heap from xhr_deliver(). */
++	macos9_js_fetch_flush(heap->ctx);
++	{
++		struct browser_window *nbw = win_priv;
++		uint64_t nms = 0;
++		g_qjs_nav_elapsed_ms = 0.0;
++		if (nbw != NULL && nbw->last_action != 0 &&
++		    nsu_getmonotonic_ms(&nms) == NSUERROR_OK &&
++		    nms >= nbw->last_action &&
++		    nms - nbw->last_action < 600000)
++			g_qjs_nav_elapsed_ms =
++				(double)(nms - nbw->last_action);
++	}
++	/* unit 817: the old page still has its memory. When that was
++	 * all there is, the new realm lost some of its parts, or all
++	 * (`location is not defined' in every script of the next page);
++	 * so it may use a quarter more until the old one is gone. */
++	JS_SetMemoryLimit(heap->rt,
++			QJS_HEAP_LIMIT + QJS_HEAP_LIMIT / 4);
++	fresh = qjs_build_context(heap, htmlc->document,
++			(struct content *)htmlc);
++	fresh_built = fresh != NULL;	/* unit 544: no polyfill run yet */
++	g_qjs_nav_elapsed_ms = 0.0;
++	if (fresh != NULL) {
++		int dropped;
++		qjs_owner_unregister(heap->ctx);
++		/* fixes1292 (#167) - QuickJS's Promise/job queue (rt->job_list)
++		 * is per-RUNTIME, not per-context (verified directly in
++		 * quickjs.c): JS_FreeContext below never touches it, only
++		 * JS_FreeRuntime does, and that only runs at full heap teardown
++		 * (js_destroyheap), not here. Any .then() continuation the OLD
++		 * page queued and never got pumped is still sitting in
++		 * heap->rt's job_list holding this about-to-be-freed ctx --
++		 * macsurf_qjs_pump_all() would later call JS_ExecutePendingJob
++		 * against a dangling context, a genuine use-after-free. Same
++		 * load-bearing ordering as the timer/XHR flushes just above:
++		 * discard before free, not after. */
++		dropped = JS_DiscardPendingJobsForContext(heap->rt, heap->ctx);
++		g_qjs_last_jobdrop_n = dropped;
++		if (dropped > 0) {
++			macsurf_debug_log_writef("LIFE QJS JOBDROP n=%d", dropped);
++		}
++		qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
++		qjs_cs_forget();	/* unit 732 */
++		/* VitaBrowser unit 682: the old realm's workers die with it. */
++		macsurf_worker_drop_owner(heap->ctx);
++		/* VitaBrowser unit 679: the old realm's blob: URLs die
++		 * with it; the fresh realm's entries (new context)
++		 * survive. Before JS_FreeContext, as above. */
++		vita_blob_drop_owner(heap->ctx);
++		macsurf_debug_log_writef("LIFE selmemo: %lu of %lu "
++			"selector calls answered from the memo",
++			qjs_selmemo_hits, qjs_selmemo_calls);
++		JS_FreeContext(heap->ctx);
++		/* fixes888 (#304) - do NOT leave a freed pointer visible.
++		 *
++		 * heap is on g_heap_list the whole time, and qjs_ctx_gen /
++		 * qjs_ctx_live_rt answer by scanning that list for h->ctx == ctx.
++		 * Between JS_FreeContext above and `heap->ctx = fresh` below,
++		 * heap->ctx is a DANGLING pointer still advertising this heap's
++		 * old generation -- so any lookup landing on that address during
++		 * the window (qjs_wrap_drain runs finalizers here) gets a
++		 * confident, wrong answer about a realm that no longer exists.
++		 * Worse, the allocator can hand that exact address to the next
++		 * context, and then TWO heaps answer for one pointer and the scan
++		 * returns whichever is first in the list.
++		 * NULL it immediately: qjs_ctx_gen/qjs_ctx_live_rt both return
++		 * 0/NULL for NULL, which is the correct "no live realm" answer. */
++		heap->ctx = NULL;
++		heap->ctx_gen = 0;
++		/* fixes541: release every old-page wrapper's node ref AND
++		 * owner-document keepalive, then clear the map, before the
++		 * fresh context wraps anything.  Both halves, then clear. */
++		qjs_wrap_drain(heap->rt);
++		/* The runtime is intentionally reused across navigations and its
++		 * automatic collector is intentionally disarmed.  JS_FreeContext
++		 * drops ordinary references, but old-page cycles remain owned by
++		 * the runtime.  Collect here, after every old-realm root has been
++		 * detached and before exposing the fresh realm.  This is a
++		 * quiescent navigation boundary, not the unsafe mid-allocation GC
++		 * path that fixes593 disabled. */
++		macsurf_qjs_run_gc(heap);
++		heap->ctx = fresh;
++		/* fixes1296 (#167, A2) - macsurf_qjs_audit_reset() was called
++		 * only from js_newheap (once per window/iframe creation),
++		 * never here -- despite its own fixes1016 design comment
++		 * saying it should run "at each new JS realm (= each
++		 * navigation)". The audit/waiter budget counters
++		 * (g_mut_audit_budget, g_evreg_audit, g_evmiss_audit,
++		 * g_evfire_audit, g_mslife_audit, g_geom_audit) carried over
++		 * exhausted from nav 1 into nav 2+ in the same window, so
++		 * every past hardware log's audit output for repeat
++		 * navigations was reading a stale, thinned-out budget, not
++		 * necessarily a thinned-out page. (The separate g_perf_slot[]
++		 * perf-timing accumulators do NOT share this bug -- verified:
++		 * they have their own reset in macsurf_qjs_emit_js_profile(),
++		 * called from browser_window.c on CONTENT_MSG_DONE, once per
++		 * completed navigation already.) */
++		macsurf_qjs_audit_reset();
++		/* fixes875 (#304) - a NEW realm, so a NEW generation. This is
++		 * the reuse that bites: JS_FreeContext just above returned the
++		 * old ctx's memory to the allocator, so `fresh` (or some other
++		 * heap's next context) can legitimately land on that exact
++		 * address. Without a fresh generation, any leftover slot tagged
++		 * with the old pointer would now "own" this realm. */
++		heap->ctx_gen = g_ctx_gen_next++;
++		MS_LOG("qjs: realm reset for navigation");
++	} else {
++		MS_LOG("qjs: realm reset FAILED, reusing old ctx");
++	}
++	JS_SetMemoryLimit(heap->rt, QJS_HEAP_LIMIT);
++	return fresh_built;
++}
++
+ nserror js_newthread(struct jsheap *heap, void *win_priv, void *doc_priv,
+ 		struct jsthread **out_thread)
+ {
+ 	struct jsthread *thread;
+ 	html_content *htmlc = NULL;
+-	int fresh_built = 0;	/* unit 544 */
++	bool fresh_built = false;	/* unit 544 */
+ #ifdef VITA_HOST_SIM
+ 	qjs_fail_on = 0;	/* unit 862 */
+ #endif
+@@ -28643,149 +28796,9 @@
+ 	thread = (struct jsthread *)calloc(1, sizeof(*thread));
+ 	if (thread == NULL) return NSERROR_NOMEM;
+ 
+-	/* fixes532: each navigation gets a FRESH realm/global so a page's
+-	 * top-level let/const/class (e.g. XenForo preamble.min.js declaring XF)
+-	 * does not collide with the previous page's lexical bindings in the
+-	 * persistent heap (SyntaxError: redeclaration of 'XF' on the 2nd load).
+-	 * Tear the old context down and build a clean one on the SAME runtime.
+-	 * Only for a real document thread (doc_priv != NULL); the bare init
+-	 * thread keeps the heap's context.  Order is load-bearing: flush the old
+-	 * page's timers (frees their duped callback JSValues against the OLD
+-	 * context) BEFORE freeing it, or those refs dangle and run_timers
+-	 * JS_Calls into freed heap. */
+ 	if (doc_priv != NULL) htmlc = (html_content *)doc_priv;
+-	if (doc_priv != NULL && heap->ctx != NULL) {
+-		JSContext *fresh;
+-		/* fixes1312 (#167, A3) - one real navigation, one nav_seq. Read
+-		 * by the "LIFE js src" line and the FBCR __d wrapper so both
+-		 * can be diffed nav-by-nav. */
+-		g_qjs_nav_seq++;
+-		if (win_priv != NULL &&
+-				((struct browser_window *) win_priv)->parent == NULL)
+-			vb_mem_stop = 0;	/* unit 861: that page is over */
+-		html_content_set_diag_context((struct content *)htmlc,
+-			(unsigned long)g_qjs_nav_seq, win_priv);
+-		qjs_flush_timers(heap->ctx);
+-		qjs_modload_drop_ctx(heap->ctx);
+-#ifdef MACSURF_JSCACHE_DIR
+-		qjs_sc_drop_ctx(heap->ctx);	/* unit 860 */
+-#endif
+-		/* fixes846 (#167 S3) - same load-bearing ordering as the timer
+-		 * flush above: abort every in-flight XHR and free its dup'd
+-		 * JSValue against the OLD context before it's freed, or a
+-		 * response that arrives after navigation would JS_Call into
+-		 * freed heap from xhr_deliver(). */
+-		macos9_js_fetch_flush(heap->ctx);
+-		{
+-			struct browser_window *nbw = win_priv;
+-			uint64_t nms = 0;
+-			g_qjs_nav_elapsed_ms = 0.0;
+-			if (nbw != NULL && nbw->last_action != 0 &&
+-			    nsu_getmonotonic_ms(&nms) == NSUERROR_OK &&
+-			    nms >= nbw->last_action &&
+-			    nms - nbw->last_action < 600000)
+-				g_qjs_nav_elapsed_ms =
+-					(double)(nms - nbw->last_action);
+-		}
+-		/* unit 817: the old page still has its memory. When that was
+-		 * all there is, the new realm lost some of its parts, or all
+-		 * (`location is not defined' in every script of the next page);
+-		 * so it may use a quarter more until the old one is gone. */
+-		JS_SetMemoryLimit(heap->rt,
+-				QJS_HEAP_LIMIT + QJS_HEAP_LIMIT / 4);
+-		fresh = qjs_build_context(heap, htmlc->document,
+-				(struct content *)htmlc);
+-		fresh_built = fresh != NULL;	/* unit 544: no polyfill run yet */
+-		g_qjs_nav_elapsed_ms = 0.0;
+-		if (fresh != NULL) {
+-			int dropped;
+-			qjs_owner_unregister(heap->ctx);
+-			/* fixes1292 (#167) - QuickJS's Promise/job queue (rt->job_list)
+-			 * is per-RUNTIME, not per-context (verified directly in
+-			 * quickjs.c): JS_FreeContext below never touches it, only
+-			 * JS_FreeRuntime does, and that only runs at full heap teardown
+-			 * (js_destroyheap), not here. Any .then() continuation the OLD
+-			 * page queued and never got pumped is still sitting in
+-			 * heap->rt's job_list holding this about-to-be-freed ctx --
+-			 * macsurf_qjs_pump_all() would later call JS_ExecutePendingJob
+-			 * against a dangling context, a genuine use-after-free. Same
+-			 * load-bearing ordering as the timer/XHR flushes just above:
+-			 * discard before free, not after. */
+-			dropped = JS_DiscardPendingJobsForContext(heap->rt, heap->ctx);
+-			g_qjs_last_jobdrop_n = dropped;
+-			if (dropped > 0) {
+-				macsurf_debug_log_writef("LIFE QJS JOBDROP n=%d", dropped);
+-			}
+-			qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
+-			qjs_cs_forget();	/* unit 732 */
+-			/* VitaBrowser unit 682: the old realm's workers die with it. */
+-			macsurf_worker_drop_owner(heap->ctx);
+-			/* VitaBrowser unit 679: the old realm's blob: URLs die
+-			 * with it; the fresh realm's entries (new context)
+-			 * survive. Before JS_FreeContext, as above. */
+-			vita_blob_drop_owner(heap->ctx);
+-			macsurf_debug_log_writef("LIFE selmemo: %lu of %lu "
+-				"selector calls answered from the memo",
+-				qjs_selmemo_hits, qjs_selmemo_calls);
+-			JS_FreeContext(heap->ctx);
+-			/* fixes888 (#304) - do NOT leave a freed pointer visible.
+-			 *
+-			 * heap is on g_heap_list the whole time, and qjs_ctx_gen /
+-			 * qjs_ctx_live_rt answer by scanning that list for h->ctx == ctx.
+-			 * Between JS_FreeContext above and `heap->ctx = fresh` below,
+-			 * heap->ctx is a DANGLING pointer still advertising this heap's
+-			 * old generation -- so any lookup landing on that address during
+-			 * the window (qjs_wrap_drain runs finalizers here) gets a
+-			 * confident, wrong answer about a realm that no longer exists.
+-			 * Worse, the allocator can hand that exact address to the next
+-			 * context, and then TWO heaps answer for one pointer and the scan
+-			 * returns whichever is first in the list.
+-			 * NULL it immediately: qjs_ctx_gen/qjs_ctx_live_rt both return
+-			 * 0/NULL for NULL, which is the correct "no live realm" answer. */
+-			heap->ctx = NULL;
+-			heap->ctx_gen = 0;
+-			/* fixes541: release every old-page wrapper's node ref AND
+-			 * owner-document keepalive, then clear the map, before the
+-			 * fresh context wraps anything.  Both halves, then clear. */
+-			qjs_wrap_drain(heap->rt);
+-			/* The runtime is intentionally reused across navigations and its
+-			 * automatic collector is intentionally disarmed.  JS_FreeContext
+-			 * drops ordinary references, but old-page cycles remain owned by
+-			 * the runtime.  Collect here, after every old-realm root has been
+-			 * detached and before exposing the fresh realm.  This is a
+-			 * quiescent navigation boundary, not the unsafe mid-allocation GC
+-			 * path that fixes593 disabled. */
+-			macsurf_qjs_run_gc(heap);
+-			heap->ctx = fresh;
+-			/* fixes1296 (#167, A2) - macsurf_qjs_audit_reset() was called
+-			 * only from js_newheap (once per window/iframe creation),
+-			 * never here -- despite its own fixes1016 design comment
+-			 * saying it should run "at each new JS realm (= each
+-			 * navigation)". The audit/waiter budget counters
+-			 * (g_mut_audit_budget, g_evreg_audit, g_evmiss_audit,
+-			 * g_evfire_audit, g_mslife_audit, g_geom_audit) carried over
+-			 * exhausted from nav 1 into nav 2+ in the same window, so
+-			 * every past hardware log's audit output for repeat
+-			 * navigations was reading a stale, thinned-out budget, not
+-			 * necessarily a thinned-out page. (The separate g_perf_slot[]
+-			 * perf-timing accumulators do NOT share this bug -- verified:
+-			 * they have their own reset in macsurf_qjs_emit_js_profile(),
+-			 * called from browser_window.c on CONTENT_MSG_DONE, once per
+-			 * completed navigation already.) */
+-			macsurf_qjs_audit_reset();
+-			/* fixes875 (#304) - a NEW realm, so a NEW generation. This is
+-			 * the reuse that bites: JS_FreeContext just above returned the
+-			 * old ctx's memory to the allocator, so `fresh` (or some other
+-			 * heap's next context) can legitimately land on that exact
+-			 * address. Without a fresh generation, any leftover slot tagged
+-			 * with the old pointer would now "own" this realm. */
+-			heap->ctx_gen = g_ctx_gen_next++;
+-			MS_LOG("qjs: realm reset for navigation");
+-		} else {
+-			MS_LOG("qjs: realm reset FAILED, reusing old ctx");
+-		}
+-		JS_SetMemoryLimit(heap->rt, QJS_HEAP_LIMIT);
+-	}
++	if (doc_priv != NULL && heap->ctx != NULL)
++		fresh_built = qjs_realm_fresh(heap, win_priv, htmlc);
+ 
+ 	thread->heap = heap;
+ 	thread->ctx  = heap->ctx;
+@@ -28820,18 +28833,30 @@
+  * into a new one (html_process_encoding_change) -- so the realm, wired to
+  * the first by js_newthread, would go on seeing the abandoned document:
+  * claude.ai's app found no #root, because its document ended at the meta.
+- * Re-wire the realm exactly as js_newthread does. */
++ * Unit 874: a new realm, as js_newthread() makes one. The page starts over, and
++ * with the old realm the scripts' first run would show in the second; our own
++ * polyfill, over itself, ended half way (`property is not configurable').
++ * Not while a script runs: its realm is only wired to the new document. */
+ nserror js_thread_rebind_document(struct jsthread *thread)
+ {
+ 	html_content *htmlc;
++	bool fresh = false;
+ 
+ 	if (thread == NULL || thread->heap == NULL || thread->doc_priv == NULL ||
+ 			thread->ctx == NULL || thread->ctx != thread->heap->ctx)
+ 		return NSERROR_BAD_PARAMETER;
+ 	htmlc = (html_content *)thread->doc_priv;
++	if (!g_js_phase_on && qjs_realm_fresh(thread->heap, thread->win_priv,
++			htmlc)) {
++		thread->ctx = thread->heap->ctx;
++		fresh = true;
++	}
+ 	qjs_set_document(thread->heap, htmlc->document);
++	qjs_set_content(thread->heap, (struct content *)htmlc);
+ 	qjs_dom_install(thread->heap->ctx);
+ 	qjs_vita_polyfill(thread->heap->ctx);
++	if (fresh)
++		qjs_sim_inject(thread->heap->ctx);
+ 	MS_LOG("qjs: thread document re-wired (encoding change)");
+ 	return NSERROR_OK;
+ }

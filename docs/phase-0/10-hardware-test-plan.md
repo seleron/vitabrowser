@@ -39231,3 +39231,15 @@ The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the co
 **Not this:** one load of arstechnica.com waited 51 s for the page itself. That connection was made; the server took that long.
 
 **Gate.** gate873.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 874: a page that starts over for its encoding gets a new realm
+
+**Seen** in the log of `https://claude.ai/login`: `qjs vita_polyfill: TypeError: property is not configurable`. The page tells its encoding in a `<meta>` past the first 1024 bytes, so the parser starts over with a new document. The JavaScript realm stayed, wired to the new document, and the polyfill ran over itself and ended at the first property that cannot be defined twice. The page's scripts had the same trouble: an early `const x` gave `redeclaration of x` in the second run, and none of that script ran.
+
+**Now** the page gets a new realm, by the code that makes one for a new page. If a script is running at that moment (not seen yet), the old way remains.
+
+**Measured.** 1 of the 45 scorecard sites starts over like this (claude.ai). Its log has no error now; the time to load is the same (560 and 577 ms).
+
+**Test.** `JS-874-late-charset`, 11 cases, the values are Chromium's; the build before has 8. The wide run (927 pages): no page changed. ASan (246 pages): no report.
+
+**Gate.** gate874.log exit 0, on the stack through the unit before it.
