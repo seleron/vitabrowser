@@ -1052,6 +1052,7 @@ JS-849-turned-rects file:///app0:/testpages/JS-849-turned-rects.html
 JS-849-skewed file:///app0:/testpages/JS-849-skewed.html
 CSS-849-turned file:///app0:/testpages/CSS-849-turned.html
 JS-849-turned-hits file:///app0:/testpages/JS-849-turned-hits.html
+JS-855-queries file:///app0:/testpages/JS-855-queries.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4806,6 +4807,11 @@ v849="no picture"
 	{ split(e[NR], c, ","); for (k = 1; k < 4; k++) { d = $(k + 1) - c[k]; m = NR > 66 ? 70 : 6; if (d > m || d < -m) { printf "%s is %s,%s,%s not %s; ", $1, $2, $3, $4, e[NR]; break } } }')
 echo "  CSS-849-turned: ${v849:-as in Chromium}"
 [ -z "$v849" ] || fail "what is drawn turned"
+# Unit 855: selector lists in document order, long element names, UTF-8 and the base address without a walk in script (values are Chromium's but the count of steps).
+r855=$(pgseg JS-855-queries | sed -n "s/.*\(Q855: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+echo "  JS-855-queries: ${r855:-no result} (Q855: 35/35 passed)"
+pgseg JS-855-queries | grep -o '\[js\] Q855 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r855" = "Q855: 35/35 passed" ] || fail "selector lists, long names and UTF-8"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

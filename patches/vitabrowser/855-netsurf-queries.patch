@@ -1,0 +1,426 @@
+# netsurf: selector lists, long element names and UTF-8 without scripts of our own (patch 855)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 849)
+#
+# Problem: most of the script time of many sites was ours. A list such as
+# 'meta[name="a"i],meta[property="a"i]' was put in document order by a walk of
+# the whole document in script (theregister.com: 168 lists, most of them empty,
+# 875,000 steps, 1.9 s in the simulator); an element name of more than 31
+# letters was unknown to the engine's matcher, so github.com's live regions
+# were looked for by script after each change; document.baseURI looked for a
+# <base> each time (812 times); TextEncoder was a script (startpage.com's
+# worker: 165 million operations).
+# Fix: __vbTreeOrder(), __vbTreeGen() and __vbUtf8() in C; names of up to 63
+# letters in the matcher; the base is kept while the tree is the same.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7471,8 +7471,8 @@
+  * to avoid a self-referential struct) so qjs_simple_match can match
+  * either one through the same code. */
+ struct qjs_sel_not_target {
+-	char tag[32];
+-	char tagx[32];                                /* 766 */
++	char tag[QJS_SEL_NAME];			/* unit 855: was 32 */
++	char tagx[QJS_SEL_NAME];                      /* 766 */
+ 	char cls[QJS_SEL_MAX_CLASS][QJS_SEL_NAME];
+ 	int  ncls;
+ 	char id[QJS_SEL_NAME];
+@@ -7481,8 +7481,8 @@
+ };
+ 
+ struct qjs_sel_compound {
+-	char tag[32];                                 /* "" = any, or lowercase */
+-	char tagx[32];                                /* 766: as written */
++	char tag[QJS_SEL_NAME];                       /* "" = any, or lowercase */
++	char tagx[QJS_SEL_NAME];                      /* 766: as written */
+ 	char cls[QJS_SEL_MAX_CLASS][QJS_SEL_NAME];
+ 	int  ncls;
+ 	char id[QJS_SEL_NAME];                        /* "" = none */
+@@ -14941,6 +14941,104 @@
+ }
+ 
+ 
++/* Unit 855: __vbTreeOrder(root, nodes, self): the nodes of an array that are under
++ * root (or are root, with self), in document order; undefined when one is no node of
++ * this engine. A script walked the document for it: theregister.com 1.9 s a load in
++ * the simulator, for 168 lists, most of them empty. */
++struct qjs_order {
++	dom_node *node;
++	uint32_t i;
++};
++
++static JSValue qjs_vb_tree_order(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct qjs_order *h;
++	dom_node *root, *n, *next;
++	JSValue v, out;
++	uint32_t len = 0, size, i, k, want = 0, found = 0;
++
++	(void) this_val;
++	if (argc < 3 || (root = qjs_get_node(argv[0])) == NULL ||
++			!JS_IsArray(argv[1]))
++		return JS_UNDEFINED;
++	v = JS_GetPropertyStr(ctx, argv[1], "length");
++	(void) JS_ToUint32(ctx, &len, v);
++	JS_FreeValue(ctx, v);
++	if (len > 0x100000)
++		return JS_UNDEFINED;
++	for (size = 16; size < 2 * len; size *= 2)
++		;
++	h = calloc(size, sizeof(*h));
++	if (h == NULL)
++		return JS_UNDEFINED;
++#define QJS_ORDER_SLOT(p) \
++	for (k = (uint32_t) ((uintptr_t) (p) >> 4) * 2654435761u % size; \
++			h[k].node != NULL && h[k].node != (p); \
++			k = (k + 1) % size)
++	for (i = 0; i < len; i++) {
++		v = JS_GetPropertyUint32(ctx, argv[1], i);
++		n = qjs_get_node(v);	/* the array holds it */
++		JS_FreeValue(ctx, v);
++		if (n == NULL) {
++			free(h);
++			return JS_UNDEFINED;
++		}
++		QJS_ORDER_SLOT(n)
++			;
++		if (h[k].node != NULL)
++			continue;	/* twice in it */
++		h[k].node = n;
++		h[k].i = i;
++		want++;
++	}
++	out = JS_NewArray(ctx);
++	n = root;
++	macsurf_dom_node_ref(n);
++	while (n != NULL && found < want) {
++		if (n != root || JS_ToBool(ctx, argv[2]) > 0) {
++			QJS_ORDER_SLOT(n)
++				;
++			if (h[k].node != NULL)
++				JS_SetPropertyUint32(ctx, out, found++,
++					JS_GetPropertyUint32(ctx, argv[1],
++							h[k].i));
++		}
++		next = NULL;
++		(void) macsurf_dom_node_get_first_child(n, &next);
++		while (next == NULL && n != root) {
++			dom_node *up = NULL;
++
++			(void) macsurf_dom_node_get_next_sibling(n, &next);
++			if (next != NULL)
++				break;
++			(void) macsurf_dom_node_get_parent_node(n, &up);
++			macsurf_dom_node_unref(n);
++			n = up;
++			if (n == NULL)
++				break;
++		}
++		if (n != NULL)
++			macsurf_dom_node_unref(n);
++		n = next;
++	}
++	if (n != NULL)
++		macsurf_dom_node_unref(n);
++#undef QJS_ORDER_SLOT
++	free(h);
++	return out;
++}
++
++/* Unit 855: another number after each change of a tree or an attribute */
++static JSValue qjs_vb_tree_gen(JSContext *ctx, JSValueConst this_val, int argc,
++		JSValueConst *argv)
++{
++	(void) this_val;
++	(void) argc;
++	(void) argv;
++	return JS_NewFloat64(ctx, (double) dom_tree_generation());
++}
++
+ /* VitaBrowser: which event interface a native event of this type gets. */
+ static const char *qjs_event_iface(const char *t, size_t n)
+ {
+@@ -16749,9 +16847,9 @@
+ 		if (macsurf_dom_element_get_tag_name((dom_element *)node, &tname)
+ 		    == DOM_NO_ERR && tname != NULL) {
+ 			const char *ts = dom_string_data(tname);
+-			char lc[32];
++			char lc[QJS_SEL_NAME];
+ 			int i;
+-			for (i = 0; i < 31 && ts[i]; i++) {
++			for (i = 0; i < QJS_SEL_NAME - 1 && ts[i]; i++) {
+ 				char c = ts[i];
+ 				lc[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+ 			}
+@@ -17125,7 +17223,7 @@
+ 			return 0;
+ 		} else {
+ 			int k = 0;
+-			while (k < 31 && *q != '\0' && *q != '.' && *q != '#'
++			while (k < QJS_SEL_NAME - 1 && *q != '\0' && *q != '.' && *q != '#'
+ 			       && *q != '[' && *q != ')') {
+ 				char ch = *q++;
+ 				c->nott.tagx[k] = ch;
+@@ -17248,7 +17346,7 @@
+ 				while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+ 			} else {
+ 				int k = 0;
+-				while (k < 31 && *p != '\0' && *p != '.' && *p != '#'
++				while (k < QJS_SEL_NAME - 1 && *p != '\0' && *p != '.' && *p != '#'
+ 				       && *p != ' ' && *p != '\t' && *p != '['
+ 				       && *p != ':' && *p != '>' && *p != ','
+ 				       && *p != '+' && *p != '~') {
+@@ -17259,9 +17357,9 @@
+ 				}
+ 				c->tag[k] = c->tagx[k] = '\0';
+ 				if (k > 0) started = 1;
+-				/* VitaBrowser patch 567: a tag longer than 31
+-				 * (custom elements: ytd-engagement-panel-section-
+-				 * list-renderer is 42) went on as a second tag
++				/* VitaBrowser patch 567: a tag longer than is
++				 * kept (custom elements: ytd-engagement-panel-
++				 * section-list-renderer is 42) went on as a second tag
+ 				 * made of its tail: say so. */
+ 				if (*p != '\0' && *p != '.' && *p != '#' &&
+ 				    *p != ' ' && *p != '\t' && *p != '[' &&
+@@ -17843,9 +17941,9 @@
+ 		if (macsurf_dom_element_get_tag_name((dom_element *)node, &tname)
+ 		    == DOM_NO_ERR && tname != NULL) {
+ 			const char *ts = dom_string_data(tname);
+-			char lc[32];
++			char lc[QJS_SEL_NAME];
+ 			int i;
+-			for (i = 0; i < 31 && ts[i]; i++) {
++			for (i = 0; i < QJS_SEL_NAME - 1 && ts[i]; i++) {
+ 				char c = ts[i];
+ 				lc[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+ 			}
+@@ -21123,6 +21221,9 @@
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
+ 	qjs_set_func(ctx, global, "__vbTopLayer", qjs_top_layer, 2); /* 835 */
+ 	qjs_set_func(ctx, global, "__vbEventPath", qjs_vb_event_path, 1); /* 833 */
++	qjs_set_func(ctx, global, "__vbTreeOrder", qjs_vb_tree_order, 3); /* 855 */
++	qjs_set_func(ctx, global, "__vbTreeGen", qjs_vb_tree_gen, 0); /* 855 */
++	qjs_set_func(ctx, global, "__vbUtf8", vb_qjs_utf8_encode, 1); /* 855 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+ 			qjs_canvas_measure_text_width, 2); /* fixes1245 */
+ 
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -569,7 +569,9 @@
+ "\n"
+ "/* ---- TextEncoder / TextDecoder (UTF-8, as the Encoding standard) ------- */\n"
+ "\n"
++"var natUtf8 = typeof g.__vbUtf8 === 'function' ? g.__vbUtf8 : null;\t/* unit 855 */\n"
+ "function utf8Encode(s) {\n"
++"\tif (natUtf8) return natUtf8(s);\n"
+ "\tvar out = [], i, c, d;\n"
+ "\ts = String(s);\n"
+ "\tfor (i = 0; i < s.length; i++) {\n"
+@@ -5259,6 +5261,7 @@
+ "\t\t\treturn false;\n"
+ "\t\t}\n"
+ "\t}\n"
++"\tvar treeOrder = g.__vbTreeOrder;\t/* unit 855 */\n"
+ "\t/* the elements under root (a document: its root element and those\n"
+ "\t * under it -- the bridge's document has no childNodes walk) in\n"
+ "\t * document order; stop when f is true */\n"
+@@ -5353,8 +5356,14 @@
+ "\t\treturn false;\n"
+ "\t}\n"
+ "\tfunction inOrder(root, set) {\n"
+-"\t\t/* several seeds: merge in document order */\n"
++"\t\t/* several seeds: merge in document order. Unit 855: in C */\n"
+ "\t\tvar out = [];\n"
++"\t\tif (set.size < 2) return Array.from(set);\n"
++"\t\tif (treeOrder) {\n"
++"\t\t\tvar top = root.nodeType === 9 ? root.documentElement : root;\n"
++"\t\t\tvar r = top && treeOrder(top, Array.from(set), top !== root);\n"
++"\t\t\tif (r) return r;\n"
++"\t\t}\n"
+ "\t\teach(root, function (m) { if (set.has(m)) out.push(m); return false; });\n"
+ "\t\treturn out;\n"
+ "\t}\n"
+@@ -5395,6 +5404,8 @@
+ "\t\tfor (i = 0; i < groups.length; i++) {\n"
+ "\t\t\tvar cand = null, sels = groups[i].sels;\n"
+ "\t\t\ttry { cand = nat ? nat.call(root, groups[i].seed, true) : null; } catch (e) { cand = null; }\n"
++"\t\t\t/* unit 855: a seed it does not take: all, by it */\n"
++"\t\t\tif (!cand && nat) try { cand = nat.call(root, '*', true); } catch (e) { cand = null; }\n"
+ "\t\t\tif (!cand) {\n"
+ "\t\t\t\tcand = [];\n"
+ "\t\t\t\teach(root, function (m) { cand.push(m); return false; });\n"
+@@ -10310,10 +10321,16 @@
+ "\t\t\t\t\tconfigurable: true, writable: true, enumerable: false });\n"
+ "\t\t} catch (e) { /* */ }\n"
+ "\t});\n"
+-"\tvar own;\n"
++"\tvar own, treeGen = g.__vbTreeGen, baseGen = -1, baseEl = null;\n"
+ "\tfunction baseURI() {\n"
+-"\t\tvar b = null;\n"
+-"\t\ttry { b = d.querySelector && d.querySelector('base[href]'); } catch (e) { /* */ }\n"
++"\t\tvar b = null, now = treeGen ? treeGen() : -1;\n"
++"\t\t/* unit 855: looked for once in a while the tree is the same */\n"
++"\t\tif (now !== -1 && now === baseGen) b = baseEl;\n"
++"\t\telse {\n"
++"\t\t\ttry { b = d.querySelector && d.querySelector('base[href]'); } catch (e) { /* */ }\n"
++"\t\t\tbaseEl = b;\n"
++"\t\t\tbaseGen = now;\n"
++"\t\t}\n"
+ "\t\t/* unit 762: a sandboxed srcdoc document has the page's base\n"
+ "\t\t * without its address */\n"
+ "\t\tif (own === undefined) own = g.__vitaSrcdocBase() || null;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -568,7 +568,9 @@
+ 
+ /* ---- TextEncoder / TextDecoder (UTF-8, as the Encoding standard) ------- */
+ 
++var natUtf8 = typeof g.__vbUtf8 === 'function' ? g.__vbUtf8 : null;	/* unit 855 */
+ function utf8Encode(s) {
++	if (natUtf8) return natUtf8(s);
+ 	var out = [], i, c, d;
+ 	s = String(s);
+ 	for (i = 0; i < s.length; i++) {
+@@ -5258,6 +5260,7 @@
+ 			return false;
+ 		}
+ 	}
++	var treeOrder = g.__vbTreeOrder;	/* unit 855 */
+ 	/* the elements under root (a document: its root element and those
+ 	 * under it -- the bridge's document has no childNodes walk) in
+ 	 * document order; stop when f is true */
+@@ -5352,8 +5355,14 @@
+ 		return false;
+ 	}
+ 	function inOrder(root, set) {
+-		/* several seeds: merge in document order */
++		/* several seeds: merge in document order. Unit 855: in C */
+ 		var out = [];
++		if (set.size < 2) return Array.from(set);
++		if (treeOrder) {
++			var top = root.nodeType === 9 ? root.documentElement : root;
++			var r = top && treeOrder(top, Array.from(set), top !== root);
++			if (r) return r;
++		}
+ 		each(root, function (m) { if (set.has(m)) out.push(m); return false; });
+ 		return out;
+ 	}
+@@ -5394,6 +5403,8 @@
+ 		for (i = 0; i < groups.length; i++) {
+ 			var cand = null, sels = groups[i].sels;
+ 			try { cand = nat ? nat.call(root, groups[i].seed, true) : null; } catch (e) { cand = null; }
++			/* unit 855: a seed it does not take: all, by it */
++			if (!cand && nat) try { cand = nat.call(root, '*', true); } catch (e) { cand = null; }
+ 			if (!cand) {
+ 				cand = [];
+ 				each(root, function (m) { cand.push(m); return false; });
+@@ -10309,10 +10320,16 @@
+ 					configurable: true, writable: true, enumerable: false });
+ 		} catch (e) { /* */ }
+ 	});
+-	var own;
++	var own, treeGen = g.__vbTreeGen, baseGen = -1, baseEl = null;
+ 	function baseURI() {
+-		var b = null;
+-		try { b = d.querySelector && d.querySelector('base[href]'); } catch (e) { /* */ }
++		var b = null, now = treeGen ? treeGen() : -1;
++		/* unit 855: looked for once in a while the tree is the same */
++		if (now !== -1 && now === baseGen) b = baseEl;
++		else {
++			try { b = d.querySelector && d.querySelector('base[href]'); } catch (e) { /* */ }
++			baseEl = b;
++			baseGen = now;
++		}
+ 		/* unit 762: a sandboxed srcdoc document has the page's base
+ 		 * without its address */
+ 		if (own === undefined) own = g.__vitaSrcdocBase() || null;
+diff --git a/content/handlers/javascript/quickjs/worker.c b/content/handlers/javascript/quickjs/worker.c
+--- a/content/handlers/javascript/quickjs/worker.c
++++ b/content/handlers/javascript/quickjs/worker.c
+@@ -992,6 +992,35 @@
+ /* worker global bootstrap                                            */
+ /* ------------------------------------------------------------------ */
+ 
++/* exported interface documented in worker.h */
++JSValue vb_qjs_utf8_encode(JSContext *ctx, JSValueConst this_val, int argc,
++		JSValueConst *argv)
++{
++	JSValue r;
++	const char *s;
++	uint8_t *u;
++	size_t n, i;
++
++	(void) this_val;
++	s = argc > 0 ? JS_ToCStringLen(ctx, &n, argv[0]) : NULL;
++	if (s == NULL)
++		return argc > 0 ? JS_EXCEPTION :
++				JS_NewUint8ArrayCopy(ctx, NULL, 0);
++	r = JS_NewUint8ArrayCopy(ctx, (const uint8_t *) s, n);
++	JS_FreeCString(ctx, s);
++	if (JS_IsException(r))
++		return r;
++	/* half a surrogate pair is three bytes here; so is U+FFFD */
++	u = JS_GetUint8Array(ctx, &n, r);
++	for (i = 0; u != NULL && i + 2 < n; i++)
++		if (u[i] == 0xed && u[i + 1] >= 0xa0) {
++			u[i] = 0xef;
++			u[i + 1] = 0xbf;
++			u[i + 2] = 0xbd;
++		}
++	return r;
++}
++
+ static const char worker_bootstrap[] =
+ 	"(function () {"
+ 	"var g = globalThis;"
+@@ -1011,13 +1040,8 @@
+ 	"g.ErrorEvent = function (type, init) { init = init || {}; this.type = type; this.message = init.message || ''; this.filename = init.filename || ''; this.lineno = init.lineno || 0; this.colno = init.colno || 0; this.error = init.error || null; };"
+ 	"g.queueMicrotask = function (fn) { Promise.resolve().then(fn); };"
+ 	/* TextEncoder / TextDecoder (UTF-8 only; condensed from vita_polyfill.js) */
+-	"function utf8Encode(s) { var out = [], i, c, d; s = String(s);"
+-	" for (i = 0; i < s.length; i++) { c = s.charCodeAt(i);"
+-	"  if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (d = s.charCodeAt(i + 1)) >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; }"
+-	"  else if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd;"
+-	"  if (c < 0x80) out.push(c); else if (c < 0x800) out.push(0xc0 | c >> 6, 0x80 | c & 63);"
+-	"  else if (c < 0x10000) out.push(0xe0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);"
+-	"  else out.push(0xf0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63); } return new Uint8Array(out); }"
++	/* unit 855: in C */
++	"var utf8Encode = g.__vbUtf8; delete g.__vbUtf8;"
+ 	"g.TextEncoder = function () {}; g.TextEncoder.prototype.encode = function (s) { return utf8Encode(s === undefined ? '' : s); };"
+ 	"g.TextEncoder.prototype.encodeInto = function (s, dest) { var b = utf8Encode(s), n = Math.min(b.length, dest.length); while (n > 0 && n < b.length && (b[n] & 0xc0) === 0x80) n--; dest.set(b.subarray(0, n)); return { read: n, written: n }; };"
+ 	"Object.defineProperty(g.TextEncoder.prototype, 'encoding', { configurable: true, get: function () { return 'utf-8'; } });"
+@@ -1326,6 +1350,13 @@
+ 	}
+ 	JS_AddPerformance(w->ctx);
+ 	worker_build_globals(w);
++	{	/* unit 855 */
++		JSValue global = JS_GetGlobalObject(w->ctx);
++
++		JS_SetPropertyStr(w->ctx, global, "__vbUtf8", JS_NewCFunction(
++				w->ctx, vb_qjs_utf8_encode, "__vbUtf8", 1));
++		JS_FreeValue(w->ctx, global);
++	}
+ 	w->t_origin = macsurf_qjs_get_now();
+ 	v = JS_Eval(w->ctx, worker_bootstrap, sizeof(worker_bootstrap) - 1,
+ 			"<worker-bootstrap>", JS_EVAL_TYPE_GLOBAL);
+diff --git a/content/handlers/javascript/quickjs/worker.h b/content/handlers/javascript/quickjs/worker.h
+--- a/content/handlers/javascript/quickjs/worker.h
++++ b/content/handlers/javascript/quickjs/worker.h
+@@ -33,6 +33,12 @@
+  * what the TLS library does not know. Nothing is put there without one. */
+ void macsurf_digest_install(JSContext *ctx, JSValueConst obj);
+ 
++/* Unit 855: a string as a Uint8Array of UTF-8, as TextEncoder.encode() gives it
++ * (half a surrogate pair is U+FFFD). In a page's realm and in a worker's; it was a
++ * script (startpage.com: 165 million operations in a worker). */
++JSValue vb_qjs_utf8_encode(JSContext *ctx, JSValueConst this_val, int argc,
++		JSValueConst *argv);
++
+ #endif /* WITH_QUICKJS */
+ 
+ #endif /* MACSURF_WORKER_H */

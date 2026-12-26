@@ -38843,3 +38843,33 @@ ASan (with the units 848 to 852 in one build): 918 pages, no report.
 Not run on the Vita (the files compile for it); the simulator draws the turned pictures and glyphs with its own filter.
 
 **Gate.** gate849.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 855: selector lists, long names and UTF-8 without scripts of our own
+
+The owner's pivot of today: reliability and speed before parity. This is the first unit of it; it was chosen by measuring.
+
+**Measured.** The script profile (JSFUNC lines, patch 492) of all 45 scorecard sites: on github, theregister, wpblog, bootstrap, debianwiki, nodejs, mdn, wikipedia and a dozen more, 60 to 99% of the script operations were in this browser's own polyfill. Four causes:
+- a selector list whose parts have different subjects (`meta[name="og:type"i],meta[property="og:type"i]`) was put in document order by walking the whole document in script, also when nothing had matched: theregister.com 168 times a load, 875,000 steps, 1.9 s in the simulator;
+- the engine's matcher knew element names of up to 31 letters. github.com asks for `polite-live-region-0d1734d0-...` (55) after each change, so the document was walked in script, 811 times a load;
+- `document.baseURI` looked for a `<base href>` at each reading (theregister.com 812 times, 0.1 s);
+- `TextEncoder` was a script: startpage.com's worker spent 165 million operations in it.
+
+**Fix (patch 855).** The order is found in C, and not at all for less than two elements; the walk stops when all are found. Names of up to 63 letters are known to the matcher, and one that is longer is looked for among all elements by the engine. The base is kept as long as the tree is the same. UTF-8 is made in C, for pages and workers.
+
+| script operations a load (x 10,000) | before | after |
+|---|---|---|
+| theregister.com | 5791 | 127 |
+| github.com (a repository) | 2558 | 242 |
+| gitlab.com (a repository) | 1026 | 718 |
+
+theregister.com was done after 5.2 s instead of 7.2 in the same minute, github.com after 3.6 instead of 4.4 (live sites, one load each).
+
+**Tests.** `JS-855-queries`: 35 rows, Chromium's values: lists in every kind of tree, names of 55 and 107 letters, the base changed, taken away and put back, UTF-8 with halves of pairs, in a worker; one row counts the steps a script takes for it, which was 1974 and is 0.
+Wide run (927 pages against the build of unit 849, with unit 856): no page looks different but for its timing, and the same rows pass on all 285 pages that count.
+ASan, UBSan and leak check: 187 pages, no report.
+Nine parts of the change taken out one at a time: six fail rows. The three others are only ways to be quick (nothing to order, names of 32 to 63 letters, a longer name looked for by the engine): without them the answers are right and slow.
+
+**Left.** The Register still lays its page out 33 times, 90 ms each. `NodeList`s are arrays made anew. The wrappers that give functions their names cost a call each.
+Not run on the Vita (the files compile for it). The Vita runs scripts some 30 times slower than this computer, so the gain there should be tens of seconds; that is an estimate, not a measurement.
+
+**Gate.** gate855.log exit 0, on the stack through the unit before it.
