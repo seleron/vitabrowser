@@ -1,0 +1,398 @@
+# libdom: getElementById() by a count of the ids (patch 870)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 871)
+#
+#
+# It walked over the document each time, and over all of it to say that there is
+# no such element: 1.6 ms on a PC for a long Wikipedia article, asked 231 times
+# while that loads. Now it is counted how many id attributes there are with each
+# value, in all documents and out of them (attr.c: they get their value in
+# _dom_attr_set_value() or as a clone, and end in _dom_attr_finalise()), and for
+# a value that one attribute has, which. None: no element. One: that one, if it is
+# in the document. More: the walk, whose last answers are kept until an element
+# comes, goes or is renamed. Should the count not add up, it is given up for good.
+diff --git a/src/core/attr.c b/src/core/attr.c
+--- a/src/core/attr.c
++++ b/src/core/attr.c
+@@ -47,8 +47,189 @@
+ 	bool is_id;	/**< Whether this attribute is a ID attribute */
+ 
+ 	bool read_only;	/**< Whether this attribute is readonly */
++
++	bool counted;	/**< unit 870: an id attribute, in dom_ids */
++};
++
++/* VitaBrowser unit 870: getElementById() walked over the document each time,
++ * and to say "no such element" over all of it. Here is counted how many id
++ * attributes there are with each value, in all documents and out of them, and
++ * for a value that one attribute has, which one. None: there is no such
++ * element. One: it is the attribute's element or none. More: the caller
++ * looks. A value is known by its hash; two values with the same one count as
++ * the same, which costs a look.
++ *
++ * All an attribute's values come through _dom_attr_set_value(), clones
++ * through _dom_attr_clone_node(), and all attributes end in
++ * _dom_attr_finalise(). Should the count ever not add up, or memory be
++ * short, it is given up and everything looked for as before. */
++struct dom_id_slot {
++	uint32_t hash;		/**< 0: never used */
++	uint32_t count;
++	struct dom_attr *attr;	/**< the one there is, if known */
+ };
+ 
++static struct dom_id_slot *dom_ids;
++static uint32_t dom_ids_size;		/* a power of two, or 0 */
++static uint32_t dom_ids_used;		/* slots with a hash */
++static uint32_t dom_ids_live;		/* slots with a count */
++static bool dom_ids_given_up;
++
++void _dom_id_give_up(void)
++{
++	free(dom_ids);
++	dom_ids = NULL;
++	dom_ids_size = dom_ids_used = dom_ids_live = 0;
++	dom_ids_given_up = true;
++}
++
++static uint32_t dom_id_hash(dom_string *value)
++{
++	const char *s = dom_string_data(value);
++	size_t len = dom_string_byte_length(value);
++	uint32_t h = 2166136261u;	/* FNV-1a */
++
++	while (len-- > 0)
++		h = (h ^ (unsigned char) *s++) * 16777619u;
++	h ^= h >> 15;
++	return h != 0 ? h : 1;
++}
++
++/** The slot of a hash, or the free one where it belongs. */
++static struct dom_id_slot *dom_id_slot(uint32_t hash)
++{
++	uint32_t i = hash & (dom_ids_size - 1);
++
++	while (dom_ids[i].hash != 0 && dom_ids[i].hash != hash)
++		i = (i + 1) & (dom_ids_size - 1);
++	return &dom_ids[i];
++}
++
++/** Room for one more; false: given up. */
++static bool dom_id_room(void)
++{
++	struct dom_id_slot *old = dom_ids;
++	uint32_t i, n = dom_ids_size, size = 256;
++
++	if ((dom_ids_used + 1) * 4 <= n * 3)
++		return true;
++	while (size < (dom_ids_live + 1) * 2)
++		size *= 2;
++	dom_ids = calloc(size, sizeof(*dom_ids));
++	if (dom_ids == NULL) {
++		free(old);
++		_dom_id_give_up();
++		return false;
++	}
++	dom_ids_size = size;
++	dom_ids_used = dom_ids_live;
++	for (i = 0; i < n; i++) {
++		if (old[i].count != 0)
++			*dom_id_slot(old[i].hash) = old[i];
++	}
++	free(old);
++	return true;
++}
++
++static bool dom_id_attr(const struct dom_node_internal *a)
++{
++	return a->name != NULL && dom_string_byte_length(a->name) == 2 &&
++		strncasecmp(dom_string_data(a->name), "id", 2) == 0;
++}
++
++/** An attribute has its value: count it, if it is an id. */
++static void dom_id_count(struct dom_attr *attr)
++{
++	dom_string *value;
++	struct dom_id_slot *s;
++	uint32_t hash;
++
++	if (attr->counted || dom_ids_given_up || !dom_id_attr(&attr->base) ||
++			!dom_id_room())
++		return;
++	if (_dom_attr_get_value(attr, &value) != DOM_NO_ERR) {
++		_dom_id_give_up();
++		return;
++	}
++	hash = dom_id_hash(value);
++	dom_string_unref(value);
++	s = dom_id_slot(hash);
++	if (s->hash == 0) {
++		s->hash = hash;
++		dom_ids_used++;
++	}
++	if (s->count++ == 0) {
++		s->attr = attr;
++		dom_ids_live++;
++	}
++	attr->counted = true;
++}
++
++/** An attribute loses its value. */
++static void dom_id_uncount(struct dom_attr *attr)
++{
++	dom_string *value;
++	struct dom_id_slot *s;
++
++	if (!attr->counted)
++		return;
++	attr->counted = false;
++	if (dom_ids_given_up)
++		return;
++	if (_dom_attr_get_value(attr, &value) != DOM_NO_ERR) {
++		_dom_id_give_up();
++		return;
++	}
++	s = dom_id_slot(dom_id_hash(value));
++	dom_string_unref(value);
++	if (s->count == 0) {
++		_dom_id_give_up();
++		return;
++	}
++	if (s->attr == attr)
++		s->attr = NULL;
++	if (--s->count == 0)
++		dom_ids_live--;
++}
++
++/**
++ * What the count says of an id.
++ *
++ * \param id       The id
++ * \param element  For DOM_ID_ONE: the only element that can have it, which
++ *                 may be out of the document, or NULL; no reference is taken
++ * \return DOM_ID_NONE, DOM_ID_ONE or DOM_ID_LOOK
++ */
++int _dom_id_known(dom_string *id, struct dom_element **element)
++{
++	const struct dom_id_slot *s;
++
++	*element = NULL;
++	if (dom_ids_given_up)
++		return DOM_ID_LOOK;
++	if (dom_ids_size == 0)
++		return DOM_ID_NONE;
++	s = dom_id_slot(dom_id_hash(id));
++	if (s->count == 0)
++		return DOM_ID_NONE;
++	if (s->count > 1 || s->attr == NULL)
++		return DOM_ID_LOOK;
++	*element = (struct dom_element *) s->attr->base.parent;
++	return DOM_ID_ONE;
++}
++
++/** The caller has looked: this attribute has the id. */
++void _dom_id_found(dom_string *id, struct dom_attr *attr)
++{
++	struct dom_id_slot *s;
++
++	if (dom_ids_given_up || dom_ids_size == 0 || !attr->counted)
++		return;
++	s = dom_id_slot(dom_id_hash(id));
++	if (s->count == 1)
++		s->attr = attr;
++}
++
+ /* The vtable for dom_attr node */
+ static const struct dom_attr_vtable attr_vtable = {
+ 	{
+@@ -146,6 +327,7 @@
+ 	/* The attribute type is unset when it is created */
+ 	a->type = DOM_ATTR_UNSET;
+ 	a->read_only = false;
++	a->counted = false;
+ 
+ 	*result = a;
+ 
+@@ -161,6 +343,7 @@
+ {
+ 	/* Now, clean up this node and destroy it */
+ 
++	dom_id_uncount(attr);	/* unit 870 */
+ 	if (attr->schema_type_info != NULL) {
+ 		/** \todo destroy schema type info */
+ 	}
+@@ -596,6 +779,8 @@
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 	
++	dom_id_uncount(attr);	/* unit 870: while it has the old value */
++
+ 	/* Destroy children of this node */
+ 	for (c = a->first_child; c != NULL; c = d) {
+ 		d = c->next;
+@@ -618,6 +803,7 @@
+ 
+ 	/* Now the attribute node is specified */
+ 	attr->specified = true;
++	dom_id_count(attr);	/* unit 870 */
+ 
+ 	return DOM_NO_ERR;
+ }
+@@ -711,6 +897,7 @@
+ 	/* Clone an Attr always result a specified Attr, 
+ 	 * see DOM Level 3 Node.cloneNode */
+ 	attr->specified = true;
++	dom_id_count(attr);	/* unit 870 */
+ 
+ 	return DOM_NO_ERR;
+ }
+@@ -827,6 +1014,8 @@
+ 	/* TODO: is this correct? */
+ 	a->read_only = false;
+ 
++	a->counted = false;	/* unit 870: it has no value yet */
++
+ 	*copy = (dom_node_internal *) a;
+ 
+ 	return DOM_NO_ERR;
+diff --git a/src/core/attr.h b/src/core/attr.h
+--- a/src/core/attr.h
++++ b/src/core/attr.h
+@@ -24,6 +24,14 @@
+ 		bool specified, struct dom_attr **result);
+ void _dom_attr_finalise(struct dom_attr *attr);
+ 
++/* unit 870: how many id attributes have a value; see attr.c */
++#define DOM_ID_NONE 0
++#define DOM_ID_ONE 1
++#define DOM_ID_LOOK 2
++int _dom_id_known(dom_string *id, struct dom_element **element);
++void _dom_id_found(dom_string *id, struct dom_attr *attr);
++void _dom_id_give_up(void);
++
+ /* Virtual functions for dom_attr */
+ dom_exception _dom_attr_get_name(struct dom_attr *attr,
+ 				dom_string **result);
+diff --git a/src/core/document.c b/src/core/document.c
+--- a/src/core/document.c
++++ b/src/core/document.c
+@@ -8,6 +8,7 @@
+ 
+ #include <assert.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include <dom/functypes.h>
+ #include <dom/core/attr.h>
+@@ -835,6 +836,63 @@
+ 			result);
+ }
+ 
++/** Unit 870: an element that has this id and is in the tree below root. */
++static bool dom_id_here(dom_node_internal *root, struct dom_element *element,
++		dom_string *id)
++{
++	dom_node_internal *n = (dom_node_internal *) element;
++	dom_string *real_id = NULL;
++	bool same;
++
++	if (n == NULL || root == NULL || n->type != DOM_ELEMENT_NODE)
++		return false;
++	while (n != NULL && n != root)
++		n = n->parent;
++	if (n == NULL)
++		return false;
++	_dom_element_get_id(element, &real_id);
++	if (real_id == NULL)
++		return false;
++	same = dom_string_isequal(real_id, id);
++	dom_string_unref(real_id);
++	return same;
++}
++
++/** Unit 870: look for an id that several elements have, or had. The last few
++ * answers hold until an element comes, goes or changes its name. */
++static dom_exception dom_id_look(dom_document *doc, dom_node_internal *root,
++		dom_string *id, struct dom_element **result)
++{
++	static struct {
++		unsigned long gen;
++		dom_document *doc;
++		struct dom_element *element;
++	} last[16];
++	const unsigned char *s = (const unsigned char *) dom_string_data(id);
++	size_t len = dom_string_byte_length(id);
++	unsigned int i = len > 0 ? (s[0] + 5 * s[len - 1] + 3 * len) % 16 : 0;
++	struct dom_attr *attr = NULL;
++	dom_exception err;
++
++	if (last[i].gen == dom_tree_name_generation() && last[i].doc == doc &&
++			dom_id_here(root, last[i].element, id)) {
++		*result = last[i].element;
++		return DOM_NO_ERR;
++	}
++	err = _dom_find_element_by_id(root, id, result);
++	if (err != DOM_NO_ERR || *result == NULL)
++		return err;
++	last[i].gen = dom_tree_name_generation();
++	last[i].doc = doc;
++	last[i].element = *result;
++	if (dom_element_get_attribute_node(*result, doc->id_name, &attr) ==
++			DOM_NO_ERR && attr != NULL) {
++		_dom_id_found(id, attr);
++		dom_node_unref(attr);
++	}
++	return DOM_NO_ERR;
++}
++
+ /**
+  * Retrieve the element that matches the specified ID
+  *
+@@ -851,6 +909,7 @@
+ 		dom_string *id, dom_element **result)
+ {
+ 	dom_node_internal *root;
++	struct dom_element *only;
+ 	dom_exception err;
+ 
+ 	*result = NULL;
+@@ -859,7 +918,17 @@
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 
+-	err = _dom_find_element_by_id(root, id, result);
++	/* unit 870: the count of ids knows, but for one that several have */
++	switch (_dom_id_known(id, &only)) {
++	case DOM_ID_NONE:
++		break;
++	case DOM_ID_ONE:
++		*result = dom_id_here(root, only, id) ? only : NULL;
++		break;
++	default:
++		err = dom_id_look(doc, root, id, result);
++		break;
++	}
+ 	dom_node_unref(root);
+ 
+ 	if (*result != NULL)
+@@ -1537,6 +1606,10 @@
+ 	if (doc->id_name != NULL)
+ 		dom_string_unref(doc->id_name);
+ 	doc->id_name = dom_string_ref(name);
++	/* unit 870: only attributes named "id" are counted */
++	if (dom_string_byte_length(name) != 2 ||
++			memcmp(dom_string_data(name), "id", 2) != 0)
++		_dom_id_give_up();
+ }
+ 
+ /*-----------------------------------------------------------------------*/
+diff --git a/src/core/node.h b/src/core/node.h
+--- a/src/core/node.h
++++ b/src/core/node.h
+@@ -309,6 +309,7 @@
+ /* VitaBrowser patch 324: move the tree generation (node.c) */
+ void _dom_tree_generation_bump(void);
+ void _dom_tree_name_generation_bump(void);	/* patch 498 */
++unsigned long dom_tree_name_generation(void);
+ void _dom_name_used(dom_string *value);		/* patch 731 */
+ 
+ #endif

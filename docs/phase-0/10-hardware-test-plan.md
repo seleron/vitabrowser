@@ -39175,3 +39175,28 @@ Not tried on a Vita: this is what the handshakes alone would give, the rest runs
 Not tried on a Vita; that the crash happens there is read from the library's code.
 
 **Gate.** gate871.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 870: getElementById without a walk over the document
+
+**Measured.** A profile of `https://en.wikipedia.org/wiki/Moon` while it loads: 8% of the samples were in `getElementById()`. It went through the document from the top each time; for an id that no element has, and that is most of the questions, through all of it: 1.6 ms on the PC, 231 times.
+
+**Now** it is counted how many `id` attributes there are with each value.
+
+- None: there is no such element, without looking.
+- One: it is that attribute's element, if it is in the document.
+- More (an id used twice, or an old element that a script still holds): the walk as before; its last answers are kept until an element comes, goes or is renamed.
+
+The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the count ever did not add up, or memory were short, it is given up and everything is looked for as before.
+
+| | before | now |
+|---|---|---|
+| Moon, scripts while it loads (medians of 3 like loads) | 1902 ms | 1710 ms |
+| 12 000 lookups among 20 000 elements | 3162 ms | 14 ms |
+
+**Checked** with a build that also walked each time and compared: 17 482 lookups on the 927 pages of the wide run and 822 on twelve real sites, not one answer differs; 92% needed no walk. No page changed. ASan (243 pages, units 868 to 871 together): no report.
+
+**Test.** `JS-870-ids`: 38 cases (ids used twice, elements moved, removed, cloned, renamed, in fragments, templates and other documents), the values are Chromium's; and the 12 000 lookups in under 0.4 s.
+
+**Left.** `document.createAttribute()`, `setAttributeNode()` and `removeAttributeNode()` do not exist here; seen while the test was written. `querySelectorAll()` still walks: 13% of that load.
+
+**Gate.** gate870.log exit 0, on the stack through the unit before it.

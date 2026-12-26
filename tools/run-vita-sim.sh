@@ -1071,6 +1071,7 @@ JS-869-h2 file:///app0:/testpages/JS-869-h2.html
 JS-871-far file:///app0:/testpages/JS-871-far.html
 CSS-871-far-ref file:///app0:/testpages/CSS-871-far-ref.html
 JS-871-full file:///app0:/testpages/JS-871-full.html
+JS-870-ids file:///app0:/testpages/JS-870-ids.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5010,6 +5011,11 @@ r871=$(fl_rows JS-871-far CSS-871-far-ref); n871=$(pgseg JS-871-far | grep -o 'J
 f871=$(pgseg JS-871-full | grep -c 'JS-871-full has more to draw than fits' || true)
 echo "  JS-871-far: rows $r871 (0), at most ${n871:-no} (fewer than 200 calls); JS-871-full: left something out $f871 times (1)"
 [ "$r871" = 0 ] && n871=${n871% calls} && [ "${n871:-999}" -lt 200 ] && [ "$f871" = 1 ] || fail "a full frame, small tiles or far away boxes"
+# Unit 870: getElementById, 38 cases (values are Chromium's), and 12000 lookups among 20000 elements
+r870=$(pgseg JS-870-ids | grep -o 'gw title: ID870.*' | tail -1)
+echo "  JS-870-ids: ${r870:-no result} (gw title: ID870: 38/38, 12000 lookups in time); $(pgseg JS-870-ids | grep -o 'ID870 took.*' | tail -1)"
+pgseg JS-870-ids | grep -o '\[js\] ID870 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r870" = "gw title: ID870: 38/38, 12000 lookups in time" ] || fail "getElementById"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
