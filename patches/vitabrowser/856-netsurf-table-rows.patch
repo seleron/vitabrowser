@@ -1,0 +1,129 @@
+# netsurf: a change in a table's rows builds that table again, not the page (patch 856)
+# Generated 2026-12-26
+# Base: seleron/vitabrowser (patch stack through 855)
+#
+# Problem: rows added, taken away, filled, hidden or coloured by a script built
+# the whole page again: gitlab.com fills its list of files a row at a time, 142
+# such rebuilds a load, 75 ms each in the simulator.
+# Fix: the table is built again alone, as for the class of a cell (369): from
+# any of its boxes, with its form controls (382), and once a batch (556). A
+# table without an element of its own, or one in a flex box or a line, is built
+# with the box it is in.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -17999,32 +17999,44 @@
+ 	}
+ }
+ 
+-static int html_rl_table_restyle(html_content *c, struct box *cell,
++/* Unit 856: `in` is any box of the table: a cell, a row, a row group or the table
++ * itself. (gitlab.com fills its list of files a row at a time: 142 rebuilds of the
++ * page, each 75 ms in the simulator.) */
++static int html_rl_enclosing_whole(html_content *c, struct box *b, double t0);
++static int html_rl_table_restyle(html_content *c, struct box *in,
+ 		double t0)
+ {
+ 	struct content *base_c = &c->base;
+-	struct box *row = cell->parent;
+-	struct box *grp = row != NULL ? row->parent : NULL;
+-	struct box *tb = grp != NULL ? grp->parent : NULL;
++	struct box *tb = in;
+ 	struct box *pbox, *prev, *nb;
++	bool of_cell = in->type == BOX_TABLE_CELL;
+ 	dom_node *el;
+ 	unsigned int objects_before;
+ 	static unsigned long table_n;
+ 
+ #define RL_TNO(w) do { macsurf_debug_log_writef( \
+ 		"LIFE rebuild local: declined (%s)", (w)); return -1; } while (0)
+-	if (row == NULL || row->type != BOX_TABLE_ROW ||
+-	    grp == NULL || grp->type != BOX_TABLE_ROW_GROUP ||
+-	    tb == NULL || tb->type != BOX_TABLE || tb->node == NULL)
++	while (tb != NULL && (tb->type == BOX_TABLE_CELL ||
++			tb->type == BOX_TABLE_ROW ||
++			tb->type == BOX_TABLE_ROW_GROUP))
++		tb = tb->parent;
++	if (tb == NULL || tb->type != BOX_TABLE)
+ 		RL_TNO("restyled cell's table is not a plain table");
+ 	pbox = tb->parent;
+-	if (pbox == NULL || (pbox->type != BOX_BLOCK &&
+-			     pbox->type != BOX_TABLE_CELL))
++	if (tb->node == NULL || pbox == NULL || (pbox->type != BOX_BLOCK &&
++			     pbox->type != BOX_TABLE_CELL)) {
++		/* unit 856: made for the rows, or in a flex box or a line:
++		 * with what it is in */
++		if (html_rl_enclosing_whole(c, tb, t0) == 0)
++			return 0;
+ 		RL_TNO("restyled cell's table is not in a block");
+-	/* patch 375: objects are carried over (html_rl_relink_subtree) */
++	}
++	/* patch 375: objects are carried over (html_rl_relink_subtree);
++	 * unit 856: controls too, as html_rl_flex_restyle does (382, 423) */
+ 	if (tb->object != NULL || tb->gadget != NULL || HTML_RL_FRAME(tb) ||
+ 	    tb->list_marker != NULL ||
+-	    html_rl_subtree_controls_frames(tb->children) ||
++	    html_rl_subtree_controls(tb->children) ||
++	    html_rl_subtree_frames(tb->children) ||
+ 	    html_rl_subtree_markers(tb->children))
+ 		RL_TNO("restyled cell's table holds controls, frames or "
+ 			"list markers");
+@@ -18043,6 +18055,7 @@
+ 	/* patch 375: kept alive (backlinks cleared) until its objects are
+ 	 * moved to the new table; given up, left for the full reconvert */
+ 	html_rl_clear_backlinks(tb);
++	(void) html_rl_detach_controls(c, tb->children);
+ 	html_rl_invalidate(pbox);
+ 	objects_before = c->num_objects;
+ 	(void) html_reconvert_reset_node_data_walk(el, 0);
+@@ -18080,8 +18093,10 @@
+ 	box_free(tb);
+ 	table_n++;
+ 	macsurf_debug_log_writef("LIFE rebuild local: table restyled, full "
+-		"layout (a cell's own class) in %ld us (%lu so far)",
+-		(long)(macos9_micros() - t0), table_n);
++		"layout (%s) in %ld us (%lu so far)",
++		of_cell ? "a cell's own class" :
++		"its rows", (long)(macos9_micros() - t0), table_n);
++	html_rl_whole_note(nb->node);	/* unit 556 */
+ 	html_rl_reformat(c);	/* patch 515 */
+ 	return 0;
+ #undef RL_TNO
+@@ -21128,6 +21143,21 @@
+ 				dom_node_unref(n);
+ 				return r;
+ 			}
++			/* Unit 856: a row's own class or style, a row
++			 * group's, the table's */
++			if (class_change && n == vnode && b != NULL &&
++			    (b->type == BOX_TABLE_ROW ||
++			     b->type == BOX_TABLE_ROW_GROUP ||
++			     (b->type == BOX_TABLE &&
++			      (old_class == html_rl_class_same ||
++			       !html_rl_class_sibling_risk(c,
++					(dom_element *) n, old_class)))) &&
++			    !(html_rl_style_change &&
++			      html_rl_style_unchanged(c, n, b))) {
++				int r = html_rl_table_restyle(c, b, t0);
++				dom_node_unref(n);
++				return r;
++			}
+ 			if (class_change && n == vnode && b != NULL &&
+ 			    (b->type == BOX_FLEX || b->type == BOX_GRID)) {
+ 				/* a flex or grid container's own box: the
+@@ -21257,6 +21287,15 @@
+ 				dom_node_unref(n);
+ 				return r;
+ 			}
++			/* Unit 856: rows added, taken away or changed (or
++			 * what is between them): their table */
++			if (b != NULL && (b->type == BOX_TABLE ||
++			    b->type == BOX_TABLE_ROW ||
++			    b->type == BOX_TABLE_ROW_GROUP)) {
++				int r = html_rl_table_restyle(c, b, t0);
++				dom_node_unref(n);
++				return r;
++			}
+ 			/* Patch 438: an inline-block, inline-flex or
+ 			 * inline-grid box (wpnews's <button>: its child list)
+ 			 * sits in its block's line as an inline does: the

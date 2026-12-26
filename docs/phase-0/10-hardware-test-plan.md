@@ -38873,3 +38873,20 @@ Nine parts of the change taken out one at a time: six fail rows. The three other
 Not run on the Vita (the files compile for it). The Vita runs scripts some 30 times slower than this computer, so the gain there should be tens of seconds; that is an estimate, not a measurement.
 
 **Gate.** gate855.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 856: a change in a table's rows builds that table only
+
+**Measured.** gitlab.com fills its list of files a row at a time. 142 of the 148 rebuilds of the whole page in one load said "nearest box is not a block": the change was in a row or a row group, and only a cell's own class had a way of its own (patch 369). 75 ms each in the simulator.
+
+**Fix (patch 856).** 369's way is taken from any box of a table: rows added, removed, filled, their class or style, the caption, the table's own class. The table's form controls are handed over as elsewhere (382, 423), and a batch builds a table once (556). A table made for `display: table-row` elements, and one in a flex box or a line, is built with the box it is in.
+gitlab.com: 6 rebuilds of the page instead of 148, 23 ms a row instead of 75.
+
+**Tests.** `JS-856-table-rows`: 26 changes one after the other, each followed by where 19 elements and all cells are, as in Chromium, and three rows for what was typed into fields and where the focus is; the page may be built whole once (a sibling selector on the table's class).
+Wide run (927 pages against the build of unit 849, with unit 855): no page looks different but for its timing, and the same rows pass on all 285 pages that count.
+ASan, UBSan and leak check: 187 pages, no report.
+Five parts of the change taken out one at a time: three bring back 4 to 13 rebuilds of the whole page, one fails 8 rows. Without the fifth, the hand-over of the form controls, the rows pass too: it keeps the old boxes from being asked for them later.
+
+**Left.** A row that changes still builds all rows of its table. An empty row group takes 2 px, and a line with a field in it is 1 px lower than in Chromium (both also in a page laid out once).
+Not run on the Vita (the file compiles for it).
+
+**Gate.** gate856.log exit 0, on the stack through the unit before it.
