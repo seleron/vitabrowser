@@ -39281,3 +39281,21 @@ The table takes 12 bytes a slot, some 100 KB for Wikipedia's 4300 ids. If the co
 **Test.** Three starts with one card: written; read, and faster; damaged, reported and not used. The wide run (927 pages): 285 with counts, all as before. ASan (247 pages): no report.
 
 **Gate.** gate876.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 877: large scripts compile faster
+
+**Measured.** At a first visit, compiling is what a site with large scripts costs most: 45 % of the browser's work at meta.discourse.org. A profile of the compiler over 103 scripts of 13 sites (22 MB) showed one function with 20 % of the largest one's time: for each use of a name, QuickJS went through all top-level names of the module, thousands of them, twice.
+
+**Now** (`patches/quickjs/19`) such lists have a table. The walk through the blocks around a use is left out when the function has no variable of that name. And the buffers for the bytecode are allocated once, not grown from one byte.
+
+| compile time, PC | before | now |
+|---|---|---|
+| discourse, 6.5 MB, a module | 598 ms | 293 ms |
+| npmjs, 1.8 MB | 134 ms | 119 ms |
+| all 103 scripts | 1606 ms | 1200 ms |
+
+**Test.** The bytecode is the same, byte for byte, for these 103 and for the 1765 scripts of the test pages. `JS-877-names`: 79 cases with 10, 30 and 300 names, `with`, `eval`, parameters, blocks, a module; the values are Chromium's. The wide run (927 pages): 285 with counts, all as before. ASan (247 pages, and the compiler alone over all 1868 scripts): no report.
+
+**Left.** The rest is spread thin: the scanner 7 %, memory allocation 15 %. Functions that never run are compiled as well; other browsers put that off. Found on the way: `import()` of a `blob:` address fails.
+
+**Gate.** gate877.log exit 0, on the stack through the unit before it.

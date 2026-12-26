@@ -1,0 +1,305 @@
+# quickjs: a module's or script's many names are looked up in a table
+#
+# VitaBrowser unit 877. For each use of a name the compiler went through all closure variables of a module (its top-level
+# names: thousands in a bundle) twice, and through all block variables of the functions around it. Now a table of names is
+# made for arrays of 24 entries or more (JSNameTab), and the walk through the blocks is left out when the function has no
+# variable of that name (its vars_htab knows). The buffers for the bytecode are made as long as they will be at once.
+# The bytecode is the same, byte for byte: 103 scripts of 13 sites (22 MB) and 1765 scripts of the test pages.
+# 22 MB compile in 1200 ms instead of 1606, the largest (6.5 MB, a module) in 293 instead of 598.
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -21943,6 +21943,16 @@
+     JS_PARSE_EXPORT_NAMED,
+     JS_PARSE_EXPORT_DEFAULT} JSParseExportEnum;
+ 
++/* VitaBrowser unit 877: which entry of an array has a name first. A bundle
++   compiled as a module has thousands of them, and each use of a name went
++   through them all. */
++typedef struct JSNameTab {
++    uint32_t *tab;      /* indexes + 1, open addressing; NULL: none yet */
++    uint32_t mask;
++    int count;          /* entries of the array that are in it */
++    bool has_env;       /* one is a variable object or a with object */
++} JSNameTab;
++
+ typedef struct JSFunctionDef {
+     JSContext *ctx;
+     struct JSFunctionDef *parent;
+@@ -22020,6 +22030,7 @@
+     int global_var_count;
+     int global_var_size;
+     JSGlobalVar *global_vars;
++    JSNameTab global_var_tab;   /* unit 877 */
+ 
+     DynBuf byte_code;
+     int last_opcode_pos; /* -1 if no last opcode */
+@@ -22038,6 +22049,7 @@
+     int closure_var_count;
+     int closure_var_size;
+     JSClosureVar *closure_var;
++    JSNameTab closure_var_tab;  /* unit 877 */
+ 
+     JumpSlot *jump_slots;
+     int jump_size;
+@@ -24005,9 +24017,95 @@
+ }
+ 
+ 
++/* unit 877: below this many entries they are looked at one by one */
++#define JS_NAME_TAB_MIN 24
++
++/* Bring a name table up to date with its array of n entries, stride bytes
++   apart, whose names start at `names'. Entries are only added to the array.
++   false: no memory; the array is to be looked through then. */
++static bool name_tab_update(JSContext *ctx, JSNameTab *t, const void *names,
++                            size_t stride, int n)
++{
++    uint32_t i, size, *tab;
++    JSAtom name;
++    int k;
++
++#define NAME_AT(k) (*(const JSAtom *)((const uint8_t *)names + (size_t)(k) * stride))
++    if (t->tab && t->count == n)
++        return true;
++    if (!t->tab || (uint32_t)n * 2 > t->mask) {
++        for (size = 64; size < (uint32_t)n * 4; size *= 2)
++            continue;
++        tab = js_mallocz_rt(ctx->rt, size * sizeof(*tab));
++        if (!tab)
++            return false;
++        js_free(ctx, t->tab);
++        t->tab = tab;
++        t->mask = size - 1;
++        t->count = 0;
++    }
++    for (k = t->count; k < n; k++) {
++        name = NAME_AT(k);
++        if (name == JS_ATOM__var_ || name == JS_ATOM__arg_var_ ||
++            name == JS_ATOM__with_)
++            t->has_env = true;
++        for (i = hash32(name) & t->mask; t->tab[i]; i = (i + 1) & t->mask)
++            if (NAME_AT(t->tab[i] - 1) == name)
++                break;
++        if (!t->tab[i])
++            t->tab[i] = k + 1;
++    }
++    t->count = n;
++    return true;
++}
++
++/* the first entry with this name in an up to date table, or -1 */
++static int name_tab_find(const JSNameTab *t, const void *names, size_t stride,
++                         JSAtom name)
++{
++    uint32_t i;
++
++    for (i = hash32(name) & t->mask; t->tab[i]; i = (i + 1) & t->mask)
++        if (NAME_AT(t->tab[i] - 1) == name)
++            return t->tab[i] - 1;
++    return -1;
++#undef NAME_AT
++}
++
++static void name_tab_free(JSContext *ctx, JSNameTab *t)
++{
++    js_free(ctx, t->tab);
++    memset(t, 0, sizeof(*t));
++}
++
++/* closure_tab_find(): the first closure variable of fd with this name, or -1;
++   when has_env is set, a variable or with object may come before it. */
++static bool closure_tab_update(JSContext *ctx, JSFunctionDef *fd)
++{
++    return fd->closure_var_count >= JS_NAME_TAB_MIN &&
++           name_tab_update(ctx, &fd->closure_var_tab,
++                           &fd->closure_var[0].var_name,
++                           sizeof(fd->closure_var[0]), fd->closure_var_count);
++}
++
++static int closure_tab_find(JSFunctionDef *fd, JSAtom name)
++{
++    return name_tab_find(&fd->closure_var_tab, &fd->closure_var[0].var_name,
++                         sizeof(fd->closure_var[0]), name);
++}
++
+ static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
+ {
+     int i;
++
++    if (fd->global_var_count >= JS_NAME_TAB_MIN &&
++        name_tab_update(fd->ctx, &fd->global_var_tab,
++                        &fd->global_vars[0].var_name,
++                        sizeof(fd->global_vars[0]), fd->global_var_count)) {
++        i = name_tab_find(&fd->global_var_tab, &fd->global_vars[0].var_name,
++                          sizeof(fd->global_vars[0]), name);
++        return i < 0 ? NULL : &fd->global_vars[i];
++    }
+     for(i = 0; i < fd->global_var_count; i++) {
+         JSGlobalVar *hf = &fd->global_vars[i];
+         if (hf->var_name == name)
+@@ -32869,12 +32967,14 @@
+         JS_FreeAtom(ctx, fd->global_vars[i].var_name);
+     }
+     js_free(ctx, fd->global_vars);
++    name_tab_free(ctx, &fd->global_var_tab);
+ 
+     for(i = 0; i < fd->closure_var_count; i++) {
+         JSClosureVar *cv = &fd->closure_var[i];
+         JS_FreeAtom(ctx, cv->var_name);
+     }
+     js_free(ctx, fd->closure_var);
++    name_tab_free(ctx, &fd->closure_var_tab);
+ 
+     if (fd->scopes != fd->def_scope_array)
+         js_free(ctx, fd->scopes);
+@@ -33415,6 +33515,8 @@
+                             JSAtom var_name)
+ {
+     int i;
++    if (closure_tab_update(ctx, s))
++        return closure_tab_find(s, var_name);
+     for(i = 0; i < s->closure_var_count; i++) {
+         JSClosureVar *cv = &s->closure_var[i];
+         if (cv->var_name == var_name)
+@@ -33639,6 +33741,16 @@
+     }
+ }
+ 
++/* Unit 877: does no variable of fd have this name, and is the way through
++   the blocks around a use of it without effect? (Else the walk also finds
++   with objects and the end of an argument scope.) */
++static bool scopes_lack_name(JSFunctionDef *fd, JSAtom name)
++{
++    return fd->vars_htab && !fd->has_parameter_expressions &&
++        find_var_htab(fd, name) < 0 &&
++        find_var_htab(fd, JS_ATOM__with_) < 0;
++}
++
+ /* return the position of the next opcode */
+ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+                              JSAtom var_name, int scope_level, int op,
+@@ -33662,7 +33774,8 @@
+ 
+     /* resolve local scoped variables */
+     var_idx = -1;
+-    for (idx = s->scopes[scope_level].first; idx >= 0;) {
++    idx = scopes_lack_name(s, var_name) ? -1 : s->scopes[scope_level].first;
++    for (; idx >= 0;) {
+         vd = &s->vars[idx];
+         if (vd->var_name == var_name) {
+             if (op == OP_scope_put_var || op == OP_scope_make_ref) {
+@@ -33827,7 +33940,9 @@
+     for (fd = s; fd->parent;) {
+         scope_level = fd->parent_scope_level;
+         fd = fd->parent;
+-        for (idx = fd->scopes[scope_level].first; idx >= 0;) {
++        idx = scopes_lack_name(fd, var_name) ? -1 :
++            fd->scopes[scope_level].first;
++        for (; idx >= 0;) {
+             vd = &fd->vars[idx];
+             if (vd->var_name == var_name) {
+                 if (op == OP_scope_put_var || op == OP_scope_make_ref) {
+@@ -33908,8 +34023,13 @@
+     if (!fd)
+         fd = s;
+     if (var_idx < 0 && fd->is_eval) {
+-        int idx1;
+-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
++        int idx1 = 0;
++        if (closure_tab_update(ctx, fd) && !fd->closure_var_tab.has_env) {
++            idx1 = closure_tab_find(fd, var_name);      /* unit 877 */
++            if (idx1 < 0)
++                idx1 = fd->closure_var_count;
++        }
++        for (; idx1 < fd->closure_var_count; idx1++) {
+             JSClosureVar *cv = &fd->closure_var[idx1];
+             if (var_name == cv->var_name) {
+                 if (fd != s) {
+@@ -34679,6 +34799,7 @@
+ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, DynBuf *bc)
+ {
+     int i, idx, label_next = -1;
++    bool tab = closure_tab_update(ctx, s) && !s->closure_var_tab.has_env;
+ 
+     /* add the hoisted functions in arguments and local variables */
+     for(i = 0; i < s->arg_count; i++) {
+@@ -34728,7 +34849,13 @@
+            enclosing variables */
+         /* If the outer function has a variable environment,
+            create a property for the variable there */
+-        for(idx = 0; idx < s->closure_var_count; idx++) {
++        idx = 0;
++        if (tab) {      /* unit 877 */
++            idx = closure_tab_find(s, hf->var_name);
++            if (idx < 0)
++                idx = s->closure_var_count;
++        }
++        for(; idx < s->closure_var_count; idx++) {
+             JSClosureVar *cv = &s->closure_var[idx];
+             if (cv->var_name == hf->var_name) {
+                 has_closure = 2;
+@@ -34809,6 +34936,7 @@
+     }
+ 
+     js_free(ctx, s->global_vars);
++    name_tab_free(ctx, &s->global_var_tab);
+     s->global_vars = NULL;
+     s->global_var_count = 0;
+     s->global_var_size = 0;
+@@ -34893,10 +35021,14 @@
+     DynBuf bc_out;
+     CodeContext cc;
+     int scope;
++    bool tab;
+ 
+     cc.bc_buf = bc_buf = s->byte_code.buf;
+     cc.bc_len = bc_len = s->byte_code.size;
+     js_dbuf_init(ctx, &bc_out);
++    /* unit 877; it notes an error itself */
++    dbuf_claim(&bc_out, bc_len + bc_len / 8 + 16);
++    tab = closure_tab_update(ctx, s) && !s->closure_var_tab.has_env;
+ 
+     /* first pass for runtime checks (must be done before the
+        variables are created) */
+@@ -34905,7 +35037,13 @@
+         int flags;
+ 
+         /* check if global variable (XXX: simplify) */
+-        for(idx = 0; idx < s->closure_var_count; idx++) {
++        idx = 0;
++        if (tab) {      /* unit 877 */
++            idx = closure_tab_find(s, hf->var_name);
++            if (idx < 0)
++                idx = s->closure_var_count;
++        }
++        for(; idx < s->closure_var_count; idx++) {
+             JSClosureVar *cv = &s->closure_var[idx];
+             if (cv->var_name == hf->var_name) {
+                 if (s->eval_type == JS_EVAL_TYPE_DIRECT &&
+@@ -35540,6 +35678,7 @@
+     cc.bc_buf = bc_buf = s->byte_code.buf;
+     cc.bc_len = bc_len = s->byte_code.size;
+     js_dbuf_init(ctx, &bc_out);
++    dbuf_claim(&bc_out, bc_len);    /* unit 877; it notes an error itself */
+ 
+     if (s->jump_size) {
+         s->jump_slots = js_mallocz(s->ctx, sizeof(*s->jump_slots) * s->jump_size);
+@@ -36908,6 +37047,7 @@
+         memcpy(b->closure_var, fd->closure_var, b->closure_var_count * sizeof(*b->closure_var));
+     }
+     js_free(ctx, fd->closure_var);
++    name_tab_free(ctx, &fd->closure_var_tab);
+     fd->closure_var = NULL;
+ 
+     b->has_prototype = fd->has_prototype;
+--- a/cutils.h
++++ b/cutils.h
+@@ -832,6 +832,8 @@
+             new_allocated_size = new_size;
+         else
+             new_allocated_size = size;
++        if (new_allocated_size < 64)
++            new_allocated_size = 64;    /* unit 877: 1, 5, 7, 10, 15... */
+         new_buf = s->realloc_func(s->opaque, s->buf, new_allocated_size);
+         if (!new_buf) {
+             s->error = true;

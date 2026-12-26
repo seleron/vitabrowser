@@ -1076,6 +1076,7 @@ JS-872-select file:///app0:/testpages/JS-872-select.html
 JS-873-late file:///app0:/testpages/JS-873-late.html
 JS-874-late-charset file:///app0:/testpages/JS-874-late-charset.html
 JS-875-shape file:///app0:/testpages/JS-875-shape.html
+JS-877-names file:///app0:/testpages/JS-877-names.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5065,6 +5066,11 @@ echo "  setup scripts: first start: $r876a polyfill ${u876a:-?} us; second: $r87
 k876="gw title: F875: 25/25"
 [ "$r876a" = "$k876, written, n KiB;" ] && [ "$r876b" = "$k876, n setup scripts, n KiB, read;" ] && [ "$r876" = "$k876, builtin.qbc is damaged, not used;" ] || fail "the setup scripts' bytecode on the card"
 [ "${u876b:-99999999}" -lt "${u876a:-0}" ] || fail "setup scripts read from the card are no faster than compiled"
+# Unit 877: names in scripts with 10, 30 and 300 variables: closures, blocks, with, eval, parameters, modules (values are Chromium's)
+r877=$(pgseg JS-877-names | grep -o 'gw title: N877.*' | tail -1)
+echo "  JS-877-names: ${r877:-no result} (gw title: N877: 79/79)"
+pgseg JS-877-names | grep -o '\[js\] N877 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r877" = "gw title: N877: 79/79" ] || fail "names in scripts with many of them"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
