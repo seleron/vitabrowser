@@ -38961,3 +38961,32 @@ ASan and UBSan: 227 pages of this kind, no report.
 Not run on the Vita (the file compiles for it).
 
 **Gate.** gate859.log exit 0, on the stack through the unit before it.
+
+## 2026-12-26 -- unit 860: scripts are kept compiled on the card
+
+**Measured.** Compiling is a third to a half of the script time of a load in the simulator, on every visit: only modules were kept as bytecode (`jscache/`), the scripts of most sites are not modules.
+A gap as well: a module's file cut short (the console switched off while it was written, a full card) was handed to QuickJS, which does not check what it reads.
+
+**Fix (patch 860).**
+- A script with an address, of 8 KB to 8 MB, is written as bytecode 2.5 s after the last one of the page was compiled (10 s at the latest), if no button or finger was down for as long, 64 KB a pass. It is used when the text is the same: the script is still fetched, its length and a 64-bit hash compared.
+- Each file, modules' too, now has its bytecode's length and hash. What does not agree is not used and is compiled and written again. The format is new: the files of older builds are ignored, as each build does already.
+- Past 96 MB the oldest files are deleted until 64 MB are left; before, all of them were.
+- Nothing is written after the card has failed (patch 752); that was missing here.
+
+| simulator, second visit | compiling before | now | scripts from the card |
+|---|---|---|---|
+| youtube.com | 376 ms | 24 ms | 8 of 28 |
+| aljazeera.com | 354 ms | 44 ms | 34 of 49 |
+| bbc.co.uk | 295 ms | 35 ms | 58 of 79 |
+
+**Tests.** `JS-860-card`: a script with 32 things that could get lost in bytecode (classes with private parts, templates, generators, closures, line numbers in errors, `eval`, what `toString` gives ...), each as in Node. The check opens it with an empty card, again, with the kept file damaged, cut short, and with the script changed: the same results each time, and from the card only when it is right.
+The wide run (927 pages, 285 with counts of their own) is as before: the same nine pages with failed rows, all known.
+ASan and UBSan: 230 pages and the six visits of the check, no report.
+Nine sites opened twice with the same card (the three above, the Guardian, gitlab, getbootstrap, make.wordpress.org, Ars Technica, npm): 1 to 58 scripts from the card on the second visit (npm answered the first with another page), no script that threw in either.
+Taken out one by one: the file's hash (the damaged one is read; it happened to give the same results), the comparison of the text (the changed script is not noticed) and the end of a page's list with its scripts (QuickJS aborts) are seen. The file's length is not: the hash finds a short file as well.
+
+**Known difference.** The array of strings a tagged template gets can have its `length` written after a script came from the card (QuickJS's reader; modules have it since they are kept). It can still not be extended or changed.
+**Left.** Scripts written into the page itself are compiled each time; a script still has to be fetched to be compared.
+**On the Vita:** the files compile for it, not run. To look at: `LIFE script cache:` in netsurf.log on the second visit of a site, against `JSPHASE ... compile=` of the first.
+
+**Gate.** gate860.log exit 0, on the stack through the unit before it.

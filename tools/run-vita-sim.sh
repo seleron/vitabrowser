@@ -1059,6 +1059,7 @@ JS-856-table-rows file:///app0:/testpages/JS-856-table-rows.html
 JS-857-moved file:///app0:/testpages/JS-857-moved.html
 JS-858-repeats file:///app0:/testpages/JS-858-repeats.html
 JS-859-hyphens file:///app0:/testpages/JS-859-hyphens.html
+JS-860-card file:///app0:/testpages/JS-860-card.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -4846,6 +4847,32 @@ echo "  JS-858-repeats: ${t858:-no result} (gw title: LR858: 3000 moves); logged
 t859=$(pgseg JS-859-hyphens | sed -n 's/.*\[js\] \(HY859: .*\) ([0-9.]* ms, \([0-9.]* ms\)).*/\1; \2/p' | tail -1)
 echo "  JS-859-hyphens: ${t859:-no result} (HY859: heights as they should be, 3200 words laid out in less than 600 ms)"
 case "$t859" in "HY859: heights as they should be, 3200 words laid out in less than 600 ms;"*) ;; *) fail "a long paragraph with hyphens" ;; esac
+# Unit 860: a script from the card, compiled: the page opened with an empty card, again, with the kept file damaged, cut short, and with the script changed.
+d860="$OUT/card860"; rm -rf "$d860"; mkdir -p "$d860/ux0:data/VitaBrowser" "$d860/www"; ln -s "$OUT/run/app0:" "$d860/app0:"; cp "$ROOT"/testpages/pages/JS-860-* "$d860/www/"
+echo off > "$d860/ux0:data/VitaBrowser/netlog.cfg"; j860="$d860/ux0:data/VitaBrowser/jscache"
+run860() { # name, ms to wait
+	printf 'settle %s\nquit\n' "$2" > "$d860/script.txt"
+	( cd "$d860" && VITA_SIM_SCRIPT="$d860/script.txt" VITA_SIM_OUT="$d860" VITA_SIM_REMOTE_PORT=${P860:-31237} timeout 60 "$NS/nsvita-sim" "file://$d860/www/JS-860-card.html" > "$d860/$1.out" 2>&1 ) || true
+	mv "$d860/ux0:data/VitaBrowser/netsurf.log" "$d860/$1.log" 2>/dev/null || true
+	echo "$1: $(grep -o 'title: SC860.*' "$d860/$1.log" | tail -1 | cut -c15-), $(grep -c 'script cache: 1 scripts' "$d860/$1.log" || true) from the card, $(grep -c 'script cache: written' "$d860/$1.log" || true) written, $(grep -c 'is damaged' "$d860/$1.log" || true) damaged"
+}
+{ run860 first 3400; run860 again 600
+  f860=$(ls "$j860"/*.qbc 2>/dev/null | head -1); python3 - "$f860" <<'PY'
+import sys
+b=bytearray(open(sys.argv[1],'rb').read()); b[len(b)//2]^=0x55; open(sys.argv[1],'wb').write(b)
+PY
+  run860 damaged 600; head -c 3000 "$f860" > "$f860.x"; mv "$f860.x" "$f860"; run860 short 600; run860 anew 3400
+  sed -i "s/'a global let'/'A GLOBAL LET'/" "$d860/www/JS-860-lib.js"; run860 changed 600; } > "$d860/result" 2>&1
+sed 's/^/  JS-860-card: /' "$d860/result"
+s860='32 things, 419a4939'
+diff - "$d860/result" > "$d860/diff" <<EOT || fail "scripts kept compiled on the card"
+first: $s860, 0 from the card, 1 written, 0 damaged
+again: $s860, 1 from the card, 0 written, 0 damaged
+damaged: $s860, 0 from the card, 0 written, 1 damaged
+short: $s860, 0 from the card, 0 written, 0 damaged
+anew: $s860, 0 from the card, 1 written, 0 damaged
+changed: 32 things, 478e5a39, 0 from the card, 0 written, 0 damaged
+EOT
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
