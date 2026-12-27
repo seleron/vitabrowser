@@ -39873,3 +39873,13 @@ A window's old realm went when the next page made its own, and a page does that 
 **Test.** `JS-914-left-running`: a frame that runs in four ways at once goes to a page without a script, a picture, `about:blank`, a `srcdoc` and itself. 11 of 11, as in Chromium. The old build crashes on it each time. (A frame taken out of the page: unit 916.)
 
 **Gate.** gate914.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 915: textContent and its observers
+
+Setting `textContent` of an element, a fragment or an SVG element queued no mutation record. It queues one `childList` record now, with the nodes taken out and the text put in, and none where nothing was there and nothing came. `textContent = null` wrote the word "null" into the page; it clears it now, as in browsers.
+
+**Test.** `JS-915-text-observed`: 16 of 16, as in Chromium; 4 before.
+
+**Left.** `MutationObserver.takeRecords()` returns an empty list always; `previousSibling` and `nextSibling` of a record are always `null`.
+
+**Gate.** gate915.log exit 0, on the stack through the unit before it.

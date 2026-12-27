@@ -1,0 +1,127 @@
+# netsurf: textContent tells the observers, and null clears (patch 915)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 914)
+#
+#
+# Setting an element's textContent queued no mutation record. One childList
+# record now, with the nodes taken out and the one put in. textContent = null
+# wrote the word "null"; it is the same as "" now.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7644,6 +7644,48 @@
+ }
+ 
+ /* ---- textContent write ---- */
++enum { QJS_MO_CHILD = 0, QJS_MO_ATTR = 1, QJS_MO_CDATA = 2 };
++#define QJS_MO_MAX_NODES 4096u
++static int qjs_mo_watching(JSContext *ctx);
++static void qjs_mo_push(JSContext *ctx, int type, dom_node *target,
++		dom_node **added, unsigned int nadded,
++		dom_node **removed, unsigned int nremoved,
++		const char *attr, const char *old);
++
++/** The children of a node for a mutation record, each referenced. */
++static unsigned int qjs_mo_children(dom_node *node, dom_node ***out)
++{
++	dom_node *ch = NULL, **list = NULL;
++	unsigned int n = 0, cap = 0;
++
++	*out = NULL;
++	if (macsurf_dom_node_get_first_child(node, &ch) != DOM_NO_ERR)
++		return 0;
++	while (ch != NULL) {
++		dom_node *next = NULL;
++
++		if (n == cap) {
++			dom_node **grown = NULL;
++
++			if (cap < QJS_MO_MAX_NODES)
++				grown = realloc(list, (cap + 8) *
++						sizeof(*grown));
++			if (grown == NULL) {
++				macsurf_dom_node_unref(ch);
++				break;
++			}
++			list = grown;
++			cap += 8;
++		}
++		list[n++] = ch;		/* keeps the reference */
++		if (macsurf_dom_node_get_next_sibling(ch, &next) != DOM_NO_ERR)
++			next = NULL;
++		ch = next;
++	}
++	*out = list;
++	return n;
++}
++
+ static JSValue qjs_el_set_text_content_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+@@ -7654,7 +7696,14 @@
+ 	(void)this_val; (void)magic;
+ 	el = (dom_element *)qjs_get_node(this_val);
+ 	if (el == NULL || argc < 1) return JS_UNDEFINED;
+-	s = JS_ToCString(ctx, argv[0]);
++	if (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {	/* unit 915 */
++		JSValue none = JS_NewString(ctx, "");
++
++		s = JS_ToCString(ctx, none);
++		JS_FreeValue(ctx, none);
++	} else {
++		s = JS_ToCString(ctx, argv[0]);
++	}
+ 	if (s == NULL) return JS_UNDEFINED;
+ 	ds = qjs_make_domstr(s);
+ 	if (g_rm_audit_budget > 0) {	/* fixes1030 */
+@@ -7697,6 +7746,13 @@
+ 	 * fragment is built from markup. */
+ 	JS_FreeCString(ctx, s);
+ 	if (ds) {
++		/* unit 915: the observers of the children hear of it */
++		dom_node **was = NULL, **now = NULL;
++		unsigned int nwas = 0, nnow = 0;
++		int watched = qjs_mo_watching(ctx);
++
++		if (watched)
++			nwas = qjs_mo_children((dom_node *)el, &was);
+ 		if (dom_string_length(ds) == 0) {
+ 			/* Empty: remove every child, add nothing. */
+ 			dom_node *ch = NULL;
+@@ -7720,6 +7776,11 @@
+ 			macsurf_dom_node_set_text_content((dom_node *)el, ds);
+ 		}
+ 		macsurf_dom_string_unref(ds);
++		if (watched)
++			nnow = qjs_mo_children((dom_node *)el, &now);
++		if (nwas != 0 || nnow != 0)
++			qjs_mo_push(ctx, QJS_MO_CHILD, (dom_node *)el, now,
++					nnow, was, nwas, NULL, NULL);
+ 		qjs_mark_dom_dirty(ctx, (void *) el, MACOS9_DOMMUT_TEXTCONTENT);
+ 	}
+ 	return JS_UNDEFINED;
+@@ -8742,7 +8803,6 @@
+  *     reconvert through the ordinary task-completion hook.
+  * ====================================================================== */
+ 
+-enum { QJS_MO_CHILD = 0, QJS_MO_ATTR = 1, QJS_MO_CDATA = 2 };
+ 
+ struct qjs_mo_rec {
+ 	JSContext *ctx;		/* the destination realm; NULL: purged */
+@@ -8775,7 +8835,6 @@
+  * not grow the queue without bound: past this, records are dropped
+  * (counted, logged once per drain). */
+ #define QJS_MO_MAX_QUEUED 8192u
+-#define QJS_MO_MAX_NODES 4096u
+ 
+ static void qjs_mo_free(struct qjs_mo_rec *r)
+ {
+@@ -19456,7 +19515,7 @@
+ 			"(function(){var P=this;"
+ 			"Object.defineProperty(P,'textContent',{"
+ 			"get:function(){return this.__getTextContent();},"
+-			"set:function(v){this.__setTextContent(String(v));},"
++			"set:function(v){this.__setTextContent(v==null?'':String(v));},"
+ 			"configurable:true});"
+ 			"Object.defineProperty(P,'parentNode',{"
+ 			"get:function(){return this.__getParentNode();},"

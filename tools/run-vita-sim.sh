@@ -1111,6 +1111,7 @@ JS-908-block-height file:///app0:/testpages/JS-908-block-height.html
 JS-909-exceptions file:///app0:/testpages/JS-909-exceptions.html
 NET-js-913 http://127.0.0.1:$HP/JS-913-many-contents.html
 NET-js-914 http://127.0.0.1:$HP/JS-914-left-running.html
+NET-js-915 http://127.0.0.1:$HP/JS-915-text-observed.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5273,6 +5274,11 @@ r914=$(pgseg NET-js-914 | grep -o 'gw title: L914:.*' | tail -1)
 echo "  NET-js-914 (JS-914-left-running): ${r914:-no result} (gw title: L914: 11/11)"
 pgseg NET-js-914 | grep -o '\[js\] L914 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r914" = "gw title: L914: 11/11" ] || fail "the scripts of a page that has been left (JS-914-left-running)"
+# unit 915: textContent and its observers
+r915=$(pgseg NET-js-915 | grep -o 'gw title: L915:.*' | tail -1)
+echo "  NET-js-915 (JS-915-text-observed): ${r915:-no result} (gw title: L915: 16/16)"
+pgseg NET-js-915 | grep -o '\[js\] L915 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r915" = "gw title: L915: 16/16" ] || fail "textContent and its observers (JS-915-text-observed)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
