@@ -39695,3 +39695,25 @@ blocks speed/reliability. Do not land wholesale for parity alone.
 **Left.** `:has(` or `@container` anywhere in a page's sheets still turns the faster way off for all of its class changes.
 
 **Gate.** gate895.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 897: corrections to the QC patches 889 and 896
+
+**896 was right about 895.** Of 63 forms of selectors 895 gave 43 the style that Chromium gives after a class change, 896 gives 58. The other five (`[*|class~=x]`, `:nth-child(1 of .x)`, and a nested rule after a string or `url()` that is broken or has a `}` in it) are not read by the engine in a new page either. Five things in 896 and 889 were wrong:
+
+| Patch | What | Before | Now |
+|---|---|---|---|
+| 896 | a style sheet with 300000 `[`, then a class change | segmentation fault | as Chromium |
+| 896 | `.f:first-of-type`, a new `<p>` put before the old first | the old one kept its style | as Chromium, and as before 896 |
+| 889 | bitmaps for shadows, six drags over a page of cards | 411 | 8 |
+| 889 | the document of a page that was left, after `getElementById()` for ids that are there twice | one stays | freed |
+| 889 | `IntersectionObserver` beside a frame that observes again in each callback | the page's own is never called | called |
+
+**Patch 811, for good.** It was edited five times, by the QC and back: it fits one revision of libsvgtiny, and `tools/bootstrap-work.sh` named an older one than the tree the gate runs on. The same for netsurf (one commit) and libnspsl (one). The script names the gated revisions now, all of them on GitHub, and `tools/build-patched.sh` says so if a tree is at another one. **If a patch does not apply in a new checkout, compare the revisions first; do not edit the patch.** 811 is the gated one again.
+
+**Test.** `JS-897-corrections` 7 of 7 and `JS-897-brackets` right, as in Chromium; with 896 the first gives 4 of 7 and the second ends the browser. 948 pages looked at against 895: none worse. 281 pages under ASan and UBSan: no report. 44 live sites end properly, with as many changes answered in place as before.
+
+**Also.** `tools/run-vita-sim.sh` had lost its executable bit again (896); the gate does not start without it.
+
+**Left.** The count of bitmaps and the freed document were measured with counters put in for it; the gate does not check them. 896's own gate had ended with `GATE_EXIT:1` where it was made; this unit's gate is the first full one for it here.
+
+**Gate.** gate897.log exit 0, on the stack through the unit before it.

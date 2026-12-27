@@ -1100,6 +1100,8 @@ JS-893-empty-style file:///app0:/testpages/JS-893-empty-style.html
 JS-894-class-moved file:///app0:/testpages/JS-894-class-moved.html
 JS-895-class-deeper file:///app0:/testpages/JS-895-class-deeper.html
 QC-896-followups file:///app0:/testpages/QC-896-followups.html
+JS-897-corrections file:///app0:/testpages/JS-897-corrections.html
+JS-897-brackets file:///app0:/testpages/JS-897-brackets.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5212,6 +5214,11 @@ echo "  JS-895-class-deeper: ${r895:-no result} (gw title: C895: right); $own895
 r896=$(pgseg QC-896-followups | grep -o 'gw title: QC896:.*' | tail -1)
 echo "  QC-896-followups: ${r896:-no result} (gw title: QC896: 7/7)"
 [ "$r896" = "gw title: QC896: 7/7" ] || fail "QC 896 follow-ups to 893-895"
+# Unit 897: corrections to the QC patches 889 and 896
+r897=$(pgseg JS-897-corrections | grep -o 'gw title: C897:.*' | tail -1)
+b897=$(pgseg JS-897-brackets | grep -o 'gw title: B897:.*' | tail -1)
+echo "  JS-897: ${r897:-no result} (gw title: C897: 7/7); ${b897:-no result} (gw title: B897: right)"
+[ "$r897" = "gw title: C897: 7/7" ] && [ "$b897" = "gw title: B897: right" ] || fail "corrections to the QC patches 889 and 896"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

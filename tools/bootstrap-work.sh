@@ -35,18 +35,21 @@ WORK="${WORK:-$HOME/vitabrowser-work}"
 GH=https://github.com
 
 # name  revision
+# These are the revisions of the tree that the patches are made and gated on
+# (unit 897: three were older, and patch 811 fitted only one of the two trees).
+# A patch that does not apply here is a wrong revision first: do not edit it.
 PINS="
 libwapcaplet   c7c128d3eb3223b216c974471f82e9337fbcf4ba
 libparserutils 6b0cbf086ca8eb8fe74b69f0c9ecf274eb2397ca
 libhubbub      6651b8cf87a4aa87bcdb2ff024a02659cd3f9402
 libcss         499f1c4601ad39942fd1b2204053a387bec9b989
 libdom         f69781e1f062444b5af3f62d431d7d94018da53b
-netsurf        39da3c3a40af4566d86500ff3052dfdc7f9a0378
+netsurf        a471a0d44274ec57fee5e5f30ae59fbd2ad02656
 libnsutils     0bd39060740b6163bd50875326654a722df97eb2
 libnsgif       22e99eb6818b1284d0f3ff1b7f46159e87221220
 libnsbmp       ea063c9f46acb43e90208da14073332b505ef7e7
-libnspsl       82815c2bc7fd70d1b6afccfa89a9a0f3fa73db8a
-libsvgtiny     073283b29dd800e4d938db42af7e131db848bf3b
+libnspsl       b170f84028fb01364f89020f53e4cc30c10f2fd2
+libsvgtiny     7ede71b572a1672ee9ddb7b3e626ddb17b4c8170
 nsgenbind      44c6736937ae17d4065d02959b82813b8f06a51e
 "
 BUILDSYSTEM_REV=0005ae300283ff01c2e2b05e7376b3e55dea21f7
@@ -62,6 +65,8 @@ clone_at() {
 	if [ ! -d "$2/.git" ]; then
 		git clone -q "$1" "$2"
 	fi
+	git -C "$2" cat-file -e "$3^{commit}" 2>/dev/null || \
+		git -C "$2" fetch -q origin
 	git -C "$2" checkout -q "$3"
 }
 

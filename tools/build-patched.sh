@@ -58,6 +58,17 @@ for l in $LIBS netsurf libsvgtiny; do
 	fi
 done
 
+# Unit 897: the patches fit one revision of each tree, bootstrap-work.sh's.
+# Another one is told here, before its patches fail (811 was edited five times
+# for that).
+sed -n '/^PINS="/,/^"/p' "$ROOT/tools/bootstrap-work.sh" |
+while read -r l rev; do
+	[ -n "$rev" ] && [ -d "$WORK/upstream/$l/.git" ] || continue
+	[ "$(git -C "$WORK/upstream/$l" rev-parse HEAD)" = "$rev" ] || \
+		echo "build-patched.sh: WARNING: upstream/$l is not at" \
+		     "bootstrap-work.sh's revision $rev; patches may fail" >&2
+done
+
 # SKIP_REGEN=1 builds the committed stack as-is: for a machine whose trees
 # were set up by tools/bootstrap-work.sh (no MacSurf diff of its own to
 # trust), or to test exactly what the repo holds.

@@ -25,6 +25,12 @@ netsurf-browser.org, savannah.gnu.org, curl.se or web.archive.org
 With these pins the committed stack applies **215/215** and
 `nsvita-sim` builds.
 
+The pins are the revisions of the tree that the desktop gates on. Until unit
+897 netsurf, libnspsl and libsvgtiny were pinned to older ones, so patch 811
+failed here and was "corrected" for the wrong tree. If a patch does not
+apply, update the clones with the script and compare the revisions
+(`build-patched.sh` warns of a difference); do not edit the patch.
+
 ### Finding 1: the MacSurf patches assume BUILT upstream trees
 
 On freshly cloned trees `libcss/08-parse-properties.patch` and

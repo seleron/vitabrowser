@@ -1,0 +1,154 @@
+# netsurf: corrections to the QC patches 889 and 896 (patch 897)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 896)
+#
+#
+# 896: skipping "[...]" in a style sheet called itself for each "[" in it: 300000
+# of them ended in a segmentation fault at the next class change. Counted now. A
+# string ends at the end of its line. What is kept of each tag for :first-of-type
+# without a tag began with an element that had just come in: put before the old
+# first one, that one kept its style.
+# 889: the part of a shadow that is seen was in its bitmap's key, so each step of
+# a scroll made new ones (411 for six drags over a page of cards, 8 now): only for
+# a part that is too large for one bitmap. The most looks for IntersectionObserver
+# in one task were shared by all pages: a frame that observes again in its callback
+# left none for the page around it. Each has its own eight.
+diff --git a/content/handlers/html/box_shadow.c b/content/handlers/html/box_shadow.c
+--- a/content/handlers/html/box_shadow.c
++++ b/content/handlers/html/box_shadow.c
+@@ -312,16 +312,20 @@
+ 	 * made the part hundreds of thousands of pixels across and
+ 	 * the plot scaled the capped bitmap over all of it, clip
+ 	 * or no clip -- the page hung (unit 782). The seen offset
+-	 * and size go in the key: the bitmap is sampled there. */
+-	x0 = seen.x0 - s->box.x0;
+-	y0 = seen.y0 - s->box.y0;
+-	x1 = seen.x1 - s->box.x0;
+-	y1 = seen.y1 - s->box.y0;
+-	r = seen;
+-	key.x += x0;
+-	key.y += y0;
+-	key.w = x1 - x0;
+-	key.h = y1 - y0;
++	 * and size go in the key: the bitmap is sampled there.
++	 * Unit 897: only a part too large for one bitmap; the others
++	 * were made anew at each step of a scroll. */
++	if ((double) (x1 - x0) * (y1 - y0) > MOST_PIXELS) {
++		x0 = seen.x0 - s->box.x0;
++		y0 = seen.y0 - s->box.y0;
++		x1 = seen.x1 - s->box.x0;
++		y1 = seen.y1 - s->box.y0;
++		r = seen;
++		key.x += x0;
++		key.y += y0;
++		key.w = x1 - x0;
++		key.h = y1 - y0;
++	}
+ 	key.part = part;
+ 	bm = find(&key);
+ 	if (bm == NULL) {
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -9062,6 +9062,12 @@
+ 				    (cp->dir == 0 || cp->dir == 1)) {
+ 					int t;
+ 
++					/* unit 897: not one that was not there
++					 * before: what is kept for its tag would
++					 * begin with it */
++					if (is_present[k])
++						continue;
++
+ 					f0 = l0 = (long)k;
+ 					if (els[k].tag == NULL)
+ 						goto oft_done;
+@@ -9560,6 +9566,8 @@
+ 	if (ch == '"' || ch == '\'') {
+ 		i++;
+ 		while (i < len && st[i] != ch) {
++			if (st[i] == '\n')	/* unit 897: it ends here */
++				return i;
+ 			if (st[i] == '\\' && i + 1 < len)
+ 				i++;
+ 			i++;
+@@ -9569,12 +9577,26 @@
+ 	if (ch == '\\')
+ 		return i + 2 <= len ? i + 2 : len;
+ 	if (ch == '[') {
+-		i++;
+-		while (i < len && st[i] != ']') {
+-			size_t j = html_rl_css_text_skip(st, len, i);
+-			i = j > i ? j : i + 1;
++		size_t depth = 1;
++
++		/* unit 897: counted, not called for each: a sheet of '['
++		 * alone used up the stack */
++		for (i++; i < len && depth > 0; ) {
++			if (st[i] == '[')
++				depth++;
++			else if (st[i] == ']')
++				depth--;
++			else {
++				size_t j = html_rl_css_text_skip(st, len, i);
++
++				if (j > i) {
++					i = j;
++					continue;
++				}
++			}
++			i++;
+ 		}
+-		return i < len ? i + 1 : len;
++		return i;
+ 	}
+ 	return i;
+ }
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -250,6 +250,7 @@
+ 	 * one is observed; seen_since: when it first was due and could not be */
+ 	bool seen_watch, seen_due;
+ 	double seen_since;
++	unsigned int seen_task, seen_looks;	/* unit 897: looks in this task */
+ 	/* unit 643: when the window's load event was fired (0: not yet) */
+ 	double t_loaded;
+ 	struct qjs_realm_owner *next;
+@@ -11819,12 +11820,13 @@
+ 	struct qjs_realm_owner *o;
+ 	double t0 = macos9_micros(), took;
+ 	bool more = false;
+-	int looks = 0;	/* QC 889 */
++	static unsigned int task;
+ 
+ 	(void) p;
+ 	qjs_seen_sched = false;
+ 	if (vb_mem_stop & 1)
+ 		return;
++	task++;
+ again:
+ 	for (o = g_qjs_realm_owners; o != NULL; o = o->next) {
+ 		if (!o->seen_watch || !o->seen_due || o->ctx == NULL ||
+@@ -11858,11 +11860,18 @@
+ 		}
+ 		/* QC 889: observe() in a callback set seen_due again and
+ 		 * the loop never left this task (unit 884); a few looks,
+-		 * then the throttle timer takes over */
+-		if (++looks > 8) {
++		 * then the throttle timer takes over. Unit 897: a few for
++		 * each page: a frame that did so all the time left none
++		 * for the page around it */
++		if (o->seen_task != task) {
++			o->seen_task = task;
++			o->seen_looks = 0;
++		}
++		if (o->seen_looks == 8) {
+ 			more = true;
+-			break;
++			continue;
+ 		}
++		o->seen_looks++;
+ 		o->seen_due = false;
+ 		o->seen_since = 0;
+ 		qjs_geom_settle_begin();
