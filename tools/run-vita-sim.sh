@@ -1104,6 +1104,7 @@ JS-897-corrections file:///app0:/testpages/JS-897-corrections.html
 JS-897-brackets file:///app0:/testpages/JS-897-brackets.html
 JS-898-hidden-sibling file:///app0:/testpages/JS-898-hidden-sibling.html
 JS-902-generated file:///app0:/testpages/JS-902-generated.html
+JS-904-many-selectors file:///app0:/testpages/JS-904-many-selectors.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5232,6 +5233,13 @@ echo "  JS-902-generated: ${r902:-no result} (gw title: C902: 224/224)"
 n902=$(pgseg JS-902-generated | grep -c 'LIFE rebuild local: blocks placed')
 echo "  JS-902-generated: $n902 blocks placed alone (12 or more)"
 [ "$n902" -ge 12 ] || fail "a block beside a clearfix has its whole parent built again"
+# unit 904: many selectors in one query, against the same ones asked one by one; and what 132 cost for three elements
+r904=$(pgseg JS-904-many-selectors | grep -o 'gw title: Q904:.*' | tail -1)
+echo "  JS-904-many-selectors: ${r904:-no result} (gw title: Q904: 300/300)"
+[ "$r904" = "gw title: Q904: 300/300" ] || fail "many selectors in one query"
+c904=$(pgseg JS-904-many-selectors | sed -n 's/.*904 COST 1 found, \([0-9.]*\) ms.*/\1/p' | tail -1)
+echo "  JS-904-many-selectors: ${c904:-no} ms a call of 132 selectors for 3 elements (under 0.2; 0.32 before)"
+awk -v c="${c904:-9}" 'BEGIN{exit !(c<0.2)}' || fail "132 selectors asked of three elements are slow"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

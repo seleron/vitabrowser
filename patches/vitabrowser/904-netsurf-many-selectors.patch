@@ -1,0 +1,402 @@
+# netsurf: many selectors asked at once of a few elements (patch 904)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 902)
+#
+#
+# github joins the selectors of all its behaviours, up to 132, and asks the
+# subtree of every change for them: 676 times a load, in most cases three
+# elements. Each time the selectors were put into groups again and the subtree
+# was walked once a group. The groups stay with the parsed selector now, and in
+# a small subtree each element is asked which selectors could be its own, by its
+# id, classes, tag and attributes. The text of the selector is hashed once.
+#
+# querySelector(All) never gives the element it is called on: 193 had it so for
+# ":scope", and with it anywhere in a list all others matched it as well.
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4809,16 +4809,17 @@
+ 	define(g, '__vbEnds', ends);
+ 
+ 	/* ---- parsing ---- */
+-	var cache = {}, cacheN = 0;
++	var cache = new Map();	/* unit 904: hashed once a call, not four times */
+ 	function parse(sel) {
+ 		sel = String(sel);
+-		if (Object.prototype.hasOwnProperty.call(cache, sel)) return cache[sel];
++		var had = cache.get(sel);
++		if (had) return had;
+ 		var p = { s: /[(\[]/.test(sel) ? ends(sel) : sel, i: 0 };
+ 		var list = parseList(p, false);
+ 		skipWs(p);
+ 		if (p.i < p.s.length) throw bad(sel);
+-		if (cacheN++ > 500) { cache = {}; cacheN = 0; }
+-		cache[sel] = list;
++		if (cache.size > 500) cache = new Map();
++		cache.set(sel, list);
+ 		return list;
+ 	}
+ 	function skipWs(p) {
+@@ -5263,6 +5264,7 @@
+ 		}
+ 	}
+ 	var treeOrder = g.__vbTreeOrder;	/* unit 855 */
++	var attrNames = E.getAttributeNames;	/* unit 904 */
+ 	/* the elements under root (a document: its root element and those
+ 	 * under it -- the bridge's document has no childNodes walk) in
+ 	 * document order; stop when f is true */
+@@ -5332,29 +5334,76 @@
+ 		}
+ 		return groups;
+ 	}
+-	function listOf(a) {
+-		try { Object.defineProperty(a, 'item', { value: function (i) { return this[i] || null; }, configurable: true }); } catch (e) { /* */ }
+-		return a;
++	/* unit 904: what a parsed list needs for a query, kept with it: github
++	 * asks 132 selectors at once, 676 times a load, mostly of a subtree of
++	 * three elements, and the groups were made each time */
++	function planOf(list) {
++		if (!list.plan) list.plan = { groups: seedGroups(list), by: null };
++		return list.plan;
++	}
++	/* The groups by one thing their subject has to have: its #id, else a
++	 * .class, its tag, an attribute; '*' has those that ask for none. In
++	 * small letters: a superset, compoundOk decides. */
++	function indexOfPlan(plan) {
++		var by = { id: new Map(), cls: new Map(), tag: new Map(), attr: new Map(), any: [] };
++		plan.groups.forEach(function (gr) {
++			gr.sels.forEach(function (s) {
++				var cp = s.parts[s.parts.length - 1], m, k, l;
++				if (cp.id !== null) { m = by.id; k = cp.id; }
++				else if (cp.cls.length) { m = by.cls; k = cp.cls[0]; }
++				else if (cp.tag) { m = by.tag; k = cp.tag; }
++				else if (cp.attrs.length) { m = by.attr; k = cp.attrs[0].name; }
++				else { by.any.push(s); return; }
++				k = k.toLowerCase();
++				l = m.get(k);
++				if (l) l.push(s); else m.set(k, [s]);
++			});
++		});
++		return by;
++	}
++	function anyOk(n, sels, ctx) {
++		if (sels) for (var i = 0; i < sels.length; i++)
++			if (complexOk(n, sels[i].parts, sels[i].parts.length - 1, ctx)) return true;
++		return false;
+ 	}
+-	/* 193: does any compound in the selector list use :scope (including
+-	 * nested inside :has()/:is()/:not()/etc.)? */
+-	function usesScope(list) {
+-		if (!list) return false;
+-		for (var i = 0; i < list.length; i++) {
+-			var parts = list[i].parts;
+-			if (!parts) continue;
+-			for (var j = 0; j < parts.length; j += 2) {
+-				var cp = parts[j];
+-				if (!cp || !cp.pseudo) continue;
+-				for (var k = 0; k < cp.pseudo.length; k++) {
+-					var ps = cp.pseudo[k];
+-					if (ps.name === 'scope') return true;
+-					if (ps.list && usesScope(ps.list)) return true;
+-					if (ps.of && usesScope(ps.of)) return true;
+-				}
++	/* does n match one of the plan's selectors? */
++	function planOk(n, by, ctx) {
++		var v, i, a;
++		if (by.id.size && (v = n.__vbGet('id')) && anyOk(n, by.id.get(v.toLowerCase()), ctx)) return true;
++		if (by.cls.size && (v = n.__vbGet('class'))) {
++			a = v.toLowerCase().split(/\s+/);
++			for (i = 0; i < a.length; i++) if (a[i] && anyOk(n, by.cls.get(a[i]), ctx)) return true;
++		}
++		if (by.tag.size && anyOk(n, by.tag.get(lname(n)), ctx)) return true;
++		if (by.attr.size) {
++			a = attrNames.call(n);
++			for (i = 0; i < a.length; i++)
++				if (anyOk(n, by.attr.get(a[i].toLowerCase()), ctx)) return true;
++		}
++		return anyOk(n, by.any, ctx);
++	}
++	/* the elements under root, if there are few: no more than `most`, and
++	 * not many more nodes; else null */
++	function fewUnder(root, most) {
++		var out = [], left = most * 4, n = root.firstChild;
++		if (root.nodeType === 9) return null;
++		while (n) {
++			if (--left < 0) return null;
++			if (n.nodeType === 1) {
++				if (out.push(n) > most) return null;
++				if (n.firstChild) { n = n.firstChild; continue; }
++			}
++			while (n && !n.nextSibling) {
++				n = n.parentNode;
++				if (!n || n === root) return out;
+ 			}
++			n = n && n.nextSibling;
+ 		}
+-		return false;
++		return out;
++	}
++	function listOf(a) {
++		try { Object.defineProperty(a, 'item', { value: function (i) { return this[i] || null; }, configurable: true }); } catch (e) { /* */ }
++		return a;
+ 	}
+ 	function inOrder(root, set) {
+ 		/* several seeds: merge in document order. Unit 855: in C */
+@@ -5390,17 +5439,22 @@
+ 		}
+ 		return inOrder(root, set);
+ 	}
+-	function jsQuery(root, sel, first, nat) {
+-		var list = parse(sel), groups = seedGroups(list), out = [], all = [], seen = new Set(), i, j, k;
++	function jsQuery(root, list, first, nat) {
++		var plan = planOf(list), groups = plan.groups, out = [], all = [], seen = new Set(), i, j, k;
+ 		var ctx = { scope: root.nodeType === 1 ? root : null, cls: new Map() };
+ 		if (!groups.length) return first ? null : listOf([]);
+-		/* 193: :scope matches the scoping element itself, but each()
+-		 * never yields the root for element roots. Test it explicitly;
+-		 * it precedes all descendants in document order. */
+-		if (root.nodeType === 1 && usesScope(list) && matchList(root, list, ctx)) {
+-			if (first) return root;
+-			all.push(root);
+-			seen.add(root);
++		/* unit 904: never root itself, not for :scope either (193 had it so) */
++		/* unit 904: few elements, many selectors: each element is asked
++		 * which could be its own, instead of a walk for each group */
++		var few = groups.length > 3 && attrNames ? fewUnder(root, Math.min(groups.length, 64)) : null;
++		if (few) {
++			if (!plan.by) plan.by = indexOfPlan(plan);
++			for (i = 0; i < few.length; i++) {
++				if (!planOk(few[i], plan.by, ctx)) continue;
++				if (first) return few[i];
++				all.push(few[i]);
++			}
++			return first ? null : listOf(all);
+ 		}
+ 		for (i = 0; i < groups.length; i++) {
+ 			var cand = null, sels = groups[i].sels;
+@@ -5448,13 +5502,13 @@
+ 		if (typeof qa === 'function' && !PV(qa).__vbNat) {
+ 			var natAll = qa, wa = function (sel) {
+ 				sel = String(sel);
+-				parse(sel);	/* an invalid selector throws SyntaxError */
++				var list = parse(sel);	/* an invalid selector throws SyntaxError */
+ 				if (plain(sel)) {
+ 					var r = manyAlts(sel) ? natChunks(this, sel, natAll) :
+ 						natAll.call(this, sel, true);
+ 					if (r !== undefined) return manyAlts(sel) ? listOf(r) : r;
+ 				}
+-				return jsQuery(this, sel, false, natAll);
++				return jsQuery(this, list, false, natAll);
+ 			};
+ 			PV(wa).__vbNat = natAll;
+ 			define(o, 'querySelectorAll', wa);
+@@ -5462,13 +5516,13 @@
+ 		if (typeof q1 === 'function' && !PV(q1).__vbNat) {
+ 			var nat1 = q1, all = nativeOf(o.querySelectorAll), w1 = function (sel) {
+ 				sel = String(sel);
+-				parse(sel);
++				var list = parse(sel);
+ 				if (plain(sel)) {
+ 					var r = manyAlts(sel) ? natChunks(this, sel, all) :
+ 						nat1.call(this, sel, true);
+ 					if (r !== undefined) return manyAlts(sel) ? r[0] || null : r;
+ 				}
+-				return jsQuery(this, sel, true, all);
++				return jsQuery(this, list, true, all);
+ 			};
+ 			PV(w1).__vbNat = nat1;
+ 			define(o, 'querySelector', w1);
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4810,16 +4810,17 @@
+ "\tdefine(g, '__vbEnds', ends);\n"
+ "\n"
+ "\t/* ---- parsing ---- */\n"
+-"\tvar cache = {}, cacheN = 0;\n"
++"\tvar cache = new Map();\t/* unit 904: hashed once a call, not four times */\n"
+ "\tfunction parse(sel) {\n"
+ "\t\tsel = String(sel);\n"
+-"\t\tif (Object.prototype.hasOwnProperty.call(cache, sel)) return cache[sel];\n"
++"\t\tvar had = cache.get(sel);\n"
++"\t\tif (had) return had;\n"
+ "\t\tvar p = { s: /[(\\[]/.test(sel) ? ends(sel) : sel, i: 0 };\n"
+ "\t\tvar list = parseList(p, false);\n"
+ "\t\tskipWs(p);\n"
+ "\t\tif (p.i < p.s.length) throw bad(sel);\n"
+-"\t\tif (cacheN++ > 500) { cache = {}; cacheN = 0; }\n"
+-"\t\tcache[sel] = list;\n"
++"\t\tif (cache.size > 500) cache = new Map();\n"
++"\t\tcache.set(sel, list);\n"
+ "\t\treturn list;\n"
+ "\t}\n"
+ "\tfunction skipWs(p) {\n"
+@@ -5264,6 +5265,7 @@
+ "\t\t}\n"
+ "\t}\n"
+ "\tvar treeOrder = g.__vbTreeOrder;\t/* unit 855 */\n"
++"\tvar attrNames = E.getAttributeNames;\t/* unit 904 */\n"
+ "\t/* the elements under root (a document: its root element and those\n"
+ "\t * under it -- the bridge's document has no childNodes walk) in\n"
+ "\t * document order; stop when f is true */\n"
+@@ -5333,29 +5335,76 @@
+ "\t\t}\n"
+ "\t\treturn groups;\n"
+ "\t}\n"
+-"\tfunction listOf(a) {\n"
+-"\t\ttry { Object.defineProperty(a, 'item', { value: function (i) { return this[i] || null; }, configurable: true }); } catch (e) { /* */ }\n"
+-"\t\treturn a;\n"
++"\t/* unit 904: what a parsed list needs for a query, kept with it: github\n"
++"\t * asks 132 selectors at once, 676 times a load, mostly of a subtree of\n"
++"\t * three elements, and the groups were made each time */\n"
++"\tfunction planOf(list) {\n"
++"\t\tif (!list.plan) list.plan = { groups: seedGroups(list), by: null };\n"
++"\t\treturn list.plan;\n"
++"\t}\n"
++"\t/* The groups by one thing their subject has to have: its #id, else a\n"
++"\t * .class, its tag, an attribute; '*' has those that ask for none. In\n"
++"\t * small letters: a superset, compoundOk decides. */\n"
++"\tfunction indexOfPlan(plan) {\n"
++"\t\tvar by = { id: new Map(), cls: new Map(), tag: new Map(), attr: new Map(), any: [] };\n"
++"\t\tplan.groups.forEach(function (gr) {\n"
++"\t\t\tgr.sels.forEach(function (s) {\n"
++"\t\t\t\tvar cp = s.parts[s.parts.length - 1], m, k, l;\n"
++"\t\t\t\tif (cp.id !== null) { m = by.id; k = cp.id; }\n"
++"\t\t\t\telse if (cp.cls.length) { m = by.cls; k = cp.cls[0]; }\n"
++"\t\t\t\telse if (cp.tag) { m = by.tag; k = cp.tag; }\n"
++"\t\t\t\telse if (cp.attrs.length) { m = by.attr; k = cp.attrs[0].name; }\n"
++"\t\t\t\telse { by.any.push(s); return; }\n"
++"\t\t\t\tk = k.toLowerCase();\n"
++"\t\t\t\tl = m.get(k);\n"
++"\t\t\t\tif (l) l.push(s); else m.set(k, [s]);\n"
++"\t\t\t});\n"
++"\t\t});\n"
++"\t\treturn by;\n"
++"\t}\n"
++"\tfunction anyOk(n, sels, ctx) {\n"
++"\t\tif (sels) for (var i = 0; i < sels.length; i++)\n"
++"\t\t\tif (complexOk(n, sels[i].parts, sels[i].parts.length - 1, ctx)) return true;\n"
++"\t\treturn false;\n"
+ "\t}\n"
+-"\t/* 193: does any compound in the selector list use :scope (including\n"
+-"\t * nested inside :has()/:is()/:not()/etc.)? */\n"
+-"\tfunction usesScope(list) {\n"
+-"\t\tif (!list) return false;\n"
+-"\t\tfor (var i = 0; i < list.length; i++) {\n"
+-"\t\t\tvar parts = list[i].parts;\n"
+-"\t\t\tif (!parts) continue;\n"
+-"\t\t\tfor (var j = 0; j < parts.length; j += 2) {\n"
+-"\t\t\t\tvar cp = parts[j];\n"
+-"\t\t\t\tif (!cp || !cp.pseudo) continue;\n"
+-"\t\t\t\tfor (var k = 0; k < cp.pseudo.length; k++) {\n"
+-"\t\t\t\t\tvar ps = cp.pseudo[k];\n"
+-"\t\t\t\t\tif (ps.name === 'scope') return true;\n"
+-"\t\t\t\t\tif (ps.list && usesScope(ps.list)) return true;\n"
+-"\t\t\t\t\tif (ps.of && usesScope(ps.of)) return true;\n"
+-"\t\t\t\t}\n"
++"\t/* does n match one of the plan's selectors? */\n"
++"\tfunction planOk(n, by, ctx) {\n"
++"\t\tvar v, i, a;\n"
++"\t\tif (by.id.size && (v = n.__vbGet('id')) && anyOk(n, by.id.get(v.toLowerCase()), ctx)) return true;\n"
++"\t\tif (by.cls.size && (v = n.__vbGet('class'))) {\n"
++"\t\t\ta = v.toLowerCase().split(/\\s+/);\n"
++"\t\t\tfor (i = 0; i < a.length; i++) if (a[i] && anyOk(n, by.cls.get(a[i]), ctx)) return true;\n"
++"\t\t}\n"
++"\t\tif (by.tag.size && anyOk(n, by.tag.get(lname(n)), ctx)) return true;\n"
++"\t\tif (by.attr.size) {\n"
++"\t\t\ta = attrNames.call(n);\n"
++"\t\t\tfor (i = 0; i < a.length; i++)\n"
++"\t\t\t\tif (anyOk(n, by.attr.get(a[i].toLowerCase()), ctx)) return true;\n"
++"\t\t}\n"
++"\t\treturn anyOk(n, by.any, ctx);\n"
++"\t}\n"
++"\t/* the elements under root, if there are few: no more than `most`, and\n"
++"\t * not many more nodes; else null */\n"
++"\tfunction fewUnder(root, most) {\n"
++"\t\tvar out = [], left = most * 4, n = root.firstChild;\n"
++"\t\tif (root.nodeType === 9) return null;\n"
++"\t\twhile (n) {\n"
++"\t\t\tif (--left < 0) return null;\n"
++"\t\t\tif (n.nodeType === 1) {\n"
++"\t\t\t\tif (out.push(n) > most) return null;\n"
++"\t\t\t\tif (n.firstChild) { n = n.firstChild; continue; }\n"
++"\t\t\t}\n"
++"\t\t\twhile (n && !n.nextSibling) {\n"
++"\t\t\t\tn = n.parentNode;\n"
++"\t\t\t\tif (!n || n === root) return out;\n"
+ "\t\t\t}\n"
++"\t\t\tn = n && n.nextSibling;\n"
+ "\t\t}\n"
+-"\t\treturn false;\n"
++"\t\treturn out;\n"
++"\t}\n"
++"\tfunction listOf(a) {\n"
++"\t\ttry { Object.defineProperty(a, 'item', { value: function (i) { return this[i] || null; }, configurable: true }); } catch (e) { /* */ }\n"
++"\t\treturn a;\n"
+ "\t}\n"
+ "\tfunction inOrder(root, set) {\n"
+ "\t\t/* several seeds: merge in document order. Unit 855: in C */\n"
+@@ -5391,17 +5440,22 @@
+ "\t\t}\n"
+ "\t\treturn inOrder(root, set);\n"
+ "\t}\n"
+-"\tfunction jsQuery(root, sel, first, nat) {\n"
+-"\t\tvar list = parse(sel), groups = seedGroups(list), out = [], all = [], seen = new Set(), i, j, k;\n"
++"\tfunction jsQuery(root, list, first, nat) {\n"
++"\t\tvar plan = planOf(list), groups = plan.groups, out = [], all = [], seen = new Set(), i, j, k;\n"
+ "\t\tvar ctx = { scope: root.nodeType === 1 ? root : null, cls: new Map() };\n"
+ "\t\tif (!groups.length) return first ? null : listOf([]);\n"
+-"\t\t/* 193: :scope matches the scoping element itself, but each()\n"
+-"\t\t * never yields the root for element roots. Test it explicitly;\n"
+-"\t\t * it precedes all descendants in document order. */\n"
+-"\t\tif (root.nodeType === 1 && usesScope(list) && matchList(root, list, ctx)) {\n"
+-"\t\t\tif (first) return root;\n"
+-"\t\t\tall.push(root);\n"
+-"\t\t\tseen.add(root);\n"
++"\t\t/* unit 904: never root itself, not for :scope either (193 had it so) */\n"
++"\t\t/* unit 904: few elements, many selectors: each element is asked\n"
++"\t\t * which could be its own, instead of a walk for each group */\n"
++"\t\tvar few = groups.length > 3 && attrNames ? fewUnder(root, Math.min(groups.length, 64)) : null;\n"
++"\t\tif (few) {\n"
++"\t\t\tif (!plan.by) plan.by = indexOfPlan(plan);\n"
++"\t\t\tfor (i = 0; i < few.length; i++) {\n"
++"\t\t\t\tif (!planOk(few[i], plan.by, ctx)) continue;\n"
++"\t\t\t\tif (first) return few[i];\n"
++"\t\t\t\tall.push(few[i]);\n"
++"\t\t\t}\n"
++"\t\t\treturn first ? null : listOf(all);\n"
+ "\t\t}\n"
+ "\t\tfor (i = 0; i < groups.length; i++) {\n"
+ "\t\t\tvar cand = null, sels = groups[i].sels;\n"
+@@ -5449,13 +5503,13 @@
+ "\t\tif (typeof qa === 'function' && !PV(qa).__vbNat) {\n"
+ "\t\t\tvar natAll = qa, wa = function (sel) {\n"
+ "\t\t\t\tsel = String(sel);\n"
+-"\t\t\t\tparse(sel);\t/* an invalid selector throws SyntaxError */\n"
++"\t\t\t\tvar list = parse(sel);\t/* an invalid selector throws SyntaxError */\n"
+ "\t\t\t\tif (plain(sel)) {\n"
+ "\t\t\t\t\tvar r = manyAlts(sel) ? natChunks(this, sel, natAll) :\n"
+ "\t\t\t\t\t\tnatAll.call(this, sel, true);\n"
+ "\t\t\t\t\tif (r !== undefined) return manyAlts(sel) ? listOf(r) : r;\n"
+ "\t\t\t\t}\n"
+-"\t\t\t\treturn jsQuery(this, sel, false, natAll);\n"
++"\t\t\t\treturn jsQuery(this, list, false, natAll);\n"
+ "\t\t\t};\n"
+ "\t\t\tPV(wa).__vbNat = natAll;\n"
+ "\t\t\tdefine(o, 'querySelectorAll', wa);\n"
+@@ -5463,13 +5517,13 @@
+ "\t\tif (typeof q1 === 'function' && !PV(q1).__vbNat) {\n"
+ "\t\t\tvar nat1 = q1, all = nativeOf(o.querySelectorAll), w1 = function (sel) {\n"
+ "\t\t\t\tsel = String(sel);\n"
+-"\t\t\t\tparse(sel);\n"
++"\t\t\t\tvar list = parse(sel);\n"
+ "\t\t\t\tif (plain(sel)) {\n"
+ "\t\t\t\t\tvar r = manyAlts(sel) ? natChunks(this, sel, all) :\n"
+ "\t\t\t\t\t\tnat1.call(this, sel, true);\n"
+ "\t\t\t\t\tif (r !== undefined) return manyAlts(sel) ? r[0] || null : r;\n"
+ "\t\t\t\t}\n"
+-"\t\t\t\treturn jsQuery(this, sel, true, all);\n"
++"\t\t\t\treturn jsQuery(this, list, true, all);\n"
+ "\t\t\t};\n"
+ "\t\t\tPV(w1).__vbNat = nat1;\n"
+ "\t\t\tdefine(o, 'querySelector', w1);\n"

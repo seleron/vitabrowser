@@ -39748,3 +39748,27 @@ blocks speed/reliability. Do not land wholesale for parity alone.
 **On live sites** (one load each, before and after): python.org 2, Wikipedia's main page 1, RTE 25 and Discourse 3 such rebuilds before, none now. The time in "block subtree restyled" stayed the same on RTE (80 ms) and Discourse (21 ms): their parents are small, or are built again for other reasons. Wikipedia's article page could not be measured again, its servers answered with an error page.
 
 **Gate.** gate902.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 904: github's queries of 132 selectors at once
+
+**Measured.** Under the sampling profiler, 31 % of the main thread's work while github.com/netsurf-browser/netsurf loads was in the delivery of mutation records, and most of the scripts' samples there were our own selector code. The page joins the selectors of all its behaviours into one text of about 5 KB (74 or 132 selectors) and asks the subtree of every change for it: 676 to 678 calls a load, for a median of three elements. The parsed text was kept, but each call put its selectors into groups again (three regular expressions each), looked for `:scope` in all, hashed the text four times and walked the subtree once a group.
+
+**Now** the groups stay with the parsed text. In a subtree of at most 64 elements, and no more elements than groups, each element is asked instead which selectors could be its own: by its id, its classes, its tag and its attributes' names. Those are then tried as before. The text is hashed once a call.
+
+| github, PC | calls | before | now |
+|---|---|---|---|
+| all queries with 65 or more selectors | 678 | 241 to 267 ms | 136 to 162 ms |
+| of them, subtrees of 0 to 3 elements | 414 | 116 ms | 44 to 51 ms |
+| 4 to 16 elements | 170 | 49 ms | 23 to 27 ms |
+| 17 and more | 94 | 77 ms | 72 to 84 ms |
+| 132 selectors, 3 elements (test page) | | 0.32 ms each | 0.04 ms |
+
+The whole load varies more from run to run (1.4 to 1.5 s without waiting) than this saves on the PC. The Vita was not measured.
+
+**An older fault, found by the test.** `el.querySelectorAll(":scope")` gave `el` (unit 193 had it so, and `JS-has193` expected it); browsers give nothing. Worse, `:scope` anywhere in a list let all its other selectors match `el` too: `div.querySelectorAll(":scope > a, div")` began with the `div` itself. The test's row is corrected, as Chromium has it.
+
+**Test.** `JS-904-many-selectors`: 300 random subtrees, elements and fragments, with 4 to 33 random selectors, compared with the same selectors asked one by one: 300 of 300, as in Chromium; 182 before, for the fault above. And the cost for three elements has to be under 0.2 ms. Taken out one by one, the lookups by tag, by small letters and for selectors that ask for nothing give 224, 268 and 195. The wide run (949 pages): none worse. No C changed, so ASan was not run.
+
+**Left.** 40 calls for the whole page or a large part of it (300 elements and more) cost 56 to 66 ms: a walk for each group. In a fragment `:scope > a` is asked of each child as if it were the scope.
+
+**Gate.** gate904.log exit 0, on the stack through the unit before it.
