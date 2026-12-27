@@ -1,0 +1,388 @@
+# netsurf: a class change that reaches deeper elements is not answered on one alone (patch 895)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 894)
+#
+#
+# Unit 894 restyles the element alone if its class stands in no selector right
+# before a combinator. ".on:not(.x) .deep", ":is(.on) .deep", ".on[id] .deep" and
+# ".on { .deep {} }" were not seen, and the deeper element kept its old style;
+# ".on {" with its space was taken for one, so sheets that are not minified never
+# had the faster way. Now the set of class names kept for each sheet (414) has a
+# second one: those named elsewhere than in a selector's subject, or whose rule
+# has rules in it. It replaces three searches through all sheets a change.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -16829,6 +16829,11 @@
+ 	int cls_state;
+ 	uint32_t *cls;
+ 	int ncls;
++	/* unit 895: those of them that a selector names elsewhere than in its
++	 * subject, or whose rule has rules in it: they reach other elements */
++	uint32_t *below;
++	int nbelow;
++	bool has_any, container_any;	/* a :has( or @container in it */
+ };
+ static struct html_rl_sib_sheet html_rl_sib_cache[HTML_RL_SIB_CACHE_N];
+ static unsigned int html_rl_sib_cache_next;
+@@ -16879,6 +16884,7 @@
+ 		html_rl_sib_compound_free(&e->has_cp[k]);
+ 	free(e->has_cp);
+ 	free(e->cls);	/* patch 414 */
++	free(e->below);
+ 	memset(e, 0, sizeof(*e));
+ }
+ 
+@@ -17052,14 +17058,48 @@
+ 	return x < y ? -1 : x > y ? 1 : 0;
+ }
+ 
++/* Sort the hashes and leave out the repeated; how many are left */
++static int html_rl_cls_sort(uint32_t *v, int n)
++{
++	int k, w = n;
++
++	if (n > 1) {
++		qsort(v, (size_t)n, sizeof(*v), html_rl_cls_cmp);
++		for (k = 1, w = 1; k < n; k++)
++			if (v[k] != v[w - 1])
++				v[w++] = v[k];
++	}
++	return w;
++}
++
++/* Unit 895: has the rule whose selector holds st[at] rules in its block?
++ * *upto and *was keep the answer for the rest of the selector. */
++static bool html_rl_cls_nested(const uint8_t *st, size_t len, size_t at,
++		size_t *upto, bool *was)
++{
++	size_t i = at;
++
++	if (at < *upto)
++		return *was;
++	while (i < len && st[i] != '{' && st[i] != '}' && st[i] != ';')
++		i++;
++	*upto = i;
++	*was = false;
++	if (i < len && st[i] == '{')
++		for (i++; i < len && st[i] != '}' && !*was; i++)
++			*was = st[i] == '{';
++	return *was;
++}
++
+ /* Build e's class-name set (cls_state 1), or mark it "any" (2). */
+ static void html_rl_sheet_classes(struct html_rl_sib_sheet *e)
+ {
+ 	const uint8_t *st = e->data;
+-	size_t len = e->size, i = 0;
++	size_t len = e->size, i = 0, upto = 0;
+ 	uint8_t quote = 0;
+-	int cap = 0, n = 0, k, w;
+-	uint32_t *v = NULL;
++	int cap = 0, n = 0, nb = 0;
++	bool nested = false;
++	uint32_t *v = NULL, *vb = NULL;
+ 	e->cls_state = 2;
+ 	while (i < len) {
+ 		uint8_t ch = st[i];
+@@ -17093,8 +17133,12 @@
+ 			if (i + 7 <= len &&
+ 			    html_rl310_cieq(st + i + 1, "import", 6)) {
+ 				free(v);
++				free(vb);
+ 				return;		/* imported rules unseen */
+ 			}
++			if (i + 10 <= len &&
++			    html_rl310_cieq(st + i + 1, "container", 9))
++				e->container_any = true;
+ 			i++;
+ 			continue;
+ 		}
+@@ -17121,11 +17165,15 @@
+ 			     (j + 5 == len ||
+ 			      !html_rl310_is_namech(st[j + 5]))))) {
+ 				free(v);
++				free(vb);
+ 				return;		/* [class...] */
+ 			}
+ 			i++;
+ 			continue;
+ 		}
++		if (ch == ':' && i + 5 <= len &&
++		    html_rl310_cieq(st + i + 1, "has(", 4))
++			e->has_any = true;
+ 		if (ch == '.') {
+ 			uint32_t h;
+ 			size_t j = i + 1;
+@@ -17135,13 +17183,23 @@
+ 					cap = cap ? cap * 2 : 256;
+ 					nv = realloc(v, (size_t)cap *
+ 							sizeof(*v));
++					if (nv != NULL) {
++						v = nv;
++						nv = realloc(vb, (size_t)cap *
++							sizeof(*vb));
++					}
+ 					if (nv == NULL) {
+ 						free(v);
++						free(vb);
+ 						return;
+ 					}
+-					v = nv;
++					vb = nv;
+ 				}
+ 				v[n++] = h;
++				if (html_rl_cls_nested(st, len, i, &upto,
++						&nested) ||
++				    !html_rl_attr_compound_subject(st, len, i))
++					vb[nb++] = h;	/* unit 895 */
+ 				i = j;
+ 				continue;
+ 			}
+@@ -17150,15 +17208,10 @@
+ 		}
+ 		i++;
+ 	}
+-	if (n > 1) {
+-		qsort(v, (size_t)n, sizeof(*v), html_rl_cls_cmp);
+-		for (k = 1, w = 1; k < n; k++)
+-			if (v[k] != v[w - 1])
+-				v[w++] = v[k];
+-		n = w;
+-	}
+ 	e->cls = v;
+-	e->ncls = n;
++	e->ncls = html_rl_cls_sort(v, n);
++	e->below = vb;
++	e->nbelow = html_rl_cls_sort(vb, nb);
+ 	e->cls_state = 1;
+ }
+ 
+@@ -17294,6 +17347,64 @@
+ 	return same;
+ }
+ 
++/* Unit 895: is a token of from that is not in to one that a rule of the sheet
++ * names for other elements than the one it is on? */
++static bool html_rl_cls_diff_below(const struct html_rl_sib_sheet *e,
++		const char *from, const char *to)
++{
++	const char *p = from;
++
++	while (*p != '\0') {
++		const char *a;
++		uint32_t h = 2166136261u;
++
++		while (html_rl_cls_ws(*p))
++			p++;
++		for (a = p; *p != '\0' && !html_rl_cls_ws(*p); p++)
++			h = html_rl_cls_hash_step(h, (uint8_t)*p);
++		if (p > a && !html_rl_cls_has(to, a, (size_t)(p - a)) &&
++		    bsearch(&h, e->below, (size_t)e->nbelow, sizeof(h),
++				html_rl_cls_cmp) != NULL)
++			return true;
++	}
++	return false;
++}
++
++/* Unit 895: may the class change old_class -> (live class) of el restyle
++ * another element than el itself? ("A.on > B", ".on:not(.x) B", ".on { B {} }",
++ * and :has() and @container, which are not followed up here.) */
++static bool html_rl_class_reaches_others(html_content *c, dom_node *el,
++		const char *old_class)
++{
++	char *new_class = html_rl_sib_attr_value((dom_element *)el, "class",
++			NULL);
++	const char *nw = new_class != NULL ? new_class : "";
++	unsigned int i;
++	bool r = old_class == NULL;
++
++	for (i = 0; i < c->stylesheet_count && !r; i++) {
++		struct html_rl_sib_sheet *e;
++
++		if (c->stylesheets[i].sheet == NULL ||
++		    c->stylesheets[i].unused)
++			continue;
++		e = html_rl_sib_sheet_for(c->stylesheets[i].sheet);
++		if (e == NULL) {	/* empty, or not to be read */
++			r = content_get_status(c->stylesheets[i].sheet) !=
++					CONTENT_STATUS_DONE;
++			continue;
++		}
++		if (e->cls_state == 0)
++			html_rl_sheet_classes(e);
++		r = e->cls_state != 1 || e->has_any || e->container_any ||
++				(e->nbelow > 0 &&
++				 (html_rl_cls_diff_below(e, old_class, nw) ||
++				  html_rl_cls_diff_below(e, nw, old_class)));
++	}
++	free(new_class);
++	return r;
++}
++
+ /* 1 when the class change old_class -> (live class) on el restyles
+  * nothing: no added or removed token is named by any sheet. */
+ static int html_rl_class_change_unnamed(html_content *c, dom_node *el,
+@@ -19405,124 +19516,11 @@
+ 	return false;
+ }
+ 
+-/* Unit 894: any used sheet whose source carries a @container rule.
+- * A class change on a query container can change its size and flip
+- * @container rules on descendants deeper than the direct children
+- * the in place answer re-selects, so class changes on such pages
+- * take the ordinary path. A text scan, as for :has( above. */
+-static bool html_rl_container_rules(html_content *c)
+-{
+-	unsigned int si;
+-
+-	for (si = STYLESHEET_START; si < c->stylesheet_count; si++) {
+-		const uint8_t *data;
+-		size_t size = 0, i;
+-		if (c->stylesheets[si].sheet == NULL ||
+-		    c->stylesheets[si].unused)
+-			continue;
+-		data = content_get_source_data(c->stylesheets[si].sheet,
+-			&size);
+-		if (data == NULL || size < 10)
+-			continue;
+-		for (i = 0; i + 10 <= size; i++)
+-			if (strncasecmp((const char *) data + i,
+-				"@container", 10) == 0)
+-				return true;
+-	}
+-	return false;
+-}
+-
+-/* Unit 894: does any used sheet use one of this change's class
+- * names left of a combinator (.m2 .rel, .m2 > .rel, .m2 + .rel)?
+- * The in place answer re-selects only direct children and the
+- * match cache cannot be trusted to re-evaluate deeper descendants
+- * (JS-887-torn: .m1 .li2, .m2 .rel), so such a change takes the
+- * ordinary path. A subject-only use (.m2 { ... }) is safe. */
+-static bool html_rl_class_left_of_combinator(html_content *c,
+-		const char *old_class, const char *new_class)
+-{
+-	const char *lists[2];
+-	unsigned int si;
+-	int li;
+-
+-	lists[0] = old_class;
+-	lists[1] = new_class;
+-	for (si = STYLESHEET_START; si < c->stylesheet_count; si++) {
+-		const uint8_t *data;
+-		size_t size = 0, i;
+-		if (c->stylesheets[si].sheet == NULL ||
+-		    c->stylesheets[si].unused)
+-			continue;
+-		data = content_get_source_data(c->stylesheets[si].sheet,
+-			&size);
+-		if (data == NULL || size < 3)
+-			continue;
+-		for (li = 0; li < 2; li++) {
+-			const char *t;
+-			if (lists[li] == NULL)
+-				continue;
+-			for (t = lists[li]; *t != '\0'; t++) {
+-				size_t tl = 0, j;
+-				if (!isalnum((unsigned char) *t) && *t != '-' &&
+-				    *t != '_')
+-					continue;
+-				while (t[tl] != '\0' && (isalnum((unsigned char) t[tl]) ||
+-					t[tl] == '-' || t[tl] == '_'))
+-					tl++;
+-				for (i = 0; i + 1 + tl <= size; i++) {
+-					if (data[i] != '.')
+-						continue;
+-					if (memcmp(data + i + 1, t, tl) != 0)
+-						continue;
+-					j = i + 1 + tl;
+-					if (j < size && (isalnum((unsigned char) data[j]) ||
+-						data[j] == '-' || data[j] == '_'))
+-						continue;
+-					if (j < size && (data[j] == ' ' || data[j] == '\t' ||
+-						data[j] == '\n' || data[j] == '\r' ||
+-						data[j] == '>' || data[j] == '+' ||
+-						data[j] == '~'))
+-						return true;
+-				}
+-				t += tl - 1;
+-			}
+-		}
+-	}
+-	return false;
+-}
+-
+ static bool html_rl_style_sibling_risk(html_content *c)
+ {
+ 	return html_rl_attr_sibling_risk(c, "style");
+ }
+ 
+-/* Unit 894: any used sheet whose source carries a :has( rule. A
+- * class change can flip an ancestor's :has(.on) match, which the
+- * in place answer -- the element's own box only -- cannot see, so
+- * class changes on such pages take the ordinary path. A text scan,
+- * as for :empty above: the sibling sheet cache does not record
+- * :has() compounds for every sheet (JS-804-has-changes). */
+-static bool html_rl_has_rules(html_content *c)
+-{
+-	unsigned int si;
+-
+-	for (si = STYLESHEET_START; si < c->stylesheet_count; si++) {
+-		const uint8_t *data;
+-		size_t size = 0, i;
+-		if (c->stylesheets[si].sheet == NULL ||
+-		    c->stylesheets[si].unused)
+-			continue;
+-		data = content_get_source_data(c->stylesheets[si].sheet,
+-			&size);
+-		if (data == NULL || size < 5)
+-			continue;
+-		for (i = 0; i + 5 <= size; i++)
+-			if (strncasecmp((const char *) data + i, ":has(", 5) == 0)
+-				return true;
+-	}
+-	return false;
+-}
+-
+ /* Patch 373: can a sibling rule see the change's block go empty or stop
+  * being empty? :empty on the block itself is cascaded again by its
+  * rebuild, and no ancestor of it can be empty; what reaches outside is a
+@@ -21476,29 +21474,16 @@
+ 
+ 	/* Unit 894: a class change whose new style builds the same box
+ 	 * takes the in place answer, as a style attribute change does
+-	 * (857's moved_only when only paint changes) -- unless the
+-	 * precise sibling check (17315) says a sibling rule can see
+-	 * the class change, the element hosts a shadow tree whose
+-	 * :host() rules can see it, a sheet carries a :has() or
+-	 * @container rule, or a class name sits left of a combinator
+-	 * (a descendant selector at any depth), which the ordinary
+-	 * class path rebuilds. */
++	 * (857's moved_only when only paint changes) -- unless a rule can
++	 * see it from another element: a sibling, one inside (unit 895),
++	 * or a shadow tree's :host(). */
+ 	extern dom_node *vb_shadow_root_of(dom_node *n);
+ 	if (!html_rl_style_as_class && class_change &&
+-			vb_shadow_root_of((dom_node *)vnode) == NULL &&
+-			!html_rl_has_rules(c) &&
+-			!html_rl_container_rules(c) &&
+-			!html_rl_class_sibling_risk(c, (dom_element *)vnode,
+-				old_class)) {
+-		char *new_class = html_rl_sib_attr_value(
+-			(dom_element *)vnode, "class", NULL);
+-		bool left = html_rl_class_left_of_combinator(c, old_class,
+-			new_class);
+-		free(new_class);
+-		if (!left && html_rl_style_in_place(c, (dom_node *)vnode,
+-				false, "class") == 0)
+-			return 0;
+-	}
++	    vb_shadow_root_of((dom_node *)vnode) == NULL &&
++	    !html_rl_class_reaches_others(c, (dom_node *)vnode, old_class) &&
++	    !html_rl_class_sibling_risk(c, (dom_element *)vnode, old_class) &&
++	    html_rl_style_in_place(c, (dom_node *)vnode, false, "class") == 0)
++		return 0;
+ 
+ 	/* Patch 300 - a change to a <title> element's text names
+ 	 * content the box tree never renders: results pages and

@@ -39677,3 +39677,21 @@ content replacement, height after insertion.
 
 (c) 731/732 from `pi/a732style` -- parity only, and only if it
 blocks speed/reliability. Do not land wholesale for parity alone.
+
+## 2026-12-27 -- unit 895: a class change reaches deeper elements again (repairs 894)
+
+**Before.** Unit 894 answers a class change on the element alone, unless one of its classes stands right before a combinator in some sheet. Two things were wrong with that test. A class with something between it and the combinator was not seen (`.on:not(.x) .deep`, `:is(.on) .deep`, `.on[id] .deep`, `.on:first-child .deep`, an escape or a comment in between, `.on { .deep {} }`): of 13 such rules 10 left the deeper element in its old style, where the build before 894 was right. And `.on {` with a space counted as a combinator, so only minified sheets had the faster way. It also read all sheets three times for each change.
+
+**Now** the list of class names that unit 414 keeps for each sheet has a second one beside it: the names that stand elsewhere than in a selector's subject, or whose rule has rules in it, and whether the sheet has `:has(` or `@container`. A change is looked up there, only with the classes that came or went.
+
+**Test.** `JS-895-class-deeper`: right, as in Chromium and as before 894; 16 changes with a rule of their own only are answered on the element alone, in a sheet with spaces. `JS-894-class-moved` still has its 42. 300 random pages with changes by scripts end as the same page built anew. 943 pages looked at against the build before 894: none worse. One, `QC-889-followups`, did not end in the sandbox, whose libdom was from before unit 889; the gate has the right one. 273 pages under ASan and UBSan: no report. 44 live sites end cleanly.
+
+**What it is worth.** While these 44 sites load, the faster way is taken 5 times in all, by the build of 894 and by this one: the load is not faster for it. It is for what a page does afterwards: a class for a pressed button, a moved or faded box.
+
+**Checks changed.** More class changes are answered in place now, which the gate's first run showed in five older checks, all of them with the right picture. `JS-objects-relink` and `JS-block-subtree` count the changes answered locally by their log lines; one each is now a class change answered in place, and that line counts too, as 511 did for the style attribute. `JS-control-restyle`, `JS-flex-buttons` and `JS-flex-frame` are there to see controls and frames handed to new boxes; their classes are named by a rule for other elements as well now, so the boxes are still built again.
+
+**Also.** `tools/run-vita-sim.sh` had lost its executable bit in unit 889, so the gate's own command line did not start; it has it again.
+
+**Left.** `:has(` or `@container` anywhere in a page's sheets still turns the faster way off for all of its class changes.
+
+**Gate.** gate895.log exit 0, on the stack through the unit before it.

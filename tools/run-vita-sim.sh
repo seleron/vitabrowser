@@ -1098,6 +1098,7 @@ JS-893-parse file:///app0:/testpages/JS-893-parse.html
 JS-893-of-type file:///app0:/testpages/JS-893-of-type.html
 JS-893-empty-style file:///app0:/testpages/JS-893-empty-style.html
 JS-894-class-moved file:///app0:/testpages/JS-894-class-moved.html
+JS-895-class-deeper file:///app0:/testpages/JS-895-class-deeper.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5198,6 +5199,12 @@ p894=$(pgseg JS-894-class-moved | grep -c 'the box restyled in place' || true)
 echo "  JS-894-class-moved: ${r894:-no result} (MV894: 45/45 passed), $p894 only painted (24 or more)"
 pgseg JS-894-class-moved | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r894" = "MV894: 45/45 passed" ] && [ "${p894:-0}" -ge 24 ] || fail "class changes painted only"
+# Unit 895: a class change whose rule reaches a deeper element
+seg895=$(pgseg JS-895-class-deeper)
+r895=$(echo "$seg895" | grep -o 'gw title: C895:.*' | tail -1)
+own895=$(echo "$seg895" | grep -c 'class change, the box restyled in place')
+echo "  JS-895-class-deeper: ${r895:-no result} (gw title: C895: right); $own895 changes answered on the element alone (exactly the 16 that have only a rule of their own)"
+[ "$r895" = "gw title: C895: right" ] && [ "$own895" -eq 16 ] || fail "class changes that reach deeper elements"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -6032,9 +6039,10 @@ echo "  JS-bg-objects: rows differing from the parse-time build $k374bgr (0); fl
 # parse time -- every image still drawn -- with four changes local.
 k375r=$(fl_rows JS-objects-relink CSS-objects-relink-ref)
 k375l=$(pgseg JS-objects-relink |
-	grep -c "LIFE rebuild local: \(flex or grid box restyled\|block restyled\|table restyled\|style attribute change, the box restyled in place\)" || true)
+	grep -c "LIFE rebuild local: \(flex or grid box restyled\|block restyled\|table restyled\|\(style attribute\|class\) change, the box restyled in place\)" || true)
 # (Patch 511: the first step's style change keeps the box and its objects
-# -- restyled in place, nothing to relink -- and counts as local.)
+# -- restyled in place, nothing to relink -- and counts as local; since
+# unit 895 so does a class change.)
 k375o=$(grep -c "LIFE rebuild local: objects re-pointed [1-9]" "$R/netsurf.log" || true)
 echo "  JS-objects-relink: rows differing from the parse-time build $k375r (0); ${k375l} changes rebuilt locally on the page (4 or more); ${k375o} rebuilds re-pointed objects (2 or more)"
 [ "$k375r" = 0 ] && [ "${k375l:-0}" -ge 4 ] && [ "${k375o:-0}" -ge 2 ] ||
@@ -6046,7 +6054,7 @@ echo "  JS-objects-relink: rows differing from the parse-time build $k375r (0); 
 # time; a list and a block holding a float keep the full rebuild.
 k376r=$(fl_rows JS-block-subtree CSS-block-subtree-ref)
 k376l=$(pgseg JS-block-subtree |
-	grep -c "LIFE rebuild local: block subtree restyled\|LIFE rebuild local: style attribute change, the box restyled in place" || true)
+	grep -c "LIFE rebuild local: block subtree restyled\|LIFE rebuild local: \(style attribute\|class\) change, the box restyled in place" || true)
 # (Patch 511: the style steps whose change reaches nothing below are
 # restyled in place -- local too; rows 0 says they lay out right.)
 k376d=$(grep -c "LIFE rebuild local: declined (restyled block holds floats or list markers)" "$R/netsurf.log" || true)
