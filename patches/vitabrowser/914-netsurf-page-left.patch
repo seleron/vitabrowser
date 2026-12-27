@@ -1,0 +1,93 @@
+# netsurf: a page that has been left runs no more scripts (patch 914)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 913)
+#
+#
+# Its realm went when the next page in the window made one, at that page's
+# first script. After a page without a script, a picture or a text its timers,
+# promises, fetches and observers went on, and changed a document whose
+# html_content was freed: the crash seen once on leaving bbc.com. They end now
+# when the content goes.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -112,6 +112,7 @@
+ 	 * replaces a heap's context before it wires the replacement document. */
+ 	dom_document *document;
+ 	struct content *content;
++	bool gone;	/* unit 914: its page has gone and no other has it yet */
+ 	/* fixes875 (#304) - monotonic generation of `ctx`, bumped every time a new
+ 	 * context is built for this heap.  A JSContext* ALONE cannot identify a
+ 	 * realm: free one and the allocator can hand the same address straight back
+@@ -3718,7 +3719,7 @@
+ 		 * below may enqueue a reply onto the live tail) */
+ 		if (g_qjs_xrealm_head == NULL)
+ 			g_qjs_xrealm_tail = &g_qjs_xrealm_head;
+-		if (dest == NULL || dest->ctx == NULL) {
++		if (dest == NULL || dest->ctx == NULL || dest->gone) {
+ 			/* destination realm gone (navigation/teardown) */
+ 			free(m->payload); free(m->origin);
+ 			free(m->source_label); free(m);
+@@ -5785,6 +5786,36 @@
+ 	return arr;
+ }
+ 
++/* Unit 914: the page of this heap goes. Its realm went when the next page made
++ * one (qjs_realm_fresh), and a page does that at its first script: a page
++ * without one, a picture or a text left the old realm in the window. Its
++ * timers and promises went on, and changed a document whose html_content had
++ * been freed. All that could start a script of it ends here, in the order it
++ * ends there; the realm itself is freed as before. */
++static void qjs_modload_drop_ctx(JSContext *ctx);
++#ifdef MACSURF_JSCACHE_DIR
++static void qjs_sc_drop_ctx(JSContext *ctx);
++#endif
++static void qjs_page_gone(struct jsheap *h)
++{
++	int dropped;
++
++	h->gone = true;
++	if (h->ctx == NULL)
++		return;
++	qjs_flush_timers(h->ctx);
++	qjs_modload_drop_ctx(h->ctx);
++#ifdef MACSURF_JSCACHE_DIR
++	qjs_sc_drop_ctx(h->ctx);
++#endif
++	macos9_js_fetch_flush(h->ctx);
++	qjs_mo_purge_ctx(h->ctx);
++	dropped = JS_DiscardPendingJobsForContext(h->rt, h->ctx);
++	macsurf_worker_drop_owner(h->ctx);
++	macsurf_debug_log_writef("LIFE qjs: a page has gone, its realm rests "
++			"(%d jobs dropped)", dropped);
++}
++
+ /* Stage 1 death-row hook (fixes565, QuickJS port of the Duktape
+  * macsurf_js_notify_content_freed). The owner records intentionally hold raw
+  * content pointers, so clear every matching realm immediately before its
+@@ -5808,6 +5839,7 @@
+ 		if (h->content == c) {
+ 			h->content = NULL;
+ 			h->document = NULL;
++			qjs_page_gone(h);	/* unit 914 */
+ 		}
+ 	}
+ }
+@@ -29453,6 +29485,7 @@
+ 	if (doc_priv != NULL) htmlc = (html_content *)doc_priv;
+ 	if (doc_priv != NULL && heap->ctx != NULL)
+ 		fresh_built = qjs_realm_fresh(heap, win_priv, htmlc);
++	heap->gone = false;	/* unit 914 */
+ 
+ 	thread->heap = heap;
+ 	thread->ctx  = heap->ctx;
+@@ -31161,7 +31194,8 @@
+ 	qjs_modload_pump();
+ 	while (h != NULL) {
+ 		struct jsheap *next = h->next;
+-		qjs_pump_heap_due(h);
++		if (!h->gone)
++			qjs_pump_heap_due(h);
+ 		/* a callback may have torn heaps down: re-find the successor */
+ 		{
+ 			struct jsheap *c;

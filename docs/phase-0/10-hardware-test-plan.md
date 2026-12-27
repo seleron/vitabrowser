@@ -39863,3 +39863,13 @@ The table that says which contents are live had 256 places ("a few dozen at once
 **Test.** `JS-913-many-contents`: a frame and a picture with few contents, after 400 sheets and after 1300; 9 of 9, as in Chromium. The old build does not finish it. The table by itself was compared with a plain model: 3 million steps, up to 3728 live, none wrong.
 
 **Gate.** gate913.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 914: a page that has been left
+
+A window's old realm went when the next page made its own, and a page does that at its first script. After a page without a script, a picture or a text file the old one stayed: its timers, promises, fetches and observers went on, and changed a document whose page had been freed. That was the crash seen once in about 35 visits when bbc.com was left for a small page.
+
+**Now** they end when the page's content is freed (`macsurf_js_notify_content_freed`), in a window as in a frame. The realm itself is freed as before.
+
+**Test.** `JS-914-left-running`: a frame that runs in four ways at once goes to a page without a script, a picture, `about:blank`, a `srcdoc` and itself. 11 of 11, as in Chromium. The old build crashes on it each time. (A frame taken out of the page: unit 916.)
+
+**Gate.** gate914.log exit 0, on the stack through the unit before it.
