@@ -39577,3 +39577,23 @@ known-sheet path skips the second adoption. P889 21/21 and O889 5/5 passed.
 Reverted cleanly (patch, pages, gate wiring removed; applytest restored to
 888). The unit needs the `disabled` fix and a 552-check decision before it
 can land; next free number stays 892.
+
+## Unit 894: a class change that only paints is painted only (speed)
+
+`html_reconvert_local_change` tries `html_rl_style_in_place` for class
+changes, as a style attribute change does (857's moved_only). The
+function is parameterised by attribute, so `[class]` selectors in
+non-subject positions decline it, and a class change whose own style
+stands falls through to the children check. Six gates keep the in
+place answer honest: the precise sibling check
+(`html_rl_class_sibling_risk`, old vs new class against left
+compounds), shadow hosts (`:host()` rules see the host's class),
+`html_rl_has_rules` (an ancestor's `:has(.on)` can flip),
+`html_rl_container_rules` (a container's size flip re-evaluates
+descendants), `html_rl_class_left_of_combinator` (`.m1 .li2`,
+`.m2 .rel` reach descendants at any depth -- the match cache cannot
+be trusted to re-evaluate them), and no double attempt on a style
+attribute change running as a class change (patch 414's fallback).
+Gate: `JS-894-class-moved` 45/45 rows, 42 of 40 toggles restyled in
+place (24 or more); `gate894.log` exit 0. Disarmed, the geometry
+still passes (45/45) and the in-place count bites (0).
