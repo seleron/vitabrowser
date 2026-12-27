@@ -39729,3 +39729,22 @@ blocks speed/reliability. Do not land wholesale for parity alone.
 **Left.** Trials 697, 715, 735 and 886 of JS-882-random: a block keeps its height after one in it has changed (715, 735), text beside a float (697, 886). Trial 659 fails now and then, before this unit too. `layout.c` adds 30 to an unknown (largest) width in trials 561-570, found by UBSan; that is older too.
 
 **Gate.** gate898.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 902: a new block beside a clearfix no longer has its whole parent built again
+
+**Measured.** In one load each of 44 live sites, "a child-list change among more than blocks: the parent, built again whole" came up 40 times on five of them, for one reason: the block that `::before` or `::after` makes, most often a clearfix (`content: ""; display: block` or `table`, `clear: both`). On Wikipedia's article page such a rebuild took 80 to 98 ms on the PC.
+
+**Now** that box is known by its style: it is the first or the last of its parent's boxes and stays there. A block that comes in goes between, one that goes away leaves alone, and a script or a comment among the blocks needs nothing built.
+
+| PC, one block put among 400 | before | now |
+|---|---|---|
+| parent with a clearfix (second and third time) | 2.6 to 2.8 ms | 0.08 to 0.10 ms |
+| parent without | 0.08 ms | 0.08 ms |
+
+**Older faults found on the way.** With the *text* of a `::before`, a new first child was put before it, and an inline element or a frame at the end came after the text of an `::after`. A block goes behind that line now, a float into it, and an inline element or a frame has the parent built again.
+
+**Test.** `JS-902-generated`: 14 kinds of generated boxes with 16 changes each, every tree compared, element by element, with a new copy of itself: 224 of 224, as in Chromium; 215 before. At least 12 blocks have to be placed alone (26 now, none before). Taken out one by one, the parts of the change give 200, 214, 223 and 222. 200 trials of JS-882-random: only 886 (known) and 133 differ; 133 does so now and then, before this unit too. The wide run (948 pages): none worse. 283 pages under ASan and UBSan: no report.
+
+**On live sites** (one load each, before and after): python.org 2, Wikipedia's main page 1, RTE 25 and Discourse 3 such rebuilds before, none now. The time in "block subtree restyled" stayed the same on RTE (80 ms) and Discourse (21 ms): their parents are small, or are built again for other reasons. Wikipedia's article page could not be measured again, its servers answered with an error page.
+
+**Gate.** gate902.log exit 0, on the stack through the unit before it.

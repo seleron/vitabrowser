@@ -1,0 +1,162 @@
+# netsurf: a block in or out beside the box of a ::before or ::after is placed alone (patch 902)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 898)
+#
+#
+# A block (or flex box, grid or table) that ::before or ::after makes stands
+# among its element's blocks without an element of its own, and every block that
+# came in or went beside it had the whole parent built again (467): 35 times the
+# work in a block of 400 with a clearfix. It is the first or the last box and
+# stays there; the new block goes between, as beside any other.
+#
+# A new first child went before the line of an inline ::before, and a line or a
+# frame at the end behind the ::after; they go where a full build has them.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -13650,6 +13650,43 @@
+ 	return false;
+ }
+ 
++/* Unit 902: b, a child box of pbox's, is the block (or flex box, grid or
++ * table) its ::before or its ::after makes: the first or the last one, there
++ * as long as pbox is. A clearfix is one: every block that came in or went
++ * beside it had the whole parent built again (467). */
++static bool html_rl_gen_block(const struct box *b, const struct box *pbox,
++		int pseudo)
++{
++	return b->node == NULL && b->style != NULL && pbox->styles != NULL &&
++		b->style == pbox->styles->styles[pseudo] &&
++		(b->type == BOX_BLOCK || b->type == BOX_FLEX ||
++		 b->type == BOX_GRID || b->type == BOX_TABLE) &&
++		b->list_marker == NULL &&
++		(pseudo == CSS_PSEUDO_ELEMENT_BEFORE ? b->prev == NULL :
++			b->next == NULL);
++}
++
++/* Unit 902: the line among pbox's blocks that begins with its ::before (or
++ * ends with its ::after), if there is one; *alone: nothing else is in it */
++static struct box *html_rl_gen_line(struct box *pbox, int pseudo, bool *alone)
++{
++	bool first = pseudo == CSS_PSEUDO_ELEMENT_BEFORE;
++	struct box *ic = first ? pbox->children : pbox->last, *b;
++	const css_computed_style *st = pbox->styles == NULL ? NULL :
++			pbox->styles->styles[pseudo];
++
++	if (st == NULL || !html_rl_anon_ic(ic))
++		return NULL;
++	b = first ? ic->children : ic->last;
++	if (b == NULL || b->node != NULL || b->style != st)
++		return NULL;
++	*alone = true;
++	for (b = ic->children; b != NULL; b = b->next)
++		if (b->style != st)
++			*alone = false;
++	return ic;
++}
++
+ static int html_rl_block_change(html_content *c, dom_node *pnode,
+ 		struct box *pbox, double t0)
+ {
+@@ -13699,6 +13736,9 @@
+ 		pbox->gadget == NULL && !HTML_RL_FRAME(pbox) &&
+ 		pbox->list_marker == NULL;
+ 	unsigned int kept = 0;
++	struct box *gen_first = NULL, *gen_last = NULL;	/* unit 902 */
++	struct box *line_first, *line_last;
++	bool alone_first = false, alone_last = false;
+ 
+ /* patch 439: in 408's flex child-list mode a reason here is not a decline:
+  * the box is built again whole (see decline:) */
+@@ -13734,6 +13774,10 @@
+ 		RL_BNO("a line over an absolute box");
+ 	}
+ 
++	line_first = html_rl_gen_line(pbox, CSS_PSEUDO_ELEMENT_BEFORE,
++			&alone_first);
++	line_last = html_rl_gen_line(pbox, CSS_PSEUDO_ELEMENT_AFTER,
++			&alone_last);
+ 	/* the boxes: blocks only; which ones lost their element */
+ 	for (b = pbox->children; b != NULL; b = b->next) {
+ 		dom_node *parent = NULL;
+@@ -13778,6 +13822,16 @@
+ 				"inline content among the blocks";
+ 			continue;
+ 		}
++		if (!html_rl_noop_only && html_rl_gen_block(b, pbox,
++				CSS_PSEUDO_ELEMENT_BEFORE)) {	/* unit 902 */
++			gen_first = b;
++			continue;
++		}
++		if (!html_rl_noop_only && html_rl_gen_block(b, pbox,
++				CSS_PSEUDO_ELEMENT_AFTER)) {
++			gen_last = b;
++			continue;
++		}
+ 		/* Patch 377: flex, grid and table boxes are tracked like
+ 		 * blocks (one whose element left is removed), and the page
+ 		 * is laid out whole */
+@@ -13994,6 +14048,16 @@
+ 				      html_rl_subtree_tags(n, false) &&
+ 				      html_rl_block_neighbour(n, pbox, false)))) {
+ 					bool late = html_rl_late_tag(n);
++					if (gen_last != NULL || line_last != NULL) {
++						/* unit 902: it would land
++						 * after the ::after */
++						dom_node_unref(n);
++						more_type = (int)(gen_last != NULL ?
++							gen_last : line_last)->type;
++						more_anon = true;
++						RL_BMORE("an element at the end "
++							"before an ::after");
++					}
+ 					full = true;
+ 					why = why != NULL ? why : late ?
+ 						"an iframe or image appended" :
+@@ -14237,6 +14301,8 @@
+ 	 * line path answers such a mark by rebuilding the line; a block of
+ 	 * blocks has none, and declined below into a full rebuild. */
+ 	if (nadd == 0 && nrem == 0 && pnode == html_rl_attr_mark_node &&
++	    /* unit 902: content: attr() may show it */
++	    gen_first == NULL && gen_last == NULL &&
+ 	    pbox->type == BOX_BLOCK &&
+ 	    pbox->object == NULL && pbox->gadget == NULL &&
+ 	    !HTML_RL_FRAME(pbox) && pbox->list_marker == NULL) {
+@@ -14261,6 +14327,15 @@
+ 	}
+ 	if (nadd == 0 && nrem == 0)
+ 		RL_BNO("no inserted or removed block found");
++	/* Unit 902: a new first child behind the text of a ::before: one of the
++	 * line goes into it, and a block parts it from what else is in it */
++	for (i = 0; i < nadd && line_first != NULL && !html_rl_noop_only; i++)
++		if (html_rl_sib_top(added[i], pbox, false) == NULL &&
++		    (leafmid[i] || !alone_first)) {
++			more_type = (int)line_first->type;
++			more_anon = true;
++			RL_BMORE("a new first child behind a ::before");
++		}
+ 	/* patch 378: the skipped elements served the no-op only */
+ 	for (i = 0; i < nskip; i++)
+ 		dom_node_unref(skipped[i]);
+@@ -14513,10 +14588,20 @@
+ 		}
+ 		dom_node_unref(sib);
+ 		dom_node_unref(added[i]);
++		if (after == NULL)
++			after = gen_first != NULL ? gen_first :
++				line_first;	/* unit 902: not before it */
+ 		if (flt != NULL) {
+ 			struct box *nx = after != NULL ? after->next :
+ 					pbox->children;
+-			if (after != NULL && html_rl_float_carrier(after) &&
++			if (after != NULL && after == line_first) {
++				/* unit 902: in the line of the ::before, as
++				 * a full build has it */
++				html_rl_link_after(after, aftel != NULL &&
++					aftel->parent != NULL &&
++					aftel->parent->parent == after ?
++					aftel->parent : after->last, flt);
++			} else if (after != NULL && html_rl_float_carrier(after) &&
+ 			    aftel != NULL && aftel->parent != NULL &&
+ 			    aftel->parent->parent == after) {
+ 				/* right after the earlier sibling's float */
