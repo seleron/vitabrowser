@@ -1,0 +1,406 @@
+# netsurf: QC follow-ups for units 893-895 (patch 896)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser 634dff4 (patch stack through 895)
+#
+# Morning QC of bafe021..634dff4 (7 commits: upstream 892 parse boxes,
+# 893 renumber + 811 restore, state logs, 894 class painted only,
+# handover, 895 class reaches deeper). Baseline: clean 634dff4 does not
+# restage -- the 811 restore in e495067 re-added two deleted
+# dom_string_unref lines the pinned libsvgtiny (073283b,
+# tools/bootstrap-work.sh) does not have, so the stack applies 1008/2
+# and 889-libsvgtiny then fails too (third 811 flip; the sandbox that
+# gated 893 evidently has a different libsvgtiny from the pin). The 811
+# patch file is restored to the QC version in the same commit as this
+# patch; with only that fix: applied 1010/0, BUILD_EXIT:1 (nsmonkey
+# link, pre-existing Vita-frontend symbols), GATE_EXIT:1, 875 pages,
+# mirror 35/35, interaction 59/59, failures JS-813 taps, JS-858
+# repeats, JS-859 hyphens timing, JS-872 querySelectorAll timing,
+# FRAMELOCAL 5/6. The 893/894/895 rows themselves pass (P893 21/21
+# stayed 14, MV894 45/45, C895 right, 16 in place).
+# Fixes here:
+# - 895: a class inside :is()/:where()/:not() whose argument holds a
+#   combinator (":is(.on .deep)") was counted subject-only, so a toggle
+#   was answered in place and the grandchild kept its old style. The
+#   argument is now scanned for a combinator at its own level (also
+#   closes the same hole for [style] in html_rl_attr_compound_subject).
+# - 895: the nested-rule scan was a raw brace scan, fooled by strings
+#   and comments ('.on { content:"}"; .deep {} }',
+#   '.on[data-x=";"] { .deep {} }'); it now skips strings, comments,
+#   escapes and [...].
+# - 895/893: [|class~=on] (bare namespace) evaded the [class] guard and
+#   the attribute scans; a bare | is skipped like *| and ident|.
+# - 895: escaped @import/@container and :\68as( are recognised.
+# - 895: the per-sheet class sets no longer keep occurrence-count
+#   capacity for the life of the cache entry.
+# - 893: disabling a replaced <style> dropped every same-text entry,
+#   including live twins and shadow/adopted sheets; only entries left
+#   under a disconnected, non-adopted, non-shadow node are dropped,
+#   the text hash is taken once, and off_dropped is set on this path
+#   too (a later text replacement while disabled re-enables, unit 768).
+# - 893: typeless :first/:last-of-type recomputed first/last of the
+#   child's tag for every child -- O(nel^2) a rule; memoised per tag
+#   (64 tags, then the child is said to flip: conservative).
+# Gated by the new QC-896-followups page (7/7).
+#
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -1802,26 +1802,39 @@
+ 		 * entry used to leave the sheet in the cascade. */
+ 		unsigned int j;
+ 		bool dropped = false;
++		uint32_t want_hash = html_css_text_hash(node);
++
+ 		for (j = STYLESHEET_START; j < c->stylesheet_count; j++) {
+ 			struct html_stylesheet *e = &c->stylesheets[j];
+ 			dom_html_element_type etag;
++			/* QC 896: only an entry left under a node that is
++			 * in no document (and not adopted, whose node is
++			 * in none either) -- a live twin with the same
++			 * text, or a shadow sheet, keeps its place */
+ 			if (e->node == NULL || e->node == node ||
+-			    e->unused || e->sheet == NULL ||
++			    e->unused || e->sheet == NULL || e->shadow ||
++			    e->adopted != 0 ||
+ 			    content_get_status(e->sheet) !=
+-				CONTENT_STATUS_DONE)
++					CONTENT_STATUS_DONE ||
++			    html_css_connected(c, e->node) != 0)
+ 				continue;
+ 			if (macsurf_html_element_get_tag_type(e->node,
+ 					&etag) != DOM_NO_ERR ||
+ 			    etag != DOM_HTML_ELEMENT_TYPE_STYLE)
+ 				continue;
+-			if (html_css_text_hash(e->node) ==
+-			    html_css_text_hash(node)) {
++			if (html_css_text_hash(e->node) == want_hash) {
+ 				html_css_drop_sheet(c, e);
+ 				dropped = true;
+ 			}
+ 		}
+-		if (dropped)
++		if (dropped) {
++			struct html_link_state *dst =
++				html_css_link_state(c, node, false);
++
++			if (dst != NULL)
++				dst->off_dropped = true;	/* QC 896 */
+ 			html_css_sheets_moved(c);
++		}
+ 	} else if (want && (text || (s == NULL &&
+ 			html_css_connected(c, node) == 1))) {
+ 		html_css_update_style(c, node);
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -9049,15 +9049,33 @@
+ 					l0 = (long)k;
+ 				}
+ 			}
++			/* QC 896: first/last of each tag, worked out once a
++			 * tag -- the unit 889 scan was O(nel^2) a rule */
++			const char *oft_tags[64];
++			long oft_f[64], oft_l[64];
++			int oft_n = 0;
++
+ 			for (k = 0; k < nel && (!risk || collect); k++) {
+ 				/* unit 889: without a tag (".a:last-of-type")
+ 				 * each child is the first or last of its own */
+ 				if (positional && cp->of_type && cp->tag == NULL &&
+ 				    (cp->dir == 0 || cp->dir == 1)) {
++					int t;
++
+ 					f0 = l0 = (long)k;
++					if (els[k].tag == NULL)
++						goto oft_done;
++					for (t = 0; t < oft_n; t++)
++						if (strcmp(oft_tags[t],
++								els[k].tag) == 0)
++							break;
++					if (t < oft_n) {
++						f0 = oft_f[t];
++						l0 = oft_l[t];
++						goto oft_done;
++					}
+ 					for (m = 0; m < nel; m++) {
+ 						if (is_present[m] ||
+-						    els[k].tag == NULL ||
+ 						    els[m].tag == NULL ||
+ 						    strcmp(els[m].tag,
+ 							   els[k].tag) != 0)
+@@ -9067,6 +9085,17 @@
+ 						if ((long)m > l0)
+ 							l0 = (long)m;
+ 					}
++					if (oft_n < 64) {
++						oft_tags[oft_n] = els[k].tag;
++						oft_f[oft_n] = f0;
++						oft_l[oft_n] = l0;
++						oft_n++;
++					} else {
++						/* too many tags: this child
++						 * may flip, say so */
++						f0 = l0 = (long)k;
++					}
++				oft_done:;
+ 				}
+ 				if (positional) {
+ 					bool hit, g0 = false, gb = false, ga = false;
+@@ -9515,6 +9544,89 @@
+ 	return HTML_RL_TOP;
+ }
+ 
++
++/* QC 896: skip a comment, string, escape or [...] at st[i]; i itself if
++ * none of those starts there. */
++static size_t html_rl_css_text_skip(const uint8_t *st, size_t len, size_t i)
++{
++	uint8_t ch = st[i];
++
++	if (ch == '/' && i + 1 < len && st[i + 1] == '*') {
++		i += 2;
++		while (i + 1 < len && !(st[i] == '*' && st[i + 1] == '/'))
++			i++;
++		return i + 2 <= len ? i + 2 : len;
++	}
++	if (ch == '"' || ch == '\'') {
++		i++;
++		while (i < len && st[i] != ch) {
++			if (st[i] == '\\' && i + 1 < len)
++				i++;
++			i++;
++		}
++		return i < len ? i + 1 : len;
++	}
++	if (ch == '\\')
++		return i + 2 <= len ? i + 2 : len;
++	if (ch == '[') {
++		i++;
++		while (i < len && st[i] != ']') {
++			size_t j = html_rl_css_text_skip(st, len, i);
++			i = j > i ? j : i + 1;
++		}
++		return i < len ? i + 1 : len;
++	}
++	return i;
++}
++
++/* QC 896: does the argument of the '(' at st[p] hold a combinator at its
++ * own level -- ":is(.on .deep)", ":where(.on > .deep)"? Then a class in
++ * it can restyle an element below the one it is on, however the compound
++ * holding the function ends. Unterminated: yes, unsure. */
++static int html_rl_attr_arg_combinator(const uint8_t *st, size_t len,
++		size_t p)
++{
++	size_t i = p + 1;
++	int depth = 1;
++	uint8_t prev = 0;
++
++	while (i < len) {
++		uint8_t ch = st[i];
++		size_t j = html_rl_css_text_skip(st, len, i);
++
++		if (j > i) {
++			prev = ']';
++			i = j;
++			continue;
++		}
++		if (ch == '(') {
++			depth++;
++		} else if (ch == ')') {
++			if (--depth == 0)
++				return 0;
++		} else if (depth == 1 && (ch == '>' || ch == '+' ||
++				ch == '~')) {
++			return 1;
++		} else if (depth == 1 && html_rl310_is_ws(ch)) {
++			size_t k = i;
++
++			while (k < len && html_rl310_is_ws(st[k]))
++				k++;
++			if (prev != 0 && prev != ',' && prev != '(' &&
++					k < len && st[k] != ',' &&
++					st[k] != ')' && st[k] != '>' &&
++					st[k] != '+' && st[k] != '~')
++				return 1;
++			i = k;
++			continue;
++		}
++		if (!html_rl310_is_ws(ch))
++			prev = ch;
++		i++;
++	}
++	return 1;
++}
++
+ /* Patch 511 / 513: does an attribute selector at st[at] reach only the
+  * element its selector's subject is -- the element whose attribute
+  * changed, whose new selection sees it? At the top level: its compound
+@@ -9550,6 +9662,8 @@
+ 		    !HTML_RL_FN("not") && !HTML_RL_FN("matches") &&
+ 		    !HTML_RL_FN("-webkit-any") && !HTML_RL_FN("-moz-any"))
+ 			return 0;
++		if (html_rl_attr_arg_combinator(st, len, p))
++			return 0;	/* QC 896: ":is(.on .deep)" */
+ #undef HTML_RL_FN
+ 		at = n - 1;	/* the ':' of the function: its compound */
+ 	}
+@@ -9694,10 +9808,13 @@
+ 			size_t j = i + 1;
+ 			while (j < len && html_rl310_is_ws(st[j]))
+ 				j++;
+-			/* namespace prefix: `*|` or `ident|` */
++			/* namespace prefix: `*|`, `ident|` or bare `|` */
+ 			if (j < len && st[j] == '*') {
+ 				if (j + 1 < len && st[j + 1] == '|')
+ 					j += 2;
++			} else if (j < len && st[j] == '|' &&
++					!(j + 1 < len && st[j + 1] == '=')) {
++				j++;	/* QC 896: [|class~=on] */
+ 			} else {
+ 				size_t k = j;
+ 				while (k < len && html_rl310_is_namech(st[k]))
+@@ -10035,10 +10152,13 @@
+ 			struct html_rl_attr_ixe *e;
+ 			while (j < len && html_rl310_is_ws(st[j]))
+ 				j++;
+-			/* namespace prefix: `*|` or `ident|` */
++			/* namespace prefix: `*|`, `ident|` or bare `|` */
+ 			if (j < len && st[j] == '*') {
+ 				if (j + 1 < len && st[j + 1] == '|')
+ 					j += 2;
++			} else if (j < len && st[j] == '|' &&
++					!(j + 1 < len && st[j + 1] == '=')) {
++				j++;	/* QC 896: [|class~=on] */
+ 			} else {
+ 				size_t k = j;
+ 				while (k < len && html_rl310_is_namech(st[k]))
+@@ -17081,16 +17201,51 @@
+ 
+ 	if (at < *upto)
+ 		return *was;
+-	while (i < len && st[i] != '{' && st[i] != '}' && st[i] != ';')
++	/* QC 896: strings, comments, escapes and [...] are skipped, so
++	 * '.on { content:"}"; .deep {} }' and '.on[data-x=";"] { .deep {}
++	 * }' are seen as the nested rules they are */
++	while (i < len) {
++		size_t j = html_rl_css_text_skip(st, len, i);
++
++		if (j > i) {
++			i = j;
++			continue;
++		}
++		if (st[i] == '{' || st[i] == '}' || st[i] == ';')
++			break;
+ 		i++;
++	}
+ 	*upto = i;
+ 	*was = false;
+-	if (i < len && st[i] == '{')
+-		for (i++; i < len && st[i] != '}' && !*was; i++)
+-			*was = st[i] == '{';
++	if (i < len && st[i] == '{') {
++		for (i++; i < len && !*was; ) {
++			size_t j = html_rl_css_text_skip(st, len, i);
++
++			if (j > i) {
++				i = j;
++				continue;
++			}
++			if (st[i] == '{')
++				*was = true;
++			else if (st[i] == '}')
++				break;
++			i++;
++		}
++	}
+ 	return *was;
+ }
+ 
++/* QC 896: the class-hash of a plain word, for escaped at-rules and
++ * pseudo-classes ("@\63ontainer", ":\68as(") */
++static uint32_t html_rl_cls_hash_word(const char *w)
++{
++	uint32_t h = 2166136261u;
++
++	for (; *w != '\0'; w++)
++		h = html_rl_cls_hash_step(h, (uint8_t) *w);
++	return h;
++}
++
+ /* Build e's class-name set (cls_state 1), or mark it "any" (2). */
+ static void html_rl_sheet_classes(struct html_rl_sib_sheet *e)
+ {
+@@ -17139,6 +17294,22 @@
+ 			if (i + 10 <= len &&
+ 			    html_rl310_cieq(st + i + 1, "container", 9))
+ 				e->container_any = true;
++			if (i + 1 < len && st[i + 1] == '\\') {
++				size_t j = i + 1;
++				uint32_t h;
++
++				if (html_rl_cls_ident(st, len, &j, &h)) {
++					if (h == html_rl_cls_hash_word(
++							"import")) {
++						free(v);
++						free(vb);
++						return;
++					}
++					if (h == html_rl_cls_hash_word(
++							"container"))
++						e->container_any = true;
++				}
++			}
+ 			i++;
+ 			continue;
+ 		}
+@@ -17149,6 +17320,9 @@
+ 			if (j < len && st[j] == '*') {
+ 				if (j + 1 < len && st[j + 1] == '|')
+ 					j += 2;
++			} else if (j < len && st[j] == '|' &&
++					!(j + 1 < len && st[j + 1] == '=')) {
++				j++;	/* QC 896: [|class~=on] */
+ 			} else {
+ 				size_t q = j;
+ 				while (q < len && html_rl310_is_namech(st[q]))
+@@ -17174,6 +17348,15 @@
+ 		if (ch == ':' && i + 5 <= len &&
+ 		    html_rl310_cieq(st + i + 1, "has(", 4))
+ 			e->has_any = true;
++		if (ch == ':' && i + 1 < len && st[i + 1] == '\\') {
++			size_t j = i + 1;
++			uint32_t h;
++
++			if (html_rl_cls_ident(st, len, &j, &h) &&
++					h == html_rl_cls_hash_word("has") &&
++					j < len && st[j] == '(')
++				e->has_any = true;	/* QC 896 */
++		}
+ 		if (ch == '.') {
+ 			uint32_t h;
+ 			size_t j = i + 1;
+@@ -17208,10 +17391,23 @@
+ 		}
+ 		i++;
+ 	}
+-	e->cls = v;
+ 	e->ncls = html_rl_cls_sort(v, n);
+-	e->below = vb;
+ 	e->nbelow = html_rl_cls_sort(vb, nb);
++	/* QC 896: occurrence-count capacity is not kept for the life of
++	 * the cache entry */
++	{
++		uint32_t *nv = realloc(v, (size_t) (e->ncls > 0 ?
++				e->ncls : 1) * sizeof(*v));
++
++		if (nv != NULL)
++			v = nv;
++		nv = realloc(vb, (size_t) (e->nbelow > 0 ?
++				e->nbelow : 1) * sizeof(*vb));
++		if (nv != NULL)
++			vb = nv;
++	}
++	e->cls = v;
++	e->below = vb;
+ 	e->cls_state = 1;
+ }
+ 

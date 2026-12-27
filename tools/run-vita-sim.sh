@@ -1099,6 +1099,7 @@ JS-893-of-type file:///app0:/testpages/JS-893-of-type.html
 JS-893-empty-style file:///app0:/testpages/JS-893-empty-style.html
 JS-894-class-moved file:///app0:/testpages/JS-894-class-moved.html
 JS-895-class-deeper file:///app0:/testpages/JS-895-class-deeper.html
+QC-896-followups file:///app0:/testpages/QC-896-followups.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5205,6 +5206,12 @@ r895=$(echo "$seg895" | grep -o 'gw title: C895:.*' | tail -1)
 own895=$(echo "$seg895" | grep -c 'class change, the box restyled in place')
 echo "  JS-895-class-deeper: ${r895:-no result} (gw title: C895: right); $own895 changes answered on the element alone (exactly the 16 that have only a rule of their own)"
 [ "$r895" = "gw title: C895: right" ] && [ "$own895" -eq 16 ] || fail "class changes that reach deeper elements"
+# QC 896: follow-ups to 893-895 (complex :is()/:where() arguments, nested
+# rules behind string braces, [|class~=..], twin <style> disable,
+# :first-of-type without a tag)
+r896=$(pgseg QC-896-followups | grep -o 'gw title: QC896:.*' | tail -1)
+echo "  QC-896-followups: ${r896:-no result} (gw title: QC896: 7/7)"
+[ "$r896" = "gw title: QC896: 7/7" ] || fail "QC 896 follow-ups to 893-895"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
