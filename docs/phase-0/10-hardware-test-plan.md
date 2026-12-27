@@ -39851,3 +39851,15 @@ A second correction: the text of a shadow tree has no counterpart among its host
 **Left.** `crypto.subtle.importKey` takes only HMAC keys: 5 rejections a load on arstechnica.com and claude.ai.
 
 **Gate.** gate909.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 913: a page of more than 256 contents
+
+The table that says which contents are live had 256 places ("a few dozen at once"). Every `<style>`, every change of a style's text, every picture and script is a content of its own. What came after the 256th was not tracked, and everything that asks "is it live?" took it for gone. A frame's page got no boxes: nothing of it was drawn, and nothing in it had a size.
+
+**Seen on** theregister.com, wikipedia.org, startpage.com and the WordPress blog (`content_registry: FULL` in the logs of earlier runs).
+
+**Now** it is a hash table that starts with 256 slots, doubles when it is half full, and goes on with the slots it has where there is no memory for more. A look-up is a step or two, not 256.
+
+**Test.** `JS-913-many-contents`: a frame and a picture with few contents, after 400 sheets and after 1300; 9 of 9, as in Chromium. The old build does not finish it. The table by itself was compared with a plain model: 3 million steps, up to 3728 live, none wrong.
+
+**Gate.** gate913.log exit 0, on the stack through the unit before it.

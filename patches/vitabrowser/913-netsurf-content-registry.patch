@@ -1,0 +1,251 @@
+# netsurf: the table of live contents grows (patch 913)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 909)
+#
+#
+# It had 256 places. Each <style>, each change of one's text and each picture
+# is a content; what came after the 256th was not tracked and counted as gone,
+# so the page of a frame got no boxes. A hash table now, never more than half
+# full, which grows. theregister.com, wikipedia, startpage and the WordPress
+# blog have more than 256.
+diff --git a/content/handlers/javascript/quickjs/macos9_content_registry.c b/content/handlers/javascript/quickjs/macos9_content_registry.c
+--- a/content/handlers/javascript/quickjs/macos9_content_registry.c
++++ b/content/handlers/javascript/quickjs/macos9_content_registry.c
+@@ -5,11 +5,8 @@
+  * This file is part of MacSurf, built on the NetSurf engine.
+  * Licensed under GPL v2.
+  *
+- * See macos9_content_registry.h for the rationale.  Fixed-capacity array of
+- * (content pointer, generation) slots.  No malloc; all operations are O(N)
+- * linear scans over a small table, which is cheap because the live-content
+- * count on OS 9 is tiny (a page plus its sub-resources - tens, not
+- * thousands).  C89 / CW8-clean: all declarations at the top of their block,
++ * See macos9_content_registry.h for the rationale.  A hash table of
++ * (content pointer, generation) slots (unit 913).  C89 / CW8-clean: all declarations at the top of their block,
+  * no // comments, no C99 features.
+  */
+ 
+@@ -18,13 +15,14 @@
+ #include "macsurf_debug.h"
+ #include "macos9_content_registry.h"
+ 
+-/* Capacity ceiling.  A loaded page plus its CSS / image / iframe / script
+- * sub-contents rarely exceeds a few dozen live contents at once; 256 leaves
+- * generous headroom.  If the table ever fills, register() logs and the new
+- * content is simply not tracked - it then behaves as it did before this
+- * registry existed (field-based guards remain as the fallback), so an
+- * overflow degrades safety gracefully rather than crashing. */
+-#define MACOS9_CONTENT_REGISTRY_CAP 256
++/* Unit 913: this was an array of 256, "a few dozen live contents at once". A
++ * page has more: every <style> and every change of one's text is a content of
++ * its own, and so is every picture. What came after the 256th was not tracked,
++ * and all that asks "is it live?" took it for dead: a frame's page got no boxes
++ * at all. It is a hash table now (open addressing, linear probing), never more
++ * than half full, which grows; where there is no memory for that, it goes on
++ * with the slots it has. */
++#define MACOS9_CONTENT_REGISTRY_FIRST 256	/* a power of two, like all */
+ 
+ struct macos9_content_slot {
+ 	struct content *c;	/* live content pointer, or NULL if free */
+@@ -32,7 +30,9 @@
+ };
+ 
+ static struct macos9_content_slot
+-	macos9_content_table[MACOS9_CONTENT_REGISTRY_CAP];
++	macos9_content_first[MACOS9_CONTENT_REGISTRY_FIRST];
++static struct macos9_content_slot *macos9_content_table = macos9_content_first;
++static unsigned int macos9_content_cap = MACOS9_CONTENT_REGISTRY_FIRST;
+ 
+ /* Monotonic generation source.  Starts at 1 so 0 is reserved to mean
+  * "not registered" / "invalid token".  Wraps after ~4 billion registrations,
+@@ -40,8 +40,8 @@
+  * collision if a 4-billion-old token is still pending, which cannot happen. */
+ static unsigned long macos9_content_gen_next = 1;
+ 
+-/* Count of occupied slots, maintained for cheap logging only. */
+-static int macos9_content_live_count = 0;
++/* Count of occupied slots. */
++static unsigned int macos9_content_live_count = 0;
+ 
+ /* fixes1077  -  registry EPOCH, bumped on every register/unregister.
+  *
+@@ -58,31 +58,81 @@
+ unsigned long macos9_content_registry_epoch = 0;
+ 
+ 
++/** The slot c's search starts at. */
++static unsigned int
++macos9_content_home(const struct content *c)
++{
++	unsigned int h = (unsigned int)((size_t)c >> 4);
++
++	h *= 2654435761u;
++	return (h ^ (h >> 16)) & (macos9_content_cap - 1);
++}
++
++
+ /**
+  * Find the slot index holding c, or -1 if absent.
+  */
+ static int
+ macos9_content_find(struct content *c)
+ {
+-	int i;
++	unsigned int i, n;
+ 
+ 	if (c == NULL)
+ 		return -1;
+ 
+-	for (i = 0; i < MACOS9_CONTENT_REGISTRY_CAP; i++) {
++	i = macos9_content_home(c);
++	for (n = 0; n < macos9_content_cap; n++) {
+ 		if (macos9_content_table[i].c == c)
+-			return i;
++			return (int)i;
++		if (macos9_content_table[i].c == NULL)
++			return -1;
++		i = (i + 1) & (macos9_content_cap - 1);
+ 	}
+ 
+ 	return -1;
+ }
+ 
+ 
++/** Put a content that is not there into the first free slot of its search. */
++static void
++macos9_content_put(struct content *c, unsigned long gen)
++{
++	unsigned int i = macos9_content_home(c);
++
++	while (macos9_content_table[i].c != NULL)
++		i = (i + 1) & (macos9_content_cap - 1);
++	macos9_content_table[i].c = c;
++	macos9_content_table[i].gen = gen;
++}
++
++
++/** Twice the slots. Without memory for them the old ones stay. */
++static void
++macos9_content_grow(void)
++{
++	struct macos9_content_slot *old = macos9_content_table, *new;
++	unsigned int i, cap = macos9_content_cap;
++
++	new = calloc((size_t)cap * 2, sizeof(*new));
++	if (new == NULL)
++		return;
++	macos9_content_table = new;
++	macos9_content_cap = cap * 2;
++	for (i = 0; i < cap; i++) {
++		if (old[i].c != NULL)
++			macos9_content_put(old[i].c, old[i].gen);
++	}
++	if (old != macos9_content_first)
++		free(old);
++	macsurf_debug_log_writef("content_registry: %u slots",
++			macos9_content_cap);
++}
++
++
+ /* documented in macos9_content_registry.h */
+ void
+ macos9_content_register(struct content *c)
+ {
+-	int i;
+ 	unsigned long g;
+ 
+ 	if (c == NULL)
+@@ -92,26 +142,23 @@
+ 	if (macos9_content_find(c) >= 0)
+ 		return;
+ 
+-	for (i = 0; i < MACOS9_CONTENT_REGISTRY_CAP; i++) {
+-		if (macos9_content_table[i].c == NULL) {
+-			g = macos9_content_gen_next++;
+-			if (macos9_content_gen_next == 0)
+-				macos9_content_gen_next = 1; /* skip 0 on wrap */
+-
+-			macos9_content_table[i].c = c;
+-			macos9_content_table[i].gen = g;
+-			macos9_content_live_count++;
+-			macos9_content_registry_epoch++;	/* fixes1077 */
+-			return;
+-		}
++	if (macos9_content_live_count >= macos9_content_cap / 2)
++		macos9_content_grow();
++	if (macos9_content_live_count >= macos9_content_cap) {
++		/* no memory to grow, and full */
++		macsurf_debug_log_writef(
++			"content_registry: FULL (cap=%u), not tracking c=%p",
++			macos9_content_cap, (void *)c);
++		return;
+ 	}
+ 
+-	/* Table full: do not track this content.  Field-based guards remain as
+-	 * the fallback for it.  Log so the ceiling can be raised if it ever
+-	 * actually happens on real pages. */
+-	macsurf_debug_log_writef(
+-		"content_registry: FULL (cap=%d), not tracking c=%p",
+-		MACOS9_CONTENT_REGISTRY_CAP, (void *)c);
++	g = macos9_content_gen_next++;
++	if (macos9_content_gen_next == 0)
++		macos9_content_gen_next = 1; /* skip 0 on wrap */
++
++	macos9_content_put(c, g);
++	macos9_content_live_count++;
++	macos9_content_registry_epoch++;	/* fixes1077 */
+ }
+ 
+ 
+@@ -119,19 +166,30 @@
+ void
+ macos9_content_unregister(struct content *c)
+ {
++	unsigned int mask = macos9_content_cap - 1, hole, i, n;
+ 	int idx;
+ 
+-	if (c == NULL)
+-		return;
+-
+ 	idx = macos9_content_find(c);
+ 	if (idx < 0)
+ 		return;
+ 
+-	macos9_content_table[idx].c = NULL;
+-	macos9_content_table[idx].gen = 0;
+-	if (macos9_content_live_count > 0)
+-		macos9_content_live_count--;
++	/* Those after it move up, unless their own search starts behind the
++	 * hole: a search ends at the first free slot. */
++	hole = (unsigned int)idx;
++	i = hole;
++	for (n = 1; n < macos9_content_cap; n++) {
++		i = (i + 1) & mask;
++		if (macos9_content_table[i].c == NULL)
++			break;
++		if (((i - macos9_content_home(macos9_content_table[i].c)) &
++		     mask) >= ((i - hole) & mask)) {
++			macos9_content_table[hole] = macos9_content_table[i];
++			hole = i;
++		}
++	}
++	macos9_content_table[hole].c = NULL;
++	macos9_content_table[hole].gen = 0;
++	macos9_content_live_count--;
+ 	macos9_content_registry_epoch++;		/* fixes1077 */
+ }
+ 
+diff --git a/content/handlers/javascript/quickjs/macos9_content_registry.h b/content/handlers/javascript/quickjs/macos9_content_registry.h
+--- a/content/handlers/javascript/quickjs/macos9_content_registry.h
++++ b/content/handlers/javascript/quickjs/macos9_content_registry.h
+@@ -38,8 +38,8 @@
+  * against the old content no longer matches.  Capture the token at schedule
+  * time, validate at fire time.
+  *
+- * Implementation is a fixed-capacity array - no malloc, no list surgery in
+- * the destroy path, C89/CW8-clean, and safe to call from inside a running
++ * Implementation is a hash table that grows (unit 913) - no allocation and no
++ * list surgery in the destroy path, C89/CW8-clean, and safe to call from inside a running
+  * scheduled callback.
+  *
+  * These symbols are defined only in the macos9 frontend.  Core content files
