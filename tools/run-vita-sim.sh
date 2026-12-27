@@ -1097,6 +1097,7 @@ JS-891-modules file:///app0:/testpages/JS-891-modules.html
 JS-893-parse file:///app0:/testpages/JS-893-parse.html
 JS-893-of-type file:///app0:/testpages/JS-893-of-type.html
 JS-893-empty-style file:///app0:/testpages/JS-893-empty-style.html
+JS-894-class-moved file:///app0:/testpages/JS-894-class-moved.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5187,6 +5188,16 @@ s893=$(pgseg JS-893-empty-style | grep -o 'gw title: S893:.*' | tail -1)
 stay893=$(echo "$seg893" | grep -c 'LIFE early boxes: they stay')
 echo "  JS-893-parse: ${r893:-no result} (gw title: P893: 21/21); the boxes stayed $stay893 times (at least 10); JS-893-of-type: ${o893:-no result} (gw title: O893: 5/5); JS-893-empty-style: ${s893:-no result} (gw title: S893: 21/21)"
 [ "$r893" = "gw title: P893: 21/21" ] && [ "$o893" = "gw title: O893: 5/5" ] && [ "$s893" = "gw title: S893: 21/21" ] && [ "$stay893" -ge 10 ] || fail "boxes made during the parse"
+# Unit 894: class changes that only paint are painted only, as style
+# attribute changes are since unit 857. 40 toggles: 24 (transform,
+# opacity, background colour) paint only; background-position takes
+# the in place restyle; width / display changes take the ordinary
+# path and the rows still match.
+r894=$(pgseg JS-894-class-moved | sed -n "s/.*\(MV894: [0-9]*\/[0-9]* passed\).*/\1/p" | tail -1)
+p894=$(pgseg JS-894-class-moved | grep -c 'the box restyled in place' || true)
+echo "  JS-894-class-moved: ${r894:-no result} (MV894: 45/45 passed), $p894 only painted (24 or more)"
+pgseg JS-894-class-moved | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r894" = "MV894: 45/45 passed" ] && [ "${p894:-0}" -ge 24 ] || fail "class changes painted only"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

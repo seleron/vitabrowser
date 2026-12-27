@@ -1,0 +1,295 @@
+# netsurf: a class change that only paints is painted only (patch 894)
+# Generated 2026-12-26 (solo). Base: seleron/vitabrowser (patch stack through 893)
+#
+# Unit 894: html_reconvert_local_change tries html_rl_style_in_place for
+# class changes, as a style attribute change does (857 moved_only); the
+# function is parameterised by attribute so [class] selectors in
+# non-subject positions decline it. The hook stays out of a style
+# attribute change running as a class change (patch 414's fallback),
+# which already tried in place once. Six gates keep the in place
+# answer honest: the precise sibling check (html_rl_class_sibling_risk,
+# old vs new class against left compounds), a shadow-host test
+# (:host() rules see the host's class), html_rl_has_rules
+# (:has( text scan: an ancestor's :has(.on) can flip),
+# html_rl_container_rules (@container text scan), and
+# html_rl_class_left_of_combinator (a class name left of a
+# combinator -- .m1 .li2, .m2 .rel -- reaches descendants at
+# any depth; the match cache cannot be trusted to re-evaluate
+# them). A class change whose own style stands falls through
+# to the children check.
+#
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -19405,11 +19405,124 @@
+ 	return false;
+ }
+ 
++/* Unit 894: any used sheet whose source carries a @container rule.
++ * A class change on a query container can change its size and flip
++ * @container rules on descendants deeper than the direct children
++ * the in place answer re-selects, so class changes on such pages
++ * take the ordinary path. A text scan, as for :has( above. */
++static bool html_rl_container_rules(html_content *c)
++{
++	unsigned int si;
++
++	for (si = STYLESHEET_START; si < c->stylesheet_count; si++) {
++		const uint8_t *data;
++		size_t size = 0, i;
++		if (c->stylesheets[si].sheet == NULL ||
++		    c->stylesheets[si].unused)
++			continue;
++		data = content_get_source_data(c->stylesheets[si].sheet,
++			&size);
++		if (data == NULL || size < 10)
++			continue;
++		for (i = 0; i + 10 <= size; i++)
++			if (strncasecmp((const char *) data + i,
++				"@container", 10) == 0)
++				return true;
++	}
++	return false;
++}
++
++/* Unit 894: does any used sheet use one of this change's class
++ * names left of a combinator (.m2 .rel, .m2 > .rel, .m2 + .rel)?
++ * The in place answer re-selects only direct children and the
++ * match cache cannot be trusted to re-evaluate deeper descendants
++ * (JS-887-torn: .m1 .li2, .m2 .rel), so such a change takes the
++ * ordinary path. A subject-only use (.m2 { ... }) is safe. */
++static bool html_rl_class_left_of_combinator(html_content *c,
++		const char *old_class, const char *new_class)
++{
++	const char *lists[2];
++	unsigned int si;
++	int li;
++
++	lists[0] = old_class;
++	lists[1] = new_class;
++	for (si = STYLESHEET_START; si < c->stylesheet_count; si++) {
++		const uint8_t *data;
++		size_t size = 0, i;
++		if (c->stylesheets[si].sheet == NULL ||
++		    c->stylesheets[si].unused)
++			continue;
++		data = content_get_source_data(c->stylesheets[si].sheet,
++			&size);
++		if (data == NULL || size < 3)
++			continue;
++		for (li = 0; li < 2; li++) {
++			const char *t;
++			if (lists[li] == NULL)
++				continue;
++			for (t = lists[li]; *t != '\0'; t++) {
++				size_t tl = 0, j;
++				if (!isalnum((unsigned char) *t) && *t != '-' &&
++				    *t != '_')
++					continue;
++				while (t[tl] != '\0' && (isalnum((unsigned char) t[tl]) ||
++					t[tl] == '-' || t[tl] == '_'))
++					tl++;
++				for (i = 0; i + 1 + tl <= size; i++) {
++					if (data[i] != '.')
++						continue;
++					if (memcmp(data + i + 1, t, tl) != 0)
++						continue;
++					j = i + 1 + tl;
++					if (j < size && (isalnum((unsigned char) data[j]) ||
++						data[j] == '-' || data[j] == '_'))
++						continue;
++					if (j < size && (data[j] == ' ' || data[j] == '\t' ||
++						data[j] == '\n' || data[j] == '\r' ||
++						data[j] == '>' || data[j] == '+' ||
++						data[j] == '~'))
++						return true;
++				}
++				t += tl - 1;
++			}
++		}
++	}
++	return false;
++}
++
+ static bool html_rl_style_sibling_risk(html_content *c)
+ {
+ 	return html_rl_attr_sibling_risk(c, "style");
+ }
+ 
++/* Unit 894: any used sheet whose source carries a :has( rule. A
++ * class change can flip an ancestor's :has(.on) match, which the
++ * in place answer -- the element's own box only -- cannot see, so
++ * class changes on such pages take the ordinary path. A text scan,
++ * as for :empty above: the sibling sheet cache does not record
++ * :has() compounds for every sheet (JS-804-has-changes). */
++static bool html_rl_has_rules(html_content *c)
++{
++	unsigned int si;
++
++	for (si = STYLESHEET_START; si < c->stylesheet_count; si++) {
++		const uint8_t *data;
++		size_t size = 0, i;
++		if (c->stylesheets[si].sheet == NULL ||
++		    c->stylesheets[si].unused)
++			continue;
++		data = content_get_source_data(c->stylesheets[si].sheet,
++			&size);
++		if (data == NULL || size < 5)
++			continue;
++		for (i = 0; i + 5 <= size; i++)
++			if (strncasecmp((const char *) data + i, ":has(", 5) == 0)
++				return true;
++	}
++	return false;
++}
++
+ /* Patch 373: can a sibling rule see the change's block go empty or stop
+  * being empty? :empty on the block itself is cascaded again by its
+  * rebuild, and no ancestor of it can be empty; what reaches outside is a
+@@ -20175,7 +20288,8 @@
+ 			b->descendant_y1 - b->descendant_y0 + 2);
+ }
+ 
+-static int html_rl_style_in_place(html_content *c, dom_node *el, bool focus)
++static int html_rl_style_in_place(html_content *c, dom_node *el, bool focus,
++		const char *attr)
+ {
+ 	struct box *b = box_for_node(el), *pb;
+ 	dom_node *pn = NULL, *ch = NULL, *next;
+@@ -20203,10 +20317,10 @@
+ 		return -1;
+ 	if (focus)
+ 		nscss_reset_node_data(el);
+-	else if (html_rl_sheet_refs_attr_others(c, "style")) {
++	else if (html_rl_sheet_refs_attr_others(c, attr ? attr : "style")) {
+ 		macsurf_debug_log_writef("LIFE rebuild local: style in place: "
+-			"declined (a sheet selects on [style] other than in a "
+-			"selector's subject)");
++			"declined (a sheet selects on [%s] other than in a "
++			"selector's subject)", attr ? attr : "style");
+ 		return -1;
+ 	}
+ 	if (dom_node_get_parent_node(el, &pn) != DOM_NO_ERR || pn == NULL)
+@@ -20229,10 +20343,18 @@
+ 	}
+ 	diff = html_rl_noop_diff(b, b->styles, ns);
+ 	if (diff == NULL) {
+-		macsurf_debug_log_writef("LIFE rebuild local: %s "
+-			"change restyles nothing (the element's style is the "
+-			"same)", focus ? "focus" : "style attribute");
+-		goto done_same;
++		if (focus || (attr != NULL && strcmp(attr, "style") == 0)) {
++			macsurf_debug_log_writef("LIFE rebuild local: %s "
++				"change restyles nothing (the element's "
++				"style is the same)", focus ? "focus" :
++				"style attribute");
++			goto done_same;
++		}
++		/* a class change can restyle descendants through a
++		 * descendant selector while the element's own style
++		 * stands: fall through to the children check below,
++		 * as if its style had changed */
++		diff = "an element's style changes";
+ 	}
+ 	if (strcmp(diff, "an element's style changes") != 0) {
+ 		why = diff;
+@@ -20358,17 +20480,40 @@
+ 			html_rl_redraw_all_of(c, b);
+ 		else
+ 			html__redraw_a_box(c, b);
+-		macsurf_debug_log_writef("LIFE rebuild local: %s in %ld us",
+-			focus ? "focus: the box repainted in place" :
+-			"style attribute change, the box restyled in place, "
+-			"only painted", (long)(macos9_micros() - t0));
++		{
++			char phrase[96];
++			if (focus) {
++				snprintf(phrase, sizeof phrase,
++					"focus: the box repainted in place");
++			} else {
++				snprintf(phrase, sizeof phrase,
++					"%s change, the box restyled in place, "
++					"only painted",
++					attr != NULL && strcmp(attr, "style") == 0
++					? "style attribute" : (attr ? attr : "style"));
++			}
++			macsurf_debug_log_writef("LIFE rebuild local: %s in %ld us",
++				phrase, (long)(macos9_micros() - t0));
++		}
+ 		return 0;
+ 	}
+ 	html_rl_invalidate(b);
+-	macsurf_debug_log_writef("LIFE rebuild local: %s, "
+-		"the box restyled in place (%d children unchanged) in %ld us",
+-		focus ? "focus" : "style attribute change",
+-		nch, (long)(macos9_micros() - t0));
++	{
++		char phrase[48];
++		if (focus) {
++			snprintf(phrase, sizeof phrase, "focus");
++		} else if (attr != NULL && strcmp(attr, "style") == 0) {
++			snprintf(phrase, sizeof phrase,
++				"style attribute change");
++		} else {
++			snprintf(phrase, sizeof phrase, "%s change",
++				attr ? attr : "style");
++		}
++		macsurf_debug_log_writef("LIFE rebuild local: %s, "
++			"the box restyled in place (%d children unchanged) "
++			"in %ld us", phrase, nch,
++			(long)(macos9_micros() - t0));
++	}
+ 	html_rl_reformat(c);	/* patch 515 */
+ 	return 0;
+ done_same:
+@@ -20415,7 +20560,7 @@
+ 	if (cs == NULL)
+ 		return -1;
+ 	/* patch 511: in place, when nothing below can change */
+-	if (html_rl_style_in_place(c, (dom_node *)vnode, false) == 0) {
++	if (html_rl_style_in_place(c, (dom_node *)vnode, false, "style") == 0) {
+ 		free(cs);
+ 		return 0;
+ 	}
+@@ -20955,7 +21100,7 @@
+ 	    !html_rl_sib_risk_reaches_nothing(c, el, ":focus")) {
+ 		r = html_rl_sib_parent_rebuild(c, el, ":focus");
+ 	} else if (!(reach & HTML_RL_REACH_BELOW) &&
+-		   html_rl_style_in_place(c, el, true) == 0) {
++		   html_rl_style_in_place(c, el, true, NULL) == 0) {
+ 		r = 0;
+ 	} else {
+ 		macsurf_debug_log_writef("LIFE rebuild local: focus, as a "
+@@ -21329,6 +21474,32 @@
+ 		}
+ 	}
+ 
++	/* Unit 894: a class change whose new style builds the same box
++	 * takes the in place answer, as a style attribute change does
++	 * (857's moved_only when only paint changes) -- unless the
++	 * precise sibling check (17315) says a sibling rule can see
++	 * the class change, the element hosts a shadow tree whose
++	 * :host() rules can see it, a sheet carries a :has() or
++	 * @container rule, or a class name sits left of a combinator
++	 * (a descendant selector at any depth), which the ordinary
++	 * class path rebuilds. */
++	extern dom_node *vb_shadow_root_of(dom_node *n);
++	if (!html_rl_style_as_class && class_change &&
++			vb_shadow_root_of((dom_node *)vnode) == NULL &&
++			!html_rl_has_rules(c) &&
++			!html_rl_container_rules(c) &&
++			!html_rl_class_sibling_risk(c, (dom_element *)vnode,
++				old_class)) {
++		char *new_class = html_rl_sib_attr_value(
++			(dom_element *)vnode, "class", NULL);
++		bool left = html_rl_class_left_of_combinator(c, old_class,
++			new_class);
++		free(new_class);
++		if (!left && html_rl_style_in_place(c, (dom_node *)vnode,
++				false, "class") == 0)
++			return 0;
++	}
++
+ 	/* Patch 300 - a change to a <title> element's text names
+ 	 * content the box tree never renders: results pages and
+ 	 * single-page apps write document.title constantly, and the
