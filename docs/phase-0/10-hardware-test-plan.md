@@ -39807,3 +39807,29 @@ The whole load varies more from run to run (1.4 to 1.5 s without waiting) than t
 **Test.** `JS-907-overflow`: 4 of 4, as in Chromium (min-content with a float left and right, in a flex item, in a float); 1 of 4 before.
 
 **Gate.** gate907.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 908: a block with a wrong height after a script's change
+
+(Worker unit 900, by the local model; reviewed, corrected and landed under this number.)
+
+**Two causes**, both found from trials 715 and 735 of `JS-882-random`:
+- A line of nothing but text has no element that could be asked whether it is still there. When `innerHTML` replaced text and blocks by blocks, the old line stayed: 45 px in place of 22. It goes now if its parent has no text of its own left and no `::before` or `::after`.
+- A box that is built into a line, or alone in one, was not normalised as all other new boxes are. An inline grid inside an element that had just been shown got no height: 311 px in place of 331.
+
+**Corrected in review.** The first version took a line with only a `<br>`, or with the end of an inline element, for text as well and removed it. Its own tests passed; the wide run showed `HTML-806-margins` at 479 of 504 and `HTML-806-quirks` at 580 of 604. Only a line of real text counts now, and both are complete again.
+
+| | before | now |
+|---|---|---|
+| `JS-908-block-height`, 17 cases | 13 | 17 |
+| `JS-882-random` with trials 715 and 735 added | 97 of 99 | 110 of 110 |
+| windows of 20 random trials without a fault, trials 1 to 1000 | 39 of 50 | 42 of 50 |
+
+Without the second part, trial 735 alone fails; without both, 715 too.
+
+**Test.** `JS-908-block-height` (13 cases of the worker's, 4 added in review: text of a `display: contents` element has to stay), 17 of 17 as in Chromium. `JS-882-random` has 715 and 735 for good.
+
+A second correction: the text of a shadow tree has no counterpart among its host's children and was removed when the host got a new child. A host's lines are left alone.
+
+**Left.** Eight of the 50 windows still have a trial that ends differently. And, older than this unit: a child put into an element with a shadow tree takes the shadow tree's own blocks off the page (`text<div>one</div>` as the shadow tree, a `<p>` added to the host: 19 px in place of 38).
+
+**Gate.** gate908.log exit 0, on the stack through the unit before it.

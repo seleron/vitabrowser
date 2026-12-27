@@ -1107,6 +1107,7 @@ JS-902-generated file:///app0:/testpages/JS-902-generated.html
 JS-904-many-selectors file:///app0:/testpages/JS-904-many-selectors.html
 NET-js-906-left-loading http://127.0.0.1:$HP/JS-906-left-loading.html
 JS-907-overflow file:///app0:/testpages/JS-907-overflow.html
+JS-908-block-height file:///app0:/testpages/JS-908-block-height.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5147,8 +5148,8 @@ r882=$(pgseg JS-882-changes | grep -o 'gw title: C882:.*' | tail -1)
 echo "  JS-882-changes: ${r882:-no result} (gw title: C882: 25/25)"
 [ "$r882" = "gw title: C882: 25/25" ] || fail "changes to what is not in the page"
 r882b=$(pgseg JS-882-random | grep -o 'gw title: R882:.*' | tail -1)
-echo "  JS-882-random: ${r882b:-no result} (gw title: R882: 90/90)"
-[ "$r882b" = "gw title: R882: 90/90" ] || fail "random changes to all kinds of boxes"
+echo "  JS-882-random: ${r882b:-no result} (gw title: R882: 110/110)"
+[ "$r882b" = "gw title: R882: 110/110" ] || fail "random changes to all kinds of boxes"
 # Unit 883: what is observed is measured once, together
 seg883=$(pgseg JS-883-observed); r883=$(echo "$seg883" | grep -o 'gw title: O883:.*' | tail -1); l883=$(echo "$seg883" | grep -c 'LIFE reformat #')
 echo "  JS-883-observed: ${r883:-no result}, $l883 layouts (gw title: O883: 404/404, at most 12)"
@@ -5250,6 +5251,10 @@ echo "  NET-js-906-left-loading: ${r906:-no result} (gw title: L906: 12/12)"
 r907=$(pgseg JS-907-overflow | grep -o 'gw title: C907:.*' | tail -1)
 echo "  JS-907-overflow: ${r907:-no result} (gw title: C907: 4/4)"
 [ "$r907" = "gw title: C907: 4/4" ] || fail "an unmeasured space after a float"
+# unit 908: a block keeps its height when a script changes what is in it (and trials 715 and 735 of JS-882-random)
+r908=$(pgseg JS-908-block-height | grep -o 'gw title: C908:.*' | tail -1)
+echo "  JS-908-block-height: ${r908:-no result} (gw title: C908: 17/17)"
+[ "$r908" = "gw title: C908: 17/17" ] || fail "a block keeps a wrong height after a script's change"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

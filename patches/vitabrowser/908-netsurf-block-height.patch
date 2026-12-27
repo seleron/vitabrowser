@@ -1,0 +1,159 @@
+# netsurf: a block's height after a script's change to what is in it (patch 908)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 907)
+#
+#
+# A line of nothing but text has no element that could be asked whether it is
+# still there: when innerHTML put blocks in its place the old line stayed. It
+# goes now if the parent has no text of its own left and no ::before or ::after.
+# A box that is built into a line, or as the only thing of one, was not
+# normalised: an inline grid in a box just shown had no height.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10735,6 +10735,56 @@
+ 	return true;
+ }
+ 
++/* Unit 908: does pnode still hold bare (non-white-space) text of its own?
++ * If it does, the added scan declines on it, so a text-only container
++ * found in the old children is not dropped here. */
++static bool html_rl_pnode_has_bare_text(dom_node *pnode)
++{
++	extern dom_node *vb_shadow_root_of(dom_node *n);
++	dom_node *n = NULL;
++	bool has = false;
++
++	if (vb_shadow_root_of(pnode) != NULL)
++		return true;	/* the text may be the shadow tree's */
++	if (dom_node_get_first_child(pnode, &n) != DOM_NO_ERR)
++		return false;
++	while (n != NULL && !has) {
++		dom_node_type type;
++		dom_node *next = NULL;
++		if (dom_node_get_node_type(n, &type) == DOM_NO_ERR &&
++		    type == DOM_TEXT_NODE && !html_rl_text_is_space(n))
++			has = true;
++		if (dom_node_get_next_sibling(n, &next) != DOM_NO_ERR)
++			next = NULL;
++		dom_node_unref(n);
++		n = next;
++	}
++	return has;
++}
++
++/* Unit 908: does the block carry ::before / ::after styles, so a
++ * text-only container may hold generated content rather than DOM text? */
++static bool html_rl_pbox_has_pseudo(const struct box *pbox)
++{
++	return pbox->styles != NULL &&
++		(pbox->styles->styles[CSS_PSEUDO_ELEMENT_BEFORE] != NULL ||
++		 pbox->styles->styles[CSS_PSEUDO_ELEMENT_AFTER] != NULL);
++}
++
++/* Unit 908: a line of nothing but text. Text boxes have no DOM node, so
++ * html_rl_ic_intact() cannot tell whether what they hold is still in the
++ * document: when innerHTML had put blocks in its place, the old line stayed.
++ * A <br> or the end of an inline element is there for an element: not one. */
++static bool html_rl_ic_text_only(const struct box *ic)
++{
++	const struct box *k;
++
++	for (k = ic->children; k != NULL; k = k->next)
++		if (k->type != BOX_TEXT)
++			return false;
++	return true;
++}
++
+ /* Patch 377: elements that never have a box (362's shape: a <script> in
+  * <body> read as a block "added" with no box) */
+ static bool html_rl_never_boxed(dom_node *n)
+@@ -10784,6 +10834,28 @@
+ 	}
+ }
+ 
++/* Unit 908: normalise a new box when its type is one this path
++ * normalises, else leave it as it is. A box built into a line of its
++ * parent (an inline-block shown where a hidden element was, say)
++ * needs the same normalisation as one placed directly under its
++ * parent: without it an inline-grid inside it keeps a bare inline
++ * container instead of the implied block item a full build makes,
++ * and lays out at height 0. False only when a known type failed. */
++static bool html_rl_normalise_new_known(struct box *nb, html_content *c)
++{
++	switch (nb->type) {
++	case BOX_BLOCK:
++	case BOX_INLINE_BLOCK:
++	case BOX_TABLE_CELL:
++	case BOX_FLEX:
++	case BOX_GRID:
++	case BOX_TABLE:
++		return html_rl_normalise_new(nb, c);
++	default:
++		return true;
++	}
++}
++
+ static struct box *html_rl_top_under(struct box *b, const struct box *pbox)
+ {
+ 	while (b != NULL && b->parent != pbox)
+@@ -13820,6 +13892,21 @@
+ 			full = true;
+ 			why = why != NULL ? why :
+ 				"inline content among the blocks";
++			/* Unit 908: a text-only container cannot be checked
++			 * against the document (text boxes hold no DOM node),
++			 * so it may hold text that is gone (innerHTML took
++			 * every old child away and put elements in its place):
++			 * take it away like a removed block. When bare text
++			 * is still in pnode the added scan below declines
++			 * anyway, and when ::before / ::after styles exist
++			 * the text may be generated content, which is kept. */
++			if (b->children != NULL && html_rl_ic_text_only(b) &&
++			    !html_rl_pnode_has_bare_text(pnode) &&
++			    !html_rl_pbox_has_pseudo(pbox)) {
++				if (nrem == HTML_RL_MAX_CHANGES)
++					RL_BNO("too many removed blocks");
++				removed[nrem++] = b;
++			}
+ 			continue;
+ 		}
+ 		if (!html_rl_noop_only && html_rl_gen_block(b, pbox,
+@@ -14703,6 +14790,18 @@
+ 			}
+ 			html_rl_link_after(pbox, after, ic);
+ 			html_rl_invalidate(ic);
++			/* Unit 908: normalise the leaf, as every other new
++			 * box here is normalised: its content may hold a
++			 * flex, grid or table needing an implied item */
++			if (!html_rl_normalise_new_known(nb, c)) {
++				for (; i < nadd; i++)
++					dom_node_unref(added[i]);
++				c->rl_torn = true;
++				macsurf_debug_log_writef("LIFE rebuild local: "
++					"leaf element did not normalise "
++					"(type %d), full reconvert", (int)nb->type);
++				{ html_rl_struct_hits_release(shits, &nshits); return -1; }
++			}
+ 			if (c->num_objects != objects_before) {
+ 				full = true;
+ 				why = why != NULL ? why :
+@@ -14715,6 +14814,18 @@
+ 			continue;
+ 		}
+ 		if (nb->parent != pbox) {
++			/* Unit 908: built into a line (its parent is an
++			 * inline container): normalise it before leaving
++			 * it there, as the placement below does */
++			if (!html_rl_normalise_new_known(nb, c)) {
++				for (; i < nadd; i++)
++					dom_node_unref(added[i]);
++				c->rl_torn = true;
++				macsurf_debug_log_writef("LIFE rebuild local: "
++					"new box in a line did not normalise "
++					"(type %d), full reconvert", (int)nb->type);
++				{ html_rl_struct_hits_release(shits, &nshits); return -1; }
++			}
+ 			full = true;		/* built somewhere unexpected */
+ 			why = why != NULL ? why : "new block not in its parent";
+ 			continue;
