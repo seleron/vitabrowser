@@ -1,0 +1,189 @@
+# netsurf: three exceptions of real sites (patch 909)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 908)
+#
+#
+# A frame that has no document yet has an empty one now (html, head, body), not
+# null for each: es-module-shims on old.reddit.com threw at head.childNodes.
+# navigator.storage.getDirectory() is there and refuses (SecurityError): there
+# is no such store here. navigator.connection has its events and saveData.
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -8370,13 +8370,30 @@
+ 	 * in the top realm: a cross-realm live child DOM is out of scope for
+ 	 * Phase 0 (the sign-in flows route through postMessage, not DOM reach-
+ 	 * in). */
++	/* Patch 909: a frame with no live document yet still has a
++	 * document in a browser -- the about:blank one: an <html> with an
++	 * empty <head> and <body>, readyState 'complete'. This stand-in
++	 * answered head / body / documentElement as null, so code that
++	 * reads iframe.contentDocument.head.childNodes on load (es-module-
++	 * shims, on old.reddit) threw 'childNodes' of null before the
++	 * frame's own document arrived. Give it the real empty elements. */
+ 	function shimDoc(label) {
++		var html = null, head = null, body = null;
++		try {
++			html = g.document.createElement('html');
++			head = g.document.createElement('head');
++			body = g.document.createElement('body');
++			if (html && html.appendChild) { html.appendChild(head); html.appendChild(body); }
++		} catch (e) { /* keep the nulls rather than throw */ }
+ 		return {
+-			documentURI: '', documentElement: null, body: null, head: null,
++			documentURI: 'about:blank', nodeType: 9, readyState: 'complete',
++			documentElement: html, body: body, head: head,
+ 			getElementById: function () { return null; },
++			getElementsByTagName: function () { return []; },
+ 			querySelector: function () { return null; },
+ 			querySelectorAll: function () { return []; },
+-			createElement: function () { return null; }
++			createElement: function (n) { return g.document.createElement(n); },
++			createTextNode: function (t) { return g.document.createTextNode(t); }
+ 		};
+ 	}
+ 
+@@ -8761,7 +8778,10 @@
+ 					 * key is never collected (QuickJS asserted at exit) */
+ 					var w = el.__vitaLocalWin, doc = null;
+ 					if (w) return w;
+-					try { doc = g.document.implementation.createHTMLDocument(''); } catch (e) { /* */ }
++					/* Patch 909: no title argument: '' put an empty
++					 * <title> into the head, and a frame's first
++					 * document has an empty one */
++					try { doc = g.document.implementation.createHTMLDocument(); } catch (e) { /* */ }
+ 					if (doc) {
+ 						try { if (doc.readyState !== 'complete') Object.defineProperty(doc, 'readyState', { value: 'complete', configurable: true }); } catch (e) { /* */ }
+ 					}
+@@ -8951,8 +8971,40 @@
+ 	} });
+ 	prop(n, 'clipboard', { writeText: function () { return Promise.resolve(); }, readText: denied,
+ 		write: function () { return Promise.resolve(); }, read: denied });
++	/* Patch 909: storage.getDirectory() (OPFS) was missing, and claude.ai's
++	 * sign-in, which clears its files there, threw "not a function". There
++	 * is no such store here: it is refused, as a browser may (files held
++	 * in memory would say "saved" and be gone with the page). */
+ 	prop(n, 'storage', { estimate: function () { return Promise.resolve({ quota: 64 * 1048576, usage: 0 }); },
+-		persist: function () { return Promise.resolve(false); }, persisted: function () { return Promise.resolve(false); } });
++		persist: function () { return Promise.resolve(false); }, persisted: function () { return Promise.resolve(false); },
++		getDirectory: function () { return Promise.reject(new DOMException('No private file system here', 'SecurityError')); } });
++	/* Patch 909: navigator.connection is a NetworkInformation
++	 * EventTarget. The C block sets it as a bare
++	 * {effectiveType, downlink, rtt} object, so code that listens
++	 * for 'change' on it (planebasin, on arstechnica) threw
++	 * 'not a function'. Give it the event surface and saveData. */
++	if (n.connection && typeof n.connection.addEventListener !== 'function') {
++		(function (c) {
++			var ls = {};
++			try { if (c.saveData === undefined) Object.defineProperty(c, 'saveData', { value: false, configurable: true, enumerable: true }); } catch (e) { /* */ }
++			c.addEventListener = function (type, fn, opts) {
++				if (!fn) return;
++				var a = ls[type] = ls[type] || [];
++				if (!a.some(function (r) { return r.fn === fn; })) a.push({ fn: fn, once: !!(opts && opts.once) });
++			};
++			c.removeEventListener = function (type, fn) {
++				var a = ls[type]; if (!a) return;
++				ls[type] = a.filter(function (r) { return r.fn !== fn; });
++			};
++			c.dispatchEvent = function (ev) {
++				var a = (ls[ev && ev.type] || []).slice();
++				for (var i = 0; i < a.length; i++) { if (a[i].once) c.removeEventListener(ev.type, a[i].fn); if (typeof a[i].fn === 'function') a[i].fn.call(c, ev); else a[i].fn.handleEvent(ev); }
++				var h = c['on' + (ev && ev.type)]; if (typeof h === 'function') h.call(c, ev);
++				return true;
++			};
++			Object.defineProperty(c, 'onchange', { value: null, writable: true, configurable: true, enumerable: true });
++		})(n.connection);
++	}
+ 	/* Web Locks, single-tab: a lock is always free; requests run in order. */
+ 	var chain = Promise.resolve();
+ 	prop(n, 'locks', { request: function (name, opts, cb) {
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -8371,13 +8371,30 @@
+ "\t * in the top realm: a cross-realm live child DOM is out of scope for\n"
+ "\t * Phase 0 (the sign-in flows route through postMessage, not DOM reach-\n"
+ "\t * in). */\n"
++"\t/* Patch 909: a frame with no live document yet still has a\n"
++"\t * document in a browser -- the about:blank one: an <html> with an\n"
++"\t * empty <head> and <body>, readyState 'complete'. This stand-in\n"
++"\t * answered head / body / documentElement as null, so code that\n"
++"\t * reads iframe.contentDocument.head.childNodes on load (es-module-\n"
++"\t * shims, on old.reddit) threw 'childNodes' of null before the\n"
++"\t * frame's own document arrived. Give it the real empty elements. */\n"
+ "\tfunction shimDoc(label) {\n"
++"\t\tvar html = null, head = null, body = null;\n"
++"\t\ttry {\n"
++"\t\t\thtml = g.document.createElement('html');\n"
++"\t\t\thead = g.document.createElement('head');\n"
++"\t\t\tbody = g.document.createElement('body');\n"
++"\t\t\tif (html && html.appendChild) { html.appendChild(head); html.appendChild(body); }\n"
++"\t\t} catch (e) { /* keep the nulls rather than throw */ }\n"
+ "\t\treturn {\n"
+-"\t\t\tdocumentURI: '', documentElement: null, body: null, head: null,\n"
++"\t\t\tdocumentURI: 'about:blank', nodeType: 9, readyState: 'complete',\n"
++"\t\t\tdocumentElement: html, body: body, head: head,\n"
+ "\t\t\tgetElementById: function () { return null; },\n"
++"\t\t\tgetElementsByTagName: function () { return []; },\n"
+ "\t\t\tquerySelector: function () { return null; },\n"
+ "\t\t\tquerySelectorAll: function () { return []; },\n"
+-"\t\t\tcreateElement: function () { return null; }\n"
++"\t\t\tcreateElement: function (n) { return g.document.createElement(n); },\n"
++"\t\t\tcreateTextNode: function (t) { return g.document.createTextNode(t); }\n"
+ "\t\t};\n"
+ "\t}\n"
+ "\n"
+@@ -8762,7 +8779,10 @@
+ "\t\t\t\t\t * key is never collected (QuickJS asserted at exit) */\n"
+ "\t\t\t\t\tvar w = el.__vitaLocalWin, doc = null;\n"
+ "\t\t\t\t\tif (w) return w;\n"
+-"\t\t\t\t\ttry { doc = g.document.implementation.createHTMLDocument(''); } catch (e) { /* */ }\n"
++"\t\t\t\t\t/* Patch 909: no title argument: '' put an empty\n"
++"\t\t\t\t\t * <title> into the head, and a frame's first\n"
++"\t\t\t\t\t * document has an empty one */\n"
++"\t\t\t\t\ttry { doc = g.document.implementation.createHTMLDocument(); } catch (e) { /* */ }\n"
+ "\t\t\t\t\tif (doc) {\n"
+ "\t\t\t\t\t\ttry { if (doc.readyState !== 'complete') Object.defineProperty(doc, 'readyState', { value: 'complete', configurable: true }); } catch (e) { /* */ }\n"
+ "\t\t\t\t\t}\n"
+@@ -8952,8 +8972,40 @@
+ "\t} });\n"
+ "\tprop(n, 'clipboard', { writeText: function () { return Promise.resolve(); }, readText: denied,\n"
+ "\t\twrite: function () { return Promise.resolve(); }, read: denied });\n"
++"\t/* Patch 909: storage.getDirectory() (OPFS) was missing, and claude.ai's\n"
++"\t * sign-in, which clears its files there, threw \"not a function\". There\n"
++"\t * is no such store here: it is refused, as a browser may (files held\n"
++"\t * in memory would say \"saved\" and be gone with the page). */\n"
+ "\tprop(n, 'storage', { estimate: function () { return Promise.resolve({ quota: 64 * 1048576, usage: 0 }); },\n"
+-"\t\tpersist: function () { return Promise.resolve(false); }, persisted: function () { return Promise.resolve(false); } });\n"
++"\t\tpersist: function () { return Promise.resolve(false); }, persisted: function () { return Promise.resolve(false); },\n"
++"\t\tgetDirectory: function () { return Promise.reject(new DOMException('No private file system here', 'SecurityError')); } });\n"
++"\t/* Patch 909: navigator.connection is a NetworkInformation\n"
++"\t * EventTarget. The C block sets it as a bare\n"
++"\t * {effectiveType, downlink, rtt} object, so code that listens\n"
++"\t * for 'change' on it (planebasin, on arstechnica) threw\n"
++"\t * 'not a function'. Give it the event surface and saveData. */\n"
++"\tif (n.connection && typeof n.connection.addEventListener !== 'function') {\n"
++"\t\t(function (c) {\n"
++"\t\t\tvar ls = {};\n"
++"\t\t\ttry { if (c.saveData === undefined) Object.defineProperty(c, 'saveData', { value: false, configurable: true, enumerable: true }); } catch (e) { /* */ }\n"
++"\t\t\tc.addEventListener = function (type, fn, opts) {\n"
++"\t\t\t\tif (!fn) return;\n"
++"\t\t\t\tvar a = ls[type] = ls[type] || [];\n"
++"\t\t\t\tif (!a.some(function (r) { return r.fn === fn; })) a.push({ fn: fn, once: !!(opts && opts.once) });\n"
++"\t\t\t};\n"
++"\t\t\tc.removeEventListener = function (type, fn) {\n"
++"\t\t\t\tvar a = ls[type]; if (!a) return;\n"
++"\t\t\t\tls[type] = a.filter(function (r) { return r.fn !== fn; });\n"
++"\t\t\t};\n"
++"\t\t\tc.dispatchEvent = function (ev) {\n"
++"\t\t\t\tvar a = (ls[ev && ev.type] || []).slice();\n"
++"\t\t\t\tfor (var i = 0; i < a.length; i++) { if (a[i].once) c.removeEventListener(ev.type, a[i].fn); if (typeof a[i].fn === 'function') a[i].fn.call(c, ev); else a[i].fn.handleEvent(ev); }\n"
++"\t\t\t\tvar h = c['on' + (ev && ev.type)]; if (typeof h === 'function') h.call(c, ev);\n"
++"\t\t\t\treturn true;\n"
++"\t\t\t};\n"
++"\t\t\tObject.defineProperty(c, 'onchange', { value: null, writable: true, configurable: true, enumerable: true });\n"
++"\t\t})(n.connection);\n"
++"\t}\n"
+ "\t/* Web Locks, single-tab: a lock is always free; requests run in order. */\n"
+ "\tvar chain = Promise.resolve();\n"
+ "\tprop(n, 'locks', { request: function (name, opts, cb) {\n"

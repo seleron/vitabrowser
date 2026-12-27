@@ -39833,3 +39833,21 @@ A second correction: the text of a shadow tree has no counterpart among its host
 **Left.** Eight of the 50 windows still have a trial that ends differently. And, older than this unit: a child put into an element with a shadow tree takes the shadow tree's own blocks off the page (`text<div>one</div>` as the shadow tree, a `<p>` added to the host: 19 px in place of 38).
 
 **Gate.** gate908.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 909: three exceptions of real sites
+
+(Worker unit 901, by the local model; reviewed, changed and landed under this number.)
+
+| site | what threw | now |
+|---|---|---|
+| old.reddit.com | es-module-shims reads `iframe.contentDocument.head.childNodes`; `head` was null in a frame that had no document yet | an empty document, as in browsers: `html`, `head`, `body`. 2 exceptions a load before, 0 now |
+| claude.ai | `navigator.storage.getDirectory` was not a function | it is there and refuses with a `SecurityError`. 4 a load before, 0 now; the refusal itself is still written to our log as an unhandled rejection |
+| arstechnica.com | `navigator.connection.addEventListener` was not a function | `connection` has its events, `onchange` and `saveData`. 1 a load before, 0 now |
+
+**Changed in review.** The first version kept a file system in memory for `getDirectory()`. A site would have been told that its data was saved, and it was gone with the page; it also wrote an `ArrayBuffer` as the text `[object ArrayBuffer]` and took memory the Vita does not have. There is no such store here, so the call is refused, which a site has to expect anyway. `connection` added the same listener twice and did not take objects with `handleEvent`; it does now what browsers do.
+
+**Test.** `JS-909-exceptions`: 32 of 32, as in Chromium; 14 of 27 before (it stopped at the first exception).
+
+**Left.** `crypto.subtle.importKey` takes only HMAC keys: 5 rejections a load on arstechnica.com and claude.ai.
+
+**Gate.** gate909.log exit 0, on the stack through the unit before it.
