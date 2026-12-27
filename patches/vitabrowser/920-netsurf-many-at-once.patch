@@ -1,0 +1,172 @@
+# netsurf: more than 16 requests, 32 messages and 8192 changes at once (patch 920)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 919)
+#
+#
+# The 17th XHR or fetch at one time was a network error. Slots are made 16 at a
+# time now, up to 1024; content/fetch.c says how many go out together, as for
+# all. The 33rd message between frames was lost; 8192 fit now, and two frames
+# that answer each other for ever leave the page its time. Observers get up to
+# 65536 changes at once. The 33rd picture not in the page was not fetched and
+# got no event; that cap is 4096 now.
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -1688,7 +1688,10 @@
+  * report DONE again; it is freed with the content.
+  */
+ 
+-#define IMG_DETACHED_MAX 32	/**< detached fetches in flight per page */
++/* detached fetches in flight per page. Unit 920: it was 32, and the 33rd was not
++ * fetched and got no event: a script that waits for its pictures waited for
++ * ever. content/fetch.c says how many go out together. */
++#define IMG_DETACHED_MAX 4096
+ #define IMG_KEPT_MAX 24		/**< patch 251: detached images kept decoded */
+ 
+ struct html_img_state {
+diff --git a/content/handlers/javascript/quickjs/macos9_js_fetch.c b/content/handlers/javascript/quickjs/macos9_js_fetch.c
+--- a/content/handlers/javascript/quickjs/macos9_js_fetch.c
++++ b/content/handlers/javascript/quickjs/macos9_js_fetch.c
+@@ -77,7 +77,13 @@
+ #include "macsurf_qjs.h"
+ #include "macos9_js_fetch.h"
+ 
+-#define QJS_XHR_MAX          16
++/* Unit 920: 16 requests at once were all there were, and the 17th was a network
++ * error: a page that asks for 60 things together got 16. They are made 16 at a
++ * time now, and a slot stays where it is (its fetch and callbacks point at it).
++ * How many go out together is for content/fetch.c to say, as for all. */
++#define QJS_XHR_CHUNK        16
++#define QJS_XHR_CHUNKS       64
++#define QJS_XHR_MAX          (QJS_XHR_CHUNK * s_xhr_chunks)
+ #define QJS_XHR_MAX_BYTES    (4L * 1024L * 1024L)
+ #define QJS_XHR_MAX_HDR_BYTES (256L * 1024L)
+ #define QJS_XHR_MAX_HOPS     6
+@@ -127,7 +133,9 @@
+ 	long received;
+ };
+ 
+-static struct qjs_xhr_slot s_xhr_arena[QJS_XHR_MAX];
++static struct qjs_xhr_slot *s_xhr_chunk[QJS_XHR_CHUNKS];
++static int s_xhr_chunks = 0;
++#define XHR_SLOT(i) (&s_xhr_chunk[(i) / QJS_XHR_CHUNK][(i) % QJS_XHR_CHUNK])
+ static int s_xhr_next_id = 1;
+ 
+ /* Patch 131: xhr_deliver runs a pending progress tick first. */
+@@ -169,17 +177,25 @@
+ static struct qjs_xhr_slot *
+ xhr_slot_alloc(void)
+ {
++	struct qjs_xhr_slot *s;
+ 	int i;
+-	for (i = 0; i < QJS_XHR_MAX; i++) {
+-		if (!s_xhr_arena[i].used) {
+-			memset(&s_xhr_arena[i], 0, sizeof(struct qjs_xhr_slot));
+-			s_xhr_arena[i].used = 1;
+-			s_xhr_arena[i].id = s_xhr_next_id++;
+-			if (s_xhr_next_id <= 0) s_xhr_next_id = 1;
+-			return &s_xhr_arena[i];
+-		}
+-	}
+-	return NULL;
++
++	for (i = 0; i < QJS_XHR_MAX && XHR_SLOT(i)->used; i++)
++		;
++	if (i == QJS_XHR_MAX) {
++		if (s_xhr_chunks == QJS_XHR_CHUNKS)
++			return NULL;
++		s_xhr_chunk[s_xhr_chunks] = calloc(QJS_XHR_CHUNK, sizeof(*s));
++		if (s_xhr_chunk[s_xhr_chunks] == NULL)
++			return NULL;
++		s_xhr_chunks++;
++	}
++	s = XHR_SLOT(i);
++	memset(s, 0, sizeof(*s));
++	s->used = 1;
++	s->id = s_xhr_next_id++;
++	if (s_xhr_next_id <= 0) s_xhr_next_id = 1;
++	return s;
+ }
+ 
+ static struct qjs_xhr_slot *
+@@ -188,8 +204,8 @@
+ 	int i;
+ 	if (id <= 0) return NULL;
+ 	for (i = 0; i < QJS_XHR_MAX; i++) {
+-		if (s_xhr_arena[i].used && s_xhr_arena[i].id == id)
+-			return &s_xhr_arena[i];
++		if (XHR_SLOT(i)->used && XHR_SLOT(i)->id == id)
++			return XHR_SLOT(i);
+ 	}
+ 	return NULL;
+ }
+@@ -1065,9 +1081,9 @@
+ 	if (s == NULL) {
+ 		nsurl_unref(url);
+ 		JS_FreeCString(ctx, method_c);
+-		JS_FreeCString(ctx, url_c);
+ 		macsurf_debug_log_writef("LIFE xhr send: arena full, url=%s",
+ 				url_c);
++		JS_FreeCString(ctx, url_c);
+ 		return JS_NewInt32(ctx, -1);
+ 	}
+ 
+@@ -1215,9 +1231,9 @@
+ 	s = xhr_slot_alloc();
+ 	if (s == NULL) {
+ 		nsurl_unref(url);
+-		JS_FreeCString(ctx, url_c);
+ 		macsurf_debug_log_writef("WORK beacon send: arena full, url=%s",
+ 				url_c);
++		JS_FreeCString(ctx, url_c);
+ 		return JS_FALSE;
+ 	}
+ 
+@@ -1294,8 +1310,8 @@
+ 	int i;
+ 	if (old_ctx == NULL) return;
+ 	for (i = 0; i < QJS_XHR_MAX; i++) {
+-		if (s_xhr_arena[i].used && s_xhr_arena[i].ctx == old_ctx) {
+-			xhr_slot_release(&s_xhr_arena[i]);
++		if (XHR_SLOT(i)->used && XHR_SLOT(i)->ctx == old_ctx) {
++			xhr_slot_release(XHR_SLOT(i));
+ 		}
+ 	}
+ }
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -3613,7 +3613,7 @@
+ 	char *source_label;		/* name of the peer shim window for .source */
+ 	struct qjs_xrealm_msg *next;
+ };
+-#define QJS_XREALM_QUEUE_MAX 32
++#define QJS_XREALM_QUEUE_MAX 8192	/* unit 920: 32, and the 33rd was lost */
+ static struct qjs_xrealm_msg *g_qjs_xrealm_head = NULL;
+ static struct qjs_xrealm_msg **g_qjs_xrealm_tail = &g_qjs_xrealm_head;
+ static int g_qjs_xrealm_count = 0;
+@@ -3712,7 +3712,14 @@
+ static void qjs_xrealm_drain(void)
+ {
+ 	struct qjs_xrealm_msg *m;
+-	while ((m = g_qjs_xrealm_head) != NULL) {
++	double t0 = macsurf_qjs_get_now();
++	int given = 0;
++
++	/* unit 920: two frames that answer each other keep the queue full: a
++	 * pump's time for them, the rest with the next one */
++	while ((m = g_qjs_xrealm_head) != NULL &&
++	       (given++ == 0 ||
++		macsurf_qjs_get_now() - t0 < QJS_PUMP_BUDGET_MS)) {
+ 		struct jsheap *dest = m->dest;
+ 		g_qjs_xrealm_head = m->next;
+ 		g_qjs_xrealm_count--;
+@@ -8846,7 +8853,7 @@
+ /* A page that churns the DOM with an observer that never yields must
+  * not grow the queue without bound: past this, records are dropped
+  * (counted, logged once per drain). */
+-#define QJS_MO_MAX_QUEUED 8192u
++#define QJS_MO_MAX_QUEUED 65536u
+ 
+ static void qjs_mo_free(struct qjs_mo_rec *r)
+ {

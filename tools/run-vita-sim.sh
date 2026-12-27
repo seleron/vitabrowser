@@ -1114,6 +1114,7 @@ NET-js-914 http://127.0.0.1:$HP/JS-914-left-running.html
 NET-js-915 http://127.0.0.1:$HP/JS-915-text-observed.html
 NET-js-916 http://127.0.0.1:$HP/JS-916-frames-taken-out.html
 NET-js-919 http://127.0.0.1:$HP/JS-919-many-items.html
+NET-js-920 http://127.0.0.1:$HP/JS-920-many-at-once.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5291,6 +5292,11 @@ r919=$(pgseg NET-js-919 | grep -o 'gw title: L919:.*' | tail -1)
 echo "  NET-js-919 (JS-919-many-items): ${r919:-no result} (gw title: L919: 28/28)"
 pgseg NET-js-919 | grep -o '\[js\] L919 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r919" = "gw title: L919: 28/28" ] || fail "flex containers of more than 512 items (JS-919-many-items)"
+# unit 920: many requests, messages and changes at once
+r920=$(pgseg NET-js-920 | grep -o 'gw title: L920:.*' | tail -1)
+echo "  NET-js-920 (JS-920-many-at-once): ${r920:-no result} (gw title: L920: 13/13)"
+pgseg NET-js-920 | grep -o '\[js\] L920 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r920" = "gw title: L920: 13/13" ] || fail "many requests, messages and changes at once (JS-920-many-at-once)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

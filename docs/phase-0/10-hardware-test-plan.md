@@ -39907,3 +39907,22 @@ Over 512 items a flex container fell back to plain blocks, and the fallback stop
 **Left.** Boxes have whole pixels: 800 items that share 400 px get 0 each.
 
 **Gate.** gate919.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 920: many requests, messages and changes at once
+
+Found with a page that goes past each fixed limit in turn (after unit 913, where a full table had gone unnoticed).
+
+| what | limit before | what came after it | now |
+|---|---|---|---|
+| XHR and fetch at one time | 16 | a network error at once | 1024; how many go out together is still up to `content/fetch.c` |
+| pictures a script loads that are not in the page (`new Image()`) | 32 | not fetched, and no event: a page that waits for its pictures waited for ever | 4096 |
+| messages between frames not yet delivered | 32 | lost | 8192 |
+| changes not yet delivered to observers | 8192 | lost | 65536 |
+
+Messages were delivered until none was left, so two frames that answered each other for ever would have stopped the page. They get 10 ms a turn now, as timers do.
+
+**Test.** `JS-920-many-at-once`: 17 and 150 fetches, 60 XHRs, 40 given up, 500 and 700 messages in order, 200 pictures, an endless exchange beside a page's timers, 20000 changes; 13 of 13, as in Chromium.
+
+**Left.** An answer over 4 MB and more than 32 request headers are still refused; eight frames made by scripts; four workers were not tried.
+
+**Gate.** gate920.log exit 0, on the stack through the unit before it.
