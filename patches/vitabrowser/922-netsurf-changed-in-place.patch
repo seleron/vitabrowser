@@ -1,0 +1,291 @@
+# netsurf: what a script's changes left wrong on the page (patch 922)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 920)
+#
+#
+# A child given to an element with a shadow tree, or taken from it, was looked
+# for among the boxes of the shadow tree: part of what was drawn went away. The
+# same for text in a slot, a changed slot attribute and a slot's name. Also: a
+# custom property set on an element did not reach what reads it with var(), a
+# paragraph kept the line breaks of an earlier width, a block taken out of a
+# float stayed, and width, height, size, colspan, rowspan, rows and cols kept the
+# box made before.
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -4166,7 +4166,10 @@
+  * children are never assigned (patch 677 dropped the WIP's fallback
+  * that drew them after the root's own content -- <relative-time>).
+  * An empty root still falls back to them in vb_composed_first_child. */
+-static bool vb_root_has_slot(dom_node *sr)
++/* exported (box_construct.h): html.c's block-change path needs to know
++ * whether a host's shadow root has a <slot>, to tell composed children
++ * from light children that are drawn nowhere (patch 910) */
++bool vb_root_has_slot(dom_node *sr)
+ {
+ 	dom_node *n = NULL, *next = NULL;
+ 	int steps = 0;
+diff --git a/content/handlers/html/box_construct.h b/content/handlers/html/box_construct.h
+--- a/content/handlers/html/box_construct.h
++++ b/content/handlers/html/box_construct.h
+@@ -118,6 +118,8 @@
+  * borrow mutable state from the live layout context. */
+ /** The slot of a shadow tree that a child of its host is in; borrowed */
+ struct dom_node *vb_assigned_slot(struct dom_node *sr, struct dom_node *c);
++/* does a shadow root hold a <slot> (anywhere in it)? */
++bool vb_root_has_slot(struct dom_node *sr);
+ 
+ css_select_results *box_get_style_with_select_ctx(struct html_content *c,
+ 		css_select_ctx *select_ctx,
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -13811,6 +13811,92 @@
+ 	struct box *gen_first = NULL, *gen_last = NULL;	/* unit 902 */
+ 	struct box *line_first, *line_last;
+ 	bool alone_first = false, alone_last = false;
++	/* Patch 910: pnode is a shadow host. Its box's children are the
++	 * shadow root's (composed) children -- a box whose DOM parent is
++	 * the shadow root is kept, as one whose parent is pnode (an
++	 * assigned light child lifted to this level) -- and a light child
++	 * assigned to no <slot> has no box and is drawn nowhere. The
++	 * scans below are composed-aware for such a host; a light child
++	 * in or out of a slot rebuilds the host alone (not the page), as
++	 * its box belongs where the slot is, not among the light
++	 * children. A host with no slot takes no light child, so a
++	 * child-list change on it changes nothing drawn and falls
++	 * through to the no-op below, which answers with no rebuild. */
++	extern dom_node *vb_shadow_root_of(dom_node *n);
++	dom_node *host_sr = vb_shadow_root_of(pnode);
++	bool host_fallback = false;
++	if (host_sr != NULL) {
++		dom_node *fc = NULL;
++		host_fallback = dom_node_get_first_child(host_sr, &fc) ==
++			DOM_NO_ERR && fc == NULL && !vb_root_has_slot(host_sr);
++		if (fc != NULL)
++			dom_node_unref(fc);
++		/* An empty shadow root with no <slot> falls back to its
++		 * light children (vb_composed_first_child): they are
++		 * composed children and the scans below handle them as
++		 * ordinary children, so this special case is only for a
++		 * root that draws its own content. */
++		if (!host_fallback && pbox->parent != NULL &&
++		    pbox->object == NULL && !HTML_RL_FRAME(pbox) &&
++		    pnode == html_rl_childlist_parent) {
++			bool assigned_any = false, new_assigned = false;
++			bool stale_box = false;
++			dom_node *ch = NULL, *nx;
++			if (dom_node_get_first_child(pnode, &ch) == DOM_NO_ERR) {
++				while (ch != NULL) {
++					dom_node_type ct;
++					if (dom_node_get_node_type(ch, &ct) ==
++					    DOM_NO_ERR &&
++					    ct == DOM_ELEMENT_NODE &&
++					    vb_assigned_slot(host_sr, ch) != NULL) {
++						assigned_any = true;
++						if (box_for_node(ch) == NULL)
++							new_assigned = true;
++					}
++					/* text has no box to be found by: it may
++					 * be new, or beside what is */
++					if (ct == DOM_TEXT_NODE &&
++					    !html_rl_text_is_space(ch) &&
++					    vb_assigned_slot(host_sr, ch) != NULL)
++						new_assigned = true;
++					nx = NULL;
++					if (dom_node_get_next_sibling(ch, &nx) !=
++					    DOM_NO_ERR)
++						nx = NULL;
++					dom_node_unref(ch);
++					ch = nx;
++				}
++			}
++			for (b = pbox->children; b != NULL && !stale_box; b = b->next) {
++				if (b->node != NULL) {
++					dom_node *par = NULL;
++					if (dom_node_get_parent_node(b->node, &par) ==
++					    DOM_NO_ERR) {
++						if (par == NULL)
++							stale_box = true;
++						else
++							dom_node_unref(par);
++					}
++				}
++			}
++			/* what was taken out may have been in any slot */
++			if (new_assigned || (html_rl_childlist_removal &&
++			    (assigned_any || stale_box ||
++			     vb_root_has_slot(host_sr)))) {
++				if (html_rl_noop_only || pbox->type != BOX_BLOCK) {
++					why = "a light child in or out of a slot";
++					macsurf_debug_log_writef("LIFE rebuild "
++						"local: not placed here (%s)", why);
++					goto decline;
++				}
++				macsurf_debug_log_writef("LIFE rebuild local: a light "
++					"child in or out of a slot, the host built again "
++					"whole");
++				return html_rl_block_whole(c, pnode, pbox, t0,
++					"a light child in or out of a slot: the host");
++			}
++		}
++	}
+ 
+ /* patch 439: in 408's flex child-list mode a reason here is not a decline:
+  * the box is built again whole (see decline:) */
+@@ -13868,7 +13954,8 @@
+ 					RL_BNO("dom error");
+ 				if (parent != NULL)
+ 					dom_node_unref(parent);
+-				if (parent == pnode)
++				if (parent == pnode ||
++				    (host_sr != NULL && parent == host_sr))
+ 					continue;
+ 				if (nrem == HTML_RL_MAX_CHANGES ||
+ 				    html_rl_subtree_objects(e->children) ||
+@@ -13938,7 +14025,10 @@
+ 			RL_BNO("dom error");
+ 		if (parent != NULL)
+ 			dom_node_unref(parent);
+-		if (parent != pnode) {
++		if (parent != pnode && !(host_sr != NULL && parent == host_sr)) {
++			/* patch 910: a shadow root's child is kept, as an
++			 * assigned light child is: only a box whose element
++			 * left (parent NULL) is removed */
+ 			/* patch 368: form controls may go (released below) */
+ 			if (nrem == HTML_RL_MAX_CHANGES ||
+ 			    html_rl_subtree_frames(b->children) ||
+@@ -14018,10 +14108,21 @@
+ 			RL_BNO("dom error");
+ 		}
+ 		if (type == DOM_TEXT_NODE && !html_rl_text_is_space(n)) {
++			/* Patch 910: light text assigned to no slot is drawn
++			 * nowhere -- the shadow root's text is not a light
++			 * child at all */
++			if (host_sr != NULL && !host_fallback)
++				goto next_node;
+ 			dom_node_unref(n);
+ 			RL_BNO("text among the blocks");
+ 		}
+ 		if (type == DOM_ELEMENT_NODE) {
++			/* Patch 910: a light child assigned to no <slot> has
++			 * no box and is never built: building it (as the scan
++			 * below would) draws it where a fresh build does not */
++			if (host_sr != NULL && !host_fallback &&
++			    vb_assigned_slot(host_sr, n) == NULL)
++				goto next_node;
+ 			b = box_for_node(n);
+ 			if (b != NULL && b->parent == pbox)
+ 				kept++;		/* patch 502 */
+@@ -17782,6 +17883,15 @@
+ 		}
+ 	}
+ 	css_select_results_destroy(ns);
++	/* Patch 910: a custom property set on the element (e.g. --w) does
++	 * not change the element's own computed style, but descendants
++	 * reading it through var() do change: the environment is part of
++	 * what the box holds, as html_rl_attr_change_noop already asks.
++	 * Without this, a style change that only sets a custom property
++	 * was answered as nothing to rebuild and var() users kept the
++	 * old width. */
++	if (same && !css_custom_env_equal(env, b->custom_env))
++		same = false;
+ 	if (env != NULL)
+ 		css_custom_env_unref(env);
+ 	return same;
+@@ -19658,6 +19768,34 @@
+ 	return false;
+ }
+ 
++/* Unit 922: the slot attribute of a shadow host's child, or the name of a
++ * <slot>: the element goes to another place, or to none */
++static bool html_rl_attr_moves_slot(dom_node *n, const char *name)
++{
++	extern dom_node *vb_shadow_root_of(dom_node *n);
++	dom_node *up = NULL;
++	dom_string *tag = NULL;
++	bool r = false;
++
++	if (name == NULL)
++		return false;
++	if (strcasecmp(name, "slot") == 0) {
++		if (dom_node_get_parent_node(n, &up) == DOM_NO_ERR &&
++		    up != NULL) {
++			r = vb_shadow_root_of(up) != NULL;
++			dom_node_unref(up);
++		}
++	} else if (strcasecmp(name, "name") == 0) {
++		if (dom_node_get_node_name(n, &tag) == DOM_NO_ERR &&
++		    tag != NULL) {
++			r = dom_string_byte_length(tag) == 4 &&
++				strncasecmp(dom_string_data(tag), "slot", 4) == 0;
++			dom_string_unref(tag);
++		}
++	}
++	return r;
++}
++
+ int html_reconvert_local_attr(struct content *base_c, void *vnode,
+ 		const char *attr_name);
+ int html_reconvert_local_attr(struct content *base_c, void *vnode,
+@@ -19665,6 +19803,8 @@
+ {
+ 	int r;
+ 
++	if (html_rl_attr_moves_slot((dom_node *)vnode, attr_name))
++		return 1;
+ 	/* Patch 468: an inert attribute (data-*, aria-*, role ...) that no
+ 	 * sheet can see (310's gate let it through) on an element whose own
+ 	 * box is an object or replaced (youtube's display:block <img>:
+@@ -19684,6 +19824,23 @@
+ 			return 0;
+ 		}
+ 	}
++	/* Patch 910: width / height / size / colspan / rowspan / rows /
++	 * cols feed box construction (a replaced element's dimensions,
++	 * a control's size, a cell's span), not the computed style. A
++	 * restyle of the holding block kept the box built with the old
++	 * attribute (trial 697: an <img> kept its old width and its
++	 * flex siblings took the wrong share; trial 363: an <input>
++	 * kept its old size). Decline to the full rebuild, which builds
++	 * the box from the DOM as it is. */
++	if (attr_name != NULL &&
++	    (strcasecmp(attr_name, "width") == 0 ||
++	     strcasecmp(attr_name, "height") == 0 ||
++	     strcasecmp(attr_name, "size") == 0 ||
++	     strcasecmp(attr_name, "colspan") == 0 ||
++	     strcasecmp(attr_name, "rowspan") == 0 ||
++	     strcasecmp(attr_name, "rows") == 0 ||
++	     strcasecmp(attr_name, "cols") == 0))
++		return 1;
+ 	html_rl_attr_mark_node = html_rl_attr_inert(attr_name) ?
+ 		(dom_node *) vnode : NULL;
+ 	r = html_reconvert_local_change(base_c, vnode, false, NULL);
+@@ -21149,6 +21306,8 @@
+ 		macsurf_debug_log_writef("LIFE rebuild local: id change on an "
+ 			"element with a box, no sibling rule names an id");
+ 	}
++	if (html_rl_attr_moves_slot((dom_node *)vnode, attr_name))
++		return -1;
+ 	for (k = 0; attr_name[k] != '\0'; k++)
+ 		name[k] = (char)tolower((unsigned char)attr_name[k]);
+ 	name[k] = '\0';
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -2395,8 +2395,13 @@
+ 			continue;
+ 		/* the pieces after it still have the box's first text */
+ 		text = n->text - n->text_before + b->text_before;
+-		if (b->text == text)
+-			continue;
++		/* Patch 910: undo every split the line layout made, not
++		 * only hyphen breaks. A re-layout of reused boxes met
++		 * the pieces as separate words and broke the line
++		 * between them, a line the first layout had not needed
++		 * (trial 402: a paragraph 20 px taller after an
++		 * unrelated removal). Merging restores the text as
++		 * constructed, and layout_line splits it afresh. */
+ 		b->text = text;
+ 		b->length = n->text + n->length - text;
+ 		b->space = n->space;

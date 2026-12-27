@@ -39926,3 +39926,24 @@ Messages were delivered until none was left, so two frames that answered each ot
 **Left.** An answer over 4 MB and more than 32 request headers are still refused; eight frames made by scripts; four workers were not tried.
 
 **Gate.** gate920.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 922: what a script's changes still left wrong on the page
+
+Worker unit 910 (pi), corrected in review. An element with a shadow tree showed part of its content only after a script gave it a child: 38 px high, then 19. The rebuild in place compared the host's boxes, which are the shadow tree's, with the host's own children.
+
+| what | before | now |
+|---|---|---|
+| a child in or out of a slot | the shadow tree was taken for removed | the host is built again; a child that is in no slot costs nothing |
+| text in a slot, the `slot` attribute, a slot's `name` (found in review) | the page stayed as it was | the host, or the page, is built again |
+| `--w` set on an element | what reads it with `var()` kept the old value | restyled |
+| a paragraph laid out again | broke where a narrower layout had broken it | broken afresh |
+| an element taken out of a float | stayed | goes |
+| `width`, `height`, `size`, `colspan`, `rowspan`, `rows`, `cols` | the box made with the old value stayed | the page is built again |
+
+**Test.** `JS-922-left-over` 30 of 30 (23 without the shadow root lookup). `JS-922-shadow-random`: 24 hosts of ten shadow trees and seven kinds of display, five random changes each, compared with the same host built anew: 120 of 120 as in Chromium; the build before stops at 104 of 109, the worker's version at 108 of 111. `JS-882-random` in 50 windows of 20 trials: 46 right, 42 before.
+
+**Left.** An empty flex box in a shadow tree keeps 8 px after its last child has gone (3 of 592 random steps). Four trials of `JS-882-random` (45, 133, 659, 905) end with a flex item 2 to 20 px off when others ran before them.
+
+**All pages.** Pictures of 963 pages against Chromium's (with unit 923): mean distance 0.917 before and 0.919 now, the difference on two pages that print measured times; no page with more failed rows than before. The address checker has no report on 343 pages.
+
+**Gate.** gate922.log exit 0, on the stack through the unit before it.

@@ -1115,6 +1115,8 @@ NET-js-915 http://127.0.0.1:$HP/JS-915-text-observed.html
 NET-js-916 http://127.0.0.1:$HP/JS-916-frames-taken-out.html
 NET-js-919 http://127.0.0.1:$HP/JS-919-many-items.html
 NET-js-920 http://127.0.0.1:$HP/JS-920-many-at-once.html
+JS-922-left-over file:///app0:/testpages/JS-922-left-over.html
+JS-922-shadow-random file:///app0:/testpages/JS-922-shadow-random.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5297,6 +5299,16 @@ r920=$(pgseg NET-js-920 | grep -o 'gw title: L920:.*' | tail -1)
 echo "  NET-js-920 (JS-920-many-at-once): ${r920:-no result} (gw title: L920: 13/13)"
 pgseg NET-js-920 | grep -o '\[js\] L920 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r920" = "gw title: L920: 13/13" ] || fail "many requests, messages and changes at once (JS-920-many-at-once)"
+# unit 922: what a script's changes left wrong, most of it in shadow hosts
+r922=$(pgseg JS-922-left-over | grep -o 'gw title: C922:.*' | tail -1)
+echo "  JS-922-left-over: ${r922:-no result} (gw title: C922: 30/30)"
+[ "$r922" = "gw title: C922: 30/30" ] || fail "a light child in or out of a slot (JS-922-left-over)"
+n922=$(pgseg JS-922-left-over | grep -c 'the host built again whole')
+echo "  JS-922-left-over: $n922 host rebuilds for the changes that draw (5)"
+[ "$n922" = 5 ] || fail "a shadow host built again for a light child that is not drawn"
+s922=$(pgseg JS-922-shadow-random | grep -o 'gw title: L922:.*' | tail -1)
+echo "  JS-922-shadow-random: ${s922:-no result} (gw title: L922: 120/120)"
+[ "$s922" = "gw title: L922: 120/120" ] || fail "a changed shadow host is not like one built anew (JS-922-shadow-random)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
