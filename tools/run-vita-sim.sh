@@ -1102,6 +1102,7 @@ JS-895-class-deeper file:///app0:/testpages/JS-895-class-deeper.html
 QC-896-followups file:///app0:/testpages/QC-896-followups.html
 JS-897-corrections file:///app0:/testpages/JS-897-corrections.html
 JS-897-brackets file:///app0:/testpages/JS-897-brackets.html
+JS-898-hidden-sibling file:///app0:/testpages/JS-898-hidden-sibling.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5219,6 +5220,10 @@ r897=$(pgseg JS-897-corrections | grep -o 'gw title: C897:.*' | tail -1)
 b897=$(pgseg JS-897-brackets | grep -o 'gw title: B897:.*' | tail -1)
 echo "  JS-897: ${r897:-no result} (gw title: C897: 7/7); ${b897:-no result} (gw title: B897: right)"
 [ "$r897" = "gw title: C897: 7/7" ] && [ "$b897" = "gw title: B897: right" ] || fail "corrections to the QC patches 889 and 896"
+# unit 898: an element without a box is taken out from before one that a + or ~ rule styles for it
+r898=$(pgseg JS-898-hidden-sibling | grep -o 'gw title: H898:.*' | tail -1)
+echo "  JS-898-hidden-sibling: ${r898:-no result} (gw title: H898: 80/80)"
+[ "$r898" = "gw title: H898: 80/80" ] || fail "a hidden element taken out before a sibling rule's element"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

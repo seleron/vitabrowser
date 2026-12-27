@@ -39717,3 +39717,15 @@ blocks speed/reliability. Do not land wholesale for parity alone.
 **Left.** The count of bitmaps and the freed document were measured with counters put in for it; the gate does not check them. 896's own gate had ended with `GATE_EXIT:1` where it was made; this unit's gate is the first full one for it here.
 
 **Gate.** gate897.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 898: a hidden element taken out, and the sibling styled for it
+
+**Before.** With `.t + .t { margin-left: 9px }`, taking out a hidden first `.t` left the second one its margin, until something else built it again. The same with `~`, and with a script element between two `.t`, which hides the first from the second. The local rebuild asks such rules about the elements that came and went; one without a box had left no trace, and was not asked about. Found with JS-882-random, trial 651.
+
+**Now** the place it was taken from, which is kept since 380, is used: if a `+` rule can style the element after it, or a `~` rule any later one, the parent is built again whole, as it is for an element with a box.
+
+**Test.** `JS-898-hidden-sibling`: eight lists, each alone and with four other changes in the same batch, before or after it: 80 of 80, as in Chromium, 48 before. Of 400 trials of JS-882-random (501-900) 651 is right now, the others as before. 192 other random pages, and 180 more on top of 897, end as built anew. 944 pages looked at against 895: none worse; `QC-889-followups` did not end in the sandbox, whose libdom was older; on top of 897 it does. 274 pages under ASan and UBSan: no report. On 44 live sites the parent is built again as often as before, 14 times in all.
+
+**Left.** Trials 697, 715, 735 and 886 of JS-882-random: a block keeps its height after one in it has changed (715, 735), text beside a float (697, 886). Trial 659 fails now and then, before this unit too. `layout.c` adds 30 to an unknown (largest) width in trials 561-570, found by UBSan; that is older too.
+
+**Gate.** gate898.log exit 0, on the stack through the unit before it.

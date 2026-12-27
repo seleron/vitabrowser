@@ -1,0 +1,121 @@
+# netsurf: a hidden element taken out: what a + or ~ rule styled for it is styled again (patch 898)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 897)
+#
+#
+# An element without a box (display: none, a script) that is taken out leaves no
+# trace for the local rebuild, and rules like ".t + .t" were not asked: the
+# element after it kept the style it had because of it, until something else
+# built it again. The place it was taken from is known: if such a rule can style
+# an element after that, the parent is built again whole, as for one with a box.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10653,6 +10653,8 @@
+ 	return b != NULL ? b->node : NULL;
+ }
+ 
++static bool html_rl_boxless_removal_risk(html_content *c, dom_node *pnode,
++		bool known, dom_node *next);	/* unit 898 */
+ static void html_rl_removed_nodes(struct box *r, dom_node **e,
+ 		dom_node **prev, dom_node **next)
+ {
+@@ -14168,6 +14170,14 @@
+ 			(html_rl_childlist_removal &&
+ 			 html_rl_childlist_rm_known &&
+ 			 html_rl_childlist_rm_next == NULL);
++		if (html_rl_childlist_removal &&
++		    html_rl_boxless_removal_risk(c, pnode,
++				html_rl_childlist_rm_known,
++				html_rl_childlist_rm_next)) {	/* unit 898 */
++			sib_boxless = true;
++			RL_BSIB("sibling combinator may have seen the removed "
++				"element with no box");
++		}
+ 		if (ntail ? html_rl_block_sibling_risk(c, pnode, skipped,
+ 				html_rl_childlist_removal ? 0 : 1, NULL,
+ 				html_rl_childlist_removal ? 1 : 0, true) :
+@@ -14347,6 +14357,22 @@
+ 	if (html_rl_block_sibling_risk(c, pnode, added, nadd,
+ 			removed, nrem, sib_tail))
+ 		RL_BSIB("sibling combinator may restyle on insert/remove");
++	/* unit 898: the mark's removal, if it is none of the removed boxes */
++	if (pnode == html_rl_childlist_parent && html_rl_childlist_removal) {
++		bool boxed = false;
++
++		for (i = 0; i < nrem && !boxed; i++) {
++			dom_node *re = NULL, *rp = NULL, *rn = NULL;
++			html_rl_removed_nodes(removed[i], &re, &rp, &rn);
++			boxed = html_rl_childlist_rm_known &&
++					rn == html_rl_childlist_rm_next;
++		}
++		if (!boxed && html_rl_boxless_removal_risk(c, pnode,
++				html_rl_childlist_rm_known,
++				html_rl_childlist_rm_next))
++			RL_BSIB("sibling combinator may have seen the removed "
++				"element with no box");
++	}
+ 
+ 	/* patch 404: every check passed but the structural one -- the
+ 	 * parent's subtree is built again instead of placing blocks */
+@@ -17881,6 +17907,60 @@
+ 	return false;
+ }
+ 
++/* unit 898: an element without a box was taken out of pnode, from before next
++ * (known; else from anywhere). What it was is not known any more -- but which
++ * of the elements after it a + or ~ rule may style for it is: the next one,
++ * or all. (A hidden element taken out left its neighbour styled for it.) */
++static bool html_rl_boxless_removal_risk(html_content *c, dom_node *pnode,
++		bool known, dom_node *next)
++{
++	unsigned int si;
++	dom_node *s = next, *nx;
++	bool first = true, risk = false;
++	int k;
++
++	if (known && next == NULL)
++		return false;	/* it was the last */
++	if (known) {
++		dom_node_ref(s);
++	} else if (dom_node_get_first_child(pnode, &s) != DOM_NO_ERR) {
++		return true;
++	}
++	while (s != NULL && !risk) {
++		dom_node_type type;
++		bool el = dom_node_get_node_type(s, &type) == DOM_NO_ERR &&
++				type == DOM_ELEMENT_NODE;
++
++		for (si = STYLESHEET_START; el && !risk &&
++				si < c->stylesheet_count; si++) {
++			struct html_rl_sib_sheet *sh;
++
++			if (c->stylesheets[si].sheet == NULL ||
++			    c->stylesheets[si].unused)
++				continue;
++			sh = html_rl_sib_sheet_for(c->stylesheets[si].sheet);
++			if (sh == NULL)
++				continue;
++			risk = sh->state == 2;
++			for (k = 0; k < sh->nrules && !risk; k++)
++				risk = (first || !known ||
++						sh->rules[k].kind != '+') &&
++					html_rl_sib_match_live(s,
++						&sh->rules[k].r) &&
++					html_rl_sib_ctx_ok(pnode,
++						&sh->rules[k].l);
++		}
++		if (el)
++			first = false;
++		nx = html_rl_next_el_sibling(s);
++		dom_node_unref(s);
++		s = nx;
++	}
++	if (s != NULL)
++		dom_node_unref(s);
++	return risk;
++}
++
+ /* True if the block insert/remove could restyle a sibling, the parent or
+  * an ancestor through a sibling combinator, :empty or :has() rule -- the
+  * part of the patch-166 stale-styles issue patches 192 and 197 do not
