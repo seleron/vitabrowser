@@ -1105,6 +1105,7 @@ JS-897-brackets file:///app0:/testpages/JS-897-brackets.html
 JS-898-hidden-sibling file:///app0:/testpages/JS-898-hidden-sibling.html
 JS-902-generated file:///app0:/testpages/JS-902-generated.html
 JS-904-many-selectors file:///app0:/testpages/JS-904-many-selectors.html
+NET-js-906-left-loading http://127.0.0.1:$HP/JS-906-left-loading.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5240,6 +5241,10 @@ echo "  JS-904-many-selectors: ${r904:-no result} (gw title: Q904: 300/300)"
 c904=$(pgseg JS-904-many-selectors | sed -n 's/.*904 COST 1 found, \([0-9.]*\) ms.*/\1/p' | tail -1)
 echo "  JS-904-many-selectors: ${c904:-no} ms a call of 132 selectors for 3 elements (under 0.2; 0.32 before)"
 awk -v c="${c904:-9}" 'BEGIN{exit !(c<0.2)}' || fail "132 selectors asked of three elements are slow"
+# unit 906: frames with a <template> that are left while they load. The browser crashed (libdom ended the document twice), so without the fix this page and what comes after it in its run are missing
+r906=$(pgseg NET-js-906-left-loading | grep -o 'gw title: L906:.*' | tail -1)
+echo "  NET-js-906-left-loading: ${r906:-no result} (gw title: L906: 12/12)"
+[ "$r906" = "gw title: L906: 12/12" ] || fail "a document with a template, left while it loads"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

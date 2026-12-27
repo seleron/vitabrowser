@@ -39772,3 +39772,26 @@ The whole load varies more from run to run (1.4 to 1.5 s without waiting) than t
 **Left.** 40 calls for the whole page or a large part of it (300 elements and more) cost 56 to 66 ms: a walk for each group. In a fragment `:scope > a` is asked of each child as if it were the scope.
 
 **Gate.** gate904.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 906: leaving a page with a <template> while it loads crashed the browser
+
+**Found** by a new kind of test: a long session that opens many sites in turn, with a small page between them. Two of three such sessions ended in a segmentation fault within 20 seconds, twice in a row; no test with one page at a time had shown it. arstechnica.com and github.com did it alone when they were left early, with build 888 too.
+
+**Why.** What a `<template>` holds is a fragment of its own (unit 815), on its document's list of nodes without a parent. When the last reference to the document had gone, libdom took the tree apart; the fragment went with it, and `_dom_node_finalise()` asked whether the document could go as well. It was at zero references, so it was destroyed again, inside its own destruction. In a page that has loaded, the scripts still hold `<html>` at that moment and nothing happens; in one left earlier they do not. So any page with a `<template>` could do it, with scripts or without, and so did a frame that was taken out before it had loaded.
+
+**Now** the document has a reference of its own while its tree is taken apart (libdom, two lines).
+
+| | before | now |
+|---|---|---|
+| arstechnica.com, github.com left early | crash | goes on |
+| a page with a template that stalls half way, left | crash | goes on |
+| `JS-906-left-loading` (6 frames left while they load) | crash | 12 of 12, as in Chromium |
+| address checker on that page | use after free | nothing |
+
+**Checks.** The wide run (952 pages, with units 907 to 909) has none worse; the address checker finds nothing on 288 pages.
+
+**Test.** `JS-906-left-loading`: frames that `tools/vita-sim/httpd.py` sends in parts are taken out, sent elsewhere or written anew. Each has to say first that its templates are there and that it is still loading, so the test cannot pass by testing nothing.
+
+**Left: another crash, seen once in about 35 visits.** bbc.com, left for the small page: a timer or promise of a page whose `html_content` had been freed set a `<style>`'s text; `dom_default_action_DOMSubtreeModified_cb` went into `html_css_style_changed` with the freed content. `js_destroythread()` only signs the thread off, the realm and its timers can outlive it, and the document's default actions keep the page's address (`dei.actions_ctx`). Not reproduced on purpose, so not touched. The stack is in `~/vitabrowser-work/pi/b754/keep907/`.
+
+**Gate.** gate906.log exit 0, on the stack through the unit before it.
