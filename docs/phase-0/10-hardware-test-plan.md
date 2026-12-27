@@ -39795,3 +39795,15 @@ The whole load varies more from run to run (1.4 to 1.5 s without waiting) than t
 **Left: another crash, seen once in about 35 visits.** bbc.com, left for the small page: a timer or promise of a page whose `html_content` had been freed set a `<style>`'s text; `dom_default_action_DOMSubtreeModified_cb` went into `html_css_style_changed` with the freed content. `js_destroythread()` only signs the thread off, the realm and its timers can outlive it, and the document's default actions keep the page's address (`dei.actions_ctx`). Not reproduced on purpose, so not touched. The stack is in `~/vitabrowser-work/pi/b754/keep907/`.
 
 **Gate.** gate906.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 907: an unmeasured space beside a float
+
+(Worker unit 899, by the local model; reviewed and landed under this number.)
+
+**What was wrong.** `layout_word_before()` adds up the spaces that do not wrap on the way to a box. A float stands in the line among the texts, and `layout_minmax_line()` goes past it without measuring its space: `box->space` was still `UNKNOWN_WIDTH`, which is `INT_MAX`. That is a signed overflow, and the smallest width of the line came out as 32 px, not 67.
+
+**Now** such a space is measured there, in the font of the text around it, and the sum stops at `INT_MAX`.
+
+**Test.** `JS-907-overflow`: 4 of 4, as in Chromium (min-content with a float left and right, in a flex item, in a float); 1 of 4 before.
+
+**Gate.** gate907.log exit 0, on the stack through the unit before it.
