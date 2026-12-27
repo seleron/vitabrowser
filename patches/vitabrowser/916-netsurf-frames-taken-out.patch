@@ -1,0 +1,154 @@
+# netsurf: the window of a frame that was taken out is closed (patch 916)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 915)
+#
+#
+# It stayed until the page went: its scripts ran on, its memory was kept, and
+# it counted against the eight frames a page's scripts may make, so there were
+# no new ones after that. Closed from the event loop now, once its element is
+# not in the page.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -66,6 +66,7 @@
+  * must be included first (frontends/vita/js_platform.c does the same). */
+ #include "netsurf/browser_window.h"
+ #include "desktop/browser_private.h"
++#include "desktop/frames.h"	/* unit 916 */
+ #include "desktop/textarea.h"	/* unit 708: a textarea's scrollHeight */
+ /* fixes1013 - corestring_dom_scroll / _resize for the scroll/resize fan-out. */
+ #include "utils/corestrings.h"
+@@ -5903,8 +5904,16 @@
+ 	struct content *content = qjs_get_content_for_ctx(ctx);
+ 	if (content == NULL)
+ 		return;
+-	if (content->handler != NULL && content->handler->type() == CONTENT_HTML)
++	if (content->handler != NULL && content->handler->type() == CONTENT_HTML) {
+ 		html_shadow_moved((struct html_content *) content); /* 769 */
++		if (kind == MACOS9_DOMMUT_TEXTCONTENT ||	/* unit 916 */
++		    kind == MACOS9_DOMMUT_INNERHTML ||
++		    kind == MACOS9_DOMMUT_APPENDCHILD ||
++		    kind == MACOS9_DOMMUT_REMOVECHILD ||
++		    kind == MACOS9_DOMMUT_INSERTBEFORE)
++			browser_window_iframes_left(
++				((struct html_content *) content)->bw);
++	}
+ 	/* VitaBrowser: a node not in the document has no boxes, so its
+ 	 * change needs no rebuild -- and recording it made the batch
+ 	 * "multi" (a new paragraph's text set before it is inserted), which
+@@ -5948,8 +5957,11 @@
+ 
+ 	if (content == NULL || node == NULL)
+ 		return;
+-	if (content->handler != NULL && content->handler->type() == CONTENT_HTML)
++	if (content->handler != NULL && content->handler->type() == CONTENT_HTML) {
+ 		html_shadow_moved((struct html_content *) content); /* 769 */
++		browser_window_iframes_left(	/* unit 916 */
++				((struct html_content *) content)->bw);
++	}
+ 	if (dom_node_get_owner_document((dom_node *) node, &doc) ==
+ 			DOM_NO_ERR && doc != NULL) {
+ 		if ((void *) doc != node &&
+diff --git a/desktop/frames.c b/desktop/frames.c
+--- a/desktop/frames.c
++++ b/desktop/frames.c
+@@ -45,6 +45,9 @@
+ 
+ #include "desktop/browser_private.h"
+ #include "desktop/frames.h"
++#include "content/hlcache.h"
++#include "content/handlers/html/private.h"
++#include "content/handlers/html/css.h"	/* html_css_connected */
+ #include "desktop/scrollbar.h"
+ 
+ #include "content/handlers/javascript/quickjs/macsurf_qjs.h"
+@@ -321,6 +324,54 @@
+ 
+ static void browser_window_sync_iframes(void *p);
+ 
++/** Unit 916: is an iframe window's element still in the page? */
++static bool browser_window_iframe_in_page(struct browser_window *bw,
++					  struct dom_node *node)
++{
++	struct content *c;
++
++	if (node == NULL || bw->current_content == NULL ||
++	    content_get_type(bw->current_content) != CONTENT_HTML)
++		return true;
++	c = hlcache_handle_get_content(bw->current_content);
++	return c == NULL ||
++		html_css_connected((struct html_content *) c, node) != 0;
++}
++
++/**
++ * Unit 916: close the windows of iframes that have been taken out of the page.
++ * They stayed until the page went: their scripts ran on, and each counted
++ * against SCRIPT_FRAMES_MAX, so a page that changes its ads had no new ones
++ * after a while.
++ */
++static void browser_window_prune_iframes(void *p)
++{
++	struct browser_window *bw = p;
++	int i = 0, k;
++
++	while (i < bw->iframe_count) {
++		struct browser_window *w = bw->iframes[i];
++
++		if (browser_window_iframe_in_page(bw, w->iframe_node)) {
++			i++;
++			continue;
++		}
++		for (k = i + 1; k < bw->iframe_count; k++)
++			bw->iframes[k - 1] = bw->iframes[k];
++		bw->iframe_count--;
++		/* its box may have gone with the old tree (patch 395) */
++		(void) browser_window_iframe_box_live(w);
++		browser_window_iframe_free(w);
++	}
++}
++
++/* exported function documented in desktop/frames.h */
++void browser_window_iframes_left(struct browser_window *bw)
++{
++	if (bw != NULL && bw->iframe_count > 0)
++		guit->misc->schedule(0, browser_window_prune_iframes, bw);
++}
++
+ /* the last frame with a made up key, "vbframe-N" */
+ static unsigned int seq;
+ 
+@@ -511,6 +562,9 @@
+ 	for (i = 0; i < bw->iframe_count; i++)
+ 		if (bw->iframes[i]->iframe_node == cur->box->node)
+ 			return false;
++	/* unit 916: its box is there until the next build */
++	if (!browser_window_iframe_in_page(bw, cur->box->node))
++		return false;
+ 	if (cur->url == NULL)
+ 		return true;
+ 	return browser_window_iframe_loads(bw, cur->url);
+@@ -854,6 +908,7 @@
+ 
+ 	/* patch 244: a sync scheduled for this window must not run after */
+ 	guit->misc->schedule(-1, browser_window_sync_iframes, bw);
++	guit->misc->schedule(-1, browser_window_prune_iframes, bw);
+ 	if (bw->iframes != NULL) {
+ 		for (i = 0; i < bw->iframe_count; i++)
+ 			browser_window_iframe_free(bw->iframes[i]);
+diff --git a/desktop/frames.h b/desktop/frames.h
+--- a/desktop/frames.h
++++ b/desktop/frames.h
+@@ -68,6 +68,13 @@
+ nserror browser_window_destroy_iframes(struct browser_window *bw);
+ 
+ /**
++ * VitaBrowser unit 916: something was taken out of bw's page. The windows of
++ * iframes that are not in it any more are closed, soon: from the event loop,
++ * not here, where one of their scripts may be running.
++ */
++void browser_window_iframes_left(struct browser_window *bw);
++
++/**
+  * Create and open a frameset for a browser window.
+  *
+  * \param[in,out] bw The browser window to create the frameset for

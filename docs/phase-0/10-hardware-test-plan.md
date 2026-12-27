@@ -39883,3 +39883,15 @@ Setting `textContent` of an element, a fragment or an SVG element queued no muta
 **Left.** `MutationObserver.takeRecords()` returns an empty list always; `previousSibling` and `nextSibling` of a record are always `null`.
 
 **Gate.** gate915.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 916: a frame that is taken out of the page
+
+The window of an `<iframe>` was closed only with the page. One that a script had taken out ran on, kept its memory, and counted against the eight frames that a page's scripts may make: a page that changes its ads had no new ones after a while.
+
+**Now** each change that can take something out has the page's frames looked at soon after, from the event loop and never while a script runs. A window whose element is not in the page is closed. One that is moved goes on without a reload (browsers load it again); one that is put back later is loaded again.
+
+**Test.** `JS-916-frames-taken-out`: seven ways to take one out, moving, putting back, fourteen frames in turn; 18 of 18, as in Chromium. Before, none of the seven ended and the page did not finish.
+
+**Left.** The frame gets no `pagehide` or `unload`.
+
+**Gate.** gate916.log exit 0, on the stack through the unit before it.

@@ -1112,6 +1112,7 @@ JS-909-exceptions file:///app0:/testpages/JS-909-exceptions.html
 NET-js-913 http://127.0.0.1:$HP/JS-913-many-contents.html
 NET-js-914 http://127.0.0.1:$HP/JS-914-left-running.html
 NET-js-915 http://127.0.0.1:$HP/JS-915-text-observed.html
+NET-js-916 http://127.0.0.1:$HP/JS-916-frames-taken-out.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5279,6 +5280,11 @@ r915=$(pgseg NET-js-915 | grep -o 'gw title: L915:.*' | tail -1)
 echo "  NET-js-915 (JS-915-text-observed): ${r915:-no result} (gw title: L915: 16/16)"
 pgseg NET-js-915 | grep -o '\[js\] L915 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r915" = "gw title: L915: 16/16" ] || fail "textContent and its observers (JS-915-text-observed)"
+# unit 916: frames that are taken out of the page
+r916=$(pgseg NET-js-916 | grep -o 'gw title: L916:.*' | tail -1)
+echo "  NET-js-916 (JS-916-frames-taken-out): ${r916:-no result} (gw title: L916: 18/18)"
+pgseg NET-js-916 | grep -o '\[js\] L916 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r916" = "gw title: L916: 18/18" ] || fail "frames that are taken out of the page (JS-916-frames-taken-out)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
