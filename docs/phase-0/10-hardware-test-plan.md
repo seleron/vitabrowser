@@ -39947,3 +39947,11 @@ Worker unit 910 (pi), corrected in review. An element with a shadow tree showed 
 **All pages.** Pictures of 963 pages against Chromium's (with unit 923): mean distance 0.917 before and 0.919 now, the difference on two pages that print measured times; no page with more failed rows than before. The address checker has no report on 343 pages.
 
 **Gate.** gate922.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 924: the second connection attempt after 3 s, whatever was in memory
+
+Found by the gate of unit 923, which changes nothing in the network: `JS-873-late` had its page after 11 s, not 8, in twelve of twelve runs. Unit 873 makes a new attempt when nobody answers for 3 s; the count of attempts in `struct curl_fetch_info` comes from `malloc` and was never set. With a 1 there the first new attempt came after 6 s (so it was in the builds up to 922; the check allows 7 to 9 s for the page and could not tell), with 2 or more there was none, and one lost packet could cost a page 30 s.
+
+**Now** the three fields of unit 873 are set with the others. **Test.** The gate asks for "no connection in 3xxx ms, attempt 2" in the log: six of six runs in two builds; the builds before have "6003 ms, attempt 3" or nothing.
+
+**Gate.** gate924.log exit 0, on the stack through the unit before it.

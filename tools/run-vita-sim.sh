@@ -5309,6 +5309,10 @@ echo "  JS-922-left-over: $n922 host rebuilds for the changes that draw (5)"
 s922=$(pgseg JS-922-shadow-random | grep -o 'gw title: L922:.*' | tail -1)
 echo "  JS-922-shadow-random: ${s922:-no result} (gw title: L922: 120/120)"
 [ "$s922" = "gw title: L922: 120/120" ] || fail "a changed shadow host is not like one built anew (JS-922-shadow-random)"
+# unit 924: ... and the second attempt is made after 3 s (its count was not set: 6 s, or never)
+r924=$(grep -aoh 'no connection in [0-9]* ms, attempt [0-9]*' "$q873/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | head -1)
+echo "  JS-873-late: ${r924:-no second attempt} (no connection in 3000 ms or a little more, attempt 2)"
+echo "$r924" | grep -q '^no connection in 3[0-4][0-9][0-9] ms, attempt 2$' || fail "the second connection attempt is not made after 3 s"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
