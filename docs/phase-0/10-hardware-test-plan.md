@@ -39895,3 +39895,15 @@ The window of an `<iframe>` was closed only with the page. One that a script had
 **Left.** The frame gets no `pagehide` or `unload`.
 
 **Gate.** gate916.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 919: a flex container of more than 512 items
+
+Over 512 items a flex container fell back to plain blocks, and the fallback stopped after 512 as well. The rest had no width, and `assert(box->width != UNKNOWN_WIDTH)` ended the browser: any long list, table of cards or emoji picker made with flex.
+
+**Now** the cap is 65536 (the tables are allocated by the number of items anyway), and the fallback lays out every child. `order` is read once an item, and nothing is sorted when the items are in order: it compared each pair, 1.4 million style reads for 1200 items in every layout.
+
+**Test.** `JS-919-many-items`: 511 to 3000 items wrapped, in a column, in a row, shared space, `order`, adding and removing; 28 of 28, as in Chromium. The old build crashes.
+
+**Left.** Boxes have whole pixels: 800 items that share 400 px get 0 each.
+
+**Gate.** gate919.log exit 0, on the stack through the unit before it.

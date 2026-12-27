@@ -1,0 +1,165 @@
+# netsurf: a flex container of more than 512 items (patch 919)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 916)
+#
+#
+# Over 512 items became plain blocks, but only the first 512 were laid out, and
+# the rest had no width: an assertion ended the browser. The tables are as long
+# as the items are many, so the cap is 65536 now, and the way out lays out all.
+# The order property is read once an item and sorted by merging, not by
+# comparing each pair.
+diff --git a/content/handlers/html/layout_flex.c b/content/handlers/html/layout_flex.c
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -32,6 +32,7 @@
+  */
+ 
+ #include <math.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "utils/log.h"
+@@ -73,8 +74,12 @@
+  * neighbours; FLEX_MAX_ITEMS / FLEX_MAX_LINES catch runaway counts
+  * from a broken DOM. */
+ #define FLEX_SAFE_MAX  1000000
+-#define FLEX_MAX_ITEMS 512
+-#define FLEX_MAX_LINES 512
++/* Unit 919: they were 512, and a list of 600 items ended the browser: over the
++ * cap the items became plain blocks, but only the first 512 of them, and the
++ * rest had no width at all ("box->width != UNKNOWN_WIDTH"). The tables are as
++ * long as the items are many, so there is nothing to protect at 512. */
++#define FLEX_MAX_ITEMS 65536
++#define FLEX_MAX_LINES 65536
+ 
+ /* fixes167a - finite-dimension sanitizer. Replace AUTO, negative,
+  * or absurdly large with the caller-supplied fallback. After this
+@@ -184,6 +189,7 @@
+ 	int content_main;
+ 	size_t line;
+ 
++	int32_t order;		/**< its order property (unit 919) */
+ 	bool main_set;		/**< unit 818: the box has its flexed height */
+ 	bool freeze;
+ 	bool min_violation;
+@@ -1156,34 +1162,53 @@
+  */
+ static void layout_flex__order_items(struct flex_ctx *ctx)
+ {
+-	size_t n = ctx->item.count;
+-	size_t i;
+-	size_t j;
+-	if (n < 2) return;
+-	for (i = 0; i + 1 < n; i++) {
+-		for (j = 0; j + 1 + i < n; j++) {
+-			int32_t order_a = 0;
+-			int32_t order_b = 0;
+-			struct flex_item_data tmp;
+-			if (ctx->item.data[j].box != NULL &&
+-			    ctx->item.data[j].box->style != NULL) {
+-				css_computed_order(
+-					ctx->item.data[j].box->style,
+-					&order_a);
+-			}
+-			if (ctx->item.data[j + 1].box != NULL &&
+-			    ctx->item.data[j + 1].box->style != NULL) {
+-				css_computed_order(
+-					ctx->item.data[j + 1].box->style,
+-					&order_b);
+-			}
+-			if (order_a > order_b) {
+-				tmp = ctx->item.data[j];
+-				ctx->item.data[j] = ctx->item.data[j + 1];
+-				ctx->item.data[j + 1] = tmp;
+-			}
+-		}
+-	}
++	size_t n = ctx->item.count, i, j, width;
++	struct flex_item_data *from = ctx->item.data, *to, *made;
++	bool sorted = true;
++	int32_t last = 0;
++
++	/* unit 919: each item's order read once, and nothing to do when they
++	 * are in order, as nearly always. It compared each pair, reading both
++	 * styles: 1200 items, 1.4 million reads in every layout. */
++	for (i = 0; i < n; i++) {
++		int32_t order = 0;
++
++		if (from[i].box != NULL && from[i].box->style != NULL)
++			css_computed_order(from[i].box->style, &order);
++		from[i].order = order;
++		if (i > 0 && order < last)
++			sorted = false;
++		last = order;
++	}
++	if (sorted)
++		return;
++	made = malloc(n * sizeof(*made));
++	if (made == NULL)
++		return;		/* in the order of the document */
++	/* merged by twos, fours, ...: equal ones stay as they are */
++	to = made;
++	for (width = 1; width < n; width *= 2) {
++		struct flex_item_data *swap;
++
++		for (i = 0; i < n; i += 2 * width) {
++			size_t a = i, mid = min(i + width, n);
++			size_t b = mid, end = min(i + 2 * width, n);
++
++			for (j = i; j < end; j++) {
++				if (a < mid && (b >= end ||
++				    from[a].order <= from[b].order))
++					to[j] = from[a++];
++				else
++					to[j] = from[b++];
++			}
++		}
++		swap = from;
++		from = to;
++		to = swap;
++	}
++	if (from != ctx->item.data)
++		memcpy(ctx->item.data, from, n * sizeof(*from));
++	free(made);
+ }
+ 
+ /**
+@@ -2618,8 +2643,7 @@
+  * size). Sets each child's x/y and the container's height so the
+  * tree is consistent and walkable by the document tail (abs/rel/bbox).
+  *
+- * Guaranteed not to dereference NULL boxes, not to recurse beyond
+- * FLEX_MAX_ITEMS children, not to assign a height larger than
++ * Guaranteed not to dereference NULL boxes, not to assign a height larger than
+  * FLEX_SAFE_MAX. Per-child layout failures are tolerated; the child
+  * is left at height 0 and the next child stacks below.
+  *
+@@ -2633,7 +2657,6 @@
+ 	int y;
+ 	int avail;
+ 	int top_offset;
+-	int n = 0;
+ 
+ 	if (flex == NULL) {
+ 		return false;
+@@ -2653,9 +2676,6 @@
+ 		int child_avail;
+ 		bool ok = true;
+ 
+-		n++;
+-		if (n > FLEX_MAX_ITEMS) break;
+-
+ 		/* Drop flex-item residue so the child is a plain block of
+ 		 * the flex container. */
+ 		c->float_container = NULL;
+@@ -2736,8 +2756,8 @@
+ 	if (flex->height > FLEX_SAFE_MAX) flex->height = FLEX_SAFE_MAX;
+ 
+ 	macsurf_debug_log_writef(
+-		"FLEXSAFE fallback box=%p children=%d w=%d h=%d",
+-		(void *)flex, n, (int)flex->width, (int)flex->height);
++		"FLEXSAFE fallback box=%p w=%d h=%d",
++		(void *)flex, (int)flex->width, (int)flex->height);
+ 
+ 	return true;
+ }
