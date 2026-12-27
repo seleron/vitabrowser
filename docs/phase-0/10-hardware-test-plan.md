@@ -39955,3 +39955,27 @@ Found by the gate of unit 923, which changes nothing in the network: `JS-873-lat
 **Now** the three fields of unit 873 are set with the others. **Test.** The gate asks for "no connection in 3xxx ms, attempt 2" in the log: six of six runs in two builds; the builds before have "6003 ms, attempt 3" or nothing.
 
 **Gate.** gate924.log exit 0, on the stack through the unit before it.
+
+## 2026-12-27 -- unit 923: the selector matcher in C
+
+Worker unit 911 (pi), corrected in review. Our selector matcher in script was the most seen function of our own in profiles of real sites. The parsed selector is made into a plan in C (`__vbSelCompile`), kept with it; `__vbSelMatch` tests one element, `__vbSelQuery` walks a tree. What C does not do (`:has()`, states of forms and focus, `:lang()`, `:dir()`, `:target`) gives `undefined`, and the script matches as before.
+
+**Corrected in review.** `document.querySelector()` gave a list, also when nothing matched. And a query with an #id, a class or an attribute walked the whole document: 4 ms among 20000 elements, 0.7 before. Trees of up to 128 nodes are walked in C now; in larger ones the engine's own search finds the elements by their last part and C tests them.
+
+| PC, 20000 elements after a change | before | worker's version | now |
+|---|---|---|---|
+| `#inner > .bar:not(.z)` | 0.8 ms | 4.3 | 0.4 |
+| `.bar:not(.z)` | 0.9 | 4.8 | 0.4 |
+| `.c7:not(.z)`, 400 found | 3.9 | 5.1 | 1.0 |
+| `p:not(.c1)`, 19600 found | 133 | 19 | 18 |
+| `matches('.a .b:not(.c) > [data-x^=y]')`, 1000 elements | 12.5 | 0.9 | 0.9 |
+
+**Test.** `JS-923-selector-c`: 16529 answers for random selectors on random trees, the same as the script's (each selector asked again in a form that C refuses), and 55 in quirks mode. `JS-923-first-match`: `querySelector` and `querySelectorAll` against a walk with `matches()`, eight roots (document, elements small and large, fragment, shadow tree, XML), 24 selectors and names with a prefix: 392 of 392 as in Chromium. The gate found one more: `<o:p>` in HTML was taken for a `<p>` (`JS-872-select`, 116 of 119); its name is whole in C now as well.
+
+**Left.** `fragment.querySelector(':scope > p')` finds the children of the fragment's elements, as before this unit; Chromium finds none.
+
+**All pages.** 999 pages against the build without it: no page with more failed rows; the pictures differ on three pages that print times or move. The same with junk in newly allocated memory (`MALLOC_PERTURB_`, after unit 924): no difference that is the browser's. The address checker has no report on 378 pages.
+
+**Tried and not landed: unit 912, sections of the polyfill made on first use.** Streams with fetch, Intl, WebAssembly and IndexedDB as lazy properties that no script can tell from plain ones (a small QuickJS patch, `JS_AUTOINIT_ID_VITA`). A later realm took 21.3 ms, 20.7 before: the four cost 1.5 ms together, and the checks for lazy properties in every pass cost as much. Where the time is, in ms: the pass that shapes our functions 4.7; every member at its level of the prototype chain (840) 3.4; functions that look like a browser's (269) 1.2; attributes shown as properties (815) 1.0; the order of window's properties 0.8. Those passes ask the same of each realm: doing them once in C, or keeping their result, is the way on.
+
+**Gate.** gate923.log exit 0, on the stack through the unit before it.

@@ -1117,6 +1117,8 @@ NET-js-919 http://127.0.0.1:$HP/JS-919-many-items.html
 NET-js-920 http://127.0.0.1:$HP/JS-920-many-at-once.html
 JS-922-left-over file:///app0:/testpages/JS-922-left-over.html
 JS-922-shadow-random file:///app0:/testpages/JS-922-shadow-random.html
+JS-923-selector-c file:///app0:/testpages/JS-923-selector-c.html
+JS-923-first-match file:///app0:/testpages/JS-923-first-match.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5313,6 +5315,15 @@ echo "  JS-922-shadow-random: ${s922:-no result} (gw title: L922: 120/120)"
 r924=$(grep -aoh 'no connection in [0-9]* ms, attempt [0-9]*' "$q873/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | head -1)
 echo "  JS-873-late: ${r924:-no second attempt} (no connection in 3000 ms or a little more, attempt 2)"
 echo "$r924" | grep -q '^no connection in 3[0-4][0-9][0-9] ms, attempt 2$' || fail "the second connection attempt is not made after 3 s"
+# unit 923: the C selector matcher against the JS oracle (each selector
+# asked as written and with :not(:lang(zz-nolang)), which C refuses),
+# and the same in quirks mode in a frame
+r923=$(pgseg JS-923-selector-c | grep -o 'gw title: C923:.*' | tail -1)
+echo "  JS-923-selector-c: ${r923:-no result} (gw title: C923: 16529/16529 frame: Q923Q: 55/55)"
+awk -v r="${r923:-}" 'BEGIN{ n=split(r,a," "); ok=1; if(n<7||a[4]!~/^[0-9]+\/[0-9]+$/) ok=0; else {split(a[4],b,"/"); if(b[1]!=b[2]||b[1]+0<2000) ok=0;} if(a[5]!="frame:"||a[6]!="Q923Q:"||a[7]!="55/55") ok=0; exit !(ok) }' || fail "C selector matcher disagrees with the JS oracle"
+f923=$(pgseg JS-923-first-match | grep -o 'gw title: L923:.*' | tail -1)
+echo "  JS-923-first-match: ${f923:-no result} (gw title: L923: 392/392)"
+[ "$f923" = "gw title: L923: 392/392" ] || fail "querySelector does not give the first match, or null (JS-923-first-match)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

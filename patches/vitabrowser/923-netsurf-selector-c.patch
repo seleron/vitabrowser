@@ -1,0 +1,1494 @@
+# netsurf: the selector matcher in C (patch 923)
+# Generated 2026-12-27
+# Base: seleron/vitabrowser (patch stack through 924)
+#
+#
+# matches(), closest() and the selectors that the engine's own search does not
+# take (:not(), :is(), :nth-child() ...) were tested by our script. The parsed
+# selector is made into a C plan once, and tested on the DOM's nodes; the script
+# stays for :has(), states of forms and focus, :lang() and :dir(). A small tree
+# is walked in C; in a large one the engine's search still finds the elements and
+# C tests them.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -15343,6 +15343,1173 @@
+ 	return JS_NewFloat64(ctx, (double) dom_tree_generation());
+ }
+ 
++/* Unit 911: the selector matcher in C. __vbSelCompile takes the parsed
++ * list (vita_polyfill.js parse()) and gives a handle of a class of its
++ * own, or undefined if ANY part is one C does not do; __vbSelMatch and
++ * __vbSelQuery answer on libdom nodes directly, making no JS value for
++ * an element that does not match. The JS matcher stays as the way for
++ * what C refuses (:has, form/focus state, :lang, :dir, ...) and for
++ * nodes C cannot see (a frame document's wrappers). Every dom_* getter
++ * that gives a node or a string gives a reference, and every one is
++ * given back here. Nesting is limited at compile time (32); ancestors
++ * and siblings are walked in loops, never by recursion over the tree. */
++static bool qjs_quirks_node(dom_node *node);
++
++#define VB_SEL_MAX_DEPTH 32
++#define VB_SEL_BUDGET 8192
++
++struct vb_sel_attr {
++	char *name;              /* owned copy, as parsed (lower-cased) */
++	dom_string *name_ds;     /* interned once at compile; unref on free */
++	char op;                 /* 0, '=', '~', '|', '^', '$' or '*' */
++	char *val;               /* owned copy */
++	char *val_lc;            /* owned lower-cased copy, when ci */
++	int ci;
++};
++enum { VB_PS_ROOT, VB_PS_SCOPE, VB_PS_EMPTY, VB_PS_FIRST_CHILD,
++	VB_PS_LAST_CHILD, VB_PS_ONLY_CHILD, VB_PS_FIRST_OF_TYPE,
++	VB_PS_LAST_OF_TYPE, VB_PS_ONLY_OF_TYPE, VB_PS_NTH_CHILD,
++	VB_PS_NTH_LAST_CHILD, VB_PS_NTH_OF_TYPE,
++	VB_PS_NTH_LAST_OF_TYPE, VB_PS_NOT, VB_PS_IS, VB_PS_NEVER };
++struct vb_sel_list; /* forward: a pseudo's list, and :nth's `of` */
++struct vb_sel_pseudo {
++	int kind;
++	struct vb_sel_list *list; /* :not/:is/... */
++	int a, b;                  /* :nth-*(an+b) */
++	struct vb_sel_list *of;    /* :nth-child(... of S) */
++};
++struct vb_sel_compound {
++	char *tag;       /* owned, as parsed; NULL for * and ns|* */
++	char *id;        /* owned or NULL */
++	char **cls;      /* owned strings */
++	int ncls;
++	struct vb_sel_attr *attrs;
++	int nat;
++	struct vb_sel_pseudo *pseudos;
++	int nps;
++	int pel;         /* a pseudo-element: never matches */
++};
++struct vb_sel_complex {
++	struct vb_sel_compound *comp;
++	char *comb;      /* comb[i] joins comp[i] and comp[i+1] */
++	int ncomp;
++};
++struct vb_sel_list {
++	struct vb_sel_complex *cx;
++	int n;
++};
++struct vb_sel_plan {
++	struct vb_sel_list *list;
++};
++
++static void vb_free_attr(struct vb_sel_attr *a)
++{
++	free(a->name);
++	free(a->val);
++	free(a->val_lc);
++	if (a->name_ds != NULL) macsurf_dom_string_unref(a->name_ds);
++}
++static void vb_free_list(struct vb_sel_list *l);
++static void vb_free_pseudo(struct vb_sel_pseudo *p)
++{
++	vb_free_list(p->list);
++	vb_free_list(p->of);
++}
++static void vb_free_compound(struct vb_sel_compound *c)
++{
++	int i;
++	free(c->tag);
++	free(c->id);
++	for (i = 0; i < c->ncls; i++) free(c->cls[i]);
++	free(c->cls);
++	for (i = 0; i < c->nat; i++) vb_free_attr(&c->attrs[i]);
++	free(c->attrs);
++	for (i = 0; i < c->nps; i++) vb_free_pseudo(&c->pseudos[i]);
++	free(c->pseudos);
++}
++static void vb_free_complex(struct vb_sel_complex *c)
++{
++	int i;
++	if (c->comp != NULL)
++		for (i = 0; i < c->ncomp; i++) vb_free_compound(&c->comp[i]);
++	free(c->comp);
++	free(c->comb);
++}
++static void vb_free_list(struct vb_sel_list *l)
++{
++	int i;
++	if (l == NULL) return;
++	for (i = 0; i < l->n; i++) vb_free_complex(&l->cx[i]);
++	free(l->cx);
++	free(l);
++}
++static void vb_free_plan(struct vb_sel_plan *p)
++{
++	if (p == NULL) return;
++	vb_free_list(p->list);
++	free(p);
++}
++static JSClassID s_vb_sel_class_id;
++static void qjs_vb_sel_finalizer(JSRuntime *rt, JSValue val)
++{
++	(void) rt;
++	vb_free_plan((struct vb_sel_plan *) JS_GetOpaque(val,
++		s_vb_sel_class_id));
++}
++static JSClassDef s_vb_sel_class = { "VbSelPlan", qjs_vb_sel_finalizer };
++
++/* ---- reading the parsed list, without trusting its shape ---- */
++static int vb_js_str(JSContext *ctx, JSValueConst v, char **out)
++{
++	const char *s;
++	size_t len = 0, i;
++	char *d;
++	*out = NULL;
++	if (!JS_IsString(v)) return -1;
++	s = JS_ToCStringLen(ctx, &len, v);
++	if (s == NULL) return -1;
++	d = (char *) malloc(len + 1);
++	if (d == NULL) { JS_FreeCString(ctx, s); return -1; }
++	for (i = 0; i < len; i++) d[i] = s[i];
++	d[len] = '\0';
++	JS_FreeCString(ctx, s);
++	*out = d;
++	return 0;
++}
++static int vb_js_arr_len(JSContext *ctx, JSValueConst v, uint32_t *out)
++{
++	JSValue l;
++	*out = 0;
++	if (!JS_IsArray(v)) return -1;
++	l = JS_GetPropertyStr(ctx, v, "length");
++	if (JS_IsException(l)) { JS_FreeValue(ctx, JS_GetException(ctx)); return -1; }
++	if (JS_ToUint32(ctx, out, l) < 0) { JS_FreeValue(ctx, l); return -1; }
++	JS_FreeValue(ctx, l);
++	return 0;
++}
++static JSValue vb_js_prop(JSContext *ctx, JSValueConst obj, const char *name)
++{
++	JSValue v = JS_GetPropertyStr(ctx, obj, name);
++	if (JS_IsException(v)) JS_FreeValue(ctx, JS_GetException(ctx));
++	return v;
++}
++static int vb_compile_attr(JSContext *ctx, JSValueConst v,
++		struct vb_sel_attr *a, int *budget);
++static int vb_compile_pseudo(JSContext *ctx, JSValueConst v, int depth,
++		struct vb_sel_pseudo *p, int *budget);
++static int vb_compile_compound(JSContext *ctx, JSValueConst v, int depth,
++		struct vb_sel_compound *c, int *budget);
++static int vb_compile_complex(JSContext *ctx, JSValueConst v, int depth,
++		struct vb_sel_complex *cx, int *budget);
++static int vb_compile_list(JSContext *ctx, JSValueConst v, int depth,
++		struct vb_sel_list **out, int *budget)
++{
++	uint32_t n, i;
++	struct vb_sel_list *l;
++	*out = NULL;
++	if (depth > VB_SEL_MAX_DEPTH) return -1;
++	if (vb_js_arr_len(ctx, v, &n) != 0 || n == 0 || n > 1024) return -1;
++	l = (struct vb_sel_list *) calloc(1, sizeof(*l));
++	if (l == NULL) return -1;
++	l->cx = (struct vb_sel_complex *) calloc(n, sizeof(*l->cx));
++	if (l->cx == NULL) { free(l); return -1; }
++	l->n = (int) n;
++	for (i = 0; i < n; i++) {
++		JSValue e = JS_GetPropertyUint32(ctx, v, i);
++		if (JS_IsException(e)) { JS_FreeValue(ctx, JS_GetException(ctx)); goto fail; }
++		if (!JS_IsObject(e)) { JS_FreeValue(ctx, e); goto fail; }
++		if (vb_compile_complex(ctx, e, depth, &l->cx[i], budget) != 0) {
++			JS_FreeValue(ctx, e); goto fail;
++		}
++		JS_FreeValue(ctx, e);
++	}
++	*out = l;
++	return 0;
++fail:
++	vb_free_list(l);
++	return -1;
++}
++static int vb_compile_complex(JSContext *ctx, JSValueConst v, int depth,
++		struct vb_sel_complex *cx, int *budget)
++{
++	JSValue parts, lead;
++	uint32_t n, i;
++	memset(cx, 0, sizeof(*cx));
++	parts = vb_js_prop(ctx, v, "parts");
++	if (JS_IsException(parts)) return -1;
++	if (vb_js_arr_len(ctx, parts, &n) != 0 || n == 0 || (n % 2) == 0 ||
++	    n > 1023) { JS_FreeValue(ctx, parts); return -1; }
++	lead = vb_js_prop(ctx, v, "lead");
++	if (JS_IsException(lead)) { JS_FreeValue(ctx, parts); return -1; }
++	if (!JS_IsNull(lead) && !JS_IsUndefined(lead)) {
++		JS_FreeValue(ctx, parts); JS_FreeValue(ctx, lead); return -1;
++	}
++	JS_FreeValue(ctx, lead);
++	cx->ncomp = (int) (n / 2) + 1;
++	cx->comp = (struct vb_sel_compound *) calloc(cx->ncomp,
++		sizeof(*cx->comp));
++	cx->comb = (char *) calloc(cx->ncomp > 0 ? cx->ncomp - 1 : 1, 1);
++	if (cx->comp == NULL || cx->comb == NULL) goto fail;
++	for (i = 0; i < n; i++) {
++		JSValue e = JS_GetPropertyUint32(ctx, parts, i);
++		if (JS_IsException(e)) { JS_FreeValue(ctx, JS_GetException(ctx)); goto fail_parts; }
++		if ((i % 2) == 0) {
++			if (!JS_IsObject(e)) { JS_FreeValue(ctx, e); goto fail_parts; }
++			if (--*budget <= 0) { JS_FreeValue(ctx, e); goto fail_parts; }
++			if (vb_compile_compound(ctx, e, depth, &cx->comp[i / 2],
++				budget) != 0) { JS_FreeValue(ctx, e); goto fail_parts; }
++		} else {
++			char *s = NULL;
++			if (vb_js_str(ctx, e, &s) != 0 || s[0] == '\0' ||
++			    s[1] != '\0' || strchr(" >+~", s[0]) == NULL) {
++				free(s); JS_FreeValue(ctx, e); goto fail_parts;
++			}
++			cx->comb[i / 2] = s[0];
++			free(s);
++		}
++		JS_FreeValue(ctx, e);
++	}
++	JS_FreeValue(ctx, parts);
++	return 0;
++fail_parts:
++	JS_FreeValue(ctx, parts);
++fail:
++	vb_free_complex(cx);
++	memset(cx, 0, sizeof(*cx));
++	return -1;
++}
++static int vb_compile_compound(JSContext *ctx, JSValueConst v, int depth,
++		struct vb_sel_compound *c, int *budget)
++{
++	JSValue x;
++	uint32_t n, i;
++	memset(c, 0, sizeof(*c));
++	x = vb_js_prop(ctx, v, "tag");
++	if (JS_IsException(x)) return -1;
++	if (!JS_IsNull(x) && vb_js_str(ctx, x, &c->tag) != 0) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	JS_FreeValue(ctx, x);
++	x = vb_js_prop(ctx, v, "id");
++	if (JS_IsException(x)) goto fail;
++	if (!JS_IsNull(x) && vb_js_str(ctx, x, &c->id) != 0) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	JS_FreeValue(ctx, x);
++	x = vb_js_prop(ctx, v, "cls");
++	if (JS_IsException(x)) goto fail;
++	if (vb_js_arr_len(ctx, x, &n) != 0 || n > 256) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	c->cls = (char **) calloc(n ? n : 1, sizeof(char *));
++	if (c->cls == NULL) { JS_FreeValue(ctx, x); goto fail; }
++	c->ncls = (int) n;
++	for (i = 0; i < n; i++) {
++		JSValue e = JS_GetPropertyUint32(ctx, x, i);
++		if (JS_IsException(e)) { JS_FreeValue(ctx, JS_GetException(ctx)); JS_FreeValue(ctx, x); goto fail; }
++		if (vb_js_str(ctx, e, &c->cls[i]) != 0) {
++			JS_FreeValue(ctx, e); JS_FreeValue(ctx, x); goto fail;
++		}
++		JS_FreeValue(ctx, e);
++	}
++	JS_FreeValue(ctx, x);
++	x = vb_js_prop(ctx, v, "attrs");
++	if (JS_IsException(x)) goto fail;
++	if (vb_js_arr_len(ctx, x, &n) != 0 || n > 256) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	c->attrs = (struct vb_sel_attr *) calloc(n ? n : 1, sizeof(*c->attrs));
++	if (c->attrs == NULL) { JS_FreeValue(ctx, x); goto fail; }
++	c->nat = (int) n;
++	for (i = 0; i < n; i++) {
++		JSValue e = JS_GetPropertyUint32(ctx, x, i);
++		if (JS_IsException(e)) { JS_FreeValue(ctx, JS_GetException(ctx)); JS_FreeValue(ctx, x); goto fail; }
++		if (!JS_IsObject(e)) { JS_FreeValue(ctx, e); JS_FreeValue(ctx, x); goto fail; }
++		if (--*budget <= 0) { JS_FreeValue(ctx, e); JS_FreeValue(ctx, x); goto fail; }
++		if (vb_compile_attr(ctx, e, &c->attrs[i], budget) != 0) {
++			JS_FreeValue(ctx, e); JS_FreeValue(ctx, x); goto fail;
++		}
++		JS_FreeValue(ctx, e);
++	}
++	JS_FreeValue(ctx, x);
++	x = vb_js_prop(ctx, v, "pseudo");
++	if (JS_IsException(x)) goto fail;
++	if (vb_js_arr_len(ctx, x, &n) != 0 || n > 256) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	c->pseudos = (struct vb_sel_pseudo *) calloc(n ? n : 1,
++		sizeof(*c->pseudos));
++	if (c->pseudos == NULL) { JS_FreeValue(ctx, x); goto fail; }
++	c->nps = (int) n;
++	for (i = 0; i < n; i++) {
++		JSValue e = JS_GetPropertyUint32(ctx, x, i);
++		if (JS_IsException(e)) { JS_FreeValue(ctx, JS_GetException(ctx)); JS_FreeValue(ctx, x); goto fail; }
++		if (!JS_IsObject(e)) { JS_FreeValue(ctx, e); JS_FreeValue(ctx, x); goto fail; }
++		if (--*budget <= 0) { JS_FreeValue(ctx, e); JS_FreeValue(ctx, x); goto fail; }
++		if (vb_compile_pseudo(ctx, e, depth, &c->pseudos[i], budget) != 0) {
++			JS_FreeValue(ctx, e); JS_FreeValue(ctx, x); goto fail;
++		}
++		JS_FreeValue(ctx, e);
++	}
++	JS_FreeValue(ctx, x);
++	x = vb_js_prop(ctx, v, "pel");
++	if (JS_IsException(x)) goto fail;
++	c->pel = JS_ToBool(ctx, x) != 0;
++	JS_FreeValue(ctx, x);
++	(void) depth;
++	return 0;
++fail:
++	vb_free_compound(c);
++	memset(c, 0, sizeof(*c));
++	return -1;
++}
++static int vb_compile_attr(JSContext *ctx, JSValueConst v,
++		struct vb_sel_attr *a, int *budget)
++{
++	JSValue x;
++	char *op = NULL;
++	memset(a, 0, sizeof(*a));
++	(void) budget;
++	x = vb_js_prop(ctx, v, "name");
++	if (JS_IsException(x) || vb_js_str(ctx, x, &a->name) != 0 ||
++	    a->name == NULL || a->name[0] == '\0') {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	JS_FreeValue(ctx, x);
++	x = vb_js_prop(ctx, v, "op");
++	if (JS_IsException(x)) goto fail;
++	if (!JS_IsNull(x) && vb_js_str(ctx, x, &op) != 0) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	JS_FreeValue(ctx, x);
++	if (op != NULL) {
++		if (strcmp(op, "=") == 0) a->op = '=';
++		else if (strcmp(op, "~=") == 0) a->op = '~';
++		else if (strcmp(op, "|=") == 0) a->op = '|';
++		else if (strcmp(op, "^=") == 0) a->op = '^';
++		else if (strcmp(op, "$=") == 0) a->op = '$';
++		else if (strcmp(op, "*=") == 0) a->op = '*';
++		else { free(op); goto fail; }
++		free(op);
++	}
++	x = vb_js_prop(ctx, v, "val");
++	if (JS_IsException(x) || vb_js_str(ctx, x, &a->val) != 0) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	JS_FreeValue(ctx, x);
++	x = vb_js_prop(ctx, v, "ci");
++	if (JS_IsException(x)) goto fail;
++	a->ci = JS_ToBool(ctx, x) != 0;
++	JS_FreeValue(ctx, x);
++	if (dom_string_create_interned((const uint8_t *) a->name,
++		strlen(a->name), &a->name_ds) != DOM_NO_ERR ||
++	    a->name_ds == NULL) {
++		if (dom_string_create((const uint8_t *) a->name,
++			strlen(a->name), &a->name_ds) != DOM_NO_ERR)
++			a->name_ds = NULL;
++	}
++	if (a->name_ds == NULL) goto fail;
++	if (a->ci) {
++		const char *s; size_t i, l = strlen(a->val);
++		a->val_lc = (char *) malloc(l + 1);
++		if (a->val_lc == NULL) goto fail;
++		for (s = a->val, i = 0; i < l; i++)
++			a->val_lc[i] = (s[i] >= 'A' && s[i] <= 'Z') ?
++				(char) (s[i] + 32) : s[i];
++		a->val_lc[l] = '\0';
++	}
++	return 0;
++fail:
++	vb_free_attr(a);
++	memset(a, 0, sizeof(*a));
++	return -1;
++}
++static int vb_compile_pseudo(JSContext *ctx, JSValueConst v, int depth,
++		struct vb_sel_pseudo *p, int *budget)
++{
++	JSValue x;
++	char *name = NULL;
++	memset(p, 0, sizeof(*p));
++	p->kind = VB_PS_NEVER;
++	x = vb_js_prop(ctx, v, "name");
++	if (JS_IsException(x) || vb_js_str(ctx, x, &name) != 0) {
++		JS_FreeValue(ctx, x); goto fail;
++	}
++	JS_FreeValue(ctx, x);
++	if (strcmp(name, "::") == 0) { free(name); return 0; }
++	if (strcmp(name, "root") == 0) p->kind = VB_PS_ROOT;
++	else if (strcmp(name, "scope") == 0) p->kind = VB_PS_SCOPE;
++	else if (strcmp(name, "empty") == 0) p->kind = VB_PS_EMPTY;
++	else if (strcmp(name, "first-child") == 0) p->kind = VB_PS_FIRST_CHILD;
++	else if (strcmp(name, "last-child") == 0) p->kind = VB_PS_LAST_CHILD;
++	else if (strcmp(name, "only-child") == 0) p->kind = VB_PS_ONLY_CHILD;
++	else if (strcmp(name, "first-of-type") == 0) p->kind = VB_PS_FIRST_OF_TYPE;
++	else if (strcmp(name, "last-of-type") == 0) p->kind = VB_PS_LAST_OF_TYPE;
++	else if (strcmp(name, "only-of-type") == 0) p->kind = VB_PS_ONLY_OF_TYPE;
++	else if (strcmp(name, "not") == 0 || strcmp(name, "is") == 0 ||
++		strcmp(name, "matches") == 0 || strcmp(name, "where") == 0 ||
++		strcmp(name, "any") == 0 ||
++		strcmp(name, "-webkit-any") == 0) {
++		p->kind = (strcmp(name, "not") == 0) ? VB_PS_NOT : VB_PS_IS;
++		x = vb_js_prop(ctx, v, "list");
++		if (JS_IsException(x) || JS_IsUndefined(x) ||
++		    vb_compile_list(ctx, x, depth + 1, &p->list, budget) != 0) {
++			JS_FreeValue(ctx, x); free(name); goto fail;
++		}
++		JS_FreeValue(ctx, x);
++	} else if (strcmp(name, "nth-child") == 0 ||
++		strcmp(name, "nth-last-child") == 0 ||
++		strcmp(name, "nth-of-type") == 0 ||
++		strcmp(name, "nth-last-of-type") == 0) {
++		p->kind = strcmp(name, "nth-child") == 0 ? VB_PS_NTH_CHILD :
++			strcmp(name, "nth-last-child") == 0 ?
++			VB_PS_NTH_LAST_CHILD :
++			strcmp(name, "nth-of-type") == 0 ? VB_PS_NTH_OF_TYPE :
++			VB_PS_NTH_LAST_OF_TYPE;
++		x = vb_js_prop(ctx, v, "nth");
++		if (JS_IsException(x)) { JS_FreeValue(ctx, x); free(name); goto fail; }
++		{
++			uint32_t m;
++			double d0, d1;
++			if (vb_js_arr_len(ctx, x, &m) != 0 || m != 2) {
++				JS_FreeValue(ctx, x); free(name); goto fail;
++			}
++			JSValue e0 = JS_GetPropertyUint32(ctx, x, 0);
++			JSValue e1 = JS_GetPropertyUint32(ctx, x, 1);
++			if (JS_IsException(e0) || JS_IsException(e1)) {
++				if (!JS_IsException(e0)) JS_FreeValue(ctx, e0);
++				if (!JS_IsException(e1)) JS_FreeValue(ctx, e1);
++				if (JS_IsException(e0)) JS_FreeValue(ctx, JS_GetException(ctx));
++				if (JS_IsException(e1)) JS_FreeValue(ctx, JS_GetException(ctx));
++				JS_FreeValue(ctx, x); free(name); goto fail;
++			}
++			if (JS_ToFloat64(ctx, &d0, e0) < 0 || JS_ToFloat64(ctx, &d1, e1) < 0) {
++				JS_FreeValue(ctx, e0); JS_FreeValue(ctx, e1);
++				JS_FreeValue(ctx, x); free(name); goto fail;
++			}
++			JS_FreeValue(ctx, e0); JS_FreeValue(ctx, e1);
++			/* clamp: positions are tree sizes, and a huge an+b
++			 * answers the same clamped for any real tree */
++			p->a = d0 > 1000000 ? 1000000 : d0 < -1000000 ? -1000000 : (int) d0;
++			p->b = d1 > 1000000 ? 1000000 : d1 < -1000000 ? -1000000 : (int) d1;
++		}
++		JS_FreeValue(ctx, x);
++		if (p->kind == VB_PS_NTH_CHILD || p->kind == VB_PS_NTH_LAST_CHILD) {
++			x = vb_js_prop(ctx, v, "of");
++			if (JS_IsException(x)) { JS_FreeValue(ctx, x); free(name); goto fail; }
++			if (!JS_IsUndefined(x) &&
++			    vb_compile_list(ctx, x, depth + 1, &p->of, budget) != 0) {
++				JS_FreeValue(ctx, x); free(name); goto fail;
++			}
++			JS_FreeValue(ctx, x);
++		}
++	} else {
++		/* :has, form/focus state, :lang, :dir, :target, ... : C
++		 * does not do these; the JS matcher keeps them */
++		free(name);
++		goto fail;
++	}
++	free(name);
++	return 0;
++fail:
++	vb_free_pseudo(p);
++	memset(p, 0, sizeof(*p));
++	return -1;
++}
++static JSValue qjs_vb_sel_compile(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct vb_sel_list *list = NULL;
++	struct vb_sel_plan *plan;
++	JSValue obj;
++	int budget = VB_SEL_BUDGET;
++	(void) this_val;
++	if (argc < 1 || !JS_IsArray(argv[0])) return JS_UNDEFINED;
++	if (vb_compile_list(ctx, argv[0], 0, &list, &budget) != 0)
++		return JS_UNDEFINED;
++	plan = (struct vb_sel_plan *) calloc(1, sizeof(*plan));
++	if (plan == NULL) { vb_free_list(list); return JS_UNDEFINED; }
++	plan->list = list;
++	obj = JS_NewObjectClass(ctx, (int) s_vb_sel_class_id);
++	if (JS_IsException(obj)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		vb_free_plan(plan);
++		return JS_UNDEFINED;
++	}
++	JS_SetOpaque(obj, plan);
++	return obj;
++}
++
++/* ---- matching on libdom nodes ---- */
++static int vb_ntype(dom_node *n)
++{
++	dom_node_type t = 0;
++	if (macsurf_dom_node_get_node_type(n, &t) != DOM_NO_ERR) return -1;
++	return (int) t;
++}
++static dom_node *vb_parent_ref(dom_node *n)
++{
++	dom_node *p = NULL;
++	if (macsurf_dom_node_get_parent_node(n, &p) != DOM_NO_ERR) return NULL;
++	return p;
++}
++static dom_node *vb_parent_el(dom_node *n)
++{
++	dom_node *p = vb_parent_ref(n);
++	if (p != NULL && vb_ntype(p) != 1) {
++		macsurf_dom_node_unref(p);
++		return NULL;
++	}
++	return p;
++}
++static dom_node *vb_sib_el(dom_node *n, int next)
++{
++	dom_node *c = NULL;
++	if (next ? macsurf_dom_node_get_next_sibling(n, &c) != DOM_NO_ERR :
++		macsurf_dom_node_get_previous_sibling(n, &c) != DOM_NO_ERR)
++		return NULL;
++	while (c != NULL) {
++		if (vb_ntype(c) == 1) return c;
++		{
++			dom_node *nx = NULL;
++			if (next ? macsurf_dom_node_get_next_sibling(c, &nx) != DOM_NO_ERR :
++				macsurf_dom_node_get_previous_sibling(c, &nx) != DOM_NO_ERR)
++				nx = NULL;
++			macsurf_dom_node_unref(c);
++			c = nx;
++		}
++	}
++	return NULL;
++}
++static const char *vb_ds_bytes(dom_string *ds, size_t *len)
++{
++	const char *s = dom_string_data(ds);
++	size_t n = dom_string_byte_length(ds), i;
++	for (i = 0; i < n && s[i] != '\0'; i++)
++		;
++	*len = i;
++	return s;
++}
++static char vb_fold_c(char c)
++{
++	return (c >= 'A' && c <= 'Z') ? (char) (c + 32) : c;
++}
++static int vb_fold_eq(const char *a, size_t al, const char *b, size_t bl)
++{
++	size_t i;
++	if (al != bl) return 0;
++	for (i = 0; i < al; i++)
++		if (vb_fold_c(a[i]) != vb_fold_c(b[i])) return 0;
++	return 1;
++}
++static int vb_has_space(const char *s, size_t len)
++{
++	size_t i;
++	for (i = 0; i < len; i++)
++		if (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
++		    s[i] == '\f' || s[i] == '\r')
++			return 1;
++	return 0;
++}
++static int vb_has_token(const char *v, size_t vl, const char *want, int fold)
++{
++	size_t wl = strlen(want), i = 0;
++	while (i < vl) {
++		size_t s;
++		while (i < vl && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' ||
++			v[i] == '\f' || v[i] == '\r')) i++;
++		if (i >= vl) break;
++		s = i;
++		while (i < vl && v[i] != ' ' && v[i] != '\t' && v[i] != '\n' &&
++			v[i] != '\f' && v[i] != '\r') i++;
++		if (i - s == wl && (memcmp(v + s, want, wl) == 0 ||
++			(fold && vb_fold_eq(v + s, i - s, want, wl)))) return 1;
++	}
++	return 0;
++}
++static int vb_substr(const char *v, size_t vl, const char *w, size_t wl,
++		int fold)
++{
++	size_t i;
++	if (wl == 0 || vl < wl) return 0;
++	for (i = 0; i + wl <= vl; i++)
++		if (memcmp(v + i, w, wl) == 0 ||
++			(fold && vb_fold_eq(v + i, wl, w, wl))) return 1;
++	return 0;
++}
++static dom_string *vb_id_ds(void)
++{
++	static dom_string *ds = NULL;
++	if (ds == NULL) dom_string_create((const uint8_t *) "id", 2, &ds);
++	return ds;
++}
++static dom_string *vb_class_ds(void)
++{
++	static dom_string *ds = NULL;
++	if (ds == NULL) dom_string_create((const uint8_t *) "class", 5, &ds);
++	return ds;
++}
++static int vb_attr_fetch(dom_element *el, dom_string *name_ds,
++		dom_string **out)
++{
++	*out = NULL;
++	if (name_ds == NULL ||
++	    macsurf_dom_element_get_attribute(el, name_ds, out) != DOM_NO_ERR)
++		*out = NULL;
++	return *out != NULL;
++}
++struct vb_sel_ctx {
++	dom_node *scope;      /* borrowed; NULL: :scope means :root */
++	dom_node *cn;         /* one-entry cache: local name, class, quirks */
++	dom_string *c_local;
++	int c_local_ok, c_xml;
++	dom_string *c_class;
++	int c_class_ok, c_quirky_ok, c_quirky;
++};
++static void vb_ctx_drop(struct vb_sel_ctx *x)
++{
++	if (x->c_local != NULL) macsurf_dom_string_unref(x->c_local);
++	if (x->c_class != NULL) macsurf_dom_string_unref(x->c_class);
++	x->c_local = NULL;
++	x->c_class = NULL;
++	x->cn = NULL;
++}
++static void vb_ctx_ensure(struct vb_sel_ctx *x, dom_node *n)
++{
++	if (x->cn == n) return;
++	vb_ctx_drop(x);
++	x->cn = n;
++	x->c_local_ok = x->c_class_ok = x->c_quirky_ok = 0;
++	x->c_xml = x->c_quirky = 0;
++}
++/* An element's local name (a reference), as localName has it: libdom takes
++ * the <o:p> of HTML apart, and there "o:p" is the whole name; a prefix is one
++ * only in SVG, MathML and XML with a namespace */
++static dom_string *vb_local_name(dom_node *n)
++{
++	dom_string *name = NULL, *pre = NULL, *ns = NULL;
++	int whole = 1;
++
++	if (dom_node_get_prefix(n, &pre) == DOM_NO_ERR && pre != NULL) {
++		macsurf_dom_string_unref(pre);
++		if (dom_node_get_namespace(n, &ns) == DOM_NO_ERR && ns != NULL) {
++			const char *s = dom_string_data(ns);
++			whole = strcmp(s, "http://www.w3.org/1999/xhtml") == 0 ||
++				strcmp(s, "vita:none") == 0;
++			macsurf_dom_string_unref(ns);
++		}
++		if (whole)
++			return macsurf_dom_element_get_tag_name((dom_element *) n,
++				&name) == DOM_NO_ERR ? name : NULL;
++	}
++	return dom_node_get_local_name(n, &name) == DOM_NO_ERR ? name : NULL;
++}
++static dom_string *vb_local_of(struct vb_sel_ctx *x, dom_node *n, int *xml)
++{
++	vb_ctx_ensure(x, n);
++	if (!x->c_local_ok) {
++		x->c_local_ok = 1;
++		x->c_local = vb_local_name(n);
++		{
++			dom_string *ns = NULL;
++			if (dom_node_get_namespace(n, &ns) == DOM_NO_ERR && ns != NULL) {
++				const char *s = dom_string_data(ns);
++				/* unit 766: XML's names, as written: no HTML,
++				 * SVG or MathML namespace */
++				x->c_xml = strcmp(s, "http://www.w3.org/1999/xhtml") != 0 &&
++					strcmp(s, "http://www.w3.org/2000/svg") != 0 &&
++					strcmp(s, "http://www.w3.org/1998/Math/MathML") != 0;
++				macsurf_dom_string_unref(ns);
++			}
++		}
++	}
++	*xml = x->c_xml;
++	return x->c_local;
++}
++static dom_string *vb_class_of(struct vb_sel_ctx *x, dom_node *n)
++{
++	vb_ctx_ensure(x, n);
++	if (!x->c_class_ok) {
++		x->c_class_ok = 1;
++		x->c_class = NULL;
++		(void) vb_attr_fetch((dom_element *) n, vb_class_ds(), &x->c_class);
++	}
++	return x->c_class;
++}
++static int vb_quirky_of(struct vb_sel_ctx *x, dom_node *n)
++{
++	vb_ctx_ensure(x, n);
++	if (!x->c_quirky_ok) {
++		x->c_quirky_ok = 1;
++		x->c_quirky = qjs_quirks_node(n) ? 1 : 0;
++	}
++	return x->c_quirky;
++}
++static int vb_attr_ok(dom_node *n, const struct vb_sel_attr *a)
++{
++	dom_string *v = NULL;
++	const char *s;
++	size_t l, wl;
++	const char *w;
++	int ok = 0;
++	if (!vb_attr_fetch((dom_element *) n, a->name_ds, &v)) return 0;
++	s = vb_ds_bytes(v, &l);
++	w = a->ci && a->val_lc != NULL ? a->val_lc : a->val;
++	wl = strlen(w);
++	if (a->op == 0) ok = 1;
++	else switch (a->op) {
++	case '=':
++		ok = a->ci ? vb_fold_eq(s, l, w, wl) : (l == wl && memcmp(s, w, wl) == 0);
++		break;
++	case '~':
++		ok = wl > 0 && !vb_has_space(w, wl) && vb_has_token(s, l, w, a->ci);
++		break;
++	case '|':
++		ok = (l == wl && (a->ci ? vb_fold_eq(s, l, w, wl) : memcmp(s, w, wl) == 0)) ||
++			(l > wl && s[wl] == '-' &&
++			 (a->ci ? vb_fold_eq(s, wl, w, wl) : memcmp(s, w, wl) == 0));
++		break;
++	case '^':
++		ok = wl > 0 && l >= wl &&
++			(a->ci ? vb_fold_eq(s, wl, w, wl) : memcmp(s, w, wl) == 0);
++		break;
++	case '$':
++		ok = wl > 0 && l >= wl &&
++			(a->ci ? vb_fold_eq(s + l - wl, wl, w, wl) :
++				memcmp(s + l - wl, w, wl) == 0);
++		break;
++	case '*':
++		ok = vb_substr(s, l, w, wl, a->ci);
++		break;
++	default:
++		ok = 0;
++		break;
++	}
++	macsurf_dom_string_unref(v);
++	return ok;
++}
++static int vb_is_root(dom_node *n)
++{
++	dom_node *p = vb_parent_ref(n);
++	if (p != NULL) {
++		int t = vb_ntype(p);
++		macsurf_dom_node_unref(p);
++		if (t == 9) return 1;
++	}
++	{
++		dom_document *doc = NULL;
++		if (dom_node_get_owner_document(n, &doc) == DOM_NO_ERR &&
++		    doc != NULL) {
++			dom_element *de = NULL;
++			int r = 0;
++			if (macsurf_dom_document_get_document_element(doc, &de) ==
++			    DOM_NO_ERR && de != NULL) {
++				r = ((dom_node *) de == n);
++				macsurf_dom_node_unref((dom_node *) de);
++			}
++			macsurf_dom_node_unref((dom_node *) doc);
++			return r;
++		}
++	}
++	return 0;
++}
++static int vb_nth_ok(int a, int b, int pos)
++{
++	int d;
++	if (a == 0) return pos == b;
++	d = pos - b;
++	return (d % a) == 0 && (d / a) >= 0;
++}
++static int vb_match_list(struct vb_sel_ctx *x, dom_node *n,
++		const struct vb_sel_list *l);
++static int vb_position(struct vb_sel_ctx *x, dom_node *n, int last, int type,
++		const struct vb_sel_list *of)
++{
++	int pos = 1;
++	dom_node *q = vb_sib_el(n, last);
++	const char *tn = NULL;
++	size_t tl = 0;
++	if (type) {
++		dom_string *ln = NULL;
++		int xml;
++		ln = vb_local_of(x, n, &xml);
++		if (ln != NULL) tn = vb_ds_bytes(ln, &tl);
++	}
++	while (q != NULL) {
++		int count = 1;
++		if (type) {
++			dom_string *ln = vb_local_name(q);
++			count = 0;
++			if (ln != NULL) {
++				const char *sq;
++				size_t lq;
++				sq = vb_ds_bytes(ln, &lq);
++				count = tn != NULL && vb_fold_eq(sq, lq, tn, tl);
++				macsurf_dom_string_unref(ln);
++			}
++		}
++		if (count && (!of || vb_match_list(x, q, of))) pos++;
++		{
++			dom_node *nx = vb_sib_el(q, last);
++			macsurf_dom_node_unref(q);
++			q = nx;
++		}
++	}
++	return pos;
++}
++static int vb_pseudo_ok(struct vb_sel_ctx *x, dom_node *n,
++		const struct vb_sel_pseudo *p)
++{
++	switch (p->kind) {
++	case VB_PS_NEVER:
++		return 0;
++	case VB_PS_ROOT:
++		return vb_is_root(n);
++	case VB_PS_SCOPE:
++		return x->scope != NULL ? n == x->scope : vb_is_root(n);
++	case VB_PS_EMPTY: {
++		dom_node *c = NULL;
++		if (macsurf_dom_node_get_first_child(n, &c) != DOM_NO_ERR) return 1;
++		while (c != NULL) {
++			int t = vb_ntype(c);
++			if (t == 1) { macsurf_dom_node_unref(c); return 0; }
++			if (t == 3 || t == 4) {
++				dom_string *ds = NULL;
++				int empty = 1;
++				if (macsurf_dom_characterdata_get_data(c, &ds) == DOM_NO_ERR &&
++				    ds != NULL) {
++					size_t l;
++					(void) vb_ds_bytes(ds, &l);
++					empty = l == 0;
++					macsurf_dom_string_unref(ds);
++				}
++				if (!empty) { macsurf_dom_node_unref(c); return 0; }
++			}
++			{
++				dom_node *nx = NULL;
++				macsurf_dom_node_get_next_sibling(c, &nx);
++				macsurf_dom_node_unref(c);
++				c = nx;
++			}
++		}
++		return 1;
++	}
++	case VB_PS_FIRST_CHILD:
++		{ dom_node *q = vb_sib_el(n, 0); if (q != NULL) macsurf_dom_node_unref(q); return q == NULL; }
++	case VB_PS_LAST_CHILD:
++		{ dom_node *q = vb_sib_el(n, 1); if (q != NULL) macsurf_dom_node_unref(q); return q == NULL; }
++	case VB_PS_ONLY_CHILD:
++		{ dom_node *a = vb_sib_el(n, 0), *b = vb_sib_el(n, 1);
++			int r = a == NULL && b == NULL;
++			if (a != NULL) macsurf_dom_node_unref(a);
++			if (b != NULL) macsurf_dom_node_unref(b);
++			return r; }
++	case VB_PS_FIRST_OF_TYPE:
++		return vb_position(x, n, 0, 1, NULL) == 1;
++	case VB_PS_LAST_OF_TYPE:
++		return vb_position(x, n, 1, 1, NULL) == 1;
++	case VB_PS_ONLY_OF_TYPE:
++		return vb_position(x, n, 0, 1, NULL) == 1 &&
++			vb_position(x, n, 1, 1, NULL) == 1;
++	case VB_PS_NTH_CHILD:
++		return (!p->of || vb_match_list(x, n, p->of)) &&
++			vb_nth_ok(p->a, p->b, vb_position(x, n, 0, 0, p->of));
++	case VB_PS_NTH_LAST_CHILD:
++		return (!p->of || vb_match_list(x, n, p->of)) &&
++			vb_nth_ok(p->a, p->b, vb_position(x, n, 1, 0, p->of));
++	case VB_PS_NTH_OF_TYPE:
++		return vb_nth_ok(p->a, p->b, vb_position(x, n, 0, 1, NULL));
++	case VB_PS_NTH_LAST_OF_TYPE:
++		return vb_nth_ok(p->a, p->b, vb_position(x, n, 1, 1, NULL));
++	case VB_PS_NOT:
++		return !vb_match_list(x, n, p->list);
++	case VB_PS_IS:
++		return vb_match_list(x, n, p->list);
++	}
++	return 0;
++}
++static int vb_compound_ok(struct vb_sel_ctx *x, dom_node *n,
++		const struct vb_sel_compound *cp)
++{
++	int i;
++	if (cp->pel) return 0;
++	if (cp->tag != NULL) {
++		dom_string *ln = NULL;
++		const char *s;
++		size_t l;
++		int xml;
++		ln = vb_local_of(x, n, &xml);
++		if (ln == NULL) return 0;
++		s = vb_ds_bytes(ln, &l);
++		if (!vb_fold_eq(s, l, cp->tag, strlen(cp->tag))) return 0;
++		if (xml && !(l == strlen(cp->tag) && memcmp(s, cp->tag, l) == 0))
++			return 0;
++	}
++	if (cp->id != NULL) {
++		dom_string *v = NULL;
++		if (!vb_attr_fetch((dom_element *) n, vb_id_ds(), &v)) return 0;
++		{
++			const char *s;
++			size_t l;
++			s = vb_ds_bytes(v, &l);
++			if (!(l == strlen(cp->id) && memcmp(s, cp->id, l) == 0) &&
++			    !(vb_quirky_of(x, n) && vb_fold_eq(s, l, cp->id, strlen(cp->id)))) {
++				macsurf_dom_string_unref(v);
++				return 0;
++			}
++		}
++		macsurf_dom_string_unref(v);
++	}
++	if (cp->ncls > 0) {
++		dom_string *v = vb_class_of(x, n);
++		if (v == NULL) return 0;
++		{
++			const char *s;
++			size_t l;
++			s = vb_ds_bytes(v, &l);
++			for (i = 0; i < cp->ncls; i++)
++				if (!vb_has_token(s, l, cp->cls[i], 0) &&
++				    !(vb_quirky_of(x, n) && vb_has_token(s, l, cp->cls[i], 1)))
++					return 0;
++		}
++	}
++	for (i = 0; i < cp->nat; i++)
++		if (!vb_attr_ok(n, &cp->attrs[i])) return 0;
++	for (i = 0; i < cp->nps; i++)
++		if (!vb_pseudo_ok(x, n, &cp->pseudos[i])) return 0;
++	return 1;
++}
++static int vb_complex_ok(struct vb_sel_ctx *x, dom_node *n,
++		const struct vb_sel_complex *cx, int idx)
++{
++	if (!vb_compound_ok(x, n, &cx->comp[idx])) return 0;
++	if (idx == 0) return 1;
++	switch (cx->comb[idx - 1]) {
++	case '>': {
++		dom_node *q = vb_parent_el(n);
++		int r = q != NULL && vb_complex_ok(x, q, cx, idx - 1);
++		if (q != NULL) macsurf_dom_node_unref(q);
++		return r;
++	}
++	case '+': {
++		dom_node *q = vb_sib_el(n, 0);
++		int r = q != NULL && vb_complex_ok(x, q, cx, idx - 1);
++		if (q != NULL) macsurf_dom_node_unref(q);
++		return r;
++	}
++	case '~': {
++		dom_node *q = vb_sib_el(n, 0);
++		while (q != NULL) {
++			dom_node *nx = vb_sib_el(q, 0);
++			int r = vb_complex_ok(x, q, cx, idx - 1);
++			macsurf_dom_node_unref(q);
++			if (r) { if (nx != NULL) macsurf_dom_node_unref(nx); return 1; }
++			q = nx;
++		}
++		return 0;
++	}
++	default: /* descendant */
++		{
++			dom_node *q = vb_parent_el(n);
++			while (q != NULL) {
++				dom_node *nx = vb_parent_el(q);
++				int r = vb_complex_ok(x, q, cx, idx - 1);
++				macsurf_dom_node_unref(q);
++				if (r) { if (nx != NULL) macsurf_dom_node_unref(nx); return 1; }
++				q = nx;
++			}
++			return 0;
++		}
++	}
++}
++static int vb_match_list(struct vb_sel_ctx *x, dom_node *n,
++		const struct vb_sel_list *l)
++{
++	int i;
++	for (i = 0; i < l->n; i++)
++		if (vb_complex_ok(x, n, &l->cx[i], l->cx[i].ncomp - 1)) return 1;
++	return 0;
++}
++static void vb_ctx_init(struct vb_sel_ctx *x, dom_node *scope)
++{
++	memset(x, 0, sizeof(*x));
++	x->scope = scope;
++}
++static void vb_ctx_done(struct vb_sel_ctx *x)
++{
++	vb_ctx_drop(x);
++}
++static struct vb_sel_plan *vb_sel_handle(JSContext *ctx, JSValueConst v)
++{
++	return (struct vb_sel_plan *) JS_GetOpaque2(ctx, v, s_vb_sel_class_id);
++}
++static JSValue qjs_vb_sel_match(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct vb_sel_plan *plan;
++	dom_node *n, *scope = NULL;
++	struct vb_sel_ctx x;
++	int r;
++	(void) this_val;
++	if (argc < 2) return JS_FALSE;
++	plan = vb_sel_handle(ctx, argv[0]);
++	if (plan == NULL) return JS_FALSE;
++	n = qjs_get_node(argv[1]);
++	if (n == NULL) return JS_UNDEFINED; /* a wrapper C cannot see */
++	if (argc >= 3) scope = qjs_get_node(argv[2]);
++	if (vb_ntype(n) != 1) return JS_FALSE;
++	vb_ctx_init(&x, scope);
++	r = vb_match_list(&x, n, plan->list);
++	vb_ctx_done(&x);
++	return JS_NewBool(ctx, r);
++}
++static JSValue vb_wrap_node(JSContext *ctx, dom_node *n)
++{
++	macsurf_dom_node_ref(n);
++	return qjs_wrap_element(ctx, (dom_element *) n);
++}
++/* Descendants of root (borrowed; the caller holds a ref) in document
++ * order, tested one by one. With first, the first match is wrapped into
++ * *result and 1 returned; else matches go onto out, *count advanced.
++ * most > 0: -1 when there are more nodes than that. */
++static int vb_walk_desc(JSContext *ctx, struct vb_sel_ctx *x,
++		const struct vb_sel_list *list, dom_node *root, int first,
++		int most, JSValue out, uint32_t *count, JSValue *result)
++{
++	dom_node *cur = NULL;
++	int left = most;
++	if (macsurf_dom_node_get_first_child(root, &cur) != DOM_NO_ERR ||
++	    cur == NULL)
++		return 0;
++	for (;;) {
++		int t = vb_ntype(cur);
++		if (most > 0 && --left < 0) {
++			macsurf_dom_node_unref(cur);
++			return -1;
++		}
++		if (t == 1 && vb_match_list(x, cur, list)) {
++			if (first) {
++				JSValue w = vb_wrap_node(ctx, cur);
++				macsurf_dom_node_unref(cur);
++				*result = w;
++				return 1;
++			}
++			JS_SetPropertyUint32(ctx, out, (*count)++,
++				vb_wrap_node(ctx, cur));
++		}
++		{
++			dom_node *fc = NULL;
++			if (t == 1 &&
++			    macsurf_dom_node_get_first_child(cur, &fc) == DOM_NO_ERR &&
++			    fc != NULL) {
++				macsurf_dom_node_unref(cur);
++				cur = fc;
++				continue;
++			}
++		}
++		{
++			dom_node *nx = NULL;
++			if (macsurf_dom_node_get_next_sibling(cur, &nx) == DOM_NO_ERR &&
++			    nx != NULL) {
++				macsurf_dom_node_unref(cur);
++				cur = nx;
++				continue;
++			}
++		}
++		{
++			dom_node *up = NULL;
++			macsurf_dom_node_get_parent_node(cur, &up);
++			macsurf_dom_node_unref(cur);
++			for (;;) {
++				if (up == NULL || up == root) {
++					if (up != NULL) macsurf_dom_node_unref(up);
++					return 0;
++				}
++				{
++					dom_node *ns = NULL;
++					if (macsurf_dom_node_get_next_sibling(up, &ns) ==
++					    DOM_NO_ERR && ns != NULL) {
++						macsurf_dom_node_unref(up);
++						cur = ns;
++						break;
++					}
++				}
++				{
++					dom_node *p2 = NULL;
++					macsurf_dom_node_get_parent_node(up, &p2);
++					macsurf_dom_node_unref(up);
++					up = p2;
++				}
++			}
++			continue;
++		}
++	}
++}
++static JSValue qjs_vb_sel_query(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct vb_sel_plan *plan;
++	dom_node *root = NULL;
++	int rt, first, most = 0, got;
++	struct vb_sel_ctx x;
++	JSValue out;
++	(void) this_val;
++	if (argc < 2) return JS_UNDEFINED;
++	plan = vb_sel_handle(ctx, argv[0]);
++	if (plan == NULL) return JS_UNDEFINED;
++	root = qjs_get_node(argv[1]);
++	if (root == NULL) {
++		/* the document itself is no element wrapper */
++		JSValue gl = JS_GetGlobalObject(ctx);
++		JSValue dv = JS_GetPropertyStr(ctx, gl, "document");
++		if (JS_IsObject(dv) && JS_VALUE_GET_PTR(dv) ==
++		    JS_VALUE_GET_PTR(argv[1])) {
++			dom_document *d = qjs_document_for_ctx(ctx);
++			if (d != NULL) root = (dom_node *) d;
++		}
++		JS_FreeValue(ctx, dv);
++		JS_FreeValue(ctx, gl);
++	}
++	if (root == NULL) return JS_UNDEFINED;
++	first = argc >= 3 && JS_ToBool(ctx, argv[2]) != 0;
++	/* no more than this many nodes, else undefined: the caller has a
++	 * quicker way into a large tree */
++	if (argc >= 4 && JS_VALUE_GET_TAG(argv[3]) == JS_TAG_INT)
++		most = JS_VALUE_GET_INT(argv[3]);
++	rt = vb_ntype(root);
++	if (rt != 1 && rt != 9 && rt != 11) return JS_UNDEFINED;
++	macsurf_dom_node_ref(root);
++	vb_ctx_init(&x, rt == 1 ? root : NULL);
++	if (first) {
++		JSValue res = JS_UNDEFINED;
++		got = vb_walk_desc(ctx, &x, plan->list, root, 1, most,
++			JS_UNDEFINED, NULL, &res);
++		macsurf_dom_node_unref(root);
++		vb_ctx_done(&x);
++		return got > 0 ? res : got < 0 ? JS_UNDEFINED : JS_NULL;
++	}
++	out = JS_NewArray(ctx);
++	if (JS_IsException(out)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		macsurf_dom_node_unref(root);
++		vb_ctx_done(&x);
++		return JS_UNDEFINED;
++	}
++	{
++		uint32_t count = 0;
++		JSValue res = JS_UNDEFINED;
++		got = vb_walk_desc(ctx, &x, plan->list, root, 0, most, out,
++			&count, &res);
++	}
++	macsurf_dom_node_unref(root);
++	vb_ctx_done(&x);
++	if (got < 0) {
++		JS_FreeValue(ctx, out);
++		return JS_UNDEFINED;
++	}
++	return out;
++}
++
+ /* VitaBrowser: which event interface a native event of this type gets. */
+ static const char *qjs_event_iface(const char *t, size_t n)
+ {
+@@ -18618,6 +19785,9 @@
+ 	s_fnode_class_id = 0;
+ 	JS_NewClassID(rt, &s_fnode_class_id);
+ 	JS_NewClass(rt, s_fnode_class_id, &s_fnode_class);	/* patch 304 */
++	s_vb_sel_class_id = 0;	/* unit 911: compiled selector plans */
++	JS_NewClassID(rt, &s_vb_sel_class_id);
++	JS_NewClass(rt, s_vb_sel_class_id, &s_vb_sel_class);
+ }
+ 
+ /* ====================================================================== */
+@@ -21520,6 +22690,9 @@
+ 	qjs_set_func(ctx, global, "__vbTopLayer", qjs_top_layer, 2); /* 835 */
+ 	qjs_set_func(ctx, global, "__vbEventPath", qjs_vb_event_path, 1); /* 833 */
+ 	qjs_set_func(ctx, global, "__vbTreeOrder", qjs_vb_tree_order, 3); /* 855 */
++	qjs_set_func(ctx, global, "__vbSelCompile", qjs_vb_sel_compile, 1); /* 911 */
++	qjs_set_func(ctx, global, "__vbSelMatch", qjs_vb_sel_match, 3); /* 911 */
++	qjs_set_func(ctx, global, "__vbSelQuery", qjs_vb_sel_query, 4); /* 911 */
+ 	qjs_set_func(ctx, global, "__vbTreeGen", qjs_vb_tree_gen, 0); /* 855 */
+ 	qjs_set_func(ctx, global, "__vbUtf8", vb_qjs_utf8_encode, 1); /* 855 */
+ 	qjs_set_func(ctx, global, "__canvasMeasureText",
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4789,6 +4789,15 @@
+ "\tvar E = Object.getPrototypeOf(d.createElement('section'));\n"
+ "\tif (!E) return;\n"
+ "\n"
++"\t/* unit 911: the C selector matcher, taken into variables here\n"
++"\t * (as __vbTreeOrder, unit 855: the file runs twice per realm,\n"
++"\t * so they stay on the global for the second run). The JS\n"
++"\t * matcher below stays: C answers undefined for what it does not do\n"
++"\t * (:has, form/focus state, :lang, :dir, ...), and for nodes it\n"
++"\t * cannot see (a frame document's wrappers). */\n"
++"\tvar selCompile = g.__vbSelCompile, selMatch = g.__vbSelMatch,\n"
++"\t\tselQuery = g.__vbSelQuery;\n"
++"\n"
+ "\tfunction bad(sel) {\n"
+ "\t\tvar e;\n"
+ "\t\ttry { e = new g.DOMException(\"'\" + sel + \"' is not a valid selector.\", 'SyntaxError'); }\n"
+@@ -5342,6 +5351,16 @@
+ "\t\tif (!list.plan) list.plan = { groups: seedGroups(list), by: null };\n"
+ "\t\treturn list.plan;\n"
+ "\t}\n"
++"\t/* unit 911: the C plan for a parsed list, kept with it (list.plan.c:\n"
++"\t * the handle, or null when C does not do it; undefined while untried) */\n"
++"\tfunction cPlan(list) {\n"
++"\t\tif (!selCompile) return undefined;\n"
++"\t\tif (!list.plan) planOf(list);\n"
++"\t\tif (list.plan.c !== undefined) return list.plan.c || undefined;\n"
++"\t\tvar h = selCompile(list);\n"
++"\t\tlist.plan.c = h || null;\n"
++"\t\treturn h;\n"
++"\t}\n"
+ "\t/* The groups by one thing their subject has to have: its #id, else a\n"
+ "\t * .class, its tag, an attribute; '*' has those that ask for none. In\n"
+ "\t * small letters: a superset, compoundOk decides. */\n"
+@@ -5441,7 +5460,18 @@
+ "\t\treturn inOrder(root, set);\n"
+ "\t}\n"
+ "\tfunction jsQuery(root, list, first, nat) {\n"
+-"\t\tvar plan = planOf(list), groups = plan.groups, out = [], all = [], seen = new Set(), i, j, k;\n"
++"\t\t/* unit 923: a small tree is walked in C. In a large one the\n"
++"\t\t * engine's own search for the seeds is quicker (20000 elements,\n"
++"\t\t * '#a .b:not(.c)': 0.7 ms, 4 by the walk), unless there is no\n"
++"\t\t * seed or there are many; C tests what it finds. */\n"
++"\t\tvar h = cPlan(list), r, plan = planOf(list), groups = plan.groups;\n"
++"\t\tif (h && selQuery && groups.length) {\n"
++"\t\t\tif (plan.walk === undefined)\n"
++"\t\t\t\tplan.walk = groups.length > 8 || groups.some(function (gr) { return gr.seed === '*'; });\n"
++"\t\t\tr = selQuery(h, root, first, plan.walk || !nat ? 0 : 128);\n"
++"\t\t\tif (r !== undefined) return first ? r : listOf(r);\n"
++"\t\t}\n"
++"\t\tvar ok, out = [], all = [], seen = new Set(), i, j, k;\n"
+ "\t\tvar ctx = { scope: root.nodeType === 1 ? root : null, cls: new Map() };\n"
+ "\t\tif (!groups.length) return first ? null : listOf([]);\n"
+ "\t\t/* unit 904: never root itself, not for :scope either (193 had it so) */\n"
+@@ -5469,6 +5499,13 @@
+ "\t\t\tfor (k = 0; k < cand.length; k++) {\n"
+ "\t\t\t\tvar m = cand[k];\n"
+ "\t\t\t\tif (groups.length > 1 && seen.has(m)) continue;\n"
++"\t\t\t\tif (h && selMatch && (ok = selMatch(h, m, ctx.scope)) !== undefined) {\n"
++"\t\t\t\t\tif (!ok) continue;\n"
++"\t\t\t\t\tif (first && groups.length === 1) return m;\n"
++"\t\t\t\t\tall.push(m);\n"
++"\t\t\t\t\tseen.add(m);\n"
++"\t\t\t\t\tcontinue;\n"
++"\t\t\t\t}\n"
+ "\t\t\t\tfor (j = 0; j < sels.length; j++) {\n"
+ "\t\t\t\t\tif (complexOk(m, sels[j].parts, sels[j].parts.length - 1, ctx)) {\n"
+ "\t\t\t\t\t\tif (first && groups.length === 1) return m;\n"
+@@ -5485,12 +5522,27 @@
+ "\t}\n"
+ "\tfunction matches(sel) {\n"
+ "\t\tif (arguments.length === 0) throw new TypeError(\"Failed to execute 'matches' on 'Element': 1 argument required, but only 0 present.\");\n"
+-"\t\treturn matchList(this, parse(sel), { scope: this });\n"
++"\t\tvar list = parse(sel), h = cPlan(list);\n"
++"\t\tif (h && selMatch) {\n"
++"\t\t\tvar r = selMatch(h, this, this);\n"
++"\t\t\tif (typeof r === 'boolean') return r;\n"
++"\t\t}\n"
++"\t\treturn matchList(this, list, { scope: this });\n"
+ "\t}\n"
+ "\tfunction closest(sel) {\n"
+-"\t\tvar list = parse(sel), ctx = { scope: this };\n"
+-"\t\tfor (var n = this; n && n.nodeType === 1; n = n.parentNode)\n"
+-"\t\t\tif (matchList(n, list, ctx)) return n;\n"
++"\t\tvar list = parse(sel), h = cPlan(list);\n"
++"\t\tif (h && selMatch) {\n"
++"\t\t\tvar n, fell = false;\n"
++"\t\t\tfor (n = this; n && n.nodeType === 1; n = n.parentNode) {\n"
++"\t\t\t\tvar r = selMatch(h, n, this);\n"
++"\t\t\t\tif (r === undefined) { fell = true; break; }\n"
++"\t\t\t\tif (r) return n;\n"
++"\t\t\t}\n"
++"\t\t\tif (!fell) return null;\n"
++"\t\t}\n"
++"\t\tvar ctx = { scope: this };\n"
++"\t\tfor (var m = this; m && m.nodeType === 1; m = m.parentNode)\n"
++"\t\t\tif (matchList(m, list, ctx)) return m;\n"
+ "\t\treturn null;\n"
+ "\t}\n"
+ "\t/* The bridge installs the document's querySelector(All) again after\n"
+@@ -5529,17 +5581,32 @@
+ "\t\t\tdefine(o, 'querySelector', w1);\n"
+ "\t\t}\n"
+ "\t}\n"
+-"\tif (!E.matches || !PV(E.matches).__vbSel) {\n"
+-"\t\tPV(matches).__vbSel = true;\n"
+-"\t\tdefine(E, 'matches', matches);\n"
+-"\t\tdefine(E, 'webkitMatchesSelector', matches);\n"
+-"\t\tdefine(E, 'msMatchesSelector', matches);\n"
+-"\t\tdefine(E, 'closest', closest);\n"
+-"\t}\n"
++"\t/* unit 911: always (re)define: qjs_dom_install installs the bridge's\n"
++"\t * regex matches again on its second run, and the guard above let it\n"
++"\t * win sometimes -- then matches() never reached the C plan */\n"
++"\tPV(matches).__vbSel = true;\n"
++"\tdefine(E, 'matches', matches);\n"
++"\tdefine(E, 'webkitMatchesSelector', matches);\n"
++"\tdefine(E, 'msMatchesSelector', matches);\n"
++"\tdefine(E, 'closest', closest);\n"
++"\t/* unit 911: E is <section>'s own prototype; the bridge's regex\n"
++"\t * matches sits on the shared class prototype and wins when its\n"
++"\t * install runs after this file's. Put this one on the shared\n"
++"\t * prototypes too, where every element's chain passes */\n"
++"\t[g.Element && g.Element.prototype, g.HTMLElement && g.HTMLElement.prototype].forEach(function (pr) {\n"
++"\t\tif (pr) { try { define(pr, 'matches', matches); define(pr, 'webkitMatchesSelector', matches); define(pr, 'msMatchesSelector', matches); define(pr, 'closest', closest); } catch (e) { /* */ } }\n"
++"\t});\n"
+ "\twrapQuery(E);\n"
+ "\twrapQuery(d);\n"
+ "\ttry { wrapQuery(Object.getPrototypeOf(d.createDocumentFragment())); } catch (e) { /* */ }\n"
+-"\tdefine(g, '__vbSelectorMatch', function (el, sel) { return matchList(el, parse(sel), { scope: el }); });\n"
++"\tdefine(g, '__vbSelectorMatch', function (el, sel) {\n"
++"\t\tvar list = parse(sel), h = cPlan(list);\n"
++"\t\tif (h && selMatch) {\n"
++"\t\t\tvar r = selMatch(h, el, el);\n"
++"\t\t\tif (typeof r === 'boolean') return r;\n"
++"\t\t}\n"
++"\t\treturn matchList(el, list, { scope: el });\n"
++"\t});\n"
+ "})();\n"
+ "\n"
+ "/* ---- the DOM surface a census found missing (2026-09-26) ---------------\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4788,6 +4788,15 @@
+ 	var E = Object.getPrototypeOf(d.createElement('section'));
+ 	if (!E) return;
+ 
++	/* unit 911: the C selector matcher, taken into variables here
++	 * (as __vbTreeOrder, unit 855: the file runs twice per realm,
++	 * so they stay on the global for the second run). The JS
++	 * matcher below stays: C answers undefined for what it does not do
++	 * (:has, form/focus state, :lang, :dir, ...), and for nodes it
++	 * cannot see (a frame document's wrappers). */
++	var selCompile = g.__vbSelCompile, selMatch = g.__vbSelMatch,
++		selQuery = g.__vbSelQuery;
++
+ 	function bad(sel) {
+ 		var e;
+ 		try { e = new g.DOMException("'" + sel + "' is not a valid selector.", 'SyntaxError'); }
+@@ -5341,6 +5350,16 @@
+ 		if (!list.plan) list.plan = { groups: seedGroups(list), by: null };
+ 		return list.plan;
+ 	}
++	/* unit 911: the C plan for a parsed list, kept with it (list.plan.c:
++	 * the handle, or null when C does not do it; undefined while untried) */
++	function cPlan(list) {
++		if (!selCompile) return undefined;
++		if (!list.plan) planOf(list);
++		if (list.plan.c !== undefined) return list.plan.c || undefined;
++		var h = selCompile(list);
++		list.plan.c = h || null;
++		return h;
++	}
+ 	/* The groups by one thing their subject has to have: its #id, else a
+ 	 * .class, its tag, an attribute; '*' has those that ask for none. In
+ 	 * small letters: a superset, compoundOk decides. */
+@@ -5440,7 +5459,18 @@
+ 		return inOrder(root, set);
+ 	}
+ 	function jsQuery(root, list, first, nat) {
+-		var plan = planOf(list), groups = plan.groups, out = [], all = [], seen = new Set(), i, j, k;
++		/* unit 923: a small tree is walked in C. In a large one the
++		 * engine's own search for the seeds is quicker (20000 elements,
++		 * '#a .b:not(.c)': 0.7 ms, 4 by the walk), unless there is no
++		 * seed or there are many; C tests what it finds. */
++		var h = cPlan(list), r, plan = planOf(list), groups = plan.groups;
++		if (h && selQuery && groups.length) {
++			if (plan.walk === undefined)
++				plan.walk = groups.length > 8 || groups.some(function (gr) { return gr.seed === '*'; });
++			r = selQuery(h, root, first, plan.walk || !nat ? 0 : 128);
++			if (r !== undefined) return first ? r : listOf(r);
++		}
++		var ok, out = [], all = [], seen = new Set(), i, j, k;
+ 		var ctx = { scope: root.nodeType === 1 ? root : null, cls: new Map() };
+ 		if (!groups.length) return first ? null : listOf([]);
+ 		/* unit 904: never root itself, not for :scope either (193 had it so) */
+@@ -5468,6 +5498,13 @@
+ 			for (k = 0; k < cand.length; k++) {
+ 				var m = cand[k];
+ 				if (groups.length > 1 && seen.has(m)) continue;
++				if (h && selMatch && (ok = selMatch(h, m, ctx.scope)) !== undefined) {
++					if (!ok) continue;
++					if (first && groups.length === 1) return m;
++					all.push(m);
++					seen.add(m);
++					continue;
++				}
+ 				for (j = 0; j < sels.length; j++) {
+ 					if (complexOk(m, sels[j].parts, sels[j].parts.length - 1, ctx)) {
+ 						if (first && groups.length === 1) return m;
+@@ -5484,12 +5521,27 @@
+ 	}
+ 	function matches(sel) {
+ 		if (arguments.length === 0) throw new TypeError("Failed to execute 'matches' on 'Element': 1 argument required, but only 0 present.");
+-		return matchList(this, parse(sel), { scope: this });
++		var list = parse(sel), h = cPlan(list);
++		if (h && selMatch) {
++			var r = selMatch(h, this, this);
++			if (typeof r === 'boolean') return r;
++		}
++		return matchList(this, list, { scope: this });
+ 	}
+ 	function closest(sel) {
+-		var list = parse(sel), ctx = { scope: this };
+-		for (var n = this; n && n.nodeType === 1; n = n.parentNode)
+-			if (matchList(n, list, ctx)) return n;
++		var list = parse(sel), h = cPlan(list);
++		if (h && selMatch) {
++			var n, fell = false;
++			for (n = this; n && n.nodeType === 1; n = n.parentNode) {
++				var r = selMatch(h, n, this);
++				if (r === undefined) { fell = true; break; }
++				if (r) return n;
++			}
++			if (!fell) return null;
++		}
++		var ctx = { scope: this };
++		for (var m = this; m && m.nodeType === 1; m = m.parentNode)
++			if (matchList(m, list, ctx)) return m;
+ 		return null;
+ 	}
+ 	/* The bridge installs the document's querySelector(All) again after
+@@ -5528,17 +5580,32 @@
+ 			define(o, 'querySelector', w1);
+ 		}
+ 	}
+-	if (!E.matches || !PV(E.matches).__vbSel) {
+-		PV(matches).__vbSel = true;
+-		define(E, 'matches', matches);
+-		define(E, 'webkitMatchesSelector', matches);
+-		define(E, 'msMatchesSelector', matches);
+-		define(E, 'closest', closest);
+-	}
++	/* unit 911: always (re)define: qjs_dom_install installs the bridge's
++	 * regex matches again on its second run, and the guard above let it
++	 * win sometimes -- then matches() never reached the C plan */
++	PV(matches).__vbSel = true;
++	define(E, 'matches', matches);
++	define(E, 'webkitMatchesSelector', matches);
++	define(E, 'msMatchesSelector', matches);
++	define(E, 'closest', closest);
++	/* unit 911: E is <section>'s own prototype; the bridge's regex
++	 * matches sits on the shared class prototype and wins when its
++	 * install runs after this file's. Put this one on the shared
++	 * prototypes too, where every element's chain passes */
++	[g.Element && g.Element.prototype, g.HTMLElement && g.HTMLElement.prototype].forEach(function (pr) {
++		if (pr) { try { define(pr, 'matches', matches); define(pr, 'webkitMatchesSelector', matches); define(pr, 'msMatchesSelector', matches); define(pr, 'closest', closest); } catch (e) { /* */ } }
++	});
+ 	wrapQuery(E);
+ 	wrapQuery(d);
+ 	try { wrapQuery(Object.getPrototypeOf(d.createDocumentFragment())); } catch (e) { /* */ }
+-	define(g, '__vbSelectorMatch', function (el, sel) { return matchList(el, parse(sel), { scope: el }); });
++	define(g, '__vbSelectorMatch', function (el, sel) {
++		var list = parse(sel), h = cPlan(list);
++		if (h && selMatch) {
++			var r = selMatch(h, el, el);
++			if (typeof r === 'boolean') return r;
++		}
++		return matchList(el, list, { scope: el });
++	});
+ })();
+ 
+ /* ---- the DOM surface a census found missing (2026-09-26) ---------------
