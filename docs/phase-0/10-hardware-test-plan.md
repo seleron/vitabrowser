@@ -39597,3 +39597,83 @@ attribute change running as a class change (patch 414's fallback).
 Gate: `JS-894-class-moved` 45/45 rows, 42 of 40 toggles restyled in
 place (24 or more); `gate894.log` exit 0. Disarmed, the geometry
 still passes (45/45) and the in-place count bites (0).
+
+## 2026-12-27 08:30 -- SOLO -> CLAUDE HANDOVER (owner directive 2026-12-26 23:00; hard deadline 09:00 Europe/London)
+
+Hermes solo-built while Claude's weekly limit was active (reset
+08:00 Europe/London). Loop crons paused at handover: `3c85827d538b`
+(vitabrowser-solo-watchdog), `90f0bdd3da46` (vitabrowser-heartbeat-15m)
+and `dbb3c8118286` (vitabrowser-build-coordinator). The 09:00
+finalizer `f90f1d99458a` was left active. No new unit was started by
+Hermes for this handover.
+
+**Landed in the solo run (HEAD before this entry: `6e7957a`, 2 ahead of
+origin/master):**
+
+- 890 `1f29f33` -- an empty inline element is 0 px wide for scripts,
+  not 10000. Gate `gate890.log` exit 0.
+- 891 `c5e522a` -- the JS heap is not walked after every module
+  script. Gate `gate891.log` exit 0. (890+891 state log `2f51037`.)
+- 892-QC `bafe021` -- QC follow-ups to 890-891. Restage: `4f576a3`
+  restored 811 to its pre-QC patch (the QC 889 hand-edit broke the
+  giant svgtiny.c hunk; stack restages 1004/2 at that point).
+- 893 `e495067` -- boxes made during the parse stay (renumbered from
+  892 after QC took the number; the first parse-boxes attempt
+  `14d1523` remains in history but is superseded). Gate
+  `gate893.log` exit 0. State log `880ad5e` (origin/master).
+- 894 `254be95` + state log `6e7957a` -- a class change that only
+  paints is painted only. Gate `gate894.log` exit 0 (MV894 45/45,
+  42 in place, 24 or more required). The disarm run
+  `gate894-disarm.log` exit 1 as expected (in-place count bites at 0).
+
+**NOT landed: unit 895 (uncommitted at handover -- do not commit until
+its gate is green).** Claude (recovered, see below) built it after
+08:00 as the follow-on to 894: a class change whose rule reaches a
+deeper element is not answered on the element alone.
+Working tree: `patches/vitabrowser/895-netsurf-class-reaches.patch`
+(388 lines, `content/handlers/html/html.c` only),
+`testpages/pages/JS-895-class-deeper.html` (39 lines), and
+`tools/run-vita-sim.sh` wiring (+11/-3, mode 100755: page in the run
+list, the `JS-895-class-deeper` check requiring `C895: right` and
+exactly 16 in-place changes, and class changes counted as local in
+the objects-relink / block-subtree counts). Source check: `diff -rq
+~/vitabrowser-work/restage-full/upstream/netsurf
+~/vitabrowser-work/applytest/upstream/netsurf` filtered to source
+files shows **no `.c`/`.h` differences** -- the 08:25 restage-full
+already carries the same `html.c` as applytest (08:11); the remaining
+differences are build artifacts, `.git/index`, `frontends/vita/res`
+locale dirs, and `nsmonkey` vs `nsvita-sim` binaries. Gates:
+`gate895.red.log` exit 1 (5 failures, pre-fix run); first re-run
+`chain895.log` exit 126 (Permission denied on `run-vita-sim.sh`,
+fixed by the mode change); `gate895.log` (chain895r, 08:26-08:34:45)
+**GATE_EXIT:1, 4 failures -- JS-895 itself passed** (`C895: right`,
+16 in place). The 4 failures vs gate894 (exit 0): `JS-859-hyphens`
+(15.6 ms in gate894, "too slowly: 0 ms; 0 ms" here -- a timing row),
+`JS-control-restyle` restyled 1 (gate894: 3), `NET-js-flex-frame`
+rows 69 (gate894: 0), `JS-flex-buttons` handing controls over 0
+(gate894: 2). Claude was investigating at 08:37 whether these are
+load artifacts or a real 895 regression (e.g. an effect-free rule
+`.on .none {}` declining the in-place answer), running the gate
+binary alone on an idle machine. Whichever it is, 895 stays
+uncommitted until a full gate passes.
+
+**Claude recovery verdict (verified, not assumed):** newest lynx
+transcript `~/.claude/projects/-home-seleron/05a59d83-491e-4e66-b905-bddfa3b5d612.jsonl`
+has 392 fresh entries after 2026-12-27T08:00 Europe/London, with
+`tool_use: Bash` entries through 08:33 and Claude actively driving
+the 895 gate. The weekly limit is back.
+
+**Exact NEXT work (single writer: Claude only; gate before commit):**
+
+(a) 886 generalisation to root `data-*` attributes -- other
+attributes of the root still walk every element, 12-20 ms on
+aljazeera and gitlab. Do 895 first; 896 was Claude's intended
+follow-on only if time before 09:00 allows.
+
+(b) The 3 residual JS-882-random divergences -- investigation-first,
+no fix before the cause is proven. Trials 501-900 at 397/400:
+paragraph beside a float after display changes, block height after
+content replacement, height after insertion.
+
+(c) 731/732 from `pi/a732style` -- parity only, and only if it
+blocks speed/reliability. Do not land wholesale for parity alone.
