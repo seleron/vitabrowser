@@ -1131,6 +1131,8 @@ NET-js-930 http://127.0.0.1:$HP/JS-930-replace-frames.html
 JS-931-suspended file:///app0:/testpages/JS-931-suspended.html
 JS-932-removed-elements file:///app0:/testpages/JS-932-removed-elements.html
 NET-js-932 http://127.0.0.1:$HP/JS-932-random.html
+NET-js-933v http://127.0.0.1:$HP/JS-933-vectors.html
+NET-js-933u http://127.0.0.1:$HP/JS-933-usual.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5365,6 +5367,12 @@ echo "  JS-932-removed-elements: ${r932:-no result} (gw title: L932: 28/28), $f9
 [ "$r932" = "gw title: L932: 28/28" ] || fail "elements scripts can still reach are kept whole (JS-932-removed-elements)"
 [ "$f932" -ge 20000 ] || fail "elements taken out of the page are freed (JS-932-removed-elements)"
 [ "$n932" = "gw title: L932R: all of 4370 nodes 10036 looks" ] || fail "random changes with elements freed in between (JS-932-random)"
+# unit 933: crypto.subtle: published vectors, and the calls libraries make, in the page and in a worker
+v933=$(pgseg NET-js-933v | grep -o 'gw title: L933V: [0-9]*/[0-9]*' | tail -1)
+u933=$(pgseg NET-js-933u | grep -o 'gw title: L933: .*' | tail -1)
+echo "  NET-js-933v (JS-933-vectors): ${v933:-no result} (gw title: L933V: 41/41); NET-js-933u (JS-933-usual): ${u933:-no result} (gw title: L933: page 66/66, worker 66/66)"
+[ "$v933" = "gw title: L933V: 41/41" ] || fail "crypto.subtle against published vectors (JS-933-vectors)"
+[ "$u933" = "gw title: L933: page 66/66, worker 66/66" ] || fail "crypto.subtle as libraries call it (JS-933-usual)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

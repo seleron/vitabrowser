@@ -40070,3 +40070,30 @@ Seen on the way, in every build so far: such a field, if `required` and empty, k
 **Left.** Still held by the script layer's own lists until the page is left: shadow trees, what a `MutationObserver` or `IntersectionObserver` watches, and pictures loaded outside the page (a unit of its own). Trees under a document of their own (`DOMParser`). Found on the way: `getAttributeNode` is missing; `disconnectedCallback` is not called for a custom element whose parent is taken out in the same turn it was put in.
 
 **Gate.** gate932.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 933: crypto.subtle with the keys and algorithms pages ask for
+
+**Why.** claude.ai and arstechnica stop at a rejected `importKey` or `generateKey` (scorecard logs): there were `digest()` and HMAC (815), nothing else, and written twice, for pages in vita_polyfill.js and for workers as strings in worker.c.
+
+**What.** One source for both, `vita_subtle.js` (made into `vita_subtle.inc` by gen-vita-polyfill.py). The functions that do the cryptography are mbedTLS's, in worker.c:
+
+| | |
+|---|---|
+| encrypt, decrypt | AES-GCM, tags of 32 to 128 bits |
+| verify | HMAC, ECDSA, RSASSA-PKCS1-v1_5, RSA-PSS |
+| sign | HMAC |
+| deriveBits, deriveKey | ECDH, PBKDF2, HKDF |
+| generateKey | ECDH, HMAC, AES-GCM |
+| importKey, exportKey | raw, spki, JWK (public and secret keys) |
+
+Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `crypto.subtle`; a page that does not pays nothing for it at its start. Random numbers for keys come from the kernel, not from the `getRandomValues` a page can replace; private values are wiped from the C side's buffers.
+
+**From a worker (unit 927), rewritten after review.** Its C functions stayed, with these corrected: the point of an spki key was looked for by a byte pattern and about one valid key in a thousand refused; a negative PSS salt length meant "any" to mbedTLS. Its script layer passed its own 41 checks but refused the usual calls: `importKey('raw', k, 'PBKDF2', ...)`, ECDSA keys without a hash, `verify('RSASSA-PKCS1-v1_5', ...)`; `deriveKey` was missing; permissions were read from `key.usages`, which a page can write to.
+
+**Tests.** `JS-933-vectors`: 41 checks, published vectors among them. `JS-933-usual`: 66 calls as libraries make them (MDN's password example, key agreement, tokens signed with ES256, RS256, HS256 from RFC 7515, ES384 from RFC 6979) and the errors for wrong ones, in the page and again in a worker. Chromium: the same, all. The members of keys and JWKs were compared as text with Chromium, order included. ASan: nothing. worker.c compiles with the Vita toolchain and its mbedTLS has all 43 functions used; not run on a Vita.
+
+**Wide run** (1,007 pages against 932): the same pictures but for nine pages that show times or arrivals; 291 pages with counts, all as before.
+
+**Left.** Refused with NotSupportedError: signing with ECDSA or RSA, private keys read or written, wrapKey and unwrapKey, Ed25519 and X25519 (not in the Vita's mbedTLS), AES-CBC, AES-CTR, AES-KW, RSA-OAEP. AES keys of 192 bits work here, Chromium refuses them. A CryptoKey cannot be sent to a worker or kept in IndexedDB. All of it runs on the script thread: PBKDF2 with hundreds of thousands of rounds will hold a Vita for seconds.
+
+**Gate.** gate933.log exit 0, on the stack through the unit before it.
