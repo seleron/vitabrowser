@@ -40498,3 +40498,25 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
 
 **Gate.** gate960.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 961: random calls to everything a page can call
+
+**Why.** The pages of the gate call the functions of the DOM as they are meant to be called. `JS-961-calls` takes objects in odd states, a name from their prototypes and arguments of any kind, and reads, writes or calls it, 600 times for a seed. An exception is a fine answer; a crash, a report of the memory checker or a hang is not.
+
+**Found and mended**
+- `cloneNode` of a template that is in its own content never ended (stack overflow).
+- The lists of the DOM had all methods of arrays, and `length` could be written: 1e9 and then `unshift()` took 34 s. They have none of the methods that change an array now, and `length` stays, as in Chromium.
+- `KeyboardEvent(...)` without `new` wrote its fields to `window`; `location` was among them, which left the page. It makes an event now (Chromium throws).
+- `setAttribute` reached through a changed prototype wrote into a comment as if it were an element.
+- Leaks: what was read of a wrong media query, forms when a document is built a second time, and a form that could not be made.
+- A grid line given on one side only looked through text that is not there.
+
+**Tests.** 564 seeds, no report. A page for each: `found` 18 answers, `grid` 6, `event`, `attrnode`, `clone`, and 1,500 random media queries (152 leaks before, none now); Chromium gives the same answers. The build before ends on `clone`, leaves the page on `event`, has 13 wrong answers on `found`, and the memory checker reports `attrnode`, `grid` and `media`.
+
+**Left.** Chromium refuses to put a template into its own content; here only the copy fails.
+
+**ASan** (960 to 963 together, the final build): 469 pages, no report; 40 pages of damaged files and 40 seeds of random calls, no report; 48 random sessions with the leak check: no use after free, in 7 of them a small document left over (2 to 42 KB; also there before these units).
+
+**Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
+
+**Gate.** gate961.log exit 0, on the stack through the unit before it.

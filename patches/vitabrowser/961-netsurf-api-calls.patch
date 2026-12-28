@@ -1,0 +1,205 @@
+# netsurf: what random calls to the page's functions found (patch 961)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 960)
+#
+# Lists of the DOM keep their length and have none of the Array methods that change them; an event class called without
+# new makes an event and does not write to window; setAttribute on what is no element does nothing; forms are freed; a
+# grid line given on one side only.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -2655,8 +2655,10 @@
+ 			continue;
+ 		if (!macsurf__grid_emit(out_p, cap_p, pos_p, name, 17))
+ 			return false;
+-		if (!acc->hard[a] || memchr(acc->line[a][0], '"',
+-				acc->line_n[a][0]) != NULL ||
++		/* unit 961: a side nobody gave has no text to look at */
++		if (!acc->hard[a] ||
++		    (acc->line_n[a][0] > 0 && memchr(acc->line[a][0], '"',
++				acc->line_n[a][0]) != NULL) ||
+ 		    (acc->line_n[a][1] > 0 && memchr(acc->line[a][1], '"',
+ 				acc->line_n[a][1]) != NULL)) {
+ 			if (!macsurf__grid_emit(out_p, cap_p, pos_p,
+diff --git a/content/handlers/html/forms.c b/content/handlers/html/forms.c
+--- a/content/handlers/html/forms.c
++++ b/content/handlers/html/forms.c
+@@ -191,8 +191,10 @@
+ err:
+ 	while (ret != NULL) {
+ 		struct form *prev = ret->prev;
+-		/* Destroy ret */
+-		free(ret);
++		/* Destroy ret: form_free, not free -- the struct owns its
++		 * controls, action/target/charset strings and a dom_node
++		 * ref, all of which plain free() leaks. (unit 961) */
++		form_free(ret);
+ 		ret = prev;
+ 	}
+ out:
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -3155,10 +3155,18 @@
+ 	if (html_flip_no_js(html) && htmlc->early_boxes)
+ 		htmlc->early_stale = true;
+ 
+-	/* Retrieve forms from parser */
+-	if (!htmlc->early_boxes)	/* unit 771: they have theirs */
++	/* Retrieve forms from parser. A reconvert may have built a list
++	 * already (unit 961: a second conversion overwrote it and leaked
++	 * every form in it); free the old one first. */
++	if (!htmlc->early_boxes) {	/* unit 771: they have theirs */
++		struct form *of, *op;
++		for (of = htmlc->forms; of != NULL; of = op) {
++			op = of->prev;
++			form_free(of);
++		}
+ 		htmlc->forms = html_forms_get_forms(htmlc->encoding,
+ 				(dom_html_document *) htmlc->document);
++	}
+ 	for (f = htmlc->early_boxes ? NULL : htmlc->forms; f != NULL;
+ 			f = f->prev) {
+ 		nsurl *action;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7682,6 +7682,15 @@
+ 	(void)this_val; (void)magic;
+ 	el = (dom_element *)qjs_get_node(this_val);
+ 	if (el == NULL || argc < 2) return JS_UNDEFINED;
++	/* unit 961: qjs_get_node returns any node. Calling dom_element_*
++	 * on a non-element (a comment whose __proto__ a script swapped
++	 * for an element's, so the ARIA setter reached here) reads and
++	 * writes element->attributes out of the wrong struct layout and
++	 * leaks the attribute. Drop it, as qjs_fnode_set_attribute does. */
++	{ dom_node_type tt;
++	  if (macsurf_dom_node_get_node_type((dom_node *)el, &tt) != DOM_NO_ERR ||
++	      tt != DOM_ELEMENT_NODE)
++		return JS_UNDEFINED; }
+ 	name_cstr = JS_ToCString(ctx, argv[0]);
+ 	val_cstr  = JS_ToCString(ctx, argv[1]);
+ 	if (name_cstr == NULL || val_cstr == NULL) {
+@@ -23650,6 +23659,8 @@
+ 	/* --- Event constructors --- */
+ 	macsurf_qjs__safe_eval(ctx,
+ 		"function Event(type,opts){"
++			/* unit 961: called without new, `this` is the global object and every assignment below lands on window */
++			"if(!(this instanceof Event))return new Event(type,opts);"
+ 			"opts=opts||{};"
+ 			"this.type=String(type);"
+ 			"this.bubbles=!!opts.bubbles;"
+@@ -23694,18 +23705,23 @@
+ 		"};"
+ 		"this.Event=Event;"
+ 		"function CustomEvent(type,opts){"
++			"if(!(this instanceof CustomEvent))return new CustomEvent(type,opts);"
+ 			"Event.call(this,type,opts);"
+ 			"this.detail=opts&&opts.detail!==undefined?opts.detail:null;"
+ 		"}"
+ 		"CustomEvent.prototype=Object.create(Event.prototype);"
+ 		"this.CustomEvent=CustomEvent;"
+-		"function UIEvent(type,opts){Event.call(this,type,opts);"
++		"function UIEvent(type,opts){"
++			"if(!(this instanceof UIEvent))return new UIEvent(type,opts);"
++			"Event.call(this,type,opts);"
+ 			"opts=opts||{};"
+ 			"this.view=opts.view||null;this.detail=opts.detail||0;"
+ 		"}"
+ 		"UIEvent.prototype=Object.create(Event.prototype);"
+ 		"this.UIEvent=UIEvent;"
+-		"function MouseEvent(type,opts){UIEvent.call(this,type,opts);"
++		"function MouseEvent(type,opts){"
++			"if(!(this instanceof MouseEvent))return new MouseEvent(type,opts);"
++			"UIEvent.call(this,type,opts);"
+ 			"opts=opts||{};"
+ 			"this.clientX=opts.clientX||0;this.clientY=opts.clientY||0;"
+ 			"this.screenX=opts.screenX||0;this.screenY=opts.screenY||0;"
+@@ -23727,7 +23743,9 @@
+ 		"}"
+ 		"MouseEvent.prototype=Object.create(UIEvent.prototype);"
+ 		"this.MouseEvent=MouseEvent;"
+-		"function PointerEvent(type,opts){MouseEvent.call(this,type,opts);"
++		"function PointerEvent(type,opts){"
++			"if(!(this instanceof PointerEvent))return new PointerEvent(type,opts);"
++			"MouseEvent.call(this,type,opts);"
+ 			"opts=opts||{};"
+ 			"this.pointerId=opts.pointerId||0;"
+ 			"this.width=opts.width||1;this.height=opts.height||1;"
+@@ -23740,7 +23758,9 @@
+ 		"}"
+ 		"PointerEvent.prototype=Object.create(MouseEvent.prototype);"
+ 		"this.PointerEvent=PointerEvent;"
+-		"function KeyboardEvent(type,opts){UIEvent.call(this,type,opts);"
++		"function KeyboardEvent(type,opts){"
++			"if(!(this instanceof KeyboardEvent))return new KeyboardEvent(type,opts);"
++			"UIEvent.call(this,type,opts);"
+ 			"opts=opts||{};"
+ 			"this.key=opts.key||'';this.code=opts.code||'';"
+ 			"this.keyCode=opts.keyCode||0;this.which=opts.which||this.keyCode;"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -16306,8 +16306,15 @@
+ "\tif (!d || !g.NodeList || !g.HTMLCollection || !g.Node) return;\n"
+ "\tfunction lister(C) {\n"
+ "\t\tvar L = Object.create(C.prototype);\n"
++"\t\t/* Unit 961: a NodeList / HTMLCollection is not an array. The\n"
++"\t\t * mutating Array methods are left off: with them a page could\n"
++"\t\t * write length = 1e9 (below) and then unshift() shifted a\n"
++"\t\t * billion slots -- seed 75 of JS-961-calls took 33 s on the\n"
++"\t\t * plain build. Chromium has no push / unshift / splice / ...\n"
++"\t\t * on these lists at all. The read-only methods stay. */\n"
++"\t\tvar MUT = { push: 1, pop: 1, shift: 1, unshift: 1, splice: 1, sort: 1, reverse: 1, fill: 1, copyWithin: 1 };\n"
+ "\t\tObject.getOwnPropertyNames(Array.prototype).forEach(function (n) {\n"
+-"\t\t\tif (n !== 'length' && n !== 'constructor') D(L, n, { value: Array.prototype[n], writable: true, configurable: true });\n"
++"\t\t\tif (n !== 'length' && n !== 'constructor' && !MUT[n]) D(L, n, { value: Array.prototype[n], writable: true, configurable: true });\n"
+ "\t\t});\n"
+ "\t\tD(L, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });\n"
+ "\t\tD(L, 'item', { value: ({ item(index) { return this[index >>> 0] || null; } }).item, writable: true, configurable: true });\n"
+@@ -16318,7 +16325,11 @@
+ "\tfunction listed(P, n, L) {\n"
+ "\t\tvar o = P && Object.getOwnPropertyDescriptor(P, n), f = o && (o.value || o.get);\n"
+ "\t\tif (typeof f !== 'function' || !o.configurable) return;\n"
+-"\t\tfunction as(r) { if (Array.isArray(r) && Object.getPrototypeOf(r) !== L) Object.setPrototypeOf(r, L); return r; }\n"
++"\t\tfunction as(r) { if (Array.isArray(r) && Object.getPrototypeOf(r) !== L) { Object.setPrototypeOf(r, L);\n"
++"\t\t\t/* Unit 961: length is read-only on a list, as in Chromium.\n"
++"\t\t\t * Without this a write of 1e9 made every length-driven\n"
++"\t\t\t * method run over a billion slots. */\n"
++"\t\t\ttry { D(r, 'length', { writable: false }); } catch (e) { /* */ } } return r; }\n"
+ "\t\tif (o.get) o.get = Object.getOwnPropertyDescriptor({ get [n]() { return as(f.call(this)); } }, n).get;\n"
+ "\t\telse { o.value = ({ [n](name) { return as(f.apply(this, arguments)); } })[n]; D(o.value, 'length', { value: f.length, configurable: true }); if (PV(f).__vbNat) PV(o.value).__vbNat = PV(f).__vbNat; }\n"
+ "\t\tD(P, n, o);\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -16305,8 +16305,15 @@
+ 	if (!d || !g.NodeList || !g.HTMLCollection || !g.Node) return;
+ 	function lister(C) {
+ 		var L = Object.create(C.prototype);
++		/* Unit 961: a NodeList / HTMLCollection is not an array. The
++		 * mutating Array methods are left off: with them a page could
++		 * write length = 1e9 (below) and then unshift() shifted a
++		 * billion slots -- seed 75 of JS-961-calls took 33 s on the
++		 * plain build. Chromium has no push / unshift / splice / ...
++		 * on these lists at all. The read-only methods stay. */
++		var MUT = { push: 1, pop: 1, shift: 1, unshift: 1, splice: 1, sort: 1, reverse: 1, fill: 1, copyWithin: 1 };
+ 		Object.getOwnPropertyNames(Array.prototype).forEach(function (n) {
+-			if (n !== 'length' && n !== 'constructor') D(L, n, { value: Array.prototype[n], writable: true, configurable: true });
++			if (n !== 'length' && n !== 'constructor' && !MUT[n]) D(L, n, { value: Array.prototype[n], writable: true, configurable: true });
+ 		});
+ 		D(L, Symbol.iterator, { value: Array.prototype[Symbol.iterator], writable: true, configurable: true });
+ 		D(L, 'item', { value: ({ item(index) { return this[index >>> 0] || null; } }).item, writable: true, configurable: true });
+@@ -16317,7 +16324,11 @@
+ 	function listed(P, n, L) {
+ 		var o = P && Object.getOwnPropertyDescriptor(P, n), f = o && (o.value || o.get);
+ 		if (typeof f !== 'function' || !o.configurable) return;
+-		function as(r) { if (Array.isArray(r) && Object.getPrototypeOf(r) !== L) Object.setPrototypeOf(r, L); return r; }
++		function as(r) { if (Array.isArray(r) && Object.getPrototypeOf(r) !== L) { Object.setPrototypeOf(r, L);
++			/* Unit 961: length is read-only on a list, as in Chromium.
++			 * Without this a write of 1e9 made every length-driven
++			 * method run over a billion slots. */
++			try { D(r, 'length', { writable: false }); } catch (e) { /* */ } } return r; }
+ 		if (o.get) o.get = Object.getOwnPropertyDescriptor({ get [n]() { return as(f.call(this)); } }, n).get;
+ 		else { o.value = ({ [n](name) { return as(f.apply(this, arguments)); } })[n]; D(o.value, 'length', { value: f.length, configurable: true }); if (PV(f).__vbNat) PV(o.value).__vbNat = PV(f).__vbNat; }
+ 		D(P, n, o);

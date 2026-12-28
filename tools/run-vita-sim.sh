@@ -1188,6 +1188,15 @@ JS-956-css-text http://127.0.0.1:$HP/JS-956-css-text.html
 JS-957-has-reach http://127.0.0.1:$HP/JS-957-has-reach.html
 JS-959-font-scope http://127.0.0.1:$HP/JS-959-font-scope.html
 JS-960-cut-files file:///app0:/testpages/JS-960-cut-files.html
+JS-961-s1 file:///app0:/testpages/JS-961-calls.html?seed=1&steps=600
+JS-961-s2 file:///app0:/testpages/JS-961-calls.html?seed=2&steps=600
+JS-961-s3 file:///app0:/testpages/JS-961-calls.html?seed=3&steps=600
+JS-961-found file:///app0:/testpages/JS-961-found.html
+JS-961-grid file:///app0:/testpages/JS-961-grid.html
+JS-961-attrnode file:///app0:/testpages/JS-961-attrnode.html
+JS-961-clone file:///app0:/testpages/JS-961-clone.html
+JS-961-event file:///app0:/testpages/JS-961-event.html
+JS-961-media file:///app0:/testpages/JS-961-media.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5554,6 +5563,18 @@ r960=$(pgseg JS-960-cut-files | grep -o 'gw title: L960.*' | tail -1)
 echo "  JS-960-cut-files: ${r960:-no result} (gw title: L960: 16/16)"
 pgseg JS-960-cut-files | grep -o 'L960 BAD.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r960" = "gw title: L960: 16/16" ] || fail "pictures from cut off files (JS-960-cut-files)"
+# Unit 961: random calls to everything a page can call, three seeds of 600 steps, and a page for each fault they found
+for s961 in 1 2 3; do
+	r961=$(pgseg JS-961-s$s961 | grep -o 'gw title: L961:.*' | tail -1)
+	echo "  JS-961-s$s961: ${r961:-no result} (gw title: L961: seed $s961 done, 600 steps)"
+	[ "$r961" = "gw title: L961: seed $s961 done, 600 steps" ] || fail "random calls to what a page can call, seed $s961 (JS-961-calls)"
+done
+for t961 in "found|L961F: 18/18|the lists of the DOM are not arrays" "grid|L961G: 6/6|a line of a grid given on one side" "attrnode|L961A: 5/5|setAttribute on what is no element" "clone|L961C: 2/2|a template in its own content" "event|L961E: 5/5|an event called without new" "media|L961M: done|random media queries"; do
+	p961=${t961%%|*}; w961=${t961#*|}; w961=${w961%|*}
+	r961=$(pgseg JS-961-$p961 | grep -o 'gw title: L961.*' | tail -1)
+	echo "  JS-961-$p961: ${r961:-no result} (gw title: $w961)"
+	[ "$r961" = "gw title: $w961" ] || fail "${t961##*|} (JS-961-$p961)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

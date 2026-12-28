@@ -1,0 +1,83 @@
+# libdom: cloneNode of a template that is in its own content ends (patch 961)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 960)
+#
+# The templates whose contents are being copied are kept in a list; meeting one of them again is an error.
+diff --git a/src/core/node.c b/src/core/node.c
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -1207,8 +1207,14 @@
+  * copied and appended left to right; a frame's DOM_NODE_CLONED
+  * handlers fire when its subtree is complete, as in the recursive
+  * version. On error the caller unrefs the root clone, as before. */
++/* unit 961: a template appended into its own content clones forever
++ * through the recursive content expansion below -- the append passes
++ * the ancestor check, because the content fragment has no parent
++ * chain through the host. `chain` is the stack of template sources
++ * whose content expansion is in progress; re-entering one is a cycle. */
+ static dom_exception clone_children_iterative(dom_node_internal *src,
+-		dom_node_internal *clone, bool fire_root_handlers)
++		dom_node_internal *clone, bool fire_root_handlers,
++		dom_node_internal ***chainp, size_t *nchain, size_t *capchain)
+ {
+ 	struct clone_frame *frames = NULL;
+ 	size_t nframes = 0, cap = 0;
+@@ -1239,16 +1245,40 @@
+ 					template_content(frame->src);
+ 				if (content != NULL &&
+ 					content->first_child != NULL) {
++					size_t ci;
+ 					dom_node *to = NULL;
+ 
++					for (ci = 0; ci < *nchain; ci++)
++						if ((*chainp)[ci] == frame->src)
++							break;
++					if (ci < *nchain) {
++						err = DOM_HIERARCHY_REQUEST_ERR;
++						goto done;
++					}
++					if (*nchain == *capchain) {
++						size_t ncap = *capchain != 0 ?
++							*capchain * 2 : 8;
++						dom_node_internal **nc =
++							realloc(*chainp, ncap *
++								sizeof(*nc));
++						if (nc == NULL) {
++							err = DOM_NO_MEM_ERR;
++							goto done;
++						}
++						*chainp = nc;
++						*capchain = ncap;
++					}
++					(*chainp)[(*nchain)++] = frame->src;
+ 					err = dom_template_get_content(
+ 						(dom_node *) frame->clone, &to);
+ 					if (err == DOM_NO_ERR && to != NULL) {
+-					err = clone_children_iterative(content,
+-							(dom_node_internal *) to,
+-							false);
+-					dom_node_unref(to);
++						err = clone_children_iterative(content,
++								(dom_node_internal *) to,
++								false, chainp, nchain,
++								capchain);
++						dom_node_unref(to);
+ 					}
++					(*nchain)--;
+ 					if (err != DOM_NO_ERR)
+ 						goto done;
+ 				}
+@@ -1315,7 +1345,12 @@
+ 	}
+ 
+ 	if (deep) {
+-		err = clone_children_iterative(node, n, true);
++		dom_node_internal *chain = NULL;
++		size_t nchain = 0, capchain = 0;
++
++		err = clone_children_iterative(node, n, true, &chain, &nchain,
++				&capchain);
++		free(chain);
+ 		if (err != DOM_NO_ERR) {
+ 			dom_node_unref(n);
+ 			return err;
