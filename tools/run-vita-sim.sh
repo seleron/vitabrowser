@@ -1181,6 +1181,9 @@ JS-951-select-in-flex http://127.0.0.1:$HP/JS-951-select-in-flex.html
 JS-952-formdata http://127.0.0.1:$HP/JS-952-formdata.html
 JS-953-style-text http://127.0.0.1:$HP/JS-953-style-text.html
 JS-954-frame-attributes http://127.0.0.1:$HP/JS-954-frame-attributes.html
+JS-955-resize http://127.0.0.1:$HP/JS-955-resize.html
+JS-955-intersection http://127.0.0.1:$HP/JS-955-intersection.html
+JS-955-site http://127.0.0.1:$HP/JS-955-site.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5519,6 +5522,13 @@ echo "  JS-954-frame-attributes: ${r954:-no result} (gw title: L954: 50/50), $n9
 [ "$r954" = "gw title: L954: 50/50" ] || fail "attributes of a frame (JS-954-frame-attributes)"
 [ "$n954" -ge 20 ] || fail "a frame's title is not seen to change nothing (JS-954-frame-attributes)"
 [ "$d954" -le 6 ] || fail "a frame has the whole page built again (JS-954-frame-attributes)"
+# Unit 955: observers of sizes and of what is in view (Chromium: the same numbers)
+for p955 in "resize L955R: 50/50" "intersection L955I: 38/38" "site L955S: 4/4"; do
+	n955="JS-955-${p955%% *}"; w955="gw title: ${p955#* }"
+	r955=$(pgseg "$n955" | grep -o 'gw title: L955.*' | tail -1)
+	echo "  $n955: ${r955:-no result} ($w955)"
+	[ "$r955" = "$w955" ] || fail "ResizeObserver and IntersectionObserver ($n955)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

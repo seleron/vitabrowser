@@ -40407,3 +40407,19 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 951.
 
 **Gate.** gate954.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 955: observers of sizes
+
+**Found** by a worker (its unit 950, taken over with corrections). A `ResizeObserver` measured each element once, on a timer after `observe()`, and never again. Sites that cut text to its box, draw as many rows as fit or size a chart from it kept the first size. `IntersectionObserver.takeRecords()` was always empty.
+
+**Now** the elements a page observes are measured after a layout, in the same look that unit 884 has for what is in view: no timer of its own, nothing on a page that does not change. Of all observers first, then the callbacks run, in the order the observers were made. A callback that changes a size is reported again in the next look; the time callbacks take counts for the look's limit as before.
+
+**As in Chromium** (probed): the content box is what counts unless `box: 'border-box'` was asked for, so a change of only the padding is reported to those alone; `contentRect` begins at the padding; `<body>` and `<html>` report their own size; text inlines report 0; a wrong argument is a TypeError. There is no `ResizeObserver.takeRecords`.
+
+**Cost** 500 observed elements: 6.2 ms a look, 6.3 before.
+
+**Tests.** `JS-955-resize` 50 checks, `JS-955-intersection` 38, `JS-955-site` 4 (a list that loads as it is scrolled, text cut to its box); Chromium has the same.
+
+**Wide run** with 951.
+
+**Gate.** gate955.log exit 0, on the stack through the unit before it.
