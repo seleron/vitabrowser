@@ -40444,3 +40444,23 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run** with 951.
 
 **Gate.** gate956.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 957: which :has() a change can reach
+
+**Why.** Ars Technica has 33 `:has()` tests that are alive at a time, among them `html:has(link[rel=canonical][href^="..."])` of a consent script. Each of about 70 rounds of changes in a load asked all 33 again: 61 to 67 of about 525 samples of the profiler (4 ms each), a tenth of the load.
+
+**Now** a change is noted with its place (the node and all that hold it) and its kind (the attribute, elements added, elements taken away, text). libcss describes each `:has()` once (`css_has_describe`): which attributes it looks at, whether siblings matter, whether more elements can only make it true. A test is asked again when both fit. Nothing is assumed of a test with a state (`:checked`, `:focus`, `:modal`) or one that looks outside its element (`:is(.a .b)`): those are asked at every change, as before. More than 4,096 noted places count as everywhere.
+
+**Reported now, and not before:** a change in a tree that is outside the document, and a move out of an element that is not drawn. Until now the next change of any kind asked for them as well.
+
+**Measured** on Ars Technica (PC): 7 of 473 samples, and in 62 of 72 rounds no test is asked.
+
+**Tests.** `JS-957-has-reach`: 91 answers, each read right after one change, Chromium and the build before the same; each part of the description taken out singly makes it fail. 150 random pages with 16 `:has()` rules and 60 rounds of changes against Chromium: 8,995 of 9,000 rounds agree. The other 5, the same with the build before: in 4 of them Chromium is wrong (it says something else once it styles the page anew, or no rule of the sheet matches the element), one is `outerHTML` below.
+
+**Left.** `outerHTML` of a checkbox a script has ticked says `checked` (an older gap).
+
+**ASan** (957 and 959 together): 460 pages and 20 random `:has()` pages, no report.
+
+**Wide run** (957 and 959 together): 1,033 pages against 956: 1,015 pictures the same, 3 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server.
+
+**Gate.** gate957.log exit 0, on the stack through the unit before it.

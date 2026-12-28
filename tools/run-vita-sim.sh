@@ -1185,6 +1185,7 @@ JS-955-resize http://127.0.0.1:$HP/JS-955-resize.html
 JS-955-intersection http://127.0.0.1:$HP/JS-955-intersection.html
 JS-955-site http://127.0.0.1:$HP/JS-955-site.html
 JS-956-css-text http://127.0.0.1:$HP/JS-956-css-text.html
+JS-957-has-reach http://127.0.0.1:$HP/JS-957-has-reach.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5534,6 +5535,12 @@ done
 r956=$(pgseg JS-956-css-text | grep -o 'gw title: L956.*' | tail -1)
 echo "  JS-956-css-text: ${r956:-no result} (gw title: L956: 50/50)"
 [ "$r956" = "gw title: L956: 50/50" ] || fail "rules after url(a}b), strings, <!-- --> or an empty @font-face (JS-956-css-text)"
+# Unit 957: a :has() is asked again only when a change can reach it: 91 answers right after a change (Chromium: the same),
+# and of 28 tests at most half are asked for a <p> added, given an attribute and removed (before: all)
+r957=$(pgseg JS-957-has-reach | grep -o 'gw title: L957.*' | tail -1)
+n957=$(pgseg JS-957-has-reach | sed -n '/L957 marks begin/,/L957 marks end/p' | grep -o 'LIFE has: [0-9]* of [0-9]* :has() tests asked' | awk '{ n++; if ($3 * 2 > $5) bad++ } END { print (n >= 100 && !bad) ? "few" : "too many (" bad + 0 " of " n + 0 ")" }')
+echo "  JS-957-has-reach: ${r957:-no result}, asked again: $n957 (gw title: L957: 91/91, few)"
+[ "$r957" = "gw title: L957: 91/91" ] && [ "$n957" = few ] || fail "a :has() after a change, or asked too often (JS-957-has-reach)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -1,0 +1,172 @@
+# libcss: css_has_describe(): what the answer of a :has() depends on (patch 957)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 956)
+#
+# Which attributes it looks at, whether siblings matter, whether more elements can only make it true; or that it looks at
+# a state or outside its element, and nothing can be said. css_has_tests_attribute() goes: css_has_look() does its work.
+diff --git a/include/libcss/select.h b/include/libcss/select.h
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -454,11 +454,34 @@
+  */
+ bool css_has_reaches_siblings(const struct css_selector_sellist *list);
+ 
++/** unit 957: what the answer of a :has() depends on */
++struct css_has_info {
++	/** nothing but the element, its place among its siblings, and names and
++	 * attributes of what is in it; ":has(:checked)" and ":has(:is(.a .b))"
++	 * look elsewhere too, and the rest here says nothing of them */
++	bool local;
++	/** the element's own siblings, or what is in them (":has(+ b)") */
++	bool siblings;
++	/** a "yes" stays one when elements are added, a "no" when some are
++	 * taken away (no place among siblings, no "+" and "~") */
++	bool grows;
++	/** css_has_look() of each attribute (a class and an id too), and of
++	 * CSS_HAS_MORE, _LESS and _TEXT */
++	uint64_t looks;
++};
++
++#define CSS_HAS_MORE ((uint64_t) 1 << 63)	/**< elements are added */
++#define CSS_HAS_LESS ((uint64_t) 1 << 62)	/**< or taken away */
++#define CSS_HAS_TEXT ((uint64_t) 1 << 61)	/**< text is (":empty") */
++
++void css_has_describe(const struct css_selector_sellist *list,
++		struct css_has_info *info);
++
+ /**
+- * unit 804: does the :has() test the attribute \a name (in lower case)?
++ * unit 957: the bit of an attribute; others may have the same. Any case, and a
++ * prefix does not count ("xlink:href" is "href").
+  */
+-bool css_has_tests_attribute(const struct css_selector_sellist *list,
+-		const char *name);
++uint64_t css_has_look(const char *name, size_t len);
+ 
+ /**
+  * unit 804: have \a gone called with each :has() list that is freed.
+diff --git a/src/stylesheet.c b/src/stylesheet.c
+--- a/src/stylesheet.c
++++ b/src/stylesheet.c
+@@ -967,33 +967,103 @@
+ }
+ 
+ /* exported function documented in libcss/select.h */
+-bool css_has_tests_attribute(const struct css_selector_sellist *list,
+-		const char *name)
++uint64_t css_has_look(const char *name, size_t len)
+ {
++	uint32_t h = 5381;
++	size_t i;
++
++	for (i = 0; i < len; i++) {
++		unsigned char c = (unsigned char) name[i];
++
++		if (c >= 'A' && c <= 'Z')
++			c += 'a' - 'A';
++		h = c == ':' ? 5381 : h * 33 + c;
++	}
++	return (uint64_t) 1 << ((h ^ (h >> 9)) % 61);
++}
++
++/** unit 957: one compound: \see css_has_describe(). False: it is not local */
++static bool has_describe_compound(const css_selector_detail *d,
++		struct css_has_info *info)
++{
++	static const char *const local[] = { "first-child", "last-child",
++		"only-child", "first-of-type", "last-of-type", "only-of-type",
++		"nth-child", "nth-last-child", "nth-of-type",
++		"nth-last-of-type", "empty", "is", "where", "not" };
+ 	const css_selector *s;
+-	const css_selector_detail *d;
+-	size_t len = strlen(name);
+ 	uint32_t i;
+ 
++	for (; d != NULL; d = d->next ? d + 1 : NULL) {
++		if (d->type == CSS_SELECTOR_PSEUDO_ELEMENT)
++			return false;
++		if (d->type == CSS_SELECTOR_CLASS) {
++			/* (a state, rewritten: :focus-visible, :modal) */
++			if (lwc_string_length(d->qname.name) > 4 &&
++			    memcmp(lwc_string_data(d->qname.name),
++					"-vb-", 4) == 0)
++				return false;
++			info->looks |= css_has_look("class", 5);
++		} else if (d->type == CSS_SELECTOR_ID)
++			info->looks |= css_has_look("id", 2);
++		else if (d->type >= CSS_SELECTOR_ATTRIBUTE)
++			info->looks |= css_has_look(lwc_string_data(d->qname.name),
++					lwc_string_length(d->qname.name));
++		if (d->type == CSS_SELECTOR_PSEUDO_CLASS) {
++			for (i = 0; i < sizeof(local) / sizeof(*local); i++)
++				if (lwc_string_length(d->qname.name) ==
++						strlen(local[i]) &&
++				    strncasecmp(lwc_string_data(d->qname.name),
++						local[i],
++						strlen(local[i])) == 0)
++					break;
++			if (i == sizeof(local) / sizeof(*local))
++				return false;
++			/* (of compounds: they ask the element alone) */
++			if (strcmp(local[i], "is") != 0 &&
++			    strcmp(local[i], "where") != 0 &&
++			    strcmp(local[i], "not") != 0)
++				info->grows = false;
++			if (strcmp(local[i], "empty") == 0)
++				info->looks |= CSS_HAS_TEXT;
++		}
++		if (d->value_type != CSS_SELECTOR_DETAIL_VALUE_SELLIST)
++			continue;
++		for (i = 0; i < d->value.sellist->count; i++) {
++			s = d->value.sellist->sel[i];
++			if (s->combinator != NULL ||
++			    s->data.comb != CSS_COMBINATOR_NONE ||
++			    !has_describe_compound(&s->data, info))
++				return false;
++		}
++	}
++	return true;
++}
++
++/* exported function documented in libcss/select.h */
++void css_has_describe(const struct css_selector_sellist *list,
++		struct css_has_info *info)
++{
++	const css_selector *s;
++	uint32_t i;
++
++	info->local = true;
++	info->siblings = false;
++	info->grows = true;
++	info->looks = CSS_HAS_MORE | CSS_HAS_LESS;
+ 	for (i = 0; i < list->count; i++) {
+ 		for (s = list->sel[i]; s != NULL; s = s->combinator) {
+-			for (d = &s->data; d != NULL;
+-					d = d->next ? d + 1 : NULL) {
+-				if (d->value_type ==
+-				    CSS_SELECTOR_DETAIL_VALUE_SELLIST) {
+-					if (css_has_tests_attribute(
+-							d->value.sellist, name))
+-						return true;
+-				} else if (d->type >= CSS_SELECTOR_ATTRIBUTE &&
+-				    lwc_string_length(d->qname.name) == len &&
+-				    strncasecmp(lwc_string_data(d->qname.name),
+-						name, len) == 0) {
+-					return true;
+-				}
++			if (s->data.comb == CSS_COMBINATOR_SIBLING ||
++			    s->data.comb == CSS_COMBINATOR_GENERIC_SIBLING) {
++				info->siblings = true;
++				info->grows = false;
++			}
++			if (!has_describe_compound(&s->data, info)) {
++				info->local = false;
++				info->looks = ~(uint64_t) 0;
++				return;
+ 			}
+ 		}
+ 	}
+-	return false;
+ }
+ 
+ /**

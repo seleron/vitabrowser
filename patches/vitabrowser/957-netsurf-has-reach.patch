@@ -1,0 +1,477 @@
+# netsurf: a :has() is asked again only when a change can reach it (patch 957)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 956)
+#
+# Where a page has changed (the nodes, and all that hold them) and what has (which attribute, elements added or taken
+# away, text) is noted; libcss says what each test looks at. Tests that look at a state or at what lies outside the
+# element are asked at every change, as before. Moves out of what is not drawn and changes of trees outside the document
+# are reported now.
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -3813,7 +3813,7 @@
+ 
+ 	assert(box_conversion_context != NULL);
+ 
+-	html_has_dirty(&c->base, false);	/* unit 804: the parser has gone on */
++	html_has_dirty(&c->base);	/* unit 804: the parser has gone on */
+ 
+ 	if (macsurf_reconvert_in_progress) {
+ 		/* fixes895 - start of the re-convert box build. Reset the node
+diff --git a/content/handlers/html/has_watch.c b/content/handlers/html/has_watch.c
+--- a/content/handlers/html/has_watch.c
++++ b/content/handlers/html/has_watch.c
+@@ -34,6 +34,7 @@
+ 	const struct css_selector_sellist *list;
+ 	uint32_t when;		/**< html_has_watch.now of the answer */
+ 	bool match;
++	struct css_has_info info;	/**< what it depends on */
+ };
+ 
+ struct html_has_watch {
+@@ -43,11 +44,23 @@
+ 	uint32_t n_slot;	/**< a power of two, over 4/3 n */
+ 	uint32_t now;		/**< counts the changes of the document */
+ 	bool dirty;		/**< it has changed since html_has_changed() */
+-	bool style;		/**< some test the style attribute */
++	uint64_t looks;		/**< what all the tests look at */
+ 	uint32_t looked;	/**< n when detached nodes were last dropped */
++	/* Unit 957: where the document has changed since html_has_changed():
++	 * the nodes changed and all that held them then. Addresses, not
++	 * references: that of a node that is gone may be another's now, which
++	 * is asked once too often for it. */
++	const void **at;	/**< hash, NULL: free */
++	uint32_t n_at, cap_at;	/**< cap_at: a power of two */
++	bool all;		/**< anywhere */
++	uint64_t what;		/**< and what has changed there */
++	uint32_t checked;	/**< now when all were last looked at */
+ 	struct html_has_watch *next;
+ };
+ 
++/** more places than this are "anywhere" */
++#define HAS_AT_MAX 4096
++
+ static struct html_has_watch *has_all;	/* of every page there is */
+ 
+ static uint32_t has_hash(const void *node, const void *list)
+@@ -123,6 +136,79 @@
+ 	return NULL;
+ }
+ 
++/* Unit 957: note a node changed, or that holds one. False: it was */
++static bool has_at_add(struct html_has_watch *w, const void *node)
++{
++	uint32_t h, i;
++
++	if (w->n_at * 2 >= w->cap_at) {
++		uint32_t cap = w->cap_at == 0 ? 128 : w->cap_at * 2;
++		const void **at = cap > HAS_AT_MAX * 2 ? NULL :
++				calloc(cap, sizeof(*at));
++
++		if (at == NULL) {
++			w->all = true;
++			return false;
++		}
++		for (i = 0; i < w->cap_at; i++) {
++			if (w->at[i] == NULL)
++				continue;
++			for (h = has_hash(w->at[i], NULL);
++			     at[h & (cap - 1)] != NULL; h++)
++				;
++			at[h & (cap - 1)] = w->at[i];
++		}
++		free(w->at);
++		w->at = at;
++		w->cap_at = cap;
++	}
++	for (h = has_hash(node, NULL); w->at[h & (w->cap_at - 1)] != NULL; h++)
++		if (w->at[h & (w->cap_at - 1)] == node)
++			return false;
++	w->at[h & (w->cap_at - 1)] = node;
++	w->n_at++;
++	return true;
++}
++
++static bool has_at(const struct html_has_watch *w, const void *node)
++{
++	uint32_t h;
++
++	if (w->n_at == 0)
++		return false;
++	for (h = has_hash(node, NULL); w->at[h & (w->cap_at - 1)] != NULL; h++)
++		if (w->at[h & (w->cap_at - 1)] == node)
++			return true;
++	return false;
++}
++
++/* Unit 957: can its answer be another than when it was last asked? */
++static bool has_open(const struct html_has_watch *w, const struct has_test *t)
++{
++	dom_node *up = NULL;
++	uint64_t what;
++	bool open;
++
++	if (t->when == w->now)
++		return false;
++	if (w->all || !t->info.local || t->when < w->checked)
++		return true;
++	what = t->info.looks & w->what;
++	if (t->info.grows)
++		what &= ~(t->match ? CSS_HAS_MORE : CSS_HAS_LESS);
++	if (what == 0)
++		return false;
++	if (has_at(w, t->node))
++		return true;
++	if (!t->info.siblings)
++		return false;
++	if (dom_node_get_parent_node(t->node, &up) != DOM_NO_ERR || up == NULL)
++		return true;
++	open = has_at(w, up);
++	dom_node_unref(up);
++	return open;
++}
++
+ /* exported function documented in html/has_watch.h */
+ bool html_has_known(html_content *c, dom_node *node,
+ 		const struct css_selector_sellist *list, bool *match)
+@@ -130,25 +216,104 @@
+ 	struct has_test *t = c->has_watch == NULL ? NULL :
+ 			has_find(c->has_watch, node, list);
+ 
+-	if (t == NULL || t->when != c->has_watch->now)
++	if (t == NULL || has_open(c->has_watch, t))
+ 		return false;
+ 	*match = t->match;
+ 	return true;
+ }
+ 
+ /* exported function documented in html/has_watch.h */
+-void html_has_dirty(struct content *base, bool style)
++void html_has_dirty(struct content *base)
++{
++	struct html_has_watch *w;
++
++	if (base == NULL || base->handler == NULL ||
++	    base->handler->type() != CONTENT_HTML)
++		return;
++	w = ((html_content *) base)->has_watch;
++	if (w == NULL)
++		return;
++	w->now++;
++	w->dirty = true;
++	w->all = true;
++}
++
++/* exported function documented in html/has_watch.h */
++void html_has_dirty_at(struct content *base, dom_node *node, int kind,
++		const char *attr)
+ {
++	uint64_t what;
+ 	struct html_has_watch *w;
++	dom_node *n, *up;
+ 
++	if (node == NULL) {
++		html_has_dirty(base);
++		return;
++	}
+ 	if (base == NULL || base->handler == NULL ||
+ 	    base->handler->type() != CONTENT_HTML)
+ 		return;
+ 	w = ((html_content *) base)->has_watch;
+-	if (w == NULL || (style && !w->style))
++	if (w == NULL)
++		return;
++	switch (kind) {
++	case MACOS9_DOMMUT_SETATTR_CLASS:
++		what = css_has_look("class", 5);
++		break;
++	case MACOS9_DOMMUT_SETATTR_STYLE:
++		what = css_has_look("style", 5);
++		break;
++	case MACOS9_DOMMUT_SETATTRIBUTE:
++	case MACOS9_DOMMUT_REMOVEATTRIBUTE:
++		what = attr == NULL ? ~(uint64_t) 0 :
++				css_has_look(attr, strlen(attr));
++		break;
++	case MACOS9_DOMMUT_CHARDATA:
++		what = CSS_HAS_TEXT;
++		break;
++	case MACOS9_DOMMUT_APPENDCHILD:
++	case MACOS9_DOMMUT_INSERTBEFORE:
++		/* (from elsewhere in the document: that was a removal) */
++		what = CSS_HAS_MORE | CSS_HAS_TEXT;
++		break;
++	case MACOS9_DOMMUT_REMOVECHILD:
++		what = CSS_HAS_LESS | CSS_HAS_TEXT;
++		break;
++	default:
++		what = CSS_HAS_MORE | CSS_HAS_LESS | CSS_HAS_TEXT;
++		break;
++	}
++	if ((what & w->looks) == 0)
+ 		return;
++	w->what |= what;
+ 	w->now++;
+ 	w->dirty = true;
++	/* (all the way up, also from one that is noted: what held it then need
++	 * not be what holds it now) */
++	for (n = dom_node_ref(node); n != NULL && !w->all; n = up) {
++		(void) has_at_add(w, n);
++		up = NULL;
++		if (dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(n);
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++}
++
++/* exported function documented in html/has_watch.h */
++void html_has_dirty_state(struct content *base)
++{
++	struct html_has_watch *w;
++
++	if (base == NULL || base->handler == NULL ||
++	    base->handler->type() != CONTENT_HTML)
++		return;
++	w = ((html_content *) base)->has_watch;
++	if (w == NULL)
++		return;
++	w->now++;
++	w->dirty = true;	/* (those that are not local) */
+ }
+ 
+ /* exported function documented in html/has_watch.h */
+@@ -191,8 +356,8 @@
+ 	w->test[w->n].list = list;
+ 	w->test[w->n].match = match;
+ 	w->test[w->n].when = w->now;
+-	if (!w->style)
+-		w->style = css_has_tests_attribute(list, "style");
++	css_has_describe(list, &w->test[w->n].info);
++	w->looks |= w->test[w->n].info.looks;
+ 	w->slot[h & (w->n_slot - 1)] = ++w->n;
+ }
+ 
+@@ -223,7 +388,7 @@
+ 	html_content *c = (html_content *) base;
+ 	struct html_has_watch *w;
+ 	dom_node *mark[HAS_MARKS], *all = NULL;
+-	uint32_t i, k, n = 0, changed = 0;
++	uint32_t i, k, n = 0, changed = 0, asked = 0;
+ 	bool many = false, prune;
+ 	nscss_select_ctx ctx;
+ 
+@@ -258,6 +423,11 @@
+ 			t->node = NULL;
+ 			continue;
+ 		}
++		if (!has_open(w, t)) {
++			t->when = w->now;
++			continue;
++		}
++		asked++;
+ 		if (!nscss_has(&ctx, t->node, t->list, &match))
+ 			continue;
+ 		t->when = w->now;
+@@ -307,6 +477,17 @@
+ 				break;
+ 		}
+ 	}
++	/* Unit 957 (a break above leaves some that were not asked) */
++	if (i == w->n) {
++		w->checked = w->now;
++		w->all = false;
++		w->what = 0;
++		w->n_at = 0;
++		if (w->at != NULL)
++			memset(w->at, 0, w->cap_at * sizeof(*w->at));
++	}
++	macsurf_debug_log_writef("LIFE has: %u of %u :has() tests asked again",
++			(unsigned) asked, (unsigned) w->n);
+ 	if (prune) {
+ 		has_rehash(w, w->n_slot);
+ 		w->looked = w->n;
+@@ -349,6 +530,7 @@
+ 		dom_node_unref(w->test[i].node);
+ 	free(w->test);
+ 	free(w->slot);
++	free(w->at);
+ 	free(w);
+ 	c->has_watch = NULL;
+ }
+diff --git a/content/handlers/html/has_watch.h b/content/handlers/html/has_watch.h
+--- a/content/handlers/html/has_watch.h
++++ b/content/handlers/html/has_watch.h
+@@ -34,8 +34,16 @@
+ bool html_has_known(struct html_content *c, struct dom_node *node,
+ 		const struct css_selector_sellist *list, bool *match);
+ 
+-/** The document has changed (style: only a style attribute), or is built */
+-void html_has_dirty(struct content *c, bool style);
++/** The document has changed, anywhere, or is built */
++void html_has_dirty(struct content *c);
++
++/** Unit 957: the document has changed at node (NULL: anywhere), which need not
++ * be in it now: kind is a MACOS9_DOMMUT_, attr the attribute if it is known */
++void html_has_dirty_at(struct content *c, struct dom_node *node, int kind,
++		const char *attr);
++
++/** Unit 957: what is focused, the target or in the top layer has changed */
++void html_has_dirty_state(struct content *c);
+ 
+ /** Before a change is answered: mark what is to be styled again for it */
+ void html_has_changed(struct content *c);
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -2692,6 +2692,7 @@
+ 	/* Unit 861: in parts, as from the network: a file or a page from the
+ 	 * cache comes as one, and nothing could stop it when it did not fit
+ 	 * into the heap. A change of encoding has parsed all of it. */
++	html_has_dirty(c);	/* unit 957: nobody reports what it adds */
+ 	vb_phase_enter(VB_PH_PARSE);
+ 	do {
+ 		unsigned int n = size > part ? part : size;
+@@ -22170,7 +22171,7 @@
+ 			1u << HTML_RL_FOCUS_VISIBLE : 0));
+ 	if (old == now) {
+ 		dom_node_unref(old);
+-		html_has_dirty(base_c, false);	/* unit 804 */
++		html_has_dirty_state(base_c);	/* unit 804 */
+ 		html_has_changed(base_c);
+ 		return;
+ 	}
+@@ -22216,7 +22217,7 @@
+ 	c->dyn_focus_chain_n = n_chain;
+ 	if (old != NULL)
+ 		dom_node_unref(old);
+-	html_has_dirty(base_c, false);	/* unit 804: ":has(:focus)" */
++	html_has_dirty_state(base_c);	/* unit 804: ":has(:focus)" */
+ 	html_has_changed(base_c);
+ }
+ 
+@@ -22266,7 +22267,7 @@
+ 		macos9_js_mark_focus(base_c, el);
+ 	if (old != NULL)
+ 		dom_node_unref(old);
+-	html_has_dirty(base_c, false);
++	html_has_dirty_state(base_c);
+ 	html_has_changed(base_c);
+ }
+ 
+diff --git a/content/handlers/html/top_layer.c b/content/handlers/html/top_layer.c
+--- a/content/handlers/html/top_layer.c
++++ b/content/handlers/html/top_layer.c
+@@ -68,7 +68,7 @@
+ 		box->flags |= VB_TOP_LAYER;
+ 	else if (box != NULL)
+ 		box->flags &= ~VB_TOP_LAYER;
+-	html_has_dirty(base_c, false);
++	html_has_dirty_state(base_c);
+ 	html_has_changed(base_c);
+ 	if (kind == 0)
+ 		dom_node_unref((dom_node *) el);
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -2631,7 +2631,9 @@
+ 
+ 	/* unit 804: not the marks that answer a change (MARK_HOST, MARK_FOCUS) */
+ 	if (!MARK_OWN(attr_name)) {
+-		html_has_dirty(c, kind == MACOS9_DOMMUT_SETATTR_STYLE);
++		/* (unit 957: a sheet has no say in what a :has() answers) */
++		if (!g_mark_from_sheets)
++			html_has_dirty_at(c, node, kind, attr_name);
+ 		html_container_touched(c);
+ 	}
+ 
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -2063,6 +2063,7 @@
+ }
+ 
+ #include "html/top_layer.h"	/* unit 835 */
++#include "html/has_watch.h"	/* unit 957 */
+ static dom_node *qjs_get_node(JSValueConst val);
+ /* Unit 813 - __setTarget(element | null): what :target matches */
+ static JSValue qjs_history_set_target(JSContext *ctx, JSValueConst this_val,
+@@ -5938,8 +5939,12 @@
+ 				in_doc = qjs_shadow_in_doc(content, doc, node);
+ 			dom_node_unref(doc);
+ 		}
+-		if (!in_doc && !qjs_node_has_old_box(node))
++		if (!in_doc && !qjs_node_has_old_box(node)) {
++			/* unit 957: it may come back */
++			html_has_dirty_at(content, (dom_node *) node, kind,
++					attr_name);
+ 			return;
++		}
+ 	}
+ 	if (attr_name != NULL)
+ 		macos9_js_mark_dom_dirty_attr(content, node, kind, attr_name);
+@@ -5979,8 +5984,11 @@
+ 			in_doc = qjs_shadow_in_doc(content, doc, node);
+ 		dom_node_unref(doc);
+ 	}
+-	if (!in_doc)
++	if (!in_doc) {
++		html_has_dirty_at(content, (dom_node *) node,
++				MACOS9_DOMMUT_REMOVECHILD, NULL);
+ 		return;
++	}
+ 	macos9_js_mark_dom_dirty_removal(content, node, next);
+ }
+ 
+@@ -10117,8 +10125,8 @@
+  * the element child is about to leave for parent, with its next element
+  * sibling there (both referenced); NULL when it has no element for a parent,
+  * stays with the one it has, or nothing can see it go. */
+-static dom_node *qjs_move_from(dom_node *child, dom_node *parent,
+-		dom_node **next)
++static dom_node *qjs_move_from(JSContext *ctx, dom_node *child,
++		dom_node *parent, dom_node **next)
+ {
+ 	dom_node *old = NULL;
+ 	dom_node_type type;
+@@ -10126,6 +10134,9 @@
+ 	*next = NULL;
+ 	if (dom_node_get_parent_node(child, &old) != DOM_NO_ERR || old == NULL)
+ 		return NULL;
++	if (old != parent)	/* unit 957: also where nothing is drawn */
++		html_has_dirty_at(qjs_get_content_for_ctx(ctx), old,
++				MACOS9_DOMMUT_REMOVECHILD, NULL);
+ 	if (old == parent || dom_node_get_node_type(old, &type) !=
+ 			DOM_NO_ERR || type != DOM_ELEMENT_NODE ||
+ 	    html_rl_move_unseen(old)) {
+@@ -10173,7 +10184,8 @@
+ 			(dom_node *)el, (dom_node *)child_el, NULL);
+ 	qjs_focus_leaving(ctx, (dom_node *)child_el, 0);	/* 834 */
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+-	from = qjs_move_from((dom_node *)child_el, (dom_node *)el, &from_next);
++	from = qjs_move_from(ctx, (dom_node *)child_el, (dom_node *)el,
++			&from_next);
+ 	/* unit 930: where the child was, if this is a move (any parent) */
+ 	dom_node *mo_old = NULL, *mo_prev = NULL, *mo_next = NULL;
+ 	if (qjs_mo_watching(ctx))
+@@ -10625,7 +10637,8 @@
+ 	arg = qjs_fnode_arg_same_doc(argv[0], st);
+ 	if (arg == NULL) return JS_UNDEFINED; /* not a handle of this
+ 					       * document: dropped */
+-	from = qjs_move_from(arg->node, st->node, &from_next);	/* unit 737 */
++	from = qjs_move_from(st->bind->child->ctx, arg->node, st->node,
++			&from_next);	/* unit 737 */
+ 	/* unit 930: where the node was, if this is a move (any parent) */
+ 	dom_node *mo_old = NULL, *mo_prev = NULL, *mo_next = NULL;
+ 	if (qjs_mo_watching(st->bind->child->ctx))
+@@ -10716,7 +10729,8 @@
+ 			(dom_node *)new_el, (dom_node *)ref_el);
+ 	qjs_focus_leaving(ctx, (dom_node *)new_el, 0);	/* 834 */
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+-	from = qjs_move_from((dom_node *)new_el, (dom_node *)el, &from_next);
++	from = qjs_move_from(ctx, (dom_node *)new_el, (dom_node *)el,
++			&from_next);
+ 	/* unit 930: where the node was, if this is a move (any parent) */
+ 	dom_node *mo_old = NULL, *mo_prev = NULL, *mo_next = NULL;
+ 	if (qjs_mo_watching(ctx))
