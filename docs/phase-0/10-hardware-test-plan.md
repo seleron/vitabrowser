@@ -40227,3 +40227,17 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 935 to 945, see 935: it found the fault of the focus check named above; the page is 50/50 again.
 
 **Gate.** gate942.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 943: a scroll lock without a rebuild
+
+**Measured** on theguardian.com: a consent dialog puts a class on `<html>`, a rule says `overflow: hidden` for `<body>`. Three elements were cascaded, then the whole of `<body>` was built and laid out again: 125 ms.
+
+**Now** the walk that finds the changed elements asks for each whether its own style is all that changes: the same display, float, counters, background picture and custom properties, nothing inherited changes, no `::before` or `::after`, and it does not go in or out of the flow beside a line of text. Then the box takes the style where it is, and its children are looked at (one may say `inherit`). Everything else is built again as before. The same walk answers style sheets that come and go.
+
+**Measured again** (simulator, 1,200 rows): 6 ms instead of 59 for each switch.
+
+**Tests.** `JS-943-scroll-lock`: 21 classes, each compared with the same page built afresh and with the state before it: 44 checks, Chromium the same, and the build before too (it was right, only slow). The gate also counts the restyles in place. (These boxes count as restyled in the log and the census of sheets as well: the first gate was red because they did not, and five older checks go by that count.)
+
+**Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
+
+**Gate.** gate943.log exit 0, on the stack through the unit before it.

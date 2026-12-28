@@ -1,0 +1,260 @@
+# netsurf: a class on <html> restyles the boxes it changes where they are, without building what is in them again (patch 943)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 942)
+#
+# The walk that compares every element with its new style made each changed one a rebuild of its whole subtree. An element whose
+# own style is all that changes takes it in place and its children are looked at.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -11334,14 +11334,80 @@
+ 	const css_computed_style *ps;
+ 	css_custom_env *pe;
+ 	const css_custom_env *po;	/* unit 886: pe, before */
++	bool look;	/* unit 943: its parent's style changes: not skipped */
+ };
+ 
++/* Unit 943: a box that takes its new style where it is, when the walk is done */
++#define HTML_RL_OWN_MAX 64
++struct html_rl_own {
++	struct box *box;
++	css_select_results *ns;
++};
++
++static bool html_rl_blank_same(html_content *c, const css_computed_style *a,
++		const css_computed_style *b);	/* unit 886 */
++static bool html_rl_pos_construct_same(uint8_t a, uint8_t b);
++static bool html_rl_style_counts(const css_computed_style *s);
++
++/**
++ * Unit 943: an element's style changes (its ::before and ::after do not): is
++ * that all? Then its box would be built the same, what is in it inherits the
++ * same, and it need not be built again with its subtree: a dialog that opens
++ * puts a class on <html> and overflow: hidden on <body>, and the whole page was
++ * cascaded and built for that.
++ *
++ * \return NULL, or why not
++ */
++static const char *html_rl_own_only(html_content *c, struct box *b,
++		const css_select_results *ns, const css_custom_env *env)
++{
++	const css_computed_style *o = b->style,
++			*n = ns->styles[CSS_PSEUDO_ELEMENT_NONE];
++	uint8_t po = css_computed_position(o), pn = css_computed_position(n);
++	lwc_string *ia = NULL, *ib = NULL;
++	struct box *s;
++
++	if ((b->type != BOX_BLOCK && b->type != BOX_FLEX &&
++	     b->type != BOX_GRID && b->type != BOX_INLINE_BLOCK) ||
++	    (b->flags & IS_REPLACED) || b->object != NULL ||
++	    b->gadget != NULL || b->list_marker != NULL ||
++	    HTML_RL_FRAME(b) || b->parent == NULL)
++		return "not a plain box";
++	if (!css_custom_env_equal(env, b->custom_env))
++		return "custom properties";
++	if (css_computed_display(o, false) != css_computed_display(n, false) ||
++	    css_computed_float(o) != css_computed_float(n) ||
++	    html_rl_style_counts(o) || html_rl_style_counts(n))
++		return "display, float or counters";
++	if (!html_rl_pos_construct_same(po, pn)) {
++		/* in the flow or out of it: whether the lines before and after
++		 * it are one (box_out_of_flow) */
++		if (b->type == BOX_INLINE_BLOCK)
++			return "position";
++		for (s = b->parent->children; s != NULL; s = s->next)
++			if (s->type == BOX_INLINE_CONTAINER)
++				return "position, beside a line";
++	}
++	if (css_computed_background_image(o, &ia) !=
++			css_computed_background_image(n, &ib) || ia != ib)
++		return "background image";
++	if (b->parent == c->layout) {	/* <body>'s is the canvas's */
++		css_color ca, cb;
++
++		css_computed_background_color(o, &ca);
++		css_computed_background_color(n, &cb);
++		if (ca != cb)
++			return "the canvas's colour";
++	}
++	if (!html_rl_blank_same(c, o, n))
++		return "an inherited property";
++	return NULL;
++}
++
+ /* Patch 419: the same walk for a change on the root element (a class or
+  * attribute on <html>: no parent box, so every one was the full rebuild);
+  * `what` names the change in the log. */
+ static int html_rl_doc_noop(html_content *c, const char *what);
+-static bool html_rl_blank_same(html_content *c, const css_computed_style *a,
+-		const css_computed_style *b);	/* unit 886 */
+ int html_rl_sheet_batch_noop(struct content *base_c);
+ static void html_rl_rootscope_clear(void);	/* patch 538 */
+ int html_rl_sheet_batch_noop(struct content *base_c)
+@@ -12811,6 +12877,7 @@
+ 		(*st)[*nst].ps = ps;
+ 		(*st)[*nst].pe = pe;
+ 		(*st)[*nst].po = po;
++		(*st)[*nst].look = false;
+ 		(*nst)++;
+ 		if (dom_node_get_next_sibling(ch, &nx) != DOM_NO_ERR)
+ 			nx = NULL;
+@@ -12858,6 +12925,8 @@
+ 	const css_computed_style *root_new = NULL;
+ 	dom_node *root = NULL;
+ 	const char *why = NULL;
++	struct html_rl_own own[HTML_RL_OWN_MAX];	/* unit 943 */
++	int nown = 0;
+ 	char tag[48];
+ 	double t0;
+ 	static unsigned long noop_n;
+@@ -13075,6 +13144,7 @@
+ 		st[nst].ps = NULL;
+ 		st[nst].pe = NULL;
+ 		st[nst].po = NULL;
++		st[nst].look = false;
+ 		nst++;
+ 	}
+ 	while (nst > 0 && why == NULL) {
+@@ -13085,6 +13155,7 @@
+ 		dom_node *ch = NULL;
+ 		dom_node_type type;
+ 		bool walk = true;
++		bool look = false;	/* unit 943: at its children */
+ 		const css_custom_env *old_env = NULL;	/* unit 886 */
+ 
+ 		if (dom_node_get_node_type(f.n, &type) != DOM_NO_ERR ||
+@@ -13095,7 +13166,7 @@
+ 		/* Patch 538: outside a root class change's scope, the style
+ 		 * the box holds (its children cascaded against it); no box:
+ 		 * nothing under it is rendered or changes */
+-		if (f.n != root && html_rl_rootscope_n >= 0 &&
++		if (f.n != root && html_rl_rootscope_n >= 0 && !f.look &&
+ 		    html_rl_scope_kind == 4 && f.ps != root_new &&
+ 		    (!env_walk || !html_rl_env_user(f.n))) {
+ 			/* Unit 886: the root's style attribute: the root's
+@@ -13123,7 +13194,7 @@
+ 			dom_node_unref(f.n);
+ 			continue;
+ 		}
+-		if (f.n != root && html_rl_rootscope_n >= 0 &&
++		if (f.n != root && html_rl_rootscope_n >= 0 && !f.look &&
+ 		    html_rl_scope_kind != 4 &&
+ 		    html_rl_rootscope_skips(f.n)) {
+ 			extern int nscss_reset_node_data(dom_node *node);
+@@ -13160,6 +13231,7 @@
+ 						CSS_PSEUDO_ELEMENT_NONE];
+ 					st[nst].pe = sb->custom_env;
+ 					st[nst].po = NULL;
++					st[nst].look = false;
+ 					nst++;
+ 					dom_node_get_next_sibling(ch, &nx);
+ 					ch = nx;
+@@ -13364,6 +13436,26 @@
+ 			/* Patch 447: not the root (everything inherits from
+ 			 * it); its subtree is re-selected by the restyle, so
+ 			 * not walked */
++			if (why != NULL && f.n != root &&
++			    nown < HTML_RL_OWN_MAX &&
++			    strcmp(why, "an element's style changes") == 0) {
++				/* Unit 943: it alone; its children are
++				 * looked at, whatever the scope (one may say
++				 * inherit) */
++				const char *no = html_rl_own_only(c, box, ns,
++						env);
++
++				if (no == NULL) {
++					own[nown].box = box;
++					own[nown++].ns = ns;
++					keep[nkeep - 1] = NULL;
++					why = NULL;
++					look = true;
++				} else
++					macsurf_debug_log_writef("LIFE rebuild "
++						"local: %s: a style changes, "
++						"and more (%s)", what, no);
++			}
+ 			if (why != NULL && can_hit && f.n != root &&
+ 			    strcmp(why, "no style") != 0) {
+ 				if (nhits < HTML_RL_SHEET_HITS_MAX) {
+@@ -13409,6 +13501,7 @@
+ 					ns->styles[CSS_PSEUDO_ELEMENT_NONE];
+ 				st[nst].pe = env;
+ 				st[nst].po = old_env;
++				st[nst].look = look;
+ 				nst++;
+ 				dom_node_get_next_sibling(ch, &nx);
+ 				ch = nx;
+@@ -13435,6 +13528,8 @@
+ 		root_ns = NULL;
+ 		root_env = NULL;
+ 	}
++	for (k = 0; k < nown && why != NULL; k++)	/* unit 943: not taken */
++		css_select_results_destroy(own[k].ns);
+ 	if (why != NULL) {
+ 		if (ctx != NULL && !use_live)
+ 			css_select_ctx_destroy(ctx);
+@@ -13473,6 +13568,15 @@
+ 		/* the page laid out whole after the hits (below) */
+ 		html_rl_root_relayout = true;
+ 	}
++	/* Unit 943: before the hits' restyles, which read their parents' */
++	for (k = 0; k < nown; k++) {
++		html_box_take_styles(own[k].box, own[k].ns);
++		html_rl_invalidate(own[k].box);
++		html_rl_root_relayout = true;
++	}
++	if (nown > 0)
++		macsurf_debug_log_writef("LIFE rebuild local: %s: %d boxes took "
++			"their new style where they are", what, nown);
+ 	/* Patch 447: re-cascade in place. Every element outside the hits'
+ 	 * subtrees keeps its style under the new context (the walk); the
+ 	 * hits are restyled with their subtrees, against it. A hit's
+@@ -13510,6 +13614,7 @@
+ 	for (; ngained > 0; ngained--)
+ 		dom_node_unref(gained[ngained - 1]);
+ 	if (why != NULL) {	/* patch 520: no room for its hit */
++		html_rl_root_relayout = false;	/* unit 943: the full rebuild */
+ 		for (k = 0; k < nhits; k++)
+ 			dom_node_unref(hits[k]);
+ 		macsurf_debug_log_writef("LIFE rebuild local: %s: declined "
+@@ -13531,12 +13636,12 @@
+ 		html_rl_boxes_media_note(c);	/* patch 541 */
+ 		html_rl_root_relayout_now(c);	/* patch 459 */
+ 		if (strcmp(what, "sheet change") == 0)	/* the batch's census */
+-			html_rl_inplace_last = nhits;
++			html_rl_inplace_last = nhits + nown;
+ 		inplace_n++;
+ 		macsurf_debug_log_writef("LIFE rebuild local: %s: %d "
+ 			"element(s) restyled in place (%d elements "
+-			"re-cascaded, %ld us in all, %lu so far)", what, nhits,
+-			nel, (long)(macos9_micros() - t0), inplace_n);
++			"re-cascaded, %ld us in all, %lu so far)", what,
++			nhits + nown, nel, (long)(macos9_micros() - t0), inplace_n);
+ 		if (nskip > 0)	/* patch 538 */
+ 			macsurf_debug_log_writef("LIFE rebuild local: %s: %d "
+ 				"elements outside the scope", what, nskip);
+@@ -13550,10 +13655,20 @@
+ 	html_rl_boxes_media_note(c);	/* patch 541 */
+ 	html_rl_root_relayout_now(c);	/* patch 459 */
+ 	html__redraw_a_box(c, c->layout);
+-	noop_n++;
+-	macsurf_debug_log_writef("LIFE rebuild local: %s restyles "
+-		"nothing (%d elements re-cascaded in %ld us, %lu so far)", what,
+-		nel, (long)(macos9_micros() - t0), noop_n);
++	if (nown > 0) {		/* unit 943: these are restyled as well */
++		if (strcmp(what, "sheet change") == 0)
++			html_rl_inplace_last = nown;
++		inplace_n++;
++		macsurf_debug_log_writef("LIFE rebuild local: %s: %d "
++			"element(s) restyled in place (%d elements "
++			"re-cascaded, %ld us in all, %lu so far)", what, nown,
++			nel, (long)(macos9_micros() - t0), inplace_n);
++	} else {
++		noop_n++;
++		macsurf_debug_log_writef("LIFE rebuild local: %s restyles "
++			"nothing (%d elements re-cascaded in %ld us, %lu so "
++			"far)", what, nel, (long)(macos9_micros() - t0), noop_n);
++	}
+ 	if (nskip > 0)	/* patch 538 */
+ 		macsurf_debug_log_writef("LIFE rebuild local: %s: %d elements "
+ 			"outside the scope", what, nskip);
