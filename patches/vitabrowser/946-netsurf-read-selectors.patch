@@ -1,0 +1,400 @@
+# netsurf: selectors the sibling check could not read; :lang() (patch 946)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 945)
+#
+# :lang(), an attribute selector that is no CSS and a hex escape in a name made the check give up on the whole sheet: every block a
+# script put in or took out had its parent built again. They are read now. :lang() matches (it never did), and a script's attribute
+# whose name starts with a colon is no longer taken for one of our own marks.
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -2151,10 +2151,40 @@
+ css_error node_is_lang(void *pw, void *node,
+ 		lwc_string *lang, bool *match)
+ {
+-	/** \todo Support languages */
++	/* Unit 946: the nearest lang attribute, the element's own or around it:
++	 * the same, or the same up to a hyphen (en for en-GB) */
++	dom_node *n = dom_node_ref(node), *up;
++	dom_string *s = NULL;
+ 
+ 	*match = false;
++	while (n != NULL && s == NULL) {
++		dom_node_type type;
+ 
++		if (dom_node_get_node_type(n, &type) == DOM_NO_ERR &&
++		    type == DOM_ELEMENT_NODE &&
++		    dom_element_get_attribute((dom_element *) n,
++				corestring_dom_lang, &s) != DOM_NO_ERR)
++			s = NULL;
++		up = NULL;
++		if (s == NULL && dom_node_get_parent_node(n, &up) !=
++				DOM_NO_ERR)
++			up = NULL;
++		dom_node_unref(n);
++		n = up;
++	}
++	if (n != NULL)
++		dom_node_unref(n);
++	if (s != NULL) {
++		size_t want = lwc_string_length(lang),
++				has = dom_string_byte_length(s);
++
++		*match = want > 0 && has >= want &&
++				strncasecmp(dom_string_data(s),
++					lwc_string_data(lang), want) == 0 &&
++				(has == want ||
++				 dom_string_data(s)[want] == '-');
++		dom_string_unref(s);
++	}
+ 	return CSS_OK;
+ }
+ 
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -9343,7 +9343,7 @@
+ 
+ /* Attribute-reading pseudo-classes, without the leading ':', per
+  * attribute name (see select.c node_is_link/node_is_disabled/
+- * node_is_checked; node_is_lang is stubbed). */
++ * node_is_checked/node_is_lang). */
+ static const char *const html_rl_pseudo_disabled[] =
+ 	{ "disabled", "enabled", NULL };
+ static const char *const html_rl_pseudo_checked[] = { "checked", NULL };
+@@ -9918,6 +9918,7 @@
+ 				    html_rl310_cieq(st + i + 1, pseudos[p],
+ 					    tl) &&
+ 				    (i + 1 + tl == len ||
++				     st[i + tl] == '(' ||	/* unit 946: "lang(" */
+ 				     !html_rl310_is_namech(st[i + 1 + tl])))
+ 					return 1;
+ 			}
+@@ -10277,6 +10278,7 @@
+ 				    html_rl310_cieq(st + i + 1,
+ 					    html_rl_attr_ix_pseudo[p], tl) &&
+ 				    (i + 1 + tl == len ||
++				     st[i + tl] == '(' ||	/* unit 946: "lang(" */
+ 				     !html_rl310_is_namech(st[i + 1 + tl])))
+ 					ix->pseudo |= 1u << p;
+ 			}
+@@ -10532,7 +10534,7 @@
+ 	/* `#` selectors are textually ambiguous with hex colours. */
+ 	if (strcasecmp(attr_name, "id") == 0)
+ 		return 0;
+-	if (attr_name[0] == ':')	/* unit 703: macos9_js_mark_focus */
++	if (attr_name[0] == ' ')	/* unit 703: macos9_js_mark_focus */
+ 		return 0;
+ 	/* The element's own box is the rebuilt block: its own style is
+ 	 * not re-selected, so a hinted attribute -- or href, which feeds
+@@ -15364,6 +15366,7 @@
+ 	 * checks declining when it could hide a difference. */
+ 	bool has_pseudo;
+ 	bool has_func_pseudo;	/* patch 413: a pseudo-class with (...) */
++	bool has_lang;		/* unit 946: a :lang(...) */
+ 	/* Patch 198: specific pseudo-classes for the insert/remove precise
+ 	 * decline. has_empty/has_has are set alongside has_pseudo when the
+ 	 * pseudo is :empty / :has(). */
+@@ -15506,6 +15509,7 @@
+ 	dst->has_pseudo = src->has_pseudo;
+ 	dst->has_empty = src->has_empty;
+ 	dst->has_has = src->has_has;
++	dst->has_lang = src->has_lang;	/* unit 946 */
+ 	dst->nanyg = src->nanyg;	/* patch 536 */
+ 	memcpy(dst->anyg_start, src->anyg_start, sizeof(dst->anyg_start));
+ 	memcpy(dst->anyg_n, src->anyg_n, sizeof(dst->anyg_n));
+@@ -15717,14 +15721,59 @@
+ 		}
+ 	}
+ }
+-/* identifier with simple escape handling; hex escapes fail (decline) */
++/* Unit 946: a selector was met that is none ("[a.b]"): the rule is not there */
++static bool html_rl_sel_invalid;
++
++/* Unit 946: the character of a hex escape at p->i, as UTF-8 (4 at most) */
++static size_t html_rl_hex_escape(struct html_rl_sel_parser *p, char *out)
++{
++	unsigned long cp = 0;
++	int nd;
++
++	for (nd = 0; nd < 6 && p->i < p->len && isxdigit(p->s[p->i]); nd++) {
++		uint8_t d = p->s[p->i++];
++
++		cp = cp * 16 + (d <= '9' ? d - '0' : (d | 0x20) - 'a' + 10);
++	}
++	if (p->i < p->len && html_rl_is_ws(p->s[p->i])) {
++		if (p->s[p->i] == '\r' && p->i + 1 < p->len &&
++		    p->s[p->i + 1] == '\n')
++			p->i++;
++		p->i++;
++	}
++	if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
++		cp = 0xFFFD;
++	if (cp < 0x80) {
++		out[0] = (char) cp;
++		return 1;
++	}
++	if (cp < 0x800) {
++		out[0] = (char) (0xC0 | (cp >> 6));
++		out[1] = (char) (0x80 | (cp & 0x3F));
++		return 2;
++	}
++	if (cp < 0x10000) {
++		out[0] = (char) (0xE0 | (cp >> 12));
++		out[1] = (char) (0x80 | ((cp >> 6) & 0x3F));
++		out[2] = (char) (0x80 | (cp & 0x3F));
++		return 3;
++	}
++	out[0] = (char) (0xF0 | (cp >> 18));
++	out[1] = (char) (0x80 | ((cp >> 12) & 0x3F));
++	out[2] = (char) (0x80 | ((cp >> 6) & 0x3F));
++	out[3] = (char) (0x80 | (cp & 0x3F));
++	return 4;
++}
++
++/* identifier with escapes; two characters more than it is long, as "\1" is
++ * three bytes of UTF-8 at most for its two */
+ static char *html_rl_parse_ident(struct html_rl_sel_parser *p)
+ {
+ 	char *out;
+ 	size_t o = 0;
+ 	if (p->i >= p->len || !html_rl_is_ident_start(p->s[p->i]))
+ 		return NULL;
+-	out = malloc(p->len - p->i + 1);
++	out = malloc((p->len - p->i) * 2 + 1);
+ 	if (out == NULL)
+ 		return NULL;
+ 	while (p->i < p->len && html_rl_is_ident_char(p->s[p->i])) {
+@@ -15732,10 +15781,9 @@
+ 		if (c == '\\' && p->i + 1 < p->len) {
+ 			p->i++;
+ 			c = p->s[p->i];
+-			if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+-			    (c >= 'A' && c <= 'F')) {
+-				free(out);
+-				return NULL;
++			if (isxdigit(c)) {	/* unit 946 */
++				o += html_rl_hex_escape(p, out + o);
++				continue;
+ 			}
+ 			out[o++] = (char)c;
+ 			p->i++;
+@@ -16137,6 +16185,7 @@
+ 					p->i++;
+ 				} else {
+ 					free(a.name);
++					html_rl_sel_invalid = true;
+ 					return -1;
+ 				}
+ 				p->i++;
+@@ -16168,6 +16217,7 @@
+ 				} else {
+ 					a.val = html_rl_parse_ident(p);
+ 					if (a.val == NULL) {
++						html_rl_sel_invalid = true;
+ 						free(a.name);
+ 						return -1;
+ 					}
+@@ -16225,6 +16275,12 @@
+ 				}
+ 				free(name);	/* unit 770 */
+ 			} else if (p->i < p->len && p->s[p->i] == '(') {
++				bool bad = html_rl_sel_invalid;
++				/* unit 946: neither of place nor of a class: a
++				 * plain pseudo-class (bootstrap's ".x:lang(en) ~
++				 * .y" made its sheet conservative) */
++				bool lang = strcmp(name, "lang") == 0 ||
++						strcmp(name, "dir") == 0;
+ 				/* patch 413: an nth-*() whose argument is only
+ 				 * An+B ("2", "2n+1", "odd") names no class, id
+ 				 * or attribute: a plain pseudo-class for the
+@@ -16257,8 +16313,10 @@
+ 					if (r != 0 && !is_has && html_rl_inner != NULL &&
+ 					    html_rl_inner_arg(p) == 0)
+ 						inner_ok = true;
+-					else if (r != 0)
++					else if (r != 0) {
++						html_rl_sel_invalid = bad;
+ 						return 2;
++					}
+ 					if (!is_has && !inner_ok)
+ 						listed = html_rl_sel_args_read(p,
+ 								cp);
+@@ -16282,10 +16340,15 @@
+ 						cp->has_has = true;
+ 					free(name);
+ 				}
++				/* a list in here may forgive what is no
++				 * selector: that is not the rule's end */
++				html_rl_sel_invalid = bad;
+ 				if (!html_rl_skip_parens(p))
+ 					return -1;
+ 				cp->has_pseudo = true;
+-				if (listed || inner_ok)
++				if (lang)
++					cp->has_lang = true;
++				if (listed || inner_ok || lang)
+ 					continue;	/* patch 427, 505 */
+ 				if (nth) {
+ 					size_t q;
+@@ -16926,10 +16989,12 @@
+ 				p.s = ps;
+ 				p.len = pb;
+ 				p.i = pa;
++				html_rl_sel_invalid = false;
+ 				r = pb > pa ? html_rl_parse_prelude(&p, pb, &l,
+ 						&nl, &ru, &nru, &em, &nem, &ha,
+ 						&nha) : 0;
+-				if (r == 2 && html_rl_prelude_sib_free(ps, pa, pb)) {
++				if (r == 2 && (html_rl_sel_invalid ||
++				    html_rl_prelude_sib_free(ps, pa, pb))) {
+ 					/* patch 412: unreadable, but nothing in
+ 					 * it a sibling check reads: no rule from
+ 					 * it, the sheet stays precise */
+@@ -16959,6 +17024,12 @@
+ 				}
+ 				free(fb);	/* patch 416: read */
+ 				if (r == 2) {
++					/* unit 946: which one made it so */
++					macsurf_debug_log_writef("LIFE rebuild "
++						"local: conservative sheet: a "
++						"selector not read: %.*s",
++						(int)(i - start < 200 ? i - start
++						: 200), (const char *)s + start);
+ 					for (k = 0; k < *nlefts; k++)
+ 						html_rl_sib_compound_free(
+ 							&(*lefts)[k]);
+@@ -20194,6 +20265,8 @@
+ {
+ 	int i;
+ 
++	if (cp->has_lang && strcmp(name, "lang") == 0)
++		return true;	/* unit 946 */
+ 	for (i = 0; i < cp->nattrs; i++)
+ 		if (cp->attrs[i].name != NULL &&
+ 		    strcmp(cp->attrs[i].name, name) == 0)
+@@ -20260,6 +20333,10 @@
+ 			    (j + nlen == b ||
+ 			     !html_rl310_is_namech(s[j + nlen])))
+ 				seen = true;
++		} else if (ch == ':' && nlen == 4 && i + 5 < b &&
++				memcmp(name, "lang", 4) == 0 &&
++				html_rl310_cieq(s + i + 1, "lang(", 5)) {
++			seen = true;	/* unit 946 */
+ 		} else if (ch == ',') {
+ 			seen = false;	/* the next complex selector */
+ 		} else if ((ch == '+' || ch == '~') && seen) {
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -469,12 +469,18 @@
+ 	return strcmp(a, b) == 0;
+ }
+ 
++/* The marks that are no attribute's go under a name none can have (unit 946: a
++ * colon was taken for that, but "[:has(.a)]" is one a script may set) */
++#define MARK_FOCUS " focus"
++#define MARK_HOST " host"
++#define MARK_OWN(name) ((name) != NULL && (name)[0] == ' ')
++
+ /* Patch 310 - owned copy of an attribute mark's name, or NULL. Only
+  * SETATTRIBUTE / REMOVEATTRIBUTE marks carry one. */
+ static char *
+ macos9_reconvert_attr_dup(int kind, const char *attr_name)
+ {
+-	if (attr_name != NULL && (attr_name[0] == ':' ||	/* 703, 769 */
++	if (attr_name != NULL && (MARK_OWN(attr_name) ||	/* 703, 769 */
+ 	    ((kind == MACOS9_DOMMUT_SETATTRIBUTE ||
+ 	      kind == MACOS9_DOMMUT_REMOVEATTRIBUTE) && attr_name[0] != '\0')))
+ 		return strdup(attr_name);
+@@ -633,7 +639,7 @@
+ 		const char *an = q == -2 ? attr_name : q == -1 ?
+ 			g_pending[i].attr_name : g_pending[i].extra[q].attr_name;
+ 		if (nn == lca && (macos9_reconvert_attrish(kk) ||
+-				(an != NULL && an[0] == ':')))	/* 769 */
++				MARK_OWN(an)))	/* 769 */
+ 			attr_on = 1;
+ 	}
+ 	lca = macos9_reconvert_lca_fix(lca, attr_on ? lca : NULL,
+@@ -709,7 +715,7 @@
+ 		return 0;
+ 	if (html_rl_is_within(g_pending[i].node, node) &&
+ 	    !(node == g_pending[i].node && (macos9_reconvert_attrish(kind) ||
+-			(attr_name != NULL && attr_name[0] == ':'))))
++			MARK_OWN(attr_name))))
+ 		return 1;
+ 	return 0;
+ }
+@@ -1508,12 +1514,12 @@
+ 	if (html_rl_is_torn(c))
+ 		return 0;
+ 	/* Unit 703: a :focus state that came or went (macos9_js_mark_focus) */
+-	if (attr_name != NULL && attr_name[0] == ':') {
++	if (MARK_OWN(attr_name)) {
+ 		extern int html_reconvert_local_focus(struct content *c,
+ 				void *node);
+ 		extern int html_reconvert_local_host(struct content *c,
+ 				void *node);
+-		if (strcmp(attr_name, ":host") == 0)	/* unit 769 */
++		if (strcmp(attr_name, MARK_HOST) == 0)	/* unit 769 */
+ 			return html_rl_mark_covered(node) ||
+ 				html_reconvert_local_host(c, node) == 0;
+ 		return html_reconvert_local_focus(c, node) == 0;
+@@ -2623,8 +2629,8 @@
+ 	if (!g_reconvert_enabled)
+ 		return;
+ 
+-	/* unit 804: not the marks that answer a change (":host", ":focus") */
+-	if (attr_name == NULL || attr_name[0] != ':') {
++	/* unit 804: not the marks that answer a change (MARK_HOST, MARK_FOCUS) */
++	if (!MARK_OWN(attr_name)) {
+ 		html_has_dirty(c, kind == MACOS9_DOMMUT_SETATTR_STYLE);
+ 		html_container_touched(c);
+ 	}
+@@ -2643,7 +2649,7 @@
+ 			    (kind == MACOS9_DOMMUT_SETATTRIBUTE ||
+ 			     kind == MACOS9_DOMMUT_REMOVEATTRIBUTE ||
+ 			     kind == MACOS9_DOMMUT_SETATTR_CLASS) &&
+-			    (attr_name == NULL || attr_name[0] != ':') &&
++			    !MARK_OWN(attr_name) &&
+ 			    /* :host([open]) and ::slotted(.x) */
+ 			    html_shadow_attr_matters((struct html_content *) c,
+ 					node, attr_name))
+@@ -2655,7 +2661,7 @@
+ 			node = host;
+ 			kind = MACOS9_DOMMUT_INNERHTML;
+ 			old_class = NULL;
+-			attr_name = ":host";
++			attr_name = MARK_HOST;
+ 		}
+ 	}
+ 
+@@ -2819,7 +2825,7 @@
+ macos9_js_mark_focus(struct content *c, void *node)
+ {
+ 	macos9_js_mark_dom_dirty_node3(c, node, MACOS9_DOMMUT_SETATTRIBUTE,
+-			NULL, ":focus");
++			NULL, MARK_FOCUS);
+ }
+ 
+ /* exported function documented in macos9_reconvert.h */
+@@ -2827,7 +2833,7 @@
+ macos9_js_mark_restyle(struct content *c, void *node)
+ {
+ 	macos9_js_mark_dom_dirty_node3(c, node, MACOS9_DOMMUT_INNERHTML, NULL,
+-			":host");
++			MARK_HOST);
+ }
+ 
+ /* Patch 186 - legacy entry point without the old class value. */
+diff --git a/utils/corestringlist.h b/utils/corestringlist.h
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -201,6 +201,7 @@
+ /* DOM strings */
+ CORESTRING_DOM_STRING(as);	/* unit 768 */
+ CORESTRING_DOM_STRING(disabled);
++CORESTRING_DOM_STRING(lang);
+ CORESTRING_DOM_STRING(a);
+ CORESTRING_DOM_STRING(abort);
+ CORESTRING_DOM_STRING(afterprint);

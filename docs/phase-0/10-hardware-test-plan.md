@@ -40275,3 +40275,27 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
 
 **Gate.** gate945.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 946: selectors the sibling check could not read
+
+**Measured** in the logs of aljazeera.com and gitlab.com: blocks put in by scripts had their parent built again whole, because one selector in a sheet could not be read and the check for `+` and `~` then expects anything. A new log line names the selector: `.custom-file-input:lang(en)~...` (bootstrap), `[\:has\(.aj-video...\)]` (no CSS: a dot without its escape).
+
+**Now.**
+- `:lang()` is read, and it matches: the callback was a stub that always said no. The nearest `lang` attribute counts, `en` also for `en-GB`. A change of `lang` restyles later siblings.
+- An attribute selector that is no CSS takes its rule with it, as in the style engine. Inside `:is()` the sheet is still given up on, as before: that list is forgiving.
+- Hex escapes in names (`.\32xl\:gap`) are read.
+- A change of an attribute whose name begins with a colon (`[:has(.q)]`) was taken for one of our own marks and restyled nothing.
+
+**Measured again**: aljazeera.com 12 such rebuilds in a load before, 0 now. In the simulator ten plain blocks put in before 900 rows take 39 to 43 ms instead of 87 to 89.
+
+**Tests.** `JS-946-read-selectors`: 25 checks, Chromium the same; the build before 18 of 25.
+
+**An older check** (`JS-attr-index`, unit 545) now expects the `lang` attribute to be restyled: `p:lang(fr)` is selected.
+
+**An older page** (`JS-attr-noop`, unit 684) made its sheet unreadable with `:lang()`; it does so now with an attribute selector that is no CSS, in `:is()`, and also looks at its `:has()` neighbour.
+
+**Not in it.** The language from the HTTP header or a `<meta>`; `:lang()` with several languages or wildcards. A background taken off `<body>` stays painted (older).
+
+**Wide run** against 945, 1,020 pages: no other failed checks; 1,006 pictures are equal, the rest are pages with timers, streams or printed times.
+
+**Gate.** gate946.log exit 0, on the stack through the unit before it.

@@ -1174,6 +1174,7 @@ JS-942-batches http://127.0.0.1:$HP/JS-942-batches.html
 JS-943-scroll-lock http://127.0.0.1:$HP/JS-943-scroll-lock.html
 JS-944-sheets-in-the-parse http://127.0.0.1:$HP/JS-944-sheets-in-the-parse.html
 JS-945-root-style http://127.0.0.1:$HP/JS-945-root-style.html
+JS-946-read-selectors http://127.0.0.1:$HP/JS-946-read-selectors.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2880,18 +2881,16 @@ echo "  JS-attr-scan: rows differing from the parse-time build $asr (0); inert b
 # 768 the parse listed it twice, slots 4 and 6, as 537 saw on
 # stackoverflow, and the index is keyed per handle: 5), the cases' <style>, and
 # the late wildcard sheet D (an escape beyond ASCII); the empty <style> is
-# skipped. lang is not restyled: 310's ':lang(' token needs a non-name
-# character after the '(' and p:lang(fr) has 'f' (node_is_lang is a stub,
-# so 0 is what selection does too).
+# skipped. lang is restyled since unit 946, which selects :lang() (p:lang(fr)).
 air=$(fl_rows JS-attr-index CSS-attr-index-ref)
 aiseg=$(pgseg JS-attr-index)
 aix=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: attribute index of sheet " || true)
 aif=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: attribute index of sheet [0-9]*: full" || true)
-air2=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-live\|data-esc\|title\|checked\|data-ns\|data-late\) attribute change, as a class change" || true)
-aiq=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-c\|data-s\|data-v\|lang\|data-other[1-6]\) attribute change" || true)
+air2=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-live\|data-esc\|title\|checked\|data-ns\|data-late\|lang\) attribute change, as a class change" || true)
+aiq=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \(data-c\|data-s\|data-v\|data-other[1-6]\) attribute change" || true)
 aii=$(printf '%s\n' "$aiseg" | grep -c "LIFE rebuild local: \[\(data-quiet\|style\)\] in a sheet only beside :hover" || true)
-echo "  JS-attr-index: rows $air (0); indexes built ${aix} (4), full ${aif} (0); restyled ${air2} (6); unreferenced restyled ${aiq} (0); inert ${aii} (2)"
-[ "$air" = 0 ] && [ "${aix:-0}" -eq 4 ] && [ "${aif:-1}" -eq 0 ] && [ "${air2:-0}" -eq 6 ] && [ "${aiq:-1}" -eq 0 ] && [ "${aii:-0}" -eq 2 ] || fail "attribute index: one scan per sheet version, same answers"
+echo "  JS-attr-index: rows $air (0); indexes built ${aix} (4), full ${aif} (0); restyled ${air2} (7); unreferenced restyled ${aiq} (0); inert ${aii} (2)"
+[ "$air" = 0 ] && [ "${aix:-0}" -eq 4 ] && [ "${aif:-1}" -eq 0 ] && [ "${air2:-0}" -eq 7 ] && [ "${aiq:-1}" -eq 0 ] && [ "${aii:-0}" -eq 2 ] || fail "attribute index: one scan per sheet version, same answers"
 # Unit 546: jsQuery's native candidates carry the subject's plain attribute
 # names as presence tests ([name]): a subject of attribute tests alone
 # seeded "*", every element tested in JS each call. Every answer agrees
@@ -5470,6 +5469,12 @@ n945=$(pgseg JS-945-root-style | grep -c 'LIFE rebuild local: .* scoped to' || t
 echo "  JS-945-root-style: ${r945:-no result} (gw title: L945: 66/66), $n945 scoped walks (40 or more)"
 [ "$r945" = "gw title: L945: 66/66" ] || fail "rules for the root element (JS-945-root-style)"
 [ "$n945" -ge 40 ] || fail "a rule for the root element cascades every element (JS-945-root-style)"
+# Unit 946: :lang(), selectors that are none and hex escapes beside + and ~ (Chromium: the same values)
+r946=$(pgseg JS-946-read-selectors | grep -o 'gw title: L946.*' | tail -1)
+n946=$(pgseg JS-946-read-selectors | grep -c 'LIFE rebuild local: conservative sheet' || true)
+echo "  JS-946-read-selectors: ${r946:-no result} (gw title: L946: 25/25), $n946 sheets not read (1: the invalid part of an :is())"
+[ "$r946" = "gw title: L946: 25/25" ] || fail ":lang(), invalid selectors or hex escapes (JS-946-read-selectors)"
+[ "$n946" -le 1 ] || fail "the sibling check gives up on a sheet (JS-946-read-selectors)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
