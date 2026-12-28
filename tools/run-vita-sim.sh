@@ -1180,6 +1180,7 @@ JS-948-pictures-cut http://127.0.0.1:$HP/JS-948-pictures-cut.html
 JS-951-select-in-flex http://127.0.0.1:$HP/JS-951-select-in-flex.html
 JS-952-formdata http://127.0.0.1:$HP/JS-952-formdata.html
 JS-953-style-text http://127.0.0.1:$HP/JS-953-style-text.html
+JS-954-frame-attributes http://127.0.0.1:$HP/JS-954-frame-attributes.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5510,6 +5511,14 @@ n953=$(pgseg JS-953-style-text | grep -c 'selector subject(s) of the rules that 
 echo "  JS-953-style-text: ${r953:-no result} (gw title: L953: 81/81), $n953 changes looked at by their rules (30 or more)"
 [ "$r953" = "gw title: L953: 81/81" ] || fail "a style element with other text (JS-953-style-text)"
 [ "$n953" -ge 30 ] || fail "a style element with other text cascades every element (JS-953-style-text)"
+# Unit 954: attributes, classes and focus of a frame (Chromium: 50/50); the whole page was built again
+r954=$(pgseg JS-954-frame-attributes | grep -o 'gw title: L954.*' | tail -1)
+n954=$(pgseg JS-954-frame-attributes | grep -c "a frame's change restyles nothing" || true)
+d954=$(pgseg JS-954-frame-attributes | grep -c 'declined (restyled flex or grid box holds controls' || true)
+echo "  JS-954-frame-attributes: ${r954:-no result} (gw title: L954: 50/50), $n954 answered with nothing (20 or more), whole rebuilds for the frame $d954 (6 at most)"
+[ "$r954" = "gw title: L954: 50/50" ] || fail "attributes of a frame (JS-954-frame-attributes)"
+[ "$n954" -ge 20 ] || fail "a frame's title is not seen to change nothing (JS-954-frame-attributes)"
+[ "$d954" -le 6 ] || fail "a frame has the whole page built again (JS-954-frame-attributes)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

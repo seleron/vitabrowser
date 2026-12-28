@@ -40391,3 +40391,19 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 951.
 
 **Gate.** gate953.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 954: attributes, classes and focus of a frame
+
+**Measured** on theguardian.com: the script of the consent frame gives the frame a `title` and then the focus, and both had the whole page built again, because a frame's box cannot be made anew without its window, and the way that keeps the box (511, 703, 894) left frames out.
+
+**Now** a frame takes that way: if its style is the same, nothing is done; else its box takes the new style where it is. The attributes a frame is made from (`src`, `name`, `scrolling`, ...) go the old way.
+
+**Measured again** (simulator, 1,500 rows): ten titles 2 ms instead of 484. Guardian: no whole rebuild for the frame, two before.
+
+**Tests.** `JS-954-frame-attributes`: a block frame, an inline one and a flex item; 50 checks, Chromium the same, also that the window and what a script put on it stay.
+
+**Left.** `:focus` matches a frame that has the focus; in Chromium it does not. An inline frame is answered by its line (5 ms each here).
+
+**Wide run** with 951.
+
+**Gate.** gate954.log exit 0, on the stack through the unit before it.
