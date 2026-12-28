@@ -39993,3 +39993,15 @@ Found by the first full scorecard since 849: wordpress.org/news fell from 98.5 t
 **And red a second time, for a pause of the whole machine.** All eight workers stood still for 1.9 s at the same moment (cause unknown); `JS-flex-restyle` was left before its last step, 14 rows other than its reference. `page_settled()` took the pause for quiet, when it came after the timers of a turn and before the question. In the simulator, time between two of its questions beyond 200 ms counts as activity now. Proven with a pause put at the first 16 looks at the clock after two moments of that page: the build before fails 15 of 32 with the same 14 rows, this one none.
 
 **Gate.** gate928.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 929: no element keeps a box of a conversion that was cut short
+
+Found by the same scorecard: github.com/netsurf-browser/netsurf crashed in about one of seven loads, by an assertion in the layout (UNKNOWN_WIDTH) or by a read of freed memory. The first boxes of a page are made 100 elements at a time; when a script measures between two of those, `html_early_boxes()` gives the conversion up and makes all boxes at once. `html_reconvert_clear_node_boxes()` cleared the links from the elements to their old boxes by a walk of the tree, and there was no tree yet. An element that had been taken out or hidden meanwhile kept its link: its picture was linked to the old box, which was freed a moment later, or new boxes were built on to old ones.
+
+**Now** the links are cleared for every box of the conversion there is (`talloc_each_child`), those of `display: contents` too, which are in no tree. **Test.** `JS-929-build-cut-short`: six pages that take elements out, hide some and measure, each at another point of the first build. 924 crashes on it every time; this build and Chromium have 6/6, ASan is silent, and five of five loads of the github page ended well.
+
+**Left.** When the rebuild of one line is given up half way (`html_reconvert_local_change`), the boxes made for it are freed although a picture may have been linked to one of them. Found by reading, not seen to happen.
+
+**Wide run** (928 and 929 together, 999 pages): no other title, no other count; 990 pictures the same, the other nine are pages that show times or are still moving. With junk in what `malloc` gives: the same. ASan on 379 pages: nothing.
+
+**Gate.** gate929.log exit 0, on the stack through the unit before it.

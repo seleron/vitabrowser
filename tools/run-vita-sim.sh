@@ -1120,6 +1120,7 @@ JS-922-left-over file:///app0:/testpages/JS-922-left-over.html
 JS-922-shadow-random file:///app0:/testpages/JS-922-shadow-random.html
 JS-923-selector-c file:///app0:/testpages/JS-923-selector-c.html
 JS-923-first-match file:///app0:/testpages/JS-923-first-match.html
+JS-929-build-cut-short file:///app0:/testpages/JS-929-build-cut-short.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5329,6 +5330,11 @@ echo "  JS-923-first-match: ${f923:-no result} (gw title: L923: 392/392)"
 r928=$(pgseg NET-js-928 | grep -o 'gw title: L928:.*' | tail -1)
 echo "  NET-js-928 (httpd.py /grow-page): ${r928:-no result} (gw title: L928: 8500/8500 lines, 8505 elements)"
 [ "$r928" = "gw title: L928: 8500/8500 lines, 8505 elements" ] || fail "a page that goes on coming while a script in it waits (/grow-page)"
+# unit 929: a script measures while the first boxes are being made
+r929=$(pgseg JS-929-build-cut-short | grep -o 'gw title: L929:.*' | tail -1)
+echo "  JS-929-build-cut-short: ${r929:-no result} (gw title: L929: 6/6)"
+pgseg JS-929-build-cut-short | grep -o '\[js\] L929 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r929" = "gw title: L929: 6/6" ] || fail "a script measures while the first boxes are being made (JS-929-build-cut-short)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
