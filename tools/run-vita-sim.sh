@@ -1207,6 +1207,7 @@ JS-965-notnot file:///app0:/testpages/JS-965-notnot.html
 JS-966-local file:///app0:/testpages/JS-966-local.html
 JS-966-random file:///app0:/testpages/JS-966-random.html?from=1&n=6
 JS-966-chains file:///app0:/testpages/JS-966-chains.html?from=110&n=30
+JS-970-bare-item file:///app0:/testpages/JS-970-bare-item.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5638,6 +5639,13 @@ h966=$(pgseg JS-966-local | grep -c 'sibling rule may reach' || true)
 w966=$(pgseg JS-966-local | grep -c 'child-list change: the parent, built again whole' || true)
 echo "  JS-966-local: $h966 times styled alone (4), $w966 times the parent built whole (0)"
 [ "$h966" = 4 ] && [ "$w966" = 0 ] || fail "a sibling rule builds the whole parent (JS-966-local)"
+# Unit 970: a child with display: contents put into a flex box while an earlier change of the batch still waits for its layout. The
+# browser ended (a line of text lay bare in the flex box); 10 cases, each like a copy built at once
+r970=$(pgseg JS-970-bare-item | grep -o 'gw title: L970: .*' | tail -1)
+g970=$(pgseg JS-970-bare-item | grep -c 'flex item built where it cannot be placed' || true)
+k970=$(pgseg JS-970-bare-item | grep -c 'LIFE rebuild local: kept box normalised' || true)
+echo "  JS-970-bare-item: ${r970:-no result} (gw title: L970: 20/20); given up $g970 (5 or more), the box put in order $k970 (as often)"
+[ "$r970" = "gw title: L970: 20/20" ] && [ "${g970:-0}" -ge 5 ] && [ "${k970:-0}" -ge "$g970" ] || fail "a display: contents child in a flex box, with a layout waiting"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

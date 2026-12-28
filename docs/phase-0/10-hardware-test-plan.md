@@ -40615,3 +40615,23 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run.** With unit 965.
 
 **Gate.** gate966.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 970: a `display: contents` child put into a flex box ended the browser
+
+**What one saw.** The browser closed. It takes three lines of a script: a flex box (or a table cell) is styled again, then a child with `display: contents` and some text is put into another flex box, both before the page is laid out. In every build since unit 895; 886 is the last one tested without it.
+
+**Cause.** Children put into a flex box are placed alone (unit 502). One with `display: contents` cannot be: it has no box, its text goes straight into the flex box. `html_reconvert_local_change()` then gives up and leaves the page to a full rebuild, but left the bare line of text where it was. The earlier change still waited for its layout, which ran over that tree before the full rebuild did. `layout_flex` has no item for a line of text and skips it, but it counted it: the last item was a null box.
+
+**Now** the flex box is put in order (the text in a block of its own, as in a full build) before the change is given up, as the other ways out already did; inline flex and grid boxes too. And `layout_flex` counts only the items it has.
+
+**Tests.** `JS-970-bare-item`: 10 cases (row, column, wrapped, inline flex, grid, an empty box, two `display: contents` in each other, `order`), each like a copy built at once: 20/20, Chromium the same. 963 and 966 end at the first case. Without the first half the page still ends the browser (an assertion); the second half alone is a safety net, no check fails without it.
+
+**How it was found.** One random session of 24 (unit 962's tool, seed 108). The page of the slow server alone then did it 16 times of 16.
+
+**ASan** with the leak check: 639 pages, no report. 27 random sessions, 24 of them new: this crash is gone. Three leak 1.5 to 3 KB when a page is left while it loads (963 has such leaks too), and one ends for want of stack on the page of unit 936, only in the checker's build: the normal one passes with the Vita's 4 MB.
+
+**Wide run.** 1,050 pages against 966, 1,036 pictures equal, the others differ from run to run. 121 pages of the slow server, no crash.
+
+**A check that failed by load.** `JS-859-hyphens` made all its layouts in one turn of the script: 92 ms of the 125 that unit 708 allows. On a busy machine the last one was refused and the page read 0 ms (965 and 966 too, 8 times of 8 beside a busy process). Each layout has a turn of its own now.
+
+**Gate.** gate970.log exit 0, on the stack through the unit before it.
