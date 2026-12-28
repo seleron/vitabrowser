@@ -5575,6 +5575,12 @@ for t961 in "found|L961F: 18/18|the lists of the DOM are not arrays" "grid|L961G
 	echo "  JS-961-$p961: ${r961:-no result} (gw title: $w961)"
 	[ "$r961" = "gw title: $w961" ] || fail "${t961##*|} (JS-961-$p961)"
 done
+# Unit 962: one browser, 20 pages three times over, back and forward in between: the third round needs what the second did
+# (0.5 MiB more; before: 66 MiB more, and a picture kept for each page)
+rm -rf "$OUT/run/session962"
+timeout 150 python3 "$ROOT/tools/vita-sim/session.py" gate --bin "$NS/nsvita-sim" --out "$OUT/run/session962" --timeout 140 > "$OUT/session962.log" 2>&1 || true
+grep '^gate:' "$OUT/session962.log" | sed 's/^/  session: /' || true
+grep -q '^gate: PASS$' "$OUT/session962.log" || fail "one browser, 20 pages three times over (tools/vita-sim/session.py)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

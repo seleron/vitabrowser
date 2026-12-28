@@ -40520,3 +40520,23 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
 
 **Gate.** gate961.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 962: one browser, many pages
+
+**Why.** Every test so far has had a browser of its own. `tools/vita-sim/session.py` keeps one running: random sessions (pages of the gate and of the slow server, back, forward, reload, leaving in the middle of a load), or the same pages again and again with the memory after each.
+
+**Found and mended**
+- A page's document is freed 300 ms after the page is left (861). Each page left set that time back, so from page to page without a pause nothing was freed before the clean of every 20 seconds. One that is waiting stays as it is now.
+- Each entry of the history had a picture of its page, 116 x 100. The Vita's front end cannot make them, so they were blank, and stayed for as long as the browser ran. One that cannot be made is given back.
+- Frames that a script makes while the next page is loading: their list was lost when that page came, and they lived on. They are ended now. The first try of that ended the browser in 2 of 24 sessions: the document of such a frame, still loading, came to a script within the 300 ms before it is freed, and ran it on the engine that was gone with the window. An engine that goes cuts off its documents first (`js_destroyheap`).
+- The extent of a page that has none yet is INT_MIN; scrolling calculated with it.
+
+**Measured.** 20 pages three times over, in 1.7 s a round: each round took 66 MiB more than the one before, now 0.5 MiB; pictures kept: 20 a round, now none. The gate does this from now on.
+
+**Left.** The 0.5 MiB a round (23 KiB a page); sheets and pictures of a page that was left stay up to 20 s, by design. In 7 of 48 random sessions a small document is left over when the browser ends (2 to 42 KB; older).
+
+**ASan** (960 to 963 together, the final build): 469 pages, no report; 40 pages of damaged files and 40 seeds of random calls, no report; 48 random sessions with the leak check: no use after free, in 7 of them a small document left over (2 to 42 KB; also there before these units).
+
+**Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
+
+**Gate.** gate962.log exit 0, on the stack through the unit before it.

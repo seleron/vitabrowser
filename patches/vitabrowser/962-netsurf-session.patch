@@ -1,0 +1,146 @@
+# netsurf: from page to page: what has been left is freed (patch 962)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 961)
+#
+# The clean 300 ms after a page is left was set back by each further one; a blank picture was kept for each page of the
+# history; the list of frames was lost on the way back; the extent of a page without one.
+# And a script engine that goes cuts off the documents that were still loading with it.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -31371,6 +31371,18 @@
+ #endif
+ 		macos9_js_fetch_flush(heap->ctx);
+ 	}
++	/* unit 962: a document that was still loading in this window has its
++	 * thread until it is freed, 300 ms from now; a script it came to in that
++	 * time was run on the freed heap */
++	{
++		struct qjs_thread_owner *o;
++
++		for (o = g_qjs_threads; o != NULL; o = o->next)
++			if (o->thread->heap == heap) {
++				o->thread->heap = NULL;
++				o->thread->ctx = NULL;
++			}
++	}
+ 	if (heap->ctx != NULL) {
+ 		qjs_owner_unregister(heap->ctx);
+ 		qjs_selmemo_drop_ctx(heap->ctx);	/* unit 568 */
+diff --git a/content/hlcache.c b/content/hlcache.c
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -364,9 +364,13 @@
+  * the largest thing there is; it waited up to 20 s for hlcache_clean(), as
+  * did the one before it. Its sheets and pictures still do: the next page of
+  * a site has the same. */
++/* unit 962: hlcache_clean_pages() is scheduled (hlcache_release) */
++static bool clean_pages_pending;
++
+ static void hlcache_clean_pages(void *p)
+ {
+ 	(void) p;
++	clean_pages_pending = false;
+ 	if (hlcache != NULL) {
+ 		hlcache_stop_left();
+ 		hlcache_clean_contents(false, true);
+@@ -879,6 +883,7 @@
+ 	/* Remove the hlcache_clean schedule */
+ 	guit->misc->schedule(-1, hlcache_clean, NULL);
+ 	guit->misc->schedule(-1, hlcache_clean_pages, NULL);	/* unit 861 */
++	clean_pages_pending = false;
+ }
+ 
+ /* See hlcache.h for documentation */
+@@ -972,6 +977,7 @@
+ 
+ 	/* De-schedule ourselves */
+ 	guit->misc->schedule(-1, hlcache_clean_pages, NULL);	/* unit 861 */
++	clean_pages_pending = false;
+ 	guit->misc->schedule(-1, hlcache_clean, NULL);
+ 	/* fixes515: drop any pending broadcast catch-up pass too */
+ 	guit->misc->schedule(-1, hlcache_broadcast_catchup, NULL);
+@@ -1135,8 +1141,16 @@
+ 					(c->handler->type() == CONTENT_HTML ||
+ 					 content__get_status(c) ==
+ 						CONTENT_STATUS_LOADING))
+-				guit->misc->schedule(HLCACHE_PAGE_LEFT_TIME,
++				/* unit 962: one that is waiting stays as it is. The
++				 * scheduler has one entry for it, and each release set
++				 * it back: from page to page without a pause nothing
++				 * was freed before the clean of every 20 s. */
++				if (!clean_pages_pending) {
++					clean_pages_pending = true;
++					guit->misc->schedule(
++						HLCACHE_PAGE_LEFT_TIME,
+ 						hlcache_clean_pages, NULL);
++				}
+ 		} else {
+ 			macsurf_debug_log_writef(
+ 				"hlcache_release: STALE entry=%p handle=%p (reaped, skip)",
+diff --git a/desktop/browser_history.c b/desktop/browser_history.c
+--- a/desktop/browser_history.c
++++ b/desktop/browser_history.c
+@@ -388,8 +388,14 @@
+ 	if (entry->page.bitmap != NULL) {
+ 		ret = guit->bitmap->render(entry->page.bitmap, content);
+ 		if (ret != NSERROR_OK) {
+-			/* Thumbnail render failed */
++			/* A thumbnail that could not be rendered is blank
++			 * and only costs memory: the Vita frontend renders
++			 * none, and kept one 116x100 bitmap per page ever
++			 * visited (unit 962). Drop it; get_thumbnail falls
++			 * back to the current content's bitmap. */
+ 			NSLOG(netsurf, WARNING, "Thumbnail render failed");
++			guit->bitmap->destroy(entry->page.bitmap);
++			entry->page.bitmap = NULL;
+ 		}
+ 	}
+ 
+@@ -446,8 +452,12 @@
+ 	free(history->current->page.title);
+ 	history->current->page.title = title;
+ 
+-	if (history->current->page.bitmap != NULL) {
+-		guit->bitmap->render(history->current->page.bitmap, content);
++	if (history->current->page.bitmap != NULL &&
++	    guit->bitmap->render(history->current->page.bitmap,
++				 content) != NSERROR_OK) {
++		/* As in history_add: a blank thumbnail only costs memory. */
++		guit->bitmap->destroy(history->current->page.bitmap);
++		history->current->page.bitmap = NULL;
+ 	}
+ 
+ 	if ((bw->window != NULL) &&
+diff --git a/desktop/frames.c b/desktop/frames.c
+--- a/desktop/frames.c
++++ b/desktop/frames.c
+@@ -385,7 +385,13 @@
+ 	int index;
+ 	struct content_html_iframe *iframe;
+ 
+-	bw->iframe_count = 0;
++	/* unit 962: the previous page's iframes go first. This is
++	 * reached from content_ready on paths that never went through
++	 * __navigate_internal's destroy_iframes (history, a cached
++	 * revisit), and the calloc below overwrote bw->iframes, leaking
++	 * the old array -- LeakSanitizer's only netsurf leak in a
++	 * 40-session sweep. */
++	browser_window_destroy_iframes(bw);
+ 
+ 	/* only html contents can have iframes */
+ 	if (content_get_type(bw->current_content) != CONTENT_HTML) {
+diff --git a/frontends/vita/window.c b/frontends/vita/window.c
+--- a/frontends/vita/window.c
++++ b/frontends/vita/window.c
+@@ -394,7 +394,9 @@
+ 	if (gw == NULL)
+ 		return;
+ 	if (browser_window_get_extents(gw->bw, true, &width, &height) !=
+-	    NSERROR_OK) {
++	    NSERROR_OK || width < 0 || height < 0) {
++		/* A failed extent can come back as INT_MIN: clamping
++		 * after the subtraction below overflowed (unit 962). */
+ 		width = VITA_SCREEN_WIDTH;
+ 		height = VITA_SCREEN_HEIGHT;
+ 	}
