@@ -40316,3 +40316,23 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 948: 1,022 pages with 935 to 948 against the build before 947: 1,008 pictures of 1,020 equal, the others show times or an order of arrival; no title worse. The slow server with 400 seeds: all right (53 were not, before 947).
 
 **Gate.** gate947.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 948: pictures of a page that was left
+
+**Found** while looking for a gate check for a leak. Leaving a page lets go of its pictures, but nothing stopped those still loading if the page itself had been complete (pictures added by scripts, or loaded when they come into view). They went on to their end. The server has five connections for us: with a page that adds four pictures which stall, the third page in a row never arrived.
+
+**Now** what still loads and has had no user for 300 ms is aborted and its data dropped. The 300 ms are there because the next page of a site often has the same pictures: it takes them over.
+
+**Also** (worker units 934 and 937):
+- A PNG destroyed before its end kept libpng's state, and its bitmap if it was a small one. LeakSanitizer on the slow server: 98 of 150 pages.
+- The log's page map kept a reference to one element, and so to its document, when it ran out of lines; at most 40 times in a session.
+- The log has a line `bitmaps[page done]` after each page.
+
+**Tests.** `JS-948-pictures-cut` goes to itself ten times and leaves four half-sent pictures each time (`/half/` in tools/vita-sim/httpd.py). The build before never reaches the end. With only the PNG part taken out it ends, but the number of bitmaps goes from 5 to 42; the gate allows 12 more than at the start.
+
+**Not in it.** Requests of scripts and web fonts have their own ways and are not touched.
+
+**ASan** 401 pages with pictures and 150 seeds of the slow server, no report (address, undefined behaviour, leaks). Made with everything up to 954 in it, after a full rebuild: objects of the checker's tree could be older than their headers until now.
+**Wide run** 1,022 pages with 935 to 948 against the build before 947: 1,008 pictures of 1,020 equal, the others show times or an order of arrival; no title worse. The slow server with 400 seeds: all right (53 were not, before 947).
+
+**Gate.** gate948.log exit 0, on the stack through the unit before it.

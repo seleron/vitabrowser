@@ -231,6 +231,25 @@ document.title = 'L928: ' + good + '/8500 lines, ' +
             # proves timers keep running while it is in flight.
             time.sleep(1.0)
             self.path = self.path[len("/slow"):]
+        if self.path.startswith("/half/"):
+            # Unit 948: the first half of a file; the rest never comes
+            with open(self.translate_path(self.path[len("/half"):]),
+                      "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                self.wfile.write(body[:len(body) // 2])
+                self.wfile.flush()
+                self.connection.settimeout(20)
+                self.connection.recv(1)     # until the other end leaves
+            except OSError:
+                pass
+            self.close_connection = True
+            return
         if self.path.startswith("/parts/"):
             # Unit 777: a page that comes in parts, with 0.7 s at each
             # <!--part-->: what is after it arrives while a script waits.

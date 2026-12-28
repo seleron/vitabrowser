@@ -1176,6 +1176,7 @@ JS-944-sheets-in-the-parse http://127.0.0.1:$HP/JS-944-sheets-in-the-parse.html
 JS-945-root-style http://127.0.0.1:$HP/JS-945-root-style.html
 JS-946-read-selectors http://127.0.0.1:$HP/JS-946-read-selectors.html
 JS-947-pictures-late http://127.0.0.1:$HP/JS-947-pictures-late.html
+JS-948-pictures-cut http://127.0.0.1:$HP/JS-948-pictures-cut.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5480,6 +5481,13 @@ echo "  JS-946-read-selectors: ${r946:-no result} (gw title: L946: 25/25), $n946
 r947=$(pgseg JS-947-pictures-late | grep -o 'gw title: L947.*' | tail -1)
 echo "  JS-947-pictures-late: ${r947:-no result} (gw title: L947: 30/30)"
 [ "$r947" = "gw title: L947: 30/30" ] || fail "text of broken pictures, or the size of one that was there (JS-947-pictures-late)"
+# Unit 948: pictures cut off by leaving their page: the next page gets its connections, no bitmap stays
+r948=$(pgseg JS-948-pictures-cut | grep -o 'gw title: L948.*' | tail -1)
+b948=$(pgseg JS-948-pictures-cut | grep -o 'bitmaps\[page done\]: [0-9]*' | sed 's/.*: //' | sort -n | sed -n '1p;$p' | tr '\n' ' ')
+set -- $b948; g948=$(( ${2:-999} - ${1:-0} ))
+echo "  JS-948-pictures-cut: ${r948:-no result} (gw title: L948: ok), bitmaps ${1:-?} to ${2:-?} (12 more at most)"
+[ "$r948" = "gw title: L948: ok" ] || fail "pictures of a page that was left hold the connections (JS-948-pictures-cut)"
+[ "$g948" -le 12 ] || fail "bitmaps of pictures cut off stay (JS-948-pictures-cut)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

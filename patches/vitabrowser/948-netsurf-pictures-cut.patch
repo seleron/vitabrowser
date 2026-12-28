@@ -1,0 +1,180 @@
+# netsurf: the pictures of a page that was left are stopped, and leave nothing behind (patch 948)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 947)
+#
+# What still loads and has had no user for 300 ms is aborted. A PNG destroyed before its end frees libpng's state and its bitmap.
+# The log has the number of bitmaps after each page.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -883,6 +883,8 @@
+ 		dom_node_unref(ch);
+ 		ch = nx;
+ 	}
++	if (ch != NULL)	/* unit 948: no lines left */
++		dom_node_unref(ch);
+ }
+ 
+ /* ====================================================================== */
+@@ -1446,6 +1448,8 @@
+ 		dom_node_unref(ch);
+ 		ch = nx;
+ 	}
++	if (ch != NULL)	/* unit 948: no lines left */
++		dom_node_unref(ch);
+ 	/* fixes1305 (#167, C0) - "sections" only ever counted top-level body
+ 	 * children VISITED (shown++ above), not lines actually printed --
+ 	 * with the budget exhausted deep inside child #1, every dump ever
+diff --git a/content/handlers/image/png.c b/content/handlers/image/png.c
+--- a/content/handlers/image/png.c
++++ b/content/handlers/image/png.c
+@@ -52,6 +52,7 @@
+ 	struct content base; /**< base content type */
+ 
+ 	bool no_process_data; /**< Do not continue to process data as it arrives */
++	bool converted; /**< unit 948: the bitmap is the image cache's */
+ 	png_structp png;
+ 	png_infop info;
+ 	int interlace;
+@@ -581,6 +582,7 @@
+ 	}
+ 
+ 	image_cache_add(c, png_c->bitmap, png_cache_convert);
++	png_c->converted = true;
+ 
+ 	content_set_ready(c);
+ 	content_set_done(c);
+@@ -635,12 +637,33 @@
+ 	return NSERROR_OK;
+ }
+ 
++/* Unit 948: until nspng_convert() has run, libpng's state and the bitmap are
++ * this content's, and the image cache knows nothing of it: a picture left while
++ * its data was still coming (its page left, an abort, a clone of one that
++ * loads) kept both for good. */
++static void nspng_destroy(struct content *c)
++{
++	nspng_content *png_c = (nspng_content *)c;
++
++	if (png_c->png != NULL || png_c->info != NULL) {
++		png_destroy_read_struct(&png_c->png, &png_c->info, 0);
++		png_c->png = NULL;
++		png_c->info = NULL;
++	}
++	if (!png_c->converted && png_c->bitmap != NULL) {
++		guit->bitmap->destroy(png_c->bitmap);
++		png_c->bitmap = NULL;
++	}
++
++	image_cache_destroy(c);
++}
++
+ static const content_handler nspng_content_handler = {
+ 	.create = nspng_create,
+ 	.process_data = nspng_process_data,
+ 	.data_complete = nspng_convert,
+ 	.clone = nspng_clone,
+-	.destroy = image_cache_destroy,
++	.destroy = nspng_destroy,
+ 	.redraw = image_cache_redraw,
+ 	.get_internal = image_cache_get_internal,
+ 	.type = image_cache_content_type,
+diff --git a/content/hlcache.c b/content/hlcache.c
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -221,7 +221,8 @@
+  * Let go of the contents nobody uses.
+  *
+  * \param force_clean  of those that load, too
+- * \param pages        unit 861: of HTML documents only
++ * \param pages        unit 861: of HTML documents only, and of what
++ *                     hlcache_stop_left() stopped
+  */
+ static void hlcache_clean_contents(bool force_clean, bool pages)
+ {
+@@ -238,7 +239,8 @@
+ 
+ 		if (pages && (entry->content->handler == NULL ||
+ 				entry->content->handler->type() !=
+-						CONTENT_HTML))
++						CONTENT_HTML) &&
++				!entry->content->abandoned)
+ 			continue;
+ 
+ 		if (content__get_status(entry->content) ==
+@@ -336,6 +338,28 @@
+ 	guit->misc->schedule(hlcache->params.bg_clean_time, hlcache_clean, NULL);
+ }
+ 
++/* Unit 948: what still loads and has had no user for a while is stopped: the
++ * pictures of a page that was left, mostly. They loaded to their end, or for
++ * ever, on connections the next page waited for (five to a server). */
++static void hlcache_stop_left(void)
++{
++	hlcache_entry *entry;
++
++	for (entry = hlcache->content_list; entry != NULL;
++			entry = entry->next) {
++		struct content *c = entry->content;
++
++		if (c == NULL || c->handler == NULL || c->abandoned ||
++				content_count_users(c) != 0 ||
++				content__get_status(c) !=
++						CONTENT_STATUS_LOADING ||
++				c->handler->type() == CONTENT_HTML ||
++				llcache_handle_is_shared(c->llcache))
++			continue;
++		content_abort(c);	/* "abandoned" from here on */
++	}
++}
++
+ /* Unit 861: a page has just been left. No other page can use its document,
+  * the largest thing there is; it waited up to 20 s for hlcache_clean(), as
+  * did the one before it. Its sheets and pictures still do: the next page of
+@@ -343,8 +367,10 @@
+ static void hlcache_clean_pages(void *p)
+ {
+ 	(void) p;
+-	if (hlcache != NULL)
++	if (hlcache != NULL) {
++		hlcache_stop_left();
+ 		hlcache_clean_contents(false, true);
++	}
+ }
+ 
+ /* exported interface documented in content/hlcache.h */
+@@ -1106,7 +1132,9 @@
+ 			content_remove_user(c, hlcache_content_callback,
+ 					handle);
+ 			if (content_count_users(c) == 0 && c->handler != NULL &&
+-					c->handler->type() == CONTENT_HTML)
++					(c->handler->type() == CONTENT_HTML ||
++					 content__get_status(c) ==
++						CONTENT_STATUS_LOADING))
+ 				guit->misc->schedule(HLCACHE_PAGE_LEFT_TIME,
+ 						hlcache_clean_pages, NULL);
+ 		} else {
+diff --git a/frontends/vita/window.c b/frontends/vita/window.c
+--- a/frontends/vita/window.c
++++ b/frontends/vita/window.c
+@@ -55,6 +55,7 @@
+  * frame's redraw is broadcast */
+ extern bool macsurf_anim_flush_active;
+ 
++#include "vita/bitmap.h"
+ #include "vita/diag.h"
+ #include "vita/plot.h"
+ #include "vita/window.h"
+@@ -264,6 +265,12 @@
+ 		/* Memory after every load: two script-heavy pages at once
+ 		 * (a popup over its opener) ran out of it silently (run 22). */
+ 		vita_diag_memory("page done");
++		{	/* unit 948: a bitmap that stays shows here only */
++			unsigned int bl, ba, bkb, bf;
++			vita_bitmap_stats(&bl, &ba, &bkb, &bf);
++			vita_diag_log("bitmaps[page done]: %u live, %u KB",
++				      bl, bkb);
++		}
+ 		break;
+ 	case GW_EVENT_UPDATE_EXTENT:
+ 		/* Re-clamp the scroll offset to the new extent. */
