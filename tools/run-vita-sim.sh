@@ -1197,6 +1197,7 @@ JS-961-attrnode file:///app0:/testpages/JS-961-attrnode.html
 JS-961-clone file:///app0:/testpages/JS-961-clone.html
 JS-961-event file:///app0:/testpages/JS-961-event.html
 JS-961-media file:///app0:/testpages/JS-961-media.html
+JS-963-sheets http://127.0.0.1:$HP/JS-963-sheets.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5581,6 +5582,11 @@ rm -rf "$OUT/run/session962"
 timeout 150 python3 "$ROOT/tools/vita-sim/session.py" gate --bin "$NS/nsvita-sim" --out "$OUT/run/session962" --timeout 140 > "$OUT/session962.log" 2>&1 || true
 grep '^gate:' "$OUT/session962.log" | sed 's/^/  session: /' || true
 grep -q '^gate: PASS$' "$OUT/session962.log" || fail "one browser, 20 pages three times over (tools/vita-sim/session.py)"
+# Unit 963: no rule is lost after a value with a ; } or ! in a string, comment or url(), and text fields without a font size: 25 answers (Chromium: the same)
+r963=$(pgseg JS-963-sheets | grep -o 'gw title: L963.*' | tail -1)
+echo "  JS-963-sheets: ${r963:-no result} (gw title: L963: 25/25)"
+pgseg JS-963-sheets | grep -o 'L963 BAD.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r963" = "gw title: L963: 25/25" ] || fail "values with a ; } or ! in a string, and text fields without a font size (JS-963-sheets)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

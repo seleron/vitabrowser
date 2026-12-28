@@ -40540,3 +40540,21 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
 
 **Gate.** gate962.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 963: style sheets as they come
+
+**Why.** The text of a sheet goes through some forty passes before libcss reads it. 4,000 random sheets, half of them valid, half with one to five edits, were each put on a page with 60 elements, under the memory checker. In the valid ones six marked rules had to be there.
+
+**Found and mended**
+- Six passes (properties that are dropped, `inset`, `margin-inline` and the like, `grid-column`, `grid-template-*`) took the first `;`, `}` or `!` for the end of a value. In `font-variant-numeric: "a}b"` it is in a string, and the rules after it were lost. They use `nest_scan()` now, which knows strings, comments, escapes, `url()` and parentheses.
+- A `<textarea>` or `<input>` with `font-size: 0` ended the browser when it was drawn: lines of height 0, a division by zero. They are at least 1 px high.
+
+**Tests.** `JS-963-sheets`: 21 sheets, a grid and three text fields, 25 checks, Chromium the same; the build before ends with a floating point exception, and without the text fields it has 14 of 25.
+
+**Left.** `:not()` more than 20 levels deep in itself takes seconds, twice as long with each level. A padding in per cent of a width that is not known yet overflows an int (`FPCT_OF_INT_TOINT`); what comes out is 0, which is right.
+
+**ASan** (960 to 963 together, the final build): 469 pages, no report; 40 pages of damaged files and 40 seeds of random calls, no report; 48 random sessions with the leak check: no use after free, in 7 of them a small document left over (2 to 42 KB; also there before these units).
+
+**Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
+
+**Gate.** gate963.log exit 0, on the stack through the unit before it.
