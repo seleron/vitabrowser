@@ -1126,6 +1126,7 @@ JS-923-first-match file:///app0:/testpages/JS-923-first-match.html
 JS-929-build-cut-short file:///app0:/testpages/JS-929-build-cut-short.html
 JS-930-take-records file:///app0:/testpages/JS-930-take-records.html
 NET-js-930 http://127.0.0.1:$HP/JS-930-replace-frames.html
+JS-931-suspended file:///app0:/testpages/JS-931-suspended.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5347,6 +5348,11 @@ echo "  JS-930-take-records: ${r930:-no result} (gw title: L930: 73/73); NET-js-
 { pgseg JS-930-take-records; pgseg NET-js-930; } | grep -o '\[js\] L930 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r930" = "gw title: L930: 73/73" ] || fail "takeRecords() and a record's siblings (JS-930-take-records)"
 [ "$s930" = "gw title: L930: 23/23" ] || fail "replaceChild, and the records of frames and other observers (JS-930-replace-frames)"
+# Unit 931: closures over functions stopped at an await or a yield, after collections (values are Chromium's; without the fix: a crash)
+r931=$(pgseg JS-931-suspended | grep -o 'gw title: L931.*' | tail -1)
+echo "  JS-931-suspended: ${r931:-no result} (gw title: L931: 18/18)"
+pgseg JS-931-suspended | grep -o 'BAD931 .*' | sort -u | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r931" = "gw title: L931: 18/18" ] || fail "closures over suspended functions"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

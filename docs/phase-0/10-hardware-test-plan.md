@@ -40023,3 +40023,17 @@ Found by the same scorecard: github.com/netsurf-browser/netsurf crashed in about
 **The gate was red once, and not by this patch.** `type-rebuild` had no result: the page came after 3.4 s (the machine paused for 1.3 s and again for 1.9 s), the script taps after 3. The pages of that run are waited for now. `done` could not do it: right after a `nav` it took the page still there for the new one (0 ms); in the simulator it waits until another page is there. Proven with a server that answers after 4 s: no result before, the right one now; both builds pass 8 of 8 alone.
 
 **Gate.** gate930.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 931: the script engine freed variables still in use
+
+**Found** by the memory check of unit 932, in which scripts' memory is collected all the time: a page with a YouTube player read freed memory in 5 of 8 runs. It is QuickJS's own fault, not 932's, and the builds before it have it too; they collect less often.
+
+**The fault.** An `async` function waiting at an `await` has its variables in a frame of its own, and a closure made in it (a timer, a listener) points into that frame. Neither holds the other. If the function is never gone on with and only a cycle holds it, as in `var p = new Promise(...); await p;`, the collector freed its variables with it. Generators and async generators: the same.
+
+**Now** (`patches/quickjs/20`) the collector, on meeting such a closure in use, keeps the function too, and lets go of it afterwards.
+
+**Test.** `JS-931-suspended`: eight ways to write it, after repeated collections; one that is gone on with later; and that all is freed once the closures are gone. Chromium's values, 18/18. The build of unit 933 crashes on the page. ASan, collecting at every turn (389 pages): no use of freed memory (one page leaks 31 KB, as before; unit 937 is on that). The YouTube page: 8 of 8 runs without a report. Speed: 4 million calls take 187 ms as before.
+
+**Left.** Not run on a Vita.
+
+**Gate.** gate931.log exit 0, on the stack through the unit before it.

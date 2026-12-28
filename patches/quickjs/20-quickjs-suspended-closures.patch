@@ -1,0 +1,192 @@
+# quickjs: a suspended function whose variables a closure uses is kept by the collector
+#
+# VitaBrowser unit 931. An async function that waits at an await, or a generator at a yield, has its variables in its own
+# frame, and a closure made in it points into that frame; neither holds a reference to the other. When only a cycle was left
+# to hold the function (var p = new Promise(...); await p; and p never settles) the collector freed the variables with it,
+# and the closure (a timer, an event listener) read freed memory. Freed by its count, such a function gives the closures
+# their variables first (async_func_free); in a cycle it was too late for that.
+# Now the scan of what is in use, on meeting a closure over such a frame, keeps the frame's owner too, with a reference that
+# the collector gives back when it is done. Frames know their owner (gc_owner). No change to who refers to whom otherwise:
+# what is not used by a closure is freed as before, and at once when its count says so.
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -314,6 +314,9 @@
+     /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
+     struct list_head gc_zero_ref_count_list;
+     struct list_head tmp_obj_list; /* used during GC */
++    /* used during GC: what gc_keep_frame_owner() holds */
++    JSGCObjectHeader **gc_kept;
++    int gc_kept_count, gc_kept_size;
+     JSGCPhaseEnum gc_phase : 8;
+     size_t malloc_gc_threshold;
+ #ifdef ENABLE_DUMPS /* JS_DUMP_LEAKS */
+@@ -405,6 +408,10 @@
+     /* only used in generators. Current stack pointer value. NULL if
+        the function is running. */
+     JSValue *cur_sp;
++    /* the GC object that owns the frame of a generator or an async
++       function (its generator object or its JSAsyncFunctionData), NULL for
++       a frame on the stack. See gc_keep_frame_owner(). */
++    struct JSGCObjectHeader *gc_owner;
+ } JSStackFrame;
+ 
+ typedef enum {
+@@ -1476,6 +1483,7 @@
+ static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
+                           JSGCObjectTypeEnum type);
+ static void remove_gc_object(JSGCObjectHeader *h);
++static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s);
+ static void js_async_function_free0(JSRuntime *rt, JSAsyncFunctionData *s);
+ static JSValue js_instantiate_prototype(JSContext *ctx, JSObject *p, JSAtom atom, void *opaque);
+ static JSValue js_module_ns_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
+@@ -6574,6 +6582,9 @@
+     return NULL;
+ }
+ 
++static void gc_mark_var_ref(JSRuntime *rt, JSVarRef *var_ref,
++                            JS_MarkFunc *mark_func);
++
+ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+ {
+     if (var_ref) {
+@@ -6684,9 +6695,8 @@
+         if (var_refs) {
+             for(i = 0; i < b->closure_var_count; i++) {
+                 JSVarRef *var_ref = var_refs[i];
+-                if (var_ref && var_ref->is_detached) {
+-                    mark_func(rt, &var_ref->header);
+-                }
++                if (var_ref)
++                    gc_mark_var_ref(rt, var_ref, mark_func);
+             }
+         }
+         /* must mark the function bytecode because template objects may be
+@@ -6975,6 +6985,8 @@
+                                 /* Note: the tag does not matter
+                                    provided it is a GC object */
+                                 mark_func(rt, &pr->u.var_ref->header);
++                            } else {
++                                gc_mark_var_ref(rt, pr->u.var_ref, mark_func);
+                             }
+                         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+                             js_autoinit_mark(rt, pr, mark_func);
+@@ -7096,6 +7108,59 @@
+     p->ref_count++;
+ }
+ 
++/* A closure in use reads a variable of a suspended generator or async
++   function in that function's frame, which holds no reference to the closure
++   nor the closure one to it. When only a cycle was left to hold the function
++   (var p = new Promise(...); await p;) its variables were freed with it and
++   the closure read freed memory. Such a function is kept for this collection
++   with a reference of the collector's own, and let go of after it: if that
++   was the last one, async_func_free() gives the closures their variables. */
++static void gc_keep_frame_owner(JSRuntime *rt, JSGCObjectHeader *p)
++{
++    if (p->ref_count != 0)
++        return;
++    if (rt->gc_kept_count == rt->gc_kept_size) {
++        int size = rt->gc_kept_size ? rt->gc_kept_size * 2 : 32;
++        JSGCObjectHeader **tab = js_realloc_rt(rt, rt->gc_kept,
++                                               size * sizeof(*tab));
++        if (tab) {
++            rt->gc_kept = tab;
++            rt->gc_kept_size = size;
++        }
++    }
++    /* no memory to remember it: it stays for good */
++    if (rt->gc_kept_count < rt->gc_kept_size)
++        rt->gc_kept[rt->gc_kept_count++] = p;
++    gc_scan_incref_child(rt, p);
++}
++
++static void gc_mark_var_ref(JSRuntime *rt, JSVarRef *var_ref,
++                            JS_MarkFunc *mark_func)
++{
++    if (var_ref->is_detached)
++        mark_func(rt, &var_ref->header);
++    else if (mark_func == gc_scan_incref_child &&
++             var_ref->stack_frame->gc_owner)
++        gc_keep_frame_owner(rt, var_ref->stack_frame->gc_owner);
++}
++
++static void gc_release_kept(JSRuntime *rt)
++{
++    JSGCObjectHeader **tab = rt->gc_kept, *p;
++    int i, n = rt->gc_kept_count;
++
++    rt->gc_kept = NULL;
++    rt->gc_kept_count = rt->gc_kept_size = 0;
++    for(i = 0; i < n; i++) {
++        p = tab[i];
++        if (p->gc_obj_type == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
++            js_async_function_free(rt, (JSAsyncFunctionData *)p);
++        else
++            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, p));
++    }
++    js_free_rt(rt, tab);
++}
++
+ static void gc_scan(JSRuntime *rt)
+ {
+     struct list_head *el;
+@@ -7193,6 +7258,8 @@
+     /* free the GC objects in a cycle */
+     gc_free_cycles(rt);
+ 
++    gc_release_kept(rt);
++
+     macsurf_qjs_gc_note((long)(macos9_micros() - ms_gc_t0));
+ }
+ 
+@@ -16407,8 +16474,8 @@
+         int i;
+         if (var_refs) {
+             for(i = 0; i < p->u.array.count; i++) {
+-                if (var_refs[i] && var_refs[i]->is_detached)
+-                    mark_func(rt, &var_refs[i]->header);
++                if (var_refs[i])
++                    gc_mark_var_ref(rt, var_refs[i], mark_func);
+             }
+         }
+     }
+@@ -17939,6 +18006,7 @@
+     stack_buf = var_buf + b->var_count;
+     sf->var_refs = (JSVarRef **)(stack_buf + b->stack_size);
+     sf->var_ref_count = b->var_ref_count;
++    sf->gc_owner = NULL;
+     for(i = 0; i < b->var_ref_count; i++)
+         sf->var_refs[i] = NULL;
+     sp = stack_buf;
+@@ -20879,6 +20947,7 @@
+     sf->cur_sp = sf->var_buf + b->var_count;
+     sf->var_refs = (JSVarRef **)(sf->cur_sp + b->stack_size);
+     sf->var_ref_count = b->var_ref_count;
++    sf->gc_owner = NULL;
+     for(i = 0; i < b->var_ref_count; i++)
+         sf->var_refs[i] = NULL;
+     for(i = 0; i < argc; i++)
+@@ -21112,6 +21181,7 @@
+     obj = js_create_from_ctor(ctx, func_obj, JS_CLASS_GENERATOR);
+     if (JS_IsException(obj))
+         goto fail;
++    s->func_state.frame.gc_owner = &JS_VALUE_GET_OBJ(obj)->header;
+     JS_SetOpaqueInternal(obj, s);
+     return obj;
+  fail:
+@@ -21311,6 +21381,7 @@
+         js_async_function_free(ctx->rt, s);
+         return JS_EXCEPTION;
+     }
++    s->func_state.frame.gc_owner = &s->header;
+     s->is_active = true;
+ 
+     if (!js_async_function_resume(ctx, s))
+@@ -21758,6 +21829,7 @@
+     if (JS_IsException(obj))
+         goto fail;
+     s->generator = JS_VALUE_GET_OBJ(obj);
++    s->func_state.frame.gc_owner = &s->generator->header;
+     JS_SetOpaqueInternal(obj, s);
+     return obj;
+  fail:
