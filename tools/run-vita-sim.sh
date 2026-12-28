@@ -1165,6 +1165,9 @@ NET-js-933u http://127.0.0.1:$HP/JS-933-usual.html
 NET-js-935a http://127.0.0.1:$HP/JS-935-attributes.html
 NET-js-935p http://127.0.0.1:$HP/JS-935-pictures.html?loop
 NET-js-936 http://127.0.0.1:$HP/JS-936-deep.html
+NET-js-938g http://127.0.0.1:$HP/JS-938-let-go.html
+NET-js-938k http://127.0.0.1:$HP/JS-938-kept.html
+NET-js-938m http://127.0.0.1:$HP/JS-938-after-many.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5418,6 +5421,13 @@ echo "  NET-js-936: ${r936:-no result} (gw title: L936: 37/37)"
 pgseg NET-js-936 | grep -o 'R936 BAD .*' | sort -u | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r936" = "gw title: L936: 37/37" ] || fail "very deep trees (JS-936-deep)"
 
+# Unit 938: elements that were used in 41 ways and forgotten are freed (before: 27), and what is still to work does (Chromium: the same)
+# (m: also after a frame of 20000 elements, whose number the next collection waited for)
+for p938 in "g L938: 41/41" "k L938K: 19/19" "m L938M: 1 freed"; do
+	r938=$(pgseg NET-js-938${p938%% *} | grep -o 'gw title: L938.*' | tail -1)
+	echo "  NET-js-938${p938%% *}: ${r938:-no result} (gw title: ${p938#* })"
+	[ "$r938" = "gw title: ${p938#* }" ] || fail "elements let go, or kept (938${p938%% *})"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

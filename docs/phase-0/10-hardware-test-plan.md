@@ -40151,3 +40151,31 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Also.** `html_reconvert_local_change`: when a rebuilt line is declined, new boxes that a picture's entry has moved to are kept until the full rebuild; they were freed. By reading only: no page reaches it.
 
 **Gate.** gate937.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 938: the rest of what kept removed elements
+
+**Why.** 932 frees an element that is out of the page and that no script can reach. The script layer and the engine had lists of their own that still held some.
+
+**Measured.** `JS-938-let-go` makes 40 elements in each of 41 ways, uses them, takes them out and forgets them. Before, 14 of the 41 kinds stayed, every one: watched by an observer that also watches others (all three kinds of observer), by an observer of their own that refers to them, with a shadow tree, custom elements, every picture (loaded, broken, in the page or not) and every canvas. Now all 41 go, as in Chromium.
+
+| held by | now |
+|---|---|
+| observers: a list of elements | the element holds the observer; the observer finds the element through a weak reference |
+| shadow roots with custom elements in them | a weak list; and those not in the page yet have one of their own: all were gone through at each change of the page |
+| the record of a picture (state, size, address) | belongs to the element and goes with it; holds it only while a request or an event is on its way |
+| a canvas's pixels | refer to the element so that the collector sees it |
+| scroll positions | dropped before a collection when the element is out |
+
+**Corrected on the way.** Observing a node a second time replaces its options, as the standard says; both stayed in force and a record came for the old ones. The place of what scrolls inside a component was forgotten after 64 redraws. `load` events of pictures come in the order they arrived, not the newest element's first.
+
+**Tests.** `JS-938-kept`, the other direction, 19 checks, Chromium the same: observers and pictures without a variable work after collections, pictures change documents on their way, 3,000 watched elements of which 30 stay.
+
+**The number the next collection waits for** went by the page that was open at the last one, and stayed when that page was left: after one of 20,000 elements the next page (or the page a frame was taken out of) could forget as many before anything was freed. Found by this unit's own check in the gate, where it runs after a large page: 0 of 41 kinds freed there, 41 of 41 alone. It is counted anew when a realm goes. `JS-938-after-many`: 40 forgotten elements after such a frame, none freed before, now all but the last few.
+
+**ASan** on 398 pages and on 150 seeds of the slow server (937): no use of what was freed.
+
+**Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
+
+**Left.** A picture put into a frame that a script made is not loaded.
+
+**Gate.** gate938.log exit 0, on the stack through the unit before it.
