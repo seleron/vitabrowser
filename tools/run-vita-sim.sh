@@ -1186,6 +1186,7 @@ JS-955-intersection http://127.0.0.1:$HP/JS-955-intersection.html
 JS-955-site http://127.0.0.1:$HP/JS-955-site.html
 JS-956-css-text http://127.0.0.1:$HP/JS-956-css-text.html
 JS-957-has-reach http://127.0.0.1:$HP/JS-957-has-reach.html
+JS-959-font-scope http://127.0.0.1:$HP/JS-959-font-scope.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5541,6 +5542,12 @@ r957=$(pgseg JS-957-has-reach | grep -o 'gw title: L957.*' | tail -1)
 n957=$(pgseg JS-957-has-reach | sed -n '/L957 marks begin/,/L957 marks end/p' | grep -o 'LIFE has: [0-9]* of [0-9]* :has() tests asked' | awk '{ n++; if ($3 * 2 > $5) bad++ } END { print (n >= 100 && !bad) ? "few" : "too many (" bad + 0 " of " n + 0 ")" }')
 echo "  JS-957-has-reach: ${r957:-no result}, asked again: $n957 (gw title: L957: 91/91, few)"
 [ "$r957" = "gw title: L957: 91/91" ] && [ "$n957" = few ] || fail "a :has() after a change, or asked too often (JS-957-has-reach)"
+# Unit 959: a page's kept layouts go by its own web fonts: 9 answers (Chromium: the same), and after a frame got its font,
+# and after faces the page does not use, a change keeps the 200 items (before: laid out again)
+r959=$(pgseg JS-959-font-scope | grep -o 'gw title: L959.*' | tail -1)
+k959=$(pgseg JS-959-font-scope | grep -oE 'L959 (two|three) (begin|end)|LIFE layout kept: .*\(960x[0-9]*\)' | awk '/begin/ { on = 1; next } / end/ { on = 0; next } on { n++; if ($7 + 0 >= 3000) k++ } END { print (n >= 2 && k == n) ? "kept" : "laid out again (" k + 0 " of " n + 0 ")" }')
+echo "  JS-959-font-scope: ${r959:-no result}, $k959 (gw title: L959: 9/9, kept)"
+[ "$r959" = "gw title: L959: 9/9" ] && [ "$k959" = kept ] || fail "a frame's web fonts and the page's layout (JS-959-font-scope)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

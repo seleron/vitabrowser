@@ -40464,3 +40464,21 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run** (957 and 959 together): 1,033 pages against 956: 1,015 pictures the same, 3 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server.
 
 **Gate.** gate957.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 959: a frame's fonts and the page's layout
+
+**Why.** The Guardian is laid out some 13 times in a load; most of them kept nearly everything (3 to 5 ms), and seven to nine kept nothing (22 to 42 ms). What a layout is kept for (unit 879) has a count of the changes of web fonts in it, one for the whole browser. The frame of an advertisement declares and loads some 30 faces, and each threw away all that the page around it had kept. So did the page's own `@font-face` rules after the first layout, before any of their fonts was there.
+
+**Now** it goes by the faces of the page itself (`vb_webfont_faces`): which there are, and their state. As long as none has arrived, all text is in the browser's fonts and nothing depends on them.
+
+**Measured** on the Guardian (PC, live, so one load differs from the next): four or five full layouts instead of seven to nine. The rest are the first one and the page's own fonts, which do change its text.
+
+**Tests.** `JS-959-font-scope`: a frame gets a font with the name of one the page uses, too: the page's text stays, and changes when the page itself loads it, 9 checks, Chromium the same. 3,203 boxes are kept where it was 1,332. With `VITA_LAYOUT_CHECK=1` 54 pages with fonts and frames: 2,820 layouts, all the same as a layout in full.
+
+**Left.** A font of the page has all of it laid out again, also the text in other fonts.
+
+**ASan** (957 and 959 together): 460 pages and 20 random `:has()` pages, no report.
+
+**Wide run** (957 and 959 together): 1,033 pages against 956: 1,015 pictures the same, 3 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server.
+
+**Gate.** gate959.log exit 0, on the stack through the unit before it.
