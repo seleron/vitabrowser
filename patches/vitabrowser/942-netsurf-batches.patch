@@ -1,0 +1,349 @@
+# netsurf: what one turn of a page's scripts causes is done once, not many times over (patch 942)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 941)
+#
+# An inert attribute inside a block the batch has built whole, and a second change of the child list of the same element, need no
+# rebuild of their own. customElements.define() looks for its own elements only, in C. The focus check waits for a pending rebuild
+# instead of forcing a layout.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -11400,15 +11400,39 @@
+ #define HTML_RL_WHOLE_MAX 16
+ static dom_node *html_rl_whole_root[HTML_RL_WHOLE_MAX];
+ static unsigned int html_rl_whole_n;
++static unsigned int html_rl_marks_covered;	/* patch 704 */
++/* Unit 942: that rebuild was the answer to a change of its child list */
++static bool html_rl_whole_kids[HTML_RL_WHOLE_MAX];
+ 
+ static void html_rl_whole_note(dom_node *el)
+ {
+ 	if (html_rl_batch_open <= 0 || html_rl_whole_n >= HTML_RL_WHOLE_MAX)
+ 		return;
+ 	dom_node_ref(el);
++	html_rl_whole_kids[html_rl_whole_n] = html_rl_childlist_parent == el;
+ 	html_rl_whole_root[html_rl_whole_n++] = el;
+ }
+ 
++/* Unit 942: a second change of the child list of an element that was built
++ * whole for the first: what its :empty does to others was asked then, and what
++ * its children do to each other is in the rebuild, which read the DOM as all
++ * the batch left it. Each one built <body> again, with a dialog, its backdrop
++ * and a script or two appended in a turn. */
++int html_rl_kids_covered(void *vnode);
++int html_rl_kids_covered(void *vnode)
++{
++	unsigned int k;
++
++	if (html_rl_batch_open <= 0)
++		return 0;
++	for (k = 0; k < html_rl_whole_n; k++)
++		if (html_rl_whole_kids[k] && html_rl_whole_root[k] == vnode) {
++			html_rl_marks_covered++;
++			return 1;
++		}
++	return 0;
++}
++
+ static void html_rl_whole_release(void)
+ {
+ 	unsigned int k;
+@@ -11442,7 +11466,6 @@
+  * out: a rebuild carries frames over by their element (428), so a new src
+  * is not in it. A <style> or <link> is left out too: it is more than its
+  * boxes. */
+-static unsigned int html_rl_marks_covered;
+ int html_rl_mark_covered(void *vnode);
+ int html_rl_mark_covered(void *vnode)
+ {
+@@ -19786,6 +19809,17 @@
+ 	return false;
+ }
+ 
++/* Unit 942: html_rl_mark_covered for an attribute. One that shows only through
++ * style sheets (html_rl_attr_inert) is in the rebuild, which cascaded its element
++ * again. Not the others: frames, objects and controls are carried over, and do
++ * not get to know a new src, value or data. slot moves the element. */
++int html_rl_attr_covered(void *vnode, const char *name);
++int html_rl_attr_covered(void *vnode, const char *name)
++{
++	return html_rl_attr_inert(name) && strcasecmp(name, "slot") != 0 &&
++			html_rl_mark_covered(vnode);
++}
++
+ /* Unit 935: does this attribute change what is drawn although no style sheet
+  * asks for it? The box builder, the layout, the UA's presentational hints and
+  * the SVG painter read these from the element itself. A batch with nothing but
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -1496,6 +1496,8 @@
+ 	/* Patch 704 - 1 when a rebuild of this batch already built the
+ 	 * subtree this mark's change is in (html.c has the argument) */
+ 	extern int html_rl_mark_covered(void *node);
++	extern int html_rl_attr_covered(void *node, const char *name);
++	extern int html_rl_kids_covered(void *node);
+ 
+ 	/* a class change on an inline-level element: its block (patch 173).
+ 	 * Patch 186 passes the pre-mutation class value for the precise
+@@ -1547,6 +1549,8 @@
+ 		break;
+ 	case MACOS9_DOMMUT_SETATTRIBUTE:
+ 	case MACOS9_DOMMUT_REMOVEATTRIBUTE:
++		if (html_rl_attr_covered(node, attr_name))	/* unit 942 */
++			return 1;
+ 		/* A sheet (or the element's own hinted box) can see the
+ 		 * attribute: only the full rebuild is sound, exactly as
+ 		 * before this patch. Otherwise the local path below. */
+@@ -1569,7 +1573,8 @@
+ 	    kind == MACOS9_DOMMUT_INSERTBEFORE ||
+ 	    kind == MACOS9_DOMMUT_REMOVECHILD)
+ 		/* patch 380: whether it removed a child */
+-		return html_reconvert_local_childlist(c, node,
++		return html_rl_kids_covered(node) ||	/* unit 942 */
++			html_reconvert_local_childlist(c, node,
+ 			kind == MACOS9_DOMMUT_REMOVECHILD,
+ 			rm_state == 1, rm_next,		/* patch 380 */
+ 			kind == MACOS9_DOMMUT_APPENDCHILD) == 0;	/* 381 */
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -8934,6 +8934,62 @@
+ 	return JS_NULL;
+ }
+ 
++/* Unit 942: __vbCustomIn(node[, name]) -- the elements below node whose names
++ * have a hyphen, in document order: all that can be custom elements; or those of
++ * that name. The selector of all the names defined so far was made, parsed and
++ * matched for each definition and each change of the page. null: not a node of
++ * this page. */
++static JSValue qjs_custom_in(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	dom_node *top = argc > 0 && JS_IsObject(argv[0]) ?
++			qjs_get_node(argv[0]) : NULL, *at;
++	dom_look any;
++	JSValue arr;
++	uint32_t n = 0;
++	const char *only = NULL;
++	size_t len = 0;
++
++	(void) this_val;
++	if (top == NULL)
++		return JS_NULL;
++	if (argc > 1 && JS_IsString(argv[1]) &&
++	    (only = JS_ToCStringLen(ctx, &len, argv[1])) == NULL)
++		return JS_EXCEPTION;
++	arr = JS_NewArray(ctx);
++	if (JS_IsException(arr)) {
++		if (only != NULL)
++			JS_FreeCString(ctx, only);
++		return arr;
++	}
++	dom_look_make(&any, DOM_LOOK_ANY, NULL);
++	at = (dom_node *) dom_look_next(top, top, &any, 1);
++	while (at != NULL) {
++		dom_string *name = NULL;
++
++		if (dom_node_get_node_name(at, &name) == DOM_NO_ERR &&
++		    name != NULL) {
++			if (only != NULL ?
++			    dom_string_byte_length(name) == len &&
++			    strncasecmp(dom_string_data(name), only, len) == 0 :
++			    memchr(dom_string_data(name), '-',
++					dom_string_byte_length(name)) != NULL) {
++				/* takes a reference */
++				macsurf_dom_node_ref(at);
++				JS_SetPropertyUint32(ctx, arr, n++,
++					qjs_wrap_element_full(ctx,
++						(dom_element *) at));
++			}
++			dom_string_unref(name);
++		}
++		at = (dom_node *) dom_look_next(top, at, &any, 1);
++	}
++	dom_look_done(&any);
++	if (only != NULL)
++		JS_FreeCString(ctx, only);
++	return arr;
++}
++
+ /* ---- nextElementSibling ---- */
+ static JSValue qjs_el_get_next_sibling_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+@@ -12781,10 +12837,25 @@
+  * have been hidden or disabled (HTML: "focus fixup"). Looked at soon, however
+  * often that happens. */
+ static bool g_focus_due;
++static unsigned int g_focus_waits;
++#define QJS_FOCUS_WAITS 20	/* a second */
+ 
++/* Unit 942: not while a page that still loads waits to be built again: asking
++ * whether the element is drawn did that work at once, for this answer alone.
++ * But not for ever. Once it is there, focus goes as soon as it did. */
+ static void qjs_focus_check_cb(void *p)
+ {
++	extern int macos9_reconvert_pending_for(void *cv);
++	struct content *c = g_focus_ctx != NULL ?
++			qjs_get_content_for_ctx(g_focus_ctx) : NULL;
++
+ 	(void) p;
++	if (c != NULL && c->status != CONTENT_STATUS_DONE &&
++	    macos9_reconvert_pending_for(c) &&
++	    ++g_focus_waits < QJS_FOCUS_WAITS &&
++	    macos9_schedule(50, qjs_focus_check_cb, NULL) == NSERROR_OK)
++		return;
++	g_focus_waits = 0;
+ 	g_focus_due = false;
+ 	qjs_focus_call("__vbFocusCheck");
+ }
+@@ -23319,6 +23390,7 @@
+ 	qjs_set_func(ctx, global, "__vitaFormCtl", qjs_form_ctl, 2); /* 287 */
+ 	qjs_set_func(ctx, global, "__vbElScroll", qjs_el_scroll, 3); /* 720 */
+ 	qjs_set_func(ctx, global, "__vbRects", qjs_el_rects, 1); /* 761 */
++	qjs_set_func(ctx, global, "__vbCustomIn", qjs_custom_in, 1); /* 942 */
+ 	qjs_set_func(ctx, global, "__vbElAt", qjs_el_at, 2); /* 721 */
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
+ 	qjs_set_func(ctx, global, "__vbTopLayer", qjs_top_layer, 2); /* 835 */
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6945,19 +6945,21 @@
+ "\t\t\tconstruct(node, C);\n"
+ "\t\t\tconnect(node);\n"
+ "\t\t}\n"
+-"\t\tfunction sweep(root) {\n"
+-"\t\t\tvar names = Object.keys(defs);\n"
+-"\t\t\tif (!names.length || !root || !root.querySelectorAll) return;\n"
+-"\t\t\tvar list = root.querySelectorAll(names.join(','));\n"
+-"\t\t\tfor (var i = 0; i < list.length; i++) upgrade(list[i]);\n"
++"\t\tfunction sweep(root, name) {\n"
++"\t\t\tfor (var list = custom(root, name), i = 0; i < list.length; i++) upgrade(list[i]);\n"
++"\t\t}\n"
++"\t\t/* unit 942: what is below root and may be one; a document or a tree\n"
++"\t\t * of a script's own has no node to start from */\n"
++"\t\tfunction custom(root, name) {\n"
++"\t\t\tvar names, l;\n"
++"\t\t\tif (!root || !root.querySelectorAll || !(names = Object.keys(defs)).length) return [];\n"
++"\t\t\tl = typeof g.__vbCustomIn === 'function' ? g.__vbCustomIn(root === d ? d.documentElement : root, name) : null;\n"
++"\t\t\treturn l || root.querySelectorAll(name || names.join(','));\n"
+ "\t\t}\n"
+ "\t\tfunction gone(node) {\n"
+ "\t\t\tif (!node || node.nodeType !== 1) return;\n"
+-"\t\t\tvar all = [node], i;\n"
+-"\t\t\tif (node.querySelectorAll) {\n"
+-"\t\t\t\tvar l = node.querySelectorAll('*');\n"
+-"\t\t\t\tfor (i = 0; i < l.length; i++) all.push(l[i]);\n"
+-"\t\t\t}\n"
++"\t\t\tvar all = [node], i, l = custom(node);\n"
++"\t\t\tfor (i = 0; i < l.length; i++) all.push(l[i]);\n"
+ "\t\t\tfor (i = 0; i < all.length; i++) {\n"
+ "\t\t\t\tvar el = all[i];\n"
+ "\t\t\t\tif (!PV(el).__vbConnected || connected(el)) continue;\n"
+@@ -7033,8 +7035,9 @@
+ "\t\t\t\t\t\t});\n"
+ "\t\t\t\t\t} catch (e) { /* */ }\n"
+ "\t\t\t\t}\n"
+-"\t\t\t\tsweep(d);\n"
+-"\t\t\t\troots.each(sweep);\t/* patch 487 */\n"
++"\t\t\t\t/* unit 942: those of this name; the others had theirs */\n"
++"\t\t\t\tsweep(d, name);\n"
++"\t\t\t\troots.each(function (r) { sweep(r, name); });\t/* patch 487 */\n"
+ "\t\t\t\tif (waits[name]) { waits[name].forEach(function (r) { r(C); }); delete waits[name]; }\n"
+ "\t\t\t},\n"
+ "\t\t\tget: function (name) { return defs[String(name).toLowerCase()]; },\n"
+@@ -7058,18 +7061,12 @@
+ "\t\t\tvar oi = d.importNode;\n"
+ "\t\t\tif (typeof oi !== 'function' || PV(oi).__vbCEImport) return;\n"
+ "\t\t\tvar ni = function importNode(node, deep) {\n"
+-"\t\t\t\tvar r = oi.apply(this, arguments), names, list, i, C;\n"
++"\t\t\t\tvar r = oi.apply(this, arguments), list, i, C;\n"
+ "\t\t\t\ttry {\n"
+-"\t\t\t\t\tnames = Object.keys(defs);\n"
+-"\t\t\t\t\tif (names.length && r) {\n"
+-"\t\t\t\t\t\tif (r.nodeType === 1 && (C = defs[lname(r)])) construct(r, C);\n"
+-"\t\t\t\t\t\tif (r.querySelectorAll) {\n"
+-"\t\t\t\t\t\t\tlist = r.querySelectorAll(names.join(','));\n"
+-"\t\t\t\t\t\t\tfor (i = 0; i < list.length; i++) {\n"
+-"\t\t\t\t\t\t\t\tC = defs[lname(list[i])];\n"
+-"\t\t\t\t\t\t\t\tif (C) construct(list[i], C);\n"
+-"\t\t\t\t\t\t\t}\n"
+-"\t\t\t\t\t\t}\n"
++"\t\t\t\t\tif (r && r.nodeType === 1 && (C = defs[lname(r)])) construct(r, C);\n"
++"\t\t\t\t\tfor (list = custom(r), i = 0; i < list.length; i++) {\n"
++"\t\t\t\t\t\tC = defs[lname(list[i])];\n"
++"\t\t\t\t\t\tif (C) construct(list[i], C);\n"
+ "\t\t\t\t\t}\n"
+ "\t\t\t\t} catch (e) { /* */ }\n"
+ "\t\t\t\treturn r;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6944,19 +6944,21 @@
+ 			construct(node, C);
+ 			connect(node);
+ 		}
+-		function sweep(root) {
+-			var names = Object.keys(defs);
+-			if (!names.length || !root || !root.querySelectorAll) return;
+-			var list = root.querySelectorAll(names.join(','));
+-			for (var i = 0; i < list.length; i++) upgrade(list[i]);
++		function sweep(root, name) {
++			for (var list = custom(root, name), i = 0; i < list.length; i++) upgrade(list[i]);
++		}
++		/* unit 942: what is below root and may be one; a document or a tree
++		 * of a script's own has no node to start from */
++		function custom(root, name) {
++			var names, l;
++			if (!root || !root.querySelectorAll || !(names = Object.keys(defs)).length) return [];
++			l = typeof g.__vbCustomIn === 'function' ? g.__vbCustomIn(root === d ? d.documentElement : root, name) : null;
++			return l || root.querySelectorAll(name || names.join(','));
+ 		}
+ 		function gone(node) {
+ 			if (!node || node.nodeType !== 1) return;
+-			var all = [node], i;
+-			if (node.querySelectorAll) {
+-				var l = node.querySelectorAll('*');
+-				for (i = 0; i < l.length; i++) all.push(l[i]);
+-			}
++			var all = [node], i, l = custom(node);
++			for (i = 0; i < l.length; i++) all.push(l[i]);
+ 			for (i = 0; i < all.length; i++) {
+ 				var el = all[i];
+ 				if (!PV(el).__vbConnected || connected(el)) continue;
+@@ -7032,8 +7034,9 @@
+ 						});
+ 					} catch (e) { /* */ }
+ 				}
+-				sweep(d);
+-				roots.each(sweep);	/* patch 487 */
++				/* unit 942: those of this name; the others had theirs */
++				sweep(d, name);
++				roots.each(function (r) { sweep(r, name); });	/* patch 487 */
+ 				if (waits[name]) { waits[name].forEach(function (r) { r(C); }); delete waits[name]; }
+ 			},
+ 			get: function (name) { return defs[String(name).toLowerCase()]; },
+@@ -7057,18 +7060,12 @@
+ 			var oi = d.importNode;
+ 			if (typeof oi !== 'function' || PV(oi).__vbCEImport) return;
+ 			var ni = function importNode(node, deep) {
+-				var r = oi.apply(this, arguments), names, list, i, C;
++				var r = oi.apply(this, arguments), list, i, C;
+ 				try {
+-					names = Object.keys(defs);
+-					if (names.length && r) {
+-						if (r.nodeType === 1 && (C = defs[lname(r)])) construct(r, C);
+-						if (r.querySelectorAll) {
+-							list = r.querySelectorAll(names.join(','));
+-							for (i = 0; i < list.length; i++) {
+-								C = defs[lname(list[i])];
+-								if (C) construct(list[i], C);
+-							}
+-						}
++					if (r && r.nodeType === 1 && (C = defs[lname(r)])) construct(r, C);
++					for (list = custom(r), i = 0; i < list.length; i++) {
++						C = defs[lname(list[i])];
++						if (C) construct(list[i], C);
+ 					}
+ 				} catch (e) { /* */ }
+ 				return r;

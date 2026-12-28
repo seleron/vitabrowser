@@ -1170,6 +1170,7 @@ NET-js-938k http://127.0.0.1:$HP/JS-938-kept.html
 NET-js-938m http://127.0.0.1:$HP/JS-938-after-many.html
 NET-js-939 http://127.0.0.1:$HP/JS-939-collect.html
 NET-js-941 http://127.0.0.1:$HP/JS-941-frame-listeners.html
+JS-942-batches http://127.0.0.1:$HP/JS-942-batches.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5438,6 +5439,12 @@ echo "  NET-js-939: ${r939:-no result} (gw title: L939: 24/24)"
 r941=$(pgseg NET-js-941 | grep -o 'gw title: L941.*' | tail -1)
 echo "  NET-js-941: ${r941:-no result} (gw title: L941: 11/11)"
 [ "$r941" = "gw title: L941: 11/11" ] || fail "listeners of a page with frames (JS-941-frame-listeners)"
+# Unit 942: what a turn of scripts causes, once (Chromium: the same values)
+r942=$(pgseg JS-942-batches | grep -o 'gw title: L942.*' | tail -1)
+n942=$(pgseg JS-942-batches | grep -c 'inside a subtree built whole earlier in the batch, nothing more')
+echo "  JS-942-batches: ${r942:-no result} (gw title: L942: 17/17), $n942 batches with changes already covered (1 or more)"
+[ "$r942" = "gw title: L942: 17/17" ] || fail "attributes, child lists and custom elements in a batch (JS-942-batches)"
+[ "$n942" -ge 1 ] || fail "changes in a block that was built again are not left out (JS-942-batches)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

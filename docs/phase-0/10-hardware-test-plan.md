@@ -40209,3 +40209,21 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Left.** The document of a frame that has loaded is a stub for the scripts of the page around it: about 60 methods are missing (`addEventListener`, `createDocumentFragment`, `write`). Only a frame a script made and left empty has a whole one.
 
 **Gate.** gate941.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 942: what a turn of scripts causes, once
+
+**Measured** with a sampler for script functions (`profjs.sh`) and the log of rebuilds. theguardian.com built `<body>` again 13 times in a load (0.95 of 2.8 s), five of them in one batch. old.reddit.com spent 20 % of its script time in our own search for custom elements, gitlab.com 13 % in the check whether the focused element is still drawn.
+
+**Now.**
+- An attribute that only a selector can see (`aria-*`, `data-*`, `role`) on an element inside a block that was built whole earlier in the batch needs nothing: the block was built from the document as the whole batch left it.
+- Nor does a second change of the child list of an element that was built whole for the first.
+- `customElements.define(name)` looks for elements of that name only, and the search is in C. So is the one for custom elements in what is inserted or removed.
+- While the page loads, the focus check waits up to a second for a pending rebuild instead of forcing a layout. Afterwards it asks at once, as before (`JS-834-focus`: waiting there too made 7 of its 50 checks fail).
+
+**Measured again** (simulator): 43 changes on a page with 900 rows 40 ms instead of 235; 80 definitions 11 ms instead of 72.
+
+**Tests.** `JS-942-batches`: 17 checks, Chromium the same; the gate also counts the changes left out.
+
+**Wide run** with 935 to 945, see 935: it found the fault of the focus check named above; the page is 50/50 again.
+
+**Gate.** gate942.log exit 0, on the stack through the unit before it.
