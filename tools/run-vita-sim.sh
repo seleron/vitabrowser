@@ -1135,6 +1135,7 @@ NET-js-933v http://127.0.0.1:$HP/JS-933-vectors.html
 NET-js-933u http://127.0.0.1:$HP/JS-933-usual.html
 NET-js-935a http://127.0.0.1:$HP/JS-935-attributes.html
 NET-js-935p http://127.0.0.1:$HP/JS-935-pictures.html?loop
+NET-js-936 http://127.0.0.1:$HP/JS-936-deep.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5382,6 +5383,11 @@ for p935 in "a L935: 51/51" "p L935P: 26/26"; do
 	pgseg NET-js-935${p935%% *} | grep -o 'BAD935P* .*' | sort -u | head -9 | cut -c1-300 | sed 's/^/  /' || true
 	[ "$r935" = "gw title: ${p935#* }" ] || fail "attributes and pictures changed by a script (935${p935%% *})"
 done
+# Unit 936: very deep trees, parsed and built by scripts (depths and places are Chromium's; before: 21/37 and 20 s)
+r936=$(pgseg NET-js-936 | grep -o 'gw title: L936.*' | tail -1)
+echo "  NET-js-936: ${r936:-no result} (gw title: L936: 37/37)"
+pgseg NET-js-936 | grep -o 'R936 BAD .*' | sort -u | head -9 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r936" = "gw title: L936: 37/37" ] || fail "very deep trees (JS-936-deep)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

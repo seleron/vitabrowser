@@ -1,0 +1,476 @@
+# libdom: text, clones and imports of a tree without recursion (patch 936)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 935)
+#
+#
+# _dom_node_get_text_content(), _dom_node_clone_node() and
+# dom_document_dup_node() called themselves for each level and ran out of the
+# 4 MB of stack on trees scripts build. They keep their place on the heap or go
+# by parent and sibling. The text is collected in one buffer: it was copied anew
+# for each text node. Nodes copied by importNode() leaked, all but the topmost:
+# the copy's own reference was never given back.
+diff --git a/src/core/document.c b/src/core/document.c
+--- a/src/core/document.c
++++ b/src/core/document.c
+@@ -1520,82 +1520,143 @@
+  * \param opt     Whether this is adopt or import operation
+  * \return DOM_NO_ERR on success, appropriate dom_exception on failure.
+  */
+-dom_exception dom_document_dup_node(dom_document *doc, dom_node *node,
+-		bool deep, dom_node **result, dom_node_operation opt)
++struct dup_frame {
++	dom_node_internal *src;
++	dom_node_internal *clone;
++	dom_node_internal *next_child;
++	bool deep;
++	dom_node_operation opt;
++};
++
++/* Patch 936: the shallow part of a dup (checks, copy, the attribute /
++ * entity-reference deep overrides). Returns the clone and the deep
++ * flag to use for its children. */
++static dom_exception dup_node_shallow(dom_document *doc, dom_node *node,
++		bool deep, dom_node_operation opt,
++		dom_node_internal **clone, bool *deep_out)
+ {
+ 	dom_node_internal *n = (dom_node_internal *) node;
+-	dom_node_internal *ret;
+ 	dom_exception err;
+-	dom_node_internal *child, *r;
+-	dom_user_data *ud;
+ 
+ 	if (_dom_node_readonly_owner(&doc->base) || _dom_node_readonly(n))
+ 		return DOM_NO_MODIFICATION_ALLOWED_ERR;
+-	
++
+ 	if (n->type == DOM_DOCUMENT_NODE ||
+ 			n->type == DOM_DOCUMENT_TYPE_NODE)
+ 		return DOM_NOT_SUPPORTED_ERR;
+ 
+-	err = dom_node_copy(node, &ret);
++	err = dom_node_copy(node, clone);
+ 	if (err != DOM_NO_ERR)
+ 		return err;
+ 
++	*deep_out = deep;
+ 	if (n->type == DOM_ATTRIBUTE_NODE) {
+ 		_dom_attr_set_specified((dom_attr *) node, true);
+-		deep = true;
++		*deep_out = true;
+ 	}
+ 
+ 	if (n->type == DOM_ENTITY_REFERENCE_NODE) {
+-		deep = false;
+-	}
+-
+-	if (n->type == DOM_ELEMENT_NODE) {
+-		/* Specified attributes are copyied but not default attributes,
+-		 * if the document object hold all the default attributes, we 
+-		 * have nothing to do here */
++		*deep_out = false;
+ 	}
+ 
+ 	if (opt == DOM_NODE_ADOPTED && (n->type == DOM_ENTITY_NODE ||
+ 			n->type == DOM_NOTATION_NODE)) {
+ 		/* We did not support XML now */
++		dom_node_unref(*clone);
+ 		return DOM_NOT_SUPPORTED_ERR;
+ 	}
+ 
+-	if (deep == true) {
+-		child = ((dom_node_internal *) node)->first_child;
+-		while (child != NULL) {
+-			err = dom_document_import_node(doc, child, deep,
+-					(void *) &r);
+-			if (err != DOM_NO_ERR) {
+-				dom_node_unref(ret);
+-				return err;
++	return DOM_NO_ERR;
++}
++
++dom_exception dom_document_dup_node(dom_document *doc, dom_node *node,
++		bool deep, dom_node **result, dom_node_operation opt)
++{
++	dom_node_internal *ret = NULL;
++	bool eff_deep = deep;
++	dom_exception err;
++	struct dup_frame *frames = NULL;
++	size_t nframes = 0, cap = 0;
++
++	/* Patch 936: iterative, on a heap stack of frames, instead of
++	 * recursing once per level (cloneNode / importNode on a tree
++	 * tens of thousands deep overflowed the 4 MB main stack).
++	 * Children are appended left to right; a frame's handlers
++	 * fire when its subtree is complete, as in the recursive
++	 * version. Children are imported with DOM_NODE_IMPORTED, as
++	 * the recursive version imported them via
++	 * dom_document_import_node. */
++	err = dup_node_shallow(doc, node, deep, opt, &ret, &eff_deep);
++	if (err != DOM_NO_ERR)
++		return err;
++
++	#define DUP_PUSH(f) do { \
++		if (nframes == cap) { \
++			size_t ncap = cap != 0 ? cap * 2 : 16; \
++			struct dup_frame *nf = realloc(frames, \
++				ncap * sizeof(*nf)); \
++			if (nf == NULL) { err = DOM_NO_MEM_ERR; goto dup_fail; } \
++			frames = nf; cap = ncap; } \
++		frames[nframes++] = (f); } while (0)
++
++	/* a shallow copy: a frame without children, for its handlers */
++	DUP_PUSH(((struct dup_frame) { (dom_node_internal *) node, ret,
++		eff_deep ? ((dom_node_internal *) node)->first_child : NULL,
++		eff_deep, opt }));
++
++	while (nframes > 0) {
++		struct dup_frame *frame = &frames[nframes - 1];
++
++		if (frame->next_child == NULL) {
++			dom_user_data *ud = frame->src->user_data;
++			while (ud != NULL) {
++				if (ud->handler != NULL)
++					ud->handler(frame->opt, ud->key, ud->data,
++						(dom_node *) frame->src,
++						(dom_node *) frame->clone);
++				ud = ud->next;
+ 			}
++			nframes--;
++			continue;
++		}
+ 
+-			err = dom_node_append_child(ret, r, (void *) &r);
++		{
++			dom_node_internal *child = frame->next_child;
++			dom_node_internal *cc = NULL, *r = NULL;
++			bool child_deep = frame->deep;
++
++			frame->next_child = child->next;
++			err = dup_node_shallow(doc, (dom_node *) child,
++					child_deep, DOM_NODE_IMPORTED, &cc,
++					&child_deep);
++			if (err != DOM_NO_ERR)
++				goto dup_fail;
++			err = dom_node_append_child(frame->clone, cc,
++					(void *) &r);
+ 			if (err != DOM_NO_ERR) {
+-				dom_node_unref(ret);
+-				dom_node_unref(r);
+-				return err;
++				dom_node_unref(cc);
++				goto dup_fail;
+ 			}
++			/* two references: the copy's own and the result's.
++			 * The recursive version kept the first: every node
++			 * that was imported leaked. */
+ 			dom_node_unref(r);
+-
+-			child = child->next;
+-		}
+-	}
+-
+-	/* Call the dom_user_data_handlers */
+-	ud = n->user_data;
+-	while (ud != NULL) {
+-		if (ud->handler != NULL) {
+-			ud->handler(opt, ud->key, ud->data, node, 
+-					(dom_node *) ret);
++			dom_node_unref(cc);
++			DUP_PUSH(((struct dup_frame) { child, cc,
++				child_deep ? child->first_child : NULL,
++				child_deep, DOM_NODE_IMPORTED }));
+ 		}
+-		ud = ud->next;
+ 	}
+ 
++	#undef DUP_PUSH
++	free(frames);
+ 	*result = (dom_node *) ret;
+-
+ 	return DOM_NO_ERR;
++
++	dup_fail:
++	free(frames);
++	dom_node_unref(ret);
++	return err;
+ }
+ 
+ /**
+diff --git a/src/core/node.c b/src/core/node.c
+--- a/src/core/node.c
++++ b/src/core/node.c
+@@ -1195,12 +1195,112 @@
+  * of clone. Special clones like Attr/EntitiReference stated above should 
+  * provide their overload of this interface in their implementation file. 
+  */
++struct clone_frame {
++	dom_node_internal *src;
++	dom_node_internal *clone;
++	dom_node_internal *next_child;
++	bool fire_handlers; /* for the top frame only */
++};
++
++/* Patch 936: clone src's children into clone, iteratively, on a heap
++ * stack of frames instead of recursing once per level. Children are
++ * copied and appended left to right; a frame's DOM_NODE_CLONED
++ * handlers fire when its subtree is complete, as in the recursive
++ * version. On error the caller unrefs the root clone, as before. */
++static dom_exception clone_children_iterative(dom_node_internal *src,
++		dom_node_internal *clone, bool fire_root_handlers)
++{
++	struct clone_frame *frames = NULL;
++	size_t nframes = 0, cap = 0;
++	dom_exception err = DOM_NO_ERR;
++
++	#define CLONE_PUSH(f) do { \
++		if (nframes == cap) { \
++			size_t ncap = cap != 0 ? cap * 2 : 16; \
++			struct clone_frame *nf = realloc(frames, \
++				ncap * sizeof(*nf)); \
++			if (nf == NULL) { err = DOM_NO_MEM_ERR; goto done; } \
++			frames = nf; cap = ncap; } \
++		frames[nframes++] = (f); } while (0)
++
++	CLONE_PUSH(((struct clone_frame) { src, clone, src->first_child,
++		fire_root_handlers }));
++
++	while (nframes > 0) {
++		struct clone_frame *frame = &frames[nframes - 1];
++
++		if (frame->next_child == NULL) {
++			/* unit 815: and what a template holds. The content
++			 * is a fragment of its own, not a child of the
++			 * element; the recursive version did this for every
++			 * node, so do it here as each frame completes. */
++			{
++				dom_node_internal *content =
++					template_content(frame->src);
++				if (content != NULL &&
++					content->first_child != NULL) {
++					dom_node *to = NULL;
++
++					err = dom_template_get_content(
++						(dom_node *) frame->clone, &to);
++					if (err == DOM_NO_ERR && to != NULL) {
++					err = clone_children_iterative(content,
++							(dom_node_internal *) to,
++							false);
++					dom_node_unref(to);
++					}
++					if (err != DOM_NO_ERR)
++						goto done;
++				}
++			}
++			if (frame->fire_handlers) {
++				dom_user_data *ud = frame->src->user_data;
++				while (ud != NULL) {
++					if (ud->handler != NULL)
++						ud->handler(DOM_NODE_CLONED, ud->key,
++							ud->data, (dom_node *) frame->src,
++							(dom_node *) frame->clone);
++					ud = ud->next;
++				}
++			}
++			nframes--;
++			continue;
++		}
++
++		{
++			dom_node_internal *child = frame->next_child;
++			dom_node_internal *cc = NULL, *r = NULL;
++
++			frame->next_child = child->next;
++			err = dom_node_copy(child, &cc);
++			if (err != DOM_NO_ERR)
++				goto done;
++			err = dom_node_append_child(frame->clone, cc,
++					(void *) &r);
++			if (err != DOM_NO_ERR) {
++				dom_node_unref(cc);
++				goto done;
++			}
++			/* Clean up the new node, we have reference it two
++			 * times */
++			dom_node_unref(r);
++			dom_node_unref(cc);
++			CLONE_PUSH(((struct clone_frame) { child, cc,
++				child->first_child, true }));
++		}
++	}
++
++	done:
++	free(frames);
++	return err;
++	#undef CLONE_PUSH
++}
++
+ dom_exception _dom_node_clone_node(dom_node_internal *node, bool deep,
+ 		dom_node_internal **result)
+ {
+-	dom_node_internal *n, *child;
++	dom_node_internal *n;
+ 	dom_exception err;
+-	dom_user_data *ud;
+ 
+ 	assert(node->owner != NULL);
+ 
+@@ -1215,70 +1315,15 @@
+ 	}
+ 
+ 	if (deep) {
+-		child = node->first_child;
+-		while (child != NULL) {
+-			dom_node_internal *cc, *r;
+-			err = dom_node_clone_node(child, deep, (void *) &cc);
+-			if (err != DOM_NO_ERR) {
+-				dom_node_unref(n);
+-				return err;
+-			}
+-
+-			err = dom_node_append_child(n, cc, (void *) &r);
+-			if (err != DOM_NO_ERR) {
+-				dom_node_unref(cc);
+-				dom_node_unref(n);
+-				return err;
+-			}
+-			
+-			/* Clean up the new node, we have reference it two
+-			 * times */
+-			dom_node_unref(r);
+-			dom_node_unref(cc);
+-			child = child->next;
+-		}
+-
+-		/* unit 815: and what a template holds */
+-		child = template_content(node);
+-		child = child != NULL ? child->first_child : NULL;
+-		if (child != NULL) {
+-			dom_node *to = NULL;
+-
+-			err = dom_template_get_content((dom_node *) n, &to);
+-			while (err == DOM_NO_ERR && to != NULL &&
+-					child != NULL) {
+-				dom_node *cc = NULL, *r = NULL;
+-
+-				err = dom_node_clone_node(child, true, &cc);
+-				if (err == DOM_NO_ERR)
+-					err = dom_node_append_child(to, cc,
+-							&r);
+-				if (r != NULL)
+-					dom_node_unref(r);
+-				if (cc != NULL)
+-					dom_node_unref(cc);
+-				child = child->next;
+-			}
+-			if (to != NULL)
+-				dom_node_unref(to);
+-			if (err != DOM_NO_ERR) {
+-				dom_node_unref(n);
+-				return err;
+-			}
++		err = clone_children_iterative(node, n, true);
++		if (err != DOM_NO_ERR) {
++			dom_node_unref(n);
++			return err;
+ 		}
+ 	}
+ 
+ 	*result = n;
+ 
+-	/* Call the dom_user_data_handlers */
+-	ud = node->user_data;
+-	while (ud != NULL) {
+-		if (ud->handler != NULL)
+-			ud->handler(DOM_NODE_CLONED, ud->key, ud->data, 
+-					(dom_node *) node, (dom_node *) n);
+-		ud = ud->next;
+-	}
+-
+ 	return DOM_NO_ERR;
+ }
+ 
+@@ -1657,27 +1702,68 @@
+ 	dom_exception err;
+ 	dom_node_internal *n;
+ 	dom_string *str = NULL;
+-	dom_string *ret = NULL;
++	char *buf = NULL;
++	size_t len = 0, cap = 0;
++	bool any = false;
+ 
+ 	assert(node->owner != NULL);
+-	
+-	for (n = node->first_child; n != NULL; n = n->next) {
+-		if (n->type == DOM_COMMENT_NODE ||
+-		    n->type == DOM_PROCESSING_INSTRUCTION_NODE)
+-			continue;
+-		dom_node_get_text_content(n, (str == NULL) ? &str : &ret);
+-		if (ret != NULL) {
+-			dom_string *new_str;
+-			err = dom_string_concat(str, ret, &new_str);
+-			dom_string_unref(str);
+-			dom_string_unref(ret);
+-			if (err != DOM_NO_ERR) {
+-				return err;
++
++	/* Patch 936: walk the descendants iteratively (parent / next
++	 * sibling, no recursion), so a script-built tree tens of
++	 * thousands deep cannot overflow the main thread's 4 MB stack.
++	 * Only the characterdata overrides contribute text; comment
++	 * and processing-instruction subtrees are skipped, exactly as
++	 * the recursive version skipped them. The text is collected in one
++	 * buffer: it was copied again for each text node. */
++	*result = NULL;
++	for (n = node->first_child; n != NULL;) {
++		if (n->type == DOM_TEXT_NODE ||
++		    n->type == DOM_CDATA_SECTION_NODE) {
++			dom_string *s = NULL;
++
++			(void) dom_characterdata_get_data(
++				(dom_characterdata *) n, &s);
++			if (s != NULL) {
++				size_t l = dom_string_byte_length(s);
++
++				any = true;
++				if (len + l > cap) {
++					size_t want = (len + l) * 2;
++					char *nb = realloc(buf, want);
++
++					if (nb == NULL) {
++						dom_string_unref(s);
++						free(buf);
++						return DOM_NO_MEM_ERR;
++					}
++					buf = nb;
++					cap = want;
++				}
++				if (l > 0)
++					memcpy(buf + len, dom_string_data(s),
++							l);
++				len += l;
++				dom_string_unref(s);
+ 			}
+-			str = new_str;
+ 		}
++		if (n->first_child != NULL &&
++		    n->type != DOM_COMMENT_NODE &&
++		    n->type != DOM_PROCESSING_INSTRUCTION_NODE) {
++			n = n->first_child;
++			continue;
++		}
++		while (n != NULL && n->next == NULL && n->parent != node)
++			n = n->parent;
++		if (n != NULL)
++			n = n->next; /* NULL after the last child of node */
+ 	}
+-	
++
++	err = any ? dom_string_create((const uint8_t *) (len > 0 ? buf : ""),
++			len, &str) : DOM_NO_ERR;
++	free(buf);
++	if (err != DOM_NO_ERR)
++		return err;
++
+ 	*result = str;
+ 
+ 	return DOM_NO_ERR;

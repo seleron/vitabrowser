@@ -1,0 +1,313 @@
+# netsurf: very deep trees do not end the browser (patch 936)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 935)
+#
+# Layout, drawing and the local rebuilds call themselves for each level; the Vita's main thread has 4 MB of stack. No box
+# is nested deeper than 512 (BOX_MAX_DEPTH, measured: at most 1.2 MB); what is deeper gets none. innerHTML and outerHTML go
+# through the tree with a stack of their own. The parser's side of it is in the libhubbub patch, copies in the libdom one.
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -178,6 +178,8 @@
+ /* Diagnostic: count text boxes constructed during DOM->box conversion. */
+ long macos9_box_text_created = 0;
+ 
++#define BOX_MAX_DEPTH 512	/* unit 936 */
++
+ /**
+  * Context for box tree construction
+  */
+@@ -1854,6 +1856,24 @@
+ 
+ 	box_extract_properties(ctx->n, &props);
+ 
++	/* Unit 936: how deep boxes are nested. Layout, drawing and the local
++	 * rebuilds call themselves for each level, and the Vita's main thread
++	 * has 4 MB of stack: 512 levels of the worst kinds (inline-block,
++	 * float) take 1.2 MB, others at most 0.5. The parser stops there too,
++	 * as in Chromium; a script does not. What is deeper gets no box, as
++	 * with display: none. */
++	if (!props.node_is_root) {
++		const struct box *b = props.containing_block;
++		int depth = 0;
++
++		for (; b != NULL && depth < BOX_MAX_DEPTH; b = b->parent)
++			depth++;
++		if (depth >= BOX_MAX_DEPTH) {
++			*convert_children = false;
++			return true;
++		}
++	}
++
+ 	/* Patch 437: no box above the node, up to a node with no parent --
+ 	 * it is no longer in the document (a script removed it, or an
+ 	 * ancestor, between two slices of the walk). Build nothing. */
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -8436,101 +8436,6 @@
+ 	return 0;
+ }
+ 
+-static int qjs_ih_serialize_element(struct qjs_ih_buf *b, dom_element *el);
+-static int qjs_ih_serialize_node(struct qjs_ih_buf *b, dom_node *node)
+-{
+-	dom_node_type ntype = 0;
+-	dom_string *ds = NULL;
+-	int r = 0;
+-
+-	macsurf_dom_node_get_node_type(node, &ntype);
+-	if (ntype == 1) {
+-		return qjs_ih_serialize_element(b, (dom_element *) node);
+-	}
+-	if (ntype == 3 || ntype == 4) {	/* text / CDATA */
+-		if (macsurf_dom_characterdata_get_data(node, &ds) == DOM_NO_ERR
+-				&& ds != NULL) {
+-			r = qjs_ih_append_esc(b, dom_string_data(ds),
+-					(size_t) dom_string_length(ds));
+-			macsurf_dom_string_unref(ds);
+-		}
+-		return r;
+-	}
+-	if (ntype == 8) {	/* comment */
+-		if (qjs_ih_append_cstr(b, "<!--")) return -1;
+-		if (macsurf_dom_characterdata_get_data(node, &ds) == DOM_NO_ERR
+-				&& ds != NULL) {
+-			r = qjs_ih_append(b, dom_string_data(ds),
+-					(size_t) dom_string_length(ds));
+-			macsurf_dom_string_unref(ds);
+-			if (r) return -1;
+-		}
+-		return qjs_ih_append_cstr(b, "-->");
+-	}
+-	return 0;	/* document / fragment / other: no markup of their own */
+-}
+-
+-/* Walk every child, serializing each. Drains the sibling chain even after an
+- * error so no ref is leaked. */
+-static int qjs_ih_serialize_children(struct qjs_ih_buf *b, dom_node *parent)
+-{
+-	dom_node *child = NULL, *next = NULL, *content = NULL;
+-	int r = 0;
+-
+-	/* unit 815: a template's markup is its content's */
+-	(void) dom_template_get_content(parent, &content);
+-	macsurf_dom_node_get_first_child(content != NULL ? content : parent,
+-			&child);
+-	if (content != NULL)
+-		macsurf_dom_node_unref(content);
+-	while (child != NULL) {
+-		next = NULL;
+-		macsurf_dom_node_get_next_sibling(child, &next);
+-		if (r == 0) r = qjs_ih_serialize_node(b, child);
+-		macsurf_dom_node_unref(child);
+-		child = next;
+-	}
+-	return r;
+-}
+-
+-/* Raw-text children (script/style): emit the data UNESCAPED. Browsers do
+- * this because script/style content is raw text on re-parse - &lt; would
+- * NOT decode back to <, so escaping would change what re-parsing reads. */
+-static int qjs_ih_serialize_raw_children(struct qjs_ih_buf *b,
+-		dom_node *parent)
+-{
+-	dom_node *child = NULL, *next = NULL;
+-	dom_node_type nt = 0;
+-	int r = 0;
+-
+-	macsurf_dom_node_get_first_child(parent, &child);
+-	while (child != NULL) {
+-		next = NULL;
+-		macsurf_dom_node_get_next_sibling(child, &next);
+-		if (r == 0) {
+-			nt = 0;
+-			macsurf_dom_node_get_node_type(child, &nt);
+-			if (nt == 3 || nt == 4) {
+-				dom_string *ds = NULL;
+-				if (macsurf_dom_characterdata_get_data(child, &ds)
+-						== DOM_NO_ERR && ds != NULL) {
+-					r = qjs_ih_append(b, dom_string_data(ds),
+-							(size_t) dom_string_length(ds));
+-					macsurf_dom_string_unref(ds);
+-				}
+-			} else {
+-				/* an element or comment a script put there:
+-				 * serialized as anywhere else (VitaBrowser
+-				 * patch 233; was dropped) */
+-				r = qjs_ih_serialize_node(b, child);
+-			}
+-		}
+-		macsurf_dom_node_unref(child);
+-		child = next;
+-	}
+-	return r;
+-}
+-
+ /* The HTML serializer's raw-text parents: their text children are
+  * appended literally (VitaBrowser patch 233; was script and style only).
+  * With scripting enabled the list includes noscript, but our parser builds
+@@ -8662,7 +8567,53 @@
+ 	return arr;
+ }
+ 
+-static int qjs_ih_serialize_element(struct qjs_ih_buf *b, dom_element *el)
++/* Unit 936: one element that is open while its markup is written: the tree is
++ * gone through with these, not with a call for each level (a script's tree of
++ * some thousand levels ended the browser). */
++struct qjs_ih_level {
++	dom_node *next;		/* its child to write next, with a reference */
++	int raw;		/* its text is written as it is */
++	char tag[64];		/* for its end tag; "": none */
++};
++
++struct qjs_ih_walk {
++	struct qjs_ih_level *l;
++	size_t n, cap;
++};
++
++/* Go into a node: its children are next */
++static int qjs_ih_enter(struct qjs_ih_walk *w, dom_node *node, const char *tag,
++		int raw)
++{
++	struct qjs_ih_level *l;
++	dom_node *content = NULL;
++
++	if (w->n == w->cap) {
++		size_t cap = w->cap != 0 ? w->cap * 2 : 16;
++
++		l = realloc(w->l, cap * sizeof(*l));
++		if (l == NULL)
++			return -1;
++		w->l = l;
++		w->cap = cap;
++	}
++	l = &w->l[w->n++];
++	l->next = NULL;
++	l->raw = raw;
++	strcpy(l->tag, tag);
++	/* unit 815: a template's markup is its content's */
++	if (!raw)
++		(void) dom_template_get_content(node, &content);
++	macsurf_dom_node_get_first_child(content != NULL ? content : node,
++			&l->next);
++	if (content != NULL)
++		macsurf_dom_node_unref(content);
++	return 0;
++}
++
++/* Start tag; and into the element, unless it is one that has no content */
++static int qjs_ih_write_element(struct qjs_ih_buf *b, struct qjs_ih_walk *w,
++		dom_element *el)
+ {
+ 	dom_string *tname = NULL;
+ 	const char *tag = "";
+@@ -8680,6 +8631,7 @@
+ 		tag_lc[i] = (c >= 'A' && c <= 'Z') ? (char) (c + 32) : c;
+ 	}
+ 	tag_lc[i] = '\0';
++	macsurf_dom_string_unref(tname);
+ 
+ 	raw = qjs_ih_is_raw_text(tag_lc);
+ 
+@@ -8691,22 +8643,89 @@
+ 	if (!r) r = qjs_ih_append_cstr(b, tag_lc);
+ 	if (!r) r = qjs_ih_serialize_attrs(b, el);
+ 	if (!r) r = qjs_ih_append(b, ">", 1);
+-	if (!r && qjs_ih_is_void(tag_lc) == 0) {
+-		if (raw) {
+-			r = qjs_ih_serialize_raw_children(b, (dom_node *) el);
+-		} else {
+-			r = qjs_ih_serialize_children(b, (dom_node *) el);
+-		}
+-		if (!r) {
+-			r = qjs_ih_append_cstr(b, "</");
+-			if (!r) r = qjs_ih_append_cstr(b, tag_lc);
+-			if (!r) r = qjs_ih_append(b, ">", 1);
++	if (!r && qjs_ih_is_void(tag_lc) == 0)
++		r = qjs_ih_enter(w, (dom_node *) el, tag_lc, raw);
++	return r;
++}
++
++/* raw: the text of a script or a style is not escaped, as in browsers: it is
++ * raw text on re-parse, &lt; would NOT decode back to <. An element or a
++ * comment a script put there is written as anywhere else (patch 233). */
++static int qjs_ih_write_node(struct qjs_ih_buf *b, struct qjs_ih_walk *w,
++		dom_node *node, int raw)
++{
++	dom_node_type ntype = 0;
++	dom_string *ds = NULL;
++	int r = 0;
++
++	macsurf_dom_node_get_node_type(node, &ntype);
++	if (ntype == 1)
++		return qjs_ih_write_element(b, w, (dom_element *) node);
++	if (ntype != 3 && ntype != 4 && ntype != 8)
++		return 0;	/* document / fragment / other: no markup of their own */
++	if (ntype == 8 && qjs_ih_append_cstr(b, "<!--"))
++		return -1;
++	if (macsurf_dom_characterdata_get_data(node, &ds) == DOM_NO_ERR &&
++	    ds != NULL) {
++		r = (raw || ntype == 8 ? qjs_ih_append : qjs_ih_append_esc)(b,
++				dom_string_data(ds),
++				(size_t) dom_string_length(ds));
++		macsurf_dom_string_unref(ds);
++	}
++	if (!r && ntype == 8)
++		r = qjs_ih_append_cstr(b, "-->");
++	return r;
++}
++
++/* Write what is open, to its end */
++static int qjs_ih_run(struct qjs_ih_buf *b, struct qjs_ih_walk *w, int r)
++{
++	while (w->n > 0) {
++		struct qjs_ih_level *l = &w->l[w->n - 1];
++		dom_node *child = l->next;
++
++		if (child == NULL || r) {
++			if (child != NULL)	/* no memory: let go of all */
++				macsurf_dom_node_unref(child);
++			if (!r && l->tag[0] != '\0') {
++				r = qjs_ih_append_cstr(b, "</");
++				if (!r) r = qjs_ih_append_cstr(b, l->tag);
++				if (!r) r = qjs_ih_append(b, ">", 1);
++			}
++			w->n--;
++			continue;
+ 		}
++		l->next = NULL;
++		macsurf_dom_node_get_next_sibling(child, &l->next);
++		r = qjs_ih_write_node(b, w, child, l->raw);	/* l may move */
++		macsurf_dom_node_unref(child);
+ 	}
+-	macsurf_dom_string_unref(tname);
++	free(w->l);
+ 	return r;
+ }
+ 
++static int qjs_ih_serialize_node(struct qjs_ih_buf *b, dom_node *node)
++{
++	struct qjs_ih_walk w = { NULL, 0, 0 };
++
++	return qjs_ih_run(b, &w, qjs_ih_write_node(b, &w, node, 0));
++}
++
++static int qjs_ih_serialize_children(struct qjs_ih_buf *b, dom_node *parent)
++{
++	struct qjs_ih_walk w = { NULL, 0, 0 };
++
++	return qjs_ih_run(b, &w, qjs_ih_enter(&w, parent, "", 0));
++}
++
++static int qjs_ih_serialize_raw_children(struct qjs_ih_buf *b,
++		dom_node *parent)
++{
++	struct qjs_ih_walk w = { NULL, 0, 0 };
++
++	return qjs_ih_run(b, &w, qjs_ih_enter(&w, parent, "", 1));
++}
++
+ /* fixes1168 (#262) - __getInnerHTML: serialize the element's children to
+  * markup. Mirrors __setInnerHTML (qjs_el_set_inner_html_data): a C function
+  * registered on the element wrapper, resolving its node via this_val. */

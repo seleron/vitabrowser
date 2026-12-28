@@ -40119,3 +40119,21 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Gate.** `JS-723-hidden` counts 11 changes answered with nothing instead of 10: an attribute set inside a hidden element is seen now, and needs no rebuild. `JS-817-nav` waits 100 ms instead of 300 before it goes on: the run takes a page for finished after 700 ms of quiet, and it went on after 728.
 
 **Gate.** gate935.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 936: very deep trees
+
+**Why.** Layout, drawing and many DOM functions call themselves for each level of the tree, and the Vita's main thread has 4 MB of stack. With that limit in the simulator, a page of about 1,000 nested floats or inline-blocks, or 4,000 nested divs, ended the browser.
+
+**What** (worker unit 925; the parser's part rewritten in review).
+
+- **Parser** (libhubbub): more than 512 levels are not nested; a new element goes beside the current one. This is Chromium's rule. The worker's version refused to put such elements on the stack of open elements; their end tags then closed others, and the text after them landed in the wrong place.
+- **Boxes**: none deeper than 512, for trees that scripts build. Measured at that depth: inline-block and float 1.2 MB of stack, all others at most 0.5. What is deeper is in the document but not shown.
+- **`innerHTML`, `outerHTML`, `textContent`, `cloneNode`, `importNode`** keep their place on the heap or go by parent and sibling.
+
+**Found in review.** `importNode` leaked every node it copied but the topmost: the recursive version did so as well. `textContent` copied all text before for each text node; it is collected in one buffer now (40,000 texts, 209 KB: 401 ms before, 6 now).
+
+**Tests.** `JS-936-deep`: 16 parsed trees (elements, deepest level, parent and depth of each text), and trees of 1,500 levels from scripts in five kinds of display: shown, written out, copied, imported, taken out. 37/37, with a stack of 4 MB. Before: 21/37 and 20 s. The parsed ones are Chromium's to the number, but for two with tables, where Chromium goes deeper (585 and 514). Chromium's tab crashed after the first of the five kinds, so the trees from scripts have no reference but the numbers they are built with.
+
+**Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
+
+**Gate.** gate936.log exit 0, on the stack through the unit before it.
