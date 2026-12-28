@@ -1,0 +1,318 @@
+# netsurf: a <style> whose text a script changes: only what the rules that differ can match is styled again (patch 953)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 952)
+#
+# The old text is kept until the boxes have their new styles; the rules both texts share at either end are left out.
+# A url( without quotes is read to its ")" when selectors are looked for.
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -596,6 +596,44 @@
+ }
+ 
+ 
++/* exported interface documented in html/private.h */
++void html_css_gone_clear(html_content *c)
++{
++	while (c->rl_gone_n > 0)
++		free(c->rl_gone[--c->rl_gone_n].text);
++}
++
++/* Unit 953: a sheet the boxes were styled with is about to be replaced: its
++ * text, for the comparison with the new one (html_rl_sheetscope_diff) */
++static void html_css_gone_add(html_content *c, const struct html_stylesheet *s)
++{
++	const uint8_t *data;
++	uint8_t *copy;
++	size_t len = 0;
++
++	if (c->rl_boxes_gen == 0 || s->sheet == NULL ||
++	    content_get_status(s->sheet) != CONTENT_STATUS_DONE)
++		return;
++	data = content_get_source_data(s->sheet, &len);
++	if (data == NULL || len == 0 || len > 256 * 1024)
++		return;
++	copy = malloc(len);
++	if (copy == NULL)
++		return;		/* then every element is looked at */
++	memcpy(copy, data, len);
++	if (c->rl_gone_n == 4) {
++		free(c->rl_gone[0].text);
++		memmove(&c->rl_gone[0], &c->rl_gone[1],
++				3 * sizeof(c->rl_gone[0]));
++		c->rl_gone_n = 3;
++	}
++	c->rl_gone[c->rl_gone_n].idx = (unsigned int)(s - c->stylesheets);
++	c->rl_gone[c->rl_gone_n].uid = s->uid;
++	c->rl_gone[c->rl_gone_n].text = copy;
++	c->rl_gone[c->rl_gone_n].len = len;
++	c->rl_gone_n++;
++}
++
+ /* patch 321 (doc 23 B1, B.3): capture both versions' record tables at
+  * the processed edit (defined with the census below) */
+ static void html_css_reach_capture(html_content *c,
+@@ -625,6 +663,7 @@
+ 	/* patch 318 (doc 23 piece A): every (re)process moves the entry's
+ 	 * counter, before the new sheet can finish and mark */
+ 	s->mod_count++;
++	html_css_gone_add(c, s);	/* unit 953 */
+ 	s->uid = html_css_new_uid();	/* patch 541: a new version */
+ 
+ 	/* patch 321 (doc 23 B1, B.3): capture both versions' record
+@@ -2016,6 +2055,7 @@
+ 			nsurl_unref(html->stylesheets[i].link);
+ 	}
+ 	free(html->stylesheets);
++	html_css_gone_clear(html);	/* unit 953 */
+ 
+ 	return NSERROR_OK;
+ }
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -425,6 +425,7 @@
+ /* Patch 541: the media inputs the cascade that recorded rl_boxes_gen read */
+ static void html_rl_boxes_media_note(html_content *c)
+ {
++	html_css_gone_clear(c);	/* unit 953 */
+ 	c->rl_bm_mw = c->media.width;
+ 	c->rl_bm_mh = c->media.height;
+ 	c->rl_bm_vw = c->unit_len_ctx.viewport_width;
+@@ -11852,6 +11853,25 @@
+ 
+ static bool html_rl_rs_ieq(const uint8_t *a, const char *b, size_t n);
+ 
++/* Unit 953: at the "(" of a url( without quotes: on to its ")". What looks like
++ * a brace, a string or a comment in it is none. */
++static bool html_rl_css_url(const uint8_t *s, size_t len, size_t *at)
++{
++	size_t k = *at + 1;
++
++	if (*at < 3 || !html_rl_rs_ieq(s + *at - 3, "url", 3))
++		return false;
++	while (k < len && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' ||
++			s[k] == '\r' || s[k] == '\f'))
++		k++;
++	if (k >= len || s[k] == '"' || s[k] == '\'')
++		return false;
++	while (k < len && s[k] != ')')
++		k += s[k] == '\\' ? 2 : 1;
++	*at = k;
++	return true;
++}
++
+ /* Patch 541: every selector's subject compound in an added sheet's
+  * source, into the scope. false: give up (walk all) -- an @import, an
+  * escape, an unreadable or universal subject, too many. Blocks: an
+@@ -11948,10 +11968,13 @@
+ 				i++;
+ 				continue;
+ 			}
+-			if (ch == q)
++			/* (one that is not closed ends with its line) */
++			if (ch == q || ch == '\n')
+ 				q = 0;
+ 			continue;
+ 		}
++		if (ch == '(' && html_rl_css_url(s, len, &i))
++			continue;	/* unit 953 */
+ 		if (ch == '/' && i + 1 < len && s[i + 1] == '*') {
+ 			for (i += 2; i + 1 < len && !(s[i] == '*' &&
+ 					s[i + 1] == '/'); i++)
+@@ -12250,6 +12273,155 @@
+ 	return ok;
+ }
+ 
++/* Unit 953: where the rule or statement that begins at from, at the top level of
++ * a sheet, ends; 0 if it does not. A "}" too many is a part of the next rule, and
++ * so is a ";" but after an at-rule: it makes that rule invalid. */
++static size_t html_rl_css_end(const uint8_t *s, size_t len, size_t from)
++{
++	size_t i;
++	int depth = 0, paren = 0;
++	uint8_t first = 0;	/* its first character */
++
++	for (i = from; i < len; i++) {
++		uint8_t ch = s[i];
++		/* (these mean nothing between two statements) */
++		if (first == 0 && len - i >= 4 && memcmp(s + i, "<!--", 4) == 0) {
++			i += 3;
++			continue;
++		}
++		if (first == 0 && len - i >= 3 && memcmp(s + i, "-->", 3) == 0) {
++			i += 2;
++			continue;
++		}
++		if (first == 0 && ch != ' ' && ch != '\t' && ch != '\n' &&
++		    ch != '\r' && ch != '\f' &&
++		    !(ch == '/' && i + 1 < len && s[i + 1] == '*'))
++			first = ch;
++		if (ch == '\\') {
++			i++;
++		} else if (ch == '"' || ch == '\'') {
++			for (i++; i < len && s[i] != ch && s[i] != '\n'; i++)
++				if (s[i] == '\\')
++					i++;
++		} else if (ch == '/' && i + 1 < len && s[i + 1] == '*') {
++			for (i += 2; i + 1 < len && !(s[i] == '*' &&
++					s[i + 1] == '/'); i++)
++				;
++			i++;
++		} else if (ch == '(') {
++			if (!html_rl_css_url(s, len, &i))
++				paren++;
++		} else if (ch == ')') {
++			if (paren > 0)
++				paren--;
++		} else if (paren > 0) {
++			continue;
++		} else if (ch == '{') {
++			depth++;
++		} else if (ch == '}' && depth > 0) {
++			if (--depth == 0)
++				return i + 1;
++		} else if (ch == ';' && depth == 0 && first == '@') {
++			return i + 1;
++		}
++	}
++	return 0;
++}
++
++/* Unit 953: what a <style> whose text a script changed can reach: the subjects
++ * of the rules only its old or only its new text has. The rules at both ends
++ * that are the same in both match what they matched, in the same order.
++ * added: the sheets of the new cascade the boxes' did not have; each must be a
++ * new version of one it had, whose text was kept, and there must be no other. */
++static bool html_rl_sheetscope_diff(html_content *c, const unsigned int *added,
++		int nadd, int ngone)
++{
++	const struct html_css_gen_snap *sn = NULL;
++	size_t looked = 0, all = 0;
++	int k, m, g, found = 0;
++	bool ok = true;
++
++	for (k = 0; k < 4; k++)
++		if (c->rl_snaps[k].gen == c->rl_boxes_gen)
++			sn = &c->rl_snaps[k];
++	if (sn == NULL || nadd != ngone)
++		return false;
++	html_rl_rootscope_clear();
++	html_rl_rootscope_n = 0;
++	html_rl_scope_kind = 2;
++	for (k = 0; ok && k < nadd; k++) {
++		const uint8_t *was = NULL, *now;
++		size_t lw = 0, ln = 0, a, e = 0, p, x;
++		int part;
++
++		for (m = 0; m < sn->n && was == NULL; m++) {
++			if (sn->idx[m] != added[k])
++				continue;
++			for (g = 0; g < c->rl_gone_n; g++) {
++				if (c->rl_gone[g].idx != sn->idx[m] ||
++				    c->rl_gone[g].uid != sn->uid[m])
++					continue;
++				was = c->rl_gone[g].text;
++				lw = c->rl_gone[g].len;
++			}
++		}
++		now = content_get_source_data(c->stylesheets[added[k]].sheet,
++				&ln);
++		if (was == NULL || now == NULL) {
++			ok = false;
++			break;
++		}
++		found++;
++		for (a = 0; a < lw && a < ln && was[a] == now[a]; a++)
++			;
++		for (p = 0; (x = html_rl_css_end(was, lw, p)) != 0 && x <= a; )
++			p = x;
++		a = p;
++		while (e < lw - a && e < ln - a &&
++		       was[lw - 1 - e] == now[ln - 1 - e])
++			e++;
++		/* the first end of a rule within the end they share, if it
++		 * is one in both */
++		while (p < lw - e) {
++			x = html_rl_css_end(was, lw, p);
++			p = x != 0 ? x : lw;
++		}
++		e = lw - p;
++		for (p = a; p < ln - e; p = x)
++			if ((x = html_rl_css_end(now, ln, p)) == 0)
++				break;
++		if (p != ln - e)
++			e = 0;
++		for (part = 0; ok && part < 2; part++) {
++			const uint8_t *t = part ? now + a : was + a, *at;
++			size_t l = (part ? ln : lw) - a - e;
++			/* these say how other rules count */
++			for (at = t; ok && (at = memchr(at, '@', l -
++					(size_t)(at - t))) != NULL; at++) {
++				size_t r = l - (size_t)(at - t);
++				ok = !((r >= 6 && html_rl_rs_ieq(at, "@layer",
++						6)) ||
++				       (r >= 9 && html_rl_rs_ieq(at,
++						"@property", 9)) ||
++				       (r >= 10 && html_rl_rs_ieq(at,
++						"@namespace", 10)));
++			}
++			ok = ok && html_rl_ss_sheet(t, l, NULL);
++			looked += l;
++		}
++		all += ln;
++	}
++	if (!ok) {
++		html_rl_rootscope_clear();
++		return false;
++	}
++	html_rl_scope_kind = 2;
++	macsurf_debug_log_writef("LIFE rebuild local: sheet change: %d "
++		"sheet(s) with other text: %lu bytes of rules differ, of %lu",
++		found, (unsigned long)looked, (unsigned long)all);
++	return true;
++}
++
+ /* Patch 542 (unit 655): the scope for sheets pruned from the cascade --
+  * the subjects of every selector in a sheet whose element has left the
+  * document and whose content is DONE (prune frees those, so the scan
+@@ -13117,6 +13289,13 @@
+ 					"%s: scoped to %d selector subject(s) "
+ 					"of the added sheet(s)", what,
+ 					html_rl_rootscope_n);
++			/* unit 953: the same sheets with other text */
++			else if (na > 0 && nr > 0 && msame &&
++				 html_rl_sheetscope_diff(c, sadd, na, nr))
++				macsurf_debug_log_writef("LIFE rebuild local: "
++					"%s: scoped to %d selector subject(s) "
++					"of the rules that differ", what,
++					html_rl_rootscope_n);
+ 			/* only gone: what the removed sheets could reach,
+ 			 * their selectors' subjects, scanned pre-prune */
+ 			else if (strcmp(what, "sheet removal") == 0 &&
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -301,6 +301,14 @@
+ 	unsigned int rl_ctx_gen;
+ 	unsigned int rl_build_gen;
+ 	unsigned int rl_boxes_gen;
++	/** Unit 953: the text of sheets that were replaced (a script changed a
++	 * <style>) since the boxes got their styles, the newest last. */
++	struct {
++		unsigned int idx, uid;
++		uint8_t *text;
++		size_t len;
++	} rl_gone[4];
++	int rl_gone_n;
+ 	/** Unit 887: a local rebuild gave up when it had changed the boxes:
+ 	 * they can be shown until the full rebuild, but nothing more may be
+ 	 * answered by changing them */
+@@ -844,4 +852,7 @@
+ /** VitaBrowser unit 774: the parser has got as far as a script (html.c) */
+ void html_parse_went_on(struct html_content *h);
+ 
++/** Unit 953: forget the texts of replaced sheets. */
++void html_css_gone_clear(html_content *c);
++
+ #endif

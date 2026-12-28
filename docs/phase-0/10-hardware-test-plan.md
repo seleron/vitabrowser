@@ -40374,3 +40374,20 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 951.
 
 **Gate.** gate952.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 953: a style element whose text a script changes
+
+**Measured** on theguardian.com: "sheet change: 1 sheet(s) added, 1 gone": a script adds a rule to its `<style>`, and all 5,407 elements were styled again, 136 ms, with no change to any; rte.ie 70 ms. A sheet that is only added, or only taken away, is answered by what its rules can match (541, 542); one that is replaced was both.
+
+**Now** the text of the old version is kept until the boxes have their new styles (4 at most, of up to 256 KB). What both texts have at the start and at the end, cut at the ends of whole rules, matches what it matched, in the same order. The rules in between, of both versions, give the elements to look at. `@layer`, `@property` and `@namespace` among them say how other rules count: then every element, as before.
+
+**Also** a `url(` without quotes that has `/*`, a brace or a quote in it was read as such in the search for selectors, also for added sheets; what followed was missed.
+
+**Measured again**: guardian 6 ms for all walks of a load instead of 142; ten rules added one by one to a sheet on a page of 900 rows 10 ms instead of 56.
+
+**Tests.** `JS-953-style-text`: 81 checks, each step compared with the page built afresh; Chromium the same. A random test (not in the gate; 18 runs of 120 changes, with stray braces, open strings and comments, layers and media blocks) found no difference, and found both errors put in on purpose.
+
+**ASan** with 951 to 956 in it: 435 pages and 30 seeds of the random style sheets (120 changes each), no report (address, undefined behaviour, leaks).
+**Wide run** with 951.
+
+**Gate.** gate953.log exit 0, on the stack through the unit before it.

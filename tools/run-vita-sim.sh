@@ -1179,6 +1179,7 @@ JS-947-pictures-late http://127.0.0.1:$HP/JS-947-pictures-late.html
 JS-948-pictures-cut http://127.0.0.1:$HP/JS-948-pictures-cut.html
 JS-951-select-in-flex http://127.0.0.1:$HP/JS-951-select-in-flex.html
 JS-952-formdata http://127.0.0.1:$HP/JS-952-formdata.html
+JS-953-style-text http://127.0.0.1:$HP/JS-953-style-text.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5503,6 +5504,12 @@ echo "  JS-951-select-in-flex: ${r951:-no result} (gw title: L951: 14/14), whole
 r952=$(pgseg JS-952-formdata | grep -o 'gw title: L952.*' | tail -1)
 echo "  JS-952-formdata: ${r952:-no result} (gw title: L952: 21/21)"
 [ "$r952" = "gw title: L952: 21/21" ] || fail "new FormData(form) (JS-952-formdata)"
+# Unit 953: the text of a <style> changed by a script (Chromium: 81/81); each step is compared with the page built again
+r953=$(pgseg JS-953-style-text | grep -o 'gw title: L953.*' | tail -1)
+n953=$(pgseg JS-953-style-text | grep -c 'selector subject(s) of the rules that differ' || true)
+echo "  JS-953-style-text: ${r953:-no result} (gw title: L953: 81/81), $n953 changes looked at by their rules (30 or more)"
+[ "$r953" = "gw title: L953: 81/81" ] || fail "a style element with other text (JS-953-style-text)"
+[ "$n953" -ge 30 ] || fail "a style element with other text cascades every element (JS-953-style-text)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
