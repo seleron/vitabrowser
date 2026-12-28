@@ -74,6 +74,50 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
             return
         with GETS_LOCK:
             GETS[path] = GETS.get(path, 0) + 1
+        # Unit 928: /grow-page: a page that goes on coming while a script in
+        # it waits for a style sheet (/grow-css, 0.9 s). The first wait has
+        # more than 64 KB pile up, which the parser gets in parts; in the
+        # second, asked for in the first part, more comes and the buffer the
+        # parts are read from moves.
+        if path == "/grow-css":
+            self.stream_start("text/css")
+            time.sleep(0.9)
+            self.wfile.write(b"e\r\np{margin:1px}\n\r\n0\r\n\r\n")
+            return
+        if path == "/grow-page":
+            def lines(a, b):
+                return "".join(
+                    "<p id=p%d>line %05d of the page, the quick brown fox "
+                    "jumps over it</p>\n" % (i, i) for i in range(a, b))
+
+            def send(s):
+                s = s.encode()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(s), s))
+                self.wfile.flush()
+
+            ask = ("<link rel=stylesheet href='/grow-css?%s'><script>"
+                   "window.m = document.getElementById('p5').offsetWidth"
+                   "</script>")
+            self.stream_start("text/html; charset=utf-8")
+            send("<!DOCTYPE html><meta charset=utf-8><title>loading</title>" +
+                 lines(0, 20) + ask % "a" + lines(20, 60))
+            time.sleep(0.3)
+            send(lines(60, 400) + ask % "b" + lines(400, 3500))
+            time.sleep(1.1)
+            for k in range(20):
+                send(lines(3500 + k * 250, 3750 + k * 250))
+                time.sleep(0.02)
+            send("""<script>
+var p = document.getElementsByTagName('p'), good = 0, i;
+for (i = 0; i < p.length; i++)
+  if (p[i].id == 'p' + i && p[i].textContent == 'line ' +
+      ('0000' + i).slice(-5) +
+      ' of the page, the quick brown fox jumps over it') good++;
+document.title = 'L928: ' + good + '/8500 lines, ' +
+  document.body.children.length + ' elements';
+</script>""")
+            self.wfile.write(b"0\r\n\r\n")
+            return
         if self.path == "/progress-stream":
             self.stream_start("text/plain")
             for i in range(20):

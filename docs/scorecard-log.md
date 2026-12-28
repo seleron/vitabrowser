@@ -882,3 +882,33 @@ within 0.4.
 Lowest loaded visuals now (Vita fonts): ddglite 0.370 (reference blocked), github
 0.684 (@layer -- needs native libcss, docs/libcss-cascade-layers-proposal.md),
 example 0.742, claude 0.771, stackoverflow 0.806.
+
+## 2026-12-28 -- patch 924 against patch 849, one Chromium reference
+
+`s924` = the landed build 924, `x849n` = 849 against the same reference (`--reuse-ref`), Vita fonts.
+
+| site | 849 | **924** | Done s, 849 | Done s, 924 |
+|---|---|---|---|---|
+| archwiki | 99.9 | **99.9** | 0.7 | 0.6 |
+| bbc | 97.7 | **97.3** | 2.8 | 2.0 |
+| claude | 98.1 | **99.3** | 0.6 | 0.6 |
+| cnnlite | 98.8 | **98.8** | 0.3 | 0.3 |
+| ddglite | 76.2 | **76.2** | 0.2 | 0.1 |
+| example | 98.8 | **98.8** | 0.1 | 0.1 |
+| github | 99.6 | **0.0** | 5.2 | - |
+| google | 78.0 | **78.0** | 0.6 | 0.4 |
+| guardian | 99.0 | **99.1** | 7.2 | 1.6 |
+| hackernews | 96.4 | **97.1** | 0.8 | 0.7 |
+| jquery | 99.2 | **99.2** | 1.2 | 0.2 |
+| mdn | 99.2 | **99.2** | 0.8 | 0.3 |
+| oldreddit | 50.0 | **26.3** | 0.1 | 0.4 |
+| python | 97.6 | **97.6** | 0.5 | 0.2 |
+| rte | 98.2 | **99.1** | 1.6 | 1.6 |
+| stackoverflow | 98.7 | **98.8** | 0.8 | 0.5 |
+| textfiles | 99.0 | **99.0** | 0.3 | 0.7 |
+| wikipedia | 99.1 | **99.1** | 1.4 | 1.2 |
+| wpblog | 99.7 | **99.7** | 7.1 | 3.7 |
+| wpnews | 98.5 | **44.3** | 1.6 | 1.1 |
+| youtube | 98.1 | **93.9** | 0.9 | 0.7 |
+
+Two sites fell, and both are bugs of ours: **github** (crash; unit 929) and **wpnews** (text from freed memory since 861; unit 928). youtube 98.1 -> 93.9 is not one: in this load translucent things were a shade lighter (search field 243, not 242, which puts its edge below the ink threshold), probably a fade that had not ended; in two more loads of each build all four have the same colours. oldreddit is blocked in both. The other sites are within 1.2 points, and most are ready as soon or sooner (oldreddit and textfiles were not). One load per site and build, so single Done times are rough.

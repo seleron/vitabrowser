@@ -43,6 +43,7 @@ SCREEN = re.compile(r'screen: AUTOTEST pass N page \d+/\d+')
 NAV = re.compile(r' page (\d+)/\d+ \S+: navigate')
 PASS_N = re.compile(r'autotest pass N: ')
 NAVNAME = re.compile(r' page \d+/\d+ (\S+): navigate')
+REF = re.compile(r'-ref(-|$)')
 WARM = re.compile(r'screen: AUTOTEST shard warm-up')
 STAMP = re.compile(r'^(?:DIAG )?\[\s*([\d.]+)\]')
 SUMMARY_N = re.compile(r'pass N summary ')
@@ -194,6 +195,11 @@ def plan(nettest, times, k):
         acc += x
         left = len(names) - (i + 1)          # pages after this one
         need = k - len(ranges) - 1           # ranges still to start
+        # Unit 928: a page and the reference its picture is compared with
+        # (the page after it) stay in one process: one pixel of a letter
+        # comes out one step lighter in some processes than in others.
+        if left > need and REF.search(names[i + 1]):
+            continue
         if need > 0 and (acc >= total * (len(ranges) + 1) / k or left == need):
             ranges.append((a, i))
             a = i + 1

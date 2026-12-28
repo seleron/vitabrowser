@@ -1115,6 +1115,7 @@ NET-js-915 http://127.0.0.1:$HP/JS-915-text-observed.html
 NET-js-916 http://127.0.0.1:$HP/JS-916-frames-taken-out.html
 NET-js-919 http://127.0.0.1:$HP/JS-919-many-items.html
 NET-js-920 http://127.0.0.1:$HP/JS-920-many-at-once.html
+NET-js-928 http://127.0.0.1:$HP/grow-page
 JS-922-left-over file:///app0:/testpages/JS-922-left-over.html
 JS-922-shadow-random file:///app0:/testpages/JS-922-shadow-random.html
 JS-923-selector-c file:///app0:/testpages/JS-923-selector-c.html
@@ -5324,6 +5325,10 @@ awk -v r="${r923:-}" 'BEGIN{ n=split(r,a," "); ok=1; if(n<7||a[4]!~/^[0-9]+\/[0-
 f923=$(pgseg JS-923-first-match | grep -o 'gw title: L923:.*' | tail -1)
 echo "  JS-923-first-match: ${f923:-no result} (gw title: L923: 392/392)"
 [ "$f923" = "gw title: L923: 392/392" ] || fail "querySelector does not give the first match, or null (JS-923-first-match)"
+# unit 928: a page that goes on coming while a script in it waits for a style sheet
+r928=$(pgseg NET-js-928 | grep -o 'gw title: L928:.*' | tail -1)
+echo "  NET-js-928 (httpd.py /grow-page): ${r928:-no result} (gw title: L928: 8500/8500 lines, 8505 elements)"
+[ "$r928" = "gw title: L928: 8500/8500 lines, 8505 elements" ] || fail "a page that goes on coming while a script in it waits (/grow-page)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

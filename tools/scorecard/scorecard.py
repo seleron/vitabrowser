@@ -67,7 +67,7 @@ import tempfile
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WORK = os.environ.get("WORK", os.path.expanduser("<WORK>/vitabrowser-work"))
+WORK = os.environ.get("WORK", os.path.expanduser("~/vitabrowser-work"))
 SIM = os.path.join(WORK, "applytest/upstream/netsurf/nsvita-sim")
 BLOCK = {}	# site name -> hosts blocked on both sides (sites.tsv col 4)
 APP0 = os.path.join(WORK, "vita-sim/run/app0:")

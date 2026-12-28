@@ -39979,3 +39979,17 @@ Worker unit 911 (pi), corrected in review. Our selector matcher in script was th
 **Tried and not landed: unit 912, sections of the polyfill made on first use.** Streams with fetch, Intl, WebAssembly and IndexedDB as lazy properties that no script can tell from plain ones (a small QuickJS patch, `JS_AUTOINIT_ID_VITA`). A later realm took 21.3 ms, 20.7 before: the four cost 1.5 ms together, and the checks for lazy properties in every pass cost as much. Where the time is, in ms: the pass that shapes our functions 4.7; every member at its level of the prototype chain (840) 3.4; functions that look like a browser's (269) 1.2; attributes shown as properties (815) 1.0; the order of window's properties 0.8. Those passes ask the same of each realm: doing them once in C, or keeping their result, is the way on.
 
 **Gate.** gate923.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 928: each part of a page is read from where its data is now
+
+Found by the first full scorecard since 849: wordpress.org/news fell from 98.5 to 44.3, with garbage for text. By the old builds: 860 good, 861 bad. Unit 861 gives the parser a page in parts of 64 KB, straight from the cache's buffer. A script in one part that measures waits for the style sheets (`html_css_wait`, unit 777); more of the page comes in that wait, `realloc` moves the buffer, and the next part was read from freed memory (ASan: heap-use-after-free in `html_preload_scan`, from `html_process_data`).
+
+**Now** the buffer is asked for again before each part. **Test.** `httpd.py` has `/grow-page`, which goes on sending while two scripts in it wait for a slow sheet: 924 has 956 of 8500 lines right, this build all of them, and so has Chromium; ASan is silent.
+
+**Wide run** (928 and 929 together, 999 pages): no other title, no other count; 990 pictures the same, the other nine are pages that show times or are still moving. With junk in what `malloc` gives: the same. ASan on 379 pages: nothing.
+
+**The gate was red once, for something older.** `JS-704-nested-marks` had two rows other than its reference. The new page had moved the cut between two of the autotest's workers to just between these two pages, so two processes drew them, and one pixel of one letter comes out a step lighter (77, not 76) in some processes: one of seven replays of that worker's range with 924, six of eight with 928. In one process the pages always match. `merge-shards.py plan` no longer starts a worker at a reference page. **Left.** Why the letter differs (it is made once in a process and kept: something in how it is rasterised first) is not known.
+
+**And red a second time, for a pause of the whole machine.** All eight workers stood still for 1.9 s at the same moment (cause unknown); `JS-flex-restyle` was left before its last step, 14 rows other than its reference. `page_settled()` took the pause for quiet, when it came after the timers of a turn and before the question. In the simulator, time between two of its questions beyond 200 ms counts as activity now. Proven with a pause put at the first 16 looks at the clock after two moments of that page: the build before fails 15 of 32 with the same 14 rows, this one none.
+
+**Gate.** gate928.log exit 0, on the stack through the unit before it.
