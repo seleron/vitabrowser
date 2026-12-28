@@ -40299,3 +40299,20 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** against 945, 1,020 pages: no other failed checks; 1,006 pictures are equal, the rest are pages with timers, streams or printed times.
 
 **Gate.** gate946.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 947: broken pictures show their text, late ones their size
+
+**Found** by the seeded slow server of 937: on 53 of 400 pages the page's own check found one or two pictures (on two pages hundreds of elements under them) whose place changed when `<body>` was built again.
+
+**Three causes.**
+- Several pictures fail after the page has loaded: the text put in their place was laid out for the last of them only. The others were 0 high until the next full layout. Now each has its line laid out, or a layout is asked for.
+- A frame drawn between the failure and that layout met a text of unknown width. The painter's limits made that 0 and wrote it back, and 0 counts as known: the text was never measured again. The box now keeps its "unknown".
+- A picture far down is loaded when it comes near the screen. If its data was there already (the parser had asked for it ahead of time) no event came, and nobody laid it out: 0x0.
+
+**Tests.** `JS-947-pictures-late`: 30 checks, Chromium the same; the build before 12 to 14 of 30. Each of the three corrections taken out alone fails the page (18, 26 and 28 of 30). The slow server's seeds 73, 216 and 303 join the twelve in the gate.
+
+**Not in it.** A broken picture without `alt` is 16x16 in Chromium and has no width here. `<object>` shows the server's 404 page instead of its own content.
+
+**Wide run** with 948: 1,022 pages with 935 to 948 against the build before 947: 1,008 pictures of 1,020 equal, the others show times or an order of arrival; no title worse. The slow server with 400 seeds: all right (53 were not, before 947).
+
+**Gate.** gate947.log exit 0, on the stack through the unit before it.

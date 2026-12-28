@@ -1,0 +1,101 @@
+# netsurf: the text of a picture that did not load, and the size of one that was there already (patch 947)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 946)
+#
+# A picture that failed after loading had its text laid out only if it was the last to fail; the others were 0 high. A frame
+# drawn before the next layout made an unknown width 0 for good. A picture whose data was there when it came into view was
+# given no layout at all.
+diff --git a/content/handlers/html/box_special.c b/content/handlers/html/box_special.c
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -2314,6 +2314,10 @@
+ 			if (by + bh >= vp_top && by <= vp_bot) {
+ 				(void) html_fetch_object(e->content, e->url,
+ 						box, image_types, false);
++				/* unit 947: one that was here already is in
++				 * the box now and has no event to come */
++				if (box->object != NULL)
++					html_object_placed_late(e->content, box);
+ 				dom_node_unref(e->node);
+ 				nsurl_unref(e->url);
+ 				free(e);
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -194,6 +194,9 @@
+ struct svgtiny_diagram;
+ const struct svgtiny_diagram *html_image_svg(struct content *c,
+ 		struct dom_node *node, int *nw, int *nh);
++/** Unit 947: a picture was put in a box of the page as it stands, without an
++ * event to come: its line is laid out, or the page is soon. */
++void html_object_placed_late(struct html_content *c, struct box *box);
+ /** Unit 935: the <img>'s fetch of this URL has failed and nothing asked for it
+  * again: its box shows the alt text, no second fetch. */
+ bool html_image_known_broken(struct html_content *c, struct dom_node *node,
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -756,6 +756,17 @@
+ 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
+ 
+ 		html_object_failed(box, c, o->background);
++		/* Unit 947: its alt text needs a place. Only the last one of
++		 * those still loading got a layout below, for itself: the text
++		 * of the others stayed without a height, not to be seen. */
++		if (!o->background && box != NULL &&
++		    c->base.status == CONTENT_STATUS_DONE &&
++		    !(box->flags & REPLACE_DIM)) {
++			if (html_relayout_object_local(c, box))
++				relaid = true;
++			else
++				c->late_reflow_pending = true;
++		}
+ 		html_image_object_settled(c, o, false);	/* patch 250 */
+ 
+ 		break;
+@@ -2222,6 +2233,16 @@
+ }
+ 
+ /* exported interface documented in html/html.h */
++void html_object_placed_late(html_content *c, struct box *box)
++{
++	if ((box->flags & REPLACE_DIM) || html_relayout_object_local(c, box))
++		return;
++	c->late_reflow_pending = true;
++	guit->misc->schedule(-1, html_object_deferred_reflow, c);
++	guit->misc->schedule(0, html_object_deferred_reflow, c);
++}
++
++/* exported interface documented in html/html.h */
+ bool html_image_known_broken(html_content *c, dom_node *node, nsurl *url)
+ {
+ 	struct html_img_state *s = img_find(c, node);
+diff --git a/content/handlers/html/redraw.c b/content/handlers/html/redraw.c
+--- a/content/handlers/html/redraw.c
++++ b/content/handlers/html/redraw.c
+@@ -6478,7 +6478,7 @@
+ 	struct rect inside;	/* unit 808 */
+ 	struct rect local;	/* unit 849 */
+ 	float turn[4];
+-	bool turned = false;
++	bool turned = false, unmeasured;
+ 	const struct rect *outside = clip;
+ 
+ 	/* VitaBrowser unit 619: a zero scale on either axis (scaleX(0),
+@@ -6593,8 +6593,16 @@
+ 	}
+ 	if (filters > 0)
+ 		ctx = color_filter_context(ctx, &filtered);
++	/* unit 947: text no layout has measured yet (a picture that did not load,
++	 * a new face): 0 for this frame only. The limits below made it 0 for good,
++	 * and the layout to come took that for its width. */
++	unmeasured = box->text != NULL && box->width == UNKNOWN_WIDTH;
++	if (unmeasured)
++		box->width = 0;
+ 	ok = !seen || html_redraw_box_inner(html, box, x_parent, y_parent, clip,
+ 			scale * zoom, current_background_color, ctx);
++	if (unmeasured && box->width == 0)
++		box->width = UNKNOWN_WIDTH;
+ 	color_filter_pop(filters);
+ 	if (shape)
+ 		clip_path_end(ctx);

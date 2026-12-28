@@ -378,7 +378,7 @@ bg_slow() {
 # (tools/vita-sim/slowserve.py): pieces of any size with pauses, what they
 # load in any order, scripts that change them meanwhile. Each checks its own
 # texts, and that a rebuild of its body leaves every rectangle where it was.
-SEEDS937="1 2 6 10 13 15 16 17 20 22 23 24"
+SEEDS937="1 2 6 10 13 15 16 17 20 22 23 24 73 216 303"	# the last three: unit 947
 bg_slow937() {
 	S9="$OUT/slow937"
 	rm -rf "$S9"; mkdir -p "$S9"
@@ -1175,6 +1175,7 @@ JS-943-scroll-lock http://127.0.0.1:$HP/JS-943-scroll-lock.html
 JS-944-sheets-in-the-parse http://127.0.0.1:$HP/JS-944-sheets-in-the-parse.html
 JS-945-root-style http://127.0.0.1:$HP/JS-945-root-style.html
 JS-946-read-selectors http://127.0.0.1:$HP/JS-946-read-selectors.html
+JS-947-pictures-late http://127.0.0.1:$HP/JS-947-pictures-late.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5475,6 +5476,10 @@ n946=$(pgseg JS-946-read-selectors | grep -c 'LIFE rebuild local: conservative s
 echo "  JS-946-read-selectors: ${r946:-no result} (gw title: L946: 25/25), $n946 sheets not read (1: the invalid part of an :is())"
 [ "$r946" = "gw title: L946: 25/25" ] || fail ":lang(), invalid selectors or hex escapes (JS-946-read-selectors)"
 [ "$n946" -le 1 ] || fail "the sibling check gives up on a sheet (JS-946-read-selectors)"
+# Unit 947: pictures that fail or arrive late (Chromium: the same values)
+r947=$(pgseg JS-947-pictures-late | grep -o 'gw title: L947.*' | tail -1)
+echo "  JS-947-pictures-late: ${r947:-no result} (gw title: L947: 30/30)"
+[ "$r947" = "gw title: L947: 30/30" ] || fail "text of broken pictures, or the size of one that was there (JS-947-pictures-late)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
