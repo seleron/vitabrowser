@@ -335,6 +335,9 @@ bg_forms() {
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
 	echo $! > "$OUT/forms.pids"
 	sleep 1
+	# Unit 930: each page is there before the script goes on (the server's
+	# answer took 3.4 s once, and the tap went to the page before)
+	sed -i '/^nav /a done 60000' "$FS/script.txt"
 	( cd "$FS" && VITA_SIM_UPLOAD="$FU" VITA_SIM_SCRIPT="$FS/script.txt" \
 		VITA_SIM_OUT="$FS" VITA_SIM_REMOTE_PORT=$FORMS_REMOTE \
 		exec timeout 360 "$NS/nsvita-sim" \
@@ -1121,6 +1124,8 @@ JS-922-shadow-random file:///app0:/testpages/JS-922-shadow-random.html
 JS-923-selector-c file:///app0:/testpages/JS-923-selector-c.html
 JS-923-first-match file:///app0:/testpages/JS-923-first-match.html
 JS-929-build-cut-short file:///app0:/testpages/JS-929-build-cut-short.html
+JS-930-take-records file:///app0:/testpages/JS-930-take-records.html
+NET-js-930 http://127.0.0.1:$HP/JS-930-replace-frames.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5335,6 +5340,13 @@ r929=$(pgseg JS-929-build-cut-short | grep -o 'gw title: L929:.*' | tail -1)
 echo "  JS-929-build-cut-short: ${r929:-no result} (gw title: L929: 6/6)"
 pgseg JS-929-build-cut-short | grep -o '\[js\] L929 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r929" = "gw title: L929: 6/6" ] || fail "a script measures while the first boxes are being made (JS-929-build-cut-short)"
+# unit 930: MutationObserver.takeRecords(), a record's siblings, replaceChild
+r930=$(pgseg JS-930-take-records | grep -o 'gw title: L930:.*' | tail -1)
+s930=$(pgseg NET-js-930 | grep -o 'gw title: L930:.*' | tail -1)
+echo "  JS-930-take-records: ${r930:-no result} (gw title: L930: 73/73); NET-js-930 (JS-930-replace-frames): ${s930:-no result} (gw title: L930: 23/23)"
+{ pgseg JS-930-take-records; pgseg NET-js-930; } | grep -o '\[js\] L930 BAD.*' | head -8 | cut -c1-300 | sed 's/^/  /' || true
+[ "$r930" = "gw title: L930: 73/73" ] || fail "takeRecords() and a record's siblings (JS-930-take-records)"
+[ "$s930" = "gw title: L930: 23/23" ] || fail "replaceChild, and the records of frames and other observers (JS-930-replace-frames)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

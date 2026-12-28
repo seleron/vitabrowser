@@ -1,0 +1,1025 @@
+# netsurf: MutationObserver.takeRecords(), and a record's siblings (patch 930)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 929)
+#
+#
+# takeRecords() always gave an empty list: what libraries take before they
+# disconnect was thrown away. Every observer now has a queue of its own; the
+# records are matched with all observers first (matchPending), and the callbacks
+# are called with their queues after that (callQueued). takeRecords() does the
+# first for its own realm and takes its queue; what the other observers got from
+# that is delivered in a job, a frame's records stay with the frame.
+# previousSibling and nextSibling of every record were null: they are noted when
+# the change is made. A move is two records, the removal first. replaceChild()
+# is one record, and still made of insertBefore() and removeChild().
+#
+# And in the simulator only: a script's "done" after a "nav" waits for the new
+# page; the old one, still there, was taken for it.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7669,7 +7669,74 @@
+ static void qjs_mo_push(JSContext *ctx, int type, dom_node *target,
+ 		dom_node **added, unsigned int nadded,
+ 		dom_node **removed, unsigned int nremoved,
+-		const char *attr, const char *old);
++		const char *attr, const char *old,
++		dom_node *prev, dom_node *next);
++
++/* Unit 930: the siblings a record names, taken when the change is made,
++ * not when the record is built -- a removal's neighbours are gone by
++ * then. Each return is a referenced node (the caller's, to pass to
++ * qjs_mo_push, which takes ownership), or NULL. */
++static dom_node *qjs_mo_sib_prev(dom_node *n)
++{
++	dom_node *s = NULL;
++	if (n != NULL && macsurf_dom_node_get_previous_sibling(n, &s) ==
++			DOM_NO_ERR)
++		return s;
++	return NULL;
++}
++
++static dom_node *qjs_mo_sib_next(dom_node *n)
++{
++	dom_node *s = NULL;
++	if (n != NULL && macsurf_dom_node_get_next_sibling(n, &s) ==
++			DOM_NO_ERR)
++		return s;
++	return NULL;
++}
++
++static void qjs_mo_free_sibs(dom_node *prev, dom_node *next)
++{
++	if (prev != NULL) macsurf_dom_node_unref(prev);
++	if (next != NULL) macsurf_dom_node_unref(next);
++}
++
++/* Unit 930: a childList record naming one node, from C-side nodes
++ * (a move's old parent, a frame handle's parent). Takes ownership of
++ * prev/next; refs added/removed/target itself. */
++static void qjs_mo_push_child_dom(JSContext *ctx, dom_node *target,
++		dom_node *added, dom_node *removed,
++		dom_node *prev, dom_node *next)
++{
++	dom_node **a = NULL, **r = NULL;
++	if (added != NULL && (a = (dom_node **)malloc(sizeof(*a))) != NULL) {
++		macsurf_dom_node_ref(added);
++		a[0] = added;
++	}
++	if (removed != NULL && (r = (dom_node **)malloc(sizeof(*r))) != NULL) {
++		macsurf_dom_node_ref(removed);
++		r[0] = removed;
++	}
++	qjs_mo_push(ctx, QJS_MO_CHILD, target, a, a != NULL ? 1 : 0,
++		r, r != NULL ? 1 : 0, NULL, NULL, prev, next);
++}
++
++/* Unit 930: a node's parent and the siblings it had, before a move;
++ * all three referenced (NULL when it had no parent). */
++static void qjs_mo_old_sibs(dom_node *child, dom_node **old_parent,
++		dom_node **prev, dom_node **next)
++{
++	dom_node *p = NULL;
++	*old_parent = NULL;
++	*prev = NULL;
++	*next = NULL;
++	if (child == NULL ||
++	    macsurf_dom_node_get_parent_node(child, &p) != DOM_NO_ERR ||
++	    p == NULL)
++		return;
++	*old_parent = p;
++	*prev = qjs_mo_sib_prev(child);
++	*next = qjs_mo_sib_next(child);
++}
+ 
+ /** The children of a node for a mutation record, each referenced. */
+ static unsigned int qjs_mo_children(dom_node *node, dom_node ***out)
+@@ -7799,7 +7866,7 @@
+ 			nnow = qjs_mo_children((dom_node *)el, &now);
+ 		if (nwas != 0 || nnow != 0)
+ 			qjs_mo_push(ctx, QJS_MO_CHILD, (dom_node *)el, now,
+-					nnow, was, nwas, NULL, NULL);
++					nnow, was, nwas, NULL, NULL, NULL, NULL); /* unit 930: replacement of every child: both siblings null */
+ 		qjs_mark_dom_dirty(ctx, (void *) el, MACOS9_DOMMUT_TEXTCONTENT);
+ 	}
+ 	return JS_UNDEFINED;
+@@ -7848,7 +7915,8 @@
+  * the same observer queue as appendChild/removeChild so one native DOM change
+  * has one delivery path. */
+ static void qjs_queue_child_mutation(JSContext *ctx, const char *type,
+-		JSValueConst parent, JSValueConst added, JSValueConst removed);
++		JSValueConst parent, JSValueConst added, JSValueConst removed,
++		dom_node *prev, dom_node *next);
+ 
+ /* ---- innerHTML= via real HTML fragment parsing (fixes846, #167 S3) ----
+  * Previously: el.textContent = html.replace(/<[^>]*>/g,''), i.e. every tag
+@@ -8032,7 +8100,7 @@
+ 		observed_added = JS_NewArray(ctx);
+ 	}
+ 	qjs_queue_child_mutation(ctx, "childList", this_val, observed_added,
+-			observed_removed);
++			observed_removed, NULL, NULL); /* unit 930: replacement */
+ 	JS_FreeValue(ctx, observed_added);
+ 	JS_FreeValue(ctx, observed_removed);
+ 
+@@ -8833,6 +8901,8 @@
+ 	unsigned int nremoved;
+ 	char *attr;
+ 	char *old;		/* NULL: oldValue null */
++	dom_node *prev_sib; /* unit 930: sibling before the first changed node */
++	dom_node *next_sib; /* unit 930: sibling after the last changed node */
+ 	unsigned long seq;	/* patch 524: queue order (g_qjs_mo_seq) */
+ 	struct qjs_mo_rec *next;
+ };
+@@ -8866,6 +8936,8 @@
+ 	free(r->removed);
+ 	free(r->attr);
+ 	free(r->old);
++	if (r->prev_sib != NULL) macsurf_dom_node_unref(r->prev_sib);
++	if (r->next_sib != NULL) macsurf_dom_node_unref(r->next_sib);
+ 	free(r);
+ }
+ 
+@@ -8938,6 +9010,7 @@
+ /* Append one record for the realm `ctx` (no JS runs). Takes ownership
+  * of the node lists (their references) on success and on failure. */
+ static void qjs_mo_drain(void);
++static void qjs_mo_call_queued(JSContext *ctx);	/* unit 930 */
+ 
+ /* Unit 758: the job that delivers the queue is queued with its first record,
+  * so observers run in turn with the promise callbacks around it, before the
+@@ -8947,16 +9020,26 @@
+ 
+ static JSValue qjs_mo_job(JSContext *ctx, int argc, JSValueConst *argv)
+ {
+-	(void)ctx; (void)argc; (void)argv;
++	JSValue g, v;
++	(void)argc; (void)argv;
+ 	g_qjs_mo_job = 0;
+ 	qjs_mo_drain();
++	/* unit 930: takeRecords() has left records in the queues of other
++	 * observers: this is their turn too */
++	g = JS_GetGlobalObject(ctx);
++	v = JS_GetPropertyStr(ctx, g, "__msMutCallPend");
++	JS_FreeValue(ctx, g);
++	if (JS_IsBool(v) && JS_ToBool(ctx, v) > 0)
++		qjs_mo_call_queued(ctx);
++	JS_FreeValue(ctx, v);
+ 	return JS_UNDEFINED;
+ }
+ 
+ static void qjs_mo_push(JSContext *ctx, int type, dom_node *target,
+ 		dom_node **added, unsigned int nadded,
+ 		dom_node **removed, unsigned int nremoved,
+-		const char *attr, const char *old)
++		const char *attr, const char *old,
++		dom_node *prev, dom_node *next)
+ {
+ 	struct qjs_mo_rec *r;
+ 
+@@ -8969,6 +9052,7 @@
+ 			macsurf_dom_node_unref(removed[i]);
+ 		free(added);
+ 		free(removed);
++		qjs_mo_free_sibs(prev, next);
+ 		if (ctx != NULL && target != NULL) g_qjs_mo_dropped++;
+ 		return;
+ 	}
+@@ -8982,6 +9066,8 @@
+ 	r->nremoved = nremoved;
+ 	r->attr = attr != NULL ? strdup(attr) : NULL;
+ 	r->old = old != NULL ? strdup(old) : NULL;
++	r->prev_sib = prev;	/* unit 930: ownership taken from the caller */
++	r->next_sib = next;
+ 	r->seq = ++g_qjs_mo_seq;	/* patch 524 */
+ 	*g_qjs_mo_tail = r;
+ 	g_qjs_mo_tail = &r->next;
+@@ -9033,6 +9119,23 @@
+ 	return a;
+ }
+ 
++/* Unit 930: one sibling of a record, wrapped like the other nodes
++ * of a record (qjs_wrap_any_node adopts a reference); null when the
++ * record names none, or the node cannot be wrapped. */
++static JSValue qjs_mo_sib_value(JSContext *ctx, dom_node *n)
++{
++	JSValue w;
++	if (n == NULL) return JS_NULL;
++	macsurf_dom_node_ref(n);
++	w = qjs_wrap_any_node(ctx, n);
++	if (JS_IsException(w)) {
++		JS_FreeValue(ctx, JS_GetException(ctx));
++		return JS_NULL;
++	}
++	if (JS_IsNull(w) || JS_IsUndefined(w)) return JS_NULL;
++	return w;
++}
++
+ /* One realm's records, built inside its runtime and appended to its
+  * __msMutPending; 1 when anything was appended. */
+ static int qjs_mo_build(JSContext *ctx, struct qjs_mo_rec *list)
+@@ -9087,8 +9190,10 @@
+ 				qjs_mo_node_array(ctx, r->added, r->nadded));
+ 		JS_SetPropertyStr(ctx, o, "removedNodes",
+ 				qjs_mo_node_array(ctx, r->removed, r->nremoved));
+-		JS_SetPropertyStr(ctx, o, "previousSibling", JS_NULL);
+-		JS_SetPropertyStr(ctx, o, "nextSibling", JS_NULL);
++		JS_SetPropertyStr(ctx, o, "previousSibling", /* unit 930 */
++			qjs_mo_sib_value(ctx, r->prev_sib));
++		JS_SetPropertyStr(ctx, o, "nextSibling", /* unit 930 */
++			qjs_mo_sib_value(ctx, r->next_sib));
+ 		JS_SetPropertyStr(ctx, o, "attributeName",
+ 				r->attr != NULL ? JS_NewString(ctx, r->attr) :
+ 				JS_NULL);
+@@ -9106,6 +9211,68 @@
+ 	return any;
+ }
+ 
++/* Unit 930: __msMutBuild() -- takeRecords() has this realm's queued
++ * records built into its __msMutPending now, instead of by the delivery
++ * job, which then finds nothing or what came later. The records of other
++ * realms (frames) stay queued: nobody would deliver them otherwise. A
++ * drain in progress has its list detached already. */
++static JSValue qjs_ms_mut_build(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct qjs_mo_rec *list = NULL, **tail = &list, **pp = &g_qjs_mo_head,
++			*r, *next;
++	(void)this_val; (void)argc; (void)argv;
++	g_qjs_mo_tail = &g_qjs_mo_head;
++	while ((r = *pp) != NULL) {
++		if (r->ctx == ctx) {
++			*pp = r->next;
++			g_qjs_mo_count--;
++			r->next = NULL;
++			*tail = r;
++			tail = &r->next;
++			continue;
++		}
++		g_qjs_mo_tail = &r->next;
++		pp = &r->next;
++	}
++	if (list != NULL)
++		qjs_mo_build(ctx, list);
++	for (r = list; r != NULL; r = next) {
++		next = r->next;
++		qjs_mo_free(r);
++	}
++	return JS_UNDEFINED;
++}
++
++/* Unit 930: takeRecords() matches the pending records with all observers:
++ * what it gave the others is theirs still, and is delivered in a job
++ * (never inside a callback). The polyfill asks once until __msMutCall has
++ * run (__msMutLater; the note is the realm's own, and goes with it). */
++static void qjs_mo_call_queued(JSContext *ctx)
++{
++	qjs_task_push(MACSURF_JS_TASK_INTERNAL_NOTIFICATION);
++	macsurf_qjs__safe_eval(ctx,
++		"(function(){try{"
++		"if(typeof __msMutCall==='function')__msMutCall();"
++		"}catch(e){}})();");
++	qjs_task_pop();
++}
++
++static JSValue qjs_mo_call_job(JSContext *ctx, int argc,
++		JSValueConst *argv)
++{
++	(void)argc; (void)argv;
++	qjs_mo_call_queued(ctx);
++	return JS_UNDEFINED;
++}
++
++static JSValue qjs_ms_mut_schedule_call(JSContext *ctx,
++		JSValueConst this_val, int argc, JSValueConst *argv)
++{
++	(void)this_val; (void)argc; (void)argv;
++	return JS_NewBool(ctx, JS_EnqueueJob(ctx, qjs_mo_call_job, 0, NULL) == 0);
++}
++
+ /* The delivery task(s): called from macsurf_qjs_pump_all, between page
+  * tasks. */
+ static void qjs_mo_drain(void)
+@@ -9305,11 +9472,13 @@
+ }
+ 
+ static void qjs_doc_record(JSContext *ctx, dom_node *doc, dom_node *added,
+-		dom_node *removed)
++		dom_node *removed, dom_node *prev, dom_node *next)
+ {
+ 	dom_node **a = NULL, **r = NULL;
+-	if (!qjs_mo_watching(ctx))
++	if (!qjs_mo_watching(ctx)) {
++		qjs_mo_free_sibs(prev, next);
+ 		return;
++	}
+ 	if (added != NULL && (a = malloc(sizeof(*a))) != NULL) {
+ 		macsurf_dom_node_ref(added);
+ 		a[0] = added;
+@@ -9319,7 +9488,7 @@
+ 		r[0] = removed;
+ 	}
+ 	qjs_mo_push(ctx, QJS_MO_CHILD, doc, a, a != NULL ? 1 : 0,
+-			r, r != NULL ? 1 : 0, NULL, NULL);
++			r, r != NULL ? 1 : 0, NULL, NULL, prev, next); /* unit 930 */
+ }
+ 
+ static JSValue qjs_ms_doc_tree(JSContext *ctx, JSValueConst this_val,
+@@ -9394,12 +9563,15 @@
+ 			if (dom_node_get_parent_node(child, &parent) == DOM_NO_ERR &&
+ 			    parent != NULL) {
+ 				dom_node *gone = NULL;
++				dom_node *oprev = qjs_mo_sib_prev(child); /* unit 930 */
++				dom_node *onext = qjs_mo_sib_next(child);
+ 				if (dom_node_remove_child(parent, child, &gone) ==
+ 						DOM_NO_ERR && gone != NULL) {
+ 					if (parent == doc)
+-						qjs_doc_record(ctx, doc, NULL, child);
++						qjs_doc_record(ctx, doc, NULL, child, oprev, onext);
++					else qjs_mo_free_sibs(oprev, onext);
+ 					dom_node_unref(gone);
+-				}
++				} else qjs_mo_free_sibs(oprev, onext);
+ 				dom_node_unref(parent);
+ 			}
+ 			if (dom_node_insert_before(doc, child, ref, &res) !=
+@@ -9409,7 +9581,9 @@
+ 			}
+ 			dom_node_unref(res);
+ 			if (own_ref) dom_node_unref(ref);
+-			qjs_doc_record(ctx, doc, child, NULL);
++			/* unit 930: the siblings the inserted comment has */
++			qjs_doc_record(ctx, doc, child, NULL,
++				qjs_mo_sib_prev(child), qjs_mo_sib_next(child));
+ 			return JS_DupValue(ctx, argv[1]);
+ 		}
+ 		if (op == 3) {	/* replace comment argv[2] by `child`: one record */
+@@ -9425,26 +9599,33 @@
+ 				return JS_UNDEFINED;
+ 			if (oldc == child)
+ 				return JS_DupValue(ctx, argv[2]);
++			dom_node *orep = qjs_mo_sib_prev(oldc); /* unit 930: the replaced */
++			dom_node *onxt = qjs_mo_sib_next(oldc);
+ 			if (dom_node_get_parent_node(child, &parent) == DOM_NO_ERR &&
+ 			    parent != NULL) {
+ 				dom_node *gone = NULL;
++				dom_node *oprev = qjs_mo_sib_prev(child);
++				dom_node *onext = qjs_mo_sib_next(child);
+ 				if (dom_node_remove_child(parent, child, &gone) ==
+ 						DOM_NO_ERR && gone != NULL) {
+ 					if (parent == doc)
+-						qjs_doc_record(ctx, doc, NULL, child);
++						qjs_doc_record(ctx, doc, NULL, child, oprev, onext);
++					else qjs_mo_free_sibs(oprev, onext);
+ 					dom_node_unref(gone);
+-				}
++				} else qjs_mo_free_sibs(oprev, onext);
+ 				dom_node_unref(parent);
+ 			}
+ 			if (dom_node_insert_before(doc, child, oldc, &res) !=
+-					DOM_NO_ERR || res == NULL)
++					DOM_NO_ERR || res == NULL) {
++				qjs_mo_free_sibs(orep, onxt);
+ 				return JS_UNDEFINED;
++			}
+ 			dom_node_unref(res);
+ 			res = NULL;
+ 			if (dom_node_remove_child(doc, oldc, &res) == DOM_NO_ERR &&
+ 			    res != NULL)
+ 				dom_node_unref(res);
+-			qjs_doc_record(ctx, doc, child, oldc);
++			qjs_doc_record(ctx, doc, child, oldc, orep, onxt);
+ 			return JS_DupValue(ctx, argv[2]);
+ 		}
+ 		if (op == 2) {
+@@ -9454,11 +9635,15 @@
+ 			dom_node_unref(parent);
+ 			if (parent != doc)
+ 				return JS_UNDEFINED;
++			dom_node *rprev = qjs_mo_sib_prev(child); /* unit 930 */
++			dom_node *rnext = qjs_mo_sib_next(child);
+ 			if (dom_node_remove_child(doc, child, &res) != DOM_NO_ERR ||
+-			    res == NULL)
++			    res == NULL) {
++				qjs_mo_free_sibs(rprev, rnext);
+ 				return JS_UNDEFINED;
++			}
+ 			dom_node_unref(res);
+-			qjs_doc_record(ctx, doc, NULL, child);
++			qjs_doc_record(ctx, doc, NULL, child, rprev, rnext);
+ 			return JS_DupValue(ctx, argv[1]);
+ 		}
+ 	}
+@@ -9512,27 +9697,46 @@
+ 	if (argc > 3) nr = qjs_mo_nodes(ctx, argv[3], &removed);
+ 	if (argc > 4 && JS_IsString(argv[4])) attr = JS_ToCString(ctx, argv[4]);
+ 	if (argc > 5 && JS_IsString(argv[5])) old = JS_ToCString(ctx, argv[5]);
+-	qjs_mo_push(ctx, kind, target, added, na, removed, nr, attr, old);
++	qjs_mo_push(ctx, kind, target, added, na, removed, nr, attr, old, NULL, NULL);
+ 	if (attr != NULL) JS_FreeCString(ctx, attr);
+ 	if (old != NULL) JS_FreeCString(ctx, old);
+ 	return JS_UNDEFINED;
+ }
+ 
+ static void qjs_queue_child_mutation(JSContext *ctx, const char *type,
+-		JSValueConst parent, JSValueConst added, JSValueConst removed)
++		JSValueConst parent, JSValueConst added, JSValueConst removed,
++		dom_node *prev, dom_node *next)
+ {
+-	/* patch 317: into the C queue (doc 21 step 1) -- no JS runs */
++	/* patch 317: into the C queue (doc 21 step 1) -- no JS runs.
++	 * Unit 930: prev/next are the caller-supplied siblings of a removal
++	 * (taken before it); an insertion computes its own here, after the
++	 * change, from the first and last added node -- a fragment's run
++	 * included. A replacement (both lists) takes the caller's, null. */
+ 	dom_node *target;
+ 	dom_node **a = NULL, **r = NULL;
+ 	unsigned int na, nr;
+ 
+ 	(void)type;
+-	if (!qjs_mo_watching(ctx)) return;
++	if (!qjs_mo_watching(ctx)) {
++		qjs_mo_free_sibs(prev, next);
++		return;
++	}
+ 	target = qjs_get_node(parent);
+-	if (target == NULL) return;
++	if (target == NULL) {
++		qjs_mo_free_sibs(prev, next);
++		return;
++	}
+ 	na = qjs_mo_nodes(ctx, added, &a);
+ 	nr = qjs_mo_nodes(ctx, removed, &r);
+-	qjs_mo_push(ctx, QJS_MO_CHILD, target, a, na, r, nr, NULL, NULL);
++	if (na != 0 && nr == 0) {
++		dom_node *np = qjs_mo_sib_prev(a[0]);
++		dom_node *nn = qjs_mo_sib_next(a[na - 1]);
++		qjs_mo_free_sibs(prev, next);
++		prev = np;
++		next = nn;
++	}
++	qjs_mo_push(ctx, QJS_MO_CHILD, target, a, na, r, nr, NULL, NULL,
++		prev, next);
+ }
+ 
+ static void qjs_queue_attribute_mutation(JSContext *ctx,
+@@ -9545,7 +9749,7 @@
+ 	node = qjs_get_node(target);
+ 	if (node == NULL) return;
+ 	qjs_mo_push(ctx, QJS_MO_ATTR, node, NULL, 0, NULL, 0, name,
+-			old_value);
++			old_value, NULL, NULL);
+ }
+ 
+ /* patch 317: a write made through a frame handle (patch 307) queues for
+@@ -9553,12 +9757,15 @@
+  * from the parent's turn; delivered on the child's own delivery task. */
+ static void qjs_mo_queue_for_heap(struct jsheap *heap, int type,
+ 		dom_node *target, dom_node *added, dom_node *removed,
+-		const char *attr, const char *old)
++		const char *attr, const char *old,
++		dom_node *prev, dom_node *next)
+ {
+ 	dom_node **a = NULL, **r = NULL;
+ 	if (heap == NULL || heap->ctx == NULL || target == NULL ||
+-	    !qjs_mo_watching(heap->ctx))
++	    !qjs_mo_watching(heap->ctx)) {
++		qjs_mo_free_sibs(prev, next);
+ 		return;
++	}
+ 	if (added != NULL &&
+ 	    (a = (dom_node **)malloc(sizeof(*a))) != NULL) {
+ 		macsurf_dom_node_ref(added);
+@@ -9570,7 +9777,7 @@
+ 		r[0] = removed;
+ 	}
+ 	qjs_mo_push(heap->ctx, type, target, a, a != NULL ? 1 : 0,
+-			r, r != NULL ? 1 : 0, attr, old);
++			r, r != NULL ? 1 : 0, attr, old, prev, next); /* unit 930 */
+ }
+ 
+ static JSValue qjs_dom_mut_check(JSContext *ctx, const char *op,
+@@ -9683,6 +9890,10 @@
+ 	qjs_focus_leaving(ctx, (dom_node *)child_el, 0);	/* 834 */
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+ 	from = qjs_move_from((dom_node *)child_el, (dom_node *)el, &from_next);
++	/* unit 930: where the child was, if this is a move (any parent) */
++	dom_node *mo_old = NULL, *mo_prev = NULL, *mo_next = NULL;
++	if (qjs_mo_watching(ctx))
++		qjs_mo_old_sibs((dom_node *)child_el, &mo_old, &mo_prev, &mo_next);
+ 	html_scripts_hold();	/* unit 757 */
+ 	exc = macsurf_dom_node_append_child((dom_node *)el, (dom_node *)child_el,
+ 			&result);
+@@ -9691,12 +9902,20 @@
+ 	err = qjs_dom_mut_check(ctx, "appendChild", exc, (dom_node *)el,
+ 			(dom_node *)child_el);
+ 	if (JS_IsException(err)) {
++		qjs_mo_free_sibs(mo_prev, mo_next);
++		if (mo_old != NULL) macsurf_dom_node_unref(mo_old);
+ 		html_scripts_release(false);
+ 		JS_FreeValue(ctx, observed_added);
+ 		return err;
+ 	}
++	if (mo_old != NULL) {
++		/* unit 930: a move is a removal from the old parent first */
++		qjs_mo_push_child_dom(ctx, mo_old, NULL, (dom_node *)child_el,
++			mo_prev, mo_next);
++		macsurf_dom_node_unref(mo_old);
++	}
+ 	qjs_queue_child_mutation(ctx, "childList", this_val, observed_added,
+-			JS_UNDEFINED);
++			JS_UNDEFINED, NULL, NULL);
+ 	JS_FreeValue(ctx, observed_added);
+ 	{	/* fixes1015 */
+ 		char cb[80];
+@@ -9709,6 +9928,10 @@
+ }
+ 
+ /* ---- removeChild ---- */
++/* unit 930: the magic of removeChild and insertBefore as parts of replaceChild,
++ * which queues the record itself */
++#define QJS_REPLACING 1
++
+ static JSValue qjs_el_remove_child_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+ 		int magic, JSValueConst *func_data)
+@@ -9734,6 +9957,12 @@
+ 	/* Patch 380 - where the child is: its next element sibling (the
+ 	 * structural check needs the position; NULL = the last) */
+ 	rm_next_el = qjs_next_element((dom_node *)child_el);
++	/* unit 930: the siblings the child had, before it leaves */
++	dom_node *rm_prev = NULL, *rm_next = NULL;
++	if (qjs_mo_watching(ctx)) {
++		rm_prev = qjs_mo_sib_prev((dom_node *)child_el);
++		rm_next = qjs_mo_sib_next((dom_node *)child_el);
++	}
+ 	exc = macsurf_dom_node_remove_child((dom_node *)el, (dom_node *)child_el,
+ 			&result);
+ 	if (result) macsurf_dom_node_unref(result);
+@@ -9746,10 +9975,14 @@
+ 	if (JS_IsException(err)) {
+ 		if (rm_next_el != NULL)	/* patch 380 */
+ 			dom_node_unref(rm_next_el);
++		qjs_mo_free_sibs(rm_prev, rm_next);
+ 		return err;
+ 	}
+-	qjs_queue_child_mutation(ctx, "childList", this_val, JS_UNDEFINED,
+-			argv[0]);
++	if (magic == QJS_REPLACING)
++		qjs_mo_free_sibs(rm_prev, rm_next);
++	else
++		qjs_queue_child_mutation(ctx, "childList", this_val,
++				JS_UNDEFINED, argv[0], rm_prev, rm_next);
+ 	if (g_rm_audit_budget > 0) {	/* fixes1015/1029 */
+ 		char cb[80], pb[80];
+ 		g_rm_audit_budget--;
+@@ -10065,7 +10298,8 @@
+ 		/* patch 317: the child's observers get the record */
+ 		qjs_mo_queue_for_heap(st->bind->child, QJS_MO_ATTR,
+ 				st->node, NULL, NULL, name_cstr,
+-				old_ds != NULL ? dom_string_data(old_ds) : NULL);
++				old_ds != NULL ? dom_string_data(old_ds) : NULL,
++				NULL, NULL);
+ 		if (gerr == DOM_NO_ERR && qjs_attr_same(old_ds, val_cstr))
+ 			;	/* patch 426: no change, no mark */
+ 		else if (attr_kind == MACOS9_DOMMUT_SETATTR_CLASS)
+@@ -10103,17 +10337,30 @@
+ 	if (arg == NULL) return JS_UNDEFINED; /* not a handle of this
+ 					       * document: dropped */
+ 	from = qjs_move_from(arg->node, st->node, &from_next);	/* unit 737 */
++	/* unit 930: where the node was, if this is a move (any parent) */
++	dom_node *mo_old = NULL, *mo_prev = NULL, *mo_next = NULL;
++	if (qjs_mo_watching(st->bind->child->ctx))
++		qjs_mo_old_sibs(arg->node, &mo_old, &mo_prev, &mo_next);
+ 	html_scripts_hold();	/* unit 757 */
+ 	exc = macsurf_dom_node_append_child(st->node, arg->node, &result);
+ 	if (result) macsurf_dom_node_unref(result);
+ 	qjs_move_mark(st->bind->child->ctx, from, from_next,
+ 			exc == DOM_NO_ERR);
+ 	if (exc != DOM_NO_ERR) {
++		qjs_mo_free_sibs(mo_prev, mo_next);
++		if (mo_old != NULL) macsurf_dom_node_unref(mo_old);
+ 		html_scripts_release(false);
+ 		return JS_UNDEFINED; /* fail closed: no throw across */
+ 	}
++	if (mo_old != NULL) {
++		qjs_mo_queue_for_heap(st->bind->child, QJS_MO_CHILD, mo_old,
++				NULL, arg->node, NULL, NULL, mo_prev, mo_next);
++		macsurf_dom_node_unref(mo_old);
++	}
++	/* unit 930: the siblings the node has now */
+ 	qjs_mo_queue_for_heap(st->bind->child, QJS_MO_CHILD, st->node,
+-			arg->node, NULL, NULL, NULL);	/* patch 317 */
++			arg->node, NULL, NULL, NULL,
++			qjs_mo_sib_prev(arg->node), qjs_mo_sib_next(arg->node));
+ 	qjs_mark_dom_dirty(st->bind->child->ctx, (void *)st->node,
+ 			MACOS9_DOMMUT_APPENDCHILD);
+ 	html_scripts_release(true);
+@@ -10130,12 +10377,21 @@
+ 	if (st == NULL || argc < 1) return JS_UNDEFINED; /* dropped */
+ 	arg = qjs_fnode_arg_same_doc(argv[0], st);
+ 	if (arg == NULL) return JS_UNDEFINED;
++	/* unit 930: the siblings the node had, before it leaves */
++	dom_node *rm_prev = NULL, *rm_next = NULL;
++	if (qjs_mo_watching(st->bind->child->ctx)) {
++		rm_prev = qjs_mo_sib_prev(arg->node);
++		rm_next = qjs_mo_sib_next(arg->node);
++	}
+ 	exc = macsurf_dom_node_remove_child(st->node, arg->node, &result);
+ 	if (result) macsurf_dom_node_unref(result);
+-	if (exc != DOM_NO_ERR) return JS_UNDEFINED; /* not a child, or
++	if (exc != DOM_NO_ERR) {
++		qjs_mo_free_sibs(rm_prev, rm_next);
++		return JS_UNDEFINED; /* not a child, or
+ 					       * worse: fail closed */
++	}
+ 	qjs_mo_queue_for_heap(st->bind->child, QJS_MO_CHILD, st->node,
+-			NULL, arg->node, NULL, NULL);	/* patch 317 */
++			NULL, arg->node, NULL, NULL, rm_prev, rm_next);
+ 	qjs_mark_dom_dirty(st->bind->child->ctx, (void *)st->node,
+ 			MACOS9_DOMMUT_REMOVECHILD);
+ 	return JS_DupValue(ctx, argv[0]);
+@@ -10172,6 +10428,10 @@
+ 	qjs_focus_leaving(ctx, (dom_node *)new_el, 0);	/* 834 */
+ 	observed_added = qjs_mutation_added_nodes(ctx, argv[0]);
+ 	from = qjs_move_from((dom_node *)new_el, (dom_node *)el, &from_next);
++	/* unit 930: where the node was, if this is a move (any parent) */
++	dom_node *mo_old = NULL, *mo_prev = NULL, *mo_next = NULL;
++	if (qjs_mo_watching(ctx))
++		qjs_mo_old_sibs((dom_node *)new_el, &mo_old, &mo_prev, &mo_next);
+ 	html_scripts_hold();	/* unit 757 */
+ 	exc = macsurf_dom_node_insert_before((dom_node *)el, (dom_node *)new_el,
+ 		(dom_node *)ref_el, &result);
+@@ -10184,12 +10444,21 @@
+ 	err = qjs_dom_mut_check(ctx, "insertBefore", exc, (dom_node *)el,
+ 			(dom_node *)new_el);
+ 	if (JS_IsException(err)) {
++		qjs_mo_free_sibs(mo_prev, mo_next);
++		if (mo_old != NULL) macsurf_dom_node_unref(mo_old);
+ 		html_scripts_release(false);
+ 		JS_FreeValue(ctx, observed_added);
+ 		return err;
+ 	}
+-	qjs_queue_child_mutation(ctx, "childList", this_val, observed_added,
+-			JS_UNDEFINED);
++	if (mo_old != NULL) {
++		/* unit 930: a move is a removal from the old parent first */
++		qjs_mo_push_child_dom(ctx, mo_old, NULL, (dom_node *)new_el,
++			mo_prev, mo_next);
++		macsurf_dom_node_unref(mo_old);
++	}
++	if (magic != QJS_REPLACING)	/* unit 930 */
++		qjs_queue_child_mutation(ctx, "childList", this_val,
++				observed_added, JS_UNDEFINED, NULL, NULL);
+ 	JS_FreeValue(ctx, observed_added);
+ 	{	/* fixes1015 */
+ 		char cb[80];
+@@ -10201,6 +10470,82 @@
+ 	return JS_DupValue(ctx, argv[0]);
+ }
+ 
++/* Unit 930: replaceChild with one record (the composite of insertBefore and
++ * removeChild queued two). It is still made of these two, for all they do
++ * besides (focus, the marks on a moved node's old parent, the structural
++ * rules); magic 1 has them queue no record of their own, but the removal of
++ * a moved node from where it was. */
++static JSValue qjs_el_replace_child_data(JSContext *ctx,
++		JSValueConst this_val, int argc, JSValueConst *argv,
++		int magic, JSValueConst *func_data)
++{
++	dom_node *el, *new_n, *old_n, *up = NULL, *prev = NULL, *next = NULL;
++	JSValue r, added = JS_UNDEFINED;
++	bool watching = qjs_mo_watching(ctx) != 0, child;
++
++	if (argc < 2)
++		return JS_NULL;
++	el = (dom_node *)qjs_get_node(this_val);
++	new_n = (dom_node *)qjs_get_node(argv[0]);
++	old_n = (dom_node *)qjs_get_node(argv[1]);
++	if (el == NULL || new_n == NULL || old_n == NULL)
++		return JS_DupValue(ctx, argv[1]);
++	child = macsurf_dom_node_get_parent_node(old_n, &up) == DOM_NO_ERR &&
++			up == el;
++	if (up != NULL)
++		macsurf_dom_node_unref(up);
++	if (!child) {
++		r = qjs_dom_mut_check(ctx, "replaceChild", DOM_NOT_FOUND_ERR,
++				el, old_n);
++		return JS_IsException(r) ? r : JS_DupValue(ctx, argv[1]);
++	}
++	if (new_n == old_n) {
++		/* out and in again: two records, the tree stays as it is */
++		if (watching) {
++			qjs_mo_push_child_dom(ctx, el, NULL, old_n,
++				qjs_mo_sib_prev(old_n), qjs_mo_sib_next(old_n));
++			qjs_mo_push_child_dom(ctx, el, old_n, NULL,
++				qjs_mo_sib_prev(old_n), qjs_mo_sib_next(old_n));
++		}
++		return JS_DupValue(ctx, argv[1]);
++	}
++	if (watching) {
++		added = qjs_mutation_added_nodes(ctx, argv[0]);
++		prev = qjs_mo_sib_prev(old_n);
++		next = qjs_mo_sib_next(old_n);
++		if (next == new_n) {
++			dom_node *n2 = qjs_mo_sib_next(new_n);
++			macsurf_dom_node_unref(next);
++			next = n2;
++		} else if (prev == new_n) {
++			dom_node *p2 = qjs_mo_sib_prev(new_n);
++			macsurf_dom_node_unref(prev);
++			prev = p2;
++		}
++	}
++	html_scripts_hold();	/* a script in the new node: when all is done */
++	r = qjs_el_insert_before_data(ctx, this_val, 2, argv, QJS_REPLACING,
++			func_data);
++	if (!JS_IsException(r)) {
++		JS_FreeValue(ctx, r);
++		r = qjs_el_remove_child_data(ctx, this_val, 1, argv + 1,
++				QJS_REPLACING, func_data);
++	}
++	if (JS_IsException(r)) {
++		qjs_mo_free_sibs(prev, next);
++		JS_FreeValue(ctx, added);
++		html_scripts_release(false);
++		return r;
++	}
++	JS_FreeValue(ctx, r);
++	if (watching)
++		qjs_queue_child_mutation(ctx, "childList", this_val, added,
++				argv[1], prev, next);
++	JS_FreeValue(ctx, added);
++	html_scripts_release(true);
++	return JS_DupValue(ctx, argv[1]);
++}
++
+ /* ---- removeAttribute ---- */
+ static JSValue qjs_el_remove_attribute_data(JSContext *ctx,
+ 		JSValueConst this_val, int argc, JSValueConst *argv,
+@@ -20697,6 +21042,10 @@
+ 
+ 	/* JS-side helpers: classList, style, dataset, matches, closest, etc. */
+ 	qjs_el_install_js_helpers(ctx, proto);
++	/* Unit 930: native replaceChild, one record -- after the JS helpers,
++	 * whose composite version it replaces. */
++	f = JS_NewCFunctionData(ctx, qjs_el_replace_child_data, 2, 0, 0, NULL);
++	JS_SetPropertyStr(ctx, proto, "replaceChild", f);
+ 
+ 	/* Wire textContent as a property using the C getter/setter helpers */
+ 	{
+@@ -22718,6 +23067,8 @@
+ 	qjs_set_func(ctx, global, "__vbClips", qjs_look_clips, 2);
+ 	qjs_set_func(ctx, global, "__msMutHits", qjs_ms_mut_hits, 2); /* patch 524 */
+ 	qjs_set_func(ctx, global, "__msMutClock", qjs_ms_mut_clock, 0);
++	qjs_set_func(ctx, global, "__msMutBuild", qjs_ms_mut_build, 0); /* unit 930 */
++	qjs_set_func(ctx, global, "__msMutScheduleCall", qjs_ms_mut_schedule_call, 0); /* unit 930 */
+ 	qjs_set_func(ctx, global, "__msDocTree", qjs_ms_doc_tree, 3); /* patch 525 */
+ 	qjs_set_func(ctx, global, "__msUtf8Decode", qjs_ms_utf8_decode, 3); /* patch 542 */
+ 	qjs_set_func(ctx, global, "__msScript",  qjs_ms_current_script, 0); /* fixes1312 */
+@@ -23507,7 +23858,7 @@
+ 		/* patch 524: _seq, the creation order -- the order observers
+ 		 * are notified in (DOM: the agent's mutation observers list) */
+ 		"var __msMutSeq=0;"
+-		"function MutationObserver(cb){this._cb=cb;this._targets=[];this._seq=++__msMutSeq;}"
++		"function MutationObserver(cb){this._cb=cb;this._targets=[];this._seq=++__msMutSeq;this._queue=[];}"
+ 		"MutationObserver.prototype.observe=function(t,opts){"
+ 			"if(!t||!t.nodeType)throw new TypeError(\"Failed to execute 'observe' on "
+ 				"'MutationObserver': parameter 1 is not of type 'Node'.\");"
+@@ -23528,13 +23879,22 @@
+ 				"if(this._targets[i].node===t){this._targets.splice(i,1);return;}"
+ 		"};"
+ 		"MutationObserver.prototype.disconnect=function(){"
+-			"this._targets=[];"
++			/* unit 930: what is pending does not match it any more (a
++			 * later observe() counts from its own time) */
++			"this._targets=[];this._queue=[];"
+ 			"if(globalThis.__msMutObservers){"
+ 				"var j=globalThis.__msMutObservers.indexOf(this);"
+ 				"if(j>=0)globalThis.__msMutObservers.splice(j,1);"
+ 			"}"
+ 		"};"
+-		"MutationObserver.prototype.takeRecords=function(){return [];};"
++		"MutationObserver.prototype.takeRecords=function(){"
++			"var q;"
++			"if(this._targets.length&&typeof __msMutMatch==='function'){"
++				"__msMutBuild();__msMutMatch();}"
++			"q=this._queue;this._queue=[];"
++			"if(typeof __msMutLater==='function')__msMutLater();"
++			"return q;"
++		"};"
+ 		"this.MutationObserver=MutationObserver;"
+ 		/* patch 317 (doc 21): __msQueueMutation is native now (the C
+ 		 * record queue); the pump's delivery task fills __msMutPending
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6292,9 +6292,15 @@
+ 		 * skips the next observer), notified in creation order (DOM; it
+ 		 * was first-observe order); one disconnected meanwhile gets
+ 		 * nothing. */
+-		var deliver = function () {
++		/* Unit 930: delivery split in two. matchPending() (a) matches the
++		 * pending records once and appends each to its observers' own
++		 * lists; callQueued() (b) calls the callbacks with those lists.
++		 * takeRecords() runs (a) on the C queue flushed by __msMutBuild
++		 * and takes its own list; __msMutLater() then has a job queued
++		 * for the lists of the others. */
++		var matchPending = function () {
+ 			var live = g.__msMutObservers, pending = g.__msMutPending.splice(0);
+-			var list, reg, recs, bestK, bestOp, touched, i, j, k, n, e, a, ob;
++			var list, reg, bestK, bestOp, touched, i, j, k, n, e, a, ob;
+ 			g.__msMutScheduled = false;
+ 			if (!live || !live.length || !pending.length) return;
+ 			list = live.slice(0);
+@@ -6329,7 +6335,6 @@
+ 			if (typeof g.__msMutHits === 'function') {
+ 				try { hitsAll = g.__msMutHits(pending, nodes); } catch (x) { hitsAll = null; }
+ 			}
+-			recs = new Array(list.length);
+ 			bestK = new Array(list.length);
+ 			bestOp = new Array(list.length);
+ 			touched = [];
+@@ -6364,21 +6369,56 @@
+ 					var oi = touched[e], keepOld = bestOp[oi];
+ 					var r = {}; for (var key in rec) if (key !== '__msSeq') r[key] = rec[key];
+ 					if (!keepOld) r.oldValue = null;
+-					(recs[oi] || (recs[oi] = [])).push(r);
++					ob = list[oi];
++					if (ob._queue) ob._queue.push(r); else ob._queue = [r];
+ 					bestK[oi] = undefined; bestOp[oi] = undefined;
+ 				}
+ 				touched.length = 0;
+ 			}
++		};
++		var callQueued = function () {
++			var live = g.__msMutObservers, list, i, ob, q;
++			g.__msMutCallPend = false;
++			if (!live || !live.length) return;
++			/* creation order (DOM); each list is taken at its turn, so
++			 * a record an earlier callback queued for a later observer
++			 * is in that observer's list, and one queued for an observer
++			 * already called waits for a later call */
++			list = live.slice(0);
++			if (list.length > 1) {
++				for (i = 0; i < list.length; i++) list[i] = { o: list[i], n: i };
++				list.sort(function (x, y) {
++					var a1 = x.o._seq, b1 = y.o._seq;
++					if (a1 !== undefined && b1 !== undefined && a1 !== b1) return a1 - b1;
++					return x.n - y.n;
++				});
++				for (i = 0; i < list.length; i++) list[i] = list[i].o;
++			}
+ 			for (i = 0; i < list.length; i++) {
+ 				ob = list[i];
+-				if (!recs[i] || !recs[i].length || !ob._targets || !ob._targets.length) continue;
+-				try { ob._cb(recs[i], ob); } catch (x) {
++				/* disconnected by an earlier callback: its list was
++				 * emptied by disconnect(), and it is off the live list */
++				if (live.indexOf(ob) < 0 || !ob._targets || !ob._targets.length) continue;
++				if (!ob._queue || !ob._queue.length) continue;
++				q = ob._queue; ob._queue = [];
++				try { ob._cb(q, ob); } catch (x) {
+ 					if (g.__vitaReport) g.__vitaReport(x);	/* unit 758 */
+ 					try { g.__msLife('MUTOBS callback THREW ' + ((x && x.message) || x)); } catch (y) { /* */ }
+ 				}
+ 			}
+ 		};
++		var deliver = function () { matchPending(); callQueued(); };
+ 		PV(deliver).__vbCD = true;
++		g.__msMutMatch = matchPending;
++		g.__msMutCall = callQueued;
++		g.__msMutLater = function () {
++			var live = g.__msMutObservers || [], i;
++			if (g.__msMutCallPend) return;
++			for (i = 0; i < live.length; i++) if (live[i]._queue && live[i]._queue.length) {
++				g.__msMutCallPend = g.__msMutScheduleCall();
++				return;
++			}
++		};
+ 		g.__msDeliverMutations = deliver;
+ 	}
+ 	[T, CP].forEach(function (o) {
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6293,9 +6293,15 @@
+ "\t\t * skips the next observer), notified in creation order (DOM; it\n"
+ "\t\t * was first-observe order); one disconnected meanwhile gets\n"
+ "\t\t * nothing. */\n"
+-"\t\tvar deliver = function () {\n"
++"\t\t/* Unit 930: delivery split in two. matchPending() (a) matches the\n"
++"\t\t * pending records once and appends each to its observers' own\n"
++"\t\t * lists; callQueued() (b) calls the callbacks with those lists.\n"
++"\t\t * takeRecords() runs (a) on the C queue flushed by __msMutBuild\n"
++"\t\t * and takes its own list; __msMutLater() then has a job queued\n"
++"\t\t * for the lists of the others. */\n"
++"\t\tvar matchPending = function () {\n"
+ "\t\t\tvar live = g.__msMutObservers, pending = g.__msMutPending.splice(0);\n"
+-"\t\t\tvar list, reg, recs, bestK, bestOp, touched, i, j, k, n, e, a, ob;\n"
++"\t\t\tvar list, reg, bestK, bestOp, touched, i, j, k, n, e, a, ob;\n"
+ "\t\t\tg.__msMutScheduled = false;\n"
+ "\t\t\tif (!live || !live.length || !pending.length) return;\n"
+ "\t\t\tlist = live.slice(0);\n"
+@@ -6330,7 +6336,6 @@
+ "\t\t\tif (typeof g.__msMutHits === 'function') {\n"
+ "\t\t\t\ttry { hitsAll = g.__msMutHits(pending, nodes); } catch (x) { hitsAll = null; }\n"
+ "\t\t\t}\n"
+-"\t\t\trecs = new Array(list.length);\n"
+ "\t\t\tbestK = new Array(list.length);\n"
+ "\t\t\tbestOp = new Array(list.length);\n"
+ "\t\t\ttouched = [];\n"
+@@ -6365,21 +6370,56 @@
+ "\t\t\t\t\tvar oi = touched[e], keepOld = bestOp[oi];\n"
+ "\t\t\t\t\tvar r = {}; for (var key in rec) if (key !== '__msSeq') r[key] = rec[key];\n"
+ "\t\t\t\t\tif (!keepOld) r.oldValue = null;\n"
+-"\t\t\t\t\t(recs[oi] || (recs[oi] = [])).push(r);\n"
++"\t\t\t\t\tob = list[oi];\n"
++"\t\t\t\t\tif (ob._queue) ob._queue.push(r); else ob._queue = [r];\n"
+ "\t\t\t\t\tbestK[oi] = undefined; bestOp[oi] = undefined;\n"
+ "\t\t\t\t}\n"
+ "\t\t\t\ttouched.length = 0;\n"
+ "\t\t\t}\n"
++"\t\t};\n"
++"\t\tvar callQueued = function () {\n"
++"\t\t\tvar live = g.__msMutObservers, list, i, ob, q;\n"
++"\t\t\tg.__msMutCallPend = false;\n"
++"\t\t\tif (!live || !live.length) return;\n"
++"\t\t\t/* creation order (DOM); each list is taken at its turn, so\n"
++"\t\t\t * a record an earlier callback queued for a later observer\n"
++"\t\t\t * is in that observer's list, and one queued for an observer\n"
++"\t\t\t * already called waits for a later call */\n"
++"\t\t\tlist = live.slice(0);\n"
++"\t\t\tif (list.length > 1) {\n"
++"\t\t\t\tfor (i = 0; i < list.length; i++) list[i] = { o: list[i], n: i };\n"
++"\t\t\t\tlist.sort(function (x, y) {\n"
++"\t\t\t\t\tvar a1 = x.o._seq, b1 = y.o._seq;\n"
++"\t\t\t\t\tif (a1 !== undefined && b1 !== undefined && a1 !== b1) return a1 - b1;\n"
++"\t\t\t\t\treturn x.n - y.n;\n"
++"\t\t\t\t});\n"
++"\t\t\t\tfor (i = 0; i < list.length; i++) list[i] = list[i].o;\n"
++"\t\t\t}\n"
+ "\t\t\tfor (i = 0; i < list.length; i++) {\n"
+ "\t\t\t\tob = list[i];\n"
+-"\t\t\t\tif (!recs[i] || !recs[i].length || !ob._targets || !ob._targets.length) continue;\n"
+-"\t\t\t\ttry { ob._cb(recs[i], ob); } catch (x) {\n"
++"\t\t\t\t/* disconnected by an earlier callback: its list was\n"
++"\t\t\t\t * emptied by disconnect(), and it is off the live list */\n"
++"\t\t\t\tif (live.indexOf(ob) < 0 || !ob._targets || !ob._targets.length) continue;\n"
++"\t\t\t\tif (!ob._queue || !ob._queue.length) continue;\n"
++"\t\t\t\tq = ob._queue; ob._queue = [];\n"
++"\t\t\t\ttry { ob._cb(q, ob); } catch (x) {\n"
+ "\t\t\t\t\tif (g.__vitaReport) g.__vitaReport(x);\t/* unit 758 */\n"
+ "\t\t\t\t\ttry { g.__msLife('MUTOBS callback THREW ' + ((x && x.message) || x)); } catch (y) { /* */ }\n"
+ "\t\t\t\t}\n"
+ "\t\t\t}\n"
+ "\t\t};\n"
++"\t\tvar deliver = function () { matchPending(); callQueued(); };\n"
+ "\t\tPV(deliver).__vbCD = true;\n"
++"\t\tg.__msMutMatch = matchPending;\n"
++"\t\tg.__msMutCall = callQueued;\n"
++"\t\tg.__msMutLater = function () {\n"
++"\t\t\tvar live = g.__msMutObservers || [], i;\n"
++"\t\t\tif (g.__msMutCallPend) return;\n"
++"\t\t\tfor (i = 0; i < live.length; i++) if (live[i]._queue && live[i]._queue.length) {\n"
++"\t\t\t\tg.__msMutCallPend = g.__msMutScheduleCall();\n"
++"\t\t\t\treturn;\n"
++"\t\t\t}\n"
++"\t\t};\n"
+ "\t\tg.__msDeliverMutations = deliver;\n"
+ "\t}\n"
+ "\t[T, CP].forEach(function (o) {\n"
+diff --git a/frontends/vita/main.c b/frontends/vita/main.c
+--- a/frontends/vita/main.c
++++ b/frontends/vita/main.c
+@@ -1330,6 +1330,9 @@
+ /* VitaBrowser patch 435: the window the script's commands act on, for
+  * vitasim_page_ready (set every main-loop pass by vitasim_command). */
+ static struct browser_window *vitasim_bw;
++/* unit 930: the page a script's "nav" leaves: "done" right after it took
++ * that one for the new one */
++static struct hlcache_handle *vitasim_nav_from;
+ 
+ /* tools/vita-sim VITA_SIM_SCRIPT "ready": the page's content is current
+  * and converted (READY or DONE). Before that, browser_window_get_content
+@@ -1344,8 +1347,9 @@
+ 	if (vitasim_bw == NULL)
+ 		return 0;
+ 	h = browser_window_get_content(vitasim_bw);
+-	if (h == NULL)
++	if (h == NULL || h == vitasim_nav_from)
+ 		return 0;
++	vitasim_nav_from = NULL;
+ 	st = content_get_status(h);
+ 	/* unit 817: 2 = loaded; an "eval" runs in no page before that */
+ 	return st == CONTENT_STATUS_DONE ? 2 : st == CONTENT_STATUS_READY;
+@@ -1364,6 +1368,9 @@
+ 		nsurl *url;
+ 		if (nsurl_create(cmd + 4, &url) == NSERROR_OK) {
+ 			vita_stats.nav_ms = vita_diag_ms();
++			/* to a place in the page itself: it stays */
++			vitasim_nav_from = strchr(cmd + 4, '#') != NULL ?
++					NULL : browser_window_get_content(bw);
+ 			browser_window_navigate(bw, url, NULL,
+ 				BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
+ 			nsurl_unref(url);

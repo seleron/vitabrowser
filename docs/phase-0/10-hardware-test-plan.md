@@ -40005,3 +40005,21 @@ Found by the same scorecard: github.com/netsurf-browser/netsurf crashed in about
 **Wide run** (928 and 929 together, 999 pages): no other title, no other count; 990 pictures the same, the other nine are pages that show times or are still moving. With junk in what `malloc` gives: the same. ASan on 379 pages: nothing.
 
 **Gate.** gate929.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 930: MutationObserver.takeRecords(), and a record's siblings (worker unit 926, corrected)
+
+`takeRecords()` always gave an empty list, so what editors, lit or htmx take before `disconnect()` was thrown away; `previousSibling` and `nextSibling` of every record were null.
+
+**Now** every observer has a queue of its own. Delivery matches the pending records with all observers (`matchPending`) and then calls the callbacks with their queues (`callQueued`); `takeRecords()` does the first and takes its queue. The siblings are noted when the change is made. A move is two records, the removal first; `replaceChild()` is one record, runs a script in the new node when the old one is out, and no longer removes a node that is replaced by itself.
+
+**Corrected in the review.** (1) `takeRecords()` emptied the queue of every realm, and the records of frames were never delivered: it takes those of its own realm. (2) One flag for "a delivery is owed" served all realms, so a page that went away could have stopped it for good: it is the realm's own now. (3) `disconnect()` matched everything pending each time: 1000 disconnects beside 300 observers took 578 ms, now 13 as before; it need not, since an observer only gets what came after its `observe()`. (4) `replaceChild()` was a second way to change the tree, without the focus and the marks of the first: it is made of `insertBefore()` and `removeChild()` again. (5) Replaced by its own neighbour, it named the moved node as a sibling.
+
+**Test.** `JS-930-take-records` (73 checks) and `JS-930-replace-frames` (23, over HTTP for its frame), the expected values from Chromium; the build before has 29 and 14. ASan is silent on nine pages with observers.
+
+**Left.** A change that is refused throws a `TypeError`, not the `DOMException` with its name (older, all of these functions). `append(a, b)` is two records, one in Chromium.
+
+**Wide run** (1002 pages against 929): no page has other failed checks; 990 pictures are equal, nine differ in pages with timers, streams or printed times, three pages are new or were not in the older run. The same with junk in freed and fresh memory. ASan on 381 pages: no error; one leak, 31 KB in `JS-929-build-cut-short`, which 920, 923 and 924 have as well (about 6 KB for each large frame taken out, a unit of its own).
+
+**The gate was red once, and not by this patch.** `type-rebuild` had no result: the page came after 3.4 s (the machine paused for 1.3 s and again for 1.9 s), the script taps after 3. The pages of that run are waited for now. `done` could not do it: right after a `nav` it took the page still there for the new one (0 ms); in the simulator it waits until another page is there. Proven with a server that answers after 4 s: no result before, the right one now; both builds pass 8 of 8 alone.
+
+**Gate.** gate930.log exit 0, on the stack through the unit before it.
