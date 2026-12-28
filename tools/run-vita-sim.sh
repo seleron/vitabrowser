@@ -1133,6 +1133,8 @@ JS-932-removed-elements file:///app0:/testpages/JS-932-removed-elements.html
 NET-js-932 http://127.0.0.1:$HP/JS-932-random.html
 NET-js-933v http://127.0.0.1:$HP/JS-933-vectors.html
 NET-js-933u http://127.0.0.1:$HP/JS-933-usual.html
+NET-js-935a http://127.0.0.1:$HP/JS-935-attributes.html
+NET-js-935p http://127.0.0.1:$HP/JS-935-pictures.html?loop
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3828,7 +3830,7 @@ echo "  JS-723-sib-parent: ${sp723r:-no result} (XP723: 17/17 passed); parents b
 [ -n "$sp723seg" ] && printf '%s\n' "$sp723seg" | grep -o '\[js\] XP723 [0-9]* FAIL.*' | sed 's/^/  /'
 [ "$sp723r" = "XP723: 17/17 passed" ] && [ "${sp723p:-0}" -eq 11 ] && [ "${sp723c:-0}" -eq 2 ] && [ "$sp723d" = 0 ] || fail "the parent a sibling rule names"
 # Unit 723b: a change inside an element that is and stays display: none
-# rebuilds nothing (10 changes here), and shows once the element does; one
+# rebuilds nothing (11 changes here; 10 before unit 935), and shows once the element does; one
 # moved in from where it showed leaves the page. Unit 737 marks the parent
 # such an element leaves, so its box goes in place: before, both moves were
 # declined and the whole page was built again (9 changes, 2 declines).
@@ -3837,9 +3839,9 @@ hd723r=$(printf '%s\n' "$hd723seg" | sed -n 's/.*\[js\] \(XH723: [0-9]*\/[0-9]* 
 hd723n=$(printf '%s\n' "$hd723seg" | grep -c 'below a hidden element, nothing to rebuild' || true)
 hd723m=$(printf '%s\n' "$hd723seg" | grep -c 'an element moved from where it showed into a hidden one' || true)
 hd723d=$(fl_rows JS-723-hidden CSS-723-hidden-ref)
-echo "  JS-723-hidden: ${hd723r:-no result} (XH723: 21/21 passed); changes answered with nothing ${hd723n} (10), moves in that were declined ${hd723m} (0); rows differing from the parse-time build ${hd723d} (0)"
+echo "  JS-723-hidden: ${hd723r:-no result} (XH723: 21/21 passed); changes answered with nothing ${hd723n} (11), moves in that were declined ${hd723m} (0); rows differing from the parse-time build ${hd723d} (0)"
 [ -n "$hd723seg" ] && printf '%s\n' "$hd723seg" | grep -o '\[js\] XH723 [0-9]* FAIL.*' | sed 's/^/  /'
-[ "$hd723r" = "XH723: 21/21 passed" ] && [ "${hd723n:-0}" -eq 10 ] && [ "${hd723m:-1}" -eq 0 ] && [ "$hd723d" = 0 ] || fail "changes inside a hidden element"
+[ "$hd723r" = "XH723: 21/21 passed" ] && [ "${hd723n:-0}" -eq 11 ] && [ "${hd723m:-1}" -eq 0 ] && [ "$hd723d" = 0 ] || fail "changes inside a hidden element"
 # Unit 719: heights of 37 blocks, and where the line after starts, with a <br> at the end of an inline element.
 s719r=$(pgseg CSS-719-trailing-br | sed -n 's/.*\[js\] \(BR719: [0-9]*\/[0-9]* passed\).*/\1/p' | tail -1)
 echo "  CSS-719-trailing-br: ${s719r:-no result} (BR719: 39/39 passed)"
@@ -5373,6 +5375,13 @@ u933=$(pgseg NET-js-933u | grep -o 'gw title: L933: .*' | tail -1)
 echo "  NET-js-933v (JS-933-vectors): ${v933:-no result} (gw title: L933V: 41/41); NET-js-933u (JS-933-usual): ${u933:-no result} (gw title: L933: page 66/66, worker 66/66)"
 [ "$v933" = "gw title: L933V: 41/41" ] || fail "crypto.subtle against published vectors (JS-933-vectors)"
 [ "$u933" = "gw title: L933: page 66/66, worker 66/66" ] || fail "crypto.subtle as libraries call it (JS-933-usual)"
+# Unit 935: attributes changed alone in a turn, broken pictures and new addresses (values are Chromium's; before: 41/51 and 4/26)
+for p935 in "a L935: 51/51" "p L935P: 26/26"; do
+	r935=$(pgseg NET-js-935${p935%% *} | grep -o 'gw title: L935.*' | tail -1)
+	echo "  NET-js-935${p935%% *}: ${r935:-no result} (gw title: ${p935#* })"
+	pgseg NET-js-935${p935%% *} | grep -o 'BAD935P* .*' | sort -u | head -9 | cut -c1-300 | sed 's/^/  /' || true
+	[ "$r935" = "gw title: ${p935#* }" ] || fail "attributes and pictures changed by a script (935${p935%% *})"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

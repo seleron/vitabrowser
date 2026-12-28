@@ -1,0 +1,429 @@
+# netsurf: a picture's new address, its alt text, and attributes only the box builder reads (patch 935)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 933)
+#
+# A script's change of nothing but attributes was dropped when no style sheet names one of them: img.src = ..., the width of
+# an iframe or a canvas, a colspan, anything in an <svg>. Now not when the box builder, the layout or a painter reads the
+# attribute from the element (html_rl_attr_draws).
+# A picture that failed keeps its alt text at every rebuild and is not asked for again each time; the text has a line and a
+# width also when it stands alone; the same address set again is tried again (ten times at most: onerror="this.src=..." with
+# a file that is missing has no end). Past a page's first ten pictures a new address was never fetched: the queue took the
+# picture before, moved to the new box, for it. A picture without its src goes. One that is hidden loads its new address.
+diff --git a/content/handlers/html/box_special.c b/content/handlers/html/box_special.c
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -2226,6 +2226,21 @@
+ 	return true;
+ }
+ 
++/* Unit 935: its src is gone: nothing to fetch any more */
++static void macsurf_lazyimg_drop(html_content *content, struct dom_node *node)
++{
++	struct lazyimg_entry **p = &g_lazyimg_head, *e;
++
++	for (; (e = *p) != NULL; p = &e->next)
++		if (e->content == content && e->node == node) {
++			*p = e->next;
++			dom_node_unref(e->node);
++			nsurl_unref(e->url);
++			free(e);
++			return;
++		}
++}
++
+ /* Frontend hook (main.c update handler, after browser_window_redraw): fetch any
+  * queued image whose box is within (viewport + margin), drop dead ones, leave
+  * off-screen images queued for a later scroll. scroll_y / viewport_h are the
+@@ -2378,6 +2393,7 @@
+ 	dom_string *s;
+ 	dom_exception err;
+ 	nsurl *url;
++	bool broken;
+ 	enum css_width_e wtype;
+ 	enum css_height_e htype;
+ 	css_fixed value = 0;
+@@ -2419,13 +2435,22 @@
+ 		return false;
+ 
+ 	if (url == NULL) {
++		html_image_gone(content, n, NULL);	/* unit 935 */
++		macsurf_lazyimg_drop(content, n);
+ 		if (box->length == 0)
+ 			box_image_no_source(n, box);	/* unit 726 */
+ 		return true;
+ 	}
+ 
++	/* Unit 935: this element's fetch of it has failed: the box is as
++	 * html_object_failed left the last one, its alt text a line's text.
++	 * Every rebuild asked the server again, and until the answer came
++	 * the text was gone. */
++	broken = html_image_known_broken(content, n, url);
++
+ 	/* start fetch */
+-	box->flags |= IS_REPLACED;
++	if (!broken)
++		box->flags |= IS_REPLACED;
+ 
+ 	/* fixes929 - if this URL has been loaded before (this page, an earlier
+ 	 * visit, or the tree we are rebuilding), we already know how big it is.
+@@ -2433,7 +2458,7 @@
+ 	 * first layout is correct and stays correct however the fetch goes. */
+ 	{
+ 		int mw = 0, mh = 0;
+-		if (macsurf_imgdims_lookup(url, &mw, &mh)) {
++		if (!broken && macsurf_imgdims_lookup(url, &mw, &mh)) {
+ 			box->obj_w = mw;
+ 			box->obj_h = mh;
+ 		}
+@@ -2449,12 +2474,18 @@
+ 	 * drain the queue. The long tail still defers, keeping the fixes738 win
+ 	 * for galleries and below-fold thumbnails. */
+ 	g_img_ctor_total++; /* fixes934 - construct census */
+-	if (content->img_eager_budget > 0) {
++	if (broken) {
++		ok = true;
++	} else if (content->img_eager_budget > 0) {
+ 		content->img_eager_budget--;
+ 		g_img_ctor_eager++;
+ 		ok = html_fetch_object(content, url, box, image_types, false);
+ 	} else if (macsurf_lazyimg_defer(content, n, url)) {
+ 		g_img_ctor_lazy++;
++		/* unit 935: with the picture before in its new box the queue
++		 * took it for loaded: past a page's first ten pictures no
++		 * new src was ever fetched */
++		html_image_gone(content, n, url);
+ 		ok = true;
+ 	} else {
+ 		g_img_ctor_eager++; /* alloc-fail fallback fetches immediately */
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -4089,6 +4089,11 @@
+ 			continue;
+ 		}
+ 
++		if (o->img_gone) {	/* unit 935 */
++			o->next = drop; drop = o; retired++;
++			o = next;
++			continue;
++		}
+ 		o->box = newbox;
+ 
+ 		/* fixes972/973b (lifecycle Stage 1) - DEDUPE, preferring the
+@@ -7567,7 +7572,8 @@
+ 		} else {
+ 			newbox = node != NULL ? box_for_node(node) : NULL;
+ 		}
+-		if (newbox == NULL || html_rl_box_under(newbox, old_root)) {
++		if (newbox == NULL || html_rl_box_under(newbox, old_root) ||
++		    o->img_gone) {	/* unit 935 */
+ 			o->next = drop;
+ 			drop = o;
+ 			retired++;
+@@ -19780,6 +19786,67 @@
+ 	return false;
+ }
+ 
++/* Unit 935: does this attribute change what is drawn although no style sheet
++ * asks for it? The box builder, the layout, the UA's presentational hints and
++ * the SVG painter read these from the element itself. A batch with nothing but
++ * attributes was dropped unless a sheet knew one of them: `img.src = ...` alone
++ * in its turn did nothing, nor did an iframe's height, a canvas's width, a
++ * cell's colspan, anything in an <svg>. */
++int html_rl_attr_draws(void *vnode, const char *name);
++int html_rl_attr_draws(void *vnode, const char *name)
++{
++	static const char *const any[] = {
++		"width", "height", "alt", "border", "align", "valign",
++		"nowrap", "bgcolor", "background", "color", "face", "size",
++		"cellpadding", "cellspacing", "colspan", "rowspan", "span",
++		"rules", "frame", "frameborder", "noshade", "hspace", "vspace",
++		"clear", "start", "reversed", "rows", "cols", "wrap",
++		"multiple", "label", "placeholder", "poster", "data", "open",
++		"hidden", "dir", "text", NULL
++	};
++	/* these only on the elements that show them; what a script says with
++	 * a <script>'s src or a <link>'s type is nothing to draw, a frame's
++	 * src goes its own way (unit 763) */
++	static const struct { const char *attr, *tags; } some[] = {
++		{ "src", " img input embed " },
++		{ "srcset", " img source " }, { "sizes", " img source " },
++		{ "media", " source " },
++		{ "type", " input ol ul li source " },
++		{ "value", " input li progress meter " },
++		{ "min", " progress meter " }, { "max", " progress meter " }
++	};
++	dom_string *tag = NULL, *ns = NULL;
++	char pad[16];
++	int i, r = 0;
++
++	if (vnode == NULL || name == NULL || html_rl_attr_inert(name))
++		return 0;
++	for (i = 0; any[i] != NULL; i++)
++		if (strcasecmp(name, any[i]) == 0)
++			return 1;
++	if (dom_node_get_namespace((dom_node *) vnode, &ns) == DOM_NO_ERR &&
++	    ns != NULL) {
++		r = dom_string_isequal(ns, dom_namespaces[DOM_NAMESPACE_SVG]);
++		dom_string_unref(ns);
++	}
++	if (r)
++		return 1;
++	for (i = 0; i < (int) (sizeof(some) / sizeof(some[0])); i++)
++		if (strcasecmp(name, some[i].attr) == 0)
++			break;
++	if (i == (int) (sizeof(some) / sizeof(some[0])) ||
++	    dom_node_get_node_name((dom_node *) vnode, &tag) != DOM_NO_ERR ||
++	    tag == NULL)
++		return 0;
++	if (dom_string_byte_length(tag) + 3 <= sizeof(pad)) {
++		snprintf(pad, sizeof(pad), " %.*s ",
++			(int) dom_string_byte_length(tag), dom_string_data(tag));
++		r = strcasestr(some[i].tags, pad) != NULL;
++	}
++	dom_string_unref(tag);
++	return r;
++}
++
+ /* Unit 922: the slot attribute of a shadow host's child, or the name of a
+  * <slot>: the element goes to another place, or to none */
+ static bool html_rl_attr_moves_slot(dom_node *n, const char *name)
+@@ -19810,6 +19877,7 @@
+ 
+ int html_reconvert_local_attr(struct content *base_c, void *vnode,
+ 		const char *attr_name);
++static bool html_rl_below_hidden(html_content *c, dom_node *node, bool moved);	/* unit 935 */
+ int html_reconvert_local_attr(struct content *base_c, void *vnode,
+ 		const char *attr_name)
+ {
+@@ -19817,6 +19885,14 @@
+ 
+ 	if (html_rl_attr_moves_slot((dom_node *)vnode, attr_name))
+ 		return 1;
++	/* Unit 935: no box will be built that asks for an <img>'s new image
++	 * where it is hidden: it loads all the same */
++	if (attr_name != NULL && strcasecmp(attr_name, "src") == 0 &&
++	    box_for_node((dom_node *) vnode) == NULL &&
++	    html_rl_below_hidden((html_content *) base_c, (dom_node *) vnode,
++			false))
++		html_image_fetch_hidden((html_content *) base_c,
++				(dom_node *) vnode);
+ 	/* Patch 468: an inert attribute (data-*, aria-*, role ...) that no
+ 	 * sheet can see (310's gate let it through) on an element whose own
+ 	 * box is an object or replaced (youtube's display:block <img>:
+@@ -19851,7 +19927,8 @@
+ 	     strcasecmp(attr_name, "colspan") == 0 ||
+ 	     strcasecmp(attr_name, "rowspan") == 0 ||
+ 	     strcasecmp(attr_name, "rows") == 0 ||
+-	     strcasecmp(attr_name, "cols") == 0))
++	     strcasecmp(attr_name, "cols") == 0 ||
++	     strcasecmp(attr_name, "nowrap") == 0))	/* unit 935 */
+ 		return 1;
+ 	html_rl_attr_mark_node = html_rl_attr_inert(attr_name) ?
+ 		(dom_node *) vnode : NULL;
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -194,6 +194,20 @@
+ struct svgtiny_diagram;
+ const struct svgtiny_diagram *html_image_svg(struct content *c,
+ 		struct dom_node *node, int *nw, int *nh);
++/** Unit 935: the <img>'s fetch of this URL has failed and nothing asked for it
++ * again: its box shows the alt text, no second fetch. */
++bool html_image_known_broken(struct html_content *c, struct dom_node *node,
++		struct nsurl *url);
++/** Unit 935: the <img> gets a box with no source, or with one that is fetched
++ * when it comes into view (url): another picture its old box has is not for the
++ * new one. */
++void html_image_gone(struct html_content *c, struct dom_node *node,
++		struct nsurl *url);
++/** Unit 935: a script sets an <img>'s src. If that is the image it has, its
++ * load event comes again; a broken one is forgotten and to be fetched again
++ * (true: the box has to be built again for that). */
++bool html_image_src_set(struct content *c, struct dom_node *node,
++		const char *src);
+ /** Fire the queued image events now (before window load). */
+ void html_image_flush_events(struct html_content *c);
+ /** Free the table (at content destruction). */
+@@ -233,6 +247,9 @@
+ 	 * sets the old box tree aside; an entry without it at the relink was
+ 	 * made by the new tree's construction */
+ 	bool reconvert_old;
++	/** unit 935: its <img> was built again without a source: the picture
++	 * goes with the old box */
++	bool img_gone;
+ };
+ 
+ 
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -7646,6 +7646,9 @@
+ /* does an inline element's own box show without content? */
+ static bool la_inline_shows(const struct box *b)
+ {
++	/* unit 935: a broken image's alt text (of an image box: no BOX_TEXT) */
++	if (b->text != NULL && b->length > 0)
++		return true;
+ 	return b->margin[LEFT] != 0 || b->margin[RIGHT] != 0 ||
+ 		b->padding[LEFT] != 0 || b->padding[RIGHT] != 0 ||
+ 		b->border[LEFT].width != 0 || b->border[RIGHT].width != 0;
+diff --git a/content/handlers/html/object.c b/content/handlers/html/object.c
+--- a/content/handlers/html/object.c
++++ b/content/handlers/html/object.c
+@@ -177,6 +177,12 @@
+ 	}
+ 
+ 	box->flags &= ~IS_REPLACED;
++	if (box->text != NULL && !(box->flags & REPLACE_DIM)) {
++		/* unit 935: the alt text has not been measured: the width is
++		 * the picture's, 0 */
++		box->width = UNKNOWN_WIDTH;
++		box->flags &= ~MEASURED;
++	}
+ 	layout_memo_forget(box);	/* unit 879 */
+ 
+ 	/* mirror html_object_done's invalidation walk so the next
+@@ -1549,6 +1555,7 @@
+ 			}
+ 
+ 			dup->box = box;
++			dup->img_gone = false;	/* unit 935 */
+ 			if (done) {
+ 				/* Already decoded: link it into the (possibly
+ 				 * rebuilt) box now. No event is still owed, so
+@@ -1710,8 +1717,13 @@
+ 	int w, ht;		/**< natural size when loaded */
+ 	bool queued;		/**< its event waits to be fired */
+ 	bool fired;		/**< the event for url has been queued */
++	unsigned char again;	/**< unit 935: times a script set url again */
+ };
+ 
++/** Unit 935: how often. onerror="this.src='missing.png'" never ends in other
++ * browsers: a request and a rebuild each time. */
++#define IMG_AGAIN_MAX 10
++
+ static void img_fire_cb(void *p);
+ 
+ /* A superseded fetch's handle: released from img_fire_cb, never aborted
+@@ -2106,6 +2118,59 @@
+ 	dom_string_unref(src);
+ }
+ 
++/* exported interface documented in html/html.h */
++bool html_image_known_broken(html_content *c, dom_node *node, nsurl *url)
++{
++	struct html_img_state *s = img_find(c, node);
++
++	return s != NULL && s->state == 2 && s->h == NULL && s->url != NULL &&
++		nsurl_compare(s->url, url, NSURL_COMPLETE);
++}
++
++/* exported interface documented in html/html.h */
++void html_image_gone(html_content *c, dom_node *node, nsurl *url)
++{
++	struct content_html_object *o;
++
++	for (o = c->object_list; o != NULL; o = o->next)
++		if (!o->background && o->content != NULL && o->box != NULL &&
++		    o->box->node == node && (url == NULL || o->url == NULL ||
++		    !nsurl_compare(o->url, url, NSURL_COMPLETE)))
++			o->img_gone = true;
++}
++
++/* exported interface documented in html/html.h */
++bool html_image_src_set(struct content *cc, dom_node *node, const char *src)
++{
++	html_content *c = (html_content *) cc;
++	struct html_img_state *s;
++	nsurl *url = NULL;
++	bool same;
++
++	/* one with no box is html_image_fetch_detached's */
++	if (c == NULL || node == NULL || src == NULL || c->base_url == NULL ||
++	    (s = img_find(c, node)) == NULL || s->url == NULL ||
++	    s->h != NULL || s->state == 0 || box_for_node(node) == NULL ||
++	    img_src_join(c, src, &url) != NSERROR_OK)
++		return false;
++	same = nsurl_compare(s->url, url, NSURL_COMPLETE);
++	nsurl_unref(url);
++	if (!same) {
++		s->again = 0;
++		return false;
++	}
++	if (s->again >= IMG_AGAIN_MAX)
++		return false;
++	s->again++;
++	if (s->state == 1) {
++		img_queue(s);
++		return false;
++	}
++	s->state = 0;
++	s->fired = false;
++	return true;
++}
++
+ /* VitaBrowser unit 714: may the engine have chosen another URL than src for
+  * this <img>? With a srcset, or in a <picture>, it picks a candidate. */
+ static bool img_has_candidates(dom_node *node)
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -2342,17 +2342,23 @@
+ 		if (action != MACSURF_RENDER_FULL) {
+ 			extern int html_rl_attr_local_ok(struct content *c,
+ 					void *node, const char *attr_name);
++			extern int html_rl_attr_draws(void *node,
++					const char *attr_name);	/* unit 935 */
+ 			int j2, needs = 0;
+ 			if ((g_pending[i].kind == MACOS9_DOMMUT_SETATTRIBUTE ||
+ 			     g_pending[i].kind == MACOS9_DOMMUT_REMOVEATTRIBUTE) &&
+-			    !html_rl_attr_local_ok(c, g_pending[i].node,
+-						   g_pending[i].attr_name))
++			    (!html_rl_attr_local_ok(c, g_pending[i].node,
++						   g_pending[i].attr_name) ||
++			     html_rl_attr_draws(g_pending[i].node,
++						g_pending[i].attr_name)))
+ 				needs = 1;
+ 			for (j2 = 0; !needs && j2 < g_pending[i].extra_n; j2++)
+ 				if ((g_pending[i].extra[j2].kind == MACOS9_DOMMUT_SETATTRIBUTE ||
+ 				     g_pending[i].extra[j2].kind == MACOS9_DOMMUT_REMOVEATTRIBUTE) &&
+-				    !html_rl_attr_local_ok(c, g_pending[i].extra[j2].node,
+-							   g_pending[i].extra[j2].attr_name))
++				    (!html_rl_attr_local_ok(c, g_pending[i].extra[j2].node,
++							   g_pending[i].extra[j2].attr_name) ||
++				     html_rl_attr_draws(g_pending[i].extra[j2].node,
++							g_pending[i].extra[j2].attr_name)))
+ 					needs = 1;
+ 			if (needs)
+ 				action = MACSURF_RENDER_FULL;
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7699,7 +7699,11 @@
+ 		if (!qjs_ctl_property)
+ 			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 				old_ds ? dom_string_data(old_ds) : NULL);
+-		if (gerr == DOM_NO_ERR && qjs_attr_same(old_ds, val_cstr))
++		bool again = strcasecmp(name_cstr, "src") == 0 &&
++			html_image_src_set(qjs_get_content_for_ctx(ctx),
++				(dom_node *) el, val_cstr);	/* unit 935 */
++		if (gerr == DOM_NO_ERR && qjs_attr_same(old_ds, val_cstr) &&
++		    !again)
+ 			attr_kind = -1;	/* patch 426: no change, no mark */
+ 		/* Patch 186 - a class change carries its pre-mutation value so
+ 		 * the local rebuild can compare old vs new class sets.
+@@ -10496,7 +10500,12 @@
+ 				st->node, NULL, NULL, name_cstr,
+ 				old_ds != NULL ? dom_string_data(old_ds) : NULL,
+ 				NULL, NULL);
+-		if (gerr == DOM_NO_ERR && qjs_attr_same(old_ds, val_cstr))
++		bool again = strcasecmp(name_cstr, "src") == 0 &&
++			html_image_src_set(qjs_get_content_for_ctx(
++				st->bind->child->ctx), st->node,
++				val_cstr);	/* unit 935 */
++		if (gerr == DOM_NO_ERR && qjs_attr_same(old_ds, val_cstr) &&
++		    !again)
+ 			;	/* patch 426: no change, no mark */
+ 		else if (attr_kind == MACOS9_DOMMUT_SETATTR_CLASS)
+ 			qjs_mark_dom_dirty2(st->bind->child->ctx,

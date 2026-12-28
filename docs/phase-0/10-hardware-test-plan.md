@@ -40097,3 +40097,25 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Left.** Refused with NotSupportedError: signing with ECDSA or RSA, private keys read or written, wrapKey and unwrapKey, Ed25519 and X25519 (not in the Vita's mbedTLS), AES-CBC, AES-CTR, AES-KW, RSA-OAEP. AES keys of 192 bits work here, Chromium refuses them. A CryptoKey cannot be sent to a worker or kept in IndexedDB. All of it runs on the script thread: PBKDF2 with hundreds of thousands of rounds will hold a Vita for seconds.
 
 **Gate.** gate933.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 935: pictures and sizes changed by scripts
+
+**Found** while looking into the slow server's random pages (worker unit 931), where broken pictures had lost their text.
+
+**1. Dropped changes.** A script's changes are collected and answered together. If there were only attributes among them and no style sheet names one, there was "nothing to draw". So `img.src = 'other.png'` alone in its turn did nothing: no request, no `load`. The same for the size of a picture, a frame or a canvas, `colspan`, a table's `border`, `alt`, the attributes in an `<svg>`. `JS-935-attributes` sets 51 of them, one at a time, and compares with an element made that way: 19 were right, now 51. The idiom `onerror="this.src='fallback.png'"` broke with this about unit 865: until then the error came early enough for the first layout to pick the new address up.
+
+**2. The eleventh picture.** A page's first ten pictures are fetched at once, later ones when they come into view. For those a new `src` was put into the queue and then taken for loaded, because the picture before had been moved to the new box. A carousel on a page with many pictures never went on.
+
+**3. Broken pictures.** The text in their place had no line when it stood alone, and no width. It went at each rebuild, and the server was asked for the missing file again each time. Now the failure is remembered for the element and its address. Setting the same address again tries again, as in browsers, ten times at most.
+
+**4.** A picture whose `src` is taken away goes. One that is hidden loads a new address and fires `load`. Setting the address a loaded picture has fires `load` again.
+
+**Tests.** `JS-935-attributes` 51/51, `JS-935-pictures` 26/26; Chromium the same (the endless `onerror` apart). Before: 41 and 4.
+
+**Wide run** (935 to 945 together, 1,019 pages against 933): one page had other failed checks, by 942, corrected there; 993 of 1,007 pictures are equal, the rest are pages with timers, streams or printed times, and `JS-886-root-style`, which ends without a background and now shows none. ASan on 398 pages: no error; one leak, 31 KB of a frame's document in `JS-929-build-cut-short`, known before.
+
+**Left.** An `<object>` whose file is missing shows the server's error page, not its own content. An `<object>` or `<embed>` picture has no height for a moment after a full rebuild. A broken picture with a given size shows its text in a box of that size; Chromium drops the size. A new width or height builds the whole page again (910); it could be done in place.
+
+**Gate.** `JS-723-hidden` counts 11 changes answered with nothing instead of 10: an attribute set inside a hidden element is seen now, and needs no rebuild. `JS-817-nav` waits 100 ms instead of 300 before it goes on: the run takes a page for finished after 700 ms of quiet, and it went on after 728.
+
+**Gate.** gate935.log exit 0, on the stack through the unit before it.
