@@ -1,0 +1,157 @@
+# netsurf: a frame that comes or goes leaves the listeners of the page around it alone (patch 941)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 938)
+#
+# The table of registered listeners and the event types with one were cleared at the end of any realm, also a frame's first,
+# empty document. Now what belongs to that realm goes. document.textContent is null.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -6143,10 +6143,9 @@
+  * ref, THEN clear the entry. */
+ /* fixes1008 - defined further down (next to qjs_dom_register_listener, which
+  * is what feeds them), used here at realm teardown. */
+-static void qjs_reg_clear(void);
++static void qjs_reg_sweep(void);
+ static void qjs_reg_forget(dom_node *node);	/* unit 932 */
+ static int qjs_reg_exists(dom_node *node, const char *type, int capture);
+-static void qjs_evgate_reset(void);
+ 
+ static void qjs_wrap_drain(JSRuntime *rt)
+ {
+@@ -6194,9 +6193,9 @@
+ 	/* fixes1008 - the registration set and the event-type gate are both keyed
+ 	 * to this realm's nodes, so they die with it. Leaving the set behind
+ 	 * would let a RECYCLED node address look already-registered, and its
+-	 * listeners would silently never reach libdom. */
+-	qjs_reg_clear();
+-	qjs_evgate_reset();
++	 * listeners would silently never reach libdom. Unit 941: this realm's,
++	 * not those of the page it was a frame in. */
++	qjs_reg_sweep();
+ 	/* Unit 938: when the next collection is due went by these too (a page of
+ 	 * 20000 elements was left, and the next could forget as many) */
+ 	if (s_wrap_due > 4096 && (unsigned int) kept < s_wrap_due)
+@@ -17736,13 +17735,12 @@
+  * registration means the handler never runs at all.
+  * =================================================================== */
+ #define QJS_REG_BUCKETS 1024	/* unit 932: 64 */
+-#define QJS_REG_TYPELEN 32
+ 
+ struct qjs_reg_entry {
+ 	dom_node *node;
+-	char type[QJS_REG_TYPELEN];
+ 	int capture;
+ 	struct qjs_reg_entry *next;
++	char type[];	/* unit 941: whole; one of 32 or more was never found */
+ };
+ 
+ static struct qjs_reg_entry *s_reg_buckets[QJS_REG_BUCKETS];
+@@ -17766,15 +17764,14 @@
+ 		}
+ 		e = e->next;
+ 	}
+-	e = (struct qjs_reg_entry *)malloc(sizeof(struct qjs_reg_entry));
++	e = malloc(sizeof(*e) + strlen(type) + 1);
+ 	if (e == NULL) return 0;
+ 	for (w = s_wrap_buckets[qjs_wrap_hash(node)]; w != NULL; w = w->next)
+ 		if (w->node == node)	/* unit 932: of any runtime */
+ 			w->reg = true;
+ 	e->node = node;
+ 	e->capture = capture;
+-	strncpy(e->type, type, QJS_REG_TYPELEN - 1);
+-	e->type[QJS_REG_TYPELEN - 1] = '\0';
++	strcpy(e->type, type);
+ 	e->next = s_reg_buckets[h];
+ 	s_reg_buckets[h] = e;
+ 	s_reg_n_registered++;
+@@ -17803,22 +17800,46 @@
+ 	return 0;
+ }
+ 
+-/* Realm teardown: the nodes are going away, so the set must go with them or a
+- * recycled node address would look pre-registered and its listeners would
+- * never reach libdom. Called from qjs_wrap_drain. */
+-static void qjs_reg_clear(void)
++/* Realm teardown: the nodes are going away, so their entries must go with them
++ * or a recycled node address would look pre-registered and its listeners would
++ * never reach libdom. Called from qjs_wrap_drain, when the realm's wrappers and
++ * its owner record are gone.
++ *
++ * Unit 941: what is left are the elements that still have a wrapper and the
++ * documents of live realms. All entries went, and all types with them, when any
++ * frame did (or its first, empty document): the page around it got no more
++ * scroll, pointer, input or key events until it registered a new listener of
++ * the type, and el.onclick = f registered a second time, so that every handler
++ * of the element ran twice. */
++static void qjs_reg_sweep(void)
+ {
+ 	unsigned int i;
++
++	qjs_evgate_reset();
++	s_reg_n_registered = 0;
+ 	for (i = 0; i < QJS_REG_BUCKETS; i++) {
+-		struct qjs_reg_entry *e = s_reg_buckets[i];
+-		while (e != NULL) {
+-			struct qjs_reg_entry *n = e->next;
+-			free(e);
+-			e = n;
++		struct qjs_reg_entry **p = &s_reg_buckets[i], *e;
++
++		while ((e = *p) != NULL) {
++			struct qjs_realm_owner *o = g_qjs_realm_owners;
++			struct qjs_wrap_entry *w =
++				s_wrap_buckets[qjs_wrap_hash(e->node)];
++
++			while (w != NULL && w->node != e->node)
++				w = w->next;
++			while (w == NULL && o != NULL &&
++			       (dom_node *) o->document != e->node)
++				o = o->next;
++			if (w == NULL && o == NULL) {
++				*p = e->next;
++				free(e);
++				continue;
++			}
++			qjs_evgate_add(e->type);
++			s_reg_n_registered++;
++			p = &e->next;
+ 		}
+-		s_reg_buckets[i] = NULL;
+ 	}
+-	s_reg_n_registered = 0;
+ }
+ 
+ /* Unit 932: has it any? */
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6481,6 +6481,12 @@
+ "\t\treturn !!(r && (n === r || (typeof r.contains === 'function' && r.contains(n))));\n"
+ "\t}\n"
+ "\tfn(d, 'contains', docContains);\n"
++"\t/* unit 941: a document has none (the element's getter threw here, and\n"
++"\t * with it any loop over document's properties) */\n"
++"\t[d, g.Document && g.Document.prototype].forEach(function (o) {\n"
++"\t\tif (o) Object.defineProperty(o, 'textContent', { configurable: true, enumerable: true,\n"
++"\t\t\tget: function () { return null; }, set: function () { } });\n"
++"\t});\n"
+ "\tfn(d, 'compareDocumentPosition', function (other) {\n"
+ "\t\tif (other === d) return 0;\n"
+ "\t\t/* CONTAINED_BY | FOLLOWING for a node in the document;\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6480,6 +6480,12 @@
+ 		return !!(r && (n === r || (typeof r.contains === 'function' && r.contains(n))));
+ 	}
+ 	fn(d, 'contains', docContains);
++	/* unit 941: a document has none (the element's getter threw here, and
++	 * with it any loop over document's properties) */
++	[d, g.Document && g.Document.prototype].forEach(function (o) {
++		if (o) Object.defineProperty(o, 'textContent', { configurable: true, enumerable: true,
++			get: function () { return null; }, set: function () { } });
++	});
+ 	fn(d, 'compareDocumentPosition', function (other) {
+ 		if (other === d) return 0;
+ 		/* CONTAINED_BY | FOLLOWING for a node in the document;

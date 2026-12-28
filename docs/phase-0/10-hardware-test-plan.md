@@ -40191,3 +40191,21 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Tests.** `JS-939-collect`, 24 checks, Chromium the same; 23 before. Calls, closures and objects are as fast as before.
 
 **Gate.** gate939.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 941: a frame and the listeners of the page around it
+
+**Found** by reading, on the way from 938. The engine knows which event types have a listener, so that the pointer's and the page's events cost nothing where nobody listens, and which elements are registered with libdom for which type. Both tables were cleared whenever a realm ended: a frame that was removed, and also the empty document a frame has before its own arrives.
+
+**What it did.** With the frame's first own listener the table of types was no longer empty but had only the frame's. `scroll`, `pointerdown`, `mousedown`, `input`, `change`, `keyup` and `dblclick` of the page were not sent from then on, until the page registered another listener of the type. And with the elements forgotten, `el.onclick = f` registered a second time: every handler of that element ran twice for each event, a menu opened and closed again.
+
+**Now** the entries of the realm that ends go: those whose element has no script object any more and that are not a live page's document. The types are made from what remains. Types of 32 letters and more are found again (they were cut off when stored).
+
+**Also.** `document.textContent` is null. The getter threw, and with it any loop that reads all properties of the document.
+
+**Tests.** `JS-941-frame-listeners`: 11 checks, Chromium the same; the build before does not reach the end of the page.
+
+**Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
+
+**Left.** The document of a frame that has loaded is a stub for the scripts of the page around it: about 60 methods are missing (`addEventListener`, `createDocumentFragment`, `write`). Only a frame a script made and left empty has a whole one.
+
+**Gate.** gate941.log exit 0, on the stack through the unit before it.
