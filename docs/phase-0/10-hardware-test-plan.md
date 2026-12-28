@@ -40257,3 +40257,21 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
 
 **Gate.** gate944.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 945: rules for the root element itself
+
+**Measured** on theguardian.com, after 943: the class of the scroll lock has a rule for `<html>` too, and the walk that was to look at a few elements took all 5,520, 119 ms. A subject that the root can match ruled the scope out, because everything inherits from the root.
+
+**Now** the walk decides, after it has selected the root: a custom property, or anything an element inherits from it (font size, colour, direction ...), changes: every element, as before. Else what the rules can match, and the children of the root, which may say `inherit`. For added style sheets as well.
+
+**Measured again** (simulator, 1,200 rows): ten switches 133 ms instead of 378.
+
+**Tests.** `JS-945-root-style`: 24 classes and 8 sheets, on and off, each compared with the page built afresh: 66 checks, Chromium the same, and the build before too (it was right, only slow). The gate also counts the scoped walks.
+
+**The gate** loads its network pages with 16 processes now (7 minutes instead of 10). A page's own count of a counter that goes on (`SELSTAT`) was wrong when a process began at that page; `merge-shards.py` keeps the count from before it.
+
+**Two older checks** (`JS-root-scope`, `JS-sheet-scope2`) now expect two scoped walks each: their rule for `<html>` changes nothing that is inherited.
+
+**Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
+
+**Gate.** gate945.log exit 0, on the stack through the unit before it.

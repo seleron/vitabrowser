@@ -1173,6 +1173,7 @@ NET-js-941 http://127.0.0.1:$HP/JS-941-frame-listeners.html
 JS-942-batches http://127.0.0.1:$HP/JS-942-batches.html
 JS-943-scroll-lock http://127.0.0.1:$HP/JS-943-scroll-lock.html
 JS-944-sheets-in-the-parse http://127.0.0.1:$HP/JS-944-sheets-in-the-parse.html
+JS-945-root-style http://127.0.0.1:$HP/JS-945-root-style.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3004,12 +3005,14 @@ echo "  JS-data-img: ${dir:-no result} (DATAIMG: 11/11 passed)"
 # and node_is_visited's answer for the element being selected is
 # computed once per selection (SELSTAT vmemo). SELSTAT is cumulative and
 # logged at each load's box + cascade done: a page's count is its last
-# line minus the last line before it.
+# line minus the last line before it: the warm-up's (SHARDWARM, see
+# merge-shards.py) when a worker's range begins at the page (unit 945).
 selstat_delta() {
 	awk -v pg="$1" -v f="$2" '
 	function val(s,   m) { if (match(s, " " f "=[0-9]+")) { m = substr(s, RSTART + length(f) + 2, RLENGTH - length(f) - 2); return m + 0 } return -1 }
 	$0 ~ " page [0-9]+/[0-9]+ " pg ": navigate" { on = 1; next }
 	on && / page [0-9]+\/[0-9]+ [^ ]+: navigate/ { on = 0; done = 1 }
+	/SHARDWARM SELSTAT / { v = val($0); if (v >= 0 && !on && !done) before = v; next }
 	/LIFE SELSTAT / { v = val($0); if (v < 0) next; if (on) last = v; else if (!done) before = v }
 	END { if (last == "") print "none"; else print last - (before == "" ? 0 : before) }' "$R/netsurf.log"
 }
@@ -5461,6 +5464,12 @@ echo "  JS-944-sheets-in-the-parse: ${r944:-no result} (gw title: L944: 15/15), 
 [ "$r944" = "gw title: L944: 15/15" ] || fail "measuring between style sheets (JS-944-sheets-in-the-parse)"
 [ "$n944" -le 3 ] || fail "each style sheet in the parse builds the page again (JS-944-sheets-in-the-parse)"
 [ "$w944" = 0 ] || fail "early boxes that stayed: their style sheets are forgotten (JS-944-sheets-in-the-parse)"
+# Unit 945: rules for <html> itself, by a class and by a sheet (Chromium: the same values)
+r945=$(pgseg JS-945-root-style | grep -o 'gw title: L945.*' | tail -1)
+n945=$(pgseg JS-945-root-style | grep -c 'LIFE rebuild local: .* scoped to' || true)
+echo "  JS-945-root-style: ${r945:-no result} (gw title: L945: 66/66), $n945 scoped walks (40 or more)"
+[ "$r945" = "gw title: L945: 66/66" ] || fail "rules for the root element (JS-945-root-style)"
+[ "$n945" -ge 40 ] || fail "a rule for the root element cascades every element (JS-945-root-style)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -6849,7 +6858,9 @@ echo "  JS-struct-case: rows $k537r (0), uppercase :LAST-CHILD sibling restyled 
 # elements a selector naming the changed class could reach (subject
 # compounds): "rs-on" scoped to 3 subjects, 3 elements re-cascaded, 604
 # outside the scope, #c1 restyled in place. "rs-two" (a subject the root
-# matches) walks every element. A skipped element's libcss data is reset:
+# matches) walked every element until unit 945: it changes nothing that is
+# inherited, so it is scoped as well (JS-945-root-style has those that are
+# not). A skipped element's libcss data is reset:
 # a filler given class "later" afterwards still matches
 # "html.rs-on .later" (without the reset: 20 rows wrong). stackoverflow's
 # root class change: 1411 elements, 88 ms -> 2 elements.
@@ -6858,8 +6869,8 @@ k538seg=$(pgseg JS-root-scope)
 k538s=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: scoped to" || true)
 k538o=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: [0-9]* elements outside the scope" || true)
 k538i=$(printf '%s\n' "$k538seg" | grep -c "LIFE rebuild local: root change: 1 element(s) restyled in place (3 elements re-cascaded" || true)
-echo "  JS-root-scope: rows $k538r (0), scoped root changes ${k538s} (1), walks with elements outside the scope ${k538o} (1), #c1 restyled in place by the scoped walk ${k538i} (1)"
-[ "$k538r" = 0 ] && [ "${k538s:-0}" -eq 1 ] && [ "${k538o:-0}" -eq 1 ] && [ "${k538i:-0}" -eq 1 ] || fail "a root class change's walk scoped"
+echo "  JS-root-scope: rows $k538r (0), scoped root changes ${k538s} (2), walks with elements outside the scope ${k538o} (2), #c1 restyled in place by the scoped walk ${k538i} (1)"
+[ "$k538r" = 0 ] && [ "${k538s:-0}" -eq 2 ] && [ "${k538o:-0}" -eq 2 ] && [ "${k538i:-0}" -eq 1 ] || fail "a root class change's walk scoped"
 # Patch 539: custom properties through the whole-document walk. A class
 # on <html> sets --v / --w (the root's computed style unchanged), and a
 # <style> added later sets --v on #late: the boxes whose style stays take
@@ -6891,15 +6902,15 @@ echo "  JS-root-var: sheet change hands down to exactly 1 box ${k540s} (1), cust
 # <link>ed sheet found settled at a later <head> change is the one added:
 # the walk re-cascades its selectors' subjects only (2 elements, 204
 # outside), .added-x restyled in place; a sheet styling <html> (a subject
-# the root matches) walks everything. (The walk skipped outright -- no
+# the root matches) is scoped as well since unit 945. (The walk skipped outright -- no
 # sheet added or gone -- is stackoverflow's: 1383 elements, 96 ms.)
 k541r=$(fl_rows JS-sheet-scope2 CSS-sheet-scope2-ref)
 k541seg=$(pgseg JS-sheet-scope2)
 k541s=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: scoped to 1 selector subject(s) of the added sheet(s)" || true)
 k541i=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: 1 element(s) restyled in place (2 elements re-cascaded" || true)
 k541o=$(printf '%s\n' "$k541seg" | grep -c "LIFE rebuild local: sheet change: [0-9]* elements outside the scope" || true)
-echo "  JS-sheet-scope2: rows $k541r (0), walks scoped to an added sheet ${k541s} (1), .added-x restyled in place with 2 elements re-cascaded ${k541i} (1), walks with elements outside the scope ${k541o} (1)"
-[ "$k541r" = 0 ] && [ "${k541s:-0}" -eq 1 ] && [ "${k541i:-0}" -eq 1 ] && [ "${k541o:-0}" -eq 1 ] || fail "a sheet change's walk against the boxes' sheets"
+echo "  JS-sheet-scope2: rows $k541r (0), walks scoped to an added sheet ${k541s} (2), .added-x restyled in place with 2 elements re-cascaded ${k541i} (1), walks with elements outside the scope ${k541o} (2)"
+[ "$k541r" = 0 ] && [ "${k541s:-0}" -eq 2 ] && [ "${k541i:-0}" -eq 1 ] && [ "${k541o:-0}" -eq 2 ] || fail "a sheet change's walk against the boxes' sheets"
 # Patch 542 (unit 655): the mirror of 541 for REMOVALS -- a <style> and a
 # <link> removed after layout, styling elements (inherited properties,
 # descendant and sibling selectors, a cascade fallback). The removal

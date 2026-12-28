@@ -25,7 +25,11 @@ the next one (or the worker's "pass N summary"). A worker's warm-up page (its
 are its dumps (warm-*.plot): since patch 672 the warm-up runs the whole
 per-page flow, because the first page's NAV: DONE writes the audit block
 (JSSYNC, the sheet censuses) that counts what the warm-up page did after it
-loaded, and the gate reads that block in the first page's chunk. Exits
+loaded, and the gate reads that block in the first page's chunk. The warm-up's
+last SELSTAT line is kept as a "SHARDWARM SELSTAT" line at the head of the
+first page's chunk (unit 945): its counters go on through a process, and a page's
+own count is its line minus the one before it (selstat_delta in the gate), which
+was another worker's when a range began at the page. Exits
 1, saying why, when a worker's log is missing its pass N or a page index
 appears twice.
 
@@ -46,6 +50,7 @@ NAVNAME = re.compile(r' page \d+/\d+ (\S+): navigate')
 REF = re.compile(r'-ref(-|$)')
 WARM = re.compile(r'screen: AUTOTEST shard warm-up')
 STAMP = re.compile(r'^(?:DIAG )?\[\s*([\d.]+)\]')
+SELSTAT = re.compile(r'LIFE SELSTAT ')
 SUMMARY_N = re.compile(r'pass N summary ')
 INTERACT = re.compile(r'screen: AUTOTEST interaction')
 LOGS = ('log.txt', 'netsurf.log')
@@ -76,7 +81,9 @@ def worker_parts(lines, name):
     starts = [i for i in range(p, end) if SCREEN.search(lines[i])]
     header = lines[p:starts[0]] if starts else lines[p:end]
     w = first(header, WARM)
+    warm = []
     if w is not None:
+        warm = [ln for ln in header[w:] if SELSTAT.search(ln)][-1:]
         header = header[:w]
     chunks = []
     for j, a in enumerate(starts):
@@ -91,6 +98,9 @@ def worker_parts(lines, name):
         if idx is None:
             sys.exit(f'merge-shards: {name}: a page chunk at line {a + 1} '
                      f'has no "page N/M NAME: navigate" line')
+        if warm:
+            chunk = [chunk[0], warm[0].replace('LIFE SELSTAT ', 'SHARDWARM SELSTAT ')] + chunk[1:]
+            warm = []
         chunks.append((idx, chunk))
     summary = [lines[s]] if s is not None else []
     return header, chunks, summary
