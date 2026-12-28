@@ -40336,3 +40336,23 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** 1,022 pages with 935 to 948 against the build before 947: 1,008 pictures of 1,020 equal, the others show times or an order of arrival; no title worse. The slow server with 400 seeds: all right (53 were not, before 947).
 
 **Gate.** gate948.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 951: a select in a restyled flex box
+
+**Measured** while looking for what builds theguardian.com's page again twice a load (that was a frame, see 954): a flex or grid box that changes its style is built again alone (372), but a `<select>` in it ruled that out, because the build adds the options from the DOM to the control that is there. The whole page was built again.
+
+**Now** the options, the choice and an open menu are taken off the control when its box lets go of it; the build reads them from the DOM, which has what the user chose. Forms are sent from the DOM.
+
+**Also** two walks through the whole tree that only wrote to the log: the search for one site's slider (36 ms of guardian's load) is off, and the page map is made only if the log takes it.
+
+**Measured again** (simulator, 1,500 rows): ten changes 17 ms instead of 84.
+
+**Tests.** `JS-951-select-in-flex`: 14 checks, Chromium the same. The gate also checks that no such change has the whole page built again.
+
+**An older page** (`JS-704-nested-marks`): its case with a select is rebuilt in place now (9 nested changes answered instead of 7), so it has a seventh case with a file input, which still is not.
+
+**Left.** File and image inputs in such a box still do. The log now says which control it was.
+
+**Wide run** with 951 to 956 in one build, 1,030 pages against the build before them: 1,010 pictures equal, 8 pages are new, the other 12 show times or an order of arrival; the 10 pages with failed rows are the 10 from before. The slow server with 100 seeds: all right.
+
+**Gate.** gate951.log exit 0, on the stack through the unit before it.

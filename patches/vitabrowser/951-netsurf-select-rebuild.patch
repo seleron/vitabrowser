@@ -1,0 +1,195 @@
+# netsurf: a flex or grid box with a <select> in it is restyled alone, not with the whole page (patch 951)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 948)
+#
+# Its options are taken off the control first; the build adds them again from the DOM.
+# Two searches of the whole tree for the log are gone (one site's element; the page map when nothing is written).
+diff --git a/content/handlers/html/form.c b/content/handlers/html/form.c
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -2117,6 +2117,25 @@
+ 
+ 
+ /* exported interface documented in html/form_internal.h */
++void form_select_clear_options(struct form_control *control)
++{
++	struct form_option *option, *next;
++
++	for (option = control->data.select.items; option; option = next) {
++		next = option->next;
++		free(option->text);
++		free(option->value);
++		free(option);
++	}
++	control->data.select.items = control->data.select.last_item = NULL;
++	control->data.select.current = NULL;
++	control->data.select.num_items = control->data.select.num_selected = 0;
++	if (control->data.select.menu != NULL)
++		form_free_select_menu(control);
++}
++
++
++/* exported interface documented in html/form_internal.h */
+ void form_free_control(struct form_control *control)
+ {
+ 	struct form_control *c;
+@@ -2131,23 +2150,8 @@
+ 		free(control->last_synced_value);
+ 	}
+ 
+-	if (control->type == GADGET_SELECT) {
+-		struct form_option *option, *next;
+-
+-		for (option = control->data.select.items; option;
+-				option = next) {
+-			next = option->next;
+-			NSLOG(netsurf, INFO,
+-			      "select option:%p text:%p value:%p", option,
+-			      option->text, option->value);
+-			free(option->text);
+-			free(option->value);
+-			free(option);
+-		}
+-		if (control->data.select.menu != NULL) {
+-			form_free_select_menu(control);
+-		}
+-	}
++	if (control->type == GADGET_SELECT)
++		form_select_clear_options(control);
+ 
+ 	if (control->type == GADGET_TEXTAREA ||
+ 			control->type == GADGET_TEXTBOX ||
+diff --git a/content/handlers/html/form_internal.h b/content/handlers/html/form_internal.h
+--- a/content/handlers/html/form_internal.h
++++ b/content/handlers/html/form_internal.h
+@@ -250,6 +250,12 @@
+  */
+ void form_free_select_menu(struct form_control *control);
+ 
++/**
++ * Forget the options of a select control and its open menu (unit 951): the box
++ * build adds them again from the DOM, which also has what is selected.
++ */
++void form_select_clear_options(struct form_control *control);
++
+ 
+ /**
+  * Redraw an opened select menu.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -671,6 +671,7 @@
+  * Capped at 40 dumps, one per section, so it is a handful of lines rather than
+  * a firehose. Turn it off again once the hero is understood. */
+ #define MACSURF_PAGEMAP 1
++extern bool vita_diag_engine_verbose(void);	/* unit 951: vita/diag.h */
+ #define MACSURF_PAGEMAP_MAX_DUMPS 40
+ 
+ static long macsurf_pagemap_dumps = 0;
+@@ -1084,6 +1085,12 @@
+ 	dom_element *root = NULL;
+ 	dom_node *slider = NULL;
+ 
++#ifndef MACSURF_SLIDER_PROBE
++	/* unit 951: it searched the whole tree of every page for one site's
++	 * element, for a line in the log */
++	(void) c; (void) when; (void) nav_dumps; (void) root; (void) slider;
++	return;
++#endif
+ 	if (c == NULL || c->document == NULL) return;
+ 	if (strcmp(when, "ready") == 0) nav_dumps = 0;
+ 	if (nav_dumps >= MACSURF_SLIDER_MAX_DUMPS) return;
+@@ -1365,6 +1372,7 @@
+ 	(void) when;
+ 	return;
+ #endif
++	if (!vita_diag_engine_verbose()) return;	/* unit 951 */
+ 	if (strcmp(when, "ready") == 0) nav_dumps = 0;
+ 	/* fixes1093 - stays at 3. The whole-page pagemap is context; the
+ 	 * targeted html_slider_probe carries this round's question and has its
+@@ -7468,7 +7476,7 @@
+  * form_gadget_sync_with_dom, checkedness by the element) and the build
+  * reads it back; a form-owned control is found again and its old widget
+  * freed (box_textarea_create_textarea), an orphan made again. Not a
+- * select (its options would be added to the control again), a file input
++ * file input
+  * or an image input (an object). */
+ static bool html_rl_gadget_rebuildable(const struct form_control *g)
+ {
+@@ -7482,6 +7490,7 @@
+ 	case GADGET_CHECKBOX:
+ 	case GADGET_RADIO:
+ 	case GADGET_HIDDEN:
++	case GADGET_SELECT:	/* unit 951: options and selection from the DOM */
+ 		return true;
+ 	default:
+ 		return false;
+@@ -7546,6 +7555,8 @@
+ 			if (b->gadget->form != NULL) {
+ 				if (b->gadget->box == b)
+ 					b->gadget->box = NULL;
++				if (b->gadget->type == GADGET_SELECT)
++					form_select_clear_options(b->gadget);
+ 				b->gadget = NULL;
+ 				n++;
+ 			}
+@@ -19492,8 +19503,13 @@
+ 	/* patch 428: frames below it are carried over too
+ 	 * (html_rl_frames_carry) -- rte's carousel holds its video frame */
+ 	if ((ob->gadget != NULL && !html_rl_gadget_rebuildable(ob->gadget)) ||
+-	    HTML_RL_FRAME(ob) || html_rl_subtree_controls(ob->children))
++	    HTML_RL_FRAME(ob) || html_rl_subtree_controls(ob->children)) {
++		/* (which one: a form_control_type, unit 951) */
++		macsurf_debug_log_writef("LIFE rebuild local: the control or "
++			"frame: own %d, frame %d", ob->gadget != NULL ?
++			(int) ob->gadget->type : -1, HTML_RL_FRAME(ob) ? 1 : 0);
+ 		RL_FNO("restyled flex or grid box holds controls or frames");
++	}
+ 	if (old_class != html_rl_class_same &&	/* patch 404 */
+ 	    html_rl_class_sibling_risk(c, (dom_element *)el, old_class)) {
+ 		/* patch 448: the parent, built again whole */
+diff --git a/content/handlers/html/macsurf_frontend_stubs.c b/content/handlers/html/macsurf_frontend_stubs.c
+--- a/content/handlers/html/macsurf_frontend_stubs.c
++++ b/content/handlers/html/macsurf_frontend_stubs.c
+@@ -369,6 +369,13 @@
+ 	(void) nav_id;
+ }
+ 
++/* unit 951: vita/diag.c has the real one */
++__attribute__((weak)) int vita_diag_engine_verbose(void);
++__attribute__((weak)) int vita_diag_engine_verbose(void)
++{
++	return 1;
++}
++
+ __attribute__((weak)) void macsurf_qjs_emit_timer_profile(void)
+ {
+ }
+diff --git a/frontends/vita/diag.c b/frontends/vita/diag.c
+--- a/frontends/vita/diag.c
++++ b/frontends/vita/diag.c
+@@ -1044,6 +1044,11 @@
+ 	fprintf(engine_log, "MS %s\n", msg);
+ }
+ 
++bool vita_diag_engine_verbose(void)
++{
++	return engine_log != NULL && verbose_log;
++}
++
+ void macsurf_debug_log_writef(const char *fmt, ...)
+ {
+ 	va_list ap;
+diff --git a/frontends/vita/diag.h b/frontends/vita/diag.h
+--- a/frontends/vita/diag.h
++++ b/frontends/vita/diag.h
+@@ -130,6 +130,9 @@
+ /** Unit 858: whether the logs are to have all there is (enginelog.cfg: "full"). */
+ bool vita_diag_full(void);
+ 
++/** Unit 951: is a line of the engine's traces written at all? */
++bool vita_diag_engine_verbose(void);
++
+ /** Flush the engine log to the card; stops logging past its size cap. */
+ void vita_diag_engine_flush(void);
+ 

@@ -1177,6 +1177,7 @@ JS-945-root-style http://127.0.0.1:$HP/JS-945-root-style.html
 JS-946-read-selectors http://127.0.0.1:$HP/JS-946-read-selectors.html
 JS-947-pictures-late http://127.0.0.1:$HP/JS-947-pictures-late.html
 JS-948-pictures-cut http://127.0.0.1:$HP/JS-948-pictures-cut.html
+JS-951-select-in-flex http://127.0.0.1:$HP/JS-951-select-in-flex.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3771,15 +3772,16 @@ echo "  JS-704-struct-wide: ${sw704r:-no result} (XW704: 6/6 passed); parents bu
 [ -n "$sw704seg" ] && printf '%s\n' "$sw704seg" | grep -o '\[js\] XW704 [0-9] FAIL.*' | sed 's/^/  /'
 [ "$sw704r" = "XW704: 6/6 passed" ] && [ "${sw704p:-0}" -eq 4 ] && [ "$sw704d" = 0 ] || fail "structural rules whose flip reaches further than their outer compound"
 # Unit 704b: a batch answers a change on an element before the changes inside
-# it, and those are then in its rebuild: 7 of them on this page. Not the
-# element's own (3, 4), nor one outside (1).
+# it, and those are then in its rebuild: 9 of them on this page (7 before
+# unit 951, which rebuilds what holds a select). Not the element's own (3, 4),
+# nor one outside (1), nor those in what cannot be rebuilt (7, a file input).
 nm704seg=$(pgseg JS-704-nested-marks)
 nm704r=$(printf '%s\n' "$nm704seg" | sed -n 's/.*\[js\] \(XN704: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
 nm704c=$(printf '%s\n' "$nm704seg" | sed -n 's/.*LIFE rebuild local: \([0-9]*\) changes* inside a subtree built whole earlier in the batch.*/\1/p' | awk '{s+=$1} END {print s+0}')
 nm704d=$(fl_rows JS-704-nested-marks CSS-704-nested-marks-ref)
-echo "  JS-704-nested-marks: ${nm704r:-no result} (XN704: 6/6 passed); changes answered by their ancestor's rebuild ${nm704c} (7); rows differing from the parse-time build ${nm704d} (0)"
+echo "  JS-704-nested-marks: ${nm704r:-no result} (XN704: 7/7 passed); changes answered by their ancestor's rebuild ${nm704c} (9); rows differing from the parse-time build ${nm704d} (0)"
 [ -n "$nm704seg" ] && printf '%s\n' "$nm704seg" | grep -o '\[js\] XN704 [0-9] FAIL.*' | sed 's/^/  /'
-[ "$nm704r" = "XN704: 6/6 passed" ] && [ "${nm704c:-0}" -eq 7 ] && [ "$nm704d" = 0 ] || fail "nested changes in one batch: the outer one first, the inner ones in it"
+[ "$nm704r" = "XN704: 7/7 passed" ] && [ "${nm704c:-0}" -eq 9 ] && [ "$nm704d" = 0 ] || fail "nested changes in one batch: the outer one first, the inner ones in it"
 # Unit 708: a script that changes the page and measures it again and again in
 # one run gets the answers of the page as it is then, not of its first
 # measurement; and one that never stops doing so is held to a time limit.
@@ -5488,6 +5490,12 @@ set -- $b948; g948=$(( ${2:-999} - ${1:-0} ))
 echo "  JS-948-pictures-cut: ${r948:-no result} (gw title: L948: ok), bitmaps ${1:-?} to ${2:-?} (12 more at most)"
 [ "$r948" = "gw title: L948: ok" ] || fail "pictures of a page that was left hold the connections (JS-948-pictures-cut)"
 [ "$g948" -le 12 ] || fail "bitmaps of pictures cut off stay (JS-948-pictures-cut)"
+# Unit 951: a <select> in a flex box that is restyled (Chromium: 14/14); the whole page was built again
+r951=$(pgseg JS-951-select-in-flex | grep -o 'gw title: L951.*' | tail -1)
+n951=$(pgseg JS-951-select-in-flex | grep -c 'declined (restyled flex or grid box holds controls' || true)
+echo "  JS-951-select-in-flex: ${r951:-no result} (gw title: L951: 14/14), whole rebuilds for the control $n951 (0)"
+[ "$r951" = "gw title: L951: 14/14" ] || fail "a select in a restyled flex box (JS-951-select-in-flex)"
+[ "$n951" -eq 0 ] || fail "a select has the whole page built again (JS-951-select-in-flex)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
