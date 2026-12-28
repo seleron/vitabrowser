@@ -374,11 +374,40 @@ bg_slow() {
 	echo $s_rc > "$S2/rc"
 }
 
-FORMS_JOB=; SLOW_JOB=
+# bg_slow937: unit 937 -- pages of the seeded slow server
+# (tools/vita-sim/slowserve.py): pieces of any size with pauses, what they
+# load in any order, scripts that change them meanwhile. Each checks its own
+# texts, and that a rebuild of its body leaves every rectangle where it was.
+SEEDS937="1 2 6 10 13 15 16 17 20 22 23 24"
+bg_slow937() {
+	S9="$OUT/slow937"
+	rm -rf "$S9"; mkdir -p "$S9"
+	P9="${SLOW937_PORT:-31760}"
+	python3 "$ROOT/tools/vita-sim/slowserve.py" "$P9" > "$S9/server.log" 2>&1 &
+	SP9=$!; sleep 1
+	i=0; wave9=""
+	for s9 in $SEEDS937; do
+		i=$((i + 1))
+		D9="$S9/s$s9"; mkdir -p "$D9/ux0:data/VitaBrowser"
+		ln -s "$OUT/run/app0:" "$D9/app0:"; echo off > "$D9/ux0:data/VitaBrowser/netlog.cfg"
+		printf 'seen 1 60000 gw title: L9 \nwait 300\nquit\n' > "$D9/s.txt"
+		( r9=0; cd "$D9" && VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$D9/s.txt" \
+			VITA_SIM_OUT="$D9" VITA_SIM_REMOTE_PORT=$((P9 + i)) \
+			timeout 90 "$NS/nsvita-sim" "http://127.0.0.1:$P9/page?seed=$s9" \
+			> "$D9/out" 2>&1 || r9=$?; echo $r9 > "$D9/rc" ) &
+		wave9="$wave9 $!"
+		if [ $((i % 6)) -eq 0 ]; then wait $wave9 || true; wave9=""; fi
+	done
+	[ -z "$wave9" ] || wait $wave9 || true
+	kill $SP9 2>/dev/null || true
+}
+
+FORMS_JOB=; SLOW_JOB=; SLOW937_JOB=
 if [ "${GATE_SERIAL:-0}" != 1 ]; then
 	bg_forms > "$OUT/bg-forms.log" 2>&1 & FORMS_JOB=$!
 	bg_slow > "$OUT/bg-slow.log" 2>&1 & SLOW_JOB=$!
-	BG_JOBS="$FORMS_JOB $SLOW_JOB"
+	bg_slow937 > "$OUT/bg-slow937.log" 2>&1 & SLOW937_JOB=$!
+	BG_JOBS="$FORMS_JOB $SLOW_JOB $SLOW937_JOB"
 	echo "  (forms + Vita's-pace runs started in the background: jobs $BG_JOBS)"
 fi
 
@@ -5388,6 +5417,7 @@ r936=$(pgseg NET-js-936 | grep -o 'gw title: L936.*' | tail -1)
 echo "  NET-js-936: ${r936:-no result} (gw title: L936: 37/37)"
 pgseg NET-js-936 | grep -o 'R936 BAD .*' | sort -u | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r936" = "gw title: L936: 37/37" ] || fail "very deep trees (JS-936-deep)"
+
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -8021,6 +8051,19 @@ grep -q 'page NET-dns-hang settled' "$R/log.txt" || dbad=$((dbad + 1))
 # marked sends the last (it sent both).
 echo "== scriptless form submissions =="
 if [ "${GATE_SERIAL:-0}" = 1 ]; then bg_forms; else wait $FORMS_JOB || true; fi
+# Unit 937: the pages of the seeded slow server (bg_slow937 above)
+if [ "${GATE_SERIAL:-0}" = 1 ]; then bg_slow937; else wait $SLOW937_JOB || true; fi
+n937=0; w937=0
+for s9 in $SEEDS937; do
+	w937=$((w937 + 1)); D9="$OUT/slow937/s$s9"
+	t9=$(grep -ao 'gw title: L9 .*' "$D9/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+	case "$(cat "$D9/rc" 2>/dev/null) $t9" in
+	"0 gw title: L9 ok"*) n937=$((n937 + 1));;
+	*) echo "  slow937: seed $s9: rc $(cat "$D9/rc" 2>/dev/null) ${t9:-no result}";;
+	esac
+done
+echo "  slow937: $n937 of $w937 slow pages keep their texts and their layout"
+[ "$n937" = "$w937" ] || fail "pages of the seeded slow server (unit 937)"
 FS="$OUT/forms"; FU="$FS/q\"uote é.dat"
 frc=$(cat "$FS/rc" 2>/dev/null || echo 99)
 bind_note "$FS"

@@ -40137,3 +40137,17 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
 
 **Gate.** gate936.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 937: slow pages made from a seed
+
+**Why.** 928 and 929 were bugs of data and timers arriving in the middle of a build. The scorecard found them, not the gate, whose pages arrive at once.
+
+**What** (worker unit 931). `tools/vita-sim/slowserve.py`: `/page?seed=N` is a page of 200 to 4,000 elements in blocks, floats, flex, tables, lists, forms, frames, sent in pieces of 1 byte to 100 KB with pauses, cut in the middle of tags and characters; style sheets, scripts, pictures and frames come in any order, some never; scripts move, hide and measure meanwhile. The page checks at its end that every text is where it was and that a rebuild of the body leaves each rectangle as it was. Twelve seeds run in the gate.
+
+**Corrected in review.** The worker's page took pictures for done that had not been asked for yet (they are far below the screen) and called half of its seeds a bug of the layout. The page now brings each picture to the screen first. What was left of it were the lost texts of broken pictures: 935.
+
+**Sweep.** 400 seeds with 935 to 946: 347 are right. In the other 53 the pages' own check found a picture whose text or size was missing until the next rebuild; that is 947. 150 seeds under ASan: no use of what was freed; PNG pictures that were cut off leak (948). The gate's twelve seeds have no broken picture; 947 adds some that do.
+
+**Also.** `html_reconvert_local_change`: when a rebuilt line is declined, new boxes that a picture's entry has moved to are kept until the full rebuild; they were freed. By reading only: no page reaches it.
+
+**Gate.** gate937.log exit 0, on the stack through the unit before it.
