@@ -1187,6 +1187,7 @@ JS-955-site http://127.0.0.1:$HP/JS-955-site.html
 JS-956-css-text http://127.0.0.1:$HP/JS-956-css-text.html
 JS-957-has-reach http://127.0.0.1:$HP/JS-957-has-reach.html
 JS-959-font-scope http://127.0.0.1:$HP/JS-959-font-scope.html
+JS-960-cut-files file:///app0:/testpages/JS-960-cut-files.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5548,6 +5549,11 @@ r959=$(pgseg JS-959-font-scope | grep -o 'gw title: L959.*' | tail -1)
 k959=$(pgseg JS-959-font-scope | grep -oE 'L959 (two|three) (begin|end)|LIFE layout kept: .*\(960x[0-9]*\)' | awk '/begin/ { on = 1; next } / end/ { on = 0; next } on { n++; if ($7 + 0 >= 3000) k++ } END { print (n >= 2 && k == n) ? "kept" : "laid out again (" k + 0 " of " n + 0 ")" }')
 echo "  JS-959-font-scope: ${r959:-no result}, $k959 (gw title: L959: 9/9, kept)"
 [ "$r959" = "gw title: L959: 9/9" ] && [ "$k959" = kept ] || fail "a frame's web fonts and the page's layout (JS-959-font-scope)"
+# Unit 960: pictures from cut off and absurd files are drawn or left out, 16 answers (Chromium: the same); two GIFs with a frame and no picture ended the browser
+r960=$(pgseg JS-960-cut-files | grep -o 'gw title: L960.*' | tail -1)
+echo "  JS-960-cut-files: ${r960:-no result} (gw title: L960: 16/16)"
+pgseg JS-960-cut-files | grep -o 'L960 BAD.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r960" = "gw title: L960: 16/16" ] || fail "pictures from cut off files (JS-960-cut-files)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

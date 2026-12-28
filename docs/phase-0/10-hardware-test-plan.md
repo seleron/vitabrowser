@@ -40482,3 +40482,19 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run** (957 and 959 together): 1,033 pages against 956: 1,015 pictures the same, 3 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server.
 
 **Gate.** gate959.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 960: damaged pictures and fonts
+
+**Why.** Pictures and fonts come from anywhere, and nothing had tried what happens with broken ones. 44 valid files (PNG, JPEG, WebP, GIF, BMP, ICO, SVG, TTF, WOFF, WOFF2) were damaged at random: bytes changed, cut off, doubled, left out; in SVGs the numbers. 56 of them on a page, as pictures, backgrounds, on a canvas and as fonts. 60 pages under the memory checker: 2 ended the browser, 2 had an overflow.
+
+**Now.** A GIF can have a frame that is not to be shown and no other. libnsgif decodes that "OK" and without a bitmap, and drawing it read through NULL. That counts as a failed picture now: the alt text. An SVG with a `viewBox` like `0 0 1 1e9` took sizes out of an int, and the layout went on with that; such a ratio ends at 100000 : 1 and sizes from files at 33554431, Chromium's largest.
+
+**Tests.** The same 60 pages and 360 others: no report. `JS-960-cut-files`: a GIF cut off after each byte, the two that ended the browser, seven `viewBox`es, 16 checks, Chromium the same; the build before ends with a segmentation fault.
+
+**Left.** A flex item that is an SVG without a size does not keep to its `max-height`.
+
+**ASan** (960 to 963 together, the final build): 469 pages, no report; 40 pages of damaged files and 40 seeds of random calls, no report; 48 random sessions with the leak check: no use after free, in 7 of them a small document left over (2 to 42 KB; also there before these units).
+
+**Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
+
+**Gate.** gate960.log exit 0, on the stack through the unit before it.
