@@ -912,3 +912,35 @@ example 0.742, claude 0.771, stackoverflow 0.806.
 | youtube | 98.1 | **93.9** | 0.9 | 0.7 |
 
 Two sites fell, and both are bugs of ours: **github** (crash; unit 929) and **wpnews** (text from freed memory since 861; unit 928). youtube 98.1 -> 93.9 is not one: in this load translucent things were a shade lighter (search field 243, not 242, which puts its edge below the ink threshold), probably a fade that had not ended; in two more loads of each build all four have the same colours. oldreddit is blocked in both. The other sites are within 1.2 points, and most are ready as soon or sooner (oldreddit and textfiles were not). One load per site and build, so single Done times are rough.
+
+## 2026-12-28 -- patch 964 against 924 (same Chromium pictures, 17:46 to 17:52)
+
+Averages as the script prints them (sites that block the browser left out): 924 **91.4**, 964 **98.1**; over all 21 rows 87.6 and 93.6.
+
+| site | 924 | 964 | done 924 (s) | done 964 (s) |
+|---|---|---|---|---|
+| archwiki | 99.9 | **99.9** | 0.6 | 0.6 |
+| bbc | 0.0 | **97.6** | - | 2.4 |
+| claude | 99.3 | **99.3** | 0.4 | 0.6 |
+| cnnlite | 98.9 | **98.9** | 0.2 | 0.3 |
+| ddglite | 76.1 | **76.1** | 0.1 | 0.1 |
+| example | 98.8 | **98.8** | 0.1 | 0.1 |
+| github | 99.6 | **99.6** | 1.4 | 1.2 |
+| google | 61.0 | **88.6** | 0.4 | 0.5 |
+| guardian | 96.1 | **96.1** | 0.8 | 1.1 |
+| hackernews | 94.4 | **95.5** | 0.8 | 0.7 |
+| jquery | 99.2 | **99.2** | 0.2 | 0.2 |
+| mdn | 99.2 | **99.2** | 0.3 | 0.3 |
+| oldreddit | 26.3 | **26.3** | 10.9 | 0.1 |
+| python | 97.6 | **97.6** | 0.2 | 0.2 |
+| rte | 99.0 | **99.0** | 0.3 | 1.4 |
+| stackoverflow | 98.6 | **98.6** | 0.3 | 0.3 |
+| textfiles | 99.0 | **99.0** | 0.3 | 0.4 |
+| wikipedia | 99.1 | **99.1** | 1.2 | 1.2 |
+| wpblog | 99.7 | **99.7** | 3.7 | 3.5 |
+| wpnews | 99.6 | **99.6** | 1.8 | 1.9 |
+| youtube | 98.1 | **98.1** | 0.8 | 0.7 |
+
+Most of the gain is one row. **bbc** ended 924 with a crash: a picture's entry pointed at a box that was gone (`html_rl_box_under`). 924 has loaded bbc before, so it comes and goes. 937 closed one such way, found by reading; whether it is this one is not proven. 964 loaded and left bbc 7 times without it. Without bbc the 20 other rows: 92.0 and 93.4, from google (61.0 to 88.6, its page differs from load to load) and hackernews. oldreddit blocks the browser (both).
+
+**The first run of the day, on 963, had 0 for rte, guardian and stackoverflow**: a crash that 961 brought in, fixed in 964. After 964, 44 live sites were loaded and left under the address checker: no report but four int overflows in the layout, harmless.
