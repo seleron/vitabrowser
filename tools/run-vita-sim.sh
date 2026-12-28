@@ -1204,6 +1204,9 @@ JS-963-sheets http://127.0.0.1:$HP/JS-963-sheets.html
 JS-964-late-script file:///app0:/testpages/JS-964-late-script.html
 JS-965-formstate file:///app0:/testpages/JS-965-formstate.html
 JS-965-notnot file:///app0:/testpages/JS-965-notnot.html
+JS-966-local file:///app0:/testpages/JS-966-local.html
+JS-966-random file:///app0:/testpages/JS-966-random.html?from=1&n=6
+JS-966-chains file:///app0:/testpages/JS-966-chains.html?from=110&n=30
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2835,14 +2838,15 @@ echo "  JS-only-child: rows differing from the parse-time build $ocr (0); :only-
 [ "$ocr" = 0 ] && [ "${ocn:-0}" -ge 2 ] && [ "${ocf:-0}" -ge 3 ] || fail ":only-* rules that cannot flip"
 # Patch 505: a sibling combinator inside :not() / :is() / :where() is read as
 # a rule of the sheet (it made the whole sheet conservative): its real risks
-# still rebuild the parent, and an unrelated insert is placed locally. Six
-# steps render row for row as at parse time.
+# are answered (since unit 966 by styling alone what the rule reaches, not by
+# the whole parent), and an unrelated insert is placed locally. Six steps
+# render row for row as at parse time.
 snr=$(fl_rows JS-sib-not CSS-sib-not-ref)
 snseg=$(pgseg JS-sib-not)
 snc=$(printf '%s\n' "$snseg" | grep -c "conservative sibling check" || true)
-snp=$(printf '%s\n' "$snseg" | grep -c "a sibling rule may see the child-list change: the parent, built again whole" || true)
+snp=$(printf '%s\n' "$snseg" | grep -c "sibling rule may reach" || true)
 snl=$(printf '%s\n' "$snseg" | grep -c "LIFE rebuild local: blocks placed\|LIFE rebuild local: blocks rebuilt" || true)
-echo "  JS-sib-not: rows differing from the parse-time build $snr (0); conservative-sheet checks ${snc} (0); real risks, parent rebuilt ${snp} (4 or more); placed locally ${snl} (2 or more)"
+echo "  JS-sib-not: rows differing from the parse-time build $snr (0); conservative-sheet checks ${snc} (0); real risks, styled alone ${snp} (4 or more); placed locally ${snl} (2 or more)"
 [ "$snr" = 0 ] && [ "${snc:-1}" -eq 0 ] && [ "${snp:-0}" -ge 4 ] && [ "${snl:-0}" -ge 2 ] || fail "sibling combinators inside :not() / :is() / :where()"
 # Patch 506: a structural rule's parent (">") or ancestor (" ") context is
 # kept; a parent that cannot satisfy it has no hits, while the matching
@@ -3888,17 +3892,18 @@ echo "  CSS-729-line-through-glyph: $s729on of 8 stem-crossing pixels red"
 [ "$s729on" = "8" ] || fail "line-through over the glyphs"
 # Unit 723: a sibling rule keeps the parent or ancestor it names (github's
 # ".prc-FormControl>:not(label)+*" was read as "any element + any element").
-# Every box ends as its copy built at parse time; the parent is built whole
-# where a rule reaches it, not in the three boxes no rule names: 11 child-list
-# changes (13 before) and 2 class changes (3 before).
+# Every box ends as its copy built at parse time; what a rule
+# reaches is styled alone (the whole parent before unit 966), not in the three
+# boxes no rule names: 11 child-list changes; 2 class changes build the parent.
 sp723seg=$(pgseg JS-723-sib-parent)
 sp723r=$(printf '%s\n' "$sp723seg" | sed -n 's/.*\[js\] \(XP723: [0-9]*\/[0-9]* passed\).*/\1/p' | head -1)
-sp723p=$(printf '%s\n' "$sp723seg" | grep -c 'child-list change: the parent, built again whole' || true)
+sp723p=$(printf '%s\n' "$sp723seg" | grep -c 'sibling rule may reach' || true)
+sp723w=$(printf '%s\n' "$sp723seg" | grep -c 'child-list change: the parent, built again whole' || true)
 sp723c=$(printf '%s\n' "$sp723seg" | grep -c 'can match on the class attribute: the parent, built again whole' || true)
 sp723d=$(fl_rows JS-723-sib-parent CSS-723-sib-parent-ref)
-echo "  JS-723-sib-parent: ${sp723r:-no result} (XP723: 17/17 passed); parents built whole for a child-list change ${sp723p} (11), for a class ${sp723c} (2); rows differing from the parse-time build ${sp723d} (0)"
+echo "  JS-723-sib-parent: ${sp723r:-no result} (XP723: 17/17 passed); child-list changes styled alone ${sp723p} (11), parents built whole for one ${sp723w} (0), for a class ${sp723c} (2); rows differing from the parse-time build ${sp723d} (0)"
 [ -n "$sp723seg" ] && printf '%s\n' "$sp723seg" | grep -o '\[js\] XP723 [0-9]* FAIL.*' | sed 's/^/  /'
-[ "$sp723r" = "XP723: 17/17 passed" ] && [ "${sp723p:-0}" -eq 11 ] && [ "${sp723c:-0}" -eq 2 ] && [ "$sp723d" = 0 ] || fail "the parent a sibling rule names"
+[ "$sp723r" = "XP723: 17/17 passed" ] && [ "${sp723p:-0}" -eq 11 ] && [ "${sp723w:-1}" -eq 0 ] && [ "${sp723c:-0}" -eq 2 ] && [ "$sp723d" = 0 ] || fail "the parent a sibling rule names"
 # Unit 723b: a change inside an element that is and stays display: none
 # rebuilds nothing (11 changes here; 10 before unit 935), and shows once the element does; one
 # moved in from where it showed leaves the page. Unit 737 marks the parent
@@ -5620,6 +5625,19 @@ for t965 in "formstate|L965F: 98/98|the state of form fields in selectors" "notn
 	pgseg JS-965-$p965 | grep -o 'BAD965.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
 	[ "$r965" = "gw title: $w965" ] || fail "${t965##*|} (JS-965-$p965)"
 done
+# Unit 966: an element put in or taken out beside others under sibling rules: what the rules reach is styled again alone,
+# and all ends as in a copy built anew: 20 cases, 36 random changes, 240 random changes under random chains of + and ~
+for t966 in "local|L966: 20/20" "random|L966R: 36/36" "chains|L966C: 240/240"; do
+	p966=${t966%%|*}
+	r966=$(pgseg JS-966-$p966 | grep -o 'gw title: L966.*' | tail -1)
+	echo "  JS-966-$p966: ${r966:-no result} (gw title: ${t966#*|})"
+	pgseg JS-966-$p966 | grep -o 'L966C FAIL.*' | sort -u | head -3 | cut -c1-200 | sed 's/^/  /' || true
+	[ "$r966" = "gw title: ${t966#*|}" ] || fail "a change beside sibling rules is not like one built anew (JS-966-$p966)"
+done
+h966=$(pgseg JS-966-local | grep -c 'sibling rule may reach' || true)
+w966=$(pgseg JS-966-local | grep -c 'child-list change: the parent, built again whole' || true)
+echo "  JS-966-local: $h966 times styled alone (4), $w966 times the parent built whole (0)"
+[ "$h966" = 4 ] && [ "$w966" = 0 ] || fail "a sibling rule builds the whole parent (JS-966-local)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -6595,8 +6613,8 @@ k406l=$(printf '%s\n' "$k405seg" | grep -c "restyled alone in [0-9]* us ([0-9]* 
 # Patch 446: the "+" case (an .item inserted first, .item:first-child +
 # .item) builds the parent again whole, its frame handed over (428),
 # instead of declining into the full rebuild.
-k405p=$(printf '%s\n' "$k405seg" | grep -c "a sibling rule may see the child-list change: the parent, built again whole" || true)
-echo "  JS-struct-hits: rows differing from the parse-time build $k405r (0); matching siblings restyled alone ${k405n} (6 or more); leaf boxes restyled in place ${k406l} (1 or more); sibling-combinator case: parent rebuilt ${k405p} (1 or more), declines ${k405d} (0)"
+k405p=$(printf '%s\n' "$k405seg" | grep -c "LIFE rebuild local: sibling rule may reach" || true)	# unit 966: styled alone
+echo "  JS-struct-hits: rows differing from the parse-time build $k405r (0); matching siblings restyled alone ${k405n} (6 or more); leaf boxes restyled in place ${k406l} (1 or more); sibling-combinator case: styled alone ${k405p} (1 or more), declines ${k405d} (0)"
 [ "$k405r" = 0 ] && [ "${k405n:-0}" -ge 6 ] && [ "${k406l:-0}" -ge 1 ] && [ "${k405p:-0}" -ge 1 ] && [ "${k405d:-1}" -eq 0 ] || fail "structural matches restyled alone"
 # Patch 407: a leaf element (an image, an iframe, a form control) inserted
 # between blocks is built alone and given a line of its own; an image next
@@ -6650,9 +6668,9 @@ k412l=$(printf '%s\n' "$k412seg" | grep -c "LIFE rebuild local: blocks placed\|L
 k412d=$(printf '%s\n' "$k412seg" | grep -c "declined (sibling combinator may restyle on insert/remove)" || true)
 # Patch 446: the style-sib-risk page's block insert (its sheet keeps an
 # unreadable "+" selector) builds the parent again whole instead
-k412n=$(printf '%s\n' "$k409rseg" | grep -c "child-list change: the parent, built again whole" || true)
+k412n=$(printf '%s\n' "$k409rseg" | grep -c "LIFE rebuild local: sibling rule may reach" || true)	# unit 966: styled alone
 k412nd=$(printf '%s\n' "$k409rseg" | grep -c "declined (sibling combinator may restyle on insert/remove)" || true)
-echo "  JS-sib-unreadable: rows $k412r (0), block changes local ${k412l} (3 or more), sibling declines ${k412d} (0); style-sib-risk block insert: parent rebuilt ${k412n} (1 or more), declined ${k412nd} (0)"
+echo "  JS-sib-unreadable: rows $k412r (0), block changes local ${k412l} (3 or more), sibling declines ${k412d} (0); style-sib-risk block insert: styled alone ${k412n} (1 or more), declined ${k412nd} (0)"
 [ "$k412r" = 0 ] && [ "${k412l:-0}" -ge 3 ] && [ "${k412d:-1}" -eq 0 ] && [ "${k412n:-0}" -ge 1 ] && [ "${k412nd:-1}" -eq 0 ] || fail "unreadable selectors without sibling syntax"
 # Patch 413: a bare *, a comment before @font-face, a plain pseudo-class
 # in a left compound no longer make the sheet conservative -- the block
@@ -6663,11 +6681,11 @@ k413seg=$(pgseg JS-sib-universal)
 k413l=$(printf '%s\n' "$k413seg" | grep -c "LIFE rebuild local: blocks placed\|LIFE rebuild local: blocks rebuilt" || true)
 k413d=$(printf '%s\n' "$k413seg" | grep -c "declined (sibling combinator may restyle on insert/remove)" || true)
 # Patch 446: the .a insert builds the parent again whole (was a decline)
-k413p=$(printf '%s\n' "$k413seg" | grep -c "child-list change: the parent, built again whole" || true)
+k413p=$(printf '%s\n' "$k413seg" | grep -c "LIFE rebuild local: sibling rule may reach" || true)	# unit 966: styled alone
 # (Patch 416: :has() never matches in this libcss, so .hb:has(> .hx) is
 # dropped from the sibling scan -- the .hx insert is placed locally now;
 # its border never showed, in the parse-time page either.)
-echo "  JS-sib-universal: rows $k413r (0), block changes local ${k413l} (2 or more), the .a insert: parent rebuilt ${k413p} (1), declined ${k413d} (0)"
+echo "  JS-sib-universal: rows $k413r (0), block changes local ${k413l} (2 or more), the .a insert: styled alone ${k413p} (1), declined ${k413d} (0)"
 [ "$k413r" = 0 ] && [ "${k413l:-0}" -ge 2 ] && [ "${k413p:-0}" -eq 1 ] && [ "${k413d:-1}" -eq 0 ] || fail "universal, font-face comment, plain left pseudo, :has(> x)"
 # Patch 414: class changes whose tokens no selector names restyle nothing
 # (<html>, <body>, a div: 4); .dark on <html>, .md\3a hide and a [class*=]
@@ -6990,9 +7008,9 @@ k536r=$(fl_rows JS-where-scope CSS-where-scope-ref)
 k536seg=$(pgseg JS-where-scope)
 k536c=$(printf '%s\n' "$k536seg" | sed -n "s/.*LIFE rebuild local: a structural rule's context is not this parent (x\\([0-9]*\\)).*/\\1/p" | awk '{s+=$1} END {print s+0}')	# unit 645: summed
 k536p=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: blocks placed (1 added, 0 removed)" || true)
-k536w=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: a sibling rule may see the child-list change: the parent, built again whole" || true)
+k536w=$(printf '%s\n' "$k536seg" | grep -c "LIFE rebuild local: sibling rule may reach" || true)	# unit 966: styled alone
 k536f=$(printf '%s\n' "$k536seg" | grep -c "LIFE BATCHCAUSE" || true)
-echo "  JS-where-scope: rows $k536r (0), contexts not the parent ${k536c} (1 or more), plain insert placed alone ${k536p} (1 or more), parents built whole for a sibling rule ${k536w} (3), full rebuilds ${k536f} (0)"
+echo "  JS-where-scope: rows $k536r (0), contexts not the parent ${k536c} (1 or more), plain insert placed alone ${k536p} (1 or more), changes a sibling rule sees, styled alone ${k536w} (3), full rebuilds ${k536f} (0)"
 [ "$k536r" = 0 ] && [ "${k536c:-0}" -ge 1 ] && [ "${k536p:-0}" -ge 1 ] && [ "${k536w:-0}" -eq 3 ] && [ "${k536f:-1}" -eq 0 ] || fail ":is() / :where() arguments in the local path's scope"
 # Patch 537: the structural sheet scan tests its tokens only at ':' and
 # 'c' / 'C' (stackoverflow's 830 KB sheet: 32 -> 2.7 ms a scan). The
@@ -7384,8 +7402,8 @@ k381t=$(printf '%s\n' "$k381seg" | grep -c "LIFE rebuild local: sibling check at
 k381l=$(printf '%s\n' "$k381seg" | grep -c "LIFE rebuild local: blocks rebuilt\|LIFE rebuild local: child list changed only" || true)
 # Patch 446: the first insertion builds the parent again whole (it
 # declined); patch 450: so does the :empty fill -- both counted
-k381d=$(printf '%s\n' "$k381seg" | grep -c "declined (sibling combinator may restyle on insert/remove)\|declined (a sibling rule tests :empty)\|child-list change: the parent, built again whole\|tests :empty: the parent, built again whole" || true)
-echo "  JS-sib-tail: rows differing from the parse-time build $k381r (0); ${k381t} tail checks (3 or more), ${k381l} changes local (4 or more), ${k381d} declines (2 or more)"
+k381d=$(printf '%s\n' "$k381seg" | grep -c "declined (sibling combinator may restyle on insert/remove)\|declined (a sibling rule tests :empty)\|sibling rule may reach\|tests :empty: the parent, built again whole" || true)	# unit 966: the first insertion styled alone
+echo "  JS-sib-tail: rows differing from the parse-time build $k381r (0); ${k381t} tail checks (3 or more), ${k381l} changes local (4 or more), ${k381d} declines or answers for a sibling rule (2 or more)"
 [ "$k381r" = 0 ] && [ "${k381t:-0}" -ge 3 ] && [ "${k381l:-0}" -ge 4 ] &&
 	[ "${k381d:-0}" -ge 2 ] || fail "sibling check at the tail"
 # Patch 382: a flex container (or a block holding more than text) whose
@@ -7531,9 +7549,9 @@ sbr=$(sed -n 's/.*STR \(SIBINS: [0-9]*\/[0-9]* passed\).*/\1/p' $sbp 2>/dev/null
 # own SIBINS assertions still check the siblings' computed colours);
 # sbd counts the parent rebuilds in the page's window, sbdd any decline
 sbd=$(pgseg NET-js-block-sibling-insert |
-	grep -c 'LIFE rebuild local: a sibling rule may see the child-list change: the parent, built again whole' || true)
+	grep -c 'LIFE rebuild local: sibling rule may reach' || true)	# unit 966: styled alone
 sbdd=$(grep -c 'LIFE rebuild local: declined (sibling combinator may restyle on insert/remove)' "$R/netsurf.log" || true)
-echo "  JS-block-sibling-insert: ${sbr:-no summary}; ${sbd} insert/remove sibling changes, parent built again whole (2 or more); ${sbdd} sibling declines anywhere"
+echo "  JS-block-sibling-insert: ${sbr:-no summary}; ${sbd} insert/remove sibling changes, styled alone (2 or more); ${sbdd} sibling declines anywhere"
 [ -n "$sbp" ] && grep -aho 'STR [0-9] [^"]*FAIL' $sbp | sort -u | sed 's/^STR /  /'
 # :has() gaps (Patch 193): sibling-lead multi-part relative selectors match
 # descendants of following siblings; element.querySelectorAll(':scope')

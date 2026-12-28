@@ -40593,3 +40593,25 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run.** 1,049 pages against 963: no crash, 1,025 pictures equal. The largest differences were loaded again on both builds: two are pages that have been edited since, the others differ between two runs of one build as well. Ten pages with a failed row, the same ten as before.
 
 **Gate.** gate965.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 966: what a sibling rule reaches is styled again alone
+
+**Why.** An element put in or taken out beside others that a `+` or `~` rule may join built its whole parent again (patch 446), though it was known which rule.
+
+**What.** The elements after the change that a rule can reach are collected (64 at most, else the whole parent as before) and styled again alone once the change is placed. From each of them on, what a rule joins to it as well: `.a + .b ~ .c`. Measured with 1,000 children, one change in each turn: 21.9 ms (20.7 to 22.1) before, 2.6 ms (2.4 to 2.6) now; medians of 20 changes, three runs.
+
+**An older fault, found with it.** `.c ~ * + .c`: with an element put in before a `.c`, what is before it matched `*` as well as what was, so nothing was thought to have changed. But that `*` counts only after a `.c`. The left side of a rule that is itself the right side of another is now treated like one with a pseudo-class.
+
+**Taken over from a pi worker, with corrections.** It followed `+` only, and only from the element next to the change: on 36 cases with chains it was right in 16.
+
+**Tests.** `JS-966-local` (20), `JS-966-random` (36), `JS-966-chains`: random sheets with chains of `+` and `~`, random changes, each compared with a copy built anew. The gate runs 240 changes; 16,000 were right (the build before: 4 wrong in 8,300). Eight older checks counted the parents built whole for these changes (`JS-sib-not`, `JS-723-sib-parent`, `JS-struct-hits`, `JS-style-sib-risk`, `JS-sib-universal`, `JS-where-scope`, `JS-sib-tail`, `JS-block-sibling-insert`); they count the changes styled alone now, one for one, and compare the pictures as before.
+
+**Left.** The parent is still built whole if it is a flex box, for `:empty` beside a sibling rule, and for a sheet that cannot be read exactly.
+
+**Measured and not landed: web fonts.** A third worker laid out only the text that uses a font when it arrives, instead of the page. It is right (240 layouts checked) but gains nothing: wpblog 94 ms of layout a load before, 99 after; BBC 60 and 64; the Guardian 267 and 305. The fonts that arrive are those most of the page is set in. 280 lines not taken.
+
+**ASan** with the leak check: the same runs as unit 965; and 1,920 more changes of `JS-966-chains`, no report.
+
+**Wide run.** With unit 965.
+
+**Gate.** gate966.log exit 0, on the stack through the unit before it.

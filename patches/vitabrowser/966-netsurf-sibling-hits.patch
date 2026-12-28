@@ -1,0 +1,371 @@
+# netsurf: what a sibling rule reaches is styled again alone (patch 966)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 965)
+#
+# An element put in or taken out beside others under a + or ~ rule built its whole parent again. The elements the rules
+# can reach are styled again alone, along chains (.a + .b ~ .c) too. .c ~ * + .c saw no change where there was one.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10724,6 +10724,12 @@
+ static bool html_rl_block_sibling_risk(html_content *c, dom_node *pnode,
+ 		dom_node **added, unsigned int nadd,
+ 		struct box **removed, unsigned int nrem, bool tail);
++/* Patch 966: the following siblings a + / ~ change can restyle */
++#define HTML_RL_SIB_HITS_MAX 64
++static int html_rl_block_sibling_hits(html_content *c, dom_node *pnode,
++		dom_node **added, unsigned int nadd,
++		struct box **removed, unsigned int nrem, bool tail,
++		dom_node **hits, unsigned int *nhits);
+ 
+ 
+ /* A script inserted and/or removed blocks among parent's block children:
+@@ -14197,7 +14203,7 @@
+ 	bool skip_over = false;
+ 	bool struct_hit = false;		/* patch 404 */
+ 	bool leafmid[HTML_RL_MAX_CHANGES] = { false };	/* patch 407 */
+-	dom_node *shits[HTML_RL_STRUCT_HITS_MAX];	/* patch 405 */
++	dom_node *shits[HTML_RL_STRUCT_HITS_MAX + HTML_RL_SIB_HITS_MAX];	/* patch 405, 966 */
+ 	unsigned int nshits = 0;
+ 	bool snarrow = false;
+ 	struct box *b, *layout;
+@@ -15042,8 +15048,41 @@
+ 		sib_tail = tail;
+ 	}
+ 	if (html_rl_block_sibling_risk(c, pnode, added, nadd,
+-			removed, nrem, sib_tail))
+-		RL_BSIB("sibling combinator may restyle on insert/remove");
++			removed, nrem, sib_tail)) {
++		/* Patch 966: only the following siblings a rule can reach
++		 * need a restyle -- collect them and restyle those alone
++		 * after placement, as structural hits (patch 405) are;
++		 * anything the collector does not model keeps the whole
++		 * parent (patch 446). */
++		dom_node *sibhits[HTML_RL_SIB_HITS_MAX];
++		unsigned int nsibhits = 0, sh;
++		sh = html_rl_block_sibling_hits(c, pnode, added, nadd,
++			removed, nrem, sib_tail, sibhits, &nsibhits);
++		if (sh != 1 || nsibhits == 0) {
++			for (sh = 0; sh < nsibhits; sh++)
++				dom_node_unref(sibhits[sh]);
++			RL_BSIB("sibling combinator may restyle on insert/remove");
++		}
++		if (nshits + nsibhits > sizeof(shits) / sizeof(shits[0])) {
++			for (sh = 0; sh < nsibhits; sh++)
++				dom_node_unref(sibhits[sh]);
++			RL_BSIB("sibling combinator may restyle on insert/remove");
++		}
++		for (sh = 0; sh < nsibhits; sh++) {
++			unsigned int h;
++			for (h = 0; h < nshits; h++)
++				if (shits[h] == sibhits[sh])
++					break;
++			if (h == nshits)
++				shits[nshits++] = sibhits[sh];
++			else
++				dom_node_unref(sibhits[sh]);
++		}
++		macsurf_debug_log_writef("LIFE rebuild local: sibling rule "
++			"may reach %u following sibling%s: restyled alone "
++			"after placement", nsibhits,
++			nsibhits == 1 ? "" : "s");
++	}
+ 	/* unit 898: the mark's removal, if it is none of the removed boxes */
+ 	if (pnode == html_rl_childlist_parent && html_rl_childlist_removal) {
+ 		bool boxed = false;
+@@ -16814,6 +16853,11 @@
+ 				/* pend_l and cp moved into the rule; the
+ 				 * duplicate of cp becomes the next left. */
+ 				pend_l = rdup;
++				/* patch 966: whether it matches is also up to
++				 * what is before it: as with a pseudo-class,
++				 * that two elements match its names does not
++				 * make them the same (.c ~ * + .c) */
++				pend_l.has_pseudo = true;
+ 			} else {
+ 				/* Move cp into pend_l. */
+ 				pend_l = cp;
+@@ -18925,6 +18969,249 @@
+ 	return risk;
+ }
+ 
++/* Patch 966: which following siblings an insert or removal can restyle.
++ * html_rl_block_sibling_risk says only that some sibling rule may see
++ * the change, and the parent was built again whole for it (patch 446).
++ * But a '+' rule can move only the next sibling's match, a '~' rule
++ * only the following siblings that match its right compound, and the
++ * left compound decides whether the change moves any match at all:
++ * the same triggers as html_rl_sib_insert_risky /
++ * html_rl_sib_remove_risky, collecting every element that could
++ * differ instead of stopping at the first.  Those are restyled alone
++ * after placement (html_rl_struct_hits_restyle, as patch 405 does for
++ * structural rules); the rest of the parent is placed as usual.  The
++ * caller still asks html_rl_block_sibling_risk first, so anything this
++ * collector does not model (a conservative sheet, :empty on the
++ * parent, a :has() on an ancestor, the tail) returns 2 and the parent
++ * is built again whole as before.  0: no risk, 1: risk, hits
++ * collected, 2: risk, not collectable.  On 2 the hits collected so
++ * far stay in *hits for the caller to release. */
++static void html_rl_sib_hit_add(dom_node **hits, unsigned int *nhits,
++		bool *overflow, dom_node *n)
++{
++	unsigned int h;
++	if (*overflow || n == NULL)
++		return;
++	for (h = 0; h < *nhits; h++)
++		if (hits[h] == n)
++			return;
++	if (*nhits >= HTML_RL_SIB_HITS_MAX) {
++		*overflow = true;
++		return;
++	}
++	hits[(*nhits)++] = dom_node_ref(n);
++}
++static void html_rl_sib_follow_add(dom_node *first,
++		struct html_rl_sib_compound *r,
++		dom_node **hits, unsigned int *nhits, bool *overflow)
++{
++	dom_node *s = first;
++	if (s != NULL)
++		dom_node_ref(s);
++	while (s != NULL && !*overflow) {
++		dom_node *nx;
++		if (html_rl_sib_match_live(s, r))
++			html_rl_sib_hit_add(hits, nhits, overflow, s);
++		nx = html_rl_next_el_sibling(s);
++		dom_node_unref(s);
++		s = nx;
++	}
++}
++/* Patch 966: a chain (A + B ~ C) is stored as two rules, and C's match needs
++ * B's, which the change may have moved: from every hit on, what a rule links
++ * to it. One restyled for nothing is harmless, one left out is not. The list
++ * grows under the walk and ends: an element is in it once. */
++static void html_rl_sib_chain_add(struct html_rl_sib_sheet *sh,
++		dom_node *pnode, dom_node **hits, unsigned int *nhits,
++		bool *overflow)
++{
++	unsigned int h;
++	int k;
++
++	for (h = 0; h < *nhits && !*overflow; h++) {
++		dom_node *nx = html_rl_next_el_sibling(hits[h]);
++
++		if (nx == NULL)
++			continue;
++		for (k = 0; k < sh->nrules && !*overflow; k++) {
++			struct html_rl_sib_rule *rule = &sh->rules[k];
++
++			if (!html_rl_sib_match_live(hits[h], &rule->l) ||
++			    !html_rl_sib_ctx_ok(pnode, &rule->l))
++				continue;
++			if (rule->kind != '+')
++				html_rl_sib_follow_add(nx, &rule->r, hits,
++						nhits, overflow);
++			else if (html_rl_sib_match_live(nx, &rule->r))
++				html_rl_sib_hit_add(hits, nhits, overflow, nx);
++		}
++		dom_node_unref(nx);
++	}
++}
++static int html_rl_block_sibling_hits(html_content *c, dom_node *pnode,
++		dom_node **added, unsigned int nadd,
++		struct box **removed, unsigned int nrem, bool tail,
++		dom_node **hits, unsigned int *nhits)
++{
++	unsigned int i, si;
++	int k;
++	bool overflow = false;
++	*nhits = 0;
++	for (si = STYLESHEET_START; si < c->stylesheet_count; si++) {
++		struct html_rl_sib_sheet *sh;
++		if (c->stylesheets[si].sheet == NULL ||
++		    c->stylesheets[si].unused)
++			continue;
++		sh = html_rl_sib_sheet_for(c->stylesheets[si].sheet);
++		if (sh == NULL)
++			continue;
++		if (tail) {
++			/* the tail is only :empty on the parent (as in
++			 * html_rl_block_sibling_risk): not a sibling hit */
++			if (nadd > 0 || nrem > 0) {
++				unsigned int nel = 0;
++				dom_node *ch = NULL;
++				if (dom_node_get_first_child(pnode, &ch) ==
++						DOM_NO_ERR) {
++					while (ch != NULL) {
++						dom_node_type type;
++						dom_node *nx = NULL;
++						if (dom_node_get_node_type(ch, &type) ==
++						    DOM_NO_ERR &&
++						    type == DOM_ELEMENT_NODE)
++							nel++;
++						dom_node_get_next_sibling(ch, &nx);
++						dom_node_unref(ch);
++						ch = nx;
++					}
++				}
++				if ((nel == 0) != (nel + nrem - nadd == 0) &&
++				    (sh->state == 2 ||
++				     (sh->nempty > 0 &&
++				      html_rl_sib_match_static(pnode,
++							&sh->empty_cp[0]))))
++					return 2;
++			}
++			continue;
++		}
++		if (sh->state == 2)
++			return 2;
++		for (i = 0; i < nadd; i++) {
++			dom_node *prev = html_rl_prev_el_sibling(added[i]);
++			dom_node *next = html_rl_next_el_sibling(added[i]);
++			for (k = 0; k < sh->nrules && !overflow; k++) {
++				struct html_rl_sib_rule *rule = &sh->rules[k];
++				if (rule->kind == '+') {
++					if (next != NULL &&
++					    html_rl_sib_match_live(next,
++							&rule->r)) {
++						bool m_prev = prev != NULL &&
++							html_rl_sib_match_live(prev,
++								&rule->l);
++						bool m_e = html_rl_sib_match_live(added[i],
++							&rule->l);
++						if ((m_prev != m_e ||
++						     (rule->l.has_pseudo &&
++						      (m_prev || m_e))) &&
++						    html_rl_sib_ctx_ok(pnode, &rule->l))
++							html_rl_sib_hit_add(hits, nhits,
++								&overflow, next);
++					}
++				} else if (html_rl_sib_match_live(added[i],
++						&rule->l) &&
++				    html_rl_sib_ctx_ok(pnode, &rule->l))
++					html_rl_sib_follow_add(next, &rule->r, hits,
++							nhits, &overflow);
++			}
++			if (prev != NULL)
++				dom_node_unref(prev);
++			if (next != NULL)
++				dom_node_unref(next);
++			if (overflow)
++				return 2;
++		}
++		for (i = 0; i < nrem; i++) {
++			dom_node *e, *prev, *next;
++			html_rl_removed_nodes(removed[i], &e, &prev, &next);
++			if (e == NULL)
++				return 2;
++			for (k = 0; k < sh->nrules && !overflow; k++) {
++				struct html_rl_sib_rule *rule = &sh->rules[k];
++				if (rule->kind == '+') {
++					if (next != NULL &&
++					    html_rl_sib_match_live(next,
++							&rule->r)) {
++						bool m_e = html_rl_sib_match_live(e,
++							&rule->l);
++						bool m_prev = prev != NULL &&
++							html_rl_sib_match_live(prev,
++								&rule->l);
++						if ((m_e != m_prev ||
++						     (rule->l.has_pseudo &&
++						      (m_e || m_prev))) &&
++						    html_rl_sib_ctx_ok(pnode, &rule->l))
++							html_rl_sib_hit_add(hits, nhits,
++								&overflow, next);
++					}
++				} else if (html_rl_sib_match_live(e, &rule->l) &&
++				    html_rl_sib_ctx_ok(pnode, &rule->l))
++					html_rl_sib_follow_add(next, &rule->r, hits,
++							nhits, &overflow);
++			}
++			if (overflow)
++				return 2;
++		}
++		html_rl_sib_chain_add(sh, pnode, hits, nhits, &overflow);
++		if (overflow)
++			return 2;
++		if (sh->nempty > 0 && (nadd > 0 || nrem > 0)) {
++			unsigned int nel = 0;
++			dom_node *ch = NULL;
++			bool flipped;
++			if (dom_node_get_first_child(pnode, &ch) ==
++					DOM_NO_ERR) {
++				while (ch != NULL) {
++					dom_node_type type;
++					dom_node *nx = NULL;
++					if (dom_node_get_node_type(ch, &type) ==
++					    DOM_NO_ERR &&
++					    type == DOM_ELEMENT_NODE)
++						nel++;
++					dom_node_get_next_sibling(ch, &nx);
++					dom_node_unref(ch);
++					ch = nx;
++				}
++			}
++			flipped = ((nel == 0) != (nel + nrem - nadd == 0));
++			if (flipped)
++				for (k = 0; k < sh->nempty; k++)
++					if (html_rl_sib_match_static(pnode,
++							&sh->empty_cp[k]))
++						return 2;
++		}
++		for (k = 0; k < sh->nhas; k++) {
++			dom_node *anc = NULL;
++			if (html_rl_sib_match_static(pnode, &sh->has_cp[k]))
++				return 2;
++			if (dom_node_get_parent_node(pnode, &anc) !=
++					DOM_NO_ERR)
++				return 2;
++			while (anc != NULL) {
++				dom_node *up = NULL;
++				if (html_rl_sib_match_static(anc,
++						&sh->has_cp[k])) {
++					dom_node_unref(anc);
++					return 2;
++				}
++				dom_node_get_parent_node(anc, &up);
++				dom_node_unref(anc);
++				anc = up;
++			}
++		}
++	}
++	return *nhits > 0 ? 1 : 0;
++}
++
+ /* The element's own box is a plain block among plain blocks: take the old
+  * box out and build the element again with a fresh cascade, put back where
+  * it was -- patch 166's removal then insertion, laid out with the block
+@@ -21045,10 +21332,14 @@
+ 			"sibling rule tests :empty)");
+ 		return -1;
+ 	}
+-	macsurf_debug_log_writef("LIFE rebuild local: %s, built again whole",
+-		what);
+-	return html_rl_flex_restyle(c, el, b, t0, html_rl_class_same, true,
++	{ int r = html_rl_flex_restyle(c, el, b, t0, html_rl_class_same, true,
+ 					what);
++		/* Patch 966: the time on the line (was only in the
++		 * flex_restyle line that followed it) */
++		macsurf_debug_log_writef("LIFE rebuild local: %s, built again "
++			"whole in %ld us", what, (long)(macos9_micros() - t0));
++		return r;
++	}
+ }
+ 
+ /* Patch 438: a flex or grid box built again whole for a change in its own
+@@ -21069,10 +21360,12 @@
+ 			"sibling rule tests :empty)");
+ 		return -1;
+ 	}
+-	macsurf_debug_log_writef("LIFE rebuild local: %s, the box built again "
+-		"whole", what);
+-	return html_rl_flex_restyle(c, el, b, t0, html_rl_class_same, false,
++	{ int r = html_rl_flex_restyle(c, el, b, t0, html_rl_class_same, false,
+ 					what);
++		macsurf_debug_log_writef("LIFE rebuild local: %s, the box built "
++			"again whole in %ld us", what, (long)(macos9_micros() - t0));
++		return r;
++	}
+ }
+ 
+ /* Patch 445: a sibling selector can match on the changed attribute (or
