@@ -1172,6 +1172,7 @@ NET-js-939 http://127.0.0.1:$HP/JS-939-collect.html
 NET-js-941 http://127.0.0.1:$HP/JS-941-frame-listeners.html
 JS-942-batches http://127.0.0.1:$HP/JS-942-batches.html
 JS-943-scroll-lock http://127.0.0.1:$HP/JS-943-scroll-lock.html
+JS-944-sheets-in-the-parse http://127.0.0.1:$HP/JS-944-sheets-in-the-parse.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5452,6 +5453,14 @@ n943=$(pgseg JS-943-scroll-lock | grep -c 'boxes took their new style where they
 echo "  JS-943-scroll-lock: ${r943:-no result} (gw title: L943: 44/44), $n943 restyles in place (20 or more)"
 [ "$r943" = "gw title: L943: 44/44" ] || fail "a class on the root element (JS-943-scroll-lock)"
 [ "$n943" -ge 20 ] || fail "a scroll lock builds the page again (JS-943-scroll-lock)"
+# Unit 944: scripts that measure between style sheets, in the parse (Chromium: the same values)
+r944=$(pgseg JS-944-sheets-in-the-parse | grep -o 'gw title: L944.*' | tail -1)
+n944=$(pgseg JS-944-sheets-in-the-parse | grep -c 'LIFE early boxes: made anew' || true)
+w944=$(pgseg JS-944-sheets-in-the-parse | grep -c 'do not hold this cascade, every element walked' || true)
+echo "  JS-944-sheets-in-the-parse: ${r944:-no result} (gw title: L944: 15/15), boxes made anew $n944 times (3 or fewer), all elements walked $w944 times (0)"
+[ "$r944" = "gw title: L944: 15/15" ] || fail "measuring between style sheets (JS-944-sheets-in-the-parse)"
+[ "$n944" -le 3 ] || fail "each style sheet in the parse builds the page again (JS-944-sheets-in-the-parse)"
+[ "$w944" = 0 ] || fail "early boxes that stayed: their style sheets are forgotten (JS-944-sheets-in-the-parse)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

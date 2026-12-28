@@ -40241,3 +40241,19 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
 
 **Gate.** gate943.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 944: style sheets in the middle of the parse
+
+**Measured** on gitlab.com: a script in the page asks for a size, so the boxes of the page so far are made (units 771, 774). Six times they were made anew before the page was complete, 9 to 23 ms each. Four of those times only 1 to 34 elements were new; what had changed was the list of style sheets (unit 889 let the boxes stay only if it had not).
+
+**Now** the boxes also stay if sheets were only added, the viewport is the same and no more than a quarter as many elements are new as have a box. A sheet that adds rules is marked as after the load: the walk styles again what its selectors can match (units 541, 943). A sheet that goes, and a page that has grown a lot, make them anew as before. The log says why, and how long it took.
+
+**And** when the page was complete, boxes that had stayed were taken for boxes with unknown style sheets, because only the last build's sheets were asked for. The next class on `<html>` or the next sheet then cascaded every element: 5,044 on theregister.com, 160 ms. They keep what they hold.
+
+**Measured again** (simulator). A page with 900 rows and 13 sheets, each followed by a script that measures: 1 remake instead of 12, all measuring together 299 ms instead of 518. gitlab.com: 3 remakes instead of 6; arstechnica.com 2 instead of 3. theregister.com: 3 elements in 1 ms instead of 5,044 in 160; all styling in the load 151 ms instead of 303.
+
+**Tests.** `JS-944-sheets-in-the-parse`: 15 checks, Chromium the same, and the build before too (it was right, only slow). The gate also counts the remakes and the walks over the whole page.
+
+**Wide run** with 935 to 945, 1,019 pages, and ASan on 398 pages: see 935.
+
+**Gate.** gate944.log exit 0, on the stack through the unit before it.

@@ -1,0 +1,106 @@
+# netsurf: a style sheet that arrives while the page is parsed does not build the boxes again (patch 944)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 943)
+#
+# Boxes made early for a script that measures were made anew when the next script measured and a sheet had come in between. If
+# sheets were only added and little else is new, the boxes stay and the sheet is answered by the walk over what it can match.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -1853,6 +1853,7 @@
+ {
+ 	extern int macos9_reconvert_flush_now(void *cv);
+ 	extern int macos9_reconvert_pending_for(void *cv);
++	unsigned int gen;
+ 
+ 	html_css_flush_styles(&htmlc->base);
+ 	if (htmlc->early_stale || htmlc->early_gen != htmlc->parse_gen)
+@@ -1862,7 +1863,12 @@
+ 	macsurf_debug_log_writef("LIFE early boxes: they are the page's");
+ 	imagemap_destroy(htmlc);	/* html_box_convert_done reads it */
+ 	htmlc->imagemaps = NULL;
++	/* Unit 944: boxes that stayed, or were styled again where they are, hold
++	 * a later cascade than the one they were built with */
++	gen = htmlc->rl_boxes_gen;
+ 	html_box_convert_done(htmlc, htmlc->layout != NULL);
++	if (htmlc->layout != NULL)
++		htmlc->rl_boxes_gen = gen;
+ 	htmlc->early_boxes = false;
+ 	html_early_into_clear(htmlc);
+ }
+@@ -5390,6 +5396,10 @@
+ 	return n;
+ }
+ 
++#define HTML_RL_SHEETS_ADDED_MAX 16
++static bool html_rl_sheet_diff(html_content *c, css_select_ctx *ctx,
++		unsigned int *added, int *nadd, int *nrem, bool *media_same);
++
+ /* the boxes are those of the page as it is now */
+ static void html_early_made(html_content *h)
+ {
+@@ -5408,19 +5418,33 @@
+ {
+ 	extern void macos9_js_mark_dom_dirty_node2(struct content *c, void *node,
+ 			int kind, const char *old_class);
+-	unsigned int i;
++	extern void macos9_js_mark_dom_dirty_sheets(struct content *c);
++	unsigned int i, added[HTML_RL_SHEETS_ADDED_MAX];
++	int more = 0, gone = 0;
++	bool media = false;
+ 
+ 	if (h->early_stale || h->layout == NULL ||
+ 	    h->early_ninto > HTML_EARLY_INTO ||
+-	    html_css_rules_print(h) != h->early_rules ||
+ 	    h->early_new > html_early_count(h->layout) / 4)
+ 		return false;
+-	h->rl_boxes_gen = h->rl_ctx_gen;
++	if (html_css_rules_print(h) == h->early_rules) {
++		h->rl_boxes_gen = h->rl_ctx_gen;
++	} else {
++		/* Unit 944: a sheet more: the walk that answers it when the
++		 * page is there looks at what it can match, not at all */
++		if (!html_rl_sheet_diff(h, h->select_ctx, added, &more, &gone,
++				&media) || gone > 0 || !media)
++			return false;
++		if (more > 0)
++			macos9_js_mark_dom_dirty_sheets(&h->base);
++		h->early_rules = html_css_rules_print(h);
++	}
+ 	for (i = 0; i < h->early_ninto; i++)
+ 		macos9_js_mark_dom_dirty_node2(&h->base, h->early_into[i],
+ 				MACOS9_DOMMUT_APPENDCHILD, NULL);
+ 	macsurf_debug_log_writef("LIFE early boxes: they stay, %u new element(s) "
+-			"in %u with a box", h->early_new, h->early_ninto);
++			"in %u with a box, %d sheet(s) more", h->early_new,
++			h->early_ninto, more);
+ 	html_early_into_clear(h);
+ 	h->early_new = 0;
+ 	h->early_gen = h->parse_gen;
+@@ -5432,14 +5456,25 @@
+ {
+ 	extern void macos9_reconvert_forget(void *cv);
+ 
++	char why[96];
++	double t0 = macos9_micros();
++
+ 	html_css_refresh_selection_context(h);
+ 	if (html_early_boxes_stay(h))
+ 		return true;
++	snprintf(why, sizeof why, "%s%s%s%u new, %u with a box, %u before",
++			h->early_stale ? "stale, " : "",
++			html_css_rules_print(h) != h->early_rules ?
++			"other rules, " : "",
++			h->early_ninto > HTML_EARLY_INTO ? "many places, " : "",
++			h->early_new, h->early_ninto,
++			h->layout != NULL ? html_early_count(h->layout) : 0);
+ 	if (html_reconvert(h) != NSERROR_OK)
+ 		return false;
+ 	macos9_reconvert_forget(h);	/* those changes are in */
+ 	html_early_made(h);
+-	macsurf_debug_log_writef("LIFE early boxes: made anew");
++	macsurf_debug_log_writef("LIFE early boxes: made anew (%s) in %ld us",
++			why, (long) (macos9_micros() - t0));
+ 	h->had_initial_layout = false;
+ 	return true;
+ }
