@@ -326,6 +326,9 @@ bg_forms() {
 	printf 'nav %s/FORM-703-reset.html\nsettle 2500\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-more.html\nsettle 3000\ntap 100 420\nsettle 900\ntap 340 420\nsettle 900\n' "$FB" >> "$FS/script.txt"
 	printf 'nav %s/FORM-703-reach.html\nsettle 3500\n' "$FB" >> "$FS/script.txt"
+	# Unit 965: a typed character takes the placeholder away and a backspace
+	# brings it back, in the rule for the label beside it
+	printf 'nav %s/JS-965-formstate-tap.html\nsettle 3000\ntype a\ntap 110 45\nsettle 1500\ntype \b\ntap 110 45\nsettle 3000\n' "$FB" >> "$FS/script.txt"
 	# Unit 833: taps on what is drawn in shadow trees
 	printf 'nav %s/JS-833-taps.html\nsettle 3000\ntap 250 65\nsettle 1000\ntap 250 165\nsettle 1000\ntap 250 265\nsettle 1000\ntap 250 365\nsettle 1500\n' "$FB" >> "$FS/script.txt"
 	# Unit 835: taps on the buttons of popovers and dialogs, beside them; back
@@ -1199,6 +1202,8 @@ JS-961-event file:///app0:/testpages/JS-961-event.html
 JS-961-media file:///app0:/testpages/JS-961-media.html
 JS-963-sheets http://127.0.0.1:$HP/JS-963-sheets.html
 JS-964-late-script file:///app0:/testpages/JS-964-late-script.html
+JS-965-formstate file:///app0:/testpages/JS-965-formstate.html
+JS-965-notnot file:///app0:/testpages/JS-965-notnot.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5606,6 +5611,15 @@ echo "  one browser, typed and sent: exit $lrc, ${l964:-no result}(8/8, 1/1 type
 grep -ho 'L964 FAIL.*' "$L9/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | sort -u | head -5 | cut -c1-200 | sed 's/^/  /' || true
 [ "$lrc" -eq 0 ] && [ "$l964" = "8/8, 1/1 typed, 1/1 set, " ] || \
 	fail "a page with a form and late scripts is typed in, sent and left (late964)"
+# Unit 965: :required / :optional / :read-only / :read-write / :placeholder-shown by Chromium's answers, and :not() in
+# :not(), 24 deep in a sheet: five class changes took 20 s (each level was read twice)
+for t965 in "formstate|L965F: 98/98|the state of form fields in selectors" "notnot|L965N: 100/100|:not() in :not()"; do
+	p965=${t965%%|*}; w965=${t965#*|}; w965=${w965%|*}
+	r965=$(pgseg JS-965-$p965 | grep -o 'gw title: L965.*' | tail -1)
+	echo "  JS-965-$p965: ${r965:-no result} (gw title: $w965)"
+	pgseg JS-965-$p965 | grep -o 'BAD965.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
+	[ "$r965" = "gw title: $w965" ] || fail "${t965##*|} (JS-965-$p965)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -8338,6 +8352,9 @@ echo "  FORM-703-more: ${f703m:-no result} (Chromium: MO703: 15/15 passed)"
 f703r=$(sed -n 's/.*gw title: \(RC703: [0-9]*\/[0-9]* passed\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  FORM-703-reach: ${f703r:-no result} (Chromium: RC703: 6/6 passed)"
 [ "$f703r" = "RC703: 6/6 passed" ] || fbad="$fbad form-703-reach"
+f965t=$(sed -n 's/.*gw title: \(L965T: [0-9]*\/[0-9]*\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  JS-965-formstate-tap: ${f965t:-no result} (L965T: 2/2)"
+[ "$f965t" = "L965T: 2/2" ] || fbad="$fbad form-965-tap"
 # Unit 643: init during load gets 30 s; a settled page keeps 8 s
 # (Chromium has no deadline: early=done late=done)
 flb=$(sed -n 's/.*gw title: \(LOADBUDGET early=.*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)

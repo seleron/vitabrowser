@@ -40574,3 +40574,22 @@ A string that is not closed ends with its line now, in every pass that copies st
 **ASan** with the leak check: 205 pages with fields, no report. rte.ie, theguardian.com and stackoverflow.com, loaded and left: no report (before: a use after free on rte.ie).
 
 **Gate.** gate964.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 965: the state of form fields in selectors, and `:not()` in `:not()`
+
+**Why.** `:required`, `:optional`, `:read-only`, `:read-write` and `:placeholder-shown` were read and never matched: a label that floats over an empty field stayed in it when something was typed. And a `:not()` in a `:not()` in a `:not()` doubled the time of every class change with each level: 24 of them in one sheet, five changes, 20 s.
+
+**What.**
+- libcss asks the client for the five; the matcher for scripts (`querySelector`, `matches`, `closest`) answers them as well. By type, `readonly`, `disabled` (a fieldset too), `contenteditable`, `designMode`.
+- What a rule with one of them reaches is styled again when a field is emptied or filled by typing or by a script, and when `placeholder`, `required`, `readonly`, `disabled` or `type` change, also inside `:has()`; not the whole page.
+- The cause of the doubling: when a sheet is read for what a class change can reach, the argument of a pseudo-class was read twice, and so were those inside it. From the ninth level on it is not read, and the change then counts as one that may matter.
+
+**Taken over from a pi worker, with these corrections.** Its answer to the doubling, taking a pair of `:not()` out, threw a SyntaxError for `:not(:not(.a):not(.b))` and `:not(:not(.x), .y)`; that is not in here, and what is slow is mended instead. Also: strings and elements read after they were given back or never given back (five places), the first letter typed built the whole page again, and `:has(:placeholder-shown)` did not follow.
+
+**Tests.** `JS-965-formstate` (98 answers), `JS-965-notnot` (100) and `JS-965-formstate-tap` (typed text), all with Chromium's answers. The build before: 50 of 98, 98 of 100, and nothing on the third.
+
+**ASan** with the leak check: 639 pages, no report; 44 sites loaded and left: no crash and no leak, four of them add to a width that is not known yet (integer overflow, older, in the list of open things).
+
+**Wide run.** 1,049 pages against 963: no crash, 1,025 pictures equal. The largest differences were loaded again on both builds: two are pages that have been edited since, the others differ between two runs of one build as well. Ten pages with a failed row, the same ten as before.
+
+**Gate.** gate965.log exit 0, on the stack through the unit before it.

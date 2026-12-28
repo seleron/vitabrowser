@@ -1,0 +1,838 @@
+# netsurf: form state in selectors, and :not() in :not() at a cost that does not double (patch 965)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 964)
+#
+# :required, :optional, :read-only, :read-write and :placeholder-shown match, in sheets and in scripts, and follow typing,
+# value, attributes and fieldset; only what such a rule reaches is styled again. How a selector is read for a class change
+# no longer doubles with every :not() in it.
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -93,6 +93,11 @@
+ static css_error node_is_enabled(void *pw, void *node, bool *match);
+ static css_error node_is_disabled(void *pw, void *node, bool *match);
+ static css_error node_is_checked(void *pw, void *node, bool *match);
++static css_error node_is_required(void *pw, void *node, bool *match);
++static css_error node_is_optional(void *pw, void *node, bool *match);
++static css_error node_is_read_only(void *pw, void *node, bool *match);
++static css_error node_is_read_write(void *pw, void *node, bool *match);
++static css_error node_is_placeholder_shown(void *pw, void *node, bool *match);
+ static css_error node_is_target(void *pw, void *node, bool *match);
+ static css_error node_is_lang(void *pw, void *node,
+ 		lwc_string *lang, bool *match);
+@@ -224,6 +229,11 @@
+ 	node_is_enabled,
+ 	node_is_disabled,
+ 	node_is_checked,
++	node_is_required,
++	node_is_optional,
++	node_is_read_only,
++	node_is_read_write,
++	node_is_placeholder_shown,
+ 	node_is_target,
+ 	node_is_lang,
+ 	node_presentational_hint,
+@@ -2118,6 +2128,207 @@
+ 	return CSS_OK;
+ }
+ 
++/* unit 965: the five form-field state pseudo-classes. Their answers are
++ * computed from the DOM, as :checked is, so a script that changes an
++ * attribute or a value is seen by the next style recascade. */
++
++/* case-insensitive compare of a dom_string with a C string */
++static bool fs_ci_eq(dom_string *s, const char *lit)
++{
++	const uint8_t *data;
++	size_t len, i;
++
++	if (s == NULL)
++		return false;
++	data = (const uint8_t *) dom_string_data(s);
++	len = dom_string_byte_length(s);
++	for (i = 0; i < len && lit[i] != '\0'; i++) {
++		uint8_t a = data[i], b = (uint8_t)lit[i];
++		if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
++		if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
++		if (a != b) return false;
++	}
++	return len == strlen(lit);
++}
++
++/* which <input> kind, sanitised: a missing or unknown type is "text" */
++enum { FS_PLACEHOLDER, FS_DATETIME, FS_CHECKABLE, FS_BAR_NONE, FS_OTHER };
++static int fs_input_type(dom_node *n)
++{
++	static const struct { const char *type; int kind; } kinds[] = {
++		{ "date", FS_DATETIME }, { "month", FS_DATETIME },
++		{ "week", FS_DATETIME }, { "time", FS_DATETIME },
++		{ "datetime-local", FS_DATETIME },
++		{ "checkbox", FS_CHECKABLE }, { "radio", FS_CHECKABLE },
++		{ "hidden", FS_BAR_NONE }, { "range", FS_BAR_NONE },
++		{ "color", FS_BAR_NONE }, { "submit", FS_BAR_NONE },
++		{ "image", FS_BAR_NONE }, { "reset", FS_BAR_NONE },
++		{ "button", FS_BAR_NONE }, { "file", FS_OTHER }
++	};
++	dom_string *s = NULL;
++	int kind = FS_PLACEHOLDER;	/* text and the like; none, or unknown */
++	unsigned int i;
++
++	if (dom_html_input_element_get_type((dom_html_input_element *)n, &s) !=
++	    DOM_NO_ERR || s == NULL)
++		return kind;
++	for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
++		if (fs_ci_eq(s, kinds[i].type)) {
++			kind = kinds[i].kind;
++			break;
++		}
++	dom_string_unref(s);
++	return kind;
++}
++
++static bool fs_has_attr(dom_node *n, dom_string *name)
++{
++	bool has = false;
++	return dom_element_has_attribute((dom_element *)n, name, &has) ==
++		DOM_NO_ERR && has;
++}
++
++static bool fs_is_name(dom_node *n, lwc_string *name)
++{
++	dom_string *s = NULL;
++	bool r;
++
++	if (dom_node_get_node_name(n, &s) != DOM_NO_ERR || s == NULL)
++		return false;
++	r = dom_string_caseless_lwc_isequal(s, name);
++	dom_string_unref(s);
++	return r;
++}
++
++/* :required, effectively: the bar-none input types never count */
++static bool fs_is_required(dom_node *n)
++{
++	if (!fs_has_attr(n, corestring_dom_required))
++		return false;
++	if (fs_is_name(n, corestring_lwc_input))
++		return fs_input_type(n) != FS_BAR_NONE;
++	return fs_is_name(n, corestring_lwc_select) ||
++		fs_is_name(n, corestring_lwc_textarea);
++}
++
++css_error node_is_required(void *pw, void *node, bool *match)
++{
++	*match = fs_is_required((dom_node *)node);
++	return CSS_OK;
++}
++
++css_error node_is_optional(void *pw, void *node, bool *match)
++{
++	dom_node *n = (dom_node *)node;
++
++	*match = (fs_is_name(n, corestring_lwc_input) ||
++		  fs_is_name(n, corestring_lwc_select) ||
++		  fs_is_name(n, corestring_lwc_textarea) ||
++		  fs_is_name(n, corestring_lwc_button)) && !fs_is_required(n);
++	return CSS_OK;
++}
++
++/* contenteditable, inherited from an ancestor; a designMode is off in
++ * this engine, so it never makes an element editable here */
++static bool fs_editable(dom_node *n)
++{
++	dom_node *up = n;
++	bool owned = false;
++
++	while (up != NULL) {
++		dom_node_type ut;
++		if (dom_node_get_node_type(up, &ut) == DOM_NO_ERR &&
++		    ut == DOM_ELEMENT_NODE &&
++		    fs_has_attr(up, corestring_dom_contenteditable)) {
++			dom_string *v = NULL;
++			int editable = 1; /* -1: invalid value, inherit */
++
++			if (dom_element_get_attribute((dom_element *)up,
++			      corestring_dom_contenteditable, &v) == DOM_NO_ERR &&
++			    v != NULL) {
++				const uint8_t *data = (const uint8_t *) dom_string_data(v);
++				size_t len = dom_string_byte_length(v);
++
++				if (len != 0) {
++					if (fs_ci_eq(v, "true") || fs_ci_eq(v, "plaintext-only"))
++						editable = 1;
++					else if (fs_ci_eq(v, "false"))
++						editable = 0;
++					else
++						editable = -1; /* invalid: inherit, keep walking */
++				}
++				dom_string_unref(v);
++			}
++			if (editable >= 0) {
++				if (owned) dom_node_unref(up);
++				return editable == 1;
++			}
++		}
++		{
++			dom_node *next = NULL;
++			dom_exception exc = dom_node_get_parent_node(up, &next);
++			if (owned) dom_node_unref(up);
++			if (exc != DOM_NO_ERR)
++				return false;
++			up = next;
++			owned = true;
++		}
++	}
++	return false;
++}
++
++static bool fs_is_read_write(dom_node *n)
++{
++	if (fs_is_name(n, corestring_lwc_input)) {
++		int t = fs_input_type(n);
++		return (t == FS_PLACEHOLDER || t == FS_DATETIME) &&
++			!fs_has_attr(n, corestring_dom_readonly) &&
++			!form_node_disabled(n);
++	}
++	if (fs_is_name(n, corestring_lwc_textarea))
++		return !fs_has_attr(n, corestring_dom_readonly) &&
++			!form_node_disabled(n);
++	return fs_editable(n);
++}
++
++css_error node_is_read_only(void *pw, void *node, bool *match)
++{
++	*match = !fs_is_read_write((dom_node *)node);
++	return CSS_OK;
++}
++
++css_error node_is_read_write(void *pw, void *node, bool *match)
++{
++	*match = fs_is_read_write((dom_node *)node);
++	return CSS_OK;
++}
++
++css_error node_is_placeholder_shown(void *pw, void *node, bool *match)
++{
++	dom_node *n = (dom_node *)node;
++	dom_string *v = NULL;
++
++	*match = false;
++	if (!fs_has_attr(n, corestring_dom_placeholder))
++		return CSS_OK;
++	if (fs_is_name(n, corestring_lwc_input)) {
++		if (fs_input_type(n) != FS_PLACEHOLDER)
++			return CSS_OK;
++		dom_html_input_element_get_value((dom_html_input_element *)n, &v);
++	} else if (fs_is_name(n, corestring_lwc_textarea)) {
++		dom_html_text_area_element_get_value(
++			(dom_html_text_area_element *)n, &v);
++	} else {
++		return CSS_OK;
++	}
++	/* No value attribute is the empty current value: a script's
++	 * .value write goes through setAttribute (unit 703). */
++	*match = v == NULL || dom_string_byte_length(v) == 0;
++	if (v != NULL)
++		dom_string_unref(v);
++	return CSS_OK;
++}
++
+ /**
+  * Callback to determine if a node is the target of the document URL.
+  *
+diff --git a/content/handlers/html/form.c b/content/handlers/html/form.c
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -3463,6 +3463,8 @@
+ /* exported interface documented in html/form_internal.h */
+ void form_gadget_update_value(struct form_control *control, char *value)
+ {
++	bool was_empty = control->value == NULL || control->value[0] == '\0';
++
+ 	switch (control->type) {
+ 	case GADGET_HIDDEN:
+ 	case GADGET_TEXTBOX:
+@@ -3502,6 +3504,12 @@
+ 
+ 	/* Finally, sync this with the DOM */
+ 	form_gadget_sync_with_dom(control);
++
++	/* unit 965: it is empty now or no longer: a sheet may ask for
++	 * :placeholder-shown */
++	if (control->html != NULL && control->node != NULL &&
++	    was_empty != (control->value == NULL || control->value[0] == '\0'))
++		macos9_js_mark_formstate(&control->html->base, control->node);
+ }
+ 
+ 
+diff --git a/content/handlers/html/form_internal.h b/content/handlers/html/form_internal.h
+--- a/content/handlers/html/form_internal.h
++++ b/content/handlers/html/form_internal.h
+@@ -411,6 +411,9 @@
+  * Update gadget value.
+  */
+ void form_gadget_update_value(struct form_control *control, char *value);
++/** Unit 965: a field has become empty or is no longer: it is styled again if a
++ * sheet asks for :placeholder-shown (macos9_reconvert.c) */
++void macos9_js_mark_formstate(struct content *c, void *node);
+ 
+ 
+ /**
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -9377,10 +9377,20 @@
+  * attribute name (see select.c node_is_link/node_is_disabled/
+  * node_is_checked/node_is_lang). */
+ static const char *const html_rl_pseudo_disabled[] =
+-	{ "disabled", "enabled", NULL };
++	{ "disabled", "enabled", "read-only", "read-write", NULL };
+ static const char *const html_rl_pseudo_checked[] = { "checked", NULL };
+ static const char *const html_rl_pseudo_href[] = { "link", "visited", NULL };
+ static const char *const html_rl_pseudo_lang[] = { "lang(", NULL };
++/* unit 965: the form-field state pseudo-classes, by attribute. */
++static const char *const html_rl_pseudo_required[] =
++	{ "required", "optional", NULL };
++static const char *const html_rl_pseudo_placeholder[] =
++	{ "placeholder-shown", NULL };
++static const char *const html_rl_pseudo_readonly[] =
++	{ "read-only", "read-write", NULL };
++static const char *const html_rl_pseudo_type[] =
++	{ "placeholder-shown", "read-only", "read-write",
++	  "required", "optional", NULL };
+ static const char *const html_rl_pseudo_none[] = { NULL };
+ 
+ static const char *const *html_rl_pseudos_for(const char *name)
+@@ -9394,6 +9404,17 @@
+ 		return html_rl_pseudo_href;
+ 	if (strcasecmp(name, "lang") == 0)
+ 		return html_rl_pseudo_lang;
++	if (strcasecmp(name, "required") == 0)
++		return html_rl_pseudo_required;
++	if (strcasecmp(name, "placeholder") == 0)
++		return html_rl_pseudo_placeholder;
++	if (strcasecmp(name, "readonly") == 0 ||
++	    strcasecmp(name, "contenteditable") == 0)
++		return html_rl_pseudo_readonly;
++	if (strcasecmp(name, "type") == 0)
++		return html_rl_pseudo_type;
++	if (strcasecmp(name, "value") == 0)
++		return html_rl_pseudo_placeholder;
+ 	return html_rl_pseudo_none;
+ }
+ 
+@@ -10017,7 +10038,9 @@
+ };
+ /* the union of html_rl_pseudos_for's lists: bit p is [p] */
+ static const char *const html_rl_attr_ix_pseudo[] = { "disabled",
+-	"enabled", "checked", "link", "visited", "lang(", NULL };
++	"enabled", "checked", "link", "visited", "lang(",
++	"required", "optional", "read-only", "read-write",
++	"placeholder-shown", NULL };
+ static struct html_rl_attr_ix {
+ 	struct hlcache_handle *sheet;
+ 	const uint8_t *data;
+@@ -16296,6 +16319,10 @@
+ 	return true;
+ }
+ 
++/* unit 965: how deep the pseudo-class being read is in others */
++#define HTML_RL_SEL_NEST_MAX 8
++static int html_rl_sel_nest;
++
+ static int html_rl_parse_compound(struct html_rl_sel_parser *p,
+ 		struct html_rl_sib_compound *cp)
+ {
+@@ -16508,9 +16535,19 @@
+ 						strcmp(name, "-webkit-any") == 0 ||
+ 						strcmp(name, "-moz-any") == 0;
+ 					int sub0 = cp->nsubs;
+-					int r = html_rl_scan_pseudo_content(p,
+-							is_has);
++					int r;
+ 					free(name);
++					/* unit 965: what is in the parentheses is
++					 * read twice (here and below), and each
++					 * level in them twice again: 24 levels of
++					 * :not() took 7 s at every class change.
++					 * Nobody writes 9: not read, 2 */
++					if (html_rl_sel_nest >= HTML_RL_SEL_NEST_MAX) {
++						html_rl_sel_invalid = bad;
++						return 2;
++					}
++					html_rl_sel_nest++;
++					r = html_rl_scan_pseudo_content(p, is_has);
+ 					/* Patch 505: :not() / :is() / :where()
+ 					 * around a sibling combinator -- Stacks'
+ 					 * ".s-btn:not(.s-btn--radio:checked+label)"
+@@ -16524,12 +16561,14 @@
+ 					    html_rl_inner_arg(p) == 0)
+ 						inner_ok = true;
+ 					else if (r != 0) {
++						html_rl_sel_nest--;
+ 						html_rl_sel_invalid = bad;
+ 						return 2;
+ 					}
+ 					if (!is_has && !inner_ok)
+ 						listed = html_rl_sel_args_read(p,
+ 								cp);
++					html_rl_sel_nest--;
+ 					if (listed && any && cp->nanyg < 4 &&
+ 					    cp->nsubs > sub0) {
+ 						cp->anyg_start[cp->nanyg] = sub0;
+@@ -16692,8 +16731,9 @@
+ 		r = html_rl_parse_compound(p, &cp);
+ 		if (r != 0) {
+ 			html_rl_sib_compound_free(&cp);
+-			if (r == 2)
+-				goto decline;
++			/* unit 965: the left compound went with it */
++			if (pend_kind)
++				goto decline_free_pend;
+ 			r = 2;
+ 			goto decline;
+ 		}
+diff --git a/content/handlers/javascript/quickjs/macos9_reconvert.c b/content/handlers/javascript/quickjs/macos9_reconvert.c
+--- a/content/handlers/javascript/quickjs/macos9_reconvert.c
++++ b/content/handlers/javascript/quickjs/macos9_reconvert.c
+@@ -473,6 +473,7 @@
+  * colon was taken for that, but "[:has(.a)]" is one a script may set) */
+ #define MARK_FOCUS " focus"
+ #define MARK_HOST " host"
++#define MARK_FORMSTATE " formstate"
+ #define MARK_OWN(name) ((name) != NULL && (name)[0] == ' ')
+ 
+ /* Patch 310 - owned copy of an attribute mark's name, or NULL. Only
+@@ -1519,9 +1520,19 @@
+ 				void *node);
+ 		extern int html_reconvert_local_host(struct content *c,
+ 				void *node);
++		extern int html_reconvert_local_attr_restyle(
++				struct content *c, void *node,
++				const char *attr_name);
+ 		if (strcmp(attr_name, MARK_HOST) == 0)	/* unit 769 */
+ 			return html_rl_mark_covered(node) ||
+ 				html_reconvert_local_host(c, node) == 0;
++		if (strcmp(attr_name, MARK_FORMSTATE) == 0)
++			/* unit 965: as a script's .value = "..." is, if a
++			 * sheet asks for it (:placeholder-shown) */
++			return html_rl_mark_covered(node) ||
++				html_rl_attr_local_ok(c, node, "value") ||
++				html_reconvert_local_attr_restyle(c, node,
++						"value") == 0;
+ 		return html_reconvert_local_focus(c, node) == 0;
+ 	}
+ 	if ((kind == MACOS9_DOMMUT_SETATTR_CLASS ||
+@@ -2635,7 +2646,8 @@
+ 		if (!g_mark_from_sheets)
+ 			html_has_dirty_at(c, node, kind, attr_name);
+ 		html_container_touched(c);
+-	}
++	} else if (strcmp(attr_name, MARK_FORMSTATE) == 0)	/* unit 965 */
++		html_has_dirty_at(c, node, kind, "value");
+ 
+ 	/* VitaBrowser patch 488: shadow trees are drawn (box_construct.c's
+ 	 * composed tree), but a change inside one is on a node outside the
+@@ -2830,6 +2842,16 @@
+ 			NULL, MARK_FOCUS);
+ }
+ 
++/* unit 965 - a form field's value crossed empty/nonempty (form.c;
++ * a <textarea>'s by a script), for a :placeholder-shown rule. */
++void macos9_js_mark_formstate(struct content *c, void *node);
++void
++macos9_js_mark_formstate(struct content *c, void *node)
++{
++	macos9_js_mark_dom_dirty_node3(c, node, MACOS9_DOMMUT_SETATTRIBUTE,
++			NULL, MARK_FORMSTATE);
++}
++
+ /* exported function documented in macos9_reconvert.h */
+ void
+ macos9_js_mark_restyle(struct content *c, void *node)
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -16092,7 +16092,9 @@
+ 	VB_PS_LAST_CHILD, VB_PS_ONLY_CHILD, VB_PS_FIRST_OF_TYPE,
+ 	VB_PS_LAST_OF_TYPE, VB_PS_ONLY_OF_TYPE, VB_PS_NTH_CHILD,
+ 	VB_PS_NTH_LAST_CHILD, VB_PS_NTH_OF_TYPE,
+-	VB_PS_NTH_LAST_OF_TYPE, VB_PS_NOT, VB_PS_IS, VB_PS_NEVER };
++	VB_PS_NTH_LAST_OF_TYPE, VB_PS_NOT, VB_PS_IS,
++	VB_PS_REQUIRED, VB_PS_OPTIONAL, VB_PS_READ_ONLY, VB_PS_READ_WRITE,
++	VB_PS_PLACEHOLDER_SHOWN, VB_PS_NEVER };
+ struct vb_sel_list; /* forward: a pseudo's list, and :nth's `of` */
+ struct vb_sel_pseudo {
+ 	int kind;
+@@ -16479,7 +16481,12 @@
+ 			JS_FreeValue(ctx, x); free(name); goto fail;
+ 		}
+ 		JS_FreeValue(ctx, x);
+-	} else if (strcmp(name, "nth-child") == 0 ||
++	} else if (strcmp(name, "required") == 0) p->kind = VB_PS_REQUIRED;
++	else if (strcmp(name, "optional") == 0) p->kind = VB_PS_OPTIONAL;
++	else if (strcmp(name, "read-only") == 0) p->kind = VB_PS_READ_ONLY;
++	else if (strcmp(name, "read-write") == 0) p->kind = VB_PS_READ_WRITE;
++	else if (strcmp(name, "placeholder-shown") == 0) p->kind = VB_PS_PLACEHOLDER_SHOWN;
++	else if (strcmp(name, "nth-child") == 0 ||
+ 		strcmp(name, "nth-last-child") == 0 ||
+ 		strcmp(name, "nth-of-type") == 0 ||
+ 		strcmp(name, "nth-last-of-type") == 0) {
+@@ -16879,6 +16886,140 @@
+ 	}
+ 	return pos;
+ }
++/* unit 965: the five form-field state pseudo-classes, on libdom nodes.
++ * A missing or unknown input type is text. */
++static dom_string *vb_lit_ds(const char *txt)
++{
++	static struct { const char *txt; dom_string *ds; } tab[16];
++	static int ntab;
++	int i;
++	for (i = 0; i < ntab; i++)
++		if (strcmp(tab[i].txt, txt) == 0) return tab[i].ds;
++	if (ntab >= 16) return NULL;
++	tab[ntab].txt = txt;
++	tab[ntab].ds = NULL;
++	if (dom_string_create((const uint8_t *) txt, strlen(txt),
++				&tab[ntab].ds) != DOM_NO_ERR)
++		tab[ntab].ds = NULL;
++	ntab++;
++	return tab[ntab - 1].ds;
++}
++static int vb_present(dom_node *n, const char *name)
++{
++	dom_string *v = NULL;
++	if (!vb_attr_fetch((dom_element *) n, vb_lit_ds(name), &v)) return 0;
++	macsurf_dom_string_unref(v);
++	return 1;
++}
++static int vb_tag_is(struct vb_sel_ctx *x, dom_node *n, const char *want)
++{
++	int xml = 0;
++	dom_string *ln = vb_local_of(x, n, &xml);
++	const char *s;
++	size_t l;
++	if (ln == NULL) return 0;
++	s = vb_ds_bytes(ln, &l);
++	return vb_fold_eq(s, l, want, strlen(want));
++}
++/* input kinds: 0 placeholder-shown eligible, 1 date-like, 2 bar-none */
++static int vb_input_kind(dom_node *n)
++{
++	dom_string *v = NULL;
++	const char *s;
++	size_t l;
++	static const char *ph[] = { "text", "search", "tel", "url", "email",
++		"password", "number", NULL };
++	static const char *dt[] = { "date", "month", "week", "time",
++		"datetime-local", NULL };
++	static const char *bn[] = { "hidden", "range", "color", "submit",
++		"image", "reset", "button", NULL };
++	static const char *other[] = { "checkbox", "radio", "file", NULL };
++	int i;
++	if (!vb_attr_fetch((dom_element *) n, vb_lit_ds("type"), &v))
++		return 0; /* missing type is text */
++	s = vb_ds_bytes(v, &l);
++	for (i = 0; ph[i] != NULL; i++)
++		if (vb_fold_eq(s, l, ph[i], strlen(ph[i]))) { macsurf_dom_string_unref(v); return 0; }
++	for (i = 0; dt[i] != NULL; i++)
++		if (vb_fold_eq(s, l, dt[i], strlen(dt[i]))) { macsurf_dom_string_unref(v); return 1; }
++	for (i = 0; bn[i] != NULL; i++)
++		if (vb_fold_eq(s, l, bn[i], strlen(bn[i]))) { macsurf_dom_string_unref(v); return 2; }
++	for (i = 0; other[i] != NULL; i++)
++		if (vb_fold_eq(s, l, other[i], strlen(other[i]))) { macsurf_dom_string_unref(v); return 3; }
++	macsurf_dom_string_unref(v);
++	return 0; /* unknown type is text */
++}
++static int vb_fs_required(struct vb_sel_ctx *x, dom_node *n)
++{
++	if (!vb_present(n, "required")) return 0;
++	if (vb_tag_is(x, n, "input")) return vb_input_kind(n) != 2;
++	return vb_tag_is(x, n, "select") || vb_tag_is(x, n, "textarea");
++}
++static int vb_fs_editable(struct vb_sel_ctx *x, dom_node *n)
++{
++	dom_node *up = n;
++	int owned = 0;
++	(void) x;
++	while (up != NULL) {
++		dom_string *v = NULL;
++		if (vb_ntype(up) == 1 && vb_attr_fetch((dom_element *) up,
++				vb_lit_ds("contenteditable"), &v)) {
++			size_t l;
++			const char *s = vb_ds_bytes(v, &l);
++			int on = l == 0 || vb_fold_eq(s, l, "true", 4) ||
++				vb_fold_eq(s, l, "plaintext-only", 14);
++			int off = !on && vb_fold_eq(s, l, "false", 5);
++			macsurf_dom_string_unref(v);
++			if (on || off) {
++				if (owned) macsurf_dom_node_unref(up);
++				return on;
++			}
++			/* other values inherit: keep walking */
++		}
++		{
++			dom_node *next = NULL;
++			dom_exception exc = macsurf_dom_node_get_parent_node(up, &next);
++			if (owned) macsurf_dom_node_unref(up);
++			if (exc != DOM_NO_ERR) return 0;
++			up = next;
++			owned = 1;
++		}
++	}
++	return 0;
++}
++static int vb_fs_read_write(struct vb_sel_ctx *x, dom_node *n)
++{
++	if (vb_tag_is(x, n, "input")) {
++		int k = vb_input_kind(n);
++		return (k == 0 || k == 1) && !vb_present(n, "readonly") &&
++			!form_node_disabled(n);
++	}
++	if (vb_tag_is(x, n, "textarea"))
++		return !vb_present(n, "readonly") && !form_node_disabled(n);
++	return vb_fs_editable(x, n);
++}
++static int vb_fs_placeholder_shown(struct vb_sel_ctx *x, dom_node *n)
++{
++	dom_string *v = NULL;
++	size_t l;
++	if (!vb_present(n, "placeholder")) return 0;
++	if (vb_tag_is(x, n, "input")) {
++		if (vb_input_kind(n) != 0) return 0;
++		(void) dom_html_input_element_get_value(
++				(dom_html_input_element *) n, &v);
++	} else if (vb_tag_is(x, n, "textarea")) {
++		(void) dom_html_text_area_element_get_value(
++				(dom_html_text_area_element *) n, &v);
++	} else {
++		return 0;
++	}
++	/* No value is the empty current value (a script's .value write
++	 * goes through setAttribute, unit 703). */
++	if (v == NULL) return 1;
++	(void) vb_ds_bytes(v, &l);
++	dom_string_unref(v);
++	return l == 0;
++}
+ static int vb_pseudo_ok(struct vb_sel_ctx *x, dom_node *n,
+ 		const struct vb_sel_pseudo *p)
+ {
+@@ -16947,6 +17088,18 @@
+ 		return !vb_match_list(x, n, p->list);
+ 	case VB_PS_IS:
+ 		return vb_match_list(x, n, p->list);
++	case VB_PS_REQUIRED:
++		return vb_fs_required(x, n);
++	case VB_PS_OPTIONAL:
++		return (vb_tag_is(x, n, "input") || vb_tag_is(x, n, "select") ||
++			vb_tag_is(x, n, "textarea") || vb_tag_is(x, n, "button")) &&
++			!vb_fs_required(x, n);
++	case VB_PS_READ_ONLY:
++		return !vb_fs_read_write(x, n);
++	case VB_PS_READ_WRITE:
++		return vb_fs_read_write(x, n);
++	case VB_PS_PLACEHOLDER_SHOWN:
++		return vb_fs_placeholder_shown(x, n);
+ 	}
+ 	return 0;
+ }
+@@ -22010,12 +22163,28 @@
+ 		if (dom_string_create((const uint8_t *)str, len, &v) ==
+ 				DOM_NO_ERR) {
+ 			struct form_control *c;
++			bool was_empty;
++			dom_string *old = NULL;
++			dom_html_text_area_element_get_value(
++				(dom_html_text_area_element *)n, &old);
++			was_empty = old == NULL ||
++				dom_string_byte_length(old) == 0;
++			if (old != NULL)
++				dom_string_unref(old);
+ 			dom_html_text_area_element_set_value(
+ 				(dom_html_text_area_element *)n, v);
+ 			dom_string_unref(v);
+ 			c = qjs_form_ctl_for(ctx, n);
+ 			if (c != NULL)
+ 				form_gadget_sync_with_dom(c);
++			/* unit 965: a textarea set by script crosses the
++			 * empty state without form_gadget_update_value. */
++			if (was_empty != (len == 0)) {
++				extern void macos9_js_mark_formstate(
++					struct content *c, void *node);
++				macos9_js_mark_formstate(
++					qjs_get_content_for_ctx(ctx), n);
++			}
+ 		}
+ 		JS_FreeCString(ctx, str);
+ 	} else if (strcmp(op, "sel") == 0 || strcmp(op, "pick") == 0 ||
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5074,12 +5074,34 @@
+ "\t\t}\n"
+ "\t\treturn false;\n"
+ "\t}\n"
+-"\tfunction textInput(n) {\n"
++"\t/* unit 965: form-field state, as Chromium answers it. A missing or\n"
++"\t * unknown input type is text. */\n"
++"\tfunction inputType(n) { return String(n.__vbGet('type') || '').toLowerCase(); }\n"
++"\tfunction phClass(ty) { return ty === '' || /^(text|search|tel|url|email|password|number)$/.test(ty); }\n"
++"\tfunction textLike(ty) { return phClass(ty) || /^(date|month|week|time|datetime-local)$/.test(ty); }\n"
++"\tfunction barNone(ty) { return /^(hidden|range|color|submit|image|reset|button)$/.test(ty); }\n"
++"\tfunction fsRequired(n) {\n"
+ "\t\tvar t = lname(n);\n"
+-"\t\tif (t === 'textarea') return true;\n"
+-"\t\tif (t !== 'input') return false;\n"
+-"\t\tvar ty = String(n.__vbGet('type') || 'text').toLowerCase();\n"
+-"\t\treturn /^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/.test(ty);\n"
++"\t\tif (t === 'input') return n.__vbHas('required') && !barNone(inputType(n));\n"
++"\t\treturn (t === 'select' || t === 'textarea') && n.__vbHas('required');\n"
++"\t}\n"
++"\tfunction fsEditable(n) {\n"
++"\t\tfor (var q = n; q && q.nodeType === 1; q = q.parentNode) {\n"
++"\t\t\tvar v = q.__vbGet('contenteditable');\n"
++"\t\t\tif (v === null) continue;\n"
++"\t\t\tv = v.toLowerCase();\n"
++"\t\t\tif (v === '' || v === 'true' || v === 'plaintext-only') return true;\n"
++"\t\t\tif (v === 'false') return false;\n"
++"\t\t\t/* any other value inherits: keep walking up */\n"
++"\t\t}\n"
++"\t\treturn false;\n"
++"\t}\n"
++"\tfunction fsReadWrite(n) {\n"
++"\t\tvar t = lname(n);\n"
++"\t\tif (t === 'input') return textLike(inputType(n)) && !n.__vbHas('readonly') && !disabled(n);\n"
++"\t\tif (t === 'textarea') return !n.__vbHas('readonly') && !disabled(n);\n"
++"\t\tif ((n.ownerDocument || document).designMode === 'on') return true;\n"
++"\t\treturn fsEditable(n);\n"
+ "\t}\n"
+ "\tfunction pseudoOk(n, ps, ctx) {\n"
+ "\t\tswitch (ps.name) {\n"
+@@ -5113,11 +5135,17 @@
+ "\t\t}\n"
+ "\t\tcase 'disabled': return disabled(n);\n"
+ "\t\tcase 'enabled': return FORM.test(lname(n)) && !disabled(n);\n"
+-"\t\tcase 'required': return /^(input|select|textarea)$/.test(lname(n)) && n.__vbHas('required');\n"
+-"\t\tcase 'optional': return /^(input|select|textarea)$/.test(lname(n)) && !n.__vbHas('required');\n"
+-"\t\tcase 'read-write': return (textInput(n) && !n.__vbHas('readonly') && !disabled(n)) || n.isContentEditable === true;\n"
+-"\t\tcase 'read-only': return !((textInput(n) && !n.__vbHas('readonly') && !disabled(n)) || n.isContentEditable === true);\n"
+-"\t\tcase 'placeholder-shown': return textInput(n) && n.__vbHas('placeholder') && String(n.value || '') === '';\n"
++"\t\tcase 'required': return fsRequired(n);\n"
++"\t\tcase 'optional': return /^(input|select|textarea|button)$/.test(lname(n)) && !fsRequired(n);\n"
++"\t\tcase 'read-write': return fsReadWrite(n);\n"
++"\t\tcase 'read-only': return !fsReadWrite(n);\n"
++"\t\tcase 'placeholder-shown': {\n"
++"\t\t\tvar pt = lname(n);\n"
++"\t\t\tif (pt === 'textarea')\n"
++"\t\t\t\treturn n.__vbHas('placeholder') && String(n.value || '') === '';\n"
++"\t\t\treturn pt === 'input' && phClass(inputType(n)) &&\n"
++"\t\t\t\tn.__vbHas('placeholder') && String(n.value || '') === '';\n"
++"\t\t}\n"
+ "\t\tcase 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.__vbHas('href');\n"
+ "\t\tcase 'focus-visible': if (!PRIV.focusVisible || (PV(n).__vbShadow && !PRIV.focusSelf(n))) return false;\t/* unit 703; and: */ // falls through\n"
+ "\t\tcase 'focus': return !!PRIV.focusOn && PRIV.focusOn(n);\t/* unit 834 */\n"
+@@ -15991,7 +16019,10 @@
+ "\t\tget lastModified() { return d.lastModified || ''; },\n"
+ "\t\tget hidden() { return true; }, get visibilityState() { return 'hidden'; },\n"
+ "\t\tget currentScript() { return null; }, get scrollingElement() { return null; }, get fullscreenElement() { return null; },\n"
+-"\t\tget designMode() { return 'off'; }, set designMode(v) { /* not here */ },\n"
++"\t\t/* unit 965: the flag is stored (editing itself is still not\n"
++"\t\t * here), so :read-write answers as Chromium does while on. */\n"
++"\t\tget designMode() { return st(this).dm || 'off'; },\n"
++"\t\tset designMode(v) { st(this).dm = String(v).toLowerCase() === 'on' ? 'on' : 'off'; },\n"
+ "\t\tget dir() { var r = root(this); return st(this).html && r ? r.__vbGet('dir') || '' : ''; },\n"
+ "\t\tset dir(v) { var r = root(this); if (st(this).html && r) r.__vbSet('dir', v); },\n"
+ "\t\tget implementation() { return impl; },\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5073,12 +5073,34 @@
+ 		}
+ 		return false;
+ 	}
+-	function textInput(n) {
++	/* unit 965: form-field state, as Chromium answers it. A missing or
++	 * unknown input type is text. */
++	function inputType(n) { return String(n.__vbGet('type') || '').toLowerCase(); }
++	function phClass(ty) { return ty === '' || /^(text|search|tel|url|email|password|number)$/.test(ty); }
++	function textLike(ty) { return phClass(ty) || /^(date|month|week|time|datetime-local)$/.test(ty); }
++	function barNone(ty) { return /^(hidden|range|color|submit|image|reset|button)$/.test(ty); }
++	function fsRequired(n) {
+ 		var t = lname(n);
+-		if (t === 'textarea') return true;
+-		if (t !== 'input') return false;
+-		var ty = String(n.__vbGet('type') || 'text').toLowerCase();
+-		return /^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/.test(ty);
++		if (t === 'input') return n.__vbHas('required') && !barNone(inputType(n));
++		return (t === 'select' || t === 'textarea') && n.__vbHas('required');
++	}
++	function fsEditable(n) {
++		for (var q = n; q && q.nodeType === 1; q = q.parentNode) {
++			var v = q.__vbGet('contenteditable');
++			if (v === null) continue;
++			v = v.toLowerCase();
++			if (v === '' || v === 'true' || v === 'plaintext-only') return true;
++			if (v === 'false') return false;
++			/* any other value inherits: keep walking up */
++		}
++		return false;
++	}
++	function fsReadWrite(n) {
++		var t = lname(n);
++		if (t === 'input') return textLike(inputType(n)) && !n.__vbHas('readonly') && !disabled(n);
++		if (t === 'textarea') return !n.__vbHas('readonly') && !disabled(n);
++		if ((n.ownerDocument || document).designMode === 'on') return true;
++		return fsEditable(n);
+ 	}
+ 	function pseudoOk(n, ps, ctx) {
+ 		switch (ps.name) {
+@@ -5112,11 +5134,17 @@
+ 		}
+ 		case 'disabled': return disabled(n);
+ 		case 'enabled': return FORM.test(lname(n)) && !disabled(n);
+-		case 'required': return /^(input|select|textarea)$/.test(lname(n)) && n.__vbHas('required');
+-		case 'optional': return /^(input|select|textarea)$/.test(lname(n)) && !n.__vbHas('required');
+-		case 'read-write': return (textInput(n) && !n.__vbHas('readonly') && !disabled(n)) || n.isContentEditable === true;
+-		case 'read-only': return !((textInput(n) && !n.__vbHas('readonly') && !disabled(n)) || n.isContentEditable === true);
+-		case 'placeholder-shown': return textInput(n) && n.__vbHas('placeholder') && String(n.value || '') === '';
++		case 'required': return fsRequired(n);
++		case 'optional': return /^(input|select|textarea|button)$/.test(lname(n)) && !fsRequired(n);
++		case 'read-write': return fsReadWrite(n);
++		case 'read-only': return !fsReadWrite(n);
++		case 'placeholder-shown': {
++			var pt = lname(n);
++			if (pt === 'textarea')
++				return n.__vbHas('placeholder') && String(n.value || '') === '';
++			return pt === 'input' && phClass(inputType(n)) &&
++				n.__vbHas('placeholder') && String(n.value || '') === '';
++		}
+ 		case 'link': case 'any-link': return /^(a|area)$/.test(lname(n)) && n.__vbHas('href');
+ 		case 'focus-visible': if (!PRIV.focusVisible || (PV(n).__vbShadow && !PRIV.focusSelf(n))) return false;	/* unit 703; and: */ // falls through
+ 		case 'focus': return !!PRIV.focusOn && PRIV.focusOn(n);	/* unit 834 */
+@@ -15990,7 +16018,10 @@
+ 		get lastModified() { return d.lastModified || ''; },
+ 		get hidden() { return true; }, get visibilityState() { return 'hidden'; },
+ 		get currentScript() { return null; }, get scrollingElement() { return null; }, get fullscreenElement() { return null; },
+-		get designMode() { return 'off'; }, set designMode(v) { /* not here */ },
++		/* unit 965: the flag is stored (editing itself is still not
++		 * here), so :read-write answers as Chromium does while on. */
++		get designMode() { return st(this).dm || 'off'; },
++		set designMode(v) { st(this).dm = String(v).toLowerCase() === 'on' ? 'on' : 'off'; },
+ 		get dir() { var r = root(this); return st(this).html && r ? r.__vbGet('dir') || '' : ''; },
+ 		set dir(v) { var r = root(this); if (st(this).html && r) r.__vbSet('dir', v); },
+ 		get implementation() { return impl; },
+diff --git a/utils/corestringlist.h b/utils/corestringlist.h
+--- a/utils/corestringlist.h
++++ b/utils/corestringlist.h
+@@ -201,6 +201,9 @@
+ /* DOM strings */
+ CORESTRING_DOM_STRING(as);	/* unit 768 */
+ CORESTRING_DOM_STRING(disabled);
++CORESTRING_DOM_STRING(required); /* unit 965: form-field state */
++CORESTRING_DOM_STRING(readonly);
++CORESTRING_DOM_STRING(contenteditable);
+ CORESTRING_DOM_STRING(lang);
+ CORESTRING_DOM_STRING(a);
+ CORESTRING_DOM_STRING(abort);
