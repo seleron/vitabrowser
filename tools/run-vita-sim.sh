@@ -1198,6 +1198,7 @@ JS-961-clone file:///app0:/testpages/JS-961-clone.html
 JS-961-event file:///app0:/testpages/JS-961-event.html
 JS-961-media file:///app0:/testpages/JS-961-media.html
 JS-963-sheets http://127.0.0.1:$HP/JS-963-sheets.html
+JS-964-late-script file:///app0:/testpages/JS-964-late-script.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5587,6 +5588,24 @@ r963=$(pgseg JS-963-sheets | grep -o 'gw title: L963.*' | tail -1)
 echo "  JS-963-sheets: ${r963:-no result} (gw title: L963: 25/25)"
 pgseg JS-963-sheets | grep -o 'L963 BAD.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r963" = "gw title: L963: 25/25" ] || fail "values with a ; } or ! in a string, and text fields without a font size (JS-963-sheets)"
+# Unit 964: script files that arrive when the page is there; the fields stay those of its boxes. One browser: the page, text
+# typed by hand and sent, sent by script, then the end. The build before went down on the way (fields freed under their boxes)
+r964=$(pgseg JS-964-late-script | grep -o 'gw title: L964.*' | tail -1)
+echo "  JS-964-late-script: ${r964:-no result} (gw title: L964: 8/8)"
+pgseg JS-964-late-script | grep -o 'L964 FAIL.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r964" = "gw title: L964: 8/8" ] || fail "form fields and a late script (JS-964-late-script)"
+L9="$OUT/late964"; rm -rf "$L9"; mkdir -p "$L9/ux0:data/VitaBrowser"; cp -r "$A" "$L9/"; echo off > "$L9/ux0:data/VitaBrowser/netlog.cfg"
+u964=file:///app0:/testpages/JS-964-late-script.html
+printf 'done 9000\nsettle 1500\nnav %s?type\ndone 9000\nsettle 1500\ntype typed\ntap 100 26\nsettle 1000\ntap 457 89\nsettle 1500\nnav %s?send\ndone 9000\nsettle 1800\nquit\n' \
+	$u964 $u964 > "$L9/script.txt"
+lrc=0
+( cd "$L9" && VITA_SIM_SCRIPT="$L9/script.txt" VITA_SIM_OUT="$L9" VITA_SIM_REMOTE_PORT="${LATE_REMOTE_PORT:-31224}" \
+	timeout 90 "$NS/nsvita-sim" $u964 > "$L9/stdout.log" 2>&1 ) || lrc=$?
+l964=$(grep -ho 'gw title: L964: .*' "$L9/ux0:data/VitaBrowser/log.txt" 2>/dev/null | uniq | sed 's/gw title: L964: //; s/$/,/' | tr '\n' ' ')
+echo "  one browser, typed and sent: exit $lrc, ${l964:-no result}(8/8, 1/1 typed, 1/1 set)"
+grep -ho 'L964 FAIL.*' "$L9/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | sort -u | head -5 | cut -c1-200 | sed 's/^/  /' || true
+[ "$lrc" -eq 0 ] && [ "$l964" = "8/8, 1/1 typed, 1/1 set, " ] || \
+	fail "a page with a form and late scripts is typed in, sent and left (late964)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

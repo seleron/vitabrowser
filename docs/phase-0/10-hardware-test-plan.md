@@ -40558,3 +40558,19 @@ A string that is not closed ends with its line now, in every pass that copies st
 **Wide run** (960 to 963 together): 1,042 pages against 959: 1,018 pictures the same, 9 new pages, 15 that show times, counters or the order in which things arrive. 10 pages with failed rows, as before. 40 of 40 seeds of the slow server. After the last change to 962 the seeds and 107 pages with frames and scripts again: the same.
 
 **Gate.** gate963.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 964: pages with a form crashed when they were left
+
+**Why.** The scorecard on the build of 963: rte.ie, theguardian.com and stackoverflow.com scored 0, a crash; 924 has 96 to 99 on them. Their pictures were done; the browser went down when the page was left.
+
+**Cause.** `html_begin_conversion()` runs again when a script file arrives after the page is there. Before 961 it overwrote the list of forms there, and the old one leaked. 961 freed the old one first -- but the boxes of the page still hold its fields (`box->gadget`), and `html_finish_conversion()` makes no new boxes the second time. What came next read or freed them once more: the box destructor when the page was left, or `html_rl_gadget_rebuildable()` when a part was built again.
+
+**Now** the list stays as long as there are boxes (`layout`, `bctx`, or a conversion under way). No second list is made, so nothing leaks either.
+
+**Why it was not seen.** No page of the gate had a form together with a script file that comes late. The wide run and the memory checker went over the same pages; the last scorecard was that of 924. From now on a scorecard belongs to the end of each batch.
+
+**Tests.** `JS-964-late-script`: values, `FormData`, a form hidden and shown, one taken out, each after more script files, 8 checks, Chromium the same. And one browser goes through it three times: text typed by hand and sent by tapping the button, sent by script, then the end. The build of 963 ends there with a double free (exit 134).
+
+**ASan** with the leak check: 205 pages with fields, no report. rte.ie, theguardian.com and stackoverflow.com, loaded and left: no report (before: a use after free on rte.ie).
+
+**Gate.** gate964.log exit 0, on the stack through the unit before it.
