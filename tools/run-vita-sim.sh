@@ -1178,6 +1178,7 @@ JS-946-read-selectors http://127.0.0.1:$HP/JS-946-read-selectors.html
 JS-947-pictures-late http://127.0.0.1:$HP/JS-947-pictures-late.html
 JS-948-pictures-cut http://127.0.0.1:$HP/JS-948-pictures-cut.html
 JS-951-select-in-flex http://127.0.0.1:$HP/JS-951-select-in-flex.html
+JS-952-formdata http://127.0.0.1:$HP/JS-952-formdata.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5485,9 +5486,11 @@ echo "  JS-947-pictures-late: ${r947:-no result} (gw title: L947: 30/30)"
 [ "$r947" = "gw title: L947: 30/30" ] || fail "text of broken pictures, or the size of one that was there (JS-947-pictures-late)"
 # Unit 948: pictures cut off by leaving their page: the next page gets its connections, no bitmap stays
 r948=$(pgseg JS-948-pictures-cut | grep -o 'gw title: L948.*' | tail -1)
-b948=$(pgseg JS-948-pictures-cut | grep -o 'bitmaps\[page done\]: [0-9]*' | sed 's/.*: //' | sort -n | sed -n '1p;$p' | tr '\n' ' ')
-set -- $b948; g948=$(( ${2:-999} - ${1:-0} ))
-echo "  JS-948-pictures-cut: ${r948:-no result} (gw title: L948: ok), bitmaps ${1:-?} to ${2:-?} (12 more at most)"
+# the largest rise from a count to a later one (unit 952: it was the highest less
+# the lowest, and the bitmaps of the pages before go in the middle of this one)
+b948=$(pgseg JS-948-pictures-cut | grep -o 'bitmaps\[page done\]: [0-9]*' | sed 's/.*: //' | awk 'NR == 1 || $1 < lo { lo = $1 } $1 - lo > up { up = $1 - lo } { v = $1 } NR == 1 { f = $1 } END { print NR ? up + 0 : 999, f + 0, v + 0 }')
+set -- $b948; g948=${1:-999}
+echo "  JS-948-pictures-cut: ${r948:-no result} (gw title: L948: ok), bitmaps at first ${2:-?}, at last ${3:-?}, largest rise $g948 (12 or less)"
 [ "$r948" = "gw title: L948: ok" ] || fail "pictures of a page that was left hold the connections (JS-948-pictures-cut)"
 [ "$g948" -le 12 ] || fail "bitmaps of pictures cut off stay (JS-948-pictures-cut)"
 # Unit 951: a <select> in a flex box that is restyled (Chromium: 14/14); the whole page was built again
@@ -5496,6 +5499,10 @@ n951=$(pgseg JS-951-select-in-flex | grep -c 'declined (restyled flex or grid bo
 echo "  JS-951-select-in-flex: ${r951:-no result} (gw title: L951: 14/14), whole rebuilds for the control $n951 (0)"
 [ "$r951" = "gw title: L951: 14/14" ] || fail "a select in a restyled flex box (JS-951-select-in-flex)"
 [ "$n951" -eq 0 ] || fail "a select has the whole page built again (JS-951-select-in-flex)"
+# Unit 952: new FormData(form) as the form would be sent (Chromium: 21/21)
+r952=$(pgseg JS-952-formdata | grep -o 'gw title: L952.*' | tail -1)
+echo "  JS-952-formdata: ${r952:-no result} (gw title: L952: 21/21)"
+[ "$r952" = "gw title: L952: 21/21" ] || fail "new FormData(form) (JS-952-formdata)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

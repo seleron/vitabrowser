@@ -40356,3 +40356,21 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 951 to 956 in one build, 1,030 pages against the build before them: 1,010 pictures equal, 8 pages are new, the other 12 show times or an order of arrival; the 10 pages with failed rows are the 10 from before. The slow server with 100 seeds: all right.
 
 **Gate.** gate951.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 952: new FormData(form)
+
+**Found** while writing a check for 951. `new FormData(form)` took every element with a name and a value: all buttons, `<output>`, fields disabled by their fieldset, and of a multiple select only the first choice. Sites that send their forms with `fetch` sent that.
+
+**Now** as the HTML standard constructs the entry list: the submitter (second argument) and no other button, no disabled field, every chosen option that is not disabled, an empty file for an empty file field, `x` and `y` for an image button; then the `formdata` event, in which entries can be changed. A wrong argument is an error.
+
+**Also** `new Option(text, value, defaultSelected, selected)`: the last two were one.
+
+**Tests.** `JS-952-formdata`: 21 checks, Chromium the same; the build before has 7.
+
+**The gate's check of unit 948** counted the bitmaps of earlier pages that went in the middle of its page as if the page had left them. It takes the largest rise now.
+
+**Left.** `hasAttribute('selected')`, `getAttribute` and `outerHTML` show what is selected now, not the default (as `checked` does). `dirname` is not in the entries.
+
+**Wide run** with 951.
+
+**Gate.** gate952.log exit 0, on the stack through the unit before it.
