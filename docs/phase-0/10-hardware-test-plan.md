@@ -40179,3 +40179,15 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Left.** A picture put into a frame that a script made is not loaded.
 
 **Gate.** gate938.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 939: what else the script engine frees too early
+
+**Why.** 931 was a fault of the engine that had been there for years. This was the search for others (worker unit 936): the engine alone, without the browser, with a collection at every allocation, under the address and undefined-behaviour checkers.
+
+**Result.** Nothing else is freed too early: 68 scripts by hand (closures, generators, async functions, proxies, weak collections, iterators, typed arrays, regular expressions, JSON, species, dynamic import) and 3,000 made at random gave no report and the same values as without collections. The setup was proved first on 931: with that patch taken out it reports, with it not.
+
+**Fixed.** One object was freed too late, or never: the token of `FinalizationRegistry.register(target, held, token)` was held by the registry. With the target as its own token, as the documentation shows it, the target stayed. Corrected in review: without memory for the token's record the engine would have aborted.
+
+**Tests.** `JS-939-collect`, 24 checks, Chromium the same; 23 before. Calls, closures and objects are as fast as before.
+
+**Gate.** gate939.log exit 0, on the stack through the unit before it.

@@ -1168,6 +1168,7 @@ NET-js-936 http://127.0.0.1:$HP/JS-936-deep.html
 NET-js-938g http://127.0.0.1:$HP/JS-938-let-go.html
 NET-js-938k http://127.0.0.1:$HP/JS-938-kept.html
 NET-js-938m http://127.0.0.1:$HP/JS-938-after-many.html
+NET-js-939 http://127.0.0.1:$HP/JS-939-collect.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5428,6 +5429,10 @@ for p938 in "g L938: 41/41" "k L938K: 19/19" "m L938M: 1 freed"; do
 	echo "  NET-js-938${p938%% *}: ${r938:-no result} (gw title: ${p938#* })"
 	[ "$r938" = "gw title: ${p938#* }" ] || fail "elements let go, or kept (938${p938%% *})"
 done
+# Unit 939: values after collections in 24 kinds of script; two of them unregister tokens that were never freed (Chromium: the same)
+r939=$(pgseg NET-js-939 | grep -o 'gw title: L939.*' | tail -1)
+echo "  NET-js-939: ${r939:-no result} (gw title: L939: 24/24)"
+[ "$r939" = "gw title: L939: 24/24" ] || fail "what the script engine collects (JS-939-collect)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

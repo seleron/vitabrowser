@@ -1,0 +1,138 @@
+# quickjs: a FinalizationRegistry unregister token is a weak reference (VitaBrowser patch 939)
+#
+# register(target, held, token) took a strong reference to its token and marked it: a token was never collected while its
+# registry lived. With the target as its own token, the usual way, the target stayed for good and the callback never ran.
+# bellard/quickjs holds both weakly. The token is stored without a reference now, with a weak record of its own, and
+# cleared when it goes; the entry's end takes that record along. unregister() with a token that is alive works as before.
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -584,7 +584,10 @@
+ typedef enum {
+     JS_WEAK_REF_KIND_MAP,
+     JS_WEAK_REF_KIND_WEAK_REF,
+-    JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY} JSWeakRefKindEnum;
++    JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY,
++    /* Patch 939: an unregister token is held weakly too (as upstream
++       does), not by a strong reference in the entry. */
++    JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN} JSWeakRefKindEnum;
+ 
+ typedef struct JSWeakRefRecord {
+     JSWeakRefKindEnum kind;
+@@ -62660,15 +62663,17 @@
+     JSValue cb;
+ } JSFinalizationRegistryData;
+ 
+-static void delete_finrec_weakref(JSRuntime *rt, JSFinRecEntry *fre)
++static void delete_finrec_weakref_one(JSRuntime *rt, JSValueConst key,
++                                      JSWeakRefKindEnum kind,
++                                      JSFinRecEntry *fre)
+ {
+     JSWeakRefRecord **pwr, *wr;
+ 
+-    pwr = get_first_weak_ref(fre->target);
++    pwr = get_first_weak_ref(key);
+     for(;;) {
+         wr = *pwr;
+         assert(wr != NULL);
+-        if (wr->kind == JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY && wr->u.fin_rec_entry == fre)
++        if (wr->kind == kind && wr->u.fin_rec_entry == fre)
+             break;
+         pwr = &wr->next_weak_ref;
+     }
+@@ -62676,11 +62681,22 @@
+     js_free_rt(rt, wr);
+ }
+ 
++static void delete_finrec_weakref(JSRuntime *rt, JSFinRecEntry *fre)
++{
++    delete_finrec_weakref_one(rt, fre->target,
++                              JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY, fre);
++    /* Patch 939: drop the token's weak record too. The token value is
++       stored without a reference, so it must still be live here. */
++    if (!JS_IsUndefined(fre->token))
++        delete_finrec_weakref_one(rt, fre->token,
++                                  JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN, fre);
++}
++
+ static void js_finrec_free(JSRuntime *rt, JSFinRecEntry *fre)
+ {
+-    
++    /* Patch 939: fre->token is a weak reference (see
++       js_finrec_register), so it is not freed here. */
+     JS_FreeValueRT(rt, fre->held_val);
+-    JS_FreeValueRT(rt, fre->token);
+     JS_FreeValueRT(rt, fre->cb);
+     JS_FreeContext(fre->ctx);
+     js_free_rt(rt, fre);
+@@ -62719,7 +62735,9 @@
+         list_for_each(el, &frd->entries) {
+             JSFinRecEntry *fre = list_entry(el, JSFinRecEntry, link);
+             JS_MarkValue(rt, fre->held_val, mark_func);
+-            JS_MarkValue(rt, fre->token, mark_func);
++            /* Patch 939: do not mark fre->token: it is held weakly,
++               so marking it kept the token (and, when the token is
++               the target itself, the target) alive for good. */
+             JS_MarkValue(rt, fre->cb, mark_func);
+             mark_func(rt, &fre->ctx->header);
+         }
+@@ -62790,11 +62808,27 @@
+     fre->ctx = JS_DupContext(frd->ctx);
+     fre->target = target;
+     fre->held_val = js_dup(held_val);
+-    fre->token = js_dup(token);
++    /* Patch 939: the token is a weak reference: store the value
++       without taking a reference, and clear it in reset_weak_ref()
++       when the token is collected. */
++    fre->token = token;
+     list_add_tail(&fre->link, &frd->entries);
+     wr->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY;
+     wr->u.fin_rec_entry = fre;
+     insert_weakref_record(target, wr);
++    if (!JS_IsUndefined(token)) {
++        JSWeakRefRecord *wrt = js_malloc(ctx, sizeof(*wrt));
++        if (!wrt) {
++            fre->token = JS_UNDEFINED;	/* it has no record yet */
++            delete_finrec_weakref(ctx->rt, fre);
++            list_del(&fre->link);
++            js_finrec_free(ctx->rt, fre);
++            return JS_EXCEPTION;
++        }
++        wrt->kind = JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN;
++        wrt->u.fin_rec_entry = fre;
++        insert_weakref_record(token, wrt);
++    }
+ 
+     return JS_UNDEFINED;
+ }
+@@ -62911,6 +62945,11 @@
+             fre = wr->u.fin_rec_entry;
+             list_del(&fre->link);
+             break;
++        case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN:
++            /* Patch 939: the token is gone; the entry stays, it just
++               can no longer be unregistered by that token. */
++            wr->u.fin_rec_entry->token = JS_UNDEFINED;
++            break;
+         default:
+             abort();
+         }
+@@ -62958,8 +62997,19 @@
+                 args[1] = fre->held_val;
+                 JS_EnqueueJob(fre->ctx, js_finrec_job, 2, args);
+             }
++            /* Patch 939: drop the token's weak record as well, or
++               freeing the token later writes through this freed
++               entry. (When token and target are the same object,
++               fre->token is already UNDEFINED from the first pass.) */
++            if (!JS_IsUndefined(fre->token))
++                delete_finrec_weakref_one(rt, fre->token,
++                                          JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN, fre);
+             js_finrec_free(rt, fre);
+             break;
++        case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_TOKEN:
++            /* Patch 939: already cleared in the first pass; the entry
++               is freed by its target record (or lives on). */
++            break;
+         }
+         default:
+             abort();
