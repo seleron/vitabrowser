@@ -1,0 +1,304 @@
+# netsurf: braces in addresses and strings, and <!-- -->, do not lose the rules after them; an empty @font-face is no crash (patch 956)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 955)
+#
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -1335,6 +1335,7 @@
+  * recursively (4 levels), using a var() fallback when the name is not
+  * defined in this sheet. A value that still cannot be expanded keeps the
+  * old behaviour. */
++static size_t nest_block_end(const char *s, size_t open, size_t n);
+ static bool
+ macsurf__gtc_in_print(const char *data, size_t pos)
+ {
+@@ -1342,7 +1343,6 @@
+ 	/* nearest preceding @media whose block is still open at pos */
+ 	while (m > 0) {
+ 		size_t a, b;
+-		int depth;
+ 
+ 		m--;
+ 		if (data[m] != '@' || strncasecmp(data + m, "@media", 6) != 0)
+@@ -1352,12 +1352,7 @@
+ 			a++;
+ 		if (a >= pos || data[a] != '{')
+ 			continue;
+-		depth = 0;
+-		for (b = a; b < pos; b++) {
+-			if (data[b] == '{') depth++;
+-			else if (data[b] == '}') depth--;
+-			if (depth == 0) break;
+-		}
++		b = nest_block_end(data, a, pos);	/* unit 956: strings */
+ 		if (b < pos)
+ 			continue;	/* that block closed before pos */
+ 		{
+@@ -1538,7 +1533,6 @@
+ 
+ 	for (i = 0; i + 6 <= size; i++) {
+ 		size_t a, b, k;
+-		int depth;
+ 
+ 		if (data[i] != '@') {
+ 			/* unit 554: on to the next '@' (the loop's i++
+@@ -1567,12 +1561,7 @@
+ 			}
+ 			ix = nx;
+ 		}
+-		depth = 0;
+-		for (b = a; b < size; b++) {
+-			if (data[b] == '{') depth++;
+-			else if (data[b] == '}') depth--;
+-			if (depth == 0) break;
+-		}
++		b = nest_block_end(data, a, size);	/* unit 956 */
+ 		ix[n].m = i;
+ 		ix[n].a = a;
+ 		ix[n].b = b < size ? b : SIZE_MAX;
+@@ -5839,7 +5828,8 @@
+ 		if (data[i] == '"' || data[i] == '\'') {
+ 			char quote = data[i];
+ 			size_t k = i + 1;
+-			while (k < in_size && data[k] != quote) {
++			/* (unit 956: one that is not closed ends with its line) */
++			while (k < in_size && data[k] != quote && data[k] != '\n') {
+ 				if (data[k] == '\\' && k + 1 < in_size) k += 2;
+ 				else k++;
+ 			}
+@@ -5944,7 +5934,6 @@
+ 			bool has_not = false;
+ 			size_t brace_open;
+ 			size_t brace_close;
+-			int depth;
+ 			size_t inner_start;
+ 			size_t inner_end;
+ 			bool keep_inner;
+@@ -6031,25 +6020,10 @@
+ 				continue;
+ 			}
+ 
+-			/* Find the matching close brace. */
+-			depth = 1;
+-			brace_close = (size_t)-1;
+-			{
+-				size_t k = brace_open + 1;
+-				while (k < in_size) {
+-					char c = data[k];
+-					if (c == '{') depth++;
+-					else if (c == '}') {
+-						depth--;
+-						if (depth == 0) {
+-							brace_close = k;
+-							break;
+-						}
+-					}
+-					k++;
+-				}
+-			}
+-			if (brace_close == (size_t)-1) {
++			/* Find the matching close brace (unit 956: one in a
++			 * string is none). */
++			brace_close = nest_block_end(data, brace_open, in_size);
++			if (brace_close == in_size) {
+ 				/* Unterminated; emit rest as-is. */
+ 				while (i < in_size) {
+ 					if (out_pos + 1 >= cap) {
+@@ -6275,7 +6249,7 @@
+ 		if (c == '"' || c == '\'') {
+ 			char q = c;
+ 			k++;
+-			while (k < len && buf[k] != q) {
++			while (k < len && buf[k] != q && buf[k] != '\n') {
+ 				if (buf[k] == '\\' && k + 1 < len) k += 2;
+ 				else k++;
+ 			}
+@@ -7590,7 +7564,8 @@
+ 		if (data[i] == '"' || data[i] == '\'') {
+ 			char quote = data[i];
+ 			size_t kk = i + 1;
+-			while (kk < in_size && data[kk] != quote) {
++			while (kk < in_size && data[kk] != quote &&
++					data[kk] != '\n') {
+ 				if (data[kk] == '\\' && kk + 1 < in_size) kk += 2;
+ 				else kk++;
+ 			}
+@@ -7879,7 +7854,8 @@
+ 		if (data[i] == '"' || data[i] == '\'') {
+ 			char quote = data[i];
+ 			size_t kk = i + 1;
+-			while (kk < in_size && data[kk] != quote) {
++			while (kk < in_size && data[kk] != quote &&
++					data[kk] != '\n') {
+ 				if (data[kk] == '\\' && kk + 1 < in_size) kk += 2;
+ 				else kk++;
+ 			}
+@@ -10268,6 +10244,154 @@
+ 	return out;
+ }
+ 
++/* Unit 956: is there a url( without quotes at d + i whose address has a brace?
++ * to: its ")". (One with a quote, a "(" or a space in it is no address.) */
++static bool macsurf_css_brace_url(const char *d, size_t n, size_t i, size_t *from,
++		size_t *to)
++{
++	size_t k = i + 4, e;
++	bool brace = false;
++
++	if (i + 4 > n || strncasecmp(d + i, "url(", 4) != 0 ||
++	    (i > 0 && (vita_ident_ch(d[i - 1]) || d[i - 1] == '\\')))
++		return false;
++	while (k < n && isspace((unsigned char) d[k]))
++		k++;
++	*from = k;
++	while (k < n && d[k] != ')' && !isspace((unsigned char) d[k])) {
++		if (d[k] == '"' || d[k] == '\'' || d[k] == '(')
++			return false;
++		brace |= d[k] == '{' || d[k] == '}';
++		if (d[k] == '\\' && (++k >= n || d[k] == '\n'))
++			return false;
++		k++;
++	}
++	e = k;
++	while (k < n && isspace((unsigned char) d[k]))
++		k++;
++	if (!brace || k >= n || d[k] != ')')
++		return false;
++	*to = e;
++	return true;
++}
++
++/* Unit 956: such addresses in quotes. The passes know strings, but most of
++ * them took a brace in an address for one of the sheet's: the @media after
++ * url(a}b) was lost. NULL: there is none. */
++static char *macsurf_css_quote_urls(const char *d, size_t n, size_t *out_len)
++{
++	size_t i, o = 0, from, to, count = 0;
++	const char *p = d;
++	char *out, q = 0;
++
++	while ((p = memchr(p, '(', n - (size_t) (p - d))) != NULL) {
++		if (p - d >= 3 && macsurf_css_brace_url(d, n,
++				(size_t) (p - d) - 3, &from, &to))
++			count++;
++		p++;
++	}
++	if (count == 0)
++		return NULL;
++	out = malloc(n + 2 * count + 1);
++	if (out == NULL)
++		return NULL;
++	for (i = 0; i < n; ) {
++		char c = d[i];
++
++		if (c == '\\' && i + 1 < n) {
++			out[o++] = c;
++			out[o++] = d[i + 1];
++			i += 2;
++			continue;
++		}
++		if (q != 0) {
++			if (c == q || c == '\n')
++				q = 0;
++		} else if (c == '"' || c == '\'') {
++			q = c;
++		} else if ((c == 'u' || c == 'U') &&
++			   macsurf_css_brace_url(d, n, i, &from, &to)) {
++			memcpy(out + o, d + i, 4);
++			o += 4;
++			out[o++] = '"';
++			memcpy(out + o, d + from, to - from);
++			o += to - from;
++			out[o++] = '"';
++			i = to;
++			continue;
++		}
++		out[o++] = c;
++		i++;
++	}
++	out[o] = '\0';
++	*out_len = o;
++	return out;
++}
++
++/* Unit 956: "<!--" and "-->" between the statements of a sheet mean nothing,
++ * but the passes took them for the beginning of the next one: an @media, @layer
++ * or @supports after one was lost. They become spaces. NULL: there is none. */
++static char *macsurf_css_unmark(const char *d, size_t n, size_t *out_len)
++{
++	size_t i = 0;
++	int depth = 0, paren = 0;
++	char first = 0;		/* the first character of the statement */
++	char *out = NULL;
++	static const char *const keys[] = { "<!--", "-->", NULL };
++
++	if (!macsurf__has_any_ci(d, n, keys))
++		return NULL;
++	while (i < n) {
++		size_t j = nest_skip_atom(d, i, n);
++		char c = d[i];
++
++		if (j != i) {
++			if (first == 0 && c != '/')
++				first = c;
++			i = j;
++			continue;
++		}
++		if (first == 0) {
++			size_t m = n - i >= 4 && memcmp(d + i, "<!--", 4) == 0 ?
++				4 : n - i >= 3 && memcmp(d + i, "-->", 3) == 0 ?
++				3 : 0;
++
++			if (m > 0) {
++				if (out == NULL) {
++					out = malloc(n + 1);
++					if (out == NULL)
++						return NULL;
++					memcpy(out, d, n);
++					out[n] = '\0';
++				}
++				memset(out + i, ' ', m);
++				i += m;
++				continue;
++			}
++			if (!nest_ws(c))
++				first = c;
++		}
++		if (c == '(') {
++			paren++;
++		} else if (c == ')') {
++			if (paren > 0)
++				paren--;
++		} else if (c == '{') {
++			depth++;
++			paren = 0;
++		} else if (c == '}') {
++			paren = 0;
++			if (depth > 0 && --depth == 0)
++				first = 0;
++		} else if (c == ';' && depth == 0 && paren == 0 && first == '@') {
++			first = 0;
++		}
++		i++;
++	}
++	*out_len = n;
++	return out;
++}
++
+ char *macsurf_css_rewrite(const char *data, size_t in_size, size_t *out_size)
+ {
+ 	struct macsurf__rw_text t;
+@@ -10285,6 +10409,12 @@
+ 		char *p = macsurf_css_uncomment(t.d, t.n, &len);
+ 
+ 		macsurf__rw_take(&t, p, len);
++		len = 0;	/* unit 956 */
++		p = macsurf_css_quote_urls(t.d, t.n, &len);
++		macsurf__rw_take(&t, p, len);
++		len = 0;
++		p = macsurf_css_unmark(t.d, t.n, &len);
++		macsurf__rw_take(&t, p, len);
+ 		len = 0;	/* unit 807 */
+ 		p = macsurf_css_close(t.d, t.n, &len);
+ 		macsurf__rw_take(&t, p, len);

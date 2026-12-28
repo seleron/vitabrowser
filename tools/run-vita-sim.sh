@@ -1184,6 +1184,7 @@ JS-954-frame-attributes http://127.0.0.1:$HP/JS-954-frame-attributes.html
 JS-955-resize http://127.0.0.1:$HP/JS-955-resize.html
 JS-955-intersection http://127.0.0.1:$HP/JS-955-intersection.html
 JS-955-site http://127.0.0.1:$HP/JS-955-site.html
+JS-956-css-text http://127.0.0.1:$HP/JS-956-css-text.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5529,6 +5530,10 @@ for p955 in "resize L955R: 50/50" "intersection L955I: 38/38" "site L955S: 4/4";
 	echo "  $n955: ${r955:-no result} ($w955)"
 	[ "$r955" = "$w955" ] || fail "ResizeObserver and IntersectionObserver ($n955)"
 done
+# Unit 956: rules after braces that are none, and after <!-- --> (Chromium: 50/50)
+r956=$(pgseg JS-956-css-text | grep -o 'gw title: L956.*' | tail -1)
+echo "  JS-956-css-text: ${r956:-no result} (gw title: L956: 50/50)"
+[ "$r956" = "gw title: L956: 50/50" ] || fail "rules after url(a}b), strings, <!-- --> or an empty @font-face (JS-956-css-text)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

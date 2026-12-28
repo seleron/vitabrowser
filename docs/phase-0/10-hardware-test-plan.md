@@ -40423,3 +40423,24 @@ Curves P-256, P-384, P-521. It is compiled when a page or worker first reads `cr
 **Wide run** with 951.
 
 **Gate.** gate955.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 956: sheets the passes misread
+
+**Found** by the random test of unit 953 (random sheets, changed step by step), first run with the memory checker, then against Chromium.
+
+**A crash.** libcss keeps no face for an `@font-face` without a declaration it can use; `_select_font_face_from_rule` read it all the same. `@font-face { }` in any sheet and one text with a font family of its own ended the browser. An older bug, not one of 953.
+
+**Rules lost.** The passes before libcss lost the `@media`, `@layer` or `@supports` that follows
+- `<!--` or `-->`: old pages have them around the whole text of a `<style>`. The nesting pass took them for the beginning of a style rule. They are cleared first, but only where they mean nothing (between statements).
+- an address without quotes that has a brace, `url(a}b)`: it gets quotes first, and the passes know strings.
+- a brace in a string within `@layer`, `@supports` or `@media`: three places counted braces without looking at strings.
+
+A string that is not closed ends with its line now, in every pass that copies strings.
+
+**Tests.** `JS-956-css-text`: 50 checks, Chromium the same; the build before has 33 and then crashes. 60 random sheets of 40 steps each against Chromium: the 30 of valid text agree in every step.
+
+**Left.** Text broken on purpose: a missing `}`, a stray `;` within `@media` and a quote on its own are not always recovered from as in Chromium (108 of 1,200 steps differ).
+
+**Wide run** with 951.
+
+**Gate.** gate956.log exit 0, on the stack through the unit before it.
