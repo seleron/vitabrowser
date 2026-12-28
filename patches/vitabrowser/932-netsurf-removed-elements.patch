@@ -1,0 +1,670 @@
+# netsurf: elements taken out of the page are freed (patch 932)
+# Generated 2026-12-28
+# Base: seleron/vitabrowser (patch stack through 930)
+#
+#
+# The map from nodes to their script objects held every object until the page was
+# left, and the object its node: whatever a script had touched was never freed,
+# taken out of the page or not. 10,000 rows put in and taken out again cost 42 to
+# 73 MB, a frame whose window was read 225 KB (its realm).
+#
+# A tree outside the page is needed while a script holds an object in it, or the
+# browser a node. For a collection the map's references to the objects of such a
+# tree are made each other's, in a ring (qjs_wrap_gc): the collector frees the
+# tree nobody else holds, closures into it and all. A tree with a node that has
+# references beside its object's is left alone. After the collection the
+# references are the map's again.
+# A collection also comes due by the elements scripts have touched since the last
+# one: as many as there were then, 4096 at least; four times that during a load.
+#
+# What kept only the address of an element now keeps the element: form controls
+# and forms, the pictures of inline SVGs, the hovered and the pressed element,
+# the text field that had the caret. A form is sent whatever a required field
+# that was hidden and then taken out of the page had in it; the pictures of a
+# page's inline SVGs go with the page.
+diff --git a/content/handlers/html/form.c b/content/handlers/html/form.c
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -2185,6 +2185,8 @@
+ 	if (control->node_value != NULL) {
+ 		dom_string_unref(control->node_value);
+ 	}
++	if (control->node != NULL)
++		dom_node_unref((dom_node *) control->node);
+ 
+ 	free(control);
+ }
+@@ -3262,6 +3264,19 @@
+ 	return matched;
+ }
+ 
++/* Unit 932: the top of the tree a node is in. Borrowed. */
++static dom_node *form_node_top(dom_node *n)
++{
++	dom_node *up = NULL;
++
++	while (n != NULL && dom_node_get_parent_node(n, &up) == DOM_NO_ERR &&
++	       up != NULL) {
++		dom_node_unref(up);	/* n holds it */
++		n = up;
++	}
++	return n;
++}
++
+ static struct form_control *
+ form_validate(struct form *form, const char **message_out)
+ {
+@@ -3277,6 +3292,10 @@
+ 		if (ctl->node == NULL) {
+ 			continue;
+ 		}
++		/* unit 932: taken out of the page while it had no box */
++		if (ctl->box == NULL && form_node_top(ctl->node) !=
++				form_node_top(form->node))
++			continue;
+ 
+ 		if (!form_control_get_required(ctl, &required)) {
+ 			*message_out = "Unable to validate this field.";
+@@ -3641,7 +3660,8 @@
+ 		return NULL;
+ 	}
+ 
+-	form->node = node;
++	/* unit 932: referenced, as a control's: neither may outlive it */
++	form->node = node != NULL ? dom_node_ref((dom_node *) node) : NULL;
+ 
+ 	return form;
+ }
+@@ -3662,6 +3682,8 @@
+ 	free(form->target);
+ 	free(form->accept_charsets);
+ 	free(form->document_charset);
++	if (form->node != NULL)
++		dom_node_unref((dom_node *) form->node);
+ 
+ 	free(form);
+ }
+@@ -3676,7 +3698,7 @@
+ 	if (control == NULL)
+ 		return NULL;
+ 
+-	control->node = node;
++	control->node = node != NULL ? dom_node_ref((dom_node *) node) : NULL;
+ 	control->type = type;
+ 
+ 	return control;
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -157,6 +157,7 @@
+ 
+ #include <libcss/font_face.h>
+ #include "html/private.h"
++#include "html/vb_inline_svg.h"	/* unit 932 */
+ #include "html/vb_webfont.h"	/* unit 648 */
+ #include "javascript/quickjs/macos9_reconvert.h"	/* unit 889 */
+ #include "html/dom_event.h"
+@@ -4932,8 +4933,8 @@
+ 	 * that the next hover would feed to box_for_node (a vtable dispatch, so a
+ 	 * freed node -> jump through garbage -> the 003B009C crash). Same reason
+ 	 * fixes445 clears them in html_reformat. */
+-	c->dyn_hover_node = NULL;
+-	c->dyn_active_node = NULL;
++	html_dyn_note(&c->dyn_hover_node, NULL);
++	html_dyn_note(&c->dyn_active_node, NULL);
+ 	{	/* fixes1095 - H1 */
+ 		double t0 = html_reconv_now();
+ 		g_reconv_ph_n++;
+@@ -5931,8 +5932,8 @@
+ 	 * is still live) can direct a subsequent hover dispatch down paths that
+ 	 * read freed content state. NULL forces a fresh node walk on the next
+ 	 * poll with no cost: the poll recomputes the node from the box tree. */
+-	htmlc->dyn_hover_node = NULL;
+-	htmlc->dyn_active_node = NULL;
++	html_dyn_note(&htmlc->dyn_hover_node, NULL);
++	html_dyn_note(&htmlc->dyn_active_node, NULL);
+ 
+ 	nsu_getmonotonic_ms(&ms_before);
+ 
+@@ -23036,6 +23037,9 @@
+ 	/* Free scripts */
+ 	html_script_free(html);
+ 
++	html_dyn_forget(html);	/* unit 932 */
++	vb_inline_svg_flush(html);
++
+ 	/* Free objects */
+ 	html_image_states_free(html);	/* patch 250 */
+ 	html_object_free_objects(html);
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -2240,11 +2240,11 @@
+ 		dom_node *want_active = active_state ? mas.node : NULL;
+ 		bool changed = false;
+ 		if (want_hover != html->dyn_hover_node) {
+-			html->dyn_hover_node = want_hover;
++			html_dyn_note(&html->dyn_hover_node, want_hover);
+ 			changed = true;
+ 		}
+ 		if (want_active != html->dyn_active_node) {
+-			html->dyn_active_node = want_active;
++			html_dyn_note(&html->dyn_active_node, want_active);
+ 			changed = true;
+ 		}
+ 		/* fixes393 - DISABLED the per-hover whole-page recascade +
+@@ -2945,7 +2945,36 @@
+ /* VitaBrowser: the DOM node of the text field that last took the caret,
+  * so a relayout that rebuilt its box can hand the caret to the new box. */
+ static html_content *vb_focus_html = NULL;
+-static void *vb_focus_node = NULL;
++static dom_node *vb_focus_node = NULL;	/* unit 932: referenced */
++
++static void vb_focus_note(html_content *html, dom_node *node)
++{
++	if (node != NULL)
++		dom_node_ref(node);
++	if (vb_focus_node != NULL)
++		dom_node_unref(vb_focus_node);
++	vb_focus_node = node;
++	vb_focus_html = html;
++}
++
++/* Unit 932: the hovered and the pressed element, referenced */
++void html_dyn_note(dom_node **at, dom_node *node)
++{
++	if (node != NULL)
++		dom_node_ref(node);
++	if (*at != NULL)
++		dom_node_unref(*at);
++	*at = node;
++}
++
++/* Unit 932: the content is destroyed */
++void html_dyn_forget(html_content *html)
++{
++	html_dyn_note(&html->dyn_hover_node, NULL);
++	html_dyn_note(&html->dyn_active_node, NULL);
++	if (vb_focus_html == html)
++		vb_focus_note(NULL, NULL);
++}
+ 
+ /* The box in the tree under b whose form control is node's, if any. */
+ static struct box *vb_find_field_box(struct box *b, void *node, int depth)
+@@ -3447,7 +3476,7 @@
+ 		assert(focus_owner.self == true);
+ 		/* unit 642: the page takes the keys now, also when a rebuild
+ 		 * had already dropped the focus (no field to find again) */
+-		vb_focus_node = NULL;
++		vb_focus_note(vb_focus_html, NULL);
+ 		if (html->focus_type == HTML_FOCUS_SELF)
+ 			/* Don't need to tell anyone anything */
+ 			return;
+@@ -3455,14 +3484,13 @@
+ 
+ 	case HTML_FOCUS_CONTENT:
+ 		box_coords_drawn(focus_owner.content, &x_off, &y_off);
+-		vb_focus_node = NULL;
++		vb_focus_note(vb_focus_html, NULL);
+ 		break;
+ 
+ 	case HTML_FOCUS_TEXTAREA:
+ 		box_coords_drawn(focus_owner.textarea, &x_off, &y_off);
+-		vb_focus_html = html;
+-		vb_focus_node = focus_owner.textarea->gadget != NULL ?
+-				focus_owner.textarea->gadget->node : NULL;
++		vb_focus_note(html, focus_owner.textarea->gadget != NULL ?
++				focus_owner.textarea->gadget->node : NULL);
+ 		break;
+ 	}
+ 
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -390,11 +390,11 @@
+ 	 * these pointers when matching :hover / :active / :focus
+ 	 * selectors. Updated by html_mouse_action and focus-tracking
+ 	 * paths; nullable. */
+-	dom_node *dyn_hover_node;
++	dom_node *dyn_hover_node;	/* both referenced (unit 932) */
+ 	dom_node *dyn_active_node;
+ 	/* Unit 703: the focused element, as the page's script sees it
+ 	 * (vita_polyfill.js's focus model, through html_set_focus_node);
+-	 * referenced, unlike the two above. chain: it and its ancestors when
++	 * referenced. chain: it and its ancestors when
+ 	 * it took focus (referenced), for when it is removed. */
+ 	dom_node *dyn_focus_node;
+ 	bool dyn_focus_visible;
+@@ -693,6 +693,13 @@
+ 		dom_node *node);
+ 
+ /**
++ * VitaBrowser unit 932: note a node with a reference in the place at, for the
++ * one there; the content is destroyed: forget what is noted (interaction.c).
++ */
++void html_dyn_note(struct dom_node **at, struct dom_node *node);
++void html_dyn_forget(struct html_content *html);
++
++/**
+  * VitaBrowser unit 716: the control a <form> of the page has for a node, or
+  * NULL; none is made.
+  */
+diff --git a/content/handlers/html/vb_inline_svg.c b/content/handlers/html/vb_inline_svg.c
+--- a/content/handlers/html/vb_inline_svg.c
++++ b/content/handlers/html/vb_inline_svg.c
+@@ -881,7 +881,9 @@
+ 
+ static struct vb_svg_entry {
+ 	const struct box *box;
+-	const void *node;
++	dom_node *node;		/* unit 932: referenced, or another svg's
++				 * address may be the same */
++	const html_content *html;
+ 	int w, h;
+ 	unsigned long seq;
+ 	unsigned long used;
+@@ -928,8 +930,11 @@
+ 	svg_paint_forget(victim->d);
+ 	if (victim->d != NULL)
+ 		svgtiny_free(victim->d);
++	if (victim->node != NULL)
++		dom_node_unref(victim->node);
+ 	victim->box = box;
+-	victim->node = box->node;
++	victim->node = dom_node_ref(box->node);
++	victim->html = html;
+ 	victim->w = w;
+ 	victim->h = h;
+ 	victim->seq = macsurf_reconvert_seq;
+@@ -1116,11 +1121,14 @@
+ }
+ 
+ /* exported interface documented in html/vb_inline_svg.h */
+-void vb_inline_svg_flush(void)
++void vb_inline_svg_flush(const html_content *html)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < VB_SVG_CACHE; i++) {
++		if (cache[i].node == NULL || cache[i].html != html)
++			continue;
++		dom_node_unref(cache[i].node);
+ 		svg_paint_forget(cache[i].d);
+ 		if (cache[i].d != NULL)
+ 			svgtiny_free(cache[i].d);
+diff --git a/content/handlers/html/vb_inline_svg.h b/content/handlers/html/vb_inline_svg.h
+--- a/content/handlers/html/vb_inline_svg.h
++++ b/content/handlers/html/vb_inline_svg.h
+@@ -60,7 +60,7 @@
+  */
+ bool vb_inline_svg_intrinsic(const struct box *box, int *width, int *height);
+ 
+-/** Drop every cached diagram (memory pressure, content teardown). */
+-void vb_inline_svg_flush(void);
++/** Drop a content's cached diagrams (it is destroyed). */
++void vb_inline_svg_flush(const struct html_content *html);
+ 
+ #endif
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -6033,7 +6033,7 @@
+  *     other: whoever removes the entry drops the two refs; the other no-ops.
+  * =================================================================== */
+ 
+-#define QJS_WRAP_BUCKETS 1024u
++#define QJS_WRAP_BUCKETS 4096u	/* unit 932: 1024 */
+ 
+ struct qjs_wrap_entry {
+ 	dom_node  *node;       /* key; wrapper's single owned node ref     */
+@@ -6043,8 +6043,16 @@
+ 	                        * wrapper; the drain is PER-RUNTIME so an
+ 	                        * iframe heap-destroy cannot free the parent
+ 	                        * runtime's wrappers (crash B). */
++	JSValue    ring;       /* unit 932: the wrapper whose map reference is
++	                        * this one's to hold, during a collection */
++	dom_node  *top;        /* unit 932: of the detached tree it is in */
++	bool       reg;        /* unit 932: it has entries in s_reg_buckets */
+ 	struct qjs_wrap_entry *next;
+ };
++/* unit 932: a collection that may take wrappers is running / wrappers made
++ * since the last one, and how many bring the next */
++static bool s_wrap_collecting;
++static unsigned int s_wrap_made, s_wrap_due = 4096;
+ 
+ /* This map is file-static and shared by EVERY runtime -- js_newheap() runs per
+  * window AND per (i)frame, so on a page with an iframe there are multiple live
+@@ -6085,6 +6093,8 @@
+ 	return NULL;
+ }
+ 
++static bool qjs_reg_any(dom_node *node);	/* unit 932 */
++
+ /* Returns 1 on success, 0 on malloc failure (caller degrades gracefully). */
+ static int qjs_wrap_insert(dom_node *node, dom_node *owner_doc, JSValue val,
+ 		JSRuntime *rt)
+@@ -6097,6 +6107,10 @@
+ 	e->owner_doc = owner_doc;
+ 	e->val = JS_DupValueRT(rt, val);
+ 	e->rt = rt;             /* fixes900 - owning runtime for the per-rt drain */
++	e->ring = JS_UNDEFINED;
++	e->top = NULL;
++	e->reg = qjs_reg_any(node);
++	s_wrap_made++;
+ 	e->next = s_wrap_buckets[h];
+ 	s_wrap_buckets[h] = e;
+ 	return 1;
+@@ -6130,6 +6144,7 @@
+ /* fixes1008 - defined further down (next to qjs_dom_register_listener, which
+  * is what feeds them), used here at realm teardown. */
+ static void qjs_reg_clear(void);
++static void qjs_reg_forget(dom_node *node);	/* unit 932 */
+ static int qjs_reg_exists(dom_node *node, const char *type, int capture);
+ static void qjs_evgate_reset(void);
+ 
+@@ -6216,14 +6231,195 @@
+ 		struct qjs_wrap_entry *e = qjs_wrap_lookup(rt, node);
+ 		if (e != NULL) {
+ 			dom_node *owner_doc = e->owner_doc;
++			JSValue ring = e->ring;
++			bool reg = e->reg;
++
+ 			qjs_wrap_remove(rt, node);
++			/* unit 932: its address may be another node's next */
++			if (reg)
++				qjs_reg_forget(node);
+ 			macsurf_dom_node_unref(node);
+ 			if (owner_doc) macsurf_dom_node_unref(owner_doc);
++			JS_FreeValueRT(rt, ring);
+ 		}
+ 	}
+ }
+ 
+-static JSClassDef s_el_class = { "MacSurfElement", qjs_el_finalizer };
++/* Unit 932: elements taken out of the page are freed.
++ *
++ * The map holds a reference to every wrapper, so that an element keeps its
++ * object, with what scripts put on it, while nothing but the tree holds it.
++ * Nothing gave that up before the page was left: every element a script had
++ * touched stayed, taken out or not.
++ *
++ * A tree outside the page is needed while a script holds any wrapper in it (it
++ * can walk to all the others), or the browser a node of it. For a collection
++ * the map's references to a tree's wrappers are therefore made each other's,
++ * in a ring: the collector then sees a tree nobody else holds as the closed
++ * circle it is, whatever closures point back into it, and any reference from
++ * outside keeps all of it. After it, what is left is the map's again. */
++static void qjs_el_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark)
++{
++	dom_node *node;
++	struct qjs_wrap_entry *e;
++
++	if (!s_wrap_collecting)
++		return;
++	node = (dom_node *) JS_GetOpaque(val, s_el_class_id);
++	e = node != NULL ? qjs_wrap_lookup(rt, node) : NULL;
++	if (e != NULL)
++		JS_MarkValue(rt, e->ring, mark);
++}
++
++extern dom_node *vb_shadow_root_of(dom_node *n);
++extern dom_node *vb_shadow_host_of_root(dom_node *n);
++
++/* the top of the tree n is in, a shadow tree's being its host's; NULL in a
++ * document. Borrowed. */
++static dom_node *qjs_wrap_top(dom_node *n)
++{
++	dom_node_type type = 0;
++	dom_node *up;
++
++	for (;;) {
++		up = NULL;
++		if (macsurf_dom_node_get_parent_node(n, &up) != DOM_NO_ERR)
++			return NULL;
++		if (up != NULL)
++			macsurf_dom_node_unref(up);	/* n holds it */
++		else
++			up = vb_shadow_host_of_root(n);
++		if (up == NULL)
++			break;
++		n = up;
++	}
++	if (macsurf_dom_node_get_node_type(n, &type) != DOM_NO_ERR ||
++	    type == DOM_DOCUMENT_NODE)
++		return NULL;
++	return n;
++}
++
++/* has no node of the tree under n a reference that is not a wrapper's? */
++static bool qjs_wrap_unheld(JSRuntime *rt, dom_node *top)
++{
++	dom_node *n = top, *next, *root;
++	unsigned int other = 0;		/* the host's, to its shadow root */
++
++	for (;;) {
++		if (n->refcnt != other + (qjs_wrap_lookup(rt, n) != NULL))
++			return false;
++		/* down: a shadow tree before the children */
++		root = vb_shadow_root_of(n);
++		if (root != NULL) {
++			n = root;
++			other = 1;
++			continue;
++		}
++		other = 0;
++		next = NULL;
++		if (macsurf_dom_node_get_first_child(n, &next) != DOM_NO_ERR)
++			return false;
++		while (next == NULL) {
++			dom_node *host = vb_shadow_host_of_root(n);
++
++			if (n == top)
++				return true;
++			if (host != NULL) {	/* its shadow tree is done */
++				n = host;
++				if (macsurf_dom_node_get_first_child(n, &next)
++						!= DOM_NO_ERR)
++					return false;
++				continue;
++			}
++			if (macsurf_dom_node_get_next_sibling(n, &next) !=
++					DOM_NO_ERR)
++				return false;
++			if (next == NULL) {
++				if (macsurf_dom_node_get_parent_node(n, &host)
++						!= DOM_NO_ERR || host == NULL)
++					return false;
++				macsurf_dom_node_unref(host);
++				n = host;
++			}
++		}
++		macsurf_dom_node_unref(next);
++		n = next;
++	}
++}
++
++static int qjs_wrap_by_top(const void *a, const void *b)
++{
++	size_t x = (size_t) (*(struct qjs_wrap_entry * const *) a)->top;
++	size_t y = (size_t) (*(struct qjs_wrap_entry * const *) b)->top;
++
++	return x < y ? -1 : x > y;
++}
++
++/* the next collection for their sake: as many made anew as there are now */
++static void qjs_wrap_counted(void)
++{
++	unsigned int i, n = 0;
++	struct qjs_wrap_entry *e;
++
++	for (i = 0; i < QJS_WRAP_BUCKETS; i++)
++		for (e = s_wrap_buckets[i]; e != NULL; e = e->next)
++			n++;
++	s_wrap_made = 0;
++	s_wrap_due = n > 4096 ? n : 4096;
++}
++
++/* JS_RunGC(), where no script is on the stack */
++static void qjs_wrap_gc(JSRuntime *rt)
++{
++	struct qjs_wrap_entry *e, **out = NULL;
++	unsigned int i, j, k, n = 0, all = 0;
++	double t0 = macsurf_qjs_get_now(), t1;
++
++	for (i = 0; i < QJS_WRAP_BUCKETS; i++)
++		for (e = s_wrap_buckets[i]; e != NULL; e = e->next)
++			if (e->rt == rt) {
++				all++;
++				e->top = qjs_wrap_top(e->node);
++				n += e->top != NULL;
++			}
++	if (n > 0)
++		out = malloc(n * sizeof(*out));
++	if (out == NULL) {	/* none, or no memory: as before */
++		JS_RunGC(rt);
++		return;
++	}
++	for (i = 0, k = 0; i < QJS_WRAP_BUCKETS; i++)
++		for (e = s_wrap_buckets[i]; e != NULL; e = e->next)
++			if (e->rt == rt && e->top != NULL)
++				out[k++] = e;
++	qsort(out, n, sizeof(*out), qjs_wrap_by_top);
++	for (i = 0; i < n; i = j) {
++		for (j = i + 1; j < n && out[j]->top == out[i]->top; j++)
++			;
++		if (!qjs_wrap_unheld(rt, out[i]->top))
++			continue;
++		for (k = i; k < j; k++)
++			out[k]->ring = out[k + 1 < j ? k + 1 : i]->val;
++	}
++	free(out);
++	t1 = macsurf_qjs_get_now();
++	s_wrap_collecting = true;
++	JS_RunGC(rt);
++	s_wrap_collecting = false;
++	for (i = 0, k = 0; i < QJS_WRAP_BUCKETS; i++)
++		for (e = s_wrap_buckets[i]; e != NULL; e = e->next)
++			if (e->rt == rt) {
++				e->ring = JS_UNDEFINED;
++				k++;
++			}
++	if (k != all)
++		macsurf_debug_log_writef("LIFE wrappers: %u of %u outside the "
++				"page, %u freed; %.1f + %.1f ms", n, all, all - k,
++				t1 - t0, macsurf_qjs_get_now() - t1);
++}
++
++static JSClassDef s_el_class = { "MacSurfElement", qjs_el_finalizer,
++		.gc_mark = qjs_el_mark };
+ 
+ /* Defined with the other browser-global helpers below.  Blob is registered
+  * before the DOM helper block, so retain this small declaration here. */
+@@ -17501,7 +17697,7 @@
+  * FAILS OPEN on malloc failure -- a duplicate dispatch is survivable, a missing
+  * registration means the handler never runs at all.
+  * =================================================================== */
+-#define QJS_REG_BUCKETS 64
++#define QJS_REG_BUCKETS 1024	/* unit 932: 64 */
+ #define QJS_REG_TYPELEN 32
+ 
+ struct qjs_reg_entry {
+@@ -17523,6 +17719,8 @@
+ 	unsigned int h = (unsigned int)(((size_t)node >> 3) &
+ 			(QJS_REG_BUCKETS - 1));
+ 	struct qjs_reg_entry *e = s_reg_buckets[h];
++	struct qjs_wrap_entry *w;
++
+ 	while (e != NULL) {
+ 		if (e->node == node && e->capture == capture &&
+ 		    strcmp(e->type, type) == 0) {
+@@ -17532,6 +17730,9 @@
+ 	}
+ 	e = (struct qjs_reg_entry *)malloc(sizeof(struct qjs_reg_entry));
+ 	if (e == NULL) return 0;
++	for (w = s_wrap_buckets[qjs_wrap_hash(node)]; w != NULL; w = w->next)
++		if (w->node == node)	/* unit 932: of any runtime */
++			w->reg = true;
+ 	e->node = node;
+ 	e->capture = capture;
+ 	strncpy(e->type, type, QJS_REG_TYPELEN - 1);
+@@ -17582,6 +17783,31 @@
+ 	s_reg_n_registered = 0;
+ }
+ 
++/* Unit 932: has it any? */
++static bool qjs_reg_any(dom_node *node)
++{
++	struct qjs_reg_entry *e = s_reg_buckets[((size_t) node >> 3) &
++			(QJS_REG_BUCKETS - 1)];
++
++	while (e != NULL && e->node != node)
++		e = e->next;
++	return e != NULL;
++}
++
++/* Unit 932: a node that is freed while the page is up */
++static void qjs_reg_forget(dom_node *node)
++{
++	struct qjs_reg_entry **p = &s_reg_buckets[((size_t) node >> 3) &
++			(QJS_REG_BUCKETS - 1)], *e;
++
++	while ((e = *p) != NULL)
++		if (e->node == node) {
++			*p = e->next;
++			free(e);
++		} else
++			p = &e->next;
++}
++
+ /* fixes996 - the single place a node is registered with libdom.
+  *
+  * THREE routes can put a handler on a node and every one of them must
+@@ -28257,12 +28483,25 @@
+ 	struct jsheap *h;
+ 	size_t before = g_qjs_live, room;
+ 
+-	if (g_qjs_live < g_qjs_gc_at)
+-		return;
++	/* unit 932: or by the elements scripts have touched: what they hold is
++	 * mostly not the scripts' memory */
++	if (g_qjs_live < g_qjs_gc_at) {
++		if (s_wrap_made < s_wrap_due)
++			return;
++		/* a page being loaded keeps most of what it makes */
++		for (h = g_heap_list; h != NULL; h = h->next) {
++			struct content *c = h->ctx != NULL ?
++					qjs_get_content_for_ctx(h->ctx) : NULL;
++
++			if (c != NULL && s_wrap_made / 4 < s_wrap_due &&
++			    c->status != CONTENT_STATUS_DONE)
++				return;
++		}
++	}
+ 	for (h = g_heap_list; h != NULL; h = h->next) {
+ 		if (h->rt == NULL)
+ 			continue;
+-		JS_RunGC(h->rt);
++		qjs_wrap_gc(h->rt);
+ 		/* QuickJS puts it at 1.5 times what was left: past the limit */
+ 		JS_SetGCThreshold(h->rt, QJS_HEAP_LIMIT / 8 * 7);
+ 	}
+@@ -28271,6 +28510,7 @@
+ 			room / 3 : QJS_HEAP_LIMIT / 16);
+ 	if (g_qjs_gc_at < QJS_GC_FROM)
+ 		g_qjs_gc_at = QJS_GC_FROM;
++	qjs_wrap_counted();
+ 	if (QJS_GC_FROM == 1)	/* a test build: at every pump */
+ 		g_qjs_gc_at = 1;
+ 	macsurf_debug_log_writef("LIFE qjs gc: %lu KiB -> %lu KiB, next at %lu",
+@@ -28285,9 +28525,10 @@
+ {
+ 	struct jsheap *h;
+ 
++	/* from the main loop: no script is on the stack (unit 932) */
+ 	for (h = g_heap_list; h != NULL; h = h->next)
+ 		if (h->rt != NULL) {
+-			JS_RunGC(h->rt);
++			qjs_wrap_gc(h->rt);
+ 			JS_SetGCThreshold(h->rt, QJS_HEAP_LIMIT / 8 * 7);
+ 		}
+ }

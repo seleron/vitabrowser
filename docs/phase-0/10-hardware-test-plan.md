@@ -40037,3 +40037,36 @@ Found by the same scorecard: github.com/netsurf-browser/netsurf crashed in about
 **Left.** Not run on a Vita.
 
 **Gate.** gate931.log exit 0, on the stack through the unit before it.
+
+## 2026-12-28 -- unit 932: elements taken out of the page are freed
+
+**Found** on the way from a leak of a few KB in a test page of 929: the map from DOM nodes to their script objects (`qjs_wrap_insert`) owned a reference to every object until the page was left, and each object its node. An element a script had touched was never freed, whether it was still in the page or not.
+
+**Measured** (simulator, 64 bit; memory in use after the rounds):
+
+| | before | now |
+|---|---|---|
+| 100 rounds of 100 rows, created | 77.4 MB | 35.7 MB |
+| the same with a listener each | 106.9 MB | 37.4 MB |
+| `innerHTML`, then `querySelector` | 107.9 MB | 38.8 MB |
+| 60 frames whose `contentWindow` was read | 49.1 MB | 40.5 MB |
+
+With the first collection at every pump instead of when it is due, all of them end at 34 to 36 MB.
+
+**How.** The collector counts references; the map's were from outside its world, so nothing could go. During a collection (between scripts only) the map's references to the objects of one tree outside the page are the objects' own, each holding the next, in a ring. A tree nobody else holds is then garbage, with the closures that point into it; one reference from a script to any object in it keeps the whole tree, since a script can walk from there. A tree with a node the C side holds (a picture on its way, a frame's element, a pending record) is left alone: its node has more references than its object's. A shadow tree counts as part of its host's.
+The table of registered listeners forgets a node that is freed (its address is another's soon), and has 1,024 slots instead of 64: with 64, freeing 41,000 elements took 576 ms, now 110.
+
+**What knew elements by their address only.** An address is another element's once the first is freed. Found by reading every table with a node in it: a form's entry for a field without a box (hidden, then removed: a tap on the button read the freed element, seen under ASan), forms, the 48 kept pictures of inline SVGs (a new icon of the same size could have been given the old one's), the hovered and the pressed element, the field that had the caret. All hold a reference now, and let go with the page. `vb_inline_svg_flush`, meant for that, had no caller.
+Seen on the way, in every build so far: such a field, if `required` and empty, kept its form from being sent although it was gone. `JS-932-form-gone` (tapped in the forms run; Chromium sends it, 930 did not).
+
+**When.** At half the scripts' memory limit as before, or when as many elements were touched as there were at the last collection, 4,096 at least; four times that while a page loads.
+
+**Cost.** 3.5 ms for a page with 400 elements and 5,000 to free, 18 ms with 20,000 elements that stay.
+
+**Tests.** `JS-932-removed-elements` (28 checks, Chromium the same): what is held only by a leaf, a text, a range, a walker, a list, an attribute, a style, a shadow tree's inside, a template's content, a record, an event, a picture or script on its way. `JS-932-random`: random changes to trees in and out of the page, references kept and dropped at random; every node that can be reached has the mark it was made with and its listener. Sixteen seeds: the same counts of nodes and looks in Chromium, in the build that never frees, in this one, and with a collection at every pump; clean under ASan. (The page starts at `load`: the line break after `</html>` becomes a child of the body at a moment that is chance, and the random walk goes over the body.)
+
+**Wide run** (1,005 pages against 930): the same pictures but for ten pages that show times or arrivals; 291 pages with counts, all as before. Once more with a collection at every pump and junk in new and freed memory: the same, but `JS-frame-local`, which gives 300 timers 1.5 s (930 misses that too, collecting so often). ASan, collecting at every pump, 384 pages: one use of freed memory, in the script engine and older than this unit: 931.
+
+**Left.** Still held by the script layer's own lists until the page is left: shadow trees, what a `MutationObserver` or `IntersectionObserver` watches, and pictures loaded outside the page (a unit of its own). Trees under a document of their own (`DOMParser`). Found on the way: `getAttributeNode` is missing; `disconnectedCallback` is not called for a custom element whose parent is taken out in the same turn it was put in.
+
+**Gate.** gate932.log exit 0, on the stack through the unit before it.

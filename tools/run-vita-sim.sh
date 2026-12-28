@@ -330,6 +330,8 @@ bg_forms() {
 	printf 'nav %s/JS-833-taps.html\nsettle 3000\ntap 250 65\nsettle 1000\ntap 250 165\nsettle 1000\ntap 250 265\nsettle 1000\ntap 250 365\nsettle 1500\n' "$FB" >> "$FS/script.txt"
 	# Unit 835: taps on the buttons of popovers and dialogs, beside them; back
 	printf 'nav %s/JS-835-taps.html\nsettle 2500\ntap 50 60\nsettle 250\ntap 90 235\nsettle 250\ntap 400 250\nsettle 250\ntap 50 60\nsettle 250\ntap 90 235\nsettle 250\ntap 600 450\nsettle 250\ntap 50 60\nsettle 250\ntap 90 285\nsettle 250\ntap 290 60\nsettle 250\ntap 170 60\nsettle 250\ntap 480 300\nsettle 250\ntap 300 60\nsettle 250\ntap 170 60\nsettle 250\ntap 400 240\nsettle 250\ntap 410 60\nsettle 250\ntap 530 60\nsettle 250\ntap 50 60\nsettle 250\ntap 50 60\nsettle 250\ntap 700 300\nsettle 250\ntap 170 60\nsettle 250\npress L\nsettle 250\ntap 50 60\nsettle 250\ntap 90 235\nsettle 250\npress L\nsettle 250\npress L\nsettle 250\nsettle 800\n' "$FB" >> "$FS/script.txt"
+	# Unit 932: a form a hidden and then removed field was in
+	printf 'nav %s/JS-932-form-gone.html\nsettle 2500\ntap 100 250\nsettle 2000\n' "$FB" >> "$FS/script.txt"
 	echo quit >> "$FS/script.txt"
 	python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" \
 		--http "$FORMS_HP" > "$OUT/httpd-forms.log" 2>&1 &
@@ -1127,6 +1129,8 @@ JS-929-build-cut-short file:///app0:/testpages/JS-929-build-cut-short.html
 JS-930-take-records file:///app0:/testpages/JS-930-take-records.html
 NET-js-930 http://127.0.0.1:$HP/JS-930-replace-frames.html
 JS-931-suspended file:///app0:/testpages/JS-931-suspended.html
+JS-932-removed-elements file:///app0:/testpages/JS-932-removed-elements.html
+NET-js-932 http://127.0.0.1:$HP/JS-932-random.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5353,6 +5357,14 @@ r931=$(pgseg JS-931-suspended | grep -o 'gw title: L931.*' | tail -1)
 echo "  JS-931-suspended: ${r931:-no result} (gw title: L931: 18/18)"
 pgseg JS-931-suspended | grep -o 'BAD931 .*' | sort -u | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r931" = "gw title: L931: 18/18" ] || fail "closures over suspended functions"
+# unit 932: elements taken out of the page are freed, and none that is still needed
+r932=$(pgseg JS-932-removed-elements | grep -o 'gw title: L932:.*' | tail -1)
+n932=$(pgseg NET-js-932 | grep -o 'gw title: L932R:.*' | tail -1)
+f932=$(pgseg JS-932-removed-elements | sed -n 's/.*LIFE wrappers: .* outside the page, \([0-9]*\) freed.*/\1/p' | awk '{ n += $1 } END { print n + 0 }')
+echo "  JS-932-removed-elements: ${r932:-no result} (gw title: L932: 28/28), $f932 elements freed (20000 or more); NET-js-932 (JS-932-random): ${n932:-no result} (gw title: L932R: all of 4370 nodes 10036 looks)"
+[ "$r932" = "gw title: L932: 28/28" ] || fail "elements scripts can still reach are kept whole (JS-932-removed-elements)"
+[ "$f932" -ge 20000 ] || fail "elements taken out of the page are freed (JS-932-removed-elements)"
+[ "$n932" = "gw title: L932R: all of 4370 nodes 10036 looks" ] || fail "random changes with elements freed in between (JS-932-random)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -8036,6 +8048,9 @@ echo "  taps in shadow trees: ${ftap:-no result} (Chromium: TAPS833 4 of 4)"
 dtap=$(sed -n 's/.*gw title: \(TAPS835 .* of .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  taps on dialogs and popovers: ${dtap:-no result} (Chromium: TAPS835 25 of 25)"
 [ "$dtap" = "TAPS835 25 of 25" ] || fbad="$fbad dialog-taps"
+g932=$(sed -n 's/.*gw title: \(L932G: .*\)/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  a form a hidden and then removed field was in: ${g932:-no result} (Chromium: L932G: sent a)"
+[ "$g932" = "L932G: sent a" ] || fbad="$fbad gone-field"
 fwarn=$(grep -c 'gw status: Warning: \(form\|button\) can not be' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null || true)
 echo "  form / button warnings in the tap run: ${fwarn:-0} (want 0)"
 [ "${fwarn:-0}" -eq 0 ] || fbad="$fbad form-warning"
