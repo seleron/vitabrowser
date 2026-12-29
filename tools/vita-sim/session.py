@@ -85,6 +85,11 @@ GATE_LAST_TITLE = "JS-855-queries"
 # diff is over twice the bitmap margin.
 GATE_MARGIN_KIB = 2048
 GATE_MARGIN_BM = 8
+# Pages left behind are freed by a timer (hlcache_clean_pages, 300 ms).
+# Without a wait it ran before the last page's reading in one round and
+# after it in the next, now and then: 55 MB of "growth" (red gate of unit
+# 977). Longer than the timer, so each round is read in the same state.
+GATE_PAUSE_MS = 600
 
 
 def free_port():
@@ -382,7 +387,8 @@ def main(argv=None):
             done_ms=a.done_ms)
     else:  # gate
         argv_url, lines, navs = gen_growth(GATE_PAGES, 3, http_port,
-                                           back_forward=True)
+                                           back_forward=True,
+                                           pause=GATE_PAUSE_MS)
 
     with Servers(http_port, slow_port):
         rc = run_sim(a.bin, a.out, argv_url, lines, remote_port, a.timeout)

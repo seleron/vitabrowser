@@ -40831,3 +40831,20 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checked** against 977: the whole gate; 1,071 pages, 1,053 pictures equal, 4 pages new, the other 14 differ from run to run (blinking test marks, times, page numbers). Address checker with leak check: 660 pages and 44 live sites, no report. 30 random sessions: the known small leaks of a page left while it loads (unit 974), and one want of stack in the checker's build only (the page of unit 936).
 
 **Gate.** gate978.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 979: a page whose flex box lost one of its texts was never freed
+
+**The fault.** When bare text goes out of a box, `html_rl_pnode_has_bare_text` (html.c) looks for other bare text in the same element. Having found one it had already fetched the node after it, and never gave that reference back. One node kept, and with it the whole page, each time.
+
+**Now** the next node is fetched only while the search goes on. One line. Found by worker leaveleak (its unit 974) from the random sessions that leaked when a page was left.
+
+**Test.** `JS-979-text-goes`: 20 flex boxes lose their first text, then go themselves: the elements after the second text are freed (before: 0 of 20).
+
+**The gate's memory session** (`tools/vita-sim/session.py gate`: 20 pages three times over) was red by chance at unit 977. Pages left behind are freed by a timer of 300 ms; it now waits 600 ms after each page, so all rounds are read in the same state. The limits are unchanged. Growth from round 2 to 3: 155 to 186 KiB in eight runs (327 to 576 before). Counter-check: the build before unit 962, whose leak the test was made for, is still refused, 4 of 4 (19.6 to 19.8 bitmaps more, 8 allowed). It takes 45 s, beside the rest of the gate.
+
+**Checked** against 978: the whole gate; 1,072 pages, 1,051 pictures equal, 1 page new, the others differ from run to run. Address checker with leak check: 661 pages and 44 live sites, no report. Of the 30 random sessions six leaked with 978; 201, 217, 228, 239 and 244 are clean now, 110 has 1,809 bytes left: another cause, the content of a `<template>` whose element is never freed when its page is left while it loads (`JS-961-clone`; worker leaveleak found it with seed 309 too). Open.
+
+**Seen in this check, not from this unit.** `FORM-730-state` (31 of 35), `HTML-806-margins` (496 of 504) and `JS-858-repeats` were wrong once in the picture run. Alone they are right, 6 of 6 on 978 and on 979. On a loaded machine `JS-858-repeats` is wrong on both (2 of 14 each), and with three browsers on one core 978 is wrong 9 of 9: a script that writes and reads back sizes gets old ones once its repeated layouts have taken 125 ms (limit of unit 708), also when each costs 23 us. The slow Vita will show this often. Unit 981 is about it.
+
+**Gate.** gate979.log exit 0, on the stack through the unit before it.

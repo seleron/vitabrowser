@@ -1566,6 +1566,7 @@ JS-978-local file:///app0:/testpages/JS-978-local.html
 JS-978-random file:///app0:/testpages/JS-978-random.html?from=1&n=6
 JS-978-timing file:///app0:/testpages/JS-978-timing.html
 JS-978-shadow file:///app0:/testpages/JS-978-shadow.html
+JS-979-text-goes file:///app0:/testpages/JS-979-text-goes.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5931,6 +5932,10 @@ w978=$(pgseg JS-978-local | grep -c 'the box built again whole' || true)
 s978=$(pgseg JS-978-shadow | grep -c 'blocks rebuilt (0 added, 40 removed)' || true)
 echo "  JS-978-local: $h978 times a form control placed alone (9+, before: 0), $n978 times a batch of 30 or 200 (2+, before: 0), $w978 times the box built whole (3 at most, before: 10); JS-978-shadow: 40 out beside a shadow host placed alone $s978 times (1)"
 [ "$h978" -ge 9 ] && [ "$n978" -ge 2 ] && [ "$w978" -le 3 ] && [ "$s978" = 1 ] || fail "a batch of changes or a form control at the end still builds the whole box (JS-978-local, JS-978-shadow)"
+# Unit 979: the elements after a bare text that goes out of a flex box are freed (before: 0 of 20, and the page stayed too)
+r979=$(pgseg JS-979-text-goes | grep -o 'gw title: T979: .*' | tail -1)
+echo "  JS-979-text-goes: ${r979:-no result} (gw title: T979: flex freed)"
+[ "$r979" = "gw title: T979: flex freed" ] || fail "the node after a bare text is never freed (JS-979-text-goes)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
