@@ -1216,6 +1216,8 @@ JS-971-domgaps file:///app0:/testpages/JS-971-domgaps.html
 JS-972-local file:///app0:/testpages/JS-972-local.html
 JS-972-random file:///app0:/testpages/JS-972-random.html?from=1&n=6
 JS-972-timing file:///app0:/testpages/JS-972-timing.html
+JS-973-inline-flex file:///app0:/testpages/JS-973-inline-flex.html
+JS-972-text file:///app0:/testpages/JS-972-text.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5677,6 +5679,15 @@ s972=$(pgseg JS-972-local | grep -c 'sibling rule may reach' || true)
 w972=$(pgseg JS-972-local | grep -c 'the box built again whole' || true)
 echo "  JS-972-local: $h972 times placed alone (8+, before: 0), $s972 times a sibling rule restyled alone (5+, before: 4), $w972 times the box built whole (2 at most, before: 9)"
 [ "$h972" -ge 8 ] && [ "$s972" -ge 5 ] && [ "$w972" -le 2 ] || fail "a flex or grid box is built again whole for a small change (JS-972-local)"
+# Unit 973: a block filled anew with an inline flex box that holds bare text ended the browser (every build tested, 849 on)
+r973=$(pgseg JS-973-inline-flex | grep -o 'gw title: L973: .*' | tail -1)
+echo "  JS-973-inline-flex: ${r973:-no result} (gw title: L973: 10/10)"
+[ "$r973" = "gw title: L973: 10/10" ] || fail "an inline flex box with bare text put into a page"
+# Unit 972's page for bare text in and beside flex and grid boxes: 105 changes; it needs 973 too
+r972t=$(pgseg JS-972-text | grep -o 'gw title: L972T: .*' | tail -1)
+echo "  JS-972-text: ${r972t:-no result} (gw title: L972T: 105/105)"
+pgseg JS-972-text | grep -o 'BAD972 .*' | sort -u | head -3 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r972t" = "gw title: L972T: 105/105" ] || fail "bare text in a flex or grid box after a small change (JS-972-text)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -40723,3 +40723,22 @@ observer records.
 **Checked** with unit 971: see there.
 
 **Gate.** gate972.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-28 -- unit 973: an inline flex box with bare text ended the browser
+
+**What one saw.** The browser closed when a script filled a block anew (`innerHTML`) with `<div style="display: inline-flex">text</div>`. In every build tested, 849 to 971.
+
+**Cause.** A new box built into a line of its block is normalised (unit 908), but an inline flex or inline grid box was left as it was. Bare text in it had no implied item, and `layout_calculate_descendant_bboxes` met a box without a width: an assertion.
+
+**Now** it is normalised as a full build does it.
+
+**Tests.** `JS-973-inline-flex`: 10 cases (inline flex and grid, a span, an element before the text, a flex box inside), each as large as a copy built at once: 10/10, Chromium the same. Before, 6 of the 10 ended the browser.
+
+The page `JS-972-text` lands with this unit: without it the page ends the browser.
+
+**How it was found.** By the page with bare text written to review unit 972.
+
+**Checked** with unit 971: see there.
+
+**Gate.** gate973.log exit 0, on the stack through the unit before it.
