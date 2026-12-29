@@ -1,0 +1,227 @@
+# netsurf: a size read back after a cheap change is right on a slow or busy machine too (patch 983)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 982)
+#
+# The limit of unit 708 (125 ms of layouts a run of script) also ended runs of layouts of 30 us each. Layouts that are
+# cheap by the median of the last 16 (5 ms at most, and 32 times the script between them) go on to 16,384 or 2 s.
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -96,12 +96,27 @@
+ 	unsigned int burst;	/**< the run of script burst_us and shut are of */
+ 	unsigned char shut;	/**< the kinds of read that get no more in it */
+ 	long burst_us;		/**< spent in it */
++	int burst_n;		/**< flushes in it (unit 983) */
+ 	long last_us;		/**< cost of the last flush */
+ 	long page_us;		/**< spent by the document, less what refilled */
+ 	double page_t;		/**< when page_us was last brought up to date */
+ 	long flushes;		/**< census: flushes, */
+ 	long total_us;		/**< their time, */
+ 	long refused;		/**< and how often the budget said no */
++	/* unit 983: the last few flush costs and the script time between
++	 * successive flushes, so qjs_geometry_again can tell a cheap layout
++	 * from a dear one by the median of several, not by one (a flush
++	 * taken while the process was not running costs ~8 ms and means
++	 * nothing). recent_us is oldest first; both capped at 16 entries. */
++	long recent_us[16];
++	int recent_n;
++	long recent_iv[16];
++	int recent_iv_n;
++	double last_end;	/**< when the last flush finished */
++	unsigned int last_end_burst; /**< the burst last_end is of */
++	long last_iv;		/**< script time before the last flush, -1 if none */
++	long prev_us;		/**< cost of the flush before the last */
++	long prev_iv;		/**< script time before that flush */
+ };
+ 
+ /**
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -13333,10 +13333,69 @@
+ #define QJS_GEOM_NOBOX_US 500000L
+ #define QJS_GEOM_PAGE_US  2500000L
+ #define QJS_GEOM_REFILL   10
++/* Unit 983: per burst, when the last few flushes were cheap beside the
++ * script time between them (see qjs_geometry_again). The end for cheap
++ * flushes is a count, not only a time: 16,384 flushes, so a burst that
++ * lays out cheaply is stopped after that many and answers as before,
++ * however fast or slow the machine is. A wall-time backstop of 2 s
++ * (sixteen times the dear limit) keeps a burst of cheap flushes from
++ * spending seconds laying out when each one is slow. Measured on the
++ * PC: all six kinds of JS-983-cheap take 379 ms of flushes in one burst
++ * alone and ~1.2 s with three browsers on one core (the extra is ~8 ms
++ * deschedule spikes, counted in the time but not in the count), so
++ * 16,384 and 2 s both leave room over the 9,003 flushes the page needs
++ * without letting a burst run on for minutes. */
++#define QJS_GEOM_CHEAP_US 2000000L
++#define QJS_GEOM_CHEAP_MAX 16384	/**< flushes per burst, cheap ones */
++/* A flush is cheap when its median cost is at most this many times the
++ * median script time between flushes. Measured medians: cheap pages
++ * 1.2-5.1 alone (JS-983-cheap kinds, JS-858-repeats 1.9, HTML-806-margins
++ * ~1.3); under load the class kind's flush median rises to ~78 us
++ * against a 7-17 us script time, ratio up to ~11. Dear pages are 95
++ * (250 blocks) to ~400 (4000 blocks). 32 sits between the two with
++ * room on both sides, and both medians scale together when a machine
++ * slows, so the ratio does not. */
++#define QJS_GEOM_CHEAP_RATIO 32
++/* and at most this by itself: a layout of 100 ms after 4 ms of script is
++ * not cheap for its ratio (2 s of them would stand still) */
++#define QJS_GEOM_CHEAP_ONE 5000L
++#define QJS_GEOM_HISTORY 16	/**< flushes / intervals kept for the medians */
++#define QJS_GEOM_JUDGE 8	/**< of these, how many must be seen first */
+ 
+ #define QJS_GEOM_SHUT_STALE 1
+ #define QJS_GEOM_SHUT_NOBOX 2
+ 
++/* Unit 983: median of the first n entries of a (small) array. */
++static long qjs_geom_median(const long *a, int n)
++{
++	long s[QJS_GEOM_HISTORY];
++	int i, j;
++
++	for (i = 0; i < n; i++) {
++		long v = a[i];
++		j = i - 1;
++		while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
++		s[j + 1] = v;
++	}
++	return s[n / 2];
++}
++
++/* Unit 983: remember one measured flush cost / script interval, oldest
++ * first, keeping only the last QJS_GEOM_HISTORY. */
++static void qjs_geom_remember(long *a, int *n, long v)
++{
++	int i;
++
++	if (*n < QJS_GEOM_HISTORY) {
++		a[*n] = v;
++		(*n)++;
++		return;
++	}
++	for (i = 0; i + 1 < QJS_GEOM_HISTORY; i++)
++		a[i] = a[i + 1];
++	a[QJS_GEOM_HISTORY - 1] = v;
++}
++
+ /* Unit 708: is n certainly in no document? Then it has no box whatever is
+  * laid out. A tree under a fragment is not certain: that may be a shadow
+  * root, which is drawn. */
+@@ -13370,7 +13429,9 @@
+ /* Unit 708: this burst has had its flush and the DOM changed again since.
+  * Lay it out once more if there is time left for it. n is the element the
+  * read is about, or NULL when the read answers without its box too
+- * (getComputedStyle: from the cascade). */
++ * (getComputedStyle: from the cascade). Unit 983: the time left is the
++ * unit 708 limit for dear flushes, and QJS_GEOM_CHEAP_MAX / CHEAP_US for flushes that the last few
++ * have shown to be cheap beside the script time between them. */
+ static void qjs_geometry_again(struct content *content, dom_node *n)
+ {
+ 	extern int macos9_reconvert_flush_extra(void *cv);
+@@ -13380,6 +13441,9 @@
+ 	long limit = QJS_GEOM_STALE_US;
+ 	double t0;
+ 	long us;
++	long iv = -1;	/**< script time since the last flush, if any */
++	long est = g->last_us;	/**< the next flush is taken to cost what the last did */
++	int cheap = 0;	/**< the last few flushes were cheap (unit 983) */
+ 
+ 	if (g->burst != g_geom_burst) {
+ 		/* One dear flush must not end them for the document's life:
+@@ -13389,6 +13453,7 @@
+ 		g->burst = g_geom_burst;
+ 		g->shut = 0;
+ 		g->burst_us = 0;
++		g->burst_n = 0;
+ 	}
+ 	if (g->shut == (QJS_GEOM_SHUT_STALE | QJS_GEOM_SHUT_NOBOX))
+ 		return;
+@@ -13402,6 +13467,8 @@
+ 		return;		/* no layout gives it a box */
+ 
+ 	t0 = macos9_micros();
++	if (g->last_end > 0 && g->last_end_burst == g_geom_burst)
++		iv = (long)(t0 - g->last_end);
+ 	if (g->page_us > 0) {
+ 		double back = (t0 - g->page_t) / QJS_GEOM_REFILL;
+ 		g->page_us = back >= (double) g->page_us ? 0 :
+@@ -13409,9 +13476,57 @@
+ 	}
+ 	g->page_t = t0;
+ 
+-	/* The next flush is taken to cost what the last one did. */
+-	if (g->burst_us + g->last_us > limit ||
+-	    g->page_us + g->last_us > QJS_GEOM_PAGE_US) {
++	/* Unit 983: is a flush cheap, judged by the last few, not by one?
++	 * A single flush taken while the process was not running costs
++	 * ~8 ms on a loaded core and says nothing about the page; the
++	 * median of the last QJS_GEOM_HISTORY does (16, so a few ~8 ms
++	 * spikes in the window do not move it: the class kind's script time
++	 * between flushes is only ~7 us, and an 8-entry window flipped its
++	 * ratio over QJS_GEOM_CHEAP_RATIO under load). A flush is cheap when
++	 * its median cost is small beside the median time the script
++	 * itself spent between flushes: both slow together on a slow
++	 * machine, so the ratio holds there as on the PC. Dear flushes
++	 * (a whole page rebuilt for one write) cost ~100 times the script
++	 * time between them and keep the unit 708 limits. Until enough
++	 * flushes have been seen, the unit 708 limit stands. */
++	if (g->recent_n >= QJS_GEOM_JUDGE && g->recent_iv_n >= QJS_GEOM_JUDGE) {
++		long med_f = qjs_geom_median(g->recent_us, g->recent_n);
++		long med_iv = qjs_geom_median(g->recent_iv, g->recent_iv_n);
++
++		if (med_iv > 0 && med_f <= QJS_GEOM_CHEAP_ONE &&
++		    med_f <= QJS_GEOM_CHEAP_RATIO * med_iv)
++			cheap = 1;
++		/* Two dear flushes in a row end cheap mode at once,
++		 * even if the median of the last few is still cheap: a
++		 * page that was cheap and has just turned dear (4,000
++		 * blocks in, one run of script) must not be allowed 2 s
++		 * of dear layouts because its history has not caught up.
++		 * Dear here means dear by ratio AND dear against the
++		 * median (16 times it): a class write on the PC costs
++		 * 36 us against a 7 us script time, and load pushes a
++		 * few of them to 78 us -- ratio 11, but under 16 times
++		 * the median -- so a plain ratio pair fired on those and
++		 * ended a cheap burst. One flush alone proves nothing
++		 * -- it may be the ~8 ms deschedule spike. */
++		if (cheap && g->last_iv > 0 && g->prev_iv > 0 &&
++		    g->last_us > QJS_GEOM_CHEAP_RATIO * g->last_iv &&
++		    g->prev_us > QJS_GEOM_CHEAP_RATIO * g->prev_iv &&
++		    g->last_us > 16 * med_f &&
++		    g->prev_us > 16 * med_f)
++			cheap = 0;
++	}
++	/* A single flush costing more than the whole dear limit is dear
++	 * by itself: the first layout of a page that has just grown
++	 * (141 ms here) may carry a long interval with it -- the parse
++	 * that built it -- so the pair above cannot see it. A deschedule
++	 * spike costs ~8 ms, never 125 ms, so this never ends a cheap
++	 * burst on a spike. */
++	if (cheap && g->last_us > limit)
++		cheap = 0;
++	if ((cheap ? (g->burst_us + est > QJS_GEOM_CHEAP_US ||
++			 g->burst_n >= QJS_GEOM_CHEAP_MAX) :
++		      (g->burst_us + est > limit)) ||
++	    g->page_us + est > QJS_GEOM_PAGE_US) {
+ 		g->shut |= shut;
+ 		g->refused++;
+ 		return;
+@@ -13423,8 +13538,17 @@
+ 		us = (long)(macos9_micros() - t0);
+ 	} else {
+ 		us = (long)(macos9_micros() - t0);
++		g->prev_us = g->last_us;
++		g->prev_iv = g->last_iv;
+ 		g->last_us = us;
++		g->last_iv = iv;
+ 		g->flushes++;
++		g->burst_n++;
++		qjs_geom_remember(g->recent_us, &g->recent_n, us);
++		if (iv >= 0)
++			qjs_geom_remember(g->recent_iv, &g->recent_iv_n, iv);
++		g->last_end = macos9_micros();
++		g->last_end_burst = g_geom_burst;
+ 	}
+ 	g->burst_us += us;
+ 	g->page_us += us;

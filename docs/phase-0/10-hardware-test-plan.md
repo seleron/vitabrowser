@@ -40899,3 +40899,18 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checks.** Full gate green (trial, with 981). 1,075 pictures against 981: only pages that differ from run to run. Checker build: 664 pages and 44 of 44 live sites without a report; random session 110 clean, 123 stops in the checker build only (stack, the page of unit 936, as before).
 
 **Gate.** gate982.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 983: positions read back in a loop stay right on a slow or busy machine
+
+**What was wrong.** A script that changes a position and reads it back, thousands of times in one go, was right on the PC and wrong with three browsers on one core (`JS-858-repeats`, 9 of 9), so on the Vita too. Unit 708 allows one run of script 125 ms of repeated layouts, then answers with the old size. It was made for rebuilds of 100 ms; here each layout costs 27 us, and the waits of a busy machine were counted as layout.
+
+**Now** (`qjs_geometry_again`) layouts that are cheap may go on: by the median of the last 16, at most 5 ms and at most 32 times the script between them. Measured ratios: cheap pages 1 to 11, dear ones 95 to 400. Their end is 16,384 layouts or 2 s in one run of script. Two dear ones in a row, or one over the old limit, end it at once. Dear layouts keep the limits of unit 708, and past any limit a read answers as before.
+
+**Changed in review** (worker cheapreads wrote the unit): the 5 ms. By the ratio alone, layouts of 40 ms with 5 ms of script before each counted as cheap once the history was made of them, and a run of script stood still for 2,009 ms; now 375 ms, before the unit 176 ms. So a run of dear layouts right after cheap ones may take about twice as long as before.
+
+**Tests.** `JS-983-cheap` 9000/9000, Chromium the same, before 5229/9000. `JS-983-dear` 168 ms (before 164) and with `?blocks=1000&busy=5&rounds=6` 375 ms. `JS-858-repeats` with three browsers on one core right 3 of 3. `JS-708-thrash` 7/7. The 2 s end by itself is not checked: on the PC the count comes first.
+
+**Checks.** Full gate green (trial). 1,077 pictures against 982: only pages that differ from run to run, titles and counts as before. Checker build: 666 pages and 44 of 44 live sites without a report; random session 110 clean, 123 stops in the checker build only (stack, as before).
+
+**Gate.** gate983.log exit 0, on the stack through the unit before it.

@@ -1576,6 +1576,9 @@ JS-979-text-goes file:///app0:/testpages/JS-979-text-goes.html
 JS-980-own-content file:///app0:/testpages/JS-980-own-content.html
 JS-981-left file:///app0:/testpages/JS-981-left.html
 JS-982-frames-dropped file:///app0:/testpages/JS-982-frames-dropped.html
+JS-983-cheap file:///app0:/testpages/JS-983-cheap.html
+JS-983-dear file:///app0:/testpages/JS-983-dear.html
+JS-983-dear-busy file:///app0:/testpages/JS-983-dear.html?blocks=1000&busy=5&rounds=6
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5960,6 +5963,16 @@ r982=$(pgseg JS-982-frames-dropped | grep -o 'gw title: L982: .*' | tail -1)
 n982=$(pgseg JS-982-frames-dropped | grep -cE 'restyled (element is no longer a block|table is no longer a table here|block failed to build|table failed to build)' || true)
 echo "  JS-982-frames-dropped: ${r982:-no result} (gw title: L982: 40/40), rebuilds given up: $n982 (16)" | cut -c1-400
 [ "$r982" = "gw title: L982: 40/40" ] && [ "$n982" -ge 16 ] || fail "frames in boxes a rebuild gives up (JS-982-frames-dropped)"
+# Unit 983: cheap layouts (a box restyled in place) read back right past the 125 ms of unit 708 (before: 5224/9000); dear ones
+# (a page of 4,000 blocks) stop as before, also with 5 ms of script before each and in the sixth run of script (without QJS_GEOM_CHEAP_ONE: 2,009 ms)
+r983=$(pgseg JS-983-cheap | grep -o 'CP983: [0-9]*/[0-9]* passed' | tail -1)
+echo "  JS-983-cheap: ${r983:-no result} (CP983: 9000/9000 passed)"
+[ "$r983" = "CP983: 9000/9000 passed" ] || fail "sizes read back after cheap changes (JS-983-cheap)"
+for t983 in JS-983-dear JS-983-dear-busy; do
+	m983=$(pgseg $t983 | sed -n 's/.*DR983: 200 in \([0-9]*\) ms, final 700.*/\1/p' | tail -1)
+	echo "  $t983: 200 layouts in ${m983:-?} ms, final 700 (1200 at most)"
+	[ -n "$m983" ] && [ "$m983" -le 1200 ] || fail "dear layouts stop as before ($t983)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
