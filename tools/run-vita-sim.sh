@@ -329,6 +329,8 @@ bg_forms() {
 	# Unit 965: a typed character takes the placeholder away and a backspace
 	# brings it back, in the rule for the label beside it
 	printf 'nav %s/JS-965-formstate-tap.html\nsettle 3000\ntype a\ntap 110 45\nsettle 1500\ntype \b\ntap 110 45\nsettle 3000\n' "$FB" >> "$FS/script.txt"
+	# Unit 971: a tap on a checkbox and on a radio changes the state only
+	printf 'nav %s/JS-971-defattr-tap.html\nsettle 2500\ntap 110 45\nsettle 1500\ntap 110 175\nsettle 2500\n' "$FB" >> "$FS/script.txt"
 	# Unit 833: taps on what is drawn in shadow trees
 	printf 'nav %s/JS-833-taps.html\nsettle 3000\ntap 250 65\nsettle 1000\ntap 250 165\nsettle 1000\ntap 250 265\nsettle 1000\ntap 250 365\nsettle 1500\n' "$FB" >> "$FS/script.txt"
 	# Unit 835: taps on the buttons of popovers and dialogs, beside them; back
@@ -1208,6 +1210,9 @@ JS-966-local file:///app0:/testpages/JS-966-local.html
 JS-966-random file:///app0:/testpages/JS-966-random.html?from=1&n=6
 JS-966-chains file:///app0:/testpages/JS-966-chains.html?from=110&n=30
 JS-970-bare-item file:///app0:/testpages/JS-970-bare-item.html
+JS-971-attrs file:///app0:/testpages/JS-971-attrs.html
+JS-971-defattr file:///app0:/testpages/JS-971-defattr.html
+JS-971-domgaps file:///app0:/testpages/JS-971-domgaps.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5646,6 +5651,14 @@ g970=$(pgseg JS-970-bare-item | grep -c 'flex item built where it cannot be plac
 k970=$(pgseg JS-970-bare-item | grep -c 'LIFE rebuild local: kept box normalised' || true)
 echo "  JS-970-bare-item: ${r970:-no result} (gw title: L970: 20/20); given up $g970 (5 or more), the box put in order $k970 (as often)"
 [ "$r970" = "gw title: L970: 20/20" ] && [ "${g970:-0}" -ge 5 ] && [ "${k970:-0}" -ge "$g970" ] || fail "a display: contents child in a flex box, with a layout waiting"
+# Unit 971: the attribute is what the page wrote, the state is what the control shows; Attr nodes and
+# customElements.define by Chromium's answers
+for t971 in "defattr|L971: 84/84|attributes and state are separate" "attrs|L971A: 41/41|Attr nodes, element names, a field whose type changes" "domgaps|L971G: 27/27|getAttributeNode and customElements.define"; do
+	p971=${t971%%|*}; w971=${t971#*|}; w971=${w971%|*}
+	r971=$(pgseg JS-971-$p971 | grep -o 'gw title: L971.*' | tail -1)
+	echo "  JS-971-$p971: ${r971:-no result} (gw title: $w971)"
+	[ "$r971" = "gw title: $w971" ] || fail "${t971##*|} (JS-971-$p971)"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
@@ -8378,6 +8391,9 @@ echo "  FORM-703-more: ${f703m:-no result} (Chromium: MO703: 15/15 passed)"
 f703r=$(sed -n 's/.*gw title: \(RC703: [0-9]*\/[0-9]* passed\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  FORM-703-reach: ${f703r:-no result} (Chromium: RC703: 6/6 passed)"
 [ "$f703r" = "RC703: 6/6 passed" ] || fbad="$fbad form-703-reach"
+f971t=$(sed -n 's/.*gw title: \(L971T: [0-9]*\/[0-9]*\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
+echo "  JS-971-defattr-tap: ${f971t:-no result} (L971T: 2/2)"
+[ "$f971t" = "L971T: 2/2" ] || fbad="$fbad form-971-tap"
 f965t=$(sed -n 's/.*gw title: \(L965T: [0-9]*\/[0-9]*\).*/\1/p' "$FS/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  JS-965-formstate-tap: ${f965t:-no result} (L965T: 2/2)"
 [ "$f965t" = "L965T: 2/2" ] || fbad="$fbad form-965-tap"

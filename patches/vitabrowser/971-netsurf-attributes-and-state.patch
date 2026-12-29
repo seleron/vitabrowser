@@ -1,0 +1,720 @@
+# netsurf: the attribute is what the page wrote, the state is what the control shows (patch 971)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 970)
+#
+# checked, selected and the value of a text field were kept in their attributes, so a click or a script changed what
+# getAttribute, outerHTML, cloneNode and [checked] say. They are fields of the element now (libdom), beside the default the
+# attribute gives. Attr nodes are one object per attribute; customElements.define checks the name and the class.
+diff --git a/content/handlers/html/box_special.c b/content/handlers/html/box_special.c
+--- a/content/handlers/html/box_special.c
++++ b/content/handlers/html/box_special.c
+@@ -645,8 +645,10 @@
+ 	if (value == NULL)
+ 		goto no_memory;
+ 
+-	if (dom_element_has_attribute(n, corestring_dom_selected, &selected) != DOM_NO_ERR) {
+-		/* Assume not selected if we can't read the attribute presence */
++	/* Patch 971: the option's state (dirty) or its default, not the
++	 * attribute's presence. */
++	if (dom_html_option_element_get_selected(
++			(dom_html_option_element *)n, &selected) != DOM_NO_ERR) {
+ 		selected = false;
+ 	}
+ 
+diff --git a/content/handlers/html/form.c b/content/handlers/html/form.c
+--- a/content/handlers/html/form.c
++++ b/content/handlers/html/form.c
+@@ -861,8 +861,14 @@
+ 		if (dom_html_options_collection_item(col, i, &opts[i]) !=
+ 				DOM_NO_ERR)
+ 			opts[i] = NULL;
+-		if (opts[i] != NULL)
+-			form_has_attr(opts[i], "selected", &sel[i]);
++		if (opts[i] != NULL) {
++			/* Patch 971: selectedness is the option's state
++			 * (dirty) or its default -- not the attribute. */
++			if (dom_html_option_element_get_selected(
++					(dom_html_option_element *)opts[i],
++					&sel[i]) != DOM_NO_ERR)
++				sel[i] = false;
++		}
+ 	}
+ 	dom_html_options_collection_unref(col);
+ 
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7521,12 +7521,10 @@
+ 		memcmp(dom_string_data(old_ds), val, l) == 0;
+ }
+ 
+-/* Unit 703: an input's .value / .checked and an option's .selected are
+- * their attributes in this engine. Set while __vitaFormCtl writes one as the
+- * PROPERTY: the default is then left alone and no attribute mutation is
+- * reported -- to the page no attribute changed. */
+-static int qjs_ctl_property;
+-
++/* Patch 971: an input's .value / .checked and an option's .selected are
++ * state in libdom, not attributes. __vitaFormCtl writes the state field
++ * directly (qjs_ctl_write) and marks a restyle, but reports no attribute
++ * mutation -- to the page no attribute changed. */
+ static void qjs_inline_attr(JSContext *ctx, dom_node *node, const char *name,
+ 		dom_string *val);
+ 
+@@ -7559,7 +7557,7 @@
+ 		strcasecmp(name, "selected") == 0 ? 3 : 0;
+ 	int kind;
+ 
+-	if (which == 0 || qjs_ctl_property)
++	if (which == 0)
+ 		return;
+ 	kind = qjs_ctl_kind((dom_node *)el);
+ 	if (kind == 1 && which == 1)
+@@ -7573,6 +7571,40 @@
+ 				(dom_html_option_element *)el, val != NULL);
+ }
+ 
++/* Unit 971: a text field made type="hidden" (or the other way) keeps its value,
++ * though it is kept in another place: before the change *was is taken, after it
++ * the value is put where the new type has it. */
++static dom_string *qjs_ctl_type_before(dom_element *el, const char *name)
++{
++	dom_string *was = NULL;
++
++	if (strcasecmp(name, "type") != 0 || qjs_ctl_kind((dom_node *)el) != 1)
++		return NULL;
++	if (dom_html_input_element_get_value((dom_html_input_element *)el,
++			&was) != DOM_NO_ERR)
++		return NULL;
++	return was;
++}
++
++static void qjs_ctl_type_after(dom_element *el, const char *type,
++		dom_string *was)
++{
++	dom_html_input_element *in = (dom_html_input_element *)el;
++	dom_string *now = NULL;
++
++	if (was == NULL)
++		return;
++	if (dom_string_byte_length(was) > 0 &&
++	    (type == NULL || strcasecmp(type, "file") != 0) &&
++	    dom_html_input_element_get_value(in, &now) == DOM_NO_ERR) {
++		if (now == NULL || !dom_string_isequal(now, was))
++			dom_html_input_element_set_value(in, was);
++		if (now != NULL)
++			dom_string_unref(now);
++	}
++	dom_string_unref(was);
++}
++
+ /* VitaBrowser unit 763: an iframe element's frame goes somewhere else. url is
+  * relative to the page; NULL is what its attributes say. */
+ static void qjs_iframe_go(JSContext *ctx, dom_node *n, const char *url)
+@@ -7718,12 +7750,22 @@
+ 	if (name_ds && val_ds) {
+ 		dom_exception gerr = macsurf_dom_element_get_attribute(el,
+ 				name_ds, &old_ds);
++		dom_string *was = qjs_ctl_type_before(el, name_cstr);
+ 		macsurf_dom_element_set_attribute(el, name_ds, val_ds);
++		qjs_ctl_type_after(el, val_cstr, was);	/* unit 971 */
+ 		qjs_ctl_attr_default(el, name_cstr, val_ds);	/* unit 703 */
++		if (strcasecmp(name_cstr, "name") == 0) {	/* unit 971 */
++			bool on = false;
++			if (qjs_ctl_kind((dom_node *) el) == 1 &&
++			    dom_html_input_element_get_checked(
++					(dom_html_input_element *) el, &on) ==
++					DOM_NO_ERR && on)
++				(void) qjs_top_call(ctx, "__vbRadioName",
++						(dom_node *) el, NULL, NULL);
++		}
+ 		qjs_inline_attr(ctx, (dom_node *) el, name_cstr, val_ds);
+ 		qjs_iframe_attr(ctx, el, name_cstr);	/* unit 763 */
+-		if (!qjs_ctl_property)
+-			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
++		qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 				old_ds ? dom_string_data(old_ds) : NULL);
+ 		bool again = strcasecmp(name_cstr, "src") == 0 &&
+ 			html_image_src_set(qjs_get_content_for_ctx(ctx),
+@@ -10894,7 +10936,7 @@
+ 			qjs_inline_attr(ctx, (dom_node *) el, name_cstr, NULL);
+ 		if (old_ds != NULL)
+ 			qjs_iframe_attr(ctx, el, name_cstr); /* unit 763 */
+-		if (old_ds != NULL && !qjs_ctl_property) {
++		if (old_ds != NULL) {
+ 			qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 					dom_string_data(old_ds));
+ 		}
+@@ -18795,7 +18837,7 @@
+ {
+ 	size_t i;
+ 
+-	if (strncasecmp(name, "on", 2) != 0 || qjs_ctl_property)
++	if (strncasecmp(name, "on", 2) != 0)
+ 		return;
+ 	for (i = 0; i < QJS_INLINE_N; i++)
+ 		if (strcasecmp(name, qjs_inline_names[i]) == 0) {
+@@ -22066,31 +22108,40 @@
+ 	return html_forms_find_control_for_node(html->forms, n);
+ }
+ 
+-/* Unit 703: write an input's or option's state attribute as the property
+- * does: its default is pinned first, then the bridge's own setAttribute /
+- * removeAttribute does the rest (marks, the control's sync). val
+- * JS_UNDEFINED: no attribute. */
++/* Patch 971: write an input's or option's state, as the property does:
++ * the libdom state field, not the attribute. The default (the attribute)
++ * is left alone, no MutationObserver record is queued, and a restyle
++ * mark under the attribute's name re-cascades :checked / :default /
++ * [checked] rules against the state (the mark's attribute gate declines
++ * to a full rebuild when a sheet selects on it, as for a real
++ * setAttribute). val JS_UNDEFINED: false for a state, the empty string
++ * for a value. */
+ static void qjs_ctl_write(JSContext *ctx, JSValueConst el, dom_node *n,
+ 		int kind, const char *attr, JSValueConst val)
+ {
+-	JSValue name = JS_NewString(ctx, attr);
+-	JSValueConst av[2];
+-
+-	av[0] = name;
+-	av[1] = val;
+-	if (kind == 1)
+-		form_input_pin_defaults(n);
+-	else
+-		form_option_pin_default(n);
+-	qjs_ctl_property++;
+-	if (JS_IsUndefined(val))
+-		JS_FreeValue(ctx, qjs_el_remove_attribute_data(ctx, el, 1, av,
+-				0, NULL));
+-	else
+-		JS_FreeValue(ctx, qjs_el_setAttribute_data(ctx, el, 2, av,
+-				0, NULL));
+-	qjs_ctl_property--;
+-	JS_FreeValue(ctx, name);
++	(void)el;
++	if (strcmp(attr, "value") == 0) {
++		/* undefined is the empty string: a reset to no default */
++		const char *str = JS_IsUndefined(val) ? "" : JS_ToCString(ctx, val);
++		dom_string *ds = NULL;
++		if (str != NULL &&
++		    dom_string_create((const uint8_t *)str, strlen(str),
++				&ds) == DOM_NO_ERR) {
++			dom_html_input_element_set_value(
++					(dom_html_input_element *)n, ds);
++			dom_string_unref(ds);
++		}
++		if (!JS_IsUndefined(val) && str != NULL)
++			JS_FreeCString(ctx, str);
++	} else if (kind == 1) {
++		/* the caller passes "" for true, undefined for false */
++		dom_html_input_element_set_checked(
++				(dom_html_input_element *)n, !JS_IsUndefined(val));
++	} else {
++		dom_html_option_element_set_selected(
++				(dom_html_option_element *)n, !JS_IsUndefined(val));
++	}
++	qjs_mark_dom_dirty_attr(ctx, n, MACOS9_DOMMUT_SETATTRIBUTE, attr);
+ }
+ 
+ static JSValue qjs_form_ctl(JSContext *ctx, JSValueConst this_val,
+@@ -22107,7 +22158,9 @@
+ 	if (op == NULL)
+ 		return JS_EXCEPTION;
+ 	if (strcmp(op, "value") == 0 || strcmp(op, "state") == 0 ||
+-	    strcmp(op, "default") == 0 || strcmp(op, "defstate") == 0) {
++	    strcmp(op, "default") == 0 || strcmp(op, "defstate") == 0 ||
++	    strcmp(op, "getstate") == 0 || strcmp(op, "getvalue") == 0 ||
++	    strcmp(op, "clean") == 0) {
+ 		/* unit 703 */
+ 		int kind = qjs_ctl_kind(n);
+ 		bool b = false;
+@@ -22131,6 +22184,37 @@
+ 				dom_html_option_element_get_default_selected(
+ 					(dom_html_option_element *)n, &b);
+ 			ret = JS_NewBool(ctx, b);
++		} else if (strcmp(op, "clean") == 0) {
++			/* unit 971: after a reset the control follows its
++			 * default again */
++			if (kind == 1)
++				dom_html_input_element_reset(
++					(dom_html_input_element *)n);
++			else
++				dom_html_option_element_reset(
++					(dom_html_option_element *)n);
++		} else if (strcmp(op, "getstate") == 0) {
++			/* patch 971: the state, not the attribute */
++			if (kind == 1)
++				dom_html_input_element_get_checked(
++					(dom_html_input_element *)n, &b);
++			else if (kind == 2)
++				dom_html_option_element_get_selected(
++					(dom_html_option_element *)n, &b);
++			ret = JS_NewBool(ctx, b);
++		} else if (strcmp(op, "getvalue") == 0) {
++			/* patch 971: the value state, not the attribute */
++			dom_string *v = NULL;
++			if (kind == 1 &&
++			    dom_html_input_element_get_value(
++					(dom_html_input_element *)n, &v) ==
++				DOM_NO_ERR && v != NULL) {
++				ret = JS_NewStringLen(ctx, dom_string_data(v),
++					dom_string_byte_length(v));
++				dom_string_unref(v);
++			} else {
++				ret = JS_NewString(ctx, "");
++			}
+ 		} else if (kind == 1) {
+ 			dom_string *v = NULL;
+ 			dom_html_input_element_get_default_value(
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4461,18 +4461,95 @@
+ "\tif (typeof names === 'function' && E) {\n"
+ "\t\tdefine(E, 'getAttributeNames', function () { return names(this); });\n"
+ "\t\tvar Attr = typeof g.Attr === 'function' ? g.Attr : null;\n"
++"\t\t/* Patch 971: one Attr object per attribute, cached on the\n"
++"\t\t * element, with a live value: setAttribute moves it, and\n"
++"\t\t * writing attr.value writes through to the element. */\n"
++"\t\tfunction attrObj(el, name) {\n"
++"\t\t\tvar pv = PV(el), cache = pv.__vbAttrCache || (pv.__vbAttrCache = {});\n"
++"\t\t\tif (cache[name] && attrOwner(cache[name]) === el) return cache[name];\n"
++"\t\t\tvar a = Object.create(Attr && Attr.prototype ? Attr.prototype : Object.prototype);\n"
++"\t\t\tPV(a).__vbOwner = el;\n"
++"\t\t\tPV(a).__vbValue = el ? (el.__vbGet(name) || '') : '';\n"
++"\t\t\tObject.defineProperty(a, 'name', { value: name, enumerable: true, configurable: true });\n"
++"\t\t\tObject.defineProperty(a, 'nodeName', { value: name, enumerable: true, configurable: true });\n"
++"\t\t\tObject.defineProperty(a, 'localName', { value: name, enumerable: true, configurable: true });\n"
++"\t\t\tObject.defineProperty(a, 'namespaceURI', { value: null, enumerable: true, configurable: true });\n"
++"\t\t\tObject.defineProperty(a, 'prefix', { value: null, enumerable: true, configurable: true });\n"
++"\t\t\tObject.defineProperty(a, 'specified', { value: true, enumerable: true, configurable: true });\n"
++"\t\t\tObject.defineProperty(a, 'nodeType', { value: 2, enumerable: true, configurable: true });\n"
++"\t\t\tvar val = {\n"
++"\t\t\t\tconfigurable: true, enumerable: true,\n"
++"\t\t\t\tget: function () { var o = attrOwner(a); if (o) PV(a).__vbValue = o.__vbGet(name) || ''; return PV(a).__vbValue; },\n"
++"\t\t\t\tset: function (v) { var o = attrOwner(a); PV(a).__vbValue = String(v); if (o) o.__vbSet(name, String(v)); }\n"
++"\t\t\t};\n"
++"\t\t\tObject.defineProperty(a, 'value', val);\n"
++"\t\t\tObject.defineProperty(a, 'nodeValue', val);\n"
++"\t\t\tObject.defineProperty(a, 'textContent', val);\n"
++"\t\t\tObject.defineProperty(a, 'ownerElement', { configurable: true, enumerable: true,\n"
++"\t\t\t\tget: function () { return attrOwner(a); } });\n"
++"\t\t\tif (el) cache[name] = a;\n"
++"\t\t\treturn a;\n"
++"\t\t}\n"
++"\t\tfunction attrOwner(a) {\n"
++"\t\t\tvar o = PV(a).__vbOwner;\n"
++"\t\t\tif (o && !o.__vbHas(a.name)) { detachAttr(a); o = null; }\n"
++"\t\t\treturn o || null;\n"
++"\t\t}\n"
++"\t\tfunction detachAttr(a) {\n"
++"\t\t\tvar o = PV(a).__vbOwner;\n"
++"\t\t\tPV(a).__vbOwner = null;\n"
++"\t\t\tif (o && PV(o).__vbAttrCache && PV(o).__vbAttrCache[a.name] === a) delete PV(o).__vbAttrCache[a.name];\n"
++"\t\t}\n"
++"\t\tfunction failAttr(name, msg) {\n"
++"\t\t\ttry { throw new g.DOMException(msg, name); } catch (e) {\n"
++"\t\t\t\tif (e && e.name === name) throw e;\n"
++"\t\t\t\tvar y = new Error(msg); y.name = name; throw y;\n"
++"\t\t\t}\n"
++"\t\t}\n"
++"\t\t/* only an HTML element's names are in small letters (viewBox) */\n"
++"\t\tfunction attrName(el, n) {\n"
++"\t\t\tn = String(n);\n"
++"\t\t\treturn el.namespaceURI && el.namespaceURI !== 'http://www.w3.org/1999/xhtml' ? n : n.toLowerCase();\n"
++"\t\t}\n"
++"\t\tdefine(E, 'getAttributeNode', function (n) {\n"
++"\t\t\tvar name = attrName(this, n);\n"
++"\t\t\tif (!this.__vbHas(name)) return null;\n"
++"\t\t\treturn attrObj(this, name);\n"
++"\t\t});\n"
++"\t\tdefine(E, 'setAttributeNode', function (a) {\n"
++"\t\t\tif (!a || typeof a !== 'object' || a.nodeType !== 2 || typeof a.name !== 'string')\n"
++"\t\t\t\tthrow new TypeError('The Attr is not an Attr node.');\n"
++"\t\t\tvar owner = attrOwner(a);\n"
++"\t\t\tif (owner && owner !== this) failAttr('InUseAttributeError', 'The Attr is already in use.');\n"
++"\t\t\tvar name = a.name, old = this.__vbHas(name) ? this.getAttributeNode(name) : null;\n"
++"\t\t\tif (old && old !== a) detachAttr(old);\n"
++"\t\t\tthis.__vbSet(name, String(a.value));\n"
++"\t\t\tPV(a).__vbOwner = this;\n"
++"\t\t\tPV(a).__vbValue = String(a.value);\n"
++"\t\t\t(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = {}))[name] = a;\n"
++"\t\t\treturn old || null;\n"
++"\t\t});\n"
++"\t\tdefine(E, 'removeAttributeNode', function (a) {\n"
++"\t\t\tif (!a || typeof a !== 'object' || a.nodeType !== 2) throw new TypeError('The Attr is not an Attr node.');\n"
++"\t\t\tif (attrOwner(a) !== this) failAttr('NotFoundError', 'The Attr is not on this element.');\n"
++"\t\t\tvar was = String(a.value);\n"
++"\t\t\tthis.__vbDel(a.name);\n"
++"\t\t\tdetachAttr(a); PV(a).__vbValue = was;\n"
++"\t\t\treturn a;\n"
++"\t\t});\n"
++"\t\tif (typeof d.createAttribute !== 'function') {\n"
++"\t\t\tvar ca = function (n) {\n"
++"\t\t\t\tn = String(n);\n"
++"\t\t\t\tif (n === '' || /[\\t\\n\\f\\r ]/.test(n)) failAttr('InvalidCharacterError', '\"' + n + '\" is not a valid attribute name.');\n"
++"\t\t\t\treturn attrObj(null, n.toLowerCase());\n"
++"\t\t\t};\n"
++"\t\t\tPV(ca).__vb968 = true;\n"
++"\t\t\ttry { Object.defineProperty(d, 'createAttribute', { value: ca, writable: true, configurable: true }); } catch (e) { /* */ }\n"
++"\t\t}\n"
+ "\t\tObject.defineProperty(E, 'attributes', { configurable: true, get: function () {\n"
+ "\t\t\tvar el = this, ns = names(el), list = [], i;\n"
+ "\t\t\tfor (i = 0; i < ns.length; i++) {\n"
+-"\t\t\t\tvar a = Object.create(Attr && Attr.prototype ? Attr.prototype : Object.prototype);\n"
+-"\t\t\t\t/* defined, not assigned: Attr inherits Node.prototype's\n"
+-"\t\t\t\t * getter-only nodeName / nodeType (patch 279) */\n"
+-"\t\t\t\tvar v = el.__vbGet(ns[i]);\n"
+-"\t\t\t\t[['name', ns[i]], ['nodeName', ns[i]], ['localName', ns[i]], ['value', v], ['nodeValue', v],\n"
+-"\t\t\t\t ['textContent', v], ['namespaceURI', null], ['prefix', null], ['specified', true],\n"
+-"\t\t\t\t ['nodeType', 2], ['ownerElement', el]].forEach(function (p) {\n"
+-"\t\t\t\t\tObject.defineProperty(a, p[0], { value: p[1], writable: true, enumerable: true, configurable: true });\n"
+-"\t\t\t\t});\n"
++"\t\t\t\tvar a = attrObj(el, ns[i]);\n"
+ "\t\t\t\tlist.push(a);\n"
+ "\t\t\t\tif (!(ns[i] in list) && !/^\\d/.test(ns[i]))\n"
+ "\t\t\t\t\ttry { Object.defineProperty(list, ns[i], { value: a, configurable: true }); } catch (e) { /* */ }\n"
+@@ -5171,8 +5248,8 @@
+ "\t\t\t}\n"
+ "\t\t\treturn String(ps.arg).toLowerCase() === 'ltr';\n"
+ "\t\t}\n"
+-"\t\tcase 'default': return (lname(n) === 'option' && n.__vbHas('selected')) ||\n"
+-"\t\t\t(lname(n) === 'input' && n.__vbHas('checked'));\n"
++"\t\tcase 'default': return (lname(n) === 'option' && !!n.defaultSelected) ||\n"
++"\t\t\t(lname(n) === 'input' && /^(checkbox|radio)$/.test(String(n.__vbGet('type') || '').toLowerCase()) && !!n.defaultChecked);\n"
+ "\t\tcase 'open': return n.__vbHas('open');\n"
+ "\t\tcase 'closed': return /^(details|dialog)$/.test(lname(n)) && !n.__vbHas('open');\n"
+ "\t\tcase 'valid': return FORM.test(lname(n)) && !(n.__vbHas('required') && String(n.value || '') === '');\n"
+@@ -7045,9 +7122,20 @@
+ "\t\t\t\t    observeRoot: observeRoot };\n"
+ "\t\tg.customElements = {\n"
+ "\t\t\tdefine: function (name, C) {\n"
+-"\t\t\t\tname = String(name).toLowerCase();\n"
+-"\t\t\t\tif (defs[name]) throw new DOMException('\"' + name + '\" has already been defined', 'NotSupportedError');\n"
++"\t\t\t\t/* Patch 971: a valid custom element name (lowercase,\n"
++"\t\t\t\t * with a hyphen, not reserved), and neither the name\n"
++"\t\t\t\t * nor the class may be used twice. */\n"
++"\t\t\t\tname = String(name);\n"
+ "\t\t\t\tif (typeof C !== 'function') throw new TypeError('not a constructor');\n"
++"\t\t\t\t/* letters beyond ASCII are allowed (PCENChar) */\n"
++"\t\t\t\tif (!/^[a-z][^\\0-,\\/:-@A-Z\\[-^`{-\\xb6\\xb8-\\xbf\\xd7\\xf7\\u037e\\u2000-\\u200b\\u200e-\\u203e\\u2041-\\u206f\\u2190-\\u2bff\\u2ff0-\\u3000\\ufdd0-\\ufdef\\ufffe\\uffff]*$/.test(name) ||\n"
++"\t\t\t\t    name.indexOf('-') < 0 ||\n"
++"\t\t\t\t    ['annotation-xml', 'color-profile', 'font-face',\n"
++"\t\t\t\t     'font-face-format', 'font-face-name',\n"
++"\t\t\t\t     'font-face-src', 'font-face-uri',\n"
++"\t\t\t\t     'missing-glyph'].indexOf(name) >= 0)\n"
++"\t\t\t\t\tthrow new DOMException('\"' + name + '\" is not a valid custom element name', 'SyntaxError');\n"
++"\t\t\t\tif (defs[name] || nameOf(C)) throw new DOMException('\"' + name + '\" has already been defined', 'NotSupportedError');\n"
+ "\t\t\t\tdefs[name] = C;\n"
+ "\t\t\t\tif (C.observedAttributes && !attrMO && typeof g.MutationObserver === 'function') {\n"
+ "\t\t\t\t\ttry {\n"
+@@ -14957,7 +15045,7 @@
+ "\tacc(OP, 'form', function () { var s = owner(this); return s ? s.form || null : null; });\n"
+ "\tacc(OP, 'selected', function () {\n"
+ "\t\tvar s = owner(this);\n"
+-"\t\tif (!s) return this.__vbHas('selected');\n"
++"\t\tif (!s) return !!CTL(this, 'getstate'); /* patch 971: state, not the attribute */\n"
+ "\t\treturn !!sel(s)[opts(s).indexOf(this)];\n"
+ "\t}, function (v) {\n"
+ "\t\tvar s = owner(this), i;\n"
+@@ -15097,6 +15185,12 @@
+ "\t\tvar vget = GOPD({ get value() {\n"
+ "\t\t\tvar t = String(this.__vbGet('type') || '').toLowerCase();\n"
+ "\t\t\tif ((t === 'checkbox' || t === 'radio') && !this.__vbHas('value')) return 'on';\n"
++"\t\t\t/* patch 971: a text-like value is state, not the attribute */\n"
++"\t\t\tif (!/^(hidden|submit|button|reset|image|checkbox|radio)$/.test(t) && typeof CTL === 'function') {\n"
++"\t\t\t\tvar v = CTL(this, 'getvalue');\n"
++"\t\t\t\t/* a slider or a colour without one has a value all the same */\n"
++"\t\t\t\treturn v ? v : t === 'range' ? dsc.get.call(this) : t === 'color' ? '#000000' : '';\n"
++"\t\t\t}\n"
+ "\t\t\treturn dsc.get.call(this);\n"
+ "\t\t} }, 'value').get;\n"
+ "\t\tPRIV.valueOnGet = vget;\n"
+@@ -15124,24 +15218,47 @@
+ "\t};\n"
+ "\tacc(IP, 'defaultValue', function () { var v = CTL(this, 'default'); return v === undefined ? '' : v; },\n"
+ "\t\tfunction (v) {\n"
+-"\t\t\tvar has = this.__vbHas('value'), cur = has ? this.__vbGet('value') : undefined;\n"
+-"\t\t\tvar dirty = !ATTRVAL.test(typeOf(this)) && cur !== CTL(this, 'default');\n"
++"\t\t\t/* patch 971: dirty is the state, not the attribute */\n"
++"\t\t\tvar cur = CTL(this, 'getvalue'), def = CTL(this, 'default');\n"
++"\t\t\tvar dirty = !ATTRVAL.test(typeOf(this)) && cur !== (def === undefined ? '' : def);\n"
+ "\t\t\tthis.__vbSet('value', str(v));\n"
+ "\t\t\tif (dirty) CTL(this, 'value', cur);\n"
+ "\t\t});\n"
+ "\tacc(IP, 'defaultChecked', function () { return !!CTL(this, 'defstate'); },\n"
+ "\t\tfunction (v) {\n"
+-"\t\t\tvar cur = this.__vbHas('checked'), dirty = cur !== !!CTL(this, 'defstate');\n"
++"\t\t\tvar cur = !!CTL(this, 'getstate'), dirty = cur !== !!CTL(this, 'defstate');\n"
+ "\t\t\tif (v) this.__vbSet('checked', ''); else this.__vbDel('checked');\n"
+ "\t\t\tif (dirty) CTL(this, 'state', cur);\n"
+ "\t\t});\n"
++"\t/* patch 971: checked is state (libdom), not the attribute */\n"
++"\tacc(IP, 'checked', function () { return !!CTL(this, 'getstate'); },\n"
++"\t\tfunction (v) { CTL(this, 'state', !!v); });\n"
++"\t/* patch 971: a checked radio whose name changes joins the new group\n"
++"\t * and unchecks the chosen one there (state only, attributes stay) */\n"
++"\tPRIV.radioNameChanged = function (el) {\n"
++"\t\tif (typeOf(el) !== 'radio' || !el.checked) return;\n"
++"\t\tvar n = el.__vbGet('name');\n"
++"\t\tif (!n) return;\n"
++"\t\tvar scope = null, list = [], i, o;\n"
++"\t\ttry { scope = el.form; } catch (e) { /* */ }\n"
++"\t\ttry { list = scope ? scope.querySelectorAll('input') :\n"
++"\t\t\t(el.getRootNode ? el.getRootNode().querySelectorAll('input') : []); } catch (e) { /* */ }\n"
++"\t\tfor (i = 0; i < list.length; i++) {\n"
++"\t\t\to = list[i];\n"
++"\t\t\tif (o !== el && typeOf(o) === 'radio' && o.__vbGet('name') === n && o.checked)\n"
++"\t\t\t\tCTL(o, 'state', false);\n"
++"\t\t}\n"
++"\t};\n"
++"\t/* the bridge calls it when a checked input's name attribute is written */\n"
++"\tdefine(g, '__vbRadioName', function (el) { PRIV.radioNameChanged(el); });\n"
+ "\t/* form.reset() of one control: its default back, no event */\n"
+ "\tPRIV.resetControl = function (el) {\n"
+ "\t\tvar n = el.nodeName, t;\n"
+ "\t\tif (n === 'INPUT') {\n"
+ "\t\t\tt = typeOf(el);\n"
+-"\t\t\tif (t === 'checkbox' || t === 'radio') CTL(el, 'state', CTL(el, 'defstate'));\n"
+-"\t\t\telse if (!ATTRVAL.test(t)) { CTL(el, 'value', CTL(el, 'default')); PRIV.scriptValue(el); }\n"
++"\t\t\t/* drawn as its default, then clean: a default written later shows (unit 971) */\n"
++"\t\t\tif (t === 'checkbox' || t === 'radio') { CTL(el, 'state', CTL(el, 'defstate')); CTL(el, 'clean'); }\n"
++"\t\t\telse if (!ATTRVAL.test(t)) { CTL(el, 'value', CTL(el, 'default')); PRIV.scriptValue(el); CTL(el, 'clean'); }\n"
+ "\t\t} else if (n === 'TEXTAREA') {\n"
+ "\t\t\tCTL(el, 'set', String(el.textContent || '').replace(/\\r\\n?/g, '\\n')); PRIV.scriptValue(el);\n"
+ "\t\t} else if (n === 'SELECT') CTL(el, 'reset');\n"
+@@ -15365,7 +15482,7 @@
+ "\tvar IP = proto('HTMLInputElement'), cdsc = null, cp = IP;\n"
+ "\twhile (cp && !(cdsc = GOPD(cp, 'checked'))) cp = Object.getPrototypeOf(cp);\n"
+ "\tfunction typeOf(el) { return el.nodeName === 'INPUT' ? String(el.__vbGet('type') || '').toLowerCase() : ''; }\n"
+-"\tfunction isOn(el) { return el.__vbHas('checked'); }\n"
++"\tfunction isOn(el) { return !!el.checked; } /* patch 971: state, not the attribute */\n"
+ "\t/* the checked radio buttons of el's group, el not among them */\n"
+ "\tfunction groupOn(el) {\n"
+ "\t\tvar n = el.__vbGet('name'), f = owner(el);\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4460,18 +4460,95 @@
+ 	if (typeof names === 'function' && E) {
+ 		define(E, 'getAttributeNames', function () { return names(this); });
+ 		var Attr = typeof g.Attr === 'function' ? g.Attr : null;
++		/* Patch 971: one Attr object per attribute, cached on the
++		 * element, with a live value: setAttribute moves it, and
++		 * writing attr.value writes through to the element. */
++		function attrObj(el, name) {
++			var pv = PV(el), cache = pv.__vbAttrCache || (pv.__vbAttrCache = {});
++			if (cache[name] && attrOwner(cache[name]) === el) return cache[name];
++			var a = Object.create(Attr && Attr.prototype ? Attr.prototype : Object.prototype);
++			PV(a).__vbOwner = el;
++			PV(a).__vbValue = el ? (el.__vbGet(name) || '') : '';
++			Object.defineProperty(a, 'name', { value: name, enumerable: true, configurable: true });
++			Object.defineProperty(a, 'nodeName', { value: name, enumerable: true, configurable: true });
++			Object.defineProperty(a, 'localName', { value: name, enumerable: true, configurable: true });
++			Object.defineProperty(a, 'namespaceURI', { value: null, enumerable: true, configurable: true });
++			Object.defineProperty(a, 'prefix', { value: null, enumerable: true, configurable: true });
++			Object.defineProperty(a, 'specified', { value: true, enumerable: true, configurable: true });
++			Object.defineProperty(a, 'nodeType', { value: 2, enumerable: true, configurable: true });
++			var val = {
++				configurable: true, enumerable: true,
++				get: function () { var o = attrOwner(a); if (o) PV(a).__vbValue = o.__vbGet(name) || ''; return PV(a).__vbValue; },
++				set: function (v) { var o = attrOwner(a); PV(a).__vbValue = String(v); if (o) o.__vbSet(name, String(v)); }
++			};
++			Object.defineProperty(a, 'value', val);
++			Object.defineProperty(a, 'nodeValue', val);
++			Object.defineProperty(a, 'textContent', val);
++			Object.defineProperty(a, 'ownerElement', { configurable: true, enumerable: true,
++				get: function () { return attrOwner(a); } });
++			if (el) cache[name] = a;
++			return a;
++		}
++		function attrOwner(a) {
++			var o = PV(a).__vbOwner;
++			if (o && !o.__vbHas(a.name)) { detachAttr(a); o = null; }
++			return o || null;
++		}
++		function detachAttr(a) {
++			var o = PV(a).__vbOwner;
++			PV(a).__vbOwner = null;
++			if (o && PV(o).__vbAttrCache && PV(o).__vbAttrCache[a.name] === a) delete PV(o).__vbAttrCache[a.name];
++		}
++		function failAttr(name, msg) {
++			try { throw new g.DOMException(msg, name); } catch (e) {
++				if (e && e.name === name) throw e;
++				var y = new Error(msg); y.name = name; throw y;
++			}
++		}
++		/* only an HTML element's names are in small letters (viewBox) */
++		function attrName(el, n) {
++			n = String(n);
++			return el.namespaceURI && el.namespaceURI !== 'http://www.w3.org/1999/xhtml' ? n : n.toLowerCase();
++		}
++		define(E, 'getAttributeNode', function (n) {
++			var name = attrName(this, n);
++			if (!this.__vbHas(name)) return null;
++			return attrObj(this, name);
++		});
++		define(E, 'setAttributeNode', function (a) {
++			if (!a || typeof a !== 'object' || a.nodeType !== 2 || typeof a.name !== 'string')
++				throw new TypeError('The Attr is not an Attr node.');
++			var owner = attrOwner(a);
++			if (owner && owner !== this) failAttr('InUseAttributeError', 'The Attr is already in use.');
++			var name = a.name, old = this.__vbHas(name) ? this.getAttributeNode(name) : null;
++			if (old && old !== a) detachAttr(old);
++			this.__vbSet(name, String(a.value));
++			PV(a).__vbOwner = this;
++			PV(a).__vbValue = String(a.value);
++			(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = {}))[name] = a;
++			return old || null;
++		});
++		define(E, 'removeAttributeNode', function (a) {
++			if (!a || typeof a !== 'object' || a.nodeType !== 2) throw new TypeError('The Attr is not an Attr node.');
++			if (attrOwner(a) !== this) failAttr('NotFoundError', 'The Attr is not on this element.');
++			var was = String(a.value);
++			this.__vbDel(a.name);
++			detachAttr(a); PV(a).__vbValue = was;
++			return a;
++		});
++		if (typeof d.createAttribute !== 'function') {
++			var ca = function (n) {
++				n = String(n);
++				if (n === '' || /[\t\n\f\r ]/.test(n)) failAttr('InvalidCharacterError', '"' + n + '" is not a valid attribute name.');
++				return attrObj(null, n.toLowerCase());
++			};
++			PV(ca).__vb968 = true;
++			try { Object.defineProperty(d, 'createAttribute', { value: ca, writable: true, configurable: true }); } catch (e) { /* */ }
++		}
+ 		Object.defineProperty(E, 'attributes', { configurable: true, get: function () {
+ 			var el = this, ns = names(el), list = [], i;
+ 			for (i = 0; i < ns.length; i++) {
+-				var a = Object.create(Attr && Attr.prototype ? Attr.prototype : Object.prototype);
+-				/* defined, not assigned: Attr inherits Node.prototype's
+-				 * getter-only nodeName / nodeType (patch 279) */
+-				var v = el.__vbGet(ns[i]);
+-				[['name', ns[i]], ['nodeName', ns[i]], ['localName', ns[i]], ['value', v], ['nodeValue', v],
+-				 ['textContent', v], ['namespaceURI', null], ['prefix', null], ['specified', true],
+-				 ['nodeType', 2], ['ownerElement', el]].forEach(function (p) {
+-					Object.defineProperty(a, p[0], { value: p[1], writable: true, enumerable: true, configurable: true });
+-				});
++				var a = attrObj(el, ns[i]);
+ 				list.push(a);
+ 				if (!(ns[i] in list) && !/^\d/.test(ns[i]))
+ 					try { Object.defineProperty(list, ns[i], { value: a, configurable: true }); } catch (e) { /* */ }
+@@ -5170,8 +5247,8 @@
+ 			}
+ 			return String(ps.arg).toLowerCase() === 'ltr';
+ 		}
+-		case 'default': return (lname(n) === 'option' && n.__vbHas('selected')) ||
+-			(lname(n) === 'input' && n.__vbHas('checked'));
++		case 'default': return (lname(n) === 'option' && !!n.defaultSelected) ||
++			(lname(n) === 'input' && /^(checkbox|radio)$/.test(String(n.__vbGet('type') || '').toLowerCase()) && !!n.defaultChecked);
+ 		case 'open': return n.__vbHas('open');
+ 		case 'closed': return /^(details|dialog)$/.test(lname(n)) && !n.__vbHas('open');
+ 		case 'valid': return FORM.test(lname(n)) && !(n.__vbHas('required') && String(n.value || '') === '');
+@@ -7044,9 +7121,20 @@
+ 				    observeRoot: observeRoot };
+ 		g.customElements = {
+ 			define: function (name, C) {
+-				name = String(name).toLowerCase();
+-				if (defs[name]) throw new DOMException('"' + name + '" has already been defined', 'NotSupportedError');
++				/* Patch 971: a valid custom element name (lowercase,
++				 * with a hyphen, not reserved), and neither the name
++				 * nor the class may be used twice. */
++				name = String(name);
+ 				if (typeof C !== 'function') throw new TypeError('not a constructor');
++				/* letters beyond ASCII are allowed (PCENChar) */
++				if (!/^[a-z][^\0-,\/:-@A-Z\[-^`{-\xb6\xb8-\xbf\xd7\xf7\u037e\u2000-\u200b\u200e-\u203e\u2041-\u206f\u2190-\u2bff\u2ff0-\u3000\ufdd0-\ufdef\ufffe\uffff]*$/.test(name) ||
++				    name.indexOf('-') < 0 ||
++				    ['annotation-xml', 'color-profile', 'font-face',
++				     'font-face-format', 'font-face-name',
++				     'font-face-src', 'font-face-uri',
++				     'missing-glyph'].indexOf(name) >= 0)
++					throw new DOMException('"' + name + '" is not a valid custom element name', 'SyntaxError');
++				if (defs[name] || nameOf(C)) throw new DOMException('"' + name + '" has already been defined', 'NotSupportedError');
+ 				defs[name] = C;
+ 				if (C.observedAttributes && !attrMO && typeof g.MutationObserver === 'function') {
+ 					try {
+@@ -14956,7 +15044,7 @@
+ 	acc(OP, 'form', function () { var s = owner(this); return s ? s.form || null : null; });
+ 	acc(OP, 'selected', function () {
+ 		var s = owner(this);
+-		if (!s) return this.__vbHas('selected');
++		if (!s) return !!CTL(this, 'getstate'); /* patch 971: state, not the attribute */
+ 		return !!sel(s)[opts(s).indexOf(this)];
+ 	}, function (v) {
+ 		var s = owner(this), i;
+@@ -15096,6 +15184,12 @@
+ 		var vget = GOPD({ get value() {
+ 			var t = String(this.__vbGet('type') || '').toLowerCase();
+ 			if ((t === 'checkbox' || t === 'radio') && !this.__vbHas('value')) return 'on';
++			/* patch 971: a text-like value is state, not the attribute */
++			if (!/^(hidden|submit|button|reset|image|checkbox|radio)$/.test(t) && typeof CTL === 'function') {
++				var v = CTL(this, 'getvalue');
++				/* a slider or a colour without one has a value all the same */
++				return v ? v : t === 'range' ? dsc.get.call(this) : t === 'color' ? '#000000' : '';
++			}
+ 			return dsc.get.call(this);
+ 		} }, 'value').get;
+ 		PRIV.valueOnGet = vget;
+@@ -15123,24 +15217,47 @@
+ 	};
+ 	acc(IP, 'defaultValue', function () { var v = CTL(this, 'default'); return v === undefined ? '' : v; },
+ 		function (v) {
+-			var has = this.__vbHas('value'), cur = has ? this.__vbGet('value') : undefined;
+-			var dirty = !ATTRVAL.test(typeOf(this)) && cur !== CTL(this, 'default');
++			/* patch 971: dirty is the state, not the attribute */
++			var cur = CTL(this, 'getvalue'), def = CTL(this, 'default');
++			var dirty = !ATTRVAL.test(typeOf(this)) && cur !== (def === undefined ? '' : def);
+ 			this.__vbSet('value', str(v));
+ 			if (dirty) CTL(this, 'value', cur);
+ 		});
+ 	acc(IP, 'defaultChecked', function () { return !!CTL(this, 'defstate'); },
+ 		function (v) {
+-			var cur = this.__vbHas('checked'), dirty = cur !== !!CTL(this, 'defstate');
++			var cur = !!CTL(this, 'getstate'), dirty = cur !== !!CTL(this, 'defstate');
+ 			if (v) this.__vbSet('checked', ''); else this.__vbDel('checked');
+ 			if (dirty) CTL(this, 'state', cur);
+ 		});
++	/* patch 971: checked is state (libdom), not the attribute */
++	acc(IP, 'checked', function () { return !!CTL(this, 'getstate'); },
++		function (v) { CTL(this, 'state', !!v); });
++	/* patch 971: a checked radio whose name changes joins the new group
++	 * and unchecks the chosen one there (state only, attributes stay) */
++	PRIV.radioNameChanged = function (el) {
++		if (typeOf(el) !== 'radio' || !el.checked) return;
++		var n = el.__vbGet('name');
++		if (!n) return;
++		var scope = null, list = [], i, o;
++		try { scope = el.form; } catch (e) { /* */ }
++		try { list = scope ? scope.querySelectorAll('input') :
++			(el.getRootNode ? el.getRootNode().querySelectorAll('input') : []); } catch (e) { /* */ }
++		for (i = 0; i < list.length; i++) {
++			o = list[i];
++			if (o !== el && typeOf(o) === 'radio' && o.__vbGet('name') === n && o.checked)
++				CTL(o, 'state', false);
++		}
++	};
++	/* the bridge calls it when a checked input's name attribute is written */
++	define(g, '__vbRadioName', function (el) { PRIV.radioNameChanged(el); });
+ 	/* form.reset() of one control: its default back, no event */
+ 	PRIV.resetControl = function (el) {
+ 		var n = el.nodeName, t;
+ 		if (n === 'INPUT') {
+ 			t = typeOf(el);
+-			if (t === 'checkbox' || t === 'radio') CTL(el, 'state', CTL(el, 'defstate'));
+-			else if (!ATTRVAL.test(t)) { CTL(el, 'value', CTL(el, 'default')); PRIV.scriptValue(el); }
++			/* drawn as its default, then clean: a default written later shows (unit 971) */
++			if (t === 'checkbox' || t === 'radio') { CTL(el, 'state', CTL(el, 'defstate')); CTL(el, 'clean'); }
++			else if (!ATTRVAL.test(t)) { CTL(el, 'value', CTL(el, 'default')); PRIV.scriptValue(el); CTL(el, 'clean'); }
+ 		} else if (n === 'TEXTAREA') {
+ 			CTL(el, 'set', String(el.textContent || '').replace(/\r\n?/g, '\n')); PRIV.scriptValue(el);
+ 		} else if (n === 'SELECT') CTL(el, 'reset');
+@@ -15364,7 +15481,7 @@
+ 	var IP = proto('HTMLInputElement'), cdsc = null, cp = IP;
+ 	while (cp && !(cdsc = GOPD(cp, 'checked'))) cp = Object.getPrototypeOf(cp);
+ 	function typeOf(el) { return el.nodeName === 'INPUT' ? String(el.__vbGet('type') || '').toLowerCase() : ''; }
+-	function isOn(el) { return el.__vbHas('checked'); }
++	function isOn(el) { return !!el.checked; } /* patch 971: state, not the attribute */
+ 	/* the checked radio buttons of el's group, el not among them */
+ 	function groupOn(el) {
+ 		var n = el.__vbGet('name'), f = owner(el);

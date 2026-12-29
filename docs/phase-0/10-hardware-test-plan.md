@@ -40635,3 +40635,70 @@ A string that is not closed ends with its line now, in every pass that copies st
 **A check that failed by load.** `JS-859-hyphens` made all its layouts in one turn of the script: 92 ms of the 125 that unit 708 allows. On a busy machine the last one was refused and the page read 0 ms (965 and 966 too, 8 times of 8 beside a busy process). Each layout has a turn of its own now.
 
 **Gate.** gate970.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-28 -- unit 971: the attribute is what the page wrote, the state is what the control shows
+
+**What one saw.** `checked`, `selected` and the value of a text field were kept in their attributes. After a tap on a checkbox `hasAttribute('checked')`, `outerHTML`, `cloneNode()` and the selector `[checked]` told the state; Chromium tells what the page wrote.
+
+**Where the state lives.**
+
+The state is a field on the libdom element, beside the default:
+
+- `html_input_element`: `checked` / `checked_set` (state) next to
+  `default_checked` / `default_checked_set`; `value` / `value_set`
+  (state, text-like types only) next to `default_value` /
+  `default_value_set`. For checkbox, radio, hidden, submit, button,
+  reset, image and file the value *is* the attribute (per spec), so
+  those keep attribute behaviour.
+- `html_option_element`: `selected` / `selected_set` next to
+  `default_selected`.
+
+`get_checked` / `get_selected` return the state if set, else the
+default. `set_checked` / `set_selected` touch the state only.
+`parse_attribute` records the *latest* attribute value, so an attribute
+write after the control is dirty moves only the default. There is no
+libdom removal hook, so removing `checked` / `value` / `selected`
+clears the default in the bridge (`qjs_ctl_attr_default`), leaving the
+state alone.
+
+**Who reads what.**
+
+| reader | uses |
+|---|---|
+| `hasAttribute`, `getAttribute`, `attributes`, `outerHTML`, `cloneNode()` attribute part | the attribute (libdom attributes) |
+| `el.checked`, `el.value`, `option.selected`, `select.value`, `selectedIndex` | the state (libdom getters) |
+| `defaultChecked`, `defaultSelected`, `defaultValue`, `:default` | the defaults |
+| `:checked`, `[checked]` | `:checked` reads state; `[checked]` reads the attribute |
+| drawing (`box_special.c`), selectedness (`form.c`), submit, FormData | the state |
+| `form.reset()` | restores state from the defaults; attributes untouched |
+| MutationObserver | attribute writes only — never a property write |
+| radio groups | `el.checked` state; renaming a checked radio joins the new group and unchecks its chosen one, state only |
+
+Property writes go through `__vitaFormCtl` (`state` / `sel` ops) to the
+libdom state setters, then mark the element dirty for restyle with the
+attribute name — no attribute write, no observer record. Real
+`setAttribute` / `removeAttribute` always update defaults and queue
+observer records.
+
+**A field whose type changes** keeps its value: a text field made `hidden` has it in the attribute from then on, and back.
+
+**After `form.reset()`** the control has no state: it shows its default and follows a default written later.
+
+**Radio groups.** A checked radio button that gets another name joins that group and takes the check from the one there, whichever way the name is written (`name`, `setAttribute`, `setAttributeNS`, an Attr node). The bridge asks only when the attribute is `name` and the input is checked.
+
+**Attr nodes.** One object for each attribute (`attributes[i] === getAttributeNode(name)`), its value live both ways; an attribute taken away leaves its Attr without an element and with its last value. SVG names keep their capitals (`viewBox`). `setAttributeNode`, `removeAttributeNode`, `createAttribute` with Chromium's errors.
+
+**`customElements.define`** checks the class first, then the name (letters beyond ASCII are allowed), then whether name or class are taken.
+
+**Tests.** `JS-971-defattr` 84/84 (before: 47 of 83), `JS-971-attrs` 41/41, `JS-971-domgaps` 27/27, and taps on a checkbox and a radio in the forms browser; Chromium the same on all.
+
+**Speed.** 1,000 checkboxes checked by a script: 10.3 ms before, 5.1 ms now. `attributes` of 1,000 elements read a second time: 59 ms before, 28 ms now; the first time is the same.
+
+**Open.** `:default` in a style sheet (libcss has no handler for it).
+
+**Checked with units 971 to 973 together.** The whole gate; 1,058 pages against 970: 1,035 pictures equal, 8 pages new, the other 15 differ from run to run, no page lost a row. Address checker with leak check: 647 pages, no report. 29 random sessions: no new crash; seven leak 1.5 to 3 KB when a page is left while it loads and one ends for want of stack in the checker's build only, both older. 121 pages of the slow server, no crash.
+
+**What the first gate found.** After `form.reset()` a new default did not show (FORM-703-reset 18/20), and a slider without a value had none (HTML-range-color 3/4). Both mended before landing.
+
+**Gate.** gate971.log exit 0, on the stack through the unit before it.

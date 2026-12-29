@@ -1,0 +1,360 @@
+# libdom: checked, selected and value: the state beside the default (patch 971)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 970)
+#
+# An input's checkedness and value and an option's selectedness are fields once set; the attribute is the default only.
+diff --git a/src/html/html_input_element.c b/src/html/html_input_element.c
+--- a/src/html/html_input_element.c
++++ b/src/html/html_input_element.c
+@@ -7,6 +7,7 @@
+ 
+ #include <assert.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include <dom/html/html_input_element.h>
+ 
+@@ -67,6 +68,8 @@
+ 	ele->default_value_set = false;
+ 	ele->checked = false;
+ 	ele->checked_set = false;
++	ele->value = NULL;
++	ele->value_set = false;
+ 
+ 	return _dom_html_element_initialise(params, &ele->base);
+ }
+@@ -82,6 +85,10 @@
+ 		dom_string_unref(ele->default_value);
+ 		ele->default_value = NULL;
+ 	}
++	if (ele->value != NULL) {
++		dom_string_unref(ele->value);
++		ele->value = NULL;
++	}
+ 
+ 	_dom_html_element_finalise(&ele->base);
+ }
+@@ -166,13 +173,12 @@
+ dom_exception dom_html_input_element_get_checked(dom_html_input_element *ele,
+ 		bool *checked)
+ {
+-	if(ele->checked_set) {
+-		*checked = ele->checked;
+-		return DOM_NO_ERR;
+-	}
++	/* Patch 971: the state is the field once set (dirty); until then
++	 * the default, which the attribute maintains. The attribute
++	 * itself is never the state. */
++	*checked = ele->checked_set ? ele->checked : ele->default_checked;
+ 
+-	return dom_html_element_get_bool_property(&ele->base, "checked",
+-			SLEN("checked"), checked);
++	return DOM_NO_ERR;
+ }
+ 
+ /**
+@@ -185,8 +191,12 @@
+ dom_exception dom_html_input_element_set_checked(dom_html_input_element *ele,
+ 		bool checked)
+ {
+-	return dom_html_element_set_bool_property(&ele->base, "checked",
+-			SLEN("checked"), checked);
++	/* Patch 971: state only. Writing the attribute here made every
++	 * state change visible to hasAttribute, [checked] and outerHTML. */
++	ele->checked = checked;
++	ele->checked_set = true;
++
++	return DOM_NO_ERR;
+ }
+ 
+ /**
+@@ -272,22 +282,22 @@
+ 	dom_html_input_element *input = (dom_html_input_element *)ele;
+ 	dom_html_document *html = (dom_html_document *)(ele->base.owner);
+ 
+-	/** \todo Find some way to do the equiv for default_checked to be
+-	 * false instead of true.  Some end-tag hook in the binding perhaps?
+-	 */
++	/* Patch 971: the attribute is the default, and it tracks the
++	 * attribute, not the first one seen: a later setAttribute (or
++	 * removal, via the bridge) moves the default, and a state set
++	 * before the attribute does not change the state. */
+ 	if (dom_string_caseless_isequal(name, html->memoised[hds_checked])) {
+-		if (input->default_checked_set == false) {
+-			input->default_checked = true;
+-			input->default_checked_set = true;
+-		}
++		input->default_checked = true;
++		input->default_checked_set = true;
+ 	}
+ 
+ 	if (dom_string_caseless_isequal(name, html->memoised[hds_value])) {
+-		if (input->default_value_set == false) {
+-			input->default_value = value;
+-			dom_string_ref(value);
+-			input->default_value_set = true;
++		if (input->default_value != NULL) {
++			dom_string_unref(input->default_value);
+ 		}
++		input->default_value = value;
++		dom_string_ref(value);
++		input->default_value_set = true;
+ 	}
+ 
+ 	dom_string_ref(value);
+@@ -346,6 +356,9 @@
+ 	new->default_value_set = old->default_value_set;
+ 	new->checked = old->checked;
+ 	new->checked_set = old->checked_set;
++	new->value = old->value == NULL ?
++			NULL : dom_string_ref(old->value);
++	new->value_set = old->value_set;
+ 
+ 	return DOM_NO_ERR;
+ }
+@@ -398,7 +411,71 @@
+ SIMPLE_GET_SET(src);
+ SIMPLE_GET(type);
+ SIMPLE_GET_SET(use_map);
+-SIMPLE_GET_SET(value);
++/* Patch 971: a text-like input's value is state, not the attribute.
++ * The attribute is the default (default_value above); once a script or
++ * the user sets the value the field holds it and the attribute stays
++ * as the page wrote it. The types whose value IS the attribute in
++ * browsers (checkbox/radio submit/button/reset/image/hidden, and
++ * file, whose value is a picked file's path) keep the old behaviour. */
++static bool input_value_is_attribute(dom_html_input_element *ele)
++{
++	dom_string *type = NULL;
++	static const char *const attr_types[] = {
++		"checkbox", "radio", "hidden", "submit", "button",
++		"reset", "image", "file", NULL
++	};
++	unsigned int i;
++
++	if (dom_html_input_element_get_type(ele, &type) != DOM_NO_ERR ||
++	    type == NULL)
++		return false;
++	for (i = 0; attr_types[i] != NULL; i++) {
++		if (dom_string_byte_length(type) == strlen(attr_types[i]) &&
++		    strncasecmp(dom_string_data(type), attr_types[i],
++				dom_string_byte_length(type)) == 0) {
++			dom_string_unref(type);
++			return true;
++		}
++	}
++	dom_string_unref(type);
++	return false;
++}
++
++dom_exception dom_html_input_element_get_value(
++		dom_html_input_element *ele, dom_string **value)
++{
++	dom_string *_memo_value;
++
++	if (!input_value_is_attribute(ele) && ele->value_set) {
++		*value = ele->value;
++		if (*value != NULL)
++			dom_string_ref(*value);
++		return DOM_NO_ERR;
++	}
++
++	_memo_value = ((struct dom_html_document *)
++			((struct dom_node_internal *)ele)->owner)->memoised[hds_value];
++	return dom_element_get_attribute(ele, _memo_value, value);
++}
++
++dom_exception dom_html_input_element_set_value(
++		dom_html_input_element *ele, dom_string *value)
++{
++	if (!input_value_is_attribute(ele)) {
++		if (ele->value != NULL)
++			dom_string_unref(ele->value);
++		ele->value = value;
++		ele->value_set = true;
++		if (ele->value != NULL)
++			dom_string_ref(ele->value);
++		return DOM_NO_ERR;
++	}
++
++	return dom_element_set_attribute(ele,
++		((struct dom_html_document *)
++			((struct dom_node_internal *)ele)->owner)->memoised[hds_value],
++		value);
++}
+ 
+ dom_exception dom_html_input_element_get_size(
+ 	dom_html_input_element *input, dom_ulong *size)
+@@ -549,3 +626,16 @@
+ 	return DOM_NO_ERR;
+ }
+ 
++/* Unit 971: form.reset() forgets the state: the control shows its default
++ * again and follows it when a script changes it later. */
++dom_exception dom_html_input_element_reset(dom_html_input_element *ele)
++{
++	ele->checked = false;
++	ele->checked_set = false;
++	if (ele->value != NULL)
++		dom_string_unref(ele->value);
++	ele->value = NULL;
++	ele->value_set = false;
++
++	return DOM_NO_ERR;
++}
+diff --git a/src/html/html_input_element.h b/src/html/html_input_element.h
+--- a/src/html/html_input_element.h
++++ b/src/html/html_input_element.h
+@@ -23,6 +23,9 @@
+ 	bool default_value_set; /**< Whether default_value has been set */
+ 	bool checked; /**< Whether the element has been checked by a click */
+ 	bool checked_set;
++	dom_string *value; /**< The current value, once a script or the user
++			   has set it (dirty); the attribute until then */
++	bool value_set;
+ };
+ 
+ /* Create a dom_html_input_element object */
+diff --git a/src/html/html_input_element_i.h b/src/html/html_input_element_i.h
+--- a/src/html/html_input_element_i.h
++++ b/src/html/html_input_element_i.h
+@@ -23,6 +23,9 @@
+ 	bool default_value_set; /**< Whether default_value has been set */
+ 	bool checked; /**< Whether the element has been checked by a click */
+ 	bool checked_set;
++	dom_string *value; /**< The current value, once a script or the user
++			   has set it (dirty); the attribute until then */
++	bool value_set;
+ };
+ 
+ /* Create a dom_html_input_element object */
+diff --git a/src/html/html_option_element.c b/src/html/html_option_element.c
+--- a/src/html/html_option_element.c
++++ b/src/html/html_option_element.c
+@@ -64,6 +64,8 @@
+ {
+ 	ele->default_selected = false;
+ 	ele->default_selected_set = false;
++	ele->selected = false;
++	ele->selected_set = false;
+ 
+ 	return _dom_html_element_initialise(params, &ele->base);
+ }
+@@ -345,8 +347,12 @@
+ dom_exception dom_html_option_element_get_selected(dom_html_option_element *ele,
+ 		bool *selected)
+ {
+-	return dom_html_element_get_bool_property(&ele->base, "selected",
+-			SLEN("selected"), selected);
++	/* Patch 971: the state is the field once set (dirty); until then
++	 * the default, which the attribute maintains. */
++	*selected = ele->selected_set ? ele->selected :
++		ele->default_selected;
++
++	return DOM_NO_ERR;
+ }
+ 
+ /**
+@@ -359,8 +365,11 @@
+ dom_exception dom_html_option_element_set_selected(dom_html_option_element *ele,
+ 		bool selected)
+ {
+-	return dom_html_element_set_bool_property(&ele->base, "selected",
+-			SLEN("selected"), selected);
++	/* Patch 971: state only; the attribute is the default. */
++	ele->selected = selected;
++	ele->selected_set = true;
++
++	return DOM_NO_ERR;
+ }
+ 
+ /**
+@@ -422,14 +431,11 @@
+ 	dom_html_option_element *option = (dom_html_option_element *)ele;
+ 	dom_html_document *html = (dom_html_document *)(ele->base.owner);
+ 
+-	/** \todo Find some way to do the equiv for default_selected to be
+-	 * false instead of true.  Some end-tag hook in the binding perhaps?
+-	 */
++	/* Patch 971: the attribute is the default and tracks the
++	 * attribute, not only the first one seen. */
+ 	if (dom_string_caseless_isequal(name, html->memoised[hds_selected])) {
+-		if (option->default_selected_set == false) {
+-			option->default_selected = true;
+-			option->default_selected_set = true;
+-		}
++		option->default_selected = true;
++		option->default_selected_set = true;
+ 	}
+ 
+ 	dom_string_ref(value);
+@@ -479,7 +485,17 @@
+ 
+ 	new->default_selected = old->default_selected;
+ 	new->default_selected_set = old->default_selected_set;
++	new->selected = old->selected;
++	new->selected_set = old->selected_set;
+ 
+ 	return DOM_NO_ERR;
+ }
+ 
++/* Unit 971: form.reset() forgets the state, as for an input */
++dom_exception dom_html_option_element_reset(dom_html_option_element *option)
++{
++	option->selected = false;
++	option->selected_set = false;
++
++	return DOM_NO_ERR;
++}
+diff --git a/src/html/html_option_element.h b/src/html/html_option_element.h
+--- a/src/html/html_option_element.h
++++ b/src/html/html_option_element.h
+@@ -17,6 +17,9 @@
+ 			/**< The base class */
+ 	bool default_selected; /**< Initial selected value */
+ 	bool default_selected_set; /**< Whether default_selected has been set */
++	bool selected; /**< The current selectedness, once a script or the
++			   user has set it (dirty); the default until then */
++	bool selected_set;
+ };
+ 
+ /* Create a dom_html_option_element object */
+diff --git a/src/html/html_option_element_i.h b/src/html/html_option_element_i.h
+--- a/src/html/html_option_element_i.h
++++ b/src/html/html_option_element_i.h
+@@ -17,6 +17,9 @@
+ 			/**< The base class */
+ 	bool default_selected; /**< Initial selected value */
+ 	bool default_selected_set; /**< Whether default_selected has been set */
++	bool selected; /**< The current selectedness, once a script or the
++			   user has set it (dirty); the default until then */
++	bool selected_set;
+ };
+ 
+ /* Create a dom_html_option_element object */
+diff --git a/include/dom/html/html_input_element.h b/include/dom/html/html_input_element.h
+--- a/include/dom/html/html_input_element.h
++++ b/include/dom/html/html_input_element.h
+@@ -59,6 +59,9 @@
+ dom_exception dom_html_input_element_get_checked(
+ 	dom_html_input_element *input, bool *checked);
+ 
++/* form.reset(): the state goes, the default shows again (unit 971) */
++dom_exception dom_html_input_element_reset(dom_html_input_element *ele);
++
+ dom_exception dom_html_input_element_set_checked(
+ 	dom_html_input_element *input, bool checked);
+ 
+diff --git a/include/dom/html/html_option_element.h b/include/dom/html/html_option_element.h
+--- a/include/dom/html/html_option_element.h
++++ b/include/dom/html/html_option_element.h
+@@ -45,6 +45,9 @@
+ dom_exception dom_html_option_element_get_selected(
+ 	dom_html_option_element *option, bool *selected);
+ 
++/* form.reset(): the state goes, the default shows again (unit 971) */
++dom_exception dom_html_option_element_reset(dom_html_option_element *option);
++
+ dom_exception dom_html_option_element_set_selected(
+ 	dom_html_option_element *option, bool selected);
+ 
