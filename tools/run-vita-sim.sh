@@ -1581,6 +1581,7 @@ JS-983-cheap file:///app0:/testpages/JS-983-cheap.html
 JS-983-dear file:///app0:/testpages/JS-983-dear.html
 JS-983-dear-busy file:///app0:/testpages/JS-983-dear.html?blocks=1000&busy=5&rounds=6
 QC-984-followups file:///app0:/testpages/QC-984-followups.html
+JS-985-observe-again file:///app0:/testpages/JS-985-observe-again.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5982,6 +5983,10 @@ for t983 in JS-983-dear JS-983-dear-busy; do
 	echo "  $t983: 200 layouts in ${m983:-?} ms, final 700 (1200 at most)"
 	[ -n "$m983" ] && [ "$m983" -le 1200 ] || fail "dear layouts stop as before ($t983)"
 done
+# Unit 985: observe() again with the same box is no news (984 reported it for ever, when a callback observes again); with another box it is
+r985=$(pgseg JS-985-observe-again | grep -o 'gw title: L985:.*' | tail -1)
+echo "  JS-985-observe-again: ${r985:-no result} (gw title: L985: 5/5)"
+[ "$r985" = "gw title: L985: 5/5" ] || fail "ResizeObserver.observe() again (JS-985-observe-again)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

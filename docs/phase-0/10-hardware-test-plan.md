@@ -40914,3 +40914,18 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checks.** Full gate green (trial). 1,077 pictures against 982: only pages that differ from run to run, titles and counts as before. Checker build: 666 pages and 44 of 44 live sites without a report; random session 110 clean, 123 stops in the checker build only (stack, as before).
 
 **Gate.** gate983.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 985: an element observed again with the same box is not reported again (follow-up to 984)
+
+**What was wrong.** 984 (quality check) made `ResizeObserver.observe()` of an element that is observed already report it anew, because a call with ANOTHER box had been ignored. It did so for the same box too. A page that observes again in its own callback was then called back at every look, without end: 77 times in 1.5 s where Chromium calls it once.
+
+**Now** the same box again does nothing, as in Chromium; another box is observed anew and reported, as 984 meant it.
+
+**Also, by reading only:** 984 marks that the closing of taken-out frames is on its way. When that was called off (the page is left) the mark stayed; it is taken back now. No page shows a harm: one that takes a frame out in `pagehide` and goes to `JS-916-frames-taken-out` gives the same with and without the line.
+
+**Tests.** `JS-985-observe-again` 5/5, Chromium the same; 984 gives 2/5, 983 4/5 (another box ignored).
+
+**Checks.** 984 had been landed without the wide check, so this one covers both. Checker build of 984 and 985: 44 of 44 live sites, 121 pages at a slow server's pace and 27 random sessions clean; session 123 runs out of stack in the checker build only (as before), 247 did not start (its port was taken). With 986 to 988 on top: 1,082 pictures against 983, only pages that differ from run to run and the two that 987 mends; 671 checker pages without a report; full gate green (trial).
+
+**Gate.** gate985.log exit 0, on the stack through the unit before it.
