@@ -1575,6 +1575,7 @@ JS-978-shadow file:///app0:/testpages/JS-978-shadow.html
 JS-979-text-goes file:///app0:/testpages/JS-979-text-goes.html
 JS-980-own-content file:///app0:/testpages/JS-980-own-content.html
 JS-981-left file:///app0:/testpages/JS-981-left.html
+JS-982-frames-dropped file:///app0:/testpages/JS-982-frames-dropped.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5953,6 +5954,12 @@ pgseg JS-980-own-content | grep -o '\[js\] H980 FAIL .*' | sort -u | head -5 | c
 r981=$(pgseg JS-981-left | grep -o 'gw title: L981: .*' | tail -1)
 echo "  JS-981-left: ${r981:-no result} (gw title: L981: 38/38)" | cut -c1-400
 [ "$r981" = "gw title: L981: 38/38" ] || fail "custom elements that leave the page, or dirname in form data (JS-981-left)"
+# Unit 982: blocks and tables restyled in place whose new boxes hold a frame and are given up, with a layout owed; before, freed
+# boxes were read (only a checker build sees that; here: the ways are taken, and the frames are right)
+r982=$(pgseg JS-982-frames-dropped | grep -o 'gw title: L982: .*' | tail -1)
+n982=$(pgseg JS-982-frames-dropped | grep -cE 'restyled (element is no longer a block|table is no longer a table here|block failed to build|table failed to build)' || true)
+echo "  JS-982-frames-dropped: ${r982:-no result} (gw title: L982: 40/40), rebuilds given up: $n982 (16)" | cut -c1-400
+[ "$r982" = "gw title: L982: 40/40" ] && [ "$n982" -ge 16 ] || fail "frames in boxes a rebuild gives up (JS-982-frames-dropped)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

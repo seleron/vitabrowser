@@ -40884,3 +40884,18 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checks.** Full gate green (trial, with 982). 1,074 pictures against 980: the differing ones are pages that differ from run to run, and all titles and counts are as before. Checker build: 663 pages clean, 43 of 44 live sites; the 44th, w3.org, showed an older error, mended in 982.
 
 **Gate.** gate981.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 982: a rebuild that is given up takes its frame records along
+
+**What was wrong.** A block or table whose class changes is built again in place. If the new box turns out to be something else (a float, an inline block, a table no longer), the new boxes are freed and the whole page is rebuilt. The records of iframes in them (`c->iframe`) stayed in the list and pointed at freed boxes. When the same batch still owed the page a layout, that ran first and read them: heap-use-after-free in `browser_window_iframe_is_new`. Found on w3.org by the memory checker in 981's check; in 976-980 the same site was clean, by timing. The paths for flex and grid boxes and for inserted blocks dropped the records already (428, 429).
+
+**Now** all four remaining places do.
+
+**Test.** `JS-982-frames-dropped` 40/40, Chromium the same. The checker build without the fix stops on it with w3.org's stack, with the fix it is clean. An ordinary build passes the page either way: the gate proves that the ways are taken and the frames right, not the memory error.
+
+**The gate** (a mistake of 608e949, put right here): in `sh`, `kill -0` with two jobs fails as soon as one has ended. So the wait for a side run gave up early (`late964 stopped half way` in 981's trial gate, a run that ended well), and `alone` did not wait for the side runs before the pages that measure time.
+
+**Checks.** Full gate green (trial, with 981). 1,075 pictures against 981: only pages that differ from run to run. Checker build: 664 pages and 44 of 44 live sites without a report; random session 110 clean, 123 stops in the checker build only (stack, the page of unit 936, as before).
+
+**Gate.** gate982.log exit 0, on the stack through the unit before it.
