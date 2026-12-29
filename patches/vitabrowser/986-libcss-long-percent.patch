@@ -1,0 +1,139 @@
+# libcss: percentages of boxes over 20,971 px long (patch 986)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 985)
+#
+# A percentage times a length in px ran over 32 bits, or stopped at their
+# limit: width: 100% in a box 25,000 px wide was 0, margin-left: 90%
+# -19,444 px, height: 100% 20,971 px. All in libcss; see its patch.
+# FPCT_OF_INT_TOINT, css_unit_len2device_ref and calc() make the product in
+# 64 bits now, and the conversion between device and CSS pixels is left out
+# at 96 dpi. A length that is not known yet (INT_MAX) counts as before.
+diff --git a/include/libcss/fpmath.h b/include/libcss/fpmath.h
+--- a/include/libcss/fpmath.h
++++ b/include/libcss/fpmath.h
+@@ -205,8 +205,61 @@
+ #define F_300	0x0004b000	/* 300 */
+ #define F_400	0x00064000	/* 400 */
+ 
+-/* Fixed point percentage `p` of integer `i`, to an integer */
+-#define FPCT_OF_INT_TOINT(p, i) (FIXTOINT(FDIV((p * i), F_100)))
++/* Fixed point percentage `p` of integer `i`, to an integer.
++ * VitaBrowser unit 986: the product is made in 64 bits. In 32 it ran over from
++ * 20,971 px at 100 % on: width: 100% of a box 25,000 px wide came out as 0.
++ * INT_MAX and INT_MIN are the layout's "not known yet" and "auto", no lengths:
++ * nothing of them (what the wrapped product gave, but for -1 now and then). */
++static inline int
++css_percent_of_int(const css_fixed p, const int i) {
++	int64_t xx;
++
++	if (i == INT_MAX || i == INT_MIN)
++		return 0;
++#ifdef __MWERKS__
++	{
++		double dd = (double)p * (double)i / 100.0;
++
++		if (dd > (double)INT_MAX * 1024.0)
++			return INT_MAX;
++		if (dd < (double)INT_MIN * 1024.0)
++			return INT_MIN;
++		xx = (int64_t)dd;
++	}
++#else
++	xx = (int64_t)p * i / 100;
++#endif
++	xx = xx >> CSS_RADIX_POINT;
++	if (xx > INT_MAX)
++		return INT_MAX;
++	if (xx < INT_MIN)
++		return INT_MIN;
++	return (int)xx;
++}
++#define FPCT_OF_INT_TOINT(p, i) (css_percent_of_int((p), (i)))
++
++/* Unit 986: FDIV(FMUL(p, x), F_100) without the limit of 32 bits on the way,
++ * which made 20,971 px of every larger one. */
++static inline css_fixed
++css_percent_of_fixed(const css_fixed p, const css_fixed x) {
++#ifdef __MWERKS__
++	double dd = (double)p * (double)x / 102400.0;
++
++	if (dd < (double)INT_MIN)
++		return INT_MIN;
++	if (dd > (double)INT_MAX)
++		return INT_MAX;
++	return (css_fixed)dd;
++#else
++	int64_t xx = (((int64_t)p * (int64_t)x) >> CSS_RADIX_POINT) / 100;
++
++	if (xx < INT_MIN)
++		return INT_MIN;
++	if (xx > INT_MAX)
++		return INT_MAX;
++	return (css_fixed)xx;
++#endif
++}
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/include/libcss/unit.h b/include/libcss/unit.h
+--- a/include/libcss/unit.h
++++ b/include/libcss/unit.h
+@@ -87,6 +87,8 @@
+ 		const css_fixed css_pixels,
+ 		const css_fixed device_dpi)
+ {
++	if (device_dpi == F_96)	/* unit 986: no limit at 21,845 px */
++		return css_pixels;
+ 	return FDIV(FMUL(css_pixels, device_dpi), F_96);
+ }
+ 
+@@ -101,6 +103,8 @@
+ 		const css_fixed device_pixels,
+ 		const css_fixed device_dpi)
+ {
++	if (device_dpi == F_96)
++		return device_pixels;
+ 	return FDIV(FMUL(device_pixels, F_96), device_dpi);
+ }
+ 
+diff --git a/src/select/calc.c b/src/select/calc.c
+--- a/src/select/calc.c
++++ b/src/select/calc.c
+@@ -180,13 +180,18 @@
+ 		*u = UNIT_PX;
+ 		return CSS_OK;
+ 	} else if (*u == UNIT_PCT) {
+-		css_fixed pct100 = css_unit_device2css_px(INTTOFIX(available),
+-							  unit_ctx->device_dpi);
++		css_fixed pct100 = available == INT_MAX ?
++				FDIV(INT_MAX, F_96) :
++				css_unit_device2css_px(INTTOFIX(available),
++						unit_ctx->device_dpi);
+ 		if (available < 0) {
+ 			return CSS_INVALID;
+ 		}
+-		*v = css_multiply_fixed(*v, pct100);
+-		*v = css_divide_fixed(*v, F_100);
++		/* unit 986; INT_MAX is "not known yet": as it was */
++		*v = available == INT_MAX ?
++			css_divide_fixed(css_multiply_fixed(*v, pct100),
++					F_100) :
++			css_percent_of_fixed(*v, pct100);
+ 		*u = UNIT_PX;
+ 		return CSS_OK;
+ 	} else if (*u == UNIT_CALC_NUMBER) {
+diff --git a/src/select/unit.c b/src/select/unit.c
+--- a/src/select/unit.c
++++ b/src/select/unit.c
+@@ -695,7 +695,10 @@
+ 	if (unit == CSS_UNIT_PCT) {
+ 		if (ref_px < 0)
+ 			return false;
+-		*px = FDIV(FMUL(length, INTTOFIX(ref_px)), INTTOFIX(100));
++		/* unit 986; INT_MAX is "not known yet": as it was */
++		*px = ref_px == INT_MAX ?
++			FDIV(FMUL(length, INTTOFIX(ref_px)), F_100) :
++			css_percent_of_fixed(length, INTTOFIX(ref_px));
+ 		return true;
+ 	}
+ 	if (unit == CSS_UNIT_CALC || unit == CSS_UNIT_MIN ||

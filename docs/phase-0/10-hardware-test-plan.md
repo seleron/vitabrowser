@@ -40929,3 +40929,16 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checks.** 984 had been landed without the wide check, so this one covers both. Checker build of 984 and 985: 44 of 44 live sites, 121 pages at a slow server's pace and 27 random sessions clean; session 123 runs out of stack in the checker build only (as before), 247 did not start (its port was taken). With 986 to 988 on top: 1,082 pictures against 983, only pages that differ from run to run and the two that 987 mends; 671 checker pages without a report; full gate green (trial).
 
 **Gate.** gate985.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 986: percentages of boxes over 20,971 px long
+
+**What was wrong.** A percentage is kept as 1/1024ths, so 100 % of 20,971 px is the last product that fits 32 bits. Past it `width: 100%` in a box 25,000 px wide came out as 0 px, `margin-left: 90%` as -19,444 px (the product wrapped), `height: 100%`, `top: 100%` as 20,971 px (it stopped at the limit), `calc(100% - 20px)` as 21,825 px. A slider's track is such a box (`width: 3000%` of 960 px), and so is what covers a long page (`position: absolute; height: 100%`). It is as old as the engine.
+
+**Now** (libcss: `fpmath.h`, `unit.h`, `unit.c`, `calc.c`) the product is made in 64 bits. The conversion between device and CSS pixels, which had a limit of 21,845 px, is left out at 96 dpi, where it changes nothing. A length that is not known yet (`INT_MAX`) gives what it gave, but 0 in place of -1 at times.
+
+**Tests.** `JS-986-tallpercent` 76/76, Chromium the same, before 35/76. Old and new formula compared over 10 million pairs of ordinary values (-300 to 300 %, -900 to 6,900 px): no difference. Boxes end at 2,097,151 px as before.
+
+**Checks.** Together with 984 to 988 against 983: of 1,082 pictures only those differ that differ from run to run, and `JS-945-root-style` and `JS-882-random`, which kept a dark background after it was taken away and are white now, as in Chromium (unit 987); 671 checker pages without a report; 24 random sessions clean, session 123 runs out of stack in the checker build only (as before); 120 pages at a slow server's pace clean; full gate green (trial).
+
+**Gate.** gate986.log exit 0, on the stack through the unit before it.
