@@ -1004,3 +1004,35 @@ Averages as the script prints them (sites that block the browser left out): 970 
 | youtube | 98.1 | **98.1** |
 
 **No site is worse, and no gain is claimed**: stackoverflow and wpblog differ by 0.1 to 0.2, one load each. Both runs ended without an error. oldreddit blocks the browser and Chromium alike. The two builds ran side by side for the first time (score2.sh), so load times of this run are not to be compared with earlier ones.
+
+## 2026-12-29 -- patch 980 against 975 (same Chromium pictures, 05:59 to 06:04, side by side)
+
+Averages as the script prints them (sites that block the browser left out): 975 **98.5**, 980 **98.0**. The difference is one site, google (99.9 and 89.8), and it is not the browser.
+
+| site | 975 | 980 |
+|---|---|---|
+| archwiki | 99.9 | **99.9** |
+| bbc | 97.5 | **97.5** |
+| claude | 99.3 | **99.3** |
+| cnnlite | 98.9 | **98.9** |
+| ddglite | 76.1 | **76.1** |
+| example | 98.8 | **98.8** |
+| github | 99.6 | **99.6** |
+| google | 99.9 | **89.8** |
+| guardian | 98.4 | **98.4** |
+| hackernews | 94.7 | **94.7** |
+| jquery | 99.2 | **99.2** |
+| mdn | 99.2 | **99.2** |
+| oldreddit | 26.3 | **26.3** |
+| python | 97.6 | **97.6** |
+| rte | 99.3 | **99.3** |
+| stackoverflow | 98.4 | **98.1** |
+| textfiles | 99.0 | **99.0** |
+| wikipedia | 99.1 | **99.1** |
+| wpblog | 99.7 | **99.7** |
+| wpnews | 99.6 | **99.6** |
+| youtube | 93.9 | **93.9** |
+
+**google.** The server sends two versions of its page: 3 of 24 fetched with curl have a shadow round the search box, the others a border, and all below it moves by a pixel or two. In this run Chromium and 975 got the usual one and 980 the other. In 24 further loads each, 975 never got it and 980 five times (three with the shadow, two smaller differences), so it was checked with saved pages: six of them, three of each kind, give the same picture to the pixel in 975 and 980.
+
+**No gain and no loss is claimed.** Units 976 to 980 are about broken style sheets, rebuilds and memory, which a picture of a page's start does not show. stackoverflow differs by 0.3 (its list of questions changes). Both runs ended without an error. oldreddit blocks the browser and Chromium alike.
