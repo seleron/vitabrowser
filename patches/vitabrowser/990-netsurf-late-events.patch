@@ -1,0 +1,693 @@
+# netsurf: events that never came (patch 990)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 989)
+#
+# slotchange: a shadow tree with a listener for it is watched, and its slots
+# compared after a change. scrollend: 150 ms after the last move of an element
+# or the page. <details>: toggle when a script opens or closes it, not only for
+# a tap; of those with one name only one stays open. BroadcastChannel gives its
+# messages to the other channels of the page. PerformanceObserver gives marks
+# and measures, and says so in supportedEntryTypes; for a type we do not have
+# it no longer calls back with an empty list.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7774,6 +7774,9 @@
+ 						(dom_node *) el, NULL, NULL);
+ 		}
+ 		qjs_inline_attr(ctx, (dom_node *) el, name_cstr, val_ds);
++		if (old_ds == NULL && strcasecmp(name_cstr, "open") == 0)
++			(void) qjs_top_call(ctx, "__vbDetailsOpen",
++					(dom_node *) el, NULL, "1");
+ 		qjs_iframe_attr(ctx, el, name_cstr);	/* unit 763 */
+ 		qjs_queue_attribute_mutation(ctx, this_val, name_cstr,
+ 				old_ds ? dom_string_data(old_ds) : NULL);
+@@ -10996,6 +10999,9 @@
+ 		qjs_ctl_attr_default(el, name_cstr, NULL);	/* unit 703 */
+ 		if (old_ds != NULL)
+ 			qjs_inline_attr(ctx, (dom_node *) el, name_cstr, NULL);
++		if (old_ds != NULL && strcasecmp(name_cstr, "open") == 0)
++			(void) qjs_top_call(ctx, "__vbDetailsOpen",
++					(dom_node *) el, NULL, "");
+ 		if (old_ds != NULL)
+ 			qjs_iframe_attr(ctx, el, name_cstr); /* unit 763 */
+ 		if (old_ds != NULL) {
+@@ -12638,6 +12644,79 @@
+ 	qjs_scrolled_schedule();
+ }
+ 
++/* Unit 990: 'scrollend', sent once nothing has moved the element (or the page)
++ * for a while; Chromium's is there after the last move of a scroll. */
++#define QJS_SCROLLEND_US 150000.0
++static struct {
++	dom_node *node;		/* a reference is held */
++	bool page;
++	double last;
++} qjs_ending[QJS_SCROLLED_MAX];
++static int qjs_ending_n;
++static bool qjs_ending_due;
++
++static void qjs_ending_cb(void *p)
++{
++	extern double macos9_micros(void);
++	double now = macos9_micros();
++	dom_node *node[QJS_SCROLLED_MAX];
++	bool page[QJS_SCROLLED_MAX];
++	dom_string *type;
++	int i, n = 0, keep = 0;
++
++	(void) p;
++	qjs_ending_due = false;
++	for (i = 0; i < qjs_ending_n; i++) {
++		/* its last 'scroll' goes first */
++		bool wait = now - qjs_ending[i].last < QJS_SCROLLEND_US;
++		int k;
++
++		for (k = 0; k < qjs_scrolled_n; k++)
++			if (qjs_scrolled[k].node == qjs_ending[i].node)
++				wait = true;
++		if (wait) {
++			qjs_ending[keep++] = qjs_ending[i];
++		} else {
++			node[n] = qjs_ending[i].node;
++			page[n++] = qjs_ending[i].page;
++		}
++	}
++	qjs_ending_n = keep;
++	if (keep != 0)
++		qjs_ending_due = macos9_schedule(50, qjs_ending_cb, NULL) ==
++				NSERROR_OK;
++	type = n != 0 ? qjs_make_domstr("scrollend") : NULL;
++	for (i = 0; i < n; i++) {
++		if (type != NULL && qjs_scrolled_live(node[i], page[i]))
++			(void) fire_generic_dom_event(type, node[i], page[i],
++					false);
++		dom_node_unref(node[i]);
++	}
++	if (type != NULL)
++		macsurf_dom_string_unref(type);
++}
++
++static void qjs_ending_add(dom_node *node, bool page)
++{
++	extern double macos9_micros(void);
++	int i;
++
++	for (i = 0; i < qjs_ending_n; i++)
++		if (qjs_ending[i].node == node)
++			break;
++	if (i == QJS_SCROLLED_MAX)
++		return;
++	if (i == qjs_ending_n) {
++		qjs_ending[i].node = dom_node_ref(node);
++		qjs_ending[i].page = page;
++		qjs_ending_n++;
++	}
++	qjs_ending[i].last = macos9_micros();
++	if (!qjs_ending_due)
++		qjs_ending_due = macos9_schedule(160, qjs_ending_cb, NULL) ==
++				NSERROR_OK;
++}
++
+ void vb_js_laid_out(struct content *c);		/* unit 884 */
+ void vb_js_scrolled(struct content *c, dom_node *node);
+ void vb_js_scrolled(struct content *c, dom_node *node)
+@@ -12651,6 +12730,8 @@
+ 	vb_js_laid_out(c);
+ 	if (page)
+ 		node = (dom_node *) ((html_content *) c)->document;
++	if (node != NULL && macsurf_qjs_event_type_live("scrollend"))
++		qjs_ending_add(node, page);
+ 	if (node == NULL || !macsurf_qjs_event_type_live("scroll"))
+ 		return;
+ 	for (i = 0; i < qjs_scrolled_n; i++)
+@@ -18905,6 +18986,9 @@
+ 	/* fixes1008 - once per (node, type, capture). See qjs_reg_seen: libdom
+ 	 * appends duplicates and replays the whole handler list per entry. */
+ 	if (qjs_reg_seen(node, type, capture)) return;
++	if (strcmp(type, "slotchange") == 0)	/* unit 990 */
++		(void) qjs_top_call(qjs_ctx_for_dom_node(node), "__vbSlotWatch",
++				node, NULL, NULL);
+ 	/* fixes1015 - audit every NEW libdom registration with its target, so
+ 	 * "the page wired itself up" is checkable listener by listener. */
+ 	if (g_evreg_audit > 0) {
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -7867,7 +7867,7 @@
+ " * attribute (text, and elements without one, to the default slot). A real\n"
+ " * <slot>'s prototype chain here is the bridge's, not HTMLSlotElement's, so\n"
+ " * the methods go on every element prototype (a non-slot answers []).\n"
+-" * Not here: slotchange events. */\n"
++" * Unit 990: slotchange events, for the trees something listens in. */\n"
+ "(function () {\n"
+ "\tvar d = g.document;\n"
+ "\tif (!d) return;\n"
+@@ -7932,6 +7932,79 @@
+ "\t\tif (!sr || sr.mode === 'closed') return null;\n"
+ "\t\treturn slotFor(p, this);\n"
+ "\t}\n"
++"\t/* unit 990. A tree is watched from the first listener for slotchange in\n"
++"\t * it: what each slot has is kept, and compared after a change of the\n"
++"\t * host's children, their slot attributes or the tree. In a tree made\n"
++"\t * just now, and a slot put in just now, all is new. */\n"
++"\tvar fresh = [], waiting = [];\n"
++"\tPRIV.newRoot = function (r) {\n"
++"\t\tif (!fresh.length) g.queueMicrotask(function () { fresh = []; });\n"
++"\t\tfresh.push(r);\n"
++"\t};\n"
++"\tfunction shares(st) {\n"
++"\t\tvar by = Object.create(null), m = new Map(), l = st.root.querySelectorAll('slot'), i, c, n;\n"
++"\t\tfor (i = 0; i < l.length; i++) {\n"
++"\t\t\tn = l[i].__vbGet('name') || '';\n"
++"\t\t\tm.set(l[i], []);\n"
++"\t\t\tif (!by[n]) by[n] = m.get(l[i]);\n"
++"\t\t}\n"
++"\t\tfor (c = st.host.firstChild; c; c = c.nextSibling) {\n"
++"\t\t\tn = slotNameOf(c);\n"
++"\t\t\tif (n !== null && by[n]) by[n].push(c);\n"
++"\t\t}\n"
++"\t\treturn m;\n"
++"\t}\n"
++"\tfunction heed(st) {\n"
++"\t\tfor (var c = st.host.firstElementChild; c; c = c.nextElementSibling)\n"
++"\t\t\tif (!st.kids.has(c)) {\n"
++"\t\t\t\tst.kids.add(c);\n"
++"\t\t\t\tst.mo.observe(c, { attributes: true, attributeFilter: ['slot'] });\n"
++"\t\t\t}\n"
++"\t}\n"
++"\tfunction look(st, recs) {\n"
++"\t\tvar now = shares(st), was = st.had, tell = [];\n"
++"\t\tst.had = now;\n"
++"\t\theed(st);\n"
++"\t\tnow.forEach(function (a, slot) {\n"
++"\t\t\tvar b = was.get(slot) || [];\n"
++"\t\t\tif (a.length !== b.length || a.some(function (n, i) { return n !== b[i]; }) ||\n"
++"\t\t\t    (!a.length && recs && recs.some(function (r) { return r.type === 'childList' && r.target === slot; })))\n"
++"\t\t\t\ttell.push(slot);\n"
++"\t\t});\n"
++"\t\ttell.forEach(function (slot) { slot.dispatchEvent(new g.Event('slotchange', { bubbles: true })); });\n"
++"\t}\n"
++"\tfunction watch(n, late) {\n"
++"\t\tvar root = rootOf(n), st, isNew;\n"
++"\t\tif (!root || root === d) return true;\n"
++"\t\tif (root.nodeType !== 11 || !root.host) return false;\n"
++"\t\tst = PV(root).__vbSlots;\n"
++"\t\tif (!st) {\n"
++"\t\t\tisNew = fresh.indexOf(root) >= 0;\n"
++"\t\t\tst = PV(root).__vbSlots = { root: root, host: root.host, kids: new WeakSet(), had: new Map() };\n"
++"\t\t\tst.mo = new g.MutationObserver(function (recs) { look(st, recs); });\n"
++"\t\t\tst.mo.observe(root.host, { childList: true });\n"
++"\t\t\tst.mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['name'] });\n"
++"\t\t\theed(st);\n"
++"\t\t\tif (!isNew) st.had = shares(st);\n"
++"\t\t\tif (isNew) g.queueMicrotask(function () { look(st); });\n"
++"\t\t}\n"
++"\t\tif (late && tagOf(n) === 'SLOT' && st.had.has(n)) {\n"
++"\t\t\tst.had.delete(n);\n"
++"\t\t\tlook(st);\n"
++"\t\t}\n"
++"\t\treturn true;\n"
++"\t}\n"
++"\tdefine(g, '__vbSlotWatch', function (n) {\n"
++"\t\tif (watch(n, false)) return;\n"
++"\t\t/* not in a tree yet: a template's copy */\n"
++"\t\tif (!waiting.length) g.queueMicrotask(function () {\n"
++"\t\t\tvar l = waiting;\n"
++"\t\t\twaiting = [];\n"
++"\t\t\tl = l.filter(function (n) { return !watch(n, true); });\n"
++"\t\t\tif (l.length) g.setTimeout(function () { l.forEach(function (n) { watch(n, true); }); }, 0);\n"
++"\t\t});\n"
++"\t\twaiting.push(n);\n"
++"\t});\n"
+ "\t/* the bridge's element class prototype (the one holding the listener\n"
+ "\t * API, shared by every tag), HTMLElement.prototype (custom elements)\n"
+ "\t * and HTMLSlotElement.prototype */\n"
+@@ -8002,7 +8075,10 @@
+ "\t\tif (typeof oa !== 'function' || PV(oa).__vbRelayWrap) return;\n"
+ "\t\tvar na = function attachShadow(init) {\n"
+ "\t\t\tvar r = oa.apply(this, arguments), h = this;\n"
+-"\t\t\tif (r && typeof r === 'object') PV(h).__vbSR = r;\n"
++"\t\t\tif (r && typeof r === 'object') {\n"
++"\t\t\t\tPV(h).__vbSR = r;\n"
++"\t\t\t\tPRIV.newRoot(r);\n"
++"\t\t\t}\n"
+ "\t\t\t/* patch 487: custom elements in the root are upgraded */\n"
+ "\t\t\tif (r && g.__vbCustomEl && typeof g.__vbCustomEl.observeRoot === 'function') {\n"
+ "\t\t\t\ttry { g.__vbCustomEl.observeRoot(r); } catch (x) { /* */ }\n"
+@@ -9489,12 +9565,6 @@
+ "\t}\n"
+ "})();\n"
+ "\n"
+-"if (typeof g.PerformanceObserver === 'function' && !Array.isArray(g.PerformanceObserver.supportedEntryTypes)) {\n"
+-"\t/* It observes nothing: say so, and callers skip it. */\n"
+-"\ttry { Object.defineProperty(g.PerformanceObserver, 'supportedEntryTypes', { value: Object.freeze([]), configurable: true }); }\n"
+-"\tcatch (e) { /* */ }\n"
+-"}\n"
+-"\n"
+ "/* ---- navigator & window: what apps probe before they use it ------------ */\n"
+ "\n"
+ "(function () {\n"
+@@ -9589,11 +9659,35 @@
+ "\t\tdefine(g, 'Notification', N);\n"
+ "\t}\n"
+ "\tif (typeof g.BroadcastChannel === 'undefined') {\n"
+-"\t\tvar B = function (name) { this.name = String(name); this.onmessage = null; this.onmessageerror = null; };\n"
+-"\t\tB.prototype.postMessage = function () {};\n"
+-"\t\tB.prototype.close = function () {};\n"
+-"\t\tB.prototype.addEventListener = function () {};\n"
+-"\t\tB.prototype.removeEventListener = function () {};\n"
++"\t\t/* unit 990: between the channels of this page (its frames and\n"
++"\t\t * other pages have theirs); it took messages and gave none */\n"
++"\t\tvar open = [], B = function BroadcastChannel(name) {\n"
++"\t\t\tif (!new.target) throw new TypeError(\"Failed to construct 'BroadcastChannel': Please use the 'new' operator, this DOM object constructor cannot be called as a function.\");\n"
++"\t\t\tif (!arguments.length) throw new TypeError(\"Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.\");\n"
++"\t\t\tObject.defineProperty(this, 'name', { value: String(name), enumerable: true, configurable: true });\n"
++"\t\t\tthis.onmessage = this.onmessageerror = null;\n"
++"\t\t\tthis.addEventListener('message', function (e) {\n"
++"\t\t\t\tif (typeof this.onmessage === 'function') this.onmessage(e);\n"
++"\t\t\t});\n"
++"\t\t\topen.push(this);\n"
++"\t\t};\n"
++"\t\tB.prototype = Object.create(g.EventTarget.prototype);\n"
++"\t\tdefine(B.prototype, 'constructor', B);\n"
++"\t\tdefine(B.prototype, 'postMessage', function postMessage(message) {\n"
++"\t\t\tvar self = this;\n"
++"\t\t\tif (!arguments.length) throw new TypeError(\"Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.\");\n"
++"\t\t\tif (open.indexOf(this) < 0) throw new g.DOMException(\"Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed\", 'InvalidStateError');\n"
++"\t\t\tvar to = open.filter(function (c) { return c !== self && c.name === self.name; });\n"
++"\t\t\tvar data = to.map(function () { return g.structuredClone(message); });\n"
++"\t\t\tif (!to.length) g.structuredClone(message);\t/* what cannot be sent throws */\n"
++"\t\t\telse g.setTimeout(function () {\n"
++"\t\t\t\tto.forEach(function (c, i) {\n"
++"\t\t\t\t\tif (open.indexOf(c) >= 0)\n"
++"\t\t\t\t\t\tc.dispatchEvent(new g.MessageEvent('message', { data: data[i], origin: String(g.location.origin) }));\n"
++"\t\t\t\t});\n"
++"\t\t\t}, 0);\n"
++"\t\t});\n"
++"\t\tdefine(B.prototype, 'close', function close() { var i = open.indexOf(this); if (i >= 0) open.splice(i, 1); });\n"
+ "\t\tdefine(g, 'BroadcastChannel', B);\n"
+ "\t}\n"
+ "\tif (typeof g.visualViewport === 'undefined') {\n"
+@@ -10655,6 +10749,20 @@
+ "\t\t}, 0);\n"
+ "\t}\n"
+ "\tfunction within(n, el) { for (; n; n = PRIV.flatParent(n)) if (n === el) return true; return false; }\n"
++"\t/* unit 990: <details> got or lost its open attribute, by whomever; of\n"
++"\t * those with one name in a tree, one is open */\n"
++"\tdefine(g, '__vbDetailsOpen', function (el, on) {\n"
++"\t\tif (el.localName !== 'details') return;\n"
++"\t\ton = on !== '';\n"
++"\t\ttoggled(el, on);\n"
++"\t\tvar name = on && el.__vbGet('name'), top = el, l, i;\n"
++"\t\tif (!name) return;\n"
++"\t\twhile (top.parentNode) top = top.parentNode;\n"
++"\t\tif (!top.querySelectorAll) return;\n"
++"\t\tl = top.querySelectorAll('details[open][name]');\n"
++"\t\tfor (i = 0; i < l.length; i++)\n"
++"\t\t\tif (l[i] !== el && l[i].__vbGet('name') === name) l[i].__vbDel('open');\n"
++"\t});\n"
+ "\t/* the dialog that leaves the rest of the page inert */\n"
+ "\tPRIV.modal = function () {\n"
+ "\t\tfor (var l = live(modals), i = l.length; i-- > 0; ) if (kind(l[i]) === MODAL && l[i].__vbHas('open')) return l[i];\n"
+@@ -11218,7 +11326,6 @@
+ "\t\ttry { PV(e).__vbToggled = true; } catch (x) { /* */ }\n"
+ "\t\tif (det.__vbHas('open')) det.__vbDel('open');\n"
+ "\t\telse det.__vbSet('open', '');\n"
+-"\t\tlater(function () { fire(det, 'toggle'); });\n"
+ "\t}, false);\n"
+ "})();\n"
+ "/* ---- crypto.subtle: digest + HMAC (patch 215) ----------------------------\n"
+@@ -11838,7 +11945,7 @@
+ " * remove them. PerformanceEntry, PerformanceResourceTiming (the navigation\n"
+ " * entry's parent interface), PerformanceMark, PerformanceMeasure and\n"
+ " * PerformanceNavigation are the interfaces they belong to. PerformanceObserver\n"
+-" * still delivers no entries, so its supportedEntryTypes stays empty.\n"
++" * gives marks and measures (unit 990); it says so in supportedEntryTypes.\n"
+ " * performance.memory (Chromium's) gives this runtime's script heap from\n"
+ " * the engine (macsurf_qjs.c __vitaJsHeap), in 100 KB steps. */\n"
+ "(function () {\n"
+@@ -11911,10 +12018,75 @@
+ "\t\tfor (var i = marks.length - 1; i >= 0; i--) if (I.get(marks[i]).name === m) return I.get(marks[i]).startTime;\n"
+ "\t\tthrow new DOMException(\"The mark '\" + m + \"' does not exist.\", 'SyntaxError');\n"
+ "\t}\n"
++"\t/* unit 990: PerformanceObserver */\n"
++"\tvar watching = [], telling = false, KINDS = Object.freeze(['mark', 'measure']);\n"
++"\tvar OL = function PerformanceObserverEntryList() { illegal(); };\n"
++"\tvar got = new WeakMap();\n"
++"\tdefine(OL.prototype, 'getEntries', function getEntries() { return ordered(got.get(this)); });\n"
++"\tdefine(OL.prototype, 'getEntriesByType', function getEntriesByType(type) {\n"
++"\t\ttype = String(type);\n"
++"\t\treturn this.getEntries().filter(function (e) { return e.entryType === type; });\n"
++"\t});\n"
++"\tdefine(OL.prototype, 'getEntriesByName', function getEntriesByName(name, type) {\n"
++"\t\tname = String(name);\n"
++"\t\treturn this.getEntries().filter(function (e) { return e.name === name && (type === undefined || e.entryType === String(type)); });\n"
++"\t});\n"
++"\tfunction tell() {\n"
++"\t\tif (telling) return;\n"
++"\t\ttelling = true;\n"
++"\t\tg.setTimeout(function () {\n"
++"\t\t\ttelling = false;\n"
++"\t\t\twatching.slice().forEach(function (o) {\n"
++"\t\t\t\tvar st = I.get(o), l;\n"
++"\t\t\t\tif (!st.q.length) return;\n"
++"\t\t\t\tl = Object.create(OL.prototype);\n"
++"\t\t\t\tgot.set(l, st.q);\n"
++"\t\t\t\tst.q = [];\n"
++"\t\t\t\ttry { st.cb.call(o, l, o, { droppedEntriesCount: 0 }); } catch (e) { if (isFn(g.__vitaReport)) g.__vitaReport(e); }\n"
++"\t\t\t});\n"
++"\t\t}, 0);\n"
++"\t}\n"
++"\tfunction observed(e) {\n"
++"\t\tvar type = I.get(e).entryType;\n"
++"\t\twatching.forEach(function (o) {\n"
++"\t\t\tif (I.get(o).types.indexOf(type) >= 0) { I.get(o).q.push(e); tell(); }\n"
++"\t\t});\n"
++"\t}\n"
++"\tvar PO = function PerformanceObserver(callback) {\n"
++"\t\tif (!new.target) throw new TypeError(\"Failed to construct 'PerformanceObserver': Please use the 'new' operator, this DOM object constructor cannot be called as a function.\");\n"
++"\t\tif (!isFn(callback)) throw new TypeError(\"Failed to construct 'PerformanceObserver': \" + (arguments.length ? \"parameter 1 is not of type 'Function'.\" : '1 argument required, but only 0 present.'));\n"
++"\t\tI.set(this, { cb: callback, types: [], q: [], how: '' });\n"
++"\t};\n"
++"\tdefine(PO.prototype, 'observe', function observe(options) {\n"
++"\t\tvar st = own(this), o = options || {}, how = o.entryTypes !== undefined ? 'entryTypes' : 'type', l;\n"
++"\t\tif (o[how] === undefined) throw new TypeError(\"Failed to execute 'observe' on 'PerformanceObserver': An observe() call must include either entryTypes or type arguments.\");\n"
++"\t\tif (how === 'entryTypes' && o.type !== undefined) throw new TypeError(\"Failed to execute 'observe' on 'PerformanceObserver': An observe() call must not include both entryTypes and type arguments.\");\n"
++"\t\tif (st.how && st.how !== how) throw new DOMException(\"Failed to execute 'observe' on 'PerformanceObserver': This PerformanceObserver has performed observe({\" + st.how + ':...}, therefore it cannot perform observe({' + how + ':...})', 'InvalidModificationError');\n"
++"\t\tst.how = how;\n"
++"\t\tl = (how === 'type' ? [String(o.type)] : Array.from(o.entryTypes, String)).filter(function (t) { return KINDS.indexOf(t) >= 0; });\n"
++"\t\tif (!l.length) return;\t/* nothing we have */\n"
++"\t\tif (how === 'entryTypes') st.types = l;\n"
++"\t\telse if (st.types.indexOf(l[0]) < 0) st.types.push(l[0]);\n"
++"\t\tif (watching.indexOf(this) < 0) watching.push(this);\n"
++"\t\tif (how === 'type' && o.buffered) {\n"
++"\t\t\tst.q = st.q.concat(l[0] === 'mark' ? marks : measures);\n"
++"\t\t\tif (st.q.length) tell();\n"
++"\t\t}\n"
++"\t});\n"
++"\tdefine(PO.prototype, 'disconnect', function disconnect() {\n"
++"\t\tvar st = own(this), i = watching.indexOf(this);\n"
++"\t\tif (i >= 0) watching.splice(i, 1);\n"
++"\t\tst.types = []; st.q = []; st.how = '';\n"
++"\t});\n"
++"\tdefine(PO.prototype, 'takeRecords', function takeRecords() { var st = own(this), q = st.q; st.q = []; return ordered(q); });\n"
++"\tObject.defineProperty(PO, 'supportedEntryTypes', { get: function () { return KINDS; }, enumerable: true, configurable: true });\n"
++"\tdefine(g, 'PerformanceObserver', PO);\n"
++"\tdefine(g, 'PerformanceObserverEntryList', OL);\n"
+ "\tdefine(P, 'mark', function mark(markName, markOptions) {\n"
+ "\t\tif (arguments.length < 1) throw new TypeError(\"Failed to execute 'mark' on 'Performance': 1 argument required, but only 0 present.\");\n"
+ "\t\tvar e = new Mark(markName, markOptions);\n"
+ "\t\tmarks.push(e);\n"
++"\t\tobserved(e);\n"
+ "\t\treturn e;\n"
+ "\t});\n"
+ "\tdefine(P, 'measure', function measure(measureName, startOrOptions, endMark) {\n"
+@@ -11938,6 +12110,7 @@
+ "\t\telse start = 0;\n"
+ "\t\tvar e = make(Measure.prototype, 'measure', name, start, end - start, clone(o ? o.detail : null));\n"
+ "\t\tmeasures.push(e);\n"
++"\t\tobserved(e);\n"
+ "\t\treturn e;\n"
+ "\t});\n"
+ "\tfunction drop(list, name) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -7866,7 +7866,7 @@
+  * attribute (text, and elements without one, to the default slot). A real
+  * <slot>'s prototype chain here is the bridge's, not HTMLSlotElement's, so
+  * the methods go on every element prototype (a non-slot answers []).
+- * Not here: slotchange events. */
++ * Unit 990: slotchange events, for the trees something listens in. */
+ (function () {
+ 	var d = g.document;
+ 	if (!d) return;
+@@ -7931,6 +7931,79 @@
+ 		if (!sr || sr.mode === 'closed') return null;
+ 		return slotFor(p, this);
+ 	}
++	/* unit 990. A tree is watched from the first listener for slotchange in
++	 * it: what each slot has is kept, and compared after a change of the
++	 * host's children, their slot attributes or the tree. In a tree made
++	 * just now, and a slot put in just now, all is new. */
++	var fresh = [], waiting = [];
++	PRIV.newRoot = function (r) {
++		if (!fresh.length) g.queueMicrotask(function () { fresh = []; });
++		fresh.push(r);
++	};
++	function shares(st) {
++		var by = Object.create(null), m = new Map(), l = st.root.querySelectorAll('slot'), i, c, n;
++		for (i = 0; i < l.length; i++) {
++			n = l[i].__vbGet('name') || '';
++			m.set(l[i], []);
++			if (!by[n]) by[n] = m.get(l[i]);
++		}
++		for (c = st.host.firstChild; c; c = c.nextSibling) {
++			n = slotNameOf(c);
++			if (n !== null && by[n]) by[n].push(c);
++		}
++		return m;
++	}
++	function heed(st) {
++		for (var c = st.host.firstElementChild; c; c = c.nextElementSibling)
++			if (!st.kids.has(c)) {
++				st.kids.add(c);
++				st.mo.observe(c, { attributes: true, attributeFilter: ['slot'] });
++			}
++	}
++	function look(st, recs) {
++		var now = shares(st), was = st.had, tell = [];
++		st.had = now;
++		heed(st);
++		now.forEach(function (a, slot) {
++			var b = was.get(slot) || [];
++			if (a.length !== b.length || a.some(function (n, i) { return n !== b[i]; }) ||
++			    (!a.length && recs && recs.some(function (r) { return r.type === 'childList' && r.target === slot; })))
++				tell.push(slot);
++		});
++		tell.forEach(function (slot) { slot.dispatchEvent(new g.Event('slotchange', { bubbles: true })); });
++	}
++	function watch(n, late) {
++		var root = rootOf(n), st, isNew;
++		if (!root || root === d) return true;
++		if (root.nodeType !== 11 || !root.host) return false;
++		st = PV(root).__vbSlots;
++		if (!st) {
++			isNew = fresh.indexOf(root) >= 0;
++			st = PV(root).__vbSlots = { root: root, host: root.host, kids: new WeakSet(), had: new Map() };
++			st.mo = new g.MutationObserver(function (recs) { look(st, recs); });
++			st.mo.observe(root.host, { childList: true });
++			st.mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['name'] });
++			heed(st);
++			if (!isNew) st.had = shares(st);
++			if (isNew) g.queueMicrotask(function () { look(st); });
++		}
++		if (late && tagOf(n) === 'SLOT' && st.had.has(n)) {
++			st.had.delete(n);
++			look(st);
++		}
++		return true;
++	}
++	define(g, '__vbSlotWatch', function (n) {
++		if (watch(n, false)) return;
++		/* not in a tree yet: a template's copy */
++		if (!waiting.length) g.queueMicrotask(function () {
++			var l = waiting;
++			waiting = [];
++			l = l.filter(function (n) { return !watch(n, true); });
++			if (l.length) g.setTimeout(function () { l.forEach(function (n) { watch(n, true); }); }, 0);
++		});
++		waiting.push(n);
++	});
+ 	/* the bridge's element class prototype (the one holding the listener
+ 	 * API, shared by every tag), HTMLElement.prototype (custom elements)
+ 	 * and HTMLSlotElement.prototype */
+@@ -8001,7 +8074,10 @@
+ 		if (typeof oa !== 'function' || PV(oa).__vbRelayWrap) return;
+ 		var na = function attachShadow(init) {
+ 			var r = oa.apply(this, arguments), h = this;
+-			if (r && typeof r === 'object') PV(h).__vbSR = r;
++			if (r && typeof r === 'object') {
++				PV(h).__vbSR = r;
++				PRIV.newRoot(r);
++			}
+ 			/* patch 487: custom elements in the root are upgraded */
+ 			if (r && g.__vbCustomEl && typeof g.__vbCustomEl.observeRoot === 'function') {
+ 				try { g.__vbCustomEl.observeRoot(r); } catch (x) { /* */ }
+@@ -9488,12 +9564,6 @@
+ 	}
+ })();
+ 
+-if (typeof g.PerformanceObserver === 'function' && !Array.isArray(g.PerformanceObserver.supportedEntryTypes)) {
+-	/* It observes nothing: say so, and callers skip it. */
+-	try { Object.defineProperty(g.PerformanceObserver, 'supportedEntryTypes', { value: Object.freeze([]), configurable: true }); }
+-	catch (e) { /* */ }
+-}
+-
+ /* ---- navigator & window: what apps probe before they use it ------------ */
+ 
+ (function () {
+@@ -9588,11 +9658,35 @@
+ 		define(g, 'Notification', N);
+ 	}
+ 	if (typeof g.BroadcastChannel === 'undefined') {
+-		var B = function (name) { this.name = String(name); this.onmessage = null; this.onmessageerror = null; };
+-		B.prototype.postMessage = function () {};
+-		B.prototype.close = function () {};
+-		B.prototype.addEventListener = function () {};
+-		B.prototype.removeEventListener = function () {};
++		/* unit 990: between the channels of this page (its frames and
++		 * other pages have theirs); it took messages and gave none */
++		var open = [], B = function BroadcastChannel(name) {
++			if (!new.target) throw new TypeError("Failed to construct 'BroadcastChannel': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
++			if (!arguments.length) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
++			Object.defineProperty(this, 'name', { value: String(name), enumerable: true, configurable: true });
++			this.onmessage = this.onmessageerror = null;
++			this.addEventListener('message', function (e) {
++				if (typeof this.onmessage === 'function') this.onmessage(e);
++			});
++			open.push(this);
++		};
++		B.prototype = Object.create(g.EventTarget.prototype);
++		define(B.prototype, 'constructor', B);
++		define(B.prototype, 'postMessage', function postMessage(message) {
++			var self = this;
++			if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
++			if (open.indexOf(this) < 0) throw new g.DOMException("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError');
++			var to = open.filter(function (c) { return c !== self && c.name === self.name; });
++			var data = to.map(function () { return g.structuredClone(message); });
++			if (!to.length) g.structuredClone(message);	/* what cannot be sent throws */
++			else g.setTimeout(function () {
++				to.forEach(function (c, i) {
++					if (open.indexOf(c) >= 0)
++						c.dispatchEvent(new g.MessageEvent('message', { data: data[i], origin: String(g.location.origin) }));
++				});
++			}, 0);
++		});
++		define(B.prototype, 'close', function close() { var i = open.indexOf(this); if (i >= 0) open.splice(i, 1); });
+ 		define(g, 'BroadcastChannel', B);
+ 	}
+ 	if (typeof g.visualViewport === 'undefined') {
+@@ -10654,6 +10748,20 @@
+ 		}, 0);
+ 	}
+ 	function within(n, el) { for (; n; n = PRIV.flatParent(n)) if (n === el) return true; return false; }
++	/* unit 990: <details> got or lost its open attribute, by whomever; of
++	 * those with one name in a tree, one is open */
++	define(g, '__vbDetailsOpen', function (el, on) {
++		if (el.localName !== 'details') return;
++		on = on !== '';
++		toggled(el, on);
++		var name = on && el.__vbGet('name'), top = el, l, i;
++		if (!name) return;
++		while (top.parentNode) top = top.parentNode;
++		if (!top.querySelectorAll) return;
++		l = top.querySelectorAll('details[open][name]');
++		for (i = 0; i < l.length; i++)
++			if (l[i] !== el && l[i].__vbGet('name') === name) l[i].__vbDel('open');
++	});
+ 	/* the dialog that leaves the rest of the page inert */
+ 	PRIV.modal = function () {
+ 		for (var l = live(modals), i = l.length; i-- > 0; ) if (kind(l[i]) === MODAL && l[i].__vbHas('open')) return l[i];
+@@ -11217,7 +11325,6 @@
+ 		try { PV(e).__vbToggled = true; } catch (x) { /* */ }
+ 		if (det.__vbHas('open')) det.__vbDel('open');
+ 		else det.__vbSet('open', '');
+-		later(function () { fire(det, 'toggle'); });
+ 	}, false);
+ })();
+ /* ---- crypto.subtle: digest + HMAC (patch 215) ----------------------------
+@@ -11837,7 +11944,7 @@
+  * remove them. PerformanceEntry, PerformanceResourceTiming (the navigation
+  * entry's parent interface), PerformanceMark, PerformanceMeasure and
+  * PerformanceNavigation are the interfaces they belong to. PerformanceObserver
+- * still delivers no entries, so its supportedEntryTypes stays empty.
++ * gives marks and measures (unit 990); it says so in supportedEntryTypes.
+  * performance.memory (Chromium's) gives this runtime's script heap from
+  * the engine (macsurf_qjs.c __vitaJsHeap), in 100 KB steps. */
+ (function () {
+@@ -11910,10 +12017,75 @@
+ 		for (var i = marks.length - 1; i >= 0; i--) if (I.get(marks[i]).name === m) return I.get(marks[i]).startTime;
+ 		throw new DOMException("The mark '" + m + "' does not exist.", 'SyntaxError');
+ 	}
++	/* unit 990: PerformanceObserver */
++	var watching = [], telling = false, KINDS = Object.freeze(['mark', 'measure']);
++	var OL = function PerformanceObserverEntryList() { illegal(); };
++	var got = new WeakMap();
++	define(OL.prototype, 'getEntries', function getEntries() { return ordered(got.get(this)); });
++	define(OL.prototype, 'getEntriesByType', function getEntriesByType(type) {
++		type = String(type);
++		return this.getEntries().filter(function (e) { return e.entryType === type; });
++	});
++	define(OL.prototype, 'getEntriesByName', function getEntriesByName(name, type) {
++		name = String(name);
++		return this.getEntries().filter(function (e) { return e.name === name && (type === undefined || e.entryType === String(type)); });
++	});
++	function tell() {
++		if (telling) return;
++		telling = true;
++		g.setTimeout(function () {
++			telling = false;
++			watching.slice().forEach(function (o) {
++				var st = I.get(o), l;
++				if (!st.q.length) return;
++				l = Object.create(OL.prototype);
++				got.set(l, st.q);
++				st.q = [];
++				try { st.cb.call(o, l, o, { droppedEntriesCount: 0 }); } catch (e) { if (isFn(g.__vitaReport)) g.__vitaReport(e); }
++			});
++		}, 0);
++	}
++	function observed(e) {
++		var type = I.get(e).entryType;
++		watching.forEach(function (o) {
++			if (I.get(o).types.indexOf(type) >= 0) { I.get(o).q.push(e); tell(); }
++		});
++	}
++	var PO = function PerformanceObserver(callback) {
++		if (!new.target) throw new TypeError("Failed to construct 'PerformanceObserver': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
++		if (!isFn(callback)) throw new TypeError("Failed to construct 'PerformanceObserver': " + (arguments.length ? "parameter 1 is not of type 'Function'." : '1 argument required, but only 0 present.'));
++		I.set(this, { cb: callback, types: [], q: [], how: '' });
++	};
++	define(PO.prototype, 'observe', function observe(options) {
++		var st = own(this), o = options || {}, how = o.entryTypes !== undefined ? 'entryTypes' : 'type', l;
++		if (o[how] === undefined) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must include either entryTypes or type arguments.");
++		if (how === 'entryTypes' && o.type !== undefined) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must not include both entryTypes and type arguments.");
++		if (st.how && st.how !== how) throw new DOMException("Failed to execute 'observe' on 'PerformanceObserver': This PerformanceObserver has performed observe({" + st.how + ':...}, therefore it cannot perform observe({' + how + ':...})', 'InvalidModificationError');
++		st.how = how;
++		l = (how === 'type' ? [String(o.type)] : Array.from(o.entryTypes, String)).filter(function (t) { return KINDS.indexOf(t) >= 0; });
++		if (!l.length) return;	/* nothing we have */
++		if (how === 'entryTypes') st.types = l;
++		else if (st.types.indexOf(l[0]) < 0) st.types.push(l[0]);
++		if (watching.indexOf(this) < 0) watching.push(this);
++		if (how === 'type' && o.buffered) {
++			st.q = st.q.concat(l[0] === 'mark' ? marks : measures);
++			if (st.q.length) tell();
++		}
++	});
++	define(PO.prototype, 'disconnect', function disconnect() {
++		var st = own(this), i = watching.indexOf(this);
++		if (i >= 0) watching.splice(i, 1);
++		st.types = []; st.q = []; st.how = '';
++	});
++	define(PO.prototype, 'takeRecords', function takeRecords() { var st = own(this), q = st.q; st.q = []; return ordered(q); });
++	Object.defineProperty(PO, 'supportedEntryTypes', { get: function () { return KINDS; }, enumerable: true, configurable: true });
++	define(g, 'PerformanceObserver', PO);
++	define(g, 'PerformanceObserverEntryList', OL);
+ 	define(P, 'mark', function mark(markName, markOptions) {
+ 		if (arguments.length < 1) throw new TypeError("Failed to execute 'mark' on 'Performance': 1 argument required, but only 0 present.");
+ 		var e = new Mark(markName, markOptions);
+ 		marks.push(e);
++		observed(e);
+ 		return e;
+ 	});
+ 	define(P, 'measure', function measure(measureName, startOrOptions, endMark) {
+@@ -11937,6 +12109,7 @@
+ 		else start = 0;
+ 		var e = make(Measure.prototype, 'measure', name, start, end - start, clone(o ? o.detail : null));
+ 		measures.push(e);
++		observed(e);
+ 		return e;
+ 	});
+ 	function drop(list, name) {

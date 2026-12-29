@@ -1591,6 +1591,7 @@ JS-987-canvas-new file:///app0:/testpages/JS-987-canvas.html?new
 JS-988-abort-any file:///app0:/testpages/JS-988-abort-any.html
 JS-989-forms file:///app0:/testpages/JS-989-forms.html
 JS-989-handlers file:///app0:/testpages/JS-989-handlers.html
+JS-990-late-events file:///app0:/testpages/JS-990-late-events.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6018,6 +6019,10 @@ for t989 in "JS-989-forms L989: 89/89" "JS-989-handlers H989: 484/484"; do
 	echo "  ${t989%% *}: ${r989:-no result} (gw title: ${t989#* })"
 	[ "$r989" = "gw title: ${t989#* }" ] || fail "form values and handlers (${t989%% *})"
 done
+# Unit 990: events that never came: slotchange, scrollend, toggle of <details>, BroadcastChannel's, PerformanceObserver's
+r990=$(pgseg JS-990-late-events | grep -o "gw title: L990: .*" | tail -1)
+echo "  JS-990-late-events: ${r990:-no result} (gw title: L990: 39/39)"
+[ "$r990" = "gw title: L990: 39/39" ] || fail "events that never came (JS-990-late-events)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

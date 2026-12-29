@@ -40987,3 +40987,18 @@ A handler set as a property (`el.onclose = f`) for one of 68 events was a plain 
 **Checks.** With 984 to 988 below it, against 988: 1,085 pictures, only pages that differ from run to run, and `JS-perfobserver`, whose observer now rightly hears nothing; three pages that a full machine had cut short are as before when run alone. 674 checker pages without a report; random sessions clean but 123 (out of stack in the checker build only, as before) and those that could not have their port, which were run again; 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
 
 **Gate.** gate989.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 990: events that never came
+
+**What was wrong.** Pages waited for these for ever: `slotchange`; `scrollend`; `toggle` of a `<details>` that a script opens or closes; the messages of a `BroadcastChannel`; the entries of a `PerformanceObserver` (it called back once, with an empty list).
+
+**Now.** `slotchange`: a shadow tree is watched from the first listener for it on; after a change what its slots have is compared with what they had. Trees without a listener cost nothing. `scrollend`: 150 ms after the last move of the element, or of the page. `<details>`: told by the attribute, so also `open = true` and `toggleAttribute`; of those with one `name` only one stays open. `BroadcastChannel`: between the channels of one page. `PerformanceObserver`: marks and measures, with `buffered`; `supportedEntryTypes` says so.
+
+**Limits.** A `BroadcastChannel` does not reach frames or other pages. For entry types we do not have (`largest-contentful-paint`, `resource`) an observer hears nothing; `supportedEntryTypes` leaves them out. A `<details open>` in the markup gives no first `toggle` (Chromium does). `transitionend` does not come yet.
+
+**Tests.** `JS-990-late-events` 39/39, Chromium the same.
+
+**Checks.** With 984 to 988 below it, against 988: 1,085 pictures, only pages that differ from run to run, and `JS-perfobserver`, whose observer now rightly hears nothing; three pages that a full machine had cut short are as before when run alone. 674 checker pages without a report; random sessions clean but 123 (out of stack in the checker build only, as before) and those that could not have their port, which were run again; 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
+
+**Gate.** gate990.log exit 0, on the stack through the unit before it.
