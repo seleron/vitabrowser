@@ -1036,3 +1036,30 @@ Averages as the script prints them (sites that block the browser left out): 975 
 **google.** The server sends two versions of its page: 3 of 24 fetched with curl have a shadow round the search box, the others a border, and all below it moves by a pixel or two. In this run Chromium and 975 got the usual one and 980 the other. In 24 further loads each, 975 never got it and 980 five times (three with the shadow, two smaller differences), so it was checked with saved pages: six of them, three of each kind, give the same picture to the pixel in 975 and 980.
 
 **No gain and no loss is claimed.** Units 976 to 980 are about broken style sheets, rebuilds and memory, which a picture of a page's start does not show. stackoverflow differs by 0.3 (its list of questions changes). Both runs ended without an error. oldreddit blocks the browser and Chromium alike.
+
+## 2026-12-29 -- patch 983 against 980 (same Chromium pictures, 07:47 to 07:52, side by side)
+
+| site | 980 | 983 |
+|---|---|---|
+| **mean** | 97.5 | **98.5** |
+| archwiki | 99.9 | **99.9** |
+| bbc | 98.2 | **98.2** |
+| claude | 99.3 | **99.3** |
+| cnnlite | 98.9 | **98.9** |
+| example | 98.8 | **98.8** |
+| github | 99.6 | **99.6** |
+| google | 80.4 | **99.9** |
+| guardian | 98.3 | **98.3** |
+| hackernews | 96.2 | **96.2** |
+| jquery | 99.2 | **99.2** |
+| mdn | 99.2 | **99.2** |
+| python | 97.6 | **97.6** |
+| rte | 99.3 | **99.3** |
+| stackoverflow | 91.7 | **91.6** |
+| textfiles | 99.0 | **99.0** |
+| wikipedia | 99.1 | **99.1** |
+| wpblog | 99.7 | **99.7** |
+| wpnews | 99.6 | **99.6** |
+| youtube | 98.1 | **98.1** |
+
+**No gain and no loss is claimed.** Only google differs by more than 0.1: 80.4 in 980's run, 99.9 in 983's; the same build of 980 had 89.8 two hours earlier. Its server sends different pages (entry above). Units 981 to 983 are about components, freed memory and reads in a loop, which a picture of a page's start does not show. Both runs ended without an error. oldreddit and ddglite block Chromium.
