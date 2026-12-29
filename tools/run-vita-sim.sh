@@ -1213,6 +1213,9 @@ JS-970-bare-item file:///app0:/testpages/JS-970-bare-item.html
 JS-971-attrs file:///app0:/testpages/JS-971-attrs.html
 JS-971-defattr file:///app0:/testpages/JS-971-defattr.html
 JS-971-domgaps file:///app0:/testpages/JS-971-domgaps.html
+JS-972-local file:///app0:/testpages/JS-972-local.html
+JS-972-random file:///app0:/testpages/JS-972-random.html?from=1&n=6
+JS-972-timing file:///app0:/testpages/JS-972-timing.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -2894,8 +2897,9 @@ kth=$(printf '%s\n' "$ktseg" | grep -c "LIFE test hook: a reformat before the fu
 # (Patch 526: the flex box in the table is placed in its old anonymous
 # cell now -- no decline, so no kept box and no full reconvert on this
 # page; that answer counts too. 509's path keeps its code, not this page.)
-ktp=$(printf '%s\n' "$ktseg" | grep -c "placed in its old anonymous cell" || true)
-echo "  JS-kept-table: rows differing from the parse-time build $ktr (0); kept box's table normalised ${ktn}, reformat before the full reconvert ${kth} (1 or more each), or placed in its old cell ${ktp} (1 or more)"
+# (Unit 972: the box's new item is placed alone, the table is not touched.)
+ktp=$(printf '%s\n' "$ktseg" | grep -c "placed in its old anonymous cell\|a flex box's items in or out" || true)
+echo "  JS-kept-table: rows differing from the parse-time build $ktr (0); kept box's table normalised ${ktn}, reformat before the full reconvert ${kth} (1 or more each), or placed in its old cell or its item alone ${ktp} (1 or more)"
 [ "$ktr" = 0 ] && { { [ "${ktn:-0}" -ge 1 ] && [ "${kth:-0}" -ge 1 ]; } || [ "${ktp:-0}" -ge 1 ]; } || fail "a kept box is normalised before the full reconvert"
 # Patch 510: the scan for "can a sheet select on this attribute" reads
 # escapes as CSS does (utility-class sheets), skips empty sheets, and finds
@@ -5659,6 +5663,20 @@ for t971 in "defattr|L971: 84/84|attributes and state are separate" "attrs|L971A
 	echo "  JS-971-$p971: ${r971:-no result} (gw title: $w971)"
 	[ "$r971" = "gw title: $w971" ] || fail "${t971##*|} (JS-971-$p971)"
 done
+# Unit 972: a small change in a flex or grid box restyles what it reaches, not the whole box: 37 cases and 48 random
+# changes, each like a copy built at once (bare text: JS-972-text, with unit 973)
+for t972 in "local|L972: 37/37" "random|L972R: 48/48" "timing|L972 timing: done"; do
+	p972=${t972%%|*}
+	r972=$(pgseg JS-972-$p972 | grep -o 'gw title: L972.*' | tail -1)
+	echo "  JS-972-$p972: ${r972:-no result} (gw title: ${t972#*|})"
+	pgseg JS-972-$p972 | grep -o 'L972R FAIL.*' | sort -u | head -3 | cut -c1-200 | sed 's/^/  /' || true
+	[ "$r972" = "gw title: ${t972#*|}" ] || fail "a small change in a flex or grid box is not like one built anew (JS-972-$p972)"
+done
+h972=$(pgseg JS-972-local | grep -c "a flex box's items in or out" || true)
+s972=$(pgseg JS-972-local | grep -c 'sibling rule may reach' || true)
+w972=$(pgseg JS-972-local | grep -c 'the box built again whole' || true)
+echo "  JS-972-local: $h972 times placed alone (8+, before: 0), $s972 times a sibling rule restyled alone (5+, before: 4), $w972 times the box built whole (2 at most, before: 9)"
+[ "$h972" -ge 8 ] && [ "$s972" -ge 5 ] && [ "$w972" -le 2 ] || fail "a flex or grid box is built again whole for a small change (JS-972-local)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

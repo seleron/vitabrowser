@@ -40702,3 +40702,24 @@ observer records.
 **What the first gate found.** After `form.reset()` a new default did not show (FORM-703-reset 18/20), and a slider without a value had none (HTML-range-color 3/4). Both mended before landing.
 
 **Gate.** gate971.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-28 -- unit 972: a small change in a flex or grid box restyles what it reaches
+
+**Why.** Elements put into or taken out of a flex or grid box built the whole box again. Unit 966 had mended that for blocks.
+
+**Now** they are placed alone in flex, grid, inline flex and inline grid boxes, an empty box's first item and the last one out too; the siblings a `+` or `~` rule reaches are styled alone (up to 512 of them, 64 before). `::before` and `::after` items and the implied items around bare text are kept.
+
+**Bare text.** An implied item that holds only text cannot tell whose text it is. When the box has other bare text or a `::before` / `::after`, the box is built whole, as before; else the item goes with its text.
+
+**An older fault, found with it.** A sibling hit in an inline flex box built the block around it again and freed the box the loop was still at. Such a hit takes the full rebuild now.
+
+**Tests.** `JS-972-local` (37 cases), `JS-972-random` (48 steps in the gate; 5,600 when it was written), `JS-972-text` (21 changes beside or of bare text, in 5 kinds of box), each compared with a copy built at once; Chromium the same.
+
+**Measured** by the unit's worker: a box of 500 items, one put in the middle: 6.0 ms before, 3.8 ms now. Twelve live sites, one load each: 1,345 ms of rebuilds before, 965 ms now (live pages differ from load to load).
+
+**Open.** More than 16 changes in one batch, and an input put into a flex box, still build the box whole.
+
+**Checked** with unit 971: see there.
+
+**Gate.** gate972.log exit 0, on the stack through the unit before it.

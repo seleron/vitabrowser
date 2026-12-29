@@ -1,0 +1,231 @@
+# netsurf: a small change in a flex or grid box restyles what it reaches (patch 972)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 971)
+#
+# Elements put into or taken out of a flex, grid, inline flex or inline grid box are placed alone, and only the siblings a
+# rule reaches are styled again; the box was built again whole. Where it cannot be told whose text an implied item holds,
+# the box is still built whole.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -10725,8 +10725,12 @@
+ static bool html_rl_block_sibling_risk(html_content *c, dom_node *pnode,
+ 		dom_node **added, unsigned int nadd,
+ 		struct box **removed, unsigned int nrem, bool tail);
+-/* Patch 966: the following siblings a + / ~ change can restyle */
+-#define HTML_RL_SIB_HITS_MAX 64
++/* Patch 966: the following siblings a + / ~ change can restyle. Unit
++ * 967: a ~ rule in a flex box of hundreds of items reaches hundreds
++ * of following siblings; the cap of 64 sent every such change back
++ * to a whole-box rebuild. 512 covers a box of hundreds of items,
++ * and each hit is restyled alone (patch 405's way), not built */
++#define HTML_RL_SIB_HITS_MAX 512
+ static int html_rl_block_sibling_hits(html_content *c, dom_node *pnode,
+ 		dom_node **added, unsigned int nadd,
+ 		struct box **removed, unsigned int nrem, bool tail,
+@@ -10902,6 +10906,26 @@
+ 	return true;
+ }
+ 
++/* Unit 972: an implied flex or grid item (box_normalise_flex wraps inline
++ * content and bare text in an anonymous block item) holding nothing but
++ * text: no element box at all, so html_rl_ic_intact() cannot tell whether
++ * the text is still in the parent. */
++static bool html_rl_anon_item_text_only(const struct box *b)
++{
++	const struct box *k;
++
++	for (k = b->children; k != NULL; k = k->next) {
++		if (k->node != NULL)
++			return false;
++		if (k->type != BOX_TEXT && k->type != BOX_INLINE_CONTAINER &&
++		    k->type != BOX_BLOCK)
++			return false;
++		if (k->type != BOX_TEXT && !html_rl_anon_item_text_only(k))
++			return false;
++	}
++	return b->children != NULL;
++}
++
+ /* Patch 377: elements that never have a box (362's shape: a <script> in
+  * <body> read as a block "added" with no box) */
+ static bool html_rl_never_boxed(dom_node *n)
+@@ -11058,7 +11082,12 @@
+ /* Patch 408: html_rl_block_change entered for a flex or grid box's child
+  * list: only 378's box-less no-op may answer; a boxed change declines
+  * (flex items need box_normalise_flex, which the block placement does
+- * not do) */
++ * not do). Unit 972: the placement below now answers boxed child-list
++ * changes for flex, grid, inline-flex and inline-grid boxes too --
++ * items are built straight under the box, placed as blocks are, the
++ * page laid out whole, and sibling and structural hits restyled alone
++ * after placement, as for blocks (patch 405 / 966). Anything the
++ * placement cannot track still declines to the whole-box rebuild. */
+ static bool html_rl_noop_only;
+ static dom_node *html_rl_childlist_rm_next;
+ 
+@@ -14024,6 +14053,20 @@
+ 				"a block-level box of the parent");
+ 			return -1;
+ 		}
++		/* unit 972: a hit in an inline-level parent (an inline-flex
++		 * or inline-grid box, an inline-block or a float) takes
++		 * flex_restyle's enclosing_whole way, which builds the
++		 * enclosing block again and frees pbox itself; the loop and
++		 * the invalidate below would walk freed boxes. Decline
++		 * into the full rebuild, as before unit 972 */
++		if (hb->parent != NULL && (hb->parent->type ==
++			    BOX_INLINE_BLOCK ||
++			    hb->parent->type == BOX_INLINE_FLEX ||
++			    hb->parent->type == BOX_INLINE_GRID ||
++			    hb->parent->type == BOX_FLOAT_LEFT ||
++			    hb->parent->type == BOX_FLOAT_RIGHT)) {
++			return -1;
++		}
+ 		if (html_rl_flex_restyle(c, hits[i], hb, t0,
+ 				html_rl_class_same, hb->type == BOX_BLOCK,
+ 				"structural-change sibling") != 0)
+@@ -14096,13 +14139,15 @@
+ 		return 0;
+ 	}
+ #undef RL_ROOT_NO
+-	if (pbox->type != BOX_BLOCK) {
++	if (pbox->type != BOX_BLOCK &&
++	    (pbox->type != BOX_FLEX && pbox->type != BOX_GRID &&
++	     pbox->type != BOX_INLINE_FLEX && pbox->type != BOX_INLINE_GRID)) {
+ 		macsurf_debug_log_writef("LIFE rebuild local: structural "
+ 			"change: the parent is not a plain block");
+ 		return -1;
+ 	}
+ 	if (html_rl_flex_restyle(c, pnode, pbox, t0, html_rl_class_same,
+-			true, "structural-change parent") != 0)
++			pbox->type == BOX_BLOCK, "structural-change parent") != 0)
+ 		return -1;
+ 	struct_n++;
+ 	macsurf_debug_log_writef("LIFE rebuild local: structural change: "
+@@ -14234,7 +14279,10 @@
+ 	 * reconvert, as the block path's own surprises are. Grid,
+ 	 * inline-flex and a box with an object, control, frame or marker
+ 	 * keep the whole rebuild. */
+-	bool flexok = html_rl_noop_only && pbox->type == BOX_FLEX &&
++	bool flexok = html_rl_noop_only &&
++		(pbox->type == BOX_FLEX || pbox->type == BOX_GRID ||
++		 pbox->type == BOX_INLINE_FLEX ||
++		 pbox->type == BOX_INLINE_GRID) &&
+ 		pbox->parent != NULL && pbox->object == NULL &&
+ 		pbox->gadget == NULL && !HTML_RL_FRAME(pbox) &&
+ 		pbox->list_marker == NULL;
+@@ -14427,16 +14475,41 @@
+ 			}
+ 			continue;
+ 		}
+-		if (!html_rl_noop_only && html_rl_gen_block(b, pbox,
+-				CSS_PSEUDO_ELEMENT_BEFORE)) {	/* unit 902 */
+-			gen_first = b;
++		if (html_rl_gen_block(b, pbox, CSS_PSEUDO_ELEMENT_BEFORE)) {
++			gen_first = b;	/* unit 902; unit 972: a ::before item of a
++						 * flex or grid box, kept as it is */
+ 			continue;
+ 		}
+-		if (!html_rl_noop_only && html_rl_gen_block(b, pbox,
+-				CSS_PSEUDO_ELEMENT_AFTER)) {
++		if (html_rl_gen_block(b, pbox, CSS_PSEUDO_ELEMENT_AFTER)) {
+ 			gen_last = b;
+ 			continue;
+ 		}
++		/* Unit 972: an implied flex or grid item -- an anonymous
++		 * block holding inline content or bare text directly in
++		 * the box. Kept while what it holds is still in pnode; a
++		 * text-only one whose text has gone is removed like a
++		 * block (unit 908's text-only line, for items). */
++		if (html_rl_noop_only && b->type == BOX_BLOCK &&
++		    b->node == NULL) {
++			if (!html_rl_ic_intact(b, pnode))
++				RL_BNO("implied flex or grid item lost an "
++					"element");
++			full = true;
++			why = why != NULL ? why :
++				"an implied flex or grid item";
++			if (html_rl_anon_item_text_only(b)) {
++				/* whose text it is cannot be told: it may be
++				 * the one that went, or a ::before's */
++				if (html_rl_pnode_has_bare_text(pnode) ||
++				    html_rl_pbox_has_pseudo(pbox))
++					RL_BNO("an implied item of text only, "
++						"beside other text");
++				if (nrem == HTML_RL_MAX_CHANGES)
++					RL_BNO("too many removed items");
++				removed[nrem++] = b;
++			}
++			continue;
++		}
+ 		/* Patch 377: flex, grid and table boxes are tracked like
+ 		 * blocks (one whose element left is removed), and the page
+ 		 * is laid out whole */
+@@ -14631,7 +14704,7 @@
+ 				 * is not a plain block" -- takes 407's way: built
+ 				 * alone, its run of boxes (inline box, contents,
+ 				 * inline end) moved into a line of its own. */
+-				if (!plain && !oc && !flexok &&
++				if (!plain && !oc &&
+ 				    nadd < HTML_RL_MAX_CHANGES &&
+ 				    html_rl_inline_tag(n) &&
+ 				    html_rl_subtree_tags(n, false) &&
+@@ -14659,7 +14732,9 @@
+ 				 * block, too -- a line of its own at the end. */
+ 				if (!plain && !oc &&
+ 				    (!flexok || (html_rl_late_tag(n) &&
+-						 html_rl_leaf_tag(n))) &&	/* 503 */
++						 html_rl_leaf_tag(n)) ||
++				     (flexok && html_rl_inline_tag(n) &&
++				      html_rl_subtree_tags(n, false))) &&	/* 503, 972 */
+ 				    nadd < HTML_RL_MAX_CHANGES &&
+ 				    !html_rl_boxed_after(n) &&
+ 				    (html_rl_late_tag(n) ||
+@@ -14667,7 +14742,12 @@
+ 				      html_rl_subtree_tags(n, false) &&
+ 				      html_rl_block_neighbour(n, pbox, false)))) {
+ 					bool late = html_rl_late_tag(n);
+-					if (gen_last != NULL || line_last != NULL) {
++					/* Unit 972: in a flex or grid box the item is
++					 * placed after its earlier sibling, before a
++					 * ::after item, so the ::after check below is
++					 * for blocks only. */
++					if (!flexok && (gen_last != NULL ||
++					    line_last != NULL)) {
+ 						/* unit 902: it would land
+ 						 * after the ::after */
+ 						dom_node_unref(n);
+@@ -14889,10 +14969,13 @@
+ 			"rebuild", nskip);
+ 		return 0;
+ 	}
+-	if (html_rl_noop_only && flexok && kept > 0 && (nadd > 0 || nrem > 0)) {
+-		/* patch 502: placed below as blocks are, laid out whole */
++	if (html_rl_noop_only && flexok && (nadd > 0 || nrem > 0)) {
++		/* patch 502: placed below as blocks are, laid out whole.
++		 * Unit 972: kept == 0 is not a reason to decline -- an
++		 * empty box taking its first item, or every item going,
++		 * is placed the same way. */
+ 		full = true;
+-		why = "flex items placed";
++		why = "flex or grid items placed";
+ 		macsurf_debug_log_writef("LIFE rebuild local: a flex box's "
+ 			"items in or out (%u added, %u removed), placed alone",
+ 			nadd, nrem);
+@@ -23310,8 +23393,14 @@
+ 					"nothing to rebuild");
+ 				return 0;
+ 			}
++			/* Unit 972: inline-flex and inline-grid boxes take the
++			 * same child-list path; their items are blockified as
++			 * in a flex or grid box, and the placement lays the
++			 * page out whole. */
+ 			if (b != NULL && n == vnode &&
+-			    (b->type == BOX_FLEX || b->type == BOX_GRID) &&
++			    (b->type == BOX_FLEX || b->type == BOX_GRID ||
++			     b->type == BOX_INLINE_FLEX ||
++			     b->type == BOX_INLINE_GRID) &&
+ 			    (dom_node *) vnode == html_rl_childlist_parent) {
+ 				int r;
+ 				html_rl_noop_only = true;
