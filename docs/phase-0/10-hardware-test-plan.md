@@ -40742,3 +40742,22 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checked** with unit 971: see there.
 
 **Gate.** gate973.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 975: no box without a width, and the rectangles of a `Range`
+
+**Widths.** A box that has not been laid out carries `UNKNOWN_WIDTH`, the largest int. Two places counted with it: the look ahead for margins, which takes percentages of the parent's width (guardian, jquery.com, theregister), and the end of a line, which added a box placed absolutely (wikipedia). The first counts such a width as not definite now, as every other caller does; the second leaves the box out, as it does a float.
+
+**The assertion** in `layout_calculate_descendant_bboxes` ended the browser on such a box (unit 973 was one way there). It is a line in the log now, and the width counts as 0. The gate counts that line over all pages: 0. With 973's change taken out again `JS-973-inline-flex` gets to its end, with the line; before, it ended the browser.
+
+**`Range.getClientRects()` and `getBoundingClientRect()`** gave the rectangles of the elements around the text, and nothing for text straight in `display: contents`. A text box knows its text node now and which bytes of it its letters stand for, so the range gives a rectangle for each line of its own text, to the letter, with justified text and hyphens as drawn. Text whose letters are not the node's (tabs expanded, a transform that changes the length) keeps the old answer.
+
+**Cost.** The text nodes of the range are listed once, and only the boxes under the element around both ends are looked at: a range over ten of 3,000 paragraphs takes 0.35 ms on the PC, one over all of them 23 ms. A text box is 16 bytes larger on the Vita.
+
+**Tests.** `JS-975-range` 50/50 and `JS-975-lines` 47/47 (every word of texts with line breaks and double spaces in the source, beside the same word taken into a `<span>`), Chromium the same; `JS-825-range-rects`, 3,810 ranges with Chromium's rectangles made for unit 825: 120 right before, 3,524 now (the gate holds that number); three small pages for the overflows; `JS-975-random`, 300 seeds under the checker when it was written, one in the gate.
+
+**Different from Chromium (the other 286).** No rectangle of its own for a `<br>`, a picture or an element that is whole in the range, only those of its text; the stretched space at the end of a range in justified text is counted unstretched; tabs.
+
+**Checked** against 973: the whole gate; 1,064 pages, 1,044 pictures equal, 6 pages new, the other 14 differ from run to run. Address checker with leak check: 653 pages, no report. 29 random sessions: no crash but two for want of stack in the checker's build only (the page of unit 936), six small leaks of a page left while it loads, all older. 121 pages of the slow server, no crash. After that only the rectangles were changed once more (spaces at the edges of a range): the 30 pages that use ranges again, no report.
+
+**Gate.** gate975.log exit 0, on the stack through the unit before it.

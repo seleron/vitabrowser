@@ -1,0 +1,809 @@
+# netsurf: no sum with the width of a box that has none, and a Range's own rectangles (patch 975)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 973)
+#
+# A look ahead for margins took a percentage of a width not known yet (INT_MAX), and the end of a line counted a box that
+# is placed absolutely. Both overflowed (guardian, jquery, theregister, wikipedia). A box without a width is a line in the
+# log now, not the end of the browser. Range.getClientRects() asks the text boxes, which know their text node.
+diff --git a/content/handlers/html/box.h b/content/handlers/html/box.h
+--- a/content/handlers/html/box.h
++++ b/content/handlers/html/box.h
+@@ -453,6 +453,18 @@
+ 	 * earlier lines */
+ 	size_t text_before;
+ 
++	/** Unit 975: a BOX_TEXT box only: the DOM text node it came from
++	 * (ref'd; unref'd in the box destructor, not for a CLONE), and the
++	 * run of that node's bytes the letters of the whole text stand for,
++	 * the same for every line of it (text_before: which are this
++	 * line's). text_src_pre: byte for byte; else each run of white
++	 * space is one letter. text_src_len 0: not known (tabs expanded,
++	 * a transform that changed the length, two nodes in one box). */
++	struct dom_node *text_node;
++	size_t text_src_off;
++	size_t text_src_len;
++	bool text_src_pre;
++
+ 	/**
+ 	 * Width of space after current text (depends on font and size).
+ 	 */
+diff --git a/content/handlers/html/box_construct.c b/content/handlers/html/box_construct.c
+--- a/content/handlers/html/box_construct.c
++++ b/content/handlers/html/box_construct.c
+@@ -2765,8 +2765,23 @@
+ 			css_computed_white_space(props.parent_style) ==
+ 			CSS_WHITE_SPACE_NOWRAP) {
+ 		char *text;
+-
+-		text = squash_whitespace(dom_string_data(content));
++		const char *src = dom_string_data(content);
++		size_t src_len = dom_string_byte_length(content);
++		size_t src_start = 0, src_n = 0, k;
++
++		text = squash_whitespace(src);
++
++		/* Unit 975: the text without the white space in front of it
++		 * (stripped below), and how many letters are left when each
++		 * run of white space is one */
++		while (src_start < src_len &&
++				strchr(" \n\r\t", src[src_start]) != NULL)
++			src_start++;
++		for (k = src_start; k < src_len; k++)
++			if (k == src_start || src[k] == '\0' ||
++			    strchr(" \n\r\t", src[k]) == NULL ||
++			    strchr(" \n\r\t", src[k - 1]) == NULL)
++				src_n++;
+ 
+ 		dom_string_unref(content);
+ 
+@@ -2846,6 +2861,7 @@
+ 					merged[plen + tlen] = '\0';
+ 					prev->text = merged;
+ 					prev->length = plen + tlen;
++					prev->text_src_len = 0; /* unit 975: a second node */
+ 					free(text);
+ 					return true;
+ 				}
+@@ -2961,6 +2977,14 @@
+ 			if (box->prev != NULL)
+ 				box->prev->space = UNKNOWN_WIDTH;
+ 		}
++
++		/* Unit 975: for a Range. A trailing space is not in the box;
++		 * any other difference, and its letters are not the node's. */
++		box->text_node = dom_node_ref(ctx->n);
++		box->text_src_off = src_start;
++		box->text_src_len = src_n == box->length ||
++				src_n == box->length + 1 ?
++				src_len - src_start : 0;
+ 	} else {
+ 		/* white-space: pre */
+ 		char *text;
+@@ -2996,6 +3020,12 @@
+ 
+ 		dom_string_unref(content);
+ 
++		/* Unit 975: the buffer is the node's data verbatim until
++		 * the tab expansion or pre-line collapse below rewrites
++		 * it; only then can a byte offset in the buffer name a
++		 * byte offset in the node. */
++		bool verbatim = true;
++
+ 		/* Unit 810: white space alone is no item of a flex or grid
+ 		 * container, kept or not (nodejs.org: the line ends between
+ 		 * lines of code that are grid items) */
+@@ -3050,13 +3080,19 @@
+ 					}
+ 				}
+ 				expanded[dst_i] = '\0';
++				/* Unit 975: no tab, and the expansion kept every
++				 * byte: the buffer is still the node's data. */
++				if (dst_i != text_len)
++					verbatim = false;
+ 				free(text);
+ 				text = expanded;
+ 				text_len = dst_i;
+ 			} else {
+ 				for (i = 0; i < text_len; i++)
+-					if (text[i] == '\t')
++					if (text[i] == '\t') {
+ 						text[i] = ' ';
++						verbatim = false;
++					}
+ 			}
+ 		}
+ 
+@@ -3082,6 +3118,7 @@
+ 			}
+ 			text[dst_i] = '\0';
+ 			text_len = dst_i;
++			verbatim = false;
+ 		}
+ 
+ 		if (css_computed_text_transform(props.parent_style) !=
+@@ -3157,6 +3194,12 @@
+ 
+ 			box->length = strlen(box->text);
+ 
++			/* Unit 975: the node's data, verbatim, as above. */
++			box->text_node = dom_node_ref(ctx->n);
++			box->text_src_off = (size_t) (current - text);
++			box->text_src_len = verbatim ? (size_t) len : 0;
++			box->text_src_pre = true;
++
+ 			box_add_child(props.inline_container, box);
+ 
+ 			current[len] = old;
+diff --git a/content/handlers/html/box_manipulate.c b/content/handlers/html/box_manipulate.c
+--- a/content/handlers/html/box_manipulate.c
++++ b/content/handlers/html/box_manipulate.c
+@@ -159,6 +159,11 @@
+ 
+ 	lwc_string_unref(b->id);
+ 
++	/* Unit 975: a text box's DOM node, as b->node above: a CLONE shares
++	 * its original's ref and must not drop it. */
++	if (b->text_node != NULL && !(b->flags & CLONE))
++		dom_node_unref(b->text_node);
++
+ 	if (b->node != NULL) {
+ 		/* fixes889 - THE CHOKE POINT. Clear this node's back-pointer to
+ 		 * THIS box before dropping our ref.
+@@ -262,6 +267,10 @@
+ 	box->text = NULL;
+ 	box->length = 0;
+ 	box->text_before = 0;
++	box->text_node = NULL;
++	box->text_src_off = 0;
++	box->text_src_len = 0;
++	box->text_src_pre = false;
+ 	box->space = 0;
+ 	box->space_collapsed = false;	/* unit 736 */
+ 	box->space_expand = box->justify_width = 0;	/* unit 821 */
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -7212,15 +7212,32 @@
+ 	for (p = first; p != NULL && p != b; p = p->next) {
+ 		if (p->type == BOX_FLOAT_LEFT || p->type == BOX_FLOAT_RIGHT)
+ 			continue;
++		/* Unit 975: an absolutely positioned inline-block, flex or
++		 * grid box is not on this line: pass 1 and pass 2 set its
++		 * x but leave its width UNKNOWN_WIDTH for layout_absolute()
++		 * to decide, and summing that sentinel overflowed
++		 * (wikipedia). It takes no room on the line, as a float
++		 * above does not. */
++		if (p->style != NULL &&
++		    (p->type == BOX_INLINE_BLOCK ||
++		     p->type == BOX_INLINE_FLEX ||
++		     p->type == BOX_INLINE_GRID) &&
++		    (css_computed_position(p->style) ==
++		     CSS_POSITION_ABSOLUTE ||
++		     css_computed_position(p->style) ==
++		     CSS_POSITION_FIXED))
++			continue;
+ 		if (p->type == BOX_TEXT)
+-			x = p->x + p->width;
++			x = p->x + (p->width == UNKNOWN_WIDTH ? 0 : p->width);
+ 		else if (p->type == BOX_INLINE_END)
+ 			x = p->x + p->padding[RIGHT] + p->border[RIGHT].width +
+ 					p->margin[RIGHT];
+ 		else if (p->type == BOX_INLINE && p->inline_end != NULL)
+-			x = p->x + p->padding[LEFT] + p->width;
++			x = p->x + p->padding[LEFT] +
++					(p->width == UNKNOWN_WIDTH ? 0 : p->width);
+ 		else
+-			x = p->x + p->padding[LEFT] + p->width +
++			x = p->x + p->padding[LEFT] +
++					(p->width == UNKNOWN_WIDTH ? 0 : p->width) +
+ 					p->padding[RIGHT] +
+ 					p->border[RIGHT].width +
+ 					p->margin[RIGHT];
+@@ -13252,7 +13269,30 @@
+ {
+ 	struct box *child;
+ 
+-	assert(box->width != UNKNOWN_WIDTH);
++	/* Unit 975: a box layout never sized keeps width UNKNOWN_WIDTH
++	 * (INT_MAX). Ending the browser on it made a random page fatal
++	 * (unit 973, another cause); log it and treat the width as 0,
++	 * as layout_get_box_bbox() already does for the extents. */
++	if (box->width == UNKNOWN_WIDTH) {
++		const char *tag = "?";
++		dom_string *nm = NULL;
++
++		if (box->node != NULL &&
++		    dom_node_get_node_name(box->node, &nm) == DOM_NO_ERR &&
++		    nm != NULL) {
++			macsurf_debug_log_writef(
++				"LAYOUT box without a width: type %d tag %.*s",
++				(int)box->type,
++				(int)dom_string_byte_length(nm),
++				dom_string_data(nm));
++			dom_string_unref(nm);
++		} else {
++			macsurf_debug_log_writef(
++				"LAYOUT box without a width: type %d tag %s",
++				(int)box->type, tag);
++		}
++		box->width = 0;
++	}
+ 	assert(box->height != AUTO);
+ 	/* assert((box->width >= 0) && (box->height >= 0)); */
+ 
+diff --git a/content/handlers/html/layout_internal.h b/content/handlers/html/layout_internal.h
+--- a/content/handlers/html/layout_internal.h
++++ b/content/handlers/html/layout_internal.h
+@@ -1154,6 +1154,19 @@
+ 	struct box *containing_block = NULL;
+ 	unsigned int i;
+ 
++	/* Unit 975: UNKNOWN_WIDTH (INT_MAX) is a box not laid out yet, not
++	 * a width. Callers that look ahead -- the margin-collapse walk in
++	 * layout_next_margin_block() descends into child blocks before
++	 * they are sized -- used to hand it over as available_width, and
++	 * a percentage margin or padding then multiplied INT_MAX and
++	 * overflowed (guardian, jquery, theregister). Width is not decided
++	 * on those calls (width is NULL there); the box gets its width
++	 * when it is laid out for real. Treat the unknown width as the
++	 * indefinite width every other caller passes, -1: percentages
++	 * count as 0 and a percentage width as auto, as in browsers. */
++	if (available_width == UNKNOWN_WIDTH)
++		available_width = -1;
++
+ 	if (height != NULL && box->ratio_height) {	/* unit 786 */
+ 		struct box *b = (struct box *) box;
+ 
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -14425,6 +14425,485 @@
+ 	return r;
+ }
+ 
++/* Unit 975: Range.getClientRects(): the rectangles of the text in a range,
++ * also of text whose parent is display: contents and has no box.
++ *
++ * box_construct names the text node a text box came from, and the run of its
++ * bytes the box's letters stand for (text_node, text_src_off, text_src_len).
++ * A box split over lines keeps both; text_before says which of the letters are
++ * its own. So the text nodes of the range are listed by one walk over the
++ * document, and the boxes under what holds both ends of the range are looked
++ * up in that list: the cost grows with the range and with what is around it,
++ * not with the page times the range.
++ *
++ * __vbRangeRects(startContainer, startOffset, endContainer, endOffset) gives
++ * [x, y, width, height, ...] in the order of the document, 0 while the layout
++ * is not known or no text of the range has a box that can tell, or 1 when it
++ * has and nothing of it is seen (white space that is not shown). */
++struct qjs_range_box {
++	struct box *b;
++	int next;			/* the next box of the same text node */
++};
++
++struct qjs_range_set {
++	dom_node **node;		/* the range's text nodes, in order */
++	int n, cap;
++	int *hash;			/* open addressing: index + 1, or 0 */
++	unsigned int mask;
++	int *first, *last;		/* by node: its boxes, in order */
++	struct qjs_range_box *box;
++	int nbox, capbox;
++};
++
++static size_t qjs_range_byte(dom_string *ds, int units)
++{
++	const unsigned char *s = (const unsigned char *) dom_string_data(ds);
++	size_t len = dom_string_byte_length(ds), i = 0;
++
++	while (i < len && units > 0) {
++		units -= s[i] >= 0xF0 ? 2 : 1;
++		i++;
++		while (i < len && (s[i] & 0xC0) == 0x80)
++			i++;
++	}
++	return i;
++}
++
++/* The node after n in the document (deep: its first child counts), with a
++ * reference; n is borrowed. */
++static dom_node *qjs_range_after(dom_node *n, bool deep)
++{
++	dom_node *cur = n, *t = NULL;
++
++	if (deep && macsurf_dom_node_get_first_child(n, &t) == DOM_NO_ERR &&
++	    t != NULL)
++		return t;
++	macsurf_dom_node_ref(cur);
++	for (;;) {
++		t = NULL;
++		if (macsurf_dom_node_get_next_sibling(cur, &t) == DOM_NO_ERR &&
++		    t != NULL)
++			break;
++		t = NULL;
++		if (macsurf_dom_node_get_parent_node(cur, &t) != DOM_NO_ERR ||
++		    t == NULL)
++			break;
++		dom_node_unref(cur);
++		cur = t;
++	}
++	dom_node_unref(cur);
++	return t;
++}
++
++/* The node a boundary (n, off) stands before; n's text itself for text */
++static dom_node *qjs_range_edge(dom_node *n, int off)
++{
++	dom_node *c = NULL, *t;
++
++	if (macsurf_dom_node_get_first_child(n, &c) != DOM_NO_ERR)
++		c = NULL;
++	while (c != NULL && off-- > 0) {
++		t = NULL;
++		if (macsurf_dom_node_get_next_sibling(c, &t) != DOM_NO_ERR)
++			t = NULL;
++		dom_node_unref(c);
++		c = t;
++	}
++	return c != NULL ? c : qjs_range_after(n, false);
++}
++
++static bool qjs_range_is_text(dom_node *n)
++{
++	dom_node_type t = 0;
++
++	return macsurf_dom_node_get_node_type(n, &t) == DOM_NO_ERR &&
++			(t == DOM_TEXT_NODE || t == DOM_CDATA_SECTION_NODE);
++}
++
++static unsigned int qjs_range_hash(const dom_node *n)
++{
++	uintptr_t v = (uintptr_t) n >> 3;
++
++	return (unsigned int) (v ^ (v >> 9) ^ (v >> 17));
++}
++
++static int qjs_range_find(const struct qjs_range_set *s, const dom_node *n)
++{
++	unsigned int k = qjs_range_hash(n) & s->mask;
++
++	while (s->hash[k] != 0) {
++		if (s->node[s->hash[k] - 1] == n)
++			return s->hash[k] - 1;
++		k = (k + 1) & s->mask;
++	}
++	return -1;
++}
++
++static bool qjs_range_nodes(struct qjs_range_set *s, dom_node *sc, int so,
++		dom_node *ec, int eo)
++{
++	bool stext = qjs_range_is_text(sc), etext = qjs_range_is_text(ec);
++	dom_node *cur, *stop, *t;
++	unsigned int size = 8, k;
++	bool ok = true;
++	int i;
++
++	stop = etext ? NULL : qjs_range_edge(ec, eo);
++	if (stext) {
++		cur = sc;
++		macsurf_dom_node_ref(cur);
++	} else {
++		cur = qjs_range_edge(sc, so);
++	}
++	while (cur != NULL && cur != stop) {
++		if (qjs_range_is_text(cur)) {
++			if (s->n == s->cap) {
++				int cap = s->cap != 0 ? s->cap * 2 : 16;
++				dom_node **nn = realloc(s->node,
++						(size_t) cap * sizeof(*nn));
++				if (nn == NULL) {
++					ok = false;
++					break;
++				}
++				s->node = nn;
++				s->cap = cap;
++			}
++			/* borrowed: nothing changes the document in here */
++			s->node[s->n++] = cur;
++		}
++		if (etext && cur == ec)
++			break;
++		t = qjs_range_after(cur, true);
++		dom_node_unref(cur);
++		cur = t;
++	}
++	if (cur != NULL)
++		dom_node_unref(cur);
++	if (stop != NULL)
++		dom_node_unref(stop);
++	if (!ok || s->n == 0)
++		return false;
++
++	while (size < (unsigned int) s->n * 2)
++		size *= 2;
++	s->mask = size - 1;
++	s->hash = calloc(size, sizeof(*s->hash));
++	s->first = malloc((size_t) s->n * sizeof(int));
++	s->last = malloc((size_t) s->n * sizeof(int));
++	if (s->hash == NULL || s->first == NULL || s->last == NULL)
++		return false;
++	for (i = 0; i < s->n; i++) {
++		s->first[i] = s->last[i] = -1;
++		k = qjs_range_hash(s->node[i]) & s->mask;
++		while (s->hash[k] != 0)
++			k = (k + 1) & s->mask;
++		s->hash[k] = i + 1;
++	}
++	return true;
++}
++
++/* The box that holds all boxes of the range: of the nearest element around
++ * both ends that has one its content lies in (an inline element's content
++ * lies beside its box). */
++static struct box *qjs_range_top(struct html_content *h, dom_node *sc,
++		dom_node *ec)
++{
++	struct box *top = h->layout;
++	dom_node *a = sc, *e, *t;
++	bool holds;
++
++	macsurf_dom_node_ref(a);
++	while (a != NULL) {
++		struct box *b = box_for_node(a);
++
++		if (b != NULL && (b->type == BOX_BLOCK ||
++				b->type == BOX_INLINE_BLOCK ||
++				b->type == BOX_TABLE_CELL ||
++				b->type == BOX_FLEX || b->type == BOX_GRID)) {
++			holds = false;
++			e = ec;
++			macsurf_dom_node_ref(e);
++			while (e != NULL && !holds) {
++				holds = e == a;
++				t = NULL;
++				if (macsurf_dom_node_get_parent_node(e, &t) !=
++						DOM_NO_ERR)
++					t = NULL;
++				dom_node_unref(e);
++				e = t;
++			}
++			if (e != NULL)
++				dom_node_unref(e);
++			if (holds) {
++				top = b;
++				break;
++			}
++		}
++		t = NULL;
++		if (macsurf_dom_node_get_parent_node(a, &t) != DOM_NO_ERR)
++			t = NULL;
++		dom_node_unref(a);
++		a = t;
++	}
++	if (a != NULL)
++		dom_node_unref(a);
++	return top;
++}
++
++static bool qjs_range_boxes(struct qjs_range_set *s, struct box *top)
++{
++	struct box *b = top;
++	int i;
++
++	while (b != NULL) {
++		if (b->type == BOX_TEXT && b->text != NULL &&
++		    b->text_node != NULL && b->text_src_len != 0 &&
++		    b->width != UNKNOWN_WIDTH &&
++		    (i = qjs_range_find(s, b->text_node)) >= 0) {
++			if (s->nbox == s->capbox) {
++				int cap = s->capbox != 0 ? s->capbox * 2 : 32;
++				struct qjs_range_box *nb = realloc(s->box,
++						(size_t) cap * sizeof(*nb));
++				if (nb == NULL)
++					return false;
++				s->box = nb;
++				s->capbox = cap;
++			}
++			s->box[s->nbox].b = b;
++			s->box[s->nbox].next = -1;
++			if (s->last[i] >= 0)
++				s->box[s->last[i]].next = s->nbox;
++			else
++				s->first[i] = s->nbox;
++			s->last[i] = s->nbox++;
++		}
++		if (b->children != NULL) {
++			b = b->children;
++			continue;
++		}
++		while (b != top && b->next == NULL)
++			b = b->parent;
++		if (b == top)
++			break;
++		b = b->next;
++	}
++	return true;
++}
++
++static void qjs_range_rect(JSContext *ctx, JSValue r, uint32_t *count,
++		struct html_content *h, struct box *b, size_t from, size_t to,
++		bool space, int before)
++{
++	extern void font_plot_style_from_css(const css_unit_ctx *,
++			const css_computed_style *, plot_font_style_t *);
++	extern void font_plot_style_extents(const plot_font_style_t *,
++			int *, int *, int *);
++	plot_font_style_t fs;
++	int ox, oy, sx, sy, asc, desc, gap, lead, x0 = 0, x1, sp = 0;
++
++	font_plot_style_from_css(&h->unit_len_ctx, b->style, &fs);
++	fs.word_spacing += b->space_expand;	/* justified, as drawn */
++	font_plot_style_extents(&fs, &asc, &desc, &gap);
++	qjs_box_origin_drawn(b, &ox, &oy);
++	qjs_box_scroll(b, &sx, &sy);
++	lead = b->height - (asc + desc);
++	if (from != 0)
++		h->font_func->width(&fs, b->text, from, &x0);
++	if (to >= b->length)
++		x1 = b->width;
++	else if (to == from)
++		x1 = x0;
++	else
++		h->font_func->width(&fs, b->text, to, &x1);
++	if (space) {	/* the space after the box is in the range */
++		if (b->space == UNKNOWN_WIDTH)
++			h->font_func->width(&fs, " ", 1, &sp);
++		else if (b->space > 0)
++			sp = b->space;
++	}
++	x0 -= before;
++	JS_SetPropertyUint32(ctx, r, (*count)++, JS_NewInt32(ctx, ox - sx + x0));
++	JS_SetPropertyUint32(ctx, r, (*count)++, JS_NewInt32(ctx, oy - sy +
++			(lead >= 0 ? lead / 2 : -((1 - lead) / 2))));
++	JS_SetPropertyUint32(ctx, r, (*count)++,
++			JS_NewInt32(ctx, x1 > x0 ? x1 - x0 + sp : sp));
++	JS_SetPropertyUint32(ctx, r, (*count)++, JS_NewInt32(ctx, asc + desc));
++}
++
++/* Does the line go on after text box b? The space at its end is drawn then. */
++static bool qjs_range_goes_on(const struct box *b)
++{
++	const struct box *n = b->next;
++
++	while (n != NULL && (n->type == BOX_INLINE ||
++			n->type == BOX_INLINE_END))
++		n = n->next;
++	return n != NULL && n->type != BOX_BR && n->x >= b->x + b->width;
++}
++
++/* How wide the space in front of text box b is drawn, when its text begins
++ * with one: the box before it on the line has it (an inline element's end too). */
++static int qjs_range_lead(struct html_content *h, const struct box *b)
++{
++	extern void font_plot_style_from_css(const css_unit_ctx *,
++			const css_computed_style *, plot_font_style_t *);
++	const struct box *p = b->prev;
++	plot_font_style_t fs;
++	int w = 0;
++
++	if (p == NULL || p->type == BOX_BR || p->space == 0 ||
++	    p->x + p->width > b->x)
++		return 0;
++	if (p->space > 0 && p->space != UNKNOWN_WIDTH)
++		return p->space;
++	if (p->space != UNKNOWN_WIDTH)
++		return 0;
++	font_plot_style_from_css(&h->unit_len_ctx, b->style, &fs);
++	h->font_func->width(&fs, " ", 1, &w);
++	return p->x + p->width + w <= b->x ? w : 0;
++}
++
++/* The rectangles of text node i. map: the byte of the node each letter of
++ * its text starts at, made once for all lines of it. */
++static bool qjs_range_node(JSContext *ctx, JSValue r, uint32_t *count,
++		struct html_content *h, struct qjs_range_set *s, int i,
++		dom_node *sc, int so, dom_node *ec, int eo)
++{
++	bool caret = sc == ec && so == eo, sp;
++	dom_string *ds = NULL;
++	size_t from = 0, to, n = 0, off = 0, end, k, l0, l1, a, z;
++	const char *d;
++	int *map = NULL;
++	int j, before;
++
++	if (s->first[i] < 0)
++		return true;
++	if (macsurf_dom_characterdata_get_data(s->node[i], &ds) !=
++			DOM_NO_ERR || ds == NULL)
++		return true;
++	d = dom_string_data(ds);
++	to = dom_string_byte_length(ds);
++	if (s->node[i] == ec)
++		to = qjs_range_byte(ds, eo);
++	if (s->node[i] == sc)
++		from = qjs_range_byte(ds, so);
++
++	for (j = s->first[i]; j >= 0; j = s->box[j].next) {
++		struct box *b = s->box[j].b;
++		struct box *nx = s->box[j].next >= 0 ?
++				s->box[s->box[j].next].b : NULL;
++
++		if (map == NULL || b->text_src_off != off) {
++			off = b->text_src_off;
++			end = off + b->text_src_len;
++			if (end > dom_string_byte_length(ds))
++				break;	/* the text has changed since */
++			free(map);
++			map = malloc((b->text_src_len + 1) * sizeof(*map));
++			if (map == NULL) {
++				macsurf_dom_string_unref(ds);
++				return false;
++			}
++			for (n = 0, k = off; k < end; ) {
++				map[n++] = (int) k;
++				if (!b->text_src_pre && strchr(" \n\r\t",
++						d[k]) != NULL) {
++					while (k < end && d[k] != '\0' &&
++					       strchr(" \n\r\t", d[k]) != NULL)
++						k++;
++				} else {
++					k++;
++				}
++			}
++			map[n] = (int) end;
++		}
++		l0 = b->text_before;
++		l1 = l0 + b->length;
++		/* a hyphen that a break put there is no letter of the text */
++		if (nx != NULL && nx->text_src_off == off &&
++		    nx->text_before > l0 && nx->text_before < l1)
++			l1 = nx->text_before;
++		if (l1 > n)
++			l1 = n;
++		if (l0 > l1)
++			continue;
++		for (a = l0; a < l1 && (size_t) map[a] < from; a++)
++			;
++		if (caret) {
++			if ((size_t) map[l1] < from && nx != NULL)
++				continue;
++			qjs_range_rect(ctx, r, count, h, b, a - l0, a - l0,
++					false, 0);
++			break;
++		}
++		for (z = a; z < l1 && (size_t) map[z] < to; z++)
++			;
++		/* the space after the box, which it does not hold */
++		sp = z == l1 && z < n && (size_t) map[z] >= from &&
++				(size_t) map[z] < to &&
++				!b->text_src_pre && d[map[z]] != '\0' &&
++				strchr(" \n\r\t", d[map[z]]) != NULL &&
++				qjs_range_goes_on(b);
++		/* and the one before it, the same */
++		before = l0 == 0 && !b->text_src_pre && off > from && to > 0 ?
++				qjs_range_lead(h, b) : 0;
++		if (z > a || sp || before != 0)
++			qjs_range_rect(ctx, r, count, h, b, a - l0,
++				z == l1 ? b->length : z - l0, sp,
++				before);
++	}
++	free(map);
++	macsurf_dom_string_unref(ds);
++	return true;
++}
++
++static JSValue qjs_range_rects(JSContext *ctx, JSValueConst this_val,
++		int argc, JSValueConst *argv)
++{
++	struct content *c = qjs_get_content_for_ctx(ctx);
++	struct html_content *h = (struct html_content *) c;
++	struct qjs_range_set s;
++	dom_node *sc, *ec;
++	int so = 0, eo = 0, i;
++	uint32_t count = 0;
++	JSValue r;
++
++	(void) this_val;
++	if (argc < 4 || c == NULL || c->handler == NULL ||
++	    c->handler->type() != CONTENT_HTML)
++		return JS_NewInt32(ctx, 0);
++	sc = JS_IsObject(argv[0]) ? qjs_get_node(argv[0]) : NULL;
++	ec = JS_IsObject(argv[2]) ? qjs_get_node(argv[2]) : NULL;
++	if (sc == NULL || ec == NULL ||
++	    JS_ToInt32(ctx, &so, argv[1]) != 0 ||
++	    JS_ToInt32(ctx, &eo, argv[3]) != 0)
++		return JS_NewInt32(ctx, 0);
++	qjs_geometry_flush(ctx, sc);
++	(void) qjs_scroll_sync(ctx);
++	if (!qjs_geometry_settled(ctx) || h->layout == NULL)
++		return JS_NewInt32(ctx, 0);
++	r = JS_NewArray(ctx);
++	if (JS_IsException(r))
++		return r;
++	memset(&s, 0, sizeof(s));
++	if (qjs_range_nodes(&s, sc, so, ec, eo) &&
++	    qjs_range_boxes(&s, qjs_range_top(h, sc, ec)))
++		for (i = 0; i < s.n; i++)
++			if (!qjs_range_node(ctx, r, &count, h, &s, i,
++					sc, so, ec, eo))
++				break;
++	if (count == 0) {
++		JS_FreeValue(ctx, r);
++		r = JS_NewInt32(ctx, s.nbox > 0 ? 1 : 0);
++	}
++	free(s.node);
++	free(s.hash);
++	free(s.first);
++	free(s.last);
++	free(s.box);
++	return r;
++}
++
+ /* fixes1015 - geometry-read audit: what measuring code actually SEES is the
+  * question three rounds have argued about from theory. Budgeted. */
+ long g_geom_audit = 200; /* fixes1016: non-static, reset per navigation */
+@@ -23716,6 +24195,7 @@
+ 	qjs_set_func(ctx, global, "__vitaFormCtl", qjs_form_ctl, 2); /* 287 */
+ 	qjs_set_func(ctx, global, "__vbElScroll", qjs_el_scroll, 3); /* 720 */
+ 	qjs_set_func(ctx, global, "__vbRects", qjs_el_rects, 1); /* 761 */
++	qjs_set_func(ctx, global, "__vbRangeRects", qjs_range_rects, 4); /* 975 */
+ 	qjs_set_func(ctx, global, "__vbCustomIn", qjs_custom_in, 1); /* 942 */
+ 	qjs_set_func(ctx, global, "__vbElAt", qjs_el_at, 2); /* 721 */
+ 	qjs_set_func(ctx, global, "__vbFocusNode", qjs_focus_node, 2); /* 703 */
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -11966,9 +11966,21 @@
+ "\t\t\treturn cmp(p, i, s.ec, s.eo) < 0 && cmp(p, i + 1, s.sc, s.so) > 0;\n"
+ "\t\t}\n"
+ "\t\tgetClientRects() {\n"
+-"\t\t\tvar r = [];\n"
+-"\t\t\t/* text has no box a script can ask for: the element's around it */\n"
+-"\t\t\tif (!this.collapsed) inside(this, function (n) {\n"
++"\t\t\tvar r = [], a = null, s = PV(this);\n"
++"\t\t\t/* Unit 975: the text boxes themselves, one rect a line\n"
++"\t\t\t * fragment, through the bridge's __vbRangeRects. That is\n"
++"\t\t\t * what text directly inside display: contents needs: its\n"
++"\t\t\t * parent has no box, so the approximation below answered\n"
++"\t\t\t * with nothing at all. 1: text that\n"
++"\t\t\t * is not seen, no rects. 0 (layout not known yet, or no text\n"
++"\t\t\t * box that can tell) falls through to the elements' own\n"
++"\t\t\t * rects, as before. */\n"
++"\t\t\tif (typeof __vbRangeRects === 'function')\n"
++"\t\t\t\ta = __vbRangeRects(s.sc, s.so, s.ec, s.eo);\n"
++"\t\t\tif (a && typeof a.length === 'number' && a.length)\n"
++"\t\t\t\tfor (var i = 0; i < a.length; i += 4)\n"
++"\t\t\t\t\tr.push(new g.DOMRect(a[i], a[i + 1], a[i + 2], a[i + 3]));\n"
++"\t\t\telse if (a !== 1 && !this.collapsed) inside(this, function (n) {\n"
+ "\t\t\t\tvar e = n.nodeType === 3 ? n.parentNode : n;\n"
+ "\t\t\t\tif (n.nodeType === 3 && (!n.data.trim() || (e && r.of === e))) return;\n"
+ "\t\t\t\tif (e && e.getClientRects && (n.nodeType !== 1 || !n.firstChild)) { r.push.apply(r, Array.prototype.slice.call(e.getClientRects())); r.of = e; }\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -11965,9 +11965,21 @@
+ 			return cmp(p, i, s.ec, s.eo) < 0 && cmp(p, i + 1, s.sc, s.so) > 0;
+ 		}
+ 		getClientRects() {
+-			var r = [];
+-			/* text has no box a script can ask for: the element's around it */
+-			if (!this.collapsed) inside(this, function (n) {
++			var r = [], a = null, s = PV(this);
++			/* Unit 975: the text boxes themselves, one rect a line
++			 * fragment, through the bridge's __vbRangeRects. That is
++			 * what text directly inside display: contents needs: its
++			 * parent has no box, so the approximation below answered
++			 * with nothing at all. 1: text that
++			 * is not seen, no rects. 0 (layout not known yet, or no text
++			 * box that can tell) falls through to the elements' own
++			 * rects, as before. */
++			if (typeof __vbRangeRects === 'function')
++				a = __vbRangeRects(s.sc, s.so, s.ec, s.eo);
++			if (a && typeof a.length === 'number' && a.length)
++				for (var i = 0; i < a.length; i += 4)
++					r.push(new g.DOMRect(a[i], a[i + 1], a[i + 2], a[i + 3]));
++			else if (a !== 1 && !this.collapsed) inside(this, function (n) {
+ 				var e = n.nodeType === 3 ? n.parentNode : n;
+ 				if (n.nodeType === 3 && (!n.data.trim() || (e && r.of === e))) return;
+ 				if (e && e.getClientRects && (n.nodeType !== 1 || !n.firstChild)) { r.push.apply(r, Array.prototype.slice.call(e.getClientRects())); r.of = e; }

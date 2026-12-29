@@ -1552,6 +1552,13 @@ JS-972-random file:///app0:/testpages/JS-972-random.html?from=1&n=6
 JS-972-timing file:///app0:/testpages/JS-972-timing.html
 JS-973-inline-flex file:///app0:/testpages/JS-973-inline-flex.html
 JS-972-text file:///app0:/testpages/JS-972-text.html
+JS-975-range file:///app0:/testpages/JS-975-range.html
+JS-975-lines file:///app0:/testpages/JS-975-lines.html
+JS-975-random file:///app0:/testpages/JS-975-random.html
+JS-975-probe-margin file:///app0:/testpages/JS-975-probe-margin.html
+JS-975-probe-padding file:///app0:/testpages/JS-975-probe-padding.html
+JS-975-le25 file:///app0:/testpages/JS-975-le25.html
+JS-825-range-rects file:///app0:/testpages/JS-825-range-rects.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5877,6 +5884,22 @@ r972t=$(pgseg JS-972-text | grep -o 'gw title: L972T: .*' | tail -1)
 echo "  JS-972-text: ${r972t:-no result} (gw title: L972T: 105/105)"
 pgseg JS-972-text | grep -o 'BAD972 .*' | sort -u | head -3 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r972t" = "gw title: L972T: 105/105" ] || fail "bare text in a flex or grid box after a small change (JS-972-text)"
+# Unit 975: no sum with the width of a box that has none yet, no page ends the browser with such a box, and a Range's
+# rectangles are its text's: in display: contents, over lines, with white space the page does not show
+for t975 in "range|L975: 50/50" "lines|L975W: 47/47" "random|R975: seed 1 done" "probe-margin|975-margin: 20" "probe-padding|975-padding: 212" "le25|ok JS-975-le25"; do
+	p975=${t975%%|*}
+	r975=$(pgseg JS-975-$p975 | grep -o 'gw title: .*975.*' | tail -1)
+	echo "  JS-975-$p975: ${r975:-no result} (gw title: ${t975#*|})"
+	pgseg JS-975-$p975 | grep -o 'L975 FAIL .*' | sort -u | head -5 | cut -c1-200 | sed 's/^/  /' || true
+	[ "$r975" = "gw title: ${t975#*|}" ] || fail "widths not known yet, or the rectangles of a Range (JS-975-$p975)"
+done
+u975=$(grep -c 'LAYOUT box without a width' "$R/netsurf.log" || true)
+echo "  boxes the layout gave no width, on all pages: $u975 (0)"
+[ "${u975:-1}" = 0 ] || fail "a box without a width in the layout"
+# 3,810 ranges with Chromium's rectangles (unit 825's page): 120 were right before; what is left: DOC975
+r825=$(pgseg JS-825-range-rects | grep -o 'gw title: CI825: [0-9]*/3810' | tail -1); r825=${r825#gw title: CI825: }
+echo "  JS-825-range-rects: ${r825:-no result} (3524 of 3810 or more)"
+[ "${r825%/*}" -ge 3524 ] 2>/dev/null || fail "the rectangles of a Range against Chromium's (JS-825-range-rects)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
