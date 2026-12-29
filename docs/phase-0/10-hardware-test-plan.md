@@ -40865,3 +40865,22 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checked** against 979: the whole gate; 1,073 pages, 1,049 pictures equal, 1 page new, the others are counters, times and blinking marks. Address checker with leak check: 662 pages, 44 live sites and 30 random sessions, no leak any more; one session wants more stack than the checker's build has (the page of unit 936). Session 309, which leaked before, is clean.
 
 **Gate.** gate980.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 981: components learn that they left the page; dirname in form data
+
+**What was wrong.** A custom element gets `connectedCallback` and `disconnectedCallback` when it comes into the page and leaves it. Not told were: those in the shadow tree of a removed element (their timers and listeners went on), those put in and taken out in one turn (neither call), and those moved (both calls are due).
+
+**Now** as in Chromium. The shadow roots below a node are found by the bridge (`__vbCustomIn(node, true)`, closed roots too), not by a walk in script. Still later than in Chromium: at the end of the turn, not at once. An element that is put into a subtree after this was taken out, in the same turn, may get one pair of calls too many.
+
+**Form data**: a `dirname` attribute adds the direction of the text (`ltr` or `rtl`) after the field's own entry, for text-like fields, textareas and submit buttons.
+
+**Test.** `JS-981-left` 38/38, Chromium the same, before 22/38. Cost, 3,000 elements in and out, 150 of them components, with and without shadow trees: no difference beyond the noise.
+
+**Where it comes from.** Worker siteerrors compared the script errors of 44 sites with Chromium's: 16 messages come in both of our runs and not in Chromium, and none of them is an interface we lack (reCAPTCHA waiting, no video, sites' own trackers). These two gaps it found by test pages.
+
+**Held back** from its work: `getAttributeNodeNS` and `createAttributeNS`. `setAttributeNS('...', 'x:attr')` stores `attr` only (patch 725); with the worker's change `el.attributes` gave the name `x:attr`, and `getAttribute('x:attr')` null, so the common loop over the attributes lost their values. First the full name has to be stored. Its other attempt, to note each change's ancestors, leaked 28 MB per round of the memory session and was taken out.
+
+**Checks.** Full gate green (trial, with 982). 1,074 pictures against 980: the differing ones are pages that differ from run to run, and all titles and counts are as before. Checker build: 663 pages clean, 43 of 44 live sites; the 44th, w3.org, showed an older error, mended in 982.
+
+**Gate.** gate981.log exit 0, on the stack through the unit before it.

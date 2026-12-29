@@ -1574,6 +1574,7 @@ JS-978-timing file:///app0:/testpages/JS-978-timing.html
 JS-978-shadow file:///app0:/testpages/JS-978-shadow.html
 JS-979-text-goes file:///app0:/testpages/JS-979-text-goes.html
 JS-980-own-content file:///app0:/testpages/JS-980-own-content.html
+JS-981-left file:///app0:/testpages/JS-981-left.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5948,6 +5949,10 @@ r980=$(pgseg JS-980-own-content | grep -o 'gw title: H980: .*' | tail -1)
 echo "  JS-980-own-content: ${r980:-no result} (gw title: H980: 20/20)"
 pgseg JS-980-own-content | grep -o '\[js\] H980 FAIL .*' | sort -u | head -5 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r980" = "gw title: H980: 20/20" ] || fail "a template in its own content, or the errors of the insertions (JS-980-own-content)"
+# Unit 981: connectedCallback / disconnectedCallback counts for 15 ways in and out, dirname in FormData; as in Chromium (before: 22 of 38)
+r981=$(pgseg JS-981-left | grep -o 'gw title: L981: .*' | tail -1)
+echo "  JS-981-left: ${r981:-no result} (gw title: L981: 38/38)" | cut -c1-400
+[ "$r981" = "gw title: L981: 38/38" ] || fail "custom elements that leave the page, or dirname in form data (JS-981-left)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
