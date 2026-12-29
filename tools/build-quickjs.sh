@@ -41,7 +41,7 @@ m3_info m3_module m3_optimize m3_parse"
 stamp_of() {
 	cc="$1"; fl="$2"; shift 2
 	{ "$cc" --version 2>/dev/null | head -1; echo "$fl"; cat "$0"
-	  for d in "$@"; do find "$d" -maxdepth 1 -type f \( -name '*.c' -o -name '*.h' \) | LC_ALL=C sort | xargs cat; done
+	  for d in "$@"; do find "$d/" -maxdepth 1 -type f \( -name '*.c' -o -name '*.h' \) | LC_ALL=C sort | xargs cat; done
 	} | sha256sum | cut -c1-16
 }
 # fresh LIB STAMPFILE STAMP -> 0 when LIB exists and STAMPFILE holds STAMP

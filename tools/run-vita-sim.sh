@@ -37,11 +37,19 @@ fail() {
 # that stops early (a crash, a failed check) must not leave them behind, or
 # the next run's frontend finds a stale receiver on its port and mirrors
 # to it instead.
-HTTPD=; RX=; BG_JOBS=
+HTTPD=; RX=; BG_JOBS=; SIDE_JOBS=
 # Unit 403: the background runs (bg_forms, bg_slow below) record their
 # httpd and simulator PIDs in $OUT/*.pids; a gate that stops early takes
 # them down too.
-trap 'kill $HTTPD $RX $BG_JOBS $(cat "$OUT"/*.pids 2>/dev/null) 2>/dev/null || true' EXIT
+# killtree PID...: a job, and before it everything it started (a simulator is a
+# grandchild of its job, and it holds the lock below as long as it runs)
+killtree() {
+	for kt in "$@"; do
+		killtree $(ps -o pid= --ppid "$kt" 2>/dev/null)
+		kill "$kt" 2>/dev/null || true
+	done
+}
+trap 'killtree $SIDE_JOBS; kill $HTTPD $RX $BG_JOBS $(cat "$OUT"/*.pids 2>/dev/null) 2>/dev/null || true' EXIT
 # The Vita's LAN listener (vita/remote.c) takes 8080 on the device; here
 # that port may be taken, so the simulator's listener moves.
 export VITA_SIM_REMOTE_PORT="${REMOTE_PORT:-31790}"
@@ -60,6 +68,8 @@ OUT="${OUT:-$WORK/vita-sim}"
 exec 9>"$WORK/vita-sim.lock"
 if ! flock -n 9; then
 	echo "FAILED: another tools/run-vita-sim.sh holds $WORK/vita-sim.lock -- wait for it" >&2
+	# the trap above reads $OUT/*.pids: those are the other run's jobs
+	trap - EXIT
 	exit 4
 fi
 PAGES="${PAGES:-18}"
@@ -345,14 +355,41 @@ bg_forms() {
 	# Unit 930: each page is there before the script goes on (the server's
 	# answer took 3.4 s once, and the tap went to the page before)
 	sed -i '/^nav /a done 60000' "$FS/script.txt"
-	( cd "$FS" && VITA_SIM_UPLOAD="$FU" VITA_SIM_SCRIPT="$FS/script.txt" \
-		VITA_SIM_OUT="$FS" VITA_SIM_REMOTE_PORT=$FORMS_REMOTE \
-		exec timeout 360 "$NS/nsvita-sim" \
-		"$FB/HTML-multipart-form.html" > "$FS/stdout.log" 2>&1 ) &
-	echo $! >> "$OUT/forms.pids"
-	f_rc=0; wait $! || f_rc=$?
+	# Gate speed: 306 s one after the other, nearly all of it waiting. The pages
+	# do not depend on each other but for the text armed by "type", which each
+	# part sets before its first tap on a field, so the script is cut into three
+	# at two "nav" lines and each part has a simulator (and a card) of its own.
+	# Their logs, in the script's order, are the log the checks read. GATE_SERIAL=1:
+	# one after the other, the same three parts.
+	awk -v d="$FS" 'BEGIN { p = 1 }
+		/^nav .*\/JS-load-budget\.html$/ { p = 2; c++ }
+		/^nav .*\/CSS-700-placeholder\.html$/ { p = 3; c++ }
+		!f[p]++ && p > 1 { print "done 60000" > (d "/script" p ".txt") }
+		{ print > (d "/script" p ".txt") }
+		END { for (p = 1; p < 3; p++) print "quit" > (d "/script" p ".txt"); exit c != 2 }' \
+		"$FS/script.txt" || { echo "the forms script is not in three parts"; return 1; }
+	fpid=
+	for fp in 1 2 3; do
+		fd="$FS/part$fp"; mkdir -p "$fd/ux0:data/VitaBrowser"
+		ln -s "$FS/app0:" "$fd/app0:"
+		echo off > "$fd/ux0:data/VitaBrowser/netlog.cfg"
+		( cd "$fd" && VITA_SIM_UPLOAD="$FU" VITA_SIM_SCRIPT="$FS/script$fp.txt" \
+			VITA_SIM_OUT="$fd" VITA_SIM_REMOTE_PORT=$((FORMS_REMOTE + fp - 1)) \
+			exec timeout 360 "$NS/nsvita-sim" \
+			"$FB/HTML-multipart-form.html" > "$fd/stdout.log" 2>&1 ) &
+		fpid="$fpid $!"; echo $! >> "$OUT/forms.pids"
+		[ "${GATE_SERIAL:-0}" != 1 ] || wait $! || true
+	done
+	f_rc=0
+	for fp in $fpid; do wait $fp || f_rc=$?; done
 	kill $(head -1 "$OUT/forms.pids") 2>/dev/null || true
 	rm -f "$OUT/forms.pids"
+	for fp in 1 2 3; do
+		cat "$FS/part$fp/ux0:data/VitaBrowser/log.txt" >> "$FS/ux0:data/VitaBrowser/log.txt" || f_rc=98
+		cat "$FS/part$fp/ux0:data/VitaBrowser/netsurf.log" >> "$FS/ux0:data/VitaBrowser/netsurf.log" || f_rc=98
+		cat "$FS/part$fp/stdout.log" >> "$FS/stdout.log"
+		cp "$FS/part$fp"/*.png "$FS/" 2>/dev/null || true
+	done
 	echo $f_rc > "$FS/rc"
 }
 # bg_slow: the Vita's-pace autotest's run (checked at its section). Own
@@ -407,12 +444,309 @@ bg_slow937() {
 	kill $SP9 2>/dev/null || true
 }
 
+# Gate speed: every other simulator run of this script (a tap run, a full card, a
+# server of its own ...) used to stand where it is checked, one after the other
+# behind the autotest: 2.5 minutes of waiting with the machine idle. Each is a
+# function side_NAME now, in a run directory and on ports of its own as before.
+# They run beside the autotest, one after the other (card752, the longest, beside
+# them), and side_wait NAME at the place of the check waits for that run's end.
+# A run that stops half way is a failure of its own. GATE_SERIAL=1: in place.
+side_run() {	# NAME...
+	for sd in "$@"; do
+		# not in an || list: set -e must hold inside the run
+		( set -e; "side_$sd" ) > "$OUT/side/$sd.log" 2>&1 &
+		sdp=$!; echo $sdp > "$OUT/side-$sd.pids"
+		sdr=0; wait $sdp || sdr=$?
+		rm -f "$OUT/side-$sd.pids"
+		echo $sdr > "$OUT/side/$sd.rc.tmp"; mv "$OUT/side/$sd.rc.tmp" "$OUT/side/$sd.rc"
+	done
+}
+side_wait() {	# NAME
+	if [ "${GATE_SERIAL:-0}" = 1 ]; then side_run "$1"; fi
+	while [ ! -f "$OUT/side/$1.rc" ] && kill -0 $SIDE_JOBS 2>/dev/null; do sleep 0.2; done
+	[ "$(cat "$OUT/side/$1.rc" 2>/dev/null)" = 0 ] || {
+		tail -5 "$OUT/side/$1.log" 2>/dev/null | sed 's/^/  /'
+		fail "the run of $1 stopped half way (exit $(cat "$OUT/side/$1.rc" 2>/dev/null || echo none))"
+	}
+}
+side_toast698() {
+TM="$OUT/toast698"; rm -rf "$TM"; mkdir -p "$TM/ux0:data/VitaBrowser"
+cp -r "$OUT/run/app0:" "$TM/"; echo off > "$TM/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 2000\npress SELECT CROSS\nwait 700\nshot during\nwait 4000\nshot after\nquit\n' > "$TM/script.txt"
+( cd "$TM" && VITA_SIM_SCRIPT="$TM/script.txt" VITA_SIM_OUT="$TM" VITA_SIM_REMOTE_PORT="${TOAST_REMOTE_PORT:-31186}" \
+	timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/CSS-698-line-height.html > "$TM/stdout.log" 2>&1 ) || true
+}
+side_card752() {
+card752() {	# CASE LAN-PORT
+	local d="$OUT/card752/$1" v rx
+	v="$d/ux0:data/VitaBrowser"; mkdir -p "$v"
+	cp -r "$OUT/run/app0:" "$d/"
+	echo "127.0.0.1:$(($2 + 10))" > "$v/netlog.cfg"
+	printf 'press SELECT SQUARE\nwait 12000\nshot warn\npress CROSS\nwait 700\nshot read\nquit\n' > "$d/script.txt"
+	case $1 in
+	eio) ln -s /proc/self/mem "$v/03-L3-grid.plot" ;;
+	ro) : > "$v/log.txt"; : > "$v/netsurf.log"; chmod 555 "$v" "$d/ux0:data" ;;
+	path) ln -s nowhere/x "$v/02-L2-macsurf-css.plot" ;;
+	esac
+	python3 "$ROOT/tools/vita-netlog.py" --port $(($2 + 10)) --bind 127.0.0.1 \
+		--out "$d/net" --quiet --timeout 60 > "$d/rx.log" 2>&1 & rx=$!
+	sleep 1
+	( cd "$d" && VITA_SIM_SCRIPT="$d/script.txt" VITA_SIM_OUT="$d" VITA_SIM_REMOTE_PORT=$2 \
+		timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/L1-layout-basics.html > "$d/stdout.log" 2>&1 ) || true
+	kill -INT $rx 2>/dev/null || true; wait $rx 2>/dev/null || true
+	chmod -R u+w "$v" "$d/ux0:data" 2>/dev/null || true
+}
+if [ -d "$OUT/card752" ]; then chmod -R u+w "$OUT/card752" 2>/dev/null || true; rm -rf "$OUT/card752"; fi
+cd752p="${CARD_REMOTE_PORT:-31220}"
+cd752j=
+for c in eio ro path; do card752 $c $cd752p & cd752j="$cd752j $!"; cd752p=$((cd752p + 1)); done
+wait $cd752j || true
+}
+side_quit728() {
+# a port of its own: the main autotest has $HP while this runs
+Q7P="${Q728_PORT:-31350}"
+q728="$OUT/quit-728"; rm -rf "$q728"; mkdir -p "$q728/ux0:data/VitaBrowser"
+cp -r "$OUT/run/app0:" "$q728/"
+echo off > "$q728/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 1200\nquit\n' > "$q728/script.txt"
+cat > "$q728/stall.py" <<'PY'
+import http.server, socketserver, sys, time
+T = {'p': 'image/png', 'j': 'text/javascript'}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s):
+        slow = s.path.startswith('/slow')
+        b = b' ' * 20000 if slow else b'<!DOCTYPE html><title>stall</title><img src="/slow1.p" width=10 height=10><script async src="/slow2.j"></script>'
+        s.send_response(200)
+        s.send_header('Content-Type', T[s.path[-1]] if slow else 'text/html')
+        s.send_header('Content-Length', '200000' if slow else str(len(b)))
+        s.end_headers()
+        try:
+            s.wfile.write(b)
+            s.wfile.flush()
+            if slow:
+                time.sleep(15)
+        except OSError:
+            pass
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+PY
+python3 "$q728/stall.py" "$Q7P" > "$q728/server.log" 2>&1 &
+q728h=$!
+sleep 1
+q728rc=0
+( cd "$q728" && VITA_SIM_SCRIPT="$q728/script.txt" VITA_SIM_OUT="$q728" VITA_SIM_REMOTE_PORT=$((Q7P + 1)) \
+	timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$Q7P/" > "$q728/stdout.log" 2>&1 ) || q728rc=$?
+kill $q728h 2>/dev/null || true
+echo $q728rc > "$q728/rc"
+}
+side_tap813() {
+tap813() {	# CASE PORT PAGE SCRIPT
+	local d="$OUT/tap813/$1"
+	mkdir -p "$d/ux0:data/VitaBrowser"; cp -r "$OUT/run/app0:" "$d/"
+	echo off > "$d/ux0:data/VitaBrowser/netlog.cfg"
+	printf '%b\nquit\n' "$4" > "$d/script.txt"
+	( cd "$d" && VITA_SIM_SCRIPT="$d/script.txt" VITA_SIM_OUT="$d" VITA_SIM_REMOTE_PORT=$2 \
+		timeout 60 "$NS/nsvita-sim" "file:///app0:/testpages/$3" > "$d/stdout.log" 2>&1 ) || true
+}
+rm -rf "$OUT/tap813"; j813=
+p813=${TAP813_REMOTE_PORT:-31240}
+t813="settle 2600\ntap 60"
+tap813 parts $p813 JS-813-fragments.html 'settle 6500' & j813="$j813 $!"
+tap813 false $((p813 + 1)) JS-813-taps.html "$t813 20\nsettle 800" & j813="$j813 $!"
+tap813 part $((p813 + 2)) JS-813-taps.html "$t813 60\nsettle 800" & j813="$j813 $!"
+tap813 top $((p813 + 3)) JS-813-taps.html "$t813 100\nsettle 800" & j813="$j813 $!"
+tap813 query $((p813 + 4)) JS-813-taps.html "$t813 140\nsettle 2600" & j813="$j813 $!"
+tap813 both $((p813 + 5)) JS-813-taps.html "$t813 180\nsettle 800" & j813="$j813 $!"
+tap813 label $((p813 + 6)) JS-813-taps.html "$t813 220\nsettle 800" & j813="$j813 $!"
+tap813 back $((p813 + 7)) JS-813-taps.html "$t813 60\nsettle 800\npress L\nsettle 800" & j813="$j813 $!"
+tap813 typed $((p813 + 9)) JS-813-taps.html 'settle 2600\nnav file:///app0:/testpages/JS-813-taps.html#x\nsettle 800' & j813="$j813 $!"
+tap813 coded $((p813 + 10)) 'JS-813-taps.html#%C3%A9' 'settle 2600' & j813="$j813 $!"
+tap813 return $((p813 + 11)) JS-813-taps.html "$t813 60\nsettle 800\nnav file:///app0:/testpages/L1-layout-basics.html\nsettle 900\npress L\nsettle 900" & j813="$j813 $!"
+tap813 branch $((p813 + 12)) L1-layout-basics.html "settle 900\nnav file:///app0:/testpages/L4-flex.html\nsettle 900\npress L\nsettle 900\nnav file:///app0:/testpages/JS-813-taps.html\nsettle 2600" & j813="$j813 $!"
+tap813 stay $((p813 + 8)) 'JS-813-taps.html#x' 'settle 600\ndrag 480 200 480 500\nsettle 2600' & j813="$j813 $!"
+wait $j813 || true
+}
+side_log858() {
+d858="$OUT/log858"; rm -rf "$d858"; mkdir -p "$d858/ux0:data/VitaBrowser"; cp -r "$OUT/run/app0:" "$d858/"
+echo off > "$d858/ux0:data/VitaBrowser/netlog.cfg"; printf 'settle 1500\nquit\n' > "$d858/script.txt"
+( cd "$d858" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d858/script.txt" VITA_SIM_OUT="$d858" VITA_SIM_REMOTE_PORT=${P858:-31236} \
+	timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/JS-858-repeats.html > "$d858/stdout.log" 2>&1 ) || true
+}
+side_card860() {
+d860="$OUT/card860"; rm -rf "$d860"; mkdir -p "$d860/ux0:data/VitaBrowser" "$d860/www"; ln -s "$OUT/run/app0:" "$d860/app0:"; cp "$ROOT"/testpages/pages/JS-860-* "$d860/www/"
+echo off > "$d860/ux0:data/VitaBrowser/netlog.cfg"; j860="$d860/ux0:data/VitaBrowser/jscache"
+run860() { # name, ms to wait
+	printf 'settle %s\nquit\n' "$2" > "$d860/script.txt"
+	( cd "$d860" && VITA_SIM_SCRIPT="$d860/script.txt" VITA_SIM_OUT="$d860" VITA_SIM_REMOTE_PORT=${P860:-31237} timeout 60 "$NS/nsvita-sim" "file://$d860/www/JS-860-card.html" > "$d860/$1.out" 2>&1 ) || true
+	mv "$d860/ux0:data/VitaBrowser/netsurf.log" "$d860/$1.log" 2>/dev/null || true
+	echo "$1: $(grep -o 'title: SC860.*' "$d860/$1.log" | tail -1 | cut -c15-), $(grep -c 'script cache: 1 scripts' "$d860/$1.log" || true) from the card, $(grep 'script cache: written' "$d860/$1.log" | grep -vc 'written, [0-9][0-9][0-9] KiB' || true) written, $(grep -c 'is damaged' "$d860/$1.log" || true) damaged"
+}
+{ run860 first 3400; run860 again 600
+  f860=$(ls "$j860"/*.qbc 2>/dev/null | grep -v 'builtin.qbc' | head -1); python3 - "$f860" <<'PY'
+import sys
+b=bytearray(open(sys.argv[1],'rb').read()); b[len(b)//2]^=0x55; open(sys.argv[1],'wb').write(b)
+PY
+  run860 damaged 600; head -c 3000 "$f860" > "$f860.x"; mv "$f860.x" "$f860"; run860 short 600; run860 anew 3400
+  sed -i "s/'a global let'/'A GLOBAL LET'/" "$d860/www/JS-860-lib.js"; run860 changed 600; } > "$d860/result" 2>&1
+}
+side_full861() {
+d861="$OUT/full861"; rm -rf "$d861"; mkdir -p "$d861/ux0:data/VitaBrowser" "$d861/www"; ln -s "$OUT/run/app0:" "$d861/app0:"
+echo off > "$d861/ux0:data/VitaBrowser/netlog.cfg"; p861=${P861:-31238}
+gcc -shared -fPIC -O2 -o "$d861/memcap.so" "$ROOT/tools/vita-sim/memcap.c" -ldl
+for m861 in objects elements inner canvases loop; do cp "$ROOT/testpages/pages/JS-861-full.html" "$d861/www/JS-861-full-$m861.html"; done
+python3 - "$d861/www" "$((p861 + 1))" <<'PY'
+import sys
+w, port = sys.argv[1:]
+row = '<div class=c%d><b>row %d</b> <i>text</i></div>\n'
+body = ''.join(row % (i % 200, i) for i in range(30000))
+open(w + '/big.html', 'w').write('<!DOCTYPE html><title>FM861: big</title><body>' + body * 20)
+for i in range(4):	# its script never comes: it is left while it loads
+	open(w + '/left%d.html' % i, 'w').write('<!DOCTYPE html><title>left</title><body>' + body +
+		'<script src="http://127.0.0.1:%s/never%d.js"></script>' % (port, i))
+for i in range(2):
+	open(w + '/small%d.html' % i, 'w').write('<!DOCTYPE html><title>small</title><body><p>small<script>document.title = "FM861: small " + (6 * 13)</script>')
+PY
+python3 -c 'import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(64); time.sleep(180)' "$((p861 + 1))" & l861=$!
+run861() { # name, MiB of heap, first page; the script on stdin
+	mkdir -p "$d861/$1"; cat > "$d861/$1/script.txt"; ln -sfn "$d861/app0:" "$d861/$1/app0:"; cp -r "$d861/ux0:data" "$d861/$1/"
+	( cd "$d861/$1" && LD_PRELOAD="$d861/memcap.so" VITA_SIM_HEAP_MB=$2 VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d861/$1/script.txt" VITA_SIM_OUT="$d861/$1" \
+		VITA_SIM_REMOTE_PORT=$4 timeout 150 "$NS/nsvita-sim" "file://$d861/www/$3" > "$d861/$1/out" 2>&1; echo "ended $?" > "$d861/$1/rc" ) || true
+}
+w861="file://$d861/www"
+{ n861=0; for m861 in elements inner canvases loop big; do n861=$((n861 + 1)); echo "seen $n861 45000 the page is gone, reserve back"; case $m861 in big) echo "nav $w861/big.html";; *) echo "nav $w861/JS-861-full-$m861.html";; esac; done
+  printf 'seen 6 45000 the page is gone, reserve back\nnav %s/small0.html\nwait 300\ndone 5000\nsettle 100\nquit\n' "$w861"; } | run861 full 160 JS-861-full-objects.html $p861 &
+{ for m861 in 1 2 3; do printf 'wait 1200\nnav %s/left%s.html\n' "$w861" $m861; done; printf 'wait 1200\nnav %s/small0.html\nwait 700\ndone 5000\nwait 600\nnav %s/small1.html\nwait 300\ndone 5000\nquit\n' "$w861" "$w861"; } | run861 left 2000 left0.html $((p861 + 2)) &
+wait %% 2>/dev/null || true; wait $! 2>/dev/null || true
+while kill -0 $l861 2>/dev/null && ! { [ -s "$d861/full/rc" ] && [ -s "$d861/left/rc" ]; }; do sleep 0.2; done; kill $l861 2>/dev/null || true
+}
+side_fail862() {
+d862="$OUT/fail862"; rm -rf "$d862"; mkdir -p "$d862"
+run862() { # number
+	w="$d862/$1"; mkdir -p "$w/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$w/app0:"; echo off > "$w/ux0:data/VitaBrowser/netlog.cfg"; printf 'settle 200\nquit\n' > "$w/script.txt"
+	( cd "$w" && VITA_QJS_FAIL=$((150 + $1 % 4 * 280)):$1 VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$w/script.txt" VITA_SIM_OUT="$w" VITA_SIM_REMOTE_PORT=$((${P862:-31250} + $1)) \
+		timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/JS-862-natives.html > "$w/out" 2>&1; echo "ended $?" > "$w/rc" ) || true
+}
+for i862 in 1 2 3 4 5 6 7 8 9 10 11 12; do run862 $i862 & p862="${p862:-} $!"; done; wait $p862
+}
+side_once864() {
+d864="$OUT/once864"; rm -rf "$d864"; mkdir -p "$d864/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$d864/app0:"; echo off > "$d864/ux0:data/VitaBrowser/netlog.cfg"; p864=${P864:-31270}
+cat > "$d864/server.py" <<'PY'
+import collections, email.utils, http.server, json, sys, time
+page = open(sys.argv[2], 'rb').read(); count = collections.Counter()
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+    def log_message(self, *a): pass
+    def do_GET(self):
+        n = self.path.split('?')[0].split('/')[-1]; h = {}
+        if n == 'JS-864-once.html': b, t = page, 'text/html'
+        elif '/864/' not in self.path: b, t = b'', 'text/plain'
+        elif n == 'counts': b, t = json.dumps(count).encode(), 'application/json'
+        else:
+            count[n] += 1; b, t = b'x', 'text/plain'
+            if n.endswith('.js'): b, t = b'window.ran = (window.ran || 0) + 1;', 'text/javascript'
+            if n.endswith('.css'): b, t = b'h1 { color: rgb(1, 2, 3) }', 'text/css'
+            if n.endswith('.svg'): b, t = b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>', 'image/svg+xml'
+            if n == 'there.svg': b, t = b'<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>', 'image/svg+xml'
+            if n == 'nocache.js': h = {'Cache-Control': 'no-cache'}
+            elif n != 'ping': h = {'Age': '5000', 'Last-Modified': email.utils.formatdate(time.time() - 10800, usegmt=True)}
+        self.send_response(302 if n == 'moved' else 200)
+        if n == 'moved': self.send_header('Location', 'there.svg')
+        for k, v in dict(h, **{'Content-Type': t, 'Content-Length': str(len(b))}).items(): self.send_header(k, v)
+        self.end_headers(); self.wfile.write(b)
+class S(http.server.ThreadingHTTPServer): daemon_threads = True
+S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+PY
+timeout 80 python3 "$d864/server.py" $p864 "$ROOT/testpages/pages/JS-864-once.html" > "$d864/server.log" 2>&1 & l864=$!; sleep 0.7
+printf 'wait 100\ndone 10000\nsettle 1500\nquit\n' > "$d864/script.txt"
+( cd "$d864" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d864/script.txt" VITA_SIM_OUT="$d864" VITA_SIM_REMOTE_PORT=$((p864 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p864/JS-864-once.html" > "$d864/out" 2>&1 ) || true
+# ... and a page that fails while it loads is followed by the error page, whose style sheets it has just used
+f864="$d864/fail"; mkdir -p "$f864/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$f864/app0:"; echo off > "$f864/ux0:data/VitaBrowser/netlog.cfg"
+( cd "$f864" && VITA_SIM_SCRIPT="$d864/script.txt" VITA_SIM_OUT="$f864" VITA_SIM_REMOTE_PORT=$((p864 + 2)) timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/CSS-select-fail.html" > "$f864/out" 2>&1 ) || true
+kill $l864 2>/dev/null || true
+}
+side_maps865() {
+m865="$OUT/maps865"; rm -rf "$m865"; mkdir -p "$m865/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$m865/app0:"; echo off > "$m865/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 1200\ntap 50 90\nsettle 300\ntap 150 90\nsettle 300\ntap 80 180\nsettle 300\ntap 150 190\nsettle 300\ntap 320 140\nsettle 300\ntap 540 140\nsettle 300\nshot a\nquit\n' > "$m865/script.txt"
+c865=0; ( cd "$m865" && VITA_SIM_SCRIPT="$m865/script.txt" VITA_SIM_OUT="$m865" VITA_SIM_REMOTE_PORT=${P865:-31280} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-865-maps.html" > "$m865/out" 2>&1 ) || c865=$?
+echo $c865 > "$m865/rc"
+}
+side_late868() {
+l868="$OUT/late868"; rm -rf "$l868"; mkdir -p "$l868/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$l868/app0:"; echo off > "$l868/ux0:data/VitaBrowser/netlog.cfg"; p868=${P868:-31310}
+python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" --http $p868 > "$l868/server.log" 2>&1 & s868=$!; sleep 0.7
+printf 'wait 100\ndone 10000\nseen 1 8000 passed\nquit\n' > "$l868/script.txt"
+c868=0; ( cd "$l868" && VITA_SIM_SCRIPT="$l868/script.txt" VITA_SIM_OUT="$l868" VITA_SIM_REMOTE_PORT=$((p868 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p868/JS-868-late-sheet.html" > "$l868/out" 2>&1 ) || c868=$?
+kill $s868 2>/dev/null || true
+echo $c868 > "$l868/rc"
+}
+side_h2_869() {
+q869="$OUT/h2-869"; rm -rf "$q869"; mkdir -p "$q869/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q869/app0:"; echo off > "$q869/ux0:data/VitaBrowser/netlog.cfg"; p869=${P869:-31320}
+node "$ROOT/tools/vita-sim/h2d.js" $p869 "$T/leaf.pem" "$T/leaf.key" "$ROOT/testpages/pages/JS-869-h2.html" > "$q869/server.log" 2>&1 & l869=$!; sleep 0.7
+printf 'wait 100\ndone 15000\nseen 1 12000 silent\nshot a\nquit\n' > "$q869/script.txt"
+( cd "$q869" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$q869/script.txt" VITA_SIM_OUT="$q869" VITA_SIM_REMOTE_PORT=$((p869 + 3)) timeout 60 "$NS/nsvita-sim" "https://127.0.0.1:$p869/" > "$q869/out" 2>&1 ) || true
+kill $l869 2>/dev/null || true
+}
+side_late873() {
+q873="$OUT/late-873"; rm -rf "$q873"; mkdir -p "$q873/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q873/app0:"; echo off > "$q873/ux0:data/VitaBrowser/netlog.cfg"; p873=${P873:-31340}
+python3 "$ROOT/tools/vita-sim/lateconn.py" $p873 7.5 "$ROOT/testpages/pages/JS-873-late.html" > "$q873/server.log" 2>&1 & l873=$!; sleep 0.7
+printf 'wait 100\ndone 15000\nquit\n' > "$q873/script.txt"
+( cd "$q873" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$q873/script.txt" VITA_SIM_OUT="$q873" VITA_SIM_REMOTE_PORT=$((p873 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p873/" > "$q873/out" 2>&1 ) || true
+kill $l873 2>/dev/null || true
+}
+side_setup876() {
+q876="$OUT/setup-876"; rm -rf "$q876"; mkdir -p "$q876/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q876/app0:"; echo off > "$q876/ux0:data/VitaBrowser/netlog.cfg"
+printf '%s\n' 'settle 900' 'settle 3500' 'wait 200' 'quit' > "$q876/s1"; printf '%s\n' 'settle 900' 'quit' > "$q876/s2"
+start876() {
+	rm -f "$q876/ux0:data/VitaBrowser/netsurf.log" "$q876/ux0:data/VitaBrowser/log.txt"
+	( cd "$q876" && VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q876/$1" VITA_SIM_OUT="$q876" VITA_SIM_REMOTE_PORT=${P876:-31342} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-875-shape.html" > "$q876/out" 2>&1 ) || true
+	l876="$q876/ux0:data/VitaBrowser/netsurf.log"; r876="$(grep -aho 'gw title: F875: [0-9].*' "$q876/ux0:data/VitaBrowser/"*.log "$q876/out" | tail -1), $(grep -ao 'LIFE script cache: .*' "$l876" | sed 's/^LIFE script cache: //; s/ in [0-9]* us//; s/ux0:.*\///; s/[0-9]* KiB/n KiB/; s/^[0-9]* setup/n setup/' | tr '\n' ';')"
+	u876=$(sed -n 's/.*LIFE vita_polyfill: \([0-9]*\) us.*/\1/p' "$l876" | head -1)
+}
+b876="$q876/ux0:data/VitaBrowser/jscache/builtin.qbc"
+start876 s1; r876a=$r876 u876a=$u876
+start876 s2; r876b=$r876 u876b=$u876
+[ ! -f "$b876" ] || printf 'XXXX' | dd of="$b876" bs=1 seek=400000 conv=notrunc 2>/dev/null
+start876 s2
+for v876 in r876a u876a r876b u876b r876; do eval "printf '%s\n' \"\$$v876\""; done > "$q876/results"
+}
+side_imports878() {
+q878="$OUT/imports-878"; rm -rf "$q878"; mkdir -p "$q878/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q878/app0:"; echo off > "$q878/ux0:data/VitaBrowser/netlog.cfg"; p878=${P878:-31344}
+python3 "$ROOT/tools/vita-sim/modsrv.py" $p878 100 "$ROOT/testpages/pages/JS-878-imports.html" > "$q878/server.log" 2>&1 & l878=$!; sleep 0.7
+printf 'wait 100\ndone 15000\nsettle 4000\nquit\n' > "$q878/script.txt"
+( cd "$q878" && VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q878/script.txt" VITA_SIM_OUT="$q878" VITA_SIM_REMOTE_PORT=$((p878 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p878/" > "$q878/out" 2>&1 ) || true
+kill $l878 2>/dev/null || true; wait $l878 2>/dev/null || true
+}
+side_check879() {
+q879="$OUT/check-879"; rm -rf "$q879"; mkdir -p "$q879/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q879/app0:"; echo off > "$q879/ux0:data/VitaBrowser/netlog.cfg"
+printf 'settle 3000\nquit\n' > "$q879/s"
+( cd "$q879" && VITA_LAYOUT_CHECK=1 VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q879/s" VITA_SIM_OUT="$q879" VITA_SIM_REMOTE_PORT=${P879:-31346} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-879-kept.html" > "$q879/out" 2>&1 ) || true
+}
+side_session962() {
+rm -rf "$OUT/run/session962"
+timeout 150 python3 "$ROOT/tools/vita-sim/session.py" gate --bin "$NS/nsvita-sim" --out "$OUT/run/session962" --timeout 140 > "$OUT/session962.log" 2>&1 || true
+}
+side_late964() {
+L9="$OUT/late964"; rm -rf "$L9"; mkdir -p "$L9/ux0:data/VitaBrowser"; cp -r "$A" "$L9/"; echo off > "$L9/ux0:data/VitaBrowser/netlog.cfg"
+u964=file:///app0:/testpages/JS-964-late-script.html
+printf 'done 9000\nsettle 1500\nnav %s?type\ndone 9000\nsettle 1500\ntype typed\ntap 100 26\nsettle 1000\ntap 457 89\nsettle 1500\nnav %s?send\ndone 9000\nsettle 1800\nquit\n' \
+	$u964 $u964 > "$L9/script.txt"
+lrc=0
+( cd "$L9" && VITA_SIM_SCRIPT="$L9/script.txt" VITA_SIM_OUT="$L9" VITA_SIM_REMOTE_PORT="${LATE_REMOTE_PORT:-31224}" \
+	timeout 90 "$NS/nsvita-sim" $u964 > "$L9/stdout.log" 2>&1 ) || lrc=$?
+echo $lrc > "$L9/rc"
+}
+SIDE_JOBS=; rm -rf "$OUT/side"; mkdir -p "$OUT/side"
 FORMS_JOB=; SLOW_JOB=; SLOW937_JOB=
 if [ "${GATE_SERIAL:-0}" != 1 ]; then
 	bg_forms > "$OUT/bg-forms.log" 2>&1 & FORMS_JOB=$!
 	bg_slow > "$OUT/bg-slow.log" 2>&1 & SLOW_JOB=$!
 	bg_slow937 > "$OUT/bg-slow937.log" 2>&1 & SLOW937_JOB=$!
-	BG_JOBS="$FORMS_JOB $SLOW_JOB $SLOW937_JOB"
+	side_run card752 & SIDE_JOBS=$!
+	side_run toast698 quit728 tap813 log858 card860 full861 fail862 once864 maps865 late868 h2_869 late873 setup876 imports878 check879 session962 late964 & SIDE_JOBS="$SIDE_JOBS $!"
+	BG_JOBS="$FORMS_JOB $SLOW_JOB $SLOW937_JOB $SIDE_JOBS"
 	echo "  (forms + Vita's-pace runs started in the background: jobs $BG_JOBS)"
 fi
 
@@ -1655,6 +1989,49 @@ rm -rf "$OUT/pageseg"
 python3 "$ROOT/tools/vita-sim/split-pages.py" "$R/netsurf.log" "$OUT/pageseg" \
 	|| fail "splitting the engine log by page"
 pgseg() { cat "$OUT/pageseg/$1" 2>/dev/null || true; }
+# alone: the other runs of this script have ended, and for up to a minute this waits
+# until at least half of the machine's cores had nothing to do for two seconds
+idle_half() {
+	awk '/^cpu / { b[FNR != NR] = $5 + $6; t = 0; for (i = 2; i <= NF; i++) t += $i; a[FNR != NR] = t }
+		END { exit !(a[1] > a[0] && (b[1] - b[0]) / (a[1] - a[0]) >= 0.5) }' "$1" "$2"
+}
+alone() {
+	while kill -0 "${FORMS_JOB:-0x}" 2>/dev/null || kill -0 "${SLOW_JOB:-0x}" 2>/dev/null ||
+		{ [ -n "$SIDE_JOBS" ] && kill -0 $SIDE_JOBS 2>/dev/null; }; do sleep 1; done
+	al=0
+	while [ $al -lt 30 ]; do
+		cat /proc/stat > "$OUT/stat.a"; sleep 2; cat /proc/stat > "$OUT/stat.b"
+		! idle_half "$OUT/stat.a" "$OUT/stat.b" || return 0
+		al=$((al + 1))
+	done
+}
+# late_again PAGE LATE: a page that measures host time and whose title is, from its
+# first letter to its last, LATE (a pattern): every answer right, only the time over
+# the page's limit. It is loaded ONCE more, alone, by a fresh worker, and that load's
+# log takes the first one's place for the check below it. The limit is the page's own
+# and does not move: a real slowdown is late twice. A crash, a wrong answer or no
+# result is none of this: it fails at once. (JS-872-select: 191 ms in the median of
+# 96 gates, limit 330, but 341 and 680 beside other work.)
+late_again() {
+	la_t=$(pgseg "$1" | grep -ao 'gw title: .*' | tail -1)
+	printf '%s\n' "$la_t" | grep -qx "gw title: $2" || return 0
+	la_u=$(sed -n "s/^$1 //p" "$OUT/run/ux0:data/VitaBrowser/nettest.txt" | head -1)
+	[ -n "$la_u" ] || return 0
+	echo "  $1: ${la_t#gw title: }: only the time -- measured once more, alone"
+	alone
+	la_d="$OUT/late-again/$1"; rm -rf "$la_d"; mkdir -p "$la_d/ux0:data/VitaBrowser"
+	ln -s "$OUT/run/app0:" "$la_d/app0:"
+	echo off > "$la_d/ux0:data/VitaBrowser/netlog.cfg"
+	echo "$1 $la_u" > "$la_d/ux0:data/VitaBrowser/nettest.txt"
+	( cd "$la_d" && VITA_SIM_SHARD=0-0 VITA_SIM_AUTOTEST=1 VITA_SIM_ENGINE_LOG_CAP=256 \
+		VITA_SETTLE_EXTRA_MS="${VITA_SETTLE_EXTRA_MS:-7000}" \
+		timeout 120 "$NS/nsvita-sim" > "$la_d/stdout.log" 2>&1 ) || \
+		{ echo "  $1 again: the run ended with an error"; return 0; }
+	python3 "$ROOT/tools/vita-sim/split-pages.py" "$la_d/ux0:data/VitaBrowser/netsurf.log" "$la_d/seg" > /dev/null
+	la_t=$(grep -ao 'gw title: .*' "$la_d/seg/$1" 2>/dev/null | tail -1)
+	echo "  $1 again: ${la_t:-no result}"
+	[ -z "$la_t" ] || cp "$la_d/seg/$1" "$OUT/pageseg/$1"
+}
 FAILS="$OUT/failed-checks.txt"; : > "$FAILS"	# see fail()
 body() { tail -n +2 "$1"; }	# line 1 names the dump
 body "$R/01-L1-layout-basics.plot" > "$OUT/l1.body"
@@ -2120,9 +2497,7 @@ if [ -z "$rsr" ]; then
 fi
 echo "  JS-reflow-stall: ${rsr:-no summary}"
 [ -n "$rsp" ] && { grep -o 'STR [0-9]* [0-9] .* FAIL' "$rsp" | sed 's/^STR /  /' || true; }
-rsl=$(awk '/page [0-9]*\/[0-9]* NET-js-reflow-stall: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null)
+rsl=$(pgseg NET-js-reflow-stall)
 rs_local=$(printf '%s\n' "$rsl" | grep -c 'LIFE relayout local: [+-][0-9]* px in' || true)
 rs_full=$(printf '%s\n' "$rsl" | grep -c 'LIFE relayout local: full reflow instead' || true)
 rs_max=$(printf '%s\n' "$rsl" | sed -n 's/.*LIFE relayout local: [+-][0-9]* px in \([0-9]*\) us.*/\1/p' | sort -n | tail -1)
@@ -2694,9 +3069,7 @@ echo "  JS-sanitize: ${szr:-no summary}"
 # log must show the local rebuilds (and the block-level one declined).
 csp2=$(ls "$R"/*NET-js-class-stall*.plot 2>/dev/null)
 clr=$(sed -n 's/.*STR \(CLASSSTALL: [0-9]*\/[0-9]* passed\).*/\1/p' $csp2 2>/dev/null | head -1)
-cll=$(awk '/page [0-9]*\/[0-9]* NET-js-class-stall: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null | grep -c 'LIFE rebuild local: rebuilt and laid out' || true)
+cll=$(pgseg NET-js-class-stall | grep -c 'LIFE rebuild local: rebuilt and laid out' || true)
 echo "  JS-class-stall: ${clr:-no summary}; ${cll} class changes rebuilt locally"
 [ -n "$csp2" ] && grep -aho 'STR [0-9] [^"]*FAIL' $csp2 | sort -u | sed 's/^STR /  /'
 # (each page writes its summary once, at the end: it is in whichever of
@@ -3632,11 +4005,8 @@ echo "  CSS-698-line-height: ${xx698r:-no result} (XX698: 19/19 passed)"
 # Unit 698: a timed message (SELECT+CROSS: 1.5 s) leaves an idle page. Its
 # panel covers 190,245 while it shows; before, it stayed until something
 # else repainted.
-TM="$OUT/toast698"; rm -rf "$TM"; mkdir -p "$TM/ux0:data/VitaBrowser"
-cp -r "$OUT/run/app0:" "$TM/"; echo off > "$TM/ux0:data/VitaBrowser/netlog.cfg"
-printf 'settle 2000\npress SELECT CROSS\nwait 700\nshot during\nwait 4000\nshot after\nquit\n' > "$TM/script.txt"
-( cd "$TM" && VITA_SIM_SCRIPT="$TM/script.txt" VITA_SIM_OUT="$TM" VITA_SIM_REMOTE_PORT="${TOAST_REMOTE_PORT:-31186}" \
-	timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/CSS-698-line-height.html > "$TM/stdout.log" 2>&1 ) || true
+TM="$OUT/toast698"
+side_wait toast698
 tm698=$(for s in during after; do python3 "$ROOT/tools/vita-sim/png-pixel.py" "$TM/$s.png" 190,245 2>/dev/null | awk '{printf "%s,%s,%s ", $2, $3, $4}'; done)
 echo "  timed message on an idle page: ${tm698:-none} (32,32,32 255,255,255 )"
 [ "$tm698" = "32,32,32 255,255,255 " ] || fail "a timed message leaves an idle page"
@@ -3647,30 +4017,7 @@ echo "  timed message on an idle page: ${tm698:-none} (32,32,32 255,255,255 )"
 # test does not start); "path" has one bad path on a good card (the test
 # goes on). After a failure the reason goes out over the network only, so
 # the log is read at a receiver.
-card752() {	# CASE LAN-PORT
-	local d="$OUT/card752/$1" v rx
-	v="$d/ux0:data/VitaBrowser"; mkdir -p "$v"
-	cp -r "$OUT/run/app0:" "$d/"
-	echo "127.0.0.1:$(($2 + 10))" > "$v/netlog.cfg"
-	printf 'press SELECT SQUARE\nwait 12000\nshot warn\npress CROSS\nwait 700\nshot read\nquit\n' > "$d/script.txt"
-	case $1 in
-	eio) ln -s /proc/self/mem "$v/03-L3-grid.plot" ;;
-	ro) : > "$v/log.txt"; : > "$v/netsurf.log"; chmod 555 "$v" "$d/ux0:data" ;;
-	path) ln -s nowhere/x "$v/02-L2-macsurf-css.plot" ;;
-	esac
-	python3 "$ROOT/tools/vita-netlog.py" --port $(($2 + 10)) --bind 127.0.0.1 \
-		--out "$d/net" --quiet --timeout 60 > "$d/rx.log" 2>&1 & rx=$!
-	sleep 1
-	( cd "$d" && VITA_SIM_SCRIPT="$d/script.txt" VITA_SIM_OUT="$d" VITA_SIM_REMOTE_PORT=$2 \
-		timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/L1-layout-basics.html > "$d/stdout.log" 2>&1 ) || true
-	kill -INT $rx 2>/dev/null || true; wait $rx 2>/dev/null || true
-	chmod -R u+w "$v" "$d/ux0:data" 2>/dev/null || true
-}
-if [ -d "$OUT/card752" ]; then chmod -R u+w "$OUT/card752" 2>/dev/null || true; rm -rf "$OUT/card752"; fi
-cd752p="${CARD_REMOTE_PORT:-31220}"
-cd752j=
-for c in eio ro path; do card752 $c $cd752p & cd752j="$cd752j $!"; cd752p=$((cd752p + 1)); done
-wait $cd752j || true
+side_wait card752
 cd752bad=
 for c in eio ro path; do
 	d="$OUT/card752/$c"; v="$d/ux0:data/VitaBrowser"
@@ -3962,40 +4309,9 @@ echo "  CSS-721-clip: ${s721h:-no result} (CL721 hits passed); [$s721b]"
 # Unit 728: quit while a picture and a script hang half way through. Both
 # downloads are ended before the fetchers close (before: the script was not, and
 # about 1 quit in 17 ended in an assertion).
-q728="$OUT/quit-728"; rm -rf "$q728"; mkdir -p "$q728/ux0:data/VitaBrowser"
-cp -r "$OUT/run/app0:" "$q728/"
-echo off > "$q728/ux0:data/VitaBrowser/netlog.cfg"
-printf 'settle 1200\nquit\n' > "$q728/script.txt"
-cat > "$q728/stall.py" <<'PY'
-import http.server, socketserver, sys, time
-T = {'p': 'image/png', 'j': 'text/javascript'}
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(s):
-        slow = s.path.startswith('/slow')
-        b = b' ' * 20000 if slow else b'<!DOCTYPE html><title>stall</title><img src="/slow1.p" width=10 height=10><script async src="/slow2.j"></script>'
-        s.send_response(200)
-        s.send_header('Content-Type', T[s.path[-1]] if slow else 'text/html')
-        s.send_header('Content-Length', '200000' if slow else str(len(b)))
-        s.end_headers()
-        try:
-            s.wfile.write(b)
-            s.wfile.flush()
-            if slow:
-                time.sleep(15)
-        except OSError:
-            pass
-class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
-PY
-python3 "$q728/stall.py" "$HP" > "$q728/server.log" 2>&1 &
-q728h=$!
-sleep 1
-q728rc=0
-( cd "$q728" && VITA_SIM_SCRIPT="$q728/script.txt" VITA_SIM_OUT="$q728" \
-	timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$HP/" > "$q728/stdout.log" 2>&1 ) || q728rc=$?
-kill $q728h 2>/dev/null || true
+q728="$OUT/quit-728"
+side_wait quit728
+q728rc=$(cat "$q728/rc" 2>/dev/null || echo 99)
 q728s=$(grep -c 'GET /slow' "$q728/server.log" || true)
 q728a=$(grep -ach 'active users at quit' "$q728/ux0:data/VitaBrowser/netsurf.log" || true)
 echo "  quit while downloading: exit $q728rc, $q728s downloads open, ${q728a:-?} fetchers left with one (0, 2, 0)"
@@ -4656,31 +4972,7 @@ s813=$(pgseg JS-813-return-false | sed -n 's/.*\(RF813: [0-9]*\/[0-9]* passed\).
 echo "  JS-813-return-false: ${s813:-no result} (RF813: 148/148 passed)"
 pgseg JS-813-return-false | grep -o '\[js\] RF813 FAIL.*' | head -5 | cut -c1-300 | sed 's/^/  /' || true
 [ "$s813" = "RF813: 148/148 passed" ] || fail "what handlers return (JS-813-return-false)"
-tap813() {	# CASE PORT PAGE SCRIPT
-	local d="$OUT/tap813/$1"
-	mkdir -p "$d/ux0:data/VitaBrowser"; cp -r "$OUT/run/app0:" "$d/"
-	echo off > "$d/ux0:data/VitaBrowser/netlog.cfg"
-	printf '%b\nquit\n' "$4" > "$d/script.txt"
-	( cd "$d" && VITA_SIM_SCRIPT="$d/script.txt" VITA_SIM_OUT="$d" VITA_SIM_REMOTE_PORT=$2 \
-		timeout 60 "$NS/nsvita-sim" "file:///app0:/testpages/$3" > "$d/stdout.log" 2>&1 ) || true
-}
-rm -rf "$OUT/tap813"; j813=
-p813=${TAP813_REMOTE_PORT:-31240}
-t813="settle 2600\ntap 60"
-tap813 parts $p813 JS-813-fragments.html 'settle 6500' & j813="$j813 $!"
-tap813 false $((p813 + 1)) JS-813-taps.html "$t813 20\nsettle 800" & j813="$j813 $!"
-tap813 part $((p813 + 2)) JS-813-taps.html "$t813 60\nsettle 800" & j813="$j813 $!"
-tap813 top $((p813 + 3)) JS-813-taps.html "$t813 100\nsettle 800" & j813="$j813 $!"
-tap813 query $((p813 + 4)) JS-813-taps.html "$t813 140\nsettle 2600" & j813="$j813 $!"
-tap813 both $((p813 + 5)) JS-813-taps.html "$t813 180\nsettle 800" & j813="$j813 $!"
-tap813 label $((p813 + 6)) JS-813-taps.html "$t813 220\nsettle 800" & j813="$j813 $!"
-tap813 back $((p813 + 7)) JS-813-taps.html "$t813 60\nsettle 800\npress L\nsettle 800" & j813="$j813 $!"
-tap813 typed $((p813 + 9)) JS-813-taps.html 'settle 2600\nnav file:///app0:/testpages/JS-813-taps.html#x\nsettle 800' & j813="$j813 $!"
-tap813 coded $((p813 + 10)) 'JS-813-taps.html#%C3%A9' 'settle 2600' & j813="$j813 $!"
-tap813 return $((p813 + 11)) JS-813-taps.html "$t813 60\nsettle 800\nnav file:///app0:/testpages/L1-layout-basics.html\nsettle 900\npress L\nsettle 900" & j813="$j813 $!"
-tap813 branch $((p813 + 12)) L1-layout-basics.html "settle 900\nnav file:///app0:/testpages/L4-flex.html\nsettle 900\npress L\nsettle 900\nnav file:///app0:/testpages/JS-813-taps.html\nsettle 2600" & j813="$j813 $!"
-tap813 stay $((p813 + 8)) 'JS-813-taps.html#x' 'settle 600\ndrag 480 200 480 500\nsettle 2600' & j813="$j813 $!"
-wait $j813 || true
+side_wait tap813
 got813=$(grep -ao 'FR813: [0-9]*/[0-9]* passed' "$OUT/tap813/parts/ux0:data/VitaBrowser/netsurf.log" | tail -1 || true)
 echo "  JS-813-fragments: ${got813:-no result} (FR813: 30/30 passed)"
 grep -ao '\[js\] FR813 FAIL.*' "$OUT/tap813/parts/ux0:data/VitaBrowser/netsurf.log" | head -5 | cut -c1-300 | sed 's/^/  /' || true
@@ -5005,10 +5297,8 @@ echo "  JS-857-moved: ${r857:-no result} (MV857: 27/27 passed), $p857 only paint
 pgseg JS-857-moved | grep -o '\[js\] FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r857" = "MV857: 27/27 passed" ] && [ "$p857" -ge 45 ] || fail "boxes moved by a script"
 # Unit 858: a page that moves a box 3,000 times, says 5,000 things and sets its title 200 times, with the log as it is on the console.
-d858="$OUT/log858"; rm -rf "$d858"; mkdir -p "$d858/ux0:data/VitaBrowser"; cp -r "$OUT/run/app0:" "$d858/"
-echo off > "$d858/ux0:data/VitaBrowser/netlog.cfg"; printf 'settle 1500\nquit\n' > "$d858/script.txt"
-( cd "$d858" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d858/script.txt" VITA_SIM_OUT="$d858" VITA_SIM_REMOTE_PORT=31236 \
-	timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/JS-858-repeats.html > "$d858/stdout.log" 2>&1 ) || true
+d858="$OUT/log858"
+side_wait log858
 e858="$d858/ux0:data/VitaBrowser/netsurf.log"; g858="$d858/ux0:data/VitaBrowser/log.txt"
 t858=$(grep -o 'gw title: LR858.*' "$g858" 2>/dev/null | tail -1)
 m858=$(grep -c 'in place, only painted' "$e858" 2>/dev/null || true); s858=$(grep -c '\[js\] said ' "$e858" 2>/dev/null || true)
@@ -5017,25 +5307,13 @@ k858=$(( $(cat "$e858" "$g858" 2>/dev/null | wc -c) / 1024 ))
 echo "  JS-858-repeats: ${t858:-no result} (gw title: LR858: 3000 moves); logged: $m858 moves (300 to 310), $s858 things said (2900 to 3010), $h858 times that lines are held back (4 or more), $c858 steps of the cache (0), $k858 KiB (400 or less)"
 [ "$t858" = "gw title: LR858: 3000 moves" ] && [ "${m858:-0}" -ge 300 ] && [ "$m858" -le 310 ] && [ "${s858:-0}" -ge 2900 ] && [ "$s858" -le 3010 ] && [ "${h858:-0}" -ge 4 ] && [ "$c858" = 0 ] && [ "$k858" -le 400 ] || fail "the logs of a page that repeats itself"
 # Unit 859: a long paragraph with automatic hyphens (1.4 s before; the breaks of 2,628 words are checked at CSS-hyphens).
+late_again JS-859-hyphens 'HY859: heights as they should be, 3200 words laid out too slowly: [0-9]* ms'
 t859=$(pgseg JS-859-hyphens | sed -n 's/.*\[js\] \(HY859: .*\) ([0-9.]* ms, \([0-9.]* ms\)).*/\1; \2/p' | tail -1)
 echo "  JS-859-hyphens: ${t859:-no result} (HY859: heights as they should be, 3200 words laid out in less than 600 ms)"
 case "$t859" in "HY859: heights as they should be, 3200 words laid out in less than 600 ms;"*) ;; *) fail "a long paragraph with hyphens" ;; esac
 # Unit 860: a script from the card, compiled: the page opened with an empty card, again, with the kept file damaged, cut short, and with the script changed. Not counted: the setup scripts of unit 876, some hundred KiB.
-d860="$OUT/card860"; rm -rf "$d860"; mkdir -p "$d860/ux0:data/VitaBrowser" "$d860/www"; ln -s "$OUT/run/app0:" "$d860/app0:"; cp "$ROOT"/testpages/pages/JS-860-* "$d860/www/"
-echo off > "$d860/ux0:data/VitaBrowser/netlog.cfg"; j860="$d860/ux0:data/VitaBrowser/jscache"
-run860() { # name, ms to wait
-	printf 'settle %s\nquit\n' "$2" > "$d860/script.txt"
-	( cd "$d860" && VITA_SIM_SCRIPT="$d860/script.txt" VITA_SIM_OUT="$d860" VITA_SIM_REMOTE_PORT=${P860:-31237} timeout 60 "$NS/nsvita-sim" "file://$d860/www/JS-860-card.html" > "$d860/$1.out" 2>&1 ) || true
-	mv "$d860/ux0:data/VitaBrowser/netsurf.log" "$d860/$1.log" 2>/dev/null || true
-	echo "$1: $(grep -o 'title: SC860.*' "$d860/$1.log" | tail -1 | cut -c15-), $(grep -c 'script cache: 1 scripts' "$d860/$1.log" || true) from the card, $(grep 'script cache: written' "$d860/$1.log" | grep -vc 'written, [0-9][0-9][0-9] KiB' || true) written, $(grep -c 'is damaged' "$d860/$1.log" || true) damaged"
-}
-{ run860 first 3400; run860 again 600
-  f860=$(ls "$j860"/*.qbc 2>/dev/null | grep -v 'builtin.qbc' | head -1); python3 - "$f860" <<'PY'
-import sys
-b=bytearray(open(sys.argv[1],'rb').read()); b[len(b)//2]^=0x55; open(sys.argv[1],'wb').write(b)
-PY
-  run860 damaged 600; head -c 3000 "$f860" > "$f860.x"; mv "$f860.x" "$f860"; run860 short 600; run860 anew 3400
-  sed -i "s/'a global let'/'A GLOBAL LET'/" "$d860/www/JS-860-lib.js"; run860 changed 600; } > "$d860/result" 2>&1
+d860="$OUT/card860"
+side_wait card860
 sed 's/^/  JS-860-card: /' "$d860/result"
 s860='32 things, 419a4939'
 diff - "$d860/result" > "$d860/diff" <<EOT || fail "scripts kept compiled on the card"
@@ -5047,48 +5325,16 @@ anew: $s860, 0 from the card, 1 written, 0 damaged
 changed: 32 things, 478e5a39, 0 from the card, 0 written, 0 damaged
 EOT
 # Unit 861: pages that need more memory than there is, one after the other in a heap of 160 MiB, then an ordinary one; and pages left while they load.
-d861="$OUT/full861"; rm -rf "$d861"; mkdir -p "$d861/ux0:data/VitaBrowser" "$d861/www"; ln -s "$OUT/run/app0:" "$d861/app0:"
-echo off > "$d861/ux0:data/VitaBrowser/netlog.cfg"; p861=${P861:-31238}
-gcc -shared -fPIC -O2 -o "$d861/memcap.so" "$ROOT/tools/vita-sim/memcap.c" -ldl
-for m861 in objects elements inner canvases loop; do cp "$ROOT/testpages/pages/JS-861-full.html" "$d861/www/JS-861-full-$m861.html"; done
-python3 - "$d861/www" "$((p861 + 1))" <<'PY'
-import sys
-w, port = sys.argv[1:]
-row = '<div class=c%d><b>row %d</b> <i>text</i></div>\n'
-body = ''.join(row % (i % 200, i) for i in range(30000))
-open(w + '/big.html', 'w').write('<!DOCTYPE html><title>FM861: big</title><body>' + body * 20)
-for i in range(4):	# its script never comes: it is left while it loads
-	open(w + '/left%d.html' % i, 'w').write('<!DOCTYPE html><title>left</title><body>' + body +
-		'<script src="http://127.0.0.1:%s/never%d.js"></script>' % (port, i))
-for i in range(2):
-	open(w + '/small%d.html' % i, 'w').write('<!DOCTYPE html><title>small</title><body><p>small<script>document.title = "FM861: small " + (6 * 13)</script>')
-PY
-python3 -c 'import socket, sys, time
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(64); time.sleep(180)' "$((p861 + 1))" & l861=$!
-run861() { # name, MiB of heap, first page; the script on stdin
-	mkdir -p "$d861/$1"; cat > "$d861/$1/script.txt"; ln -sfn "$d861/app0:" "$d861/$1/app0:"; cp -r "$d861/ux0:data" "$d861/$1/"
-	( cd "$d861/$1" && LD_PRELOAD="$d861/memcap.so" VITA_SIM_HEAP_MB=$2 VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d861/$1/script.txt" VITA_SIM_OUT="$d861/$1" \
-		VITA_SIM_REMOTE_PORT=$4 timeout 150 "$NS/nsvita-sim" "file://$d861/www/$3" > "$d861/$1/out" 2>&1; echo "ended $?" > "$d861/$1/rc" ) || true
-}
-w861="file://$d861/www"
-{ n861=0; for m861 in elements inner canvases loop big; do n861=$((n861 + 1)); echo "seen $n861 45000 the page is gone, reserve back"; case $m861 in big) echo "nav $w861/big.html";; *) echo "nav $w861/JS-861-full-$m861.html";; esac; done
-  printf 'seen 6 45000 the page is gone, reserve back\nnav %s/small0.html\nwait 300\ndone 5000\nsettle 100\nquit\n' "$w861"; } | run861 full 160 JS-861-full-objects.html $p861 &
-{ for m861 in 1 2 3; do printf 'wait 1200\nnav %s/left%s.html\n' "$w861" $m861; done; printf 'wait 1200\nnav %s/small0.html\nwait 700\ndone 5000\nwait 600\nnav %s/small1.html\nwait 300\ndone 5000\nquit\n' "$w861" "$w861"; } | run861 left 2000 left0.html $((p861 + 2)) &
-wait %% 2>/dev/null || true; wait $! 2>/dev/null || true
-while kill -0 $l861 2>/dev/null && ! { [ -s "$d861/full/rc" ] && [ -s "$d861/left/rc" ]; }; do sleep 0.2; done; kill $l861 2>/dev/null || true
+d861="$OUT/full861"
+side_wait full861
 f861="$d861/full/ux0:data/VitaBrowser/log.txt"; e861="$d861/left/ux0:data/VitaBrowser/log.txt"
 c861=$(grep -ac 'the page is closed for the error page -> 0' "$f861" 2>/dev/null || true); b861=$(grep -ac 'the page is gone, reserve back' "$f861" 2>/dev/null || true)
 t861=$(grep -ao 'title: FM861.*' "$f861" 2>/dev/null | tail -1); k861=$(grep -a 'mem\[page done\]' "$e861" 2>/dev/null | tail -1 | sed 's/.*heap in use \([0-9]*\) KiB.*/\1/')
 echo "  JS-861-full: six pages that fill the heap: $c861 closed for an error page (6), the memory back $b861 times (6), then \"${t861:-nothing}\" (title: FM861: small 78), $(cat "$d861/full/rc" 2>/dev/null) (ended 0); four pages left while they load: ${k861:-?} KiB in use after them (45000 or less)"
 [ "$c861" = 6 ] && [ "$b861" = 6 ] && [ "$t861" = "title: FM861: small 78" ] && [ "$(cat "$d861/full/rc")" = "ended 0" ] && [ "${k861:-99999}" -le 45000 ] || fail "pages that need more memory than there is"
 # Unit 862: the engine's functions when a script gets no memory: twelve times with other allocations refused, one in 150 to one in 1000.
-d862="$OUT/fail862"; rm -rf "$d862"; mkdir -p "$d862"
-run862() { # number
-	w="$d862/$1"; mkdir -p "$w/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$w/app0:"; echo off > "$w/ux0:data/VitaBrowser/netlog.cfg"; printf 'settle 200\nquit\n' > "$w/script.txt"
-	( cd "$w" && VITA_QJS_FAIL=$((150 + $1 % 4 * 280)):$1 VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$w/script.txt" VITA_SIM_OUT="$w" VITA_SIM_REMOTE_PORT=$((${P862:-31250} + $1)) \
-		timeout 60 "$NS/nsvita-sim" file:///app0:/testpages/JS-862-natives.html > "$w/out" 2>&1; echo "ended $?" > "$w/rc" ) || true
-}
-for i862 in 1 2 3 4 5 6 7 8 9 10 11 12; do run862 $i862 & p862="${p862:-} $!"; done; wait $p862
+d862="$OUT/fail862"
+side_wait fail862
 e862=$(cat "$d862"/*/rc | grep -c '^ended 0$' || true); t862=$(cat "$d862"/*/ux0:data/VitaBrowser/log.txt | grep -ac 'title: NM862: [0-9]* calls, [0-9]* wrong, some threw' || true)
 echo "  JS-862-natives: allocations refused: $e862 of 12 runs ended as they should (12), $t862 pages came to their end all the same (4 or more)"
 [ "$e862" = 12 ] && [ "${t862:-0}" -ge 4 ] || fail "the engine's functions when a script gets no memory"
@@ -5098,72 +5344,35 @@ echo "  JS-863-dataset: ${r863:-no result} (DS863: 27/27 passed)"
 pgseg JS-863-dataset | grep -o '\[js\] DS863 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r863" = "DS863: 27/27 passed" ] || fail "dataset"
 # Unit 864: a page whose files are stale when they arrive fetches each once; 60 small fetches one after the other do not wait for a clock.
-d864="$OUT/once864"; rm -rf "$d864"; mkdir -p "$d864/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$d864/app0:"; echo off > "$d864/ux0:data/VitaBrowser/netlog.cfg"; p864=${P864:-31270}
-cat > "$d864/server.py" <<'PY'
-import collections, email.utils, http.server, json, sys, time
-page = open(sys.argv[2], 'rb').read(); count = collections.Counter()
-class H(http.server.BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-    disable_nagle_algorithm = True
-    def log_message(self, *a): pass
-    def do_GET(self):
-        n = self.path.split('?')[0].split('/')[-1]; h = {}
-        if n == 'JS-864-once.html': b, t = page, 'text/html'
-        elif '/864/' not in self.path: b, t = b'', 'text/plain'
-        elif n == 'counts': b, t = json.dumps(count).encode(), 'application/json'
-        else:
-            count[n] += 1; b, t = b'x', 'text/plain'
-            if n.endswith('.js'): b, t = b'window.ran = (window.ran || 0) + 1;', 'text/javascript'
-            if n.endswith('.css'): b, t = b'h1 { color: rgb(1, 2, 3) }', 'text/css'
-            if n.endswith('.svg'): b, t = b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>', 'image/svg+xml'
-            if n == 'there.svg': b, t = b'<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>', 'image/svg+xml'
-            if n == 'nocache.js': h = {'Cache-Control': 'no-cache'}
-            elif n != 'ping': h = {'Age': '5000', 'Last-Modified': email.utils.formatdate(time.time() - 10800, usegmt=True)}
-        self.send_response(302 if n == 'moved' else 200)
-        if n == 'moved': self.send_header('Location', 'there.svg')
-        for k, v in dict(h, **{'Content-Type': t, 'Content-Length': str(len(b))}).items(): self.send_header(k, v)
-        self.end_headers(); self.wfile.write(b)
-class S(http.server.ThreadingHTTPServer): daemon_threads = True
-S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
-PY
-timeout 80 python3 "$d864/server.py" $p864 "$ROOT/testpages/pages/JS-864-once.html" > "$d864/server.log" 2>&1 & l864=$!; sleep 0.7
-printf 'wait 100\ndone 10000\nsettle 1500\nquit\n' > "$d864/script.txt"
-( cd "$d864" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$d864/script.txt" VITA_SIM_OUT="$d864" VITA_SIM_REMOTE_PORT=$((p864 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p864/JS-864-once.html" > "$d864/out" 2>&1 ) || true
-# ... and a page that fails while it loads is followed by the error page, whose style sheets it has just used
-f864="$d864/fail"; mkdir -p "$f864/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$f864/app0:"; echo off > "$f864/ux0:data/VitaBrowser/netlog.cfg"
-( cd "$f864" && VITA_SIM_SCRIPT="$d864/script.txt" VITA_SIM_OUT="$f864" VITA_SIM_REMOTE_PORT=$((p864 + 2)) timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/CSS-select-fail.html" > "$f864/out" 2>&1 ) || true
-kill $l864 2>/dev/null || true
+d864="$OUT/once864"; f864="$d864/fail"
+side_wait once864
 t864=$(grep -ao 'title: ON864.*' "$d864/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w864='title: ON864: 5 scripts ran, 10 files, 2 moved pictures, each fetched once, 60 answers in time'
 echo "  JS-864-once: ${t864:-no result} (${w864#title: }); $(grep -ao 'ON864 60 fetches took.*' "$d864/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | tail -1)"
 [ "$t864" = "$w864" ] || fail "a page's files fetched once, without naps"
 e864=$(grep -ao 'title: .*' "$f864/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); echo "  a page that fails: ${e864:-no title}"
 [ "$e864" = "title: Error occurred fetching page" ] || fail "the error page after a page that failed"
 # Unit 865: image maps: tapped after the page was laid out again four times (each time the table of maps was used after it was freed)
-m865="$OUT/maps865"; rm -rf "$m865"; mkdir -p "$m865/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$m865/app0:"; echo off > "$m865/ux0:data/VitaBrowser/netlog.cfg"
-printf 'settle 1200\ntap 50 90\nsettle 300\ntap 150 90\nsettle 300\ntap 80 180\nsettle 300\ntap 150 190\nsettle 300\ntap 320 140\nsettle 300\ntap 540 140\nsettle 300\nshot a\nquit\n' > "$m865/script.txt"
-c865=0; ( cd "$m865" && VITA_SIM_SCRIPT="$m865/script.txt" VITA_SIM_OUT="$m865" VITA_SIM_REMOTE_PORT=${P865:-31280} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-865-maps.html" > "$m865/out" 2>&1 ) || c865=$?
+m865="$OUT/maps865"
+side_wait maps865
+c865=$(cat "$m865/rc" 2>/dev/null || echo 99)
 t865=$(grep -ao 'title: MAPS865.*' "$m865/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w865='title: MAPS865: rect circle poly star rest, 4 rebuilds, 90,90,10,10'
 echo "  JS-865-maps: ends with $c865, ${t865:-no title} (${w865#title: })"
 [ "$c865" = 0 ] && [ "$t865" = "$w865" ] || fail "image maps"
 # Unit 867: 16000 rows with a class each: laid out in time by their number, not its square
+late_again JS-867-siblings 'SB867: 7/7 colours, laid out late, [0-9]* ms'
 r867=$(pgseg JS-867-siblings | grep -o 'gw title: SB867.*' | tail -1)
 echo "  JS-867-siblings: ${r867:-no result} (gw title: SB867: 7/7 colours, laid out in time); $(pgseg JS-867-siblings | grep -o 'SB867 took.*' | tail -1)"
 [ "$r867" = "gw title: SB867: 7/7 colours, laid out in time" ] || fail "a long list of rows with a class each"
 # Unit 868: a script adds a style sheet that takes a second and measures at once, when the page is parsed: the browser ended
-l868="$OUT/late868"; rm -rf "$l868"; mkdir -p "$l868/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$l868/app0:"; echo off > "$l868/ux0:data/VitaBrowser/netlog.cfg"; p868=${P868:-31310}
-python3 "$ROOT/tools/vita-sim/httpd.py" --dir "$ROOT/testpages/pages" --http $p868 > "$l868/server.log" 2>&1 & s868=$!; sleep 0.7
-printf 'wait 100\ndone 10000\nseen 1 8000 passed\nquit\n' > "$l868/script.txt"
-c868=0; ( cd "$l868" && VITA_SIM_SCRIPT="$l868/script.txt" VITA_SIM_OUT="$l868" VITA_SIM_REMOTE_PORT=$((p868 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p868/JS-868-late-sheet.html" > "$l868/out" 2>&1 ) || c868=$?
-kill $s868 2>/dev/null || true
+l868="$OUT/late868"
+side_wait late868
+c868=$(cat "$l868/rc" 2>/dev/null || echo 99)
 t868=$(grep -ao 'title: LS868.*' "$l868/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1)
 echo "  JS-868-late-sheet: ends with $c868, ${t868:-no title} (LS868: 5/5 passed)"
 [ "$c868" = 0 ] && [ "${t868%% }" = "title: LS868: 5/5 passed" ] || fail "measuring while a style sheet is on its way"
 # Unit 869: HTTP/2: the parts of a page and its modules on one connection; servers without it, and one that turns it away; one whose first connection is not answered
-q869="$OUT/h2-869"; rm -rf "$q869"; mkdir -p "$q869/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q869/app0:"; echo off > "$q869/ux0:data/VitaBrowser/netlog.cfg"; p869=${P869:-31320}
-node "$ROOT/tools/vita-sim/h2d.js" $p869 "$T/leaf.pem" "$T/leaf.key" "$ROOT/testpages/pages/JS-869-h2.html" > "$q869/server.log" 2>&1 & l869=$!; sleep 0.7
-printf 'wait 100\ndone 15000\nseen 1 12000 silent\nshot a\nquit\n' > "$q869/script.txt"
-( cd "$q869" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$q869/script.txt" VITA_SIM_OUT="$q869" VITA_SIM_REMOTE_PORT=$((p869 + 3)) timeout 60 "$NS/nsvita-sim" "https://127.0.0.1:$p869/" > "$q869/out" 2>&1 ) || true
-kill $l869 2>/dev/null || true
+q869="$OUT/h2-869"
+side_wait h2_869
 t869=$(grep -ao 'title: H869.*' "$q869/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); w869='title: H869: 24 scripts, 13 modules, 36 pictures, 3000000 bytes; HTTP/2: nearly all in 2 connections; without: 0 and 6; refused: asked again, 6; silent: 5 in time'
 echo "  JS-869-h2: ${t869:-no title} (${w869#title: })"
 [ "$t869" = "$w869" ] || fail "HTTP/2"
@@ -5173,21 +5382,20 @@ f871=$(pgseg JS-871-full | grep -c 'JS-871-full has more to draw than fits' || t
 echo "  JS-871-far: rows $r871 (0), at most ${n871:-no} (fewer than 200 calls); JS-871-full: left something out $f871 times (1)"
 [ "$r871" = 0 ] && n871=${n871% calls} && [ "${n871:-999}" -lt 200 ] && [ "$f871" = 1 ] || fail "a full frame, small tiles or far away boxes"
 # Unit 870: getElementById, 38 cases (values are Chromium's), and 12000 lookups among 20000 elements
+late_again JS-870-ids 'ID870: 38/38, 12000 lookups late: [0-9]* ms'
 r870=$(pgseg JS-870-ids | grep -o 'gw title: ID870.*' | tail -1)
 echo "  JS-870-ids: ${r870:-no result} (gw title: ID870: 38/38, 12000 lookups in time); $(pgseg JS-870-ids | grep -o 'ID870 took.*' | tail -1)"
 pgseg JS-870-ids | grep -o '\[js\] ID870 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r870" = "gw title: ID870: 38/38, 12000 lookups in time" ] || fail "getElementById"
 # Unit 872: querySelector(All), 119 cases (values are Chromium's); 400 questions about 20000 elements: 150 ms, 545 before
+late_again JS-872-select 'QSA872: 119/119, 400 questions late: [0-9]* ms'
 r872=$(pgseg JS-872-select | grep -o 'gw title: QSA872.*' | tail -1)
 echo "  JS-872-select: ${r872:-no result} (gw title: QSA872: 119/119, 400 questions in time); $(pgseg JS-872-select | grep -o 'QSA872 took.*' | tail -1)"
 pgseg JS-872-select | grep -o '\[js\] QSA872 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r872" = "gw title: QSA872: 119/119, 400 questions in time" ] || fail "querySelectorAll"
 # Unit 873: a connection attempt without an answer for 7.5 s: a new one after 3 s comes through at 8 s (the first one would at 11 s)
-q873="$OUT/late-873"; rm -rf "$q873"; mkdir -p "$q873/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q873/app0:"; echo off > "$q873/ux0:data/VitaBrowser/netlog.cfg"; p873=${P873:-31340}
-python3 "$ROOT/tools/vita-sim/lateconn.py" $p873 7.5 "$ROOT/testpages/pages/JS-873-late.html" > "$q873/server.log" 2>&1 & l873=$!; sleep 0.7
-printf 'wait 100\ndone 15000\nquit\n' > "$q873/script.txt"
-( cd "$q873" && VITA_ENGINE_LOG=on VITA_SIM_SCRIPT="$q873/script.txt" VITA_SIM_OUT="$q873" VITA_SIM_REMOTE_PORT=$((p873 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p873/" > "$q873/out" 2>&1 ) || true
-kill $l873 2>/dev/null || true
+q873="$OUT/late-873"
+side_wait late873
 t873=$(grep -ao 'title: C873.*' "$q873/ux0:data/VitaBrowser/log.txt" 2>/dev/null | tail -1); a873=$(sed -n 's/^asked after \([0-9]*\).*/\1/p' "$q873/server.log" | head -1)
 echo "  JS-873-late: ${t873:-no title}, asked after ${a873:-?} s (C873: the page is here, 7 to 9 s)"
 [ "$t873" = "title: C873: the page is here" ] && [ "${a873:-99}" -ge 7 ] && [ "$a873" -le 9 ] || fail "a connection attempt without an answer"
@@ -5204,19 +5412,9 @@ pgseg JS-875-shape | grep -o '\[js\] F875 FAIL .*' | head -9 | cut -c1-300 | sed
 [ "$r875" = "gw title: F875: 25/25" ] && [ "${s875:-99}" -lt 60 ] || fail "the shape of built-in functions"
 # Unit 876: the setup scripts' bytecode is kept on the card. Three starts with one card: the first writes it, the second
 # reads it, the third finds it damaged, says so and compiles. The page is the same each time.
-q876="$OUT/setup-876"; rm -rf "$q876"; mkdir -p "$q876/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q876/app0:"; echo off > "$q876/ux0:data/VitaBrowser/netlog.cfg"
-printf '%s\n' 'settle 900' 'settle 3500' 'wait 200' 'quit' > "$q876/s1"; printf '%s\n' 'settle 900' 'quit' > "$q876/s2"
-start876() {
-	rm -f "$q876/ux0:data/VitaBrowser/netsurf.log" "$q876/ux0:data/VitaBrowser/log.txt"
-	( cd "$q876" && VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q876/$1" VITA_SIM_OUT="$q876" VITA_SIM_REMOTE_PORT=${P876:-31342} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-875-shape.html" > "$q876/out" 2>&1 ) || true
-	l876="$q876/ux0:data/VitaBrowser/netsurf.log"; r876="$(grep -aho 'gw title: F875: [0-9].*' "$q876/ux0:data/VitaBrowser/"*.log "$q876/out" | tail -1), $(grep -ao 'LIFE script cache: .*' "$l876" | sed 's/^LIFE script cache: //; s/ in [0-9]* us//; s/ux0:.*\///; s/[0-9]* KiB/n KiB/; s/^[0-9]* setup/n setup/' | tr '\n' ';')"
-	u876=$(sed -n 's/.*LIFE vita_polyfill: \([0-9]*\) us.*/\1/p' "$l876" | head -1)
-}
-b876="$q876/ux0:data/VitaBrowser/jscache/builtin.qbc"
-start876 s1; r876a=$r876 u876a=$u876
-start876 s2; r876b=$r876 u876b=$u876
-[ ! -f "$b876" ] || printf 'XXXX' | dd of="$b876" bs=1 seek=400000 conv=notrunc 2>/dev/null
-start876 s2
+q876="$OUT/setup-876"
+side_wait setup876
+{ read -r r876a; read -r u876a; read -r r876b; read -r u876b; read -r r876; } < "$q876/results" || true
 echo "  setup scripts: first start: $r876a polyfill ${u876a:-?} us; second: $r876b ${u876b:-?} us; damaged file: $r876"
 k876="gw title: F875: 25/25"
 [ "$r876a" = "$k876, written, n KiB;" ] && [ "$r876b" = "$k876, n setup scripts, n KiB, read;" ] && [ "$r876" = "$k876, builtin.qbc is damaged, not used;" ] || fail "the setup scripts' bytecode on the card"
@@ -5227,11 +5425,8 @@ echo "  JS-877-names: ${r877:-no result} (gw title: N877: 79/79)"
 pgseg JS-877-names | grep -o '\[js\] N877 FAIL .*' | head -9 | cut -c1-300 | sed 's/^/  /' || true
 [ "$r877" = "gw title: N877: 79/79" ] || fail "names in scripts with many of them"
 # Unit 878: sixty import()s at once, each module 100 ms away: the browser goes on meanwhile
-q878="$OUT/imports-878"; rm -rf "$q878"; mkdir -p "$q878/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q878/app0:"; echo off > "$q878/ux0:data/VitaBrowser/netlog.cfg"; p878=${P878:-31344}
-python3 "$ROOT/tools/vita-sim/modsrv.py" $p878 100 "$ROOT/testpages/pages/JS-878-imports.html" > "$q878/server.log" 2>&1 & l878=$!; sleep 0.7
-printf 'wait 100\ndone 15000\nsettle 4000\nquit\n' > "$q878/script.txt"
-( cd "$q878" && VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q878/script.txt" VITA_SIM_OUT="$q878" VITA_SIM_REMOTE_PORT=$((p878 + 1)) timeout 60 "$NS/nsvita-sim" "http://127.0.0.1:$p878/" > "$q878/out" 2>&1 ) || true
-kill $l878 2>/dev/null || true; wait $l878 2>/dev/null || true
+q878="$OUT/imports-878"
+side_wait imports878
 t878=$(grep -aho 'title: I878.*' "$q878/ux0:data/VitaBrowser/log.txt" "$q878/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | tail -1); n878=$(sed -n 's/^\([0-9]*\) connections, 61 modules$/\1/p' "$q878/server.log")
 w878=$(grep -ac 'LIFE module graph: \|LIFE module fetched with the page waiting' "$q878/ux0:data/VitaBrowser/netsurf.log" || true); g878=${t878##*pause }; g878=${g878% ms}
 echo "  JS-878-imports: ${t878:-no title} (all there, under 400); ${n878:-?} connections for 61 modules (8 or fewer); loads with the page waiting ${w878:-?} (0)"
@@ -5241,9 +5436,8 @@ echo "  JS-878-imports: ${t878:-no title} (all there, under 400); ${n878:-?} con
 r879=$(pgseg JS-879-kept | grep -o 'gw title: K879.*' | tail -1)
 echo "  JS-879-kept: ${r879:-no result} (gw title: K879: 72/72); $(pgseg JS-879-kept | grep -o 'K879 10 changes.*' | tail -1)"
 [ "$r879" = "gw title: K879: 72/72" ] || fail "places after changes to a page whose layouts are kept"
-q879="$OUT/check-879"; rm -rf "$q879"; mkdir -p "$q879/ux0:data/VitaBrowser"; ln -s "$OUT/run/app0:" "$q879/app0:"; echo off > "$q879/ux0:data/VitaBrowser/netlog.cfg"
-printf 'settle 3000\nquit\n' > "$q879/s"
-( cd "$q879" && VITA_LAYOUT_CHECK=1 VITA_ENGINE_LOG=full VITA_SIM_SCRIPT="$q879/s" VITA_SIM_OUT="$q879" VITA_SIM_REMOTE_PORT=${P879:-31346} timeout 60 "$NS/nsvita-sim" "file://$ROOT/testpages/pages/JS-879-kept.html" > "$q879/out" 2>&1 ) || true
+q879="$OUT/check-879"
+side_wait check879
 l879="$q879/ux0:data/VitaBrowser/netsurf.log"
 n879=$(grep -c 'LIFE layout checked' "$l879" || true); s879=$(grep -c 'LIFE layout checked.*the same' "$l879" || true)
 k879=$(sed -n 's/.*LIFE layout checked: \([0-9]*\) boxes, [0-9]* layouts kept with \([0-9]*\) boxes.*/\1 \2/p' "$l879" | awk '{n += $1; k += $2} END {print n ? int(100 * k / n) : 0}')
@@ -5601,8 +5795,7 @@ for t961 in "found|L961F: 18/18|the lists of the DOM are not arrays" "grid|L961G
 done
 # Unit 962: one browser, 20 pages three times over, back and forward in between: the third round needs what the second did
 # (0.5 MiB more; before: 66 MiB more, and a picture kept for each page)
-rm -rf "$OUT/run/session962"
-timeout 150 python3 "$ROOT/tools/vita-sim/session.py" gate --bin "$NS/nsvita-sim" --out "$OUT/run/session962" --timeout 140 > "$OUT/session962.log" 2>&1 || true
+side_wait session962
 grep '^gate:' "$OUT/session962.log" | sed 's/^/  session: /' || true
 grep -q '^gate: PASS$' "$OUT/session962.log" || fail "one browser, 20 pages three times over (tools/vita-sim/session.py)"
 # Unit 963: no rule is lost after a value with a ; } or ! in a string, comment or url(), and text fields without a font size: 25 answers (Chromium: the same)
@@ -5616,13 +5809,9 @@ r964=$(pgseg JS-964-late-script | grep -o 'gw title: L964.*' | tail -1)
 echo "  JS-964-late-script: ${r964:-no result} (gw title: L964: 8/8)"
 pgseg JS-964-late-script | grep -o 'L964 FAIL.*' | head -5 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r964" = "gw title: L964: 8/8" ] || fail "form fields and a late script (JS-964-late-script)"
-L9="$OUT/late964"; rm -rf "$L9"; mkdir -p "$L9/ux0:data/VitaBrowser"; cp -r "$A" "$L9/"; echo off > "$L9/ux0:data/VitaBrowser/netlog.cfg"
-u964=file:///app0:/testpages/JS-964-late-script.html
-printf 'done 9000\nsettle 1500\nnav %s?type\ndone 9000\nsettle 1500\ntype typed\ntap 100 26\nsettle 1000\ntap 457 89\nsettle 1500\nnav %s?send\ndone 9000\nsettle 1800\nquit\n' \
-	$u964 $u964 > "$L9/script.txt"
-lrc=0
-( cd "$L9" && VITA_SIM_SCRIPT="$L9/script.txt" VITA_SIM_OUT="$L9" VITA_SIM_REMOTE_PORT="${LATE_REMOTE_PORT:-31224}" \
-	timeout 90 "$NS/nsvita-sim" $u964 > "$L9/stdout.log" 2>&1 ) || lrc=$?
+L9="$OUT/late964"
+side_wait late964
+lrc=$(cat "$L9/rc" 2>/dev/null || echo 99)
 l964=$(grep -ho 'gw title: L964: .*' "$L9/ux0:data/VitaBrowser/log.txt" 2>/dev/null | uniq | sed 's/gw title: L964: //; s/$/,/' | tr '\n' ' ')
 echo "  one browser, typed and sent: exit $lrc, ${l964:-no result}(8/8, 1/1 typed, 1/1 set)"
 grep -ho 'L964 FAIL.*' "$L9/ux0:data/VitaBrowser/netsurf.log" 2>/dev/null | sort -u | head -5 | cut -c1-200 | sed 's/^/  /' || true
@@ -7824,9 +8013,7 @@ if [ -z "$dsr" ]; then
 fi
 echo "  JS-dom-stall: ${dsr:-no summary}"
 [ -n "$dsp" ] && { grep -o 'STR [0-9]* [0-9] .* FAIL' "$dsp" | sed 's/^STR /  /' || true; }
-dsl=$(awk '/page [0-9]*\/[0-9]* NET-js-dom-stall: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null)
+dsl=$(pgseg NET-js-dom-stall)
 ds_local=$(printf '%s\n' "$dsl" | grep -c 'LIFE rebuild local: rebuilt and laid out' || true)
 ds_blocks=$(printf '%s\n' "$dsl" | grep -c 'LIFE rebuild local: blocks placed' || true)
 echo "  JS-dom-stall engine: ${ds_local} text changes rebuilt locally, ${ds_blocks} block changes placed locally"
@@ -7850,12 +8037,8 @@ echo "  JS-dom-stall engine: ${ds_local} text changes rebuilt locally, ${ds_bloc
 # 376) and never reaches its budget. So: dom-stall's own window holds a
 # "tripped" decision, the census read in the burst's window says guard=1,
 # and the burst needs no full reconvert of its own.
-bbseg=$(awk '/page [0-9]*\/[0-9]* NET-js-batch-burst: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null)
-dsseg=$(awk '/page [0-9]*\/[0-9]* NET-js-dom-stall: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null)
+bbseg=$(pgseg NET-js-batch-burst)
+dsseg=$(pgseg NET-js-dom-stall)
 bbl=$(printf '%s\n' "$bbseg" | grep -a 'LIFE FULLCAUSE' | tail -1)
 bbt=$(printf '%s\n' "$dsseg" | grep -a -c 'LIFE guard: tripped' || true)
 bbf=$(printf '%s\n' "$bbseg" | grep -a -c 'LIFE BATCHCAUSE cause=' || true)
@@ -7874,30 +8057,22 @@ esac
 # BATCHCAUSE is logged synchronously at each flush, inside the page's
 # own window -- unlike the patch-308 census, which prints at the next
 # navigation reset and can split a page's causes across two windows.
-acl=$(awk '/page [0-9]*\/[0-9]* NET-js-attr-local: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null | grep -a 'LIFE BATCHCAUSE cause=' || true)
+acl=$(pgseg NET-js-attr-local | grep -a 'LIFE BATCHCAUSE cause=' || true)
 acl_kind=$(printf '%s\n' "$acl" | grep -c 'cause=kind' || true)
 acl_local=$(printf '%s\n' "$acl" | grep -c 'cause=local' || true)
 # Patch 417: the data-flag change (a used sheet selects on it) is no
 # longer a kind decline: it is re-selected as a class change, locally.
-acl_flag=$(awk '/page [0-9]*\/[0-9]* NET-js-attr-local: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null | grep -a -c 'data-flag attribute change, as a class change' || true)
+acl_flag=$(pgseg NET-js-attr-local | grep -a -c 'data-flag attribute change, as a class change' || true)
 # Patch 440: the load innerHTML batch (ten <div>s into #host, written while
 # the page parses, so their boxes exist before the flush) was "no inserted
 # or removed block found" and the local-cause full reconvert; #host is now
 # built again whole (a block of blocks with no block in or out).
-acl_whole=$(awk '/page [0-9]*\/[0-9]* NET-js-attr-local: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null | grep -a -c 'a block of blocks with no block in or out, built again whole' || true)
+acl_whole=$(pgseg NET-js-attr-local | grep -a -c 'a block of blocks with no block in or out, built again whole' || true)
 # Patch 527: that innerHTML is written while the page parses, before the
 # first box build begins -- the build reads it, its mark is dropped ("a
 # change before the first box build"): nothing to build again. Either
 # answer counts.
-acl_pre=$(awk '/page [0-9]*\/[0-9]* NET-js-attr-local: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null | grep -a -c 'a change before the first box build, nothing to rebuild' || true)
+acl_pre=$(pgseg NET-js-attr-local | grep -a -c 'a change before the first box build, nothing to rebuild' || true)
 echo "  JS-attr-local batch causes: kind=${acl_kind} (0) local=${acl_local} (0); block of blocks built again whole ${acl_whole} or its mark dropped before the first build ${acl_pre} (1 or more); data-flag re-selected ${acl_flag} (1)"
 [ "$acl_kind" -eq 0 ] && [ "$acl_local" -eq 0 ] && { [ "${acl_whole:-0}" -ge 1 ] || [ "${acl_pre:-0}" -ge 1 ]; } && [ "${acl_flag:-0}" -ge 1 ] || o2_bad="$o2_bad js-attr-local-batchcause"
 # Patch 316 (doc 23 stage 1): the sheet census. Each committed full
@@ -7905,9 +8080,7 @@ echo "  JS-attr-local batch causes: kind=${acl_kind} (0) local=${acl_local} (0);
 # ("LIFE SHEETCAUSE sheets=N", synchronous, inside the page's window).
 # The census page edits one <style> (a sheets=1 batch), then two in one
 # task (sheets=2), and checks both restyles landed.
-scc=$(awk '/page [0-9]*\/[0-9]* NET-js-sheet-census: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null | grep -a 'LIFE SHEETCAUSE sheets=' || true)
+scc=$(pgseg NET-js-sheet-census | grep -a 'LIFE SHEETCAUSE sheets=' || true)
 scc_one=$(printf '%s\n' "$scc" | grep -c 'sheets=1$' || true)
 scc_multi=$(printf '%s\n' "$scc" | grep -c 'sheets=[2-9]' || true)
 # Patch 320 gate fix: read the BOTTOM dump. The page is now taller than
@@ -7922,9 +8095,7 @@ scr=$(sed -n 's/.*STR \(SHEETCENSUS: [0-9]*\/[0-9]* passed\).*/\1/p' "$scp" 2>/d
 # "SHEETID multi", and step 3 (one <style> edited twice 150 ms apart,
 # the second before the first's batch flushed) "SHEETID stale": the
 # first mark's modification counter no longer matches at the flush.
-sci=$(awk '/page [0-9]*\/[0-9]* NET-js-sheet-census: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null | grep -a 'LIFE SHEETID ' || true)
+sci=$(pgseg NET-js-sheet-census | grep -a 'LIFE SHEETID ' || true)
 sci_single=$(printf '%s\n' "$sci" | grep -c 'SHEETID single' || true)
 sci_multi=$(printf '%s\n' "$sci" | grep -c 'SHEETID multi' || true)
 sci_stale=$(printf '%s\n' "$sci" | grep -c 'SHEETID stale' || true)
@@ -7943,9 +8114,7 @@ echo "  JS-sheet-census: ${scr:-no summary}; sheet causes single=${scc_one} mult
 # same task): all four restyle, the paragraph's new text is painted, at
 # least four marks are absorbed, and every full reconvert in the page's
 # window is a sheet batch (before 320: 4 local + 4 nonode).
-sab=$(awk '/page [0-9]*\/[0-9]* NET-js-style-absorb: navigate/ {on=1; next}
-	on && /page [0-9]*\/[0-9]* [^ ]*: navigate/ {on=0}
-	on' "$R/netsurf.log" 2>/dev/null || true)
+sab=$(pgseg NET-js-style-absorb || true)
 sab_abs=$(printf '%s\n' "$sab" | grep -a -c 'LIFE STYLETEXT absorbed' || true)
 sab_full=$(printf '%s\n' "$sab" | grep -a -c 'LIFE BATCHCAUSE cause=' || true)
 sab_sheet=$(printf '%s\n' "$sab" | grep -a -c 'LIFE BATCHCAUSE cause=nonode' || true)
@@ -7970,15 +8139,11 @@ echo "  JS-style-absorb: ${sar:-no summary}; absorbed=${sab_abs} full=${sab_full
 # page's navigation reset, so it is read from the following page's window;
 # no-source=0 there means every first edit found the old sheet's source.
 sr_lines() {
-	awk -v p="$1" '$0 ~ "page [0-9]+/[0-9]+ " p ": navigate" {on=1; next}
-		on && /page [0-9]+\/[0-9]+ [^ ]*: navigate/ {on=0}
-		on' "$R/netsurf.log" 2>/dev/null | grep -a 'LIFE SHEETREACH \(un\)\{0,1\}bounded' |
+	pgseg "$1" | grep -a 'LIFE SHEETREACH \(un\)\{0,1\}bounded' |
 		sed 's/.*LIFE SHEETREACH //; s/ walked=[0-9]*//' | paste -sd';' -
 }
 sr_walked() {
-	awk -v p="$1" '$0 ~ "page [0-9]+/[0-9]+ " p ": navigate" {on=1; next}
-		on && /page [0-9]+\/[0-9]+ [^ ]*: navigate/ {on=0}
-		on' "$R/netsurf.log" 2>/dev/null | sed -n 's/.*LIFE SHEETREACH bounded.* walked=\([0-9]*\).*/\1/p' | paste -sd',' -
+	pgseg "$1" | sed -n 's/.*LIFE SHEETREACH bounded.* walked=\([0-9]*\).*/\1/p' | paste -sd',' -
 }
 sr_census() {
 	awk -v p="$1" '$0 ~ "page [0-9]+/[0-9]+ " p ": navigate" {st=1; next}
@@ -8058,22 +8223,24 @@ soft_pass() {
 # bound does not move, so a real slowdown fails twice. So is a page that was
 # left before its result (gate 884: they end 6.8 s after their load, with a
 # pause of a second before that, and are left after 7), with 15 s to end in.
-# timing_again RESULT NAME PLOTS ROW PAGE-ID PAGE: prints the result to judge
+# (So are DOMSTALL's row 8, and FRAMELOCAL's row 6, "300 links in N ms": 1200 ms by
+# the timers' own 4 ms each, 1240-1270 measured, limit 1500.)
+# timing_again RESULT NAME PLOTS ROW PAGE-ID PAGE [WORD, default gap]: prints the result to judge
 timing_again() {
 	ta_x=${VITA_SETTLE_EXTRA_MS:-7000}
-	ta_n=${3:+$(grep -h -o 'STR [0-9] [^"]*FAIL' $3 2>/dev/null | sort -u)}
+	ta_n=${3:+$(grep -h -o 'STR [0-9] [^"]*\(FAIL\|(too slow)\)' $3 2>/dev/null | sort -u)}
 	ta_t=${1#*/}; ta_t=${ta_t%% *}
 	if [ -z "$1" ]; then
 		ta_x=15000
 		echo "  $2: left before its result -- measuring once more, alone" >&2
 	elif [ "$1" != "$2: $((ta_t - 1))/$ta_t passed" ] 2>/dev/null || \
 	   [ "$(printf '%s\n' "$ta_n" | grep -c .)" -ne 1 ] || \
-	   ! printf '%s\n' "$ta_n" | grep -q "^STR $4 .*gap"; then
+	   ! printf '%s\n' "$ta_n" | grep -q "^STR $4 .*${7:-gap}"; then
 		echo "$1"; return 0
 	else
 		echo "  $2: only timing row $4 failed (${ta_n#STR }) -- measuring once more, alone" >&2
 	fi
-	while kill -0 "${FORMS_JOB:-0x}" 2>/dev/null || kill -0 "${SLOW_JOB:-0x}" 2>/dev/null; do sleep 1; done
+	alone
 	ta_d="$OUT/timing-again"
 	rm -rf "$ta_d"; mkdir -p "$ta_d/ux0:data/VitaBrowser"
 	cp -r "$OUT/run/app0:" "$ta_d/"
@@ -8083,7 +8250,7 @@ timing_again() {
 		--http "$HP" > "$OUT/httpd-again.log" 2>&1 &
 	ta_h=$!
 	sleep 1
-	( cd "$ta_d" && VITA_SIM_AUTOTEST=1 \
+	( cd "$ta_d" && VITA_SIM_SHARD=0-0 VITA_SIM_AUTOTEST=1 \
 		VITA_SETTLE_EXTRA_MS="$ta_x" \
 		timeout 900 "$NS/nsvita-sim" > "$ta_d/stdout.log" 2>&1 ) || true
 	kill $ta_h 2>/dev/null || true
@@ -8095,6 +8262,7 @@ timing_again() {
 clr=$(timing_again "$clr" CLASSSTALL "$csp2" 7 NET-js-class-stall JS-class-stall.html)
 bcr=$(timing_again "$bcr" BLOCKCLASS "$bcp" 7 NET-js-block-class-stall JS-block-class-stall.html)
 lnr=$(timing_again "$lnr" LISTNEST "$lnp" 7 NET-js-list-nested-stall JS-list-nested-stall.html)
+[ -z "$dsr" ] || dsr=$(timing_again "$dsr" DOMSTALL "$dsp" 8 NET-js-dom-stall JS-dom-stall.html)
 # The longest local relayout is host wall-clock too. Under
 # GATE_TIMING_SOFT=1 a run over the 16 ms bound is measured once more --
 # the reflow page alone, in a fresh simulator -- and the bound applies to
@@ -8263,6 +8431,7 @@ echo "== script-made frames + timer chains (JS-frame-local) =="
 fl=$(ls "$R"/*NET-js-frame-local.plot 2>/dev/null | head -1)
 flr=$(sed -n 's/.*STR \(FRAMELOCAL: [0-9]*\/[0-9]* passed\).*/\1/p' "$fl" 2>/dev/null | head -1)
 echo "  JS-frame-local: ${flr:-no summary line (script did not run?)}"
+[ -z "$flr" ] || flr=$(timing_again "$flr" FRAMELOCAL "$fl" 6 NET-js-frame-local JS-frame-local.html 'timer chain')
 [ -n "$fl" ] && grep -o 'STR [0-9]* [^:]*: waiting.*' "$fl" | sed 's/^STR /  /'
 [ "$flr" = "FRAMELOCAL: 6/6 passed" ] || fail "script-made frames / timer chains"
 

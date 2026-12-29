@@ -199,21 +199,42 @@ def plan(nettest, times, k):
         w = [known.get(n, med) for n in names]
     else:
         w = [1.0] * len(names)
-    total = sum(w)
-    ranges, a, acc = [], 0, 0.0
-    for i, x in enumerate(w):
-        acc += x
-        left = len(names) - (i + 1)          # pages after this one
-        need = k - len(ranges) - 1           # ranges still to start
-        # Unit 928: a page and the reference its picture is compared with
-        # (the page after it) stay in one process: one pixel of a letter
-        # comes out one step lighter in some processes than in others.
-        if left > need and REF.search(names[i + 1]):
-            continue
-        if need > 0 and (acc >= total * (len(ranges) + 1) / k or left == need):
-            ranges.append((a, i))
-            a = i + 1
-    ranges.append((a, len(names) - 1))
+    # Unit 928: a page and the reference its picture is compared with
+    # (the page after it) stay in one process: one pixel of a letter
+    # comes out one step lighter in some processes than in others.
+    units, i = [], 0                         # (first, last, seconds)
+    while i < len(names):
+        j = i
+        while j + 1 < len(names) and REF.search(names[j + 1]):
+            j += 1
+        units.append((i, j, sum(w[i:j + 1])))
+        i = j + 1
+
+    # Gate speed: the gate waits for the longest worker, so the ranges are the
+    # ones whose longest is shortest: the smallest limit that K ranges keep. A
+    # range's time is its pages' and that of the page before it, which its
+    # worker loads as its warm-up.
+    def cut(limit):
+        out, first, last, acc = [], None, None, 0.0
+        for x, y, t in units:
+            if first is not None and acc + t > limit:
+                out.append((first, last))
+                first = None
+            if first is None:
+                first, acc = x, (w[x - 1] if x else 0.0)
+            last = y
+            acc += t
+        out.append((first, last))
+        return out
+
+    lo, hi = 0.0, 2 * sum(w) + 1.0
+    for _ in range(50):
+        mid = (lo + hi) / 2
+        if len(cut(mid)) <= k:
+            hi = mid
+        else:
+            lo = mid
+    ranges = cut(hi)
     print(' '.join(f'{x}-{y}' for x, y in ranges))
 
 

@@ -26,6 +26,10 @@ def decode(path):
     raw, stride, rows, prev = zlib.decompress(idat), w * bpp, [], None
     for y in range(h):
         f, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f == 0:	# no filter: the bytes are the pixels (all our own pictures)
+            rows.append(line)
+            prev = line
+            continue
         for i in range(stride):
             a = line[i - bpp] if i >= bpp else 0
             b = prev[i] if prev else 0
