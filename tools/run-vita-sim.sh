@@ -461,9 +461,15 @@ side_run() {	# NAME...
 		echo $sdr > "$OUT/side/$sd.rc.tmp"; mv "$OUT/side/$sd.rc.tmp" "$OUT/side/$sd.rc"
 	done
 }
+# is one of these jobs still running? (kill -0 with several fails in sh as soon as one has ended: then the waits
+# below ended with it, and a side run not yet done read as stopped half way)
+any_alive() {
+	for aj in "$@"; do if kill -0 "$aj" 2>/dev/null; then return 0; fi; done
+	return 1
+}
 side_wait() {	# NAME
 	if [ "${GATE_SERIAL:-0}" = 1 ]; then side_run "$1"; fi
-	while [ ! -f "$OUT/side/$1.rc" ] && kill -0 $SIDE_JOBS 2>/dev/null; do sleep 0.2; done
+	while [ ! -f "$OUT/side/$1.rc" ] && any_alive $SIDE_JOBS; do sleep 0.2; done
 	[ "$(cat "$OUT/side/$1.rc" 2>/dev/null)" = 0 ] || {
 		tail -5 "$OUT/side/$1.log" 2>/dev/null | sed 's/^/  /'
 		fail "the run of $1 stopped half way (exit $(cat "$OUT/side/$1.rc" 2>/dev/null || echo none))"
@@ -2013,7 +2019,7 @@ idle_half() {
 }
 alone() {
 	while kill -0 "${FORMS_JOB:-0x}" 2>/dev/null || kill -0 "${SLOW_JOB:-0x}" 2>/dev/null ||
-		{ [ -n "$SIDE_JOBS" ] && kill -0 $SIDE_JOBS 2>/dev/null; }; do sleep 1; done
+		any_alive $SIDE_JOBS; do sleep 1; done
 	al=0
 	while [ $al -lt 30 ]; do
 		cat /proc/stat > "$OUT/stat.a"; sleep 2; cat /proc/stat > "$OUT/stat.b"
