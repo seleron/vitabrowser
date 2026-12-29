@@ -1583,6 +1583,11 @@ JS-983-dear-busy file:///app0:/testpages/JS-983-dear.html?blocks=1000&busy=5&rou
 QC-984-followups file:///app0:/testpages/QC-984-followups.html
 JS-985-observe-again file:///app0:/testpages/JS-985-observe-again.html
 JS-986-tallpercent file:///app0:/testpages/JS-986-tallpercent.html
+JS-987-canvas-off file:///app0:/testpages/JS-987-canvas.html?off
+JS-987-canvas-none file:///app0:/testpages/JS-987-canvas.html?none
+JS-987-canvas-root file:///app0:/testpages/JS-987-canvas.html?root
+JS-987-canvas-under file:///app0:/testpages/JS-987-canvas.html?under
+JS-987-canvas-new file:///app0:/testpages/JS-987-canvas.html?new
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5992,6 +5997,14 @@ echo "  JS-985-observe-again: ${r985:-no result} (gw title: L985: 5/5)"
 r986=$(pgseg JS-986-tallpercent | grep -o 'gw title: L986:.*' | tail -1)
 echo "  JS-986-tallpercent: ${r986:-no result} (gw title: L986: 76/76)"
 [ "$r986" = "gw title: L986: 76/76" ] || fail "percentages of long boxes (JS-986-tallpercent)"
+# Unit 987: a background taken off <body> or <html> by a script goes from the page; what is under it (<body>'s own) comes
+for t987 in off:255,255,255 none:255,255,255 root:255,255,255 under:0,0,255 new:0,0,255; do
+	s987=$(ls "$OUT"/snaps/N-*-JS-987-canvas-${t987%%:*}.png 2>/dev/null | head -1)
+	v987=
+	[ -z "$s987" ] || v987=$(python3 "$ROOT/tools/vita-sim/png-pixel.py" "$s987" 900,500 900,40 2>/dev/null | awk '{printf "%s,%s,%s ", $2, $3, $4}')
+	echo "  JS-987-canvas-${t987%%:*}: ${v987:-no picture} (${t987#*:} twice)"
+	[ "$v987" = "${t987#*:} ${t987#*:} " ] || fail "the colour under the page after a change (JS-987-canvas-${t987%%:*}: ${v987:-no picture})"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

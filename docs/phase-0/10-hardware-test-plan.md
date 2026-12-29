@@ -40942,3 +40942,16 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checks.** Together with 984 to 988 against 983: of 1,082 pictures only those differ that differ from run to run, and `JS-945-root-style` and `JS-882-random`, which kept a dark background after it was taken away and are white now, as in Chromium (unit 987); 671 checker pages without a report; 24 random sessions clean, session 123 runs out of stack in the checker build only (as before); 120 pages at a slow server's pace clean; full gate green (trial).
 
 **Gate.** gate986.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 987: a background taken off `<body>` or `<html>` goes from the page
+
+**What was wrong.** The colour under the page was kept from the first `<html>` or `<body>` that had one (`box_html`, `box_body`, "first wins"), for as long as the page lived. A new colour was seen, because the boxes are painted from their styles; a colour taken away stayed: a theme that is switched back, an overlay that colours the body while it is open.
+
+**Now** (`html_redraw_canvas_colour`, redraw.c) it is read from the styles as they are when the page is painted, by the rule that `html_redraw_find_bg_box` has for the boxes. So with a picture and no colour on `<html>`, the colour of `<body>` no longer fills the whole page either (CSS: it is not propagated then).
+
+**Tests.** `JS-987-canvas` in five ways (`?off ?none ?root ?under ?new`), two pixels each: all as in Chromium; before, three of the five stayed red.
+
+**Checks.** Together with 984 to 988 against 983: of 1,082 pictures only those differ that differ from run to run, and `JS-945-root-style` and `JS-882-random`, which kept a dark background after it was taken away and are white now, as in Chromium (unit 987); 671 checker pages without a report; 24 random sessions clean, session 123 runs out of stack in the checker build only (as before); 120 pages at a slow server's pace clean; full gate green (trial).
+
+**Gate.** gate987.log exit 0, on the stack through the unit before it.
