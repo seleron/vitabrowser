@@ -1598,6 +1598,7 @@ JS-991-in-handlers file:///app0:/testpages/JS-991-in-handlers.html
 JS-992-attrns file:///app0:/testpages/JS-992-attrns.html
 JS-992-marks file:///app0:/testpages/JS-992-marks.html
 JS-992-range file:///app0:/testpages/JS-992-range.html
+JS-993-inert file:///app0:/testpages/JS-993-inert.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6045,6 +6046,10 @@ for t992 in "JS-992-attrns 89/89" "JS-992-marks 14/14" "JS-992-range 65/65"; do
 	echo "  ${t992%% *}: ${r992:-no result} (gw title: L992: ${t992#* })" | cut -c1-400
 	[ "$r992" = "gw title: L992: ${t992#* }" ] || fail "attributes with a namespace, many changes at once, Range in display: contents (${t992%% *})"
 done
+# Unit 993: inert as a property, for taps and Tab, and a modal dialog inside an inert part (before: 15/23)
+i993=$(pgseg JS-993-inert | grep -o "gw title: L993: .*" | tail -1)
+echo "  JS-993-inert: ${i993:-no result} (gw title: L993: 23/23)" | cut -c1-400
+[ "$i993" = "gw title: L993: 23/23" ] || fail "inert parts of a page (JS-993-inert)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

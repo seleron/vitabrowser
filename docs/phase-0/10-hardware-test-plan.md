@@ -41038,3 +41038,18 @@ A handler set as a property (`el.onclose = f`) for one of 68 events was a plain 
 **Checks.** 992 and 993 together, against 991: 1,092 pictures, 1,069 equal, the others pages that differ from run to run (`JS-920-many-at-once` was cut short once on a full machine, 13/13 in four repeats). 681 checker pages without a report. 23 of 25 random sessions clean: 108 out of stack in the checker build on a page 300 boxes deep, as before; 110 lost 16 bytes in `@import` handling, an old fault these units do not touch, mended in the next one. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
 
 **Gate.** gate992.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 993: inert parts of a page
+
+**What was wrong.** `element.inert` did not exist. Tab went into inert parts. Taps were kept out by a rule of the default style sheet (`pointer-events: none`), and that rule had two holes: a child with `pointer-events: auto` of its own took taps, and the buttons of a modal dialog inside an inert part took none, nor the focus.
+
+**Now.** The property reflects the attribute. The walk that finds what a tap hits passes over boxes in an inert part, whatever their style says; Tab passes over fields in one. A modal dialog is in the top layer: inert above it does not reach into it, inert within it or on it does.
+
+**Limits.** Text in an inert part can still be selected, and find in page still finds it. `getComputedStyle(el).pointerEvents` says `none` in an inert part (Chromium: `auto`).
+
+**Tests.** `JS-993-inert` 23/23, Chromium the same (before: 15).
+
+**Checks.** 992 and 993 together, against 991: 1,092 pictures, 1,069 equal, the others pages that differ from run to run (`JS-920-many-at-once` was cut short once on a full machine, 13/13 in four repeats). 681 checker pages without a report. 23 of 25 random sessions clean: 108 out of stack in the checker build on a page 300 boxes deep, as before; 110 lost 16 bytes in `@import` handling, an old fault these units do not touch, mended in the next one. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
+
+**Gate.** gate993.log exit 0, on the stack through the unit before it.

@@ -1,0 +1,190 @@
+# netsurf: inert (patch 993)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 992)
+#
+# element.inert did not exist, Tab went into inert parts, and a rule of
+# default.css (pointer-events: none) kept the taps out, but for children with
+# pointer-events: auto; the buttons of a modal dialog in an inert part took
+# no taps. The property reflects the attribute; the walk that finds what a
+# tap hits passes over boxes in an inert part, and Tab over fields in one. A
+# modal dialog is in the top layer: inert above it does not reach into it.
+diff --git a/content/handlers/html/box_textarea.c b/content/handlers/html/box_textarea.c
+--- a/content/handlers/html/box_textarea.c
++++ b/content/handlers/html/box_textarea.c
+@@ -50,6 +50,23 @@
+  * forms. These walk the box tree in pre-order (= document order) collecting
+  * displayed text fields so Tab/Shift-Tab cycle them with or without a form. */
+ #define BOX_TAB_MAX 256
++/* Unit 993: a field in an inert subtree takes no Tab. */
++static bool box_is_inert(struct box *b)
++{
++	static dom_string *s_inert = NULL;
++	bool has = false;
++
++	if (s_inert == NULL &&
++	    dom_string_create_interned((const uint8_t *)"inert", 5,
++				      &s_inert) != DOM_NO_ERR)
++		return false;
++	for (; b != NULL; b = b->parent)
++		if (b->node != NULL &&
++		    dom_element_has_attribute((dom_element *)b->node, s_inert,
++						     &has) == DOM_NO_ERR && has)
++			return true;
++	return false;
++}
+ static void box_collect_text_fields(struct box *b, struct box **list,
+ 		int *n, int cap)
+ {
+@@ -57,7 +74,7 @@
+ 	if (b == NULL || *n >= cap) {
+ 		return;
+ 	}
+-	if (b->gadget != NULL &&
++	if (b->gadget != NULL && !box_is_inert(b) &&
+ 	    (b->gadget->type == GADGET_TEXTBOX ||
+ 	     b->gadget->type == GADGET_PASSWORD ||
+ 	     b->gadget->type == GADGET_TEXTAREA) &&
+diff --git a/content/handlers/html/interaction.c b/content/handlers/html/interaction.c
+--- a/content/handlers/html/interaction.c
++++ b/content/handlers/html/interaction.c
+@@ -72,6 +72,7 @@
+ #include "html/private.h"
+ #include "html/imagemap.h"
+ #include "html/interaction.h"
++#include "html/top_layer.h" /* unit 993: a modal dialog escapes inert above it */
+ #include "html/layout.h"	/* unit 809 */
+ #include "html/html.h"		/* html_get_caret_colour proto (#252) */
+ #include <libcss/unit.h>	/* css_unit_len2device_px (fixes656) */
+@@ -1086,6 +1087,30 @@
+ 	}
+ }
+ 
++/* Unit 993: is box in an inert subtree? A modal dialog in the top layer
++ * escapes inert above it, as in Chromium; inert inside it still counts. */
++static bool vb_box_inert(struct html_content *html, struct box *box)
++{
++	static dom_string *s_inert = NULL;
++	bool has = false;
++
++	if (s_inert == NULL &&
++	    dom_string_create_interned((const uint8_t *)"inert", 5,
++				      &s_inert) != DOM_NO_ERR)
++		return false;
++	for (; box != NULL; box = box->parent) {
++		if (box->node != NULL) {
++			if (dom_element_has_attribute((dom_element *)box->node,
++							     s_inert, &has) == DOM_NO_ERR &&
++				    has)
++				return true;
++			if (html_top_kind(html, box->node) == HTML_TOP_MODAL)
++				return false;
++		}
++	}
++	return false;
++}
++
+ static nserror
+ get_mouse_action_node(html_content *html,
+ 		      int x, int y,
+@@ -1160,7 +1185,11 @@
+ 		struct box *h = box_hoisted_at_point(html, box, box_x, box_y,
+ 				x, y, &hx, &hy);
+ 
+-		if (h != NULL) {
++		if (h != NULL && vb_box_inert(html, h)) {
++			/* unit 993: an inert hoisted box takes no tap; what is
++			 * behind it does, so walk the page skipping hoisted boxes */
++			box_walk_skip_hoisted = true;
++		} else if (h != NULL) {
+ 			box = h;
+ 			/* as box_at_point leaves it: minus its own scroll */
+ 			box_x = hx - scrollbar_get_offset(h->scroll_x);
+@@ -1178,6 +1207,10 @@
+ 		     CSS_VISIBILITY_HIDDEN)) {
+ 			goto next_box;
+ 		}
++		/* unit 993: a box in an inert subtree takes no tap; the walk
++		 * goes on, so what is behind or around it is hit instead */
++		if (vb_box_inert(html, box))
++			goto next_box;
+ 
+ 		/* unit 783: the walk comes to the floats of a block formatting
+ 		 * context before its blocks, which are painted under them:
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5855,7 +5855,7 @@
+ "\t\t\telse this.__vbSet(attr, String(v));\n"
+ "\t\t});\n"
+ "\t}\n"
+-"\treflect('hidden', 'hidden', 'bool'); reflect('lang', 'lang'); reflect('dir', 'dir');\n"
++"\treflect('hidden', 'hidden', 'bool'); reflect('inert', 'inert', 'bool'); /* unit 993 */ reflect('lang', 'lang'); reflect('dir', 'dir');\n"
+ "\treflect('tabIndex', 'tabindex', 'int'); reflect('draggable', 'draggable', 'bool');\n"
+ "\treflect('slot', 'slot'); reflect('autocomplete', 'autocomplete');\n"
+ "\t/* patch 249: from the element's real namespace (the bridge marks an\n"
+@@ -10747,8 +10747,10 @@
+ "\tfunction rendered(el) {\n"
+ "\t\tvar n, st, m = PRIV.modal && PRIV.modal();\t/* unit 835 */\n"
+ "\t\tif (m && !PRIV.within(el, m)) return false;\n"
+-"\t\tfor (n = el; n && n.nodeType === 1; n = flatParent(n))\n"
++"\t\tfor (n = el; n && n.nodeType === 1; n = flatParent(n)) {\n"
+ "\t\t\tif (n.__vbHas('inert')) return false;\n"
++"\t\t\tif (n === m) break; /* unit 993: a modal dialog is in the top layer, so inert above it does not reach inside */\n"
++"\t\t}\n"
+ "\t\ttry {\n"
+ "\t\t\tif (!el.getClientRects().length)\n"
+ "\t\t\t\tfor (n = el; n && n.nodeType === 1; n = flatParent(n))\n"
+@@ -17476,7 +17478,7 @@
+ "\tvar NODE = ' appendChild insertBefore removeChild replaceChild isSameNode normalize parentNode parentElement textContent nodeValue baseURI ',\n"
+ "\t\t/* on SVGElement as well (HTMLOrSVGElement) */\n"
+ "\t\tBOTH = / (?:dataset|style|autofocus|focus|blur|tabIndex|nonce) /,\n"
+-"\t\tHTML = ' title dataset style autofocus focus blur click hidden lang dir tabIndex draggable innerText outerText ' +\n"
++"\t\tHTML = ' title dataset style autofocus focus blur click hidden inert lang dir tabIndex draggable innerText outerText ' +\n"
+ "\t\t\t'offsetWidth offsetHeight offsetTop offsetLeft offsetParent contentEditable isContentEditable accessKey ' +\n"
+ "\t\t\t'enterKeyHint inputMode spellcheck translate autocapitalize nonce showPopover hidePopover togglePopover popover ',\n"
+ "\t\tEVENTS = { addEventListener: 1, removeEventListener: 1, dispatchEvent: 1 },\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5854,7 +5854,7 @@
+ 			else this.__vbSet(attr, String(v));
+ 		});
+ 	}
+-	reflect('hidden', 'hidden', 'bool'); reflect('lang', 'lang'); reflect('dir', 'dir');
++	reflect('hidden', 'hidden', 'bool'); reflect('inert', 'inert', 'bool'); /* unit 993 */ reflect('lang', 'lang'); reflect('dir', 'dir');
+ 	reflect('tabIndex', 'tabindex', 'int'); reflect('draggable', 'draggable', 'bool');
+ 	reflect('slot', 'slot'); reflect('autocomplete', 'autocomplete');
+ 	/* patch 249: from the element's real namespace (the bridge marks an
+@@ -10746,8 +10746,10 @@
+ 	function rendered(el) {
+ 		var n, st, m = PRIV.modal && PRIV.modal();	/* unit 835 */
+ 		if (m && !PRIV.within(el, m)) return false;
+-		for (n = el; n && n.nodeType === 1; n = flatParent(n))
++		for (n = el; n && n.nodeType === 1; n = flatParent(n)) {
+ 			if (n.__vbHas('inert')) return false;
++			if (n === m) break; /* unit 993: a modal dialog is in the top layer, so inert above it does not reach inside */
++		}
+ 		try {
+ 			if (!el.getClientRects().length)
+ 				for (n = el; n && n.nodeType === 1; n = flatParent(n))
+@@ -17475,7 +17477,7 @@
+ 	var NODE = ' appendChild insertBefore removeChild replaceChild isSameNode normalize parentNode parentElement textContent nodeValue baseURI ',
+ 		/* on SVGElement as well (HTMLOrSVGElement) */
+ 		BOTH = / (?:dataset|style|autofocus|focus|blur|tabIndex|nonce) /,
+-		HTML = ' title dataset style autofocus focus blur click hidden lang dir tabIndex draggable innerText outerText ' +
++		HTML = ' title dataset style autofocus focus blur click hidden inert lang dir tabIndex draggable innerText outerText ' +
+ 			'offsetWidth offsetHeight offsetTop offsetLeft offsetParent contentEditable isContentEditable accessKey ' +
+ 			'enterKeyHint inputMode spellcheck translate autocapitalize nonce showPopover hidePopover togglePopover popover ',
+ 		EVENTS = { addEventListener: 1, removeEventListener: 1, dispatchEvent: 1 },
+diff --git a/resources/default.css b/resources/default.css
+--- a/resources/default.css
++++ b/resources/default.css
+@@ -232,6 +232,8 @@
+ 	padding: 0.25em; overflow: auto; background-color: white; color: black; }
+ [popover]:not(:popover-open):not(dialog[open]) { display: none; }
+ [inert] { pointer-events: none !important; }
++/* unit 993: a modal dialog is in the top layer, inert above it does not reach in */
++[inert] dialog:modal { pointer-events: auto; }
+ details, summary { display: block; }
+ 
+ /* patch 218: progress / meter bars (the fill is painted by redraw) */
