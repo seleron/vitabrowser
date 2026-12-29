@@ -41002,3 +41002,22 @@ A handler set as a property (`el.onclose = f`) for one of 68 events was a plain 
 **Checks.** With 984 to 988 below it, against 988: 1,085 pictures, only pages that differ from run to run, and `JS-perfobserver`, whose observer now rightly hears nothing; three pages that a full machine had cut short are as before when run alone. 674 checker pages without a report; random sessions clean but 123 (out of stack in the checker build only, as before) and those that could not have their port, which were run again; 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
 
 **Gate.** gate990.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 991: `transitionend` and its companions
+
+**What was wrong.** A page that takes a panel, a dialog or a menu away when its transition has ended waited for ever. The style sheet rewriter dropped the `transition` properties, though libcss has them, and nothing sent an event.
+
+**Now.** The properties reach libcss. If something in the page listens for `transitionrun`, `transitionstart`, `transitionend` or `transitioncancel`, a change of an attribute keeps the styles of the element and of the boxes in it that have a transition; after the restyle these are compared with the new ones, and each property that moved is told of, with Chromium's times and `elapsedTime`. A second change on the way there cancels the first; so does hiding the element.
+
+**Nothing is animated.** The new value is on the screen at once, as before; only the events take their time. `getComputedStyle(el).transitionDuration` goes on saying `0s` on purpose: libraries that ask for it (Bootstrap, Vue) then do not wait at all.
+
+**Found on the way.** libcss lost 440 bytes for each composed style with a transition; nobody saw it, because no transition got that far. Mended, found by `JS-991-frame`: 24 frames taken out in the middle of transitions, scrolls, slot changes and messages, under the leak checker.
+
+**Limits.** A transition that is turned around halfway takes its whole time (Chromium: only what it had come). 256 elements at a time, and the first 400 boxes in the changed one. Not seen: a transition of a pseudo-element, one that a new style sheet or `:hover` starts, one of an element inside whose transition only the new rule has, a skew or a third dimension in a `transform`. `animationend` still never comes.
+
+**Tests.** `JS-991-transitions` 28/28, Chromium the same. `JS-991-in-handlers`: 400 elements at once whose handlers change and remove what is moving; the first version kept its list open while it told the page, which that page is there to prevent.
+
+**Checks.** Against 990: 1,088 pictures, 1,060 equal, the others pages that differ from run to run (`JS-module-dedupe` gave 4/5 once, as in 25 of 163 earlier runs, and 5/5 in five repeats). 677 checker pages end well. Three leak reports in the folder were from the run before libcss was mended; those pages were run again and are clean. 24 of 25 random sessions clean, 108 out of stack in the checker build on a page 300 boxes deep, as with 990. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
+
+**Gate.** gate991.log exit 0, on the stack through the unit before it.

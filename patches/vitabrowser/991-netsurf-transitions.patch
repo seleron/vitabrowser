@@ -1,0 +1,448 @@
+# netsurf: transitionend and its three companions (patch 991)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 990)
+#
+# Pages take a panel or a dialog away when its transition has ended; that
+# event never came. The rewriter no longer drops the transition properties,
+# libcss computes them. With a listener for one of the events in the page,
+# a change of an attribute keeps the styles of the element and of what is in
+# it (256 at most), compares them with the new ones and tells of each property
+# that moved, in the time its transition takes. Nothing moves on the screen
+# in between: the new value is there at once, as before. getComputedStyle()
+# goes on saying 0s, so that libraries that ask do not wait.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -4454,17 +4454,14 @@
+ 		"font-variant-numeric",
+ 		"break-inside",
+ 		"outline-offset",
+-		/* fixes191f -- transition/animation/keyframes-triggered props
++		/* fixes191f -- animation/keyframes-triggered props
+ 		 * silently dropped. MacSurf has no animation timer playback in
+ 		 * this round; the final static computed value still applies via
+ 		 * the regular cascade. The shorthand and all longhands need to
+ 		 * drop together so the value isn't a stray ident the parser
+ 		 * trips on. */
+-		"transition",
+-		"transition-property",
+-		"transition-duration",
+-		"transition-timing-function",
+-		"transition-delay",
++		/* unit 991: the transition properties go to libcss, which has
++		 * them: the events a script waits for come from them */
+ 		"animation",
+ 		"animation-name",
+ 		"animation-duration",
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -5916,6 +5916,321 @@
+ }
+ 
+ void macsurf_qjs_focus_check(void);	/* unit 834 */
++/* Unit 991: transition events. A change of an attribute can start transitions
++ * on the element and what is in it. With a listener for one of the events, the
++ * styles these boxes have are kept, and compared with those they get. Nothing
++ * is drawn in between: the end is there at once, and told of in time. */
++#define QJS_TRANS_MAX 256
++static struct {
++	dom_node *node;			/* a reference is held */
++	css_computed_style *was;	/* and here */
++} qjs_trans[QJS_TRANS_MAX];
++static int qjs_trans_n;
++static bool qjs_trans_due;
++static double qjs_trans_since;
++
++static JSValue qjs_wrap_any_node(JSContext *ctx, dom_node *node);
++
++/* what "all" stands for */
++static const char *const qjs_trans_props[] = {
++	"opacity", "transform", "color", "background-color", "width", "height",
++	"max-width", "max-height", "min-width", "min-height", "top", "right",
++	"bottom", "left", "margin-top", "margin-right", "margin-bottom",
++	"margin-left", "padding-top", "padding-right", "padding-bottom",
++	"padding-left", "border-top-color", "border-right-color",
++	"border-bottom-color", "border-left-color", "border-top-width",
++	"border-right-width", "border-bottom-width", "border-left-width",
++	"border-top-left-radius", "border-top-right-radius",
++	"border-bottom-right-radius", "border-bottom-left-radius",
++	"box-shadow", "visibility", "z-index", "font-size", "line-height",
++	"letter-spacing", "outline-color", "filter", "translate", "scale",
++	"rotate"
++};
++#define QJS_TRANS_PROPS (sizeof qjs_trans_props / sizeof qjs_trans_props[0])
++
++/* the transition a property has in a style: the last of the list that fits */
++static bool qjs_trans_of(const css_computed_style *style, const char *prop,
++		double *dur, double *delay)
++{
++	css_effective_transition_descriptor t;
++	uint32_t i, n = css_computed_transition_descriptor_count(style);
++	bool found = false;
++
++	for (i = 0; i < n; i++) {
++		const char *name = NULL;
++		size_t l = 0;
++
++		if (!css_computed_transition_descriptor(style, i, &t))
++			break;
++		if (t.prop.kind == CSS_TRANS_PROP_NONE)
++			continue;
++		if (t.prop.kind == CSS_TRANS_PROP_KNOWN) {
++			switch (t.prop.prop_id) {
++			case CSS_PROP_OPACITY: name = "opacity"; break;
++			case CSS_PROP_COLOR: name = "color"; break;
++			case CSS_PROP_MACSURF_TRANSFORM:
++				name = "transform"; break;
++			case CSS_PROP_BACKGROUND_COLOR:
++				name = "background-color"; break;
++			case CSS_PROP_MAX_WIDTH: name = "max-width"; break;
++			case CSS_PROP_MAX_HEIGHT: name = "max-height"; break;
++			case CSS_PROP_WIDTH: name = "width"; break;
++			case CSS_PROP_HEIGHT: name = "height"; break;
++			default: continue;
++			}
++			l = strlen(name);
++		} else if (t.prop.kind == CSS_TRANS_PROP_CUSTOM_IDENT) {
++			if (t.prop.custom_name == NULL)
++				continue;
++			name = lwc_string_data(t.prop.custom_name);
++			l = lwc_string_length(t.prop.custom_name);
++			if (l > 8 && strncasecmp(name, "-webkit-", 8) == 0) {
++				name += 8;
++				l -= 8;
++			}
++		}
++		if (name != NULL && !(strncasecmp(name, prop, l) == 0 &&
++		    (prop[l] == '\0' || (prop[l] == '-' &&
++		     (l != 3 && l != 5)))) &&
++		    /* border-color, border-radius, border-width */
++		    !(l > 7 && strncasecmp(name, "border-", 7) == 0 &&
++		      strncmp(prop, "border-", 7) == 0 &&
++		      strlen(prop) > l && strncasecmp(prop + strlen(prop) -
++				(l - 6), name + 6, l - 6) == 0) &&
++		    !(l == 10 && strncasecmp(name, "background", 10) == 0 &&
++		      strcmp(prop, "background-color") == 0))
++			continue;
++		*dur = FIXTOFLT(t.duration) * 1000.0;
++		*delay = FIXTOFLT(t.delay) * 1000.0;
++		found = true;
++	}
++	return found && *dur + *delay > 0;
++}
++
++static bool qjs_trans_any(const css_computed_style *style)
++{
++	const css_computed_transition_data *d =
++			css_computed_transition_data_get(style);
++	int i;
++
++	for (i = 0; d != NULL && i < d->duration_count; i++)
++		if (d->durations[i] > 0)
++			return true;
++	for (i = 0; d != NULL && i < d->delay_count; i++)
++		if (d->delays[i] > 0)
++			return true;
++	return false;
++}
++
++/* one element: what changed goes to __vbTransition(element, property, ms,
++ * delay) */
++static bool qjs_trans_is_color(const css_computed_style *style, const char *v)
++{
++	struct cv_source src;
++	struct cv_buf c;
++	bool same;
++
++	memset(&src, 0, sizeof src);
++	src.style = style;
++	cv_buf_init(&c);
++	cv_value(&src, "color", &c);
++	same = !c.oom && strcmp(c.p, v) == 0;
++	cv_buf_free(&c);
++	return same;
++}
++
++static bool qjs_trans_same_transform(const css_computed_style *a,
++		const css_computed_style *b)
++{
++	css_fixed ma[CSS_VB_MOVES], mb[CSS_VB_MOVES];
++	int32_t pa, pb, qa = 0, qb = 0;
++	uint8_t ka, kb;
++
++	memset(ma, 0, sizeof ma);
++	memset(mb, 0, sizeof mb);
++	ka = css_computed_vb_transform(a, CSS_VB_TRANSFORM_OWN, ma);
++	kb = css_computed_vb_transform(b, CSS_VB_TRANSFORM_OWN, mb);
++	if (ka != kb)
++		return false;
++	if (ka != CSS_VB_TRANSFORM_SET)
++		return true;
++	pa = css_computed_vb_own_transform(a, &qa);
++	pb = css_computed_vb_own_transform(b, &qb);
++	return pa == pb && qa == qb && memcmp(ma, mb, sizeof ma) == 0;
++}
++
++static void qjs_trans_compare(dom_node *node, css_computed_style *was)
++{
++	struct box *box = box_for_node(node);
++	JSContext *ctx = qjs_ctx_for_dom_node(node);
++	JSValue global, fn;
++	unsigned i;
++
++	if (ctx == NULL || box == NULL || box->style == NULL ||
++	    box->style == was || !qjs_trans_any(box->style))
++		return;
++	global = JS_GetGlobalObject(ctx);
++	fn = JS_GetPropertyStr(ctx, global, "__vbTransition");
++	for (i = 0; JS_IsFunction(ctx, fn) && i < QJS_TRANS_PROPS; i++) {
++		const char *p = qjs_trans_props[i];
++		struct cv_source src;
++		struct cv_buf a, b;
++		double dur = 0, delay = 0;
++
++		if (!qjs_trans_of(box->style, p, &dur, &delay))
++			continue;
++		memset(&src, 0, sizeof src);
++		src.style = was;
++		cv_buf_init(&a);
++		cv_buf_init(&b);
++		if (strcmp(p, "transform") == 0) {
++			/* its value needs a box; two are compared here */
++			if (!qjs_trans_same_transform(was, box->style))
++				cv_buf_put(&b, "moved", 5);
++		} else {
++			cv_value(&src, p, &a);
++			src.style = box->style;
++			cv_value(&src, p, &b);
++		}
++		if (!a.oom && !b.oom && strcmp(a.p, b.p) != 0 &&
++		    strcmp(a.p, "auto") != 0 && strcmp(b.p, "auto") != 0 &&
++		    strcmp(a.p, "normal") != 0 && strcmp(b.p, "normal") != 0 &&
++		    (strncmp(p, "max-", 4) != 0 || (strcmp(a.p, "none") != 0 &&
++		     strcmp(b.p, "none") != 0)) &&
++		    /* currentcolor: the text's colour does the moving */
++		    !((strncmp(p, "border-", 7) == 0 ||
++		       strcmp(p, "outline-color") == 0) &&
++		      strstr(p, "-color") != NULL &&
++		      qjs_trans_is_color(was, a.p) &&
++		      qjs_trans_is_color(box->style, b.p))) {
++			JSValue arg[4], ret;
++			int k;
++
++			macsurf_dom_node_ref(node);
++			arg[0] = qjs_wrap_any_node(ctx, node);
++			arg[1] = JS_NewString(ctx, p);
++			arg[2] = JS_NewFloat64(ctx, dur > 0 ? dur : 0);
++			arg[3] = JS_NewFloat64(ctx, delay);
++			ret = JS_Call(ctx, fn, global, 4, (JSValueConst *) arg);
++			if (JS_IsException(ret))
++				JS_FreeValue(ctx, JS_GetException(ctx));
++			JS_FreeValue(ctx, ret);
++			for (k = 0; k < 4; k++)
++				JS_FreeValue(ctx, arg[k]);
++		}
++		cv_buf_free(&a);
++		cv_buf_free(&b);
++	}
++	JS_FreeValue(ctx, fn);
++	JS_FreeValue(ctx, global);
++}
++
++static void qjs_trans_cb(void *p)
++{
++	extern double macos9_micros(void);
++	extern int macsurf_reconvert_in_progress;
++	static dom_node *node[QJS_TRANS_MAX];
++	static css_computed_style *was[QJS_TRANS_MAX];
++	int i, n = 0, k = 0;
++
++	(void) p;
++	qjs_trans_due = false;
++	/* those whose new style is there are taken out before anything is made
++	 * of them; __vbTransition runs none of the page's code */
++	for (i = 0; i < qjs_trans_n; i++) {
++		JSContext *ctx = qjs_ctx_for_dom_node(qjs_trans[i].node);
++		struct content *c = ctx != NULL ?
++				qjs_get_content_for_ctx(ctx) : NULL;
++
++		if (c != NULL && (macsurf_reconvert_in_progress ||
++		    macos9_reconvert_pending_for(c)) &&
++		    macos9_micros() - qjs_trans_since < 2e6) {
++			qjs_trans[k++] = qjs_trans[i];
++			continue;
++		}
++		node[n] = qjs_trans[i].node;
++		was[n++] = qjs_trans[i].was;
++	}
++	qjs_trans_n = k;
++	for (i = 0; i < n; i++) {
++		if (qjs_ctx_for_dom_node(node[i]) != NULL)
++			qjs_trans_compare(node[i], was[i]);
++		css_computed_style_destroy(was[i]);
++		dom_node_unref(node[i]);
++	}
++	if (qjs_trans_n != 0 && !qjs_trans_due)
++		qjs_trans_due = macos9_schedule(10, qjs_trans_cb, NULL) ==
++				NSERROR_OK;
++}
++
++static void qjs_trans_keep(dom_node *node, css_computed_style *style)
++{
++	int i;
++
++	for (i = 0; i < qjs_trans_n; i++)
++		if (qjs_trans[i].node == node)
++			break;
++	if (i < qjs_trans_n) {
++		css_computed_style *was = qjs_trans[i].was;
++
++		if (was == style)
++			return;
++		/* a look in between gave it another: two changes */
++		qjs_trans[i].was = css_computed_style_ref(style);
++		qjs_trans_compare(node, was);
++		css_computed_style_destroy(was);
++		return;
++	}
++	if (i == QJS_TRANS_MAX)
++		return;
++	qjs_trans[i].node = dom_node_ref(node);
++	qjs_trans[i].was = css_computed_style_ref(style);
++	qjs_trans_n++;
++}
++
++int macsurf_qjs_event_type_live(const char *type);
++
++static void qjs_trans_before(dom_node *node, int kind)
++{
++	struct box *top, *b;
++	int seen = 0;
++
++	if (kind != MACOS9_DOMMUT_SETATTR_CLASS &&
++	    kind != MACOS9_DOMMUT_SETATTR_STYLE &&
++	    kind != MACOS9_DOMMUT_SETATTRIBUTE &&
++	    kind != MACOS9_DOMMUT_REMOVEATTRIBUTE)
++		return;
++	if (!macsurf_qjs_event_type_live("transitionend") &&
++	    !macsurf_qjs_event_type_live("transitionstart") &&
++	    !macsurf_qjs_event_type_live("transitionrun") &&
++	    !macsurf_qjs_event_type_live("transitioncancel"))
++		return;
++	top = box_for_node(node);
++	if (top == NULL || top->style == NULL)
++		return;
++	if (qjs_trans_n == 0)
++		qjs_trans_since = macos9_micros();
++	qjs_trans_keep(node, top->style);
++	/* what is in it, as far as it has a transition */
++	for (b = top->children; b != NULL && seen < 400; seen++) {
++		if (b->node != NULL && b->style != NULL && b->node != node &&
++		    qjs_trans_any(b->style) && box_for_node(b->node) == b)
++			qjs_trans_keep(b->node, b->style);
++		if (b->children != NULL) {
++			b = b->children;
++			continue;
++		}
++		while (b != top && b->next == NULL)
++			b = b->parent;
++		if (b == top)
++			break;
++		b = b->next;
++	}
++	if (qjs_trans_n != 0 && !qjs_trans_due)
++		qjs_trans_due = macos9_schedule(1, qjs_trans_cb, NULL) ==
++				NSERROR_OK;
++}
++
+ static void qjs_mark_dom_dirty3(JSContext *ctx, void *node, int kind,
+ 		const char *old_class, const char *attr_name)
+ {
+@@ -5956,6 +6271,8 @@
+ 			return;
+ 		}
+ 	}
++	if (node != NULL)
++		qjs_trans_before((dom_node *) node, kind);	/* unit 991 */
+ 	if (attr_name != NULL)
+ 		macos9_js_mark_dom_dirty_attr(content, node, kind, attr_name);
+ 	else
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -10749,6 +10749,35 @@
+ "\t\t}, 0);\n"
+ "\t}\n"
+ "\tfunction within(n, el) { for (; n; n = PRIV.flatParent(n)) if (n === el) return true; return false; }\n"
++"\t/* unit 991: a property of el went to another value, with a transition;\n"
++"\t * one that is still on its way there ends */\n"
++"\tvar soon = g.setTimeout, unsoon = g.clearTimeout;\t/* not the page's */\n"
++"\tdefine(g, '__vbTransition', function (el, prop, ms, delay) {\n"
++"\t\tvar pv = PV(el), all = pv.__vbTrans || (pv.__vbTrans = {}), old = all[prop], t0 = g.performance.now(), t;\n"
++"\t\t/* whole ms again: libcss has 1/1024 s */\n"
++"\t\tms = Math.round(ms);\n"
++"\t\tdelay = Math.round(delay);\n"
++"\t\tvar skip = Math.min(ms, Math.max(0, -delay)) / 1000, end = Math.max(0, delay + ms);\n"
++"\t\tfunction tell(type, sec) {\n"
++"\t\t\tel.dispatchEvent(new g.TransitionEvent(type, { bubbles: true, cancelable: true, propertyName: prop, elapsedTime: Math.max(0, sec) }));\n"
++"\t\t}\n"
++"\t\t/* all of them from a timer: this is called in the middle of a\n"
++"\t\t * change of the page */\n"
++"\t\tif (old) {\n"
++"\t\t\tunsoon(old.a); unsoon(old.b);\n"
++"\t\t\tdelete all[prop];\n"
++"\t\t\tsoon(function () { old.tell('transitioncancel', (t0 - old.t0) / 1000); }, 0);\n"
++"\t\t}\n"
++"\t\tt = all[prop] = { t0: t0 + delay, tell: tell };\n"
++"\t\tsoon(function () { tell('transitionrun', skip); }, 0);\n"
++"\t\tt.a = soon(function () { if (all[prop] === t) tell('transitionstart', skip); }, Math.max(0, delay));\n"
++"\t\tt.b = soon(function () {\n"
++"\t\t\tif (all[prop] !== t) return;\n"
++"\t\t\tdelete all[prop];\n"
++"\t\t\t/* gone, or not shown any more: it was cancelled */\n"
++"\t\t\ttell(el.isConnected && el.getClientRects().length ? 'transitionend' : 'transitioncancel', ms / 1000);\n"
++"\t\t}, end);\n"
++"\t});\n"
+ "\t/* unit 990: <details> got or lost its open attribute, by whomever; of\n"
+ "\t * those with one name in a tree, one is open */\n"
+ "\tdefine(g, '__vbDetailsOpen', function (el, on) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -10748,6 +10748,35 @@
+ 		}, 0);
+ 	}
+ 	function within(n, el) { for (; n; n = PRIV.flatParent(n)) if (n === el) return true; return false; }
++	/* unit 991: a property of el went to another value, with a transition;
++	 * one that is still on its way there ends */
++	var soon = g.setTimeout, unsoon = g.clearTimeout;	/* not the page's */
++	define(g, '__vbTransition', function (el, prop, ms, delay) {
++		var pv = PV(el), all = pv.__vbTrans || (pv.__vbTrans = {}), old = all[prop], t0 = g.performance.now(), t;
++		/* whole ms again: libcss has 1/1024 s */
++		ms = Math.round(ms);
++		delay = Math.round(delay);
++		var skip = Math.min(ms, Math.max(0, -delay)) / 1000, end = Math.max(0, delay + ms);
++		function tell(type, sec) {
++			el.dispatchEvent(new g.TransitionEvent(type, { bubbles: true, cancelable: true, propertyName: prop, elapsedTime: Math.max(0, sec) }));
++		}
++		/* all of them from a timer: this is called in the middle of a
++		 * change of the page */
++		if (old) {
++			unsoon(old.a); unsoon(old.b);
++			delete all[prop];
++			soon(function () { old.tell('transitioncancel', (t0 - old.t0) / 1000); }, 0);
++		}
++		t = all[prop] = { t0: t0 + delay, tell: tell };
++		soon(function () { tell('transitionrun', skip); }, 0);
++		t.a = soon(function () { if (all[prop] === t) tell('transitionstart', skip); }, Math.max(0, delay));
++		t.b = soon(function () {
++			if (all[prop] !== t) return;
++			delete all[prop];
++			/* gone, or not shown any more: it was cancelled */
++			tell(el.isConnected && el.getClientRects().length ? 'transitionend' : 'transitioncancel', ms / 1000);
++		}, end);
++	});
+ 	/* unit 990: <details> got or lost its open attribute, by whomever; of
+ 	 * those with one name in a tree, one is open */
+ 	define(g, '__vbDetailsOpen', function (el, on) {

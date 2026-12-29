@@ -1592,6 +1592,9 @@ JS-988-abort-any file:///app0:/testpages/JS-988-abort-any.html
 JS-989-forms file:///app0:/testpages/JS-989-forms.html
 JS-989-handlers file:///app0:/testpages/JS-989-handlers.html
 JS-990-late-events file:///app0:/testpages/JS-990-late-events.html
+JS-991-transitions file:///app0:/testpages/JS-991-transitions.html
+JS-991-frame file:///app0:/testpages/JS-991-frame.html
+JS-991-in-handlers file:///app0:/testpages/JS-991-in-handlers.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6023,6 +6026,16 @@ done
 r990=$(pgseg JS-990-late-events | grep -o "gw title: L990: .*" | tail -1)
 echo "  JS-990-late-events: ${r990:-no result} (gw title: L990: 39/39)"
 [ "$r990" = "gw title: L990: 39/39" ] || fail "events that never came (JS-990-late-events)"
+# Unit 991: transitionrun, transitionstart, transitionend, transitioncancel
+r991=$(pgseg JS-991-transitions | grep -o "gw title: L991: .*" | tail -1)
+echo "  JS-991-transitions: ${r991:-no result} (gw title: L991: 28/28)"
+[ "$r991" = "gw title: L991: 28/28" ] || fail "transition events (JS-991-transitions)"
+f991=$(pgseg JS-991-frame | grep -o "gw title: F991: .*" | tail -1)
+echo "  JS-991-frame: ${f991:-no result}"
+echo "$f991" | grep -q "24 frames came and went, heard .*message.*slotchange.*toggle" || fail "frames that go in the middle of events (JS-991-frame)"
+h991=$(pgseg JS-991-in-handlers | grep -o "gw title: H991: .*" | tail -1)
+echo "  JS-991-in-handlers: ${h991:-no result} (gw title: H991: done)"
+[ "$h991" = "gw title: H991: done" ] || fail "handlers of transition events that change the page (JS-991-in-handlers)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
