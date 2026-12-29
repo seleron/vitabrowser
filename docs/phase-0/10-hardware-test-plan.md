@@ -40788,3 +40788,24 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checked** against 975: the whole gate; 1,066 pages, 1,048 pictures equal, 2 pages new, the other 16 differ from run to run. Address checker with leak check: 655 pages, 60 pages of 20 broken sheets each, 44 live sites: no report. 30 random sessions: no crash but one for want of stack in the checker's build only (the page of unit 936); the four small leaks of a page left while it loads are older (unit 974 is about them). 121 pages of the slow server, no crash.
 
 **Gate.** gate976.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 977: `!important` after two values, rules without a selector, stray text in group rules
+
+**What one saw.** `margin-inline: 5px 6px !important` was not important: another rule could win. The same with `margin-block`, `padding-inline`, `padding-block`, `inset-inline` and `inset-block`. With three values, a mistake, the first two were taken. And one rule was lost after `{ { } }` and after an `@supports` or `@container` block with stray text at its end.
+
+**Cause.** The pass that splits these shorthands stopped reading after the second value. The nesting pass handed a rule without a selector on as it was, and libcss lost its place in it. `@supports` and `@container` blocks are unwrapped, so text at their end became part of the next selector.
+
+**Now** the shorthands are read to their end, a rule without a selector is dropped, and stray text is closed with `{}` when the block is unwrapped.
+
+**Tests.** `JS-977-noselector`: 73/73, before 45/73, Chromium the same.
+
+**How it was found.** By cutting down the sheets that unit 976's comparison had left.
+
+**Random sheets against Chromium:** sheets that differ before 976, after it, and now: 2,000 with one mistake 427, 18, 7; 2,000 others 426, 22, 11; 1,000 with up to five mistakes 353, 22, 15; 3,000 made without a mistake 318, 21, 3. One sheet is worse than before 976 (721: a rule is kept that Chromium drops).
+
+**Checked** against 976: the whole gate; 1,067 pages, 1,053 pictures equal, 1 page new, the other 13 differ from run to run. Address checker with leak check: 656 pages, 60 pages of 20 broken sheets each, 44 live sites: no report. 30 random sessions: no crash but one for want of stack in the checker's build only (the page of unit 936); the six small leaks of a page left while it loads are older (unit 974 is about them). 121 pages of the slow server, no crash.
+
+**The gate was red once**, at "one browser, 20 pages three times over" (3,805 KiB more on average in round 3 than in round 2; 2,048 allowed). Not growth: the memory of one large page (`JS-867-siblings`, 55 MB) is freed by a timer, and in round 2 that came just before the last page was measured, in round 3 not (round 1 ended as high as round 3). Eight runs each: 976 328 to 576 KiB, 977 327 to 463. The check is unchanged, the whole gate was run again. Open: this check can turn red by chance; it should wait for the timer before it measures.
+
+**Gate.** gate977.log exit 0, on the stack through the unit before it.

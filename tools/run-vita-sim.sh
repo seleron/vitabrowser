@@ -1561,6 +1561,7 @@ JS-975-le25 file:///app0:/testpages/JS-975-le25.html
 JS-825-range-rects file:///app0:/testpages/JS-825-range-rects.html
 JS-976-broken file:///app0:/testpages/JS-976-broken.html
 JS-976-recover file:///app0:/testpages/JS-976-recover.html
+JS-977-noselector file:///app0:/testpages/JS-977-noselector.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5907,6 +5908,11 @@ r976=$(pgseg JS-976-broken | grep -o 'gw title: B976: .*' | tail -1); s976=$(pgs
 echo "  JS-976-broken: ${r976:-no result} (gw title: B976: 75/75); JS-976-recover: ${s976:-no result} (gw title: L976: 14/14)"
 pgseg JS-976-broken | grep -o '\[js\] B976 FAIL .*' | sort -u | head -9 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r976" = "gw title: B976: 75/75" ] && [ "$s976" = "gw title: L976: 14/14" ] || fail "style sheets with a mistake (JS-976-broken, JS-976-recover)"
+# Unit 977: rules without a selector, stray text at the end of group rules, two-sided shorthands with !important or three values (Chromium: the same)
+r977=$(pgseg JS-977-noselector | grep -o 'gw title: N977: .*' | tail -1)
+echo "  JS-977-noselector: ${r977:-no result} (gw title: N977: 73/73)"
+pgseg JS-977-noselector | grep -o '\[js\] N977 FAIL .*' | sort -u | head -9 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r977" = "gw title: N977: 73/73" ] || fail "rules without a selector, or two-sided shorthands (JS-977-noselector)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
