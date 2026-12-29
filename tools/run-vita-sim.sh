@@ -44,6 +44,7 @@ HTTPD=; RX=; BG_JOBS=; SIDE_JOBS=
 # killtree PID...: a job, and before it everything it started (a simulator is a
 # grandchild of its job, and it holds the lock below as long as it runs)
 killtree() {
+	local kt
 	for kt in "$@"; do
 		killtree $(ps -o pid= --ppid "$kt" 2>/dev/null)
 		kill "$kt" 2>/dev/null || true
@@ -1579,6 +1580,7 @@ JS-982-frames-dropped file:///app0:/testpages/JS-982-frames-dropped.html
 JS-983-cheap file:///app0:/testpages/JS-983-cheap.html
 JS-983-dear file:///app0:/testpages/JS-983-dear.html
 JS-983-dear-busy file:///app0:/testpages/JS-983-dear.html?blocks=1000&busy=5&rounds=6
+QC-984-followups file:///app0:/testpages/QC-984-followups.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5968,6 +5970,13 @@ echo "  JS-982-frames-dropped: ${r982:-no result} (gw title: L982: 40/40), rebui
 r983=$(pgseg JS-983-cheap | grep -o 'CP983: [0-9]*/[0-9]* passed' | tail -1)
 echo "  JS-983-cheap: ${r983:-no result} (CP983: 9000/9000 passed)"
 [ "$r983" = "CP983: 9000/9000 passed" ] || fail "sizes read back after cheap changes (JS-983-cheap)"
+# QC 984: follow-ups to 897-983 (clearfix stale line, inline attr() ::after,
+# __vitaSubtle hidden, own+::after together, root own+::after, @keyframes
+# sheet diff, FormData expando, RO re-observe box, shallow canvas clone,
+# replaceChild argc, huge nth, font-size:0 space beside a float)
+r984=$(pgseg QC-984-followups | grep -o 'gw title: QC984:.*' | tail -1)
+echo "  QC-984-followups: ${r984:-no result} (gw title: QC984: 15/15)"
+[ "$r984" = "gw title: QC984: 15/15" ] || fail "QC 984 follow-ups to 897-983"
 for t983 in JS-983-dear JS-983-dear-busy; do
 	m983=$(pgseg $t983 | sed -n 's/.*DR983: 200 in \([0-9]*\) ms, final 700.*/\1/p' | tail -1)
 	echo "  $t983: 200 layouts in ${m983:-?} ms, final 700 (1200 at most)"

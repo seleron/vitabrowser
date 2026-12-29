@@ -1,0 +1,417 @@
+# netsurf: QC follow-ups for units 897-983 (patch 984)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser a8f6426 (patch stack through 983)
+#
+# QC of 7d44894..a8f6426 (41 commits, patches 943-983) plus the held
+# QC fix for 897-942 (was patch 943, renumbered). Baseline clean
+# a8f6426: applied 1084/0, BUILD_EXIT:1 (netsurf does not compile:
+# 957's html_has_dirty_at switches on MACOS9_DOMMUT_ kinds while
+# has_watch.c includes macos9_reconvert.h only under WITH_QUICKJS),
+# GATE_EXIT:1, 976 pages, mirror 35/35, interaction 59/59, failures
+# taps both label coded + querySelectorAll (known family).
+#
+# Held 897-942 fixes: 908 double dom_node_unref in normalise-failure
+# paths; 908 stale bare-text line kept by a clearfix ::after (the
+# pbox_has_pseudo helper stays: 972 calls it as a decline guard); 902
+# inert-attr no-op ignored inline attr() lines; 922 uninitialised
+# node type; 907 font-size:0 space beside a float; 933 __vitaSubtle
+# left on the page global; 915 mutation child list +8 growth; 916
+# iframe prune per DOM change; 923 nth clamp + NaN cast; 930
+# replaceChild argc. (936 shallow canvas clone is in the libdom
+# patch; 937 slowserve UTF-8 cut in tools.)
+#
+# New fixes: 957 has_watch include unguarded (build); 943/945
+# in-place restyle ignored a simultaneous ::before/::after change
+# (noop_diff reports the own style first) -- html_rl_pseudo_same
+# now asked by own-only and the root path; 953 style-text diff
+# scoped @font-face/@keyframes/@counter-style/@font-palette-values/
+# @page/@position-try changes to no subject -- bail to a full walk;
+# 952 FormData re-entrancy flag was a page-visible expando
+# (__vbEntries) -- closure list now; 955 ResizeObserver re-observe
+# with a different box was ignored -- updates and reports; 951
+# vita_diag_engine_verbose stub was int, declared bool.
+# Gate page QC-984-followups.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -13862,7 +13853,7 @@
+ 			dom_node *ch = NULL, *nx;
+ 			if (dom_node_get_first_child(pnode, &ch) == DOM_NO_ERR) {
+ 				while (ch != NULL) {
+-					dom_node_type ct;
++					dom_node_type ct = DOM_ELEMENT_NODE;
+ 					if (dom_node_get_node_type(ch, &ct) ==
+ 					    DOM_NO_ERR &&
+ 					    ct == DOM_ELEMENT_NODE &&
+@@ -14003,11 +13994,14 @@
+ 			 * every old child away and put elements in its place):
+ 			 * take it away like a removed block. When bare text
+ 			 * is still in pnode the added scan below declines
+-			 * anyway, and when ::before / ::after styles exist
+-			 * the text may be generated content, which is kept. */
++			 * anyway. A line holding ::before / ::after text
++			 * (line_first / line_last, unit 902) is generated
++			 * content, which is kept; a block ::after (a
++			 * clearfix) holds no line here, so it must not
++			 * keep a stale text line alive (patch 943). */
+ 			if (b->children != NULL && html_rl_ic_text_only(b) &&
+ 			    !html_rl_pnode_has_bare_text(pnode) &&
+-			    !html_rl_pbox_has_pseudo(pbox)) {
++			    b != line_first && b != line_last) {
+ 				if (nrem == HTML_RL_MAX_CHANGES)
+ 					RL_BNO("too many removed blocks");
+ 				removed[nrem++] = b;
+@@ -14507,8 +14501,10 @@
+ 	 * line path answers such a mark by rebuilding the line; a block of
+ 	 * blocks has none, and declined below into a full rebuild. */
+ 	if (nadd == 0 && nrem == 0 && pnode == html_rl_attr_mark_node &&
+-	    /* unit 902: content: attr() may show it */
++	    /* unit 902: content: attr() may show it, in a block of its
++	     * own (gen_*) or in a line (line_*; patch 943) */
+ 	    gen_first == NULL && gen_last == NULL &&
++	    line_first == NULL && line_last == NULL &&
+ 	    pbox->type == BOX_BLOCK &&
+ 	    pbox->object == NULL && pbox->gadget == NULL &&
+ 	    !HTML_RL_FRAME(pbox) && pbox->list_marker == NULL) {
+@@ -14913,7 +14909,7 @@
+ 			 * box here is normalised: its content may hold a
+ 			 * flex, grid or table needing an implied item */
+ 			if (!html_rl_normalise_new_known(nb, c)) {
+-				for (; i < nadd; i++)
++				for (i++; i < nadd; i++)
+ 					dom_node_unref(added[i]);
+ 				c->rl_torn = true;
+ 				macsurf_debug_log_writef("LIFE rebuild local: "
+@@ -14937,7 +14933,7 @@
+ 			 * inline container): normalise it before leaving
+ 			 * it there, as the placement below does */
+ 			if (!html_rl_normalise_new_known(nb, c)) {
+-				for (; i < nadd; i++)
++				for (i++; i < nadd; i++)
+ 					dom_node_unref(added[i]);
+ 				c->rl_torn = true;
+ 				macsurf_debug_log_writef("LIFE rebuild local: "
+diff --git a/content/handlers/html/layout.c b/content/handlers/html/layout.c
+--- a/content/handlers/html/layout.c
++++ b/content/handlers/html/layout.c
+@@ -1819,10 +1819,25 @@
+ 			plot_font_style_t fstyle;
+ 
+ 			if (st != NULL) {
+-				font_plot_style_from_css(
+-					&content->unit_len_ctx, st, &fstyle);
+-				layout_measure_space(content->font_func, &fstyle,
+-					to);
++				css_fixed fs = 0;
++				css_unit fu = CSS_UNIT_PX;
++
++				css_computed_font_size(st, &fs, &fu);
++				if (fs == 0) {
++					/* font-size: 0, as vb_atomic_space:
++					 * font_plot_style_from_css would
++					 * clamp it up to the minimum font
++					 * size and cache a space that is
++					 * not there (patch 943) */
++					to->space = SPACE_NO_ROOM;
++				} else {
++					font_plot_style_from_css(
++						&content->unit_len_ctx, st,
++						&fstyle);
++					layout_measure_space(
++						content->font_func, &fstyle,
++						to);
++				}
+ 			}
+ 		}
+ 		room = to->space == UNKNOWN_WIDTH ? 0 :
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -7953,9 +7953,18 @@
+ 		if (n == cap) {
+ 			dom_node **grown = NULL;
+ 
+-			if (cap < QJS_MO_MAX_NODES)
+-				grown = realloc(list, (cap + 8) *
+-						sizeof(*grown));
++			if (cap < QJS_MO_MAX_NODES) {
++				/* patch 943: grow by doubling, not by
++				 * 8 -- at the cap that was O(n^2)
++				 * copying on every textContent write */
++				unsigned int ncap = cap != 0 ? cap * 2 : 16;
++
++				if (ncap > QJS_MO_MAX_NODES)
++					ncap = QJS_MO_MAX_NODES;
++				grown = realloc(list, ncap * sizeof(*grown));
++				if (grown != NULL)
++					cap = ncap - 8; /* the += 8 below */
++			}
+ 			if (grown == NULL) {
+ 				macsurf_dom_node_unref(ch);
+ 				break;
+@@ -10708,7 +10717,9 @@
+ 	bool watching = qjs_mo_watching(ctx) != 0, child;
+ 
+ 	if (argc < 2)
+-		return JS_NULL;
++		return JS_ThrowTypeError(ctx, "Failed to execute "
++			"'replaceChild' on 'Node': 2 arguments required, "
++			"but only %d present.", argc);
+ 	el = (dom_node *)qjs_get_node(this_val);
+ 	new_n = (dom_node *)qjs_get_node(argv[0]);
+ 	old_n = (dom_node *)qjs_get_node(argv[1]);
+@@ -16357,10 +16368,20 @@
+ 				JS_FreeValue(ctx, x); free(name); goto fail;
+ 			}
+ 			JS_FreeValue(ctx, e0); JS_FreeValue(ctx, e1);
+-			/* clamp: positions are tree sizes, and a huge an+b
+-			 * answers the same clamped for any real tree */
+-			p->a = d0 > 1000000 ? 1000000 : d0 < -1000000 ? -1000000 : (int) d0;
+-			p->b = d1 > 1000000 ? 1000000 : d1 < -1000000 ? -1000000 : (int) d1;
++			/* patch 943: refuse a huge an+b to the script
++			 * matcher instead of clamping it -- clamped,
++			 * :nth-child(1000001) matched the 1000000th
++			 * child. NaN (a page can call the compiler
++			 * itself) fails both comparisons and the cast
++			 * was undefined. */
++			if (!(d0 >= -1000000 && d0 <= 1000000) ||
++			    !(d1 >= -1000000 && d1 <= 1000000)) {
++				JS_FreeValue(ctx, x);
++				free(name);
++				goto fail;
++			}
++			p->a = (int) d0;
++			p->b = (int) d1;
+ 		}
+ 		JS_FreeValue(ctx, x);
+ 		if (p->kind == VB_PS_NTH_CHILD || p->kind == VB_PS_NTH_LAST_CHILD) {
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -10802,6 +10802,7 @@
+ "\t * is for a build without a TLS library. */\n"
+ "\tif (typeof g.__vitaSubtle === 'function') {\n"
+ "\t\tvar make = g.__vitaSubtle, made;\n"
++"\t\tdelete g.__vitaSubtle;\t/* patch 943: not for pages */\n"
+ "\t\tdefine(g, 'CryptoKey', ({ CryptoKey: function () { throw new TypeError('Illegal constructor'); } }).CryptoKey);\n"
+ "\t\tObject.defineProperty(C, 'subtle', { configurable: true, enumerable: true, get: function () {\n"
+ "\t\t\tif (!made) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -10801,6 +10801,7 @@
+ 	 * is for a build without a TLS library. */
+ 	if (typeof g.__vitaSubtle === 'function') {
+ 		var make = g.__vitaSubtle, made;
++		delete g.__vitaSubtle;	/* patch 943: not for pages */
+ 		define(g, 'CryptoKey', ({ CryptoKey: function () { throw new TypeError('Illegal constructor'); } }).CryptoKey);
+ 		Object.defineProperty(C, 'subtle', { configurable: true, enumerable: true, get: function () {
+ 			if (!made) {
+diff --git a/desktop/browser_private.h b/desktop/browser_private.h
+--- a/desktop/browser_private.h
++++ b/desktop/browser_private.h
+@@ -257,6 +257,9 @@
+ 	 * patch 244) without moving a live window */
+ 	int iframe_count;
+ 	struct browser_window **iframes;
++	/** patch 943: a prune of taken-out iframes is already
++	 * scheduled; do not schedule another on every DOM change */
++	bool iframes_prune_scheduled;
+ 	/** the <iframe> element an iframe window shows (a reference): windows
+ 	 * are re-linked to the rebuilt box tree by it (patch 244) */
+ 	struct dom_node *iframe_node;
+diff --git a/desktop/frames.c b/desktop/frames.c
+--- a/desktop/frames.c
++++ b/desktop/frames.c
+@@ -349,6 +349,7 @@
+ 	struct browser_window *bw = p;
+ 	int i = 0, k;
+ 
++	bw->iframes_prune_scheduled = false;
+ 	while (i < bw->iframe_count) {
+ 		struct browser_window *w = bw->iframes[i];
+ 
+@@ -368,8 +369,11 @@
+ /* exported function documented in desktop/frames.h */
+ void browser_window_iframes_left(struct browser_window *bw)
+ {
+-	if (bw != NULL && bw->iframe_count > 0)
++	if (bw != NULL && bw->iframe_count > 0 &&
++	    !bw->iframes_prune_scheduled) {
++		bw->iframes_prune_scheduled = true;
+ 		guit->misc->schedule(0, browser_window_prune_iframes, bw);
++	}
+ }
+ 
+ /* the last frame with a made up key, "vbframe-N" */
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -11329,6 +11329,28 @@
+ 		return false;
+ 	return true;
+ }
++/* Patch 984: do the box's ::before/::after generate the same under the
++ * new selection? html_rl_noop_diff reports an own-style change before it
++ * looks at the pseudos, so the in-place paths (459 root, 943 own-only)
++ * must ask this themselves or a simultaneous pseudo change is lost. */
++static bool html_rl_pseudo_same(struct box *box,
++		const css_select_results *ns)
++{
++	int k;
++	if (box->styles == NULL)
++		return false;
++	for (k = CSS_PSEUDO_ELEMENT_BEFORE; k <= CSS_PSEUDO_ELEMENT_AFTER;
++			k++) {
++		bool ga = html_rl_pseudo_generates(box,
++				box->styles->styles[k]);
++		bool gb = html_rl_pseudo_generates(box, ns->styles[k]);
++		if (ga != gb || (ga && css_computed_style_diff(
++				box->styles->styles[k], ns->styles[k]) !=
++				CSS_COMPUTED_STYLE_NO_DIFF))
++			return false;
++	}
++	return true;
++}
+ static int html_rl_leaf_restyle(html_content *c, dom_node *node,
+ 		struct box *box, struct box *cssparent)
+ {
+@@ -11514,7 +11536,7 @@
+ static bool html_rl_style_counts(const css_computed_style *s);
+ 
+ /**
+- * Unit 943: an element's style changes (its ::before and ::after do not): is
++ * Unit 943: an element's style changes: is
+  * that all? Then its box would be built the same, what is in it inherits the
+  * same, and it need not be built again with its subtree: a dialog that opens
+  * puts a class on <html> and overflow: hidden on <body>, and the whole page was
+@@ -11565,6 +11587,8 @@
+ 	}
+ 	if (!html_rl_blank_same(c, o, n))
+ 		return "an inherited property";
++	if (!html_rl_pseudo_same(b, ns))
++		return "a ::before or ::after changes";
+ 	return NULL;
+ }
+ 
+@@ -12510,12 +12534,30 @@
+ 			for (at = t; ok && (at = memchr(at, '@', l -
+ 					(size_t)(at - t))) != NULL; at++) {
+ 				size_t r = l - (size_t)(at - t);
++				/* patch 984: and the global registries:
++				 * a diff that only swaps an @font-face
++				 * src or redefines @keyframes scopes to
++				 * no subject and restyles nothing */
+ 				ok = !((r >= 6 && html_rl_rs_ieq(at, "@layer",
+ 						6)) ||
+ 				       (r >= 9 && html_rl_rs_ieq(at,
+ 						"@property", 9)) ||
+ 				       (r >= 10 && html_rl_rs_ieq(at,
+-						"@namespace", 10)));
++						"@namespace", 10)) ||
++				       (r >= 10 && html_rl_rs_ieq(at,
++						"@font-face", 10)) ||
++				       (r >= 10 && html_rl_rs_ieq(at,
++						"@keyframes", 10)) ||
++				       (r >= 18 && html_rl_rs_ieq(at,
++						"@-webkit-keyframes", 18)) ||
++				       (r >= 14 && html_rl_rs_ieq(at,
++						"@counter-style", 14)) ||
++				       (r >= 17 && html_rl_rs_ieq(at,
++						"@font-palette-values", 17)) ||
++				       (r >= 5 && html_rl_rs_ieq(at,
++						"@page", 5)) ||
++				       (r >= 13 && html_rl_rs_ieq(at,
++						"@position-try", 13)));
+ 			}
+ 			ok = ok && html_rl_ss_sheet(t, l, NULL);
+ 			looked += l;
+@@ -13750,7 +13792,8 @@
+ 				css_computed_position(box->style)) &&
+ 			    !html_rl_style_counts(
+ 				ns->styles[CSS_PSEUDO_ELEMENT_NONE]) &&
+-			    !html_rl_style_counts(box->style)) {
++			    !html_rl_style_counts(box->style) &&
++			    html_rl_pseudo_same(box, ns)) {
+ 				root_ns = ns;
+ 				root_env = envs[nkeep - 1];
+ 				keep[nkeep - 1] = NULL;	/* owned here now */
+--- a/content/handlers/html/has_watch.c
++++ b/content/handlers/html/has_watch.c
+@@ -22,9 +22,10 @@
+ #include "css/select.h"
+ #include "html/private.h"
+ #include "html/has_watch.h"
+-#ifdef WITH_QUICKJS
++/* patch 984: html_has_dirty_at switches on MACOS9_DOMMUT_ kinds
++ * unguarded (unit 957); the include must not be WITH_QUICKJS-only
++ * or the monkey build does not compile */
+ #include "javascript/quickjs/macos9_reconvert.h"
+-#endif
+ 
+ /** more elements than this are answered by what holds them all */
+ #define HAS_MARKS 12
+--- a/content/handlers/html/macsurf_frontend_stubs.c
++++ b/content/handlers/html/macsurf_frontend_stubs.c
+@@ -370,8 +370,9 @@
+ }
+ 
+ /* unit 951: vita/diag.c has the real one */
+-__attribute__((weak)) int vita_diag_engine_verbose(void);
+-__attribute__((weak)) int vita_diag_engine_verbose(void)
++/* patch 984: bool, as vita/diag.h and html.c declare it (unit 951
++ * defined it int: calling through a bool prototype is UB) */
++__attribute__((weak)) _Bool vita_diag_engine_verbose(void)
+ {
+ 	return 1;
+ }
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -25362,7 +25362,9 @@
+ 				"throw new TypeError(\"Failed to execute 'observe' on 'ResizeObserver': The provided value '\"+box+\"' is not a valid enum value of type 'ResizeObserverBoxOptions'.\");"
+ 			"try{__msLife('WANT ResizeObserver.observe '"
+ 			"+((el.id||el.tagName)||'?')+' (real)');}catch(_){}"
+-			"if(this._t.get(el))return;"
++			"var cur=this._t.get(el);"
++			"if(cur){cur.box=box;cur.lw=undefined;cur.lh=undefined;"
++			"__vbLookSoon();return;}"
+ 			"this._t.add(el,this,{box:box,lw:undefined,lh:undefined});"
+ 			"roWatchers.add(this);__vbLookSoon();"
+ 		"};"
+@@ -25768,6 +25770,7 @@
+ 	 * it is not the submitter) and a textarea; the other types do not
+ 	 * take one, as in Chromium. */
+ 	macsurf_qjs__safe_eval(ctx,
++		"(function(){var busy=[];"
+ 		"function FormData(form,sub){"
+ 		"this._k=[];this._v=[];this._f=[];"
+ 		"if(form===undefined&&sub==null)return;"
+@@ -25780,9 +25783,9 @@
+ 		"if(sub.form!==form)"
+ 		"throw new DOMException('FormData: the submitter is not owned by the form','NotFoundError');"
+ 		"}"
+-		"if(form.__vbEntries)"
++		"if(busy.indexOf(form)>=0)"
+ 		"throw new DOMException('FormData: the form is constructing its entry list','InvalidStateError');"
+-		"form.__vbEntries=true;"
++		"busy.push(form);"
+ 		"try{"
+ 		"var els=Array.prototype.slice.call(form.elements);"
+ 		"if(sub!=null&&els.indexOf(sub)<0)els.push(sub);"
+@@ -25822,7 +25825,7 @@
+ 		"}else{this.append(n,e.value);vbDn(this,e);}"
+ 		"}"
+ 		"form.dispatchEvent(new FormDataEvent('formdata',{formData:this,bubbles:true}));"
+-		"}finally{form.__vbEntries=false;}"
++		"}finally{var bi=busy.indexOf(form);if(bi>=0)busy.splice(bi,1);}"
+ 		"}"
+ 		"FormData.prototype.append=function(k,v,fn){"
+ 			"var isB=typeof Blob==='function'&&v instanceof Blob;"
+@@ -25877,7 +25880,7 @@
+ 			"return it;};"
+ 		"if(typeof Symbol!=='undefined'&&Symbol.iterator)"
+ 			"FormData.prototype[Symbol.iterator]=function(){return this.entries();};"
+-		"this.FormData=FormData;");
++		"this.FormData=FormData;})();");
+ 
+ 	/* --- XMLHttpRequest (fixes846, #167 S3) --- *
+ 	 * REAL, async, backed by macos9_js_fetch.c's native slot arena over

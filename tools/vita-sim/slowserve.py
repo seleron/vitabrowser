@@ -338,10 +338,13 @@ else window.addEventListener('load', function(){ setTimeout(__l9_images,200); })
     # specials: a byte inside '</script', inside a tag, inside a UTF-8
     # character, inside an attribute value
     specials = []
-    for needle in (b"</script", b"<div", b"caf\xc3", b'id="e', b"<!--"):
+    # patch 984 (held from 943): the UTF-8 cut is between the two bytes
+    # of the e-acute (caf + 0xc3 0xa9), not before the f
+    for needle, off in ((b"</script", 2), (b"<div", 2), (b"caf\xc3", 4),
+                        (b'id="e', 2), (b"<!--", 2)):
         p = body.find(needle)
         if p >= 0:
-            specials.append(p + 2)
+            specials.append(p + off)
     return body, specials
 
 
