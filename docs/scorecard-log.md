@@ -944,3 +944,33 @@ Averages as the script prints them (sites that block the browser left out): 924 
 Most of the gain is one row. **bbc** ended 924 with a crash: a picture's entry pointed at a box that was gone (`html_rl_box_under`). 924 has loaded bbc before, so it comes and goes. 937 closed one such way, found by reading; whether it is this one is not proven. 964 loaded and left bbc 7 times without it. Without bbc the 20 other rows: 92.0 and 93.4, from google (61.0 to 88.6, its page differs from load to load) and hackernews. oldreddit blocks the browser (both).
 
 **The first run of the day, on 963, had 0 for rte, guardian and stackoverflow**: a crash that 961 brought in, fixed in 964. After 964, 44 live sites were loaded and left under the address checker: no report but four int overflows in the layout, harmless.
+
+## 2026-12-28 -- patch 970 against 964 (same Chromium pictures, 23:27 to 23:33)
+
+Averages as the script prints them (sites that block the browser left out): 964 **97.4**, 970 **97.9**; over all 21 rows 92.8 and 93.4.
+
+| site | 964 | 970 |
+|---|---|---|
+| archwiki | 99.9 | **99.9** |
+| bbc | 97.5 | **96.6** |
+| claude | 99.3 | **99.3** |
+| cnnlite | 98.9 | **98.9** |
+| ddglite | 76.1 | **76.2** |
+| example | 98.8 | **98.8** |
+| github | 99.6 | **99.6** |
+| google | 79.8 | **89.0** |
+| guardian | 96.1 | **96.1** |
+| hackernews | 93.6 | **94.4** |
+| jquery | 99.2 | **99.2** |
+| mdn | 99.2 | **99.2** |
+| oldreddit | 21.6 | **26.3** |
+| python | 97.6 | **97.6** |
+| rte | 97.7 | **97.7** |
+| stackoverflow | 97.7 | **97.8** |
+| textfiles | 99.0 | **99.0** |
+| wikipedia | 99.1 | **99.1** |
+| wpblog | 99.7 | **99.7** |
+| wpnews | 99.6 | **99.6** |
+| youtube | 98.1 | **98.1** |
+
+**No gain is claimed.** The difference is google (79.8 and 89.0), whose page differs from load to load: the same 964 had 88.6 in the afternoon. hackernews and bbc (97.5 and 96.6) are live pages too, one load each. All other pages that load are within 0.1. No site crashed on either build. Units 965, 966 and 970 change selectors, the speed of sibling rules and a crash, none of which a first load of these sites shows.
