@@ -40848,3 +40848,20 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Seen in this check, not from this unit.** `FORM-730-state` (31 of 35), `HTML-806-margins` (496 of 504) and `JS-858-repeats` were wrong once in the picture run. Alone they are right, 6 of 6 on 978 and on 979. On a loaded machine `JS-858-repeats` is wrong on both (2 of 14 each), and with three browsers on one core 978 is wrong 9 of 9: a script that writes and reads back sizes gets old ones once its repeated layouts have taken 125 ms (limit of unit 708), also when each costs 23 us. The slow Vita will show this often. Unit 981 is about it.
 
 **Gate.** gate979.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 980: a template cannot be put into its own content
+
+**The fault.** `t.content.appendChild(t)` was done. The content then held the template and the template its content: neither was ever freed, nor was their page (1,809 bytes and the document in the random sessions with `JS-961-clone`; with a real page all of it). Chromium refuses it.
+
+**Now** (libdom `node.c`) the content knows its template, without holding it, and the check for circles goes on from the content to the template, as it goes from a shadow root to its host. Unit 961's guard in `cloneNode` stays.
+
+**Also**: a refused insertion threw `TypeError`; it is a `DOMException` now, `HierarchyRequestError` or, for a node that is no child, `NotFoundError`.
+
+**How it was found.** Worker leaveleak saw the leak in session 309 and took it for a page left while it loads. It is the circle that the test page itself makes.
+
+**Test.** `JS-980-own-content` 20/20, Chromium the same, before 3/20: ten ways into one's own content, shadow hosts, plain ancestors, and what must go on working.
+
+**Checked** against 979: the whole gate; 1,073 pages, 1,049 pictures equal, 1 page new, the others are counters, times and blinking marks. Address checker with leak check: 662 pages, 44 live sites and 30 random sessions, no leak any more; one session wants more stack than the checker's build has (the page of unit 936). Session 309, which leaked before, is clean.
+
+**Gate.** gate980.log exit 0, on the stack through the unit before it.

@@ -1567,6 +1567,7 @@ JS-978-random file:///app0:/testpages/JS-978-random.html?from=1&n=6
 JS-978-timing file:///app0:/testpages/JS-978-timing.html
 JS-978-shadow file:///app0:/testpages/JS-978-shadow.html
 JS-979-text-goes file:///app0:/testpages/JS-979-text-goes.html
+JS-980-own-content file:///app0:/testpages/JS-980-own-content.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5936,6 +5937,11 @@ echo "  JS-978-local: $h978 times a form control placed alone (9+, before: 0), $
 r979=$(pgseg JS-979-text-goes | grep -o 'gw title: T979: .*' | tail -1)
 echo "  JS-979-text-goes: ${r979:-no result} (gw title: T979: flex freed)"
 [ "$r979" = "gw title: T979: flex freed" ] || fail "the node after a bare text is never freed (JS-979-text-goes)"
+# Unit 980: a node is not put into the content of a template it holds or is; 20 cases, the errors as in Chromium (before: 3)
+r980=$(pgseg JS-980-own-content | grep -o 'gw title: H980: .*' | tail -1)
+echo "  JS-980-own-content: ${r980:-no result} (gw title: H980: 20/20)"
+pgseg JS-980-own-content | grep -o '\[js\] H980 FAIL .*' | sort -u | head -5 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r980" = "gw title: H980: 20/20" ] || fail "a template in its own content, or the errors of the insertions (JS-980-own-content)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
