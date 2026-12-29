@@ -974,3 +974,33 @@ Averages as the script prints them (sites that block the browser left out): 964 
 | youtube | 98.1 | **98.1** |
 
 **No gain is claimed.** The difference is google (79.8 and 89.0), whose page differs from load to load: the same 964 had 88.6 in the afternoon. hackernews and bbc (97.5 and 96.6) are live pages too, one load each. All other pages that load are within 0.1. No site crashed on either build. Units 965, 966 and 970 change selectors, the speed of sibling rules and a crash, none of which a first load of these sites shows.
+
+## 2026-12-29 -- patch 975 against 970 (same Chromium pictures, 02:05 to 02:10, side by side)
+
+Averages as the script prints them (sites that block the browser left out): 970 **97.5**, 975 **97.5**.
+
+| site | 970 | 975 |
+|---|---|---|
+| archwiki | 99.9 | **99.9** |
+| bbc | 97.5 | **97.5** |
+| claude | 99.3 | **99.3** |
+| cnnlite | 98.9 | **98.9** |
+| ddglite | 76.1 | **76.1** |
+| example | 98.8 | **98.8** |
+| github | 99.6 | **99.6** |
+| google | 79.7 | **79.7** |
+| guardian | 96.1 | **96.1** |
+| hackernews | 95.9 | **95.9** |
+| jquery | 99.2 | **99.2** |
+| mdn | 99.2 | **99.2** |
+| oldreddit | 26.3 | **26.3** |
+| python | 97.6 | **97.6** |
+| rte | 97.8 | **97.8** |
+| stackoverflow | 98.2 | **98.4** |
+| textfiles | 99.0 | **99.0** |
+| wikipedia | 99.1 | **99.1** |
+| wpblog | 99.6 | **99.7** |
+| wpnews | 99.6 | **99.6** |
+| youtube | 98.1 | **98.1** |
+
+**No site is worse, and no gain is claimed**: stackoverflow and wpblog differ by 0.1 to 0.2, one load each. Both runs ended without an error. oldreddit blocks the browser and Chromium alike. The two builds ran side by side for the first time (score2.sh), so load times of this run are not to be compared with earlier ones.
