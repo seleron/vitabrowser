@@ -1,0 +1,687 @@
+# netsurf: a style sheet with a mistake loses what Chromium loses, and no more (patch 976)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 975)
+#
+# One step before all passes reads the sheet as a browser's tokenizer does: an open '(' or '[', a bad url(), a NUL, a
+# BOM in the middle and a closer without an opener cost their declaration or rule, not the rest of the sheet. The
+# passes' scans for the end of a value skip strings; a string may go on over a line end after a backslash.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -1337,6 +1337,7 @@
+  * old behaviour. */
+ static size_t nest_block_end(const char *s, size_t open, size_t n);
+ static size_t nest_scan(const char *s, size_t i, size_t n, const char *stops);
++static size_t nest_skip_atom(const char *s, size_t i, size_t n);
+ static bool
+ macsurf__gtc_in_print(const char *data, size_t pos)
+ {
+@@ -1418,12 +1419,8 @@
+ 				macsurf__gtc_in_print(data, i))
+ 			continue;
+ 		j++;
+-		for (e = j; e < size; e++) {
+-			if (data[e] == '(') depth++;
+-			else if (data[e] == ')') depth--;
+-			else if (depth <= 0 && (data[e] == ';' || data[e] == '}'))
+-				break;
+-		}
++		/* unit 976: the value ends at a ';' or '}' outside a string, comment, escape or parens */
++		e = nest_scan(data, j, size, ";}");
+ 		*vs = data + j;
+ 		*ve = data + e;
+ 		return true;
+@@ -1643,12 +1640,8 @@
+ 		if (j >= size || data[j] != ':')
+ 			continue;
+ 		nlen = ne - ns;
+-		for (e = j + 1; e < size; e++) {
+-			if (data[e] == '(') depth++;
+-			else if (data[e] == ')') depth--;
+-			else if (depth <= 0 && (data[e] == ';' || data[e] == '}'))
+-				break;
+-		}
++		/* unit 976: the value ends at a ';' or '}' outside a string, comment, escape or parens */
++		e = nest_scan(data, j + 1, size, ";}");
+ 		vlen = e - (j + 1);
+ 		i = e;
+ 		if (nlen >= 64 || vlen >= 256 || vlen == 0)
+@@ -2732,9 +2725,30 @@
+ 	out = (char *)malloc(cap);
+ 	if (out == NULL) return NULL;
+ 
+-	macsurf__cand_init_w(cand, "{}", "g");
++	/* unit 976: atom starts too, so the fast path stops at a string
++	 * or comment instead of jumping over its opening byte into the
++	 * middle of it */
++	macsurf__cand_init_w(cand, "{}\"'/\\", "g");
+ 	while (i < in_size) {
+ 		char c = data[i];
++		size_t a = nest_skip_atom(data, i, in_size);
++
++		/* unit 976: a '{' or '}' inside a string or comment is
++		 * not a block edge, and a 'g' inside one is not a
++		 * placement name. Copy the atom whole. */
++		if (a != i) {
++			while (pos + (a - i) + 1 >= cap) {
++				size_t newcap = cap * 2;
++				char *neu = (char *)realloc(out, newcap);
++				if (neu == NULL) { free(out); return NULL; }
++				out = neu;
++				cap = newcap;
++			}
++			memcpy(out + pos, data + i, a - i);
++			pos += a - i;
++			i = a;
++			continue;
++		}
+ 
+ 		if (!macsurf__cand_at(cand, data, i)) {
+ 			/* unit 554: a run of bytes that is neither a brace
+@@ -6690,17 +6704,10 @@
+ 		vstart = j + 1;
+ 		while (vstart < in_size && isspace((unsigned char)data[vstart]))
+ 			vstart++;
+-		vend = vstart;
+-		{
+-			int depth = 0;
+-			while (vend < in_size) {
+-				if (data[vend] == '(') depth++;
+-				else if (data[vend] == ')') depth--;
+-				else if (depth <= 0 && (data[vend] == ';' ||
+-						data[vend] == '}')) break;
+-				vend++;
+-			}
+-		}
++		/* unit 976: the end of the value, skipping strings and
++		 * comments: a ';' or '}' inside a string in the value is
++		 * part of the value */
++		vend = nest_scan(data, vstart, in_size, ";}");
+ 		while (vend > vstart && isspace((unsigned char)data[vend - 1]))
+ 			vend--;
+ 		if (vend - vstart >= 6 && strncasecmp(data + vstart, "var(", 4) == 0) {
+@@ -6749,6 +6756,24 @@
+ 			}
+ 		}
+ 		if (repl != NULL) {
++			size_t q;
++
++			/* unit 976: a definition that is a string ("}{;") or
++			 * holds a brace or a ';' must not go in by text: the
++			 * lookup may have cut it at the ';' inside the string,
++			 * and a bare '}' in the sheet ends the rule early and
++			 * takes the rules after it with it. A calc() or a
++			 * length -- what this pass is for -- has none of these. */
++			for (q = 0; q < repl_len; q++) {
++				if (repl[q] == '"' || repl[q] == '\'' ||
++					repl[q] == '{' || repl[q] == '}' ||
++					repl[q] == ';') {
++					repl = NULL;
++					break;
++				}
++			}
++		}
++		if (repl != NULL) {
+ 			/* copy the prefix up to the value, then the replacement.
+ 			 * Patch 696: grow for pre + repl_len together; checking
+ 			 * each separately let both memcpys write past cap. */
+@@ -6831,12 +6856,8 @@
+ 		if (macsurf__gtc_in_print(data, i))
+ 			continue;
+ 		j++;
+-		for (e = j; e < size; e++) {
+-			if (data[e] == '(') depth++;
+-			else if (data[e] == ')') depth--;
+-			else if (depth <= 0 && (data[e] == ';' || data[e] == '}'))
+-				break;
+-		}
++		/* unit 976: the value ends at a ';' or '}' outside a string, comment, escape or parens */
++		e = nest_scan(data, j, size, ";}");
+ 		found_a = j;
+ 		found_b = e;
+ 		found = true;
+@@ -6966,12 +6987,8 @@
+ 				ix->nmedia, d->name) :
+ 				macsurf__gtc_in_print(data, d->name)))
+ 			continue;
+-		for (e = d->value; e < size; e++) {
+-			if (data[e] == '(') depth++;
+-			else if (data[e] == ')') depth--;
+-			else if (depth <= 0 && (data[e] == ';' || data[e] == '}'))
+-				break;
+-		}
++		/* unit 976: the value ends at a ';' or '}' outside a string, comment, escape or parens */
++		e = nest_scan(data, d->value, size, ";}");
+ 		*vs = data + d->value;
+ 		*ve = data + e;
+ 		return true;
+@@ -7617,20 +7634,51 @@
+ 				&value_start, &value_end);
+ 		/* unit 710: `center !important` is one value for both, not
+ 		 * `center` and `!important` */
++		int bdepth = 0;	/* unit 976 */
++
+ 		important = false;
+-		for (k = value_start; k < value_end; k++)
+-			if (data[k] == '!') {
++		for (k = value_start; k < value_end; ) {
++			size_t a = nest_skip_atom(data, k, value_end);
++
++			if (a != k) {
++				k = a;
++				continue;
++			}
++			if (data[k] == '(')
++				bdepth++;
++			else if (data[k] == ')')
++				bdepth--;
++			/* unit 976: not a '!' in a string or in brackets */
++			if (data[k] == '!' && bdepth <= 0) {
+ 				important = true;
+ 				value_end = k;
+ 				macsurf__cc_trim(data, value_start, value_end,
+ 						&value_start, &value_end);
+ 				break;
+ 			}
++			k++;
++		}
+ 		if (align_axis != NULL) {
+-			/* place-items or place-content. */
++			/* place-items or place-content. unit 976: split at
++			 * the first whitespace at paren depth 0, not inside
++			 * a calc() or a string -- `calc(1px + 2%)` is one
++			 * value, not two. */
+ 			size_t split = value_start;
+-			while (split < value_end && data[split] != ' ' &&
+-					data[split] != '\t') split++;
++			int pdepth = 0;
++
++			while (split < value_end) {
++				size_t a = nest_skip_atom(data, split, value_end);
++
++				if (a != split) {
++					split = a;
++					continue;
++				}
++				if (data[split] == '(') pdepth++;
++				else if (data[split] == ')' && pdepth > 0) pdepth--;
++				else if (pdepth == 0 && (data[split] == ' ' ||
++						data[split] == '\t')) break;
++				split++;
++			}
+ 			if (split < value_end) {
+ 				v1_start = value_start;
+ 				v1_end = split;
+@@ -8315,6 +8363,9 @@
+ 	return out;
+ }
+ 
++/* unit 976: defined below, before the sheet chain that also uses it */
++char *macsurf_css_recover(const char *d, size_t n, size_t *out_len);
++
+ char *macsurf__rewrite_inline_style(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+ {
+@@ -8330,6 +8381,15 @@
+ 		return NULL;
+ 	}
+ 
++	/* unit 976: the browser's reading of the text first, as in sheets */
++	next = macsurf_css_recover(src, src_size, &next_size);
++	if (next != NULL) {
++		cur = next;
++		cur_size = next_size;
++		src = (const char *)cur;
++		src_size = cur_size;
++	}
++
+ 	/* unit 792: comments go first, as in the sheet chain */
+ 	next = macsurf_css_uncomment(src, src_size, &next_size);
+ 	if (next != NULL) {
+@@ -9158,9 +9218,12 @@
+ 	if (s[i] == '"' || s[i] == '\'') {
+ 		char q = s[i++];
+ 		while (i < n && s[i] != q) {
+-			if (s[i] == '\\')
+-				i++;
+-			if (i < n && s[i] == '\n')	/* (an escape may end the text) */
++			if (s[i] == '\\') {	/* unit 976: a line end too */
++				i += i + 2 < n && s[i + 1] == '\r' &&
++						s[i + 2] == '\n' ? 3 : 2;
++				continue;
++			}
++			if (s[i] == '\n')
+ 				break;
+ 			i++;
+ 		}
+@@ -10309,9 +10372,337 @@
+ 	return out;
+ }
+ 
++/* Unit 976: read the sheet once, the way a browser's tokenizer does, before any
++ * pass looks at it:
++ *  - a string that a line end cuts off costs its declaration and no more. In a
++ *    prelude it is closed at the line end; in a block it stays as it is;
++ *  - a '(' or '[' that is never closed: macsurf_css_recover_cut();
++ *  - a NUL or a BOM in the middle is U+FFFD, and a '}', ')' or ']' that closes
++ *    nothing is part of the next prelude, which it spoils, and no more. The
++ *    passes took a NUL for the end of the text and such a closer for the end of
++ *    a block, and the rest of the sheet was lost.
++ * A sheet without any of these stays byte for byte as it was (NULL). */
++struct macsurf__rw_rec_entry {
++	char open;
++	size_t stmt;	/* start of the statement this opener belongs to */
++};
++
++static bool macsurf__rw_rec_nl(char c)
++{
++	return c == '\n' || c == '\r' || c == '\f';
++}
++
++static bool macsurf__rw_rec_push(struct macsurf__rw_rec_entry **st,
++		size_t *sp, size_t *cap, char open, size_t stmt)
++{
++	if (*sp == *cap) {
++		size_t nc = *cap ? *cap * 2 : 32;
++		struct macsurf__rw_rec_entry *ns = realloc(*st, nc *
++			sizeof *ns);
++		if (ns == NULL)
++			return false;
++		*st = ns;
++		*cap = nc;
++	}
++	(*st)[(*sp)++] = (struct macsurf__rw_rec_entry) { open, stmt };
++	return true;
++}
++
++static bool macsurf__rw_rec_url(const char *d, size_t i)
++{
++	/* d[i] is '('; is it a url() ? */
++	if (i < 3 || strncasecmp(d + i - 3, "url", 3) != 0)
++		return false;
++	return i == 3 || (!vita_ident_ch(d[i - 4]) && d[i - 4] != '\\');
++}
++
++/* d[i] is the '(' of a url(). 0 when a string follows: a function like any
++ * other. Else where its ')' is, or n; *bad: it is a bad url (a space inside, a
++ * quote or a '('), which spoils its declaration and no more. */
++static size_t macsurf__rw_rec_url_end(const char *d, size_t i, size_t n,
++		bool *bad)
++{
++	bool space = false;
++
++	*bad = false;
++	for (i++; i < n && nest_ws(d[i]); i++)
++		;
++	if (i < n && (d[i] == '"' || d[i] == '\''))
++		return 0;
++	for (; i < n && d[i] != ')'; i++) {
++		if (nest_ws(d[i])) {
++			space = true;
++			continue;
++		}
++		if (space || d[i] == '"' || d[i] == '\'' || d[i] == '(')
++			*bad = true;
++		if (d[i] == '\\' && i + 1 < n) {
++			size_t k = ++i;
++
++			/* one space after a hex escape is part of it */
++			while (k < n && k < i + 6 && isxdigit((unsigned char) d[k]))
++				k++;
++			if (k > i)
++				i = k < n && nest_ws(d[k]) ? k : k - 1;
++		}
++	}
++	return i < n ? i : n;
++}
++
++/* Where the sheet ends for the browser when a '(' or '[' is never closed: it
++ * swallows all the rest, and the declaration or the prelude it stands in is
++ * lost when that rest cannot be part of it (a ';', a '{' or a closer that is
++ * not its own). The declarations and rules before it stay; the open blocks are
++ * closed later. "color: rgb(1, 2, 3" at the end is whole, and stays. n: no cut.
++ * A bad string costs its declaration only: nothing is cut for one. */
++static size_t macsurf_css_recover_cut(const char *d, size_t n)
++{
++	struct macsurf__rw_rec_entry *st = NULL;
++	size_t sp = 0, cap = 0, i = 0, cut = n;
++	size_t base = 0;	/* of the statement or declaration here */
++	size_t paren = 0;	/* open '(' and '[' */
++	size_t first = 0;	/* the statement of the outermost of them */
++	bool junk = false;	/* it holds what ends its statement */
++
++	while (i < n) {
++		char c = d[i];
++
++		if (c == '\\') {
++			i += i + 1 < n ? 2 : 1;
++			continue;
++		}
++		if (c == '/' && i + 1 < n && d[i + 1] == '*') {
++			size_t k = i + 2;
++			while (k + 1 < n && !(d[k] == '*' && d[k + 1] == '/'))
++				k++;
++			i = k + 1 < n ? k + 2 : n;
++			continue;
++		}
++		if (c == '"' || c == '\'') {
++			size_t k = i + 1;
++			while (k < n && d[k] != c &&
++				!macsurf__rw_rec_nl(d[k])) {
++				if (d[k] == '\\')
++					k += k + 1 < n ? 2 : 1;
++				else
++					k++;
++			}
++			i = k < n ? k + 1 : n;
++			continue;
++		}
++		if (c == '(' && macsurf__rw_rec_url(d, i)) {
++			bool bad;
++			size_t e = macsurf__rw_rec_url_end(d, i, n, &bad);
++
++			if (e >= n) {	/* to the end: whole, or a bad url */
++				if (paren == 0)
++					first = base;
++				if (bad || (paren > 0 && junk))
++					cut = first;
++				goto out;
++			}
++			if (e != 0) {
++				i = e + 1;
++				continue;
++			}
++			/* quoted: a function like any other */
++		}
++		if (c == '(' || c == '[' || c == '{') {
++			if (!macsurf__rw_rec_push(&st, &sp, &cap, c, base))
++				goto out;
++			if (c == '{') {
++				if (paren > 0)
++					junk = true;
++				else
++					base = i + 1;
++			} else if (paren++ == 0) {
++				first = base;
++				junk = false;
++			}
++		} else if (c == ')' || c == ']' || c == '}') {
++			char want = c == ')' ? '(' : (c == ']' ? '[' : '{');
++
++			if (sp > 0 && st[sp - 1].open == want) {
++				sp--;
++				if (c != '}')
++					paren--;
++				else if (paren == 0)
++					base = i + 1;
++			} else if (paren > 0) {
++				junk = true;
++			}
++		} else if (c == ';') {
++			if (paren > 0)
++				junk = true;
++			else
++				base = i + 1;
++		}
++		i++;
++	}
++	if (paren > 0 && junk)
++		cut = first;
++out:
++	free(st);
++	return cut;
++}
++
++/* Unit 976: the recover pass itself (see above). */
++char *macsurf_css_recover(const char *d, size_t n, size_t *out_len)
++{
++	size_t cut = macsurf_css_recover_cut(d, n);
++	struct macsurf__rw_rec_entry *st = NULL;
++	size_t sp = 0, cap = 0, i = 0, o = 0;
++	char *out;
++	bool changed = cut < n;
++
++	out = malloc(3 * cut + 4);
++	if (out == NULL)
++		return NULL;
++	while (i < cut) {
++		char c = d[i];
++
++		if (c == '\\') {
++			out[o++] = c;
++			if (i + 1 < cut) {
++				if (d[i + 1] == '\0') {
++					memcpy(out + o, "\xEF\xBF\xBD", 3); o += 3;
++					changed = true;
++				} else
++					out[o++] = d[i + 1];
++				i += 2;
++			} else
++				i++;
++			continue;
++		}
++		if (c == '/' && i + 1 < cut && d[i + 1] == '*') {
++			size_t k = i + 2;
++			while (k + 1 < cut && !(d[k] == '*' && d[k + 1] == '/'))
++				k++;
++			k = k + 1 < cut ? k + 2 : cut;
++			while (i < k) {
++				if (d[i] == '\0') {
++					memcpy(out + o, "\xEF\xBF\xBD", 3); o += 3;
++					changed = true;
++				} else
++					out[o++] = d[i];
++				i++;
++			}
++			continue;
++		}
++		if (c == '"' || c == '\'') {
++			/* a bad string in a prelude: close it at its newline
++			 * and carry on; in a block it is copied as it is */
++			size_t k = i + 1;
++			while (k < cut && d[k] != c &&
++				!macsurf__rw_rec_nl(d[k])) {
++				if (d[k] == '\\')
++					k += k + 1 < cut ? 2 : 1;
++				else
++					k++;
++			}
++			while (i < k) {
++				if (d[i] == '\0') {
++					memcpy(out + o, "\xEF\xBF\xBD", 3); o += 3;
++					changed = true;
++				} else
++					out[o++] = d[i];
++				i++;
++			}
++			if (k < cut && macsurf__rw_rec_nl(d[k]) && sp == 0) {
++				out[o++] = c;
++				changed = true;
++				i = k; /* the newline itself is copied normally */
++			} else if (k < cut) {
++				out[o++] = d[k++];
++				i = k;
++			} else {
++				i = k;
++			}
++			continue;
++		}
++		if (c == '(' && macsurf__rw_rec_url(d, i)) {
++			bool bad;
++			size_t k = macsurf__rw_rec_url_end(d, i, cut, &bad);
++
++			if (k != 0 && bad) {
++				/* nothing is in its place that a property takes */
++				o -= 3;
++				memcpy(out + o, "(?)", 3); o += 3;
++				changed = true;
++				i = k < cut ? k + 1 : cut;
++				continue;
++			}
++			if (k != 0) {
++				k = k < cut ? k + 1 : cut;
++				while (i < k) {
++					if (d[i] == '\0') {
++						memcpy(out + o, "\xEF\xBF\xBD", 3); o += 3;
++						changed = true;
++					} else
++						out[o++] = d[i];
++					i++;
++				}
++				continue;
++			}
++		}
++		if (c == '(' || c == '[' || c == '{') {
++			if (!macsurf__rw_rec_push(&st, &sp, &cap, c, 0))
++				goto oom;
++			out[o++] = c;
++			i++;
++			continue;
++		}
++		if (c == ')' || c == ']' || c == '}') {
++			char want = c == ')' ? '(' : (c == ']' ? '[' : '{');
++			if (sp > 0 && st[sp - 1].open == want) {
++				sp--;
++				out[o++] = c;
++				i++;
++				continue;
++			}
++			/* unit 976: a stray closer poisons the next rule in
++			 * the browser (and no more), so it becomes U+FFFD
++			 * rather than the end of a block. */
++			memcpy(out + o, "\xEF\xBF\xBD", 3); o += 3;
++			changed = true;
++			i++;
++			continue;
++		}
++		if (c == '\0') {
++			memcpy(out + o, "\xEF\xBF\xBD", 3); o += 3;
++			changed = true;
++			i++;
++			continue;
++		}
++		if (i > 0 && c == (char) 0xEF && i + 2 < cut &&
++			(unsigned char) d[i + 1] == 0xBB &&
++			(unsigned char) d[i + 2] == 0xBF) {
++			memcpy(out + o, "\xEF\xBF\xBD", 3); o += 3;
++			changed = true;
++			i += 3;
++			continue;
++		}
++		out[o++] = c;
++		i++;
++	}
++	free(st);
++	if (!changed) {
++		free(out);
++		return NULL;
++	}
++	out[o] = '\0';
++	*out_len = o;
++	return out;
++oom:
++	free(st);
++	free(out);
++	return NULL;
++}
++
+ /* Unit 956: "<!--" and "-->" between the statements of a sheet mean nothing,
+  * but the passes took them for the beginning of the next one: an @media, @layer
+- * or @supports after one was lost. They become spaces. NULL: there is none. */
++ * or @supports after one was lost. They become spaces. Within a statement they
++ * spoil what they stand in. NULL: there is none. */
+ static char *macsurf_css_unmark(const char *d, size_t n, size_t *out_len)
+ {
+ 	size_t i = 0;
+@@ -10332,7 +10723,8 @@
+ 			i = j;
+ 			continue;
+ 		}
+-		if (first == 0) {
++		/* (the "-->" of "a-->b" is a name's end and a '>') */
++		if (c == '<' || (c == '-' && (i == 0 || !vita_ident_ch(d[i - 1])))) {
+ 			size_t m = n - i >= 4 && memcmp(d + i, "<!--", 4) == 0 ?
+ 				4 : n - i >= 3 && memcmp(d + i, "-->", 3) == 0 ?
+ 				3 : 0;
+@@ -10346,12 +10738,17 @@
+ 					out[n] = '\0';
+ 				}
+ 				memset(out + i, ' ', m);
++				/* unit 976: within a statement it is a token
++				 * that nothing takes: a '?' is one too, and no
++				 * pass reads more into it */
++				if (first != 0)
++					out[i] = '?';
+ 				i += m;
+ 				continue;
+ 			}
+-			if (!nest_ws(c))
+-				first = c;
+ 		}
++		if (first == 0 && !nest_ws(c))
++			first = c;
+ 		if (c == '(') {
+ 			paren++;
+ 		} else if (c == ')') {
+@@ -10385,9 +10782,13 @@
+ 	t.n = in_size;
+ 	t.own = NULL;
+ 
+-	{	/* unit 792: first of all */
++	{	/* unit 976: the browser's reading of the text first of all */
+ 		size_t len = 0;
+-		char *p = macsurf_css_uncomment(t.d, t.n, &len);
++		char *p = macsurf_css_recover(t.d, t.n, &len);
++
++		macsurf__rw_take(&t, p, len);
++		len = 0;	/* unit 792 */
++		p = macsurf_css_uncomment(t.d, t.n, &len);
+ 
+ 		macsurf__rw_take(&t, p, len);
+ 		len = 0;	/* unit 956 */
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -5861,6 +5861,16 @@
+ 	return ds;
+ }
+ 
++/* unit 976: with the byte length, so a NUL inside the string is kept
++ * (JS_ToCString stops at one, and a <style> that lost everything after
++ * its first NUL is what a browser does not do) */
++static dom_string *qjs_make_domstr_len(const char *s, size_t len)
++{
++	dom_string *ds = NULL;
++	dom_string_create((const uint8_t *)s, len, &ds);
++	return ds;
++}
++
+ /* A DOM mutation belongs to the realm that invoked the binding.  Keeping the
+  * lookup in one helper prevents a future mutation surface from accidentally
+  * reviving a process-global reconvert target. */
+@@ -8046,6 +8056,7 @@
+ {
+ 	dom_element *el;
+ 	const char *s;
++	size_t slen = 0;
+ 	dom_string *ds;
+ 	(void)this_val; (void)magic;
+ 	el = (dom_element *)qjs_get_node(this_val);
+@@ -8053,13 +8064,13 @@
+ 	if (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {	/* unit 915 */
+ 		JSValue none = JS_NewString(ctx, "");
+ 
+-		s = JS_ToCString(ctx, none);
++		s = JS_ToCStringLen(ctx, &slen, none);
+ 		JS_FreeValue(ctx, none);
+-	} else {
+-		s = JS_ToCString(ctx, argv[0]);
++	} else {	/* unit 976: keep the byte length, NUL and all */
++		s = JS_ToCStringLen(ctx, &slen, argv[0]);
+ 	}
+ 	if (s == NULL) return JS_UNDEFINED;
+-	ds = qjs_make_domstr(s);
++	ds = qjs_make_domstr_len(s, slen);
+ 	if (g_rm_audit_budget > 0) {	/* fixes1030 */
+ 		char pb[80], vb[64];
+ 		g_rm_audit_budget--;

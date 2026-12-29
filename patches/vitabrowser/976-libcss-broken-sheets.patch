@@ -1,0 +1,142 @@
+# libcss: @media inside @media (patch 976)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 975)
+#
+# The inner rule becomes a child of the outer one and the next block is its own; both queries have to match.
+diff --git a/src/parse/language.c b/src/parse/language.c
+--- a/src/parse/language.c
++++ b/src/parse/language.c
+@@ -142,6 +142,7 @@
+ 	c = malloc(sizeof(css_language));
+ 	if (c == NULL)
+ 		return CSS_NOMEM;
++	memset(c, 0, sizeof(*c));	/* unit 976: pending_nested_media */
+ 
+ 	perror = parserutils_stack_create(sizeof(context_entry),
+ 			STACK_CHUNK, &c->context);
+@@ -219,6 +220,11 @@
+ {
+ 	css_language *language = (css_language *) pw;
+ 
++	/* unit 976: the block of a nested @media comes at once or not at all
++	 * ("@media print;") */
++	if (type != CSS_PARSER_START_BLOCK)
++		language->pending_nested_media = NULL;
++
+ 	switch (type) {
+ 	case CSS_PARSER_START_STYLESHEET:
+ 		return handleStartStylesheet(language, tokens);
+@@ -877,12 +883,21 @@
+ 
+ 	UNUSED(vector);
+ 
+-	/* If the current item on the stack isn't a block,
+-	 * then clone its data field. This ensures that the relevant rule
+-	 * is available when parsing the block contents. */
+-	cur = parserutils_stack_get_current(c->context);
+-	if (cur != NULL && cur->type != CSS_PARSER_START_BLOCK)
+-		entry.data = cur->data;
++	/* unit 976: a @media nested in a @media block was created by
++	 * handleBlockContent, which cannot push its own stack entry
++	 * (the grammar still owes a START_BLOCK); take it here so the
++	 * block parses under the inner rule. */
++	if (c->pending_nested_media != NULL) {
++		entry.data = c->pending_nested_media;
++		c->pending_nested_media = NULL;
++	} else {
++		/* If the current item on the stack isn't a block,
++		 * then clone its data field. This ensures that the relevant rule
++		 * is available when parsing the block contents. */
++		cur = parserutils_stack_get_current(c->context);
++		if (cur != NULL && cur->type != CSS_PARSER_START_BLOCK)
++			entry.data = cur->data;
++	}
+ 
+ 	perror = parserutils_stack_push(c->context, (void *) &entry);
+ 	if (perror != PARSERUTILS_OK) {
+@@ -953,6 +968,70 @@
+ 				return handleLayerMarker(c, vector, ctx, type,
+ 						rule);
+ 		}
++		/* unit 976: a @media nested in a @media block. The
++		 * grammar reads the prelude as block content and then
++		 * owes a START_BLOCK, so create the rule here (as a child
++		 * of the enclosing @media, so mq_rule_good_for_media ANDs
++		 * the two queries) and hand it to handleStartBlock via
++		 * pending_nested_media. */
++		if (vector != NULL) {
++			int32_t pctx = 0;
++			const css_token *first;
++			bool match = false;
++			css_mq_query *media = NULL;
++			css_rule *inner;
++			css_error error;
++
++			consumeWhitespace(vector, &pctx);
++			first = parserutils_vector_peek(vector, pctx);
++			if (first != NULL && first->type == CSS_TOKEN_ATKEYWORD &&
++				lwc_string_caseless_isequal(first->idata,
++					c->strings[MEDIA], &match) ==
++				lwc_error_ok && match) {
++				/* A bare `@media ... ;` has no block: drop it
++				 * rather than leaving a pending rule for the
++				 * next block. */
++				const css_token *last = NULL;
++				const css_token *tok;
++				int32_t lctx = 0;
++
++				while ((tok = parserutils_vector_iterate(
++						vector, &lctx)) != NULL) {
++					if (tok->type != CSS_TOKEN_S)
++						last = tok;
++				}
++				if (!(last != NULL && last->type == CSS_TOKEN_CHAR &&
++						lwc_string_length(last->idata) == 1 &&
++						lwc_string_data(last->idata)[0] == ';')) {
++					(void)parserutils_vector_iterate(vector, &pctx);
++					consumeWhitespace(vector, &pctx);
++					error = css__mq_parse_media_list(c->strings,
++						vector, &pctx, &media);
++					if (error == CSS_OK) {
++						error = css__stylesheet_rule_create(
++							c->sheet, CSS_RULE_MEDIA, &inner);
++						if (error == CSS_OK) {
++							error = css__stylesheet_rule_set_media(
++								c->sheet, inner, media);
++							media = NULL;
++						}
++						if (error == CSS_OK) {
++							error = css__stylesheet_add_rule(
++								c->sheet, inner, rule);
++							if (error == CSS_OK) {
++								c->pending_nested_media = inner;
++								c->state = HAD_RULE;
++								return CSS_OK;
++							}
++							css__stylesheet_rule_destroy(c->sheet, inner);
++						}
++						if (media != NULL)
++							css__mq_query_destroy(media);
++					}
++					return error;
++				}
++			}
++		}
+ 		/* Expect rulesets */
+ 		return handleStartRuleset(c, vector);
+ 	} else {
+diff --git a/src/parse/language.h b/src/parse/language.h
+--- a/src/parse/language.h
++++ b/src/parse/language.h
+@@ -66,6 +66,11 @@
+ 
+ 	uint16_t layer;			/**< patch 696: layer of the rules
+ 					 * being parsed (css_rule.layer) */
++	struct css_rule *pending_nested_media;	/**< unit 976: a @media rule created
++					 * by handleBlockContent for a
++					 * @media nested in a @media
++					 * block; the next START_BLOCK
++					 * takes it as its block's rule */
+ } css_language;
+ 
+ css_error css__language_create(css_stylesheet *sheet, css_parser *parser,

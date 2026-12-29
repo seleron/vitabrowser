@@ -1559,6 +1559,8 @@ JS-975-probe-margin file:///app0:/testpages/JS-975-probe-margin.html
 JS-975-probe-padding file:///app0:/testpages/JS-975-probe-padding.html
 JS-975-le25 file:///app0:/testpages/JS-975-le25.html
 JS-825-range-rects file:///app0:/testpages/JS-825-range-rects.html
+JS-976-broken file:///app0:/testpages/JS-976-broken.html
+JS-976-recover file:///app0:/testpages/JS-976-recover.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -5900,6 +5902,11 @@ echo "  boxes the layout gave no width, on all pages: $u975 (0)"
 r825=$(pgseg JS-825-range-rects | grep -o 'gw title: CI825: [0-9]*/3810' | tail -1); r825=${r825#gw title: CI825: }
 echo "  JS-825-range-rects: ${r825:-no result} (3524 of 3810 or more)"
 [ "${r825%/*}" -ge 3524 ] 2>/dev/null || fail "the rectangles of a Range against Chromium's (JS-825-range-rects)"
+# Unit 976: style sheets with one mistake each: which of the three rules beside it hold (values are Chromium's); @media in @media
+r976=$(pgseg JS-976-broken | grep -o 'gw title: B976: .*' | tail -1); s976=$(pgseg JS-976-recover | grep -o 'gw title: L976: .*' | tail -1)
+echo "  JS-976-broken: ${r976:-no result} (gw title: B976: 75/75); JS-976-recover: ${s976:-no result} (gw title: L976: 14/14)"
+pgseg JS-976-broken | grep -o '\[js\] B976 FAIL .*' | sort -u | head -9 | cut -c1-200 | sed 's/^/  /' || true
+[ "$r976" = "gw title: B976: 75/75" ] && [ "$s976" = "gw title: L976: 14/14" ] || fail "style sheets with a mistake (JS-976-broken, JS-976-recover)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

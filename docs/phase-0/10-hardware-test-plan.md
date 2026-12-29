@@ -40761,3 +40761,30 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checked** against 973: the whole gate; 1,064 pages, 1,044 pictures equal, 6 pages new, the other 14 differ from run to run. Address checker with leak check: 653 pages, no report. 29 random sessions: no crash but two for want of stack in the checker's build only (the page of unit 936), six small leaks of a page left while it loads, all older. 121 pages of the slow server, no crash. After that only the rectangles were changed once more (spaces at the edges of a range): the 30 pages that use ranges again, no report.
 
 **Gate.** gate975.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 976: a style sheet with a mistake loses what Chromium loses, and no more
+
+**What one saw.** One mistake in a sheet could cost all rules after it: a page without layout. And rules in an `@media` inside an `@media` were lost, without any mistake.
+
+**Cause.** The text goes through some forty passes before libcss parses it, and each had its own idea of where a value or a rule ends.
+
+**Now.**
+- `macsurf_css_recover()` reads the sheet once, before all passes, as a browser's tokenizer does. A `(` or `[` that is never closed costs its own declaration and what it swallows; `rgb(1, 2, 3` at the very end is whole. A bad `url()` costs its declaration. A NUL or a BOM in the middle, and a closer without an opener, spoil the next rule only. A sheet without any of these stays byte for byte as it was. 0.4 ms per 100 KB on the PC; six big sheets of real sites: unchanged.
+- Six scans for the end of a value skip strings and comments.
+- `<!--` and `-->` mean nothing between rules only; within a statement they spoil it, as in Chromium.
+- A string may go on over a line end after a backslash (sheets with pictures as data: urls do that).
+- `<style>.textContent` keeps a NUL.
+- libcss: `@media` inside `@media`; both queries have to match.
+
+**Tests.** `JS-976-broken`: 75 small sheets, which of three rules hold: 75/75, before 58/75. `JS-976-recover`: 14/14, before 11/14. Chromium the same.
+
+**Random sheets against Chromium** (12 rules watched in each): sheets that differ, before and now: 2,000 with one mistake 427 and 18, 2,000 others 426 and 22, 1,000 with up to five mistakes 353 and 22, 3,000 made without a mistake 318 and 21 (a few of these have a stray brace all the same). Worse than before in 10 of the 8,000, by seed: 721, 854; 6459, 6899; 503, 854, 992; 854, 2056, 2466.
+
+**Known, not mended.** Among the sheets left: `}}` doubled within a rule or a prelude, a comment not closed inside a nested rule, a NUL or a `}` inside a function, an unknown at-rule in the middle of a declaration. An empty `{ }` with something after it within a block (854) costs the next rule. `margin-inline` takes three values, which is a mistake, older than this unit (2466). A bad string in the prelude of an at-rule keeps the next rule here; Chromium drops it.
+
+**How it came about.** By a junior (worker cssrecover, unit 969). Its version was not taken as it was: a string cut off by a line end cost it all rules that follow, where 975 was right. That part is written anew; its change to the lexer of libcss, which made a bad url a good one, is not in.
+
+**Checked** against 975: the whole gate; 1,066 pages, 1,048 pictures equal, 2 pages new, the other 16 differ from run to run. Address checker with leak check: 655 pages, 60 pages of 20 broken sheets each, 44 live sites: no report. 30 random sessions: no crash but one for want of stack in the checker's build only (the page of unit 936); the four small leaks of a page left while it loads are older (unit 974 is about them). 121 pages of the slow server, no crash.
+
+**Gate.** gate976.log exit 0, on the stack through the unit before it.
