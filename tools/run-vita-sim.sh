@@ -1589,6 +1589,8 @@ JS-987-canvas-root file:///app0:/testpages/JS-987-canvas.html?root
 JS-987-canvas-under file:///app0:/testpages/JS-987-canvas.html?under
 JS-987-canvas-new file:///app0:/testpages/JS-987-canvas.html?new
 JS-988-abort-any file:///app0:/testpages/JS-988-abort-any.html
+JS-989-forms file:///app0:/testpages/JS-989-forms.html
+JS-989-handlers file:///app0:/testpages/JS-989-handlers.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6010,6 +6012,12 @@ done
 r988=$(pgseg JS-988-abort-any | grep -o 'gw title: L988:.*' | tail -1)
 echo "  JS-988-abort-any: ${r988:-no result} (gw title: L988: 48/48)"
 [ "$r988" = "gw title: L988: 48/48" ] || fail "AbortSignal.any, checkVisibility, scheduler (JS-988-abort-any)"
+# Unit 989: what a form field says of its value (setRangeText, stepUp, valueAsDate, validity, :invalid), and the handlers elements have
+for t989 in "JS-989-forms L989: 89/89" "JS-989-handlers H989: 484/484"; do
+	r989=$(pgseg ${t989%% *} | grep -o "gw title: ${t989#* }.*\|gw title: [LH]989:.*" | tail -1)
+	echo "  ${t989%% *}: ${r989:-no result} (gw title: ${t989#* })"
+	[ "$r989" = "gw title: ${t989#* }" ] || fail "form values and handlers (${t989%% *})"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -40970,3 +40970,20 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checks.** Together with 984 to 988 against 983: of 1,082 pictures only those differ that differ from run to run, and `JS-945-root-style` and `JS-882-random`, which kept a dark background after it was taken away and are white now, as in Chromium (unit 987); 671 checker pages without a report; 24 random sessions clean, session 123 runs out of stack in the checker build only (as before); 120 pages at a slow server's pace clean; full gate green (trial).
 
 **Gate.** gate988.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 989: what a form field says of its value; handlers of all events
+
+**What was wrong.** `setRangeText()` put its text in place of the whole value. `stepUp()`, `stepDown()` and `valueAsDate` were missing; `valueAsNumber` of a date gave its year. `validity` knew no range, no step, no check box and no radio button, and called a disabled field wrong. `form.checkValidity()` left out fields that belong to it by their `form` attribute. `:invalid`, `:valid`, `:in-range`, `:out-of-range` followed `required`, or nothing.
+
+A handler set as a property (`el.onclose = f`) for one of 68 events was a plain property: never called. So were `onpaste`, `ontoggle`, `ondragstart`, `onended`, `oninvalid`; most of them in the markup too.
+
+**Now** as in Chromium. The handlers in the markup are bound by going through the element's attributes once, not by looking for each of the names: with 4,000 links, `innerHTML` takes 35 ms, before 64 (PC, median of three runs of nine).
+
+**A limit.** Such a handler is called when its event comes; which events come is another matter (`transitionend` still does not).
+
+**Tests.** `JS-989-forms` 89/89, `JS-989-handlers` 484/484; Chromium the same.
+
+**Checks.** With 984 to 988 below it, against 988: 1,085 pictures, only pages that differ from run to run, and `JS-perfobserver`, whose observer now rightly hears nothing; three pages that a full machine had cut short are as before when run alone. 674 checker pages without a report; random sessions clean but 123 (out of stack in the checker build only, as before) and those that could not have their port, which were run again; 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
+
+**Gate.** gate989.log exit 0, on the stack through the unit before it.
