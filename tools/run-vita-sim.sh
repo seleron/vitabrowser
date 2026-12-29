@@ -1595,6 +1595,9 @@ JS-990-late-events file:///app0:/testpages/JS-990-late-events.html
 JS-991-transitions file:///app0:/testpages/JS-991-transitions.html
 JS-991-frame file:///app0:/testpages/JS-991-frame.html
 JS-991-in-handlers file:///app0:/testpages/JS-991-in-handlers.html
+JS-992-attrns file:///app0:/testpages/JS-992-attrns.html
+JS-992-marks file:///app0:/testpages/JS-992-marks.html
+JS-992-range file:///app0:/testpages/JS-992-range.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6036,6 +6039,12 @@ echo "$f991" | grep -q "24 frames came and went, heard .*message.*slotchange.*to
 h991=$(pgseg JS-991-in-handlers | grep -o "gw title: H991: .*" | tail -1)
 echo "  JS-991-in-handlers: ${h991:-no result} (gw title: H991: done)"
 [ "$h991" = "gw title: H991: done" ] || fail "handlers of transition events that change the page (JS-991-in-handlers)"
+# Unit 992: attributes with a namespace keep their full name (before: the page did not end); two guards from held work: many changes in one turn, a Range over text in display: contents
+for t992 in "JS-992-attrns 89/89" "JS-992-marks 14/14" "JS-992-range 65/65"; do
+	r992=$(pgseg ${t992%% *} | grep -o "gw title: L992: .*" | tail -1)
+	echo "  ${t992%% *}: ${r992:-no result} (gw title: L992: ${t992#* })" | cut -c1-400
+	[ "$r992" = "gw title: L992: ${t992#* }" ] || fail "attributes with a namespace, many changes at once, Range in display: contents (${t992%% *})"
+done
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -41021,3 +41021,20 @@ A handler set as a property (`el.onclose = f`) for one of 68 events was a plain 
 **Checks.** Against 990: 1,088 pictures, 1,060 equal, the others pages that differ from run to run (`JS-module-dedupe` gave 4/5 once, as in 25 of 163 earlier runs, and 5/5 in five repeats). 677 checker pages end well. Three leak reports in the folder were from the run before libcss was mended; those pages were run again and are clean. 24 of 25 random sessions clean, 108 out of stack in the checker build on a page 300 boxes deep, as with 990. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
 
 **Gate.** gate991.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 992: attributes with a namespace keep their full name
+
+**What was wrong.** `setAttributeNS("http://www.w3.org/1999/xlink", "x:a", v)` stored `a` (patch 725), so `getAttribute("x:a")`, `outerHTML` and a script that copies an element by looping over its attributes were all wrong. `setAttributeNodeNS`, `createAttributeNS` and others were missing. The page of this unit did not even end.
+
+**Now.** The full name is stored, and the namespace is kept beside it in a table of the element, made when a page first uses a namespace. The namespace methods read it; a copy of an element, and of what is in it, takes the table along.
+
+**What it costs.** The worker's first version wrapped `setAttribute` for every page: 40,000 calls went from about 78 to 82-112 ms. It was sent back. The wrappers now go in with the first namespace, so other pages keep the native functions: 61-71 ms before, 60-75 after. 10,000 calls of `setAttributeNS(null, ...)`: 17-20 ms before, 20-30 after.
+
+**A limit.** `svg.setAttribute("xlink:href", v)` before any use of a namespace reads as if it had the xlink namespace, as before.
+
+**Tests.** `JS-992-attrns` 89/89. Two pages of held work go in as guards: `JS-992-marks` 14/14 (many changes in one turn) and `JS-992-range` 65/65 (a Range over text in `display: contents`). Chromium the same.
+
+**Checks.** 992 and 993 together, against 991: 1,092 pictures, 1,069 equal, the others pages that differ from run to run (`JS-920-many-at-once` was cut short once on a full machine, 13/13 in four repeats). 681 checker pages without a report. 23 of 25 random sessions clean: 108 out of stack in the checker build on a page 300 boxes deep, as before; 110 lost 16 bytes in `@import` handling, an old fault these units do not touch, mended in the next one. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
+
+**Gate.** gate992.log exit 0, on the stack through the unit before it.
