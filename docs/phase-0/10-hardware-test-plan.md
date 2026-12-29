@@ -41053,3 +41053,18 @@ A handler set as a property (`el.onclose = f`) for one of 68 events was a plain 
 **Checks.** 992 and 993 together, against 991: 1,092 pictures, 1,069 equal, the others pages that differ from run to run (`JS-920-many-at-once` was cut short once on a full machine, 13/13 in four repeats). 681 checker pages without a report. 23 of 25 random sessions clean: 108 out of stack in the checker build on a page 300 boxes deep, as before; 110 lost 16 bytes in `@import` handling, an old fault these units do not touch, mended in the next one. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
 
 **Gate.** gate993.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 994: a page left while an `@import` is on its way
+
+**What was wrong.** A style sheet that went away while the sheet it imports was still on its way lost 16 bytes for each such import: the fetch's context was freed only when the import ended. An import that could not even be started also lost two URLs. Old, and small; a random session (110) of 993's check happened to leave a page at that moment.
+
+**Now.** The table of imports holds the context until the import has ended, and what is left goes with the sheet.
+
+**Tests.** `JS-994-import-left` (over http): eight frames taken out while a slow import runs, two that stay get theirs. 48 bytes lost in the checker build before, none after. The title is the same before and after, so the gate only shows that the imports still work; the checker shows the leak.
+
+**Found on the way, not mended.** While a frame waits for a slow `@import`, the page around it stands still for as long (1 s each with a server that takes 1 s); in Chromium it goes on.
+
+**Checks.** Against 993: 1,093 pictures, 1,069 equal, the others pages that differ from run to run. 682 checker pages without a report. 16 of 17 random sessions clean, 110 among them; 108 out of stack in the checker build as before. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
+
+**Gate.** gate994.log exit 0, on the stack through the unit before it.
