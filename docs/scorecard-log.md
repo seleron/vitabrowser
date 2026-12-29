@@ -1063,3 +1063,30 @@ Averages as the script prints them (sites that block the browser left out): 975 
 | youtube | 98.1 | **98.1** |
 
 **No gain and no loss is claimed.** Only google differs by more than 0.1: 80.4 in 980's run, 99.9 in 983's; the same build of 980 had 89.8 two hours earlier. Its server sends different pages (entry above). Units 981 to 983 are about components, freed memory and reads in a loop, which a picture of a page's start does not show. Both runs ended without an error. oldreddit and ddglite block Chromium.
+
+## 2026-12-29 -- patch 994 against 983 (same Chromium pictures, 16:46 to 16:51, side by side)
+
+| site | 983 | 994 |
+|---|---|---|
+| **mean** | 98.6 | **98.0** |
+| archwiki | 99.9 | **99.9** |
+| bbc | 98.1 | **98.1** |
+| claude | 99.3 | **99.3** |
+| cnnlite | 99.0 | **99.0** |
+| example | 98.8 | **98.8** |
+| github | 99.6 | **99.6** |
+| google | 97.6 | **87.3** |
+| guardian | 96.1 | **96.0** |
+| hackernews | 96.2 | **96.2** |
+| jquery | 99.2 | **99.2** |
+| mdn | 99.2 | **99.2** |
+| python | 97.6 | **97.6** |
+| rte | 99.1 | **99.1** |
+| stackoverflow | 98.1 | **97.7** |
+| textfiles | 99.0 | **99.0** |
+| wikipedia | 99.1 | **99.1** |
+| wpblog | 99.6 | **99.7** |
+| wpnews | 99.6 | **99.6** |
+| youtube | 98.1 | **98.1** |
+
+**No gain and no loss is claimed.** Only google differs by more than 0.4: 97.6 and 87.3. It sends two search boxes, one with a border and one with a shadow, two pixels lower; Chromium's picture has the first. Seven more runs each: 983 gave 92.1 to 99.9 and never met the second, 994 gave 82.3 to 97.6 and met it twice. The picture of 980 of 06:04 has the same second box to the grey value, so it is not of today's units. Units 984 to 994 are about events, forms and what a page does later, which a picture of its start does not show. Both runs ended without an error. oldreddit and ddglite block Chromium.
