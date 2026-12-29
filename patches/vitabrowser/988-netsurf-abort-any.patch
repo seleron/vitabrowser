@@ -1,0 +1,278 @@
+# netsurf: AbortSignal.any(), checkVisibility(), scheduler (patch 988)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 987)
+#
+# AbortSignal.any() was missing (a TypeError in the page's request code).
+# The reason of an abort was a plain Error, not a DOMException, null was
+# replaced, onabort ran before every listener, and a page could make an
+# AbortSignal itself. New: Element.checkVisibility(), scheduler.postTask()
+# and yield(). There is no TaskController and no startViewTransition(),
+# and a page can see that.
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -26271,42 +26271,72 @@
+ 	macsurf_qjs__safe_eval(ctx,
+ 		"(function(g){"
+ 		"\"use strict\";"
+-		"function mkAbortErr(reason){"
+-			"if(reason!==undefined&&reason!==null)return reason;"
+-			"var e=new Error('The operation was aborted.');"
+-			"e.name='AbortError';return e;}"
++		/* unit 988: the reason is a DOMException, null stays null; any();
++		 * a page cannot make a signal itself */
++		"var made=false;"
++		"function err(m,n){"
++			"var e;try{e=new g.DOMException(m,n);if(e.name===n)return e;}catch(x){}"
++			"e=new Error(m);e.name=n;return e;}"
++		"function why(reason){return reason!==undefined?reason:"
++			"err('signal is aborted without reason','AbortError');}"
++		"function mk(){made=true;try{return new AbortSignal();}finally{made=false;}}"
+ 		"function AbortSignal(){"
+-			"this.aborted=false;this.reason=undefined;"
+-			"this.onabort=null;}"
++			"if(!made)throw new TypeError(\"Failed to construct 'AbortSignal': Illegal constructor\");"
++			"this.aborted=false;this.reason=undefined;}"
++		/* onabort: a listener with its place among the others */
++		"var ons=new WeakMap();"
++		"Object.defineProperty(AbortSignal.prototype,'onabort',{configurable:true,enumerable:true,"
++			"get:function(){var o=ons.get(this);return o?o.f:null;},"
++			"set:function(f){var o=ons.get(this);"
++				"f=typeof f==='function'||f&&typeof f==='object'?f:null;"
++				"if(!o){if(!f)return;ons.set(this,o={f:null,w:null});}"
++				"if(!f&&o.w){this.removeEventListener('abort',o.w);o.w=null;}"
++				"o.f=f;"
++				"if(f&&!o.w)this.addEventListener('abort',o.w=function(e){"
++					"if(typeof o.f==='function')o.f.call(this,e);});}});"
+ 		/* unit 833: listeners are EventTarget's, which its prototype is
+ 		 * given below; the event is one */
+ 		"AbortSignal.prototype.dispatchEvent=function(ev){"
+-			"var h=this['on'+(ev&&ev.type)];"
+-			"if(typeof h==='function'){"
+-				"try{ev.target=ev.currentTarget=this;h.call(this,ev);}"
+-				"catch(e){if(typeof __vitaReport==='function')__vitaReport(e);}}"
+ 			/* unit 840: the plain one, not the page's nor the common one */
+ 			"var P=g.__vitaPriv,b=P&&P.evBase||g.EventTarget.prototype;"
+ 			"return b.dispatchEvent.call(this,ev);};"
+ 		"AbortSignal.prototype.throwIfAborted=function(){"
+ 			"if(this.aborted)throw this.reason;};"
+-		"AbortSignal.prototype._doAbort=function(reason){"
+-			"if(this.aborted)return;"
+-			"this.aborted=true;this.reason=mkAbortErr(reason);"
+-			"var ev=new Event('abort');ev.isTrusted=true;"
+-			"this.dispatchEvent(ev);};"
++		/* the signals any() made of one, and what one was made of (always
++		 * signals that any() did not make, as the standard has it) */
++		"var deps=new WeakMap(),srcs=new WeakMap();"
++		"function tell(s){var ev=new Event('abort');ev.isTrusted=true;s.dispatchEvent(ev);}"
++		"function doAbort(s,reason){"
++			"if(s.aborted)return;"
++			"s.aborted=true;s.reason=why(reason);"
++			"var d=deps.get(s),l=[];deps.delete(s);"
++			"if(d)d.forEach(function(x){if(x.aborted)return;"
++				"x.aborted=true;x.reason=s.reason;l.push(x);"
++				"srcs.get(x).forEach(function(o){var t=deps.get(o);if(t)t.delete(x);});});"
++			"tell(s);l.forEach(tell);}"
+ 		"AbortSignal.abort=function(reason){"
+-			"var s=new AbortSignal();"
+-			"s.aborted=true;s.reason=mkAbortErr(reason);return s;};"
++			"var s=mk();s.aborted=true;s.reason=why(reason);return s;};"
+ 		"AbortSignal.timeout=function(ms){"
+-			"var s=new AbortSignal();"
+-			"setTimeout(function(){"
+-				"var e=new Error('The operation timed out.');"
+-				"e.name='TimeoutError';s._doAbort(e);"
+-			"},ms);return s;};"
+-		"function AbortController(){this.signal=new AbortSignal();}"
++			"var s=mk();"
++			"setTimeout(function(){doAbort(s,err('signal timed out','TimeoutError'));},ms);"
++			"return s;};"
++		"AbortSignal.any=function(list){"
++			"if(list===null||typeof list!=='object'||typeof list[Symbol.iterator]!=='function')"
++				"throw new TypeError(\"Failed to execute 'any' on 'AbortSignal': The provided value cannot be converted to a sequence.\");"
++			"var a=Array.from(list),s=mk(),i,from=new Set();"
++			"for(i=0;i<a.length;i++)if(!(a[i] instanceof AbortSignal))"
++				"throw new TypeError(\"Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'.\");"
++			"for(i=0;i<a.length;i++)if(a[i].aborted){"
++				"s.aborted=true;s.reason=a[i].reason;return s;}"
++			"a.forEach(function(x){var o=srcs.get(x);"
++				"if(o)o.forEach(function(y){from.add(y);});else from.add(x);});"
++			"srcs.set(s,from);"
++			"from.forEach(function(o){var d=deps.get(o);"
++				"if(!d)deps.set(o,d=new Set());d.add(s);});"
++			"return s;};"
++		"function AbortController(){this.signal=mk();}"
+ 		"AbortController.prototype.abort=function(reason){"
+-			"this.signal._doAbort(reason);};"
++			"doAbort(this.signal,reason);};"
+ 		"g.AbortSignal=AbortSignal;"
+ 		"g.AbortController=AbortController;"
+ 		"})(this);");
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -5873,6 +5873,19 @@
+ "\t\telse if (a) for (i = 0; i < a.length; i += 4) l[n++] = new g.DOMRect(a[i], a[i + 1], a[i + 2], a[i + 3]);\n"
+ "\t\treturn Object.defineProperty(l, 'length', { value: n });\n"
+ "\t});\n"
++"\t/* Unit 988: has it a box; and, asked for, is it to be seen */\n"
++"\tfn(E, 'checkVisibility', function (opts) {\n"
++"\t\tvar e = this, d = itDisplay(e), s;\n"
++"\t\tif (!e.isConnected || !d || d === 'none' || d === 'contents') return false;\n"
++"\t\topts = opts || {};\n"
++"\t\tif ((opts.visibilityProperty || opts.checkVisibilityCSS) && g.getComputedStyle(e).visibility !== 'visible') return false;\n"
++"\t\tfor (s = opts.opacityProperty || opts.checkOpacity; e; e = e.assignedSlot || e.parentNode || e.host) {\n"
++"\t\t\tif (e.nodeType !== 1) continue;\n"
++"\t\t\td = g.getComputedStyle(e);\n"
++"\t\t\tif (d.display === 'none' || s && +d.opacity === 0) return false;\n"
++"\t\t}\n"
++"\t\treturn true;\n"
++"\t});\n"
+ "\t/* Unit 720: an element's own scroll position. <html> (in quirks mode\n"
+ "\t * <body>) stands for the page; one that scrolls nothing is at 0. All of\n"
+ "\t * them scrolled the page before. */\n"
+@@ -9186,6 +9199,60 @@
+ "\t\tif (ids[id] !== undefined) { clearTimeout(ids[id]); delete ids[id]; }\n"
+ "\t});\n"
+ "\tvoid ric;\n"
++"\t/* Unit 988: scheduler.postTask() and yield(): three queues, the first\n"
++"\t * task of the most urgent one a turn. No TaskController: a page sees\n"
++"\t * that there is none. */\n"
++"\tif (!g.scheduler) (function () {\n"
++"\t\tvar qs = { 'user-blocking': [], 'user-visible': [], background: [] }, on = false;\n"
++"\t\tvar names = Object.keys(qs);\n"
++"\t\tfunction turn() {\n"
++"\t\t\tvar i, t = null;\n"
++"\t\t\ton = false;\n"
++"\t\t\tfor (i = 0; i < 3 && !t; i++) t = qs[names[i]].shift();\n"
++"\t\t\tif (!t) return;\n"
++"\t\t\tkick();\n"
++"\t\t\tt();\n"
++"\t\t}\n"
++"\t\tfunction kick() {\n"
++"\t\t\tif (on || !(qs[names[0]].length || qs[names[1]].length || qs[names[2]].length)) return;\n"
++"\t\t\ton = true;\n"
++"\t\t\tsetTimeout(turn, 0);\n"
++"\t\t}\n"
++"\t\tclass Scheduler {\n"
++"\t\t\tpostTask(fn, opts) {\n"
++"\t\t\t\tvar pr, sig, ms;\n"
++"\t\t\t\ttry {\n"
++"\t\t\t\t\tif (typeof fn !== 'function') throw new TypeError(\"Failed to execute 'postTask' on 'Scheduler': parameter 1 is not of type 'Function'.\");\n"
++"\t\t\t\t\topts = opts || {};\n"
++"\t\t\t\t\tpr = opts.priority === undefined ? 'user-visible' : String(opts.priority);\n"
++"\t\t\t\t\tif (names.indexOf(pr) < 0) throw new TypeError(\"Failed to execute 'postTask' on 'Scheduler': The provided value '\" + pr + \"' is not a valid enum value of type TaskPriority.\");\n"
++"\t\t\t\t\tsig = opts.signal; ms = +opts.delay || 0;\n"
++"\t\t\t\t\tif (sig && sig.aborted) throw sig.reason;\n"
++"\t\t\t\t} catch (e) { return Promise.reject(e); }\n"
++"\t\t\t\treturn new Promise(function (res, rej) {\n"
++"\t\t\t\t\tvar timer = 0;\n"
++"\t\t\t\t\tfunction off() {\n"
++"\t\t\t\t\t\tvar q = qs[pr], i = q.indexOf(run);\n"
++"\t\t\t\t\t\tif (i >= 0) q.splice(i, 1);\n"
++"\t\t\t\t\t\tclearTimeout(timer);\n"
++"\t\t\t\t\t\trej(sig.reason);\n"
++"\t\t\t\t\t}\n"
++"\t\t\t\t\tfunction run() {\n"
++"\t\t\t\t\t\tif (sig) sig.removeEventListener('abort', off);\n"
++"\t\t\t\t\t\ttry { res(fn()); } catch (e) { rej(e); }\n"
++"\t\t\t\t\t}\n"
++"\t\t\t\t\tfunction put() { qs[pr].push(run); kick(); }\n"
++"\t\t\t\t\tif (sig) sig.addEventListener('abort', off);\n"
++"\t\t\t\t\tif (ms > 0) timer = setTimeout(put, ms); else put();\n"
++"\t\t\t\t});\n"
++"\t\t\t}\n"
++"\t\t\t/* what goes on after yield() comes before tasks that wait */\n"
++"\t\t\tyield() { return new Promise(function (res) { qs['user-visible'].unshift(res); kick(); }); }\n"
++"\t\t}\n"
++"\t\tObject.defineProperty(Scheduler.prototype, Symbol.toStringTag, { value: 'Scheduler', configurable: true });\n"
++"\t\tdefine(g, 'Scheduler', Scheduler);\n"
++"\t\tdefine(g, 'scheduler', new Scheduler());\n"
++"\t})();\n"
+ "\t/* console.error(err): the log gets where it was thrown, too. */\n"
+ "\tvar c = g.console, ce = c && c.error;\n"
+ "\tif (typeof ce === 'function' && !PV(ce).__vita) {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -5872,6 +5872,19 @@
+ 		else if (a) for (i = 0; i < a.length; i += 4) l[n++] = new g.DOMRect(a[i], a[i + 1], a[i + 2], a[i + 3]);
+ 		return Object.defineProperty(l, 'length', { value: n });
+ 	});
++	/* Unit 988: has it a box; and, asked for, is it to be seen */
++	fn(E, 'checkVisibility', function (opts) {
++		var e = this, d = itDisplay(e), s;
++		if (!e.isConnected || !d || d === 'none' || d === 'contents') return false;
++		opts = opts || {};
++		if ((opts.visibilityProperty || opts.checkVisibilityCSS) && g.getComputedStyle(e).visibility !== 'visible') return false;
++		for (s = opts.opacityProperty || opts.checkOpacity; e; e = e.assignedSlot || e.parentNode || e.host) {
++			if (e.nodeType !== 1) continue;
++			d = g.getComputedStyle(e);
++			if (d.display === 'none' || s && +d.opacity === 0) return false;
++		}
++		return true;
++	});
+ 	/* Unit 720: an element's own scroll position. <html> (in quirks mode
+ 	 * <body>) stands for the page; one that scrolls nothing is at 0. All of
+ 	 * them scrolled the page before. */
+@@ -9185,6 +9198,60 @@
+ 		if (ids[id] !== undefined) { clearTimeout(ids[id]); delete ids[id]; }
+ 	});
+ 	void ric;
++	/* Unit 988: scheduler.postTask() and yield(): three queues, the first
++	 * task of the most urgent one a turn. No TaskController: a page sees
++	 * that there is none. */
++	if (!g.scheduler) (function () {
++		var qs = { 'user-blocking': [], 'user-visible': [], background: [] }, on = false;
++		var names = Object.keys(qs);
++		function turn() {
++			var i, t = null;
++			on = false;
++			for (i = 0; i < 3 && !t; i++) t = qs[names[i]].shift();
++			if (!t) return;
++			kick();
++			t();
++		}
++		function kick() {
++			if (on || !(qs[names[0]].length || qs[names[1]].length || qs[names[2]].length)) return;
++			on = true;
++			setTimeout(turn, 0);
++		}
++		class Scheduler {
++			postTask(fn, opts) {
++				var pr, sig, ms;
++				try {
++					if (typeof fn !== 'function') throw new TypeError("Failed to execute 'postTask' on 'Scheduler': parameter 1 is not of type 'Function'.");
++					opts = opts || {};
++					pr = opts.priority === undefined ? 'user-visible' : String(opts.priority);
++					if (names.indexOf(pr) < 0) throw new TypeError("Failed to execute 'postTask' on 'Scheduler': The provided value '" + pr + "' is not a valid enum value of type TaskPriority.");
++					sig = opts.signal; ms = +opts.delay || 0;
++					if (sig && sig.aborted) throw sig.reason;
++				} catch (e) { return Promise.reject(e); }
++				return new Promise(function (res, rej) {
++					var timer = 0;
++					function off() {
++						var q = qs[pr], i = q.indexOf(run);
++						if (i >= 0) q.splice(i, 1);
++						clearTimeout(timer);
++						rej(sig.reason);
++					}
++					function run() {
++						if (sig) sig.removeEventListener('abort', off);
++						try { res(fn()); } catch (e) { rej(e); }
++					}
++					function put() { qs[pr].push(run); kick(); }
++					if (sig) sig.addEventListener('abort', off);
++					if (ms > 0) timer = setTimeout(put, ms); else put();
++				});
++			}
++			/* what goes on after yield() comes before tasks that wait */
++			yield() { return new Promise(function (res) { qs['user-visible'].unshift(res); kick(); }); }
++		}
++		Object.defineProperty(Scheduler.prototype, Symbol.toStringTag, { value: 'Scheduler', configurable: true });
++		define(g, 'Scheduler', Scheduler);
++		define(g, 'scheduler', new Scheduler());
++	})();
+ 	/* console.error(err): the log gets where it was thrown, too. */
+ 	var c = g.console, ce = c && c.error;
+ 	if (typeof ce === 'function' && !PV(ce).__vita) {

@@ -1588,6 +1588,7 @@ JS-987-canvas-none file:///app0:/testpages/JS-987-canvas.html?none
 JS-987-canvas-root file:///app0:/testpages/JS-987-canvas.html?root
 JS-987-canvas-under file:///app0:/testpages/JS-987-canvas.html?under
 JS-987-canvas-new file:///app0:/testpages/JS-987-canvas.html?new
+JS-988-abort-any file:///app0:/testpages/JS-988-abort-any.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6005,6 +6006,10 @@ for t987 in off:255,255,255 none:255,255,255 root:255,255,255 under:0,0,255 new:
 	echo "  JS-987-canvas-${t987%%:*}: ${v987:-no picture} (${t987#*:} twice)"
 	[ "$v987" = "${t987#*:} ${t987#*:} " ] || fail "the colour under the page after a change (JS-987-canvas-${t987%%:*}: ${v987:-no picture})"
 done
+# Unit 988: AbortSignal.any(), abort's errors as DOMExceptions, onabort in its place, checkVisibility(), scheduler
+r988=$(pgseg JS-988-abort-any | grep -o 'gw title: L988:.*' | tail -1)
+echo "  JS-988-abort-any: ${r988:-no result} (gw title: L988: 48/48)"
+[ "$r988" = "gw title: L988: 48/48" ] || fail "AbortSignal.any, checkVisibility, scheduler (JS-988-abort-any)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

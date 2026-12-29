@@ -40955,3 +40955,18 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **Checks.** Together with 984 to 988 against 983: of 1,082 pictures only those differ that differ from run to run, and `JS-945-root-style` and `JS-882-random`, which kept a dark background after it was taken away and are white now, as in Chromium (unit 987); 671 checker pages without a report; 24 random sessions clean, session 123 runs out of stack in the checker build only (as before); 120 pages at a slow server's pace clean; full gate green (trial).
 
 **Gate.** gate987.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 988: `AbortSignal.any()`, `checkVisibility()`, `scheduler`
+
+**What was missing.** `AbortSignal.any([...])` (a request with a time limit AND a button that ends it) was a TypeError. Beside it: the reason of an abort was a plain `Error`, so `e instanceof DOMException` and `e.code` failed; `abort(null)` lost its null; `onabort` ran before every listener, whenever it was set; `new AbortSignal()` made one (Chromium: Illegal constructor).
+
+**Now** all these are as in Chromium, `any()` also of signals that `any()` made. New as well: `Element.checkVisibility()` with its options, `scheduler.postTask()` (three priorities, `signal`, `delay`) and `scheduler.yield()`.
+
+**Left out, and to be seen by a page:** `TaskController` (a changing priority), `document.startViewTransition()`, `Element.moveBefore()`. A signal made by `any()` is held by its sources until one of them ends: a page that makes one for each request from a signal that never ends keeps them until it goes.
+
+**Tests.** `JS-988-abort-any` 48/48, Chromium the same; before, the page ended at its first line. 13 other pages that use these interfaces are unchanged.
+
+**Checks.** Together with 984 to 988 against 983: of 1,082 pictures only those differ that differ from run to run, and `JS-945-root-style` and `JS-882-random`, which kept a dark background after it was taken away and are white now, as in Chromium (unit 987); 671 checker pages without a report; 24 random sessions clean, session 123 runs out of stack in the checker build only (as before); 120 pages at a slow server's pace clean; full gate green (trial).
+
+**Gate.** gate988.log exit 0, on the stack through the unit before it.
