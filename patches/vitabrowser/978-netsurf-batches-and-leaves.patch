@@ -1,0 +1,129 @@
+# netsurf: up to 256 children in or out, and a form control at the end, placed without building the whole box again (patch 978)
+# Generated 2026-12-29
+# Base: seleron/vitabrowser (patch stack through 977)
+#
+# The limit of one batch was 16. An input, button, select or textarea put at the end is built alone, as pictures and
+# frames are. A removed box that holds a shadow host still takes the whole parent with it.
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -7326,6 +7326,26 @@
+ 	return false;
+ }
+ 
++/* Patch 978: does a box subtree hold an element with a shadow root?
++ * A removed box holding one is built again whole, not placed alone:
++ * freeing its box alone left the shadow host's wrapper alive
++ * (JS-938-let-go: shadow and custom elements, 0 of 40 freed), while
++ * the whole-parent rebuild frees them. Found when the change limit
++ * rose: a batch of 40 removals took the placement path instead of
++ * declining to the whole parent. */
++static bool html_rl_subtree_shadow_host(struct box *top)
++{
++	extern dom_node *vb_shadow_root_of(dom_node *n);
++	struct box *b;
++
++	if (top->node != NULL && vb_shadow_root_of(top->node) != NULL)
++		return true;
++	for (b = top->children; b != NULL; b = b->next)
++		if (html_rl_subtree_shadow_host(b))
++			return true;
++	return false;
++}
++
+ /* Patch 374: does any entry of the page's object list point at a box in
+  * the subtree under top (top included)? Each fetched object -- an <img>,
+  * but also a CSS background image (box->background is set only once it
+@@ -7874,7 +7894,15 @@
+ 	html_rl_invalidate(parent);	/* unit 879 */
+ }
+ 
+-#define HTML_RL_MAX_CHANGES 16
++/* Patch 978: 16 -> 256. A batch whose parent takes more than 16
++ * children in or out built the whole parent (block_whole /
++ * flex_whole) instead of placing the new ones alone. The arrays
++ * below (and the structural check's tags[2 * MAX] / gidx) are
++ * sized by this; raising it changes no guard, only how many
++ * plain / leaf / skipped children one call may place. Measured
++ * at the limit by JS-978-timing: 200 in a box of 2,000, against
++ * the whole-parent rebuild the old limit took. */
++#define HTML_RL_MAX_CHANGES 256
+ 
+ /* ---- Patch 379: the structural check, scoped to the parent ----------
+  *
+@@ -14544,6 +14572,10 @@
+ 			    html_rl_subtree_frames(b->children) ||
+ 			    HTML_RL_FRAME(b))
+ 				RL_BNO("removed block holds objects or frames");
++			/* Patch 978: a shadow host freed alone stays alive
++			 * (JS-938); the whole parent is built again */
++			if (html_rl_subtree_shadow_host(b))
++				RL_BNO("removed block holds a shadow host");
+ 			/* Patch 454: objects (images, a background pointing
+ 			 * into it) but no frame: the parent is built again
+ 			 * whole at decline: -- 375's relink re-points the
+@@ -14735,15 +14767,40 @@
+ 				 * page laid out whole; a frame gets its record
+ 				 * and its late load as in a full build (244).
+ 				 * Patch 416: a plain inline element after a
+-				 * block, too -- a line of its own at the end. */
++				 * block, too -- a line of its own at the end.
++				 * Patch 978: any other leaf tag (an <input>,
++				 * a <button>, a <select>...) appended at the
++				 * end, too -- as 407's leaf between blocks
++				 * does, but with nothing after it. In a flex
++				 * or grid box the builder blockifies it straight
++				 * under the box (the placement below then
++				 * links it after its earlier sibling, before a
++				 * ::after item); elsewhere it is kept wherever
++				 * the builder put it, as 378's are. The
++				 * previous-side neighbour check keeps it from
++				 * being relinked ahead of a line of text it
++				 * follows: after bare text the whole parent
++				 * is built again, as before. A flex item the
++				 * builder put anywhere else is still a full
++				 * reconvert (the flexok placement guard). */
++				bool leaf_app = false;
++				if (!plain && !oc && nadd < HTML_RL_MAX_CHANGES &&
++				    html_rl_leaf_tag(n) &&
++				    !html_rl_boxed_after(n) &&
++				    html_rl_block_neighbour(n, pbox, false)) {
++					html_rl_tags_oc = true;
++					leaf_app = html_rl_subtree_tags(n, false);
++					html_rl_tags_oc = false;
++				}
+ 				if (!plain && !oc &&
+ 				    (!flexok || (html_rl_late_tag(n) &&
+ 						 html_rl_leaf_tag(n)) ||
+ 				     (flexok && html_rl_inline_tag(n) &&
+-				      html_rl_subtree_tags(n, false))) &&	/* 503, 972 */
++				      html_rl_subtree_tags(n, false)) ||
++				     leaf_app) &&
+ 				    nadd < HTML_RL_MAX_CHANGES &&
+ 				    !html_rl_boxed_after(n) &&
+-				    (html_rl_late_tag(n) ||
++				    (html_rl_late_tag(n) || leaf_app ||
+ 				     (html_rl_inline_tag(n) &&
+ 				      html_rl_subtree_tags(n, false) &&
+ 				      html_rl_block_neighbour(n, pbox, false)))) {
+@@ -14766,14 +14823,18 @@
+ 					full = true;
+ 					why = why != NULL ? why : late ?
+ 						"an iframe or image appended" :
+-						"an inline element appended";
++						leaf_app ?
++							"a leaf element appended" :
++							"an inline element appended";
+ 					added[nadd++] = n;
+ 					dom_node_ref(n);
+ 					macsurf_debug_log_writef("LIFE rebuild "
+ 						"local: %s appended at the end, "
+ 						"built alone", late ?
+ 						"an iframe or image" :
+-						"an inline element");
++						leaf_app ?
++							"a leaf element" :
++							"an inline element");
+ 					goto next_node;
+ 				}
+ 				if (nadd == HTML_RL_MAX_CHANGES ||

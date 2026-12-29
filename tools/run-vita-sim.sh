@@ -1562,6 +1562,10 @@ JS-825-range-rects file:///app0:/testpages/JS-825-range-rects.html
 JS-976-broken file:///app0:/testpages/JS-976-broken.html
 JS-976-recover file:///app0:/testpages/JS-976-recover.html
 JS-977-noselector file:///app0:/testpages/JS-977-noselector.html
+JS-978-local file:///app0:/testpages/JS-978-local.html
+JS-978-random file:///app0:/testpages/JS-978-random.html?from=1&n=6
+JS-978-timing file:///app0:/testpages/JS-978-timing.html
+JS-978-shadow file:///app0:/testpages/JS-978-shadow.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -3217,8 +3221,8 @@ flr=$(fl_rows JS-flex-leaf CSS-flex-leaf-ref)
 flseg=$(pgseg JS-flex-leaf)
 flp=$(printf '%s\n' "$flseg" | grep -c "LIFE rebuild local: a flex box's items in or out" || true)
 flw=$(printf '%s\n' "$flseg" | grep -c "child list the local path declined, the box built again whole" || true)
-echo "  JS-flex-leaf: rows differing from the parse-time build $flr (0); leaf changes placed alone ${flp} (6 or more); the <input> to the whole box ${flw} (1 or more)"
-[ "$flr" = 0 ] && [ "${flp:-0}" -ge 6 ] && [ "${flw:-0}" -ge 1 ] || fail "flex leaf items placed alone"
+echo "  JS-flex-leaf: rows differing from the parse-time build $flr (0); leaf changes placed alone ${flp} (6 or more); built whole ${flw} times (0; before unit 978 the <input>)"
+[ "$flr" = 0 ] && [ "${flp:-0}" -ge 6 ] && [ "${flw:-1}" = 0 ] || fail "flex leaf items placed alone"
 # Patch 504: an :only-child / :only-of-type rule cannot flip a child when
 # the parent has two or more children now and two or more with boxes from
 # before; the real flips (one child gaining a sibling, two losing one, a
@@ -5913,6 +5917,20 @@ r977=$(pgseg JS-977-noselector | grep -o 'gw title: N977: .*' | tail -1)
 echo "  JS-977-noselector: ${r977:-no result} (gw title: N977: 73/73)"
 pgseg JS-977-noselector | grep -o '\[js\] N977 FAIL .*' | sort -u | head -9 | cut -c1-200 | sed 's/^/  /' || true
 [ "$r977" = "gw title: N977: 73/73" ] || fail "rules without a selector, or two-sided shorthands (JS-977-noselector)"
+# Unit 978: a batch of more than 16 children in or out, and a form control put at the end, are placed alone: each like a copy built at once
+for t978 in "local|L978: 22/22" "random|L978R: 48/48" "timing|L978 timing: done" "shadow|S978: 1209 1049 1040 960 240 969 9"; do
+	p978=${t978%%|*}
+	r978=$(pgseg JS-978-$p978 | grep -o 'gw title: [LS]978.*' | tail -1)
+	echo "  JS-978-$p978: ${r978:-no result} (gw title: ${t978#*|})"
+	pgseg JS-978-$p978 | grep -o 'L978R FAIL.*' | sort -u | head -3 | cut -c1-200 | sed 's/^/  /' || true
+	[ "$r978" = "gw title: ${t978#*|}" ] || fail "a batch of changes or a form control at the end is not like one built anew (JS-978-$p978)"
+done
+h978=$(pgseg JS-978-local | grep -c "leaf element appended at the end" || true)
+n978=$(pgseg JS-978-local | grep -cE "blocks rebuilt \((200|30) added|items in or out \((200|30) added" || true)
+w978=$(pgseg JS-978-local | grep -c 'the box built again whole' || true)
+s978=$(pgseg JS-978-shadow | grep -c 'blocks rebuilt (0 added, 40 removed)' || true)
+echo "  JS-978-local: $h978 times a form control placed alone (9+, before: 0), $n978 times a batch of 30 or 200 (2+, before: 0), $w978 times the box built whole (3 at most, before: 10); JS-978-shadow: 40 out beside a shadow host placed alone $s978 times (1)"
+[ "$h978" -ge 9 ] && [ "$n978" -ge 2 ] && [ "$w978" -le 3 ] && [ "$s978" = 1 ] || fail "a batch of changes or a form control at the end still builds the whole box (JS-978-local, JS-978-shadow)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

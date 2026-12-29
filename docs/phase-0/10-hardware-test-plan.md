@@ -40809,3 +40809,25 @@ The page `JS-972-text` lands with this unit: without it the page ends the browse
 **The gate was red once**, at "one browser, 20 pages three times over" (3,805 KiB more on average in round 3 than in round 2; 2,048 allowed). Not growth: the memory of one large page (`JS-867-siblings`, 55 MB) is freed by a timer, and in round 2 that came just before the last page was measured, in round 3 not (round 1 ended as high as round 3). Eight runs each: 976 328 to 576 KiB, 977 327 to 463. The check is unchanged, the whole gate was run again. Open: this check can turn red by chance; it should wait for the timer before it measures.
 
 **Gate.** gate977.log exit 0, on the stack through the unit before it.
+
+
+## 2026-12-29 -- unit 978: up to 256 children in or out at once, and form controls at the end, are placed alone
+
+**What one saw.** A script that puts 20 rows into a list, or an `<input>` at the end of a flex box, had the whole box built again. On the Vita that is 10 to 20 times the PC's time.
+
+**Now.**
+- The limit of one batch is 256 children (`HTML_RL_MAX_CHANGES`, 16 before). 200 in or out of 2,000, median of 9 on the PC: flex 7.9 and 5.7 ms (19.8 and 17.8 before), block 5.9 and 3.9 ms (18.6 and 31.3).
+- An `input`, `button`, `select` or `textarea` at the end of its parent is built alone, as pictures and frames are.
+- A removed box that holds an element with a shadow root takes the whole parent with it: freed alone, the host was kept in memory (`JS-938-let-go`; possible before with 10 removals).
+
+**On live sites the gain is small**: twelve sites, 937 ms of whole rebuilds before and 852 ms now, medians of three loads, much of it within the noise. What is left: rules with `:empty` or `:focus` beside sibling rules (stackoverflow, youtube), several changes under one common block (theregister), a change within a child of the block (guardian, discourse).
+
+**Tests.** `JS-978-local` 22/22, `JS-978-random` 48/48 (4,800 more at the review), `JS-978-timing`, `JS-978-shadow`: 40 plain children go while the last child has a shadow root. Chromium the same.
+
+**Checks changed.** `JS-flex-leaf` wanted its `<input>` to build the whole box at least once; it must be 0 now. The picture is compared as before.
+
+**How it came about.** By a junior (worker rebuildleft, there unit 976). Corrected in review: the test for shadow hosts looked at all later siblings too, so one web component switched the fast way off for every removal before it.
+
+**Checked** against 977: the whole gate; 1,071 pages, 1,053 pictures equal, 4 pages new, the other 14 differ from run to run (blinking test marks, times, page numbers). Address checker with leak check: 660 pages and 44 live sites, no report. 30 random sessions: the known small leaks of a page left while it loads (unit 974), and one want of stack in the checker's build only (the page of unit 936).
+
+**Gate.** gate978.log exit 0, on the stack through the unit before it.
