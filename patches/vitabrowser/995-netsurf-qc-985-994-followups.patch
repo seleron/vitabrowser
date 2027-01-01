@@ -1,0 +1,699 @@
+# netsurf: QC follow-ups for units 985-994 (patch 995)
+# Generated 2026-12-30
+# Base: seleron/vitabrowser 7c3888e (patch stack through 994)
+#
+# QC of 7b095e3..7c3888e (12 commits, patches 985-994 + tools/scorecard).
+# Baseline clean 7c3888e: applied 1097/0, BUILD_EXIT:1 (nsmonkey link,
+# pre-existing Vita-frontend symbols), GATE_EXIT:1, 996 pages, mirror
+# 35/35, interaction 59/59, failures :has() + taps stay + querySelectorAll
+# (known family); every 985-994 row passes.
+#
+# Fixes: 994 wait assigned after hlcache_handle_retrieve (a callback
+# inside retrieve frees ctx, then the assignment stored it dangling for
+# destroy to free again) -- assign before, clear on failure. 989 inline
+# handlers past the 16th on* attribute dropped (found[16], bogus names
+# counted) -- bind during the attribute walk, known names only, context
+# resolved lazily as before. 993 Tab collector had no modal-dialog
+# escape from inert (taps did) -- same top-layer check. 988
+# checkVisibility walked every ancestor with getComputedStyle even
+# without the opacity option. 991 transition events cancelable:true
+# (Chromium: false) and transitionrun unguarded when superseded at
+# once. 992 namespace tables plain {} ('toString' in t is true,
+# t['__proto__'] dropped) -- Object.create(null) for tables and Attr
+# caches, clones included; Attr.prefix '' -> null. 990 slotchange
+# listener on host/ancestor/document never watched, and the event
+# was not composed so it stopped at the shadow root -- watch shadow
+# trees under the listener and dispatch composed. 989 validity:
+# radio valueMissing on the whole required group, group via
+# form.elements (form= included, no document scan per match), email
+# pattern is the HTML standard's, tooShort false without user-edit
+# tracking (preset short values are valid in Chromium), pattern
+# compiled once per pattern, empty value neither :in-range nor
+# :out-of-range. Gate page QC-995-followups; JS-991/JS-992 expectations
+# corrected to Chromium's values.
+--- a/content/handlers/css/css.c
+--- a/content/handlers/css/css.c
++++ b/content/handlers/css/css.c
+@@ -1108,17 +1108,22 @@
+ 		free(ctx);
+ 		ctx = NULL;
+ 	} else {
++		/* patch 995 (QC of 994): wait before retrieve -- a callback
++		 * delivered inside retrieve frees ctx and clears wait, and
++		 * assigning wait afterwards stored the freed ctx for
++		 * nscss_destroy_css_data to free again. */
++		c->imports[c->import_count].wait = ctx;
+ 		nerror = hlcache_handle_retrieve(ns_url,
+ 				0, ns_ref, NULL, nscss_import, ctx,
+ 				&child, accept,
+ 				&c->imports[c->import_count].c);
+ 		if (nerror != NSERROR_OK) {
++			c->imports[c->import_count].wait = NULL;
+ 			nsurl_unref(ns_url);
+ 			nsurl_unref(ns_ref);
+ 			free(ctx);
+ 			return CSS_NOMEM;
+ 		}
+-		c->imports[c->import_count].wait = ctx;
+ 	}
+ 
+ 	nsurl_unref(ns_url);
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -19941,14 +19941,15 @@
+ void macsurf_qjs_bind_inline_handlers(struct dom_node *node)
+ {
+ 	/* unit 989: the element's few attributes are looked through once, not
+-	 * each of the names above looked for */
++	 * each of the names above looked for. Patch 995 (QC of 989): bind
++	 * during the walk -- 989 collected into found[16], so every handler
++	 * past the 16th on* attribute (bogus ones counted) was dropped. */
+ 	dom_namednodemap *map = NULL;
+-	dom_string *found[16], *vals[16];
+-	JSContext *ctx;
+-	bool any = false;
++	JSContext *ctx = NULL;
++	bool any = false, ctx_tried = false;
+ 	dom_ulong k, len = 0;
+ 	size_t i;
+-	int bound = 0, n = 0, m;
++	int bound = 0;
+ 
+ 	if (dom_node_has_attributes(node, &any) != DOM_NO_ERR || !any)
+ 		return;
+@@ -19956,7 +19957,7 @@
+ 		return;
+ 	if (dom_namednodemap_get_length(map, &len) != DOM_NO_ERR)
+ 		len = 0;
+-	for (k = 0; k < len && n < 16; k++) {
++	for (k = 0; k < len; k++) {
+ 		dom_node *at = NULL;
+ 		dom_string *nm = NULL;
+ 
+@@ -19966,34 +19967,38 @@
+ 		if (dom_node_get_node_name(at, &nm) == DOM_NO_ERR &&
+ 		    nm != NULL) {
+ 			if (dom_string_byte_length(nm) > 2 &&
+-			    strncasecmp(dom_string_data(nm), "on", 2) == 0 &&
+-			    dom_attr_get_value((dom_attr *) at, &vals[n]) ==
+-					DOM_NO_ERR && vals[n] != NULL)
+-				found[n++] = dom_string_ref(nm);
++			    strncasecmp(dom_string_data(nm), "on", 2) == 0) {
++				for (i = 0; i < QJS_INLINE_N; i++) {
++					dom_string *val = NULL;
++
++					if (dom_string_byte_length(nm) !=
++							strlen(qjs_inline_names[i]) ||
++					    strncasecmp(dom_string_data(nm),
++							qjs_inline_names[i],
++							dom_string_byte_length(nm)) != 0)
++						continue;
++					if (!ctx_tried) {
++						ctx_tried = true;
++						ctx = qjs_ctx_for_dom_node(node);
++					}
++					if (ctx != NULL &&
++					    dom_attr_get_value((dom_attr *) at,
++							&val) == DOM_NO_ERR &&
++					    val != NULL) {
++						if (qjs_inline_bind(ctx, node,
++								qjs_inline_names[i],
++								val, true))
++							bound++;
++						dom_string_unref(val);
++					}
++					break;
++				}
++			}
+ 			dom_string_unref(nm);
+ 		}
+ 		dom_node_unref(at);
+ 	}
+ 	dom_namednodemap_unref(map);
+-	if (n == 0)
+-		return;
+-	ctx = qjs_ctx_for_dom_node(node);
+-	for (m = 0; m < n; m++) {
+-		for (i = 0; ctx != NULL && i < QJS_INLINE_N; i++) {
+-			if (dom_string_byte_length(found[m]) !=
+-					strlen(qjs_inline_names[i]) ||
+-			    strncasecmp(dom_string_data(found[m]),
+-					qjs_inline_names[i],
+-					dom_string_byte_length(found[m])) != 0)
+-				continue;
+-			if (qjs_inline_bind(ctx, node, qjs_inline_names[i],
+-					vals[m], true))
+-				bound++;
+-			break;
+-		}
+-		dom_string_unref(found[m]);
+-		dom_string_unref(vals[m]);
+-	}
+ 	if (bound > 0) {
+ 		macsurf_debug_log_writef(
+ 			"LIFE jsevent inline bound=%d", bound);
+--- a/content/handlers/html/box_textarea.c
++++ b/content/handlers/html/box_textarea.c
+@@ -41,6 +41,7 @@
+ #include "html/box_textarea.h"
+ #include "html/font.h"
+ #include "html/form_internal.h"
++#include "html/top_layer.h" /* patch 995: Tab, modal dialog, inert */
+ #include "netsurf/css.h"
+ 
+ 
+@@ -50,8 +51,11 @@
+  * forms. These walk the box tree in pre-order (= document order) collecting
+  * displayed text fields so Tab/Shift-Tab cycle them with or without a form. */
+ #define BOX_TAB_MAX 256
+-/* Unit 993: a field in an inert subtree takes no Tab. */
+-static bool box_is_inert(struct box *b)
++/* Unit 993: a field in an inert subtree takes no Tab. Patch 995 (QC of
++ * 993): a modal dialog escapes inert above it here too, as it does for
++ * taps (vb_box_inert in interaction.c); 993's walk had no top-layer
++ * check, so Tab skipped fields in a modal dialog in an inert part. */
++static bool box_is_inert(html_content *html, struct box *b)
+ {
+ 	static dom_string *s_inert = NULL;
+ 	bool has = false;
+@@ -60,21 +64,26 @@
+ 	    dom_string_create_interned((const uint8_t *)"inert", 5,
+ 				      &s_inert) != DOM_NO_ERR)
+ 		return false;
+-	for (; b != NULL; b = b->parent)
+-		if (b->node != NULL &&
+-		    dom_element_has_attribute((dom_element *)b->node, s_inert,
+-						     &has) == DOM_NO_ERR && has)
+-			return true;
++	for (; b != NULL; b = b->parent) {
++		if (b->node != NULL) {
++			if (dom_element_has_attribute((dom_element *)b->node,
++							     s_inert, &has) ==
++					DOM_NO_ERR && has)
++				return true;
++			if (html_top_kind(html, b->node) == HTML_TOP_MODAL)
++				return false;
++		}
++	}
+ 	return false;
+ }
+-static void box_collect_text_fields(struct box *b, struct box **list,
+-		int *n, int cap)
++static void box_collect_text_fields(html_content *html, struct box *b,
++		struct box **list, int *n, int cap)
+ {
+ 	struct box *ch;
+ 	if (b == NULL || *n >= cap) {
+ 		return;
+ 	}
+-	if (b->gadget != NULL && !box_is_inert(b) &&
++	if (b->gadget != NULL && !box_is_inert(html, b) &&
+ 	    (b->gadget->type == GADGET_TEXTBOX ||
+ 	     b->gadget->type == GADGET_PASSWORD ||
+ 	     b->gadget->type == GADGET_TEXTAREA) &&
+@@ -82,16 +91,16 @@
+ 		list[(*n)++] = b;
+ 	}
+ 	for (ch = b->children; ch != NULL; ch = ch->next) {
+-		box_collect_text_fields(ch, list, n, cap);
++		box_collect_text_fields(html, ch, list, n, cap);
+ 	}
+ }
+ 
+-static struct box *box_next_text_field(struct box *root, struct box *cur,
+-		bool forward)
++static struct box *box_next_text_field(html_content *html, struct box *root,
++		struct box *cur, bool forward)
+ {
+ 	struct box *list[BOX_TAB_MAX];
+ 	int n = 0, i, idx = -1;
+-	box_collect_text_fields(root, list, &n, BOX_TAB_MAX);
++	box_collect_text_fields(html, root, list, &n, BOX_TAB_MAX);
+ 	if (n < 2) {
+ 		return NULL;
+ 	}
+@@ -159,7 +168,7 @@
+ 	 * a <form>. Handled BEFORE the GADGET_TEXTAREA passthrough so Tab also
+ 	 * leaves a multiline textarea instead of being swallowed as a tab char. */
+ 	if (key == NS_KEY_TAB || key == NS_KEY_SHIFT_TAB) {
+-		struct box *nb = box_next_text_field(html->layout, box,
++		struct box *nb = box_next_text_field(html, html->layout, box,
+ 				(bool)(key == NS_KEY_TAB));
+ 		if (nb != NULL && nb->gadget != NULL &&
+ 		    nb->gadget->data.text.ta != NULL) {
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -4477,7 +4477,9 @@
+ 		    NS_MATHML = 'http://www.w3.org/1998/Math/MathML';
+ 		function attrNSGet(el) { var pv = PRIV.pv.get(el); return pv ? pv.__vbAttrNS : null; }
+ 		function attrNSSet(el, q, ns, dead) {
+-			var t = PV(el).__vbAttrNS || (PV(el).__vbAttrNS = {}); t[q] = dead ? { ns: ns, dead: 1 } : ns;
++			/* patch 995 (QC of 992): no prototype -- 'toString' in {}
++			 * is true, and t['__proto__'] = ns is silently dropped */
++			var t = PV(el).__vbAttrNS || (PV(el).__vbAttrNS = Object.create(null)); t[q] = dead ? { ns: ns, dead: 1 } : ns;
+ 			/* Unit 992 (review): the set/remove/clone wrappers go in only
+ 			 * at the first non-null namespace, so a page without
+ 			 * namespaces pays nothing. */
+@@ -4523,10 +4525,10 @@
+ 			var ns = o ? attrNSFor(o, name) : pv.__vbNS;
+ 			if (ns === undefined || ns === null || pv.__vbNoSplit) return { ns: null, prefix: null, local: name };
+ 			var s = splitQ(name);
+-			return { ns: ns, prefix: s.prefix === null ? '' : s.prefix, local: s.local };
++			return { ns: ns, prefix: s.prefix, local: s.local }; /* patch 995: null, not '' */
+ 		}
+ 		function attrObj(el, name, nsVal, noSplit) {
+-			var pv = PV(el), cache = pv.__vbAttrCache || (pv.__vbAttrCache = {});
++			var pv = PV(el), cache = pv.__vbAttrCache || (pv.__vbAttrCache = Object.create(null)); /* patch 995 */
+ 			if (cache[name] && attrOwner(cache[name]) === el) return cache[name];
+ 			var a = Object.create(Attr && Attr.prototype ? Attr.prototype : Object.prototype);
+ 			PV(a).__vbOwner = el;
+@@ -4593,7 +4595,7 @@
+ 				attrNSSet(this, name, typeof a.namespaceURI === 'string' ? a.namespaceURI : null, false);
+ 			PV(a).__vbOwner = this;
+ 			PV(a).__vbValue = String(a.value);
+-			(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = {}))[name] = a;
++			(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = Object.create(null)))[name] = a; /* patch 995 */
+ 			return old || null;
+ 		});
+ 		define(E, 'removeAttributeNode', function (a) {
+@@ -4642,7 +4644,7 @@
+ 				if (a.name.indexOf(':') >= 0 || a.name === 'xmlns' || (attrNSGet(el) && a.name in attrNSGet(el)))
+ 					attrNSSet(el, a.name, ns2, false);
+ 				PV(a).__vbOwner = el; PV(a).__vbValue = String(a.value);
+-				(PV(el).__vbAttrCache || (PV(el).__vbAttrCache = {}))[a.name] = a;
++				(PV(el).__vbAttrCache || (PV(el).__vbAttrCache = Object.create(null)))[a.name] = a; /* patch 995 */
+ 				return old || null;
+ 			});
+ 			define(list, 'removeNamedItemNS', function (ns2, n) {
+@@ -6006,7 +6008,7 @@
+ 				this.__vbSet(a.name, String(a.value));
+ 				A992.attrNSSet(this, a.name, ns2, false);
+ 				PV(a).__vbOwner = this; PV(a).__vbValue = String(a.value);
+-				(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = {}))[a.name] = a;
++				(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = Object.create(null)))[a.name] = a; /* patch 995 */
+ 				return old || null;
+ 			});
+ 			var d992 = g.document;
+@@ -6042,7 +6044,7 @@
+ 				var stack = [[this, r]];
+ 				while (stack.length) {
+ 					var pair = stack.pop(), t = A992.attrNSGet(pair[0]);
+-					if (t) PV(pair[1]).__vbAttrNS = Object.assign({}, t);
++					if (t) PV(pair[1]).__vbAttrNS = Object.assign(Object.create(null), t); /* patch 995 */
+ 					var s = pair[0].firstChild, c = pair[1].firstChild;
+ 					while (s && c) { stack.push([s, c]); s = s.nextSibling; c = c.nextSibling; }
+ 				}
+@@ -6099,7 +6101,13 @@
+ 		if (!e.isConnected || !d || d === 'none' || d === 'contents') return false;
+ 		opts = opts || {};
+ 		if ((opts.visibilityProperty || opts.checkVisibilityCSS) && g.getComputedStyle(e).visibility !== 'visible') return false;
+-		for (s = opts.opacityProperty || opts.checkOpacity; e; e = e.assignedSlot || e.parentNode || e.host) {
++		/* patch 995 (QC of 988): an element with a box has no
++		 * display:none ancestor, so without the opacity option the
++		 * ancestor walk (O(depth) style crossings) is only for the
++		 * boxless, where it tells display:none from the rest. */
++		var boxed = false;
++		try { boxed = e.getClientRects().length > 0; } catch (x) { /* */ }
++		for (s = opts.opacityProperty || opts.checkOpacity; e && (s || !boxed); e = e.assignedSlot || e.parentNode || e.host) {
+ 			if (e.nodeType !== 1) continue;
+ 			d = g.getComputedStyle(e);
+ 			if (d.display === 'none' || s && +d.opacity === 0) return false;
+@@ -6474,25 +6482,37 @@
+ 				customError: !!PV(e).__vbCustomValidity, valid: true }, t, v, x, G, k;
+ 			if (this.will(e)) {
+ 				t = this.type(e); v = String(e.value || '');
+-				if (e.__vbHas('required')) {
++				/* patch 995 (QC of 989): every radio of a required group
++				 * with none checked suffers valueMissing, not only the
++				 * required one (Chromium) */
++				if (t === 'radio') r.valueMissing = this.groupReq(e) && !this.group(e);
++				else if (e.__vbHas('required')) {
+ 					if (t === 'checkbox') r.valueMissing = !e.checked;
+-					else if (t === 'radio') r.valueMissing = !this.group(e);
+ 					else if (!/^(range|color|submit|image|button)$/.test(t)) r.valueMissing = !v;
+ 				}
+ 				if (v && t === 'email') {
+ 					x = e.__vbHas('multiple') ? v.split(',') : [v];
+-					r.typeMismatch = !x.every(function (m) { return /^[^@\s,]+@[^@\s,.]+(\.[^@\s,.]+)*$/.test(m.trim()); });
++					/* patch 995: the HTML standard's address pattern (a@b_c, a@-b fail) */
++					r.typeMismatch = !x.every(function (m) { return /^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(m.trim()); });
+ 				}
+ 				if (v && t === 'url') { try { new g.URL(v); } catch (z) { r.typeMismatch = true; } }
+ 				x = e.__vbGet('pattern');
+ 				if (v && x && /^(text|search|url|tel|email|password)$/.test(t)) {
+ 					try {
+-						x = new RegExp('^(?:' + x + ')$', 'v');
++						/* patch 995: compiled once per pattern, not
++						 * on every :valid/:invalid match attempt */
++						var pc = PV(e).__vbPat;
++						if (!pc || pc[0] !== x) PV(e).__vbPat = pc = [x, new RegExp('^(?:' + x + ')$', 'v')];
++						x = pc[1];
+ 						r.patternMismatch = !(t === 'email' && e.__vbHas('multiple') ? v.split(',') : [v]).every(function (m) { return x.test(m); });
+ 					} catch (z) { /* no pattern then */ }
+ 				}
+-				x = parseInt(e.__vbGet('minlength'), 10);
+-				r.tooShort = !!v && x > v.length && /^(text|search|url|tel|email|password|textarea)$/.test(t);
++				/* patch 995: tooShort needs a user edit (dirty value);
++				 * a markup or script value shorter than minlength is
++				 * valid in Chromium. No user-edit tracking here yet,
++				 * so tooShort stays false rather than firing for
++				 * every preset short value. */
++				r.tooShort = false;
+ 				if (v && this.STEP[t] && !isNaN(x = this.num(t, v))) {
+ 					G = this.grid(e, t);
+ 					r.rangeUnderflow = x < G[2]; r.rangeOverflow = x > G[3];
+@@ -6502,13 +6522,23 @@
+ 			for (k in r) if (k !== 'valid' && r[k]) r.valid = false;
+ 			return r;
+ 		},
++		radios: function (e) {	/* its radio group */
++			/* patch 995: a form's controls (form= included), not a
++			 * document scan per radio per selector match; the old
++			 * form-scoped scan also missed form=-associated radios
++			 * outside the form */
++			var n = e.__vbGet('name'), f = e.form, l, i, out = [];
++			if (!n) return [e];
++			l = f ? this.of(f) : e.getRootNode().querySelectorAll('input[type=radio i]');
++			for (i = 0; i < l.length; i++)
++				if (this.type(l[i]) === 'radio' && l[i].__vbGet('name') === n && l[i].form === f) out.push(l[i]);
++			return out.length ? out : [e];
++		},
+ 		group: function (e) {	/* is one of its radio buttons on? */
+-			var n = e.__vbGet('name'), f = e.form, l, i;
+-			if (e.checked) return true;
+-			if (!n) return false;
+-			l = (f || e.getRootNode()).querySelectorAll('input[type=radio i]');
+-			for (i = 0; i < l.length; i++) if (l[i].checked && l[i].__vbGet('name') === n && l[i].form === f) return true;
+-			return false;
++			return this.radios(e).some(function (r) { return r.checked; });
++		},
++		groupReq: function (e) {	/* is one of its radio buttons required? */
++			return this.radios(e).some(function (r) { return r.__vbHas('required'); });
+ 		},
+ 		ok: function (e) { return !this.will(e) || this.state(e).valid; },
+ 		message: function (e) {
+@@ -6539,7 +6569,9 @@
+ 		/* :in-range and :out-of-range; null: neither */
+ 		range: function (e) {
+ 			var t = this.type(e), s;
+-			if (!this.STEP[t] || !this.will(e) || t !== 'range' && !e.__vbHas('min') && !e.__vbHas('max')) return null;
++			/* patch 995: an empty value is neither :in-range nor
++			 * :out-of-range */
++			if (!this.STEP[t] || !this.will(e) || !e.value || t !== 'range' && !e.__vbHas('min') && !e.__vbHas('max')) return null;
+ 			s = this.state(e);
+ 			return !s.rangeUnderflow && !s.rangeOverflow;
+ 		}
+@@ -7062,7 +7094,7 @@
+ 		 * DISCONNECTED | IMPLEMENTATION_SPECIFIC | FOLLOWING otherwise */
+ 		return docContains(other) ? 20 : 37;
+ 	});
+-	fn(d, 'importNode', function (n, deep) { var r = n.cloneNode(!!deep); /* unit 992: armed cloneNode copies the tables, deep included */ if (!PRIV.__vb992Armed && r && PRIV.__vbAttrNS && PRIV.__vbAttrNS.attrNSGet(n)) PV(r).__vbAttrNS = Object.assign({}, PRIV.__vbAttrNS.attrNSGet(n)); return r; });
++	fn(d, 'importNode', function (n, deep) { var r = n.cloneNode(!!deep); /* unit 992: armed cloneNode copies the tables, deep included */ if (!PRIV.__vb992Armed && r && PRIV.__vbAttrNS && PRIV.__vbAttrNS.attrNSGet(n)) PV(r).__vbAttrNS = Object.assign(Object.create(null), PRIV.__vbAttrNS.attrNSGet(n)); /* patch 995 */ return r; });
+ 	fn(d, 'adoptNode', function (n) { if (n.parentNode) n.parentNode.removeChild(n); return n; });
+ 	/* Unit 721: the engine's own hit test, what a tap there would go to
+ 	 * (it was the last element whose rect holds the point). The ones below
+@@ -8201,12 +8233,32 @@
+ 			    (!a.length && recs && recs.some(function (r) { return r.type === 'childList' && r.target === slot; })))
+ 				tell.push(slot);
+ 		});
+-		tell.forEach(function (slot) { slot.dispatchEvent(new g.Event('slotchange', { bubbles: true })); });
++		/* patch 995: composed, or it stops at the shadow root and a
++		 * listener on the host or document never hears it */
++		tell.forEach(function (slot) { slot.dispatchEvent(new g.Event('slotchange', { bubbles: true, composed: true })); });
+ 	}
+ 	function watch(n, late) {
+-		var root = rootOf(n), st, isNew;
+-		if (!root || root === d) return true;
++		var root = rootOf(n), l, i, sr;
++		if (!root) return true;
++		if (root.nodeType === 9) { /* not root === d: wrappers differ */
++			/* patch 995 (QC of 990): a listener on the host, an
++			 * ancestor or the document -- the event bubbles there --
++			 * watches the shadow trees under it; 990 returned
++			 * "done" and slotchange never fired for them. A tree
++			 * attached after this listener is still not watched. */
++			l = n.nodeType === 1 ? [n] : [];
++			if (n.querySelectorAll) l = l.concat([].slice.call(n.querySelectorAll('*')));
++			for (i = 0; i < l.length; i++) {
++				sr = shadowOf(l[i]);
++				if (sr && sr.host) watchRoot(sr, false, null);
++			}
++			return true;
++		}
+ 		if (root.nodeType !== 11 || !root.host) return false;
++		return watchRoot(root, late, n);
++	}
++	function watchRoot(root, late, n) {
++		var st, isNew;
+ 		st = PV(root).__vbSlots;
+ 		if (!st) {
+ 			isNew = fresh.indexOf(root) >= 0;
+@@ -10991,7 +11043,8 @@
+ 		delay = Math.round(delay);
+ 		var skip = Math.min(ms, Math.max(0, -delay)) / 1000, end = Math.max(0, delay + ms);
+ 		function tell(type, sec) {
+-			el.dispatchEvent(new g.TransitionEvent(type, { bubbles: true, cancelable: true, propertyName: prop, elapsedTime: Math.max(0, sec) }));
++			/* patch 995 (QC of 991): not cancelable, as in Chromium */
++			el.dispatchEvent(new g.TransitionEvent(type, { bubbles: true, cancelable: false, propertyName: prop, elapsedTime: Math.max(0, sec) }));
+ 		}
+ 		/* all of them from a timer: this is called in the middle of a
+ 		 * change of the page */
+@@ -11001,7 +11054,9 @@
+ 			soon(function () { old.tell('transitioncancel', (t0 - old.t0) / 1000); }, 0);
+ 		}
+ 		t = all[prop] = { t0: t0 + delay, tell: tell };
+-		soon(function () { tell('transitionrun', skip); }, 0);
++		/* patch 995: run guarded like start/end, so a change superseded
++		 * at once does not report run after its cancel */
++		soon(function () { if (all[prop] === t) tell('transitionrun', skip); }, 0);
+ 		t.a = soon(function () { if (all[prop] === t) tell('transitionstart', skip); }, Math.max(0, delay));
+ 		t.b = soon(function () {
+ 			if (all[prop] !== t) return;
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -4478,7 +4478,9 @@
+ "\t\t    NS_MATHML = 'http://www.w3.org/1998/Math/MathML';\n"
+ "\t\tfunction attrNSGet(el) { var pv = PRIV.pv.get(el); return pv ? pv.__vbAttrNS : null; }\n"
+ "\t\tfunction attrNSSet(el, q, ns, dead) {\n"
+-"\t\t\tvar t = PV(el).__vbAttrNS || (PV(el).__vbAttrNS = {}); t[q] = dead ? { ns: ns, dead: 1 } : ns;\n"
++"\t\t\t/* patch 995 (QC of 992): no prototype -- 'toString' in {}\n"
++"\t\t\t * is true, and t['__proto__'] = ns is silently dropped */\n"
++"\t\t\tvar t = PV(el).__vbAttrNS || (PV(el).__vbAttrNS = Object.create(null)); t[q] = dead ? { ns: ns, dead: 1 } : ns;\n"
+ "\t\t\t/* Unit 992 (review): the set/remove/clone wrappers go in only\n"
+ "\t\t\t * at the first non-null namespace, so a page without\n"
+ "\t\t\t * namespaces pays nothing. */\n"
+@@ -4524,10 +4526,10 @@
+ "\t\t\tvar ns = o ? attrNSFor(o, name) : pv.__vbNS;\n"
+ "\t\t\tif (ns === undefined || ns === null || pv.__vbNoSplit) return { ns: null, prefix: null, local: name };\n"
+ "\t\t\tvar s = splitQ(name);\n"
+-"\t\t\treturn { ns: ns, prefix: s.prefix === null ? '' : s.prefix, local: s.local };\n"
++"\t\t\treturn { ns: ns, prefix: s.prefix, local: s.local }; /* patch 995: null, not '' */\n"
+ "\t\t}\n"
+ "\t\tfunction attrObj(el, name, nsVal, noSplit) {\n"
+-"\t\t\tvar pv = PV(el), cache = pv.__vbAttrCache || (pv.__vbAttrCache = {});\n"
++"\t\t\tvar pv = PV(el), cache = pv.__vbAttrCache || (pv.__vbAttrCache = Object.create(null)); /* patch 995 */\n"
+ "\t\t\tif (cache[name] && attrOwner(cache[name]) === el) return cache[name];\n"
+ "\t\t\tvar a = Object.create(Attr && Attr.prototype ? Attr.prototype : Object.prototype);\n"
+ "\t\t\tPV(a).__vbOwner = el;\n"
+@@ -4594,7 +4596,7 @@
+ "\t\t\t\tattrNSSet(this, name, typeof a.namespaceURI === 'string' ? a.namespaceURI : null, false);\n"
+ "\t\t\tPV(a).__vbOwner = this;\n"
+ "\t\t\tPV(a).__vbValue = String(a.value);\n"
+-"\t\t\t(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = {}))[name] = a;\n"
++"\t\t\t(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = Object.create(null)))[name] = a; /* patch 995 */\n"
+ "\t\t\treturn old || null;\n"
+ "\t\t});\n"
+ "\t\tdefine(E, 'removeAttributeNode', function (a) {\n"
+@@ -4643,7 +4645,7 @@
+ "\t\t\t\tif (a.name.indexOf(':') >= 0 || a.name === 'xmlns' || (attrNSGet(el) && a.name in attrNSGet(el)))\n"
+ "\t\t\t\t\tattrNSSet(el, a.name, ns2, false);\n"
+ "\t\t\t\tPV(a).__vbOwner = el; PV(a).__vbValue = String(a.value);\n"
+-"\t\t\t\t(PV(el).__vbAttrCache || (PV(el).__vbAttrCache = {}))[a.name] = a;\n"
++"\t\t\t\t(PV(el).__vbAttrCache || (PV(el).__vbAttrCache = Object.create(null)))[a.name] = a; /* patch 995 */\n"
+ "\t\t\t\treturn old || null;\n"
+ "\t\t\t});\n"
+ "\t\t\tdefine(list, 'removeNamedItemNS', function (ns2, n) {\n"
+@@ -6007,7 +6009,7 @@
+ "\t\t\t\tthis.__vbSet(a.name, String(a.value));\n"
+ "\t\t\t\tA992.attrNSSet(this, a.name, ns2, false);\n"
+ "\t\t\t\tPV(a).__vbOwner = this; PV(a).__vbValue = String(a.value);\n"
+-"\t\t\t\t(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = {}))[a.name] = a;\n"
++"\t\t\t\t(PV(this).__vbAttrCache || (PV(this).__vbAttrCache = Object.create(null)))[a.name] = a; /* patch 995 */\n"
+ "\t\t\t\treturn old || null;\n"
+ "\t\t\t});\n"
+ "\t\t\tvar d992 = g.document;\n"
+@@ -6043,7 +6045,7 @@
+ "\t\t\t\tvar stack = [[this, r]];\n"
+ "\t\t\t\twhile (stack.length) {\n"
+ "\t\t\t\t\tvar pair = stack.pop(), t = A992.attrNSGet(pair[0]);\n"
+-"\t\t\t\t\tif (t) PV(pair[1]).__vbAttrNS = Object.assign({}, t);\n"
++"\t\t\t\t\tif (t) PV(pair[1]).__vbAttrNS = Object.assign(Object.create(null), t); /* patch 995 */\n"
+ "\t\t\t\t\tvar s = pair[0].firstChild, c = pair[1].firstChild;\n"
+ "\t\t\t\t\twhile (s && c) { stack.push([s, c]); s = s.nextSibling; c = c.nextSibling; }\n"
+ "\t\t\t\t}\n"
+@@ -6100,7 +6102,13 @@
+ "\t\tif (!e.isConnected || !d || d === 'none' || d === 'contents') return false;\n"
+ "\t\topts = opts || {};\n"
+ "\t\tif ((opts.visibilityProperty || opts.checkVisibilityCSS) && g.getComputedStyle(e).visibility !== 'visible') return false;\n"
+-"\t\tfor (s = opts.opacityProperty || opts.checkOpacity; e; e = e.assignedSlot || e.parentNode || e.host) {\n"
++"\t\t/* patch 995 (QC of 988): an element with a box has no\n"
++"\t\t * display:none ancestor, so without the opacity option the\n"
++"\t\t * ancestor walk (O(depth) style crossings) is only for the\n"
++"\t\t * boxless, where it tells display:none from the rest. */\n"
++"\t\tvar boxed = false;\n"
++"\t\ttry { boxed = e.getClientRects().length > 0; } catch (x) { /* */ }\n"
++"\t\tfor (s = opts.opacityProperty || opts.checkOpacity; e && (s || !boxed); e = e.assignedSlot || e.parentNode || e.host) {\n"
+ "\t\t\tif (e.nodeType !== 1) continue;\n"
+ "\t\t\td = g.getComputedStyle(e);\n"
+ "\t\t\tif (d.display === 'none' || s && +d.opacity === 0) return false;\n"
+@@ -6475,25 +6483,37 @@
+ "\t\t\t\tcustomError: !!PV(e).__vbCustomValidity, valid: true }, t, v, x, G, k;\n"
+ "\t\t\tif (this.will(e)) {\n"
+ "\t\t\t\tt = this.type(e); v = String(e.value || '');\n"
+-"\t\t\t\tif (e.__vbHas('required')) {\n"
++"\t\t\t\t/* patch 995 (QC of 989): every radio of a required group\n"
++"\t\t\t\t * with none checked suffers valueMissing, not only the\n"
++"\t\t\t\t * required one (Chromium) */\n"
++"\t\t\t\tif (t === 'radio') r.valueMissing = this.groupReq(e) && !this.group(e);\n"
++"\t\t\t\telse if (e.__vbHas('required')) {\n"
+ "\t\t\t\t\tif (t === 'checkbox') r.valueMissing = !e.checked;\n"
+-"\t\t\t\t\telse if (t === 'radio') r.valueMissing = !this.group(e);\n"
+ "\t\t\t\t\telse if (!/^(range|color|submit|image|button)$/.test(t)) r.valueMissing = !v;\n"
+ "\t\t\t\t}\n"
+ "\t\t\t\tif (v && t === 'email') {\n"
+ "\t\t\t\t\tx = e.__vbHas('multiple') ? v.split(',') : [v];\n"
+-"\t\t\t\t\tr.typeMismatch = !x.every(function (m) { return /^[^@\\s,]+@[^@\\s,.]+(\\.[^@\\s,.]+)*$/.test(m.trim()); });\n"
++"\t\t\t\t\t/* patch 995: the HTML standard's address pattern (a@b_c, a@-b fail) */\n"
++"\t\t\t\t\tr.typeMismatch = !x.every(function (m) { return /^[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(m.trim()); });\n"
+ "\t\t\t\t}\n"
+ "\t\t\t\tif (v && t === 'url') { try { new g.URL(v); } catch (z) { r.typeMismatch = true; } }\n"
+ "\t\t\t\tx = e.__vbGet('pattern');\n"
+ "\t\t\t\tif (v && x && /^(text|search|url|tel|email|password)$/.test(t)) {\n"
+ "\t\t\t\t\ttry {\n"
+-"\t\t\t\t\t\tx = new RegExp('^(?:' + x + ')$', 'v');\n"
++"\t\t\t\t\t\t/* patch 995: compiled once per pattern, not\n"
++"\t\t\t\t\t\t * on every :valid/:invalid match attempt */\n"
++"\t\t\t\t\t\tvar pc = PV(e).__vbPat;\n"
++"\t\t\t\t\t\tif (!pc || pc[0] !== x) PV(e).__vbPat = pc = [x, new RegExp('^(?:' + x + ')$', 'v')];\n"
++"\t\t\t\t\t\tx = pc[1];\n"
+ "\t\t\t\t\t\tr.patternMismatch = !(t === 'email' && e.__vbHas('multiple') ? v.split(',') : [v]).every(function (m) { return x.test(m); });\n"
+ "\t\t\t\t\t} catch (z) { /* no pattern then */ }\n"
+ "\t\t\t\t}\n"
+-"\t\t\t\tx = parseInt(e.__vbGet('minlength'), 10);\n"
+-"\t\t\t\tr.tooShort = !!v && x > v.length && /^(text|search|url|tel|email|password|textarea)$/.test(t);\n"
++"\t\t\t\t/* patch 995: tooShort needs a user edit (dirty value);\n"
++"\t\t\t\t * a markup or script value shorter than minlength is\n"
++"\t\t\t\t * valid in Chromium. No user-edit tracking here yet,\n"
++"\t\t\t\t * so tooShort stays false rather than firing for\n"
++"\t\t\t\t * every preset short value. */\n"
++"\t\t\t\tr.tooShort = false;\n"
+ "\t\t\t\tif (v && this.STEP[t] && !isNaN(x = this.num(t, v))) {\n"
+ "\t\t\t\t\tG = this.grid(e, t);\n"
+ "\t\t\t\t\tr.rangeUnderflow = x < G[2]; r.rangeOverflow = x > G[3];\n"
+@@ -6503,13 +6523,23 @@
+ "\t\t\tfor (k in r) if (k !== 'valid' && r[k]) r.valid = false;\n"
+ "\t\t\treturn r;\n"
+ "\t\t},\n"
++"\t\tradios: function (e) {\t/* its radio group */\n"
++"\t\t\t/* patch 995: a form's controls (form= included), not a\n"
++"\t\t\t * document scan per radio per selector match; the old\n"
++"\t\t\t * form-scoped scan also missed form=-associated radios\n"
++"\t\t\t * outside the form */\n"
++"\t\t\tvar n = e.__vbGet('name'), f = e.form, l, i, out = [];\n"
++"\t\t\tif (!n) return [e];\n"
++"\t\t\tl = f ? this.of(f) : e.getRootNode().querySelectorAll('input[type=radio i]');\n"
++"\t\t\tfor (i = 0; i < l.length; i++)\n"
++"\t\t\t\tif (this.type(l[i]) === 'radio' && l[i].__vbGet('name') === n && l[i].form === f) out.push(l[i]);\n"
++"\t\t\treturn out.length ? out : [e];\n"
++"\t\t},\n"
+ "\t\tgroup: function (e) {\t/* is one of its radio buttons on? */\n"
+-"\t\t\tvar n = e.__vbGet('name'), f = e.form, l, i;\n"
+-"\t\t\tif (e.checked) return true;\n"
+-"\t\t\tif (!n) return false;\n"
+-"\t\t\tl = (f || e.getRootNode()).querySelectorAll('input[type=radio i]');\n"
+-"\t\t\tfor (i = 0; i < l.length; i++) if (l[i].checked && l[i].__vbGet('name') === n && l[i].form === f) return true;\n"
+-"\t\t\treturn false;\n"
++"\t\t\treturn this.radios(e).some(function (r) { return r.checked; });\n"
++"\t\t},\n"
++"\t\tgroupReq: function (e) {\t/* is one of its radio buttons required? */\n"
++"\t\t\treturn this.radios(e).some(function (r) { return r.__vbHas('required'); });\n"
+ "\t\t},\n"
+ "\t\tok: function (e) { return !this.will(e) || this.state(e).valid; },\n"
+ "\t\tmessage: function (e) {\n"
+@@ -6540,7 +6570,9 @@
+ "\t\t/* :in-range and :out-of-range; null: neither */\n"
+ "\t\trange: function (e) {\n"
+ "\t\t\tvar t = this.type(e), s;\n"
+-"\t\t\tif (!this.STEP[t] || !this.will(e) || t !== 'range' && !e.__vbHas('min') && !e.__vbHas('max')) return null;\n"
++"\t\t\t/* patch 995: an empty value is neither :in-range nor\n"
++"\t\t\t * :out-of-range */\n"
++"\t\t\tif (!this.STEP[t] || !this.will(e) || !e.value || t !== 'range' && !e.__vbHas('min') && !e.__vbHas('max')) return null;\n"
+ "\t\t\ts = this.state(e);\n"
+ "\t\t\treturn !s.rangeUnderflow && !s.rangeOverflow;\n"
+ "\t\t}\n"
+@@ -7063,7 +7095,7 @@
+ "\t\t * DISCONNECTED | IMPLEMENTATION_SPECIFIC | FOLLOWING otherwise */\n"
+ "\t\treturn docContains(other) ? 20 : 37;\n"
+ "\t});\n"
+-"\tfn(d, 'importNode', function (n, deep) { var r = n.cloneNode(!!deep); /* unit 992: armed cloneNode copies the tables, deep included */ if (!PRIV.__vb992Armed && r && PRIV.__vbAttrNS && PRIV.__vbAttrNS.attrNSGet(n)) PV(r).__vbAttrNS = Object.assign({}, PRIV.__vbAttrNS.attrNSGet(n)); return r; });\n"
++"\tfn(d, 'importNode', function (n, deep) { var r = n.cloneNode(!!deep); /* unit 992: armed cloneNode copies the tables, deep included */ if (!PRIV.__vb992Armed && r && PRIV.__vbAttrNS && PRIV.__vbAttrNS.attrNSGet(n)) PV(r).__vbAttrNS = Object.assign(Object.create(null), PRIV.__vbAttrNS.attrNSGet(n)); /* patch 995 */ return r; });\n"
+ "\tfn(d, 'adoptNode', function (n) { if (n.parentNode) n.parentNode.removeChild(n); return n; });\n"
+ "\t/* Unit 721: the engine's own hit test, what a tap there would go to\n"
+ "\t * (it was the last element whose rect holds the point). The ones below\n"
+@@ -8202,12 +8234,32 @@
+ "\t\t\t    (!a.length && recs && recs.some(function (r) { return r.type === 'childList' && r.target === slot; })))\n"
+ "\t\t\t\ttell.push(slot);\n"
+ "\t\t});\n"
+-"\t\ttell.forEach(function (slot) { slot.dispatchEvent(new g.Event('slotchange', { bubbles: true })); });\n"
++"\t\t/* patch 995: composed, or it stops at the shadow root and a\n"
++"\t\t * listener on the host or document never hears it */\n"
++"\t\ttell.forEach(function (slot) { slot.dispatchEvent(new g.Event('slotchange', { bubbles: true, composed: true })); });\n"
+ "\t}\n"
+ "\tfunction watch(n, late) {\n"
+-"\t\tvar root = rootOf(n), st, isNew;\n"
+-"\t\tif (!root || root === d) return true;\n"
++"\t\tvar root = rootOf(n), l, i, sr;\n"
++"\t\tif (!root) return true;\n"
++"\t\tif (root.nodeType === 9) { /* not root === d: wrappers differ */\n"
++"\t\t\t/* patch 995 (QC of 990): a listener on the host, an\n"
++"\t\t\t * ancestor or the document -- the event bubbles there --\n"
++"\t\t\t * watches the shadow trees under it; 990 returned\n"
++"\t\t\t * \"done\" and slotchange never fired for them. A tree\n"
++"\t\t\t * attached after this listener is still not watched. */\n"
++"\t\t\tl = n.nodeType === 1 ? [n] : [];\n"
++"\t\t\tif (n.querySelectorAll) l = l.concat([].slice.call(n.querySelectorAll('*')));\n"
++"\t\t\tfor (i = 0; i < l.length; i++) {\n"
++"\t\t\t\tsr = shadowOf(l[i]);\n"
++"\t\t\t\tif (sr && sr.host) watchRoot(sr, false, null);\n"
++"\t\t\t}\n"
++"\t\t\treturn true;\n"
++"\t\t}\n"
+ "\t\tif (root.nodeType !== 11 || !root.host) return false;\n"
++"\t\treturn watchRoot(root, late, n);\n"
++"\t}\n"
++"\tfunction watchRoot(root, late, n) {\n"
++"\t\tvar st, isNew;\n"
+ "\t\tst = PV(root).__vbSlots;\n"
+ "\t\tif (!st) {\n"
+ "\t\t\tisNew = fresh.indexOf(root) >= 0;\n"
+@@ -10992,7 +11044,8 @@
+ "\t\tdelay = Math.round(delay);\n"
+ "\t\tvar skip = Math.min(ms, Math.max(0, -delay)) / 1000, end = Math.max(0, delay + ms);\n"
+ "\t\tfunction tell(type, sec) {\n"
+-"\t\t\tel.dispatchEvent(new g.TransitionEvent(type, { bubbles: true, cancelable: true, propertyName: prop, elapsedTime: Math.max(0, sec) }));\n"
++"\t\t\t/* patch 995 (QC of 991): not cancelable, as in Chromium */\n"
++"\t\t\tel.dispatchEvent(new g.TransitionEvent(type, { bubbles: true, cancelable: false, propertyName: prop, elapsedTime: Math.max(0, sec) }));\n"
+ "\t\t}\n"
+ "\t\t/* all of them from a timer: this is called in the middle of a\n"
+ "\t\t * change of the page */\n"
+@@ -11002,7 +11055,9 @@
+ "\t\t\tsoon(function () { old.tell('transitioncancel', (t0 - old.t0) / 1000); }, 0);\n"
+ "\t\t}\n"
+ "\t\tt = all[prop] = { t0: t0 + delay, tell: tell };\n"
+-"\t\tsoon(function () { tell('transitionrun', skip); }, 0);\n"
++"\t\t/* patch 995: run guarded like start/end, so a change superseded\n"
++"\t\t * at once does not report run after its cancel */\n"
++"\t\tsoon(function () { if (all[prop] === t) tell('transitionrun', skip); }, 0);\n"
+ "\t\tt.a = soon(function () { if (all[prop] === t) tell('transitionstart', skip); }, Math.max(0, delay));\n"
+ "\t\tt.b = soon(function () {\n"
+ "\t\t\tif (all[prop] !== t) return;\n"

@@ -1600,6 +1600,7 @@ JS-992-marks file:///app0:/testpages/JS-992-marks.html
 JS-992-range file:///app0:/testpages/JS-992-range.html
 JS-993-inert file:///app0:/testpages/JS-993-inert.html
 NET-js-994 http://127.0.0.1:$HP/JS-994-import-left.html
+QC-995-followups file:///app0:/testpages/QC-995-followups.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6055,6 +6056,10 @@ echo "  JS-993-inert: ${i993:-no result} (gw title: L993: 23/23)" | cut -c1-400
 i994=$(pgseg NET-js-994 | grep -o 'gw title: I994: .*' | tail -1)
 echo "  NET-js-994 (JS-994-import-left): ${i994:-no result} (gw title: I994: 2/2, left 2)"
 [ "$i994" = "gw title: I994: 2/2, left 2" ] || fail "frames left while their style sheet waits for its @import (JS-994-import-left)"
+# Patch 995: QC follow-ups to 985-994 (handlers past 16, namespace tables, slotchange on host, validity, transition cancelable, percent clamp)
+r995=$(pgseg QC-995-followups | grep -o 'gw title: QC995:.*' | tail -1)
+echo "  QC-995-followups: ${r995:-no result} (gw title: QC995: 25/25)"
+[ "$r995" = "gw title: QC995: 25/25" ] || fail "QC follow-ups to 985-994 (QC-995-followups)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
