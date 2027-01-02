@@ -41068,3 +41068,20 @@ A handler set as a property (`el.onclose = f`) for one of 68 events was a plain 
 **Checks.** Against 993: 1,093 pictures, 1,069 equal, the others pages that differ from run to run. 682 checker pages without a report. 16 of 17 random sessions clean, 110 among them; 108 out of stack in the checker build as before. 120 pages at a slow server's pace clean; 44 of 44 live sites clean in the checker build.
 
 **Gate.** gate994.log exit 0, on the stack through the unit before it.
+
+## 2027-01-02 -- unit 1002: three values of patch 995 back to what Chromium does
+
+The gate of master with 995 was red on JS-990-late-events (38/39), and a look at its pages in Chromium 151 showed QC995: 21/25 there: four
+expectations did not come from Chromium. Three were faults of the engine since 995, one is a limit of ours.
+
+- `slotchange` had been made composed, so the host, its ancestors and the document heard it. Chromium: `composed` is false, the event ends at the shadow root. Put back; the walk over every element below a listener outside a shadow tree, made only for this, is gone.
+- Transition events had been made not cancelable. Chromium: `cancelable` is true for transitionrun, transitionstart, transitionend. Put back.
+- An empty number field with min/max matched neither `:in-range` nor `:out-of-range`. Chromium: it is `:in-range`. Put back.
+- 3000% of 100,000 px: Chromium 3000000, we end at our layout bound 2097151. Stays, and the page says so now.
+
+The rest of 995 was read and stays. The red row itself was the page's: two marks made straight after each other were expected in the order of one clock tick.
+They are 3 ms apart now, and the order is Chromium's (p1, m1, p2).
+
+**Check.** QC-995-followups on 995: `22/25 inrange-empty: false, not true; slotchange-on-host: 1, not 0; transition-cancelable: false, not true`; with 1002 `25/25`. JS-991-transitions on 995: `27/28 bubbles`; with 1002 `28/28`. In Chromium: 24/25 (the layout bound), 28/28, 39/39.
+
+**Gate.** gate1002.log exit 0, on the stack through the unit before it.

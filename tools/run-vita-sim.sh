@@ -6060,6 +6060,7 @@ echo "  NET-js-994 (JS-994-import-left): ${i994:-no result} (gw title: I994: 2/2
 r995=$(pgseg QC-995-followups | grep -o 'gw title: QC995:.*' | tail -1)
 echo "  QC-995-followups: ${r995:-no result} (gw title: QC995: 25/25)"
 [ "$r995" = "gw title: QC995: 25/25" ] || fail "QC follow-ups to 985-994 (QC-995-followups)"
+# Unit 1002: three values of patch 995 put right; its rows are in QC-995-followups, JS-991-transitions and JS-990-late-events
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
