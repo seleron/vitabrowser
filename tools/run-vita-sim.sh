@@ -1610,6 +1610,7 @@ JS-1001-import-ring file:///app0:/testpages/JS-1001-import-ring.html
 JS-1001-qc995 file:///app0:/testpages/JS-1001-qc995.html
 NET-js-1001-held http://127.0.0.1:$HP/JS-1001-held.html
 JS-1007-hidden-image file:///app0:/testpages/JS-1007-hidden-image.html
+JS-1008-many-classes file:///app0:/testpages/JS-1008-many-classes.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6105,6 +6106,10 @@ echo "  JS-1001-qc995: ${q1001:-no result} ($w1001)"
 p1007=$(pgseg JS-1007-hidden-image | grep -o "gw title: H1007: .*" | tail -1)
 echo "  JS-1007-hidden-image: ${p1007:-no result} (gw title: H1007: 7/7)" | cut -c1-400
 [ "$p1007" = "gw title: H1007: 7/7" ] || fail "a hidden image at the end of the parse of a measured page (JS-1007-hidden-image)"
+# Unit 1008: more than 16 classes changed on <html> at once (the leak it had shows in the checker build only)
+m1008=$(pgseg JS-1008-many-classes | grep -o "gw title: M1008: .*" | tail -1)
+echo "  JS-1008-many-classes: ${m1008:-no result} (gw title: M1008: 7/7)"
+[ "$m1008" = "gw title: M1008: 7/7" ] || fail "many classes changed on the root element at once (JS-1008-many-classes)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

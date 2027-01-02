@@ -41181,3 +41181,13 @@ A frame that was taken out keeps its document for a moment without a window; its
 **That one: hackaday.com, now that it loads, leaks 409 bytes in 16 pieces** (`html_rl_rs_tokens` from `html_rl_rootscope_build`, the rules for the root element, unit 945). Not from this unit, which does not touch that code; before, the page never got that far. Not mended.
 
 **Gate.** gate1007.log exit 0, on the stack through the unit before it.
+
+## 2027-01-02 -- unit 1008: many classes changed on the root element at once
+
+**What was wrong.** When a script changes the class of `<html>`, unit 945 looks at the classes that came or went one by one, up to 16. At the 17th `html_rl_rs_tokens()` gave up with -1, and the words already in the caller's list were never freed. The styles were right (the page is then walked as a whole). Seen on hackaday.com, 409 bytes in 16 pieces, since unit 1007 lets it load.
+
+**Now.** The function frees them itself before it gives up.
+
+**Tests.** `JS-1008-many-classes` 7/7, Chromium the same, and before too: the gate cannot see the leak. The checker build does: 64 pieces before, none after; hackaday.com and `JS-945-root-style` without a report. No full check of its own: five lines in one function that is called in one place.
+
+**Gate.** gate1008.log exit 0, on the stack through the unit before it.
