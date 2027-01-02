@@ -1,0 +1,800 @@
+# netsurf: style sheets that import sheets, without hangs and stalls (patch 1001)
+# Generated 2027-01-02
+# Base: seleron/vitabrowser (patch stack through 1003)
+#
+# 1. A frame's script that stood after a sheet with a slow @import waited for it
+#    in place, and every window with it: 1 s for each frame with a server that
+#    takes 1 s. In a frame the parser waits now (script.c: html_script_waits,
+#    html_script_held_poll), inline and external scripts, in their order, 3 s at
+#    most, as in every browser. A script that the parser does not run (a timer)
+#    makes the page stand 0.1 s at most for a whole frame document
+#    (HTML_CSS_WAIT_FRAME_MS).
+# 2. Sheets that import each other waited for each other for ever and the page
+#    stayed white. The import that closes the ring is left out
+#    (css.c: nscss_import_reaches).
+# 3. An @import that nothing can fetch (unknown scheme, no URL) took its whole
+#    sheet with it. An empty sheet stands in its place now.
+# 4. A script that measured after a sheet that imports one that imports one
+#    waited 3 s, in vain: the done of the middle sheet came up while another
+#    message was given out and waited for the main loop, which does not run
+#    there (hlcache_handle_catch_up).
+# 5. An import that was in the cache could be told twice that it is done; its
+#    context was freed the first time (use after free, seen in the checker
+#    build). The table of imports keeps it as long as the sheet is there.
+# 6. Of patch 995, against Chromium: a radio button without a name is in no
+#    required group; one with form= that has left the document has no form.
+#    (1002 has the other three.)
+#
+# Pages: JS-1001-import, -import-ring, -import-chain, -held, -qc995.
+diff --git a/content/handlers/css/css.c b/content/handlers/css/css.c
+--- a/content/handlers/css/css.c
++++ b/content/handlers/css/css.c
+@@ -32,6 +32,7 @@
+ #include "utils/http.h"
+ #include "utils/log.h"
+ #include "utils/messages.h"
++#include "netsurf/content.h"
+ #include "content/content_protected.h"
+ #include "content/content_factory.h"
+ #include "content/fetch.h"
+@@ -70,6 +71,10 @@
+ 	struct nscss_import *imports;	/**< Array of imported sheets */
+ 	uint32_t import_count;		/**< Number of sheets imported */
+ 	uint32_t next_to_register;	/**< Index of next import to register */
++	nsurl *waiting;			/**< unit 1001: its URL while it waits
++					 * for imports (on nscss_waiting) */
++	struct content_css_data *waiting_next;
++	bool waiting_seen;		/**< nscss_import_reaches() was here */
+ 	nscss_done_callback done;	/**< Completion callback */
+ 	void *pw;			/**< Client data */
+ 	/* Patch 676: @media width/height breakpoints scanned from the
+@@ -103,6 +108,7 @@
+ 	struct content_css_data *css;		/**< Object containing import */
+ 	uint32_t index;				/**< Index into parent sheet's
+ 						 *   imports array */
++	bool told;			/**< unit 1001: it has completed */
+ } nscss_import_ctx;
+ 
+ static bool nscss_convert(struct content *c);
+@@ -834,6 +840,68 @@
+ 	nscss_destroy_css_data(&css->data);
+ }
+ 
++/* Unit 1001: the sheets that wait for their imports. Two that import each other
++ * would wait for ever, and the page with them: it stayed white. */
++static struct content_css_data *nscss_waiting;
++
++static void nscss_waits(struct content_css_data *c, nsurl *url)
++{
++	if (c->waiting != NULL)
++		return;
++	c->waiting = nsurl_ref(url);
++	c->waiting_next = nscss_waiting;
++	nscss_waiting = c;
++}
++
++static void nscss_waits_no_more(struct content_css_data *c)
++{
++	struct content_css_data **p;
++
++	if (c->waiting == NULL)
++		return;
++	for (p = &nscss_waiting; *p != NULL && *p != c;
++	     p = &(*p)->waiting_next)
++		;
++	if (*p == c)
++		*p = c->waiting_next;
++	c->waiting_next = NULL;
++	nsurl_unref(c->waiting);
++	c->waiting = NULL;
++}
++
++static bool nscss_import_reaches2(nsurl *from, nsurl *to)
++{
++	struct content_css_data *d;
++	uint32_t i;
++
++	for (d = nscss_waiting; d != NULL; d = d->waiting_next) {
++		if (d->waiting_seen ||
++		    !nsurl_compare(d->waiting, from, NSURL_COMPLETE))
++			continue;
++		d->waiting_seen = true;
++		for (i = 0; i < d->import_count; i++) {
++			nsurl *u = d->imports[i].c != NULL ?
++				hlcache_handle_get_url(d->imports[i].c) : NULL;
++
++			if (u != NULL && (nsurl_compare(u, to,
++					NSURL_COMPLETE) ||
++			    nscss_import_reaches2(u, to)))
++				return true;
++		}
++	}
++	return false;
++}
++
++/* Does a sheet that is still waiting wait, by way of others, for that one? */
++static bool nscss_import_reaches(nsurl *from, nsurl *to)
++{
++	struct content_css_data *d;
++
++	for (d = nscss_waiting; d != NULL; d = d->waiting_next)
++		d->waiting_seen = false;
++	return nscss_import_reaches2(from, to);
++}
++
+ /**
+  * Clean up CSS data
+  *
+@@ -843,13 +911,14 @@
+ {
+ 	uint32_t i;
+ 
++	nscss_waits_no_more(c);	/* unit 1001 */
++
+ 	for (i = 0; i < c->import_count; i++) {
+ 		if (c->imports[i].c != NULL) {
+ 			hlcache_handle_release(c->imports[i].c);
+ 		}
+ 		c->imports[i].c = NULL;
+-		/* unit 994: a sheet that goes while its import is on the way;
+-		 * the released handle sends no more events */
++		/* unit 994: the released handle sends no more events */
+ 		free(c->imports[i].wait);
+ 		c->imports[i].wait = NULL;
+ 	}
+@@ -1064,6 +1133,7 @@
+ 
+ 	ctx->css = c;
+ 	ctx->index = c->import_count;
++	ctx->told = false;
+ 
+ 	/* Increase space in table */
+ 	imports = realloc(c->imports, (c->import_count + 1) *
+@@ -1090,7 +1160,12 @@
+ 	nerror = nsurl_create(lwc_string_data(url), &ns_url);
+ 	if (nerror != NSERROR_OK) {
+ 		free(ctx);
+-		return CSS_NOMEM;
++		if (nerror == NSERROR_NOMEM)
++			return CSS_NOMEM;
++		/* unit 1001: no URL: an empty sheet in its place, as for one
++		 * that is not found. It took the whole sheet with it. */
++		c->import_count++;
++		return CSS_OK;
+ 	}
+ 
+ 	/** \todo Constructing nsurl for referer here is silly, avoid */
+@@ -1101,8 +1176,9 @@
+ 		return CSS_NOMEM;
+ 	}
+ 
+-	/* Avoid importing ourself */
+-	if (nsurl_compare(ns_url, ns_ref, NSURL_COMPLETE)) {
++	/* Avoid importing ourself, unit 1001: also by way of others */
++	if (nsurl_compare(ns_url, ns_ref, NSURL_COMPLETE) ||
++	    nscss_import_reaches(ns_url, ns_ref)) {
+ 		c->imports[c->import_count].c = NULL;
+ 		/* No longer require context as we're not fetching anything */
+ 		free(ctx);
+@@ -1119,10 +1195,17 @@
+ 				&c->imports[c->import_count].c);
+ 		if (nerror != NSERROR_OK) {
+ 			c->imports[c->import_count].wait = NULL;
+-			nsurl_unref(ns_url);
+-			nsurl_unref(ns_ref);
++			c->imports[c->import_count].c = NULL;
+ 			free(ctx);
+-			return CSS_NOMEM;
++			if (nerror == NSERROR_NOMEM) {
++				nsurl_unref(ns_url);
++				nsurl_unref(ns_ref);
++				return CSS_NOMEM;
++			}
++			/* unit 1001: nothing fetches such a URL: as above */
++			ctx = NULL;
++		} else {
++			nscss_waits(c, ns_ref);	/* unit 1001 */
+ 		}
+ 	}
+ 
+@@ -1158,6 +1241,12 @@
+ 	NSLOG(netsurf, INFO, "Event %d for %p (%p)", event->type, handle, ctx);
+ #endif
+ 
++	/* Unit 1001: an import that is in the cache is told done at once, and
++	 * again with the sheet's other users if they had not been told yet
++	 * (hlcache_broadcast_catchup): the context was freed by then. */
++	if (ctx->told)
++		return NSERROR_OK;
++
+ 	assert(ctx->css->imports[ctx->index].c == handle);
+ 
+ 	switch (event->type) {
+@@ -1190,20 +1279,13 @@
+ {
+ 	css_error error = CSS_OK;
+ 
+-	ctx->css->imports[ctx->index].wait = NULL;	/* unit 994 */
++	/* unit 1001: the table of imports keeps it, for what else is told */
++	ctx->told = true;
+ 
+ 	/* If this import is the next to be registered, do so */
+ 	if (ctx->css->next_to_register == ctx->index)
+ 		error = nscss_register_imports(ctx->css);
+ 
+-#ifdef NSCSS_IMPORT_TRACE
+-	NSLOG(netsurf, INFO, "Destroying import context %p for %d", ctx,
+-	      ctx->index);
+-#endif
+-
+-	/* No longer need import context */
+-	free(ctx);
+-
+ 	return error;
+ }
+ 
+@@ -1246,6 +1328,7 @@
+ 	c->next_to_register = (uint32_t) index;
+ 
+ 	if (c->next_to_register == c->import_count) {
++		nscss_waits_no_more(c);	/* unit 1001 */
+ 		/* No more imports: notify parent that we're DONE */
+ 		c->done(c, c->pw);
+ 	}
+diff --git a/content/handlers/css/css.h b/content/handlers/css/css.h
+--- a/content/handlers/css/css.h
++++ b/content/handlers/css/css.h
+@@ -32,7 +32,7 @@
+  */
+ struct nscss_import {
+ 	struct hlcache_handle *c;	/**< Content containing sheet */
+-	void *wait;	/**< unit 994: its fetch's context until it is there */
++	void *wait;	/**< unit 994: its fetch's context, as long as c is */
+ };
+ 
+ /**
+diff --git a/content/handlers/html/css.c b/content/handlers/html/css.c
+--- a/content/handlers/html/css.c
++++ b/content/handlers/html/css.c
+@@ -40,6 +40,7 @@
+ #include "content/hlcache.h"
+ #include "content/fetch.h"
+ #include "css/css.h"
++#include "javascript/js.h"
+ #include "desktop/gui_internal.h"
+ 
+ #include "html/html.h"
+@@ -920,11 +921,19 @@
+  * come */
+ static void html_css_sheet_catch_up(hlcache_handle *h, int deep)
+ {
++	/* unit 1001: eight sheets deep was not enough for a chain of imports;
++	 * those that are in need none of it */
++	static unsigned int steps;
++
+ 	struct nscss_import *im;
+ 	uint32_t i, n;
+ 
+-	if (deep < 8 && hlcache_handle_get_content(h) != NULL &&
+-	    content_get_type(h) == CONTENT_CSS) {
++	if (deep == 0)
++		steps = 0;
++	if (deep < 64 && steps++ < 256 &&
++	    hlcache_handle_get_content(h) != NULL &&
++	    content_get_type(h) == CONTENT_CSS &&
++	    content_get_status(h) != CONTENT_STATUS_DONE) {
+ 		im = nscss_get_imports(h, &n);
+ 		for (i = 0; i < n; i++)
+ 			if (im[i].c != NULL)
+@@ -933,19 +942,35 @@
+ 	hlcache_handle_catch_up(h);
+ }
+ 
++/* Unit 1001: a script's wait for a sheet stops every window there is. So in a
++ * frame it ends after a tenth of a second for the whole document: its scripts
++ * that stand after a sheet have been held back until that was in
++ * (script.c, html_script_waits), the others do not wait in any browser.
++ * Returns how long this wait may last, and where its time is counted. */
++static unsigned int html_css_wait_left(html_content *c, unsigned int **used)
++{
++	bool frame = js_thread_in_frame(c->js_thread);
++	unsigned int all = frame ? HTML_CSS_WAIT_FRAME_MS : HTML_CSS_WAIT_MS;
++
++	*used = frame ? &c->css_stood : &c->css_waited;
++	return c->css_no_wait || **used >= all ? 0 : all - **used;
++}
++
+ /* exported function documented in html/css.h */
+ void html_css_wait(html_content *c)
+ {
+ 	uint64_t t0, now;
+-	unsigned int i;
++	unsigned int i, left, *used;
+ 
+-	if (c->css_flushing || c->aborted || c->css_waited >= HTML_CSS_WAIT_MS)
++	if (c->css_flushing || c->aborted)
++		return;
++	left = html_css_wait_left(c, &used);
++	if (left == 0)
+ 		return;
+ 	nsu_getmonotonic_ms(&t0);
+ 	now = t0;
+ 	c->css_flushing = true;
+-	while (!html_css_sheets_settled(c) &&
+-	       c->css_waited + (now - t0) < HTML_CSS_WAIT_MS) {
++	while (!html_css_sheets_settled(c) && now - t0 < left) {
+ 		if (!fetch_run_wait(20))
+ 			break;
+ 		for (i = 0; i < c->stylesheet_count; i++) {
+@@ -959,9 +984,8 @@
+ 	}
+ 	c->css_flushing = false;
+ 	/* (a wait in vain is the last one) */
+-	c->css_waited = html_css_sheets_settled(c) ?
+-			c->css_waited + (unsigned int) (now - t0) :
+-			HTML_CSS_WAIT_MS;
++	*used += html_css_sheets_settled(c) ? (unsigned int) (now - t0) :
++			left;
+ 	if (html_css_page_waits(c))
+ 		guit->misc->schedule(0, html_css_flushed_done, c);
+ 	macsurf_debug_log_writef("LIFE sheets: a script waited %ld ms",
+@@ -976,6 +1000,7 @@
+ 	hlcache_handle *h = c->stylesheets[i].sheet;
+ 	uint64_t t0, now;
+ 	uint32_t n = 0;
++	unsigned int left, *used;
+ 
+ 	if (hlcache_handle_get_content(h) == NULL ||
+ 	    content_get_type(h) != CONTENT_CSS)
+@@ -985,8 +1010,8 @@
+ 		return false;
+ 	nsu_getmonotonic_ms(&t0);
+ 	now = t0;
+-	while (now - t0 < 300 && c->css_waited + (now - t0) <
+-			HTML_CSS_WAIT_MS) {
++	left = html_css_wait_left(c, &used);	/* unit 1001 */
++	while (now - t0 < 300 && now - t0 < left) {
+ 		if (!fetch_run_wait(10))
+ 			break;
+ 		/* the handle can go away while its client is told */
+@@ -999,7 +1024,7 @@
+ 			break;
+ 		nsu_getmonotonic_ms(&now);
+ 	}
+-	c->css_waited += (unsigned int) (now - t0);
++	*used += (unsigned int) (now - t0);
+ 	return h == NULL || content_get_status(h) == CONTENT_STATUS_DONE;
+ }
+ 
+diff --git a/content/handlers/html/css.h b/content/handlers/html/css.h
+--- a/content/handlers/html/css.h
++++ b/content/handlers/html/css.h
+@@ -149,6 +149,9 @@
+  * are in (unit 777). HTML_CSS_WAIT_MS for all the scripts of a page.
+  */
+ #define HTML_CSS_WAIT_MS 3000
++/* Unit 1001: all there is of it in a frame: the page around it stands still
++ * meanwhile. The frame's parser waits with its scripts (script.c). */
++#define HTML_CSS_WAIT_FRAME_MS 100
+ void html_css_wait(struct html_content *c);
+ 
+ /** The selection context is made anew from the sheets there are, if all of
+diff --git a/content/handlers/html/html.c b/content/handlers/html/html.c
+--- a/content/handlers/html/html.c
++++ b/content/handlers/html/html.c
+@@ -24044,6 +24044,7 @@
+ 	vb_webfont_html_gone(html);	/* unit 648: its faces withdrawn */
+ 	html_scroll_pos_free(html);	/* unit 720 */
+ 	html_early_into_clear(html);	/* unit 889 */
++	html_script_held_free(html);	/* unit 1001 */
+ 
+ #ifdef WITH_QUICKJS
+ 	guit->misc->schedule(-1, html_module_prefetch_poll, c);
+diff --git a/content/handlers/html/html.h b/content/handlers/html/html.h
+--- a/content/handlers/html/html.h
++++ b/content/handlers/html/html.h
+@@ -143,6 +143,7 @@
+ 	 * NULL for parser-inserted scripts, which need no such event. */
+ 	struct dom_node *node;
+ 	bool already_started;
++	bool held;	/**< unit 1001: it is here, a sheet before it is not */
+ 	bool is_module;	/**< type="module": run by js_exec_module */
+ 	/** VitaBrowser: script-inserted: runs in insertion order among the
+ 	 * other script-inserted scripts (see html_script_exec) */
+diff --git a/content/handlers/html/private.h b/content/handlers/html/private.h
+--- a/content/handlers/html/private.h
++++ b/content/handlers/html/private.h
+@@ -242,6 +242,17 @@
+ 	unsigned int early_ninto;
+ 	/** unit 777: ms that scripts have waited for sheets (html_css_wait) */
+ 	unsigned int css_waited;
++	/** unit 1001: in a frame the parser waits instead, and the page around
++	 * it goes on: the inline script it stands at (html_script_held_free),
++	 * its type, the parser, and since when */
++	struct dom_node *held_script;
++	struct dom_string *held_type;
++	void *held_parser;
++	bool held;		/**< html_script_held_poll() is scheduled */
++	uint64_t held_since;
++	bool css_no_wait;	/**< html_css_catch_up() is not to wait */
++	unsigned int css_stood;	/**< ms the page has stood for a frame's
++				 * scripts that the parser does not run */
+ 
+ 	/** VitaBrowser unit 773: the root box is made to fill the viewport,
+ 	 * for what is placed in it and painted under it. By how much, and the
+@@ -671,6 +682,11 @@
+ /* in html/script.c */
+ dom_hubbub_error html_process_script(void *ctx, dom_node *node);
+ 
++/** Unit 1001: scheduled while a frame's scripts wait for a style sheet */
++void html_script_held_poll(void *pw);
++/** ...and the page goes: no more of that */
++void html_script_held_free(html_content *c);
++
+ 
+ /* in html/forms.c */
+ /** VitaBrowser: set while dom_event.c hands a script that SCRIPT inserted
+diff --git a/content/handlers/html/script.c b/content/handlers/html/script.c
+--- a/content/handlers/html/script.c
++++ b/content/handlers/html/script.c
+@@ -43,6 +43,8 @@
+ 
+ #include "html/html.h"
+ #include "html/private.h"
++#include "html/css.h"
++#include <nsutils/time.h>
+ 
+ /* VitaBrowser patch 282: Resource Timing (macsurf_frontend_stubs.c) */
+ void macsurf_rt_begin(void *parent, void *handle, const char *initiator);
+@@ -932,10 +934,135 @@
+ 		    c->scripts[i].already_started == false)
+ 			count++;
+ 	}
++	if (c->held_script != NULL)	/* unit 1001 */
++		count++;
+ 
+ 	return count;
+ }
+ 
++static nserror convert_script_sync_cb(hlcache_handle *script,
++		const hlcache_event *event, void *pw);
++static dom_hubbub_error exec_inline_script(html_content *c, dom_node *node,
++		dom_string *mimetype);
++
++/* exported interface documented in html/private.h */
++void html_script_held_free(html_content *c)
++{
++	guit->misc->schedule(-1, html_script_held_poll, c);
++	c->held = false;
++	if (c->held_script != NULL)
++		dom_node_unref(c->held_script);
++	if (c->held_type != NULL)
++		dom_string_unref(c->held_type);
++	c->held_script = NULL;
++	c->held_type = NULL;
++}
++
++/* Unit 1001: what stands before this script is in, or has taken too long */
++static bool html_script_sheets_in(html_content *c)
++{
++	uint64_t now;
++
++	if (html_css_sheets_settled(c))
++		return true;
++	nsu_getmonotonic_ms(&now);
++	return c->css_waited + (now - c->held_since) >= HTML_CSS_WAIT_MS;
++}
++
++/* Unit 1001: a frame's parser has got as far as a script, and a style sheet
++ * before that is on its way: the script waits for it, as in every browser. In
++ * the page itself it runs at once and only waits if it measures
++ * (html_css_wait, unit 777), which keeps everything else waiting too: a slow
++ * @import in a frame stopped the page around it. */
++static bool html_script_waits(html_content *c)
++{
++	if (c->aborted || c->parse_completed || html_script_js_inserted ||
++	    c->parser == NULL || !js_thread_in_frame(c->js_thread))
++		return false;
++	/* (behind one that waits: html_script_held_poll() runs them in their
++	 * order, even if the sheets are in by now) */
++	if (!c->held) {
++		if (c->css_waited >= HTML_CSS_WAIT_MS ||
++		    html_css_sheets_settled(c))
++			return false;
++		/* what is local needs no waiting */
++		c->css_no_wait = true;
++		html_css_catch_up(c);
++		c->css_no_wait = false;
++		if (html_css_sheets_settled(c))
++			return false;
++		nsu_getmonotonic_ms(&c->held_since);
++		c->held = true;
++	}
++	guit->misc->schedule(10, html_script_held_poll, c);
++	return true;
++}
++
++/* exported interface documented in html/private.h */
++void html_script_held_poll(void *pw)
++{
++	html_content *c = pw;
++	dom_hubbub_parser *parser = c->parser;
++	dom_node *node;
++	dom_string *type;
++	uint64_t now;
++	unsigned int i;
++	unsigned long token;
++
++	/* (no users: its frame was taken out, and it only waits for
++	 * hlcache_clean(): its scripts run no more) */
++	if (!c->held || c->aborted || content_count_users(&c->base) == 0)
++		return;
++	/* a script can take its own frame out: what was c may be gone, or
++	 * another content, after each of them */
++	token = macos9_content_token(&c->base);
++	if (!html_script_sheets_in(c)) {
++		guit->misc->schedule(10, html_script_held_poll, c);
++		return;
++	}
++	c->held = false;
++	nsu_getmonotonic_ms(&now);
++	c->css_waited += (unsigned int) (now - c->held_since);
++	macsurf_debug_log_writef("LIFE sheets: a frame's script was held %ld ms",
++			(long) (now - c->held_since));
++
++	if (c->held_script != NULL) {
++		node = c->held_script;
++		type = c->held_type;
++		c->held_script = NULL;
++		c->held_type = NULL;
++		c->base.active--;
++		/* (parsed anew in another encoding: it comes again) */
++		if (parser != NULL && parser == c->held_parser) {
++			dom_hubbub_parser_script_begin(parser);
++			(void) exec_inline_script(c, node, type);
++			if (macos9_content_token_valid(&c->base, token) != 0) {
++				if (c->parser == parser)
++					dom_hubbub_parser_script_end(parser);
++				if (c->parser != NULL &&
++				    html_active_sync_scripts(c) == 0)
++					macos9_schedule_unpause(c);
++			}
++		}
++		dom_node_unref(node);
++		dom_string_unref(type);
++		if (macos9_content_token_valid(&c->base, token) != 0 &&
++		    html_can_begin_conversion(c))
++			html_begin_conversion(c);
++	}
++	/* the external ones that came meanwhile, in their order; one can write
++	 * a sheet that the next has to wait for */
++	for (i = 0; macos9_content_token_valid(&c->base, token) != 0 &&
++			!c->aborted && !c->held && i < c->scripts_count; i++) {
++		hlcache_event done = { .type = CONTENT_MSG_DONE };
++
++		if (!c->scripts[i].held)
++			continue;
++		c->scripts[i].held = false;
++		convert_script_sync_cb(c->scripts[i].data.handle, &done, c);
++	}
++}
++
+ /**
+  * Callback for syncronous scripts
+  */
+@@ -992,6 +1119,12 @@
+ 
+ 	switch (event->type) {
+ 	case CONTENT_MSG_DONE:
++		if (s->held || s->already_started)
++			return NSERROR_OK;
++		if (html_script_waits(parent)) {	/* unit 1001 */
++			s->held = true;
++			return NSERROR_OK;
++		}
+ 		NSLOG(netsurf, INFO, "script %d done '%s'", i,
+ 		      nsurl_access(hlcache_handle_get_url(script)));
+ 		parent->base.active--;
+@@ -1509,6 +1642,20 @@
+ 	return c->scripts_no_write > 0;
+ }
+ 
++/* does an inline script of this type run? */
++static bool script_is_js(dom_string *mimetype)
++{
++	struct lwc_string_s *type;
++	bool js;
++
++	if (dom_string_intern(mimetype, &type) != DOM_NO_ERR)
++		return false;
++	js = select_script_handler(content_factory_type_from_mime_type(type),
++			NULL) != NULL;
++	lwc_string_unref(type);
++	return js;
++}
++
+ dom_hubbub_error
+ html_process_script(void *ctx, dom_node *node)
+ {
+@@ -1633,7 +1780,16 @@
+ 	exc = dom_element_get_attribute(node, corestring_dom_src, &src);
+ 	if (exc != DOM_NO_ERR || src == NULL) {
+ 		g_script_tags_inline++;   /* fixes1239 */
+-		err = exec_inline_script(c, node, mimetype);
++		if (c->held_script == NULL && script_is_js(mimetype) &&
++		    html_script_waits(c)) {	/* unit 1001 */
++			c->held_script = dom_node_ref(node);
++			c->held_type = dom_string_ref(mimetype);
++			c->held_parser = c->parser;
++			c->base.active++;
++			err = DOM_HUBBUB_HUBBUB_ERR | HUBBUB_PAUSED;
++		} else {
++			err = exec_inline_script(c, node, mimetype);
++		}
+ 	} else {
+ 		g_script_tags_external++;   /* fixes1239 */
+ 		err = exec_src_script(c, node, mimetype, src);
+diff --git a/content/handlers/javascript/duktape/dukky.c b/content/handlers/javascript/duktape/dukky.c
+--- a/content/handlers/javascript/duktape/dukky.c
++++ b/content/handlers/javascript/duktape/dukky.c
+@@ -923,6 +923,15 @@
+ }
+ 
+ 
++/* exported interface documented in js.h -- unit 1001: no script of Duktape's
++ * waits for a style sheet */
++bool
++js_thread_in_frame(const jsthread *thread)
++{
++	(void)thread;
++	return false;
++}
++
+ /* exported interface documented in js.h -- VitaBrowser patch 248: import
+  * maps (patch 239) are QuickJS-only; Duktape runs no modules, so there is
+  * nothing to resolve through one. The missing definition broke the
+diff --git a/content/handlers/javascript/js.h b/content/handlers/javascript/js.h
+--- a/content/handlers/javascript/js.h
++++ b/content/handlers/javascript/js.h
+@@ -138,6 +138,12 @@
+ bool js_exec(jsthread *thread, const uint8_t *txt, size_t txtlen, const char *name);
+ 
+ /**
++ * Unit 1001: is the thread's page in a frame? (Its content has no window of its
++ * own until it is ready.)
++ */
++bool js_thread_in_frame(const jsthread *thread);
++
++/**
+  * VitaBrowser patch 239: a <script type="importmap"> -- its JSON, and the
+  * document URL its URLs resolve against. Later module imports of bare
+  * specifiers ("react") resolve through it.
+diff --git a/content/handlers/javascript/none/none.c b/content/handlers/javascript/none/none.c
+--- a/content/handlers/javascript/none/none.c
++++ b/content/handlers/javascript/none/none.c
+@@ -72,6 +72,12 @@
+ 	return true;
+ }
+ 
++/* unit 1001; no scripts, no waiting */
++bool js_thread_in_frame(const jsthread *thread)
++{
++	return false;
++}
++
+ bool js_set_import_map(jsthread *thread, const uint8_t *txt, size_t txtlen,
+ 		const char *base)
+ {
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -163,6 +163,7 @@
+ 	JSContext *ctx;
+ 	void *win_priv;
+ 	void *doc_priv;
++	bool in_frame;	/**< unit 1001: asked when win_priv may be gone */
+ };
+ 
+ /* The most-recently-created heap.  NOT "the" heap: js_newheap() runs per
+@@ -33070,6 +33071,12 @@
+ 	return fresh_built;
+ }
+ 
++/* exported function documented in javascript/js.h */
++bool js_thread_in_frame(const struct jsthread *thread)
++{
++	return thread != NULL && thread->in_frame;
++}
++
+ nserror js_newthread(struct jsheap *heap, void *win_priv, void *doc_priv,
+ 		struct jsthread **out_thread)
+ {
+@@ -33093,6 +33100,8 @@
+ 	thread->heap = heap;
+ 	thread->ctx  = heap->ctx;
+ 	thread->win_priv = win_priv;
++	thread->in_frame = win_priv != NULL &&
++			((struct browser_window *) win_priv)->parent != NULL;
+ 	thread->doc_priv = doc_priv;
+ 	*out_thread = thread;
+ 	qjs_thread_register(thread);
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.inc b/content/handlers/javascript/quickjs/vita_polyfill.inc
+--- a/content/handlers/javascript/quickjs/vita_polyfill.inc
++++ b/content/handlers/javascript/quickjs/vita_polyfill.inc
+@@ -6539,7 +6539,9 @@
+ "\t\t\treturn this.radios(e).some(function (r) { return r.checked; });\n"
+ "\t\t},\n"
+ "\t\tgroupReq: function (e) {\t/* is one of its radio buttons required? */\n"
+-"\t\t\treturn this.radios(e).some(function (r) { return r.__vbHas('required'); });\n"
++"\t\t\t/* (unit 1001: without a name it is in no group, and\n"
++"\t\t\t * Chromium never finds it missing) */\n"
++"\t\t\treturn !!e.__vbGet('name') && this.radios(e).some(function (r) { return r.__vbHas('required'); });\n"
+ "\t\t},\n"
+ "\t\tok: function (e) { return !this.will(e) || this.state(e).valid; },\n"
+ "\t\tmessage: function (e) {\n"
+@@ -6582,7 +6584,10 @@
+ "\t[I, TA].forEach(function (P) {\n"
+ "\t\tacc(P, 'form', function () {\n"
+ "\t\t\tvar f = this.__vbGet('form');\n"
+-"\t\t\tif (f) return d.getElementById(f);\n"
++"\t\t\t/* unit 1001: not once it has left the document: a radio\n"
++"\t\t\t * button taken out was still in the group of its form=,\n"
++"\t\t\t * but not among the form's controls */\n"
++"\t\t\tif (f && this.isConnected) return d.getElementById(f);\n"
+ "\t\t\treturn this.closest ? this.closest('form') : null;\n"
+ "\t\t});\n"
+ "\t\tacc(P, 'labels', function () {\n"
+diff --git a/content/handlers/javascript/quickjs/vita_polyfill.js b/content/handlers/javascript/quickjs/vita_polyfill.js
+--- a/content/handlers/javascript/quickjs/vita_polyfill.js
++++ b/content/handlers/javascript/quickjs/vita_polyfill.js
+@@ -6538,7 +6538,9 @@
+ 			return this.radios(e).some(function (r) { return r.checked; });
+ 		},
+ 		groupReq: function (e) {	/* is one of its radio buttons required? */
+-			return this.radios(e).some(function (r) { return r.__vbHas('required'); });
++			/* (unit 1001: without a name it is in no group, and
++			 * Chromium never finds it missing) */
++			return !!e.__vbGet('name') && this.radios(e).some(function (r) { return r.__vbHas('required'); });
+ 		},
+ 		ok: function (e) { return !this.will(e) || this.state(e).valid; },
+ 		message: function (e) {
+@@ -6581,7 +6583,10 @@
+ 	[I, TA].forEach(function (P) {
+ 		acc(P, 'form', function () {
+ 			var f = this.__vbGet('form');
+-			if (f) return d.getElementById(f);
++			/* unit 1001: not once it has left the document: a radio
++			 * button taken out was still in the group of its form=,
++			 * but not among the form's controls */
++			if (f && this.isConnected) return d.getElementById(f);
+ 			return this.closest ? this.closest('form') : null;
+ 		});
+ 		acc(P, 'labels', function () {
+diff --git a/content/hlcache.c b/content/hlcache.c
+--- a/content/hlcache.c
++++ b/content/hlcache.c
+@@ -1533,6 +1533,24 @@
+ 	llcache_handle *low = NULL;
+ 	bool told, outer;
+ 
++	/* Unit 1001: a message of this content that came up while another one's
++	 * was given out (a sheet is done when its last import is): that waits
++	 * for the main loop, which does not run here. A sheet three deep never
++	 * got to a script that waited for it, for 3 s. */
++	if (c != NULL && c->handler != NULL && c->broadcast_pending_count > 0 &&
++	    !c->broadcast_in_progress) {
++		content_msg msg = c->broadcast_pending[0];
++		int k;
++
++		for (k = 1; k < c->broadcast_pending_count; k++)
++			c->broadcast_pending[k - 1] = c->broadcast_pending[k];
++		c->broadcast_pending_count--;
++		outer = content_broadcast_nest(false);
++		content_broadcast(c, msg, NULL);
++		content_broadcast_nest(outer);
++		return true;	/* (the handle may be gone) */
++	}
++
+ 	RING_ITERATE_START(struct hlcache_retrieval_ctx,
+ 			hlcache->retrieval_ctx_ring, ctx) {
+ 		if (ctx->handle == handle) {

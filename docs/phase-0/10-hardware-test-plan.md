@@ -41138,3 +41138,30 @@ They are 3 ms apart now, and the order is Chromium's (p1, m1, p2).
 **The first gate was red**, in `JS-945-root-style` only (60/66): under load a size read straight after the page is rebuilt is sometimes all zeros. Builds 980, 1002, 996 and this one, run side by side on a busy machine, fail the same way (63 to 65 of 66). It is an old fault, not mended here, and in the queue. The gate was run again on a quieter machine.
 
 **Gate.** gate1003.log exit 0, on the stack through the unit before it.
+
+## 2027-01-02 -- unit 1001: style sheets that import sheets, without hangs and stalls
+
+**What was wrong.**
+
+- A frame with a slow `@import` stopped the page around it. A script that measures needs the sheets before it, and it waited for them in place (unit 777); no window ran meanwhile. 1 s for each frame with a server that takes 1 s.
+- Two sheets that import each other, directly or by way of others, waited for each other for ever. The page stayed white.
+- An `@import` that nothing can fetch (`nosuch://x`, `http://[bad/`) took its whole sheet with it.
+- A script that measured after a sheet that imports a sheet that imports a sheet waited 3 s, in the page itself too, and then measured without any of them. The middle sheet's "done" came up while another message was given out and was left for the main loop, which does not run during the wait.
+- An import that was in the cache could be told twice that it is done. Its context was freed the first time: a use after free, seen in the checker build once rings of sheets loaded at all.
+- Two things of patch 995 were otherwise than in Chromium (1002 has three more): `valueMissing` for a radio button without a name, and for the others of a group from which a `form=` button had been taken out.
+
+**Now.** In a frame the parser waits at a script while a sheet before it is on its way, as in every browser, and the page goes on (`script.c`: `html_script_waits`, `html_script_held_poll`). Inline and external scripts, in their order, 3 s at most for a document. Scripts that the parser does not run (timers, async ones) make the page stand for 0.1 s at most in a frame's whole life. The import that closes a ring is left out (`css.c`: `nscss_import_reaches`); one that cannot be fetched is an empty sheet. `hlcache_handle_catch_up` gives out a content's waiting message. An import's context lives as long as its sheet.
+
+**Limits.** The page itself still runs its scripts at once and waits in place if one measures; only frames changed. A sheet is shared by all who use it: if a page enters the same ring of sheets at two different points, one of its frames can lack a rule that Chromium has (2 of 6 frames in `JS-1001-import-chain`, which counts only what all have). A script in a frame that measures from a timer while a sheet is on its way gets no styles after the 0.1 s; Chromium gives it the styles without that sheet.
+
+A frame that was taken out keeps its document for a moment without a window; its waiting scripts do not run then.
+
+**Tests.** `JS-1001-import` (http; before: gaps 1), `JS-1001-import-ring` (before: no result), `JS-1001-import-chain` (http; before: `0000 slow, frames 0/6` after 21 s), `JS-1001-qc995`. Chromium gives the same titles. `JS-1001-held` (http; before: `BAD-gone BAD-nav`): a frame taken to another document, or out, while its parser stands at a script; that script never runs now. `JS-994-import-left` has a counter: without the stall the page looked settled before its result. Each fix taken out by itself fails its check; the use after free shows only in the checker build.
+
+**Checks.** Pages with frames or imports, old build against new: 124 pages, the same titles but for this unit's own. 50 random pages of frames, rings, slow and missing sheets, with frames taken out and taken elsewhere, clean in the checker build (an earlier build of this unit had a use after free there). Random sessions of new seeds (400 to 417, 441) without a checker report. 44 live sites clean in the checker build. The live sites and most sessions ran on builds of this unit from before its last two changes; guardian, jquery, theregister and wikipedia again on the last.
+
+**Full check of the final form, against 1003.** 1,102 pages: 1,079 pictures equal, the others differ from run to run; no title worse but for two neighbours in the list that came without any title once (`JS-835-taps`, `JS-836-timer-order`; 16 repeats on both builds are right); the same 10 pages with failed rows as before. Checker build: all pages and 44 of 44 live sites without a report. Of 17 random sessions 16 had none.
+
+**One report, not explained.** Session 201 ended once with "unknown-crash" in `list_del` (QuickJS, an atom freed as a frame's runtime went), a write that the same report shows to be inside a live block of memory (all its shadow bytes are valid). Five more runs of 201 on this build had no report: three to the end, and two cut off by a time limit on the page where it happened. It was not seen in any earlier check. Look at it first if it comes again.
+
+**Gate.** gate1001.log exit 0, on the stack through the unit before it.

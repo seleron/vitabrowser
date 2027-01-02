@@ -1604,6 +1604,11 @@ QC-995-followups file:///app0:/testpages/QC-995-followups.html
 JS-996-fadein file:///app0:/testpages/JS-996-fadein.html
 JS-996-toast file:///app0:/testpages/JS-996-toast.html
 JS-1003-pseudo file:///app0:/testpages/JS-1003-pseudo.html
+NET-js-1001 http://127.0.0.1:$HP/JS-1001-import.html
+NET-js-1001-chain http://127.0.0.1:$HP/JS-1001-import-chain.html
+JS-1001-import-ring file:///app0:/testpages/JS-1001-import-ring.html
+JS-1001-qc995 file:///app0:/testpages/JS-1001-qc995.html
+NET-js-1001-held http://127.0.0.1:$HP/JS-1001-held.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6075,6 +6080,26 @@ echo "  JS-996-toast: ${t996:-no result} (gw title: T996: 7/7)" | cut -c1-400
 p1003=$(pgseg JS-1003-pseudo | grep -o "gw title: L1003: .*" | tail -1)
 echo "  JS-1003-pseudo: ${p1003:-no result} (gw title: L1003: 76/76)" | cut -c1-400
 [ "$p1003" = "gw title: L1003: 76/76" ] || fail "custom properties and animations of pseudo-elements (JS-1003-pseudo)"
+# Unit 1001: a slow @import in a frame does not stop the page (gaps), and the frame's scripts run after it, in order (before: gaps 2)
+i1001=$(pgseg NET-js-1001 | grep -o 'gw title: I1001: .*' | tail -1); w1001="gw title: I1001: gaps 0, early 3, same ext rgb(1, 2, 3), w, in rgb(1, 2, 3), v, end | in rgb(1, 2, 3), v, end"
+echo "  NET-js-1001 (JS-1001-import): ${i1001:-no result} ($w1001)"
+[ "$i1001" = "$w1001" ] || fail "a slow @import in a frame stops the page around it, or the frame's scripts do not wait for it (JS-1001-import)"
+# Unit 1001: sheets that import each other (before: the page never came), and an @import that cannot be fetched leaves the rest of its sheet
+r1001=$(pgseg JS-1001-import-ring | grep -o 'gw title: R1001: .*' | tail -1)
+echo "  JS-1001-import-ring: ${r1001:-no result} (gw title: R1001: abcdefgh rgb(4, 5, 6))"
+[ "$r1001" = "gw title: R1001: abcdefgh rgb(4, 5, 6)" ] || fail "style sheets that import each other, or an @import that cannot be fetched (JS-1001-import-ring)"
+# Unit 1001: a script that measures after sheets four deep has them, soon (before: 3 s and nothing), and frames that share sheets on their way all report
+c1001=$(pgseg NET-js-1001-chain | grep -o 'gw title: C1001: .*' | tail -1)
+echo "  NET-js-1001-chain (JS-1001-import-chain): ${c1001:-no result} (gw title: C1001: 1111 quick, frames 6/6)"
+[ "$c1001" = "gw title: C1001: 1111 quick, frames 6/6" ] || fail "a script waits in vain for sheets that import sheets, or frames that share them do not report (JS-1001-import-chain)"
+# Unit 1001: a frame whose parser stands at a script is taken elsewhere or out: that script never runs (before: BAD-gone BAD-nav)
+h1001=$(pgseg NET-js-1001-held | grep -o 'gw title: H1001: .*' | tail -1)
+echo "  NET-js-1001-held (JS-1001-held): ${h1001:-no result} (gw title: H1001: nav-new ran-ex ran-in stay, left nav stay)"
+[ "$h1001" = "gw title: H1001: nav-new ran-ex ran-in stay, left nav stay" ] || fail "a frame left while its scripts wait for a style sheet (JS-1001-held)"
+# Unit 1001: slotchange stops at its shadow root, radio groups without a name and of a button that has left
+q1001=$(pgseg JS-1001-qc995 | grep -o 'gw title: Q1001: .*' | tail -1); w1001="gw title: Q1001: S inner:OS IH:OS outer:OS / inner:IS R a1+a2+a4 none a1+a2 true true"
+echo "  JS-1001-qc995: ${q1001:-no result} ($w1001)"
+[ "$q1001" = "$w1001" ] || fail "slotchange or radio groups other than in Chromium (JS-1001-qc995)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
