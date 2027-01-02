@@ -1601,6 +1601,8 @@ JS-992-range file:///app0:/testpages/JS-992-range.html
 JS-993-inert file:///app0:/testpages/JS-993-inert.html
 NET-js-994 http://127.0.0.1:$HP/JS-994-import-left.html
 QC-995-followups file:///app0:/testpages/QC-995-followups.html
+JS-996-fadein file:///app0:/testpages/JS-996-fadein.html
+JS-996-toast file:///app0:/testpages/JS-996-toast.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6061,6 +6063,13 @@ r995=$(pgseg QC-995-followups | grep -o 'gw title: QC995:.*' | tail -1)
 echo "  QC-995-followups: ${r995:-no result} (gw title: QC995: 25/25)"
 [ "$r995" = "gw title: QC995: 25/25" ] || fail "QC follow-ups to 985-994 (QC-995-followups)"
 # Unit 1002: three values of patch 995 put right; its rows are in QC-995-followups, JS-991-transitions and JS-990-late-events
+# Unit 996: an animation with fill-mode forwards or both leaves its element with its final keyframe (css/anim_end.h)
+f996=$(pgseg JS-996-fadein | grep -o "gw title: L996: .*" | tail -1)
+echo "  JS-996-fadein: ${f996:-no result} (gw title: L996: 79/79)" | cut -c1-400
+[ "$f996" = "gw title: L996: 79/79" ] || fail "what an animation ends on (JS-996-fadein)"
+t996=$(pgseg JS-996-toast | grep -o "gw title: T996: .*" | tail -1)
+echo "  JS-996-toast: ${t996:-no result} (gw title: T996: 7/7)" | cut -c1-400
+[ "$t996" = "gw title: T996: 7/7" ] || fail "what an animation hides only after some seconds (JS-996-toast)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

@@ -1,0 +1,1338 @@
+# netsurf: what an animation ends on is shown (patch 996)
+# Generated 2027-01-02
+# Base: seleron/vitabrowser (patch stack through 1002)
+#
+# Pages hide content (opacity: 0) and bring it in with "animation: x .5s
+# forwards". The rewriter dropped animation* and libcss knows no @keyframes, so
+# that content was never seen. Nothing is animated now either, but an animation
+# that ends, with fill-mode forwards or both, leaves its element with the
+# declarations of its final keyframe (direction and count say which).
+#
+# The rule and its keyframes may be in different sheets, and a later rule may
+# take the animation away, so the cascade decides and not the rewriter:
+# css_rewrite.c writes the animation properties as custom properties (--vb-an*)
+# and each @keyframes as a rule for a class of its name, with the first and the
+# last keyframe's text in hexadecimal. select.c reads an element's own --vb-an*
+# after selection, selects once more with those classes to get the keyframes
+# that hold in this tree and for these media, and a last time with their text
+# behind the style attribute's: stronger than every rule, weaker than
+# !important, as an animation is. Custom properties are inherited and
+# animations are not: the parent's are hidden while the element's are read.
+# libcss gives the custom properties of ::before to its element, so a rule's
+# animations go to its selectors for elements only.
+#
+# Unchanged: infinite ones, those without forwards/both, ones longer than 60 s,
+# with a timeline of their own, or that end between two keyframes (count 1.5);
+# ::before and ::after; names with an escape in them.
+#
+# Rewrite, best of 15: 1.5 MB without animations 59.5 ms before, 57.2 after
+# (same text out); github.com's 3.8 MB 215.9 and 217.3. 1000 animated elements
+# put in at once: some 24 ms before, 50 the first times.
+#
+# An animation of more than 1.5 s whose end hides the element leaves it as it
+# was: a message that goes after some seconds is there to be read first.
+diff --git a/content/handlers/css/Makefile b/content/handlers/css/Makefile
+--- a/content/handlers/css/Makefile
++++ b/content/handlers/css/Makefile
+@@ -1,4 +1,4 @@
+ # CSS sources
+ 
+-S_CSS := css.c container_cond.c css_rewrite.c dump.c internal.c hints.c select.c
++S_CSS := anim_end.c css.c container_cond.c css_rewrite.c dump.c internal.c hints.c select.c
+ 
+diff --git a/content/handlers/css/anim_end.c b/content/handlers/css/anim_end.c
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/css/anim_end.c
+@@ -0,0 +1,466 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ *
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * Unit 996: what an animation ends on (implementation of css/anim_end.h).
++ */
++
++#include <ctype.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include "css/anim_end.h"
++
++/* An animation that takes longer than this, its delay counted, has not ended
++ * as far as a reader is concerned (seconds) */
++#define ANIM_LONG 60.0
++
++/* One that takes longer than this is seen on its way: what it hides at its
++ * end is there to be read first (seconds) */
++#define ANIM_SLOW 1.5
++
++const struct vb_anim_prop vb_anim_prop[VB_ANIM_N] = {
++	{ "animation-name", "--vb-ann", "none" },
++	{ "animation-duration", "--vb-and", "0s" },
++	{ "animation-delay", "--vb-anw", "0s" },
++	{ "animation-iteration-count", "--vb-ani", "1" },
++	{ "animation-direction", "--vb-anr", "normal" },
++	{ "animation-fill-mode", "--vb-anf", "none" },
++	{ "animation-play-state", "--vb-anp", "running" },
++	{ "animation-timeline", "--vb-ant", "auto" },
++	{ "animation", "--vb-an", "none" },
++};
++
++bool vb_anim_seen;
++
++struct anim_word {
++	const char *p;
++	size_t n;
++};
++
++/* one animation's values; n == 0: not given */
++struct anim_item {
++	struct anim_word v[VB_ANIM_ALL];
++};
++
++void vb_anim_hex(const char *s, size_t n, char *out)
++{
++	static const char digits[] = "0123456789abcdef";
++	size_t i;
++
++	for (i = 0; i < n; i++) {
++		out[2 * i] = digits[(unsigned char) s[i] >> 4];
++		out[2 * i + 1] = digits[(unsigned char) s[i] & 15];
++	}
++}
++
++static bool anim_is(const struct anim_word *w, const char *list)
++{
++	/* is it one of the words in list, each with a space behind it? */
++	while (*list != '\0') {
++		size_t n = strcspn(list, " ");
++
++		if (n == w->n && strncasecmp(list, w->p, n) == 0)
++			return true;
++		list += n + 1;
++	}
++	return false;
++}
++
++/* the next word of a value: up to a space or comma that is not in brackets or
++ * a string; false at the end and at a comma */
++static bool anim_word(const char **s, const char *e, struct anim_word *w)
++{
++	const char *p = *s;
++	int depth = 0;
++
++	while (p < e && isspace((unsigned char) *p))
++		p++;
++	w->p = p;
++	while (p < e && (depth > 0 || (*p != ',' &&
++			!isspace((unsigned char) *p)))) {
++		if (*p == '\\' && p + 1 < e) {
++			p++;
++		} else if (*p == '"' || *p == '\'') {
++			char q = *p++;
++
++			while (p < e && *p != q)
++				p += *p == '\\' && p + 1 < e ? 2 : 1;
++			if (p >= e)
++				break;
++		} else if (*p == '(') {
++			depth++;
++		} else if (*p == ')') {
++			depth--;
++		}
++		p++;
++	}
++	w->n = (size_t) (p - w->p);
++	*s = p;
++	return w->n > 0;
++}
++
++/* a number and the unit behind it; the text is not NUL-terminated */
++static bool anim_number(const struct anim_word *w, double *v,
++		struct anim_word *unit)
++{
++	char buf[40], *end;
++	size_t n = w->n < sizeof buf - 1 ? w->n : sizeof buf - 1;
++
++	if (n == 0 || (!isdigit((unsigned char) w->p[0]) &&
++			strchr("+-.", w->p[0]) == NULL))
++		return false;
++	memcpy(buf, w->p, n);
++	buf[n] = '\0';
++	/* no hexadecimal, "inf" or "nan" */
++	if (buf[strspn(buf, "+-.")] < '0' || buf[strspn(buf, "+-.")] > '9' ||
++			strpbrk(buf, "xX") != NULL)
++		return false;
++	*v = strtod(buf, &end);
++	if (end == buf)
++		return false;
++	unit->p = w->p + (end - buf);
++	unit->n = w->n - (size_t) (end - buf);
++	return true;
++}
++
++static bool anim_math(const struct anim_word *w)
++{
++	static const char *const f[] = { "calc(", "min(", "max(", "clamp(",
++			"round(", "mod(", "rem(", "abs(" };
++	size_t i;
++
++	for (i = 0; i < sizeof f / sizeof f[0]; i++)
++		if (w->n > strlen(f[i]) &&
++				strncasecmp(w->p, f[i], strlen(f[i])) == 0)
++			return true;
++	return false;
++}
++
++/* seconds; what calc() gives is not known, and taken for a short time */
++static bool anim_time(const struct anim_word *w, double *v)
++{
++	struct anim_word unit;
++
++	if (anim_math(w)) {
++		*v = 0;
++		return true;
++	}
++	if (!anim_number(w, v, &unit))
++		return false;
++	if (anim_is(&unit, "ms ")) {
++		*v /= 1000;
++		return true;
++	}
++	return anim_is(&unit, "s ");
++}
++
++static bool anim_easing(const struct anim_word *w)
++{
++	return anim_is(w, "ease linear ease-in ease-out ease-in-out step-start "
++			"step-end ") ||
++		(w->n > 6 && strncasecmp(w->p, "steps(", 6) == 0) ||
++		(w->n > 7 && strncasecmp(w->p, "linear(", 7) == 0) ||
++		(w->n > 13 && strncasecmp(w->p, "cubic-bezier(", 13) == 0);
++}
++
++static bool anim_is_name(const struct anim_word *w)
++{
++	size_t i;
++
++	if (w->n >= 2 && (w->p[0] == '"' || w->p[0] == '\''))
++		return w->p[w->n - 1] == w->p[0];
++	if (w->n == 0 || isdigit((unsigned char) w->p[0]) ||
++			(w->p[0] == '-' && (w->n == 1 ||
++				isdigit((unsigned char) w->p[1]))) ||
++			anim_is(w, "inherit initial unset revert "
++				"revert-layer default "))
++		return false;
++	for (i = 0; i < w->n; i++) {
++		unsigned char c = (unsigned char) w->p[i];
++
++		if (c == '\\')
++			i++;
++		else if (!isalnum(c) && c != '-' && c != '_' && c < 0x80)
++			return false;
++	}
++	return true;
++}
++
++/* is the word a value of this longhand? */
++static bool anim_fits(enum vb_anim_which which, const struct anim_word *w)
++{
++	struct anim_word unit;
++	double v;
++
++	switch (which) {
++	case VB_ANIM_NAME:
++		return anim_is_name(w);
++	case VB_ANIM_DURATION:
++		return anim_is(w, "auto ") || (anim_time(w, &v) && v >= 0);
++	case VB_ANIM_DELAY:
++		return anim_time(w, &v);
++	case VB_ANIM_COUNT:
++		return anim_is(w, "infinite ") || anim_math(w) ||
++			(anim_number(w, &v, &unit) && unit.n == 0 && v >= 0);
++	case VB_ANIM_DIRECTION:
++		return anim_is(w, "normal reverse alternate "
++				"alternate-reverse ");
++	case VB_ANIM_FILL:
++		return anim_is(w, "none forwards backwards both ");
++	case VB_ANIM_PLAY:
++		return anim_is(w, "running paused ");
++	default:
++		return true;
++	}
++}
++
++/* the next animation of a shorthand; false: that is none */
++static bool anim_shorthand(const char **s, const char *e, struct anim_item *it)
++{
++	/* as CSS Animations wants it: a word is a keyword of the other
++	 * properties first, and a name only if that is taken */
++	static const enum vb_anim_which order[] = { VB_ANIM_DURATION,
++			VB_ANIM_DELAY, VB_ANIM_COUNT, VB_ANIM_DIRECTION,
++			VB_ANIM_FILL, VB_ANIM_PLAY, VB_ANIM_NAME };
++	struct anim_word w;
++	bool easing = false, any = false;
++	size_t k;
++
++	memset(it, 0, sizeof *it);
++	while (anim_word(s, e, &w)) {
++		any = true;
++		if (!easing && anim_easing(&w)) {
++			easing = true;
++			continue;
++		}
++		for (k = 0; k < sizeof order / sizeof order[0]; k++) {
++			if (it->v[order[k]].n == 0 && anim_fits(order[k], &w))
++				break;
++		}
++		if (k == sizeof order / sizeof order[0])
++			return false;
++		it->v[order[k]] = w;
++	}
++	return any;
++}
++
++/* exported function documented in css/anim_end.h */
++bool vb_anim_valid(enum vb_anim_which which, const char *v, size_t n)
++{
++	const char *s = v, *e = v + n;
++	struct anim_item it;
++	struct anim_word w, more;
++
++	while (true) {
++		if (which == VB_ANIM_ALL) {
++			if (!anim_shorthand(&s, e, &it))
++				return false;
++		} else {
++			if (!anim_word(&s, e, &w) || !anim_fits(which, &w))
++				return false;
++			if (anim_word(&s, e, &more))
++				return false;
++		}
++		if (s >= e)
++			return true;
++		s++;	/* the comma */
++	}
++}
++
++/* the i-th value of a list, which starts again at its end */
++static struct anim_word anim_nth(const char *v, int i)
++{
++	struct anim_word w = { v, 0 };
++	const char *s = v, *e = v + strlen(v);
++	int n = 0;
++
++	while (anim_word(&s, e, &w)) {
++		if (n++ == i)
++			return w;
++		if (s >= e || *s != ',') {
++			if (n == 0 || i < n)
++				break;
++			i %= n;
++			n = 0;
++			s = v;
++			continue;
++		}
++		s++;
++	}
++	w.n = 0;
++	return w;
++}
++
++/* does it last, and on which of the keyframes? */
++static bool anim_lasting(const struct anim_item *it, bool *last, bool *slow)
++{
++	const struct anim_word *dir = &it->v[VB_ANIM_DIRECTION];
++	const struct anim_word *count = &it->v[VB_ANIM_COUNT];
++	struct anim_word unit;
++	double duration = 0, delay = 0, n = 1;
++	bool starts_last, turns;
++
++	if (!anim_is(&it->v[VB_ANIM_FILL], "forwards both ") ||
++			(it->v[VB_ANIM_TIMELINE].n != 0 &&
++			!anim_is(&it->v[VB_ANIM_TIMELINE], "auto ")))
++		return false;
++	if (count->n != 0 && (!anim_number(count, &n, &unit) || unit.n != 0 ||
++			n < 0))
++		return false;	/* infinite, or not known */
++	if (n > 1e6 || n != (double) (long) n)
++		return false;	/* it ends between two keyframes */
++	if (it->v[VB_ANIM_DURATION].n != 0 &&
++			!anim_time(&it->v[VB_ANIM_DURATION], &duration))
++		duration = 0;	/* auto */
++	if (it->v[VB_ANIM_DELAY].n != 0)
++		anim_time(&it->v[VB_ANIM_DELAY], &delay);
++
++	*slow = delay + duration * n > ANIM_SLOW;
++	starts_last = anim_is(dir, "reverse alternate-reverse ");
++	turns = anim_is(dir, "alternate alternate-reverse ");
++
++	if (anim_is(&it->v[VB_ANIM_PLAY], "paused ")) {
++		if (delay > 0 && !anim_is(&it->v[VB_ANIM_FILL], "both "))
++			return false;
++		if (delay > 0 || (delay == 0 && duration * n > 0)) {
++			*last = starts_last;
++			return true;
++		}
++		if (-delay < duration * n)
++			return false;	/* somewhere in the middle */
++	} else if (delay + duration * n > ANIM_LONG) {
++		return false;
++	}
++
++	*last = !starts_last;
++	if (n == 0 || (turns && ((long) n & 1) == 0))
++		*last = starts_last;
++	return true;
++}
++
++static lwc_string *anim_custom[VB_ANIM_N];
++
++/* exported function documented in css/anim_end.h */
++int vb_anim_ended(css_custom_env *env, css_custom_env *parent,
++		struct vb_anim_end end[VB_ANIM_MAX])
++{
++	char *text[VB_ANIM_N] = { NULL };
++	struct anim_item item[VB_ANIM_MAX];
++	int i, k, n = 0, all, count = 0;
++
++	if (env == NULL || css_custom_env_own_equal(env, NULL))
++		return 0;	/* none of its own */
++	for (k = 0; k < VB_ANIM_N; k++) {
++		if (anim_custom[k] == NULL && lwc_intern_string(
++				vb_anim_prop[k].custom,
++				strlen(vb_anim_prop[k].custom),
++				&anim_custom[k]) != lwc_error_ok) {
++			anim_custom[k] = NULL;
++			return 0;
++		}
++	}
++
++	/* Custom properties are inherited and animations are not: the
++	 * parent's are out of sight while these are read */
++	if (parent != NULL && css_custom_env_reparent(&env, NULL, NULL) !=
++			CSS_OK)
++		return 0;
++	if (css_custom_env_text(env, anim_custom[VB_ANIM_NAME],
++			&text[VB_ANIM_NAME]) == CSS_OK &&
++			text[VB_ANIM_NAME] != NULL) {
++		for (k = VB_ANIM_NAME + 1; k < VB_ANIM_N; k++)
++			if (css_custom_env_text(env, anim_custom[k],
++					&text[k]) != CSS_OK)
++				text[k] = NULL;
++	}
++	if (parent != NULL)
++		css_custom_env_reparent(&env, NULL, parent);
++	if (text[VB_ANIM_NAME] == NULL)
++		return 0;
++
++	memset(item, 0, sizeof item);
++	if (text[VB_ANIM_ALL] != NULL) {
++		const char *s = text[VB_ANIM_ALL], *e = s + strlen(s);
++
++		while (n < VB_ANIM_MAX) {
++			/* not valid with what var() stood for: none at all */
++			if (!anim_shorthand(&s, e, &item[n])) {
++				memset(item, 0, sizeof item);
++				n = 0;
++				break;
++			}
++			n++;
++			if (s >= e)
++				break;
++			s++;
++		}
++	}
++	all = n > 0 ? n : 1;
++	for (k = 0; k < VB_ANIM_ALL; k++) {
++		if (text[k] == NULL || strcmp(text[k], VB_ANIM_FROM_ALL) == 0) {
++			/* the shorthand's, which start again too when there
++			 * are more names than it has animations */
++			for (i = all; i < VB_ANIM_MAX; i++)
++				item[i].v[k] = item[i % all].v[k];
++			continue;
++		}
++		if (!vb_anim_valid(k, text[k], strlen(text[k]))) {
++			for (i = 0; i < VB_ANIM_MAX; i++)
++				item[i].v[k].n = 0;
++			continue;
++		}
++		if (k == VB_ANIM_NAME) {	/* as many as there are names */
++			const char *s = text[k], *e = s + strlen(s);
++			struct anim_word w;
++
++			for (n = 0; n < VB_ANIM_MAX && anim_word(&s, e, &w); ) {
++				item[n++].v[k] = w;
++				if (s < e)
++					s++;
++			}
++		} else {
++			for (i = 0; i < VB_ANIM_MAX; i++)
++				item[i].v[k] = anim_nth(text[k], i);
++		}
++	}
++
++	for (i = 0; i < n; i++) {
++		struct anim_word w = item[i].v[VB_ANIM_NAME];
++
++		if (w.n == 0 || anim_is(&w, "none ") ||
++				!anim_lasting(&item[i], &end[count].last,
++						&end[count].slow))
++			continue;
++		if (w.p[0] == '"' || w.p[0] == '\'') {
++			w.p++;
++			w.n -= 2;
++		}
++		end[count].hex = malloc(2 * w.n + 1);
++		if (end[count].hex == NULL)
++			break;
++		vb_anim_hex(w.p, w.n, end[count].hex);
++		end[count].hex[2 * w.n] = '\0';
++		count++;
++	}
++	for (k = 0; k < VB_ANIM_N; k++)
++		free(text[k]);
++	return count;
++}
+diff --git a/content/handlers/css/anim_end.h b/content/handlers/css/anim_end.h
+new file mode 100644
+--- /dev/null
++++ b/content/handlers/css/anim_end.h
+@@ -0,0 +1,95 @@
++/*
++ * Copyright 2026 VitaBrowser contributors
++ *
++ * This file is part of NetSurf, http://www.netsurf-browser.org/
++ *
++ * NetSurf is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; version 2 of the License.
++ *
++ * NetSurf is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/**
++ * \file
++ * Unit 996: what an animation ends on.
++ *
++ * Nothing is animated here, but an animation that ends, with the fill mode
++ * forwards or both, leaves its element with the declarations of its final
++ * keyframe. The cascade finds the animations: css_rewrite.c writes the
++ * animation properties as custom properties (VB_ANIM_*), and each @keyframes
++ * as a rule for a class of its name, whose custom properties hold the
++ * declarations of the first and the last keyframe. css/select.c gives the
++ * class to an element whose own animations end there, and then selects its
++ * style with those declarations behind its style attribute: they are stronger
++ * than every rule and weaker than !important, as an animation is.
++ */
++
++#ifndef NETSURF_CSS_ANIM_END_H_
++#define NETSURF_CSS_ANIM_END_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <libcss/libcss.h>
++
++/** the longhands, in the order of vb_anim_prop[]; VB_ANIM_ALL: the shorthand */
++enum vb_anim_which {
++	VB_ANIM_NAME,
++	VB_ANIM_DURATION,
++	VB_ANIM_DELAY,
++	VB_ANIM_COUNT,
++	VB_ANIM_DIRECTION,
++	VB_ANIM_FILL,
++	VB_ANIM_PLAY,
++	VB_ANIM_TIMELINE,
++	VB_ANIM_ALL,
++	VB_ANIM_N
++};
++
++/** the CSS name, the custom property it is carried by, its initial value */
++struct vb_anim_prop {
++	const char *name, *custom, *initial;
++};
++extern const struct vb_anim_prop vb_anim_prop[VB_ANIM_N];
++
++/** the value of a longhand that the shorthand sets */
++#define VB_ANIM_FROM_ALL "-vb-s"
++
++/** The most animations of one element that are looked at */
++#define VB_ANIM_MAX 16
++
++/** has any sheet had @keyframes with something to end on? */
++extern bool vb_anim_seen;
++
++/** one animation that has ended: the keyframes' name in hexadecimal, and
++ * whether it ends on the last keyframe or on the first */
++struct vb_anim_end {
++	char *hex;	/**< for free() */
++	bool last;
++	bool slow;	/**< a reader sees what comes before its end */
++};
++
++/** a name or a text in hexadecimal: 2 * n characters, no NUL */
++void vb_anim_hex(const char *s, size_t n, char *out);
++
++/** Could \a v be a value of that property? (None with var() in it.) */
++bool vb_anim_valid(enum vb_anim_which which, const char *v, size_t n);
++
++/**
++ * The animations of an element that have ended and last.
++ *
++ * \param env     its custom properties
++ * \param parent  those of its parent: an animation is not inherited
++ * \param end     filled in, the weakest first
++ * \return how many
++ */
++int vb_anim_ended(css_custom_env *env, css_custom_env *parent,
++		struct vb_anim_end end[VB_ANIM_MAX]);
++
++#endif
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -46,6 +46,7 @@
+ #include "css/internal.h"
+ #include "css/container_cond.h"
+ #include "css/css_rewrite.h"
++#include "css/anim_end.h"
+ #include "macsurf_debug.h"
+ 
+ 
+@@ -8378,6 +8379,9 @@
+ 
+ /* unit 976: defined below, before the sheet chain that also uses it */
+ char *macsurf_css_recover(const char *d, size_t n, size_t *out_len);
++/* unit 996 */
++static char *macsurf__rewrite_animations_inline(const char *d, size_t n,
++		size_t *size);
+ 
+ char *macsurf__rewrite_inline_style(const char *data, size_t in_size,
+ 		size_t *out_size_p)
+@@ -8422,6 +8426,16 @@
+ 		src_size = cur_size;
+ 	}
+ 
++	/* unit 996 */
++	next = macsurf__rewrite_animations_inline(src, src_size, &next_size);
++	if (next != NULL) {
++		if (cur != NULL) free(cur);
++		cur = next;
++		cur_size = next_size;
++		src = (const char *)cur;
++		src_size = cur_size;
++	}
++
+ 	/* Patch 692: var() fallback whitespace, as in the sheet chain. */
+ 	next = macsurf__rewrite_var_fallback_ws(src, src_size, &next_size);
+ 	if (next != NULL) {
+@@ -9730,6 +9744,399 @@
+ }
+ 
+ 
++/* ---- Unit 996: what an animation ends on (css/anim_end.h) -------------- */
++
++/* which animation property is named s[a, b)? VB_ANIM_N: none */
++static enum vb_anim_which anim_prop_at(const char *s, size_t a, size_t b)
++{
++	int k;
++
++	if (b - a > 8 && strncasecmp(s + a, "-webkit-", 8) == 0)
++		a += 8;
++	if (b - a < 9 || strncasecmp(s + a, "animation", 9) != 0)
++		return VB_ANIM_N;
++	for (k = 0; k < VB_ANIM_N; k++)
++		if (strlen(vb_anim_prop[k].name) == b - a && strncasecmp(s + a,
++				vb_anim_prop[k].name, b - a) == 0)
++			return k;
++	return VB_ANIM_N;
++}
++
++/* The next declaration s[*a, *b) from *i on, its ':' at *colon; *i is set
++ * behind it. false: no more. One without a colon has *colon == *b. */
++static bool anim_next_decl(const char *s, size_t *i, size_t n, size_t *a,
++		size_t *colon, size_t *b)
++{
++	while (*i < n && (nest_ws(s[*i]) || s[*i] == ';'))
++		(*i)++;
++	if (*i >= n)
++		return false;
++	*a = *i;
++	*b = nest_scan(s, *a, n, ";{");
++	while (*b < n && s[*b] == '{') {	/* --x: {...} */
++		*b = nest_block_end(s, *b, n);
++		if (*b < n)
++			*b = nest_scan(s, *b + 1, n, ";{");
++	}
++	*i = *b < n ? *b + 1 : n;
++	for (*colon = *a; *colon < *b && s[*colon] != ':'; (*colon)++)
++		;
++	return true;
++}
++
++/* the end of a value without its white space and !important */
++static size_t anim_value_end(const char *s, size_t a, size_t b, bool *important)
++{
++	size_t k;
++
++	*important = false;
++	while (b > a && nest_ws(s[b - 1]))
++		b--;
++	if (b - a < 10 || strncasecmp(s + b - 9, "important", 9) != 0)
++		return b;
++	k = b - 9;
++	while (k > a && nest_ws(s[k - 1]))
++		k--;
++	if (k == a || s[k - 1] != '!')
++		return b;
++	*important = true;
++	for (k--; k > a && nest_ws(s[k - 1]); k--)
++		;
++	return k;
++}
++
++/* one animation declaration as custom properties; nothing if it is invalid */
++static void anim_put_decl(struct nest_sb *out, enum vb_anim_which which,
++		const char *s, size_t a, size_t b)
++{
++	bool important;
++	struct nest_sb v = { NULL, 0, 0, false };
++	int k;
++
++	while (a < b && nest_ws(s[a]))
++		a++;
++	b = anim_value_end(s, a, b, &important);
++	nest_put(&v, s + a, b - a);
++	if (v.p != NULL) {
++		static const char *const wide[] = { "initial", "unset",
++				"revert", "revert-layer", "inherit" };
++
++		for (k = 0; k < 5; k++) {
++			if (strcasecmp(v.p, wide[k]) == 0) {
++				v.n = 0;
++				nest_puts(&v, vb_anim_prop[which].initial);
++				break;
++			}
++		}
++	}
++	out->oom |= v.oom;
++	if (v.p != NULL && !v.oom && (macsurf__has_ascii_ci(v.p, v.n, "var(") ||
++			macsurf__has_ascii_ci(v.p, v.n, "env(") ||
++			vb_anim_valid(which, v.p, v.n))) {
++		const char *end = important ? "!important;" : ";";
++
++		/* the shorthand sets every longhand */
++		for (k = 0; which == VB_ANIM_ALL && k < VB_ANIM_ALL; k++) {
++			nest_puts(out, vb_anim_prop[k].custom);
++			nest_puts(out, ":" VB_ANIM_FROM_ALL);
++			nest_puts(out, end);
++		}
++		nest_puts(out, vb_anim_prop[which].custom);
++		nest_puts(out, ":");
++		nest_put(out, v.p, v.n);
++		nest_puts(out, end);
++	}
++	free(v.p);
++}
++
++/* Is the selector s[a, b) one of a pseudo-element? (::slotted() and ::part()
++ * are elements.) */
++static bool anim_of_pseudo(const char *s, size_t a, size_t b)
++{
++	static const char *const old[] = { "before", "after", "first-line",
++			"first-letter" };
++	size_t k, e;
++	int o;
++
++	for (k = nest_scan(s, a, b, ":"); k < b; k = nest_scan(s, k, b, ":")) {
++		bool two = k + 1 < b && s[k + 1] == ':';
++
++		k += two ? 2 : 1;
++		for (e = k; e < b && macsurf__ident_byte(s[e]); e++)
++			;
++		if (two && !(e - k == 7 && strncasecmp(s + k, "slotted", 7) == 0)
++				&& !(e - k == 4 &&
++				strncasecmp(s + k, "part", 4) == 0))
++			return true;
++		for (o = 0; !two && o < 4; o++)
++			if (strlen(old[o]) == e - k &&
++					strncasecmp(s + k, old[o], e - k) == 0)
++				return true;
++	}
++	return false;
++}
++
++/* A style rule, its selector s[a, open) and its block to the '}' at end */
++static void anim_rule(const char *s, size_t a, size_t open, size_t end,
++		struct nest_sb *out)
++{
++	struct nest_sb own = { NULL, 0, 0, false }, sel = { NULL, 0, 0, false };
++	struct nest_sb rest = { NULL, 0, 0, false };
++	size_t i = open + 1, da, colon, db, e;
++	bool pseudo = false;
++
++	while (anim_next_decl(s, &i, end, &da, &colon, &db)) {
++		enum vb_anim_which which;
++
++		for (e = colon; e > da && nest_ws(s[e - 1]); e--)
++			;
++		which = colon < db ? anim_prop_at(s, da, e) : VB_ANIM_N;
++		if (which == VB_ANIM_N) {
++			nest_put(&rest, s + da, db - da);
++			nest_puts(&rest, ";");
++		} else {
++			anim_put_decl(&own, which, s, colon + 1, db);
++		}
++	}
++	/* libcss gives the custom properties of a ::before to its element:
++	 * they go to the selectors of elements only */
++	for (i = a; i < open; i = e + 1) {
++		e = nest_scan(s, i, open, ",");
++		if (anim_of_pseudo(s, i, e)) {
++			pseudo = true;
++			continue;
++		}
++		if (sel.n > 0)
++			nest_puts(&sel, ",");
++		nest_put(&sel, s + i, e - i);
++	}
++	nest_put(out, s + a, open + 1 - a);
++	if (rest.n > 0)
++		nest_put(out, rest.p, rest.n);
++	if (own.n > 0 && sel.n > 0) {
++		if (pseudo) {
++			nest_puts(out, "}");
++			nest_put(out, sel.p, sel.n);
++			nest_puts(out, "{");
++		}
++		nest_put(out, own.p, own.n);
++	}
++	nest_puts(out, "}");
++	out->oom |= own.oom | sel.oom | rest.oom;
++	free(own.p);
++	free(sel.p);
++	free(rest.p);
++}
++
++/* @keyframes NAME {...}, s[name, open) and its block to the '}' at end: a rule
++ * with what its first (0) and last (1) keyframe declare */
++static void anim_keyframes(const char *s, size_t name, size_t open, size_t end,
++		struct nest_sb *out)
++{
++	struct nest_sb frame[2] = { { NULL, 0, 0, false },
++			{ NULL, 0, 0, false } };
++	struct nest_sb hex = { NULL, 0, 0, false };
++	size_t i = open + 1, e, k;
++	int f;
++
++	while (name < open && nest_ws(s[name]))
++		name++;
++	while (open > name && nest_ws(s[open - 1]))
++		open--;
++	if (open - name >= 2 && (s[name] == '"' || s[name] == '\'')) {
++		name++;
++		open--;
++	}
++	if (open == name)
++		return;
++
++	while (i < end) {
++		size_t stop, close, p, d, da, colon, db;
++		bool is[2] = { false, false };
++
++		if (nest_ws(s[i]) || s[i] == ';' || s[i] == '}') {
++			i++;
++			continue;
++		}
++		stop = nest_scan(s, i, end, "{");
++		if (stop >= end)
++			break;
++		close = nest_block_end(s, stop, end);
++		for (p = i; p < stop; p = e + 1) {	/* "0%, 50%, to" */
++			size_t pa = p, pe;
++			char num[16], *ne;
++			double v;
++
++			e = nest_scan(s, p, stop, ",");
++			for (pe = e; pe > pa && nest_ws(s[pe - 1]); pe--)
++				;
++			while (pa < pe && nest_ws(s[pa]))
++				pa++;
++			if (pe - pa == 4 && strncasecmp(s + pa, "from", 4) == 0)
++				is[0] = true;
++			else if (pe - pa == 2 &&
++					strncasecmp(s + pa, "to", 2) == 0)
++				is[1] = true;
++			if (pe - pa < 2 || pe - pa > sizeof num ||
++					s[pe - 1] != '%')
++				continue;
++			memcpy(num, s + pa, pe - pa - 1);
++			num[pe - pa - 1] = '\0';
++			v = strtod(num, &ne);
++			if (ne == num || *ne != '\0')
++				continue;
++			is[0] |= v == 0;
++			is[1] |= v == 100;
++		}
++		d = stop + 1;
++		while ((is[0] || is[1]) &&
++				anim_next_decl(s, &d, close, &da, &colon, &db)) {
++			bool important;
++			size_t ve = anim_value_end(s, colon, db, &important);
++
++			for (e = colon; e > da && nest_ws(s[e - 1]); e--)
++				;
++			/* neither counts in a keyframe */
++			if (important || colon == db ||
++					anim_prop_at(s, da, e) != VB_ANIM_N)
++				continue;
++			for (f = 0; f < 2; f++) {
++				if (!is[f])
++					continue;
++				nest_put(&frame[f], s + da, ve - da);
++				nest_puts(&frame[f], ";");
++			}
++		}
++		i = close < end ? close + 1 : end;
++	}
++
++	for (f = -1; f < 2; f++) {
++		const char *t = f < 0 ? s + name : frame[f].p;
++		size_t n = f < 0 ? open - name : frame[f].n;
++		char two[2];
++
++		if (f == 0) {
++			nest_puts(out, ".-vb-k-");
++			nest_put(out, hex.p, hex.n);
++			nest_puts(out, "{");
++		}
++		if (f >= 0) {
++			nest_puts(out, f == 0 ? "--vb-k0-" : "--vb-k1-");
++			nest_put(out, hex.p, hex.n);
++			nest_puts(out, ":x");
++			vb_anim_seen |= n > 0;
++		}
++		for (k = 0; k < n; k++) {
++			vb_anim_hex(t + k, 1, two);
++			nest_put(f < 0 ? &hex : out, two, 2);
++		}
++		if (f >= 0)
++			nest_puts(out, ";");
++	}
++	nest_puts(out, "}");
++	out->oom |= hex.oom | frame[0].oom | frame[1].oom;
++	free(hex.p);
++	free(frame[0].p);
++	free(frame[1].p);
++}
++
++/* the rules in s[a, b) */
++static void anim_rules(const char *s, size_t a, size_t b, struct nest_sb *out,
++		int depth)
++{
++	size_t i = a;
++
++	while (i < b && !out->oom) {
++		size_t stop, end, e;
++
++		if (nest_ws(s[i]) || s[i] == ';' || s[i] == '}') {
++			nest_put(out, s + i, 1);
++			i++;
++			continue;
++		}
++		stop = nest_scan(s, i, b, s[i] == '@' ? ";{" : "{");
++		if (stop >= b || s[stop] == ';') {
++			e = stop < b ? stop + 1 : b;
++			nest_put(out, s + i, e - i);
++			i = e;
++			continue;
++		}
++		end = nest_block_end(s, stop, b);
++		if (s[i] == '@') {
++			size_t w = i + 1;
++
++			if (stop - w > 8 && strncasecmp(s + w, "-webkit-", 8) == 0)
++				w += 8;
++			if (stop - w > 9 && strncasecmp(s + w, "keyframes", 9) == 0 &&
++					!macsurf__ident_byte(s[w + 9])) {
++				anim_keyframes(s, w + 9, stop, end, out);
++			} else if (nest_is_group_rule(s, i, stop) &&
++					depth < NEST_DEPTH_MAX) {
++				nest_put(out, s + i, stop + 1 - i);
++				anim_rules(s, stop + 1, end, out, depth + 1);
++				nest_puts(out, "}");
++			} else {
++				nest_put(out, s + i, (end < b ? end + 1 : b) - i);
++			}
++		} else if (macsurf__has_ascii_ci(s + stop, end - stop,
++				"animation")) {
++			anim_rule(s, i, stop, end, out);
++		} else {
++			nest_put(out, s + i, (end < b ? end + 1 : b) - i);
++		}
++		i = end < b ? end + 1 : b;
++	}
++}
++
++/* A sheet whose nesting and @supports are resolved; NULL: nothing to do. */
++static char *macsurf__rewrite_animations(const char *d, size_t n, size_t *size)
++{
++	static const char *const keys[] = { "animation", "keyframes", NULL };
++	struct nest_sb out = { NULL, 0, 0, false };
++
++	if (!macsurf__has_any_ci(d, n, keys))
++		return NULL;
++	anim_rules(d, 0, n, &out, 0);
++	if (out.oom) {
++		free(out.p);
++		return NULL;
++	}
++	*size = out.n;
++	return out.p;
++}
++
++/* The same for the text of a style attribute */
++static char *macsurf__rewrite_animations_inline(const char *d, size_t n,
++		size_t *size)
++{
++	struct nest_sb out = { NULL, 0, 0, false };
++	size_t i = 0, a, colon, b, e;
++
++	if (!macsurf__has_ascii_ci(d, n, "animation"))
++		return NULL;
++	while (anim_next_decl(d, &i, n, &a, &colon, &b)) {
++		enum vb_anim_which which;
++
++		for (e = colon; e > a && nest_ws(d[e - 1]); e--)
++			;
++		which = colon < b ? anim_prop_at(d, a, e) : VB_ANIM_N;
++		if (which == VB_ANIM_N) {
++			nest_put(&out, d + a, b - a);
++			nest_puts(&out, ";");
++		} else {
++			anim_put_decl(&out, which, d, colon + 1, b);
++		}
++	}
++	if (out.oom) {
++		free(out.p);
++		return NULL;
++	}
++	if (out.p == NULL)	/* (nothing valid in it) */
++		nest_puts(&out, " ");
++	*size = out.n;
++	return out.p;
++}
++
+ /* ---- Patch 700: ::placeholder ---------------------------------------------
+  *
+  * libcss parses ::placeholder and never matches it (::-webkit-input-placeholder
+@@ -10868,6 +11275,14 @@
+ 		macsurf__rw_take(&t, p, at_size);
+ 	}
+ 
++	/* unit 996: animations and @keyframes, now that only plain rules and
++	 * @media are left, and before the passes that read values */
++	{
++		size_t an_size = 0;
++		char *p = macsurf__rewrite_animations(t.d, t.n, &an_size);
++		macsurf__rw_take(&t, p, an_size);
++	}
++
+ 	/* fixes274 (Bundle C) - grid alignment shorthand expansion +
+ 	 * justify-items / justify-self → text-align bridge. Splits
+ 	 * place-items / place-content shorthands and shadows the
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -32,6 +32,8 @@
+ #include "css/internal.h"
+ #include "css/hints.h"
+ #include "css/select.h"
++#include "css/anim_end.h"
++#include "css/css_rewrite.h"
+ #include "html/has_watch.h"
+ #include "html/top_layer.h"
+ #include "html/container_query.h"
+@@ -493,14 +495,17 @@
+ 	return r;
+ }
+ 
+-static css_select_results *nscss_get_style_inner(nscss_select_ctx *ctx,
+-		dom_node *n, const css_media *media,
+-		const css_unit_ctx *unit_len_ctx,
+-		const css_stylesheet *inline_style)
++/* Unit 996: the element whose animations' keyframes are looked up, and the
++ * classes their rules are for (css/anim_end.h); NULL but for that selection */
++static dom_node *anim_subject = NULL;
++static lwc_string *anim_class[VB_ANIM_MAX];
++static uint32_t anim_classes = 0;
++
++/* the partial style of an element, and its custom properties in ctx */
++static css_error nscss_select(nscss_select_ctx *ctx, dom_node *n,
++		const css_media *media, const css_unit_ctx *unit_len_ctx,
++		const css_stylesheet *inline_style, css_select_results **styles)
+ {
+-	css_computed_style *composed;
+-	css_select_results *styles;
+-	int pseudo_element;
+ 	css_error error;
+ 
+ 	/* Select style for node. MacSurf (cssh_select.c fixes1268c): hand
+@@ -514,7 +519,7 @@
+ 	visited_memo_state = -1;
+ 	css_hint_set_env(ctx->parent_custom_env);	/* unit 845 */
+ 	error = css_select_style(ctx->ctx, n, unit_len_ctx, media, inline_style,
+-			&selection_handler, ctx, &styles);
++			&selection_handler, ctx, styles);
+ 	css_hint_set_env(NULL);
+ 	visited_memo_subject = NULL;	/* patch 558 */
+ 	visited_memo_state = -1;
+@@ -525,6 +530,180 @@
+ 	if (error == CSS_OK)
+ 		ctx->produced_custom_env =
+ 			css_select_ctx_take_custom_env(ctx->ctx);
++	return error;
++}
++
++/* the declarations a keyframe ends with, behind what is in *text */
++static bool anim_frame(css_custom_env *env, const struct vb_anim_end *end,
++		char **text, size_t *len)
++{
++	size_t n = strlen(end->hex), i;
++	char *name = malloc(n + 9), *hex = NULL, *t;
++	lwc_string *prop;
++
++	if (name == NULL)
++		return false;
++	memcpy(name, end->last ? "--vb-k1-" : "--vb-k0-", 8);
++	memcpy(name + 8, end->hex, n + 1);
++	if (lwc_intern_string(name, n + 8, &prop) == lwc_error_ok) {
++		if (css_custom_env_text(env, prop, &hex) != CSS_OK)
++			hex = NULL;
++		lwc_string_unref(prop);
++	}
++	free(name);
++	n = hex != NULL && hex[0] == 'x' ? strlen(hex + 1) / 2 : 0;
++	t = n > 0 ? realloc(*text, *len + n + 1) : NULL;
++	if (t != NULL) {
++		for (i = 0; i < n; i++) {
++			unsigned char a = (unsigned char) hex[1 + 2 * i];
++			unsigned char b = (unsigned char) hex[2 + 2 * i];
++
++			t[*len + i] = (char) ((a > '9' ? a - 'a' + 10 : a - '0')
++					<< 4 | (b > '9' ? b - 'a' + 10 : b - '0'));
++		}
++		*len += n;
++		t[*len] = '\0';
++		*text = t;
++	}
++	free(hex);
++	return t != NULL;
++}
++
++/* does this style hide its element? */
++static bool anim_hides(const css_select_results *r)
++{
++	const css_computed_style *s = r->styles[CSS_PSEUDO_ELEMENT_NONE];
++	css_fixed o = INTTOFIX(1);
++
++	return s != NULL && ((css_computed_opacity(s, &o) == CSS_OPACITY_SET &&
++			o <= 0) ||
++		css_computed_visibility(s) == CSS_VISIBILITY_HIDDEN ||
++		css_computed_display_static(s) == CSS_DISPLAY_NONE);
++}
++
++/* Unit 996: an element whose own animations have ended and last is styled
++ * again, with the declarations of their final keyframes. */
++static css_error anim_restyle(nscss_select_ctx *ctx, dom_node *n,
++		const css_media *media, const css_unit_ctx *unit_len_ctx,
++		const css_stylesheet *inline_style, css_select_results **styles)
++{
++	struct vb_anim_end end[VB_ANIM_MAX];
++	css_select_results *again = NULL;
++	css_stylesheet *sheet = NULL;
++	css_error error = CSS_OK;
++	char *text = NULL;
++	size_t len = 0, before;
++	bool found = false, slow = false;
++	int i, count;
++
++	count = vb_anim_ended(ctx->produced_custom_env, ctx->parent_custom_env,
++			end);
++	if (count == 0)
++		return CSS_OK;
++
++	/* what do the keyframes of those names say, in this tree and for
++	 * these media? */
++	for (i = 0; i < count; i++) {
++		size_t k = strlen(end[i].hex);
++		char *name = malloc(k + 8);
++
++		if (name == NULL)
++			continue;
++		memcpy(name, "-vb-k-", 6);
++		memcpy(name + 6, end[i].hex, k);
++		if (lwc_intern_string(name, k + 6, &anim_class[anim_classes]) ==
++				lwc_error_ok)
++			anim_classes++;
++		free(name);
++	}
++	anim_subject = n;
++	error = nscss_select(ctx, n, media, unit_len_ctx, inline_style, &again);
++	anim_subject = NULL;
++	while (anim_classes > 0)
++		lwc_string_unref(anim_class[--anim_classes]);
++	if (error != CSS_OK || again == NULL)
++		goto out;
++	css_select_results_destroy(*styles);
++	*styles = again;
++	again = NULL;
++
++	/* its style attribute first, as the style is selected with one sheet
++	 * for it */
++	if (inline_style != NULL) {
++		dom_string *s = NULL;
++
++		if (dom_element_get_attribute(n, corestring_dom_style, &s) ==
++				DOM_NO_ERR && s != NULL) {
++			size_t k = dom_string_byte_length(s);
++			char *closed = macsurf_css_close(dom_string_data(s), k,
++					&k);
++
++			text = malloc(k + 3);
++			if (text != NULL) {
++				memcpy(text, closed != NULL ? closed :
++						dom_string_data(s), k);
++				/* (the space: after a lone '\\' at the end) */
++				memcpy(text + k, " ;", 3);
++				len = k + 2;
++			}
++			free(closed);
++			dom_string_unref(s);
++		}
++		if (text == NULL)
++			goto out;
++	}
++	before = len;
++	for (i = 0; i < count; i++) {
++		if (!anim_frame(ctx->produced_custom_env, &end[i], &text, &len))
++			continue;
++		found = true;
++		slow |= end[i].slow;
++	}
++	if (!found || len == before)
++		goto out;
++	sheet = nscss_create_inline_style((const uint8_t *) text, len, "UTF-8",
++			nsurl_access(ctx->base_url), ctx->quirks);
++	if (sheet == NULL)
++		goto out;
++	error = nscss_select(ctx, n, media, unit_len_ctx, sheet, &again);
++	if (error == CSS_OK && again != NULL) {
++		/* a message that goes after some seconds is there to be read:
++		 * nothing takes it away later, but never seen is worse */
++		if (slow && anim_hides(again) && !anim_hides(*styles)) {
++			css_select_results_destroy(again);
++		} else {
++			css_select_results_destroy(*styles);
++			*styles = again;
++		}
++	}
++	css_stylesheet_destroy(sheet);
++out:
++	free(text);
++	for (i = 0; i < count; i++)
++		free(end[i].hex);
++	return error;
++}
++
++static css_select_results *nscss_get_style_inner(nscss_select_ctx *ctx,
++		dom_node *n, const css_media *media,
++		const css_unit_ctx *unit_len_ctx,
++		const css_stylesheet *inline_style)
++{
++	css_computed_style *composed;
++	css_select_results *styles = NULL;
++	int pseudo_element;
++	css_error error;
++
++	error = nscss_select(ctx, n, media, unit_len_ctx, inline_style,
++			&styles);
++	if (vb_anim_seen && error == CSS_OK && styles != NULL) {
++		error = anim_restyle(ctx, n, media, unit_len_ctx, inline_style,
++				&styles);
++		if (error != CSS_OK) {
++			css_select_results_destroy(styles);
++			return NULL;
++		}
++	}
+ 
+ 	if (error != CSS_OK || styles == NULL) {
+ 		/* Failed selecting partial style -- bail out */
+@@ -724,6 +903,25 @@
+ 		*n_classes = had;
+ 	}
+ 
++	/* Unit 996: and those of the keyframes it is asked for */
++	if (anim_subject != NULL && n == anim_subject) {
++		lwc_string **v;
++
++		had = *n_classes;
++		next = (next + 1) % 8;
++		v = realloc(ring[next].v, (had + anim_classes) * sizeof(*v));
++		if (v == NULL)
++			return CSS_OK;	/* as if there were no keyframes */
++		ring[next].v = v;
++		ring[next].cap = had + anim_classes;
++		for (i = 0; i < had; i++)
++			v[i] = (*classes)[i];
++		for (i = 0; i < anim_classes; i++)
++			v[had++] = lwc_string_ref(anim_class[i]);
++		*classes = v;
++		*n_classes = had;
++	}
++
+ 	return CSS_OK;
+ }
+ 
+@@ -1075,6 +1273,18 @@
+ 		return CSS_OK;
+ 	}
+ 
++	/* unit 996 */
++	if (anim_subject != NULL && n == anim_subject) {
++		uint32_t i;
++
++		for (i = 0; i < anim_classes; i++) {
++			if (name == anim_class[i]) {
++				*match = true;
++				return CSS_OK;
++			}
++		}
++	}
++
+ 	err = dom_element_has_class(n, name, match);
+ 
+ 	assert(err == DOM_NO_ERR);

@@ -41085,3 +41085,31 @@ They are 3 ms apart now, and the order is Chromium's (p1, m1, p2).
 **Check.** QC-995-followups on 995: `22/25 inrange-empty: false, not true; slotchange-on-host: 1, not 0; transition-cancelable: false, not true`; with 1002 `25/25`. JS-991-transitions on 995: `27/28 bubbles`; with 1002 `28/28`. In Chromium: 24/25 (the layout bound), 28/28, 39/39.
 
 **Gate.** gate1002.log exit 0, on the stack through the unit before it.
+
+## 2027-01-02 -- unit 996: what an animation ends on is shown
+
+**What was wrong.** Pages hide content with `opacity: 0` (or `visibility`, `transform`) and bring it in with `animation: x .5s forwards`. We showed none of it, ever: `css_rewrite.c` blanked the animation properties (`DROP_PROPS`), and libcss knows no `@keyframes`.
+
+**Now.** An animation that ends, with the fill mode `forwards` or `both`, leaves its element with the declarations of its final keyframe; direction and iteration count say whether that is the last or the first. Nothing moves: the end is there at once, as with transitions.
+
+**How.** The rule and its keyframes may be in different sheets, and a later rule, an `@media` or `!important` may take the animation away, so the rewriter cannot decide. It writes the animation properties as custom properties (`--vb-an*`) and each `@keyframes` as a rule for a class of its name that carries the first and the last keyframe as text. The cascade then finds an element's animations as it finds everything else. `select.c` (`anim_restyle`) reads them after the selection, selects again with the classes of those names, and a last time with the keyframes' text behind the style attribute's: above every rule, below `!important`. The reading of the values is in the new `css/anim_end.c`.
+
+**Two traps.** Custom properties are inherited and animations are not: the parent's are out of sight while an element's are read. And libcss gives the custom properties of a `::before` to its element, so the animation of a pseudo-element would have shown a hidden element: a rule's animations go to its selectors for elements only.
+
+**What it costs.** Rewriting 1.5 MB without animations: 59.5 ms before, 57.2 after (best of 15 in the simulator's compiler, the same text out). github.com's 3.8 MB: 215.9 and 217.3. An element with an ended animation is selected three times: 1,000 put in at once took some 24 ms before, about 50 the first times now.
+
+**Limits.** As before the unit: animations of `::before` and `::after`; a count that is no whole number (it ends between two keyframes); `animation: inherit`; `animation-composition`; a keyframes name with an escape in it. On purpose unchanged: infinite ones, those without `forwards`/`both`, ones that take over 60 s with their delay, and those with an `animation-timeline`. An animation that takes more than 1.5 s in all and hides its element at the end leaves it visible, as before the unit (added in review: a message that fades out after some seconds was gone before it was seen; nothing takes it away later).
+
+**Tests.** `JS-996-fadein` 79/79, Chromium the same (before: 27). Each of 15 parts taken out by itself makes it fail. In the checker build it and six neighbours are without a report; 400,000 random texts through the rewriter without a memory error.
+
+**Checks.** Seven live sites (discourse, github, gitlab, theregister, wporg, rte, youtube): the first screens are equal to the pixel before and after. The code was used on two of twelve sites: rte.ie (19 times) and meta.discourse.org (3).
+
+**Found on the way, not mended.** `macsurf__rewrite_inline_style` loses the recovered text when a style attribute also has a comment (`cur` is overwritten without `free`). libcss puts a pseudo-element rule's custom properties on its element.
+
+`JS-996-toast` holds the case added in review: 3/7 on the unit as it was delivered, 5/7 on the build before, 7/7 now and in Chromium.
+
+**Open.** An animated element inside an animated element with the same animation stays as before the unit (found after the review: libcss drops own custom properties that equal the parent's, patch 547, so the child seems to have no animation). Unit 1003 is to mend it.
+
+**Full check of the final form, against 1002.** 1,096 pages: 1,080 pictures equal, the others differ from run to run (times, loads on their way); no title worse, the same 10 pages with failed rows as before. Checker build: 685 pages, 44 live sites without a report; of 17 random sessions only 108 ends, on the known stack limit of that build (300 boxes deep). 121 slow pages clean.
+
+**Gate.** gate996.log exit 0, on the stack through the unit before it.
