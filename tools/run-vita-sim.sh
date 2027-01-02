@@ -1609,6 +1609,7 @@ NET-js-1001-chain http://127.0.0.1:$HP/JS-1001-import-chain.html
 JS-1001-import-ring file:///app0:/testpages/JS-1001-import-ring.html
 JS-1001-qc995 file:///app0:/testpages/JS-1001-qc995.html
 NET-js-1001-held http://127.0.0.1:$HP/JS-1001-held.html
+JS-1007-hidden-image file:///app0:/testpages/JS-1007-hidden-image.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6100,6 +6101,10 @@ echo "  NET-js-1001-held (JS-1001-held): ${h1001:-no result} (gw title: H1001: n
 q1001=$(pgseg JS-1001-qc995 | grep -o 'gw title: Q1001: .*' | tail -1); w1001="gw title: Q1001: S inner:OS IH:OS outer:OS / inner:IS R a1+a2+a4 none a1+a2 true true"
 echo "  JS-1001-qc995: ${q1001:-no result} ($w1001)"
 [ "$q1001" = "$w1001" ] || fail "slotchange or radio groups other than in Chromium (JS-1001-qc995)"
+# Unit 1007: a page that is measured early does not wait for its hidden images
+p1007=$(pgseg JS-1007-hidden-image | grep -o "gw title: H1007: .*" | tail -1)
+echo "  JS-1007-hidden-image: ${p1007:-no result} (gw title: H1007: 7/7)" | cut -c1-400
+[ "$p1007" = "gw title: H1007: 7/7" ] || fail "a hidden image at the end of the parse of a measured page (JS-1007-hidden-image)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

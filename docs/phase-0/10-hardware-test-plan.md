@@ -41165,3 +41165,19 @@ A frame that was taken out keeps its document for a moment without a window; its
 **One report, not explained.** Session 201 ended once with "unknown-crash" in `list_del` (QuickJS, an atom freed as a frame's runtime went), a write that the same report shows to be inside a live block of memory (all its shadow bytes are valid). Five more runs of 201 on this build had no report: three to the end, and two cut off by a time limit on the page where it happened. It was not seen in any earlier check. Look at it first if it comes again.
 
 **Gate.** gate1001.log exit 0, on the stack through the unit before it.
+
+## 2027-01-02 -- unit 1007: a page does not wait for its hidden images to be shown
+
+**What was wrong.** hackaday.com stayed blank. A script that measures the page during the parse has its boxes made early (unit 771). An `<img>` with `display: none` is fetched then and counts in the page's `base.active`, to hold window load back (patch 251). At the end of the parse the conversion waited for that count, and when the picture was there nobody started it again: loading for ever, nothing shown, no title. It takes only an early `offsetHeight` and one hidden image still on its way.
+
+**Now.** `html_blocking_active()` leaves these images out (`html_image_hidden_active()`), as 771 did with those that have a box. Window load still waits for them.
+
+**Tests.** `JS-1007-hidden-image` 7/7, Chromium the same; before: blank, no title. hackaday.com against Chromium: similarity .13/.13/.10 before, .95/.87/.97 after. With a local server the hidden image answered with 200, 204, a cut connection, a redirect to a 404 and 200 after 6 s: blank before in all five, loads in all now.
+
+**Seen, not mended.** A PNG cut off after 4 bytes fires load (Chromium: error). An `<img>` inside a hidden parent is never fetched.
+
+**Checks.** Not the full wide check, for time: the 148 test pages with pictures against 1001 (titles the same but for two that vary from run to run, the same pictures outside the status bar but for those and a counter), and the checker build on 12 pages of pictures and early measurements and on 16 live sites: no report but one.
+
+**That one: hackaday.com, now that it loads, leaks 409 bytes in 16 pieces** (`html_rl_rs_tokens` from `html_rl_rootscope_build`, the rules for the root element, unit 945). Not from this unit, which does not touch that code; before, the page never got that far. Not mended.
+
+**Gate.** gate1007.log exit 0, on the stack through the unit before it.
