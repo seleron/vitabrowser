@@ -1,0 +1,451 @@
+# netsurf: animations of ::before and ::after end, too (patch 1003)
+# Generated 2027-01-02
+# Base: seleron/vitabrowser (patch stack through 1002)
+#
+# What patch 996 does for elements, now for ::before, ::after and ::backdrop:
+# an animation of theirs that has ended shows its final keyframe. libcss keeps
+# their custom properties apart, so css_rewrite.c leaves the animations in the
+# rules they stand in, and select.c hands libcss the keyframes' declarations for
+# each of them. A slow one that would hide its pseudo-element leaves it, as with
+# elements, without touching the others.
+#
+# getComputedStyle(el, "::before").getPropertyValue("--x") reads the
+# pseudo-element's.
+#
+# macsurf__rewrite_inline_style lost the recovered text of a style attribute that
+# had a comment, too.
+diff --git a/content/handlers/css/css_rewrite.c b/content/handlers/css/css_rewrite.c
+--- a/content/handlers/css/css_rewrite.c
++++ b/content/handlers/css/css_rewrite.c
+@@ -8410,6 +8410,7 @@
+ 	/* unit 792: comments go first, as in the sheet chain */
+ 	next = macsurf_css_uncomment(src, src_size, &next_size);
+ 	if (next != NULL) {
++		if (cur != NULL) free(cur);	/* unit 1003 */
+ 		cur = next;
+ 		cur_size = next_size;
+ 		src = (const char *)cur;
+@@ -9849,41 +9850,12 @@
+ 	free(v.p);
+ }
+ 
+-/* Is the selector s[a, b) one of a pseudo-element? (::slotted() and ::part()
+- * are elements.) */
+-static bool anim_of_pseudo(const char *s, size_t a, size_t b)
+-{
+-	static const char *const old[] = { "before", "after", "first-line",
+-			"first-letter" };
+-	size_t k, e;
+-	int o;
+-
+-	for (k = nest_scan(s, a, b, ":"); k < b; k = nest_scan(s, k, b, ":")) {
+-		bool two = k + 1 < b && s[k + 1] == ':';
+-
+-		k += two ? 2 : 1;
+-		for (e = k; e < b && macsurf__ident_byte(s[e]); e++)
+-			;
+-		if (two && !(e - k == 7 && strncasecmp(s + k, "slotted", 7) == 0)
+-				&& !(e - k == 4 &&
+-				strncasecmp(s + k, "part", 4) == 0))
+-			return true;
+-		for (o = 0; !two && o < 4; o++)
+-			if (strlen(old[o]) == e - k &&
+-					strncasecmp(s + k, old[o], e - k) == 0)
+-				return true;
+-	}
+-	return false;
+-}
+-
+ /* A style rule, its selector s[a, open) and its block to the '}' at end */
+ static void anim_rule(const char *s, size_t a, size_t open, size_t end,
+ 		struct nest_sb *out)
+ {
+-	struct nest_sb own = { NULL, 0, 0, false }, sel = { NULL, 0, 0, false };
+-	struct nest_sb rest = { NULL, 0, 0, false };
++	struct nest_sb own = { NULL, 0, 0, false }, rest = { NULL, 0, 0, false };
+ 	size_t i = open + 1, da, colon, db, e;
+-	bool pseudo = false;
+ 
+ 	while (anim_next_decl(s, &i, end, &da, &colon, &db)) {
+ 		enum vb_anim_which which;
+@@ -9898,33 +9870,14 @@
+ 			anim_put_decl(&own, which, s, colon + 1, db);
+ 		}
+ 	}
+-	/* libcss gives the custom properties of a ::before to its element:
+-	 * they go to the selectors of elements only */
+-	for (i = a; i < open; i = e + 1) {
+-		e = nest_scan(s, i, open, ",");
+-		if (anim_of_pseudo(s, i, e)) {
+-			pseudo = true;
+-			continue;
+-		}
+-		if (sel.n > 0)
+-			nest_puts(&sel, ",");
+-		nest_put(&sel, s + i, e - i);
+-	}
+ 	nest_put(out, s + a, open + 1 - a);
+ 	if (rest.n > 0)
+ 		nest_put(out, rest.p, rest.n);
+-	if (own.n > 0 && sel.n > 0) {
+-		if (pseudo) {
+-			nest_puts(out, "}");
+-			nest_put(out, sel.p, sel.n);
+-			nest_puts(out, "{");
+-		}
++	if (own.n > 0)
+ 		nest_put(out, own.p, own.n);
+-	}
+ 	nest_puts(out, "}");
+-	out->oom |= own.oom | sel.oom | rest.oom;
++	out->oom |= own.oom | rest.oom;
+ 	free(own.p);
+-	free(sel.p);
+ 	free(rest.p);
+ }
+ 
+diff --git a/content/handlers/css/select.c b/content/handlers/css/select.c
+--- a/content/handlers/css/select.c
++++ b/content/handlers/css/select.c
+@@ -498,9 +498,18 @@
+ /* Unit 996: the element whose animations' keyframes are looked up, and the
+  * classes their rules are for (css/anim_end.h); NULL but for that selection */
+ static dom_node *anim_subject = NULL;
+-static lwc_string *anim_class[VB_ANIM_MAX];
++/* unit 1003: the element and those of its pseudo-elements that are drawn */
++static const css_pseudo_element anim_of[] = { CSS_PSEUDO_ELEMENT_NONE,
++		CSS_PSEUDO_ELEMENT_BEFORE, CSS_PSEUDO_ELEMENT_AFTER,
++		CSS_PSEUDO_ELEMENT_BACKDROP };
++#define ANIM_OF 4
++static lwc_string *anim_class[ANIM_OF * VB_ANIM_MAX];
+ static uint32_t anim_classes = 0;
+ 
++/* exported variables documented in css/select.h */
++css_custom_env **nscss_pseudo_env = NULL;
++css_pseudo_element nscss_pseudo_env_of = CSS_PSEUDO_ELEMENT_NONE;
++
+ /* the partial style of an element, and its custom properties in ctx */
+ static css_error nscss_select(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media, const css_unit_ctx *unit_len_ctx,
+@@ -518,8 +527,10 @@
+ 	visited_memo_subject = n;	/* patch 558 */
+ 	visited_memo_state = -1;
+ 	css_hint_set_env(ctx->parent_custom_env);	/* unit 845 */
++	css_select_ctx_want_pseudo_envs(ctx->ctx, nscss_pseudo_env != NULL);
+ 	error = css_select_style(ctx->ctx, n, unit_len_ctx, media, inline_style,
+ 			&selection_handler, ctx, styles);
++	css_select_ctx_want_pseudo_envs(ctx->ctx, false);
+ 	css_hint_set_env(NULL);
+ 	visited_memo_subject = NULL;	/* patch 558 */
+ 	visited_memo_state = -1;
+@@ -569,10 +580,9 @@
+ 	return t != NULL;
+ }
+ 
+-/* does this style hide its element? */
+-static bool anim_hides(const css_select_results *r)
++/* does this style hide what it is for? */
++static bool anim_hides(const css_computed_style *s)
+ {
+-	const css_computed_style *s = r->styles[CSS_PSEUDO_ELEMENT_NONE];
+ 	css_fixed o = INTTOFIX(1);
+ 
+ 	return s != NULL && ((css_computed_opacity(s, &o) == CSS_OPACITY_SET &&
+@@ -581,40 +591,76 @@
+ 		css_computed_display_static(s) == CSS_DISPLAY_NONE);
+ }
+ 
++/* the text of an element's style attribute, closed, for more behind it */
++static bool anim_style_attr(dom_node *n, char **text, size_t *len)
++{
++	dom_string *s = NULL;
++	char *closed;
++	size_t k;
++
++	if (dom_element_get_attribute(n, corestring_dom_style, &s) !=
++			DOM_NO_ERR || s == NULL)
++		return false;
++	k = dom_string_byte_length(s);
++	closed = macsurf_css_close(dom_string_data(s), k, &k);
++	*text = malloc(k + 3);
++	if (*text != NULL) {
++		memcpy(*text, closed != NULL ? closed : dom_string_data(s), k);
++		/* (the space: after a lone '\\' at the end) */
++		memcpy(*text + k, " ;", 3);
++		*len = k + 2;
++	}
++	free(closed);
++	dom_string_unref(s);
++	return *text != NULL;
++}
++
+ /* Unit 996: an element whose own animations have ended and last is styled
+- * again, with the declarations of their final keyframes. */
++ * again, with the declarations of their final keyframes. Unit 1003: and so are
++ * its pseudo-elements. */
+ static css_error anim_restyle(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media, const css_unit_ctx *unit_len_ctx,
+ 		const css_stylesheet *inline_style, css_select_results **styles)
+ {
+-	struct vb_anim_end end[VB_ANIM_MAX];
++	struct vb_anim_end end[ANIM_OF][VB_ANIM_MAX];
++	css_stylesheet *sheet[ANIM_OF] = { NULL };
+ 	css_select_results *again = NULL;
+-	css_stylesheet *sheet = NULL;
+ 	css_error error = CSS_OK;
+-	char *text = NULL;
+-	size_t len = 0, before;
+-	bool found = false, slow = false;
+-	int i, count;
+-
+-	count = vb_anim_ended(ctx->produced_custom_env, ctx->parent_custom_env,
+-			end);
+-	if (count == 0)
++	bool found = false, less, slow[ANIM_OF] = { false };
++	int i, k, count[ANIM_OF], all = 0;
++
++	count[0] = all = vb_anim_ended(ctx->produced_custom_env,
++			ctx->parent_custom_env, end[0]);
++	for (k = 1; k < ANIM_OF; k++) {
++		css_custom_env *env = (*styles)->styles[anim_of[k]] == NULL ?
++				NULL : css_select_ctx_pseudo_env(ctx->ctx,
++						anim_of[k]);
++
++		count[k] = vb_anim_ended(env, ctx->produced_custom_env, end[k]);
++		all += count[k];
++		if (env != NULL)
++			css_custom_env_unref(env);
++	}
++	if (all == 0)
+ 		return CSS_OK;
+ 
+ 	/* what do the keyframes of those names say, in this tree and for
+ 	 * these media? */
+-	for (i = 0; i < count; i++) {
+-		size_t k = strlen(end[i].hex);
+-		char *name = malloc(k + 8);
+-
+-		if (name == NULL)
+-			continue;
+-		memcpy(name, "-vb-k-", 6);
+-		memcpy(name + 6, end[i].hex, k);
+-		if (lwc_intern_string(name, k + 6, &anim_class[anim_classes]) ==
+-				lwc_error_ok)
+-			anim_classes++;
+-		free(name);
++	for (k = 0; k < ANIM_OF; k++) {
++		for (i = 0; i < count[k]; i++) {
++			size_t l = strlen(end[k][i].hex);
++			char *name = malloc(l + 6);
++
++			if (name == NULL)
++				continue;
++			memcpy(name, "-vb-k-", 6);
++			memcpy(name + 6, end[k][i].hex, l);
++			if (lwc_intern_string(name, l + 6,
++					&anim_class[anim_classes]) ==
++					lwc_error_ok)
++				anim_classes++;
++			free(name);
++		}
+ 	}
+ 	anim_subject = n;
+ 	error = nscss_select(ctx, n, media, unit_len_ctx, inline_style, &again);
+@@ -627,60 +673,72 @@
+ 	*styles = again;
+ 	again = NULL;
+ 
+-	/* its style attribute first, as the style is selected with one sheet
+-	 * for it */
+-	if (inline_style != NULL) {
+-		dom_string *s = NULL;
+-
+-		if (dom_element_get_attribute(n, corestring_dom_style, &s) ==
+-				DOM_NO_ERR && s != NULL) {
+-			size_t k = dom_string_byte_length(s);
+-			char *closed = macsurf_css_close(dom_string_data(s), k,
+-					&k);
+-
+-			text = malloc(k + 3);
+-			if (text != NULL) {
+-				memcpy(text, closed != NULL ? closed :
+-						dom_string_data(s), k);
+-				/* (the space: after a lone '\\' at the end) */
+-				memcpy(text + k, " ;", 3);
+-				len = k + 2;
+-			}
+-			free(closed);
+-			dom_string_unref(s);
+-		}
+-		if (text == NULL)
+-			goto out;
+-	}
+-	before = len;
+-	for (i = 0; i < count; i++) {
+-		if (!anim_frame(ctx->produced_custom_env, &end[i], &text, &len))
++	for (k = 0; k < ANIM_OF; k++) {
++		char *text = NULL;
++		size_t len = 0;
++		bool any = false;
++
++		/* its style attribute first, as the style is selected with
++		 * one sheet for it */
++		if (count[k] == 0 || (k == 0 && inline_style != NULL &&
++				!anim_style_attr(n, &text, &len)))
+ 			continue;
+-		found = true;
+-		slow |= end[i].slow;
++		for (i = 0; i < count[k]; i++)
++			if (anim_frame(ctx->produced_custom_env, &end[k][i],
++					&text, &len)) {
++				any = true;
++				slow[k] |= end[k][i].slow;
++			}
++		if (any)
++			sheet[k] = nscss_create_inline_style(
++					(const uint8_t *) text, len, "UTF-8",
++					nsurl_access(ctx->base_url),
++					ctx->quirks);
++		free(text);
++		found |= sheet[k] != NULL;
+ 	}
+-	if (!found || len == before)
+-		goto out;
+-	sheet = nscss_create_inline_style((const uint8_t *) text, len, "UTF-8",
+-			nsurl_access(ctx->base_url), ctx->quirks);
+-	if (sheet == NULL)
+-		goto out;
+-	error = nscss_select(ctx, n, media, unit_len_ctx, sheet, &again);
+-	if (error == CSS_OK && again != NULL) {
++	while (found) {
++		for (k = 1; k < ANIM_OF; k++)
++			css_select_ctx_set_pseudo_style(ctx->ctx, anim_of[k],
++					sheet[k]);
++		error = nscss_select(ctx, n, media, unit_len_ctx,
++				sheet[0] != NULL ? sheet[0] : inline_style,
++				&again);
++		for (k = 1; k < ANIM_OF; k++)
++			css_select_ctx_set_pseudo_style(ctx->ctx, anim_of[k],
++					NULL);
++		if (error != CSS_OK || again == NULL)
++			break;
+ 		/* a message that goes after some seconds is there to be read:
+ 		 * nothing takes it away later, but never seen is worse */
+-		if (slow && anim_hides(again) && !anim_hides(*styles)) {
+-			css_select_results_destroy(again);
+-		} else {
++		less = false;
++		found = false;
++		for (k = 0; k < ANIM_OF; k++) {
++			if (sheet[k] != NULL && slow[k] &&
++			    anim_hides(again->styles[anim_of[k]]) &&
++			    !anim_hides((*styles)->styles[anim_of[k]])) {
++				css_stylesheet_destroy(sheet[k]);
++				sheet[k] = NULL;
++				less = true;
++			}
++			found |= sheet[k] != NULL;
++		}
++		if (!less) {
+ 			css_select_results_destroy(*styles);
+ 			*styles = again;
++			break;
+ 		}
++		/* without those; if none is left, it is as it was */
++		css_select_results_destroy(again);
++		again = NULL;
+ 	}
+-	css_stylesheet_destroy(sheet);
+ out:
+-	free(text);
+-	for (i = 0; i < count; i++)
+-		free(end[i].hex);
++	for (k = 0; k < ANIM_OF; k++) {
++		if (sheet[k] != NULL)
++			css_stylesheet_destroy(sheet[k]);
++		for (i = 0; i < count[k]; i++)
++			free(end[k][i].hex);
++	}
+ 	return error;
+ }
+ 
+@@ -709,6 +767,15 @@
+ 		/* Failed selecting partial style -- bail out */
+ 		return NULL;
+ 	}
++	if (nscss_pseudo_env != NULL) {		/* unit 1003 */
++		if (*nscss_pseudo_env != NULL)
++			css_custom_env_unref(*nscss_pseudo_env);
++		*nscss_pseudo_env = css_select_ctx_pseudo_env(ctx->ctx,
++				nscss_pseudo_env_of);
++		if (*nscss_pseudo_env == NULL)	/* as its element's */
++			*nscss_pseudo_env = css_custom_env_ref(
++					ctx->produced_custom_env);
++	}
+ 
+ 	/* If there's a parent style, compose with partial to obtain
+ 	 * complete computed style for element */
+diff --git a/content/handlers/css/select.h b/content/handlers/css/select.h
+--- a/content/handlers/css/select.h
++++ b/content/handlers/css/select.h
+@@ -82,6 +82,12 @@
+ bool nscss_has(nscss_select_ctx *ctx, dom_node *n,
+ 		const struct css_selector_sellist *list, bool *match);
+ 
++/** unit 1003: when not NULL, each nscss_get_style() leaves there (for
++ * css_custom_env_unref()) the custom properties of this pseudo-element of the
++ * element it styled, in the place of what was there */
++extern css_custom_env **nscss_pseudo_env;
++extern css_pseudo_element nscss_pseudo_env_of;
++
+ css_select_results *nscss_get_style(nscss_select_ctx *ctx, dom_node *n,
+ 		const css_media *media,
+ 		const css_unit_ctx *unit_len_ctx,
+diff --git a/content/handlers/javascript/quickjs/macsurf_qjs.c b/content/handlers/javascript/quickjs/macsurf_qjs.c
+--- a/content/handlers/javascript/quickjs/macsurf_qjs.c
++++ b/content/handlers/javascript/quickjs/macsurf_qjs.c
+@@ -16140,12 +16140,16 @@
+ 	return v;
+ }
+ 
++/* unit 1003: css/select.h */
++extern css_custom_env **nscss_pseudo_env;
++extern css_pseudo_element nscss_pseudo_env_of;
++
+ /* A custom property: its computed value. */
+ static JSValue qjs_cs_custom(JSContext *ctx, const struct qjs_cs *cs,
+ 		const char *name)
+ {
+ 	struct cv_source src;
+-	css_custom_env *env;
++	css_custom_env *env, *own = NULL;
+ 	lwc_string *key = NULL;
+ 	char *text = NULL;
+ 	JSValue v;
+@@ -16156,6 +16160,17 @@
+ 	 * qjs_cs_source() selected for an element with no box is kept. */
+ 	env = src.box != NULL ? src.box->custom_env :
+ 			g_cs_last.node == src.node ? g_cs_last.env : NULL;
++	/* unit 1003: a pseudo-element's own are kept nowhere (few ask): its
++	 * element is styled once more, parents first and itself last */
++	if (src.pseudo && !src.absent) {
++		qjs_cs_forget();
++		nscss_pseudo_env = &own;
++		nscss_pseudo_env_of = cs->pseudo;
++		(void) qjs_cs_select(ctx, (struct html_content *) src.html,
++				src.node);
++		nscss_pseudo_env = NULL;
++		env = own;
++	}
+ 	if (env != NULL && lwc_intern_string(name, strlen(name), &key) ==
+ 			lwc_error_ok) {
+ 		(void) css_custom_env_text(env, key, &text);
+@@ -16163,6 +16178,8 @@
+ 	}
+ 	v = JS_NewString(ctx, text != NULL ? text : "");
+ 	free(text);
++	if (own != NULL)
++		css_custom_env_unref(own);
+ 	return v;
+ }
+ 

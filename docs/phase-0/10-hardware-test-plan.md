@@ -41113,3 +41113,28 @@ They are 3 ms apart now, and the order is Chromium's (p1, m1, p2).
 **Full check of the final form, against 1002.** 1,096 pages: 1,080 pictures equal, the others differ from run to run (times, loads on their way); no title worse, the same 10 pages with failed rows as before. Checker build: 685 pages, 44 live sites without a report; of 17 random sessions only 108 ends, on the known stack limit of that build (300 boxes deep). 121 slow pages clean.
 
 **Gate.** gate996.log exit 0, on the stack through the unit before it.
+
+## 2027-01-02 -- unit 1003: custom properties and animations of `::before` and `::after`
+
+**What was wrong.** Three things.
+- A rule for a pseudo-element gave its custom properties to the element: `.a::before { --x: red }` changed `var(--x)` in `.a` and in all that is in it, and `::before` and `::after` overwrote each other's. Tailwind sets `--tw-content` that way.
+- 996 showed the end of animations of elements only, and not of an animated element inside another: libcss drops an element's own custom property when its parent has the same (patch 547), and 996 took that for "no animation".
+- A style attribute whose text was both repaired and had a comment lost the repaired copy.
+
+**Now.** libcss (`cascade_style`, `css_select__pseudo_envs`) keeps the definitions of a pseudo-element's rules apart. They inherit the element's, and the pseudo-element's `var()` read them. An ended animation of `::before`, `::after` or `::backdrop` shows its final keyframe (`anim_restyle` in `select.c`), with 996's rule for slow ones that hide. `getComputedStyle(el, "::before").getPropertyValue("--x")` gives the pseudo-element's value. Animations (`--vb-an*`) are kept though the parent has the same.
+
+**What it costs.** `*, ::before, ::after { --tw-...: 0 }` matches the pseudo-elements of every element, mostly for nothing. The first version worked all of them out: the first layout of 1,500 blocks under 50 such definitions took 110-123 ms instead of 81-89. Now they are noted, and worked out only where a `var()` or an animation needs them: best of 8, 77 ms (996: 82), and 70 (69) without `::before` rules.
+
+**Patch 547 still holds.** On that page, kept properties and environments: 10,517 in 6,010 before, 11,517 in 7,010 after. The 1,000 more are the `::before` environments in use, where `*::before { --tw-v3: 0 }` now rightly hides the element's own `--tw-v3`.
+
+**Limits.** A script that reads a custom property of a pseudo-element has its element styled once more, each time. `::first-line` and `::first-letter` are not touched by animations. The limits of 996 stay, but for pseudo-elements and nesting.
+
+**Tests.** `JS-1003-pseudo` 76/76, Chromium the same (before: 41). Each of nine parts taken out by itself makes it fail. `JS-996-fadein` 79/79, `JS-996-toast` 7/7. 95 neighbouring pages: the titles of 93 are the same with 996's build, the other two are this unit's page and `JS-996-toast`, which that build is too old for.
+
+**Checks.** Ten pages in the checker build without a report. 400,000 random texts through both rewriters without a report, leaks included; before the third repair such a run lost 27,786 blocks. Seven live sites (discourse, github, gitlab, rte, wporg, theregister, nodejs): first screens equal to the pixel.
+
+**Full check of the final form, against 996.** 1,097 pages: 1,080 pictures equal, the others differ from run to run (times, loads on their way); no title worse, the same 10 pages with failed rows as before. Checker build: 686 pages, 44 live sites and 17 random sessions without a report (108, which mostly ends on the stack limit of that build, got through). 121 slow pages clean. The changed libcss files and css/select.c compile for the Vita.
+
+**The first gate was red**, in `JS-945-root-style` only (60/66): under load a size read straight after the page is rebuilt is sometimes all zeros. Builds 980, 1002, 996 and this one, run side by side on a busy machine, fail the same way (63 to 65 of 66). It is an old fault, not mended here, and in the queue. The gate was run again on a quieter machine.
+
+**Gate.** gate1003.log exit 0, on the stack through the unit before it.

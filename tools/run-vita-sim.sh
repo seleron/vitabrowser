@@ -1603,6 +1603,7 @@ NET-js-994 http://127.0.0.1:$HP/JS-994-import-left.html
 QC-995-followups file:///app0:/testpages/QC-995-followups.html
 JS-996-fadein file:///app0:/testpages/JS-996-fadein.html
 JS-996-toast file:///app0:/testpages/JS-996-toast.html
+JS-1003-pseudo file:///app0:/testpages/JS-1003-pseudo.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6070,6 +6071,10 @@ echo "  JS-996-fadein: ${f996:-no result} (gw title: L996: 79/79)" | cut -c1-400
 t996=$(pgseg JS-996-toast | grep -o "gw title: T996: .*" | tail -1)
 echo "  JS-996-toast: ${t996:-no result} (gw title: T996: 7/7)" | cut -c1-400
 [ "$t996" = "gw title: T996: 7/7" ] || fail "what an animation hides only after some seconds (JS-996-toast)"
+# Unit 1003: ::before and ::after have custom properties and ended animations of their own; animated elements in others
+p1003=$(pgseg JS-1003-pseudo | grep -o "gw title: L1003: .*" | tail -1)
+echo "  JS-1003-pseudo: ${p1003:-no result} (gw title: L1003: 76/76)" | cut -c1-400
+[ "$p1003" = "gw title: L1003: 76/76" ] || fail "custom properties and animations of pseudo-elements (JS-1003-pseudo)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:

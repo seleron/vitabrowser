@@ -1,0 +1,502 @@
+# libcss: ::before and ::after have custom properties of their own (patch 1003)
+# Generated 2027-01-02
+# Base: seleron/vitabrowser (patch stack through 1002)
+#
+# A rule for a pseudo-element gave its custom properties to the element:
+# ".a::before { --x: red }" changed var(--x) in .a and in all that is in it, and
+# ::after and ::before overwrote each other's. Such a rule's definitions are now
+# noted for its pseudo-element, and the pseudo-element gets an environment that
+# inherits the element's, which its var()s read. It is made only if something
+# needs it (a var() of its rules, an animation for the client, or a client that
+# asks): "*, ::before, ::after { --tw-...: 0 }" of Tailwind matches every
+# element's, mostly for nothing.
+#
+# For the client: css_select_ctx_pseudo_env() and
+# css_select_ctx_want_pseudo_envs() to read them, css_select_ctx_set_pseudo_style()
+# for declarations as strong as a style attribute, for a pseudo-element.
+#
+# Patch 547 drops an element's own custom property that is the same as its
+# parent's. For --vb-an* (the client's animations, patch 996) "the same" is not
+# "none": an animated element in another stayed hidden. Those are kept.
+diff --git a/include/libcss/select.h b/include/libcss/select.h
+--- a/include/libcss/select.h
++++ b/include/libcss/select.h
+@@ -384,6 +384,29 @@
+ css_custom_env *css_select_ctx_take_custom_env(css_select_ctx *ctx);
+ 
+ /**
++ * VitaBrowser unit 1003: the custom properties of a pseudo-element, after
++ * css_select_style() for its element and until the next one. A pseudo-element
++ * inherits the element's; NULL: its rules define none, or nothing needed them
++ * (a var() of its own rules, or an animation, in "--vb-an...") and
++ * css_select_ctx_want_pseudo_envs() did not ask.
++ *
++ * \return a reference, for css_custom_env_unref()
++ */
++css_custom_env *css_select_ctx_pseudo_env(css_select_ctx *ctx,
++		css_pseudo_element pseudo);
++
++/** VitaBrowser unit 1003: have css_select_style() work out all of them? */
++void css_select_ctx_want_pseudo_envs(css_select_ctx *ctx, bool want);
++
++/**
++ * VitaBrowser unit 1003: an inline style sheet for a pseudo-element, as a style
++ * attribute is for its element, for css_select_style() from now on; borrowed.
++ * It makes no pseudo-element that no rule is about. NULL: none.
++ */
++void css_select_ctx_set_pseudo_style(css_select_ctx *ctx,
++		css_pseudo_element pseudo, const css_stylesheet *sheet);
++
++/**
+  * Take an additional reference to an environment. Returns env.
+  */
+ css_custom_env *css_custom_env_ref(css_custom_env *env);
+diff --git a/src/parse/custom_properties.c b/src/parse/custom_properties.c
+--- a/src/parse/custom_properties.c
++++ b/src/parse/custom_properties.c
+@@ -1381,6 +1381,15 @@
+ 	return on;
+ }
+ 
++/* Unit 1003: the client carries animations in custom properties of these names
++ * (NetSurf's css/anim_end.h). Animations are not inherited, so it asks whether
++ * an element has its own: one like its parent's is no copy to drop. */
++bool css__cp_name_is_kept(lwc_string *name)
++{
++	return lwc_string_length(name) >= 7 &&
++			memcmp(lwc_string_data(name), "--vb-an", 7) == 0;
++}
++
+ static void cp_env_drop_inherited_copies(css_cp_env *env)
+ {
+ 	uint32_t i, w = 0, before = env->used;
+@@ -1394,7 +1403,8 @@
+ 			    (pe = css__cp_env_find(env->inherited,
+ 					b->entry.name)) != NULL &&
+ 			    cp_tokens_same(pe->tokens, pe->n_tokens,
+-					b->entry.tokens, b->entry.n_tokens)) {
++					b->entry.tokens, b->entry.n_tokens) &&
++			    !css__cp_name_is_kept(b->entry.name)) {
+ 				if (b->owns_tokens)
+ 					css__cp_tokens_destroy(b->entry.tokens,
+ 							b->entry.n_tokens);
+@@ -2332,9 +2342,13 @@
+ 	memset(&scratch, 0, sizeof(scratch));
+ 	ok = true;
+ 
++	/* unit 1003: a pseudo-element's rules see its own custom properties */
+ 	error = substitute_tokens(dd->tokens, dd->n_tokens,
+ 			origin_sheet, ctx, state->inline_style,
+-			state->custom_env, 0, &scratch, &ok);
++			state->pseudo_envs != NULL && state->pseudo_envs->env[
++				state->current_pseudo] != NULL ?
++				state->pseudo_envs->env[state->current_pseudo] :
++				state->custom_env, 0, &scratch, &ok);
+ #ifdef MACSURF_DEBUG
+ 	{
+ 		extern void macsurf_debug_log_tracef(
+diff --git a/src/parse/custom_properties.h b/src/parse/custom_properties.h
+--- a/src/parse/custom_properties.h
++++ b/src/parse/custom_properties.h
+@@ -285,6 +285,10 @@
+  */
+ void css__cp_env_unref(css_cp_env *env);
+ 
++/** Unit 1003: is it one of the client's, which an element keeps though its
++ * parent has the same? */
++bool css__cp_name_is_kept(lwc_string *name);
++
+ /**
+  * Take an additional reference. Returns env for convenience.
+  */
+diff --git a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -105,6 +105,12 @@
+ 	css_cp_env *parent_custom_env;
+ 	css_cp_env *produced_custom_env;
+ 
++	/* unit 1003: those of its pseudo-elements, and the client's own
++	 * declarations for them; see select.h */
++	struct css_pseudo_envs *produced_pseudo_envs;
++	bool all_pseudo_envs;
++	const css_stylesheet *pseudo_style[CSS_PSEUDO_ELEMENT_COUNT];
++
+ 	/* VitaBrowser patch 696: the order of the sheets' cascade layers,
+ 	 * worked out by the first selection after the sheets change; NULL
+ 	 * when no author sheet uses layers. */
+@@ -208,6 +214,8 @@
+ extern uint32_t css__select_cv_calls;	/* patch 562 */
+ extern uint32_t css__select_cv_hits;
+ extern uint32_t css__select_cv_bytes;
++static css_error css_select__pseudo_envs(css_select_state *state,
++		css_select_ctx *ctx, const css_stylesheet *inline_style);
+ static css_error css_select__resolve_pending_vars(css_select_state *state,
+ 		css_select_ctx *ctx);
+ 
+@@ -229,6 +237,25 @@
+ }
+ 
+ 
++/* Unit 1003 */
++static struct css_pseudo_envs *css__pseudo_envs_ref(struct css_pseudo_envs *p)
++{
++	if (p != NULL)
++		p->refcount++;
++	return p;
++}
++
++static void css__pseudo_envs_unref(struct css_pseudo_envs *p)
++{
++	int i;
++
++	if (p == NULL || --p->refcount > 0)
++		return;
++	for (i = 0; i < CSS_PSEUDO_ELEMENT_COUNT; i++)
++		css__cp_env_unref(p->env[i]);
++	free(p);
++}
++
+ static css_error css__create_node_data(struct css_node_data **node_data)
+ {
+ 	struct css_node_data *nd;
+@@ -265,6 +292,7 @@
+ 		css__cp_env_unref(node_data->custom_env);
+ 		node_data->custom_env = NULL;
+ 	}
++	css__pseudo_envs_unref(node_data->pseudo_envs);	/* unit 1003 */
+ 
+ 	free(node_data);
+ }
+@@ -464,6 +492,7 @@
+ 		css__cp_env_unref(ctx->produced_custom_env);
+ 		ctx->produced_custom_env = NULL;
+ 	}
++	css__pseudo_envs_unref(ctx->produced_pseudo_envs);	/* unit 1003 */
+ 
+ 	if (ctx->default_style != NULL)
+ 		css_computed_style_destroy(ctx->default_style);
+@@ -904,6 +933,11 @@
+ 			css__cp_env_unref(node_data->custom_env);
+ 		node_data->custom_env = css__cp_env_ref(state->custom_env);
+ 	}
++	if (node_data->pseudo_envs != state->pseudo_envs) {	/* unit 1003 */
++		css__pseudo_envs_unref(node_data->pseudo_envs);
++		node_data->pseudo_envs =
++				css__pseudo_envs_ref(state->pseudo_envs);
++	}
+ 
+ 	/* Set selection results */
+ 	results = state->results;
+@@ -1323,6 +1357,10 @@
+ 		css__cp_env_unref(state->custom_env);
+ 		state->custom_env = NULL;
+ 	}
++	css__pseudo_envs_unref(state->pseudo_envs);	/* unit 1003 */
++	state->pseudo_envs = NULL;
++	free(state->pseudo_defs);
++	state->pseudo_defs = NULL;
+ 
+ 	if (state->revert != NULL) {
+ 		{ size_t i;
+@@ -1557,6 +1595,7 @@
+ 	void *parent = NULL, *dom_parent;
+ 	struct css_node_data *share;
+ 	bool reached;
++	bool pseudo_style = false;	/* unit 1003 */
+ 	/* patch 558: take the UA / user snapshots that 'revert' needs only
+ 	 * once a pass has shown this element needs them (see redo_revert). */
+ 	bool track_revert = false;
+@@ -1580,6 +1619,8 @@
+ 	}
+ 
+ 	css__select_calls++;	/* patch 558 census */
++	for (i = 0; i < CSS_PSEUDO_ELEMENT_COUNT; i++)	/* unit 1003 */
++		pseudo_style |= ctx->pseudo_style[i] != NULL;
+ 	dom_parent = parent;
+ 	/* patch 769: at the top of a shadow tree, too, there is something to
+ 	 * inherit from */
+@@ -1632,13 +1673,14 @@
+ 		state.node_data->flags |= CSS_NODE_FLAGS_HAS_HINTS;
+ 	}
+ 
+-	if (inline_style != NULL) {
++	if (inline_style != NULL || pseudo_style) {
+ 		state.node_data->flags |= CSS_NODE_FLAGS_HAS_INLINE_STYLE;
+ 	}
+ 
+ 	/* Check if we can share another node's style */
+-	if (ctx->scope != NULL && ctx->scope->n_reach > 0) {
+-		share = NULL;	/* patch 769 */
++	if ((ctx->scope != NULL && ctx->scope->n_reach > 0) || pseudo_style ||
++			ctx->all_pseudo_envs) {
++		share = NULL;	/* patch 769; unit 1003 */
+ 		error = CSS_OK;
+ 	} else
+ 	error = css_select_style__get_sharable_node_data(node, &state, &share);
+@@ -1664,6 +1706,7 @@
+ 				css__cp_env_unref(state.custom_env);
+ 			state.custom_env = css__cp_env_ref(share->custom_env);
+ 		}
++		state.pseudo_envs = css__pseudo_envs_ref(share->pseudo_envs);
+ #ifdef DEBUG_STYLE_SHARING
+ 		printf("style:\t%s\tSHARED!\n",
+ 				lwc_string_data(state.element.name));
+@@ -1844,6 +1887,31 @@
+ 		}
+ 	}
+ 
++	/* Unit 1003: the client's declarations for pseudo-elements, as strong as
++	 * a style attribute is for the element */
++	for (j = CSS_PSEUDO_ELEMENT_NONE + 1; pseudo_style &&
++			j < CSS_PSEUDO_ELEMENT_COUNT; j++) {
++		const css_stylesheet *sheet = ctx->pseudo_style[j];
++		const css_rule_selector *sel;
++
++		if (sheet == NULL || state.results->styles[j] == NULL ||
++				sheet->rule_count != 1 ||
++				sheet->rule_list->type != CSS_RULE_SELECTOR)
++			continue;
++		sel = (const css_rule_selector *) sheet->rule_list;
++		if (sel->style == NULL)
++			continue;
++		state.current_pseudo = j;
++		state.computed = state.results->styles[j];
++		state.current_specificity = CSS_LAYER_KEY_INLINE << 24;
++		state.current_specificity_important =
++				CSS_LAYER_KEY_INLINE << 24;
++		state.current_origin = CSS_ORIGIN_AUTHOR;
++		error = cascade_style(sel->style, &state);
++		if (error != CSS_OK)
++			goto cleanup;
++	}
++
+ 	/* fixes1268c (#167) - every rule has now contributed, so substitute
+ 	 * this element's own custom-property definitions, making them the
+ 	 * COMPUTED values its children will inherit. */
+@@ -1852,6 +1920,12 @@
+ 	if (error != CSS_OK)
+ 		goto cleanup;
+ 
++	if (state.n_pseudo_defs > 0) {		/* unit 1003 */
++		error = css_select__pseudo_envs(&state, ctx, inline_style);
++		if (error != CSS_OK)
++			goto cleanup;
++	}
++
+ 	/* fixes1268d (#167) - only now resolve the var()-referencing
+ 	 * declarations queued during cascading. Doing this here rather than
+ 	 * inside cascade_style is what lets a definition from a LATER rule
+@@ -1984,6 +2058,8 @@
+ 	if (ctx->produced_custom_env != NULL)
+ 		css__cp_env_unref(ctx->produced_custom_env);
+ 	ctx->produced_custom_env = css__cp_env_ref(state.custom_env);
++	css__pseudo_envs_unref(ctx->produced_pseudo_envs);	/* unit 1003 */
++	ctx->produced_pseudo_envs = css__pseudo_envs_ref(state.pseudo_envs);
+ 
+ 	error = css__set_node_data(node, &state, handler, pw);
+ 	if (error != CSS_OK) {
+@@ -3976,6 +4052,102 @@
+ 	return error;
+ }
+ 
++/* Unit 1003: note the definitions of a rule for the current pseudo-element */
++static css_error css_select__add_pseudo_defs(css_select_state *state,
++		css_deferred_decl *dd)
++{
++	css_pseudo_defs *d;
++
++	while (dd != NULL && !css__cp_decl_is_definition(dd))
++		dd = dd->next;
++	if (dd == NULL)
++		return CSS_OK;
++	if (state->n_pseudo_defs == state->pseudo_defs_alloc) {
++		uint32_t n = state->pseudo_defs_alloc == 0 ? 8 :
++				state->pseudo_defs_alloc * 2;
++
++		d = realloc(state->pseudo_defs, n * sizeof(*d));
++		if (d == NULL)
++			return CSS_NOMEM;
++		state->pseudo_defs = d;
++		state->pseudo_defs_alloc = n;
++	}
++	d = &state->pseudo_defs[state->n_pseudo_defs++];
++	d->first = dd;
++	d->specificity = state->current_specificity;
++	d->specificity_important = state->current_specificity_important;
++	d->origin = (uint8_t) state->current_origin;
++	d->pseudo = (uint8_t) state->current_pseudo;
++	return CSS_OK;
++}
++
++/* Unit 1003: the environments of the pseudo-elements that need one: a var() of
++ * theirs reads it, they have an animation for the client, or it asks for all.
++ * They inherit the element's, which is finalised. */
++static css_error css_select__pseudo_envs(css_select_state *state,
++		css_select_ctx *ctx, const css_stylesheet *inline_style)
++{
++	bool need[CSS_PSEUDO_ELEMENT_COUNT];
++	css_cp_env *env;
++	css_error error;
++	uint32_t i;
++	int j;
++
++	for (j = 0; j < CSS_PSEUDO_ELEMENT_COUNT; j++)
++		need[j] = ctx->all_pseudo_envs;
++	for (i = 0; i < state->n_pending; i++)
++		need[state->pending[i].pseudo] = true;
++	for (i = 0; i < state->n_pseudo_defs; i++) {
++		const css_pseudo_defs *d = &state->pseudo_defs[i];
++		const css_deferred_decl *dd;
++
++		for (dd = d->first; dd != NULL && !need[d->pseudo];
++				dd = dd->next)
++			need[d->pseudo] = css__cp_name_is_kept(dd->property);
++	}
++
++	for (i = 0; i < state->n_pseudo_defs; i++) {
++		const css_pseudo_defs *d = &state->pseudo_defs[i];
++		css_style style;
++
++		if (!need[d->pseudo])
++			continue;
++		if (state->pseudo_envs == NULL) {
++			state->pseudo_envs = calloc(1,
++					sizeof(*state->pseudo_envs));
++			if (state->pseudo_envs == NULL)
++				return CSS_NOMEM;
++			state->pseudo_envs->refcount = 1;
++		}
++		memset(&style, 0, sizeof(style));
++		style.deferred = d->first;
++		error = css__cp_env_add_style(
++				&state->pseudo_envs->env[d->pseudo], &style,
++				d->specificity, d->specificity_important,
++				d->origin);
++		if (error != CSS_OK)
++			return error;
++	}
++
++	for (j = 0; state->pseudo_envs != NULL &&
++			j < CSS_PSEUDO_ELEMENT_COUNT; j++) {
++		env = state->pseudo_envs->env[j];
++		if (env == NULL)
++			continue;
++		error = css__cp_env_set_inherited(&env, state->custom_env);
++		if (error == CSS_OK)
++			error = css__cp_env_finalise(env, NULL, ctx,
++					inline_style);
++		if (error != CSS_OK)
++			return error;
++		if (env->used == 0) {	/* nothing but what the element has */
++			css__cp_env_unref(env);
++			state->pseudo_envs->env[j] = NULL;
++		}
++	}
++	return CSS_OK;
++}
++
+ css_error cascade_style(const css_style *style, css_select_state *state)
+ {
+ 	css_style s = *style;
+@@ -3995,10 +4167,15 @@
+ 	 * MATCHED, and only for one whose enclosing @media applies
+ 	 * (mq_rule_good_for_media, called during selector matching). The
+ 	 * per-sheet store this replaces had neither fact available. */
+-	cperr = css__cp_env_add_style(&state->custom_env, style,
+-			state->current_specificity,
+-			state->current_specificity_important,
+-			(uint8_t) state->current_origin);
++	/* Unit 1003: a pseudo-element's rule defines them for the
++	 * pseudo-element; they went to the element, and to all in it. */
++	if (state->current_pseudo != CSS_PSEUDO_ELEMENT_NONE)
++		cperr = css_select__add_pseudo_defs(state, style->deferred);
++	else
++		cperr = css__cp_env_add_style(&state->custom_env, style,
++				state->current_specificity,
++				state->current_specificity_important,
++				(uint8_t) state->current_origin);
+ 	if (cperr != CSS_OK)
+ 		return cperr;
+ 
+@@ -4220,6 +4397,32 @@
+ 	return env;
+ }
+ 
++/* VitaBrowser unit 1003: see select.h */
++css_custom_env *css_select_ctx_pseudo_env(css_select_ctx *ctx,
++		css_pseudo_element pseudo)
++{
++	if (ctx == NULL || ctx->produced_pseudo_envs == NULL ||
++			(unsigned int) pseudo >= CSS_PSEUDO_ELEMENT_COUNT)
++		return NULL;
++	return css__cp_env_ref(ctx->produced_pseudo_envs->env[pseudo]);
++}
++
++/* VitaBrowser unit 1003: see select.h */
++void css_select_ctx_want_pseudo_envs(css_select_ctx *ctx, bool want)
++{
++	if (ctx != NULL)
++		ctx->all_pseudo_envs = want;
++}
++
++/* VitaBrowser unit 1003: see select.h */
++void css_select_ctx_set_pseudo_style(css_select_ctx *ctx,
++		css_pseudo_element pseudo, const css_stylesheet *sheet)
++{
++	if (ctx != NULL && pseudo > CSS_PSEUDO_ELEMENT_NONE &&
++			pseudo < CSS_PSEUDO_ELEMENT_COUNT)
++		ctx->pseudo_style[pseudo] = sheet;
++}
++
+ css_custom_env *css_custom_env_ref(css_custom_env *env)
+ {
+ 	return css__cp_env_ref(env);
+diff --git a/src/select/select.h b/src/select/select.h
+--- a/src/select/select.h
++++ b/src/select/select.h
+@@ -76,6 +76,25 @@
+ 			 CSS_NODE_FLAGS_PSEUDO_CLASS_VISITED),
+ } css_node_flags;
+ 
++/* VitaBrowser unit 1003: the custom properties of an element's
++ * pseudo-elements, for those whose rules define some. Each inherits from the
++ * element's. Shared by all who hold it. */
++struct css_pseudo_envs {
++	uint32_t refcount;
++	struct css_cp_env *env[CSS_PSEUDO_ELEMENT_COUNT];
++};
++
++/* Unit 1003: a rule's definitions for a pseudo-element, in cascade order. Most
++ * are for nothing ("*, ::before, ::after { --tw-...: 0 }"), so they wait here
++ * until something turns out to ask for them. */
++typedef struct css_pseudo_defs {
++	struct css_deferred_decl *first;	/* of the rule's list */
++	uint32_t specificity;
++	uint32_t specificity_important;
++	uint8_t origin;
++	uint8_t pseudo;
++} css_pseudo_defs;
++
+ struct css_node_data {
+ 	css_select_results partial;
+ 	css_bloom *bloom;
+@@ -88,6 +107,7 @@
+ 	 * INHERITED environment is the same object as ours, so two nodes
+ 	 * under different parents never trade environments. */
+ 	struct css_cp_env *custom_env;
++	struct css_pseudo_envs *pseudo_envs;	/* unit 1003; or NULL */
+ };
+ 
+ struct revert_data {
+@@ -168,6 +188,10 @@
+ 	 * its rule-scoped definitions. NULL until the first definition
+ 	 * arrives. New fields go at the END of this struct. */
+ 	struct css_cp_env *custom_env;
++	struct css_pseudo_envs *pseudo_envs;	/* unit 1003; or NULL */
++	css_pseudo_defs *pseudo_defs;		/* unit 1003 */
++	uint32_t n_pseudo_defs;
++	uint32_t pseudo_defs_alloc;
+ 
+ 	/* VitaBrowser patch 329: the cascade position of the declaration
+ 	 * being applied (current_seq) and the next free one (next_seq). A
