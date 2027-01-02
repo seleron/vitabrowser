@@ -41191,3 +41191,65 @@ A frame that was taken out keeps its document for a moment without a window; its
 **Tests.** `JS-1008-many-classes` 7/7, Chromium the same, and before too: the gate cannot see the leak. The checker build does: 64 pieces before, none after; hackaday.com and `JS-945-root-style` without a report. No full check of its own: five lines in one function that is called in one place.
 
 **Gate.** gate1008.log exit 0, on the stack through the unit before it.
+
+## 2027-01-02 -- unit 1005: a margin above a box that begins with a float; fourteen sites nobody had tried
+
+Simulator (build of 1003) against Chromium, 960x544, the Vita's user agent and
+fonts; screens 0, 1 and 3 down. Similarity is the scorecard's (0..1).
+
+| site | made with | screens 0 / 1 / 3 | text | what differs |
+|---|---|---|---|---|
+| books.toscrape.com | Bootstrap 3 shop | .98 .97 .93 | 1.0 | - |
+| allbirds.com | Shopify | .98 .89 .96 | (0) | menu icon drawn over the logo, card corners square; our words were not read, not looked into |
+| docusaurus.io/docs | Docusaurus | 1.0 .97 .95 | 1.0 | - |
+| vitepress.dev guide | VitePress | .96 .97 .95 | 1.0 | - |
+| squidfunk mkdocs-material | MkDocs | .91 .94 .53 | .98 | search field missing in the header, copy buttons, avatars square, 3rd screen 54px off |
+| tailwindcss.com | Next, Tailwind 4 | .55 .72 .47 | 1.0 | heading lines on top of each other, logos 0x0 |
+| startbootstrap.com | Bootstrap 5 | .51 .33 .35 | .80 | only the consent box (Chromium has it) |
+| smashingmagazine.com | magazine | .79 .83 .80 | .97 | search field cut, cookie box missing |
+| hackaday.com | WordPress | .13 .13 .10 | 0 | **blank for ever** |
+| phpbb.com/community | forum | - | - | bot wall on both sides, no comparison |
+| gov.uk/browse/driving | GOV.UK | .93 .48 .58 | 1.0 | 75px too high: **mended, now .99 .99 .96** |
+| bbcgoodfood.com | recipes | .52 .61 .61 | 1.0 | consent box: two columns stacked, U+FFFD for a no-break space |
+| met.ie | weather | .98 .95 .90 | 1.0 | - |
+| docs.readthedocs.com | Sphinx, RTD theme | .69 .50 .50 | 1.0 | page script cannot scroll it, flyout's logo huge |
+
+### Ranked causes
+
+1. **A page that never shows (hackaday.com, 2 of 2 runs).** All transfers end,
+   but `html_object_callback: 2 fetches active` is the last word, so the page
+   stays in "loading" for the 118 s measured. A local copy of the HTML with a
+   `<base>` loads, so there is no reduced case. In object.c/hlcache.c, which
+   others hold. Mended since, in unit 1007: hidden images held the page back.
+2. **The margin above a float grid is lost.** Mended, below.
+3. **`html` and `body` both with a height and `overflow-x: hidden`, the content
+   absolute (the Read the Docs theme).** Chromium scrolls the viewport; here
+   body is the scroller, and `scrollTo`, `scrollY` and `scrollHeight` of the
+   page see nothing. Reduced; not mended:
+   `<style>html,body{height:100%;overflow-x:hidden;margin:0}.g{position:absolute;width:100%;height:100%}</style><div class=g><div style="height:2000px">`
+   then `scrollTo(0,500)`: scrollY 0, Chromium 500; scrollHeight 544, Chromium 2000.
+   Without the absolute box both give 0.
+4. **An inline SVG with only a viewBox, in a box as wide as its content, is
+   0x0.** Chromium takes 300 wide and the height by the ratio (Tailwind's logo
+   wall). Reduced; not mended:
+   `<div style="display:grid;place-content:center;width:400px"><svg style="display:block;width:100%" viewBox="0 0 320 96">`
+   0x0, Chromium 300x90; the same in a float and in an inline-block.
+5. **Tailwind's h1 has line-height 24px, Chromium 48px**, from
+   `var(--tw-leading, var(--text-5xl--line-height))`. The same rules in a small
+   page give 48px: cause not found. Builds 995 and 996 have it too.
+6. The logo in the Read the Docs flyout is 346x399, Chromium 19x22 (an SVG
+   picture in a flex header within a shadow tree). Not reduced.
+
+### The mend (content/handlers/html/layout.c)
+
+A box with only floats in it has no height flag, so the code that puts pending
+margins above a box passed it by. The float was placed above the margin; a
+clearfix then used clearance, which drops the margin. `layout_float_start()`
+finds the outermost box that begins with the float. It goes below the margins up
+to there; if it ends with no height, the margins go on after it.
+
+Page: JS-1005-float-margin (94 places; Chromium 94/94, before 51/94).
+
+**Full check, of units 1007, 1005 and 999 together against 1001.** 1,108 pages: 1,077 pictures equal; of the others `CSS-734-words` is now as in Chromium (distance 4.03 before, 0.06 now, by 1005), `JS-935-pictures` has the boxes of its failed pictures (999), the rest differ from run to run. No title worse, the same 10 pages with failed rows as before. Checker build: 697 pages, 44 live sites, 17 random sessions (201 among them) and the slow pages without a report. All changed files compile for the Vita. This is the full check that unit 1007 landed without.
+
+**Gate.** gate1005.log exit 0, on the stack through the unit before it.

@@ -1611,6 +1611,7 @@ JS-1001-qc995 file:///app0:/testpages/JS-1001-qc995.html
 NET-js-1001-held http://127.0.0.1:$HP/JS-1001-held.html
 JS-1007-hidden-image file:///app0:/testpages/JS-1007-hidden-image.html
 JS-1008-many-classes file:///app0:/testpages/JS-1008-many-classes.html
+JS-1005-float-margin file:///app0:/testpages/JS-1005-float-margin.html
 SVG-683-varfill file:///app0:/testpages/SVG-683-varfill.html
 CSS-689-welcome file:///app0:/testpages/CSS-689-welcome.html
 CSS-689-underline file:///app0:/testpages/CSS-689-underline.html
@@ -6110,6 +6111,10 @@ echo "  JS-1007-hidden-image: ${p1007:-no result} (gw title: H1007: 7/7)" | cut 
 m1008=$(pgseg JS-1008-many-classes | grep -o "gw title: M1008: .*" | tail -1)
 echo "  JS-1008-many-classes: ${m1008:-no result} (gw title: M1008: 7/7)"
 [ "$m1008" = "gw title: M1008: 7/7" ] || fail "many classes changed on the root element at once (JS-1008-many-classes)"
+# Unit 1005: a margin above a box that begins with a float, and a clearfix after it
+p1005=$(pgseg JS-1005-float-margin | grep -o "gw title: L1005: .*" | tail -1)
+echo "  JS-1005-float-margin: ${p1005:-no result} (gw title: L1005: 94/94)" | cut -c1-400
+[ "$p1005" = "gw title: L1005: 94/94" ] || fail "margins above a box that begins with a float (JS-1005-float-margin)"
 # Patch 696: cascade layers in libcss. CL681: order of layers beats
 # specificity, unlayered beats layered, sublayers, two sheets,
 # !important in reverse. DV694: claude.ai's button label. LE696:
